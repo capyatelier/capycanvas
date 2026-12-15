@@ -205,13 +205,6 @@ impl WorkspaceController {
         drag.payload.update_layout(point, delta, viewport);
         Some(drag.payload.action(ContactPhase::Move, point, viewport, tabs))
     }
-    pub(crate) fn animating_surfaces(&self) -> impl Iterator<Item = GlassSurfaceId> + '_ {
-        self.size_transitions.active().filter_map(|key| match key {
-            DockMotionId::Group(id) => Some(GlassSurfaceId::Group(id)),
-            DockMotionId::CollapsedColumn(id) => Some(GlassSurfaceId::CollapsedColumn(id)),
-            DockMotionId::Divider(_) | DockMotionId::WorkArea | DockMotionId::Status => None,
-        })
-    }
     pub(crate) fn interpolate_layout(
         &mut self, previous: Option<&ResolvedLayout>, resolved: &mut ResolvedLayout, layout: &DockLayout, now_ns: u64, reduced: bool,
         acked_action_seq: u64,
@@ -658,15 +651,147 @@ fn is_group_dragged(
     active_drag.is_some_and(|d| is_optimistic_group_drag(d, group_id))
 }
 
+pub(crate) struct GlassFrameInput<'a> {
+    pub snapshot: Option<&'a UiSnapshot>,
+    pub effective_layout: Option<&'a DockLayout>,
+    pub resolved: Option<&'a ResolvedLayout>,
+    pub bridges: &'a layer_ui_kit::components::surface::PanelBridgeLayout,
+    pub drawers: &'a [crate::drawers::PresentedDrawer],
+    pub expansion_group: Option<u32>,
+    pub theme: &'a CapyTheme,
+    pub zen_fading: bool,
+    pub zen_hidden: bool,
+}
+
+pub(crate) fn resolve_glass_frame(
+    state: &mut crate::host::HostState,
+    components: &ctk::Components<crate::scene::CapyComponent>,
+    input: GlassFrameInput<'_>,
+) -> ctk::GlassFrame<GlassSurfaceId> {
+    let mut moving: Vec<GlassSurfaceId> = state.drawer_transitions.keys().copied().map(GlassSurfaceId::Drawer).collect();
+    let mut hidden = Vec::new();
+    let splice_moved = |key: ComponentKey, tr: [f32; 2]| {
+        components.has_capture() && tr != components.rest_translation(&key).unwrap_or([0.0, 0.0])
+    };
+    let resize_drag = state.workspace.drag.as_ref().is_some_and(|d| {
+        matches!(d.payload.contact, WorkspaceDragKind::Divider { .. } | WorkspaceDragKind::FloatingResize { .. })
+    });
+    let readout_rect = input.effective_layout
+        .filter(|l| l.canvas_info.visible)
+        .zip(input.resolved.filter(|r| r.phone.is_none()))
+        .map(|(_, r)| bounds_to_rect(r.work_area).union(bounds_to_rect(r.status)))
+        .filter(|r| !r.is_empty())
+        .map(|area| {
+            let (z, d) = a11y::canvas::camera_readout_key(input.snapshot);
+            layer_ui_kit::components::surface::canvas_view_info_rect_for(
+                input.theme,
+                area,
+                &a11y::canvas::format_camera_readout(z, d),
+                |req| ctk::with_shared_measurer(|m| m.measure(req)),
+            )
+        });
+    let motion_held = components.has_capture() || state.workspace.has_active_interaction() || state.has_layout_motion();
+    let readout_resized = match readout_rect {
+        Some(rect) => state.last_canvas_view_info_rect.replace(rect).is_some_and(|prev| {
+            motion_held && (prev.width, prev.height) != (rect.width, rect.height)
+        }),
+        None => {
+            state.last_canvas_view_info_rect = None;
+            false
+        }
+    };
+    if input.zen_fading {
+        moving.extend([GlassSurfaceId::Header, GlassSurfaceId::CanvasViewInfo]);
+    } else if input.zen_hidden {
+        hidden.extend([GlassSurfaceId::Header, GlassSurfaceId::CanvasViewInfo]);
+    }
+    if resize_drag
+        || readout_resized
+        || state.workspace.size_transitions.contains(DockMotionId::WorkArea)
+        || state.workspace.size_transitions.contains(DockMotionId::Status)
+    {
+        moving.push(GlassSurfaceId::CanvasViewInfo);
+    }
+    moving.extend(state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble));
+    if let Some(snap) = input.snapshot {
+        if let Some(group) = state.workspace.active_drag_group(snap) {
+            moving.push(GlassSurfaceId::Group(group));
+        }
+        moving.extend(
+            snap.bubbles
+                .iter()
+                .map(|b| b.view.id)
+                .filter(|&id| {
+                    let p = state.bubbles.interaction.placement_for(id, &snap.bubble_placements);
+                    p.lifted || p.homing || p.displaced || splice_moved(ComponentKey::Bubble(id), p.center)
+                })
+                .map(GlassSurfaceId::Bubble),
+        );
+    }
+    if let Some(resolved) = input.resolved {
+        for g in &resolved.groups {
+            let proj = input.snapshot.and_then(|s| project_group(g, &state.workspace, s));
+            let tr = proj.as_ref().map_or([0.0, 0.0], |p| p.translation);
+            let moved = proj.is_some_and(|p| {
+                p.elevated && (tr[0].abs() > POLICY_MOVE_SETTLE_EPSILON || tr[1].abs() > POLICY_MOVE_SETTLE_EPSILON)
+            });
+            if resize_drag
+                || moved
+                || splice_moved(ComponentKey::Group(g.id), tr)
+                || state.workspace.size_transitions.contains(DockMotionId::Group(g.id))
+                || (state.expansion.moving() && input.expansion_group == Some(g.id))
+                || (input.zen_fading && !g.zen_kept)
+            {
+                moving.push(GlassSurfaceId::Group(g.id));
+            } else if input.zen_hidden && !g.zen_kept {
+                hidden.push(GlassSurfaceId::Group(g.id));
+            }
+        }
+        for c in &resolved.collapsed {
+            let tr = collapsed_translation(&state.workspace, c);
+            if input.zen_fading
+                || state.workspace.size_transitions.contains(DockMotionId::CollapsedColumn(c.id))
+                || tr != [0.0, 0.0]
+                || splice_moved(ComponentKey::CollapsedColumn(c.id), tr)
+            {
+                moving.push(GlassSurfaceId::CollapsedColumn(c.id));
+            } else if input.zen_hidden {
+                hidden.push(GlassSurfaceId::CollapsedColumn(c.id));
+            }
+        }
+    }
+    if input.zen_hidden {
+        hidden.extend(input.bridges.iter().map(|b| GlassSurfaceId::Bridge(b.column)));
+    }
+    let links = input.bridges
+        .iter()
+        .flat_map(|b| [
+            (GlassSurfaceId::CollapsedColumn(b.column), GlassSurfaceId::Bridge(b.column)),
+            (GlassSurfaceId::Bridge(b.column), GlassSurfaceId::Group(b.group)),
+        ])
+        .chain(
+            input.drawers
+                .iter()
+                .filter_map(|d| match d.anchor {
+                    layer_ui::DrawerAnchor::Column { column, group, .. } => {
+                        let drawer = GlassSurfaceId::Drawer(crate::hit::DrawerId::from_anchor(d.anchor));
+                        Some([(GlassSurfaceId::CollapsedColumn(column), drawer), (drawer, GlassSurfaceId::Group(group))])
+                    }
+                    _ => None,
+                })
+                .flatten(),
+        );
+    state.shell.glass.frame(moving, hidden, links)
+}
+
 pub(crate) fn bridges_visible(ctx: &CapyCtx<'_>) -> bool { !ctx.frame().bridges.is_empty() }
 pub(crate) fn build_bridges(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let theme = inputs.read(|ctx| ctx.frame().theme);
     let effect = inputs.read(|ctx| ctx.frame().zen_effect);
     let bridges = inputs.read(|ctx| {
-        let (glass, bridges) = (&ctx.state().glass, ctx.frame().bridges);
-        bridges.iter().map(|bridge| {
-            let surface = GlassSurfaceId::CollapsedColumn(bridge.column);
-            let (mode, backdrop) = glass.surface_state_at(surface, bridges.column_bounds(bridge.column), false);
+        let f = ctx.frame();
+        f.bridges.iter().map(|bridge| {
+            let (mode, backdrop) = f.glass.surface(GlassSurfaceId::Bridge(bridge.column));
             (bridge.clone(), GlassState::new(mode, backdrop))
         }).collect::<Vec<_>>()
     });
@@ -699,12 +824,11 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
     dividers.clear();
     use WorkspacePart as P;
     let Some((rect, radii, zen_mode, glass, open_drawer, cutouts, content, grip, groups, open)) = inputs.read(move |ctx| {
-        let (f, s) = (ctx.frame(), ctx.state());
+        let f = ctx.frame();
         let column = collapsed_column(ctx, id)?;
         let rect = bounds_to_rect(column.bounds);
         let sid = GlassSurfaceId::CollapsedColumn(id);
-        let moving = f.zen_hidden || f.zen_fading || s.workspace.size_transitions.contains(DockMotionId::CollapsedColumn(id)) || collapsed_translation(&s.workspace, column) != [0.0, 0.0];
-        let (mode, bd) = s.glass.surface_state(sid, moving);
+        let (mode, bd) = f.glass.surface(sid);
         let mut radii = concentric_window_radii(rect, Radii(column.corner_radii), f.viewport, f.chrome.outer_corner_radius);
         let open_drawer = f.drawers.iter().find_map(|d| match d.anchor {
             layer_ui::DrawerAnchor::Column { column: c, group, origin } if c == id => Some((group, origin, d.source()?)),
@@ -883,16 +1007,11 @@ impl MountedDockSurface {
         let (Some(snapshot), Some(layout)) = (f.snapshot, f.effective_layout) else { return };
         let interactive = !f.zen_hidden || g.zen_kept;
         let effect = if g.zen_kept { EffectId::ROOT } else { f.zen_effect };
-        let resize_drag = s.workspace.drag.as_ref().filter(|d| {
-            matches!(d.payload.contact, WorkspaceDragKind::Divider { .. } | WorkspaceDragKind::FloatingResize { .. })
+        let resize_released = s.workspace.drag.as_ref().is_some_and(|d| {
+            matches!(d.payload.contact, WorkspaceDragKind::Divider { .. } | WorkspaceDragKind::FloatingResize { .. }) && d.is_released()
         });
-        let base_moving = (elevated && (translation[0].abs() > POLICY_MOVE_SETTLE_EPSILON || translation[1].abs() > POLICY_MOVE_SETTLE_EPSILON))
-            || s.workspace.size_transitions.contains(DockMotionId::Group(g.id))
-            || (s.expansion.moving() && f.expansion.is_some_and(|(e, _)| e.group == g.id))
-            || ((f.zen_hidden || f.zen_fading) && !g.zen_kept);
-        let moving = base_moving || resize_drag.is_some();
-        let content_moving = base_moving || resize_drag.is_some_and(|d| !d.is_released());
-        let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Group(g.id), moving);
+        let content_moving = (f.glass.is_moving(GlassSurfaceId::Group(g.id)) && !resize_released) || (f.zen_hidden && !g.zen_kept);
+        let (mode, bd) = f.glass.surface(GlassSurfaceId::Group(g.id));
         let glass = GlassState::new(if elevated { mode.elevated() } else { mode }, bd);
         let configuration = f.expansion.filter(|(e, view)| e.group == g.id && view.id == g.active);
         let (rect, outer) = configuration.map_or((rect, rect), |(e, _)| (bounds_to_rect(e.preview).translate(e.bounds.x, e.bounds.y), bounds_to_rect(e.bounds)));
@@ -1016,8 +1135,7 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
             &ComponentKey::Workspace, &hit, Some(a11y::CANVAS_VIEW_INFO_NODE_ID),
         );
         let effect = inputs.read(|ctx| ctx.frame().zen_effect);
-        let (mode, backdrop) = inputs.read(move |ctx| ctx.state().glass.surface_state_at(GlassSurfaceId::CanvasViewInfo, pill_rect,
-            zen_mode || ctx.frame().zen_fading));
+        let (mode, backdrop) = inputs.read(|ctx| ctx.frame().glass.surface(GlassSurfaceId::CanvasViewInfo));
         let pill_glass = GlassState::new(mode, backdrop);
         out.with_effect(effect, |out| {
             status_bubble_pill(out, &theme, pill_rect, &readout, st, pill_glass);
@@ -2446,9 +2564,6 @@ mod tests {
 
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, mid, vp, 30_000_000);
         dispatch(up.into_ui_actions().collect(), 30_000_000, &mut host);
-        let _ = host.build_scene(vp, 1.0, Some(true), 30_000_000);
-        host.bind_glass_receipt(40);
-        host.ack_chrome_presented(40);
         let settled = host.build_scene(vp, 1.0, Some(true), 40_000_000);
         assert!(!settled.need_full_cache, "released torn tab must settle back to still backdrops");
 
@@ -2709,9 +2824,9 @@ mod tests {
                 let x = start[0] + step as f32 * 0.37;
                 let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [x, start[1]], vp, t);
                 for action in mv.into_ui_actions() { session.dispatch(action).unwrap(); }
-                host.build_scene(vp, 1., Some(false), t + 1);
+                let built = host.build_scene(vp, 1., Some(false), t + 1);
                 assert!(!host.workspace().has_size_transition(), "{active_tab:?} step {step}: widening must never trigger GiveMotion or COLUMN_SPRING");
-                assert!(!host.has_unbound_glass(), "{active_tab:?} step {step}: widening must never trigger mid-drag glass settling");
+                assert!(built.need_full_cache, "{active_tab:?} step {step}: widening must keep moving glass active throughout drag");
                 let shown = host.resolved_layout().unwrap().groups.iter().find(|g| g.id == group.id).unwrap().bounds;
                 let owner = session.layout(vp).groups.iter().find(|g| g.id == group.id).unwrap().bounds;
                 assert_eq!(shown, owner, "{active_tab:?} step {step}: host and owner bounds must match");
@@ -2829,9 +2944,6 @@ mod tests {
 
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, next, vp, 40_000_000);
         dispatch(up.into_ui_actions().collect(), 40_000_000, &mut host);
-        let _ = host.build_scene(vp, 1.0, Some(true), 40_000_000);
-        host.bind_glass_receipt(40);
-        host.ack_chrome_presented(40);
         let settled = host.build_scene(vp, 1.0, Some(true), 50_000_000);
         let elevated_bounds = settled
             .scene
@@ -2848,6 +2960,103 @@ mod tests {
         assert!(
             settled.still_backdrops.iter().any(|b| !b.rect.intersect(elevated_bounds).is_empty()),
             "resting floating panel must remain registered in still_backdrops"
+        );
+    }
+
+    #[test]
+    fn column_drawer_tab_drag_marks_drawer_moving_and_readout_resize_uses_measured_bounds() {
+        let mut session = make_session();
+        let vp = [1400., 900.];
+        session.set_viewport(vp, [1400, 900]).unwrap();
+        let mut host = WorkspaceHost::new();
+        let mut seq = 1u64;
+        let mut cur_snap = snap(&mut session, None, seq);
+        let layout = cur_snap.layout.workspace.layout.clone();
+        let column = layout.column_for_group(layout.panel_group(Panel::Layers).unwrap()).unwrap();
+        for action in [
+            CustomizationAction::SetColumnDrawers { column, drawers: true },
+            CustomizationAction::SetColumnCollapsed { group: column, collapsed: true },
+        ] {
+            session.dispatch(UiAction::Customize { action }).unwrap();
+        }
+        seq += 1;
+        cur_snap = snap(&mut session, Some(&cur_snap), seq);
+        host.update_snapshot(cur_snap.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+
+        let icon = host.target_rect(TargetQuery::Collapsed(Panel::Layers)).expect("collapsed Layers icon");
+        let click = [icon.x + icon.width * 0.5, icon.y + icon.height * 0.5];
+        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, click, vp, 10_000_000);
+        for a in down.into_ui_actions() { session.dispatch(a).unwrap(); }
+        let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, click, vp, 20_000_000);
+        for a in up.into_ui_actions() { session.dispatch(a).unwrap(); }
+        seq += 1;
+        cur_snap = snap(&mut session, Some(&cur_snap), seq);
+        host.update_snapshot(cur_snap.clone(), 20_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 20_000_000);
+        let settled = host.build_scene(vp, 1.0, Some(true), 2_000_000_000);
+        let drawer_rect = settled.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, .. } => Some(cmd.world_bounds(&settled.scene.transforms)),
+            _ => None,
+        }).expect("settled column drawer must paint ElevatedBlur");
+        assert!(settled.still_backdrops.iter().any(|b| !b.rect.intersect(drawer_rect).is_empty()), "settled column drawer registers still backdrop");
+
+        let tab = host.target_rect(TargetQuery::Tab(Panel::Layers)).expect("drawer Layers tab");
+        let start = [tab.x + tab.width * 0.5, tab.y + tab.height * 0.5];
+        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, 2_010_000_000);
+        for a in down.into_ui_actions() { session.dispatch(a).unwrap(); }
+        let moved = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [start[0] - 28.0, start[1]], vp, 2_020_000_000);
+        for a in moved.into_ui_actions() { session.dispatch(a).unwrap(); }
+        seq += 1;
+        cur_snap = snap(&mut session, Some(&cur_snap), seq);
+        host.update_snapshot(cur_snap.clone(), 2_020_000_000);
+        let dragging = host.build_scene(vp, 1.0, Some(true), 2_020_000_000);
+        assert!(dragging.need_full_cache, "dragging a tab in a settled column drawer must request moving glass");
+        assert!(
+            dragging.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedMovingBlur, .. })),
+            "dragging a tab in a settled column drawer must switch drawer glass to ElevatedMovingBlur"
+        );
+        assert!(
+            !dragging.still_backdrops.iter().any(|b| !b.rect.intersect(drawer_rect).is_empty()),
+            "dragging a tab in a settled column drawer must remove the drawer from still_backdrops"
+        );
+        let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [start[0] - 28.0, start[1]], vp, 2_030_000_000);
+        for a in up.into_ui_actions() { session.dispatch(a).unwrap(); }
+        seq += 1;
+        cur_snap = snap(&mut session, Some(&cur_snap), seq);
+        host.update_snapshot(cur_snap.clone(), 2_030_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 3_000_000_000);
+
+        let mut base_snap = (*cur_snap).clone();
+        Arc::make_mut(&mut base_snap.camera).zoom = 0.99;
+        host.update_snapshot(Arc::new(base_snap.clone()), 3_010_000_000);
+        let pill_before = host.build_scene(vp, 1.0, Some(true), 3_010_000_000);
+        let pill_rect = host.target_rect(TargetQuery::CanvasViewInfo).expect("camera view info pill");
+        assert!(pill_before.still_backdrops.iter().any(|b| !b.rect.intersect(pill_rect).is_empty()), "steady 99% readout stays in still_backdrops");
+
+        let mut next_snap = base_snap;
+        Arc::make_mut(&mut next_snap.camera).zoom = 1.0;
+        host.update_snapshot(Arc::new(next_snap.clone()), 3_020_000_000);
+        let discrete = host.build_scene(vp, 1.0, Some(true), 3_020_000_000);
+        let pill_after = host.target_rect(TargetQuery::CanvasViewInfo).expect("camera view info pill at 100%");
+        assert_ne!(pill_rect.width, pill_after.width, "99% -> 100% must change measured readout width");
+        assert!(!discrete.need_full_cache, "discrete readout width change without UI motion must not stick in MovingOwnsBlur");
+
+        let mut hold_snap = next_snap;
+        Arc::make_mut(&mut hold_snap.camera).zoom = 0.99;
+        let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [pill_after.x + 4.0, pill_after.y + 4.0], vp, 3_025_000_000);
+        host.update_snapshot(Arc::new(hold_snap), 3_030_000_000);
+        let held_resized = host.build_scene(vp, 1.0, Some(true), 3_030_000_000);
+        let pill_held = host.target_rect(TargetQuery::CanvasViewInfo).expect("held 99% pill");
+        assert!(
+            !held_resized.still_backdrops.iter().any(|b| !b.rect.intersect(pill_held).is_empty()),
+            "measured readout width change during UI capture must move CanvasViewInfo out of still_backdrops"
+        );
+        let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [pill_after.x + 4.0, pill_after.y + 4.0], vp, 3_035_000_000);
+        let steady_after = host.build_scene(vp, 1.0, Some(true), 3_040_000_000);
+        assert!(
+            steady_after.still_backdrops.iter().any(|b| !b.rect.intersect(pill_held).is_empty()),
+            "readout must return to still_backdrops on release"
         );
     }
 }

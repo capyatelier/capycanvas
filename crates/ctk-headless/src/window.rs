@@ -17,6 +17,7 @@ pub struct HeadlessWindowConfig {
     pub(crate) surface_format: wgpu::TextureFormat,
     pub(crate) form_factor: ctk_runtime::platform::FormFactor,
     pub(crate) stepped: bool,
+    pub(crate) composed_chrome: bool,
 }
 
 impl Default for HeadlessWindowConfig {
@@ -32,6 +33,7 @@ impl Default for HeadlessWindowConfig {
             surface_format: wgpu::TextureFormat::Bgra8Unorm,
             form_factor: ctk_runtime::platform::FormFactor::Desktop,
             stepped: false,
+            composed_chrome: false,
         }
     }
 }
@@ -54,6 +56,11 @@ impl HeadlessWindowConfig {
 
     pub fn with_refresh_hz(mut self, refresh_hz: f64) -> Self {
         self.refresh_hz = refresh_hz;
+        self
+    }
+
+    pub fn with_composed_chrome(mut self, composed_chrome: bool) -> Self {
+        self.composed_chrome = composed_chrome;
         self
     }
 

@@ -559,7 +559,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Windows HDR color bubble drag and intensity scrub | 90 | Not yet measured on the ctk client | |
 | Apple tool bubble drag through four neighbours | 90 | **Unqualified.** Reference hardware remains unmeasured; the M2 Pro Mac diagnostic uses the 61 MP canvas and does not measure the whole native overlay | [Apple native measurements](top-tier.md#apple-native-measurements), 2026-10-24 |
 | HDR color bubble drag and intensity scrub | 90 | Not yet measured on the ctk client | |
-| Android drawer open and close | 90 | Not yet measured on the ctk client | |
+| Android drawer open and close | 90 | Not measured on the reference device; 60 Hz stand-in below | [Drawer open and close](#drawer-open-and-close) |
 | Web drawer opening | 90 | Not yet measured on the ctk client | |
 | Zen fade, expanded configuration and dialog page transitions | 90 | Unmeasured on the reference tablet; controlled-clock and input checks do not qualify presentation timing | [Shared chrome](../ui/shared-ui.md#window-chrome-and-zen-mode); [numeric controls](../ui/numeric-controls.md) |
 | Grouped tool menus, drawer switching and tile drag | 90 | Not measured on reference hardware | [Tool variations](../ui/panel-customization.md#tool-variations); desktop functional checks do not qualify this tier |
@@ -2535,3 +2535,25 @@ the display rephases.
 | Close | 52.26 → 50.98 | 56.02 → 78.14 |
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/`.
+
+## Drawer open and close
+
+The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same
+MT8781 and Mali-G57 MC2 but a 60 Hz panel; it cannot qualify the 90 Hz row.
+Measured 2026-12-14: control `8229066e29` → candidate: this change on
+`8229066e29`, standard dev-perf APKs, blocks A B B A with eight opens and
+eight closes each, thermal status 0, light theme, Medium transparency,
+`Tier-24MP.capy`, opening and closing the right rail's collapsed Layers tile.
+Frames are counted as in the [low tier](low-tier.md#drawer-open-and-close).
+The control showed unchanged interface frames again in 36 of 200 open and 29
+of 157 close presents, and redrew once more after the drawer settled.
+
+| Motion | New interface frames, median | Presents/s, median | Worst gap, ms | Settled after release, ms |
+| --- | --- | --- | --- | --- |
+| Open | 13 → 13 | 55.85 → 47.14 | 1950.09 → 33.39 | 1123 → 270 |
+| Close | 19 → 18.5 | 56.24 → 55.70 | 1850.16 → 33.41 | 1125 → 275 |
+
+Gallery open and close and the rapid pinch stayed level in the same blocks:
+54.00 → 54.39, 58.23 → 58.20 and 54.49 → 54.79 presents/s.
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/milestone-a-amended/tcl_9491g/`.

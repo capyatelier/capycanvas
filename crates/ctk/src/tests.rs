@@ -4388,3 +4388,43 @@ fn surface_motion_scope_nests_stickily_and_substitutes_motion_stand_in() {
     assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 77, .. })));
     assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::QuadSdf { .. })));
 }
+
+#[test]
+fn capture_displaced_subtree_suppresses_stale_still_backdrops_when_root_moves() {
+    use crate::{PaintCtx, StableTransformPool, SubtreeBuilder, SubtreeSpliceTarget};
+    use ctk_scene::{ClipTree, DisplayList, EffectTree, Radii, Rect, ScrollTree, ShapeKind, Size, TransformTree};
+
+    let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty());
+    let pool = StableTransformPool::new();
+    let root = pool.id_for(1u32);
+    out.push_root_transform(root);
+    {
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        ctx.set_root_transform(root);
+        ctx.with_transform(root, |ctx| {
+            ctx.push_still_backdrop(Rect::new(10.0, 10.0, 40.0, 40.0), Radii::uniform(8.0), ShapeKind::Squircle, None);
+        });
+    }
+    let subtree = out.finish_owned(1, ());
+    let splice = |moving: bool| {
+        let mut transforms = TransformTree::new();
+        let mut clips = ClipTree::new();
+        let mut effects = EffectTree::new();
+        let mut scrolls = ScrollTree::new();
+        let mut list = DisplayList::new(Size::new(200.0, 200.0), 1.0);
+        let mut hits = crate::OwnedHits::new();
+        let mut still_backdrops = Vec::new();
+        let mut target = SubtreeSpliceTarget {
+            transforms: &mut transforms, clips: &mut clips, effects: &mut effects, damage: &mut Vec::new(),
+            scrolls: &mut scrolls, list: &mut list, hits: &mut hits, still_backdrops: &mut still_backdrops,
+        };
+        subtree.splice_into([20.0, 10.0], moving, true, &mut target, |_| ());
+        transforms.resolve();
+        (transforms.is_moving(root), still_backdrops)
+    };
+    let (rest_moving, rest_backdrops) = splice(false);
+    assert!(!rest_moving && rest_backdrops.len() == 1);
+    let (drag_moving, drag_backdrops) = splice(true);
+    assert!(drag_moving, "displaced root transform must be flagged moving during capture");
+    assert!(drag_backdrops.is_empty(), "moving splice root must not also emit still_backdrops: {drag_backdrops:?}");
+}

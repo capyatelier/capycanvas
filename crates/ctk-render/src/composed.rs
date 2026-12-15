@@ -20,6 +20,28 @@ pub struct ChromeConfigure {
     pub physical: [u32; 2],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackdropMaskShape {
+    Rounded { bounds: [f32; 4], radii: [f32; 4], circle: bool },
+    Triangle { points: [f32; 6], exterior: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropMask {
+    pub shape: BackdropMaskShape,
+    pub contrast: Option<ctk_scene::GlassContrast>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChromeBackdrop {
+    pub revision: u64,
+    pub document: [u8; 16],
+    pub surround: [f32; 4],
+    pub blur_levels: u32,
+    pub blur_offset: f32,
+    pub regions: Vec<BackdropMask>,
+}
+
 #[derive(Clone)]
 pub struct ChromeFrame {
     pub texture: wgpu::Texture,
@@ -30,6 +52,9 @@ pub struct ChromeFrame {
     pub revision: u64,
     pub coverage: Vec<PixelRect>,
     pub glass_fallbacks: Vec<GlassFallback>,
+    pub backdrop: Option<Arc<ChromeBackdrop>>,
+    pub backdrop_demand: Vec<PixelRect>,
+    pub sampled_document: [u8; 16],
     pub feedback: u64,
     lease: Option<Arc<ChromeLease>>,
 }
@@ -200,6 +225,7 @@ impl ComposedChrome {
     pub fn canvas_idle(&self) -> bool { self.canvas_idle.load(Ordering::Acquire) }
     pub fn set_canvas_hidden(&self, hidden: bool) { self.canvas_hidden.store(hidden, Ordering::Release); }
     pub fn canvas_hidden(&self) -> bool { self.canvas_hidden.load(Ordering::Acquire) }
+    pub fn wake_ui(&self) { if let Some(wake) = self.slots.lock().unwrap().ui_wake.clone() { wake(); } }
     pub fn set_configure_committer(&self, committer: Committer) { *self.configure_committer.lock().unwrap() = Some(committer); }
     pub fn set_feedback_requester(&self, requester: FeedbackRequester) { *self.feedback_requester.lock().unwrap() = Some(requester); }
 
@@ -285,6 +311,9 @@ impl ComposedChrome {
         damage: &[PixelRect],
         coverage: Vec<PixelRect>,
         glass_fallbacks: Vec<GlassFallback>,
+        backdrop: Option<Arc<ChromeBackdrop>>,
+        backdrop_demand: Vec<PixelRect>,
+        sampled_document: [u8; 16],
     ) {
         {
             if let Some(next) = configure { self.queue_configure(next); }
@@ -293,7 +322,24 @@ impl ComposedChrome {
             let resized = slots.frame.as_ref().is_none_or(|(shown, frame)| *shown != generation || frame.physical != physical);
             let revision = slots.frame.as_ref().map_or(1, |(_, frame)| frame.revision + 1);
             let feedback = self.next_feedback.swap(0, Ordering::AcqRel);
-            slots.frame = Some((generation, ChromeFrame { texture: texture.clone(), geometry, physical, scale, corner_radius, revision, coverage, glass_fallbacks, feedback, lease: None }));
+            slots.frame = Some((
+                generation,
+                ChromeFrame {
+                    texture: texture.clone(),
+                    geometry,
+                    physical,
+                    scale,
+                    corner_radius,
+                    revision,
+                    coverage,
+                    glass_fallbacks,
+                    backdrop,
+                    backdrop_demand,
+                    sampled_document,
+                    feedback,
+                    lease: None,
+                },
+            ));
             slots.newest = slots.textures.iter().position(|slot| slot == texture);
             let full = PixelRect { x: 0, y: 0, width: texture.width(), height: texture.height() };
             if slots.damage.len() == DAMAGE_HISTORY { slots.damage.pop_front(); }
@@ -378,7 +424,7 @@ pub fn glass_damage(scene: &SceneTransaction, backdrop_damage: &[PixelRect]) -> 
     blur_owners(scene)
         .flat_map(|cmd| {
             let bounds = cmd.world_bounds(&scene.transforms);
-            let whole = matches!(cmd, DrawCmd::GlassPanel { contrast: Some(contrast), .. } if contrast.probes());
+            let whole = matches!(cmd, DrawCmd::GlassPanel { contrast: Some(contrast), .. } | DrawCmd::GlassPath { contrast: Some(contrast), .. } if contrast.probes());
             damage.iter().map(move |d| match d.intersect(bounds) {
                 hit if whole && !hit.is_empty() => bounds.expand(1.0),
                 hit => hit,
@@ -388,27 +434,51 @@ pub fn glass_damage(scene: &SceneTransaction, backdrop_damage: &[PixelRect]) -> 
         .collect()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GlassFallback {
-    pub bounds: [f32; 4],
-    pub radii: [f32; 4],
-    pub circle: bool,
-    pub color: [f32; 4],
+pub fn glass_sample_rects(scene: &SceneTransaction, extent: [u32; 2]) -> Vec<PixelRect> {
+    let scale = scene.display_list.scale;
+    blur_owners(scene).filter(|cmd| scene.effects.effective_opacity(cmd.effect()) > 0.0)
+        .map(|cmd| cmd.world_bounds(&scene.transforms).to_pixel_rect(scale, extent)).filter(|r| !r.is_empty()).collect()
 }
+
+pub fn glass_path_triangles<'a>(scene: &'a SceneTransaction, scale: f32, origin: [f32; 2], transform: ctk_scene::TransformId, mesh: &'a [ctk_scene::display::MaskTriangle]) -> impl Iterator<Item = BackdropMaskShape> + 'a {
+    let origin = scene.transforms.transform_rect(transform, Rect::new(origin[0], origin[1], 0., 0.));
+    let factors = scene.transforms.world_scale(transform);
+    mesh.iter().map(move |t| BackdropMaskShape::Triangle {
+        points: std::array::from_fn(|i| ([origin.x, origin.y][i % 2] + t.points[i] * factors[i % 2]) * scale),
+        exterior: t.exterior,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassFallback { pub shape: BackdropMaskShape, pub color: [f32; 4] }
 
 pub fn glass_fallbacks(scene: &SceneTransaction) -> Vec<GlassFallback> {
     if scene.display_list.glass_fallback_weight >= 1.0 { return Vec::new(); }
     let scale = scene.display_list.scale;
-    scene.display_list.commands.iter().filter_map(|cmd| {
-        let DrawCmd::GlassPanel { radii, shape, tint, contrast: Some(_), transform, effect, .. } = cmd else { return None };
-        let opacity = scene.effects.effective_opacity(*effect);
-        if opacity <= 0.0 || tint[3] <= 0.0 || owns_blur_without_plane(scene, cmd) { return None; }
-        let [sx, sy] = scene.transforms.world_scale(*transform);
-        Some(GlassFallback {
-            bounds: cmd.world_bounds(&scene.transforms).scale(scale).to_array(),
-            radii: radii.scale(scale * (sx + sy) * 0.5).0,
-            circle: *shape == ShapeKind::Circle,
-            color: [tint[0], tint[1], tint[2], tint[3] * opacity],
-        })
-    }).collect()
+    let mut out = Vec::new();
+    for cmd in &scene.display_list.commands {
+        if owns_blur_without_plane(scene, cmd) { continue; }
+        match cmd {
+            DrawCmd::GlassPanel { radii, shape, tint, contrast: Some(_), transform, effect, .. } => {
+                let opacity = scene.effects.effective_opacity(*effect);
+                if opacity <= 0.0 || tint[3] <= 0.0 { continue; }
+                let [sx, sy] = scene.transforms.world_scale(*transform);
+                out.push(GlassFallback {
+                    shape: BackdropMaskShape::Rounded {
+                        bounds: cmd.world_bounds(&scene.transforms).scale(scale).to_array(),
+                        radii: radii.scale(scale * (sx + sy) * 0.5).0, circle: *shape == ShapeKind::Circle,
+                    },
+                    color: [tint[0], tint[1], tint[2], tint[3] * opacity],
+                });
+            }
+            DrawCmd::GlassPath { origin, backdrop: Some(mesh), tint, contrast: Some(_), transform, effect, .. } => {
+                let opacity = scene.effects.effective_opacity(*effect);
+                if opacity <= 0.0 || tint[3] <= 0.0 { continue; }
+                let color = [tint[0], tint[1], tint[2], tint[3] * opacity];
+                out.extend(glass_path_triangles(scene, scale, *origin, *transform, mesh).map(|shape| GlassFallback { shape, color }));
+            }
+            _ => {}
+        }
+    }
+    out
 }

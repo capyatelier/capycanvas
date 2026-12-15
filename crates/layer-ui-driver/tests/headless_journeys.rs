@@ -6300,4 +6300,561 @@ fn color_mixing_bar_side_panel_and_editor_journey() {
     }
 }
 
+fn orange_composed_doc() -> layer_core::Document {
+    use layer_core::authored::{Artwork, Occurrence, OccurrenceContent, PaintBase, PaintSource, PortableId};
+    use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
+    use layer_core::color::{LayerColorMode, SampleDepth};
+    let extent = [512, 512];
+    let mut builder = SourceBuilder::new(
+        extent,
+        SourceInterpretation {
+            channels: SourceChannels::Rgba,
+            depth: SampleDepth::U8,
+            profile: Default::default(),
+            profile_assumed: false,
+        },
+        layer_core::ProjectLimits::default().asset_bytes as usize,
+    )
+    .unwrap();
+    let row: Vec<u8> = std::iter::repeat_n([235u8, 140, 26, 255], extent[0] as usize).flatten().collect();
+    for _ in 0..extent[1] {
+        builder.push_row(&row).unwrap();
+    }
+    let src = std::sync::Arc::new(builder.finish().unwrap());
+    let mut art = Artwork::new(extent).unwrap();
+    let paint = art.paint.insert(
+        PortableId::random(),
+        PaintSource {
+            color_mode: LayerColorMode::FullColor,
+            domain: extent,
+            raster: Default::default(),
+            base: Some(PaintBase::new(src.into())),
+            operations: std::sync::Arc::default(),
+        },
+    ).unwrap();
+    let occ = art.occurrences.insert(
+        PortableId::random(),
+        Occurrence::new(OccurrenceContent::Paint(paint), "Orange"),
+    ).unwrap();
+    let root = art.compositions.get(art.root).unwrap().result;
+    art.stacks.get_mut(root).unwrap().entries = vec![occ];
+    layer_core::Document::from_artwork(art).unwrap()
+}
+
+#[test]
+fn collapsed_column_open_and_close_composed_glass_stays_continuous_in_light_and_dark() {
+
+    let sample_px = |bgra: &[u8], extent: [u32; 2], x: u32, y: u32| -> [f32; 3] {
+        let i = ((y.min(extent[1] - 1) * extent[0] + x.min(extent[0] - 1)) * 4) as usize;
+        [bgra[i + 2] as f32, bgra[i + 1] as f32, bgra[i] as f32]
+    };
+    let sample_rgb = |bgra: &[u8], extent: [u32; 2], cx: u32, cy: u32| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in cy.saturating_sub(2)..=(cy + 2).min(extent[1] - 1) {
+            for x in cx.saturating_sub(2)..=(cx + 2).min(extent[0] - 1) {
+                let p = sample_px(bgra, extent, x, y);
+                for c in 0..3 { sum[c] += p[c]; }
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+    const INTERIOR_TOL: f32 = 4.0;
+    const SEAM_TOL: f32 = 8.0;
+    const ROUTE_EDGE_TOL: f32 = 10.0;
+    let max_delta = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+    };
+    let collect_aa_edges = |bgra: &[u8], extent: [u32; 2], xs: std::ops::RangeInclusive<u32>, ys: std::ops::RangeInclusive<u32>, bg: [f32; 3], fg: [f32; 3]| -> Vec<(u32, u32, [f32; 3])> {
+        let mut out = Vec::new();
+        for y in ys {
+            if y >= extent[1] { continue; }
+            for x in xs.clone() {
+                if x >= extent[0] { continue; }
+                let p = sample_px(bgra, extent, x, y);
+                if max_delta(p, bg) <= 15.0 || max_delta(p, fg) <= 15.0 { continue; }
+                let near_bg = [(x.saturating_sub(1), y), (x + 1, y), (x, y.saturating_sub(1)), (x, y + 1)]
+                    .into_iter()
+                    .any(|(nx, ny)| nx < extent[0] && ny < extent[1] && max_delta(sample_px(bgra, extent, nx, ny), bg) <= 60.0);
+                if near_bg { out.push((x, y, p)); }
+            }
+        }
+        out
+    };
+    let find_bottom_mask_edge = |bgra: &[u8], extent: [u32; 2], x: u32, y_min: u32, y_max: u32, bg: [f32; 3], fg: [f32; 3]| -> Option<(u32, [f32; 3])> {
+        let hi = y_max.min(extent[1].saturating_sub(2));
+        for y in y_min.max(4)..=hi {
+            let inside = sample_px(bgra, extent, x, y - 4);
+            if max_delta(inside, fg) > SEAM_TOL { continue; }
+            let outside = sample_px(bgra, extent, x, y + 1);
+            if max_delta(outside, bg) > 60.0 { continue; }
+            let p = sample_px(bgra, extent, x, y);
+            if max_delta(p, bg) > 15.0 && max_delta(p, fg) > 15.0 {
+                return Some((y, p));
+            }
+        }
+        None
+    };
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_refresh_hz(60.)
+                .with_presentation_mode(PresentationMode::Manual)
+                .with_composed_chrome(true),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(30);
+        headless.wait_ready(timeout).unwrap();
+        let app = headless.app();
+        let step_vblank = |wait_present: bool| {
+            let prev = headless.canvas().presents();
+            headless.advance_ms(17);
+            headless.tick_vblank_at(headless.controller().clock().now_ns());
+            headless.sync_shell();
+            app.sync_ui();
+            let cap = if wait_present { 40 } else { 15 };
+            let start = std::time::Instant::now();
+            while headless.canvas().presents() == prev && start.elapsed() < Duration::from_millis(cap) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            app.sync_ui();
+        };
+
+        app.open_project(orange_composed_doc()).unwrap();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        for _ in 0..5 {
+            app.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap();
+        }
+        let layout = snapshot(&headless).layout.workspace.layout.clone();
+        let column = layout.column_for_group(layout.panel_group(Panel::Layers).unwrap()).unwrap();
+        for action in [
+            layer_ui::CustomizationAction::SetColumnDrawers { column, drawers: false },
+            layer_ui::CustomizationAction::SetColumnCollapsed { group: column, collapsed: true },
+        ] {
+            app.dispatch(UiAction::Customize { action }).unwrap();
+        }
+        for _ in 0..45 {
+            step_vblank(false);
+        }
+        assert_eq!(snapshot(&headless).settings.settings.transparency, layer_ui::Transparency::Medium);
+        let resolved_closed = snapshot(&headless).layout_input.resolve([1400., 900.]);
+        let collapsed = resolved_closed.collapsed.iter().find(|c| c.id == column).expect("collapsed column");
+        let tiles: Vec<Panel> = collapsed.groups.iter().flat_map(|g| g.icons.iter().map(|i| i.panel)).collect();
+        assert!(!tiles.is_empty(), "{theme:?}: collapsed column must expose tiles");
+        let toolbar = resolved_closed
+            .groups
+            .iter()
+            .find(|g| g.bounds.y < 100. && g.bounds.height < 60. && g.bounds.width > 200.)
+            .expect("top toolbar");
+        let tb_pt = [(toolbar.bounds.x + 24.0).round() as u32, (toolbar.bounds.y + 3.0).round() as u32];
+        let rail_x = (collapsed.bounds.x + collapsed.bounds.width * 0.5).round() as u32;
+        let rail_pt = [rail_x, (collapsed.bounds.y + collapsed.bounds.height - 6.0).round() as u32];
+        let (base_ext, base_bgra) = headless.readback_composed_bgra8().unwrap();
+        let base_tb = sample_rgb(&base_bgra, base_ext, tb_pt[0], tb_pt[1]);
+        let base_rail = sample_rgb(&base_bgra, base_ext, rail_pt[0], rail_pt[1]);
+        let raw_orange = [235.0, 140.0, 26.0];
+        assert!(
+            max_delta(base_tb, raw_orange) > 40.0 && max_delta(base_rail, raw_orange) > 40.0,
+            "{theme:?}: resting glass must cover orange canvas: tb={base_tb:?} rail={base_rail:?}"
+        );
+        assert!(
+            max_delta(base_tb, base_rail) <= SEAM_TOL,
+            "{theme:?}: toolbar glass {base_tb:?} and rail glass {base_rail:?} must match over uniform orange"
+        );
+
+        let tb_edges = collect_aa_edges(
+            &base_bgra, base_ext,
+            (toolbar.bounds.x.round() as u32).saturating_sub(2)..=(toolbar.bounds.x + 12.0).round() as u32,
+            (toolbar.bounds.y.round() as u32).saturating_sub(2)..=(toolbar.bounds.y + 12.0).round() as u32,
+            raw_orange, base_tb,
+        );
+        assert!(!tb_edges.is_empty(), "{theme:?}: expected half-covered AA corner pixels on resting toolbar");
+        let rail_edges = collect_aa_edges(
+            &base_bgra, base_ext,
+            (collapsed.bounds.x + collapsed.bounds.width - 12.0).round() as u32..=(collapsed.bounds.x + collapsed.bounds.width + 2.0).round() as u32,
+            (collapsed.bounds.y + collapsed.bounds.height - 12.0).round() as u32..=(collapsed.bounds.y + collapsed.bounds.height + 2.0).round() as u32,
+            raw_orange, base_rail,
+        );
+        assert!(!rail_edges.is_empty(), "{theme:?}: expected half-covered AA corner pixels on resting rail");
+
+        let check_interiors_and_edges = |phase: &str, tile: Panel, frames: &[(u64, [u32; 2], Vec<u8>)],
+            tb_right_clear_pt: [u32; 2], outside_panel_pt: [u32; 2],
+            bridge_pt: [u32; 2], seam_panel_x: u32, seam_rail_x: u32,
+            panel_edge_xs: &[u32], panel_edge_y_ref: u32, bridge_edges: &[(u32, u32, [f32; 3])]| {
+            let mut prev_tb = base_tb;
+            let mut prev_rail = base_rail;
+            let mut prev_bridge: Option<[f32; 3]> = None;
+            let (mut max_tb, mut max_rail, mut max_bridge, mut max_outside, mut max_edge) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+            let mut tb_cleared = false;
+            let mut bridge_cleared = false;
+            for (idx, (seq, ext, bgra)) in frames.iter().enumerate() {
+                let tb = sample_rgb(bgra, *ext, tb_pt[0], tb_pt[1]);
+                let rail = sample_rgb(bgra, *ext, rail_pt[0], rail_pt[1]);
+                let outside = sample_rgb(bgra, *ext, outside_panel_pt[0], outside_panel_pt[1]);
+                let d_tb = max_delta(tb, base_tb).max(max_delta(tb, prev_tb));
+                let d_rail = max_delta(rail, base_rail).max(max_delta(rail, prev_rail));
+                let d_out = max_delta(outside, raw_orange);
+                max_tb = max_tb.max(d_tb);
+                max_rail = max_rail.max(d_rail);
+                max_outside = max_outside.max(d_out);
+                assert!(d_tb <= INTERIOR_TOL, "{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): toolbar glass jumped tb={tb:?} base={base_tb:?} prev={prev_tb:?} max_tb={max_tb:.2}");
+                assert!(d_rail <= INTERIOR_TOL, "{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): rail glass jumped rail={rail:?} base={base_rail:?} prev={prev_rail:?} max_rail={max_rail:.2}");
+                assert!(d_out <= INTERIOR_TOL, "{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): outside ghost left over canvas outside={outside:?} max_outside={max_outside:.2}");
+                for &(x, y, ref_px) in tb_edges.iter().chain(&rail_edges) {
+                    let cur = sample_px(bgra, *ext, x, y);
+                    let err = max_delta(cur, ref_px);
+                    max_edge = max_edge.max(err);
+                    assert!(err <= ROUTE_EDGE_TOL, "{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): moving AA edge ({x},{y}) cur={cur:?} != single-draw ref={ref_px:?} err={err:.1} max_edge={max_edge:.2}");
+                }
+                let tb_tip = sample_rgb(bgra, *ext, tb_right_clear_pt[0], tb_right_clear_pt[1]);
+                if phase == "open" {
+                    if max_delta(tb_tip, raw_orange) <= INTERIOR_TOL {
+                        tb_cleared = true;
+                    } else if tb_cleared {
+                        panic!("{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): toolbar right ghost returned after clearing: {tb_tip:?}");
+                    }
+                }
+                let is_pure_shadow = |px: [f32; 3]| px[0] <= raw_orange[0] + 2.0 && px[1] <= raw_orange[1] + 2.0 && px[2] <= raw_orange[2] + 4.0 && px[0] > px[2] + 140.0;
+                let bridge = sample_rgb(bgra, *ext, bridge_pt[0], bridge_pt[1]);
+                if !is_pure_shadow(bridge) {
+                    if phase == "close" && bridge_cleared {
+                        panic!("{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): closed bridge flickered back: {bridge:?}");
+                    }
+                    let d_br = max_delta(bridge, base_rail).max(prev_bridge.map_or(0.0, |p| max_delta(bridge, p)));
+                    max_bridge = max_bridge.max(d_br);
+                    assert!(
+                        d_br <= INTERIOR_TOL,
+                        "{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): bridge mismatched/jumped bridge={bridge:?} expected={base_rail:?} prev={prev_bridge:?} max_bridge={max_bridge:.2}"
+                    );
+                    prev_bridge = Some(bridge);
+                    for seam_x in [seam_panel_x, seam_rail_x] {
+                        let seam = sample_px(bgra, *ext, seam_x, bridge_pt[1]);
+                        assert!(
+                            max_delta(seam, base_rail) <= SEAM_TOL,
+                            "{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): bridge seam at x={seam_x} leaked or double-drew: {seam:?} vs {base_rail:?}"
+                        );
+                    }
+                    for &(x, y, ref_px) in bridge_edges {
+                        let cur = sample_px(bgra, *ext, x, y);
+                        if is_pure_shadow(cur) { continue; }
+                        let err = max_delta(cur, ref_px);
+                        max_edge = max_edge.max(err);
+                        assert!(
+                            err <= ROUTE_EDGE_TOL,
+                            "{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): bridge AA edge ({x},{y}) cur={cur:?} != single-draw ref={ref_px:?} err={err:.1} max_edge={max_edge:.2}"
+                        );
+                    }
+                } else if phase == "open" && prev_bridge.is_some() {
+                    panic!("{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): opening bridge vanished/flickered: {bridge:?}");
+                } else if phase == "close" && prev_bridge.is_some() {
+                    bridge_cleared = true;
+                }
+                for &x in panel_edge_xs {
+                    if let Some((y_cur, _)) = find_bottom_mask_edge(bgra, *ext, x, panel_edge_y_ref.saturating_sub(4), panel_edge_y_ref + 4, raw_orange, base_rail) {
+                        let inside = sample_px(bgra, *ext, x, y_cur.saturating_sub(4));
+                        let outside = sample_px(bgra, *ext, x, (y_cur + 2).min(ext[1] - 1));
+                        assert!(
+                            max_delta(inside, base_rail) <= SEAM_TOL,
+                            "{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): moving panel interior above mask edge ({x},{y_cur}) jumped: {inside:?} vs {base_rail:?}"
+                        );
+                        assert!(
+                            is_pure_shadow(outside),
+                            "{theme:?} {tile:?} {phase} frame#{idx} (p={seq}): moving panel ghost below mask edge ({x},{y_cur}): {outside:?}"
+                        );
+                    }
+                }
+                prev_tb = tb;
+                prev_rail = rail;
+            }
+        };
+
+        for tile in tiles {
+            let icon = app.target_rect(TargetQuery::Collapsed(tile)).unwrap_or_else(|| panic!("{theme:?}: missing collapsed tile {tile:?}"));
+
+            headless.canvas().set_record_frames(true);
+            headless.pointer_click(rect_center(icon));
+            headless.sync_shell();
+            for _ in 0..40 { step_vblank(true); }
+            let open_frames = headless.canvas().take_recorded_frames();
+            let resolved_open = snapshot(&headless).layout_input.resolve([1400., 900.]);
+            let group = resolved_open.groups.iter().find(|g| g.panels.contains(&tile))
+                .unwrap_or_else(|| panic!("{theme:?}: expanded panel {tile:?} missing"));
+            let open_tb = resolved_open.groups.iter()
+                .find(|g| g.bounds.y < 100. && g.bounds.height < 60. && g.bounds.width > 120.)
+                .expect("open top toolbar");
+            let tb_right_clear_pt = [
+                (open_tb.bounds.x + open_tb.bounds.width + 18.0).min(group.bounds.x - 16.0).round() as u32,
+                tb_pt[1],
+            ];
+            let outside_panel_pt = [(group.bounds.x - 20.0).max(20.0).round() as u32, (group.bounds.y + group.bounds.height * 0.5).round() as u32];
+            let bridge_x = ((group.bounds.x + group.bounds.width + icon[0]) * 0.5).round() as u32;
+            let bridge_pt = [bridge_x, (icon[1] + icon[3] * 0.5).round() as u32];
+            let bridge_top_y = icon[1].round() as u32;
+            let bridge_bot_y = (icon[1] + icon[3]).round() as u32;
+            let seam_panel_x = (group.bounds.x + group.bounds.width).round() as u32;
+            let seam_rail_x = (collapsed.bounds.x - 1.0).round() as u32;
+            let panel_candidates = [
+                [(group.bounds.x + group.bounds.width * 0.5).round() as u32, (group.bounds.y + group.bounds.height - 5.0).round() as u32],
+                [(group.bounds.x + group.bounds.width - 5.0).round() as u32, (group.bounds.y + group.bounds.height * 0.5).round() as u32],
+                [(group.bounds.x + group.bounds.width - 5.0).round() as u32, bridge_pt[1]],
+            ];
+
+            headless.pointer_click(rect_center(icon));
+            headless.sync_shell();
+            for _ in 0..40 { step_vblank(true); }
+            let close_frames = headless.canvas().take_recorded_frames();
+
+            headless.pointer_click(rect_center(icon));
+            headless.sync_shell();
+            for _ in 0..5 { step_vblank(true); }
+            headless.pointer_click(rect_center(icon));
+            headless.sync_shell();
+            for _ in 0..40 { step_vblank(true); }
+            let rev_open_to_close = headless.canvas().take_recorded_frames();
+
+            headless.pointer_click(rect_center(icon));
+            headless.sync_shell();
+            for _ in 0..40 { step_vblank(true); }
+            let _ = headless.canvas().take_recorded_frames();
+            headless.pointer_click(rect_center(icon));
+            headless.sync_shell();
+            for _ in 0..5 { step_vblank(true); }
+            headless.pointer_click(rect_center(icon));
+            headless.sync_shell();
+            for _ in 0..40 { step_vblank(true); }
+            let rev_close_to_open = headless.canvas().take_recorded_frames();
+            headless.canvas().set_record_frames(false);
+
+            headless.pointer_click(rect_center(icon));
+            headless.sync_shell();
+            for _ in 0..40 { step_vblank(false); }
+
+            assert!(open_frames.len() >= 6, "{theme:?} {tile:?}: expected animated open frames, got {}", open_frames.len());
+            assert!(close_frames.len() >= 6, "{theme:?} {tile:?}: expected animated close frames, got {}", close_frames.len());
+            assert!(rev_open_to_close.len() >= 6, "{theme:?} {tile:?}: expected reversal open->close frames");
+            assert!(rev_close_to_open.len() >= 6, "{theme:?} {tile:?}: expected reversal close->open frames");
+
+            let (_, open_ext, open_last) = open_frames.last().unwrap();
+            let panel_pt = panel_candidates
+                .into_iter()
+                .min_by(|a, b| max_delta(sample_rgb(open_last, *open_ext, a[0], a[1]), base_rail)
+                    .total_cmp(&max_delta(sample_rgb(open_last, *open_ext, b[0], b[1]), base_rail)))
+                .unwrap();
+            let open_panel = sample_rgb(open_last, *open_ext, panel_pt[0], panel_pt[1]);
+            let open_bridge = sample_rgb(open_last, *open_ext, bridge_pt[0], bridge_pt[1]);
+            assert!(max_delta(open_panel, base_rail) <= INTERIOR_TOL, "{theme:?} {tile:?}: open panel {open_panel:?} != rail {base_rail:?}");
+            assert!(max_delta(open_bridge, open_panel) <= INTERIOR_TOL, "{theme:?} {tile:?}: open bridge {open_bridge:?} != panel {open_panel:?}");
+            let panel_x0 = (group.bounds.x + group.bounds.width - 28.0).max(group.bounds.x + 16.0).round() as u32;
+            let panel_x1 = (group.bounds.x + group.bounds.width - 14.0).round() as u32;
+            let panel_y0 = (group.bounds.y + group.bounds.height - 4.0).round() as u32;
+            let panel_y1 = (group.bounds.y + group.bounds.height + 4.0).round() as u32;
+            let panel_edges: Vec<(u32, u32)> = (panel_x0..=panel_x1)
+                .filter_map(|x| find_bottom_mask_edge(open_last, *open_ext, x, panel_y0, panel_y1, raw_orange, open_panel).map(|(y, _)| (x, y)))
+                .collect();
+            assert!(!panel_edges.is_empty(), "{theme:?} {tile:?}: expected mask edge pixels on settled open panel");
+            let panel_edge_xs: Vec<u32> = panel_edges.iter().map(|&(x, _)| x).collect();
+            let panel_edge_y_ref = panel_edges[0].1;
+            let bridge_edges = [bridge_top_y, bridge_bot_y].into_iter().flat_map(|ey| {
+                collect_aa_edges(open_last, *open_ext, seam_rail_x..=seam_rail_x, ey.saturating_sub(2)..=(ey + 2), raw_orange, open_panel)
+            }).collect::<Vec<_>>();
+
+            for (phase, frames) in [
+                ("open", &open_frames),
+                ("close", &close_frames),
+                ("rev_open_close", &rev_open_to_close),
+                ("rev_close_open", &rev_close_to_open),
+            ] {
+                check_interiors_and_edges(
+                    phase, tile, frames, tb_right_clear_pt, outside_panel_pt, bridge_pt, seam_panel_x, seam_rail_x, &panel_edge_xs, panel_edge_y_ref, &bridge_edges,
+                );
+            }
+
+            let mut panel_appeared = false;
+            let mut prev_panel = None;
+            for (idx, (seq, ext, bgra)) in open_frames.iter().enumerate() {
+                let panel = sample_rgb(bgra, *ext, panel_pt[0], panel_pt[1]);
+                if max_delta(panel, open_panel) <= INTERIOR_TOL {
+                    if let Some(prev) = prev_panel {
+                        assert!(max_delta(panel, prev) <= INTERIOR_TOL, "{theme:?} {tile:?} open frame#{idx} (p={seq}): panel interior jumped {prev:?} -> {panel:?}");
+                    }
+                    prev_panel = Some(panel);
+                    panel_appeared = true;
+                } else if panel_appeared {
+                    panic!("{theme:?} {tile:?} open frame#{idx} (p={seq}): opening panel vanished/flickered panel={panel:?} expected={open_panel:?}");
+                }
+            }
+            assert!(panel_appeared, "{theme:?} {tile:?}: opening panel never reached settled glass");
+
+            let (_, close_ext, close_last) = close_frames.last().unwrap();
+            let closed_panel = sample_rgb(close_last, *close_ext, panel_pt[0], panel_pt[1]);
+            assert!(max_delta(closed_panel, raw_orange) <= INTERIOR_TOL, "{theme:?} {tile:?}: close left panel ghost {closed_panel:?}");
+
+            let (_, rev_oc_ext, rev_oc_last) = rev_open_to_close.last().unwrap();
+            assert!(max_delta(sample_rgb(rev_oc_last, *rev_oc_ext, panel_pt[0], panel_pt[1]), raw_orange) <= INTERIOR_TOL, "{theme:?} {tile:?}: open->close reversal did not clear cleanly");
+
+            let (_, rev_co_ext, rev_co_last) = rev_close_to_open.last().unwrap();
+            assert!(max_delta(sample_rgb(rev_co_last, *rev_co_ext, panel_pt[0], panel_pt[1]), open_panel) <= INTERIOR_TOL, "{theme:?} {tile:?}: close->open reversal did not settle to open panel glass");
+        }
+
+        app.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetColumnDrawers { column, drawers: true } }).unwrap();
+        for _ in 0..20 { step_vblank(false); }
+        let drawer_icon = app.target_rect(TargetQuery::Collapsed(Panel::Layers)).expect("Layers collapsed icon for drawer mode");
+        headless.canvas().set_record_frames(true);
+        headless.pointer_click(rect_center(drawer_icon));
+        headless.sync_shell();
+        for _ in 0..35 { step_vblank(true); }
+        let drawer_open = headless.canvas().take_recorded_frames();
+        assert!(drawer_open.len() >= 6, "{theme:?}: column drawer open must produce animated frames, got {}", drawer_open.len());
+
+        let drawer_tab = app.target_rect(TargetQuery::Tab(Panel::Layers)).expect("settled column drawer Layers tab");
+        let drag_start = rect_center(drawer_tab);
+        headless.pointer_press(ctk_headless::MouseButton::Primary, drag_start);
+        headless.sync_shell();
+        step_vblank(true);
+        for step in 1..=6 {
+            headless.pointer_move([drag_start[0] - step as f32 * 8.0, drag_start[1]]);
+            headless.sync_shell();
+            step_vblank(true);
+        }
+        headless.pointer_release(ctk_headless::MouseButton::Primary, [drag_start[0] - 48.0, drag_start[1]]);
+        headless.sync_shell();
+        for _ in 0..20 { step_vblank(true); }
+        let drawer_drag = headless.canvas().take_recorded_frames();
+        headless.canvas().set_record_frames(false);
+        assert!(drawer_drag.len() >= 4, "{theme:?}: column drawer tab drag must present frames, got {}", drawer_drag.len());
+
+        for (phase, frames) in [("drawer_open", &drawer_open), ("drawer_tab_drag", &drawer_drag)] {
+            let mut prev_tb = base_tb;
+            let mut prev_rail = base_rail;
+            for (idx, (seq, ext, bgra)) in frames.iter().enumerate() {
+                let tb = sample_rgb(bgra, *ext, tb_pt[0], tb_pt[1]);
+                let rail = sample_rgb(bgra, *ext, rail_pt[0], rail_pt[1]);
+                assert!(max_delta(tb, base_tb) <= INTERIOR_TOL && max_delta(tb, prev_tb) <= INTERIOR_TOL, "{theme:?} {phase} frame#{idx} (p={seq}): toolbar jumped {tb:?}");
+                assert!(max_delta(rail, base_rail) <= INTERIOR_TOL && max_delta(rail, prev_rail) <= INTERIOR_TOL, "{theme:?} {phase} frame#{idx} (p={seq}): rail jumped {rail:?}");
+                for &(x, y, ref_px) in &rail_edges {
+                    let cur = sample_px(bgra, *ext, x, y);
+                    assert!(max_delta(cur, ref_px) <= ROUTE_EDGE_TOL, "{theme:?} {phase} frame#{idx} (p={seq}): rail AA edge ({x},{y}) cur={cur:?} != single-draw ref={ref_px:?}");
+                }
+                prev_tb = tb;
+                prev_rail = rail;
+            }
+        }
+
+        headless.close();
+    }
+}
+
+#[test]
+fn collapsed_column_delayed_composed_delivery_stays_continuous_without_sync_recording() {
+    let sample_rgb = |bgra: &[u8], extent: [u32; 2], cx: u32, cy: u32| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in cy.saturating_sub(2)..=(cy + 2).min(extent[1] - 1) {
+            for x in cx.saturating_sub(2)..=(cx + 2).min(extent[0] - 1) {
+                let i = ((y * extent[0] + x) * 4) as usize;
+                sum[0] += bgra[i + 2] as f32;
+                sum[1] += bgra[i + 1] as f32;
+                sum[2] += bgra[i] as f32;
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+    let max_delta = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+    };
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_refresh_hz(60.)
+                .with_presentation_mode(PresentationMode::Auto)
+                .with_composed_chrome(true),
+        )
+        .unwrap();
+        headless.wait_ready(Duration::from_secs(30)).unwrap();
+        let app = headless.app();
+        app.open_project(orange_composed_doc()).unwrap();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        for _ in 0..5 { app.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap(); }
+        let layout = snapshot(&headless).layout.workspace.layout.clone();
+        let column = layout.column_for_group(layout.panel_group(Panel::Layers).unwrap()).unwrap();
+        for action in [
+            layer_ui::CustomizationAction::SetColumnDrawers { column, drawers: false },
+            layer_ui::CustomizationAction::SetColumnCollapsed { group: column, collapsed: true },
+        ] {
+            app.dispatch(UiAction::Customize { action }).unwrap();
+        }
+        for _ in 0..30 {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+        }
+        headless.wait_idle(Duration::from_secs(10)).unwrap();
+        let icon = app.target_rect(TargetQuery::Collapsed(Panel::Layers)).expect("Layers tile");
+        let resolved_closed = snapshot(&headless).layout_input.resolve([1400., 900.]);
+        let collapsed = resolved_closed.collapsed.iter().find(|c| c.id == column).expect("collapsed column");
+        let toolbar = resolved_closed.groups.iter()
+            .find(|g| g.bounds.y < 100. && g.bounds.height < 60. && g.bounds.width > 200.)
+            .expect("top toolbar");
+        let tb_pt = [(toolbar.bounds.x + 24.0).round() as u32, (toolbar.bounds.y + 3.0).round() as u32];
+        let rail_pt = [(collapsed.bounds.x + collapsed.bounds.width * 0.5).round() as u32, (collapsed.bounds.y + collapsed.bounds.height - 6.0).round() as u32];
+        let (base_ext, base_bgra) = headless.readback_composed_bgra8().unwrap();
+        let base_tb = sample_rgb(&base_bgra, base_ext, tb_pt[0], tb_pt[1]);
+        let base_rail = sample_rgb(&base_bgra, base_ext, rail_pt[0], rail_pt[1]);
+        assert!(max_delta(base_tb, base_rail) <= 6.0, "{theme:?}: delayed base toolbar {base_tb:?} != rail {base_rail:?}");
+
+        let click_and_sample_async = |clicks: &[(usize, bool)]| {
+            let mut samples = Vec::new();
+            let mut last_present = headless.canvas().presents();
+            for &(steps, click) in clicks {
+                if click {
+                    headless.pointer_click(rect_center(icon));
+                    headless.sync_shell();
+                }
+                for step in 0..steps {
+                    headless.advance_ms(17);
+                    headless.sync_shell();
+                    if step % 3 == 0 {
+                        std::thread::sleep(Duration::from_millis(6));
+                        let cur = headless.canvas().presents();
+                        if cur > last_present && let Some(frame) = headless.readback_composed_bgra8() {
+                            last_present = cur;
+                            samples.push((cur, frame));
+                        }
+                    }
+                }
+            }
+            samples
+        };
+
+        let samples = click_and_sample_async(&[(24, true), (6, true), (24, true), (30, true)]);
+        assert!(samples.len() >= 12, "{theme:?}: delayed async delivery yielded too few distinct presents: {}", samples.len());
+        let mut prev_tb = base_tb;
+        let mut prev_rail = base_rail;
+        let cur_snap = snapshot(&headless);
+        let cur_res = cur_snap.layout_input.resolve([1400., 900.]);
+        let cur_tb = cur_res.groups.iter().find(|g| g.bounds.y < 100. && g.bounds.height < 60. && g.bounds.width > 120.).map(|g| g.bounds);
+        for (idx, (seq, (ext, bgra))) in samples.iter().enumerate() {
+            let tb = sample_rgb(bgra, *ext, tb_pt[0], tb_pt[1]);
+            let rail = sample_rgb(bgra, *ext, rail_pt[0], rail_pt[1]);
+            assert!(
+                max_delta(tb, base_tb) <= 4.0 && max_delta(tb, prev_tb) <= 4.0,
+                "{theme:?} delayed sample#{idx} (p={seq}): toolbar glass jumped tb={tb:?} base={base_tb:?} prev={prev_tb:?} tb_pt={tb_pt:?} start_tb={:?} cur_tb={cur_tb:?} rail={rail:?}",
+                toolbar.bounds
+            );
+            assert!(
+                max_delta(rail, base_rail) <= 4.0 && max_delta(rail, prev_rail) <= 4.0,
+                "{theme:?} delayed sample#{idx} (p={seq}): rail glass jumped rail={rail:?} base={base_rail:?} prev={prev_rail:?}"
+            );
+            prev_tb = tb;
+            prev_rail = rail;
+        }
+        headless.close();
+    }
+}
 

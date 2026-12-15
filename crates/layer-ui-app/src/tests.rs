@@ -217,7 +217,6 @@ fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_recon
     let built0 = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
     assert!(!built0.still_backdrops.is_empty());
     assert!(!built0.need_full_cache);
-    assert!(!built0.need_subsurface_sync);
 
     let grip = host.target_arr(TargetQuery::Grip(Panel::Layers)).expect("grip:layers target");
     assert!(grip[2] >= 20.0 && grip[3] >= 20.0);
@@ -473,10 +472,7 @@ fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
     assert_eq!(end.scene.effects.effective_opacity(end.zen_effect), 0.0);
     assert!(host.target_rect(TargetQuery::MainMenu).is_none());
     assert!(!end.motion.is_active());
-    host.bind_glass_receipt(10);
-    assert!(host.ack_chrome_presented(10));
-    let settled = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000 + ZEN_FADE_DURATION_NS + 3_000_000);
-    assert!(!settled.need_full_cache);
+    assert!(!end.need_full_cache);
 
     let start = 10_000_000 + ZEN_FADE_DURATION_NS + 10_000_000;
     let zen = host.target_rect(TargetQuery::Zen).unwrap();
@@ -509,18 +505,10 @@ fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
     assert!(!embedded(&midpoint, pill));
     assert_eq!(mode(&midpoint, zen), Some(GlassMode::StillContentBlur));
     assert!(embedded(&midpoint, zen));
-    assert_eq!(mode(&done, pill), Some(GlassMode::MovingOwnsBlur), "standalone configured pill must await the same handoff as header bars");
-    assert!(embedded(&done, pill) && done.need_subsurface_sync);
-    host.bind_glass_receipt(20);
-    host.ack_chrome_presented(19);
-    let awaiting = host.build_scene([1600., 1000.], 1., Some(true), done_time + 1_000_000);
-    assert_eq!(mode(&awaiting, pill), Some(GlassMode::MovingOwnsBlur));
-    assert!(host.ack_chrome_presented(20));
-    let final_frame = host.build_scene([1600., 1000.], 1., Some(true), done_time + 2_000_000);
-    assert_eq!(mode(&final_frame, pill), Some(GlassMode::StillContentBlur));
-    assert!(embedded(&final_frame, pill));
-    assert_eq!(mode(&final_frame, zen), Some(GlassMode::StillContentBlur));
-    assert!(!final_frame.need_full_cache);
+    assert_eq!(mode(&done, pill), Some(GlassMode::StillContentBlur));
+    assert!(embedded(&done, pill));
+    assert_eq!(mode(&done, zen), Some(GlassMode::StillContentBlur));
+    assert!(!done.need_full_cache);
 }
 
 #[test]
@@ -1184,11 +1172,7 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
     assert!(partial.width > 0.0 && partial.width < opened.width);
     assert!(!host.has_active_transitions());
     assert!(!host.has_animating_drawers());
-    assert!(done.need_subsurface_sync);
-    host.bind_glass_receipt(100);
-    assert!(host.ack_chrome_presented(100));
-    let settled = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 410_000_000);
-    assert!(!settled.need_subsurface_sync);
+    assert!(!done.need_full_cache);
 
     let close_pos = [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5];
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, close_pos, [1600.0, 1000.0], 420_000_000);
@@ -7242,8 +7226,6 @@ fn drawer_early_close_clears_moving_glass_full_cache() {
     h.sync(Vec::new());
     h.time_ns += 210_000_000;
     h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
-    h.host.bind_glass_receipt(10);
-    h.host.ack_chrome_presented(10);
 
     let col_icon_id = h.tree().invocable("column-icon-layers").0;
     h.click_sync(col_icon_id);
@@ -7259,7 +7241,6 @@ fn drawer_early_close_clears_moving_glass_full_cache() {
     let closed = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
     assert!(!closed.need_full_cache && !closed.animating);
     assert!(!h.host.on_compositor_settled(h.time_ns));
-    assert!(!h.host.ack_chrome_presented(11));
 }
 
 #[test]

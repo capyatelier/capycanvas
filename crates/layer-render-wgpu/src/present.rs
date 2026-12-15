@@ -1306,15 +1306,28 @@ impl ViewportPresenter {
         renderer.compilation.require([&fallback], crate::startup::DOCUMENT)
     }
 
-    pub fn set_backdrop_full_cache(&mut self, renderer: &WgpuRasterizer, full: bool) {
+    pub fn set_backdrop_hold(&mut self, hold: bool) {
+        if let Some(backdrop) = self.backdrop.as_mut() {
+            backdrop.set_hold(hold);
+        }
+    }
+
+    pub fn set_backdrop_full_cache(&mut self, renderer: &WgpuRasterizer, full: bool) -> bool {
         if !full && self.backdrop.is_none() {
-            return;
+            return false;
         }
         let backdrop = self.backdrop_blur(renderer);
         let changed = backdrop.full_cache() != full;
         backdrop.set_full_cache(full);
         self.overlays_changed |= changed;
         self.pipelines_ready(renderer);
+        changed
+    }
+
+    pub fn backdrop_metadata(&self) -> Option<(Vec<[u32; 4]>, [u32; 2], BackdropBlurStyle)> {
+        let b = self.backdrop.as_ref()?;
+        let valid = b.valid().iter().map(|r| [r.min_x(), r.min_y(), r.width(), r.height()]).collect();
+        Some((valid, b.extent(), b.style()))
     }
 
     pub fn inherit_backdrop(&mut self, renderer: &WgpuRasterizer, other: &Self) {

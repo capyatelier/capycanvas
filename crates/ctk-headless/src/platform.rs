@@ -241,9 +241,14 @@ struct HeadlessCompositorAdapter {
     driver: HeadlessPresentationDriver,
     telemetry: Arc<SharedTelemetry>,
     comp_tx: CompSender,
+    composed_chrome: bool,
 }
 
 impl CompositorPlatform for HeadlessCompositorAdapter {
+    fn composes_chrome(&self) -> bool {
+        self.composed_chrome
+    }
+
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         Some(self.driver.format())
     }
@@ -300,6 +305,7 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
     }
 
     fn request_main_presentation_feedback(&self, seq: u64) -> bool {
+        if self.composed_chrome { return false; }
         self.driver.request_main_feedback(seq);
         true
     }
@@ -327,6 +333,21 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
     }
 
     fn flush(&self) {}
+
+    fn composed_configure_committer(&self) -> Option<Arc<dyn ctk_runtime::platform::CommitConfigure>> {
+        let driver = self.driver.clone();
+        Some(Arc::new(move |serial, logical| driver.ack_main_configure(serial, logical)))
+    }
+
+    fn composed_presentation_feedback(&self) -> Option<Arc<dyn ctk_runtime::platform::RequestFeedback>> {
+        let (driver, telemetry, comp_tx) = (self.driver.clone(), self.telemetry.clone(), self.comp_tx.clone());
+        Some(Arc::new(move |seq| {
+            driver.request_main_feedback(seq);
+            if let Some(completion) = driver.record_composed_commit() {
+                apply_completion(&telemetry, &comp_tx, completion);
+            }
+        }))
+    }
 }
 
 enum ShellMessage {
@@ -537,6 +558,7 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
             driver: self.driver.clone(),
             telemetry: shared.telemetry.clone(),
             comp_tx: comp_tx.clone(),
+            composed_chrome: self.window.composed_chrome,
         });
         let shell_handle: Arc<dyn ShellHandle> = Arc::new(HeadlessShellHandle { tx: tx.clone() });
 

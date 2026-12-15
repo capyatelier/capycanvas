@@ -9,8 +9,13 @@ pub mod shaders;
 pub use presentation::{ChromeOutput, ChromeWorkingSpace, OutputPrimaries, OutputTransfer, SurfaceComposition, rotate_to_buffer};
 pub mod text;
 
-pub use composed::{CHROME_FORMAT, CHROME_USAGE, CanvasGpu, ChromeConfigure, ChromeFrame, ChromeOverlay, CommitConfigure, ComposedChrome, GlassFallback, PresentChrome, RequestFeedback, chrome_coverage, glass_damage, glass_fallbacks};
-pub use compositor::{BackdropBinding, BackdropSampleSpace, CompositorDriver, PassTarget, UiRenderer};
+pub use composed::{
+    BackdropMask, BackdropMaskShape, CHROME_FORMAT, CHROME_USAGE, CanvasGpu, ChromeBackdrop,
+    ChromeConfigure, ChromeFrame, ChromeOverlay, CommitConfigure, ComposedChrome, GlassFallback,
+    PresentChrome, RequestFeedback, chrome_coverage, glass_damage, glass_fallbacks,
+    glass_path_triangles, glass_sample_rects,
+};
+pub use compositor::{BackdropBinding, BackdropSampleSpace, CompositorDriver, PassTarget, UiRenderer, backdrop_covers};
 pub use icons::IconSet;
 pub use pipeline_host::{CompiledPipeline, DevicePipelineCompiler, PendingPipeline, PipelineCompiler, PipelineHost};
 pub use custom::{

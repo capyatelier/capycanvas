@@ -382,6 +382,11 @@ impl HeadlessPresentationDriver {
         (self.mode() == PresentationMode::Auto).then(|| self.tick_vblank())
     }
 
+    pub(crate) fn record_composed_commit(&self) -> Option<PresentationCompletion> {
+        self.commit_requests(None);
+        self.record_commit()
+    }
+
     pub(crate) fn tick_vblank(&self) -> PresentationCompletion {
         self.vblank_at(self.inner.clock.advance_frame())
     }

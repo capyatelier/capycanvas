@@ -17,7 +17,6 @@ use crate::bubbles::{self, BubbleComponent, BubblesController};
 use crate::drawers::{
     all_drawers, settle_drawer_transitions, sync_drawer_transitions,
 };
-use crate::glass::GlassSurfaceId;
 use crate::header::{self, HeaderComponent, resolve_header_geometry_with_order};
 use crate::hit::{ComponentKey, DrawerId, PanelSlot};
 use crate::host::{BuildFrameCtx, BuiltScene, CapyCtx, CapyEventCtx, HostState, MeasuredSurface, ZEN_FADE_DURATION_NS};
@@ -547,16 +546,9 @@ pub(crate) fn update_snapshot(
         state.motion.request_cross_fade(CAPY_METRICS.motion.cross_fade(), now_ns);
     }
     if workspace_changed {
-        if let Some(previous) = state.layout.resolved.as_ref() {
-            for group in &previous.groups { state.shell.glass.remove(GlassSurfaceId::Group(group.id)); }
-            for column in &previous.collapsed { state.shell.glass.remove(GlassSurfaceId::CollapsedColumn(column.id)); }
-        }
-        for id in state.workspace.animating_surfaces() { state.shell.glass.remove(id); }
+        state.shell.glass.mark_all_moving_settled();
         state.workspace = WorkspaceController::new();
-        if let Some(previous) = state.snapshot.as_deref() {
-            for drawer in all_drawers(previous) { state.shell.glass.remove(GlassSurfaceId::Drawer(DrawerId::from_anchor(drawer.anchor))); }
-        }
-        for (id, _) in state.drawer_transitions.drain() { state.shell.glass.remove(GlassSurfaceId::Drawer(id)); }
+        state.drawer_transitions.clear();
     }
     let ws_rec = state.workspace.reconcile(now_ns, next.acked_action_seq);
     let bubble_reconciled = state.bubbles.interaction.reconcile(next.acked_action_seq);
@@ -574,8 +566,6 @@ pub(crate) fn update_snapshot(
     if had_snapshot && zen_now != state.last_zen_mode {
         let fade = Transition::new(AnimProp::Opacity, CAPY_METRICS.motion.css_ease_out, Duration::from_nanos(ZEN_FADE_DURATION_NS));
         state.zen_fade.start((), state.zen_opacity, target, fade, now_ns, reduced_motion);
-        if state.zen_fade.is_empty() { state.glass.mark_settled(GlassSurfaceId::Header); }
-        else { state.glass.mark_moving(GlassSurfaceId::Header); }
     } else if !had_snapshot { state.zen_opacity = target; }
     if reduced_motion { state.zen_opacity = target; }
     state.last_zen_mode = zen_now;
@@ -867,10 +857,7 @@ pub(crate) fn build_scene_inner(
     state.zen_opacity = zen_opacity;
     let zen_hidden = zen_opacity == 0.0;
     let zen_fading = !state.zen_fade.is_empty();
-    if zen_was_animating && !zen_fading {
-        state.glass.mark_settled(GlassSurfaceId::Header);
-        motion_settled = true;
-    }
+    if zen_was_animating && !zen_fading { motion_settled = true; }
     let gallery_phone = state.layout.resolved.as_ref().is_some_and(|r| r.phone.is_some());
     let gallery_has_sidebar = snapshot.as_deref().is_some_and(|s| !s.gallery.sidebar.is_empty());
     let gallery_sidebar_open = if gallery_phone {
@@ -928,19 +915,16 @@ pub(crate) fn build_scene_inner(
         let effective = opt_layout.as_ref().unwrap_or(&**snap.layout_input);
         let resolver = state.workspace.divider_resolver().unwrap_or(&snap.layout_input);
         let mut resolved = resolver.with_layout(effective).resolve(viewport);
-        let previous_motion: Vec<_> = state.workspace.animating_surfaces().collect();
         let previous = state.layout.snapshot.as_ref().filter(|s| s.layout.workspace_id == snap.layout.workspace_id)
             .and(state.layout.resolved.as_deref());
         state.workspace.interpolate_layout(previous, &mut resolved, effective, now_ns, reduced, snap.acked_action_seq);
         let (presented, contours) = workspace::presented_bridges(&state.workspace, snap, resolved, &mut state.panel_vectors, scale);
         resolved = presented;
         bridges = Arc::new(contours);
-        state.shell.glass.settle_finished_motion(previous_motion, state.workspace.animating_surfaces());
-        let old_motion = state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble).collect();
+        let old_bubbles: Vec<_> = state.bubbles.interaction.motion_ids().collect();
         state.bubbles.interaction.set_work_area(crate::bubbles::bubble_work_area(Some(snap), Some(&resolved), viewport));
         state.bubbles.interaction.step_layout_motion(&snap.bubbles, &snap.bubble_placements, snap.acked_action_seq, &snap.faded_bubbles, now_ns, reduced);
-        motion_settled |= state.shell.glass.settle_finished_motion(old_motion,
-            state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble));
+        motion_settled |= old_bubbles.iter().any(|old| state.bubbles.interaction.motion_ids().all(|cur| cur != *old));
         if let Some(inv) = inventory.as_deref_mut() {
             let w = resolved.work_area;
             (inv.viewport, inv.scale, inv.work_area) = (viewport, scale, [w.x, w.y, w.width, w.height]);
@@ -948,9 +932,6 @@ pub(crate) fn build_scene_inner(
         motion_settled |= settle_drawer_transitions(state, now_ns);
         motion_settled |= state.expansion.settle(now_ns);
         state.motion.settle_elapsed_tweens(now_ns);
-        if let Some(group) = state.workspace.active_drag_group(snap) {
-            state.shell.glass.mark_moving(GlassSurfaceId::Group(group));
-        }
         let keys = scene_component_keys(state, snap, &resolved);
         optimistic_sdr = state.panels.optimistic_sdr();
         resolved_owned = Some(Arc::new(resolved));
@@ -991,11 +972,27 @@ pub(crate) fn build_scene_inner(
         .filter(|&k| k != 0)
         .and_then(|k| state.gallery_live_textures.get(&k).copied().or_else(|| state.gallery_thumbs.get(&k).map(|(_, tex, _)| *tex)))
         .or(state.transition_hero_whole);
+    let glass_resolved = resolved_owned.clone().or_else(|| state.layout.resolved.clone());
+    let glass = workspace::resolve_glass_frame(
+        state,
+        components,
+        workspace::GlassFrameInput {
+            snapshot: snapshot.as_deref(),
+            effective_layout,
+            resolved: glass_resolved.as_deref(),
+            bridges: &bridges,
+            drawers: &drawers,
+            expansion_group: expansion.as_ref().map(|(e, _)| e.group),
+            theme: &theme,
+            zen_fading,
+            zen_hidden,
+        },
+    );
     let mut splice = assembly.splice_target();
     let frame = BuildFrameCtx {
-        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, expansion: expansion.as_ref(), bridges: &bridges,
+        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, expansion: expansion.as_ref(), bridges: &bridges, glass: &glass,
         header_geometry: header_geom.as_deref(), theme, chrome,
-        zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
+        zen_effect, zen_hidden, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
         gallery, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.active, document_stand_in_texture,
@@ -1031,8 +1028,6 @@ pub(crate) fn build_scene_inner(
     });
 
     DockTabSnapshot::retain_live(&mut tabs, &live_tab_groups);
-    let motion_held = components.has_capture() || state.workspace.has_active_interaction() || state.has_layout_motion();
-    state.shell.glass.settle_placements(motion_held);
     state.workspace.tabs.finish_frame();
     let parts = crate::targets::ScenePartTables(state.parts_builder.snapshot());
     let scroll_bindings = assembly.hits.scroll_bindings(&assembly.scrolls, |hit| parts.scroll_key(*hit));
@@ -1186,8 +1181,7 @@ pub(crate) fn build_scene_inner(
     }
     BuiltScene {
         scene, still_backdrops,
-        need_full_cache: state.glass.need_full_cache() || state.motion.is_active() || state.has_layout_motion(),
-        need_subsurface_sync: state.glass.need_embedded_sync(state.canvas_camera_moving),
+        need_full_cache: glass.need_full_cache() || state.motion.is_active() || state.has_layout_motion(),
         motion: state.motion.clone(), zen_effect, panels: output,
         a11y_changed: motion_settled || unmount_out.a11y_changed,
         animating: state.is_animating(components), hides_live_canvas: switch_sample.hide_live_canvas, actions, effects, chrome: None,

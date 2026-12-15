@@ -229,11 +229,13 @@ impl Desk {
         self.bodies.iter().find(|b| b.id == id).map(|b| b.pos)
     }
     pub(crate) fn placements(&self) -> Vec<BubblePlacement> {
+        let active = self.moving();
         self.bodies
             .iter()
             .map(|b| {
                 let lifted = self.grabbed == Some(b.id);
-                BubblePlacement { id: b.id, center: b.pos, lifted, homing: lifted && self.homing }
+                let displaced = active && (b.kicked || length(sub(b.pos, b.rest)) > 0.05 || length(sub(b.pos, b.last)) > 0.01);
+                BubblePlacement { id: b.id, center: b.pos, lifted, homing: lifted && self.homing, displaced }
             })
             .collect()
     }

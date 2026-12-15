@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::hash::Hash;
 
 use ctk_scene::{Color, GlassContrast, GlassMode, Radii, Rect, ShapeKind};
@@ -75,38 +75,41 @@ pub fn clip_concentric_backdrops(backdrops: &mut Vec<StillBackdropRect>, viewpor
     });
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlassSurfaceState {
-    Still,
-    Moving,
-    Settling { handoff_chrome_rev: Option<u64> },
+#[derive(Clone, Debug)]
+pub struct GlassFrame<K> {
+    moving: HashSet<K>,
+    hidden: HashSet<K>,
 }
 
-#[derive(Debug)]
-pub struct GlassOwnership<K> {
-    states: HashMap<K, GlassSurfaceState>,
-    placed: std::sync::Mutex<HashMap<K, Rect>>,
-    last_placed: HashMap<K, Rect>,
-    moved: Vec<K>,
-    motion_held: bool,
-    chrome_presented: u64,
-    revision: crate::Epoch,
+impl<K> Default for GlassFrame<K> {
+    fn default() -> Self {
+        Self { moving: HashSet::new(), hidden: HashSet::new() }
+    }
 }
 
-impl<K: Clone> Clone for GlassOwnership<K> {
-    fn clone(&self) -> Self {
-        Self {
-            states: self.states.clone(), placed: std::sync::Mutex::new(self.placed.lock().map(|p| p.clone()).unwrap_or_default()),
-            last_placed: self.last_placed.clone(), moved: self.moved.clone(), motion_held: self.motion_held,
-            chrome_presented: self.chrome_presented, revision: self.revision,
+impl<K: Copy + Eq + Hash> GlassFrame<K> {
+    pub fn is_moving(&self, id: K) -> bool { self.moving.contains(&id) }
+
+    pub fn surface(&self, id: K) -> (GlassMode, bool) {
+        if self.moving.contains(&id) || self.hidden.contains(&id) {
+            (GlassMode::MovingOwnsBlur, false)
+        } else {
+            (GlassMode::StillContentBlur, true)
         }
     }
+
+    pub fn need_full_cache(&self) -> bool { !self.moving.is_empty() }
+}
+
+#[derive(Clone, Debug)]
+pub struct GlassOwnership<K> {
+    moving: HashSet<K>,
+    revision: crate::Epoch,
 }
 
 impl<K> Default for GlassOwnership<K> {
     fn default() -> Self {
-        Self { states: HashMap::new(), placed: Default::default(), last_placed: HashMap::new(), moved: Vec::new(), motion_held: false,
-            chrome_presented: 0, revision: crate::Epoch::ZERO }
+        Self { moving: HashSet::new(), revision: crate::Epoch::ZERO }
     }
 }
 
@@ -121,120 +124,45 @@ impl<K: Copy + Eq + Hash> GlassOwnership<K> {
     }
 
     pub fn mark_moving(&mut self, id: K) -> bool {
-        let changed = self.states.insert(id, GlassSurfaceState::Moving) != Some(GlassSurfaceState::Moving);
+        let changed = self.moving.insert(id);
         self.changed(changed)
     }
 
     pub fn remove(&mut self, id: K) -> bool {
-        let changed = self.states.remove(&id).is_some();
+        let changed = self.moving.remove(&id);
         self.changed(changed)
     }
 
-    pub fn mark_settled(&mut self, id: K) -> bool {
-        if self.states.get(&id) != Some(&GlassSurfaceState::Moving) { return false; }
-        self.states.insert(id, GlassSurfaceState::Settling { handoff_chrome_rev: None });
-        self.changed(true)
-    }
-
-    pub fn settle_finished_motion(&mut self, mut previous: Vec<K>, current: impl Iterator<Item=K>) -> bool {
-        for id in current {
-            self.mark_moving(id);
-            previous.retain(|old| *old != id);
-        }
-        let finished = !previous.is_empty();
-        for id in previous { self.mark_settled(id); }
-        finished
-    }
+    pub fn mark_settled(&mut self, id: K) -> bool { self.remove(id) }
 
     pub fn mark_all_moving_settled(&mut self) -> bool {
-        let mut changed = false;
-        for state in self.states.values_mut() {
-            if *state == GlassSurfaceState::Moving {
-                *state = GlassSurfaceState::Settling { handoff_chrome_rev: None };
-                changed = true;
-            }
-        }
+        let changed = !self.moving.is_empty();
+        self.moving.clear();
         self.changed(changed)
     }
 
-    pub fn has_unbound_settling(&self) -> bool {
-        self.states.values().any(|state| matches!(state, GlassSurfaceState::Settling { handoff_chrome_rev: None }))
-    }
-
-    pub fn bind_settling_receipt(&mut self, revision: u64) {
-        if revision == 0 { return; }
-        for state in self.states.values_mut() {
-            if matches!(state, GlassSurfaceState::Settling { handoff_chrome_rev: None }) {
-                *state = GlassSurfaceState::Settling { handoff_chrome_rev: Some(revision) };
+    pub fn frame(
+        &self,
+        moving: impl IntoIterator<Item = K>,
+        hidden: impl IntoIterator<Item = K>,
+        links: impl IntoIterator<Item = (K, K)>,
+    ) -> GlassFrame<K> {
+        let mut set = self.moving.clone();
+        set.extend(moving);
+        let links: Vec<(K, K)> = links.into_iter().collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(a, b) in &links {
+                match (set.contains(&a), set.contains(&b)) {
+                    (true, false) => { set.insert(b); changed = true; }
+                    (false, true) => { set.insert(a); changed = true; }
+                    _ => {}
+                }
             }
         }
+        GlassFrame { moving: set, hidden: hidden.into_iter().collect() }
     }
-
-    pub fn ack_chrome_presented(&mut self, rev: u64) -> bool {
-        if rev > self.chrome_presented { self.chrome_presented = rev; }
-        let mut transitioned = false;
-        self.states.retain(|_, state| match *state {
-            GlassSurfaceState::Settling { handoff_chrome_rev: Some(handoff_chrome_rev) } if self.chrome_presented >= handoff_chrome_rev => {
-                transitioned = true;
-                false
-            }
-            GlassSurfaceState::Still => false,
-            _ => true,
-        });
-        self.changed(transitioned)
-    }
-
-    pub fn state(&self, id: K) -> GlassSurfaceState { self.states.get(&id).copied().unwrap_or(GlassSurfaceState::Still) }
-
-    pub fn mode_for(&self, id: K) -> GlassMode {
-        match self.state(id) {
-            GlassSurfaceState::Still => GlassMode::StillContentBlur,
-            GlassSurfaceState::Moving | GlassSurfaceState::Settling { .. } => GlassMode::MovingOwnsBlur,
-        }
-    }
-
-    pub fn include_in_embedded_backdrops(&self, id: K) -> bool {
-        matches!(self.state(id), GlassSurfaceState::Still | GlassSurfaceState::Settling { .. })
-    }
-
-    pub fn surface_state_at(&self, id: K, rect: Rect, moving: bool) -> (GlassMode, bool) {
-        if let Ok(mut placed) = self.placed.lock() { placed.insert(id, rect); }
-        self.surface_state(id, moving || (self.motion_held && self.last_placed.get(&id).is_some_and(|last| *last != rect)))
-    }
-
-    pub fn settle_placements(&mut self, motion_held: bool) -> bool {
-        let placed = self.placed.lock().map(|mut placed| std::mem::take(&mut *placed)).unwrap_or_default();
-        let moved: Vec<K> = placed.iter().filter(|(id, rect)| motion_held && self.last_placed.get(id).is_some_and(|last| last != *rect))
-            .map(|(id, _)| *id).collect();
-        self.motion_held = motion_held;
-        let mut changed = false;
-        for &id in &moved {
-            changed |= self.mark_moving(id);
-            if !self.moved.contains(&id) { self.moved.push(id); }
-        }
-        if !motion_held {
-            for id in std::mem::take(&mut self.moved).into_iter().filter(|id| !moved.contains(id)) {
-                changed |= self.mark_settled(id);
-            }
-            self.moved.extend(moved);
-        }
-        self.last_placed.extend(placed);
-        changed
-    }
-
-    pub fn surface_state(&self, id: K, moving: bool) -> (GlassMode, bool) {
-        if moving {
-            (GlassMode::MovingOwnsBlur, false)
-        } else {
-            (self.mode_for(id), self.include_in_embedded_backdrops(id))
-        }
-    }
-
-    fn any_moving(&self) -> bool { self.states.values().any(|s| matches!(s, GlassSurfaceState::Moving)) }
-    fn any_settling(&self) -> bool { self.states.values().any(|s| matches!(s, GlassSurfaceState::Settling { .. })) }
-    pub fn need_full_cache(&self) -> bool { self.any_moving() || self.any_settling() }
-    pub fn need_embedded_sync(&self, embedded_content_moving: bool) -> bool { self.any_settling() || (embedded_content_moving && self.any_moving()) }
-    pub fn chrome_presented(&self) -> u64 { self.chrome_presented }
 }
 
 #[cfg(test)]
@@ -242,53 +170,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn glass_ownership_handoff_prevents_premature_still_switch_and_syncs_only_when_required() {
+    fn glass_ownership_tracks_moving_and_settled_states() {
         let mut glass = GlassOwnership::<u32>::new();
         let panel = 16;
 
-        assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
-        assert!(glass.include_in_embedded_backdrops(panel));
-        assert_eq!(glass.surface_state(panel, false), (GlassMode::StillContentBlur, true));
-        assert_eq!(glass.surface_state(panel, true), (GlassMode::MovingOwnsBlur, false));
-        assert!(!glass.need_full_cache());
-        assert!(!glass.need_embedded_sync(false));
-        assert!(!glass.need_embedded_sync(true));
+        let rest = glass.frame([], [], []);
+        assert_eq!(rest.surface(panel), (GlassMode::StillContentBlur, true));
+        assert!(!rest.need_full_cache());
 
         assert!(glass.mark_moving(panel));
-        assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
-        assert!(!glass.include_in_embedded_backdrops(panel));
-        assert!(glass.need_full_cache());
-        assert!(!glass.need_embedded_sync(false));
-        assert!(glass.need_embedded_sync(true));
+        let moving = glass.frame([], [], []);
+        assert_eq!(moving.surface(panel), (GlassMode::MovingOwnsBlur, false));
+        assert!(moving.need_full_cache());
 
         assert!(glass.mark_settled(panel));
-        assert!(glass.has_unbound_settling());
-        assert!(!glass.ack_chrome_presented(3));
-        glass.bind_settling_receipt(5);
-        assert_eq!(glass.state(panel), GlassSurfaceState::Settling { handoff_chrome_rev: Some(5) });
-        assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
-        assert!(glass.include_in_embedded_backdrops(panel));
-        assert!(glass.need_full_cache());
-        assert!(glass.need_embedded_sync(false));
-
-        assert!(!glass.ack_chrome_presented(4));
-        assert_eq!(glass.mode_for(panel), GlassMode::MovingOwnsBlur);
-
-        assert!(glass.ack_chrome_presented(5));
-        assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
-        assert!(glass.include_in_embedded_backdrops(panel));
-        assert_eq!(glass.surface_state(panel, false), (GlassMode::StillContentBlur, true));
-        assert_eq!(glass.surface_state(panel, true), (GlassMode::MovingOwnsBlur, false));
-        assert!(!glass.need_full_cache());
-        assert!(!glass.need_embedded_sync(false));
-        assert!(!glass.need_embedded_sync(true));
+        assert!(!glass.mark_settled(panel));
+        let settled = glass.frame([], [], []);
+        assert_eq!(settled.surface(panel), (GlassMode::StillContentBlur, true));
+        assert!(!settled.need_full_cache());
 
         assert!(glass.mark_moving(panel));
-        assert!(glass.need_full_cache());
         assert!(glass.remove(panel));
         assert!(!glass.remove(panel));
-        assert!(!glass.need_full_cache());
-        assert_eq!(glass.mode_for(panel), GlassMode::StillContentBlur);
+        let cleared = glass.frame([], [], []);
+        assert!(!cleared.need_full_cache());
+        assert_eq!(cleared.surface(panel), (GlassMode::StillContentBlur, true));
     }
 
     #[test]
@@ -325,5 +231,47 @@ mod tests {
             builder.list.commands[1],
             DrawCmd::ConcaveFillet { radii, .. } if radii.0 == [6.0, 0.0, 0.0, 0.0]
         ));
+    }
+
+    #[test]
+    fn linked_surfaces_share_one_glass_decision_before_paint() {
+        let mut glass = GlassOwnership::<u32>::new();
+        let (rail, bridge, panel, toolbar) = (1, 2, 3, 4);
+        let links = [(rail, bridge), (bridge, panel)];
+
+        let moving = glass.frame([panel], [], links);
+        for id in [rail, bridge, panel] {
+            assert!(moving.is_moving(id));
+            assert_eq!(moving.surface(id), (GlassMode::MovingOwnsBlur, false));
+        }
+        assert_eq!(moving.surface(toolbar), (GlassMode::StillContentBlur, true));
+        assert!(moving.need_full_cache());
+
+        assert!(glass.mark_moving(panel));
+        let persistent = glass.frame([], [], links);
+        for id in [rail, bridge, panel] {
+            assert!(persistent.is_moving(id));
+            assert_eq!(persistent.surface(id), (GlassMode::MovingOwnsBlur, false));
+        }
+
+        assert!(glass.mark_settled(panel));
+        let settled = glass.frame([], [], links);
+        for id in [rail, bridge, panel] {
+            assert!(!settled.is_moving(id));
+            assert_eq!(settled.surface(id), (GlassMode::StillContentBlur, true));
+        }
+        assert!(!settled.need_full_cache());
+
+        let hidden = glass.frame([], [rail, bridge, panel, toolbar], links);
+        for id in [rail, bridge, panel, toolbar] {
+            assert_eq!(hidden.surface(id), (GlassMode::MovingOwnsBlur, false));
+        }
+        assert!(!hidden.need_full_cache());
+
+        assert!(glass.mark_moving(panel));
+        let unlinked = glass.frame([], [], [(bridge, panel)]);
+        assert!(!unlinked.is_moving(rail));
+        assert!(unlinked.is_moving(bridge));
+        assert!(unlinked.is_moving(panel));
     }
 }

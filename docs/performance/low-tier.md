@@ -568,7 +568,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Windows tool bubble drag through four neighbours | 60 | Not yet measured on the ctk client | |
 | Windows HDR color bubble drag and intensity scrub | 60 | Not yet measured on the ctk client | |
 | HDR color bubble drag and intensity scrub | 60 | Not yet measured on the ctk client | |
-| Drawer open and close | 60 | Not yet measured on the ctk client | |
+| Drawer open and close | 60 | **Not met.** Collapsed Layers column: open 51.73 and close 56.02 presents/s, worst gap 33.5 ms | [Drawer open and close](#drawer-open-and-close) |
 | Zen fade, expanded configuration and dialog page transitions | 60 | Not yet measured on the ctk client | |
 | Grouped tool menus, drawer switching and tile drag | 60 | Not yet measured on the ctk client | |
 | Grouped Drawing drawer scrolling | 60 | Not yet measured on the ctk client | |
@@ -3562,3 +3562,26 @@ counts match. Both builds miss the 57 presents/s floor.
 | Close | 47.04 → 46.17 | 49.95 → 49.98 |
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/cheaper-dissolve/`.
+
+## Drawer open and close
+
+Measured 2026-12-14 on TCL TAB 11 Gen 2: control `8229066e29` → candidate:
+this change on `8229066e29`, standard dev-perf APKs, blocks A B B A with
+eight opens and eight closes each, thermal status 0, light theme, Medium
+transparency, `Tier-12MP.capy`, opening and closing the right rail's collapsed
+Layers tile. New interface frames count the interface compositor's GPU
+submissions from the tap to the last present of the motion. The control
+showed unchanged interface frames again (26 of 219 open presents and 25 of 249
+close presents had no new submission) and redrew once more 0.2–1.8 s after
+the drawer settled; presents/s counts both as frames, and the worst gap
+includes the late redraw. Both builds miss the 57 presents/s floor.
+
+| Motion | New interface frames, median | Presents/s, median | Worst gap, ms | Settled after release, ms |
+| --- | --- | --- | --- | --- |
+| Open | 12.5 → 14 | 43.44 → 51.73 | 1849.30 → 33.37 | 1224 → 293 |
+| Close | 18 → 18 | 52.53 → 56.02 | 1799.32 → 33.52 | 1355 → 275 |
+
+Gallery open and close and the rapid pinch stayed level in the same blocks:
+49.03 → 49.03, 54.80 → 54.57 and 54.18 → 54.18 presents/s.
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/milestone-a-amended/tcl/`.

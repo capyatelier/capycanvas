@@ -265,7 +265,7 @@ fn glass_mode(cmd: &DrawCmd) -> Option<GlassMode> {
 }
 
 pub(crate) fn contrast_glass(cmd: &DrawCmd) -> bool {
-    matches!(cmd, DrawCmd::GlassPanel { contrast: Some(_), .. })
+    matches!(cmd, DrawCmd::GlassPanel { contrast: Some(_), .. } | DrawCmd::GlassPath { contrast: Some(_), .. })
 }
 
 pub(crate) fn owns_blur_without_plane(tx: &SceneTransaction, cmd: &DrawCmd) -> bool {
@@ -415,8 +415,9 @@ impl UiRenderer {
         let ready = self.pipelines.eager().is_some() && target_extent[0] > 0 && target_extent[1] > 0;
         let scale = tx.display_list.scale.max(0.1);
         let reach = blur_reach_logical(tx);
-        let backdrop_key = CombinedBackdropKey::from_binding(backdrop);
         for group in groups.iter_mut().filter(|g| ready && g.ui_beneath) {
+            let group_backdrop = backdrop.filter(|b| b.covers(group.bounds.to_pixel_rect(scale, target_extent)));
+            let backdrop_key = CombinedBackdropKey::from_binding(group_backdrop);
             let key = BaseKey {
                 extent: target_extent,
                 scale,
@@ -479,7 +480,7 @@ impl UiRenderer {
 
             if base_rebuilt {
                 self.ensure_frame_begun();
-                self.rebuild_ui_backdrop_base(device, queue, tx, key, plane_idx, backdrop, frame_allocs);
+                self.rebuild_ui_backdrop_base(device, queue, tx, key, plane_idx, group_backdrop, frame_allocs);
                 let plane = &mut self.ui_backdrops.planes[plane_idx];
                 plane.base = Some(BaseSnapshot::capture(tx, key));
                 plane.combined_key = Some(backdrop_key);
@@ -489,7 +490,7 @@ impl UiRenderer {
                     self.ui_backdrops.combine_count += 1;
                 }
             } else if key_changed || (backdrop_key.has_backdrop && backdrop_key.revision == 0) {
-                self.combine_ui_backdrop(device, queue, plane_idx, backdrop);
+                self.combine_ui_backdrop(device, queue, plane_idx, group_backdrop);
                 self.ui_backdrops.planes[plane_idx].combined_key = Some(backdrop_key);
                 #[cfg(test)]
                 {
@@ -776,7 +777,7 @@ impl UiRenderer {
             0..split_idx,
             (None, None),
             &[],
-            false,
+            super::EmitPass::UiBackdropBase,
             frame_allocs,
         );
         self.upload_scene(device, queue, frame_allocs);

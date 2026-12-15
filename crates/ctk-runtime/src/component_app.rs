@@ -112,6 +112,7 @@ where
         BuiltAppScene {
             content_gesture: None,
             canvas_chrome_revision: 0,
+            chrome_backdrop: None,
             scene,
             motion,
             actions: Vec::new(),

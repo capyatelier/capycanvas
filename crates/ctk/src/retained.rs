@@ -682,7 +682,7 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         let end = PaintPosition { commands: self.commands.len(), hits: self.hits.len() };
         self.splice_paint(start..end, offsets, live_translation, takes_input, target, &mut fallback_owner);
-        for bd in &self.still_backdrops {
+        for bd in self.still_backdrops.iter().filter(|_| !(moving && self.root_transform.is_some())) {
             target.still_backdrops.push(StillBackdropRect {
                 rect: bd.rect.translate(live_translation[0], live_translation[1]),
                 ..*bd

@@ -51,7 +51,7 @@ impl BackdropRegion {
     }
 
     fn has_contrast(&self) -> bool {
-        self.shape[0] > 0. && self.contrast_options[1] > 0.
+        (self.shape[0] > 0. || self.shape[0] <= -2.) && self.contrast_options[1] > 0.
     }
 
     fn stepped(&self) -> bool {
@@ -76,7 +76,8 @@ impl BackdropRegion {
         if self.shape[0]<= -2. {
             let rotate=|x,y|match turns {1=>[height-y,x],2=>[width-x,height-y],3=>[y,width-x],_=>[x,y]};
             let a=rotate(self.radii[0],self.radii[1]);let b=rotate(self.radii[2],self.radii[3]);let c=rotate(self.shape[2],self.shape[3]);
-            return Self::triangle([a[0],a[1],b[0],b[1],c[0],c[1]],((-self.shape[0]-2.)*8.).round() as u32).with_strength(self.shape[1]);
+            return Self::triangle([a[0],a[1],b[0],b[1],c[0],c[1]],((-self.shape[0]-2.)*8.).round() as u32)
+                .with_strength(self.shape[1]).with_contrast(self.contrast,self.contrast_options);
         }
         let [x, y, w, h] = self.bounds;
         let bounds = match turns {
@@ -557,10 +558,19 @@ impl BackdropBlur {
         self.full_cache
     }
 
+    pub fn has_full_cache(&self) -> bool {
+        let full = PixelRect::full(self.extent);
+        !full.is_empty() && self.cache.is_some() && self.valid.iter().any(|v| contains(*v, full))
+    }
+
+    pub fn valid(&self) -> &[PixelRect] { &self.valid }
+
+    pub fn extent(&self) -> [u32; 2] { self.extent }
+
     pub fn set_full_cache(&mut self, full: bool) {
         if self.full_cache != full {
             self.full_cache = full;
-            if full {
+            if full && !self.has_full_cache() {
                 self.valid.clear();
             }
         }

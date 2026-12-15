@@ -91,6 +91,11 @@ impl HeadlessAppConfig {
         self
     }
 
+    pub fn with_composed_chrome(mut self, composed: bool) -> Self {
+        self.window = self.window.with_composed_chrome(composed);
+        self
+    }
+
     pub fn with_workspaces_dir(mut self, dir: PathBuf) -> Self {
         self.workspaces_dir = Some(dir);
         self
@@ -112,11 +117,15 @@ impl HeadlessAppConfig {
     }
 }
 
+pub type RecordedCanvasFrame = (u64, [u32; 2], Vec<u8>);
+
 struct HeadlessCanvasShared {
     driver: HeadlessPresentationDriver,
     presents: AtomicU64,
     last_extent: Mutex<[u32; 2]>,
     last_frame: Mutex<Option<ctk_headless::OffscreenFrameSnapshot>>,
+    recording: std::sync::atomic::AtomicBool,
+    recorded: Mutex<Vec<RecordedCanvasFrame>>,
 }
 
 #[derive(Clone)]
@@ -137,6 +146,14 @@ impl HeadlessCanvasHandle {
         let frame = self.shared.last_frame.lock().unwrap().clone()?;
         Some((frame.extent, frame.readback_bgra8()))
     }
+
+    pub fn set_record_frames(&self, recording: bool) {
+        self.shared.recording.store(recording, Ordering::Release);
+    }
+
+    pub fn take_recorded_frames(&self) -> Vec<RecordedCanvasFrame> {
+        std::mem::take(&mut *self.shared.recorded.lock().unwrap())
+    }
 }
 
 struct HeadlessCanvasParent {
@@ -150,6 +167,8 @@ impl HeadlessCanvasParent {
             presents: AtomicU64::new(0),
             last_extent: Mutex::new([0, 0]),
             last_frame: Mutex::new(None),
+            recording: std::sync::atomic::AtomicBool::new(false),
+            recorded: Mutex::new(Vec::new()),
         });
         (
             Arc::new(Self {
@@ -230,13 +249,19 @@ impl CanvasSurface for HeadlessCanvasSurface {
         texture: &wgpu::Texture,
         extent: [u32; 2],
     ) {
-        *self.shared.last_frame.lock().unwrap() = Some(ctk_headless::OffscreenFrameSnapshot::new(
+        let snapshot = ctk_headless::OffscreenFrameSnapshot::new(
             device.clone(),
             queue.clone(),
             texture.clone(),
             extent,
             Vec::new(),
-        ));
+        );
+        if self.shared.recording.load(Ordering::Acquire) {
+            let seq = self.shared.presents.load(Ordering::Acquire) + 1;
+            let bytes = snapshot.readback_bgra8();
+            self.shared.recorded.lock().unwrap().push((seq, extent, bytes));
+        }
+        *self.shared.last_frame.lock().unwrap() = Some(snapshot);
     }
 
     fn on_offscreen_present(&mut self, extent: [u32; 2]) {
@@ -1024,6 +1049,9 @@ impl HeadlessApp {
     }
 
     pub fn readback_composed_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
+        if self.app.shared.composed_chrome.composes() {
+            return self.readback_canvas_bgra8();
+        }
         let (extent, mut bgra) = self.readback_main_bgra8()?;
         if let Some((_, canvas)) = self.readback_canvas_bgra8().filter(|(canvas, _)| *canvas == extent) {
             for (ui, below) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(canvas.as_chunks::<4>().0) {

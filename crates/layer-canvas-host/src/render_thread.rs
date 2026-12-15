@@ -1,7 +1,7 @@
 //! Bounded frame handoff and canvas GPU/WSI owner. No GTK calls on the worker.
 //! Small dab/layer records cross threads; live canvas pixels remain on the GPU.
 use crate::{
-    composed::{ComposedFrame, ComposedLayer, ComposedOverlay},
+    composed::{ComposedChromeState, ComposedFrame, ComposedLayer, ComposedOverlay},
     frame_clock::{FrameClock, PresentTiming},
     pacing::{FrameAim, FrameFeedback},
     platform::{CanvasPlatform, InkPresentation},
@@ -55,7 +55,9 @@ pub struct PublishedBackdrop {
     pub texture: wgpu::Texture,
     pub color_space: layer_render_wgpu::SdrSurfaceColor,
     pub reprojection: layer_core::Affine,
-    pub extent: [u32; 2],
+    pub extent: [u32; 2], pub logical_extent: [u32; 2], pub cache_extent: [u32; 2],
+    pub document: [u8; 16], pub geometry_epoch: u64,
+    pub style: layer_render_wgpu::BackdropBlurStyle, pub valid: Vec<[u32; 4]>,
     pub revision: u64,
     pub damage: Vec<[u32; 4]>,
 }
@@ -2627,6 +2629,8 @@ struct Worker {
     last_view: Option<ViewState>,
     pending_presentation: Option<Presentation>,
     surround: [f32; 4],
+    backdrop_hold: bool,
+    pending_chrome: Option<Arc<ComposedChromeState>>,
     geometry: Option<Geometry>,
     geometry_changed: bool,
     wake: Arc<dyn WakeHost>,
@@ -2723,7 +2727,8 @@ impl Worker {
                             }
                         },
                         ChromeUpdate::Initial(chrome) => if self.chrome.grant(chrome.revision) {
-                            self.apply_chrome(&chrome);
+                            self.pending_chrome = None;
+                            self.apply_chrome(&chrome, false);
                             self.pending_present = true;
                             break;
                         },
@@ -3406,6 +3411,8 @@ impl Worker {
             last_view: None,
             pending_presentation: None,
             surround: [0.; 4],
+            backdrop_hold: false,
+            pending_chrome: None,
             geometry: None,
             geometry_changed: false,
             chrome_layer: chrome,
@@ -3725,8 +3732,18 @@ impl Worker {
         Ok(())
     }
     fn set_chrome(&mut self, chrome: &ChromePresentation) -> Result<(), String> {
-        if !self.chrome.request(chrome.revision) { return Ok(()); }
-        self.apply_chrome(chrome);
+        let visible = self.chrome.first == FirstChrome::Visible;
+        let owned = self.composed_chrome().is_some_and(|c| c.owns_chrome()) && visible;
+        if !owned && !self.chrome.request(chrome.revision) { return Ok(()); }
+        let defer_split = !owned && visible && self.composed_chrome().is_none();
+        self.pending_chrome = defer_split.then(|| Arc::new(ComposedChromeState {
+            revision: chrome.revision,
+            surround: chrome.surround,
+            backdrops: chrome.backdrops.clone(),
+            style: chrome.style,
+            full_cache: chrome.backdrop_full_cache,
+        }));
+        self.apply_chrome(chrome, owned || defer_split);
         Ok(())
     }
     fn clear_published_navigator(&mut self) {
@@ -3742,10 +3759,13 @@ impl Worker {
         let visible = self.navigator.target.is_some() || !self.overviews.is_empty();
         self.renderer.set_navigator_visible(visible);
     }
-    fn apply_chrome(&mut self, chrome: &ChromePresentation) {
-        self.surround = chrome.surround;
-        self.presenter.set_backdrop(&self.renderer, &chrome.backdrops, chrome.style, chrome.backdrop_hold);
-        self.presenter.set_backdrop_full_cache(&self.renderer, chrome.backdrop_full_cache);
+    fn apply_chrome(&mut self, chrome: &ChromePresentation, owned: bool) {
+        self.backdrop_hold = chrome.backdrop_hold;
+        if owned { self.presenter.set_backdrop_hold(chrome.backdrop_hold); } else {
+            self.surround = chrome.surround;
+            self.presenter.set_backdrop(&self.renderer, &chrome.backdrops, chrome.style, chrome.backdrop_hold);
+            self.presenter.set_backdrop_full_cache(&self.renderer, chrome.backdrop_full_cache);
+        }
         self.presenter.set_panel_surfaces(&self.renderer, &chrome.panels);
         self.overviews.clone_from(&chrome.overviews);
         self.presenter.set_overviews(&self.renderer, &self.overviews);
@@ -3915,9 +3935,10 @@ impl Worker {
     fn chrome_unshown(&self) -> bool {
         let Some(chrome) = self.composed_chrome() else { return false; };
         let Some(frame) = chrome.latest() else { return false; };
+        let doc = self.last_document.map_or([0; 16], |(_, id)| id.bytes());
         frame.revision != self.shown_chrome
             && (!self.canvas_ready_for_composed(chrome.as_ref())
-                || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px])))
+                || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px]), doc))
     }
 
     fn canvas_shown(&self) -> bool {
@@ -4050,9 +4071,10 @@ impl Worker {
                 self.pending_present = false;
                 return Ok(());
             };
+            let doc = self.last_document.map_or([0; 16], |(_, id)| id.bytes());
             match self.last_view.filter(|_| self.canvas_ready_for_composed(chrome.as_ref())) {
-                Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), [view.width_px, view.height_px]) => {
-                    self.present_to_surface(view, None, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), [view.width_px, view.height_px], doc) => {
+                    self.present_to_surface(view, None, true, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                 }
                 Some(_) => self.pending_present = false,
                 None if frame.revision != self.shown_chrome => self.present_ui_alone(&chrome, &frame)?,
@@ -4065,7 +4087,7 @@ impl Worker {
         let Some(view) = self.last_view.filter(|_| self.renderer.has_presentable_frame()) else { return Ok(()); };
         let epoch = [self.geometry.expect("rendered geometry").epoch, self.chrome.requested];
         if epoch[0] == 0 || self.last_canvas_epoch == Some(epoch) {
-            self.present_to_surface(view, None, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+            self.present_to_surface(view, None, true, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         } else {
             let wake = self.wake.clone();
             let owner = self.presented_chrome.owner;
@@ -4077,12 +4099,12 @@ impl Worker {
             let mut timing = timing;
             wake.publish_canvas_epoch(owner, epoch[0], epoch[1], [view.width_px, view.height_px], &mut || {
                 admitted = true;
-                self.present_to_surface(view, held, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
+                self.present_to_surface(view, held, true, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
             })?;
             if admitted && !holds {
                 self.last_canvas_epoch = Some(epoch);
             } else if !admitted && !holds {
-                self.present_to_surface(view, None, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                self.present_to_surface(view, None, false, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
             } else if !admitted {
                 self.pending_present = false;
                 self.geometry_changed = false;
@@ -4134,8 +4156,14 @@ impl Worker {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn present_to_surface(
-        &mut self, view: ViewState, epoch: Option<[u64; 2]>, composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>, aim: FrameAim,
+        &mut self,
+        view: ViewState,
+        epoch: Option<[u64; 2]>,
+        commit_chrome: bool,
+        composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>,
+        aim: FrameAim,
         #[cfg(any(test, feature = "test-support"))] mut timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<bool, String> {
@@ -4155,7 +4183,7 @@ impl Worker {
             self.child.synchronize()?;
             self.geometry_hold = Some(epoch);
         }
-        self.publish_inner(surface, composed, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+        self.publish_inner(surface, composed, commit_chrome, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         if let Some(epoch) = epoch { self.last_canvas_epoch = Some(epoch); }
         Ok(true)
     }
@@ -4225,11 +4253,20 @@ impl Worker {
         &mut self,
         target: AcquiredCanvasTarget,
         composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>,
+        commit_chrome: bool,
         aim: FrameAim,
         #[cfg(any(test, feature = "test-support"))] timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<(), String> {
         let _presentation = self.renderer.prioritize_raster_presentation();
+        let chrome_state = composed.as_ref().and_then(|(_, frame)| frame.chrome.clone())
+            .or_else(|| commit_chrome.then(|| self.pending_chrome.take()).flatten());
+        let mut full_cache_started = false;
+        if let Some(state) = &chrome_state {
+            self.surround = state.surround;
+            self.presenter.set_backdrop(&self.renderer, &state.backdrops, state.style, self.backdrop_hold);
+            full_cache_started = self.presenter.set_backdrop_full_cache(&self.renderer, state.full_cache) && state.full_cache;
+        }
         let camera = self.last_view.expect("rendered document");
         let surround = self.surround;
         #[cfg(any(test, feature = "test-support"))]
@@ -4277,22 +4314,55 @@ impl Worker {
             });
         }
         let mut damage = self.presenter.take_backdrop_changes();
-        let published = self.presenter.cached_backdrop().map(|(texture, reprojection, color_space)| {
-            self.backdrop_revision += 1;
+        let next = self.presenter.cached_backdrop().zip(self.presenter.backdrop_metadata()).map(|((texture, reprojection, color_space), (valid, cache_extent, style))| {
             let size = texture.size();
             PublishedBackdrop {
                 texture: texture.clone(),
                 color_space,
                 reprojection,
                 extent: [size.width, size.height],
+                logical_extent: [camera.width_px, camera.height_px],
+                cache_extent,
+                document: self.last_document.map_or([0; 16], |(_, id)| id.bytes()),
+                geometry_epoch: self.geometry.map_or(0, |g| g.epoch),
+                style,
+                valid,
                 revision: self.backdrop_revision,
                 damage: Vec::new(),
             }
         });
+        let mut wake_for_backdrop = !damage.is_empty();
         if let Ok(mut slot) = self.backdrop.lock() {
-            if let Some(untaken) = slot.as_mut() { damage = with_untaken_damage(damage, &mut untaken.damage); }
-            *slot = published.map(|published| PublishedBackdrop { damage, ..published });
+            let changed = match (slot.as_ref(), next.as_ref()) {
+                (Some(p), Some(n)) => p.texture != n.texture
+                    || p.color_space != n.color_space
+                    || p.reprojection != n.reprojection
+                    || p.extent != n.extent
+                    || p.logical_extent != n.logical_extent
+                    || p.cache_extent != n.cache_extent
+                    || p.document != n.document
+                    || p.geometry_epoch != n.geometry_epoch
+                    || p.style != n.style
+                    || p.valid != n.valid,
+                (None, None) => false,
+                _ => true,
+            };
+            wake_for_backdrop |= changed;
+            if wake_for_backdrop {
+                if let Some(p) = slot.as_mut() {
+                    damage = with_untaken_damage(damage, &mut p.damage);
+                }
+                *slot = next.map(|mut n| {
+                    self.backdrop_revision += 1;
+                    n.revision = self.backdrop_revision;
+                    n.damage = damage;
+                    n
+                });
+            }
         }
+        if (wake_for_backdrop || full_cache_started)
+            && composed.as_ref().and_then(|(_, f)| f.chrome.as_ref()).is_some_and(|s| s.full_cache)
+            && let Some((chrome, _)) = &composed { chrome.wake_ui(); }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {
             timing.mark(2);
@@ -4380,7 +4450,16 @@ impl Worker {
         {
             self.wake.request_parent_commit();
         }
-        if let Some(revision) = self.chrome.publish() {
+        if let Some(state) = composed.as_ref().and_then(|(_, frame)| frame.chrome.as_ref()) {
+            if self.chrome.first == FirstChrome::Granted {
+                self.chrome.requested = state.revision;
+                if self.chrome.publish().is_some() { notify_chrome_ready(&self.wake, &self.presented_chrome); }
+            } else if presented && self.chrome.first == FirstChrome::Visible && state.revision > self.chrome.published {
+                (self.chrome.requested, self.chrome.published) = (state.revision, state.revision);
+                self.presented_chrome.publish(state.revision);
+                notify_chrome_ready(&self.wake, &self.presented_chrome);
+            }
+        } else if commit_chrome && let Some(revision) = self.chrome.publish() {
             if self.chrome.first == FirstChrome::Visible { self.presented_chrome.publish(revision); }
             if self.chrome.first == FirstChrome::Submitted { notify_chrome_ready(&self.wake, &self.presented_chrome); }
         }

@@ -71,7 +71,7 @@ pub type PresentedScene<'a> = (u64, Option<&'a [(ScrollAreaKey, f32)]>);
 #[derive(Clone, Debug)]
 pub struct BuiltScene {
     pub scene: SceneTransaction, pub still_backdrops: Vec<StillBackdropRect>,
-    pub need_full_cache: bool, pub need_subsurface_sync: bool,
+    pub need_full_cache: bool,
     pub motion: CompositorMotionState, pub zen_effect: EffectId,
     pub panels: crate::panel_ctx::PanelRenderOutput,
     pub a11y_changed: bool,
@@ -159,8 +159,9 @@ pub(crate) struct HostState {
     pub(crate) bubbles: BubblesController, pub(crate) panel_vectors: PanelVectorCache,
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
+    pub(crate) last_canvas_view_info_rect: Option<Rect>,
     pub(crate) launch: layer_ui_kit::components::launch::LaunchTimeline,
-    pub(crate) canvas_camera_moving: bool, pub(crate) workspace_close_recovery_open: bool,
+    pub(crate) workspace_close_recovery_open: bool,
     pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) session_recovery: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>,
     pub(crate) command_search: SearchDialogState,
@@ -240,8 +241,9 @@ impl HostState {
             bubbles: BubblesController::new(), panel_vectors: PanelVectorCache::default(),
             allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
+            last_canvas_view_info_rect: None,
             launch: Default::default(),
-            canvas_camera_moving: false, workspace_close_recovery_open: false, copied: None, session_recovery: None,
+            workspace_close_recovery_open: false, copied: None, session_recovery: None,
             command_search: SearchDialogState::default(),
             tool_clicks: Default::default(),
             dialogs: Default::default(),
@@ -382,10 +384,11 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) drawers: &'a [crate::drawers::PresentedDrawer],
     pub(crate) expansion: Option<&'a layer_ui_kit::components::panel_configuration::PresentedExpansion>,
     pub(crate) bridges: &'a layer_ui_kit::components::surface::PanelBridgeLayout,
+    pub(crate) glass: &'a ctk::GlassFrame<GlassSurfaceId>,
     pub(crate) header_geometry: Option<&'a HeaderGeometry>,
     pub(crate) theme: CapyTheme,
     pub(crate) chrome: WindowChromeState,
-    pub(crate) zen_effect: EffectId, pub(crate) zen_hidden: bool, pub(crate) zen_fading: bool,
+    pub(crate) zen_effect: EffectId, pub(crate) zen_hidden: bool,
     pub(crate) launch: Option<(EffectId, layer_ui_kit::components::launch::LaunchFrame)>, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
     pub(crate) viewport: [f32; 2],
     pub(crate) want_inventory: bool, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
@@ -760,8 +763,6 @@ impl WorkspaceHost {
         (!layout.zen_hidden && layout.resolved.is_some()).then(|| layout.clone() as _)
     }
     pub fn resolved_layout(&self) -> Option<&ResolvedLayout> { self.state.layout.resolved.as_deref() }
-    pub fn has_unbound_glass(&self) -> bool { self.state.glass.has_unbound_settling() }
-    pub fn bind_glass_receipt(&mut self, revision: u64) { self.state.glass.bind_settling_receipt(revision); }
     pub fn has_pointer_capture(&self) -> bool { self.components.has_capture() }
     pub fn peek_action_seq(&self) -> u64 { self.state.peek_action_seq() }
     pub fn next_action_seq(&mut self) -> u64 { self.state.next_action_seq() }
@@ -1199,16 +1200,12 @@ impl WorkspaceHost {
                     .entries().any(|e| matches!(e.item, layer_ui::HeaderItem::Clock | layer_ui::HeaderItem::Battery))
         })
     }
-    pub fn set_canvas_camera_moving(&mut self, moving: bool) -> bool {
-        std::mem::replace(&mut self.state.canvas_camera_moving, moving) != moving
-    }
-    pub fn ack_chrome_presented(&mut self, rev: u64) -> bool {
-        self.state.glass.ack_chrome_presented(rev)
-    }
-    pub fn on_compositor_settled(&mut self, _now_ns: u64) -> bool {
+    pub fn on_compositor_settled(&mut self, now_ns: u64) -> bool {
         let motion = self.state.motion.clear_active();
+        let drawers = crate::drawers::settle_drawer_transitions(&mut self.state, now_ns);
+        let expansion = self.state.expansion.settle(now_ns);
         let glass = !self.has_active_drag() && self.state.glass.mark_all_moving_settled();
-        glass || motion
+        glass || motion || drawers || expansion
     }
     pub fn set_session_recovery(&mut self, prompt: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>) -> bool {
         let changed = self.state.session_recovery != prompt;

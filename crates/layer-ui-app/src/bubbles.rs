@@ -197,8 +197,7 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
     let visual = interaction.visual_state(id, &snap.bubble_placements, ids, |part, node| {
         out.interaction_for_owned(&owner, &LocalHit::probe(mount, part.part_key()), Some(node))
     });
-    let bubble_moving = visual.lifted || visual.homing || interaction.motion_ids().any(|active| active == id);
-    let (mode, include) = s.glass.surface_state(GlassSurfaceId::Bubble(id), bubble_moving);
+    let (mode, include) = f.glass.surface(GlassSurfaceId::Bubble(id));
     let mut parts = crate::targets::MountedParts::take_bubble(&s.parts_builder, mount);
     out.set_root_transform(tx);
     let textures = BubbleTextures { stamp: s.bubbles.stamp_textures.get(&id).copied(), layer: layer_thumbnail(snap, bubble, ctx, output.as_deref_mut()) };
@@ -220,7 +219,7 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
         );
         if let (Some(card), Some(output)) = (&bubble.view.card, output) {
             out.stamp_owner(owner);
-            out.with_clip(painted.clip.0, painted.clip.1, |out| out.with_surface_motion(bubble_moving, |out| {
+            out.with_clip(painted.clip.0, painted.clip.1, |out| out.with_surface_motion(f.glass.is_moving(GlassSurfaceId::Bubble(id)), |out| {
                 paint_mounted_panel(s, f, &f.theme, out, PanelSlot::Bubble(id), card_panel(card), painted.face_rect, ids.card, snap, None, None, output);
             }));
         }
@@ -1942,5 +1941,79 @@ mod tests {
         let _ = host.build_scene(vp, 1., Some(true), t);
         let p1 = center_of(&host, id);
         assert!((p1[0] - p0[0]).hypot(p1[1] - p0[1]) > 1.0, "fast pull-out released before spawn binds and glides: p0={p0:?} p1={p1:?}");
+    }
+
+    #[test]
+    fn colliding_bubble_displaces_neighbor_into_moving_glass_without_double_coverage() {
+        const FRAME: u64 = 16_666_667;
+        let center_of = |host: &WorkspaceHost, id: u32| {
+            let r = host.target_rect(TargetQuery::Bubble(id)).expect("presented bubble");
+            [r.x + r.width * 0.5, r.y + r.height * 0.5]
+        };
+        let mut session = make_session();
+        let vp = [1600., 1000.];
+        session.set_viewport(vp, [1600, 1000]).unwrap();
+        let grab_a = BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: layer_ui::ToolGroup::Pastel } };
+        let id_a = spawn_bubble(&mut session, grab_a, [620., 450.]);
+        let grab_b = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: 1 } };
+        let id_b = spawn_bubble(&mut session, grab_b, [740., 450.]);
+        assert_ne!(id_a, id_b);
+        let mut t = 1_000_000_000u64;
+        for _ in 0..10 {
+            t += FRAME;
+            let _ = session.step_bubbles(t);
+        }
+        let mut host = WorkspaceHost::new();
+        let s0 = snap(&mut session, None, 1);
+        host.update_snapshot(s0.clone(), t);
+        let _ = host.build_scene(vp, 1., Some(true), t);
+        t += 500_000_000;
+        let rest = host.build_scene(vp, 1., Some(true), t);
+        let b0 = center_of(&host, id_b);
+        let b_rect = |center: [f32; 2]| ctk_scene::Rect::new(center[0] - 20., center[1] - 20., 40., 40.);
+        assert!(rest.still_backdrops.iter().any(|bd| !bd.rect.intersect(b_rect(b0)).is_empty()), "resting neighbor bubble starts in still_backdrops");
+
+        let a0 = center_of(&host, id_a);
+        t += FRAME;
+        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, a0, vp, t);
+        for a in down.into_ui_actions() { session.dispatch(a).unwrap(); }
+        t += FRAME;
+        let mv1 = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [a0[0] + 24., a0[1]], vp, t);
+        for a in mv1.into_ui_actions() { session.dispatch(a).unwrap(); }
+        t += FRAME;
+        let into_b = [b0[0] - 4., b0[1]];
+        let mv2 = host.pointer_event(ContactPhase::Move, PointerButton::Primary, into_b, vp, t);
+        for a in mv2.into_ui_actions() { session.dispatch(a).unwrap(); }
+        let s1 = snap(&mut session, Some(&s0), 2);
+        host.update_snapshot(s1, t);
+        let colliding = host.build_scene(vp, 1., Some(true), t);
+        let b1 = center_of(&host, id_b);
+        assert!((b1[0] - b0[0]).hypot(b1[1] - b0[1]) > 4.0, "dragging bubble A into B must displace B: b0={b0:?} b1={b1:?}");
+        assert!(
+            !colliding.still_backdrops.iter().any(|bd| !bd.rect.intersect(b_rect(b1)).is_empty()),
+            "displaced neighbor bubble B must not keep a still backdrop while moving: b1={b1:?}"
+        );
+        let b_still_cmds = colliding.scene.display_list.commands.iter().filter(|cmd| {
+            matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::StillContentBlur, .. } | DrawCmd::GlassArc { mode: ctk_scene::GlassMode::StillContentBlur, .. })
+                && !cmd.world_bounds(&colliding.scene.transforms).intersect(b_rect(b1)).is_empty()
+        }).count();
+        assert_eq!(b_still_cmds, 0, "displaced neighbor bubble B must resolve to MovingOwnsBlur before paint");
+
+        t += FRAME;
+        let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, into_b, vp, t);
+        for a in up.into_ui_actions() { session.dispatch(a).unwrap(); }
+        for step in 0..80 {
+            t += FRAME;
+            let _ = session.step_bubbles(t);
+            let s = snap(&mut session, None, 3 + step);
+            host.update_snapshot(s, t);
+            let _ = host.build_scene(vp, 1., Some(true), t);
+        }
+        let settled = host.build_scene(vp, 1., Some(true), t + FRAME);
+        let b_final = center_of(&host, id_b);
+        assert!(
+            settled.still_backdrops.iter().any(|bd| !bd.rect.intersect(b_rect(b_final)).is_empty()),
+            "settled neighbor bubble B must return to still_backdrops"
+        );
     }
 }

@@ -1532,6 +1532,7 @@ pub struct BubblePlacement {
     pub center: [f32; 2],
     pub lifted: bool,
     pub homing: bool,
+    pub displaced: bool,
 }
 impl BubblePlacement {
     pub fn lift_scale(self) -> f32 { if self.lifted { BUBBLE_LIFTED_SCALE } else { 1.0 } }

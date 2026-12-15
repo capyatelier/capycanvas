@@ -895,7 +895,7 @@ mod tests {
         chooser.view.chooser = vec![item("Pen"), item("Pencil")];
         let mut card = moved.clone();
         card.view.card = Some(layer_ui::BubbleCard { size: [200., 300.], metrics: None, full: false, properties: false, disclosure: String::new() });
-        let placements = [layer_ui::BubblePlacement { id: 1, center: [0.; 2], lifted: false, homing: false }];
+        let placements = [layer_ui::BubblePlacement { id: 1, center: [0.; 2], lifted: false, homing: false, displaced: false }];
         let mut motion = BubbleInteraction::default();
         let at = |motion: &mut BubbleInteraction, bubble: &BubblePresentation, ms: u64|
             motion.step_layout_motion(std::slice::from_ref(bubble), &placements, 0, &[], ms * 1_000_000, false);

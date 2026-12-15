@@ -148,6 +148,7 @@ pub struct RecordingButton {
 #[derive(Clone, Debug)]
 pub struct UiSnapshot {
     pub revision: u64,
+    pub document_id: [u8; 16],
     pub edge_workspace_revision: u64,
     pub change: UiChange,
     pub acked_action_seq: u64,
@@ -393,6 +394,7 @@ impl UiSnapshot {
     pub fn from_state(state: &UiState, change: UiChange, acked_action_seq: u64) -> Self {
         Self {
             revision: state.revision,
+            document_id: [0; 16],
             edge_workspace_revision: crate::EdgeGrab::workspace_revision(None, 0),
             change,
             acked_action_seq,
@@ -558,6 +560,7 @@ impl UiSnapshot {
         Self {
             revision: state.revision,
             edge_workspace_revision: self.edge_workspace_revision,
+            document_id: self.document_id,
             change,
             acked_action_seq,
             workspace_ready: state.workspace_ready,
@@ -773,6 +776,7 @@ impl UiSnapshot {
         project: impl FnOnce(&UiSession<R>) -> crate::proof_panel::PrintProofView,
     ) -> Self {
         let mut next = self.publish_delta(session.state(), change, acked_action_seq);
+        next.document_id = session.engine().document().artwork.id.bytes();
         next.edge_workspace_revision = session.edge_workspace_revision();
         next.launch = session.launch_state(crate::LaunchReadiness::default());
         let mask = change.regions;

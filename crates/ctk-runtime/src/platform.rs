@@ -133,12 +133,28 @@ pub struct BackdropFrame {
     pub texture: wgpu::Texture,
     pub color_space: ctk_render::SurfaceColorSpace,
     pub extent: [u32; 2],
+    pub logical_extent: [u32; 2], pub cache_extent: [u32; 2],
+    pub document: [u8; 16], pub geometry_epoch: u64,
+    pub blur_levels: u32, pub blur_offset: f32,
+    pub valid: Vec<ctk_scene::PixelRect>, pub revision: u64,
     pub reprojection: [f32; 6],
     pub damage: Vec<ctk_scene::PixelRect>,
 }
 
+impl BackdropFrame {
+    pub fn covers(&self, rect: ctk_scene::PixelRect) -> bool {
+        ctk_render::backdrop_covers(self.reprojection, &self.valid, self.cache_extent, rect)
+    }
+    pub fn compatible(&self, doc: [u8; 16], extent: [u32; 2], epoch: u64, levels: u32, offset: f32) -> bool {
+        (doc == [0; 16] || self.document == doc) && self.logical_extent == extent
+            && (epoch == 0 || self.geometry_epoch == epoch)
+            && self.blur_levels == levels.clamp(3, 6) && (self.blur_offset - offset).abs() < 1e-4
+    }
+}
+
 pub trait BackdropSource: MaybeSend + MaybeSync + 'static {
     fn latest(&self) -> Option<BackdropFrame>;
+    fn revision(&self) -> u64 { 0 }
 }
 
 #[derive(Clone)]

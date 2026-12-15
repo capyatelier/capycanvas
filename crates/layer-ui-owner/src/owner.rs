@@ -738,7 +738,6 @@ struct OwnerRuntime {
     cursor_dirty: bool,
     configured_geometry: bool,
     geometry_epoch: u64,
-    composed_chrome_shown: u64,
     size: SurfaceSize,
     scale: OutputScale,
     corner_radius: f32,
@@ -1327,7 +1326,7 @@ impl WorkerSpawnEnv<'_> {
             color,
             self.localization.clone(),
             transition,
-            Some(Arc::new(ComposedUi(Arc::clone(self.chrome)))),
+            Some(Arc::new(ComposedUi::new(Arc::clone(self.chrome)))),
         )?;
         renderer.clock.set_dedicated_owner(true);
         renderer.set_latency_trace(self.latency_trace.clone());
@@ -1982,16 +1981,8 @@ impl OwnerRuntime {
         let state = status.state();
         let visible = matches!(state, ChromeState::Visible(_, _)) && status.accepting();
         let active = visible && !self.session.rendering_suspended() && self.session.state().host_error.is_none();
-        if !self.shared.composed_chrome.composes() {
-            if self.shared.canvas_geometry.set_active(owner, active) {
-                self.shared.canvas_geometry.canvas_ready();
-            }
-        } else if let ChromeState::Visible(_, revision) = state
-            && revision > self.composed_chrome_shown
-        {
-            self.composed_chrome_shown = revision;
-            self.comp_tx.waker().wake();
-            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::ChromePresented(revision), ctk_runtime::state::Delivery::Inline));
+        if !self.shared.composed_chrome.composes() && self.shared.canvas_geometry.set_active(owner, active) {
+            self.shared.canvas_geometry.canvas_ready();
         }
     }
 
@@ -3437,7 +3428,7 @@ impl OwnerRuntime {
             startup_doc.composition().color,
             localization.clone(),
             None,
-            Some(Arc::new(ComposedUi(Arc::clone(&shared.composed_chrome)))),
+            Some(Arc::new(ComposedUi::new(Arc::clone(&shared.composed_chrome)))),
         )?;
         Self::with_renderer(init, shared, owner_tx, wake, signals, ui_tx, comp_tx, (renderer, startup_doc, localization, saved_settings))
     }
@@ -3566,7 +3557,6 @@ impl OwnerRuntime {
             cursor_dirty: false,
             configured_geometry: false,
             geometry_epoch: 0,
-            composed_chrome_shown: 0,
             size: SurfaceSize::Logical(init.initial_logical),
             scale,
             corner_radius: initial_corner_radius,
@@ -3886,7 +3876,6 @@ impl OwnerLoopState {
                 if renderer.chrome_status().owner() == owner {
                     renderer.release_canvas_epoch(epoch.geometry, epoch.chrome);
                     self.rt.comp_tx.waker().wake();
-                    let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ChromePresented(epoch.chrome), Delivery::Inline));
                 }
             }
             OwnerMsg::CanvasFrameOffered { owner } => {
@@ -4611,10 +4600,7 @@ impl ModelApp for OwnerLoopState {
             self.rt.needs_present = true;
         }
         let navigating = self.rt.navigating(now_ns, period_ns);
-        if navigating != self.rt.last_camera_moving {
-            self.rt.last_camera_moving = navigating;
-            let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ContentMoving(navigating), Delivery::Inline));
-        }
+        self.rt.last_camera_moving = navigating;
         self.rt.loop_demand(navigating, now_ns)
     }
 

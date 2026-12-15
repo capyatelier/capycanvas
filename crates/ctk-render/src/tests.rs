@@ -459,7 +459,7 @@ fn glass_path_preserves_a_receiver_gap_and_draws_the_join_once() {
         let (texture, view) = create_target(&device, extent);
         let mut list = DisplayList::new(Size::new(32.,32.), scale as f32);
         list.push(DrawCmd::GlassPath { rect: Rect::new(4.,4.,18.,20.), origin: [4.,4.], path: path.clone(), backdrop: None,
-            tint: [1.,0.,0.,0.5], mode: GlassMode::StillContentBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
+            tint: [1.,0.,0.,0.5], contrast: None, mode: GlassMode::StillContentBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
         let scene = SceneTransaction { display_list: Arc::new(list), transforms: TransformTree::new(), clips: Default::default(),
             effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(), dirty_rects: Vec::new(), full_redraw: true };
         driver.render(&device,&queue,&view,extent,0,None,Some(&scene));
@@ -4076,7 +4076,8 @@ fn a_canvas_change_redraws_stepped_glass_whole_and_lists_still_contrast_fallback
     assert_eq!(crate::glass_damage(&scene, &[px(200, 200, 20, 20)]), vec![Rect::new(80.0, 60.0, 200.0, 220.0).expand(1.0)],
         "a step chosen over the whole glass changes everywhere when any of its backdrop changes");
     assert_eq!(crate::glass_fallbacks(&scene), vec![crate::GlassFallback {
-        bounds: [800.0, 120.0, 300.0, 300.0], radii: [24.0; 4], circle: false, color: [0.9, 0.9, 0.9, 1.0] }],
+        shape: crate::BackdropMaskShape::Rounded { bounds: [800.0, 120.0, 300.0, 300.0], radii: [24.0; 4], circle: false },
+        color: [0.9, 0.9, 0.9, 1.0] }],
         "only still contrast glass, whose body the canvas draws, needs a body while the canvas is held");
 }
 
@@ -4136,9 +4137,9 @@ fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
     chrome.present_with({ let presents = presents.clone(); Arc::new(move || { presents.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }) });
     assert!(chrome.latest().is_none());
     let hover = ctk_scene::PixelRect { x: 20, y: 4, width: 8, height: 8 };
-    chrome.publish(&chrome_texture, 1, [48, 32], 1.0, 0.0, None, &[], Vec::new(), Vec::new());
+    chrome.publish(&chrome_texture, 1, [48, 32], 1.0, 0.0, None, &[], Vec::new(), Vec::new(), None, Vec::new(), [0; 16]);
     assert_eq!(chrome.damage_since(0, 1, [48, 32]), vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }], "a new UI texture damages all of it");
-    chrome.publish(&chrome_texture, 2, [48, 32], 1.0, 0.0, None, &[hover], Vec::new(), Vec::new());
+    chrome.publish(&chrome_texture, 2, [48, 32], 1.0, 0.0, None, &[hover], Vec::new(), Vec::new(), None, Vec::new(), [0; 16]);
     assert_eq!(chrome.damage_since(1, 2, [48, 32]), vec![hover], "later UI frames damage only what they redrew");
     assert!(chrome.damage_since(2, 2, [48, 32]).is_empty());
     let frame = chrome.latest().unwrap();
@@ -4200,12 +4201,12 @@ fn the_ui_renders_beside_the_frame_the_canvas_holds_and_waits_while_both_are_tak
 
     let (first, age) = chrome.acquire().unwrap();
     assert_eq!(age, 0);
-    chrome.publish(&first, 1, [48, 32], 1.0, 0.0, None, &[], canvas_screen.clone(), Vec::new());
+    chrome.publish(&first, 1, [48, 32], 1.0, 0.0, None, &[], canvas_screen.clone(), Vec::new(), None, Vec::new(), [0; 16]);
     let held = chrome.latest().unwrap();
     let (second, age) = chrome.acquire().unwrap();
     assert!(second != held.texture, "the UI renders its next frame beside the one the canvas is compositing");
     assert_eq!(age, 0);
-    chrome.publish(&second, 1, [48, 32], 1.0, 0.0, None, &flight, flight.clone(), Vec::new());
+    chrome.publish(&second, 1, [48, 32], 1.0, 0.0, None, &flight, flight.clone(), Vec::new(), None, Vec::new(), [0; 16]);
     assert!(held.texture == first && held.coverage == canvas_screen, "the held frame keeps its own image and coverage");
     assert_eq!(chrome.damage_since(held.revision, held.revision + 1, [48, 32]), flight);
 
@@ -4689,5 +4690,320 @@ fn moving_glass_dithering_breaks_up_posterization_bands() {
     assert!(
         (moving_mean - expected_mean).abs() < 0.75,
         "moving glass dither biased mean: got {moving_mean:.3} expected {expected_mean:.3}"
+    );
+}
+
+#[test]
+fn contrast_glass_path_matches_contrast_glass_panel_moving_and_delegates_still() {
+    use ctk_scene::display::{PathMask, PathSegment::*};
+    use ctk_scene::{ContrastSide::*, ContrastStep, GlassContrast, StepDirection::*};
+    let (device, queue) = headless_device();
+    let extent = [64, 64];
+    let (texture, view) = create_target(&device, extent);
+    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
+    let orange = [235u8, 140, 26, 255];
+    queue.write_texture(blur.as_image_copy(), &orange, wgpu::TexelCopyBufferLayout::default(), blur.size());
+    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let path = Arc::new(PathMask {
+        fill: vec![Move([0., 0.]), Line([64., 0.]), Line([64., 64.]), Line([0., 64.]), Close],
+        subtract: Vec::new(),
+    });
+    let light_rule = GlassContrast {
+        floor: 0.583357,
+        headroom: 0.04,
+        chroma_cut: 0.475,
+        step: Some(ContrastStep { magnitude: 0.163502, prefer: AwayFromInk, fixed: true }),
+        ..contrast(0.302748, Lighter, None)
+    };
+    let dark_rule = GlassContrast {
+        floor: 0.550084,
+        headroom: 0.315299,
+        chroma_cut: 0.65,
+        step: Some(ContrastStep { magnitude: 0.054207, prefer: TowardInk, fixed: true }),
+        ..contrast(0.985383, Darker, None)
+    };
+    for (name, rule, fallback) in [("light", light_rule, [0.93, 0.93, 0.93, 1.0]), ("dark", dark_rule, [0.25, 0.25, 0.25, 1.0])] {
+        let mut panel_list = DisplayList::new(Size::new(64., 64.), 1.);
+        panel_list.push(contrast_panel(Rect::new(0., 0., 64., 64.), GlassMode::MovingOwnsBlur, fallback, rule));
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(panel_list, ClipTree::new())));
+        let panel_px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
+
+        let mut path_list = DisplayList::new(Size::new(64., 64.), 1.);
+        path_list.push(DrawCmd::GlassPath {
+            rect: Rect::new(0., 0., 64., 64.),
+            origin: [0., 0.],
+            path: path.clone(),
+            backdrop: None,
+            tint: fallback,
+            contrast: Some(rule),
+            mode: GlassMode::MovingOwnsBlur,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(path_list, ClipTree::new())));
+        let path_px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
+        assert_eq!(path_px[3], 255, "{name}: moving contrast GlassPath must be opaque");
+        assert!(
+            path_px.iter().zip(panel_px).all(|(a, b)| a.abs_diff(b) <= 1),
+            "{name}: moving contrast GlassPath {path_px:?} diverged from GlassPanel {panel_px:?}"
+        );
+
+        for (weight, expect_alpha) in [(0.0f32, 0u8), (1.0f32, 255u8)] {
+            let mut still_list = DisplayList::new(Size::new(64., 64.), 1.);
+            still_list.glass_fallback_weight = weight;
+            still_list.push(DrawCmd::GlassPath {
+                rect: Rect::new(0., 0., 64., 64.),
+                origin: [0., 0.],
+                path: path.clone(),
+                backdrop: None,
+                tint: fallback,
+                contrast: Some(rule),
+                mode: GlassMode::StillContentBlur,
+                transform: TransformId::ROOT,
+                clip: None,
+                effect: EffectId::ROOT,
+            });
+            driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(still_list, ClipTree::new())));
+            let still_px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
+            assert_eq!(still_px[3], expect_alpha, "{name} weight={weight}: still GlassPath got {still_px:?}");
+            if expect_alpha == 0 {
+                assert_eq!(still_px, [0, 0, 0, 0], "{name}: delegated still GlassPath must leave pixels transparent");
+            } else {
+                let want = (fallback[0] * 255.0).round() as u8;
+                assert!(still_px[..3].iter().all(|v| v.abs_diff(want) <= 2), "{name}: fallback GlassPath {still_px:?} != {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn composed_chrome_carries_strong_backdrop_and_demand_across_many_publishes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (device, _) = headless_device();
+    let (tex0, _) = create_target(&device, [32, 32]);
+    let (tex1, _) = create_target(&device, [32, 32]);
+    let chrome = crate::ComposedChrome::default();
+    let ui_wakes = Arc::new(AtomicUsize::new(0));
+    let presents = Arc::new(AtomicUsize::new(0));
+    chrome.compose(Arc::new({
+        let ui_wakes = Arc::clone(&ui_wakes);
+        move || { ui_wakes.fetch_add(1, Ordering::AcqRel); }
+    }));
+    chrome.present_with(Arc::new({
+        let presents = Arc::clone(&presents);
+        move || { presents.fetch_add(1, Ordering::AcqRel); }
+    }));
+    chrome.set_textures([tex0.clone(), tex1.clone()]);
+    let demand = vec![ctk_scene::PixelRect { x: 4, y: 4, width: 16, height: 16 }];
+    let backdrop1 = Arc::new(crate::ChromeBackdrop {
+        revision: 17, document: [1; 16], surround: [0.2, 0.2, 0.2, 1.0],
+        blur_levels: 3, blur_offset: 2.9,
+        regions: vec![crate::BackdropMask {
+            shape: crate::BackdropMaskShape::Rounded { bounds: [0., 0., 16., 16.], radii: [4.; 4], circle: false },
+            contrast: None,
+        }],
+    });
+    chrome.publish(&tex0, 3, [32, 32], 1.0, 0.0, None, &[], Vec::new(), Vec::new(), Some(Arc::clone(&backdrop1)), demand.clone(), [1; 16]);
+    let held = chrome.latest().expect("published chrome frame");
+    assert_eq!(held.geometry, 3);
+    assert_eq!(held.backdrop.as_ref().map(|b| b.revision), Some(17));
+    assert_eq!(held.backdrop_demand, demand);
+    assert_eq!(presents.load(Ordering::Acquire), 1);
+
+    for rev in 18..55u64 {
+        let next = Arc::new(crate::ChromeBackdrop {
+            revision: rev, document: [2; 16], surround: [0.8, 0.8, 0.8, 1.0],
+            blur_levels: 3, blur_offset: 2.9, regions: Vec::new(),
+        });
+        chrome.publish(&tex1, 3, [32, 32], 1.0, 0.0, None, &[], Vec::new(), Vec::new(), Some(next), Vec::new(), [2; 16]);
+    }
+    assert_eq!(held.backdrop.as_ref().map(|b| b.revision), Some(17), "held frame must retain its own strong backdrop after 35+ newer publishes");
+    assert_eq!(held.backdrop.as_ref().unwrap().regions.len(), 1);
+    let latest = chrome.latest().unwrap();
+    assert_eq!(latest.backdrop.as_ref().map(|b| b.revision), Some(54));
+    assert!(latest.backdrop_demand.is_empty());
+
+    let before = ui_wakes.load(Ordering::Acquire);
+    chrome.wake_ui();
+    assert_eq!(ui_wakes.load(Ordering::Acquire), before + 1);
+}
+
+#[test]
+fn glass_fallbacks_collects_still_contrast_glass_path_triangles() {
+    use ctk_scene::display::{MaskTriangle, PathMask};
+    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
+    let mut transforms = TransformTree::new();
+    let tx = transforms.push(Some(TransformId::ROOT), [10.0, 20.0], [1.0, 1.0]);
+    transforms.resolve();
+    let mut list = DisplayList::new(Size::new(200.0, 200.0), 2.0);
+    list.push(DrawCmd::GlassPath {
+        rect: Rect::new(5.0, 6.0, 10.0, 10.0),
+        origin: [5.0, 6.0],
+        path: Arc::new(PathMask { fill: Vec::new(), subtract: Vec::new() }),
+        backdrop: Some(Arc::from([MaskTriangle { points: [0.0, 0.0, 10.0, 0.0, 10.0, 10.0], exterior: 7 }])),
+        tint: [0.8, 0.8, 0.8, 1.0],
+        contrast: Some(rule),
+        mode: GlassMode::StillContentBlur,
+        transform: tx,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    let scene = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+    assert_eq!(
+        crate::glass_fallbacks(&scene),
+        vec![crate::GlassFallback {
+            shape: crate::BackdropMaskShape::Triangle {
+                points: [30.0, 52.0, 50.0, 52.0, 50.0, 72.0],
+                exterior: 7,
+            },
+            color: [0.8, 0.8, 0.8, 1.0],
+        }]
+    );
+}
+
+#[test]
+fn contrast_glass_path_dissolves_without_double_bleed_over_overlapping_panel() {
+    use ctk_scene::display::{PathMask, PathSegment::*};
+    let (device, queue) = headless_device();
+    let extent = [64, 64];
+    let (texture, view) = create_target(&device, extent);
+    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
+    queue.write_texture(blur.as_image_copy(), &[235u8, 140, 26, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
+    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
+    let tint = [0.8, 0.4, 0.2, 1.0];
+    let path = Arc::new(PathMask {
+        fill: vec![Move([0., 0.]), Line([48., 0.]), Line([48., 48.]), Line([0., 48.]), Close],
+        subtract: Vec::new(),
+    });
+    let mut list = DisplayList::new(Size::new(64., 64.), 1.);
+    list.glass_fallback_weight = 0.5;
+    list.push(contrast_panel(Rect::new(8., 8., 48., 48.), GlassMode::StillContentBlur, tint, rule));
+    list.push(DrawCmd::GlassPath {
+        rect: Rect::new(8., 8., 48., 48.),
+        origin: [8., 8.],
+        path,
+        backdrop: None,
+        tint,
+        contrast: Some(rule),
+        mode: GlassMode::StillContentBlur,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(list, ClipTree::new())));
+    let px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
+    assert!(
+        px[3].abs_diff(128) <= 2,
+        "overlapping panel + path at weight=0.5 must stay single-weight alpha ~128 without double-bleed, got {px:?}"
+    );
+}
+
+#[test]
+fn backdrop_binding_with_valid_filters_uncovered_masks_and_handles_reprojection() {
+    let (device, queue) = headless_device();
+    let extent = [128, 64];
+    let (texture, view) = create_target(&device, extent);
+    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
+    queue.write_texture(blur.as_image_copy(), &[235u8, 140, 26, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
+    let fallback = [0.2, 0.2, 0.8, 1.0];
+    let mut list = DisplayList::new(Size::new(128., 64.), 1.);
+    list.push(contrast_panel(Rect::new(4., 4., 48., 48.), GlassMode::MovingOwnsBlur, fallback, rule));
+    list.push(contrast_panel(Rect::new(72., 4., 48., 48.), GlassMode::MovingOwnsBlur, fallback, rule));
+    let scene = empty_tx(list, ClipTree::new());
+
+    let valid_id = [ctk_scene::PixelRect { x: 0, y: 0, width: 64, height: 64 }];
+    let id_binding = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb)
+        .with_valid(&valid_id, extent);
+    driver.render(&device, &queue, &view, extent, 0, Some(id_binding), Some(&scene));
+    let px = readback_rgba8(&device, &queue, &texture, extent);
+    let covered = px_at(&px, extent[0], 28, 28);
+    let uncovered = px_at(&px, extent[0], 96, 28);
+    assert!(covered[0] > covered[2] + 20, "covered mask must sample orange backdrop blur, got {covered:?}");
+    assert!(uncovered[2] > 180 && uncovered[0] < 80, "uncovered mask must fall back to panel tint instead of sampling invalid cache, got {uncovered:?}");
+
+    let rot90 = [0.0, 1.0, -1.0, 0.0, 64.0, 0.0];
+    let cache_rot = [64, 128];
+    let valid_rot = [ctk_scene::PixelRect { x: 0, y: 0, width: 64, height: 64 }];
+    assert!(crate::backdrop_covers(rot90, &valid_rot, cache_rot, ctk_scene::PixelRect { x: 4, y: 4, width: 48, height: 48 }));
+    assert!(!crate::backdrop_covers(rot90, &valid_rot, cache_rot, ctk_scene::PixelRect { x: 72, y: 4, width: 48, height: 48 }));
+
+    let split_valid = [
+        ctk_scene::PixelRect { x: 0, y: 0, width: 1200, height: 181 },
+        ctk_scene::PixelRect { x: 911, y: 0, width: 489, height: 900 },
+    ];
+    assert!(
+        crate::backdrop_covers(BackdropBinding::IDENTITY_REPROJECTION, &split_valid, [1400, 900], ctk_scene::PixelRect { x: 334, y: 48, width: 1004, height: 36 }),
+        "toolbar spanned across two overlapping valid cache rects must count as covered"
+    );
+    assert!(
+        !crate::backdrop_covers(BackdropBinding::IDENTITY_REPROJECTION, &split_valid, [1400, 900], ctk_scene::PixelRect { x: 334, y: 200, width: 1004, height: 36 }),
+        "rect extending into the uncovered gap below y=181 must remain uncovered"
+    );
+}
+
+#[test]
+fn bridge_under_floating_panel_keeps_same_colour_resting_and_moving() {
+    use ctk_scene::display::{PathMask, PathSegment::*};
+    let (device, queue) = headless_device();
+    let extent = [128, 96];
+    let (texture, view) = create_target(&device, extent);
+    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
+    queue.write_texture(blur.as_image_copy(), &[235u8, 140, 26, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
+    let fallback = [0.93, 0.93, 0.93, 1.0];
+    let path = Arc::new(PathMask {
+        fill: vec![Move([0., 0.]), Line([112., 0.]), Line([112., 80.]), Line([0., 80.]), Close],
+        subtract: Vec::new(),
+    });
+    let make_scene = |bridge_mode: GlassMode| {
+        let mut list = DisplayList::new(Size::new(128., 96.), 1.);
+        list.glass_fallback_weight = 0.0;
+        list.push(DrawCmd::GlassPath {
+            rect: Rect::new(8., 8., 112., 80.),
+            origin: [8., 8.],
+            path: Arc::clone(&path),
+            backdrop: None,
+            tint: fallback,
+            mode: bridge_mode,
+            contrast: Some(rule),
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(28., 20., 72., 56.),
+            radii: Radii::uniform(10.),
+            shape: ShapeKind::Squircle,
+            tint: [0.15, 0.15, 0.15, 0.45],
+            border_color: [0.; 4],
+            border_width: 0.,
+            mode: GlassMode::ElevatedBlur,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+            contrast: None,
+        });
+        empty_tx(list, ClipTree::new())
+    };
+    let binding = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb)
+        .with_revision(1);
+    driver.render(&device, &queue, &view, extent, 0, Some(binding), Some(&make_scene(GlassMode::StillContentBlur)));
+    let resting = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 64, 48);
+    driver.render(&device, &queue, &view, extent, 0, Some(binding), Some(&make_scene(GlassMode::MovingOwnsBlur)));
+    let moving = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 64, 48);
+    assert!(
+        resting.iter().zip(moving).all(|(a, b)| a.abs_diff(b) <= 1),
+        "floating panel over bridge must not swap to flat fallback tint when bridge moves: resting={resting:?} moving={moving:?}"
     );
 }

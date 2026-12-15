@@ -189,8 +189,7 @@ impl HeaderComponent {
             drawer: inputs.read(|ctx| ctx.frame().drawers.iter().find_map(|d| match d.anchor { DrawerAnchor::Header { id } => Some((id, d.source()?)), _ => None })),
             open_menu: inputs.read(|ctx| match ctx.state().popups.open_menu_key() { Some(AppPopupKey::Application(menu)) => Some(*menu), _ => None }),
         });
-        let (mode, backdrop) = inputs.read(|ctx| ctx.state().glass.surface_state(GlassSurfaceId::Header,
-            ctx.frame().zen_hidden || ctx.frame().zen_fading));
+        let (mode, backdrop) = inputs.read(|ctx| ctx.frame().glass.surface(GlassSurfaceId::Header));
         let (parts, painted) = mounted::mount_header(out, ComponentKey::Header, mount, &f, content, GlassState::new(mode, backdrop));
         inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Header(parts)));
         (painted, drag.is_some_and(|d| d.slide_active_at(now_ns)))

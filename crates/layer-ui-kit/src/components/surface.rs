@@ -183,13 +183,15 @@ pub fn declare_group_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, parent: NodeId, no
         loc.text(MessageId::DOCUMENTS_DELIVERY_MOVE_GROUP).as_ref(), rect));
 }
 
-pub fn canvas_view_info_rect<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, area: Rect, text: &str) -> Rect {
-    let style = ctk_scene::TextStyle::from(theme.metrics.typography.header).with_tabular_nums(true);
-    let measured = ctx.measure_styled_text(ctk_scene::TextMeasureRequest::new(text, style));
+pub fn canvas_view_info_rect_for(theme: &CapyTheme, area: Rect, text: &str, measure: impl FnOnce(ctk_scene::TextMeasureRequest<'_>) -> ctk_scene::Size) -> Rect {
+    let measured = measure(ctk_scene::TextMeasureRequest::new(text, ctk_scene::TextStyle::from(theme.metrics.typography.header).with_tabular_nums(true)));
     let inset = theme.metrics.spacing.sm.min(area.width * 0.5);
     let width = (measured.width.ceil() + 2.0 * STATUS_PILL_PAD_X).min(area.width - inset * 2.0);
     let height = (measured.height.ceil().max(24.0) + 2.0 * STATUS_PILL_PAD_Y).min(area.height);
     Rect::new(area.max_x() - inset - width, area.max_y() - height, width, height)
+}
+pub fn canvas_view_info_rect<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, area: Rect, text: &str) -> Rect {
+    canvas_view_info_rect_for(theme, area, text, |req| ctx.measure_styled_text(req))
 }
 
 const STATUS_PILL_PAD_X: f32 = 10.0;
@@ -347,8 +349,8 @@ pub fn header_fallback_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyT
 #[derive(Clone, Debug, PartialEq)]
 pub struct PanelBridgeGeometry {
     pub column: u32,
+    pub group: u32,
     pub bounds: Rect,
-    group: u32,
     cuts: Vec<Rect>,
     origin: [f32; 2],
     path: std::sync::Arc<ctk_scene::display::PathMask>,
@@ -420,10 +422,14 @@ impl PanelBridgeLayout {
 
 pub fn panel_bridge_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, shape: &PanelBridgeGeometry, glass: GlassState) {
     ctx.record_damage(shape.bounds);
+    let style = theme.surface_style(CapySurface::Panel, ctx.tone);
+    let (tint, contrast) = match ContrastFill::over_canvas(style.contrast, glass.mode) {
+        Some(fill) => (fill.fallback.0, Some(fill.rule)),
+        None => (style.tint.0, None),
+    };
     let backdrop = glass.include_in_backdrops.then(|| shape.mesh.clone());
     ctx.push_cmd(ctk_scene::DrawCmd::GlassPath { rect: shape.bounds, origin: shape.origin, path: shape.path.clone(), backdrop,
-        tint: theme.palette.surface.0,
-        mode: glass.mode, clip: ctx.clip, effect: ctx.effect, transform: ctx.transform });
+        tint, contrast, mode: glass.mode, clip: ctx.clip, effect: ctx.effect, transform: ctx.transform });
 }
 
 pub fn drawer_slide_progress(elapsed_ns: u64, reduced_motion: bool) -> f32 {

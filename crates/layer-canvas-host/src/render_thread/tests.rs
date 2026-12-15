@@ -2137,6 +2137,7 @@ struct QuietWorker {
     present_ms: Arc<AtomicU64>,
     canvas_frames: Arc<std::sync::Mutex<Vec<isize>>>,
     texels: PresentedTexels,
+    admit_chrome: Arc<AtomicU64>,
 }
 
 impl QuietWorker {
@@ -2154,7 +2155,7 @@ impl QuietWorker {
 
     fn start_with_first_present(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform,
         epoch: u64, chrome: Option<Arc<dyn ComposedLayer>>, on_first_present: impl FnOnce(&mut Self)) -> Self {
-        struct SignalWake(mpsc::Sender<()>, Arc<std::sync::Mutex<Vec<isize>>>);
+        struct SignalWake(mpsc::Sender<()>, Arc<std::sync::Mutex<Vec<isize>>>, Arc<AtomicU64>);
         impl WakeHost for SignalWake {
             fn wake_canvas(&self) { let _ = self.0.send(()); }
             fn chrome_ready(&self, _: u64) { let _ = self.0.send(()); }
@@ -2163,6 +2164,10 @@ impl QuietWorker {
             fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
             fn canvas_frame_queued(&self) { self.1.lock().unwrap().push(1); }
             fn canvas_frames_submitted(&self, frames: usize) { self.1.lock().unwrap().push(-(frames as isize)); }
+            fn publish_canvas_epoch(&self, _: u64, _: u64, chrome: u64, _: [u32; 2], present: &mut dyn FnMut() -> Result<bool, String>) -> Result<bool, String> {
+                let gate = self.2.load(Ordering::Acquire);
+                if gate == 0 || gate == chrome { present() } else { Ok(false) }
+            }
         }
 
         let mut document = layer_core::Document::new(
@@ -2189,13 +2194,14 @@ impl QuietWorker {
         let present_ms = Arc::new(AtomicU64::new(0));
         let canvas_frames = Arc::new(std::sync::Mutex::new(Vec::new()));
         let texels = PresentedTexels::default();
+        let admit_chrome = Arc::new(AtomicU64::new(0));
         let mut worker = RenderWorker::new_with_host(
             &ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)),
             ctk_loop::LoopStage(0),
             platform,
             QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0, Arc::default(), texels.clone()),
             None,
-            Arc::new(SignalWake(woke_tx, canvas_frames.clone())),
+            Arc::new(SignalWake(woke_tx, canvas_frames.clone(), admit_chrome.clone())),
             color,
             localization,
             None,
@@ -2245,6 +2251,7 @@ impl QuietWorker {
             present_ms,
             canvas_frames,
             texels,
+            admit_chrome,
         };
         harness.submit_doc(&[], true);
         let chrome_status = harness.worker.chrome_status().clone();
@@ -3124,7 +3131,7 @@ impl PublishedLayer {
             let mut frame = self.frame.lock().unwrap();
             let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
             let glass_fallbacks = self.fallbacks.lock().unwrap().clone();
-            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), glass_fallbacks, feedback: 0, lease: None });
+            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), glass_fallbacks, chrome: None, sampled_document: [0; 16], feedback: 0, lease: None });
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
@@ -3168,8 +3175,8 @@ fn a_composed_canvas_starts_and_presents_each_ui_frame_over_its_own_pixels() {
         assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "UI frame {geometry} presents through the idle canvas");
     }
     let frame = chrome.latest().unwrap();
-    assert!(frame.shows_over(1, [128, 128]) && !frame.shows_over(2, [128, 128]), "a canvas frame waits only for UI laid out for its geometry");
-    assert!(!frame.shows_over(1, [64, 64]), "a mismatched canvas extent must not composite a differently sized UI frame");
+    assert!(frame.shows_over(1, [128, 128], [0; 16]) && !frame.shows_over(2, [128, 128], [0; 16]), "a canvas frame waits only for UI laid out for its geometry");
+    assert!(!frame.shows_over(1, [64, 64], [0; 16]), "a mismatched canvas extent must not composite a differently sized UI frame");
     while harness.presented_rx.try_recv().is_ok() {}
     chrome.publish_extent(&texture, 2, [96, 64], 1.0);
     assert!(harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_err(), "active canvas waits instead of pairing resized UI over old canvas pixels");
@@ -3830,6 +3837,434 @@ fn navigator_only_refresh_does_not_stall_composed_chrome_presents() {
     assert!(
         harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_ok(),
         "composed UI frame after Navigator-only refresh must present immediately without waiting for the 240ms canvas quiet window"
+    );
+    harness.stop();
+}
+
+#[test]
+fn composed_chrome_frame_never_uses_another_revisions_still_backdrops() {
+    use crate::composed::ComposedChromeState;
+    struct OwnedChromeLayer {
+        frame: std::sync::Mutex<Option<ComposedFrame>>,
+        present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
+        ui_wakes: Arc<AtomicUsize>,
+    }
+    impl OwnedChromeLayer {
+        fn new() -> Self {
+            Self {
+                frame: std::sync::Mutex::new(None),
+                present: std::sync::Mutex::new(None),
+                ui_wakes: Arc::new(AtomicUsize::new(0)),
+            }
+        }
+        fn publish_with(&self, texture: &wgpu::Texture, geometry: u64, chrome: Arc<ComposedChromeState>) {
+            {
+                let mut slot = self.frame.lock().unwrap();
+                let revision = slot.as_ref().map_or(1, |f| f.revision + 1);
+                *slot = Some(ComposedFrame {
+                    texture: texture.clone(),
+                    geometry,
+                    physical: [texture.width(), texture.height()],
+                    scale: 1.0,
+                    corner_radius: 0.0,
+                    revision,
+                    coverage: Vec::new(),
+                    glass_fallbacks: Vec::new(),
+                    chrome: Some(chrome),
+                    sampled_document: [0; 16],
+                    feedback: 0,
+                    lease: None,
+                });
+            }
+            if let Some(present) = self.present.lock().unwrap().clone() { present(); }
+        }
+    }
+    impl ComposedLayer for OwnedChromeLayer {
+        fn composes(&self) -> bool { true }
+        fn owns_chrome(&self) -> bool { true }
+        fn wake_ui(&self) { self.ui_wakes.fetch_add(1, Ordering::AcqRel); }
+        fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
+        fn damage_since(&self, _: u64, _: &ComposedFrame) -> Vec<[u32; 4]> { Vec::new() }
+        fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
+        fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> {
+            Box::new(UncoveredOverlay)
+        }
+        fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
+        fn canvas_gpu_failed(&self, _: &str) {}
+    }
+
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(),
+        &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    ))
+    .unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed pairing chrome"),
+        size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT,
+        usage: COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.factory.queue().write_texture(
+        texture.as_image_copy(),
+        &vec![0u8; 128 * 128 * 4],
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(128 * 4), rows_per_image: None },
+        texture.size(),
+    );
+
+    let glass_region = layer_render_wgpu::BackdropRegion::rounded(
+        [0., 0., 128., 128.],
+        [8.; 4],
+        layer_render_wgpu::BackdropRegion::SQUIRCLE,
+    )
+    .with_contrast([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
+    let state_rev1 = Arc::new(ComposedChromeState {
+        revision: 1,
+        surround: [0., 0., 0., 1.],
+        backdrops: vec![glass_region],
+        style: Default::default(),
+        full_cache: false,
+    });
+    let state_rev2 = Arc::new(ComposedChromeState {
+        revision: 2,
+        surround: [0., 0., 0., 1.],
+        backdrops: Vec::new(),
+        style: Default::default(),
+        full_cache: true,
+    });
+
+    let chrome = Arc::new(OwnedChromeLayer::new());
+    chrome.publish_with(&texture, 0, Arc::clone(&state_rev1));
+    let mut harness = QuietWorker::start_with_first_present(
+        [128, 128],
+        [128, 128],
+        false,
+        CanvasPlatform::test(),
+        0,
+        Some(chrome.clone()),
+        |_| {},
+    );
+    while harness.presented_rx.try_recv().is_ok() {}
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+
+    harness.worker.chrome = 2;
+    harness.worker.backdrops = Vec::new();
+    harness.worker.present_chrome().unwrap();
+    harness.view.document_to_surface[4] += 1.;
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+
+    let texels_under_rev1 = harness.texels.lock().unwrap().take().unwrap();
+    let [_, sample_rev1] = *texels_under_rev1.last().expect("presented sample under frame 1");
+    assert!(
+        sample_rev1[1] > 140 && sample_rev1[2] > 140,
+        "stale ChromeUpdate rev 2 stripped rev 1 still glass before frame 2 arrived: {sample_rev1:?}"
+    );
+    assert_eq!(
+        harness.worker.chrome_status().state(),
+        crate::glass::ChromeState::Visible(harness.worker.chrome_status().owner, 1)
+    );
+
+    let wakes_before = chrome.ui_wakes.load(Ordering::Acquire);
+    let backdrop_slot = harness.worker.backdrop_handle();
+
+    while harness.presented_rx.try_recv().is_ok() {}
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    chrome.publish_with(&texture, 0, Arc::clone(&state_rev2));
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let texels_under_rev2 = harness.texels.lock().unwrap().take().unwrap();
+    let [_, sample_rev2] = *texels_under_rev2.last().expect("presented sample under frame 2");
+    assert!(
+        sample_rev2[0] > 170 && sample_rev2[1] < 70 && sample_rev2[2] < 70,
+        "frame 2 did not switch atomically to rev 2 empty still backdrops: {sample_rev2:?}"
+    );
+    let expected_rev2 = crate::glass::ChromeState::Visible(harness.worker.chrome_status().owner, 2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while harness.worker.chrome_status().state() != expected_rev2
+        || chrome.ui_wakes.load(Ordering::Acquire) == wakes_before
+        || !backdrop_slot.lock().unwrap().as_ref().is_some_and(|b| b.valid.contains(&[0, 0, 128, 128]))
+    {
+        assert!(std::time::Instant::now() < deadline, "frame 2 did not publish rev 2 status ({:?}), full valid coverage, and wake UI", harness.worker.chrome_status().state());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let published = backdrop_slot.lock().unwrap().clone().unwrap();
+    assert_eq!(published.logical_extent, [128, 128]);
+    assert_eq!(published.cache_extent, [128, 128]);
+    assert_eq!(published.geometry_epoch, 0);
+    assert_eq!(published.document, harness.document.artwork.id.bytes());
+    let rev_before_steady = published.revision;
+    let wakes_before_steady = chrome.ui_wakes.load(Ordering::Acquire);
+    while harness.presented_rx.try_recv().is_ok() {}
+    chrome.publish_with(&texture, 0, Arc::clone(&state_rev2));
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    assert_eq!(backdrop_slot.lock().unwrap().as_ref().unwrap().revision, rev_before_steady, "unchanged composed present must not bump backdrop_revision");
+    assert_eq!(chrome.ui_wakes.load(Ordering::Acquire), wakes_before_steady, "unchanged composed present must not spuriously wake UI");
+    harness.stop();
+}
+
+#[test]
+fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
+    use crate::composed::ComposedChromeState;
+    struct OrderLayer {
+        frame: std::sync::Mutex<Option<ComposedFrame>>,
+        present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
+    }
+    impl OrderLayer {
+        fn new() -> Self { Self { frame: std::sync::Mutex::new(None), present: std::sync::Mutex::new(None) } }
+        fn publish(&self, texture: &wgpu::Texture, geometry: u64, chrome: Arc<ComposedChromeState>) {
+            {
+                let mut slot = self.frame.lock().unwrap();
+                let revision = slot.as_ref().map_or(1, |f| f.revision + 1);
+                *slot = Some(ComposedFrame {
+                    texture: texture.clone(), geometry, physical: [texture.width(), texture.height()],
+                    scale: 1.0, corner_radius: 0.0, revision, coverage: Vec::new(), glass_fallbacks: Vec::new(),
+                    chrome: Some(chrome), sampled_document: [0; 16], feedback: 0, lease: None,
+                });
+            }
+            if let Some(present) = self.present.lock().unwrap().clone() { present(); }
+        }
+    }
+    impl ComposedLayer for OrderLayer {
+        fn composes(&self) -> bool { true }
+        fn owns_chrome(&self) -> bool { true }
+        fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
+        fn damage_since(&self, _: u64, _: &ComposedFrame) -> Vec<[u32; 4]> { Vec::new() }
+        fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
+        fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> {
+            Box::new(UncoveredOverlay)
+        }
+        fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
+        fn canvas_gpu_failed(&self, _: &str) {}
+    }
+
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(),
+        &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    ))
+    .unwrap();
+    let make_tex = |w: u32, h: u32| {
+        let tex = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("order pairing chrome"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: COMPOSED_FORMAT, usage: COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+        });
+        gpu.factory.queue().write_texture(
+            tex.as_image_copy(), &vec![0u8; (w * h * 4) as usize],
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None }, tex.size(),
+        );
+        tex
+    };
+    let tex_a = make_tex(128, 128);
+    let tex_b = make_tex(160, 128);
+    let glass = |w: f32| layer_render_wgpu::BackdropRegion::rounded(
+        [0., 0., w, 128.], [8.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE,
+    ).with_contrast([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
+
+    let chrome = Arc::new(OrderLayer::new());
+    chrome.publish(&tex_a, 0, Arc::new(ComposedChromeState {
+        revision: 1, surround: [0., 0., 0., 1.], backdrops: Vec::new(), style: Default::default(), full_cache: false,
+    }));
+    let mut harness = QuietWorker::start_with_first_present([128, 128], [128, 128], false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
+    while harness.presented_rx.try_recv().is_ok() {}
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+
+    chrome.publish(&tex_a, 0, Arc::new(ComposedChromeState {
+        revision: 2, surround: [0., 0., 0., 1.], backdrops: vec![glass(128.)], style: Default::default(), full_cache: false,
+    }));
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let [_, with_glass] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();
+    assert!(with_glass[1] > 140 && with_glass[2] > 140, "ChromeFrame-first rev 2 must apply its own glass immediately: {with_glass:?}");
+
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    harness.worker.chrome = 1;
+    harness.worker.backdrops = Vec::new();
+    harness.worker.present_chrome().unwrap();
+    harness.view.document_to_surface[4] += 1.;
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let [_, after_late_update] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();
+    assert!(after_late_update[1] > 140 && after_late_update[2] > 140, "late ChromeUpdate rev 1 must not clobber presented rev 2 glass: {after_late_update:?}");
+
+    let backdrop_slot = harness.worker.backdrop_handle();
+    harness.worker.geometry = Some(Geometry { epoch: 2, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+    harness.view.width_px = 160;
+    chrome.publish(&tex_b, 2, Arc::new(ComposedChromeState {
+        revision: 3, surround: [0., 0., 0., 1.], backdrops: vec![glass(160.)], style: Default::default(), full_cache: true,
+    }));
+    harness.submit_doc(&[], false);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !backdrop_slot.lock().unwrap().as_ref().is_some_and(|b| b.geometry_epoch == 2 && b.logical_extent == [160, 128]) {
+        assert!(std::time::Instant::now() < deadline, "resize + geometry epoch 2 did not publish updated backdrop metadata");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    harness.stop();
+
+    let mut split = QuietWorker::start([128, 128], false);
+    while split.presented_rx.try_recv().is_ok() {}
+    *split.texels.lock().unwrap() = Some(Vec::new());
+    split.worker.geometry = Some(Geometry { epoch: 3, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+    split.worker.chrome = 5;
+    split.worker.backdrops = vec![glass(128.)];
+    split.worker.present_chrome().unwrap();
+    split.view.document_to_surface[4] += 1.;
+    split.submit_doc(&[], false);
+    assert!(split.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let [_, split_px] = *split.texels.lock().unwrap().take().unwrap().last().unwrap();
+    assert!(split_px[1] > 140 && split_px[2] > 140, "split mode must still apply ChromeUpdate backdrops directly: {split_px:?}");
+    let split_published = split.worker.backdrop_handle().lock().unwrap().clone().unwrap();
+    assert_eq!(split_published.geometry_epoch, 3);
+    split.stop();
+}
+
+#[test]
+fn composed_same_size_document_switch_rejects_previous_document_chrome() {
+    use crate::composed::ComposedChromeState;
+    struct DocLayer {
+        frame: std::sync::Mutex<Option<ComposedFrame>>,
+        present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
+    }
+    impl DocLayer {
+        fn new() -> Self { Self { frame: std::sync::Mutex::new(None), present: std::sync::Mutex::new(None) } }
+        fn publish(&self, texture: &wgpu::Texture, geometry: u64, chrome: Arc<ComposedChromeState>, sampled_document: [u8; 16]) {
+            {
+                let mut slot = self.frame.lock().unwrap();
+                let revision = slot.as_ref().map_or(1, |f| f.revision + 1);
+                *slot = Some(ComposedFrame {
+                    texture: texture.clone(), geometry, physical: [texture.width(), texture.height()],
+                    scale: 1.0, corner_radius: 0.0, revision, coverage: Vec::new(), glass_fallbacks: Vec::new(),
+                    chrome: Some(chrome), sampled_document, feedback: 0, lease: None,
+                });
+            }
+            if let Some(present) = self.present.lock().unwrap().clone() { present(); }
+        }
+    }
+    impl ComposedLayer for DocLayer {
+        fn composes(&self) -> bool { true }
+        fn owns_chrome(&self) -> bool { true }
+        fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
+        fn damage_since(&self, _: u64, _: &ComposedFrame) -> Vec<[u32; 4]> { Vec::new() }
+        fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
+        fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> {
+            Box::new(UncoveredOverlay)
+        }
+        fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
+        fn canvas_gpu_failed(&self, _: &str) {}
+    }
+
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    )).unwrap();
+    let tex = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("doc switch chrome"),
+        size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+    });
+    gpu.factory.queue().write_texture(
+        tex.as_image_copy(), &vec![0u8; 128 * 128 * 4],
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(128 * 4), rows_per_image: None }, tex.size(),
+    );
+
+    let chrome = Arc::new(DocLayer::new());
+    let doc_a = [0xAA; 16];
+    let doc_b = layer_core::authored::PortableId::random();
+    chrome.publish(&tex, 0, Arc::new(ComposedChromeState {
+        revision: 1, surround: [0., 0., 0., 1.], backdrops: Vec::new(), style: Default::default(), full_cache: false,
+    }), [0; 16]);
+    let mut harness = QuietWorker::start_with_first_present([128, 128], [128, 128], false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
+    harness.worker.geometry = Some(Geometry { epoch: 1, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+    while harness.presented_rx.try_recv().is_ok() {}
+
+    let frame_a = Arc::new(ComposedChromeState {
+        revision: 2, surround: [0., 0., 0., 1.], backdrops: Vec::new(), style: Default::default(), full_cache: false,
+    });
+    chrome.publish(&tex, 1, frame_a, doc_a);
+    let latest_a = chrome.latest().unwrap();
+    assert!(latest_a.shows_over(1, [128, 128], doc_a));
+    assert!(!latest_a.shows_over(1, [128, 128], doc_b.bytes()), "chrome sampling doc A backdrop must not show over same-size doc B");
+
+    let mut next_doc = layer_core::Document::new(
+        doc_b, 128, 128, layer_core::DocumentNames { paint: "Photo".into(), paper: "Paper".into() },
+    );
+    let SourceTarget::Paint(handle) = next_doc.working.target.unwrap() else { unreachable!() };
+    next_doc.artwork.paint.get_mut(handle).unwrap().base = Some(layer_core::authored::PaintBase::new(
+        layer_core::color::source::rgba8_source([128, 128], |_, _| [40, 200, 40, 255]).into(),
+    ));
+    harness.document = next_doc;
+    harness.target = harness.document.working.target.unwrap();
+    while harness.presented_rx.try_recv().is_ok() {}
+    harness.submit_doc(&[], false);
+    assert!(
+        harness.presented_rx.recv_timeout(Duration::from_millis(120)).is_err(),
+        "worker B at equal size and geometry must not display doc A's sampled glass over doc B"
+    );
+
+    chrome.publish(&tex, 1, Arc::new(ComposedChromeState {
+        revision: 3, surround: [0., 0., 0., 1.], backdrops: Vec::new(), style: Default::default(), full_cache: false,
+    }), [0; 16]);
+    assert!(
+        harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "worker B must present once chrome clears doc A's sampled glass"
+    );
+    harness.stop();
+}
+
+#[test]
+fn split_mode_rejected_same_size_present_keeps_committed_masks() {
+    let mut harness = QuietWorker::start([128, 128], false);
+    while harness.presented_rx.try_recv().is_ok() {}
+    let glass = layer_render_wgpu::BackdropRegion::rounded([0., 0., 128., 128.], [8.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE)
+        .with_contrast([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
+    harness.admit_chrome.store(1, Ordering::Release);
+    harness.worker.geometry = Some(Geometry { epoch: 1, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+    harness.worker.chrome = 1;
+    harness.worker.backdrops = vec![glass];
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    harness.worker.present_chrome().unwrap();
+    harness.view.document_to_surface[4] += 1.;
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    harness.worker.release_canvas_epoch(1, 1);
+    let [_, committed_px] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();
+    assert!(committed_px[1] > 140 && committed_px[2] > 140, "committed rev 1 glass must be painted: {committed_px:?}");
+    let chrome_status = harness.worker.chrome_status().clone();
+    assert_eq!(chrome_status.state(), crate::glass::ChromeState::Visible(chrome_status.owner, 1));
+
+    while harness.presented_rx.try_recv().is_ok() {}
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    harness.worker.chrome = 2;
+    harness.worker.backdrops = Vec::new();
+    harness.worker.present_chrome().unwrap();
+    harness.view.document_to_surface[4] += 1.;
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let [_, rejected_px] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();
+    assert!(
+        rejected_px[1] > 140 && rejected_px[2] > 140,
+        "rejected same-size present must keep committed rev 1 glass masks instead of showing unpaired rev 2 masks: {rejected_px:?}"
+    );
+    assert_eq!(chrome_status.state(), crate::glass::ChromeState::Visible(chrome_status.owner, 1));
+
+    while harness.presented_rx.try_recv().is_ok() {}
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    harness.admit_chrome.store(2, Ordering::Release);
+    harness.view.document_to_surface[4] += 1.;
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let [_, admitted_px] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();
+    assert!(
+        admitted_px[0] > 170 && admitted_px[1] < 70 && admitted_px[2] < 70,
+        "once gate admits rev 2, worker must commit rev 2 empty masks: {admitted_px:?}"
     );
     harness.stop();
 }

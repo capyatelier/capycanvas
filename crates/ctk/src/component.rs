@@ -788,6 +788,8 @@ impl<C: Component> Components<C> {
         self.update_focus(node, modality)
     }
 
+    pub fn rest_translation(&self, key: &C::Key) -> Option<[f32; 2]> { self.caches.get(key).map(|c| c.rest_translation) }
+
     pub fn interaction_snapshot(&self) -> InteractionSnapshot<C::Key, C::Target>
     where
         C::Target: Clone,

@@ -141,8 +141,6 @@ pub struct LaunchProbeInfo {
 
 pub enum CapyUiEvent {
     RendererStats(layer_ui::snapshot::RendererStatsUpdate),
-    ChromePresented(u64),
-    ContentMoving(bool),
     CanvasCursorHint(CursorIcon),
     SystemStatus(SystemStatus),
     WindowControlOrder(ctk::WindowControlOrder),
@@ -172,26 +170,32 @@ pub type CapySharedState = SharedState<UiSnapshot>;
 pub struct ScaledStillBackdrops {
     pub scale: f32,
     pub rects: Vec<StillBackdropRect>,
-    triangles: Vec<BackdropRegion>,
+    triangles: Vec<ctk_render::BackdropMask>,
 }
 
 impl ScaledStillBackdrops {
     fn from_scene(scale: f32, rects: Vec<StillBackdropRect>, scene: &SceneTransaction) -> Self {
-        let mut triangles = Vec::new();
-        for command in &scene.display_list.commands {
-            let ctk_scene::DrawCmd::GlassPath { origin, backdrop: Some(mesh), transform, effect, .. } = command else { continue };
-            if scene.effects.effective_opacity(*effect) <= 0. { continue; }
-            let origin = scene.transforms.transform_rect(*transform, Rect::new(origin[0], origin[1], 0., 0.));
-            let factors = scene.transforms.world_scale(*transform);
-            triangles.extend(mesh.iter().map(|t| {
-                let points = std::array::from_fn(|i| {
-                    let axis = i % 2;
-                    ([origin.x, origin.y][axis] + t.points[i] * factors[axis]) * scale
-                });
-                BackdropRegion::triangle(points, t.exterior)
-            }));
-        }
+        let triangles = scene.display_list.commands.iter().flat_map(|command| match command {
+            ctk_scene::DrawCmd::GlassPath { origin, backdrop: Some(mesh), contrast, transform, effect, .. }
+                if scene.effects.effective_opacity(*effect) > 0. =>
+                    ctk_render::glass_path_triangles(scene, scale, *origin, *transform, mesh)
+                        .map(|shape| ctk_render::BackdropMask { shape, contrast: *contrast }).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        }).collect();
         Self { scale, rects, triangles }
+    }
+
+    fn to_masks(&self) -> Vec<ctk_render::BackdropMask> {
+        let scale = self.scale.max(0.5);
+        self.triangles.iter().copied().chain(self.rects.iter().map(|entry| {
+            let px = entry.rect.scale(scale);
+            ctk_render::BackdropMask {
+                shape: ctk_render::BackdropMaskShape::Rounded {
+                    bounds: [px.x, px.y, px.width, px.height], radii: entry.radii.scale(scale).0, circle: entry.shape == ShapeKind::Circle,
+                },
+                contrast: entry.contrast,
+            }
+        })).collect()
     }
 }
 
@@ -213,10 +217,11 @@ impl ChromePixels {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub(crate) struct ChromeRequest {
     pub revision: u64,
     pub pixels: Option<ChromePixels>,
+    pub composed: Option<Arc<ctk_render::ChromeBackdrop>>,
 }
 
 #[derive(Default)]
@@ -229,6 +234,7 @@ struct ChromeRequests {
 pub struct CapyChrome {
     requests: ArcSwap<ChromeRequests>,
     gate: std::sync::OnceLock<Arc<ctk_runtime::state::CanvasGeometryGate>>,
+    composed: std::sync::OnceLock<Arc<ctk_render::ComposedChrome>>,
 }
 
 impl CapyChrome {
@@ -246,6 +252,10 @@ impl CapyChrome {
         let _ = self.gate.set(gate.clone());
         gate.request_chrome(self.latest().revision);
     }
+
+    pub(crate) fn bind_composed(&self, composed: Arc<ctk_render::ComposedChrome>) {
+        let _ = self.composed.set(composed);
+    }
 }
 
 struct ChromePublisher {
@@ -254,24 +264,43 @@ struct ChromePublisher {
 }
 
 impl ChromePublisher {
-    fn publish(&mut self, pixels: ChromePixels, force: bool) -> u64 {
+    fn publish(&mut self, pixels: ChromePixels, document: [u8; 16]) -> (u64, Option<Arc<ctk_render::ChromeBackdrop>>) {
         let requests = self.chrome.requests.load();
         let latest = &requests.latest;
-        if !force && latest.pixels.as_ref() == Some(&pixels) { return latest.revision; }
+        if latest.pixels.as_ref() == Some(&pixels) && latest.composed.as_ref().is_some_and(|c| c.document == document) {
+            return (latest.revision, latest.composed.clone());
+        }
         let revision = latest.revision.wrapping_add(1).max(1);
-        let reposition = !force && latest.pixels.as_ref().is_some_and(|old| old.is_reposition(&pixels));
-        let paired = self.chrome.gate.get().map_or([None; 2], |gate| gate.canvas_chromes());
-        let pairable = [latest].into_iter()
-            .chain(requests.pairable.iter().filter(|request| paired.contains(&Some(request.revision))))
-            .cloned().collect();
-        self.chrome.requests.store(Arc::new(ChromeRequests {
-            latest: Arc::new(ChromeRequest { revision, pixels: Some(pixels) }), pairable,
-        }));
-        let retained = self.chrome.gate.get().and_then(|gate| {
-            if reposition { gate.reposition_chrome(revision) } else { gate.request_chrome(revision); None }
+        let reposition = latest.pixels.as_ref().is_some_and(|old| old.is_reposition(&pixels));
+        let composed = Arc::new(ctk_render::ChromeBackdrop {
+            revision,
+            document,
+            surround: pixels.surround,
+            blur_levels: pixels.blur.levels,
+            blur_offset: pixels.blur.offset,
+            regions: pixels.backdrops.to_masks(),
         });
-        if retained.is_none() { self.owner.send(OwnerMsg::ChromeChanged); }
-        revision
+        let paired = self.chrome.gate.get().map_or([None; 2], |gate| gate.canvas_chromes());
+        let pairable = std::iter::once(latest)
+            .chain(requests.pairable.iter().filter(|request| request.revision != latest.revision && paired.contains(&Some(request.revision))))
+            .cloned()
+            .collect();
+        self.chrome.requests.store(Arc::new(ChromeRequests {
+            latest: Arc::new(ChromeRequest {
+                revision,
+                pixels: Some(pixels),
+                composed: Some(Arc::clone(&composed)),
+            }),
+            pairable,
+        }));
+        let composed_owns = self.chrome.composed.get().is_some_and(|c| c.composes());
+        if !composed_owns {
+            let retained = self.chrome.gate.get().and_then(|gate| {
+                if reposition { gate.reposition_chrome(revision) } else { gate.request_chrome(revision); None }
+            });
+            if retained.is_none() { self.owner.send(OwnerMsg::ChromeChanged); }
+        }
+        (revision, Some(composed))
     }
 }
 pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
@@ -538,15 +567,17 @@ pub struct PublishedBackdropSource(pub Arc<Mutex<Option<PublishedBackdrop>>>);
 impl BackdropSource for PublishedBackdropSource {
     fn latest(&self) -> Option<BackdropFrame> {
         let mut guard = self.0.lock().ok()?;
-        let backdrop = guard.as_mut()?;
+        let b = guard.as_mut()?;
+        let px = |&[x, y, width, height]: &[u32; 4]| ctk_scene::PixelRect { x, y, width, height };
         Some(BackdropFrame {
-            texture: backdrop.texture.clone(),
-            color_space: chrome_space(backdrop.color_space),
-            extent: backdrop.extent,
-            reprojection: backdrop.reprojection.0,
-            damage: backdrop.damage.drain(..).map(|[x, y, width, height]| ctk_scene::PixelRect { x, y, width, height }).collect(),
+            texture: b.texture.clone(), color_space: chrome_space(b.color_space), extent: b.extent,
+            logical_extent: b.logical_extent, cache_extent: b.cache_extent, document: b.document,
+            geometry_epoch: b.geometry_epoch, blur_levels: b.style.levels, blur_offset: b.style.offset,
+            valid: b.valid.iter().map(px).collect(), reprojection: b.reprojection.0, revision: b.revision,
+            damage: b.damage.drain(..).map(|r| px(&r)).collect(),
         })
     }
+    fn revision(&self) -> u64 { self.0.lock().ok().and_then(|g| g.as_ref().map(|b| b.revision)).unwrap_or(0) }
 }
 
 fn chrome_space(color: layer_render_wgpu::SdrSurfaceColor) -> ctk_render::SurfaceColorSpace {
@@ -566,48 +597,89 @@ fn pixel_rects(rects: &[ctk_scene::PixelRect]) -> Vec<[u32; 4]> {
     rects.iter().map(|rect| [rect.x, rect.y, rect.width, rect.height]).collect()
 }
 
-pub struct ComposedUi(pub Arc<ctk_render::ComposedChrome>);
+struct CachedComposedChrome {
+    backdrop: Arc<ctk_render::ChromeBackdrop>,
+    full_cache: bool,
+    state: Arc<layer_canvas_host::composed::ComposedChromeState>,
+}
+
+pub struct ComposedUi {
+    chrome: Arc<ctk_render::ComposedChrome>,
+    cached: Mutex<Option<CachedComposedChrome>>,
+}
+
+impl ComposedUi {
+    pub fn new(chrome: Arc<ctk_render::ComposedChrome>) -> Self {
+        Self {
+            chrome,
+            cached: Mutex::new(None),
+        }
+    }
+}
 
 impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
-    fn composes(&self) -> bool {
-        self.0.composes()
-    }
-
-    fn canvas_idle(&self) -> bool {
-        self.0.canvas_idle()
-    }
-
-    fn canvas_hidden(&self) -> bool {
-        self.0.canvas_hidden()
-    }
+    fn composes(&self) -> bool { self.chrome.composes() }
+    fn owns_chrome(&self) -> bool { true }
+    fn canvas_idle(&self) -> bool { self.chrome.canvas_idle() }
+    fn canvas_hidden(&self) -> bool { self.chrome.canvas_hidden() }
+    fn wake_ui(&self) { self.chrome.wake_ui(); }
 
     fn latest(&self) -> Option<layer_canvas_host::composed::ComposedFrame> {
-        self.0.latest().map(|frame| layer_canvas_host::composed::ComposedFrame {
-            coverage: pixel_rects(&frame.coverage),
-            glass_fallbacks: frame.glass_fallbacks.iter().map(|fallback| (BackdropRegion::rounded(fallback.bounds, fallback.radii,
-                if fallback.circle { BackdropRegion::CIRCULAR } else { BackdropRegion::SQUIRCLE }), fallback.color)).collect(),
-            texture: frame.texture.clone(),
-            geometry: frame.geometry,
-            physical: frame.physical,
-            scale: frame.scale,
-            corner_radius: frame.corner_radius,
-            revision: frame.revision,
-            feedback: frame.feedback,
-            lease: Some(Arc::new(frame)),
+        self.chrome.latest().map(|frame| {
+            let full_cache = !frame.backdrop_demand.is_empty();
+            let chrome = frame.backdrop.as_ref().map(|b| {
+                let mut guard = self.cached.lock().unwrap();
+                if let Some(cached) = guard.as_ref()
+                    && Arc::ptr_eq(&cached.backdrop, b)
+                    && cached.full_cache == full_cache
+                {
+                    return Arc::clone(&cached.state);
+                }
+                let state = Arc::new(layer_canvas_host::composed::ComposedChromeState {
+                    revision: b.revision,
+                    surround: b.surround,
+                    backdrops: b.regions.iter().map(mask_to_region).collect(),
+                    style: layer_render_wgpu::BackdropBlurStyle {
+                        levels: b.blur_levels,
+                        offset: b.blur_offset,
+                    },
+                    full_cache,
+                });
+                *guard = Some(CachedComposedChrome {
+                    backdrop: Arc::clone(b),
+                    full_cache,
+                    state: Arc::clone(&state),
+                });
+                state
+            });
+            layer_canvas_host::composed::ComposedFrame {
+                coverage: pixel_rects(&frame.coverage),
+                glass_fallbacks: frame.glass_fallbacks.iter().map(|f| (mask_shape_to_region(f.shape), f.color)).collect(),
+                chrome,
+                sampled_document: frame.sampled_document,
+                texture: frame.texture.clone(),
+                geometry: frame.geometry,
+                physical: frame.physical,
+                scale: frame.scale,
+                corner_radius: frame.corner_radius,
+                revision: frame.revision,
+                feedback: frame.feedback,
+                lease: Some(Arc::new(frame)),
+            }
         })
     }
 
     fn damage_since(&self, shown: u64, frame: &layer_canvas_host::composed::ComposedFrame) -> Vec<[u32; 4]> {
-        pixel_rects(&self.0.damage_since(shown, frame.revision, [frame.texture.width(), frame.texture.height()]))
+        pixel_rects(&self.chrome.damage_since(shown, frame.revision, [frame.texture.width(), frame.texture.height()]))
     }
 
     fn commit(&self, frame: &layer_canvas_host::composed::ComposedFrame, physical: [u32; 2]) {
-        self.0.commit_configure(frame.geometry, physical);
-        self.0.request_feedback(frame.feedback);
+        self.chrome.commit_configure(frame.geometry, physical);
+        self.chrome.request_feedback(frame.feedback);
     }
 
     fn present_with(&self, present: Arc<dyn layer_canvas_host::composed::PresentLayer>) {
-        self.0.present_with(Arc::new(move || present()));
+        self.chrome.present_with(Arc::new(move || present()));
     }
 
     fn overlay(&self, device: &wgpu::Device, format: wgpu::TextureFormat, color: layer_render_wgpu::SdrSurfaceColor, quarter_turns: u32)
@@ -616,12 +688,10 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
     }
 
     fn canvas_gpu_opened(&self, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue) {
-        self.0.open_canvas_gpu(Ok(ctk_render::CanvasGpu { adapter: adapter.clone(), device: device.clone(), queue: queue.clone() }));
+        self.chrome.open_canvas_gpu(Ok(ctk_render::CanvasGpu { adapter: adapter.clone(), device: device.clone(), queue: queue.clone() }));
     }
 
-    fn canvas_gpu_failed(&self, error: &str) {
-        self.0.open_canvas_gpu(Err(error.to_owned()));
-    }
+    fn canvas_gpu_failed(&self, error: &str) { self.chrome.open_canvas_gpu(Err(error.to_owned())); }
 }
 
 struct UiOverlay(ctk_render::ChromeOverlay);
@@ -641,23 +711,19 @@ impl layer_canvas_host::composed::ComposedOverlay for UiOverlay {
     }
 }
 
-pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegion> {
-    let scale = backdrops.scale.max(0.5);
-    let rects = backdrops
-        .rects
-        .iter()
-        .map(|entry| {
-            let px = entry.rect.scale(scale);
-            let r = entry.radii.scale(scale).0;
-            let shape = match entry.shape {
-                ShapeKind::Squircle => BackdropRegion::SQUIRCLE,
-                ShapeKind::Circle => BackdropRegion::CIRCULAR,
-            };
-            let region = BackdropRegion::rounded([px.x, px.y, px.width, px.height], r, shape);
-            entry.contrast.map_or(region, |contrast| region.with_contrast(contrast.rule(), contrast.options()))
-        });
-    backdrops.triangles.iter().copied().chain(rects).collect()
+fn mask_shape_to_region(shape: ctk_render::BackdropMaskShape) -> BackdropRegion {
+    match shape {
+        ctk_render::BackdropMaskShape::Rounded { bounds, radii, circle } => BackdropRegion::rounded(bounds, radii, if circle { BackdropRegion::CIRCULAR } else { BackdropRegion::SQUIRCLE }),
+        ctk_render::BackdropMaskShape::Triangle { points, exterior } => BackdropRegion::triangle(points, exterior),
+    }
 }
+
+fn mask_to_region(mask: &ctk_render::BackdropMask) -> BackdropRegion {
+    let r = mask_shape_to_region(mask.shape);
+    mask.contrast.map_or(r, |c| r.with_contrast(c.rule(), c.options()))
+}
+
+pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegion> { backdrops.to_masks().iter().map(mask_to_region).collect() }
 
 pub struct CapyGpuFactory(pub layer_canvas_host::platform::CanvasPlatform);
 
@@ -1435,14 +1501,6 @@ impl CtkApp for CapyCtkApp {
                         let repaint = self.host.update_renderer_stats(&sample);
                         return NotifyOutcome { repaint, dirty: AppDirty { a11y: repaint, ..Default::default() }, ..Default::default() };
                     }
-                    CapyUiEvent::ChromePresented(rev) => AppDirty {
-                        rebuild: self.host.ack_chrome_presented(rev),
-                        ..Default::default()
-                    },
-                    CapyUiEvent::ContentMoving(moving) => {
-                        self.host.set_canvas_camera_moving(moving);
-                        AppDirty::default()
-                    }
                     CapyUiEvent::CanvasCursorHint(cursor) => {
                         self.host.set_canvas_cursor_hint(cursor);
                         AppDirty::default()
@@ -1660,7 +1718,7 @@ impl CtkApp for CapyCtkApp {
                 actions.push(CapyAction(OwnerMsg::SetWaveform(Some(request))));
             },
         }
-        let canvas_chrome_revision = self.host.snapshot().map_or(0, |snap| {
+        let (canvas_chrome_revision, chrome_backdrop) = self.host.snapshot().map_or((0, None), |snap| {
             let dark = self.env_dark_override.unwrap_or(snap.settings.theme == layer_ui::Theme::Dark);
             let palette = snap.settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
             self.chrome.publish(ChromePixels {
@@ -1668,12 +1726,12 @@ impl CtkApp for CapyCtkApp {
                 full_cache: built.need_full_cache,
                 surround: palette.surround_linear,
                 blur: palette.glass.blur,
-            }, self.host.has_unbound_glass())
+            }, snap.document_id)
         });
-        self.host.bind_glass_receipt(canvas_chrome_revision);
         BuiltAppScene {
             content_gesture: self.host.content_gesture_region(),
             canvas_chrome_revision,
+            chrome_backdrop,
             scene: built.scene,
             motion: built.motion,
             actions,
@@ -1745,7 +1803,7 @@ mod tests {
                 MaskTriangle { points: [0., 0., 8., 0., 0., 2.], exterior: 5 },
                 MaskTriangle { points: [0., 8., 8., 10., 0., 10.], exterior: 3 },
             ])),
-            tint: [1.; 4], mode: GlassMode::StillContentBlur, transform, clip: None, effect: EffectId::ROOT,
+            tint: [1.; 4], contrast: None, mode: GlassMode::StillContentBlur, transform, clip: None, effect: EffectId::ROOT,
         });
         let frame = SceneTransaction { display_list: Arc::new(list), transforms, clips: Default::default(),
             effects: Default::default(), scrolls: Default::default(), hit_regions: Default::default(),
@@ -4787,5 +4845,440 @@ mod tests {
             session.dispatch(action).unwrap();
         }
         assert!(session.engine().liquify_contexts().is_empty(), "clicking Reset Liquify on layer B's presented frame must reset layer B");
+    }
+
+    #[test]
+    fn composed_ui_adapter_pairs_strong_backdrops_across_35_publishes_and_validates_backdrop_source() {
+        use ctk_scene::display::{MaskTriangle, PathMask};
+        use ctk_scene::{DisplayList, DrawCmd, EffectId, GlassMode, PixelRect, Radii, Size, TransformId, TransformTree};
+        use layer_canvas_host::composed::ComposedLayer;
+
+        let gpu = CapyGpuFactory(layer_canvas_host::platform::CanvasPlatform::test())
+            .create_headless(&layer_canvas_host::platform::CanvasPlatform::test().create_instance())
+            .expect("headless gpu");
+        let make_tex = |w: u32, h: u32| gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("composed adapter test"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: ctk_render::CHROME_FORMAT, usage: ctk_render::CHROME_USAGE, view_formats: &[],
+        });
+        let tex0 = make_tex(128, 64);
+        let tex1 = make_tex(128, 64);
+
+        let chrome = Arc::new(CapyChrome::default());
+        let (_ui_slot, _, _) = test_ui_channel();
+        let (owner_tx, owner_rx) = crate::owner::owner_channel(_ui_slot.waker.clone());
+        let mut publisher = ChromePublisher { chrome: Arc::clone(&chrome), owner: owner_tx };
+
+        let mut list = DisplayList::new(Size::new(128., 64.), 1.);
+        list.push(DrawCmd::GlassPath {
+            rect: Rect::new(40., 8., 16., 16.), origin: [40., 8.],
+            path: Arc::new(PathMask { fill: Vec::new(), subtract: Vec::new() }),
+            backdrop: Some(Arc::from([MaskTriangle { points: [0., 0., 16., 0., 16., 16.], exterior: 7 }])),
+            tint: [0.9, 0.9, 0.9, 1.0], contrast: None, mode: GlassMode::StillContentBlur,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let mut transforms = TransformTree::new();
+        transforms.resolve();
+        let scene = SceneTransaction {
+            display_list: Arc::new(list), transforms, clips: Default::default(),
+            effects: ctk_scene::EffectTree::new(), scrolls: ctk_scene::ScrollTree::new(),
+            hit_regions: ctk_scene::HitTestRegions::default(), dirty_rects: Vec::new(), full_redraw: true,
+        };
+        let doc_a = [0xAA; 16];
+        let doc_b = [0xBB; 16];
+        let blur = layer_ui::BlurStyle { levels: 3, offset: 2.9 };
+        let rect_a = StillBackdropRect { rect: Rect::new(4., 4., 32., 48.), radii: Radii::uniform(8.), shape: ShapeKind::Squircle, contrast: None };
+        let (rev1, backdrop1) = publisher.publish(ChromePixels {
+            backdrops: ScaledStillBackdrops::from_scene(1., vec![rect_a], &scene),
+            full_cache: false, surround: [0.1, 0.2, 0.3, 1.0], blur,
+        }, doc_a);
+        assert_eq!(rev1, 1);
+
+        let composed = Arc::new(ctk_render::ComposedChrome::default());
+        composed.compose(Arc::new(|| {}));
+        chrome.bind_composed(Arc::clone(&composed));
+        owner_rx.try_iter().for_each(drop);
+        composed.set_textures([tex0.clone(), tex1.clone()]);
+        let adapter = ComposedUi::new(Arc::clone(&composed));
+        let fallbacks = vec![
+            ctk_render::GlassFallback {
+                shape: ctk_render::BackdropMaskShape::Rounded { bounds: [4., 4., 32., 48.], radii: [8.; 4], circle: false },
+                color: [0.9, 0.9, 0.9, 1.0],
+            },
+            ctk_render::GlassFallback {
+                shape: ctk_render::BackdropMaskShape::Triangle { points: [40., 8., 56., 8., 56., 24.], exterior: 7 },
+                color: [0.9, 0.9, 0.9, 1.0],
+            },
+        ];
+        composed.publish(
+            &tex0, 1, [128, 64], 1.0, 0.0, None, &[], Vec::new(), fallbacks,
+            backdrop1, vec![PixelRect { x: 4, y: 4, width: 32, height: 48 }], doc_a,
+        );
+
+        let mut last_backdrop = None;
+        for i in 0..36u32 {
+            let next_rect = StillBackdropRect { rect: Rect::new(i as f32, 0., 20., 20.), radii: Radii::uniform(4.), shape: ShapeKind::Squircle, contrast: None };
+            let (_, next_bd) = publisher.publish(ChromePixels {
+                backdrops: ScaledStillBackdrops { scale: 1., rects: vec![next_rect], triangles: Vec::new() },
+                full_cache: false, surround: [0.9, 0.9, 0.9, 1.0], blur,
+            }, doc_b);
+            last_backdrop = next_bd;
+        }
+        assert!(
+            !owner_rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)),
+            "composed mode must deliver chrome changes via ComposedChrome without waking owner with ChromeChanged"
+        );
+
+        let held = adapter.latest().expect("frame 1 from ComposedUi after 36 newer publisher requests");
+        let held_again = adapter.latest().expect("second poll of unchanged frame 1");
+        let held_state = held.chrome.as_ref().expect("held frame 1 must keep its strong ComposedChromeState after 36 newer publishes");
+        assert!(
+            Arc::ptr_eq(held_state, held_again.chrome.as_ref().unwrap()),
+            "repeated latest() polls on an unchanged frame must reuse the cached ComposedChromeState instead of rebuilding masks"
+        );
+        assert_eq!(held_state.revision, 1);
+        assert_eq!(held.sampled_document, doc_a);
+        assert_eq!(held_state.surround, [0.1, 0.2, 0.3, 1.0]);
+        assert_eq!(held_state.backdrops.len(), 2, "frame 1 keeps both triangle bridge and rounded panel masks");
+        assert!(held_state.full_cache, "non-empty backdrop_demand requests full_cache");
+        assert_eq!(held.glass_fallbacks.len(), 2, "ComposedUi maps both rounded and triangle fallbacks");
+
+        composed.publish(&tex1, 1, [128, 64], 1.0, 0.0, None, &[], Vec::new(), Vec::new(), last_backdrop, Vec::new(), doc_b);
+        let newest = adapter.latest().expect("latest frame after publishing rev 37");
+        let newest_state = newest.chrome.as_ref().unwrap();
+        assert_eq!(newest_state.revision, 37);
+        assert_eq!(newest.sampled_document, doc_b);
+        assert!(!newest_state.full_cache, "empty backdrop_demand clears full_cache");
+
+        let slot = Arc::new(Mutex::new(None));
+        let source = PublishedBackdropSource(Arc::clone(&slot));
+        assert_eq!(source.revision(), 0);
+        assert!(source.latest().is_none());
+
+        *slot.lock().unwrap() = Some(PublishedBackdrop {
+            texture: make_tex(32, 16),
+            color_space: layer_render_wgpu::SdrSurfaceColor::Srgb,
+            reprojection: layer_core::Affine::IDENTITY,
+            extent: [32, 16], logical_extent: [128, 64], cache_extent: [128, 64],
+            document: doc_a, geometry_epoch: 4,
+            style: layer_render_wgpu::BackdropBlurStyle { levels: 3, offset: 2.9 },
+            valid: vec![[0, 0, 64, 64]], revision: 9, damage: vec![[4, 4, 16, 16]],
+        });
+        assert_eq!(source.revision(), 9);
+        let frame = source.latest().expect("published backdrop frame");
+        assert!(frame.compatible(doc_a, [128, 64], 4, 3, 2.9));
+        assert!(!frame.compatible(doc_b, [128, 64], 4, 3, 2.9), "wrong document must be rejected");
+        assert!(!frame.compatible(doc_a, [160, 64], 4, 3, 2.9), "wrong geometry extent must be rejected");
+        assert!(!frame.compatible(doc_a, [128, 64], 5, 3, 2.9), "wrong geometry epoch must be rejected");
+        assert!(!frame.compatible(doc_a, [128, 64], 4, 4, 2.9), "wrong blur levels must be rejected");
+        assert!(!frame.compatible(doc_a, [128, 64], 4, 3, 3.5), "wrong blur offset must be rejected");
+        assert!(frame.covers(PixelRect { x: 4, y: 4, width: 32, height: 48 }));
+        assert!(!frame.covers(PixelRect { x: 72, y: 4, width: 32, height: 48 }), "uncovered mask must not pass covers()");
+    }
+
+    #[test]
+    fn split_mode_active_gate_retains_predecessor_for_offered_reposition_race() {
+        use ctk_runtime::state::{CanvasEpoch, CanvasGeometryGate, SurfaceConfigure, test_support};
+        use ctk_scene::{Radii, Rect, SceneTransaction, ShapeKind, Size};
+
+        let chrome = Arc::new(CapyChrome::default());
+        let gate = Arc::new(CanvasGeometryGate::default());
+        gate.register_owner(1);
+        gate.set_active(1, true);
+        gate.request_geometry(1, [128, 64]);
+        chrome.bind_gate(Arc::clone(&gate));
+
+        let (slot, _, _) = test_ui_channel();
+        let (owner_tx, _owner_rx) = crate::owner::owner_channel(slot.waker.clone());
+        let mut publisher = ChromePublisher { chrome: Arc::clone(&chrome), owner: owner_tx };
+        let doc = [7u8; 16];
+        let blur = layer_ui::BlurStyle { levels: 3, offset: 2.9 };
+        let pixels = |x: f32, w: f32| ChromePixels {
+            backdrops: ScaledStillBackdrops {
+                scale: 1.,
+                rects: vec![StillBackdropRect { rect: Rect::new(x, 4., w, 40.), radii: Radii::uniform(6.), shape: ShapeKind::Squircle, contrast: None }],
+                triangles: Vec::new(),
+            },
+            full_cache: false, surround: [0.1, 0.1, 0.1, 1.0], blur,
+        };
+        let cfg = SurfaceConfigure {
+            generation: 1, serial: 1, size: ctk_runtime::state::SurfaceSize::Logical([128, 64]),
+            scale: 1.0, resizing: false, input_ns: 0, chrome: Default::default(),
+        };
+        let empty = || SceneTransaction::empty(Size::new(128., 64.), 1.);
+
+        let (rev1, _) = publisher.publish(pixels(4., 32.), doc);
+        assert_eq!(rev1, 1);
+        let ep1 = CanvasEpoch { geometry: 1, chrome: rev1 };
+        test_support::offer_scene(&gate, cfg, ep1, 1, empty());
+        assert!(gate.publish_canvas_epoch(1, ep1, [128, 64], || Ok(true)).unwrap());
+        assert!(test_support::present_published(&gate).is_some());
+
+        let (rev2, _) = publisher.publish(pixels(4., 44.), doc);
+        assert_eq!(rev2, 2);
+        let (rev3, _) = publisher.publish(pixels(12., 44.), doc);
+        assert_eq!(rev3, 3);
+        assert!(
+            chrome.requests.load().pairable.iter().any(|r| r.revision == rev2),
+            "reposition publish must retain its immediate predecessor even when not yet in gate.canvas_chromes()"
+        );
+
+        let (rev4, _) = publisher.publish(pixels(4., 52.), doc);
+        assert_eq!(rev4, 4);
+        let ep4 = CanvasEpoch { geometry: 1, chrome: rev4 };
+        test_support::offer_scene(&gate, cfg, ep4, 2, empty());
+        let (rev5, _) = publisher.publish(pixels(16., 52.), doc);
+        assert_eq!(rev5, 5);
+        assert_eq!(gate.offered_chrome(), Some(rev4), "active gate preserves offered candidate rev 4 across reposition rev 5");
+        assert_eq!(chrome.for_canvas().revision, rev4, "for_canvas must serve offered rev 4 instead of falling back to latest rev 5");
+        assert!(
+            gate.publish_canvas_epoch(1, ep4, [128, 64], || Ok(true)).unwrap(),
+            "active gate must admit offered rev 4 served by for_canvas"
+        );
+        assert!(test_support::present_published(&gate).is_some());
+
+        let ep5 = CanvasEpoch { geometry: 1, chrome: rev5 };
+        test_support::offer_scene(&gate, cfg, ep5, 3, empty());
+        assert_eq!(chrome.for_canvas().revision, rev5);
+        assert!(gate.publish_canvas_epoch(1, ep5, [128, 64], || Ok(true)).unwrap());
+        assert!(test_support::present_published(&gate).is_some());
+    }
+
+    #[test]
+    fn backdrop_source_replacement_invalidates_masks_and_wakes_on_same_revision_one() {
+        use ctk_headless::{HeadlessRuntimePlatform, HeadlessWindowConfig, PresentationMode};
+        use ctk_runtime::app::CtkAppHost;
+        use ctk_runtime::pacing::NullPresentationClock;
+        use ctk_runtime::platform::{BackdropSource, ShellLaunchConfig};
+        use ctk_runtime::state::{ActionSink, CompMsg};
+        use ctk_runtime::ui::{AppEvent, AppInput, BuiltAppScene, CtkApp, InputOutcome, NotifyOutcome};
+        use ctk_scene::{ClipTree, ContrastSide, DisplayList, DrawCmd, EffectId, EffectTree, GlassContrast, GlassMode, Radii, Rect, SceneTransaction, ShapeKind, Size, TransformId, TransformTree};
+        use std::time::Duration;
+
+        struct OneMovingGlassApp {
+            doc: [u8; 16],
+        }
+        impl CtkApp for OneMovingGlassApp {
+            type Snapshot = ();
+            type Query = ();
+            type Action = ();
+            fn initial_accessibility_tree(&self) -> accesskit::TreeUpdate {
+                accesskit::TreeUpdate {
+                    nodes: vec![(accesskit::NodeId(1), accesskit::Node::new(accesskit::Role::Window))],
+                    tree: Some(accesskit::TreeInfo::new(accesskit::NodeId(1))),
+                    tree_id: accesskit::TreeId::ROOT,
+                    focus: accesskit::NodeId(1),
+                }
+            }
+            fn handle_input(&mut self, _: AppInput) -> InputOutcome<Self::Action> { InputOutcome::default() }
+            fn notify(&mut self, _: AppEvent<Self::Snapshot, Self::Query>) -> NotifyOutcome<Self::Action> {
+                NotifyOutcome::default()
+            }
+            fn build_a11y_tree(&mut self) -> accesskit::TreeUpdate { self.initial_accessibility_tree() }
+            fn build_scene(&mut self, viewport: [f32; 2], scale: f32, _: u64) -> BuiltAppScene<Self::Action> {
+                let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), scale);
+                list.blur_levels = 3;
+                list.blur_offset = 2.9;
+                list.push(DrawCmd::GlassPanel {
+                    rect: Rect::new(16., 16., 96., 96.),
+                    radii: Radii::uniform(8.),
+                    shape: ShapeKind::Squircle,
+                    tint: [0.9, 0.9, 0.9, 1.0],
+                    border_color: [0.; 4],
+                    border_width: 0.,
+                    mode: GlassMode::MovingOwnsBlur,
+                    contrast: Some(GlassContrast {
+                        ink: 0.302748, side: ContrastSide::Lighter, gap: 0.475, floor: 0.04,
+                        headroom: 0.6, chroma_falloff: 2.0, chroma_cut: 0.0, step: None,
+                    }),
+                    transform: TransformId::ROOT,
+                    clip: None,
+                    effect: EffectId::ROOT,
+                });
+                let mut transforms = TransformTree::new();
+                transforms.resolve();
+                let scene = SceneTransaction {
+                    display_list: Arc::new(list),
+                    transforms,
+                    clips: ClipTree::new(),
+                    effects: EffectTree::new(),
+                    scrolls: ctk_scene::ScrollTree::new(),
+                    hit_regions: ctk_scene::HitTestRegions::default(),
+                    dirty_rects: vec![Rect::new(0., 0., viewport[0], viewport[1])],
+                    full_redraw: true,
+                };
+                BuiltAppScene {
+                    content_gesture: None,
+                    scene,
+                    motion: Default::default(),
+                    animating: false,
+                    canvas_chrome_revision: 1,
+                    chrome_backdrop: Some(Arc::new(ctk_render::ChromeBackdrop {
+                        revision: 1, document: self.doc, surround: [0.; 4], blur_levels: 3, blur_offset: 2.9, regions: Vec::new(),
+                    })),
+                    hides_content: false,
+                    effects: Vec::new(),
+                    ime_active: false,
+                    a11y_changed: false,
+                    direct_scroll_targets: Vec::new(),
+                    actions: Vec::new(),
+                }
+            }
+        }
+        struct NoopSink;
+        impl ActionSink<()> for NoopSink {
+            fn send_action(&self, _: ()) {}
+            fn on_request_close(&self) {}
+        }
+
+        struct NoopContentSink;
+        impl ctk_runtime::router::ContentEventSink for NoopContentSink {
+            fn on_content_event(&self, _: ctk_runtime::router::RoutedContentEvent) {}
+        }
+
+        let doc_a = [0xAA; 16];
+        let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let canvas_platform = layer_canvas_host::platform::CanvasPlatform::test();
+        let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+            &canvas_platform.create_instance(), &localization,
+            layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+        )).unwrap();
+        let device = gpu.factory.device().clone();
+        let queue = gpu.factory.queue().clone();
+
+        let (platform, ctrl_rx) = HeadlessRuntimePlatform::new(
+            HeadlessWindowConfig::default()
+                .with_initial_size([280, 280])
+                .with_refresh_hz(60.0)
+                .with_presentation_mode(PresentationMode::Auto)
+                .with_composed_chrome(true),
+        );
+        let (mut host, _) = CtkAppHost::launch(
+            ShellLaunchConfig { app_id: "test".into(), title: "test".into(), initial_size: [280, 280], min_size: [280, 280] },
+            OneMovingGlassApp { doc: doc_a },
+            Arc::new(NoopSink),
+            Arc::new(CapyGpuFactory(canvas_platform)),
+            Arc::new(NullPresentationClock),
+            Arc::new(|| 0.0),
+            platform,
+        ).unwrap();
+        host.bind_content_sink(Arc::new(NoopContentSink));
+        let ctrl = ctrl_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        let chrome_for_present = Arc::clone(&host.shared.composed_chrome);
+        host.shared.composed_chrome.present_with(Arc::new(move || {
+            if let Some(frame) = chrome_for_present.latest() {
+                chrome_for_present.commit_configure(frame.geometry, frame.physical);
+                chrome_for_present.request_feedback(frame.feedback);
+            }
+        }));
+        host.shared.composed_chrome.open_canvas_gpu(Ok(ctk_render::CanvasGpu {
+            adapter: gpu.factory.adapter().clone(), device: device.clone(), queue: queue.clone(),
+        }));
+        let wait_rev = |after: u64| -> u64 {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                ctrl.clock().advance_ms(17);
+                ctrl.wake_wakers();
+                ctrl.sync_shell();
+                if let Some(f) = host.shared.composed_chrome.latest() && f.revision > after { return f.revision; }
+                assert!(std::time::Instant::now() < deadline, "compositor did not publish a frame after rev {after}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let rev0 = wait_rev(0);
+        let _ = host.sync_compositor(Duration::from_secs(5));
+        let rev0 = host.shared.composed_chrome.latest().map_or(rev0, |f| f.revision);
+
+        let make_backdrop = |rgba: [u8; 4], revision: u64| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("source swap backdrop"),
+                size: wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let data: Vec<u8> = std::iter::repeat_n(rgba, 32 * 32).flatten().collect();
+            queue.write_texture(
+                tex.as_image_copy(), &data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 4), rows_per_image: None },
+                tex.size(),
+            );
+            PublishedBackdrop {
+                texture: tex,
+                color_space: layer_render_wgpu::SdrSurfaceColor::Srgb,
+                reprojection: layer_core::Affine::IDENTITY,
+                extent: [32, 32], logical_extent: [280, 280], cache_extent: [280, 280],
+                document: doc_a, geometry_epoch: host.layout().geometry_epoch,
+                style: layer_render_wgpu::BackdropBlurStyle { levels: 3, offset: 2.9 },
+                valid: vec![[0, 0, 280, 280]], revision, damage: vec![[0, 0, 280, 280]],
+            }
+        };
+        let read_center = |chrome: &ctk_render::ComposedChrome| -> [u8; 4] {
+            let frame = chrome.latest().expect("published composed frame");
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("center readback"), size: 256, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &frame.texture, mip_level: 0, origin: wgpu::Origin3d { x: 64, y: 64, z: 0 }, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: None } },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            queue.submit(Some(enc.finish()));
+            let slice = buf.slice(..4);
+            let (tx, rx) = mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| { let _ = tx.send(res); });
+            let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let raw: [u8; 4] = mapped[..4].try_into().unwrap();
+            drop(mapped);
+            buf.unmap();
+            if matches!(frame.texture.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+                [raw[2], raw[1], raw[0], raw[3]]
+            } else {
+                raw
+            }
+        };
+
+        let slot_a = Arc::new(Mutex::new(Some(make_backdrop([235, 140, 26, 255], 1))));
+        let src_a: Arc<dyn BackdropSource> = Arc::new(PublishedBackdropSource(Arc::clone(&slot_a)));
+        let _ = host.comp_tx.send(CompMsg::SetBackdropSource(src_a));
+        let rev_a = wait_rev(rev0);
+        let _ = host.sync_compositor(Duration::from_secs(5));
+        let rev_a = host.shared.composed_chrome.latest().map_or(rev_a, |f| f.revision);
+        let px_a = read_center(&host.shared.composed_chrome);
+        assert!(
+            px_a[0] > px_a[2] + 15,
+            "source A orange backdrop must tint moving glass warm (RGBA={px_a:?}, rev0={rev0}, rev_a={rev_a}, epoch={})",
+            host.layout().geometry_epoch,
+        );
+
+        let slot_b = Arc::new(Mutex::new(None));
+        let src_b: Arc<dyn BackdropSource> = Arc::new(PublishedBackdropSource(Arc::clone(&slot_b)));
+        let _ = host.comp_tx.send(CompMsg::SetBackdropSource(src_b));
+        let rev_empty = wait_rev(rev_a);
+        let _ = host.sync_compositor(Duration::from_secs(5));
+        let rev_empty = host.shared.composed_chrome.latest().map_or(rev_empty, |f| f.revision);
+        let px_empty = read_center(&host.shared.composed_chrome);
+        assert!(
+            px_empty[0].abs_diff(px_empty[2]) <= 6,
+            "replacing backdrop source while empty must invalidate A's sampled glass to neutral fallback (RGBA={px_empty:?}, rev_a={rev_a}, rev_empty={rev_empty})"
+        );
+
+        *slot_b.lock().unwrap() = Some(make_backdrop([30, 80, 235, 255], 1));
+        host.shared.composed_chrome.wake_ui();
+        let rev_b = wait_rev(rev_empty);
+        let _ = host.sync_compositor(Duration::from_secs(5));
+        let px_b = read_center(&host.shared.composed_chrome);
+        assert!(
+            px_b[2] > px_b[0] + 15,
+            "source B starting at revision 1 must wake compositor and sample blue glass (RGBA={px_b:?}, rev_empty={rev_empty}, rev_b={rev_b})"
+        );
+
+        drop(ctrl);
+        host.finish_shutdown();
     }
 }

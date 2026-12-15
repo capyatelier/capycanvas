@@ -587,7 +587,7 @@ pub enum DrawCmd {
     },
     GlassPath {
         rect: Rect, origin: [f32; 2], path: Arc<PathMask>, backdrop: Option<Arc<[MaskTriangle]>>,
-        tint: [f32; 4], mode: GlassMode, transform: TransformId, clip: Option<ClipId>, effect: EffectId,
+        tint: [f32; 4], contrast: Option<GlassContrast>, mode: GlassMode, transform: TransformId, clip: Option<ClipId>, effect: EffectId,
     },
     FillQuad(Box<FillQuad>),
     StrokeQuad {

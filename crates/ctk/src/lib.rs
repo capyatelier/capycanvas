@@ -58,7 +58,7 @@ pub use focus::{
 };
 pub use drop::{DropHover, drop_target_at};
 pub use measure::MeasuredSurfaces;
-pub use glass::{GlassOwnership, GlassSurfaceState, StillBackdropRect, clip_concentric_backdrops};
+pub use glass::{GlassFrame, GlassOwnership, StillBackdropRect, clip_concentric_backdrops};
 pub use hit::{
     HitRegistry, HitShape, MIN_SCROLLABLE_EXTENT, OwnedHits, RoutedHit, ScrollHitOffset,
     ScrollBindings, in_scroll_hit_range, select_scrollable_index,

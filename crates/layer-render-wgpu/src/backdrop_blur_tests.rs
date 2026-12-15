@@ -1236,3 +1236,76 @@ fn fused_glass_keeps_flat_backdrops_within_one_code_and_black_and_white_exact() 
     }
 }
 
+#[test]
+fn contrast_triangle_region_matches_contrast_rounded_region() {
+    let size = [128, 64];
+    let r = document(size);
+    let orange = [235u8, 140, 26];
+    let surround = orange.map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
+    let light = ([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
+    let dark = ([0.985383, 0.32, 0.550084, 0.054207], [0.6, 2., 0.65, 0.315299]);
+    let rounded = region([8., 8., 48., 48.], [8.; 4]);
+    let tri_a = BackdropRegion::triangle([72., 8., 120., 8., 120., 56.], 3);
+    let tri_b = BackdropRegion::triangle([72., 8., 120., 56., 72., 56.], 6);
+
+    for turns in [0u32, 1] {
+        let buffer = if turns % 2 == 1 { [size[1], size[0]] } else { size };
+        let surface = texture(&r, buffer);
+        let at = |bytes: &[u8], [x, y]: [f32; 2]| {
+            let [rx, ry] = region([x, y, 0., 0.], [0.; 4]).rotated(turns, size.map(|v| v as f32)).bounds.map(|v| v as u32)[..2] else { unreachable!() };
+            bytes[((ry * buffer[0] + rx) * 4) as usize..][..3].to_vec()
+        };
+        for (name, (rule, opts)) in [("light", light), ("dark", dark)] {
+            let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+            presenter.set_surface_rotation(turns);
+            presenter.set_backdrop(
+                &r,
+                &[
+                    rounded.with_contrast(rule, opts),
+                    tri_a.with_contrast(rule, opts),
+                    tri_b.with_contrast(rule, opts),
+                ],
+                Default::default(),
+                false,
+            );
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
+            let bytes = crate::layer_tests::page_bytes(&r, &surface);
+            let rect_px = at(&bytes, [32., 32.]);
+            let tri_px = at(&bytes, [96., 32.]);
+            assert!(tri_px.iter().zip(orange).any(|(a, b)| a.abs_diff(b) > 10), "{name} turn={turns}: triangle contrast had no effect: {tri_px:?}");
+            assert!(tri_px.iter().zip(&rect_px).all(|(a, b)| a.abs_diff(*b) <= 1), "{name} turn={turns}: triangle {tri_px:?} diverged from rounded {rect_px:?}");
+        }
+
+        let mut warm = ViewportPresenter::for_renderer(&r, FORMAT);
+        warm.set_surface_rotation(turns);
+        warm.set_backdrop(
+            &r,
+            &[
+                tri_a.with_strength(0.).with_contrast(light.0, light.1),
+                tri_b.with_strength(0.).with_contrast(light.0, light.1),
+            ],
+            Default::default(),
+            false,
+        );
+        pollster::block_on(warm.prepare(&r)).unwrap();
+        warm.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
+        let bytes = crate::layer_tests::page_bytes(&r, &surface);
+        let warm_px = at(&bytes, [96., 32.]);
+        assert!(warm_px.iter().zip(orange).all(|(a, b)| a.abs_diff(b) <= 1), "turn={turns}: zero-strength triangle drew over surround: {warm_px:?}");
+
+        let mut held = ViewportPresenter::for_renderer(&r, FORMAT);
+        held.prepare_chrome(&r);
+        pollster::block_on(held.prepare(&r)).unwrap();
+        held.set_surface_rotation(turns);
+        let tint = [0.8, 0.4, 0.2, 1.];
+        let tri = BackdropRegion::triangle([72., 8., 120., 8., 120., 56.], 7);
+        let mut encoder = r.device().create_command_encoder(&Default::default());
+        held.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, None, &[(tri, tint)]).unwrap();
+        r.queue().submit([encoder.finish()]);
+        let held_bytes = crate::layer_tests::page_bytes(&r, &surface);
+        assert_eq!(at(&held_bytes, [108., 20.]), vec![204, 102, 51], "turn={turns}: held fallback triangle interior must be tinted");
+        assert_eq!(at(&held_bytes, [80., 44.]), vec![0, 0, 0], "turn={turns}: held fallback triangle must clip outside hypotenuse");
+    }
+}
+

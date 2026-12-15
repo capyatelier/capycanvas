@@ -146,7 +146,7 @@ fn backdrop_from_linear_srgb(linear_rgb: vec3<f32>) -> vec3<f32> {
     return sdr_encode(clamp(rgb, vec3<f32>(0.), vec3<f32>(1.)), 0u);
 }
 
-fn contrast_direction(bounds: vec4<f32>, radii: vec4<f32>, n: f32, rule: vec4<f32>, options: vec4<f32>) -> f32 {
+fn contrast_direction(bounds: vec4<f32>, radii: vec4<f32>, shape: vec4<f32>, rule: vec4<f32>, options: vec4<f32>) -> f32 {
     let fixed = glass_contrast_fixed_direction(rule, options.y);
     if fixed != 0. || rule.w == 0. {
         return fixed;
@@ -159,7 +159,8 @@ fn contrast_direction(bounds: vec4<f32>, radii: vec4<f32>, n: f32, rule: vec4<f3
     for (var row = 0.; row < counts.y; row += 1.) {
         for (var column = 0.; column < counts.x; column += 1.) {
             let p = bounds.xy + (vec2<f32>(column, row) + .5) / counts * size;
-            if convex_coverage(p, bounds, radii, n) < 1. {
+            let cov = select(convex_coverage(p, bounds, radii, shape.x), region_coverage(p, bounds, radii, shape), shape.x <= -2.);
+            if cov < 1. {
                 continue;
             }
             let blurred = tap(backdrop_uv(p));
@@ -203,7 +204,7 @@ fn region_contrast_vertex(
     @location(4) contrast_options: vec4<f32>,
     @location(5) area: vec4<f32>,
 ) -> ContrastRegion {
-    let direction = contrast_direction(bounds, radii, shape.x, contrast, contrast_options);
+    let direction = contrast_direction(bounds, radii, shape, contrast, contrast_options);
     return ContrastRegion(region_position(index, area), bounds, radii, shape, contrast, contrast_options, direction);
 }
 
@@ -306,7 +307,7 @@ fn contrast_output(blurred: vec4<f32>, rule: vec4<f32>, options: vec4<f32>, dire
 @fragment
 fn region_contrast_fragment(in: ContrastRegion) -> @location(0) vec4<f32> {
     let p = in.position.xy;
-    let coverage = rounded_coverage(p, in.bounds, in.radii, in.shape.x);
+    let coverage = region_coverage(p, in.bounds, in.radii, in.shape);
     var rgb: vec3<f32>;
     if in.contrast_options.y > 2.5 {
         let body = textureSampleLevel(contrast_body, linear, backdrop_uv(p), i32(round(in.contrast_options.y - 3.)), 0.);
@@ -371,6 +372,6 @@ fn fallback_vertex(
 
 @fragment
 fn fallback_fragment(in: Fallback) -> @location(0) vec4<f32> {
-    let coverage = rounded_coverage(in.position.xy, in.bounds, in.radii, in.shape.x) * in.shape.y;
+    let coverage = region_coverage(in.position.xy, in.bounds, in.radii, in.shape) * in.shape.y;
     return vec4<f32>(backdrop_from_linear_srgb(sdr_decode(in.color.rgb, 0u)), 1.) * in.color.a * coverage;
 }

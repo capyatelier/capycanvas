@@ -109,6 +109,9 @@ impl BackdropSampleSpace {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmitPass { Main, Retained, UiBackdropBase }
+
 #[derive(Clone, Copy)]
 pub struct BackdropBinding<'a> {
     view: &'a wgpu::TextureView,
@@ -116,19 +119,51 @@ pub struct BackdropBinding<'a> {
     blur_size: [u32; 2],
     reprojection: [f32; 6],
     pub(crate) revision: u64,
+    valid: Option<(&'a [PixelRect], [u32; 2])>,
 }
 
 impl<'a> BackdropBinding<'a> {
     pub const IDENTITY_REPROJECTION: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
     pub fn new(view: &'a wgpu::TextureView, blur_size: [u32; 2], reprojection: [f32; 6], color_space: BackdropSampleSpace) -> Self {
-        Self { view, blur_size, reprojection, color_space, revision: 0 }
+        Self { view, blur_size, reprojection, color_space, revision: 0, valid: None }
     }
 
     pub fn with_revision(mut self, revision: u64) -> Self {
         self.revision = revision;
         self
     }
+
+    pub fn with_valid(mut self, valid: &'a [PixelRect], cache_extent: [u32; 2]) -> Self { self.valid = Some((valid, cache_extent)); self }
+
+    pub fn covers(&self, rect: PixelRect) -> bool {
+        self.valid.is_none_or(|(valid, ext)| backdrop_covers(self.reprojection, valid, ext, rect))
+    }
+}
+
+pub fn backdrop_covers([a, b, c, d, tx, ty]: [f32; 6], valid: &[PixelRect], [w, h]: [u32; 2], rect: PixelRect) -> bool {
+    if rect.is_empty() { return true; }
+    let corners = [(rect.x, rect.y), (rect.max_x(), rect.y), (rect.x, rect.max_y()), (rect.max_x(), rect.max_y())]
+        .map(|(x, y)| (a * x as f32 + c * y as f32 + tx, b * x as f32 + d * y as f32 + ty));
+    let (x0, x1) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &(x, _)| (lo.min(x), hi.max(x)));
+    let (y0, y1) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &(_, y)| (lo.min(y), hi.max(y)));
+    let (low, high) = (|e: u32| if e == 0 { -48.0 } else { e as f32 }, |e: u32, end: u32| if e == end { end as f32 + 48.0 } else { e as f32 });
+    let mut rem = vec![[x0, y0, x1, y1]];
+    for v in valid {
+        let [vx0, vy0, vx1, vy1] = [low(v.x), low(v.y), high(v.max_x(), w), high(v.max_y(), h)];
+        let mut next = Vec::with_capacity(rem.len());
+        for [rx0, ry0, rx1, ry1] in rem {
+            if vx1 <= rx0 || vx0 >= rx1 || vy1 <= ry0 || vy0 >= ry1 { next.push([rx0, ry0, rx1, ry1]); continue; }
+            if ry0 < vy0 { next.push([rx0, ry0, rx1, vy0]); }
+            if vy1 < ry1 { next.push([rx0, vy1, rx1, ry1]); }
+            let (my0, my1) = (ry0.max(vy0), ry1.min(vy1));
+            if rx0 < vx0 { next.push([rx0, my0, vx0, my1]); }
+            if vx1 < rx1 { next.push([vx1, my0, rx1, my1]); }
+        }
+        rem = next;
+        if rem.is_empty() { return true; }
+    }
+    false
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1838,7 +1873,7 @@ impl UiRenderer {
             0..tx.display_list.commands.len(),
             (backdrop, damage_cull),
             &blits,
-            true,
+            EmitPass::Main,
             &mut frame_allocs,
         );
         self.layer_blits = blits;
@@ -1868,7 +1903,7 @@ impl UiRenderer {
             0..tx.display_list.commands.len(),
             (backdrop, damage_cull),
             blits,
-            false,
+            EmitPass::Retained,
             frame_allocs,
         );
     }
@@ -1884,9 +1919,10 @@ impl UiRenderer {
         cmd_range: std::ops::Range<usize>,
         (backdrop, damage_cull): (Option<BackdropBinding<'_>>, Option<PixelRect>),
         blits: &[LayerBlit],
-        allow_ui_backdrops: bool,
+        pass: EmitPass,
         frame_allocs: &mut u64,
     ) {
+        let (allow_ui_backdrops, ui_backdrop_base) = (pass == EmitPass::Main, pass == EmitPass::UiBackdropBase);
         self.quads.clear();
         self.shadows.clear();
         self.glasses.clear();
@@ -1931,7 +1967,6 @@ impl UiRenderer {
                 });
             self.resolved_clips.push(entry);
         }
-        let has_backdrop = backdrop.is_some();
         let (blur_uv_scale, reproj_linear, reproj_offset) = match backdrop {
             Some(b) => {
                 let [a, b_c, c, d, tx_x, ty_y] = b.reprojection;
@@ -2017,7 +2052,8 @@ impl UiRenderer {
         let mut pending_blits = blits.iter().peekable();
         let cmd_planes = if allow_ui_backdrops { std::mem::take(&mut self.ui_backdrops.cmd_planes) } else { Vec::new() };
         let owns_canvas_blur = |cmd_idx: usize, cmd: &DrawCmd| {
-            has_backdrop && plane_id_in(&cmd_planes, cmd_idx) == 0 && owns_blur_without_plane(tx, cmd)
+            plane_id_in(&cmd_planes, cmd_idx) == 0 && owns_blur_without_plane(tx, cmd)
+                && backdrop.is_some_and(|b| b.covers(cmd.world_bounds(&tx.transforms).to_pixel_rect(scale, target_extent)))
         };
         let has_underlay = |cmd_idx: usize, cmd: &DrawCmd| -> bool {
             let bounds = cmd.world_bounds(&tx.transforms);
@@ -2275,7 +2311,13 @@ impl UiRenderer {
                     self.push_batch(PipelineKind::ShadowSdf, 0, start, 1, px_rect);
                 }
 
-                DrawCmd::GlassPath { rect, origin, path, tint, transform, clip, effect, .. } => {
+                DrawCmd::GlassPath { rect, origin, path, tint, contrast, transform, clip, effect, .. } => {
+                    let opacity = tx.effects.effective_opacity(*effect);
+                    let delegated = contrast.is_some() && !sample_glass_backdrop && (ui_backdrop_base || !owns_blur_without_plane(tx, cmd));
+                    let weight = tx.display_list.glass_fallback_weight;
+                    let replace = delegated && !backdrop_pass && opacity >= 0.999 && weight > 0.0 && weight < 1.0 && tint[3] >= 0.999;
+                    let tint = if backdrop_pass { [0.; 4] } else if replace { *tint } else if delegated { scale_alpha(*tint, weight) } else { *tint };
+                    if opacity <= 0.0 || (!sample_glass_backdrop && tint[3] <= 0.0) { continue; }
                     let world = device_rect(&tx.transforms, *transform, *rect, scale).scale(scale);
                     let Some((clip_rect, clip_radii, visible)) = self.prepare_item_clip(
                         cmd_idx, *clip, world, world.expand(1.), target_extent, damage_cull) else { continue };
@@ -2283,14 +2325,24 @@ impl UiRenderer {
                     let factors = tx.transforms.world_scale(*transform).map(|v| v * scale);
                     let crop = Rect::new(visible.x as f32, visible.y as f32, visible.width as f32, visible.height as f32);
                     let spans = self.path_masks.spans(path, crop, [origin.x,origin.y], factors);
+                    if replace {
+                        let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace);
+                        let start = self.quads.len() as u32;
+                        for &(bounds, cov) in spans.iter() {
+                            self.quads.push(QuadInstance { bounds: bounds.translate(crop.x, crop.y).to_array(), radii: [0.; 4],
+                                fill: [tint[0], tint[1], tint[2], cov], border_color: [0.; 4], clip_rect, clip_radii, params: [0.; 4], draw_rect: [0.; 4], aabb_clip: [0.; 4] });
+                        }
+                        if !spans.is_empty() { self.push_batch(PipelineKind::QuadSdfReplace, 0, start, spans.len() as u32, visible); }
+                        continue;
+                    }
                     let start = self.glasses.len() as u32;
-                    let opacity = tx.effects.effective_opacity(*effect);
                     let blur = if sample_glass_backdrop { 1.0 } else { 0.0 };
-                    let tint = if backdrop_pass { [0.; 4] } else { *tint };
+                    let (contrast, contrast_options) = contrast.map_or(([0.0; 4], [0.0; 4]), |c| (c.rule(), c.options()));
+                    let probe = tx.transforms.transform_rect(*transform, *rect).scale(scale).to_array();
                     for &(bounds, coverage) in spans.iter() {
                         self.glasses.push(GlassInstance { bounds: bounds.translate(crop.x,crop.y).to_array(),
                             radii: [0.; 4], tint, border_color: [0.; 4], clip_rect, clip_radii,
-                            params: [0., blur, opacity * coverage, 0.], ..Default::default() });
+                            params: [0., blur, opacity * coverage, 0.], contrast, contrast_options, probe });
                     }
                     if !spans.is_empty() { self.push_batch(PipelineKind::Glass, ui_plane_id, start, spans.len() as u32, visible); }
                 }
@@ -2324,7 +2376,7 @@ impl UiRenderer {
                     let has_neg = radii.has_negative();
                     let sample_backdrop = sample_glass_backdrop;
                     let blur_mode = if sample_backdrop { 1.0 } else { 0.0 };
-                    let delegated = contrast.is_some() && !sample_backdrop && !owns_blur_without_plane(tx, cmd);
+                    let delegated = contrast.is_some() && !sample_backdrop && (ui_backdrop_base || !owns_blur_without_plane(tx, cmd));
                     let weight = tx.display_list.glass_fallback_weight;
                     let replace = delegated && !backdrop_pass && opacity >= 0.999 && weight > 0.0 && weight < 1.0
                         && tint[3] >= 0.999 && (bw_px <= 0.0 || border_color[3] <= 0.0);

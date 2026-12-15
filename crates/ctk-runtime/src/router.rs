@@ -2216,6 +2216,7 @@ mod tests {
             hides_content: false,
             scene,
             direct_scroll_targets: Vec::new(),
+            chrome_backdrop: None,
         });
     }
 

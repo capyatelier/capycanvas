@@ -67,7 +67,7 @@ fn pair_spread([a, b]: [[f32; 2]; 2]) -> f32 { (a[0] - b[0]).hypot(a[1] - b[1]).
 fn pair_center([a, b]: [[f32; 2]; 2]) -> [f32; 2] { [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5] }
 fn raw_placement(id: u32, placements: &[BubblePlacement]) -> BubblePlacement {
     placements.iter().find(|p| p.id == id).copied().unwrap_or(BubblePlacement {
-        id, center: crate::metrics::bubble::FALLBACK_CENTER, lifted: false, homing: false,
+        id, center: crate::metrics::bubble::FALLBACK_CENTER, lifted: false, homing: false, displaced: false,
     })
 }
 

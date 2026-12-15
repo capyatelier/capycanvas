@@ -121,10 +121,8 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
                 let from = state.drawer_transitions.get(&id).map_or(target.bounds, |t| t.sample(&target, swipe.as_ref(), now_ns, reduced));
                 let slide = if swipe.is_some() { DrawerSlide::Swipe } else { DrawerSlide::Timed(now_ns) };
                 state.drawer_transitions.insert(id, DrawerTransition { from, slide, retiring: Some(snap.clone()) });
-                state.shell.glass.mark_moving(GlassSurfaceId::Drawer(id));
             } else {
                 state.drawer_transitions.remove(&id);
-                state.shell.glass.remove(GlassSurfaceId::Drawer(id));
             }
         }
     }
@@ -144,7 +142,6 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
             let slide = if swipe.is_some() { DrawerSlide::Swipe } else { DrawerSlide::Timed(now_ns) };
             if let Some(swipe) = state.drawer_swipe.as_mut().filter(|swipe| swipe.id() == id) { swipe.travel = drawer_travel(&target); }
             state.drawer_transitions.insert(id, DrawerTransition { from, slide, retiring: None });
-            state.shell.glass.mark_moving(GlassSurfaceId::Drawer(id));
         }
     }
 }
@@ -155,13 +152,7 @@ pub(crate) fn settle_drawer_transitions(state: &mut HostState, now_ns: u64) -> b
     let done: Vec<_> = state.drawer_transitions.iter().filter(|(id, t)| t.settled(swipe.filter(|swipe| swipe.id() == **id).as_ref(), now_ns, reduced))
         .map(|(&id, t)| (id, t.retiring.is_some())).collect();
     if swipe.is_some_and(|swipe| !swipe.held() && !swipe.settling(now_ns)) { state.drawer_swipe = None; }
-    for &(id, retiring) in &done {
-        state.drawer_transitions.remove(&id);
-        if retiring { state.shell.glass.remove(GlassSurfaceId::Drawer(id)); }
-        else {
-            state.shell.glass.mark_settled(GlassSurfaceId::Drawer(id));
-        }
-    }
+    for &(id, _) in &done { state.drawer_transitions.remove(&id); }
     !done.is_empty()
 }
 
@@ -219,7 +210,7 @@ impl MountedDockSurface {
         let theme = &drawer_theme;
         let (rect, content, radii) = (geometry.rect, geometry.content, geometry.radii);
         let animating = transition.is_some();
-        let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Drawer(id), animating);
+        let (mode, bd) = f.glass.surface(GlassSurfaceId::Drawer(id));
         let glass = GlassState::new(mode.elevated(), bd);
         let column_group = match drawer.anchor {
             DrawerAnchor::Column { group, .. } => Some(group),
@@ -462,8 +453,6 @@ mod tests {
             frame += 1;
             host.record_submitted_scene(frame);
             host.ack_scene_presented(frame);
-            host.bind_glass_receipt(frame);
-            host.ack_chrome_presented(frame);
             let drawer = host.target_rect(TargetQuery::Drawer);
             let modes: Vec<GlassMode> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
                 DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. }
