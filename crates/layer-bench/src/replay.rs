@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn a_recording_replays_from_its_starting_picture_to_the_drawing_the_app_saved() {
-        use ctk_headless::{HeadlessEvent, PenPhase as Phase, PenTool};
+        use layer_ui_driver::headless::{FileChoice, HeadlessEvent, PenPhase as Phase, PenTool};
         use layer_core::OccurrenceContent;
         use layer_ui::{CommandId, UiAction};
         use layer_ui_owner::{FileHandle, OwnerMsg};
@@ -495,14 +495,14 @@ mod tests {
         app.dispatch(UiAction::SelectBrush { id: Preset::Spray as u32 }).unwrap();
         app.dispatch(UiAction::SetColor { rgba: [0.1, 0.2, 0.7, 1.] }).unwrap();
         headless.wait_idle(timeout).unwrap();
-        headless.services().answer(ctk_runtime::services::FileChoice::Selected(vec![FileHandle::local(&strokes)]));
+        headless.services().answer(FileChoice::Selected(vec![FileHandle::local(&strokes)]));
         app.owner.send(OwnerMsg::StrokeRecording);
         stroke([0.3, 0.2], [0.4, 0.7]);
         app.dispatch(UiAction::SelectBrush { id: Preset::SoftBlender as u32 }).unwrap();
         stroke([0.25, 0.42], [0.6, 0.5]);
         app.owner.send(OwnerMsg::StrokeRecording);
         assert!(headless.wait_until(timeout, || strokes.exists()), "the stroke recording is saved");
-        headless.services().answer(ctk_runtime::services::FileChoice::Selected(vec![FileHandle::local(&saved)]));
+        headless.services().answer(FileChoice::Selected(vec![FileHandle::local(&saved)]));
         app.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs }).unwrap();
         assert!(headless.wait_until(timeout, || saved.exists()), "the drawing is saved");
         headless.close();

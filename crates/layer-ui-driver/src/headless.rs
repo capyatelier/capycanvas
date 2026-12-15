@@ -1,12 +1,14 @@
 use crate::protocol::{DriverInput, InputDriver, PenInputPhase};
 use ctk_headless::{
-    HeadlessAccessibilityHandle, HeadlessEmbeddedHost, HeadlessEvent, HeadlessPresentationDriver,
+    HeadlessAccessibilityHandle, HeadlessEmbeddedHost, HeadlessPresentationDriver,
     HeadlessRuntimePlatform, HeadlessServices, HeadlessShellController, HeadlessWindowConfig,
     ImeEvent as HeadlessImeEvent, ImeState as HeadlessImeState, InputPhase, KEYSYM_ESCAPE,
-    KEYSYM_RETURN, KeyEvent, KeyModifiers, MouseButton, PenPhase as HeadlessPenPhase, PenTool,
+    KEYSYM_RETURN, KeyEvent, KeyModifiers, MouseButton, PenPhase as HeadlessPenPhase,
     PopupSlot as HeadlessPopupSlot, PresentationMode, SyntheticClock,
 };
 use ctk_runtime::platform::RuntimePlatform;
+pub use ctk_headless::{HeadlessEvent, PenPhase, PenTool};
+pub use ctk_runtime::services::FileChoice;
 use layer_canvas_host::display_color::ViewColor;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::pacing::FrameFeedback;
