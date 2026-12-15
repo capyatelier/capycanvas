@@ -43,8 +43,8 @@ external data acquisition and pointer capture. External drags arrive already
 recognized and add no hold. Readers are chosen by the file's signature, not its
 extension: `.capy` masters (`PK\x03\x04`) open as projects, PSD/PSB (`8BPS`),
 Clip Studio (`CSFCHUNK`) and Procreate (a ZIP holding `Document.archive`) files
-go through `layer-psd`, brush archives go
-through the brush library, and photos go through the decoders in
+go through `layer-psd`, brush archives import directly into Brushes
+as one set per file (with backups offering Merge or Replace), and photos go through the decoders in
 [`crates/layer-color/src/photo`](../../crates/layer-color/src/photo). The
 [color-management journeys](color-management.md) cover profiles, depth and HDR.
 

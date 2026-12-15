@@ -136,7 +136,7 @@ pub fn export_package_with_tools(
         Some(control)
     });
     if missing_tools_ref {
-        return Err(StoreError::refusal(ErrorKind::InvalidData, "Brush library is required to export custom brush references."));
+        return Err(StoreError::refusal(ErrorKind::InvalidData, "Custom brushes are required to export brush references."));
     }
     let mut metadata = entity.metadata.clone();
     metadata.name = workspace_display_name(&entity.id, &metadata, localization);

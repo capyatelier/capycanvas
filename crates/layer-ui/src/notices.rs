@@ -157,7 +157,6 @@ pub(super) enum NoticeRun {
     Bake(layer_core::MergeKind),
     PaintLayerUnder,
     UndoBrushWindow(u64),
-    UndoWorkspaceTile { workspace_id: Option<String>, revision: String },
     ExportPsd(String),
 }
 
@@ -454,33 +453,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.notices.window = true;
     }
 
-    pub(super) fn notify_workspace_tile_change(&mut self, text: String, revision: String) {
-        let label = CommandId::Undo.localized_label(self.localization()).to_string();
-        let action = NoticeAction { id: NoticeActionId::Undo, label, enabled: true, accent: true, reason: None };
-        let workspace_id = self.managed_workspace.as_ref().map(|w| w.id.clone());
-        self.raise_notice(text, vec![(action, NoticeRun::UndoWorkspaceTile { workspace_id, revision })]);
-        self.notices.window = true;
-    }
-
-    pub(super) fn retire_stale_workspace_tile_notice(&mut self) {
-        let current_workspace = self.managed_workspace.as_ref().map(|w| w.id.as_str());
-        let current_revision = self.workspace_history.current_revision_id();
-        let stale = self.notices.actions.iter().any(|(_, run)| {
-            matches!(
-                run,
-                NoticeRun::UndoWorkspaceTile { workspace_id, revision }
-                    if workspace_id.as_deref() != current_workspace || current_revision != Some(revision.as_str())
-            )
-        });
-        if stale {
-            self.notices.actions.retain(|(_, run)| !matches!(run, NoticeRun::UndoWorkspaceTile { .. }));
-            for notice in [self.state.notice.as_mut(), self.notices.held.as_mut()].into_iter().flatten() {
-                notice.actions.retain(|action| action.id != NoticeActionId::Undo);
-            }
-            self.notices.changed = true;
-        }
-    }
-
     pub(super) fn retire_brush_notice_unless(&mut self, latest_step_id: u64) {
         let stale = self.notices.actions.iter().any(|(_, run)| {
             matches!(run, NoticeRun::UndoBrushWindow(step) if *step != latest_step_id)
@@ -529,7 +501,6 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn notice_regions(&mut self) -> u32 {
         self.release_held_notice();
-        self.retire_stale_workspace_tile_notice();
         if !self.notices.window && self.notices.epoch != self.state.document_file.epoch {
             self.dismiss_notice();
             self.notices.epoch = self.state.document_file.epoch;
@@ -549,9 +520,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .notices
                     .actions
                     .iter()
-                    .filter(|(_, run)| {
-                        matches!(run, NoticeRun::UndoBrushWindow(_) | NoticeRun::UndoWorkspaceTile { .. })
-                    })
+                    .filter(|(_, run)| matches!(run, NoticeRun::UndoBrushWindow(_)))
                     .cloned()
                     .collect()
             } else {
@@ -604,15 +573,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else {
                     self.apply_brush_window_step(false)
                         .map(|extra| self.changed(regions::BRUSH | regions::COMMANDS | regions::HOST | extra, false))
-                }
-            }
-            NoticeRun::UndoWorkspaceTile { workspace_id, revision } => {
-                let current_workspace = self.managed_workspace.as_ref().map(|w| w.id.as_str());
-                let current_revision = self.workspace_history.current_revision_id();
-                if workspace_id.as_deref() != current_workspace || current_revision != Some(revision.as_str()) {
-                    Err("Workspace changed since this tile edit".into())
-                } else {
-                    self.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).map_err(GateError::Failed)
                 }
             }
             NoticeRun::ExportPsd(suggested_name) => self.request_psd_export(suggested_name).map(|()| self.changed(regions::DOCUMENT | regions::HOST, false)).map_err(GateError::Failed),

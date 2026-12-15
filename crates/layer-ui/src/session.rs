@@ -60,6 +60,7 @@ mod session_bubbles;
 mod session_brush_settings;
 #[path = "session_brush_library.rs"]
 mod session_brush_library;
+pub use session_brush_library::import_capacity_error;
 #[path = "session_edit_last_stroke.rs"]
 mod session_edit_last_stroke;
 #[path = "zen_peek.rs"]
@@ -2799,8 +2800,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRenameSet })?
         } else if session.library_sheet.is_some() {
             self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet })?
-        } else if session.select_mode {
-            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSelectMode { active: false } })?
         } else if session.page == crate::brush_library::LibraryPage::Library
             && matches!(session.source, crate::brush_library::LibrarySource::Search { .. })
         {
@@ -4477,7 +4476,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let request = match intent {
                     ImportIntent::Open => DocumentRequest::Open,
                     ImportIntent::Place => DocumentRequest::Place,
-                    ImportIntent::Brushes { .. } => return Err("Brush files import through the brush library".into()),
+                    ImportIntent::Brushes { .. } => return Err("Brush files import through Brushes".into()),
                 };
                 self.request_document_with_id(id, request)?;
                 (DOCUMENT | HOST, false)
@@ -6777,7 +6776,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((open.regions | created.regions, false))
             }
             CommandId::ImportBrushes => {
-                let change = self.brush_library_action(crate::BrushLibraryAction::RequestImport { destination: None })?;
+                let change = self.brush_library_action(crate::BrushLibraryAction::RequestImport)?;
                 Ok((change.regions, false))
             }
             CommandId::ExportBrushSet => {
@@ -7452,7 +7451,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if require_active_tool {
             let active_tool = crate::brush_library::library_tool(self.state.brush.tool);
             if self.layer_interaction.tool != LayerCanvasTool::Paint
-                || self.state.library_faces.resolved.tool_of_set(set) != Some(active_tool)
+                || !self.state.library_faces.resolved.set_has_tool(set, active_tool)
             {
                 return Err("This group belongs to another tool".into());
             }
@@ -7475,36 +7474,32 @@ impl<R: CanvasRenderer> UiSession<R> {
         let active_set = (self.layer_interaction.tool == LayerCanvasTool::Paint)
             .then_some(self.state.library_faces.active_set)
             .flatten();
+        let family = if drawing { crate::BrushSetFamily::Drawing } else { crate::BrushSetFamily::Sculpt };
         let mut items = Vec::new();
-        for tool in crate::brush_library::LIBRARY_TOOLS {
-            let matches_family = if drawing { tools::is_drawing(tool) } else { tools::is_sculpt(tool) };
-            if !matches_family {
-                continue;
-            }
+        for &set in resolved.sets_of_family(family) {
+            let tool = resolved.primary_tool_of_set(set).unwrap_or_else(|| family.default_tool());
             let command = self.command(tool.command());
-            for set in resolved.visible_sets_of(tool, false) {
-                let action = match set {
-                    crate::brush_library::SetKey::Builtin(group) => UiAction::SelectBrushSet { group },
-                    crate::brush_library::SetKey::Own(_) => UiAction::SelectLibrarySet { set },
-                };
-                let disabled_reason = if command.enabled {
-                    self.path_brush_refusal(&action)
-                } else {
-                    command.disabled_reason.clone()
-                };
-                items.push(ToolSetItem {
-                    enabled: command.enabled,
-                    disabled_reason,
-                    tooltip: None,
-                    label: resolved.set_label(&self.tools, set, self.localization()),
-                    icon: resolved.set_icon(&self.tools, set),
-                    action,
-                    tap_action: None,
-                    selected: active_set == Some(set),
-                    preview: None,
-                    changed: false,
-                });
-            }
+            let action = match set {
+                crate::brush_library::SetKey::Builtin(group) => UiAction::SelectBrushSet { group },
+                crate::brush_library::SetKey::Own(_) => UiAction::SelectLibrarySet { set },
+            };
+            let disabled_reason = if command.enabled {
+                self.path_brush_refusal(&action)
+            } else {
+                command.disabled_reason.clone()
+            };
+            items.push(ToolSetItem {
+                enabled: command.enabled,
+                disabled_reason,
+                tooltip: None,
+                label: resolved.set_label(&self.tools, set, self.localization()),
+                icon: resolved.set_icon(&self.tools, set),
+                action,
+                tap_action: None,
+                selected: active_set == Some(set),
+                preview: None,
+                changed: false,
+            });
         }
         items
     }

@@ -17562,14 +17562,9 @@ fn brush_library_opens_under_selection_tool_and_page_stack_round_trip() {
     let inactive_brush = lib.brushes.iter().find(|r| !r.active).map(|r| r.id);
     let original_source = lib.source.clone();
 
-    let picker_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::ToolPicker)), T::Activate));
-    let _ = host.pointer_click(picker_pt, viewport, 2_000_000);
-    assert!(host.active_menu_popup().is_some(), "tool picker opens menu under Select tool");
-    let _ = host.close_menu_popup();
-
-    let more_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Menu), T::Activate));
-    let _ = host.pointer_click(more_pt, viewport, 2_100_000);
-    assert!(host.active_menu_popup().is_some(), "library menu opens under Select tool");
+    let add_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
+    let _ = host.pointer_click(add_pt, viewport, 2_000_000);
+    assert!(host.active_menu_popup().is_some(), "add menu opens under Select tool");
     let _ = host.close_menu_popup();
 
     let a11y_tree = host.build_accessibility_tree();
@@ -17602,95 +17597,11 @@ fn brush_library_opens_under_selection_tool_and_page_stack_round_trip() {
 }
 
 #[test]
-fn brush_library_sheets_delete_add_and_restore_layout() {
-    use crate::dialogs::{DialogItem, OpenDialog};
-    use layer_ui::{BrushLibraryAction, BrushLibrarySheetView, Tool};
-    use layer_ui_kit::components::form::FormTarget as T;
-    let viewport = [1400.0, 900.0];
-    let mut session = test_session();
-    session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
-    let sample_brush = session.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes[0].id;
-    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Brush } }).unwrap();
-    let own_set = session.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap()
-        .sets.iter().find(|s| s.key.is_own()).unwrap().key;
-    let mut host = WorkspaceHost::new();
-    host.set_accessibility_active(true);
-    let mut snap = snap_from(&mut session, None, 1);
-
-    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PromptDeleteSet { set: own_set } }).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
-    let Some(OpenDialog::BrushLibrarySheet(BrushLibrarySheetView::DeleteSet { has_brushes, delete_label, .. })) = OpenDialog::of(&snap) else {
-        panic!("expected empty DeleteSet sheet");
-    };
-    assert!(!*has_brushes);
-    assert_eq!(delete_label.as_ref(), "Delete Set");
-    let _ = host.build_scene(viewport, 1.0, Some(true), 1_050_000);
-    let empty_tree = host.build_accessibility_tree();
-    assert!(!empty_tree.nodes.iter().any(|(id, _)| *id == dialog_node(DialogItem::LibraryDeleteMove, T::Activate)));
-    assert!(!empty_tree.nodes.iter().any(|(id, _)| *id == dialog_node(DialogItem::LibraryDeleteDestination, T::Activate)));
-    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet }).unwrap();
-
-    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CopyBrushes { ids: [sample_brush].into(), destination: own_set, index: None } }).unwrap();
-    for (open_action, check) in [
-        (
-            BrushLibraryAction::PromptDeleteSet { set: own_set },
-            (|sheet: &BrushLibrarySheetView| matches!(
-                sheet,
-                BrushLibrarySheetView::DeleteSet { has_brushes: true, destination: Some(dest), destinations, .. }
-                    if destinations.iter().any(|d| d.key == *dest && d.tool == Tool::Brush)
-            )) as fn(&BrushLibrarySheetView) -> bool,
-        ),
-        (
-            BrushLibraryAction::OpenAddBrushes { set: own_set },
-            |sheet| matches!(
-                sheet,
-                BrushLibrarySheetView::AddBrushes { title, set_label, confirm_label, .. }
-                    if title.as_ref() == "Add Brushes" && !set_label.is_empty() && confirm_label == "Copy Brushes"
-            ),
-        ),
-        (
-            BrushLibraryAction::PromptRestoreLayout,
-            |sheet| matches!(sheet, BrushLibrarySheetView::RestoreLayout { .. }),
-        ),
-    ] {
-        session.dispatch(UiAction::BrushLibrary { action: open_action }).unwrap();
-        publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_100_000);
-        let Some(OpenDialog::BrushLibrarySheet(sheet)) = OpenDialog::of(&snap) else {
-            panic!("expected BrushLibrarySheet open");
-        };
-        assert!(check(sheet));
-        let built = host.build_scene(viewport, 1.0, Some(true), 1_200_000);
-        assert!(!built.scene.display_list.commands.is_empty());
-        if matches!(sheet, BrushLibrarySheetView::DeleteSet { .. }) {
-            let move_btn = dialog_node(DialogItem::LibraryDeleteMove, T::Activate);
-            assert!(host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == move_btn));
-        }
-        if matches!(sheet, BrushLibrarySheetView::AddBrushes { .. }) {
-            let search = dialog_node(DialogItem::LibraryAddSearch, T::Field);
-            assert!(host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == search));
-        }
-        let esc = host.key_event(&ctk::KeyPress {
-            keysym: ctk::text_edit::KEYSYM_ESCAPE,
-            utf8: String::new(),
-            modifiers: KeyModifiers::default(),
-        }, 1_300_000);
-        assert!(esc.ui_actions().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet })));
-        publish_dialog(&mut host, &mut session, esc, &mut snap, 1_400_000);
-        assert!(OpenDialog::of(&snap).is_none());
-    }
-}
-
-#[test]
-fn import_sheet_requests_only_visible_brush_swatches_and_header_import_clicks() {
+fn header_add_menu_exposes_import_and_export_backup() {
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
-    use layer_core::{DefaultBrushPreset, PortableId};
-    use layer_ui::brush_pack::{
-        BrushArchiveKind, BrushArchiveManifest, PackBrush, PortableBrushRef, StagedBrushImport,
-        build_import_file_summary,
-    };
-    use layer_ui::paper_library::BrushAssetCapacity;
-    use layer_ui::{BrushLibraryAction, BrushLibrarySheetView, ResolvedLibrary};
+    use layer_ui::brush_pack::BrushExportTarget;
+    use layer_ui::BrushLibraryAction;
     use layer_ui_kit::components::form::FormTarget as T;
 
     let viewport = [1400.0, 900.0];
@@ -17711,47 +17622,13 @@ fn import_sheet_requests_only_visible_brush_swatches_and_header_import_clicks() 
     let menu = host.active_menu_popup().expect("add menu opens");
     assert!(menu.items.iter().any(|item| matches!(
         item.action,
-        Some(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport { .. } })
+        Some(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport })
+    )));
+    assert!(menu.items.iter().any(|item| matches!(
+        item.action,
+        Some(UiAction::BrushLibrary { action: BrushLibraryAction::RequestExport { target: BrushExportTarget::LibraryBackup } })
     )));
     let _ = host.close_menu_popup();
-
-    let mut pack = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
-    pack.name = Some("Big Pack".into());
-    for i in 0..24 {
-        pack.brushes.push(PackBrush {
-            uid: PortableId::random(),
-            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-            name: format!("Pack Brush {i}"),
-            set: None, settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
-        });
-    }
-    let loc = session.localization().clone();
-    let tools = session.editing_state().tools;
-    let resolved = ResolvedLibrary::of(&tools);
-    let mut next_swatch = 0;
-    let (summary, previews) = build_import_file_summary((9, &mut next_swatch), 0, "big.capybrushes".into(), &pack, None, (&tools, &resolved, &loc));
-    let swatch_ids: Vec<u32> = summary.brushes.iter().map(|b| b.swatch_id).collect();
-    session.open_brush_import_sheet(StagedBrushImport {
-        token: 9,
-        files: vec![summary],
-        capacity: BrushAssetCapacity { used_entries: 0, max_entries: 1024, used_bytes: 0, max_bytes: 256 << 20 },
-        mixed_other_files: false,
-        preview_brushes: previews,
-        preview_assets: Vec::new(),
-    });
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 300);
-    assert!(matches!(
-        snap.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()),
-        Some(BrushLibrarySheetView::Import { .. })
-    ));
-
-    let built = host.build_scene(viewport, 1.0, Some(true), 400);
-    let requested: Vec<u32> = built.panels.requested_brush_swatches.iter().copied().filter(|&id| id >= layer_ui::IMPORT_SWATCH_FIRST).collect();
-    assert!(requested.contains(&swatch_ids[0]), "first visible import brush must request swatch");
-    assert!(!requested.contains(&swatch_ids[23]), "offscreen import brush must not request swatch: {requested:?}");
-    assert!(requested.len() < swatch_ids.len());
-    assert!(host.set_brush_swatch(swatch_ids[0], 1, 0x9999, 128, 32));
 }
 
 #[test]
@@ -17823,12 +17700,6 @@ fn brush_library_keyboard_shortcuts_and_accessible_names() {
     let esc_search = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 1_600_000);
     assert!(esc_search.ui_actions().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query } } if query.is_empty())));
     publish_dialog(&mut host, &mut session, esc_search, &mut snap, 1_700_000);
-
-    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSelectMode { active: true } }).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_800_000);
-    let esc_select = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 1_900_000);
-    assert!(esc_select.ui_actions().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::SetSelectMode { active: false } })));
-    publish_dialog(&mut host, &mut session, esc_select, &mut snap, 2_000_000);
 
     let esc_close = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 2_100_000);
     assert!(esc_close.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })));
@@ -18005,20 +17876,14 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
         .brushes.iter().map(|b| b.id).collect();
     assert_eq!(after_above_b, initial_order, "dragging A above B must keep [A, B, C]");
 
-    let selected_pair = vec![a_id, b_id];
-    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectRows { ids: selected_pair.clone() } }).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_000_000);
     let last_rect = node_rect(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(last_id))), T::Activate));
     let below_last = [last_rect.x + last_rect.width * 0.5, last_rect.y + last_rect.height - 4.0];
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, a_pt, viewport, 3_100_000);
     let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, below_last, viewport, 3_200_000);
-    let multi_drop = host.pointer_event(ContactPhase::Up, PointerButton::Primary, below_last, viewport, 3_300_000);
-    publish_dialog(&mut host, &mut session, multi_drop, &mut snap, 3_400_000);
-    let after_multi = ResolvedLibrary::of(&session.editing_state().tools).brushes_of(set_key).to_vec();
-    let n = after_multi.len();
-    assert_eq!(&after_multi[n - 2..], &[a_id, b_id], "multi-brush drop below last row must land at the end: {after_multi:?}");
-    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectRows { ids: Vec::new() } }).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 3_500_000);
+    let end_drop = host.pointer_event(ContactPhase::Up, PointerButton::Primary, below_last, viewport, 3_300_000);
+    publish_dialog(&mut host, &mut session, end_drop, &mut snap, 3_400_000);
+    let after_end = ResolvedLibrary::of(&session.editing_state().tools).brushes_of(set_key).to_vec();
+    assert_eq!(after_end.last().copied(), Some(a_id), "dragging brush below last row must land at the end: {after_end:?}");
 
     let sets_before: Vec<_> = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().sets.iter().map(|s| s.key).collect();
     assert!(sets_before.len() >= 2);
@@ -18033,15 +17898,8 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
     let sets_after: Vec<_> = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().sets.iter().map(|s| s.key).collect();
     assert_eq!(sets_after, sets_before, "dragging set S0 above S1 must keep [S0, S1, ...]");
 
-    let picker_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::ToolPicker)), T::Activate));
     let first_now = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes[0].id;
     let first_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(first_now))), T::Activate));
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, first_pt, viewport, 5_000_000);
-    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, picker_pt, viewport, 5_100_000);
-    let due = host.next_timer_ns().expect("hovering tool picker during drag arms a ctk timer");
-    let _ = host.tick_timers(due);
-    assert!(host.active_menu_popup().is_some(), "tool picker menu opens on timer with no pointer movement");
-    let _ = host.close_menu_popup();
 
     let outside = [viewport[0] - 80.0, viewport[1] * 0.5];
     let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, first_pt, viewport, 6_000_000);
@@ -18108,7 +17966,6 @@ fn brush_library_sidebar_and_narrow_chips_bind_visible_only_for_large_set_lists(
         for _ in 0..extra_sets {
             session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } }).unwrap();
         }
-        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BrowseTool { tool: Tool::Pen } }).unwrap();
         let mut host = WorkspaceHost::new();
         host.set_accessibility_active(false);
         let snap = snap_from(&mut session, None, 1);
@@ -19017,29 +18874,8 @@ fn brush_drawer_swipe_right_selects_swipe_left_actions_spring_load_set_and_pull_
     let viewport = [1400.0, 900.0];
     let (mut session, mut host, mut snap, mut now) = open_sketch_brush_drawer(viewport);
     let lib = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().clone();
-    assert_eq!(lib.brushes[0].swipe_actions.len(), 3);
+    assert_eq!(lib.brushes[0].swipe_actions.len(), 2);
     let first_id = lib.brushes[0].id;
-    let row_rect = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(first_id))), T::Activate));
-    let y = row_rect.y + row_rect.height * 0.5;
-    let start_x = row_rect.x + row_rect.width * 0.5;
-
-    now += 10_000_000;
-    let _ = host.touch_event(1, ContactPhase::Down, [start_x, y], viewport, now);
-    for dx in [24.0, 60.0, 100.0] {
-        now += 16_000_000;
-        let _ = host.touch_event(1, ContactPhase::Move, [start_x + dx, y], viewport, now);
-    }
-    now += 16_000_000;
-    let right_up = host.touch_event(1, ContactPhase::Up, [start_x + 100.0, y], viewport, now);
-    assert!(right_up.ui_actions().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::EnterSelectWith { id } } if *id == first_id)));
-    for a in right_up.into_ui_actions() { session.dispatch(a).unwrap(); }
-    snap = snap_from(&mut session, Some(&snap), 10);
-    assert!(snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().select_mode);
-    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSelectMode { active: false } }).unwrap();
-    snap = snap_from(&mut session, Some(&snap), 11);
-    host.update_snapshot(snap.clone(), now);
-    now += 50_000_000;
-    let _ = host.build_scene(viewport, 1.0, Some(true), now);
 
     let dest_set = lib.sets.iter().find(|s| !s.selected && s.key != SetKey::Builtin(ToolGroup::Oil)).unwrap().key;
     let dest_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(dest_set))), T::Activate));

@@ -114,19 +114,6 @@ struct Install {
     group: Option<u32>,
     exact_name: bool,
 }
-enum PendingBrushCommand {
-    Op(Box<layer_ui::BrushLibraryOp>),
-    Tile { set: layer_ui::SetKey, add: bool },
-    Tiles(Vec<(layer_ui::SetKey, bool)>),
-}
-impl PendingBrushCommand {
-    fn history_step_id(&self) -> Option<u64> {
-        match self {
-            Self::Op(op) => op.history_step_id(),
-            Self::Tile { .. } | Self::Tiles(_) => None,
-        }
-    }
-}
 enum Outcome {
     Adopt(Box<StoredEntity>, Vec<String>),
     Editing(Option<Box<StoredEntity>>),
@@ -143,14 +130,6 @@ enum Outcome {
         error: StoreError,
         history_step: Option<u64>,
         tools: Option<(Box<layer_ui::ToolMemory>, layer_ui::ToolSlotMemory, u64)>,
-    },
-    LibraryTileAccepted {
-        head: Option<Box<layer_ui::LayoutHead>>,
-        set_name: String,
-        added: bool,
-    },
-    LibraryTilesAccepted {
-        head: Option<Box<layer_ui::LayoutHead>>,
     },
     Exported(Box<ExportedPackage>),
     Done,
@@ -242,7 +221,7 @@ pub struct WorkspaceController<S: WorkspaceStore + 'static> {
     incoming_renew: Option<Task<StoredEntity>>,
     install: Option<Box<Install>>,
     queued: Option<WorkspaceInput>,
-    brush_ops: VecDeque<PendingBrushCommand>,
+    brush_ops: VecDeque<Box<layer_ui::BrushLibraryOp>>,
     tools_reload_retry: bool,
     exported_package: Option<ExportedPackage>,
     terminating: bool,
@@ -1578,15 +1557,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             }
             WorkspaceCommand::ReadLayout => return Ok(None),
             WorkspaceCommand::BrushLibraryOp { op } => {
-                self.brush_ops.push_back(PendingBrushCommand::Op(op));
-                return Ok(None);
-            }
-            WorkspaceCommand::SetLibraryTile { set, add } => {
-                self.brush_ops.push_back(PendingBrushCommand::Tile { set, add });
-                return Ok(None);
-            }
-            WorkspaceCommand::ApplyLibraryTiles { changes } => {
-                self.brush_ops.push_back(PendingBrushCommand::Tiles(changes));
+                self.brush_ops.push_back(op);
                 return Ok(None);
             }
             WorkspaceCommand::Input { input } => input,
@@ -1613,14 +1584,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 }
             }
             if self.terminating {
-                match command {
-                    WorkspaceCommand::BrushLibraryOp { op } => {
-                        merge(&mut self.routed, session.finish_rejected_brush_op(op.history_step_id()));
-                    }
-                    WorkspaceCommand::SetLibraryTile { .. } | WorkspaceCommand::ApplyLibraryTiles { .. } => {
-                        merge(&mut self.routed, session.finish_rejected_brush_op(None));
-                    }
-                    _ => {}
+                if let WorkspaceCommand::BrushLibraryOp { op } = command {
+                    merge(&mut self.routed, session.finish_rejected_brush_op(op.history_step_id()));
                 }
                 continue;
             }
@@ -1790,22 +1755,6 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             } else if let Some(error) = error {
                                 self.set_error(error);
                             }
-                        }
-                        Outcome::LibraryTileAccepted { head, set_name, added } => {
-                            let _ = self.manager.take_tools_reload();
-                            let (c, head_gen) = session.apply_accepted_library_tile(head.map(|h| *h), &set_name, added);
-                            merge(&mut change, c);
-                            if let Some(g) = head_gen { self.generation = Some(g); }
-                            self.route_requests(session, now);
-                            self.observe_state(session, now, true);
-                        }
-                        Outcome::LibraryTilesAccepted { head } => {
-                            let _ = self.manager.take_tools_reload();
-                            let (c, head_gen) = session.apply_accepted_library_tiles(head.map(|h| *h));
-                            merge(&mut change, c);
-                            if let Some(g) = head_gen { self.generation = Some(g); }
-                            self.route_requests(session, now);
-                            self.observe_state(session, now, true);
                         }
                         Outcome::BrushOpRejected { error, history_step, tools } => {
                             let _ = self.manager.take_tools_reload();
@@ -2152,36 +2101,21 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         }
         if (self.view.ready || self.discard) && self.task.is_none() && self.incoming.is_none() {
             if self.view.ready && !self.transition && !self.discard && self.install.is_none()
-                && let Some(cmd) = self.brush_ops.pop_front()
+                && let Some(op) = self.brush_ops.pop_front()
             {
                 self.observe_state(session, now, true);
                 let m = self.manager.clone();
                 self.run_quietly(async move {
-                    let history_step = cmd.history_step_id();
+                    let history_step = op.history_step_id();
                     let reject = |error, tools| Ok(Outcome::BrushOpRejected { error, history_step, tools });
-                    match cmd {
-                        PendingBrushCommand::Op(op) => {
-                            if m.dirty() && let Err(error) = m.flush().await { return reject(error, None); }
-                            let language = m.localization().language();
-                            match m.apply_structural_op(StructuralOp::Brush { op, language }, now).await {
-                                Ok(StructuralOpResult::Brush { receipt, .. }) => match m.reload_tools().await {
-                                    Ok(tools) => Ok(Outcome::BrushOpAccepted { receipt, tools, reload_failed: false }),
-                                    Err(_) => Ok(Outcome::BrushOpAccepted { receipt, tools: None, reload_failed: true }),
-                                },
-                                Ok(_) => reject(StoreError::invalid("Unexpected brush operation reply."), None),
-                                Err(error) => reject(error, m.reload_tools().await.ok().flatten()),
-                            }
-                        }
-                        PendingBrushCommand::Tile { set, add } => match m.set_library_tile(set, add, now).await {
-                            Ok(StructuralOpResult::TileUpdated { head, set_name, added, .. }) => Ok(Outcome::LibraryTileAccepted { head, set_name, added }),
-                            Ok(_) => reject(StoreError::invalid("Unexpected tile operation reply."), None),
-                            Err(error) => reject(error, m.reload_tools().await.ok().flatten()),
+                    if m.dirty() && let Err(error) = m.flush().await { return reject(error, None); }
+                    let language = m.localization().language();
+                    match m.apply_structural_op(StructuralOp::Brush { op, language }, now).await {
+                        Ok(StructuralOpResult::Brush { receipt, .. }) => match m.reload_tools().await {
+                            Ok(tools) => Ok(Outcome::BrushOpAccepted { receipt, tools, reload_failed: false }),
+                            Err(_) => Ok(Outcome::BrushOpAccepted { receipt, tools: None, reload_failed: true }),
                         },
-                        PendingBrushCommand::Tiles(changes) => match m.apply_library_tiles(changes, now).await {
-                            Ok(StructuralOpResult::TilesApplied { head, .. }) => Ok(Outcome::LibraryTilesAccepted { head }),
-                            Ok(_) => reject(StoreError::invalid("Unexpected tile operation reply."), None),
-                            Err(error) => reject(error, m.reload_tools().await.ok().flatten()),
-                        },
+                        Err(error) => reject(error, m.reload_tools().await.ok().flatten()),
                     }
                 });
             } else if self.close_after_task && self.renew.is_none()

@@ -18,8 +18,6 @@ pub enum WorkspaceCommand {
     NewToolbar { group: Option<u32> },
     ReadLayout,
     BrushLibraryOp { op: Box<crate::BrushLibraryOp> },
-    SetLibraryTile { set: crate::SetKey, add: bool },
-    ApplyLibraryTiles { changes: Vec<(crate::SetKey, bool)> },
     Input { input: crate::WorkspaceInput },
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

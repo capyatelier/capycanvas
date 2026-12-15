@@ -226,9 +226,6 @@ pub(crate) struct BrushSettingsSession {
     pub browsing_tool: crate::Tool,
     pub family: Option<crate::brush_library::BrushSetFamily>,
     pub anchored: bool,
-    pub show_hidden: bool,
-    pub select_mode: bool,
-    pub selected_brushes: std::collections::BTreeSet<u32>,
     pub renaming_set: Option<crate::brush_library::SetKey>,
     pub highlight_brush: Option<u32>,
     pub highlight_set: Option<crate::brush_library::SetKey>,
@@ -1373,6 +1370,7 @@ pub struct BrushSettingsView {
     pub can_back: bool,
     pub back_tooltip: Arc<str>,
     pub set_label: Arc<str>,
+    pub about: Vec<crate::brush_library::AboutBrushField>,
     pub highlighted_brush: Option<u32>,
     pub library: Option<Arc<crate::brush_library::BrushLibraryView>>,
     pub edit_last_stroke: Option<EditLastStrokeBar>,
@@ -1606,6 +1604,7 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub paper_library: &'a [crate::paper_library::PaperEntry],
     pub document_paper_key: String,
     pub pad_color: [f32; 4],
+    pub meta: Option<&'a crate::brush_library::BrushMeta>,
     pub bounds: crate::Bounds,
 }
 
@@ -1663,6 +1662,7 @@ pub(crate) fn unavailable_view(
         can_back: true,
         back_tooltip: localizer.text(MessageId::BRUSH_LIBRARY_BACK),
         set_label: Arc::from(""),
+        about: Vec::new(),
         highlighted_brush: None,
         library: None,
         edit_last_stroke: None,
@@ -2382,15 +2382,25 @@ pub(crate) fn view(
                 localizer,
                 scoped,
             ),
-            crate::ContextMenuItem::command(
-                localizer.text(MessageId::BRUSH_LIBRARY_ABOUT).to_string(),
-                scoped(crate::UiAction::BrushLibrary {
-                    action: crate::BrushLibraryAction::OpenAboutBrush { id: input.preset },
-                }),
-            ),
         ],
         vec![item(MessageId::BRUSH_SETTINGS_RESET_ALL, BrushSettingsAction::ResetAll, input.has_changes)],
     ].into_iter().filter(|items: &Vec<_>| !items.is_empty()).collect() };
+    let mut about_fields = Vec::new();
+    if let Some(meta) = input.meta {
+        for (msg, val) in [
+            (MessageId::BRUSH_LIBRARY_ABOUT_MAKER, &meta.maker),
+            (MessageId::BRUSH_LIBRARY_ABOUT_PACK, &meta.pack),
+            (MessageId::BRUSH_LIBRARY_ABOUT_ORIGINAL_NAME, &meta.original_name),
+            (MessageId::BRUSH_LIBRARY_ABOUT_SOURCE_FILE, &meta.source_file),
+        ] {
+            if let Some(v) = val.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                about_fields.push(crate::brush_library::AboutBrushField {
+                    label: localizer.text(msg),
+                    value: v.to_string(),
+                });
+            }
+        }
+    }
     let name_tooltip = localizer.text(if input.own { MessageId::BRUSH_SETTINGS_NAME_TOOLTIP } else { MessageId::BRUSH_SETTINGS_NAME_BUILT_IN });
     let empty_message = localizer.text(if session.query.is_empty() { MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH_TO_EDIT } else { MessageId::BRUSH_SETTINGS_NO_MATCH });
     BrushSettingsView {
@@ -2434,6 +2444,7 @@ pub(crate) fn view(
         can_back: true,
         back_tooltip: localizer.text(MessageId::BRUSH_LIBRARY_BACK),
         set_label: input.set_label,
+        about: about_fields,
         highlighted_brush: session.highlight_brush,
         library: None,
         edit_last_stroke: None,

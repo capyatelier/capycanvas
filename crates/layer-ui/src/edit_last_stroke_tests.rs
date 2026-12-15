@@ -1563,8 +1563,6 @@ fn edit_last_stroke_invalidates_on_reset_all_brushes_reload_and_backup_restore()
         patch: crate::brush_library::BrushHistoryPatch::default(),
         slot_changes: Vec::new(),
         effect: crate::brush_library::BrushOpEffect::RestoredBackup {
-            mode: crate::brush_pack::RestoreBackupMode::Replace,
-            tiles: Vec::new(),
             notice: "Restored".into(),
         },
     };

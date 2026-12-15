@@ -1,7 +1,7 @@
-use crate::brush_library::{BrushLibraryReceipt, BrushOpEffect, PendingBrushOpKind, QueuedBrushInput};
+use crate::brush_library::{BrushLibraryReceipt, BrushOpEffect, QueuedBrushInput};
 use crate::{
     CustomizationState, DockLayout, HeaderPresentation, HostRequestKind, LayoutChange, LayoutEdit,
-    LayoutHead, LayoutRead, LayoutRevision, Localizer, PanelMeasurement, Platform, ToolSlotMemory,
+    LayoutRead, LayoutRevision, Localizer, PanelMeasurement, Platform, ToolSlotMemory,
     UiAction, UiChange, UiSession, WorkspaceCommand, WorkspaceState, tools, workspace,
 };
 use layer_render::CanvasRenderer;
@@ -93,7 +93,7 @@ pub(crate) type GateResult<T> = Result<T, GateError>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct BrushOpQueue {
-    pending: Option<PendingBrushOpKind>,
+    pending: bool,
     queued: VecDeque<QueuedBrushInput>,
     active_action: Option<UiAction>,
     deferred: bool,
@@ -137,23 +137,21 @@ pub(crate) struct RuntimeLayoutMut<'a> {
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub fn has_queued_brush_input(&self) -> bool {
-        self.brush_op_queue.pending.is_some() || !self.brush_op_queue.queued.is_empty()
+        self.brush_op_queue.pending || !self.brush_op_queue.queued.is_empty()
     }
 
     pub(crate) fn has_pending_brush_op(&self) -> bool {
-        self.brush_op_queue.pending.is_some()
+        self.brush_op_queue.pending
     }
 
     pub(crate) fn pop_queued_brush_input(&mut self) -> Option<QueuedBrushInput> {
-        self.brush_op_queue
-            .pending
-            .is_none()
+        (!self.brush_op_queue.pending)
             .then(|| self.brush_op_queue.queued.pop_front())
             .flatten()
     }
 
     pub(crate) fn queue_brush_input_if_pending(&mut self, input: QueuedBrushInput) -> bool {
-        if !self.workspace_read_only && self.brush_op_queue.pending.is_some() {
+        if !self.workspace_read_only && self.brush_op_queue.pending {
             self.brush_op_queue.queued.push_back(input);
             true
         } else {
@@ -175,7 +173,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let outer = self.brush_op_queue.active_action.is_none();
         if outer {
             self.brush_op_queue.deferred = false;
-            if !self.workspace_read_only && self.brush_op_queue.pending.is_some() {
+            if !self.workspace_read_only && self.brush_op_queue.pending {
                 self.brush_op_queue.active_action = Some(action.clone());
             }
         }
@@ -194,7 +192,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn enter_gate(&mut self) -> GateResult<()> {
-        if !self.workspace_read_only && self.brush_op_queue.pending.is_some() {
+        if !self.workspace_read_only && self.brush_op_queue.pending {
             if let Some(action) = self.brush_op_queue.active_action.take() {
                 self.brush_op_queue
                     .queued
@@ -238,14 +236,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         .map_err(GateError::Failed)
     }
 
-    pub(crate) fn request_pending_brush_op(
-        &mut self,
-        kind: PendingBrushOpKind,
-        command: WorkspaceCommand,
-    ) -> GateResult<()> {
+    pub(crate) fn request_pending_brush_op(&mut self, command: WorkspaceCommand) -> GateResult<()> {
         self.enter_gate()?;
         self.request(HostRequestKind::Workspace { command })?;
-        self.brush_op_queue.pending = Some(kind);
+        self.brush_op_queue.pending = true;
         Ok(())
     }
 
@@ -282,7 +276,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             receipt.replay_committed(self.tools.inner_mut(), self.state.tool_slots.inner_mut());
         }
-        self.brush_op_queue.pending = None;
+        self.brush_op_queue.pending = false;
     }
 
     pub(crate) fn sync_reload_tools(&mut self, tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {
@@ -291,17 +285,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn sync_reject_brush_op(&mut self) {
-        self.brush_op_queue.pending = None;
-    }
-
-    pub(crate) fn sync_accept_library_tile(&mut self, head: Option<LayoutHead>) -> Option<String> {
-        self.brush_op_queue.pending = None;
-        let head = head?;
-        let revision = head.current.id.clone();
-        self.workspace_history
-            .inner_mut()
-            .apply_committed(self.state.workspace.inner_mut(), head);
-        Some(revision)
+        self.brush_op_queue.pending = false;
     }
 
     pub(crate) fn sync_restore_editing(&mut self, tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {

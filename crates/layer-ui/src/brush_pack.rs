@@ -1,4 +1,7 @@
-use crate::brush_library::{library_tool, BrushKind, BrushMeta, BrushSetFamily, OwnSet, ResolvedLibrary, SetKey, LIBRARY_TOOLS, SET_NAME_LIMIT};
+use crate::brush_library::{
+    default_set_order, library_tool, seed_set_order_from_legacy, BrushMeta, BrushSetFamily, OwnSet,
+    ResolvedLibrary, SetKey, SET_NAME_LIMIT,
+};
 use crate::brush_settings::{BrushType, SavedBrushImages, SavedBrushTexture, SavedBrushTip};
 use crate::localization::{Localizer, MessageId};
 use crate::paper_library::{valid_paper_id, BrushAssetCapacity, BrushAssetKind};
@@ -8,7 +11,6 @@ use layer_core::color::RgbColor;
 use layer_core::DefaultBrushPreset;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::sync::Arc;
 use std::{fmt, str::FromStr};
 
 pub const BRUSH_ARCHIVE_FORMAT: &str = "capy.brushes";
@@ -18,14 +20,12 @@ pub const BRUSH_ARCHIVE_SETTING_CURVE_VERSION: u32 = 3;
 pub const MAX_BRUSH_ARCHIVE_METADATA: usize = 16 * 1024 * 1024;
 pub const MAX_BRUSH_ARCHIVE_ENTRIES: usize = 2_050;
 pub const MAX_BRUSH_JOB_BRUSHES: usize = 20_000;
-pub const IMPORT_SWATCH_FIRST: u32 = 0x8000_0000;
-
-pub fn import_swatch_id(token: u64, index: usize) -> u32 {
-    IMPORT_SWATCH_FIRST | (((token as u32) & 0x0FFF) << 16) | ((index as u32) & 0xFFFF)
-}
 
 pub fn canonical_asset_path(kind: BrushAssetKind, id: &str) -> String {
-    match kind { BrushAssetKind::Tip => format!("assets/tips/{id}.png"), BrushAssetKind::Texture => format!("assets/textures/{id}.png") }
+    match kind {
+        BrushAssetKind::Tip => format!("assets/tips/{id}.png"),
+        BrushAssetKind::Texture => format!("assets/textures/{id}.png"),
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,7 +152,6 @@ impl PackBrush {
     pub fn base_preset(&self) -> Result<DefaultBrushPreset, String> {
         match self.base { PortableBrushRef::Builtin(p) => Ok(p), PortableBrushRef::Own(_) => Err("Brush base must be a built-in preset".into()) }
     }
-    pub fn kind(&self) -> Result<BrushKind, String> { BrushKind::of_preset(self.base_preset()? as u32).ok_or_else(|| "Unknown brush preset".into()) }
     pub fn required_assets(&self) -> BTreeSet<(BrushAssetKind, String)> { let mut out = BTreeSet::new(); collect_assets(self.images(), &mut out); out }
     pub fn images(&self) -> SavedBrushImages<'_> { SavedBrushImages { tip: self.tip.as_ref(), second_tip: self.second_tip.as_ref(), texture: self.texture.as_ref() } }
 }
@@ -241,6 +240,7 @@ pub struct BrushArchiveManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub sets: Vec<PackSet>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub brushes: Vec<PackBrush>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub assets: Vec<PackAsset>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub set_order: Vec<PortableSetRef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub layouts: BTreeMap<Tool, Vec<PortableSetRef>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub family_layouts: BTreeMap<BrushSetFamily, Vec<PortableSetRef>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub members: BTreeMap<PortableSetRef, Vec<PortableBrushRef>>,
@@ -255,7 +255,7 @@ impl BrushArchiveManifest {
     pub fn empty(kind: BrushArchiveKind) -> Self {
         Self {
             format: BRUSH_ARCHIVE_FORMAT.into(), version: BRUSH_ARCHIVE_VERSION, kind, name: None,
-            sets: Vec::new(), brushes: Vec::new(), assets: Vec::new(), layouts: BTreeMap::new(), family_layouts: BTreeMap::new(), members: BTreeMap::new(),
+            sets: Vec::new(), brushes: Vec::new(), assets: Vec::new(), set_order: Vec::new(), layouts: BTreeMap::new(), family_layouts: BTreeMap::new(), members: BTreeMap::new(),
             overrides: Vec::new(), pins: Vec::new(), hidden_sets: Vec::new(), hidden_brushes: Vec::new(), tiles: Vec::new(),
         }
     }
@@ -263,18 +263,11 @@ impl BrushArchiveManifest {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "target", rename_all = "snake_case")]
-pub enum BrushExportTarget { Brush { id: u32 }, Brushes { ids: Vec<u32>, name: String }, Set { set: SetKey }, LibraryBackup }
+pub enum BrushExportTarget { Brush { id: u32 }, Set { set: SetKey }, LibraryBackup }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestoreBackupMode { Merge, Replace }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TileDiffKind { Add, Remove }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TileDiffEntry { pub set: SetKey, pub kind: TileDiffKind, pub checked: bool }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManifestError { DuplicateBrushUid, DuplicateSetUid, DuplicateKey, UnsupportedVersion, Invalid(String) }
@@ -360,26 +353,24 @@ impl BrushArchiveManifest {
         if self.kind == BrushArchiveKind::Pack && (!self.layouts.is_empty() || !self.family_layouts.is_empty() || !self.overrides.is_empty() || !self.pins.is_empty() || !self.hidden_sets.is_empty() || !self.hidden_brushes.is_empty() || !self.tiles.is_empty()) {
             return Err(inv("Brush pack contains backup-only fields"));
         }
-        let mut set_kinds = BTreeMap::new();
+        let mut set_uids = HashSet::new();
         for s in &self.sets {
-            if set_kinds.contains_key(&s.uid) { return Err(ManifestError::DuplicateSetUid); }
+            if !set_uids.insert(s.uid) { return Err(ManifestError::DuplicateSetUid); }
             if library_tool(s.tool) != s.tool { return Err(inv("Brush set has an unsupported tool")); }
             if s.name.trim().is_empty() || s.name.chars().count() > SET_NAME_LIMIT { return Err(inv("Brush set has an invalid name")); }
-            set_kinds.insert(s.uid, BrushKind::of_tool(s.tool));
         }
         let mut baselines = HashMap::with_capacity(self.brushes.len());
         for b in &self.brushes {
             if baselines.contains_key(&b.uid) { return Err(ManifestError::DuplicateBrushUid); }
             if b.name.trim().is_empty() { return Err(inv("Brush name is empty")); }
-            let (base, kind) = (b.base_preset().map_err(ManifestError::Invalid)?, b.kind().map_err(ManifestError::Invalid)?);
-            if let Some(sr) = b.set {
-                let sk = match sr { PortableSetRef::Builtin(g) => BrushKind::of_group(g), PortableSetRef::Own(u) => *set_kinds.get(&u).ok_or_else(|| inv("Brush references a missing set"))? };
-                if sk != kind { return Err(inv("Brush kind does not match its set")); }
+            let base = b.base_preset().map_err(ManifestError::Invalid)?;
+            if let Some(PortableSetRef::Own(u)) = b.set && !set_uids.contains(&u) {
+                return Err(inv("Brush references a missing set"));
             }
             let baseline = validate_authored(base, tools::defaults(base), &b.settings, &b.colors, &b.curves, None, b.images(), b.brush_type).map_err(ManifestError::Invalid)?;
             baselines.insert(b.uid, (base, baseline));
         }
-        let check_set = |r: PortableSetRef| match r { PortableSetRef::Builtin(_) => Ok(()), PortableSetRef::Own(u) if set_kinds.contains_key(&u) => Ok(()), _ => Err(inv("Manifest references an unknown set")) };
+        let check_set = |r: PortableSetRef| match r { PortableSetRef::Builtin(_) => Ok(()), PortableSetRef::Own(u) if set_uids.contains(&u) => Ok(()), _ => Err(inv("Manifest references an unknown set")) };
         let check_brush = |r: PortableBrushRef| match r { PortableBrushRef::Builtin(_) => Ok(()), PortableBrushRef::Own(u) if baselines.contains_key(&u) => Ok(()), _ => Err(inv("Manifest references an unknown brush")) };
         for (&tool, sets) in &self.layouts {
             if library_tool(tool) != tool { return Err(inv("Layout references an unsupported tool")); }
@@ -389,6 +380,11 @@ impl BrushArchiveManifest {
         for sets in self.family_layouts.values() {
             let mut seen = HashSet::new();
             for &r in sets { check_set(r)?; if !seen.insert(r) { return Err(ManifestError::DuplicateSetUid); } }
+        }
+        let mut seen_order = HashSet::new();
+        for &r in &self.set_order {
+            check_set(r)?;
+            if !seen_order.insert(r) { return Err(ManifestError::DuplicateSetUid); }
         }
         for (&sr, brushes) in &self.members {
             check_set(sr)?;
@@ -429,7 +425,7 @@ impl BrushArchiveManifest {
         let mut brushes: BTreeSet<_> = self.brushes.iter().map(|b| b.uid).collect();
         let mut sets: BTreeSet<_> = self.sets.iter().map(|s| s.uid).collect();
         for r in self.pins.iter().chain(&self.hidden_brushes).chain(self.members.values().flatten()).chain(self.overrides.iter().map(|o| &o.target)) { if let PortableBrushRef::Own(u) = *r { brushes.insert(u); } }
-        for r in self.hidden_sets.iter().chain(self.layouts.values().flatten()).chain(self.family_layouts.values().flatten()).chain(self.members.keys()).chain(self.tiles.iter().flat_map(|t| &t.sets)) { if let PortableSetRef::Own(u) = *r { sets.insert(u); } }
+        for r in self.hidden_sets.iter().chain(&self.set_order).chain(self.layouts.values().flatten()).chain(self.family_layouts.values().flatten()).chain(self.members.keys()).chain(self.tiles.iter().flat_map(|t| &t.sets)) { if let PortableSetRef::Own(u) = *r { sets.insert(u); } }
         (brushes, sets)
     }
 }
@@ -497,7 +493,6 @@ impl ToolMemory {
         let mut push_brush = |id: u32| { if id >= OWN_BRUSH_FIRST && self.has_own_brush(id) && self.own_brush_uid(id).is_none() && !brushes.contains(&id) { brushes.push(id); } };
         match target {
             BrushExportTarget::Brush { id } => push_brush(*id),
-            BrushExportTarget::Brushes { ids, .. } => ids.iter().copied().for_each(push_brush),
             BrushExportTarget::Set { set } => {
                 if let SetKey::Own(sid) = *set && self.has_own_set(sid) && self.own_set_uid(sid).is_none() { sets.push(sid); }
                 ResolvedLibrary::of(self).brushes_of(*set).iter().copied().for_each(push_brush);
@@ -543,24 +538,27 @@ impl ToolMemory {
         match set { SetKey::Builtin(g) => Ok(PortableSetRef::Builtin(g)), SetKey::Own(id) => Ok(PortableSetRef::Own(self.own_set_uid(id).ok_or("Own brush set has no portable UID")?)) }
     }
 
-    pub fn capture_brush_pack(&self, target: &BrushExportTarget, workspaces: &[PackWorkspaceTiles], l: &Localizer) -> Result<BrushArchiveManifest, String> {
-        let mut manifest = self.capture_pack_inner(target, workspaces, l, true)?;
+    pub fn capture_brush_pack(&self, target: &BrushExportTarget, l: &Localizer) -> Result<BrushArchiveManifest, String> {
+        let mut manifest = self.capture_pack_inner(target, l, true)?;
         manifest.version = manifest.required_version();
         Ok(manifest)
     }
 
     pub fn capture_abr_pack(&self, target: &BrushExportTarget, l: &Localizer) -> Result<BrushArchiveManifest, String> {
         if matches!(target, BrushExportTarget::LibraryBackup) { return Err("Choose a brush or set to export".into()); }
-        let manifest = self.capture_pack_inner(target, &[], l, false)?;
+        let manifest = self.capture_pack_inner(target, l, false)?;
         if manifest.brushes.is_empty() { return Err("Choose at least one brush to export".into()); }
         Ok(manifest)
     }
 
-    fn capture_pack_inner(&self, target: &BrushExportTarget, workspaces: &[PackWorkspaceTiles], l: &Localizer, require_set_uid: bool) -> Result<BrushArchiveManifest, String> {
+    fn capture_pack_inner(&self, target: &BrushExportTarget, l: &Localizer, require_set_uid: bool) -> Result<BrushArchiveManifest, String> {
         let resolved = ResolvedLibrary::of(self);
         if matches!(target, BrushExportTarget::LibraryBackup) {
             let mut out = BrushArchiveManifest::empty(BrushArchiveKind::Backup);
-            for s in self.sets.values() { out.sets.push(PackSet { uid: s.uid.ok_or("Own brush set has no portable UID")?, tool: library_tool(s.tool), name: s.name.clone(), origin: s.origin }); }
+            for s in self.sets.values() {
+                let tool = resolved.primary_tool_of_set(SetKey::Own(s.id)).unwrap_or_else(|| library_tool(s.tool));
+                out.sets.push(PackSet { uid: s.uid.ok_or("Own brush set has no portable UID")?, tool, name: s.name.clone(), origin: s.origin });
+            }
             for (&id, own) in &self.brushes {
                 out.brushes.push(PackBrush {
                     uid: own.uid.ok_or("Own brush has no portable UID")?, base: PortableBrushRef::Builtin(tools::preset(own.base)?),
@@ -569,8 +567,7 @@ impl ToolMemory {
                     tip: own.tip.clone(), second_tip: own.second_tip.clone(), texture: own.texture.clone(), brush_type: own.brush_type, meta: own.meta.clone(),
                 });
             }
-            for (&tool, list) in &self.layouts { out.layouts.insert(library_tool(tool), list.iter().filter_map(|&sk| self.portable_set_ref(sk).ok()).collect()); }
-            for (&family, list) in &self.family_layouts { out.family_layouts.insert(family, list.iter().filter_map(|&sk| self.portable_set_ref(sk).ok()).collect()); }
+            out.set_order = resolved.all_sets().iter().filter_map(|&sk| self.portable_set_ref(sk).ok()).collect();
             for (&sk, list) in &self.members { if let Ok(sr) = self.portable_set_ref(sk) { out.members.insert(sr, list.iter().filter_map(|&id| self.portable_brush_ref(id).ok()).collect()); } }
             let ov_ids: BTreeSet<u32> = self.overrides.keys().chain(self.colors.keys()).chain(self.curves.keys())
                 .chain(self.tips.keys()).chain(self.second_tips.keys()).chain(self.textures.keys()).chain(self.brush_types.keys()).chain(self.panel.keys()).copied().filter(|&id| self.exists(id)).collect();
@@ -584,22 +581,15 @@ impl ToolMemory {
                 if !ov.settings.is_empty() || !ov.colors.is_empty() || !ov.curves.is_empty() || ov.tip.is_some() || ov.second_tip.is_some() || ov.texture.is_some() || ov.brush_type.is_some() || ov.panel.is_some() { out.overrides.push(ov); }
             }
             out.pins = self.pins.iter().filter_map(|&id| self.portable_brush_ref(id).ok()).collect();
-            out.hidden_sets = self.hidden_sets.iter().filter_map(|&s| self.portable_set_ref(s).ok()).collect();
-            out.hidden_brushes = self.hidden_brushes.iter().filter_map(|&id| self.portable_brush_ref(id).ok()).collect();
-            out.tiles = workspaces.iter().filter(|w| !w.workspace_id.trim().is_empty()).cloned().collect();
             return Ok(out);
         }
         let (groups, pack_name, include_sets, require_uid) = match target {
-            BrushExportTarget::Brush { id } => { if !self.exists(*id) { return Err("Unknown brush".into()); } (vec![(None, vec![*id])], Some(self.label(*id, l).ok_or("Unknown brush")?.to_string()), false, false) }
-            BrushExportTarget::Brushes { ids, name } => {
-                let (mut seen, mut by_set) = (HashSet::new(), BTreeMap::<SetKey, Vec<u32>>::new());
-                for &id in ids { if self.exists(id) && seen.insert(id) { by_set.entry(resolved.set_of(id).ok_or("Unknown brush")?).or_default().push(id); } }
-                if by_set.is_empty() { return Err("Choose at least one brush to export".into()); }
-                let multi = by_set.len() > 1;
-                (by_set.into_iter().map(|(k, v)| (multi.then_some(k), v)).collect(), (!name.trim().is_empty()).then(|| name.trim().to_string()), multi, false)
+            BrushExportTarget::Brush { id } => {
+                if !self.exists(*id) { return Err("Unknown brush".into()); }
+                (vec![(None, vec![*id])], Some(self.label(*id, l).ok_or("Unknown brush")?.to_string()), false, false)
             }
             BrushExportTarget::Set { set } => {
-                let _ = resolved.tool_of_set(*set).ok_or("Unknown brush set")?;
+                if !resolved.has_set(*set) { return Err("Unknown brush set".into()); }
                 (vec![(Some(*set), resolved.brushes_of(*set).to_vec())], Some(resolved.set_label(self, *set, l).to_string()), true, require_set_uid)
             }
             BrushExportTarget::LibraryBackup => unreachable!(),
@@ -607,7 +597,7 @@ impl ToolMemory {
         let mut out = BrushArchiveManifest { name: pack_name, ..BrushArchiveManifest::empty(BrushArchiveKind::Pack) };
         for (set_key, ids) in groups {
             let sr = if let Some(sk) = set_key.filter(|_| include_sets) {
-                let tool = resolved.tool_of_set(sk).ok_or("Unknown brush set")?;
+                let tool = resolved.primary_tool_of_set(sk).ok_or("Unknown brush set")?;
                 let uid = match sk {
                     SetKey::Own(sid) if require_uid => self.own_set_uid(sid).ok_or("Own brush set has no portable UID")?,
                     SetKey::Own(sid) => self.own_set_uid(sid).unwrap_or_else(PortableId::random),
@@ -625,22 +615,18 @@ impl ToolMemory {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum ImportFileDestination { KeepPackSets, NewSet { tool: Tool, name: String }, ExistingSet { set: SetKey } }
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ImportFileChoice { pub file_index: usize, pub selected_brushes: Vec<PortableId>, pub destination: ImportFileDestination }
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ImportPackFilePlan {
-    pub source_name: String, pub manifest: BrushArchiveManifest, pub selected_brushes: Vec<PortableId>, pub destination: ImportFileDestination,
+    pub source_name: String,
+    pub manifest: BrushArchiveManifest,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<BrushImportNote>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ImportBrushEntry {
-    pub uid: PortableId, pub swatch_id: u32, pub name: String, pub kind: BrushKind, pub icon: &'static str,
-    pub pack_set: Option<PortableSetRef>, pub selected: bool, pub assets: Vec<(BrushAssetKind, String, u64)>,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportPackSkipped {
+    pub source_name: String,
+    pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -761,24 +747,6 @@ impl BrushImportRefusal {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ImportFileSummary {
-    pub file_index: usize, pub source_name: String, pub pack_name: Option<String>, pub unreadable_reason: Option<BrushImportRefusal>,
-    pub sets: Vec<PackSet>, pub brushes: Vec<ImportBrushEntry>, pub notes: Vec<BrushImportNote>,
-    pub destination: ImportFileDestination, pub dropped_refusal: Option<(String, String)>,
-}
-
-impl ImportFileSummary {
-    pub fn unreadable(source_name: String, reason: BrushImportRefusal) -> Self {
-        Self {
-            file_index: usize::MAX, source_name, pack_name: None, unreadable_reason: Some(reason),
-            sets: Vec::new(), brushes: Vec::new(), notes: Vec::new(),
-            destination: ImportFileDestination::KeepPackSets, dropped_refusal: None,
-        }
-    }
-    pub fn with_notes(mut self, notes: Vec<BrushImportNote>) -> Self { self.notes = notes; self }
-}
-
 pub fn abr_export_loss_notes(manifest: &BrushArchiveManifest, l: &Localizer) -> Vec<String> {
     let mut notes = Vec::new();
     let mut add = |id: MessageId| {
@@ -803,24 +771,6 @@ pub fn abr_export_loss_notes(manifest: &BrushArchiveManifest, l: &Localizer) -> 
     notes
 }
 
-pub fn selected_import_assets(files: &[ImportFileSummary]) -> (usize, u64) {
-    let mut unique = BTreeMap::new();
-    for file in files.iter().filter(|f| f.unreadable_reason.is_none()) {
-        for brush in file.brushes.iter().filter(|b| b.selected) {
-            for (kind, id, bytes) in &brush.assets { unique.entry((*kind, id.as_str())).or_insert(*bytes); }
-        }
-    }
-    (unique.len(), unique.values().sum())
-}
-
-pub type StagedPreviewAsset = (BrushAssetKind, String, u32, u32, Arc<[u8]>);
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct StagedBrushImport {
-    pub token: u64, pub files: Vec<ImportFileSummary>, pub capacity: BrushAssetCapacity, pub mixed_other_files: bool,
-    pub preview_brushes: Vec<(u32, PackBrush)>, pub preview_assets: Vec<StagedPreviewAsset>,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StagedBrushBackup {
     pub token: u64, pub source_name: String, pub asset_count: usize, pub asset_bytes: u64,
@@ -830,61 +780,15 @@ pub struct StagedBrushBackup {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum BrushLibraryHostRequest {
-    PickImport { destination: Option<SetKey> },
-    CommitImport { token: u64, files: Vec<ImportFileChoice> },
+    PickImport,
     CommitRestoreBackup { token: u64, mode: RestoreBackupMode },
     Export { target: BrushExportTarget },
     ExportAbr { target: BrushExportTarget },
 }
 
-pub fn default_tool_for_kind(kind: BrushKind) -> Tool {
-    match kind { BrushKind::Draw => Tool::Brush, BrushKind::Erase => Tool::Eraser, BrushKind::Blend => Tool::Blend, BrushKind::Liquify => Tool::Liquify, BrushKind::Retouch => Tool::Clone }
-}
-
 pub fn file_stem_set_name(source_name: &str, fallback: &str) -> String {
     std::path::Path::new(source_name).file_stem().and_then(|s| s.to_str()).map(str::trim)
         .filter(|s| !s.is_empty()).unwrap_or(fallback).chars().take(SET_NAME_LIMIT).collect()
-}
-
-pub fn default_import_destination(pack_name: Option<&str>, source_name: &str, sets: &[PackSet], brushes: &[ImportBrushEntry], l: &Localizer) -> ImportFileDestination {
-    let kinds: BTreeSet<BrushKind> = brushes.iter().map(|b| b.kind).collect();
-    if sets.len() > 1 || kinds.len() > 1 { return ImportFileDestination::KeepPackSets; }
-    let name = pack_name.map(str::trim).filter(|s| !s.is_empty()).map(|s| s.chars().take(SET_NAME_LIMIT).collect())
-        .unwrap_or_else(|| file_stem_set_name(source_name, &l.text(MessageId::BRUSH_LIBRARY_NEW_SET)));
-    let tool = sets.first().map(|s| library_tool(s.tool)).or_else(|| kinds.iter().next().copied().map(default_tool_for_kind)).unwrap_or(Tool::Brush);
-    ImportFileDestination::NewSet { tool, name }
-}
-
-pub fn build_import_file_summary(
-    (token, next_swatch): (u64, &mut usize), file_index: usize, source_name: String, manifest: &BrushArchiveManifest,
-    dropped_set: Option<SetKey>, (tools, resolved, l): (&ToolMemory, &ResolvedLibrary, &Localizer),
-) -> (ImportFileSummary, Vec<(u32, PackBrush)>) {
-    let asset_bytes: HashMap<_, _> = manifest.assets.iter().map(|a| ((a.kind, a.id.as_str()), a.bytes)).collect();
-    let mut previews = Vec::with_capacity(manifest.brushes.len());
-    let brushes: Vec<ImportBrushEntry> = manifest.brushes.iter().filter_map(|b| {
-        let (kind, base) = (b.kind().ok()?, b.base_preset().ok()? as u32);
-        let swatch_id = import_swatch_id(token, *next_swatch);
-        *next_swatch += 1;
-        previews.push((swatch_id, b.clone()));
-        let assets = b.required_assets().into_iter().map(|(k, id)| {
-            let bytes = asset_bytes.get(&(k, id.as_str())).copied().unwrap_or(0);
-            (k, id, bytes)
-        }).collect();
-        Some(ImportBrushEntry { uid: b.uid, swatch_id, name: b.name.clone(), kind, icon: tools::group(base).icon(), pack_set: b.set, selected: true, assets })
-    }).collect();
-    let fallback = default_import_destination(manifest.name.as_deref(), &source_name, &manifest.sets, &brushes, l);
-    let (destination, dropped_refusal) = if let Some(target) = dropped_set && let Some(tool) = resolved.tool_of_set(target) {
-        if brushes.iter().any(|b| b.kind == BrushKind::of_tool(tool)) {
-            (ImportFileDestination::ExistingSet { set: target }, None)
-        } else {
-            let reason = crate::brush_library::kind_mismatch_reason(&brushes.iter().map(|b| b.kind).collect::<Vec<_>>(), tool, l)
-                .unwrap_or_else(|| l.text(MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE).to_string());
-            (fallback, Some((resolved.set_label(tools, target, l).to_string(), reason)))
-        }
-    } else { (fallback, None) };
-    (ImportFileSummary {
-        file_index, source_name, pack_name: manifest.name.clone(), unreadable_reason: None, sets: manifest.sets.clone(), brushes, notes: Vec::new(), destination, dropped_refusal,
-    }, previews)
 }
 
 pub fn check_local_uid_ambiguity(
@@ -926,16 +830,12 @@ fn unique_name_in_taken(base: &str, taken: &HashSet<String>) -> String {
 fn allocate_unique_own_set(tools: &mut ToolMemory, tool: Tool, desired: &str, origin: Option<ToolGroup>, uid: PortableId, l: &Localizer) -> Result<SetKey, String> {
     let tool = library_tool(tool);
     let resolved = ResolvedLibrary::of(tools);
-    let taken: HashSet<String> = resolved.sets_of(tool).iter().map(|&s| resolved.set_label(tools, s, l).trim().to_lowercase()).collect();
+    let taken: HashSet<String> = resolved.all_sets().iter().map(|&s| resolved.set_label(tools, s, l).trim().to_lowercase()).collect();
     let id = tools.alloc_set_id()?;
     let key = SetKey::Own(id);
     tools.sets.insert(id, OwnSet { id, tool, name: unique_name_in_taken(desired, &taken), origin, uid: Some(uid), generation: 1 });
-    if let Some(family) = BrushSetFamily::of_tool(tool) {
-        if let Some(order) = tools.family_layouts.get_mut(&family) { order.push(key); }
-    } else {
-        let mut layout = resolved.sets_of(tool).to_vec();
-        layout.push(key);
-        tools.layouts.insert(tool, layout);
+    if !tools.set_order.is_empty() {
+        tools.set_order.push(key);
     }
     tools.members.insert(key, Vec::new());
     Ok(key)
@@ -954,51 +854,48 @@ pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFileP
     if plans.is_empty() { return Err("Choose at least one brush to import".into()); }
     validate_manifests_for_commit(tools, plans.iter().map(|p| &p.manifest), BrushArchiveKind::Pack, "Choose a brush pack file to import", l)?;
     let (mut created_sets, mut created_brushes, mut target_sets) = (Vec::new(), Vec::new(), Vec::new());
+    let default_set_name = l.text(MessageId::BRUSH_LIBRARY_NEW_SET);
     for plan in plans {
-        let selected: HashSet<PortableId> = plan.selected_brushes.iter().copied().collect();
-        if selected.is_empty() { continue; }
         let pack_sets: HashMap<_, _> = plan.manifest.sets.iter().map(|s| (s.uid, s)).collect();
         let by_uid: HashMap<_, _> = plan.manifest.brushes.iter().map(|b| (b.uid, b)).collect();
         let (mut ordered, mut seen) = (Vec::new(), HashSet::new());
         for uid in plan.manifest.members.values().flatten().filter_map(|r| match *r { PortableBrushRef::Own(u) => Some(u), _ => None })
             .chain(plan.manifest.brushes.iter().map(|b| b.uid))
         {
-            if selected.contains(&uid) && seen.insert(uid) { ordered.push(uid); }
+            if by_uid.contains_key(&uid) && seen.insert(uid) { ordered.push(uid); }
         }
-        let existing_target = match &plan.destination {
-            ImportFileDestination::ExistingSet { set } => Some((*set, BrushKind::of_tool(ResolvedLibrary::of(tools).tool_of_set(*set).ok_or("Unknown brush set")?))),
-            _ => None,
-        };
-        let (mut pack_set_map, mut kind_set_map, mut primary_new) = (BTreeMap::new(), BTreeMap::new(), None);
+        if ordered.is_empty() { continue; }
+        let keep_pack_sets = plan.manifest.sets.len() > 1;
+        let file_name = plan.manifest.sets.first().map(|s| s.name.trim()).filter(|s| !s.is_empty()).map(str::to_owned)
+            .or_else(|| plan.manifest.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+            .unwrap_or_else(|| file_stem_set_name(&plan.source_name, &default_set_name));
+        let file_tool = plan.manifest.sets.first().map(|s| library_tool(s.tool)).unwrap_or(Tool::Brush);
+        let file_origin = plan.manifest.sets.first().and_then(|s| s.origin);
+        let mut pack_set_map = BTreeMap::new();
+        let mut file_set = None;
         for uid in ordered {
             let Some(&pb) = by_uid.get(&uid) else { continue };
-            let kind = pb.kind()?;
-            let dest_set = match &plan.destination {
-                ImportFileDestination::ExistingSet { .. } if existing_target.is_some_and(|(_, k)| k == kind) => existing_target.unwrap().0,
-                ImportFileDestination::NewSet { tool, name } if BrushKind::of_tool(library_tool(*tool)) == kind => {
-                    if let Some(set) = primary_new { set } else {
-                        let set = allocate_unique_own_set(tools, *tool, name, None, PortableId::random(), l)?;
-                        created_sets.push(set); primary_new = Some(set); set
-                    }
+            let dest_set = if keep_pack_sets && let Some(sr) = pb.set {
+                if let Some(&set) = pack_set_map.get(&sr) { set } else {
+                    let (tool, name, origin) = match sr {
+                        PortableSetRef::Own(su) => pack_sets.get(&su).map_or_else(
+                            || (Tool::Brush, file_stem_set_name(&plan.source_name, &default_set_name), None),
+                            |ps| (library_tool(ps.tool), ps.name.clone(), ps.origin),
+                        ),
+                        PortableSetRef::Builtin(g) => (library_tool(g.tool()), g.localized_label(l).to_string(), Some(g)),
+                    };
+                    let set = allocate_unique_own_set(tools, tool, &name, origin, PortableId::random(), l)?;
+                    pack_set_map.insert(sr, set);
+                    created_sets.push(set);
+                    set
                 }
-                _ => if let Some(sr) = pb.set {
-                    if let Some(&set) = pack_set_map.get(&sr) { set } else {
-                        let (tool, name, origin) = match sr {
-                            PortableSetRef::Own(su) => pack_sets.get(&su).map_or_else(
-                                || (default_tool_for_kind(kind), file_stem_set_name(&plan.source_name, &l.text(MessageId::BRUSH_LIBRARY_NEW_SET)), None),
-                                |ps| (library_tool(ps.tool), ps.name.clone(), ps.origin),
-                            ),
-                            PortableSetRef::Builtin(g) => (library_tool(g.tool()), g.localized_label(l).to_string(), Some(g)),
-                        };
-                        let set = allocate_unique_own_set(tools, tool, &name, origin, PortableId::random(), l)?;
-                        pack_set_map.insert(sr, set); created_sets.push(set); set
-                    }
-                } else if let Some(&set) = kind_set_map.get(&kind) { set } else {
-                    let name = plan.manifest.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-                        .unwrap_or_else(|| file_stem_set_name(&plan.source_name, &l.text(MessageId::BRUSH_LIBRARY_NEW_SET)));
-                    let set = allocate_unique_own_set(tools, default_tool_for_kind(kind), &name, None, PortableId::random(), l)?;
-                    kind_set_map.insert(kind, set); created_sets.push(set); set
-                },
+            } else if let Some(set) = file_set {
+                set
+            } else {
+                let set = allocate_unique_own_set(tools, file_tool, &file_name, file_origin, PortableId::random(), l)?;
+                file_set = Some(set);
+                created_sets.push(set);
+                set
             };
             let mut meta = pb.meta.clone().unwrap_or_default();
             meta.original_name.get_or_insert_with(|| pb.name.clone());
@@ -1019,11 +916,11 @@ pub(crate) fn apply_import_pack(tools: &mut ToolMemory, plans: &[ImportPackFileP
     Ok(ImportPackResult { created_sets, created_brushes, target_sets })
 }
 
-pub(crate) struct RestoreBackupResult { pub changed: bool, pub touched_pins: Vec<u32>, pub resolved_tiles: Vec<(String, Vec<SetKey>)> }
+pub(crate) struct RestoreBackupResult { pub changed: bool, pub touched_pins: Vec<u32> }
 
 pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchiveManifest, mode: RestoreBackupMode, l: &Localizer) -> Result<RestoreBackupResult, String> {
-    let uid_index = validate_manifests_for_commit(tools, [manifest], BrushArchiveKind::Backup, "Choose a brush library backup file to restore", l)?;
-    let (before_tools, before_resolved, before_pins) = (tools.clone(), ResolvedLibrary::of(tools), tools.pins.clone());
+    let uid_index = validate_manifests_for_commit(tools, [manifest], BrushArchiveKind::Backup, "Choose a brush backup file to restore", l)?;
+    let (before_tools, before_pins) = (tools.clone(), tools.pins.clone());
     let mut set_map: BTreeMap<_, _> = ToolGroup::ALL.into_iter().map(|g| (PortableSetRef::Builtin(g), SetKey::Builtin(g))).collect();
     let mut matched_sets = BTreeSet::new();
     for ps in &manifest.sets {
@@ -1056,14 +953,13 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchi
         matched_brushes.insert(id); brush_map.insert(PortableBrushRef::Own(pb.uid), id);
     }
     let replace = mode == RestoreBackupMode::Replace;
-    let unmatched_own: Vec<(Tool, u32)> = if replace {
+    let unmatched_own: Vec<u32> = if replace {
         for sid in tools.sets.keys().copied().filter(|id| !matched_sets.contains(id)).collect::<Vec<_>>() {
             if let Some(r) = tools.sets.remove(&sid) { tools.record_set_tombstone(sid, r.uid); }
         }
         tools.overrides.clear(); tools.colors.clear(); tools.curves.clear(); tools.tips.clear(); tools.second_tips.clear();
-        tools.textures.clear(); tools.brush_types.clear(); tools.panel.clear(); tools.layouts.clear(); tools.family_layouts.clear(); tools.members.clear();
-        tools.brushes.keys().copied().filter(|id| !matched_brushes.contains(id))
-            .map(|id| (library_tool(before_resolved.resolved_tool_of(id).or_else(|| tools.tool_of(id)).unwrap_or(Tool::Brush)), id)).collect()
+        tools.textures.clear(); tools.brush_types.clear(); tools.panel.clear(); tools.set_order.clear(); tools.members.clear();
+        tools.brushes.keys().copied().filter(|id| !matched_brushes.contains(id)).collect()
     } else { Vec::new() };
     for ov in &manifest.overrides {
         let Some(&id) = brush_map.get(&ov.target) else { continue };
@@ -1077,29 +973,45 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchi
         set_or_remove(&mut tools.panel, id, ov.panel.clone());
     }
     let current_res = ResolvedLibrary::of(tools);
-    for (&tool, backup_sets) in &manifest.layouts {
-        let tool = library_tool(tool);
-        let mut next: Vec<SetKey> = backup_sets.iter().filter_map(|r| set_map.get(r).copied()).collect();
-        if !replace {
-            for &ex in current_res.sets_of(tool) { if !next.contains(&ex) { next.push(ex); } }
-            let defaults: Vec<SetKey> = ToolGroup::ALL.into_iter().filter(|g| library_tool(g.tool()) == tool).map(SetKey::Builtin).collect();
-            if next == defaults { tools.layouts.remove(&tool); continue; }
+    if !manifest.set_order.is_empty() {
+        let backup_order: Vec<SetKey> = manifest.set_order.iter().filter_map(|r| set_map.get(r).copied()).collect();
+        let defaults = default_set_order(tools);
+        let mut seen = BTreeSet::new();
+        let mut seeded = Vec::with_capacity(defaults.len());
+        for sk in backup_order {
+            if seen.insert(sk) { seeded.push(sk); }
         }
-        tools.layouts.insert(tool, next);
-    }
-    if manifest.family_layouts.is_empty() && !manifest.layouts.is_empty() {
-        for family in BrushSetFamily::ALL {
-            if family.tools().iter().any(|t| manifest.layouts.contains_key(t)) {
-                tools.family_layouts.remove(&family);
+        if !replace {
+            for &sk in current_res.all_sets() {
+                if seen.insert(sk) { seeded.push(sk); }
             }
         }
-    }
-    for (&family, backup_sets) in &manifest.family_layouts {
-        let mut next: Vec<SetKey> = backup_sets.iter().filter_map(|r| set_map.get(r).copied()).collect();
-        if !replace {
-            for &ex in current_res.sets_of_family(family) { if !next.contains(&ex) { next.push(ex); } }
+        for sk in defaults {
+            if seen.insert(sk) { seeded.push(sk); }
         }
-        tools.write_family_layout(family, next);
+        tools.write_set_order(seeded);
+    } else if !manifest.family_layouts.is_empty() || !manifest.layouts.is_empty() {
+        let family_layouts: BTreeMap<BrushSetFamily, Vec<SetKey>> = manifest.family_layouts.iter()
+            .map(|(&f, list)| (f, list.iter().filter_map(|r| set_map.get(r).copied()).collect())).collect();
+        let layouts: BTreeMap<Tool, Vec<SetKey>> = manifest.layouts.iter()
+            .map(|(&t, list)| (library_tool(t), list.iter().filter_map(|r| set_map.get(r).copied()).collect())).collect();
+        let mut seeded = seed_set_order_from_legacy(tools, &family_layouts, &layouts);
+        if !replace {
+            let mut merged = Vec::with_capacity(seeded.len());
+            let mut seen = BTreeSet::new();
+            let backup_listed: BTreeSet<SetKey> = family_layouts.values().flatten().chain(layouts.values().flatten()).copied().collect();
+            for &sk in &seeded {
+                if backup_listed.contains(&sk) && seen.insert(sk) { merged.push(sk); }
+            }
+            for &sk in current_res.all_sets() {
+                if seen.insert(sk) { merged.push(sk); }
+            }
+            for sk in seeded {
+                if seen.insert(sk) { merged.push(sk); }
+            }
+            seeded = merged;
+        }
+        tools.write_set_order(seeded);
     }
     let (mut placed, mut target_member_sets) = (BTreeSet::new(), BTreeSet::new());
     for (&sr, backup_brushes) in &manifest.members {
@@ -1122,23 +1034,15 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchi
             if !list.contains(&id) { list.push(id); }
         }
     }
-    let backup_hidden_sets: BTreeSet<SetKey> = manifest.hidden_sets.iter().filter_map(|r| set_map.get(r).copied()).collect();
-    let backup_hidden_brushes: BTreeSet<u32> = manifest.hidden_brushes.iter().filter_map(|r| brush_map.get(r).copied()).collect();
     let backup_pins: Vec<u32> = manifest.pins.iter().filter_map(|r| brush_map.get(r).copied()).collect();
     if replace {
-        (tools.hidden_sets, tools.hidden_brushes, tools.pins) = (backup_hidden_sets, backup_hidden_brushes, backup_pins);
+        tools.pins = backup_pins;
         if !unmatched_own.is_empty() {
             let title = l.text(MessageId::BRUSH_LIBRARY_KEPT_SET);
-            let mut by_tool: BTreeMap<Tool, Vec<u32>> = BTreeMap::new();
-            for (t, id) in unmatched_own { by_tool.entry(t).or_default().push(id); }
-            for (t, ids) in by_tool {
-                let kept = allocate_unique_own_set(tools, t, &title, None, PortableId::random(), l)?;
-                tools.members.insert(kept, ids);
-            }
+            let kept = allocate_unique_own_set(tools, Tool::Brush, &title, None, PortableId::random(), l)?;
+            tools.members.insert(kept, unmatched_own);
         }
     } else {
-        for &sk in set_map.values() { if backup_hidden_sets.contains(&sk) { tools.hidden_sets.insert(sk); } else { tools.hidden_sets.remove(&sk); } }
-        for &bid in brush_map.values() { if backup_hidden_brushes.contains(&bid) { tools.hidden_brushes.insert(bid); } else { tools.hidden_brushes.remove(&bid); } }
         let mut pins = backup_pins;
         for &id in &tools.pins { if !pins.contains(&id) && !matched_brushes.contains(&id) { pins.push(id); } }
         tools.pins = pins;
@@ -1148,8 +1052,7 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchi
     let changed = *tools != before_tools;
     let mut touched_pins = before_pins;
     for &id in &tools.pins { if !touched_pins.contains(&id) { touched_pins.push(id); } }
-    let resolved_tiles = manifest.tiles.iter().map(|w| (w.workspace_id.clone(), w.sets.iter().filter_map(|r| set_map.get(r).copied()).collect())).collect();
-    Ok(RestoreBackupResult { changed, touched_pins, resolved_tiles })
+    Ok(RestoreBackupResult { changed, touched_pins })
 }
 
 fn set_or_remove<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, val: Option<V>) {
@@ -1158,14 +1061,12 @@ fn set_or_remove<K: Ord, V>(map: &mut BTreeMap<K, V>, key: K, val: Option<V>) {
 
 fn deduplicate_names(tools: &mut ToolMemory, l: &Localizer) {
     let resolved = ResolvedLibrary::of(tools);
-    for tool in LIBRARY_TOOLS {
-        let mut taken: HashSet<String> = resolved.sets_of(tool).iter().filter_map(|s| match s { SetKey::Builtin(g) => Some(g.localized_label(l).trim().to_lowercase()), _ => None }).collect();
-        for &set in resolved.sets_of(tool) {
-            if let SetKey::Own(id) = set && let Some(own) = tools.sets.get_mut(&id) {
-                let next = unique_name_in_taken(&own.name, &taken);
-                if next != own.name { (own.name, own.generation) = (next.clone(), own.generation.wrapping_add(1)); }
-                taken.insert(next.trim().to_lowercase());
-            }
+    let mut taken: HashSet<String> = resolved.all_sets().iter().filter_map(|s| match s { SetKey::Builtin(g) => Some(g.localized_label(l).trim().to_lowercase()), _ => None }).collect();
+    for &set in resolved.all_sets() {
+        if let SetKey::Own(id) = set && let Some(own) = tools.sets.get_mut(&id) {
+            let next = unique_name_in_taken(&own.name, &taken);
+            if next != own.name { (own.name, own.generation) = (next.clone(), own.generation.wrapping_add(1)); }
+            taken.insert(next.trim().to_lowercase());
         }
     }
     for list in ResolvedLibrary::of(tools).set_brushes.values() {
@@ -1178,20 +1079,4 @@ fn deduplicate_names(tools: &mut ToolMemory, l: &Localizer) {
             }
         }
     }
-}
-
-pub fn compute_restore_tiles_diff(
-    layout: &crate::DockLayout, resolved: &ResolvedLibrary, workspace_id: Option<&str>, mode: RestoreBackupMode, backup_tiles: &[(String, Vec<SetKey>)],
-) -> (Vec<TileDiffEntry>, bool) {
-    let current: Vec<SetKey> = layout.panels.iter().flat_map(|p| p.tiles()).filter(|t| t.library_added)
-        .filter_map(|t| match t.control { crate::ToolbarControl::BrushSet { set } => Some(set), _ => None }).collect();
-    let backup: Vec<SetKey> = workspace_id.and_then(|wid| backup_tiles.iter().find(|(id, _)| id == wid)).map(|(_, sets)| sets.clone()).unwrap_or_default();
-    let skipped = backup_tiles.iter().any(|(id, sets)| !sets.is_empty() && Some(id.as_str()) != workspace_id);
-    let (mut entries, mut seen) = (Vec::new(), BTreeSet::new());
-    for &set in &backup { if resolved.tool_of_set(set).is_some() && !current.contains(&set) && seen.insert(set) { entries.push(TileDiffEntry { set, kind: TileDiffKind::Add, checked: true }); } }
-    if mode == RestoreBackupMode::Replace {
-        seen.clear();
-        for &set in &current { if !backup.contains(&set) && seen.insert(set) { entries.push(TileDiffEntry { set, kind: TileDiffKind::Remove, checked: true }); } }
-    }
-    (entries, skipped)
 }

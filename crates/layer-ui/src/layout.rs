@@ -1322,7 +1322,7 @@ impl<'a> LayoutResolveInput<'a> {
     pub fn resolve(&self,viewport:[f32;2])->ResolvedLayout {
         if let Some(phone) = self.phone_presentation(viewport) {
             return ResolvedLayout { viewport, work_area: phone.work_area,
-                notice: NoticePlacement::within(phone.work_area), phone: Some(phone),
+                phone: Some(phone),
                 vector_surfaces: Vec::new(), measurement_requests: Vec::new(), tab_bar_height: TAB_BAR_HEIGHT,
                 status: Bounds::default(), groups: Vec::new(), collapsed: Vec::new(), dividers: Vec::new() };
         }
@@ -1693,7 +1693,6 @@ pub struct ResolvedLayout {
     pub work_area: Bounds,
     /// HUD strip inside the free area, above any bottom dock.
     pub status: Bounds,
-    pub notice: NoticePlacement,
     pub groups: Vec<GroupPlacement>,
     pub collapsed: Vec<CollapsedColumnPlacement>,
     pub dividers: Vec<Divider>,
@@ -2758,22 +2757,6 @@ impl DockLayout {
         splice_toolbar(self.panel_mut(panel)?.tiles_mut()?, &mut next_id, edit, true, None)?;
         self.next_tile_id = next_id;
         Ok(())
-    }
-
-    pub fn insert_library_tool(
-        &mut self,
-        panel: Panel,
-        control: ToolbarControl,
-    ) -> Result<u32, String> {
-        control.validate()?;
-        let id = self.next_tile_id;
-        let next_id = id.checked_add(1).ok_or("Toolbar tile ID space exhausted")?;
-        let mut tile = ToolbarTile::new(id, control);
-        tile.library_added = true;
-        let mut scratch = next_id;
-        splice_toolbar(self.panel_mut(panel)?.tiles_mut()?, &mut scratch, ToolbarSplice::Place(None, tile), true, None)?;
-        self.next_tile_id = next_id;
-        Ok(id)
     }
 
     pub fn remove_tool(&mut self, panel: Panel, tile: u32) -> Result<(), String> {
@@ -4057,7 +4040,6 @@ impl DockLayout {
             tab_bar_height: TAB_BAR_HEIGHT,
             work_area: remaining,
             status: Bounds::default(),
-            notice: NoticePlacement::default(),
             groups: Vec::new(),
             collapsed: Vec::new(),
             dividers: Vec::new(),
@@ -4215,7 +4197,6 @@ impl DockLayout {
         if !native_header {
             result.work_area.height -= hud_height;
         }
-        result.notice = NoticePlacement::resolve(viewport, result.work_area, result.status);
         for group in &mut result.groups {
             offset(&mut group.bounds);
         }

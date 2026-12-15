@@ -16049,13 +16049,12 @@ mod tests {
             position_logical: [400.0, 400.0],
         });
         assert!(settle_until(&mut owner, |o| {
+            let tools = &o.session().editing_state().tools;
+            let resolved = layer_ui::ResolvedLibrary::of(tools);
             o.runtime().gallery.state.import_progress.is_none()
                 && o.session().last_notice_id() > notice_before
-                && matches!(
-                    o.session().state().brush_settings.as_ref().and_then(|s| s.library.as_ref()?.sheet.as_ref()),
-                    Some(layer_ui::BrushLibrarySheetView::Import { .. })
-                )
-        }), "a multi-page SQLite Brush.clip dropped on Drawings must reach Brushes");
+                && resolved.all_sets().iter().any(|&s| s.is_own() && resolved.set_label(tools, s, o.session().localization()).as_ref() == "MultiPageBrush")
+        }), "a multi-page SQLite MultiPageBrush.clip dropped on Drawings must reach Brushes");
         assert_eq!(brush_m.prefix_reads.load(Ordering::Relaxed), 1);
         assert_eq!(brush_m.opens.load(Ordering::Relaxed), 1, "only the brush import reads the brush");
         assert_eq!(notes_m.prefix_reads.load(Ordering::Relaxed), 1, "Drawings must reuse the drop classification");

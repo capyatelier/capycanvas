@@ -902,13 +902,8 @@ impl WorkspaceHost {
     pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) -> bool {
         let snapshot = self.state.snapshot.as_deref();
         let library = &self.state.brush_settings.library;
-        let import_open = snapshot.is_some_and(|s| matches!(
-            s.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()),
-            Some(layer_ui::BrushLibrarySheetView::Import { .. })
-        ));
         self.state.panels.set_brush_swatch(id, rev, tex, width, height, |brush| {
             library.is_swatch_visible(brush)
-                || (import_open && brush >= layer_ui::IMPORT_SWATCH_FIRST)
                 || snapshot.is_some_and(|snap| snap.bubbles.iter().flat_map(|b| b.view.brush_previews()).any(|id| id == brush))
         })
     }
@@ -1934,7 +1929,10 @@ impl WorkspaceHost {
     }
 
     fn chrome_contact(&self, layout: &LayoutTree, position: [f32; 2], viewport: [f32; 2]) -> Option<SessionCommand> {
-        layout.hits.routed_hit_scrolled(position, &self.scroll_offsets)?;
+        let (hit, _) = layout.hits.routed_hit_scrolled(position, &self.scroll_offsets)?;
+        if layout.parts.with_overlay(hit.target, |part| matches!(part, crate::overlays::OverlayPart::NoticeAction { .. })) == Some(true) {
+            return None;
+        }
         let contact_tab = layout.hits.hit_path(position, &self.scroll_offsets).find_map(|(hit, _)| match layout.parts.workspace(hit.target)? {
             crate::workspace::WorkspacePart::PanelTab { panel, .. } => Some(panel), _ => None,
         });
@@ -2080,37 +2078,22 @@ impl WorkspaceHost {
                     AppIntent::ScheduleLibrarySpringLoad(target) => {
                         self.components.schedule(
                             spring_load_timer(),
-                            target.map(|target| {
-                                let update = match target {
-                                    crate::panels::LibrarySpringTarget::ToolPicker(_) => {
-                                        ctk::Update::intent(AppIntent::FireLibrarySpringLoad(target)).with_release().with_rebuild()
-                                    }
-                                    crate::panels::LibrarySpringTarget::Set(_) => {
-                                        ctk::Update::intent(AppIntent::FireLibrarySpringLoad(target)).with_rebuild()
-                                    }
-                                };
-                                (now_ns.saturating_add(ctk::SPRING_LOAD_NS), update)
+                            target.map(|set| {
+                                (
+                                    now_ns.saturating_add(ctk::SPRING_LOAD_NS),
+                                    ctk::Update::intent(AppIntent::FireLibrarySpringLoad(set)).with_rebuild(),
+                                )
                             }),
                         );
                     }
                     AppIntent::ScheduleGalleryReflow(due) => {
                         self.components.schedule(ctk::hash_key("gallery-reflow-dwell"), Some((due, ctk::Update::consumed().with_rebuild())));
                     }
-                    AppIntent::FireLibrarySpringLoad(target) => match target {
-                        crate::panels::LibrarySpringTarget::ToolPicker(anchor) => {
-                            if let Some((source, opener)) = crate::brush_library::fire_spring_load(&mut self.state) {
-                                let mut nested = WindowOutcome::default();
-                                if open_menu(&mut self.components, &mut self.state, source, anchor, now_ns, opener, &mut nested) {
-                                    self.merge_outcome(nested, now_ns, out);
-                                }
-                            }
+                    AppIntent::FireLibrarySpringLoad(set) => {
+                        if let Some(action) = crate::brush_library::fire_set_spring_load(&mut self.state, set) {
+                            out.ops.push(AppOutputOp::Action(SessionCommand::Ui(action)));
                         }
-                        crate::panels::LibrarySpringTarget::Set(set) => {
-                            if let Some(action) = crate::brush_library::fire_set_spring_load(&mut self.state, set) {
-                                out.ops.push(AppOutputOp::Action(SessionCommand::Ui(action)));
-                            }
-                        }
-                    },
+                    }
                 },
             }
         }

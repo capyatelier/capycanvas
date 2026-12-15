@@ -497,7 +497,7 @@ fn brush_settings_menu_offers_what_built_in_and_own_brushes_allow() {
     };
     assert_eq!(menu(&s), [
         vec![("Duplicate".into(), true), ("Save Changes as New Brush".into(), false)],
-        vec![("Export Brush…".into(), true), ("Export for Other Apps".into(), true), ("About…".into(), true)],
+        vec![("Export Brush…".into(), true), ("Export for Other Apps".into(), true)],
         vec![("Reset All Changes".into(), false)],
     ]);
     s.dispatch(UiAction::BrushSettings { action: A::Duplicate }).unwrap();
@@ -505,7 +505,7 @@ fn brush_settings_menu_offers_what_built_in_and_own_brushes_allow() {
     assert_eq!(menu(&s), [
         vec![("Duplicate".into(), true), ("Save Changes as New Brush".into(), true)],
         vec![("Rename…".into(), true), ("Update Default".into(), true), ("Delete".into(), true)],
-        vec![("Export Brush…".into(), true), ("Export for Other Apps".into(), true), ("About…".into(), true)],
+        vec![("Export Brush…".into(), true), ("Export for Other Apps".into(), true)],
         vec![("Reset All Changes".into(), true)],
     ]);
 }
@@ -2932,7 +2932,6 @@ fn saved_brush_size_above_slider_max_round_trips_through_workspace_and_pack() {
 
     let manifest = reopened.tools.capture_brush_pack(
         &crate::BrushExportTarget::Brush { id: reopened.state().brush.preset },
-        &[],
         &Localizer::shared(UiLanguage::English),
     ).unwrap();
     let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();

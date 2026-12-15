@@ -52,7 +52,8 @@ Temporary held tools preserve the permanent origin. Paint's manual and automatic
 selection groups stay separate, Photo keeps its Marquee and Lasso pairs, and
 Sketch's single Select group contains all eight selection tools. Choosing a
 sibling updates the retained drawer at the same origin.
-Sketch's Brush and Sculpt retain their three-column drawers. Tool Options uses
+Sketch's Brush and Sculpt open the full-height Brushes drawer, with sets beside
+the brush list and the Brush settings page on drill-in. Tool Options uses
 the same complete projection through More tool options. Horizontal dropdowns fit
 their widest item, including the icon and menu arrow; hosts measure localized
 text again when the choice items change.

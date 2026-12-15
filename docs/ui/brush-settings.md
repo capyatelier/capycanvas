@@ -24,11 +24,13 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   560 px wide with a 176 px sidebar and a 384 px settings column and no footer).
   Edits apply live. **Keep open** detaches an anchored drawer into the floating
   window on the same page without losing scroll or focus. One header spans the
-  panel: on the Library page, the family title (or tool picker when floating),
-  Undo/Redo, `+` (New Brush, New Brush from Current, New Set, Import), ⋮ and
-  Keep open (or × when floating or on phones); on the Settings page, Back (`‹`),
-  the eyebrow with change count over the brush name, Type (`brush_type`), Undo
-  and Redo, ⋮ (including Keep open when anchored), and ×.
+  panel: on the Brushes page, the Brush drawer and floating window are titled
+  "Brushes" (the Sculpt drawer keeps "Sculpt"), Undo/Redo, `+` (New Brush, New
+  Set, Import Brushes…, Back Up Brushes…), and Keep open (or × when floating or
+  on phones); on the
+  Settings page, Back (`‹`), the eyebrow with change count over the brush name,
+  Type (`brush_type`), Undo and Redo, ⋮ (including Keep open when anchored), and
+  ×.
   Every item keeps its slot: the title block and Type have fixed widths and the
   right-side groups stay pinned regardless of brush name, Type or change count.
   A 64 px preview strip spans the panel under the header on the Settings page;
@@ -38,9 +40,12 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   drawer without painting) and the Settings page uses `DrawerDismissal::Explicit`
   (painting on the canvas works while the drawer stays open and clears panel
   undo focus so Undo targets the stroke; Escape still closes the drawer even
-  after painting cleared focus). Set order across Drawing and Sculpt families is
-  stored once in `ToolMemory::family_layouts`, with per-tool views derived from
-  it and 1.0.15+ `layouts` migrated cleanly on load. When detached as a floating
+  after painting cleared focus). Set order is stored once in
+  `ToolMemory::set_order` (seeded on load from legacy `family_layouts` and
+  `layouts` without writing), and sets appear automatically wherever their
+  brushes belong: mixed sets appear under each matching family and Paint places
+  each own set under its dominant drawing tool. Choosing a brush in a mixed set
+  activates its own tool. When detached as a floating
   window, the first time it opens in a workspace, with no remembered position,
   the panel centres on the visible canvas area and clamps inside the window's
   work area (falling back to below the header in small windows). It drags by its
@@ -58,8 +63,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   Each sidebar row shows a section icon (`BrushSettingsSection::icon`) to the
   left of its label. Only sections the brush uses appear. **Main** is the
   opening section and holds Size, Strength (which do not count as brush changes),
-  every eye-marked (`ToolMemory::panel`) setting with no More fold, and a Reset
-  action. Choosing a section shows its page (`BrushSettingsView::shown`). Change
+  every eye-marked (`ToolMemory::panel`) setting with no More fold, a Reset
+  action, and quiet source metadata (`OwnBrush::meta`) when present. Choosing a
+  section shows its page (`BrushSettingsView::shown`). Change
   counts and search results are deduplicated so settings mirrored on Main are
   counted and listed once; searching for taper still finds the taper controls on
   the Smoothing page.

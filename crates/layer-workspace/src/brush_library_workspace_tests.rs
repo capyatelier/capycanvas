@@ -15,7 +15,7 @@ fn import_handle(bytes: Vec<u8>) -> ImportPayload {
 }
 use layer_ui::{
     BrushLibraryAction, BrushLibraryOp, BrushMenuAction, BrushSettingsAction, BubbleSource,
-    DeleteSetMode, Localizer, Platform, ResolvedLibrary, SetKey, Tool, ToolSlotId, ToolVariant,
+    Localizer, Platform, ResolvedLibrary, SetKey, Tool, ToolSlotId, ToolVariant,
     ToolbarControl, UiAction, UiLanguage,
 };
 use std::{
@@ -529,6 +529,7 @@ fn run_leaf_guards_and_malformed_known_fields_suite<S: RawStoreInspect>(
     initial_batch.editing_json = Some(serde_json::to_string(&initial_structural).unwrap());
     let err = pollster::block_on(empty_store.execute(StoreRequest::Commit { batch: initial_batch })).unwrap_err();
     assert_eq!(err.kind, ErrorKind::InvalidData);
+    assert!(!err.to_string().to_lowercase().contains("brush library"), "{err}");
 
     let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
     a.dispatch(UiAction::SelectBrush { id: spray });
@@ -690,54 +691,6 @@ fn run_crash_recovery_suite<S: RawStoreInspect>(store: S, platform: Platform) {
 fn crash_with_journaled_op_and_legacy_leaf_recovery_match_on_sqlite_and_browser() {
     run_crash_recovery_suite(SqliteTestStore::new("p7a-fix2-crash-sqlite"), Platform::Gtk);
     run_crash_recovery_suite(BrowserTestStore::new(), Platform::Web);
-}
-
-fn run_tile_atomic_and_delete_suite<S: RawStoreInspect>(store: S, platform: Platform) {
-    let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
-    let mut b = ControllerWindow::open(store.clone(), platform, 2_000);
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
-    let own_sets: Vec<SetKey> = ResolvedLibrary::of(&a.editing().tools)
-        .sets_of(Tool::Pen)
-        .iter()
-        .copied()
-        .filter(|s| s.is_own())
-        .collect();
-    let (set_deleted, set_kept) = (own_sets[0], own_sets[1]);
-
-    b.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::DeleteSet {
-            set: set_deleted,
-            mode: DeleteSetMode::DeleteOwnReturnBuiltins,
-            expected_generation: None,
-        },
-    });
-    let gen_before = a.host.session.workspace_layout_generation();
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: set_deleted } });
-    assert_eq!(a.host.session.workspace_layout_generation(), gen_before);
-    assert!(a.host.session.state().workspace.layout.panels.iter().flat_map(|p| p.tiles())
-        .all(|t| t.control != ToolbarControl::BrushSet { set: set_deleted }));
-    assert!(a.host.session.state().notice.as_ref().is_some_and(|n| n.text.contains("Unknown brush set")));
-
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: set_kept } });
-    assert!(a.host.session.state().workspace.layout.panels.iter().flat_map(|p| p.tiles())
-        .any(|t| t.control == ToolbarControl::BrushSet { set: set_kept } && t.library_added));
-    b.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::DeleteSet {
-            set: set_kept,
-            mode: DeleteSetMode::DeleteOwnReturnBuiltins,
-            expected_generation: None,
-        },
-    });
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RemoveSetTile { set: set_kept } });
-    assert!(a.host.session.state().workspace.layout.panels.iter().flat_map(|p| p.tiles())
-        .all(|t| t.control != ToolbarControl::BrushSet { set: set_kept }));
-}
-
-#[test]
-fn tile_add_with_deleted_set_atomic_refusal_and_removal_match_on_sqlite_and_browser() {
-    run_tile_atomic_and_delete_suite(SqliteTestStore::new("p7a-fix2-tile-sqlite"), Platform::Gtk);
-    run_tile_atomic_and_delete_suite(BrowserTestStore::new(), Platform::Web);
 }
 
 #[test]
@@ -972,7 +925,6 @@ struct FaultState {
     tools_calls: usize,
     apply_op_gate: Option<async_channel::Receiver<()>>,
     tools_gate: Option<async_channel::Receiver<()>>,
-    override_tile_layout_gen: Option<u64>,
     captured_imports: Vec<(usize, usize, Option<String>)>,
     reject_imports: bool,
 }
@@ -1031,14 +983,7 @@ impl WorkspaceStore for FaultyStore {
             }
             _ => {}
         }
-        let mut response = self.inner.execute(request).await?;
-        if let StoreResponse::OpApplied(op) = &mut response
-            && let StructuralOpResult::TileUpdated { generations, .. } = &mut **op
-            && let Some(stale) = self.faults.borrow_mut().override_tile_layout_gen.take()
-        {
-            generations.layout = stale;
-        }
-        Ok(response)
+        self.inner.execute(request).await
     }
 }
 
@@ -1353,7 +1298,7 @@ fn mixed_save_repairs_deleted_selection_on_window_and_recovery_while_store_enfor
     });
     let base_raw = store.raw_editing_json().unwrap();
     for (field, mutator) in [
-        ("/tools/tools/pen", Box::new(|v: &mut serde_json::Value| { v["tools"]["tools"]["pen"] = serde_json::json!(moved_p); }) as Box<dyn Fn(&mut serde_json::Value)>),
+        ("/tools/tools/brush", Box::new(|v: &mut serde_json::Value| { v["tools"]["tools"]["brush"] = serde_json::json!(moved_p); }) as Box<dyn Fn(&mut serde_json::Value)>),
         ("/tools/groups/pen", Box::new(|v: &mut serde_json::Value| { v["tools"]["groups"]["pen"] = serde_json::json!(moved_p); })),
         ("/tools/remembered_sets/builtin:pen", Box::new(|v: &mut serde_json::Value| { v["tools"]["remembered_sets"]["builtin:pen"] = serde_json::json!(moved_p); })),
     ] {
@@ -1365,90 +1310,6 @@ fn mixed_save_repairs_deleted_selection_on_window_and_recovery_while_store_enfor
         let err = pollster::block_on(store.execute(StoreRequest::Commit { batch: bad })).unwrap_err();
         assert!(matches!(err.kind, ErrorKind::Conflict | ErrorKind::InvalidData), "{field}: {err:?}");
     }
-
-    b.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::MoveSet {
-            set: SetKey::Builtin(layer_ui::ToolGroup::Paint),
-            tool: Tool::Pen,
-        },
-    });
-    let moved_set_raw = store.raw_editing_json().unwrap();
-    for stale_variant in [
-        ToolVariant::BrushGroup { group: layer_ui::ToolGroup::Paint },
-        ToolVariant::BrushPreset { id: paintbrush },
-    ] {
-        let encoded = serde_json::to_value(stale_variant).unwrap();
-        assert!(encoded.get("type").is_some(), "{encoded}");
-        let mut val: serde_json::Value = serde_json::from_str(&moved_set_raw).unwrap();
-        val["tool_slots"]["choices"]["paint"] = encoded;
-        let mut bad = CommitBatch::prepare(Owner::fresh(), vec![]).unwrap();
-        bad.editing_json = Some(val.to_string());
-        bad.editing_fields = Some(vec!["/tool_slots/choices/paint".into()]);
-        let err = pollster::block_on(store.execute(StoreRequest::Commit { batch: bad })).unwrap_err();
-        assert!(matches!(err.kind, ErrorKind::Conflict | ErrorKind::InvalidData), "{stale_variant:?}: {err:?}");
-
-        let repaired = layer_ui::EditingState::restore(&val.to_string(), &loc);
-        assert_eq!(repaired.tool_slots.choices.get(&ToolSlotId::Paint), None, "{stale_variant:?}");
-    }
-}
-
-#[test]
-fn layout_move_during_tile_op_applies_on_accepted_head_and_stale_tile_reply_is_ignored() {
-    let store = FaultyStore::new(BrowserTestStore::new());
-    let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
-    win.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
-    let own_set = ResolvedLibrary::of(&win.editing().tools)
-        .sets_of(Tool::Pen)
-        .iter()
-        .copied()
-        .find(|s| s.is_own())
-        .unwrap();
-
-    let (tile_tx, tile_rx) = async_channel::bounded(1);
-    store.faults.borrow_mut().apply_op_gate = Some(tile_rx);
-    win.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: own_set } });
-    win.controller.tick(&mut win.host.session, win.now);
-    assert!(win.host.session.has_queued_brush_input());
-
-    let before_style = win.host.session.state().workspace.layout.panel(layer_ui::Panel::Toolbar).unwrap().tile_style;
-    let next_style = if before_style == layer_ui::TileStyle::Labeled {
-        layer_ui::TileStyle::Small
-    } else {
-        layer_ui::TileStyle::Labeled
-    };
-    win.dispatch_without_pump(UiAction::Customize {
-        action: layer_ui::CustomizationAction::SetTileStyle {
-            panel: layer_ui::Panel::Toolbar,
-            style: next_style,
-        },
-    });
-    assert_eq!(win.host.session.state().workspace.layout.panel(layer_ui::Panel::Toolbar).unwrap().tile_style, before_style);
-    tile_tx.try_send(()).unwrap();
-    win.pump();
-    win.flush_save();
-
-    let has_tile = |layout: &layer_ui::DockLayout| {
-        layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == ToolbarControl::BrushSet { set: own_set })
-    };
-    assert!(has_tile(&win.host.session.state().workspace.layout));
-    assert_eq!(win.host.session.state().workspace.layout.panel(layer_ui::Panel::Toolbar).unwrap().tile_style, next_style);
-
-    let ws_id = win.controller.manager.active_id().unwrap();
-    let StoreResponse::Entity(stored) = pollster::block_on(store.inner.execute(StoreRequest::Load { id: ws_id })).unwrap() else {
-        panic!()
-    };
-    let HeadContent::Workspace { head, .. } = stored.entity.content else { panic!() };
-    assert!(has_tile(&head.current.layout));
-    assert_eq!(head.current.layout.panel(layer_ui::Panel::Toolbar).unwrap().tile_style, next_style);
-    let head_gen_before_stale = stored.generations.layout;
-    assert!(head_gen_before_stale >= 2);
-
-    store.faults.borrow_mut().override_tile_layout_gen = Some(1);
-    let stale_result = pollster::block_on(win.controller.manager.set_library_tile(own_set, false, win.now + 500)).unwrap();
-    let StructuralOpResult::TileUpdated { head: stale_head, .. } = stale_result else { panic!() };
-    assert!(stale_head.is_none());
-    assert!(has_tile(&win.host.session.state().workspace.layout));
-    assert_eq!(win.host.session.state().workspace.layout.panel(layer_ui::Panel::Toolbar).unwrap().tile_style, next_style);
 }
 
 #[test]
@@ -1520,13 +1381,6 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
     assert!(!persisted.tools.overrides.contains_key(&copy));
     assert!(!persisted.tools.overrides.contains_key(&spray));
 
-    win.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
-    let own_set = ResolvedLibrary::of(&win.editing().tools)
-        .sets_of(Tool::Pen)
-        .iter()
-        .copied()
-        .find(|s| s.is_own())
-        .unwrap();
     let toolbar_tiles: Vec<u32> = win
         .host
         .session
@@ -1543,9 +1397,9 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
     let moved_tile = toolbar_tiles[0];
     let target_before = toolbar_tiles[2];
 
-    let (tile_tx, tile_rx) = async_channel::bounded(1);
-    store.faults.borrow_mut().apply_op_gate = Some(tile_rx);
-    win.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: own_set } });
+    let (op_tx, op_rx) = async_channel::bounded(1);
+    store.faults.borrow_mut().apply_op_gate = Some(op_rx);
+    win.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
     win.controller.tick(&mut win.host.session, win.now);
     assert!(win.host.session.has_queued_brush_input());
     win.dispatch_without_pump(UiAction::MoveTile {
@@ -1558,7 +1412,7 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
         win.host.session.state().workspace.layout.panel(layer_ui::Panel::Toolbar).unwrap().tiles()[0].id,
         moved_tile
     );
-    tile_tx.try_send(()).unwrap();
+    op_tx.try_send(()).unwrap();
     win.pump();
     win.flush_save();
 
@@ -1576,18 +1430,10 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
         .collect();
     assert_ne!(after_ids[0], moved_tile);
     assert_eq!(after_ids.iter().position(|&id| id == moved_tile).unwrap() + 1, after_ids.iter().position(|&id| id == target_before).unwrap());
-    assert!(win.host.session.state().workspace.layout.panels.iter().flat_map(|p| p.tiles())
-        .any(|t| t.control == ToolbarControl::BrushSet { set: own_set }));
+    assert!(ResolvedLibrary::of(&win.editing().tools).all_sets().iter().any(|s| s.is_own()));
 
     let phone_store = FaultyStore::new(BrowserTestStore::new());
     let mut phone = ControllerWindow::open(phone_store.clone(), Platform::Android, 2_000);
-    phone.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
-    let phone_set = ResolvedLibrary::of(&phone.editing().tools)
-        .sets_of(Tool::Pen)
-        .iter()
-        .copied()
-        .find(|s| s.is_own())
-        .unwrap();
     let phone_ids: Vec<u32> = phone
         .host
         .session
@@ -1606,7 +1452,7 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
 
     let (phone_tx, phone_rx) = async_channel::bounded(1);
     phone_store.faults.borrow_mut().apply_op_gate = Some(phone_rx);
-    phone.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: phone_set } });
+    phone.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
     phone.controller.tick(&mut phone.host.session, phone.now);
     assert!(phone.host.session.has_queued_brush_input());
     phone.dispatch_without_pump(UiAction::Phone {
@@ -1638,8 +1484,7 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
     let HeadContent::Workspace { head, .. } = stored.entity.content else { panic!() };
     let stored_phone: Vec<u32> = head.current.layout.phone.as_ref().unwrap().iter().map(|t| t.id).collect();
     assert_eq!(stored_phone, after_phone);
-    assert!(head.current.layout.panels.iter().flat_map(|p| p.tiles())
-        .any(|t| t.control == ToolbarControl::BrushSet { set: phone_set }));
+    assert!(ResolvedLibrary::of(&phone.editing().tools).all_sets().iter().any(|s| s.is_own()));
 }
 
 #[test]
@@ -1753,7 +1598,11 @@ fn exported_toolbar_uids_survive_undo_and_redo_for_brush_and_set() {
         .find(|s| s.is_own())
         .unwrap();
     let SetKey::Own(set_id) = own_set else { panic!() };
-    win.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: own_set } });
+    let mut layout = win.host.session.state().workspace.layout.clone();
+    layout.insert_tools(layer_ui::Panel::Toolbar, None, &[ToolbarControl::BrushSet { set: own_set }]).unwrap();
+    win.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(layer_ui::WorkspaceState { layout, ..win.host.session.state().workspace.clone() }),
+    });
     win.flush_save();
 
     let set_bar_id = pollster::block_on(win.controller.manager.save_toolbar(layer_ui::Panel::Toolbar, "Set Bar", 1_400)).unwrap();
@@ -1764,10 +1613,10 @@ fn exported_toolbar_uids_survive_undo_and_redo_for_brush_and_set() {
     let set_uid = win.editing().tools.own_set_uid(set_id).expect("export assigned set uid");
 
     win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
-    assert_eq!(ResolvedLibrary::of(&win.editing().tools).tool_of_set(own_set), None);
+    assert!(!ResolvedLibrary::of(&win.editing().tools).all_sets().contains(&own_set));
     assert_eq!(win.editing().tools.deleted_set_uids.get(&set_id), Some(&set_uid));
     win.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo });
-    assert_eq!(ResolvedLibrary::of(&win.editing().tools).tool_of_set(own_set), Some(Tool::Pen));
+    assert!(ResolvedLibrary::of(&win.editing().tools).all_sets().contains(&own_set));
     assert_eq!(win.editing().tools.own_set_uid(set_id), Some(set_uid));
     assert_eq!(win.editing().tools.deleted_set_uids.get(&set_id), None);
 
@@ -1792,7 +1641,7 @@ fn exported_toolbar_uids_survive_undo_and_redo_for_brush_and_set() {
         .unwrap();
     let patch_json = serde_json::to_value(&receipt.patch).unwrap();
     assert!(patch_json["brushes"][copy.to_string()][0].get("uid").is_none(), "{patch_json}");
-    let set_receipt = BrushLibraryOp::DeleteSet { set: own_set, mode: DeleteSetMode::DeleteOwnReturnBuiltins, expected_generation: None }
+    let set_receipt = BrushLibraryOp::DeleteSet { set: own_set }
         .apply_editing(&mut check_editing, &Localizer::shared(UiLanguage::English))
         .unwrap();
     let set_patch_json = serde_json::to_value(&set_receipt.patch).unwrap();
@@ -1997,99 +1846,7 @@ fn lookup_completion_succeeds_while_brush_op_is_pending() {
 }
 
 #[test]
-fn sheets_confirm_captured_add_payload_and_refuse_stale_delete_set_generation() {
-    let store = FaultyStore::new(BrowserTestStore::new());
-    let mut a = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
-
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenLibrary });
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
-    let own_set = ResolvedLibrary::of(&a.editing().tools)
-        .sets_of(Tool::Pen)
-        .iter()
-        .copied()
-        .find(|s| s.is_own())
-        .unwrap();
-    let mut b = ControllerWindow::open(store.clone(), Platform::Gtk, 1_100);
-
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PromptDeleteSet { set: own_set } });
-    let delete_sheet = a
-        .host
-        .session
-        .state()
-        .brush_settings
-        .as_ref()
-        .and_then(|v| v.library.as_ref()?.sheet.as_ref())
-        .cloned()
-        .expect("DeleteSet sheet open on A");
-    let layer_ui::BrushLibrarySheetView::DeleteSet { has_brushes: false, expected_generation, .. } = delete_sheet else {
-        panic!("expected empty DeleteSet sheet on A, got {delete_sheet:?}");
-    };
-
-    b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
-    let b_brush = b.editing().preset;
-    b.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::MoveBrushes { ids: [b_brush].into(), destination: own_set, index: None },
-    });
-    assert!(ResolvedLibrary::of(&b.editing().tools).brushes_of(own_set).contains(&b_brush));
-
-    a.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::DeleteSet {
-            set: own_set,
-            mode: layer_ui::DeleteSetMode::DeleteOwnReturnBuiltins,
-            expected_generation: Some(expected_generation),
-        },
-    });
-    assert!(
-        a.editing().tools.has_own_brush(b_brush),
-        "stale empty-set DeleteSet confirmation must not delete another window's brush"
-    );
-    assert!(
-        a.host.session.state().notice.is_some(),
-        "refused stale DeleteSet must raise the usual change notice"
-    );
-
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: own_set } });
-    let (tile_tx, tile_rx) = async_channel::bounded(1);
-    store.faults.borrow_mut().apply_op_gate = Some(tile_rx);
-    a.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::RemoveSetTile { set: own_set } });
-    a.controller.tick(&mut a.host.session, a.now + 20);
-    assert!(a.host.session.has_queued_brush_input());
-
-    let brush_a = DefaultBrushPreset::GPen as u32;
-    let brush_b = DefaultBrushPreset::Monoline as u32;
-    a.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::OpenAddBrushes { set: own_set } });
-    a.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::ToggleAddBrushesCandidate { id: brush_a } });
-    let add_sheet = a
-        .host
-        .session
-        .state()
-        .brush_settings
-        .as_ref()
-        .and_then(|v| v.library.as_ref()?.sheet.as_ref())
-        .cloned()
-        .expect("AddBrushes sheet open on A");
-    let layer_ui::BrushLibrarySheetView::AddBrushes { destination, selected_ids, .. } = add_sheet else {
-        panic!("expected AddBrushes sheet, got {add_sheet:?}");
-    };
-    assert_eq!(selected_ids, vec![brush_a]);
-    let before_count = ResolvedLibrary::of(&a.editing().tools).brushes_of(own_set).len();
-    a.dispatch_without_pump(UiAction::BrushLibrary {
-        action: BrushLibraryAction::ConfirmAddBrushes { destination, ids: selected_ids.into() },
-    });
-    a.dispatch_without_pump(UiAction::BrushLibrary { action: BrushLibraryAction::ToggleAddBrushesCandidate { id: brush_b } });
-
-    tile_tx.try_send(()).unwrap();
-    a.pump();
-    let after_count = ResolvedLibrary::of(&a.editing().tools).brushes_of(own_set).len();
-    assert_eq!(
-        after_count,
-        before_count + 1,
-        "queued AddBrushes confirm must copy only the brush selected at confirmation, not a later toggle"
-    );
-}
-
-#[test]
-fn managed_brush_export_backup_restore_and_apply_library_tiles() {
+fn managed_brush_export_and_backup_restore() {
     let store = BrowserTestStore::new();
     let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
     let loc = Localizer::shared(UiLanguage::English);
@@ -2112,8 +1869,6 @@ fn managed_brush_export_backup_restore_and_apply_library_tiles() {
         .unwrap()
         .key;
     let SetKey::Own(own_set_id) = own_set else { panic!() };
-    win.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: own_set } });
-    assert!(win.host.session.state().workspace.layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == ToolbarControl::BrushSet { set: own_set } && t.library_added));
     assert!(win.editing().tools.own_set_uid(own_set_id).is_none());
 
     win.dispatch(UiAction::BrushLibrary {
@@ -2127,34 +1882,84 @@ fn managed_brush_export_backup_restore_and_apply_library_tiles() {
         }
     )));
 
-    let tiles = pollster::block_on(win.controller.manager().workspace_brush_tiles(&win.editing().tools)).unwrap();
-    assert_eq!(tiles.len(), 1);
-    assert_eq!(tiles[0].sets.len(), 1);
-
-    let backup = win.editing().tools.capture_brush_pack(&layer_ui::BrushExportTarget::LibraryBackup, &[], &loc).unwrap();
+    let backup = win.editing().tools.capture_brush_pack(&layer_ui::BrushExportTarget::LibraryBackup, &loc).unwrap();
     win.dispatch(UiAction::BrushLibrary {
         action: BrushLibraryAction::CommitRestoreBackup {
             manifest: Box::new(backup),
             mode: layer_ui::RestoreBackupMode::Replace,
         },
     });
-    let sheet = win
-        .host
-        .session
-        .state()
-        .brush_settings
-        .as_ref()
-        .and_then(|v| v.library.as_ref()?.sheet.as_ref())
-        .cloned()
-        .expect("RestoreTiles sheet opens for removal-only diff");
-    let layer_ui::BrushLibrarySheetView::RestoreTiles { rows, .. } = sheet else { panic!("expected RestoreTiles") };
-    assert_eq!(rows.len(), 1);
-    assert!(!rows[0].add && rows[0].set == own_set);
+    assert!(ResolvedLibrary::of(&win.editing().tools).all_sets().contains(&own_set));
+}
 
-    let gen_before = win.host.session.workspace_layout_generation();
-    win.dispatch(UiAction::BrushLibrary {
-        action: BrushLibraryAction::ConfirmRestoreTiles { changes: vec![(own_set, false)] },
-    });
-    assert!(!win.host.session.state().workspace.layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == ToolbarControl::BrushSet { set: own_set } && t.library_added));
-    assert_ne!(win.host.session.workspace_layout_generation(), gen_before);
+#[test]
+fn sqlite_store_reader_loads_beta_brush_library_without_modifying_bytes() {
+    let store = SqliteTestStore::new("beta-brushes-read-only");
+    let _ = pollster::block_on(store.execute(StoreRequest::Editing { language: UiLanguage::English })).unwrap();
+    let gpen = DefaultBrushPreset::GPen as u32;
+    let pencil = DefaultBrushPreset::Pencil as u32;
+    let smudge = DefaultBrushPreset::Smudge as u32;
+    let own_ink = layer_ui::OWN_BRUSH_FIRST;
+    let own_mix = layer_ui::OWN_BRUSH_FIRST + 1;
+    let next_brush = layer_ui::OWN_BRUSH_FIRST + 10;
+    let next_set = 10u32;
+    let beta_json = serde_json::json!({
+        "version": 1,
+        "tools": {
+            "tools": { "pen": own_ink, "blend": own_mix },
+            "groups": { "pen": own_ink, "blend": own_mix },
+            "drawing": own_ink,
+            "sculpt": own_mix,
+            "overrides": {},
+            "brushes": {
+                own_ink.to_string(): { "base": gpen, "name": "Beta Ink", "settings": {}, "generation": 1 },
+                own_mix.to_string(): { "base": smudge, "name": "Beta Smudge", "settings": {}, "generation": 1 }
+            },
+            "next_brush": next_brush,
+            "sets": {
+                "1": { "id": 1, "tool": "pen", "name": "Studio Inks", "generation": 1 },
+                "2": { "id": 2, "tool": "blend", "name": "Studio Mixers", "generation": 1 }
+            },
+            "next_set": next_set,
+            "members": { "own:1": [own_ink, gpen], "own:2": [own_mix] },
+            "pins": [own_ink, pencil],
+            "recent": [own_ink, pencil, own_mix],
+            "remembered_sets": { "own:1": own_ink, "own:2": own_mix },
+            "hidden_sets": ["builtin:pastel"],
+            "hidden_brushes": [gpen],
+            "preview_size": "large",
+            "layouts": { "pen": ["own:1", "builtin:pen"], "eraser": ["builtin:eraser"] },
+            "family_layouts": {
+                "drawing": ["own:1", "builtin:oil", "builtin:pen", "builtin:pencil", "builtin:pastel", "builtin:paint", "builtin:watercolor", "builtin:airbrush"],
+                "sculpt": ["own:2", "builtin:liquify", "builtin:blend", "builtin:wet_paint", "builtin:effects", "builtin:retouch"]
+            }
+        }
+    }).to_string();
+    store.set_raw_editing_json(&beta_json);
+    let before = store.raw_editing_json().unwrap();
+
+    let StoreResponse::Editing { state: Some(editing), .. } = pollster::block_on(
+        store.execute(StoreRequest::Editing { language: UiLanguage::English }),
+    ).unwrap() else { panic!("expected editing state") };
+    assert_eq!(store.raw_editing_json().as_deref(), Some(before.as_str()));
+
+    let StoreResponse::Tools { tools, .. } = pollster::block_on(
+        store.execute(StoreRequest::Tools { language: UiLanguage::English }),
+    ).unwrap() else { panic!("expected tools state") };
+    assert_eq!(store.raw_editing_json().as_deref(), Some(before.as_str()));
+    assert_eq!(editing.tools, *tools);
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let resolved = ResolvedLibrary::of(&tools);
+    assert_eq!(resolved.sets_of_family(layer_ui::BrushSetFamily::Drawing)[0], SetKey::Own(1));
+    assert_eq!(resolved.sets_of_family(layer_ui::BrushSetFamily::Drawing)[1], SetKey::Builtin(layer_ui::ToolGroup::Oil));
+    assert_eq!(resolved.sets_of_family(layer_ui::BrushSetFamily::Sculpt)[0], SetKey::Own(2));
+    assert_eq!(resolved.brushes_of(SetKey::Own(1)), &[own_ink, gpen]);
+    assert_eq!(tools.tool(Tool::Pen), own_ink);
+    assert_eq!(tools.tool(Tool::Blend), own_mix);
+
+    let mut mutable = (*tools).clone();
+    assert!(mutable.duplicate(gpen, &loc).unwrap() >= next_brush);
+    assert_eq!(mutable.new_set(Tool::Brush, &loc).unwrap(), SetKey::Own(next_set));
+    assert_eq!(store.raw_editing_json().as_deref(), Some(before.as_str()));
 }

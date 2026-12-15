@@ -41,6 +41,49 @@ fn open_canvas_menu(state: &HostState) -> Option<CanvasBarMenuId> {
     }
 }
 
+fn notice_avoid_rects(ctx: &CapyCtx<'_>) -> Vec<Bounds> {
+    let f = ctx.frame();
+    let Some(snap) = f.snapshot else { return Vec::new() };
+    let mut avoid = Vec::new();
+    for drawer in crate::drawers::all_drawers(snap) {
+        if let Some(shown) = f.drawers.iter().find(|d| d.anchor == drawer.anchor) {
+            avoid.push(shown.outline().0);
+        }
+    }
+    if let Some(bs) = snap.brush_settings.as_deref().filter(|v| !v.anchored) {
+        avoid.push(bs.bounds);
+    }
+    if let Some(cal) = (*snap.tilt_calibration).as_ref().map(|v| v.panel.bounds)
+        .or_else(|| (*snap.pressure_calibration).as_ref().map(|v| v.bounds))
+    {
+        avoid.push(cal);
+    }
+    if let Some((expanded, _)) = f.expansion {
+        avoid.push(expanded.bounds);
+    }
+    avoid
+}
+
+fn resolved_notice_placement(ctx: &CapyCtx<'_>) -> NoticePlacement {
+    let f = ctx.frame();
+    let avoid = notice_avoid_rects(ctx);
+    match f.resolved {
+        Some(r) if r.phone.is_some() => NoticePlacement::within(r.work_area, &avoid),
+        Some(r) => NoticePlacement::resolve(f.viewport, r.work_area, r.status, &avoid),
+        None => NoticePlacement::resolve(
+            f.viewport,
+            Bounds { x: 0., y: 0., width: f.viewport[0], height: f.viewport[1] },
+            Bounds::default(),
+            &avoid,
+        ),
+    }
+}
+
+fn notice_in_popups(ctx: &CapyCtx<'_>) -> bool {
+    ctx.frame().snapshot.is_some_and(|s| s.host.notice.is_some())
+        && (ctx.frame().canvas_chrome == ctk::Presence::Hidden || resolved_notice_placement(ctx).window)
+}
+
 pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let Some(loc) = inputs.read_shared(|ctx| ctx.frame().snapshot.map(|s| s.settings.localization.clone())) else { return };
     let loc = loc.as_ref();
@@ -54,12 +97,8 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let context = bar.map(|b| b.context);
     let has_more = inputs.read(move |ctx| context.is_some_and(|context| ctx.frame().snapshot.is_some_and(|s| s.canvas_bar_menu(context, CanvasBarMenuId::More).is_some())));
     let open_menu = inputs.read(|ctx| open_canvas_menu(ctx.state()));
-    let base_notice = inputs.read(|ctx| {
-        let f = ctx.frame();
-        f.resolved.map(|r| r.notice).unwrap_or_else(|| NoticePlacement::resolve(f.viewport,
-            Bounds { x: 0., y: 0., width: f.viewport[0], height: f.viewport[1] }, Bounds::default()))
-    });
-    let notice = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.notice.as_ref());
+    let base_notice = inputs.read(resolved_notice_placement);
+    let notice = inputs.read_ref(move |ctx| (!base_notice.window).then(|| ctx.frame().snapshot?.host.notice.as_ref()).flatten());
     let error = inputs.read_ref(|ctx| ctx.frame().snapshot?.host.host_error.as_ref());
     let error_copied = inputs.read(|ctx| ctx.state().copied == Some(crate::panels::CopyTarget::HostError));
     let workspace = inputs.read_ref(|ctx| ctx.frame().snapshot?.workspace_manager.as_ref()?.status.as_ref());
@@ -159,8 +198,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
 pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.state().workspace_close_recovery_open || ctx.state().session_recovery.is_some() || ctx.frame().snapshot.is_some_and(|s| {
         s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some() || modal_open(s)
-            || (ctx.frame().canvas_chrome == ctk::Presence::Hidden && s.host.notice.is_some())
-    })
+    }) || notice_in_popups(ctx)
 }
 
 pub(crate) fn key_capture(snap: &UiSnapshot) -> bool { snap.preferences.as_ref().as_ref().is_some_and(|view| view.capture.is_some()) }
@@ -181,16 +219,24 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let session_recovery = inputs.read(|ctx| ctx.state().session_recovery.clone());
     let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, DialogRole::Alert));
     let scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
-    let screen_notice = inputs.read_ref(|ctx| (ctx.frame().canvas_chrome == ctk::Presence::Hidden).then(|| ctx.frame().snapshot?.host.notice.as_ref()).flatten());
     let notice_placement = inputs.read(|ctx| {
         let f = ctx.frame();
-        let safe = f.chrome.insets.safe_area;
-        NoticePlacement::within(Bounds {
-            x: safe.left,
-            y: safe.top,
-            width: (f.viewport[0] - safe.left - safe.right).max(0.0),
-            height: (f.viewport[1] - safe.top - safe.bottom).max(0.0),
-        })
+        if f.canvas_chrome == ctk::Presence::Hidden {
+            let safe = f.chrome.insets.safe_area;
+            NoticePlacement::within(Bounds {
+                x: safe.left,
+                y: safe.top,
+                width: (f.viewport[0] - safe.left - safe.right).max(0.0),
+                height: (f.viewport[1] - safe.top - safe.bottom).max(0.0),
+            }, &[])
+        } else {
+            resolved_notice_placement(ctx)
+        }
+    });
+    let screen_notice = inputs.read_ref(move |ctx| {
+        (ctx.frame().canvas_chrome == ctk::Presence::Hidden || notice_placement.window)
+            .then(|| ctx.frame().snapshot?.host.notice.as_ref())
+            .flatten()
     });
     let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
     let active_editor = search.as_deref().and_then(Option::as_ref)
@@ -201,7 +247,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let (back, cancel, apply, done) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
         loc.text(layer_ui::MessageId::COMMON_APPLY), loc.text(layer_ui::MessageId::COMMON_DONE));
     let stacked = frame.snapshot.and_then(OpenDialog::beneath).into_iter().chain(frame.snapshot.and_then(OpenDialog::of));
-    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply, &done), editor, &state.allocator, &scrollbars, state.copied, &state.panels.shared))
+    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply, &done), editor, &state.allocator, &scrollbars, state.copied))
         .map(|page| PageDialog { presentation: if page.intent.role == DialogRole::Alert { alert } else { page.presentation }, ..page }).collect();
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery, session_recovery);
@@ -237,15 +283,8 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         }
         out
     });
-    let mut swatch_requests = Vec::new();
-    for &key in &missing {
-        if key >= u64::from(layer_ui::IMPORT_SWATCH_FIRST) && let Ok(id) = u32::try_from(key) && !swatch_requests.contains(&id) {
-            swatch_requests.push(id);
-        }
-    }
-    inputs.publish((mount, parts, tile_requests, swatch_requests), |ctx, (mount, parts, tile_requests, swatch_requests)| {
+    inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
         ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
-        ctx.state().requested_brush_swatches.borrow_mut().extend(swatch_requests);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
     });
 }
@@ -526,6 +565,13 @@ pub(crate) fn handle_popups_key(
             MenuKeyOutcome::Ignored => Update::consumed(),
         };
     }
+    let has_search = s.snapshot.as_deref().is_some_and(|snap| snap.command_search.is_some());
+    if !has_search && let Some(node) = focused && crate::panels::activation_key(key)
+        && let Some(update) = overlay_click(ctx, node)
+    {
+        return update;
+    }
+    let s = ctx.state_mut();
     let allow_move = s.snapshot.as_deref().and_then(|snap| snap.command_search.as_ref().as_ref()).is_some_and(|search| search.parameter.is_none());
     let action = s.command_search.handle_key(key, allow_move);
     search_update(s, action)
@@ -1351,5 +1397,217 @@ mod tests {
                 assert!(!texts.contains(&forbidden), "dark={dark} leaked {forbidden}: {texts:?}");
             }
         }
+    }
+
+    #[test]
+    fn sketch_brush_drawer_notice_avoids_drawer_and_undo_click_activates() {
+        use layer_ui::{BrushSettingsAction, CommandId, HeaderItem, NoticeActionId, Platform, ToolbarControl, WorkspacePreset};
+        use crate::tests::apply_host_measurements;
+
+        let viewport = [1366.0_f32, 1024.0];
+        let mut session = make_session();
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState {
+                layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+                ..session.state().workspace.clone()
+            }),
+        }).unwrap();
+        let brush_header = session.state().workspace.layout.header.entries()
+            .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+            .expect("Sketch header DrawingBrush item").id;
+        let _ = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        session.dispatch(UiAction::ActivateHeaderItem { id: brush_header }).unwrap();
+        if session.state().customization.drawer.is_none() {
+            session.dispatch(UiAction::ActivateHeaderItem { id: brush_header }).unwrap();
+        }
+        assert!(session.state().customization.drawer.as_ref().is_some_and(|d| d.is_brush()));
+
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+        session.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::BackToLibrary }).unwrap();
+        let own_brush = session.state().brush.preset;
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Delete }).unwrap();
+        let notice_id = session.state().notice.as_ref().expect("delete undo notice").id;
+
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_000);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 500_000_000);
+
+        let drawer_bounds = host.latest_layout().drawers.iter()
+            .find(|d| matches!(d.anchor, layer_ui::DrawerAnchor::Header { id } if id == brush_header))
+            .expect("presented Brushes drawer")
+            .outline().0;
+        assert!(drawer_bounds.x >= 700.0, "drawer on right: {drawer_bounds:?}");
+
+        let tree = host.build_accessibility_tree();
+        let notice_b = tree.nodes.iter()
+            .find(|(id, _)| *id == a11y::CANVAS_NOTICE_NODE_ID)
+            .and_then(|(_, n)| n.bounds())
+            .expect("notice bounds");
+        let undo_b = tree.nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("canvas-notice-action-0"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("undo bounds");
+        assert!(notice_b.x1 as f32 <= drawer_bounds.x, "notice {notice_b:?} overlaps drawer {drawer_bounds:?}");
+        assert!(undo_b.x1 as f32 <= drawer_bounds.x, "undo {undo_b:?} overlaps drawer {drawer_bounds:?}");
+
+        let undo_pt = [(undo_b.x0 + undo_b.x1) as f32 * 0.5, (undo_b.y0 + undo_b.y1) as f32 * 0.5];
+        let probe = host.hit_probe(&[undo_pt]);
+        let hit_desc = probe[0].as_deref().unwrap_or_default();
+        assert!(
+            hit_desc.contains("Canvas") && hit_desc.contains("NoticeAction") && hit_desc.contains("Undo"),
+            "expected Canvas NoticeAction Undo hit at {undo_pt:?}, got {probe:?}"
+        );
+
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, undo_pt, viewport, 501_000_000));
+        assert!(
+            down.ops.iter().all(|op| !matches!(op, crate::host::AppOutputOp::Action(SessionCommand::Chrome { .. }))),
+            "clicking Undo must not dismiss the open drawer on Down: {:?}",
+            down.ops
+        );
+        let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, undo_pt, viewport, 502_000_000));
+        let actions: Vec<_> = up.into_ui_actions().collect();
+        assert!(actions.iter().any(|a| matches!(a, UiAction::Notice { id, accept: true, action: Some(NoticeActionId::Undo) } if *id == notice_id)), "{actions:?}");
+        for action in actions { session.dispatch(action).unwrap(); }
+        assert!(session.state().customization.drawer.as_ref().is_some_and(|d| d.is_brush()));
+        assert_eq!(session.state().brush.preset, own_brush);
+    }
+
+    #[test]
+    fn narrow_window_and_phone_drawers_lift_notice_above_drawer_with_pressable_undo() {
+        use layer_ui::{BrushSettingsAction, CommandId, HeaderItem, NoticeActionId, PhoneAction, Platform, ToolbarControl, WorkspacePreset};
+        use crate::tests::apply_host_measurements;
+
+        let narrow_vp = [720.0_f32, 760.0];
+        let mut narrow = make_session();
+        narrow.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState {
+                layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+                ..narrow.state().workspace.clone()
+            }),
+        }).unwrap();
+        let brush_header = narrow.state().workspace.layout.header.entries()
+            .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+            .expect("Sketch header DrawingBrush item").id;
+        let _ = apply_host_measurements(&mut narrow, narrow_vp, 1.0, 1);
+        narrow.dispatch(UiAction::ActivateHeaderItem { id: brush_header }).unwrap();
+        if narrow.state().customization.drawer.is_none() {
+            narrow.dispatch(UiAction::ActivateHeaderItem { id: brush_header }).unwrap();
+        }
+        narrow.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+        narrow.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::BackToLibrary }).unwrap();
+        narrow.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Delete }).unwrap();
+        let narrow_notice_id = narrow.state().notice.as_ref().expect("narrow delete notice").id;
+
+        let snap = apply_host_measurements(&mut narrow, narrow_vp, 1.0, 2);
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene(narrow_vp, 1.0, Some(true), 1_000);
+        let _ = host.build_scene(narrow_vp, 1.0, Some(true), 500_000_000);
+
+        let tree = host.build_accessibility_tree();
+        let notice_b = tree.nodes.iter()
+            .find(|(id, _)| *id == a11y::CANVAS_NOTICE_NODE_ID)
+            .and_then(|(_, n)| n.bounds())
+            .expect("narrow notice bounds");
+        let undo_b = tree.nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("canvas-notice-action-0"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("narrow undo bounds");
+        assert!(notice_b.y1 as f32 >= narrow_vp[1] - 32.0, "lifted to window bottom: {notice_b:?}");
+
+        let undo_pt = [(undo_b.x0 + undo_b.x1) as f32 * 0.5, (undo_b.y0 + undo_b.y1) as f32 * 0.5];
+        let probe = host.hit_probe(&[undo_pt]);
+        let hit_desc = probe[0].as_deref().unwrap_or_default();
+        assert!(
+            hit_desc.contains("Popups") && hit_desc.contains("NoticeAction") && hit_desc.contains("Undo"),
+            "narrow notice must sit above drawer in Popups at {undo_pt:?}, got {probe:?}"
+        );
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, undo_pt, narrow_vp, 501_000_000));
+        assert!(down.ops.iter().all(|op| !matches!(op, crate::host::AppOutputOp::Action(SessionCommand::Chrome { .. }))));
+        let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, undo_pt, narrow_vp, 502_000_000));
+        assert!(up.ui_actions().any(|a| matches!(a, UiAction::Notice { id, accept: true, action: Some(NoticeActionId::Undo) } if *id == narrow_notice_id)));
+
+        let phone_vp = [390.0_f32, 844.0];
+        let mut phone = make_session();
+        phone.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState {
+                layout: WorkspacePreset::Illustrator.layout(Platform::Gtk),
+                ..phone.state().workspace.clone()
+            }),
+        }).unwrap();
+        let phone_brush_tile = phone.state().workspace.layout.phone.as_ref().unwrap().iter()
+            .find(|t| t.control == ToolbarControl::Command { command: CommandId::DrawingBrush })
+            .expect("phone DrawingBrush tile").id;
+        let _ = apply_host_measurements(&mut phone, phone_vp, 1.0, 1);
+        phone.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_brush_tile } }).unwrap();
+        if phone.state().customization.drawer.is_none() {
+            phone.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_brush_tile } }).unwrap();
+        }
+        phone.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+        phone.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::BackToLibrary }).unwrap();
+        phone.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Delete }).unwrap();
+        let phone_notice_id = phone.state().notice.as_ref().expect("phone delete notice").id;
+
+        let phone_snap = apply_host_measurements(&mut phone, phone_vp, 1.0, 2);
+        let phone_work_bottom = phone.layout(phone_vp).work_area.y + phone.layout(phone_vp).work_area.height;
+        let mut phone_host = WorkspaceHost::new();
+        phone_host.set_accessibility_active(true);
+        phone_host.update_snapshot(phone_snap, 0);
+        let _ = phone_host.build_scene(phone_vp, 1.0, Some(false), 1_000);
+        let _ = phone_host.build_scene(phone_vp, 1.0, Some(false), 500_000_000);
+
+        let phone_tree = phone_host.build_accessibility_tree();
+        let phone_notice_b = phone_tree.nodes.iter()
+            .find(|(id, _)| *id == a11y::CANVAS_NOTICE_NODE_ID)
+            .and_then(|(_, n)| n.bounds())
+            .expect("phone notice bounds");
+        let phone_undo_b = phone_tree.nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("canvas-notice-action-0"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("phone undo bounds");
+        assert!(phone_notice_b.y1 as f32 <= phone_work_bottom + 1.0, "phone notice stays above phone bar: {phone_notice_b:?} vs {phone_work_bottom}");
+        let phone_pt = [(phone_undo_b.x0 + phone_undo_b.x1) as f32 * 0.5, (phone_undo_b.y0 + phone_undo_b.y1) as f32 * 0.5];
+        let phone_probe = phone_host.hit_probe(&[phone_pt]);
+        let phone_desc = phone_probe[0].as_deref().unwrap_or_default();
+        assert!(
+            phone_desc.contains("NoticeAction") && phone_desc.contains("Undo"),
+            "phone notice Undo must be pressable at {phone_pt:?}, got {phone_probe:?}"
+        );
+        let phone_down = phone_host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, phone_pt, phone_vp, 501_000_000));
+        assert!(phone_down.ops.iter().all(|op| !matches!(op, crate::host::AppOutputOp::Action(SessionCommand::Chrome { .. }))));
+        let phone_up = phone_host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, phone_pt, phone_vp, 502_000_000));
+        assert!(phone_up.ui_actions().any(|a| matches!(a, UiAction::Notice { id, accept: true, action: Some(NoticeActionId::Undo) } if *id == phone_notice_id)));
+
+        phone.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+        phone.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::OpenLibrary }).unwrap();
+        phone.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+        phone.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::BackToLibrary }).unwrap();
+        phone.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Delete }).unwrap();
+        let sheet_notice_id = phone.state().notice.as_ref().expect("phone bottom-sheet delete notice").id;
+        let sheet_snap = apply_host_measurements(&mut phone, phone_vp, 1.0, 3);
+        let mut sheet_host = WorkspaceHost::new();
+        sheet_host.set_accessibility_active(true);
+        sheet_host.update_snapshot(sheet_snap, 0);
+        let _ = sheet_host.build_scene(phone_vp, 1.0, Some(true), 1_000);
+        let _ = sheet_host.build_scene(phone_vp, 1.0, Some(true), 500_000_000);
+        let sheet_tree = sheet_host.build_accessibility_tree();
+        let sheet_undo_b = sheet_tree.nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("canvas-notice-action-0"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("phone bottom-sheet undo bounds");
+        let sheet_pt = [(sheet_undo_b.x0 + sheet_undo_b.x1) as f32 * 0.5, (sheet_undo_b.y0 + sheet_undo_b.y1) as f32 * 0.5];
+        let sheet_probe = sheet_host.hit_probe(&[sheet_pt]);
+        let sheet_desc = sheet_probe[0].as_deref().unwrap_or_default();
+        assert!(
+            sheet_desc.contains("Popups") && sheet_desc.contains("NoticeAction") && sheet_desc.contains("Undo"),
+            "phone bottom-sheet notice must lift into Popups at {sheet_pt:?}, got {sheet_probe:?}"
+        );
+        let _ = sheet_host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, sheet_pt, phone_vp, 501_000_000));
+        let sheet_up = sheet_host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, sheet_pt, phone_vp, 502_000_000));
+        assert!(sheet_up.ui_actions().any(|a| matches!(a, UiAction::Notice { id, accept: true, action: Some(NoticeActionId::Undo) } if *id == sheet_notice_id)));
     }
 }

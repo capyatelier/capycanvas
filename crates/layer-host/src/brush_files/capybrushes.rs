@@ -102,9 +102,7 @@ mod tests {
     use layer_core::authored::PortableId;
     use layer_core::DefaultBrushPreset;
     use layer_ui::brush_library::{BrushLibraryOp, SetKey};
-    use layer_ui::brush_pack::{
-        BrushArchiveKind, BrushExportTarget, PackWorkspaceTiles, PortableBrushRef, PortableSetRef,
-    };
+    use layer_ui::brush_pack::{BrushArchiveKind, BrushExportTarget, PortableBrushRef};
     use layer_ui::{Localizer, PenInput, SavedBrushTexture, SavedBrushTip, Tool, ToolMemory, ToolSlotMemory, UiLanguage};
     use std::io::Cursor;
 
@@ -164,9 +162,6 @@ mod tests {
         BrushLibraryOp::SetPin { id: own_id, pinned: true }
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
-        BrushLibraryOp::SetHiddenBrushes { ids: vec![DefaultBrushPreset::Marker as u32], hidden: true }
-            .apply(&mut tools, &mut slots, &loc)
-            .unwrap();
 
         let load_png = |kind: BrushAssetKind, id: &str| -> Result<Vec<u8>, BrushImportRefusal> {
             match (kind, id) {
@@ -177,7 +172,7 @@ mod tests {
         };
 
         let pack_manifest = tools
-            .capture_brush_pack(&BrushExportTarget::Set { set: SetKey::Own(set_id) }, &[], &loc)
+            .capture_brush_pack(&BrushExportTarget::Set { set: SetKey::Own(set_id) }, &loc)
             .unwrap();
         let mut pack_bytes = Vec::new();
         write_capybrushes(&mut pack_bytes, &pack_manifest, load_png).unwrap();
@@ -195,21 +190,15 @@ mod tests {
         assert_eq!(brush.curves.get(&PenInput::Pressure.into()), Some(&layer_ui::CurveChoice::Points(curve.clone())));
         assert_eq!(decoded_pack.assets.len(), 2);
 
-        let ws_tiles = vec![PackWorkspaceTiles {
-            workspace_id: "ws-sketch".into(),
-            workspace_name: "Sketch".into(),
-            sets: vec![PortableSetRef::Own(set_uid)],
-        }];
         let backup_manifest = tools
-            .capture_brush_pack(&BrushExportTarget::LibraryBackup, &ws_tiles, &loc)
+            .capture_brush_pack(&BrushExportTarget::LibraryBackup, &loc)
             .unwrap();
         let mut backup_bytes = Vec::new();
         write_capybrushes(&mut backup_bytes, &backup_manifest, load_png).unwrap();
         let decoded_backup = read_capybrushes(&mut Cursor::new(&backup_bytes), &mut BrushJobBudget::for_process(), &cancelled).unwrap();
         assert_eq!(decoded_backup.manifest.kind, BrushArchiveKind::Backup);
         assert_eq!(decoded_backup.manifest.pins, vec![PortableBrushRef::Own(own_uid)]);
-        assert_eq!(decoded_backup.manifest.hidden_brushes, vec![PortableBrushRef::Builtin(DefaultBrushPreset::Marker)]);
-        assert_eq!(decoded_backup.manifest.tiles, ws_tiles);
+        assert!(decoded_backup.manifest.sets.iter().any(|s| s.uid == set_uid));
         assert!(decoded_backup.manifest.overrides.iter().any(|o| o.target == PortableBrushRef::Builtin(DefaultBrushPreset::Pencil)));
 
         assert_eq!(classify_prefix(&pack_bytes, "renamed.zip"), PrefixClass::BrushArchive);
@@ -249,7 +238,7 @@ mod tests {
             .unwrap();
         tools.ensure_brush_uid(own_id);
         tools.tips.insert(own_id, SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) });
-        let manifest = tools.capture_brush_pack(&BrushExportTarget::Brush { id: own_id }, &[], &loc).unwrap();
+        let manifest = tools.capture_brush_pack(&BrushExportTarget::Brush { id: own_id }, &loc).unwrap();
         let mut bytes = Vec::new();
         write_capybrushes(&mut bytes, &manifest, |_, _| Ok(tip_png.clone())).unwrap();
         let mut tiny_budget = BrushJobBudget::for_process().with_max_bytes(16);

@@ -384,16 +384,11 @@ fn complete_editing(english:&Localizer)->EditingState {
     let own_set = editing.tools.new_set(Tool::Brush, english).unwrap();
     let deleted_set = editing.tools.new_set(Tool::Brush, english).unwrap();
     if let crate::SetKey::Own(sid) = deleted_set { editing.tools.ensure_set_uid(sid); }
-    editing.tools.delete_set(deleted_set, crate::DeleteSetMode::DeleteOwnReturnBuiltins, english).unwrap();
+    editing.tools.delete_set(deleted_set).unwrap();
     editing.tools.reorder_set(own_set, 0).unwrap();
-    let eraser_set = editing.tools.new_set(Tool::Eraser, english).unwrap();
-    editing.tools.reorder_set(eraser_set, 0).unwrap();
     editing.tools.move_brushes(&[own2], own_set, None, english).unwrap();
-    editing.tools.set_hidden_set(own_set, true).unwrap();
-    editing.tools.set_hidden_brushes(&[own2], true).unwrap();
     editing.tools.set_pin(own, true).unwrap();
     editing.tools.record_recent(own);
-    editing.tools.preview_size = crate::BrushPreviewSize::Large;
     for slot in ToolSlotId::ALL {editing.tool_slots.choices.insert(slot,*slot.variants().last().unwrap());}
     let mut value=serde_json::to_value(&editing).unwrap();
     value["color_library"]=json!({
@@ -675,4 +670,104 @@ fn generated_fixtures_cover_every_saved_name() {
     }
     assert!(missing.is_empty(),"generated workspace fixtures miss saved names: {missing:?}");
     std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn beta_brush_library_json_survives_upgrade_without_writing_on_read() {
+    let english = Localizer::shared(UiLanguage::English);
+    let gpen = DefaultBrushPreset::GPen as u32;
+    let pencil = DefaultBrushPreset::Pencil as u32;
+    let smudge = DefaultBrushPreset::Smudge as u32;
+    let own_ink = crate::tools::OWN_BRUSH_FIRST;
+    let own_mix = crate::tools::OWN_BRUSH_FIRST + 1;
+    let next_brush_counter = crate::tools::OWN_BRUSH_FIRST + 10;
+    let next_set_counter = 10u32;
+    let fixture = json!({
+        "version": 1,
+        "tools": {
+            "tools": {
+                "pen": own_ink,
+                "blend": own_mix
+            },
+            "groups": {
+                "pen": own_ink,
+                "blend": own_mix
+            },
+            "drawing": own_ink,
+            "sculpt": own_mix,
+            "overrides": {},
+            "brushes": {
+                own_ink.to_string(): { "base": gpen, "name": "Beta Ink", "settings": {}, "generation": 1 },
+                own_mix.to_string(): { "base": smudge, "name": "Beta Smudge", "settings": {}, "generation": 1 }
+            },
+            "next_brush": next_brush_counter,
+            "sets": {
+                "1": { "id": 1, "tool": "pen", "name": "Studio Inks", "generation": 1 },
+                "2": { "id": 2, "tool": "blend", "name": "Studio Mixers", "generation": 1 }
+            },
+            "next_set": next_set_counter,
+            "members": {
+                "own:1": [own_ink, gpen],
+                "own:2": [own_mix]
+            },
+            "pins": [own_ink, pencil],
+            "recent": [own_ink, pencil, own_mix],
+            "remembered_sets": {
+                "own:1": own_ink,
+                "own:2": own_mix
+            },
+            "hidden_sets": ["builtin:pastel"],
+            "hidden_brushes": [gpen],
+            "preview_size": "large",
+            "layouts": {
+                "pen": ["own:1", "builtin:pen"],
+                "eraser": ["builtin:eraser"]
+            },
+            "family_layouts": {
+                "drawing": ["own:1", "builtin:oil", "builtin:pen", "builtin:pencil", "builtin:pastel", "builtin:paint", "builtin:watercolor", "builtin:airbrush"],
+                "sculpt": ["own:2", "builtin:liquify", "builtin:blend", "builtin:wet_paint", "builtin:effects", "builtin:retouch"]
+            }
+        }
+    });
+    let dir = std::env::temp_dir().join(format!("capy-beta-brushes-{}", PortableId::random()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("editing.json");
+    let raw = serde_json::to_string_pretty(&fixture).unwrap();
+    std::fs::write(&path, &raw).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let loaded = std::fs::read_to_string(&path).unwrap();
+    let mut restored = EditingState::restore(&loaded, &english);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    restored.tools.validate().unwrap();
+
+    let resolved = crate::ResolvedLibrary::of(&restored.tools);
+    let set_inks = crate::SetKey::Own(1);
+    let set_mixers = crate::SetKey::Own(2);
+    assert_eq!(restored.tools.sets.get(&1).map(|s| s.name.as_str()), Some("Studio Inks"));
+    assert_eq!(restored.tools.sets.get(&2).map(|s| s.name.as_str()), Some("Studio Mixers"));
+    assert_eq!(resolved.brushes_of(set_inks), &[own_ink, gpen]);
+    assert_eq!(resolved.brushes_of(set_mixers), &[own_mix]);
+    let drawing_sets = resolved.sets_of_family(crate::BrushSetFamily::Drawing);
+    assert_eq!(drawing_sets[0], set_inks);
+    assert_eq!(drawing_sets[1], crate::SetKey::Builtin(ToolGroup::Oil));
+    assert!(drawing_sets.contains(&crate::SetKey::Builtin(ToolGroup::Pastel)));
+    let sculpt_sets = resolved.sets_of_family(crate::BrushSetFamily::Sculpt);
+    assert_eq!(sculpt_sets[0], set_mixers);
+    assert_eq!(sculpt_sets[1], crate::SetKey::Builtin(ToolGroup::Liquify));
+    assert_eq!(restored.tools.pins, vec![own_ink, pencil]);
+    assert_eq!(restored.tools.recent, vec![own_ink, pencil, own_mix]);
+    assert_eq!(restored.tools.drawing, Some(own_ink));
+    assert_eq!(restored.tools.sculpt, Some(own_mix));
+    assert_eq!(restored.tools.tools.get(&Tool::Pen), Some(&own_ink));
+    assert_eq!(restored.tools.tools.get(&Tool::Blend), Some(&own_mix));
+    assert_eq!(restored.tools.remembered_sets.get(&set_inks), Some(&own_ink));
+    assert_eq!(restored.tools.remembered_sets.get(&set_mixers), Some(&own_mix));
+
+    let next_brush = restored.tools.duplicate(gpen, &english).unwrap();
+    assert!(next_brush >= next_brush_counter, "expected {next_brush} >= {next_brush_counter}");
+    let next_set = restored.tools.new_set(Tool::Brush, &english).unwrap();
+    assert_eq!(next_set, crate::SetKey::Own(next_set_counter));
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

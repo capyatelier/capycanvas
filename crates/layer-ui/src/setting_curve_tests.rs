@@ -107,7 +107,7 @@ fn a_library_backup_keeps_own_curves_and_rejoined_settings() {
     own.settings.insert("flow@pressure".into(), 1.0);
     own.curves.insert(flow, curve_points(&[[0., 0.], [0.5, 0.1], [1., 1.]]));
     tools.use_shared_curve(id, flow).unwrap();
-    let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &[], &l).unwrap();
+    let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &l).unwrap();
     assert_eq!(backup.version, crate::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
     let read = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&backup).unwrap()).unwrap();
     let mut restored = crate::tools::ToolMemory::default();

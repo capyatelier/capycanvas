@@ -1871,13 +1871,8 @@ fn definite_images_beat_brush_suffix_while_positive_brush_and_workspace_signatur
 }
 
 #[test]
-fn brush_import_notes_and_refusals_localize_on_sheet() {
-    use layer_ui::brush_library::{BrushLibrarySheetView, ResolvedLibrary};
-    use layer_ui::brush_pack::{
-        ImportFileSummary, StagedBrushImport, build_import_file_summary,
-    };
-    use layer_ui::paper_library::BrushAssetCapacity;
-    use layer_ui::{Localizer, Platform, UiLanguage, UiSession, new_drawing};
+fn brush_import_notes_and_refusals_localize() {
+    use layer_ui::{Localizer, UiLanguage};
 
     let cancel = AtomicBool::new(false);
     let preset = Descriptor::new("brushPreset")
@@ -1923,59 +1918,12 @@ fn brush_import_notes_and_refusals_localize_on_sheet() {
 
     let en = Localizer::shared(UiLanguage::English);
     let ja = Localizer::shared(UiLanguage::Japanese);
-    let doc = new_drawing(32, 32, &ja).unwrap();
-    let mut session = UiSession::new_localized(
-        crate::Renderer::default(),
-        doc,
-        [256, 256],
-        Platform::Gtk,
-        ja.clone(),
-    )
-    .unwrap();
-    let tools = session.editing_state().tools;
-    let resolved = ResolvedLibrary::of(&tools);
-    let mut next_swatch = 0;
-    let (summary, previews) = build_import_file_summary(
-        (7, &mut next_swatch),
-        0,
-        "damaged.abr".into(),
-        &parsed.manifest,
-        None,
-        (&tools, &resolved, &ja),
-    );
-    let summary = summary.with_notes(parsed.notes.clone());
-    let broken = ImportFileSummary::unreadable("broken.abr".into(), refused);
-    session.open_brush_import_sheet(StagedBrushImport {
-        token: 7,
-        files: vec![summary, broken],
-        capacity: BrushAssetCapacity {
-            used_entries: 0,
-            max_entries: 1024,
-            used_bytes: 0,
-            max_bytes: 256 << 20,
-        },
-        mixed_other_files: false,
-        preview_brushes: previews,
-        preview_assets: Vec::new(),
-    });
-    let view = session
-        .state()
-        .brush_settings
-        .as_ref()
-        .and_then(|v| v.library.as_deref())
-        .expect("Brush Library view should be open");
-    let Some(BrushLibrarySheetView::Import { files, .. }) = view.sheet.as_ref() else {
-        panic!("expected Import sheet");
-    };
-    assert_eq!(files.len(), 2);
-    let expected_ja_notes: Vec<String> = parsed.notes.iter().map(|n| n.message(&ja)).collect();
-    let expected_en_notes: Vec<String> = parsed.notes.iter().map(|n| n.message(&en)).collect();
-    assert_eq!(files[0].notes, expected_ja_notes);
-    for (rendered, english) in files[0].notes.iter().zip(&expected_en_notes) {
+    let ja_notes: Vec<String> = parsed.notes.iter().map(|n| n.message(&ja)).collect();
+    let en_notes: Vec<String> = parsed.notes.iter().map(|n| n.message(&en)).collect();
+    for (rendered, english) in ja_notes.iter().zip(&en_notes) {
         assert_ne!(rendered, english, "import note stayed raw English");
     }
-    assert_eq!(files[1].unreadable_reason, Some(refused.message(&ja)));
-    assert_ne!(files[1].unreadable_reason, Some(refused.message(&en)));
+    assert_ne!(refused.message(&ja), refused.message(&en));
 
     let all_notes = [
         BrushImportNote::TipsScaledDown,

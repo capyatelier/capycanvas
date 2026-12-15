@@ -149,15 +149,15 @@ fn brush_files_hold_a_second_tip_only_in_version_two() {
     let (l, id) = (english(), dry_stamp());
     let mut tools = crate::tools::ToolMemory::default();
     tools.set_override(id, "spacing", 0.3, &l).unwrap();
-    let plain = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &[], &l).unwrap();
+    let plain = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &l).unwrap();
     assert_eq!(plain.version, crate::brush_pack::BRUSH_ARCHIVE_VERSION);
     tools.second_tips.insert(id, crate::SavedBrushTip::Round);
-    let image_only = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &[], &l).unwrap();
+    let image_only = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &l).unwrap();
     assert_eq!(image_only.version, crate::brush_pack::BRUSH_ARCHIVE_SECOND_TIP_VERSION, "a second image needs version 2 even when off");
     let custom = layer_core::tip_masks::tip_asset_id(&"ab".repeat(32));
     tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: custom.clone() });
     tools.set_override(id, "second_mode", 1., &l).unwrap();
-    let pack = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &[], &l).unwrap();
+    let pack = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::Brush { id }, &l).unwrap();
     assert_eq!(pack.version, crate::brush_pack::BRUSH_ARCHIVE_SECOND_TIP_VERSION);
     assert_eq!(pack.brushes[0].second_tip, Some(crate::SavedBrushTip::Image { asset: custom }));
     assert!(pack.required_assets().contains(&(crate::paper_library::BrushAssetKind::Tip, "ab".repeat(32))));
@@ -189,7 +189,7 @@ fn a_library_backup_restores_second_tips_and_their_overrides() {
     tools.brushes.get_mut(&own).unwrap().second_tip = Some(leaf_tip());
     tools.second_tips.insert(id, crate::SavedBrushTip::Round);
     tools.second_tips.insert(own, crate::SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() });
-    let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &[], &l).unwrap();
+    let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &l).unwrap();
     assert_eq!(backup.version, crate::brush_pack::BRUSH_ARCHIVE_SECOND_TIP_VERSION);
     let read = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&backup).unwrap()).unwrap();
     let mut restored = crate::tools::ToolMemory::default();
@@ -358,7 +358,7 @@ fn a_backup_checks_an_override_against_its_brushs_own_type() {
     tools.ensure_brush_uid(own);
     tools.brushes.get_mut(&own).unwrap().brush_type = Some(crate::BrushType::Stamp);
     tools.set_override(own, "second_mode", f32::from(layer_core::SecondTipMode::Multiply as u8), &l).unwrap();
-    let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &[], &l).unwrap();
+    let backup = tools.capture_brush_pack(&crate::brush_pack::BrushExportTarget::LibraryBackup, &l).unwrap();
     assert!(backup.overrides.iter().any(|ov| ov.settings.contains_key("second_mode") && ov.brush_type.is_none()));
     crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&backup).unwrap()).expect("the override is valid on the brush it belongs to");
 }

@@ -24,24 +24,35 @@ impl NoticePlacement {
     const MAX_WIDTH: f32 = 960.;
     const MIN_WIDTH: f32 = 320.;
     const BAR_REACH: f32 = 72.;
+    const AVOID_BAND: f32 = 200.;
 
-    pub fn resolve(viewport: [f32; 2], work_area: Bounds, status: Bounds) -> Self {
+    pub fn resolve(viewport: [f32; 2], work_area: Bounds, status: Bounds, avoid: &[Bounds]) -> Self {
         let floor = (work_area.y + work_area.height).min(if status.height > 0. { status.y } else { f32::INFINITY });
-        let room = work_area.width - 2. * Self::MARGIN;
+        let band_top = (floor - Self::AVOID_BAND).max(work_area.y);
+        let (span_x, span_w) = widest_uncovered_span(work_area.x, work_area.width, band_top, floor, avoid);
+        let room = span_w - 2. * Self::MARGIN;
         let window = room < Self::MIN_WIDTH || floor - work_area.y < Self::MIN_WIDTH * 0.5;
         let (x, y, room) = if window {
             (viewport[0] * 0.5, viewport[1] - Self::MARGIN, viewport[0] - 2. * Self::MARGIN)
         } else {
-            (work_area.x + work_area.width * 0.5, floor - Self::MARGIN, room)
+            (span_x + span_w * 0.5, floor - Self::MARGIN, room)
         };
         let max_width = room.clamp(0., Self::MAX_WIDTH);
         Self { x, y, max_width, min_text_width: max_width, window, bar_floor: if window { viewport[1] } else { floor - Self::BAR_REACH } }
     }
 
-    pub fn within(area: Bounds) -> Self {
-        let max_width = (area.width - 2. * Self::MARGIN).clamp(0., Self::MAX_WIDTH);
-        Self { x: area.x + area.width * 0.5, y: area.y + area.height - Self::MARGIN,
-            max_width, min_text_width: max_width, window: false, bar_floor: area.y + area.height - Self::BAR_REACH }
+    pub fn within(area: Bounds, avoid: &[Bounds]) -> Self {
+        let floor = area.y + area.height;
+        let band_top = (floor - Self::AVOID_BAND).max(area.y);
+        let (span_x, span_w) = widest_uncovered_span(area.x, area.width, band_top, floor, avoid);
+        let room = span_w - 2. * Self::MARGIN;
+        let window = !avoid.is_empty() && span_w < area.width && room < Self::MIN_WIDTH;
+        let (x, max_width) = if window {
+            (area.x + area.width * 0.5, (area.width - 2. * Self::MARGIN).clamp(0., Self::MAX_WIDTH))
+        } else {
+            (span_x + span_w * 0.5, room.clamp(0., Self::MAX_WIDTH))
+        };
+        Self { x, y: floor - Self::MARGIN, max_width, min_text_width: max_width, window, bar_floor: floor - Self::BAR_REACH }
     }
 
     /// The anchor above a canvas bar placed along the canvas bottom.
@@ -66,6 +77,30 @@ impl NoticePlacement {
     }
 }
 
+fn widest_uncovered_span(x: f32, width: f32, band_top: f32, floor: f32, avoid: &[Bounds]) -> (f32, f32) {
+    let end = x + width;
+    let mut covered: Vec<(f32, f32)> = avoid.iter()
+        .filter(|r| r.width > 0. && r.height > 0. && r.y < floor && r.y + r.height > band_top)
+        .filter_map(|r| {
+            let s = r.x.max(x);
+            let e = (r.x + r.width).min(end);
+            (e > s).then_some((s, e))
+        })
+        .collect();
+    covered.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let (mut cursor, mut best_start, mut best_w) = (x, x, 0.0_f32);
+    for (s, e) in covered {
+        if s > cursor && s - cursor > best_w {
+            (best_start, best_w) = (cursor, s - cursor);
+        }
+        cursor = cursor.max(e);
+    }
+    if end > cursor && end - cursor > best_w {
+        (best_start, best_w) = (cursor, end - cursor);
+    }
+    (best_start, best_w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,20 +111,20 @@ mod tests {
     #[test]
     fn notices_stay_inside_the_canvas_area_and_move_to_the_window_bottom_when_it_is_too_small() {
         let status = Bounds { x: 300., y: 836., width: 1000., height: 24. };
-        let wide = NoticePlacement::resolve([1600., 900.], area(300., 1000.), status);
+        let wide = NoticePlacement::resolve([1600., 900.], area(300., 1000.), status, &[]);
         assert_eq!((wide.x, wide.y, wide.max_width, wide.window), (800., 824., 960., false));
-        let snug = NoticePlacement::resolve([900., 900.], area(250., 400.), Bounds::default());
+        let snug = NoticePlacement::resolve([900., 900.], area(250., 400.), Bounds::default(), &[]);
         assert_eq!((snug.x, snug.y, snug.max_width, snug.window), (450., 848., 376., false), "the bubble keeps to the canvas area");
-        let squeezed = NoticePlacement::resolve([1100., 900.], area(450., 150.), Bounds::default());
+        let squeezed = NoticePlacement::resolve([1100., 900.], area(450., 150.), Bounds::default(), &[]);
         assert_eq!((squeezed.x, squeezed.y, squeezed.max_width, squeezed.window), (550., 888., 960., true), "a sliver of canvas sends the bubble to the window bottom");
-        let phone = NoticePlacement::resolve([400., 900.], area(0., 30.), Bounds::default());
+        let phone = NoticePlacement::resolve([400., 900.], area(0., 30.), Bounds::default(), &[]);
         assert_eq!((phone.x, phone.max_width, phone.window), (200., 376., true));
         assert!(phone.min_text_width <= phone.max_width);
     }
 
     #[test]
     fn text_that_needs_a_second_line_puts_the_actions_on_their_own_row() {
-        for placement in [NoticePlacement::resolve([1600., 900.], area(300., 1000.), Bounds::default()), NoticePlacement::resolve([400., 900.], area(0., 30.), Bounds::default())] {
+        for placement in [NoticePlacement::resolve([1600., 900.], area(300., 1000.), Bounds::default(), &[]), NoticePlacement::resolve([400., 900.], area(0., 30.), Bounds::default(), &[])] {
             assert_eq!(placement.min_text_width, placement.max_width);
             assert!(!placement.actions_beside(placement.max_width, placement.max_width, 120., 2.), "text never wraps beside the actions");
         }
@@ -113,7 +148,7 @@ mod tests {
 
     #[test]
     fn a_canvas_bar_along_the_bottom_lifts_the_notice_above_it() {
-        let placement = NoticePlacement::resolve([1600., 900.], area(300., 1000.), Bounds::default());
+        let placement = NoticePlacement::resolve([1600., 900.], area(300., 1000.), Bounds::default(), &[]);
         let bar = Bounds { x: 600., y: 800., width: 400., height: 44. };
         assert_eq!(placement.above(Some(bar)).y, 788.);
         assert_eq!(placement.above(Some(Bounds { y: 200., ..bar })).y, placement.y, "a bar near the top leaves the notice");
@@ -124,7 +159,7 @@ mod tests {
 
     #[test]
     fn persistent_status_clears_a_timed_notice_after_canvas_bar_clearance() {
-        let placement = NoticePlacement::within(Bounds { x:0.,y:24.,width:412.,height:800. });
+        let placement = NoticePlacement::within(Bounds { x:0.,y:24.,width:412.,height:800. }, &[]);
         let bar = Bounds { x:20.,y:730.,width:372.,height:60. };
         let timed = placement.above(Some(bar));
         let bubble = Bounds { x:60.,y:timed.y-80.,width:292.,height:80. };
@@ -139,11 +174,41 @@ mod tests {
     fn every_viewport_publishes_a_notice_that_fits_the_window() {
         for viewport in [[1600., 1000.], [1440., 900.], [1280., 900.], [640., 900.], [1200., 1920.]] {
             let layout = DockLayout::default().resolved(viewport);
-            let notice = layout.notice;
+            let notice = NoticePlacement::resolve(viewport, layout.work_area, layout.status, &[]);
             assert!(notice.max_width > 0. && notice.max_width <= viewport[0] - 2. * NoticePlacement::MARGIN, "{viewport:?} {notice:?}");
             assert!(notice.x - notice.max_width * 0.5 >= 0. && notice.x + notice.max_width * 0.5 <= viewport[0], "{viewport:?} {notice:?}");
             assert!(notice.y <= viewport[1], "{viewport:?} {notice:?}");
             assert!(notice.window || notice.max_width <= layout.work_area.width - 2. * NoticePlacement::MARGIN, "{viewport:?} {notice:?}");
         }
+    }
+
+    #[test]
+    fn avoid_rects_center_in_widest_bottom_span_and_fall_back_to_window() {
+        let work = Bounds { x: 0., y: 48., width: 1366., height: 976. };
+        let drawer = Bounds { x: 800., y: 54., width: 558., height: 964. };
+        let wide = NoticePlacement::resolve([1366., 1024.], work, Bounds::default(), &[drawer]);
+        assert!(!wide.window);
+        assert_eq!(wide.x, 400.);
+        assert_eq!(wide.max_width, 776.);
+        assert!(wide.x + wide.max_width * 0.5 <= drawer.x);
+
+        let top_only = Bounds { x: 800., y: 54., width: 300., height: 140. };
+        let unaffected = NoticePlacement::resolve([1366., 1024.], work, Bounds::default(), &[top_only]);
+        assert_eq!(unaffected, NoticePlacement::resolve([1366., 1024.], work, Bounds::default(), &[]));
+
+        let narrow_work = Bounds { x: 0., y: 48., width: 720., height: 712. };
+        let narrow_drawer = Bounds { x: 180., y: 54., width: 532., height: 700. };
+        let fallback = NoticePlacement::resolve([720., 760.], narrow_work, Bounds::default(), &[narrow_drawer]);
+        assert!(fallback.window);
+        assert_eq!((fallback.x, fallback.y), (360., 748.));
+
+        let phone_work = Bounds { x: 8., y: 56., width: 374., height: 720. };
+        let phone_plain = NoticePlacement::within(phone_work, &[]);
+        assert!(!phone_plain.window);
+        assert_eq!((phone_plain.x, phone_plain.y, phone_plain.max_width), (195., 764., 350.));
+        let phone_sheet = Bounds { x: 8., y: 380., width: 374., height: 396. };
+        let phone_lifted = NoticePlacement::within(phone_work, &[phone_sheet]);
+        assert!(phone_lifted.window);
+        assert_eq!(phone_lifted.y, phone_work.y + phone_work.height - NoticePlacement::MARGIN);
     }
 }

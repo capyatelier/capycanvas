@@ -1710,6 +1710,7 @@ mod tests {
                 [1000.0, 600.0],
                 layer_ui::Bounds { x: 0.0, y: 48.0, width: 1000.0, height: 552.0 },
                 layer_ui::Bounds::default(),
+                &[],
             )
             .above(Some(layer_ui::Bounds { x: bar_rect.x, y: bar_rect.y, width: bar_rect.width, height: bar_rect.height }));
             let actions = [NoticeActionSpec { label: "New Paint Layer", accent: true, enabled: true }];
@@ -1732,7 +1733,7 @@ mod tests {
     #[test]
     fn a_notice_with_a_reason_on_its_second_line_shows_both_lines() {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
-            let placement = NoticePlacement::resolve([1000.0, 600.0], layer_ui::Bounds { x: 0.0, y: 0.0, width: 1000.0, height: 600.0 }, layer_ui::Bounds::default())
+            let placement = NoticePlacement::resolve([1000.0, 600.0], layer_ui::Bounds { x: 0.0, y: 0.0, width: 1000.0, height: 600.0 }, layer_ui::Bounds::default(), &[])
                 .above(None);
             let line = theme.metrics.typography.body.line_height;
             let one = layout_canvas_notice(&theme, "Could not export the image.", std::iter::empty(), placement);

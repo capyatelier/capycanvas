@@ -131,16 +131,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::SelectToolGroup { group } | UiAction::SelectBrushSet { group } => {
                 let resolved = crate::brush_library::ResolvedLibrary::of(&self.tools);
                 resolved
-                    .visible_brushes_of(crate::brush_library::SetKey::Builtin(group), false)
-                    .into_iter()
-                    .any(|id| self.draws_paths(id))
+                    .brushes_of(crate::brush_library::SetKey::Builtin(group))
+                    .iter()
+                    .any(|&id| self.draws_paths(id))
             }
             UiAction::SelectLibrarySet { set } => {
                 let resolved = crate::brush_library::ResolvedLibrary::of(&self.tools);
                 resolved
-                    .visible_brushes_of(set, false)
-                    .into_iter()
-                    .any(|id| self.draws_paths(id))
+                    .brushes_of(set)
+                    .iter()
+                    .any(|&id| self.draws_paths(id))
             }
             _ => true,
         };

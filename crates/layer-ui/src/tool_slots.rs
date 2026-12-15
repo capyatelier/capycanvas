@@ -64,19 +64,19 @@ impl ToolControlGroup {
         match self {
             Self::Drawing | Self::Sculpt => true,
             Self::Brush(tool) => !tools::is_retouching(tool)
-                && resolved.visible_sets_of(crate::brush_library::library_tool(tool), false)
-                    .into_iter().filter(|&s| resolved.first_visible_brush_in_set(s).is_some()).take(2).count() > 1,
+                && resolved.sets_of(crate::brush_library::library_tool(tool))
+                    .iter().copied().filter(|&s| resolved.first_brush_in_set(s).is_some()).take(2).count() > 1,
             _ => false,
         }
     }
     fn variants_in(self, faces: &crate::brush_library::LibraryFaces) -> Vec<ToolVariant> {
-        use crate::brush_library::{LIBRARY_TOOLS, SetKey, library_tool};
+        use crate::brush_library::{BrushSetFamily, SetKey, library_tool};
         let resolved = &faces.resolved;
         let set_variant = |set: SetKey| match set {
             SetKey::Builtin(group) => ToolVariant::BrushGroup { group },
             SetKey::Own(_) => ToolVariant::BrushSet { set },
         };
-        let visible_set = |set: SetKey| !resolved.is_set_hidden(set) && resolved.first_visible_brush_in_set(set).is_some();
+        let visible_set = |set: SetKey| resolved.first_brush_in_set(set).is_some();
         match self {
             Self::Slot(slot) => {
                 let mut out = Vec::new();
@@ -87,8 +87,8 @@ impl ToolControlGroup {
                             let tool = library_tool(group.tool());
                             if !seen_tools.contains(&tool) {
                                 seen_tools.push(tool);
-                                if resolved.custom_layouts.contains(&tool) {
-                                    for set in resolved.visible_sets_of(tool, false) {
+                                if resolved.has_custom_order {
+                                    for &set in resolved.sets_of(tool) {
                                         if !visible_set(set) { continue; }
                                         out.push(set_variant(set));
                                     }
@@ -96,23 +96,17 @@ impl ToolControlGroup {
                                     for &v in slot.variants() {
                                         if let ToolVariant::BrushGroup { group: g } = v
                                             && library_tool(g.tool()) == tool
-                                            && resolved.tool_of_set(SetKey::Builtin(g)) == Some(tool)
                                             && visible_set(SetKey::Builtin(g))
                                         {
                                             out.push(ToolVariant::BrushGroup { group: g });
                                         }
                                     }
-                                    for set in resolved.visible_sets_of(tool, false) {
+                                    for &set in resolved.sets_of(tool) {
                                         if matches!(set, SetKey::Own(_)) && visible_set(set) {
                                             out.push(ToolVariant::BrushSet { set });
                                         }
                                     }
                                 }
-                            }
-                        }
-                        ToolVariant::BrushPreset { id } => {
-                            if !resolved.is_brush_hidden(id) {
-                                out.push(variant);
                             }
                         }
                         _ => out.push(variant),
@@ -123,22 +117,21 @@ impl ToolControlGroup {
             Self::Navigation => [CommandId::Hand, CommandId::RotateView].into_iter().map(command).collect(),
             Self::Selection => SelectionTool::ALL.into_iter().map(|t| command(t.command())).collect(),
             Self::Brush(tool) => {
-                let sets: Vec<_> = resolved.visible_sets_of(library_tool(tool), false).into_iter().filter(|&s| visible_set(s)).collect();
+                let sets: Vec<_> = resolved.sets_of(library_tool(tool)).iter().copied().filter(|&s| visible_set(s)).collect();
                 if self.uses_sets_in(resolved) {
                     sets.into_iter().map(set_variant).collect()
                 } else {
-                    sets.into_iter().flat_map(|s| resolved.visible_brushes_of(s, false))
+                    sets.into_iter().flat_map(|s| resolved.brushes_of(s).iter().copied())
                         .filter(|&id| !tools::is_retouching(tool) || faces.brushes.get(&id).is_some_and(|f| f.tool == tool))
                         .map(|id| ToolVariant::BrushPreset { id }).collect()
                 }
             }
-            Self::Drawing | Self::Sculpt => LIBRARY_TOOLS.into_iter()
-                .filter(|&t| if self == Self::Drawing { tools::is_drawing(t) } else { tools::is_sculpt(t) })
-                .flat_map(|t| resolved.visible_sets_of(t, false)).filter(|&s| visible_set(s)).map(set_variant).collect(),
+            Self::Drawing => resolved.sets_of_family(BrushSetFamily::Drawing).iter().copied().filter(|&s| visible_set(s)).map(set_variant).collect(),
+            Self::Sculpt => resolved.sets_of_family(BrushSetFamily::Sculpt).iter().copied().filter(|&s| visible_set(s)).map(set_variant).collect(),
         }
     }
     fn contains_in(self, variant: ToolVariant, faces: &crate::brush_library::LibraryFaces) -> bool {
-        use crate::brush_library::{SetKey, library_tool};
+        use crate::brush_library::{BrushSetFamily, SetKey, library_tool};
         let variant_set = match variant {
             ToolVariant::BrushGroup { group } => Some(SetKey::Builtin(group)),
             ToolVariant::BrushSet { set } => Some(set),
@@ -149,14 +142,14 @@ impl ToolControlGroup {
             Self::Navigation => matches!(variant, ToolVariant::Command { command: CommandId::Hand | CommandId::RotateView }),
             Self::Selection => matches!(variant, ToolVariant::Command { command } if SelectionTool::ALL.iter().any(|t| t.command() == command)),
             Self::Brush(tool) => if self.uses_sets_in(&faces.resolved) {
-                variant_set.is_some_and(|s| faces.resolved.tool_of_set(s) == Some(library_tool(tool)))
+                variant_set.is_some_and(|s| faces.resolved.set_has_tool(s, tool))
             } else if let ToolVariant::BrushPreset { id } = variant {
                 faces.brush_face(id).is_some_and(|f| if tools::is_retouching(tool) { f.tool == tool } else { library_tool(f.tool) == library_tool(tool) })
             } else {
                 false
             },
-            Self::Drawing => variant_set.and_then(|s| faces.resolved.tool_of_set(s)).is_some_and(tools::is_drawing),
-            Self::Sculpt => variant_set.and_then(|s| faces.resolved.tool_of_set(s)).is_some_and(tools::is_sculpt),
+            Self::Drawing => variant_set.is_some_and(|s| faces.resolved.set_in_family(s, BrushSetFamily::Drawing)),
+            Self::Sculpt => variant_set.is_some_and(|s| faces.resolved.set_in_family(s, BrushSetFamily::Sculpt)),
         }
     }
     fn active(self, state: &UiState) -> bool {
@@ -174,50 +167,54 @@ const fn command(command: CommandId) -> ToolVariant {
     ToolVariant::Command { command }
 }
 impl ToolSlotId {
-    fn member_for_resolved(
+    fn member_for_resolved<'a>(
         self,
         variant: ToolVariant,
         preset_info: impl FnOnce(u32) -> Option<(u32, crate::brush_library::SetKey, Tool)>,
-        set_tool: impl Fn(crate::brush_library::SetKey) -> Option<Tool>,
+        set_tools: impl Fn(crate::brush_library::SetKey) -> &'a [Tool],
     ) -> Option<ToolVariant> {
-        let (base, set, op_tool) = match variant {
-            ToolVariant::BrushPreset { id } => { let (b, s, t) = preset_info(id)?; (Some(b), s, t) }
+        let match_tool = |base: Option<u32>, set: crate::brush_library::SetKey, op_tool: Tool| -> Option<ToolVariant> {
+            let lib_tool = crate::brush_library::library_tool(op_tool);
+            if let Some(b) = base
+                && self.variants().contains(&ToolVariant::BrushPreset { id: b })
+                && (if tools::is_retouching(op_tool) { tools::tool(b) == op_tool } else { crate::brush_library::library_tool(tools::tool(b)) == lib_tool })
+            {
+                return Some(ToolVariant::BrushPreset { id: b });
+            }
+            if let crate::brush_library::SetKey::Builtin(group) = set
+                && crate::brush_library::library_tool(group.tool()) == lib_tool
+                && self.variants().contains(&ToolVariant::BrushGroup { group })
+            {
+                return Some(ToolVariant::BrushGroup { group });
+            }
+            self.variants().iter().copied().find(|m| match *m {
+                ToolVariant::BrushGroup { group } => crate::brush_library::library_tool(group.tool()) == lib_tool,
+                ToolVariant::Command { command } => command.paint_tool().is_some_and(|t| {
+                    if tools::is_retouching(op_tool) { t == op_tool } else { crate::brush_library::library_tool(t) == lib_tool }
+                }),
+                _ => false,
+            })
+        };
+        match variant {
+            ToolVariant::BrushPreset { id } => {
+                let (b, s, t) = preset_info(id)?;
+                match_tool(Some(b), s, t)
+            }
             ToolVariant::BrushGroup { group } => {
                 let set = crate::brush_library::SetKey::Builtin(group);
-                (None, set, set_tool(set)?)
+                match_tool(None, set, group.tool())
             }
-            ToolVariant::BrushSet { set } => (None, set, set_tool(set)?),
-            _ => return self.variants().contains(&variant).then_some(variant),
-        };
-        let lib_tool = crate::brush_library::library_tool(op_tool);
-        if let Some(b) = base
-            && self.variants().contains(&ToolVariant::BrushPreset { id: b })
-            && (if tools::is_retouching(op_tool) { tools::tool(b) == op_tool } else { crate::brush_library::library_tool(tools::tool(b)) == lib_tool })
-        {
-            return Some(ToolVariant::BrushPreset { id: b });
-        }
-        if let crate::brush_library::SetKey::Builtin(group) = set
-            && crate::brush_library::library_tool(group.tool()) == lib_tool
-            && self.variants().contains(&ToolVariant::BrushGroup { group })
-        {
-            return Some(ToolVariant::BrushGroup { group });
-        }
-        self.variants().iter().copied().find(|m| match *m {
-            ToolVariant::BrushGroup { group } => {
-                crate::brush_library::library_tool(group.tool()) == lib_tool
-                    && set_tool(crate::brush_library::SetKey::Builtin(group)).map(crate::brush_library::library_tool) == Some(lib_tool)
+            ToolVariant::BrushSet { set } => {
+                set_tools(set).iter().copied().find_map(|t| match_tool(None, set, t))
             }
-            ToolVariant::Command { command } => command.paint_tool().is_some_and(|t| {
-                if tools::is_retouching(op_tool) { t == op_tool } else { crate::brush_library::library_tool(t) == lib_tool }
-            }),
-            _ => false,
-        })
+            _ => self.variants().contains(&variant).then_some(variant),
+        }
     }
     pub fn member_in_library(self, variant: ToolVariant, tools: &ToolMemory, resolved: &crate::brush_library::ResolvedLibrary) -> Option<ToolVariant> {
         self.member_for_resolved(
             variant,
-            |id| tools.exists(id).then(|| Some((tools.base_id(id), resolved.set_of(id)?, tools.resolved_operation_tool_in(resolved, id).ok()?))).flatten(),
-            |set| resolved.tool_of_set(set),
+            |id| tools.exists(id).then(|| Some((tools.base_id(id), resolved.set_of(id)?, tools.operation_tool(id).ok()?))).flatten(),
+            |set| resolved.tools_of_set(set),
         )
     }
     pub(crate) fn member_in(self, variant: ToolVariant, faces: &crate::brush_library::LibraryFaces) -> Option<ToolVariant> {
@@ -226,7 +223,7 @@ impl ToolSlotId {
             |id| faces.brush_face(id).map(|f| (f.base, f.set, f.tool)).or_else(|| {
                 (id < tools::OWN_BRUSH_FIRST && preset(id).is_ok()).then(|| (id, crate::brush_library::SetKey::Builtin(tools::group(id)), tools::tool(id)))
             }),
-            |set| faces.resolved.tool_of_set(set),
+            |set| faces.resolved.tools_of_set(set),
         )
     }
     fn active(self, state: &UiState) -> Option<ToolVariant> {
@@ -423,8 +420,8 @@ impl ToolVariant {
     pub(crate) fn command_in(self, faces: &crate::brush_library::LibraryFaces) -> CommandId {
         match self {
             Self::BrushPreset { id } => faces.brush_face(id).map_or_else(|| self.command(), |f| f.tool.command()),
-            Self::BrushGroup { group } => faces.resolved.tool_of_set(crate::brush_library::SetKey::Builtin(group)).map_or_else(|| self.command(), Tool::command),
-            Self::BrushSet { set } => faces.resolved.tool_of_set(set).map_or_else(|| self.command(), Tool::command),
+            Self::BrushGroup { group } => group.tool().command(),
+            Self::BrushSet { set } => faces.resolved.primary_tool_of_set(set).map_or_else(|| self.command(), Tool::command),
             _ => self.command(),
         }
     }

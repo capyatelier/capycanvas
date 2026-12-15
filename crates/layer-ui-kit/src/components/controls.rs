@@ -525,12 +525,9 @@ pub struct BrushLibraryRowSpec<'a> {
     pub subtitle: &'a str,
     pub own: bool,
     pub pinned: bool,
-    pub hidden: bool,
     pub accent_ring: bool,
-    pub select_mode: Option<bool>,
     pub grip: bool,
     pub chevron: Option<Interaction>,
-    pub show_again: Option<(&'a str, Interaction)>,
     pub swipe_offset: f32,
     pub lifted: bool,
 }
@@ -554,9 +551,7 @@ pub struct BrushPreviewRowLayout {
     pub label_rect: Rect,
     pub dot_rect: Option<Rect>,
     pub grip_rect: Option<Rect>,
-    pub check_rect: Option<Rect>,
     pub chevron_rect: Option<Rect>,
-    pub show_again_rect: Option<Rect>,
 }
 
 pub fn paint_brush_preview_row<T, O>(
@@ -587,7 +582,7 @@ pub fn paint_brush_preview_row<T, O>(
                 .finish();
         }
         let lib = spec.library.as_ref();
-        let dimmed = lib.is_some_and(|l| l.hidden || l.lifted);
+        let dimmed = lib.is_some_and(|l| l.lifted);
         let content_alpha = if disabled {
             0.45
         } else if spec.unavailable || dimmed {
@@ -600,19 +595,10 @@ pub fn paint_brush_preview_row<T, O>(
         let mut lead_x = row_rect.x + pad_x;
         let mut trail_max_x = row_rect.max_x() - pad_x;
         let mut grip_rect = None;
-        let mut check_rect = None;
         let mut chevron_rect = None;
-        let mut show_again_rect = None;
 
         if let Some(lib) = lib {
-            if let Some(checked) = lib.select_mode {
-                let sz = crate::metrics::brush_library::CHECK_WIDTH;
-                let r = Rect::new(lead_x, row_rect.y + (row_rect.height - sz) * 0.5, sz, sz);
-                let cb_state = spec.state.with(Interaction::SELECTED, checked);
-                Checkbox { class: CapyCheckbox::Compact, rect: r, checked, label: None, state: cb_state }.paint(ctx, theme);
-                check_rect = Some(r);
-                lead_x = r.max_x() + m.spacing.sm;
-            } else if lib.grip {
+            if lib.grip {
                 let gw = crate::metrics::brush_library::GRIP_WIDTH;
                 let r = Rect::new(lead_x, row_rect.y, gw, row_rect.height);
                 let ink = c.view_foreground;
@@ -621,24 +607,14 @@ pub fn paint_brush_preview_row<T, O>(
                 grip_rect = Some(r);
                 lead_x = r.max_x() + m.spacing.xs;
             }
-            if let Some((text, btn_state)) = lib.show_again {
-                let w = (ctx.measure_text(text, m.typography.caption, None).width.ceil()
-                    + crate::metrics::brush_library::SHOW_AGAIN_PAD_X * 2.0)
-                    .min((trail_max_x - lead_x) * 0.45)
-                    .max(m.control_height);
-                let h = m.control_height.min(row_rect.height - m.spacing.sm);
-                let r = Rect::new(trail_max_x - w, row_rect.y + (row_rect.height - h) * 0.5, w, h);
-                Button::new(CapyButton::Standard, r).label(text).state(btn_state).paint(ctx, theme);
-                show_again_rect = Some(r);
-                trail_max_x = r.x - m.spacing.sm;
-            } else if let Some(chev_state) = lib.chevron {
+            if let Some(chev_state) = lib.chevron {
                 let cw = crate::metrics::brush_library::CHEVRON_WIDTH;
                 let ch = cw.min(row_rect.height - m.spacing.sm);
                 let r = Rect::new(trail_max_x - cw, row_rect.y + (row_rect.height - ch) * 0.5, cw, ch);
                 Button::new(CapyButton::Ghost, r).icon(m.icons.submenu_arrow).state(chev_state).paint(ctx, theme);
                 chevron_rect = Some(r);
                 trail_max_x = r.x - m.spacing.xs;
-            } else if lib.select_mode.is_none() {
+            } else {
                 trail_max_x -= crate::metrics::brush_library::CHEVRON_WIDTH + m.spacing.xs;
             }
         }
@@ -697,7 +673,7 @@ pub fn paint_brush_preview_row<T, O>(
             }
             if lib.pinned {
                 let pin_r = Rect::new(cursor_x, cap_y + (cap_h - icon_sz) * 0.5, icon_sz, icon_sz);
-                ctx.declare(pin_r).icon("layer-pin-symbolic", c.standalone_accent.with_alpha(content_alpha), None).finish();
+                ctx.declare(pin_r).icon("layer-star-fill-symbolic", c.standalone_accent.with_alpha(content_alpha), None).finish();
                 cursor_x += icon_sz + m.spacing.xs;
             }
             let lh = name_style.line_height.min(cap_h);
@@ -711,9 +687,7 @@ pub fn paint_brush_preview_row<T, O>(
                 label_rect,
                 dot_rect,
                 grip_rect,
-                check_rect,
                 chevron_rect,
-                show_again_rect,
             };
         }
 
@@ -756,7 +730,7 @@ pub fn paint_brush_preview_row<T, O>(
             caption_rect.y + (cap_h - BRUSH_SETTING_DOT_SIZE) * 0.5,
         ]));
 
-        BrushPreviewRowLayout { preview_rect, icon_rect, label_rect, dot_rect, grip_rect, check_rect, chevron_rect, show_again_rect }
+        BrushPreviewRowLayout { preview_rect, icon_rect, label_rect, dot_rect, grip_rect, chevron_rect }
     };
     if swipe > 0.0 {
         ctx.with_clip(spec.rect, Radii::ZERO, paint_inner)
@@ -2112,12 +2086,9 @@ mod tests {
                                 subtitle,
                                 own,
                                 pinned,
-                                hidden: false,
                                 accent_ring: false,
-                                select_mode: None,
                                 grip: true,
                                 chevron: active.then_some(Interaction::NONE),
-                                show_again: None,
                                 swipe_offset: 0.0,
                                 lifted: false,
                             }),
@@ -2137,7 +2108,7 @@ mod tests {
             assert!(idle_layout.chevron_rect.is_none());
 
             assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-grip-symbolic")));
-            assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-pin-symbolic")));
+            assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-star-fill-symbolic")));
             assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-document-edit-symbolic")));
             assert!(!active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "brush")));
             assert!(!idle_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == theme.metrics.icons.submenu_arrow)));

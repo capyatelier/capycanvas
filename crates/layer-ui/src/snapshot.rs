@@ -39,7 +39,7 @@ pub struct BrushSnapshot {
     pub tool_set: ToolSetView,
     pub tool_panels: ToolPanels,
     pub tool_options: Vec<ToolOption>,
-    pub library_destinations: Vec<crate::LibraryToolDestination>,
+    pub library_destinations: Vec<crate::LibrarySetDestination>,
 }
 
 impl BrushSnapshot {
@@ -298,36 +298,21 @@ impl UiSnapshot {
 
     pub fn brush_set_menu(&self, set: crate::SetKey) -> Option<crate::ContextMenu> {
         let loc = &self.settings.localization;
-        let tool_dest = self.brush.library_destinations.iter().find(|t| t.sets.iter().any(|s| s.key == set))?;
-        let index = tool_dest.sets.iter().position(|s| s.key == set)?;
-        let set_dest = &tool_dest.sets[index];
-        let empty = crate::DockLayout::default();
-        let mut entries: Vec<(String, String, bool, &crate::DockLayout)> = Vec::new();
-        if let Some(current_id) = &self.layout.workspace_id {
-            let current_name = self.layout.workspace_switcher.iter()
-                .find(|c| &c.id == current_id)
-                .map_or_else(|| loc.text(crate::MessageId::WORKSPACE_MENU).to_string(), |c| c.name.clone());
-            entries.push((current_id.clone(), current_name, true, &self.layout.workspace.layout));
-            for choice in &self.layout.workspace_switcher {
-                if &choice.id != current_id {
-                    entries.push((choice.id.clone(), choice.name.clone(), false, &empty));
-                }
-            }
-        } else {
-            entries.push(("current".into(), loc.text(crate::MessageId::WORKSPACE_MENU).to_string(), true, &self.layout.workspace.layout));
-        }
-        let workspace_options = crate::brush_library::build_workspace_tile_options(set, tool_dest.tool, None, &entries, loc);
+        let set_dest = self.brush.library_destinations.iter().find(|s| s.key == set)?;
         let row = crate::LibrarySetRow {
-            key: set, tool: tool_dest.tool, label: set_dest.label.clone(), icon: tool_dest.icon,
-            count: 0, own: set_dest.own, hidden: set_dest.hidden, selected: false, highlighted: false,
-            has_tile: self.layout.workspace.layout.panels.iter().flat_map(|p| p.tiles())
-                .any(|t| t.control == crate::ToolbarControl::BrushSet { set } && t.library_added),
+            key: set,
+            tool: crate::Tool::Brush,
+            label: set_dest.label.clone(),
+            icon: "paint",
+            count: set_dest.count,
+            own: set_dest.own,
+            selected: false,
+            highlighted: false,
             accessible_name: set_dest.label.to_string(),
             swipe_actions: Vec::new(),
-            workspace_options,
         };
         let share_preferred = matches!(self.settings.platform, crate::Platform::Android | crate::Platform::Ios);
-        crate::brush_library::build_set_context_menu(&row, index, tool_dest.sets.len(), &self.brush.library_destinations, share_preferred, loc)
+        crate::brush_library::build_set_context_menu(&row, share_preferred, loc)
     }
 
     pub fn context_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {

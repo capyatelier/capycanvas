@@ -240,7 +240,7 @@ impl ResolvedLayout {
             groups:self.groups.iter().filter(|g|groups.contains(&g.id)).cloned().collect(),
             collapsed:self.collapsed.iter().filter(|c|columns.contains(&c.id)).cloned().collect(),
             vector_surfaces:Vec::new(),dividers:Vec::new(),viewport:self.viewport,
-            tab_bar_height:self.tab_bar_height,work_area:self.work_area,status:self.status,notice:self.notice,
+            tab_bar_height:self.tab_bar_height,work_area:self.work_area,status:self.status,
         };
         layout.groups.retain_mut(|group| {
             let Some((_,bounds))=measure.groups.iter().find(|(id,_)|*id==group.id) else {return false;};

@@ -3918,7 +3918,7 @@ fn multi_layer_liquify_push_export_matches_individual_layers() {
 fn brush_library_journey_light_and_dark() {
     use ctk_headless::MouseButton;
     use layer_ui::{
-        ApplicationMenu, BrushLibrarySheetView, LibraryPage, MessageId,
+        ApplicationMenu, LibraryPage, MessageId,
     };
 
     for theme in [Theme::Light, Theme::Dark] {
@@ -3938,9 +3938,6 @@ fn brush_library_journey_light_and_dark() {
         app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
 
         let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
-        fn sheet_of(s: &layer_ui::UiSnapshot) -> Option<&BrushLibrarySheetView> {
-            s.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref())
-        }
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             snap().settings.theme == theme
@@ -4047,7 +4044,7 @@ fn brush_library_journey_light_and_dark() {
 
         let window_menu = app.target_rect(TargetQuery::Menu(ApplicationMenu::Window)).expect("Window menu");
         click_point(rect_center(window_menu));
-        click_popup_row("Brush Library…");
+        click_popup_row("Brushes…");
         wait_panel("Window menu opens Library page", &|v| {
             v.is_some_and(|v| v.page == LibraryPage::Library && v.library.as_ref().is_some_and(|l| !l.brushes.is_empty()))
         });
@@ -4121,62 +4118,52 @@ fn brush_library_journey_light_and_dark() {
             })
         });
 
-        let add_brushes_label = loc.text(MessageId::BRUSH_LIBRARY_ADD_BRUSHES).to_string();
-        let panel_bounds = snap().brush_settings.as_deref().unwrap().bounds;
-        let add_rect = wait_rect("Add Brushes empty-state button", &|n| {
-            n.role() == Role::Button && n.label() == Some(add_brushes_label.as_str()) && in_panel(n, panel_bounds)
+        let source_set = {
+            let s = snap();
+            let l = s.brush_settings.as_deref().unwrap().library.as_ref().unwrap();
+            l.sets.iter().find(|set| !set.key.is_own() && set.count >= 2).expect("built-in set with 2 brushes").key
+        };
+        let source_set_author = format!("brush-library-set-{source_set}");
+        let new_set_author = format!("brush-library-set-{new_set}");
+        let source_set_rect = wait_rect("source set row", &|n| n.author_id() == Some(source_set_author.as_str()));
+        click_point(rect_center(source_set_rect));
+        wait_panel("source set becomes active", &|v| {
+            v.is_some_and(|v| v.library.as_ref().is_some_and(|l| l.active_set() == Some(source_set) && l.brushes.len() >= 2))
         });
-        click_point(rect_center(add_rect));
-        assert!(
-            headless.wait_until(Duration::from_secs(10), || {
-                headless.advance_frame();
-                headless.sync_shell();
-                let s = snap();
-                matches!(sheet_of(&s), Some(BrushLibrarySheetView::AddBrushes { groups, .. }) if !groups.is_empty())
-            }),
-            "{theme:?}: Add Brushes sheet did not open"
-        );
 
-        let candidates: Vec<String> = {
-            let s = snap();
-            let Some(BrushLibrarySheetView::AddBrushes { groups, .. }) = sheet_of(&s) else {
-                unreachable!()
-            };
-            let picked: Vec<String> = groups.iter().flat_map(|g| g.brushes.iter()).take(2).map(|b| b.label.to_string()).collect();
-            assert_eq!(picked.len(), 2, "{theme:?}: expected at least 2 brushes to copy");
-            picked
-        };
-        for (idx, label) in candidates.iter().enumerate() {
-            let check_rect = wait_rect(&format!("Add Brushes candidate {label}"), &|n| {
-                n.role() == Role::CheckBox && n.label() == Some(label.as_str())
+        for expected in 1..=2 {
+            let brush_id = snap().brush_settings.as_deref().unwrap().library.as_ref().unwrap().brushes[0].id;
+            let row_author = format!("brush-library-row-{brush_id}");
+            let row_rect = wait_rect("source brush row for drag into new set", &|n| n.author_id() == Some(row_author.as_str()));
+            let target_rect = wait_rect("new set row drop target", &|n| n.author_id() == Some(new_set_author.as_str()));
+            let start = rect_center(row_rect);
+            let end = rect_center(target_rect);
+            headless.pointer_press(MouseButton::Primary, start);
+            headless.sync_shell();
+            for step in 1..=6 {
+                let t = step as f32 / 6.0;
+                headless.advance_ms(16);
+                headless.pointer_move([
+                    start[0] + (end[0] - start[0]) * t,
+                    start[1] + (end[1] - start[1]) * t,
+                ]);
+                headless.sync_shell();
+            }
+            headless.pointer_release(MouseButton::Primary, end);
+            headless.advance_frame();
+            headless.sync_shell();
+            wait_panel("drag moves brush into new set", &|v| {
+                v.is_some_and(|v| {
+                    v.library.as_ref().is_some_and(|l| {
+                        l.sets.iter().any(|s| s.key == new_set && s.count == expected)
+                    })
+                })
             });
-            click_point(rect_center(check_rect));
-            let expected = idx + 1;
-            assert!(
-                headless.wait_until(Duration::from_secs(10), || {
-                    headless.advance_frame();
-                    headless.sync_shell();
-                    let s = snap();
-                    matches!(
-                        sheet_of(&s),
-                        Some(BrushLibrarySheetView::AddBrushes { selected_count, .. }) if *selected_count == expected
-                    )
-                }),
-                "{theme:?}: selecting {label} did not reach count {expected}"
-            );
         }
-        let confirm_label = {
-            let s = snap();
-            let Some(BrushLibrarySheetView::AddBrushes { confirm_label, selected_count: 2, .. }) = sheet_of(&s) else {
-                unreachable!()
-            };
-            confirm_label.clone()
-        };
-        let confirm_rect = wait_rect("Add Brushes confirm", &|n| {
-            n.role() == Role::Button && n.label() == Some(confirm_label.as_str())
-        });
-        click_point(rect_center(confirm_rect));
-        wait_panel("Add Brushes copies 2 brushes into new set", &|v| {
+
+        let new_set_rect = wait_rect("new set row after moving 2 brushes", &|n| n.author_id() == Some(new_set_author.as_str()));
+        click_point(rect_center(new_set_rect));
+        wait_panel("new set shows both moved brushes", &|v| {
             v.is_some_and(|v| {
                 v.library.as_ref().is_some_and(|l| {
                     l.sheet.is_none() && l.active_set() == Some(new_set) && l.brushes.len() == 2 && l.set_count == 2
@@ -4264,32 +4251,8 @@ fn brush_library_journey_light_and_dark() {
             "{theme:?}: Set header More button not found"
         );
         click_point(rect_center(set_menu_rect.unwrap()));
-        click_popup_row("Delete Set…");
-        assert!(
-            headless.wait_until(Duration::from_secs(10), || {
-                headless.advance_frame();
-                headless.sync_shell();
-                let s = snap();
-                matches!(
-                    sheet_of(&s),
-                    Some(BrushLibrarySheetView::DeleteSet { set, has_brushes: true, .. }) if *set == new_set
-                )
-            }),
-            "{theme:?}: Delete Set sheet did not open for non-empty set"
-        );
-
-        let delete_confirm_label = {
-            let s = snap();
-            let Some(BrushLibrarySheetView::DeleteSet { delete_label, .. }) = sheet_of(&s) else {
-                unreachable!()
-            };
-            delete_label.to_string()
-        };
-        let delete_confirm_rect = wait_rect("Delete Set confirm button", &|n| {
-            n.role() == Role::Button && n.label() == Some(delete_confirm_label.as_str())
-        });
-        click_point(rect_center(delete_confirm_rect));
-        wait_panel("Delete Set removes set and brushes", &|v| {
+        click_popup_row("Delete Set");
+        wait_panel("Delete Set removes set immediately with Undo", &|v| {
             v.is_some_and(|v| {
                 v.can_undo
                     && v.library.as_ref().is_some_and(|l| l.sheet.is_none() && !l.sets.iter().any(|s| s.key == new_set))
@@ -4376,13 +4339,13 @@ fn drop_files_on_canvas(headless: &HeadlessApp, files: Vec<std::path::PathBuf>) 
 #[test]
 fn brush_library_pack_backup_and_sheets_journey() {
     use layer_core::{DefaultBrushPreset, PortableId};
-    use layer_ui::brush_library::{BrushLibraryAction, BrushLibrarySheetView, BrushMeta, SetKey};
+    use layer_ui::brush_library::{BrushLibraryAction, BrushLibrarySheetView, BrushMeta};
     use layer_ui::brush_pack::{
-        BrushArchiveKind, BrushArchiveManifest, PackAsset, PackBrush, PackSet, PackWorkspaceTiles,
+        BrushArchiveKind, BrushArchiveManifest, PackAsset, PackBrush, PackSet,
         PortableBrushRef, PortableSetRef, RestoreBackupMode, canonical_asset_path,
     };
     use layer_ui::paper_library::{BrushAssetKind, sha256_hex};
-    use layer_ui::Tool;
+    use layer_ui::{NoticeActionId, Tool};
 
     let tip_pixels = vec![180u8; 64];
     let tip_id = layer_core::tip_masks::tip_identity(8, 8, &tip_pixels);
@@ -4435,13 +4398,19 @@ fn brush_library_pack_backup_and_sheets_journey() {
         write_test_capybrushes(&pack_file, &pack, &[(&tip_path, &tip_png)]);
 
         drop_files_on_canvas(&headless, vec![pack_file]);
+        let mut import_notice_id = None;
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             headless.sync_shell();
-            matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::Import { can_confirm: true, .. }))
-        }), "{theme:?}: Import sheet did not open");
+            let s = snap();
+            if sheet_of(&s).is_some() || app.query_owner().is_ok_and(|q| q.workspace_busy) { return false; }
+            import_notice_id = s.host.notice.as_ref()
+                .filter(|n| n.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes) && n.actions.iter().any(|a| a.id == NoticeActionId::Undo))
+                .map(|n| n.id);
+            import_notice_id.is_some()
+        }), "{theme:?}: direct pack drop did not commit with Show + Undo notice");
 
-        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmImportSheet }).unwrap();
+        app.dispatch(UiAction::Notice { id: import_notice_id.unwrap(), accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
         let mut imported_id = None;
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
@@ -4451,21 +4420,22 @@ fn brush_library_pack_backup_and_sheets_journey() {
             imported_id = s.brush_settings.as_deref()
                 .and_then(|v| v.library.as_ref()?.brushes.iter().find(|b| b.label.as_ref() == "Sumi Wash").map(|b| b.id));
             imported_id.is_some()
-        }), "{theme:?}: imported brush did not commit");
+        }), "{theme:?}: imported brush did not appear in Brushes");
         let imported_id = imported_id.unwrap();
         assert!(roots.papers().join("brush-assets").join(format!("tip-{tip_id}.png")).is_file());
 
-        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenAboutBrush { id: imported_id } }).unwrap();
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: imported_id } }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
-            matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::AboutBrush { fields, .. }) if fields.iter().any(|f| f.value == "Atelier Capy"))
-        }), "{theme:?}: AboutBrush sheet did not show maker metadata");
-        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet }).unwrap();
+            snap().brush_settings.as_deref()
+                .is_some_and(|v| v.page == layer_ui::LibraryPage::Brush && v.about.iter().any(|f| f.value == "Atelier Capy"))
+        }), "{theme:?}: Brush page did not show maker metadata");
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             headless.sync_shell();
-            sheet_of(&snap()).is_none()
-        }), "{theme:?}: AboutBrush sheet did not close");
+            snap().brush_settings.as_deref().is_some_and(|v| v.page == layer_ui::LibraryPage::Library)
+        }), "{theme:?}: Back to Brushes did not return to Library page");
 
         let abr_bytes = layer_host::brush_files::export_abr(&pack, |kind, id| match (kind, id) {
             (BrushAssetKind::Tip, i) if i == tip_id => Ok(tip_png.clone()),
@@ -4477,19 +4447,13 @@ fn brush_library_pack_backup_and_sheets_journey() {
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             headless.sync_shell();
-            matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::Import { can_confirm: true, files, .. }) if files.len() == 1 && files[0].source_name == "imported-ink.abr")
-        }), "{theme:?}: ABR drop did not open Import sheet");
-        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmImportSheet }).unwrap();
-        assert!(headless.wait_until(Duration::from_secs(10), || {
-            headless.advance_frame();
-            headless.sync_shell();
             let s = snap();
             sheet_of(&s).is_none()
                 && app.query_owner().is_ok_and(|q| !q.workspace_busy)
                 && s.brush_settings.as_deref()
                     .and_then(|v| v.library.as_ref())
                     .is_some_and(|l| l.sets.iter().any(|set| set.label.as_ref() == "imported-ink"))
-        }), "{theme:?}: ABR import did not commit");
+        }), "{theme:?}: ABR drop did not directly import into Brushes");
 
         app.dispatch(UiAction::BrushLibrary {
             action: BrushLibraryAction::PromptExportAbr {
@@ -4507,7 +4471,6 @@ fn brush_library_pack_backup_and_sheets_journey() {
             sheet_of(&snap()).is_none()
         }), "{theme:?}: ExportAbr sheet did not close");
 
-        let ws_id = app.query_owner().unwrap().workspace_id.unwrap();
         let backup_set_uid = PortableId::random();
         let backup_brush_uid = PortableId::random();
         let mut backup = BrushArchiveManifest::empty(BrushArchiveKind::Backup);
@@ -4521,7 +4484,6 @@ fn brush_library_pack_backup_and_sheets_journey() {
             tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
         });
         backup.members.insert(PortableSetRef::Own(backup_set_uid), vec![PortableBrushRef::Own(backup_brush_uid)]);
-        backup.tiles.push(PackWorkspaceTiles { workspace_id: ws_id, workspace_name: "Default".into(), sets: vec![PortableSetRef::Own(backup_set_uid)] });
         let backup_file = dir.join("studio-backup.capybrushes");
         write_test_capybrushes(&backup_file, &backup, &[]);
 
@@ -4534,26 +4496,15 @@ fn brush_library_pack_backup_and_sheets_journey() {
 
         app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetRestoreBackupMode { mode: RestoreBackupMode::Merge } }).unwrap();
         app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmRestoreBackupSheet }).unwrap();
-        let mut restored_tile_set = None;
-        assert!(headless.wait_until(Duration::from_secs(10), || {
-            headless.advance_frame();
-            headless.sync_shell();
-            if let Some(BrushLibrarySheetView::RestoreTiles { rows, can_confirm: true, .. }) = sheet_of(&snap()) {
-                restored_tile_set = rows.first().map(|r| r.set);
-                return restored_tile_set.is_some();
-            }
-            false
-        }), "{theme:?}: RestoreTiles sheet did not open after backup restore");
-
-        let tile_set: SetKey = restored_tile_set.unwrap();
-        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmRestoreTiles { changes: vec![(tile_set, true)] } }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             headless.sync_shell();
             let s = snap();
             sheet_of(&s).is_none()
-                && s.layout.workspace.layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == layer_ui::ToolbarControl::BrushSet { set: tile_set })
-        }), "{theme:?}: RestoreTiles did not apply set tile");
+                && s.brush_settings.as_deref()
+                    .and_then(|v| v.library.as_ref())
+                    .is_some_and(|l| l.sets.iter().any(|set| set.label.as_ref() == "Restored Inks"))
+        }), "{theme:?}: backup restore did not commit Restored Inks");
 
         app.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Undo }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
@@ -5992,7 +5943,7 @@ fn write_test_procreate_brushset(path: &std::path::Path) -> String {
 
 #[test]
 fn procreate_brushset_drop_import_sheet_and_library_journey() {
-    use layer_ui::brush_library::{BrushLibraryAction, BrushLibrarySheetView};
+    use layer_ui::NoticeActionId;
 
     for theme in [Theme::Light, Theme::Dark] {
         let dir = unique_workspaces_dir(&format!("p7f-procreate-{theme:?}"));
@@ -6022,20 +5973,19 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
         let tip_id = write_test_procreate_brushset(&brushset_path);
 
         drop_files_on_canvas(&headless, vec![brushset_path]);
+        let mut import_notice_id = None;
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             headless.sync_shell();
-            matches!(
-                sheet_of(&snap()),
-                Some(BrushLibrarySheetView::Import { can_confirm: true, files, .. })
-                    if files.len() == 1
-                        && files[0].source_name == "studio-procreate.brushset"
-                        && files[0].brushes.len() == 2
-                        && !files[0].notes.is_empty()
-            )
-        }), "{theme:?}: Procreate .brushset drop did not open Import sheet with 2 brushes and notes");
+            let s = snap();
+            if sheet_of(&s).is_some() || app.query_owner().is_ok_and(|q| q.workspace_busy) { return false; }
+            import_notice_id = s.host.notice.as_ref()
+                .filter(|n| n.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes) && n.actions.iter().any(|a| a.id == NoticeActionId::Undo))
+                .map(|n| n.id);
+            import_notice_id.is_some()
+        }), "{theme:?}: Procreate .brushset drop did not import directly with Show + Undo notice");
 
-        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmImportSheet }).unwrap();
+        app.dispatch(UiAction::Notice { id: import_notice_id.unwrap(), accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
         assert!(headless.wait_until(Duration::from_secs(10), || {
             headless.advance_frame();
             headless.sync_shell();
@@ -6047,7 +5997,7 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
                         && l.brushes.iter().any(|b| b.label.as_ref() == "Oil Wash")
                         && l.brushes.iter().any(|b| b.label.as_ref() == "Bristle Dry")
                 })
-        }), "{theme:?}: Procreate .brushset did not commit into Library");
+        }), "{theme:?}: Procreate .brushset did not appear in Brushes");
         assert!(roots.papers().join("brush-assets").join(format!("tip-{tip_id}.png")).is_file());
 
         headless.close();

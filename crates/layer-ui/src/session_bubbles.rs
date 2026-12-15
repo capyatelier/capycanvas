@@ -477,15 +477,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             variants: kind == BubbleKind::Dial,
             dots: match bubble.source {
                 BubbleSource::Medium { group } => crate::brush_library::ResolvedLibrary::of(&self.tools)
-                    .visible_brushes_of(crate::brush_library::SetKey::Builtin(group), false)
-                    .into_iter()
-                    .map(|id| id == state.brush.preset)
+                    .brushes_of(crate::brush_library::SetKey::Builtin(group))
+                    .iter()
+                    .map(|&id| id == state.brush.preset)
                     .collect(),
                 BubbleSource::Control { control: ToolbarControl::BrushSet { set } } => {
                     crate::brush_library::ResolvedLibrary::of(&self.tools)
-                        .visible_brushes_of(set, false)
-                        .into_iter()
-                        .map(|id| id == state.brush.preset)
+                        .brushes_of(set)
+                        .iter()
+                        .map(|&id| id == state.brush.preset)
                         .collect()
                 }
                 _ => Vec::new(),
@@ -631,10 +631,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let resolved = &self.state.library_faces.resolved;
         let column = |set: crate::brush_library::SetKey, medium: Option<([f32; 2], f32, f32)>, obstacles: &[[f32; 2]]| {
-            if resolved.is_set_hidden(set) {
-                return Vec::new();
-            }
-            let ids = resolved.visible_brushes_of(set, false);
+            let ids = resolved.brushes_of(set).to_vec();
             let slots = crate::bubbles::chooser_column_around(ids.len(), center, medium, obstacles, bounds);
             if slots.len() >= ids.len() {
                 return slots

@@ -509,13 +509,6 @@ pub struct FloatingToggleBar<'a, I> {
     pub action: Option<(FormPart<I>, &'a str)>,
 }
 
-pub struct FloatingTitlePicker<'a, I> {
-    pub item: FormPart<I>,
-    pub icon: &'static str,
-    pub label: &'a str,
-    pub tooltip: &'a str,
-}
-
 pub struct FloatingPanel<'a, I, K> {
     pub id: a11y::FloatingPanelId,
     pub bounds: Rect,
@@ -526,7 +519,6 @@ pub struct FloatingPanel<'a, I, K> {
     pub title: &'a str,
     pub title_tooltip: &'a str,
     pub title_part: Option<FormPart<I>>,
-    pub title_picker: Option<FloatingTitlePicker<'a, I>>,
     pub name: Option<(FormPart<I>, &'a ctk::TextField)>,
     pub name_error: Option<&'a str>,
     pub rename: Option<FormPart<I>>,
@@ -1359,10 +1351,6 @@ where
     }).collect();
     let draggable_grip = matches!(host, PanelHost::Floating { .. });
     let grip = draggable_grip.then(|| controls.hit(OverlayPart::Form(panel.grip)));
-    let title_picker = panel.title_picker.as_ref().map(|picker| {
-        let part = OverlayPart::<A, I>::Form(picker.item);
-        (picker, part.node().expect("form parts have nodes"), controls.tipped_hit(part, picker.tooltip))
-    });
     let rename = panel.rename.map(|part| {
         let part = OverlayPart::<A, I>::Form(part);
         (part.node().expect("form parts have nodes"), controls.tipped_hit(part, panel.title_tooltip))
@@ -1449,7 +1437,7 @@ where
                 }
             }
             let free = (right - left - m.spacing.md).max(0.0);
-            let fixed_title = panel.id == a11y::FloatingPanelId::BrushSettings && !panel.narrow && title_picker.is_none();
+            let fixed_title = panel.id == a11y::FloatingPanelId::BrushSettings && !panel.narrow;
             let title_w = if fixed_title || kind.is_some() { free.min(bsh::TITLES_WIDTH) } else { free };
             let has_eyebrow = !panel.eyebrow.is_empty();
             let titles = Rect::new(left, rect.y + (rect.height - caption.line_height - heading.line_height) * 0.5,
@@ -1482,32 +1470,13 @@ where
             if has_eyebrow {
                 ctx.declare(titles).text(panel.eyebrow, caption, style.body_color, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
             }
-            let title_y = if has_eyebrow || title_picker.is_some() {
+            let title_y = if has_eyebrow {
                 titles.max_y()
             } else {
                 rect.y + (rect.height - heading.line_height) * 0.5
             };
             let title = Rect::new(titles.x, title_y, titles.width, heading.line_height);
-            if let Some((picker, node, hit)) = title_picker {
-                use crate::metrics::brush_library as bl;
-                let measured = theme.menu_button_natural_width(
-                    CapyMenuButton::ChoiceField,
-                    ctx.tone,
-                    true,
-                    |style| ctx.measure_text(picker.label, style, None).width.ceil(),
-                );
-                let picker_w = measured.clamp(bl::TITLE_PICKER_MIN_WIDTH, bl::TITLE_PICKER_MAX_WIDTH).min(free);
-                let picker_h = m.control_height.min((rect.max_y() - title.y + m.spacing.xs).max(heading.line_height));
-                let picker_rect = Rect::new(title.x, title.y - 1.0, picker_w, picker_h);
-                let state = ctk::paint::MountedButton { hit, node, enabled: true }.bind(ctx, owner, picker_rect, ctk::paint::ButtonParent::Node(dialog), || {
-                    let mut node = ctk::a11y::labeled_node(Role::ComboBox, "", picker.tooltip, Some(picker_rect));
-                    node.set_value(picker.label);
-                    node.set_has_popup(accesskit::HasPopup::Menu);
-                    node
-                });
-                ctk::MenuButton { class: CapyMenuButton::ChoiceField, rect: picker_rect, icon: Some(picker.icon), label: picker.label, state }.paint(ctx, theme);
-            } else {
-                match name {
+            match name {
                     Some((field, node, hit)) => {
                         let invalid = panel.name_error.is_some();
                         let field_rect = Rect::new(title.x, title.y - m.spacing.xs, title.width.min(280.0), heading.line_height + m.spacing.xs * 2.0);
@@ -1553,7 +1522,6 @@ where
                             .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
                     }
                 }
-            }
         }
         DialogSlot::Body => {
             let paint_inner = |ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, body_rect: Rect, style: &DialogStyle, body: &mut Option<F>| {

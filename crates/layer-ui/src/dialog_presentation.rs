@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn dialog_ui_projects_every_stateless_request() {
         use serde_json::json;
-        let notice = crate::NoticePlacement::within(Bounds { x:0.,y:0.,width:300.,height:500. });
+        let notice = crate::NoticePlacement::within(Bounds { x:0.,y:0.,width:300.,height:500. }, &[]);
         for (request, expected) in [
             (json!({"kind":"header","intent":DialogIntent::editor(Some(DialogPrimary::Close)),"subpage":false}),json!({"start":null,"end":"close"})),
             (json!({"kind":"escape","subpage":true,"search_focused":true,"search_has_text":true}),json!("clear_search")),

@@ -593,32 +593,6 @@ impl BrowserDatabase {
                 if let Some(editing) = next_editing { self.editing = Some(editing); }
                 result
             }
-            StructuralOp::SetLibraryTile { workspace_id, fence, expected, now: op_now, language, .. }
-            | StructuralOp::ApplyLibraryTiles { workspace_id, fence, expected, now: op_now, language, .. } => {
-                let mut record = self.record(workspace_id)?.clone();
-                if record.metadata()?.kind != ItemKind::Workspace { return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::InconsistentItemType)); }
-                check_claim(record.claim.as_ref(), &owner, *fence, now)?;
-                if record.generations.layout != expected.layout { return Err(StoreError::conflict()); }
-                let mut content = record.workspace()?;
-                let (head, single) = match &op {
-                    StructuralOp::SetLibraryTile { set, add, .. } => {
-                        let (h, name) = apply_library_tile_op(self.editing.as_deref(), &mut content, *set, *add, *op_now, *language, None, &mut |_| Err(missing_resource()))?;
-                        (h, Some((name, *add)))
-                    }
-                    StructuralOp::ApplyLibraryTiles { changes, .. } => (
-                        apply_library_tiles_op(self.editing.as_deref(), &mut content, changes, *op_now, *language, None, &mut |_| Err(missing_resource()))?,
-                        None,
-                    ),
-                    StructuralOp::Brush { .. } => unreachable!(),
-                };
-                if head.is_some() { record.set_workspace(&content)?; }
-                let generations = record.generations;
-                self.items.insert(workspace_id.clone(), record);
-                match single {
-                    Some((set_name, added)) => StructuralOpResult::TileUpdated { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new), set_name, added },
-                    None => StructuralOpResult::TilesApplied { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new) },
-                }
-            }
         };
         self.op_seq = self.op_seq.wrapping_add(1);
         let seq = self.op_seq;

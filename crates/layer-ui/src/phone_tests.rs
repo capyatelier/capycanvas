@@ -1376,7 +1376,7 @@ fn phone_editor_panels_notices_and_search_stay_between_the_bars() {
             && bounds.y + bounds.height <= area.y + area.height + 0.01;
         let panel = s.state.dialog_presentation(DialogRole::CanvasPanel, viewport).bounds(|| [500., 800.]).unwrap();
         assert!(contains(panel));
-        let notice = s.layout(viewport).notice;
+        let notice = NoticePlacement::within(s.layout(viewport).work_area, &[]);
         assert!(!notice.window && notice.y < area.y + area.height);
         let search = COMMAND_SEARCH_STYLE.placement(viewport, area, true);
         assert!(contains(search));

@@ -14,7 +14,7 @@ use layer_ui_kit::components::form::{
     Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, ToggleInk,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, FloatingTitlePicker, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, mount_panel, mount_panel_with_body}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, mount_panel, mount_panel_with_body}};
 use layer_ui_kit::components::number_row::{MountedNumericControl, NumericControlPolicy};
 use layer_ui_kit::CapyButton;
 
@@ -37,7 +37,7 @@ pub enum BrushItem {
     ToolAction(layer_ui::CommandId),
     PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
     PenCurve(PenInput), PenSharedCurve(PenInput),
-    EditLastStroke, ShowLastStroke,
+    EditLastStroke, ShowLastStroke, About(usize),
     Library(LibraryItem),
 }
 
@@ -392,6 +392,18 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                 control: FormControl::FlatAction(&view.reset_label),
                 enabled: view.has_changes,
             }));
+            if !view.about.is_empty() {
+                blocks.push(FormBlock::Break);
+                for (index, field) in view.about.iter().enumerate() {
+                    blocks.push(FormBlock::Row(FormRow {
+                        id: item(BrushItem::About(index)),
+                        label: &field.label,
+                        description: "",
+                        control: FormControl::Value(&field.value),
+                        enabled: true,
+                    }));
+                }
+            }
         }
         if group.section == BrushSettingsSection::Pen && group.show_well {
             blocks.push(FormBlock::Note(&view.pen.note));
@@ -493,11 +505,10 @@ fn paint_panel(
     let view = snap.brush_settings.as_deref()?;
     state.brush_settings.mount.set(Some(mount));
     let loc = &snap.settings.localization;
-    let (default_eyebrow, search, more, browse_tip) = (
+    let (default_eyebrow, search, more) = (
         loc.text(layer_ui::MessageId::BRUSH_SETTINGS_TITLE),
         loc.text(layer_ui::MessageId::BRUSH_SETTINGS_SEARCH),
         loc.text(layer_ui::MessageId::COMMON_MORE),
-        loc.text(layer_ui::MessageId::BRUSH_LIBRARY_BROWSE_TOOLS),
     );
     let form = &state.brush_settings.form;
     let tool = |brush: BrushItem, label, icon, enabled| PageButton {
@@ -538,34 +549,17 @@ fn paint_panel(
             tool(BrushItem::Undo, &view.undo_tooltip, "layer-undo-symbolic", view.can_undo),
             tool(BrushItem::Redo, &view.redo_tooltip, "layer-redo-symbolic", view.can_redo),
             tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true),
-            tool(BrushItem::Menu, &*more, "layer-more-symbolic", true),
             end_button,
         ];
-        let (eyebrow, title, title_tooltip, title_picker) = if lib.family.is_some() {
-            ("", lib.eyebrow.as_ref(), "", None)
-        } else {
-            (
-                lib.eyebrow.as_ref(),
-                lib.tool_label.as_ref(),
-                browse_tip.as_ref(),
-                Some(FloatingTitlePicker {
-                    item: part(BrushItem::Library(LibraryItem::ToolPicker), FormTarget::Activate),
-                    icon: lib.tool_icon,
-                    label: &lib.tool_label,
-                    tooltip: &browse_tip,
-                }),
-            )
-        };
         let panel = FloatingPanel {
             bounds,
             narrow: compact,
             modal: view.dialog.modal,
             start: None,
-            eyebrow,
-            title,
-            title_tooltip,
+            eyebrow: "",
+            title: lib.eyebrow.as_ref(),
+            title_tooltip: "",
             title_part: None,
-            title_picker,
             name: None,
             name_error: None,
             rename: None,
@@ -640,7 +634,6 @@ fn paint_panel(
         eyebrow: &eyebrow, title: &view.title,
         title_tooltip: &view.name_tooltip,
         title_part: view.available.then(|| part(BrushItem::Grip, FormTarget::Label)),
-        title_picker: None,
         name: name_field.map(|field| (part(BrushItem::Name, FormTarget::Field), field)),
         name_error,
         rename: (view.own && !view.naming).then(|| part(BrushItem::Name, FormTarget::Activate)),
@@ -747,10 +740,6 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Add, _) => {
             let lib = view.library.as_ref()?;
             Some(Activation::Menu(lib.add_menu(&snap.settings.localization)))
-        }
-        (B::Menu, _) if view.page == LibraryPage::Library => {
-            let lib = view.library.as_ref()?;
-            Some(Activation::Menu(lib.library_menu(&snap.settings.localization)))
         }
         (B::Menu, _) => Some(Activation::Menu(view.menu.clone())),
         (B::Library(LibraryItem::Back), _) => ui(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }),
@@ -1134,7 +1123,6 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
                         | BrushItem::Redo
                         | BrushItem::Add
                         | BrushItem::KeepOpen
-                        | BrushItem::Menu
                         | BrushItem::Close
                         | BrushItem::EditLastStroke
                         | BrushItem::ShowLastStroke

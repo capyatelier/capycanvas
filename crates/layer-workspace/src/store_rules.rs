@@ -1,5 +1,5 @@
 use crate::protocol::{PreparedWrite, unpack};
-use crate::stored_workspace::{StoredHistory, StoredWorkspace};
+use crate::stored_workspace::StoredHistory;
 use crate::*;
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -152,7 +152,7 @@ fn has_structural_tools_data(value: &serde_json::Value) -> bool {
 }
 
 pub(crate) fn structural_write_refused() -> StoreError {
-    StoreError::refusal(ErrorKind::InvalidData, "Brush library structure can only be updated by an operation.")
+    StoreError::refusal(ErrorKind::InvalidData, "Brush sets can only be changed by an operation.")
 }
 
 pub(crate) fn tombstoned_brush_refused() -> StoreError {
@@ -406,9 +406,6 @@ pub(crate) fn apply_structural_editing_op(
                 },
             ))
         }
-        StructuralOp::SetLibraryTile { .. } | StructuralOp::ApplyLibraryTiles { .. } => {
-            Err(StoreError::invalid("Tile operation requires workspace transaction."))
-        }
     }
 }
 
@@ -481,69 +478,6 @@ pub(crate) fn prepare_import_batch(
     Ok((batch, id, notes))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_library_tile_op(
-    editing_raw: Option<&str>,
-    content: &mut StoredWorkspace,
-    set: layer_ui::SetKey,
-    add: bool,
-    now: u64,
-    language: layer_ui::UiLanguage,
-    pack_components: Option<&mut std::collections::BTreeMap<String, String>>,
-    read: &mut impl FnMut(&str) -> Result<String>,
-) -> Result<(Option<layer_ui::LayoutHead>, String)> {
-    let loc = layer_ui::Localizer::shared(language);
-    let tools = editing_raw.map(|raw| layer_ui::EditingState::restore(raw, &loc).tools).unwrap_or_default();
-    let resolved = layer_ui::ResolvedLibrary::of(&tools);
-    let set_name = if resolved.tool_of_set(set).is_some() {
-        resolved.set_label(&tools, set, &loc).to_string()
-    } else {
-        match set {
-            layer_ui::SetKey::Builtin(g) => g.localized_label(&loc).to_string(),
-            layer_ui::SetKey::Own(_) => loc.text(layer_ui::MessageId::BRUSH_LIBRARY_TITLE).to_string(),
-        }
-    };
-    let head = apply_library_tiles_op(editing_raw, content, &[(set, add)], now, language, pack_components, read)?;
-    Ok((head, set_name))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn apply_library_tiles_op(
-    editing_raw: Option<&str>,
-    content: &mut StoredWorkspace,
-    changes: &[(layer_ui::SetKey, bool)],
-    now: u64,
-    language: layer_ui::UiLanguage,
-    pack_components: Option<&mut std::collections::BTreeMap<String, String>>,
-    read: &mut impl FnMut(&str) -> Result<String>,
-) -> Result<Option<layer_ui::LayoutHead>> {
-    let loc = layer_ui::Localizer::shared(language);
-    let tools = editing_raw
-        .map(|raw| layer_ui::EditingState::restore(raw, &loc).tools)
-        .unwrap_or_default();
-    let resolved = layer_ui::ResolvedLibrary::of(&tools);
-    let (head, _) = content.head(read)?;
-    let mut layout = head.current.layout.clone();
-    if !layer_ui::apply_library_set_tiles(&mut layout, changes, |set| resolved.tool_of_set(set).is_some())
-        .map_err(|e| StoreError::refusal(ErrorKind::InvalidData, e))?
-    {
-        return Ok(None);
-    }
-    let mut edit = layer_ui::LayoutEdit { head, unsaved: std::collections::BTreeMap::new() };
-    edit.append(&layout, layer_ui::LayoutChange::Automatic);
-    edit.head.current.timestamp_ms = now;
-    if let Some(rev) = edit.unsaved.get_mut(&edit.head.current.id) {
-        rev.timestamp_ms = now;
-    }
-    let delta = StoredHistory::delta(&edit)?;
-    let encoded_delta = if let Some(components) = pack_components {
-        serde_json::to_string(&protocol::pack(serde_json::to_value(&delta)?, components)?)?
-    } else {
-        serde_json::to_string(&delta)?
-    };
-    content.apply(StoredHistory::parse(&encoded_delta)?)?;
-    Ok(Some(edit.head))
-}
 pub(crate) fn validate_payload(
     batch: &CommitBatch,
     mut lookup: impl FnMut(&str) -> Result<String>,

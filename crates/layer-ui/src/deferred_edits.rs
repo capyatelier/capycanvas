@@ -78,11 +78,9 @@ fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
         action if held_actions::selects_tool(action) => true,
         UiAction::BrushLibrary {
             action: BrushLibraryAction::OpenBrush { .. }
-                | BrushLibraryAction::DeleteBrushes { .. }
                 | BrushLibraryAction::DeleteSet { .. }
                 | BrushLibraryAction::ConfirmRestoreBackupSheet
-                | BrushLibraryAction::CommitRestoreBackup { .. }
-                | BrushLibraryAction::RestoreBuiltinLayout,
+                | BrushLibraryAction::CommitRestoreBackup { .. },
         } => true,
         UiAction::BrushSettings {
             action: BrushSettingsAction::Duplicate

@@ -4,6 +4,30 @@ use super::*;
 impl Default for EditingState {
     fn default() -> Self { Self::new_localized(&Localizer::shared(UiLanguage::English)) }
 }
+fn legacy_set_order(raw_tools: &serde_json::Value, memory: &ToolMemory) -> Option<Vec<crate::brush_library::SetKey>> {
+    if !memory.set_order.is_empty() { return None; }
+    let family_layouts: std::collections::BTreeMap<crate::brush_library::BrushSetFamily, Vec<crate::brush_library::SetKey>> = raw_tools
+        .get("family_layouts")
+        .and_then(serde_json::Value::as_object)
+        .map(|obj| obj.iter().filter_map(|(k, v)| {
+            let family = serde_json::from_value(serde_json::Value::String(k.clone())).ok()?;
+            let list = v.as_array()?.iter().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect();
+            Some((family, list))
+        }).collect())
+        .unwrap_or_default();
+    let layouts: std::collections::BTreeMap<Tool, Vec<crate::brush_library::SetKey>> = raw_tools
+        .get("layouts")
+        .and_then(serde_json::Value::as_object)
+        .map(|obj| obj.iter().filter_map(|(k, v)| {
+            let tool = serde_json::from_value(serde_json::Value::String(k.clone())).ok()?;
+            let list = v.as_array()?.iter().filter_map(|e| serde_json::from_value(e.clone()).ok()).collect();
+            Some((crate::brush_library::library_tool(tool), list))
+        }).collect())
+        .unwrap_or_default();
+    if family_layouts.is_empty() && layouts.is_empty() { return None; }
+    let seeded = crate::brush_library::seed_set_order_from_legacy(memory, &family_layouts, &layouts);
+    (seeded != crate::brush_library::default_set_order(memory)).then_some(seeded)
+}
 impl EditingState {
     pub fn restore(saved: &str, localization: &Localizer) -> Self {
         let mut value: serde_json::Value = serde_json::from_str(saved).unwrap_or_default();
@@ -38,8 +62,13 @@ impl EditingState {
             && let Some(offset) = value["region_values"]["expansion"].as_f64().filter(|v| *v != 0. && v.fract() == 0. && v.abs() <= layer_render::RegionRefinement::MAX_EDGE_OFFSET as f64) {
             value["region_edges"] = serde_json::to_value(layer_core::RegionEdges::GrowShrink(offset as i32)).unwrap();
         }
-        if let Some(mut memory) = value.get("tools").and_then(|v| serde_json::from_value::<ToolMemory>(v.clone()).ok()) {
+        if let Some(raw_tools) = value.get("tools").cloned()
+            && let Ok(mut memory) = serde_json::from_value::<ToolMemory>(raw_tools.clone())
+        {
             memory.drop_unreadable();
+            if let Some(order) = legacy_set_order(&raw_tools, &memory) {
+                memory.set_order = order;
+            }
             let mut preset = value.get("preset").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok());
             let mut slots = value.get("tool_slots").and_then(|v| serde_json::from_value::<ToolSlotMemory>(v.clone()).ok());
             Self::repair_dependent_parts(&mut memory, &mut preset, slots.as_mut());
@@ -76,7 +105,7 @@ impl EditingState {
         let brushes = &tools.brushes;
         tools.recent.retain(|&id| tools::preset(id).is_ok() || brushes.contains_key(&id));
         let mut tools_map = std::mem::take(&mut tools.tools);
-        retain_map(&mut tools_map, |t, id| fallback(id, tools).filter(|&b| tools.valid_tool_brush(&resolved, t, b)));
+        retain_map(&mut tools_map, |t, id| fallback(id, tools).filter(|&b| tools.valid_tool_brush(t, b)));
         tools.tools = tools_map;
         let mut groups_map = std::mem::take(&mut tools.groups);
         retain_map(&mut groups_map, |g, id| fallback(id, tools).filter(|&b| resolved.set_of(b) == Some(crate::brush_library::SetKey::Builtin(g))));
@@ -84,8 +113,8 @@ impl EditingState {
         let mut sets_map = std::mem::take(&mut tools.remembered_sets);
         retain_map(&mut sets_map, |s, id| fallback(id, tools).filter(|&b| resolved.set_of(b) == Some(s)));
         tools.remembered_sets = sets_map;
-        tools.drawing = tools.drawing.and_then(|id| fallback(id, tools)).filter(|&id| tools.resolved_operation_tool_in(&resolved, id).is_ok_and(tools::is_drawing));
-        tools.sculpt = tools.sculpt.and_then(|id| fallback(id, tools)).filter(|&id| tools.resolved_operation_tool_in(&resolved, id).is_ok_and(tools::is_sculpt));
+        tools.drawing = tools.drawing.and_then(|id| fallback(id, tools)).filter(|&id| tools.operation_tool(id).is_ok_and(tools::is_drawing));
+        tools.sculpt = tools.sculpt.and_then(|id| fallback(id, tools)).filter(|&id| tools.operation_tool(id).is_ok_and(tools::is_sculpt));
         if let Some(p) = preset && !tools.exists(*p) {
             *p = fallback(*p, tools).or_else(|| Some(tools.tool(Tool::Pencil)).filter(|&id| tools.exists(id))).unwrap_or(layer_core::DefaultBrushPreset::Pencil as u32);
         }
@@ -264,11 +293,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         workspace: ManagedWorkspace,
     ) -> Result<UiChange, String> {
         workspace.baseline.validate()?;
-        let changed_id = self.managed_workspace.as_ref().map(|w| w.id.as_str()) != Some(workspace.id.as_str());
         self.managed_workspace = Some(workspace);
-        if changed_id {
-            self.retire_stale_workspace_tile_notice();
-        }
         self.refresh_commands();
         Ok(self.changed(regions::COMMANDS, false))
     }
@@ -578,7 +603,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             },
             workspace::WorkspaceHistory::restore(capture.history),
         );
-        self.retire_stale_workspace_tile_notice();
         self.tool_origin = None;
         self.state.customization = CustomizationState::default();
         self.eyedropper.cancel();

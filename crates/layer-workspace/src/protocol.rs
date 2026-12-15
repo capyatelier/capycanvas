@@ -329,25 +329,6 @@ pub enum StructuralOp {
         op: Box<layer_ui::BrushLibraryOp>,
         language: layer_ui::UiLanguage,
     },
-    SetLibraryTile {
-        workspace_id: String,
-        #[serde(with = "model::counter")]
-        fence: u64,
-        expected: Generations,
-        set: layer_ui::SetKey,
-        add: bool,
-        now: u64,
-        language: layer_ui::UiLanguage,
-    },
-    ApplyLibraryTiles {
-        workspace_id: String,
-        #[serde(with = "model::counter")]
-        fence: u64,
-        expected: Generations,
-        changes: Vec<(layer_ui::SetKey, bool)>,
-        now: u64,
-        language: layer_ui::UiLanguage,
-    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -364,18 +345,6 @@ pub enum StructuralOpResult {
     Brush {
         receipt: Box<layer_ui::BrushLibraryReceipt>,
         editing_generation: u64,
-    },
-    TileUpdated {
-        workspace_id: String,
-        generations: Generations,
-        head: Option<Box<layer_ui::LayoutHead>>,
-        set_name: String,
-        added: bool,
-    },
-    TilesApplied {
-        workspace_id: String,
-        generations: Generations,
-        head: Option<Box<layer_ui::LayoutHead>>,
     },
 }
 

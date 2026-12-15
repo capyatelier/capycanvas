@@ -28,15 +28,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let set = resolved
                     .set_of(preset)
                     .unwrap_or_else(|| crate::brush_library::SetKey::Builtin(tools::group(self.state.brush.base)));
-                let tool = resolved
-                    .tool_of_set(set)
-                    .unwrap_or_else(|| crate::brush_library::library_tool(self.state.brush.tool));
+                let tool = crate::brush_library::library_tool(self.state.brush.tool);
+                let family = crate::brush_library::BrushSetFamily::of_tool(tool);
                 let was_open = self.brush_settings.is_some();
                 let session = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
                 let anchored = session.anchored;
                 if !was_open {
                     session.browsing_tool = tool;
-                    session.source = crate::brush_library::LibrarySource::Set { tool, set };
+                    session.family = family;
+                    session.source = crate::brush_library::LibrarySource::Set { set };
                 }
                 session.page = crate::brush_library::LibraryPage::Brush;
                 session.focused = true;
@@ -193,6 +193,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else if id == "brush_type" {
                     if self.try_mutate_session(|m| m.tools.reset_brush_type(preset))? {
                         self.brush_history.break_coalescing();
+                        self.reconcile_library_session_after_mutation(None, None);
                         self.select_brush(preset)?;
                         self.on_live_brush_replaced();
                     }
@@ -263,6 +264,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.mutate_session(|m| m.tools.clear_changes(preset))? {
                     let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_RESET, preset);
                     self.record_brush_values_edit(preset, before, label);
+                    self.reconcile_library_session_after_mutation(None, None);
                     self.select_brush(preset)?;
                     self.on_live_brush_replaced();
                 }
@@ -299,6 +301,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if self.mutate_session(|m| m.tools.clear_changes(id))? {
                             let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_RESET, id);
                             self.record_brush_values_edit(id, before, label);
+                            self.reconcile_library_session_after_mutation(None, None);
                             if id == self.state.brush.preset {
                                 self.select_brush(id)?;
                                 self.on_live_brush_replaced();
@@ -523,6 +526,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.try_mutate_session(|m| m.tools.set_brush_type(preset, brush_type))?;
                     self.brush_history.break_coalescing();
                     self.observe_brush_values(preset);
+                    self.reconcile_library_session_after_mutation(None, None);
                     self.select_brush(preset)?;
                     self.on_live_brush_replaced();
                     let after = self.engine.configured_brush().clone();
@@ -1262,20 +1266,8 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn brush_swatch(&mut self, id: u32, known_request: Option<u64>) -> Result<Option<crate::BrushStamp>, String> {
         let space = self.engine.document().composition().color.space;
-        let (mut brush, tool) = if id >= crate::IMPORT_SWATCH_FIRST {
-            let pb = self.brush_settings.as_ref().and_then(|s| match s.library_sheet.as_ref() {
-                Some(crate::brush_library::BrushLibrarySheet::Import { previews, .. }) => previews.get(&id).cloned(),
-                _ => None,
-            }).ok_or("Unknown staged brush")?;
-            let base = pb.base_preset()? as u32;
-            let configured = crate::tool_settings::settled(base, crate::tools::ToolMemory::configured(
-                base, tools::defaults(tools::preset(base)?), &pb.settings, &pb.colors, &pb.curves, None,
-                pb.images(), pb.brush_type, space,
-            )?);
-            (configured, tools::tool(base))
-        } else {
-            (self.tools.brush_in(id, space)?, self.tools.tool_of(id).ok_or("Unknown brush")?)
-        };
+        let mut brush = self.tools.brush_in(id, space)?;
+        let tool = self.tools.tool_of(id).ok_or("Unknown brush")?;
         self.prepare_brush_tips(&mut brush, false)?;
         let key = self.preview_key_with(crate::toolbar_preview::StampPurpose::Swatch(id), brush, None);
         self.stamp_for(self.state.toolbar_context(), key, known_request, tool)
@@ -1636,6 +1628,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else {
                 self.state.brush.color
             },
+            meta: self.tools.brushes.get(&preset).and_then(|own| own.meta.as_ref()),
             bounds,
         };
         let mut view = brush_settings::view(input, session, &self.brush_history, &self.state.localization);

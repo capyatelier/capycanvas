@@ -1791,7 +1791,7 @@ impl OwnerRuntime {
             .is_enabled()
             .then(|| self.session.new_drawing_order().cloned())
             .flatten();
-        match self.requests.dispatch(&self.drawing_tabs.tabs, &mut self.session, self.shell.as_ref(), self.screen, untitled, self.workspaces.as_ref()) {
+        match self.requests.dispatch(&self.drawing_tabs.tabs, &mut self.session, self.shell.as_ref(), self.screen, untitled) {
             Ok(regions) => {
                 change.regions |= regions;
                 change.revision = self.session.state().revision;
@@ -4132,13 +4132,13 @@ impl OwnerLoopState {
                     }
                 }
                 let ppi = self.rt.session.engine().document().composition().resolution.map(|r| r.pixels_per_inch()[0]);
-                if let Some((layer_ui::FileDropTarget::BrushLibrary { set }, _)) = drop {
+                if let Some((layer_ui::FileDropTarget::BrushLibrary { .. }, _)) = drop {
                     if brushes.is_empty() {
                         self.rt.surface_host_error(self.rt.localization.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE).to_string());
                     } else {
                         self.rt.requests.stage_dropped_brush_files(
                             self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner,
-                            brushes, set, !workspaces_in.is_empty() || !others.is_empty(), ppi,
+                            brushes, !workspaces_in.is_empty() || !others.is_empty(), ppi, self.rt.localization.clone(),
                         );
                     }
                     *immediate_expedite = true;
@@ -4147,7 +4147,7 @@ impl OwnerLoopState {
                 if !brushes.is_empty() {
                     self.rt.requests.stage_dropped_brush_files(
                         self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner,
-                        brushes, None, !workspaces_in.is_empty() || !others.is_empty(), ppi,
+                        brushes, !workspaces_in.is_empty() || !others.is_empty(), ppi, self.rt.localization.clone(),
                     );
                 }
                 for (file, kind) in workspaces_in {
@@ -9823,7 +9823,7 @@ mod tests {
             ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, FileHandle,
             Pending, PlatformServices, ServiceCapabilities, SystemSettingsSource,
         };
-        use layer_ui::brush_library::{BrushLibraryAction, BrushLibrarySheetView};
+        use layer_ui::brush_library::BrushLibraryAction;
         use layer_ui::brush_pack::BrushExportTarget;
         use layer_ui::paper_library::BrushAssetKind;
         use layer_ui::{
@@ -9914,6 +9914,10 @@ mod tests {
         let (ws_name, ws_bytes) = recorder.shared.lock().unwrap().pop().unwrap();
         assert!(ws_name.ends_with(".capyworkspace"));
         assert!(std::str::from_utf8(&ws_bytes).unwrap().contains("\"capycanvas-workspace\""));
+        owner.dispatch(UiAction::WorkspaceManager {
+            command: WorkspaceCommand::Input { input: WorkspaceInput::Dismiss },
+        });
+        assert!(settle_until(&mut owner, |o| !o.runtime().workspaces.as_ref().unwrap().view.dialog_open()));
 
         let pack_path = dir.join("dropped.capybrushes");
         let other_path = dir.join("note.png");
@@ -9924,15 +9928,107 @@ mod tests {
             target: layer_ui::FileDropTarget::Canvas,
             position_logical: [200.0, 200.0],
         });
+        let expected_set_name = decoded.manifest.name.clone().unwrap_or_else(|| "dropped".into());
         assert!(settle_until(&mut owner, |o| {
-            matches!(
-                o.runtime().session.state().brush_settings.as_ref()
-                    .and_then(|v| v.library.as_ref()?.sheet.as_ref()),
-                Some(BrushLibrarySheetView::Import { mixed_note: Some(_), files, .. }) if files.len() == 1
-            )
+            let tools = &o.runtime().session.editing_state().tools;
+            let resolved = layer_ui::ResolvedLibrary::of(tools);
+            resolved.all_sets().iter().any(|&s| s.is_own() && resolved.set_label(tools, s, o.runtime().session.localization()).as_ref() == expected_set_name.as_str())
         }));
 
         assert!(layer_host::papers::read_tip_png(&roots.papers(), &orphan_id).is_err(), "startup sweep must remove unreferenced orphan brush asset");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_good_and_corrupt_brush_drop_imports_good_reports_bad_and_keeps_undo() {
+        use ctk_runtime::services::FileHandle;
+        use layer_core::DefaultBrushPreset;
+        use layer_ui::brush_pack::{BrushArchiveKind, BrushArchiveManifest, PackBrush, PortableBrushRef};
+        use layer_ui::{NoticeActionId, Platform, ResolvedLibrary, UiAction};
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-mixed-brush-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let mut owner = super::fixture::OwnerFixture::released_with(Platform::Gtk, roots.clone(), Arc::new(ctk_headless::HeadlessServices::default()));
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |o| !o.runtime().session.workspace_read_only()));
+        owner.report_launch_presented();
+        owner.turn();
+
+        let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        manifest.name = Some("Good Pack".into());
+        manifest.brushes.push(PackBrush {
+            uid: layer_core::PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
+            name: "Clean Ink".into(),
+            set: None,
+            settings: Default::default(), colors: Default::default(), curves: Default::default(),
+            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+        });
+        let mut good_bytes = Vec::new();
+        layer_host::brush_files::write_capybrushes(&mut good_bytes, &manifest, |_, _| Err(layer_ui::BrushImportRefusal::MissingAsset)).unwrap();
+        let good_path = dir.join("good.capybrushes");
+        let corrupt_path = dir.join("corrupt.capybrushes");
+        std::fs::write(&good_path, &good_bytes).unwrap();
+        std::fs::write(&corrupt_path, b"PK\x03\x04damaged-brush-archive").unwrap();
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(good_path), FileHandle::local(corrupt_path)],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        assert!(settle_until(&mut owner, |o| {
+            let tools = &o.runtime().session.editing_state().tools;
+            let resolved = ResolvedLibrary::of(tools);
+            resolved.all_sets().iter().any(|&s| s.is_own() && resolved.set_label(tools, s, o.runtime().session.localization()).as_ref() == "Good Pack")
+        }));
+        let notice = owner.runtime().session.state().notice.clone().expect("mixed brush drop raises notice");
+        assert!(notice.text.contains("corrupt.capybrushes"), "{}", notice.text);
+        assert!(notice.actions.iter().any(|a| a.id == NoticeActionId::Undo));
+
+        owner.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) });
+        assert!(settle_until(&mut owner, |o| {
+            ResolvedLibrary::of(&o.runtime().session.editing_state().tools).all_sets().iter().all(|s| !s.is_own())
+        }));
+
+        let assets_dir = roots.papers().join("brush-assets");
+        let _ = std::fs::remove_dir_all(&assets_dir);
+        std::fs::create_dir_all(roots.papers()).unwrap();
+        std::fs::write(&assets_dir, b"block-dir-creation").unwrap();
+        let tip_pixels = vec![180u8; 64];
+        let tip_id = layer_core::tip_masks::tip_identity(8, 8, &tip_pixels);
+        let tip_png = layer_core::tip_masks::encode_tip_png(8, 8, &tip_pixels).unwrap();
+        let mut tip_manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        tip_manifest.name = Some("Blocked Tip Pack".into());
+        tip_manifest.brushes.push(PackBrush {
+            uid: layer_core::PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name: "Blocked Tip".into(),
+            set: None,
+            settings: Default::default(), colors: Default::default(), curves: Default::default(),
+            tip: Some(layer_ui::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
+            second_tip: None, texture: None, brush_type: None, meta: None,
+        });
+        let mut tip_pack_bytes = Vec::new();
+        layer_host::brush_files::write_capybrushes(&mut tip_pack_bytes, &tip_manifest, |_, _| Ok(tip_png.clone())).unwrap();
+        let tip_pack_path = dir.join("blocked-tip.capybrushes");
+        let bad_alongside_path = dir.join("corrupt-alongside-admission.capybrushes");
+        std::fs::write(&tip_pack_path, &tip_pack_bytes).unwrap();
+        std::fs::write(&bad_alongside_path, b"PK\x03\x04damaged-brush-archive").unwrap();
+
+        let before_err = owner.runtime().session.state().host_error.clone();
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(tip_pack_path), FileHandle::local(bad_alongside_path)],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        assert!(settle_until(&mut owner, |o| o.runtime().session.state().host_error != before_err));
+        let err_text = owner.runtime().session.state().host_error.as_deref().unwrap_or_default();
+        assert!(err_text.contains("corrupt-alongside-admission.capybrushes"), "{err_text}");
+
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

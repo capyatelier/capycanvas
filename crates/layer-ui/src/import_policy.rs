@@ -218,7 +218,7 @@ impl ImportSource {
             Self::Photo
         };
         match (intent, source) {
-            (ImportIntent::Brushes { .. }, _) => Err("Brush files import through the brush library".into()),
+            (ImportIntent::Brushes { .. }, _) => Err("Brush files import through Brushes".into()),
             (ImportIntent::Place, Self::Master) => Err("Choose a supported photo to place".into()),
             _ => Ok(source),
         }

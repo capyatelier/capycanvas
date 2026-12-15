@@ -641,44 +641,42 @@ impl<R: CanvasRenderer> UiSession<R> {
             ));
         }
         let resolved = &self.state.library_faces.resolved;
-        for tool in crate::brush_library::LIBRARY_TOOLS {
-            for set in resolved.visible_sets_of(tool, false) {
-                let category_label = resolved.set_label(&self.tools, set, l);
-                for id in resolved.visible_brushes_of(set, false) {
-                    let Some(label) = self.tools.label(id, l) else {
-                        continue;
-                    };
-                    let mut item = entry(
-                        &label,
-                        l.text(MessageId::COMMANDS_BRUSHES),
-                        UiAction::SelectBrush { id },
-                        idle,
-                        None,
-                        (settings, platform, l),
-                    );
-                    item.category = EntryCategory::Brushes;
-                    item.descriptor.description = command_text(
-                        l,
-                        MessageId::COMMANDS_BRUSH_PRESET_HELP,
-                        &[("category", category_label.to_string())],
-                    );
-                    entries.push(item);
-                }
-                let set_action = match set {
-                    crate::brush_library::SetKey::Builtin(group) => UiAction::SelectBrushSet { group },
-                    crate::brush_library::SetKey::Own(_) => UiAction::SelectLibrarySet { set },
+        for &set in resolved.all_sets() {
+            let category_label = resolved.set_label(&self.tools, set, l);
+            for &id in resolved.brushes_of(set) {
+                let Some(label) = self.tools.label(id, l) else {
+                    continue;
                 };
-                let mut set_item = entry(
-                    command_text(l, MessageId::COMMANDS_BRUSH_SET_LABEL, &[("label", category_label.to_string())]),
-                    l.text(MessageId::COMMANDS_BRUSH_SETS),
-                    set_action,
+                let mut item = entry(
+                    &label,
+                    l.text(MessageId::COMMANDS_BRUSHES),
+                    UiAction::SelectBrush { id },
                     idle,
                     None,
                     (settings, platform, l),
                 );
-                set_item.descriptor.description = l.text(MessageId::COMMANDS_USE_THE_LAST_BRUSH_CHOSEN_IN_THIS_SET).to_string();
-                entries.push(set_item);
+                item.category = EntryCategory::Brushes;
+                item.descriptor.description = command_text(
+                    l,
+                    MessageId::COMMANDS_BRUSH_PRESET_HELP,
+                    &[("category", category_label.to_string())],
+                );
+                entries.push(item);
             }
+            let set_action = match set {
+                crate::brush_library::SetKey::Builtin(group) => UiAction::SelectBrushSet { group },
+                crate::brush_library::SetKey::Own(_) => UiAction::SelectLibrarySet { set },
+            };
+            let mut set_item = entry(
+                command_text(l, MessageId::COMMANDS_BRUSH_SET_LABEL, &[("label", category_label.to_string())]),
+                l.text(MessageId::COMMANDS_BRUSH_SETS),
+                set_action,
+                idle,
+                None,
+                (settings, platform, l),
+            );
+            set_item.descriptor.description = l.text(MessageId::COMMANDS_USE_THE_LAST_BRUSH_CHOSEN_IN_THIS_SET).to_string();
+            entries.push(set_item);
         }
         let current = self.layer_interaction.tool;
         let (shape, paint) = self.layer_interaction.figure;

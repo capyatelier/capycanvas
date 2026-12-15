@@ -540,28 +540,6 @@ fn browser_transactions_match_sqlite_contract() {
     bad_place.editing_fields = Some(vec!["/tools/tools/pen".into()]);
     execute(StoreRequest::Commit { batch: bad_place }, 32020);
 
-    let first_loaded = execute(StoreRequest::Load { id: first.id.clone() }, 32020);
-    let first_fence: u64 = first_loaded["ok"]["value"]["claim"]["fence"].as_str().unwrap().parse().unwrap();
-    let first_gens: Generations = serde_json::from_value(first_loaded["ok"]["value"]["generations"].clone()).unwrap();
-    let tile_add = execute(
-        StoreRequest::ApplyOp {
-            operation_id: "contract-tile-add".into(),
-            owner: other.clone(),
-            op: StructuralOp::SetLibraryTile {
-                workspace_id: first.id.clone(),
-                fence: first_fence,
-                expected: first_gens,
-                set: own_set,
-                add: true,
-                now: 32021,
-                language: layer_ui::UiLanguage::English,
-            },
-            now: 32021,
-        },
-        32021,
-    );
-    let after_tile_gens: Generations = serde_json::from_value(tile_add["ok"]["value"]["value"]["generations"].clone()).unwrap();
-
     let del_reply = execute(
         StoreRequest::ApplyOp {
             operation_id: "contract-del-brush".into(),
@@ -627,50 +605,12 @@ fn browser_transactions_match_sqlite_contract() {
             operation_id: "contract-del-set".into(),
             owner: other.clone(),
             op: StructuralOp::Brush {
-                op: Box::new(layer_ui::BrushLibraryOp::DeleteSet {
-                    set: own_set,
-                    mode: layer_ui::DeleteSetMode::DeleteOwnReturnBuiltins,
-                    expected_generation: None,
-                }),
+                op: Box::new(layer_ui::BrushLibraryOp::DeleteSet { set: own_set }),
                 language: layer_ui::UiLanguage::English,
             },
             now: 32026,
         },
         32026,
-    );
-    execute(
-        StoreRequest::ApplyOp {
-            operation_id: "contract-tile-add-dead".into(),
-            owner: other.clone(),
-            op: StructuralOp::SetLibraryTile {
-                workspace_id: first.id.clone(),
-                fence: first_fence,
-                expected: after_tile_gens,
-                set: own_set,
-                add: true,
-                now: 32027,
-                language: layer_ui::UiLanguage::English,
-            },
-            now: 32027,
-        },
-        32027,
-    );
-    execute(
-        StoreRequest::ApplyOp {
-            operation_id: "contract-tile-rm-dead".into(),
-            owner: other.clone(),
-            op: StructuralOp::SetLibraryTile {
-                workspace_id: first.id.clone(),
-                fence: first_fence,
-                expected: after_tile_gens,
-                set: own_set,
-                add: false,
-                now: 32028,
-                language: layer_ui::UiLanguage::English,
-            },
-            now: 32028,
-        },
-        32028,
     );
     execute(
         StoreRequest::ExportPackage {

@@ -92,13 +92,7 @@ pub struct LibraryMainLayout {
 }
 
 impl LibraryMainLayout {
-    pub fn compute(rect: Rect, show_selection_bar: bool, show_header: bool) -> Self {
-        if show_selection_bar {
-            let bar = Rect::new(rect.x, rect.y, rect.width, bl::SELECTION_BAR_HEIGHT);
-            let divider = Rect::new(rect.x, bar.max_y(), rect.width, 1.0);
-            let list_viewport = Rect::new(rect.x, divider.max_y(), rect.width, (rect.max_y() - divider.max_y()).max(0.0));
-            return Self { bar: Some(bar), divider: Some(divider), list_viewport };
-        }
+    pub fn compute(rect: Rect, show_header: bool) -> Self {
         if show_header {
             let bar = Rect::new(rect.x, rect.y, rect.width, bl::HEADER_ROW_HEIGHT);
             let divider = Rect::new(rect.x, bar.max_y(), rect.width, 1.0);
@@ -179,65 +173,8 @@ impl LibrarySetHeaderLayout {
     }
 }
 
-pub struct LibrarySelectionBarLayout {
-    pub done: Rect,
-    pub delete: Rect,
-    pub export: Rect,
-    pub copy: Rect,
-    pub move_btn: Rect,
-    pub count: Rect,
-}
-
-impl LibrarySelectionBarLayout {
-    #[allow(clippy::too_many_arguments)]
-    pub fn compute<T, O>(
-        out: &PaintCtx<'_, T, O>,
-        theme: &CapyTheme,
-        rect: Rect,
-        move_lbl: &str,
-        copy_lbl: &str,
-        export_lbl: &str,
-        del_lbl: &str,
-        done_lbl: &str,
-    ) -> Self {
-        let m = &theme.metrics;
-        let pad_x = m.spacing.md;
-        let gap = m.spacing.xs;
-        let btn_h = m.control_height.min(rect.height - m.spacing.sm);
-        let btn_y = rect.y + (rect.height - btn_h) * 0.5;
-        let mut right = rect.max_x() - pad_x;
-        let mut next = |label: &str| {
-            let w = (out.measure_text(label, m.typography.body, None).width.ceil() + m.spacing.lg * 1.5).max(48.0);
-            let r = Rect::new(right - w, btn_y, w, btn_h);
-            right = r.x - gap;
-            r
-        };
-        let done = next(done_lbl);
-        let delete = next(del_lbl);
-        let export = next(export_lbl);
-        let copy = next(copy_lbl);
-        let move_btn = next(move_lbl);
-        let count = Rect::new(
-            rect.x + pad_x,
-            rect.y + (rect.height - m.typography.body.line_height) * 0.5,
-            (right - rect.x - pad_x).max(0.0),
-            m.typography.body.line_height,
-        );
-        Self { done, delete, export, copy, move_btn, count }
-    }
-
-    pub fn paint_count<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, count_text: &str) {
-        out.declare(self.count)
-            .text(count_text, theme.metrics.typography.body, theme.palette.text, TextAlign::Start)
-            .text_truncate(TextTruncate::Ellipsis)
-            .max_lines(Some(1))
-            .finish();
-    }
-}
-
 pub struct LibraryEmptyLayout {
     pub text_rect: Rect,
-    pub add_button: Option<Rect>,
 }
 
 impl LibraryEmptyLayout {
@@ -246,19 +183,13 @@ impl LibraryEmptyLayout {
         theme: &CapyTheme,
         vp: Rect,
         message: &str,
-        add_label: Option<&str>,
     ) -> Self {
         let m = &theme.metrics;
         let max_w = (vp.width - m.spacing.xl * 2.0).max(80.0);
         let text_h = out.measure_text(message, m.typography.body, Some(max_w)).height.ceil();
-        let block_h = text_h + if add_label.is_some() { m.spacing.md + bl::EMPTY_BUTTON_HEIGHT } else { 0.0 };
-        let start_y = vp.y + ((vp.height - block_h) * 0.42).max(m.spacing.xl);
+        let start_y = vp.y + ((vp.height - text_h) * 0.42).max(m.spacing.xl);
         let text_rect = Rect::new(vp.x + m.spacing.xl, start_y, max_w, text_h);
-        let add_button = add_label.map(|label| {
-            let btn_w = (out.measure_text(label, m.typography.body, None).width.ceil() + m.spacing.xl * 2.0).clamp(120.0, max_w);
-            Rect::new(vp.x + (vp.width - btn_w) * 0.5, text_rect.max_y() + m.spacing.md, btn_w, bl::EMPTY_BUTTON_HEIGHT)
-        });
-        Self { text_rect, add_button }
+        Self { text_rect }
     }
 
     pub fn paint_message<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, message: &str) {
@@ -267,23 +198,6 @@ impl LibraryEmptyLayout {
             .max_lines(None)
             .finish();
     }
-}
-
-pub fn library_set_row_show_again_layout<T, O>(
-    out: &PaintCtx<'_, T, O>,
-    theme: &CapyTheme,
-    row_rect: Rect,
-    label: &str,
-) -> (Rect, Rect) {
-    let m = &theme.metrics;
-    let btn_w = (out.measure_text(label, m.typography.caption, None).width.ceil() + bl::SHOW_AGAIN_PAD_X * 1.5)
-        .min(row_rect.width * 0.48)
-        .max(48.0);
-    let btn_h = (row_rect.height - m.spacing.xs * 2.0).max(22.0);
-    let btn_r = Rect::new(row_rect.max_x() - btn_w - m.spacing.xs, row_rect.y + (row_rect.height - btn_h) * 0.5, btn_w, btn_h);
-    let mut body_r = row_rect;
-    body_r.width = (btn_r.x - row_rect.x - m.spacing.xs).max(16.0);
-    (body_r, btn_r)
 }
 
 pub fn paint_library_button<T, O>(
@@ -310,7 +224,7 @@ pub fn paint_library_set_row<T, O>(
     label: &str,
     count: Option<usize>,
     state: Interaction,
-    dimmed: bool,
+    lifted: bool,
     accent_ring: bool,
     drop_target: bool,
 ) {
@@ -320,8 +234,7 @@ pub fn paint_library_set_row<T, O>(
         let width = if drop_target { m.border.emphasis } else { m.border.selected };
         out.declare(rect).radius(m.radius.control).border(ctk::Border::new(c.accent, width)).finish();
     }
-    let alpha = if dimmed { 0.45 } else { 1.0 };
-    let fg = c.text.with_alpha(alpha);
+    let fg = if lifted { c.secondary_text.with_alpha(0.6) } else { c.text };
     let icon_r = place(rect, ctk::layout::Span::start(m.spacing.sm, m.icon.md), ctk::layout::Span::Center { size: m.icon.md });
     out.declare(icon_r).icon(icon, fg, None).finish();
     let mut right = rect.max_x() - m.spacing.sm;
@@ -329,7 +242,7 @@ pub fn paint_library_set_row<T, O>(
         let text = count.to_string();
         let cw = out.measure_text(&text, m.typography.caption, None).width.ceil().max(12.0);
         let cr = Rect::new(right - cw, rect.y + (rect.height - m.typography.caption.line_height) * 0.5, cw, m.typography.caption.line_height);
-        out.declare(cr).text(text.as_str(), m.typography.caption, c.secondary_text.with_alpha(alpha), TextAlign::End).max_lines(Some(1)).finish();
+        out.declare(cr).text(text.as_str(), m.typography.caption, c.secondary_text, TextAlign::End).max_lines(Some(1)).finish();
         right = cr.x - m.spacing.sm;
     }
     let tx = icon_r.max_x() + m.spacing.sm;
@@ -371,11 +284,7 @@ pub fn paint_library_drag_overlay<T, O>(
     theme: &CapyTheme,
     pos: [f32; 2],
     label: &str,
-    refusal: Option<&str>,
 ) {
     let ghost = Rect::new(pos[0] + 10.0, pos[1] - 14.0, bl::DRAG_GHOST_WIDTH, 32.0);
     paint_layer_drag_ghost(out, theme, ghost, label);
-    if let Some(reason) = refusal {
-        paint_library_error_pill(out, theme, ghost, reason, bl::DROP_PILL_MAX_WIDTH);
-    }
 }

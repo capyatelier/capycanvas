@@ -598,10 +598,12 @@ pub(crate) fn update_snapshot(
         components.focus_when_mounted(node);
     }
     state.dialogs.acknowledge(next.acked_action_seq);
+    let was_brush_page = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref()).map(|v| v.page);
     let was_brush_open = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref())
         .is_some_and(|v| v.available || v.page == layer_ui::LibraryPage::Library);
     let was_brush_anchored = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref())
         .is_some_and(|v| v.anchored);
+    let now_brush_page = next.brush_settings.as_ref().map(|v| v.page);
     let now_brush_open = next.brush_settings.as_ref()
         .is_some_and(|v| v.available || v.page == layer_ui::LibraryPage::Library);
     let now_brush_anchored = next.brush_settings.as_ref().is_some_and(|v| v.anchored);
@@ -622,7 +624,7 @@ pub(crate) fn update_snapshot(
         && components.focused_node() == keep_open_node;
     if detached_from_keep_open && let Some(node) = close_node {
         components.focus_when_mounted(node);
-    } else if !was_brush_open && now_brush_open && next_naming.is_none()
+    } else if (!was_brush_open || was_brush_page != now_brush_page) && now_brush_open && next_naming.is_none()
         && let Some(node) = crate::brush_settings::initial_focus_node(Some(&next))
     {
         components.focus_when_mounted(node);
