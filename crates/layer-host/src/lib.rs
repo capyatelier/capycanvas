@@ -2203,13 +2203,17 @@ mod tests {
             frames += 1;
             let now = start.elapsed().as_nanos() as u64 + 1;
             host.prepare_canvas_frame(now, now, true).unwrap();
-            let renderer_waits = host.session.engine().backend().next_frame() == FrameDemand::Wait;
-            unservable += usize::from(!host.startup.canvas_ready && !host.dirty && renderer_waits && host.frame_demand() != FrameDemand::Wait);
+            let waited = host.session.engine().backend().next_frame() == FrameDemand::Wait;
+            let demand = host.frame_demand();
+            let renderer_waits = waited && host.session.engine().backend().next_frame() == FrameDemand::Wait;
+            unservable += usize::from(!host.startup.canvas_ready && !host.dirty && renderer_waits && demand != FrameDemand::Wait);
             let composition = host.compose_scene(&mut presenter, &mut Default::default(), &navigators, &[], None,
                 scene::SceneDisplay { scale: 1., headroom: 1., blank_presented: true, compositor_hdr: false }).unwrap();
             let gpu = host.session.engine().backend().0.as_ref().unwrap();
-            let blocked = composition.ready && gpu.next_frame() == FrameDemand::Wait;
-            work = match host.withheld_frame(&composition) {
+            let waited = gpu.next_frame() == FrameDemand::Wait;
+            let withheld = host.withheld_frame(&composition);
+            let blocked = composition.ready && waited && gpu.next_frame() == FrameDemand::Wait;
+            work = match withheld {
                 Some(demand) => {
                     waiting += usize::from(blocked);
                     spins += usize::from(blocked && demand != FrameDemand::Wait);
