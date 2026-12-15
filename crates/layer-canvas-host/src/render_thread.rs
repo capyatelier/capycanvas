@@ -950,6 +950,7 @@ enum Command {
     Retouch(Option<layer_render::RetouchPreparation>),
     Liquify(Vec<SourceTarget>),
     DiscardWash(SourceTarget),
+    CancelActiveStamp(SourceTarget, layer_core::StrokeId),
     EndWash(SourceTarget, layer_core::raster::RasterIdentity),
     DisplayRate(u32),
     WatercolorEvaporation(f32),
@@ -2024,6 +2025,9 @@ impl CanvasRenderer for RenderWorker {
             let _ = self.send(Command::ExpeditePendingMerge);
         }
     }
+    fn cancel_active_stamp(&mut self, target: SourceTarget, stroke_id: layer_core::StrokeId) {
+        let _ = self.send(Command::CancelActiveStamp(target, stroke_id));
+    }
     fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
         self.live_edit_frame = frame;
     }
@@ -3075,6 +3079,12 @@ impl Worker {
                 Command::Retouch(retouch) => self.renderer.prepare_retouch(retouch.as_ref()),
                 Command::Liquify(targets) => self.renderer.prepare_liquify(targets),
                 Command::DiscardWash(target) => self.renderer.discard_wash(target),
+                Command::CancelActiveStamp(target, stroke_id) => {
+                    for frame in &mut pending_frames {
+                        layer_render::withdraw_stroke(&mut frame.batches, &mut frame.dabs, stroke_id, false);
+                    }
+                    self.renderer.cancel_active_stamp(target, stroke_id);
+                }
                 Command::EndWash(target, pending) => self.renderer.end_wash(target, pending),
                 Command::DisplayRate(hertz) => self.renderer.set_display_rate(hertz),
                 Command::WatercolorEvaporation(evaporation) => self.renderer.set_watercolor_evaporation(evaporation),

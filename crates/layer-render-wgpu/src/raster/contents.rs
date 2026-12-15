@@ -127,7 +127,7 @@ pub(crate) fn command_mask(source:&layer_core::CoverageSource,selection:Option<&
 impl WgpuRasterizer {
     pub(crate) fn coverage_versions(&self,coverage:&layer_core::CoverageSnapshot)->Result<Versions,GpuRasterError> {
         let target=SourceTarget::Coverage(coverage.target);
-        let mut versions=if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|current|current.revision==coverage.source.raster) {current.contents.versions()}
+        let mut versions=if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|current|self.matches_target_revision(target, &coverage.source.raster, current)) {current.contents.versions()}
             else {let data=coverage.source.raster.try_data().ok_or(GpuRasterError::NotReady)?.map_err(GpuRasterError::Effect)?;Contents::new(data).versions()};
         versions.defaults=defaults_for(coverage.source.domain,None,Some(coverage.source.default_coverage));Ok(versions)
     }

@@ -4027,6 +4027,9 @@ impl CanvasRenderer for WgpuRasterizer {
     fn expedite_pending_merge(&mut self) {
         self.stamp.set_merge_urgent();
     }
+    fn cancel_active_stamp(&mut self, target: SourceTarget, stroke_id: StrokeId) {
+        self.stamp.cancel_active_target(target, stroke_id);
+    }
     fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
         self.live_edit_frame = frame;
     }
@@ -4391,10 +4394,11 @@ impl WgpuRasterizer {
         capture: &mut raster::native_edit::NativeJob,
         encoder: &mut submission::CommandEncoder,
         allow_first_when_tight: bool,
+        max_batches: usize,
     ) -> Result<bool, GpuRasterError> {
         let mut any = false;
         let mut batches = 0usize;
-        while batches < 4
+        while batches < max_batches
             && capture.window_open()
             && !capture.complete()
             && ((allow_first_when_tight && batches == 0) || encoder.can_fit_passes(4))
@@ -4406,6 +4410,28 @@ impl WgpuRasterizer {
             batches += 1;
         }
         Ok(any)
+    }
+
+    fn can_finish_urgent_stamp_settlement(&self, pending: &artwork::PendingFrame, urgent: bool) -> bool {
+        urgent
+            && !self.stamp.merge_pending()
+            && pending.frame.stamp_publication.is_some()
+            && pending.capture.as_ref().is_some_and(|capture| capture.complete())
+            && pending.frame.previews.is_empty()
+            && !self.stamp.display_dirty()
+            && !self.stamp.has_hidden_display()
+    }
+
+    fn finish_urgent_stamp_settlement(
+        &mut self,
+        mut pending: artwork::PendingFrame,
+    ) -> Result<(), GpuRasterError> {
+        if let Some(native) = pending.capture.take().map(|capture| capture.frame) {
+            self.finish_native_rasters(native, true)?;
+        }
+        self.release_unused_retouch();
+        self.refresh_storage_metrics();
+        Ok(())
     }
 
     fn redraw_stamp_display(&mut self, view: layer_render::ViewState) -> Result<(), GpuRasterError> {
@@ -4450,6 +4476,8 @@ impl WgpuRasterizer {
                 result => result?,
             }
         }
+        let urgent = !healing && self.stamp.take_merge_urgent();
+        let capture_batches = if urgent { usize::MAX } else { 4 };
         if work {
             let mut encoder = submission::CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("healing settle") });
             self.telemetry.begin(&self.device, &self.queue, encoder.diagnostics(), self.metrics.submissions);
@@ -4462,7 +4490,6 @@ impl WgpuRasterizer {
                     result=>result?,
                 }
             } else if stamp_merging {
-                let urgent = self.stamp.take_merge_urgent();
                 let chunk_limit = if urgent { usize::MAX } else { stamp::IDLE_MERGE_CHUNK_PAGES };
                 let done_merge = match self.step_stamp_merge_pages(&mut encoder, chunk_limit) {
                     Ok(stepped) => stepped,
@@ -4487,7 +4514,7 @@ impl WgpuRasterizer {
                     match self.prepare_native_rasters_with_admission(pending.frame.scene.view(), private_ref, Some(&sub), Some(&mut pending.native_admission)) {
                         Ok(Some(mut capture)) => match self.admit_native_window(&mut capture) {
                             Ok(()) => {
-                                self.step_native_capture_window(&mut capture, &mut encoder, false)?;
+                                self.step_native_capture_window(&mut capture, &mut encoder, false, capture_batches)?;
                                 pending.capture = Some(capture);
                             }
                             Err(error) if error.is_preparation_pending() => {
@@ -4502,20 +4529,27 @@ impl WgpuRasterizer {
                 }
                 done_merge
             } else if let Some(capture) = &mut pending.capture {
-                self.step_native_capture_window(capture, &mut encoder, true)?
+                self.step_native_capture_window(capture, &mut encoder, true, capture_batches)?
             } else { false };
             self.telemetry.end(encoder.diagnostics());
             debug_assert!(stepped);
             self.apply_frame_grants(&mut encoder);
             self.uploads.finish(&encoder);
             self.metrics.command_passes += encoder.pass_count();
-            self.hold_background(false,&encoder);
-            self.last_submission = Some(encoder.submit(&self.queue).ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?);
-            self.telemetry.submitted(&self.queue);
             let ready_commit = !healing
                 && !self.stamp.merge_pending()
                 && pending.frame.stamp_publication.is_some()
                 && pending.capture.as_ref().is_some_and(|capture| capture.complete());
+            let urgent_finish = !healing && self.can_finish_urgent_stamp_settlement(&pending, urgent);
+            if !urgent_finish {
+                self.hold_background(false, &encoder);
+            }
+            self.last_submission = Some(encoder.submit(&self.queue).ok_or_else(|| GpuRasterError::WaitFailed("GPU device service retired".into()))?);
+            self.telemetry.submitted(&self.queue);
+            self.reconcile_stamp_frame();
+            if urgent_finish {
+                return self.finish_urgent_stamp_settlement(pending);
+            }
             self.settling = Some(pending);
             if ready_commit && self.prepare_settlement(view) {
                 let Some(mut pending) = self.settling.take() else { return Ok(()); };
@@ -4531,6 +4565,9 @@ impl WgpuRasterizer {
                 self.redraw_stamp_display(view)?;
             }
         } else {
+            if !healing && self.can_finish_urgent_stamp_settlement(&pending, urgent) {
+                return self.finish_urgent_stamp_settlement(pending);
+            }
             self.settling = Some(pending);
             if !self.prepare_settlement(view) { return self.redraw_stamp_display(view); }
             let Some(mut pending) = self.settling.take() else { return Ok(()); };

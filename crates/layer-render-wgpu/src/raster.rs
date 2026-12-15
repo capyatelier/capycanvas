@@ -716,7 +716,10 @@ impl WgpuRasterizer {
 
     pub(crate) fn root_changed(&self, scene: SceneView<'_>, target: SourceTarget) -> bool {
         let Some(root) = scene.raster(target).filter(|root| root.try_data().is_some()) else { return false };
-        self.raster.as_ref().and_then(|runtime| runtime.targets.get(&target)).is_some_and(|current| current.revision != *root)
+        self.raster
+            .as_ref()
+            .and_then(|runtime| runtime.targets.get(&target))
+            .is_some_and(|current| !self.matches_target_revision(target, root, current))
     }
 
     pub(crate) fn installed_raster(&self, packet: FramePacket<'_>, target: SourceTarget) -> Option<Arc<RasterData>> {
@@ -725,7 +728,9 @@ impl WgpuRasterizer {
         let wanted = root.try_data().and_then(Result::ok).or_else(|| explicit?.try_data()?.ok());
         let reset = packet.reset_layers || packet.document_extent != self.document_extent;
         match self.raster.as_ref().and_then(|runtime| runtime.targets.get(&target)) {
-            Some(current) => (reset || explicit.is_some() || wanted.is_some() && current.revision != *root)
+            Some(current) => (reset
+                || explicit.is_some()
+                || wanted.is_some() && !self.matches_target_revision(target, root, current))
                 .then(|| wanted.unwrap_or_else(|| current.contents.data().clone())),
             None => Some(wanted.unwrap_or_default()),
         }

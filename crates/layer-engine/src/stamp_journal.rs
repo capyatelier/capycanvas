@@ -22,16 +22,30 @@ impl StampJournalEntry {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StampJournal {
-    head: Option<StampJournalEntry>,
+    closed: Option<StampJournalEntry>,
+    active: Option<StampJournalEntry>,
 }
 
 impl StampJournal {
     pub(crate) fn new() -> Self {
-        Self { head: None }
+        Self {
+            closed: None,
+            active: None,
+        }
     }
 
     pub(crate) fn can_admit_next(&self) -> bool {
-        self.head.is_none()
+        self.active.is_none()
+            && match &self.closed {
+                None => true,
+                Some(entry) => {
+                    entry.sealed
+                        && entry
+                            .publication
+                            .as_ref()
+                            .is_some_and(|pub_rev| pub_rev.try_data().is_some() && !pub_rev.failed())
+                }
+            }
     }
 
     pub(crate) fn begin(
@@ -43,7 +57,7 @@ impl StampJournal {
         if !self.can_admit_next() {
             return false;
         }
-        self.head = Some(StampJournalEntry {
+        self.active = Some(StampJournalEntry {
             stroke_id,
             target,
             closing: false,
@@ -67,10 +81,12 @@ impl StampJournal {
         paint_color: Option<RgbColor>,
         persistent_started: bool,
     ) -> bool {
-        let Some(entry) = self
-            .head
-            .as_mut()
-            .filter(|e| e.stroke_id == stroke_id && !e.is_closed())
+        if self.closed.is_some() {
+            return false;
+        }
+        let Some(mut entry) = self
+            .active
+            .take_if(|e| e.stroke_id == stroke_id && !e.is_closed())
         else {
             return false;
         };
@@ -80,12 +96,13 @@ impl StampJournal {
         entry.publication = publication;
         entry.paint_color = paint_color;
         entry.persistent_started = persistent_started;
+        self.closed = Some(entry);
         true
     }
 
     pub(crate) fn finalize_seal(&mut self, stroke_id: StrokeId) -> bool {
         let Some(entry) = self
-            .head
+            .closed
             .as_mut()
             .filter(|e| e.stroke_id == stroke_id && e.closing && !e.sealed)
         else {
@@ -96,20 +113,39 @@ impl StampJournal {
         true
     }
 
+    pub(crate) fn closed(&self) -> Option<&StampJournalEntry> {
+        self.closed.as_ref()
+    }
+
+    pub(crate) fn closed_publication(&self, target: SourceTarget) -> Option<RasterRevision> {
+        self.closed
+            .as_ref()
+            .filter(|e| e.target == target && e.sealed)
+            .and_then(|e| e.publication.as_ref())
+            .filter(|pub_rev| pub_rev.try_data().is_some() && !pub_rev.failed())
+            .cloned()
+    }
+
+    pub(crate) fn update_active_predecessor(&mut self, target: SourceTarget, predecessor: RasterRevision) {
+        if let Some(entry) = self.active.as_mut().filter(|e| e.target == target) {
+            entry.predecessor = Some(predecessor);
+        }
+    }
+
     pub(crate) fn head(&self) -> Option<&StampJournalEntry> {
-        self.head.as_ref()
+        self.closed.as_ref().or(self.active.as_ref())
     }
 
     pub(crate) fn has_closing(&self) -> bool {
-        self.head.as_ref().is_some_and(|h| h.closing)
+        self.closed.as_ref().is_some_and(|h| h.closing)
     }
 
     pub(crate) fn has_unpublished(&self) -> bool {
-        self.head.as_ref().is_some_and(StampJournalEntry::is_closed)
+        self.closed.is_some()
     }
 
     pub(crate) fn has_ready_head(&self) -> bool {
-        self.head.as_ref().is_some_and(|h| {
+        self.closed.as_ref().is_some_and(|h| {
             h.sealed
                 && h.publication
                     .as_ref()
@@ -118,30 +154,30 @@ impl StampJournal {
     }
 
     pub(crate) fn pending_stroke_id(&self) -> Option<StrokeId> {
-        self.head
-            .as_ref()
-            .filter(|h| h.is_closed())
-            .map(|h| h.stroke_id)
+        self.closed.as_ref().map(|h| h.stroke_id)
     }
 
     pub(crate) fn fail_unpublished(&mut self, cause: &str) {
-        if let Some(pub_rev) = self.head.as_ref().and_then(|e| e.publication.as_ref())
+        if let Some(pub_rev) = self.closed.as_ref().and_then(|e| e.publication.as_ref())
             && pub_rev.try_data().is_none()
         {
             let _ = pub_rev.publish(Err(cause.to_owned()));
         }
     }
 
-    pub(crate) fn take_head(&mut self) -> Option<StampJournalEntry> {
-        self.head.take()
+    pub(crate) fn take_closed(&mut self) -> Option<StampJournalEntry> {
+        self.closed.take()
     }
 
     pub(crate) fn cancel(&mut self, stroke_id: StrokeId) -> Option<StampJournalEntry> {
-        self.head.take_if(|h| h.stroke_id == stroke_id)
+        self.active
+            .take_if(|h| h.stroke_id == stroke_id)
+            .or_else(|| self.closed.take_if(|h| h.stroke_id == stroke_id))
     }
 
     pub(crate) fn clear(&mut self) {
-        self.head = None;
+        self.closed = None;
+        self.active = None;
     }
 }
 
@@ -177,9 +213,59 @@ mod tests {
         assert!(!journal.can_admit_next());
         assert_eq!(journal.pending_stroke_id(), Some(StrokeId(1)));
 
-        let head = journal.take_head().unwrap();
+        let head = journal.take_closed().unwrap();
         assert_eq!(head.stroke_id, StrokeId(1));
         assert!(journal.can_admit_next());
         assert_eq!(journal.pending_stroke_id(), None);
+    }
+
+    #[test]
+    fn admits_active_stroke_while_closed_awaits_host_backing() {
+        let target = SourceTarget::Paint(PaintHandle::from_index(0));
+        let mut journal = StampJournal::new();
+        let before = RasterRevision::pending();
+        let pub1 = RasterRevision::pending();
+        let tile = layer_core::raster::RasterTile::pending(
+            layer_core::raster::RasterPlane::Color.descriptor_for(
+                layer_core::color::DocumentColor::default(),
+                layer_core::color::LayerColorMode::FullColor,
+            ),
+        );
+        let mut tiles = std::collections::BTreeMap::new();
+        tiles.insert(
+            layer_core::raster::TileKey {
+                plane: layer_core::raster::RasterPlane::Color,
+                coordinate: [0, 0],
+            },
+            tile,
+        );
+
+        assert!(journal.begin(StrokeId(1), target, Some(before)));
+        assert!(journal.mark_closing(StrokeId(1), Some(pub1.clone()), 1, 10, None, true));
+        assert!(journal.finalize_seal(StrokeId(1)));
+        assert!(!journal.can_admit_next());
+
+        pub1.publish(Ok(layer_core::raster::RasterData {
+            tiles: tiles.into(),
+            watercolor: None,
+        }))
+        .unwrap();
+        assert!(!pub1.host_backed());
+        assert!(journal.can_admit_next());
+        assert_eq!(
+            journal.closed_publication(target).map(|r| r.identity()),
+            Some(pub1.identity())
+        );
+
+        assert!(journal.begin(StrokeId(2), target, Some(pub1.clone())));
+        assert!(!journal.can_admit_next());
+        assert!(!journal.mark_closing(StrokeId(2), None, 1, 11, None, true));
+        assert_eq!(journal.pending_stroke_id(), Some(StrokeId(1)));
+
+        let closed = journal.take_closed().unwrap();
+        assert_eq!(closed.stroke_id, StrokeId(1));
+        assert!(!journal.has_unpublished());
+        assert!(journal.mark_closing(StrokeId(2), None, 1, 11, None, true));
+        assert_eq!(journal.pending_stroke_id(), Some(StrokeId(2)));
     }
 }

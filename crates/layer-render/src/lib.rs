@@ -1520,6 +1520,7 @@ pub trait CanvasRenderer {
     fn set_live_edit_frame(&mut self, _frame: Option<LiveEditFrame>) {}
     fn take_live_edit_outcome(&mut self) -> Option<LiveEditOutcome> { None }
     fn expedite_pending_merge(&mut self) {}
+    fn cancel_active_stamp(&mut self, _target: SourceTarget, _stroke_id: StrokeId) {}
     fn next_frame(&self) -> FrameDemand { FrameDemand::Wait }
     fn waits_for_frame_slot(&self) -> bool { false }
     fn skipped_filter_previews(&self) -> u64 { 0 }

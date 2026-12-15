@@ -2272,6 +2272,18 @@ impl StampEngine {
         }
     }
 
+    pub fn cancel_active_target(&mut self, target: SourceTarget, stroke_id: StrokeId) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|s| s.target == target && s.stroke_id == stroke_id)
+        {
+            let active = self.active.take().unwrap();
+            self.retire_stroke(active, None);
+            self.display_dirty = true;
+        }
+    }
+
     pub fn cancel_target(&mut self, target: SourceTarget) {
         if self.active.as_ref().is_some_and(|s| s.target == target) {
             let active = self.active.take().unwrap();

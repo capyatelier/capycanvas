@@ -8884,6 +8884,332 @@ fn pen_down_drains_pending_stamp_merge_and_idle_uses_larger_chunks() {
 }
 
 #[test]
+fn urgent_stamp_handoff_starts_next_stroke_on_first_move_frame() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [3584u32, 2304];
+    let make_engine = || {
+        let mut doc = paint_document(extent, "Paint");
+        let working = doc.scene().order()[0];
+        doc.working.occurrence = Some(working);
+        doc.working.target = doc.scene().source_target(working);
+        let (input, consumer) = input_queue(256);
+        let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let zoom = 0.4f32;
+        let mut view = crate::test_support::view([
+            (extent[0] as f32 * zoom).round() as u32,
+            (extent[1] as f32 * zoom).round() as u32,
+        ]);
+        view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+        let inv = ViewTransform {
+            revision: 0,
+            surface_to_document: [1.0 / zoom, 0.0, 0.0, 1.0 / zoom, 0.0, 0.0],
+        };
+        let mut engine = CanvasEngine::new(r, doc, consumer, view, inv).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+        (input, engine, zoom)
+    };
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+            || !engine.backend().display_published()
+            || engine.backend().next_frame() != layer_render::FrameDemand::Wait
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.diameter = 320.0;
+    brush.stabilization.strength = 0.0;
+    brush.taper.mode = layer_core::TaperMode::Off;
+    brush.color_rgba_linear = [0.75, 0.12, 0.08, 1.0];
+
+    let mut brush2 = brush.clone();
+    brush2.diameter = 64.0;
+    brush2.color_rgba_linear = [0.08, 0.22, 0.85, 1.0];
+
+    let pen = |seq: u64, ts: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: ts,
+        view_revision: 0,
+        phase,
+        tool: ToolKind::Pen,
+        surface_position: Point { x, y },
+        pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    let (mut idle_in, mut idle_engine, zoom) = make_engine();
+    let stroke1: Vec<PenEvent> = {
+        let mut pts = Vec::new();
+        for row in 0..4usize {
+            let y = (256.0 + row as f32 * 560.0) * zoom;
+            let xs: [f32; 4] = if row % 2 == 0 {
+                [220.0, 1200.0, 2300.0, 3320.0]
+            } else {
+                [3320.0, 2300.0, 1200.0, 220.0]
+            };
+            for x in xs {
+                pts.push((x * zoom, y));
+            }
+        }
+        let n = pts.len();
+        pts.into_iter()
+            .enumerate()
+            .map(|(i, (x, y))| {
+                let phase = if i == 0 {
+                    PenPhase::Down
+                } else if i + 1 == n {
+                    PenPhase::Up
+                } else {
+                    PenPhase::Move
+                };
+                pen((i + 1) as u64, (i as u64 + 1) * 10_000_000, phase, x, y)
+            })
+            .collect()
+    };
+    let s2_down = pen(40, 300_000_000, PenPhase::Down, 600.0 * zoom, 1000.0 * zoom);
+    let s2_move = pen(41, 310_000_000, PenPhase::Move, 1400.0 * zoom, 1000.0 * zoom);
+    let s2_up = pen(42, 320_000_000, PenPhase::Up, 1400.0 * zoom, 1000.0 * zoom);
+
+    idle_engine.set_brush(brush.clone()).unwrap();
+    settle(&mut idle_engine);
+    for &ev in &stroke1 {
+        idle_in.push(ev).unwrap();
+        while idle_engine.has_pending_input() {
+            idle_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            idle_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    settle(&mut idle_engine);
+    idle_engine.set_brush(brush2.clone()).unwrap();
+    for ev in [s2_down, s2_move, s2_up] {
+        idle_in.push(ev).unwrap();
+        while idle_engine.has_pending_input() {
+            idle_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            idle_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    settle(&mut idle_engine);
+    let expected = canonical_pixels(idle_engine.backend_mut());
+
+    let (mut urgent_in, mut urgent_engine, _) = make_engine();
+    urgent_engine.set_brush(brush).unwrap();
+    settle(&mut urgent_engine);
+    for &ev in &stroke1 {
+        urgent_in.push(ev).unwrap();
+        while urgent_engine.has_pending_input() {
+            urgent_engine.render_frame_at(ev.timestamp_ns).unwrap();
+            urgent_engine.backend_mut().wait_idle().unwrap();
+        }
+    }
+    assert!(urgent_engine.backend().stamp.merge_pending());
+    assert!(urgent_engine.backend().stamp.merging.as_ref().unwrap().pages.len() > 64);
+
+    urgent_engine.set_brush(brush2).unwrap();
+    let submissions_before = urgent_engine.backend().metrics().submissions;
+    urgent_in.push(s2_down).unwrap();
+    urgent_in.push(s2_move).unwrap();
+    urgent_engine.render_frame_at(310_000_000).unwrap();
+
+    assert!(!urgent_engine.backend().stamp.merge_pending());
+    assert!(!urgent_engine.backend().has_pending_submission());
+    assert!(urgent_engine.has_active_stroke());
+    assert!(!urgent_engine.has_pending_input());
+    assert_eq!(urgent_engine.backend().metrics().submissions - submissions_before, 1);
+
+    urgent_in.push(s2_up).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while urgent_engine.has_pending_input() {
+        assert!(Instant::now() < deadline);
+        urgent_engine.render_frame_at(320_000_000).unwrap();
+        urgent_engine.backend_mut().wait_idle().unwrap();
+    }
+    settle(&mut urgent_engine);
+    assert_eq!(urgent_engine.undo_len(), 2);
+    let actual = canonical_pixels(urgent_engine.backend_mut());
+    let diff = crate::test_support::max_error(&actual, &expected);
+    assert!(diff < 1e-4, "urgent handoff differed from settled reference by {diff}");
+}
+
+#[test]
+fn cancelling_active_stamp_stroke_while_previous_compresses_preserves_previous_pixels_and_undo() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [512u32, 512];
+    let make_engine = || {
+        let mut doc = paint_document(extent, "Paint");
+        let working = doc.scene().order()[0];
+        doc.working.occurrence = Some(working);
+        doc.working.target = doc.scene().source_target(working);
+        let (input, consumer) = input_queue(64);
+        let r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let view = crate::test_support::view(extent);
+        let mut engine = CanvasEngine::new(r, doc, consumer, view, ViewTransform::IDENTITY).unwrap();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                ..Default::default()
+            })
+            .unwrap();
+        (input, engine)
+    };
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while engine.backend().artwork_frame.is_none()
+            || engine.has_pending_document_edits()
+            || engine.backend().has_pending_submission()
+            || engine.backend().stamp.merge_pending()
+            || !engine.backend().display_published()
+            || engine.backend().next_frame() != layer_render::FrameDemand::Wait
+        {
+            assert!(Instant::now() < deadline);
+            engine.render_frame().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+        }
+    };
+    let pen = |seq: u64, ts: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+        device_id: 1,
+        sequence: seq,
+        timestamp_ns: ts,
+        view_revision: 0,
+        phase,
+        tool: ToolKind::Pen,
+        surface_position: Point { x, y },
+        pressure: if matches!(phase, PenPhase::Up | PenPhase::Cancel) { 0.0 } else { 1.0 },
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        flags: SampleFlags::PRIMARY,
+    };
+
+    let mut brush1 = default_brush(DefaultBrushPreset::Paintbrush);
+    brush1.diameter = 48.0;
+    brush1.stabilization.strength = 0.0;
+    brush1.taper.mode = layer_core::TaperMode::Off;
+    brush1.color_rgba_linear = [0.85, 0.12, 0.10, 1.0];
+
+    let mut brush2 = brush1.clone();
+    brush2.diameter = 64.0;
+    brush2.color_rgba_linear = [0.10, 0.20, 0.90, 1.0];
+
+    let s1 = [
+        pen(1, 10_000_000, PenPhase::Down, 80.0, 220.0),
+        pen(2, 20_000_000, PenPhase::Move, 260.0, 220.0),
+        pen(3, 30_000_000, PenPhase::Up, 400.0, 220.0),
+    ];
+
+    let (mut ref_in, mut ref_engine) = make_engine();
+    ref_engine.set_brush(brush1.clone()).unwrap();
+    settle(&mut ref_engine);
+    let empty_pixels = canonical_pixels(ref_engine.backend_mut());
+    for ev in s1 {
+        ref_in.push(ev).unwrap();
+    }
+    while ref_engine.has_pending_input() {
+        ref_engine.render_frame_at(30_000_000).unwrap();
+        ref_engine.backend_mut().wait_idle().unwrap();
+    }
+    settle(&mut ref_engine);
+    let expected = canonical_pixels(ref_engine.backend_mut());
+
+    let (mut input, mut engine) = make_engine();
+    engine.set_brush(brush1).unwrap();
+    settle(&mut engine);
+
+    let hold_backing = engine.backend().prioritize_raster_presentation();
+    let subs_before = engine.backend().metrics().submissions;
+    input.push(s1[0]).unwrap();
+    input.push(s1[1]).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while engine.has_pending_input() || engine.backend().metrics().submissions == subs_before {
+        assert!(Instant::now() < deadline);
+        engine.render_frame_at(20_000_000).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+    }
+    let subs_before_up = engine.backend().metrics().submissions;
+    input.push(s1[2]).unwrap();
+    while engine.has_pending_input()
+        || engine.backend().metrics().submissions == subs_before_up
+        || engine.backend().has_pending_submission()
+        || engine.backend().stamp.merge_pending()
+    {
+        assert!(Instant::now() < deadline);
+        engine.render_frame_at(30_000_000).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+    }
+    assert!(engine.has_pending_document_edits());
+    assert_eq!(engine.undo_len(), 0);
+
+    engine.set_brush(brush2).unwrap();
+    let subs_before_s2 = engine.backend().metrics().submissions;
+    input.push(pen(4, 40_000_000, PenPhase::Down, 240.0, 100.0)).unwrap();
+    input.push(pen(5, 50_000_000, PenPhase::Move, 240.0, 380.0)).unwrap();
+    while engine.has_pending_input() || engine.backend().metrics().submissions == subs_before_s2 {
+        assert!(Instant::now() < deadline);
+        engine.render_frame_at(50_000_000).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+    }
+    assert!(engine.has_active_stroke());
+    assert_eq!(engine.undo_len(), 0);
+    assert!(engine.has_pending_document_edits());
+    let with_s2 = canonical_pixels(engine.backend_mut());
+    assert!(
+        crate::test_support::max_error(&with_s2, &expected) > 0.1,
+        "stroke 2 must be visible on display before cancel"
+    );
+
+    input.push(pen(6, 60_000_000, PenPhase::Cancel, 240.0, 380.0)).unwrap();
+    engine.render_frame_at(60_000_000).unwrap();
+    engine.backend_mut().wait_idle().unwrap();
+    assert!(!engine.has_active_stroke());
+    assert_eq!(engine.undo_len(), 0);
+    assert!(engine.has_pending_document_edits());
+    let after_cancel_while_compressing = canonical_pixels(engine.backend_mut());
+    assert!(
+        crate::test_support::max_error(&after_cancel_while_compressing, &expected) < 1e-4,
+        "cancelling stroke 2 while stroke 1 compresses must immediately show stroke 1 pixels"
+    );
+
+    drop(hold_backing);
+    settle(&mut engine);
+    assert_eq!(engine.undo_len(), 1);
+    let after_settle = canonical_pixels(engine.backend_mut());
+    assert!(
+        crate::test_support::max_error(&after_settle, &expected) < 1e-4,
+        "settled stroke 1 pixels must match after cancelled stroke 2"
+    );
+    assert!(engine.undo().unwrap());
+    settle(&mut engine);
+    let after_undo = canonical_pixels(engine.backend_mut());
+    assert!(
+        crate::test_support::max_error(&after_undo, &empty_pixels) < 1e-4,
+        "undo after cancelled stroke 2 must restore empty canvas"
+    );
+}
+
+#[test]
 fn multi_tip_stamp_and_preview_match_and_use_each_tip_image() {
     let extent = [256, 128];
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
