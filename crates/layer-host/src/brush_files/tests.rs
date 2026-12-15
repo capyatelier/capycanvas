@@ -1109,29 +1109,26 @@ fn procreate_spacing_jitter_and_speed_only_widen_the_gap() {
 }
 
 #[test]
-fn procreate_tilt_opacity_above_full_still_fades_as_the_pencil_leans() {
-    let brush = procreate_brush(vec![("dynamicsTiltOpacity", 1.5), ("dynamicsTiltSize", 0.75)]);
-    let base = brush.base_preset().unwrap() as u32;
-    let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
-    let opacity = snap.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Opacity && m.sensor == layer_core::BrushSensor::TiltMagnitude)
-        .map(|m| [0.0, 0.5, 1.0].map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0));
-    assert_eq!(opacity, Some([1.0, 0.5, 0.0]));
-}
-
-#[test]
-fn procreate_tilt_opacity_fades_as_the_pencil_leans() {
-    let factors = |fields: Vec<(&'static str, f64)>, target: layer_core::BrushTarget| {
+fn procreate_tilt_leaves_an_upright_pen_alone_and_acts_only_past_procreates_lean() {
+    let tilted = |fields: Vec<(&'static str, f64)>| {
         let brush = procreate_brush(fields);
         let base = brush.base_preset().unwrap() as u32;
         let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
-        snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::TiltMagnitude)
-            .map(|m| [0.0, 0.5, 1.0].map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0))
+        let factor = |target: layer_core::BrushTarget| snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::TiltMagnitude)
+            .map(|m| [0.0, 0.6, 1.0].map(|lean| m.output_bias + m.output_scale * m.curve.sample(lean)));
+        (snap.diameter, factor(layer_core::BrushTarget::Diameter), factor(layer_core::BrushTarget::Opacity), factor(layer_core::BrushTarget::Aspect))
     };
-    let leaning = || vec![("dynamicsTiltOpacity", 1.0), ("dynamicsTiltSize", 0.75)];
-    assert_eq!(factors(leaning(), layer_core::BrushTarget::Opacity), Some([1.0, 0.5, 0.0]));
-    assert_eq!(factors(leaning(), layer_core::BrushTarget::Diameter), Some([0.25, 0.625, 1.0]));
-    assert_eq!(factors(vec![], layer_core::BrushTarget::Opacity), None);
-    assert_eq!(factors(vec![], layer_core::BrushTarget::Diameter), None);
+    let round = |values: [f32; 3]| values.map(|v| (v * 1000.0).round() / 1000.0);
+    let (upright_size, ..) = tilted(vec![("maxSize", 0.25)]);
+    let (size, grow, fade, flatten) = tilted(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("dynamicsTiltOpacity", 1.5), ("dynamicsTiltShapeRoundnessMinimum", 0.2)]);
+    let steepest_reach = 1.0 - ((1.0 - 2.0 / std::f32::consts::PI) - 0.19099) / 0.19099;
+    assert_eq!(round(grow.unwrap().map(|factor| factor * size)), round([upright_size, upright_size, upright_size + 256.0 * 0.8157 * steepest_reach]));
+    assert_eq!(round(fade.unwrap()), round([1.0, 1.0, 1.0 - steepest_reach.sqrt()]));
+    assert_eq!(round(flatten.unwrap()), round([1.0, 1.0, 1.0 - 0.8 * steepest_reach]));
+    let (_, grow, fade, _) = tilted(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("dynamicsTiltOpacity", 1.0), ("dynamicsTiltAngle", 1.0)]);
+    assert!(grow.unwrap()[1] > grow.unwrap()[0] && fade.unwrap()[1] < 1.0, "a tilt angle of 1 acts from upright");
+    let (_, grow, fade, flatten) = tilted(vec![]);
+    assert_eq!((grow, fade, flatten), (None, None, None));
 }
 
 #[test]

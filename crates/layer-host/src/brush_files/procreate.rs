@@ -38,6 +38,9 @@ const MAX_CURVE_POINTS: usize = 64;
 const MAX_BRUSH_NAME_LEN: usize = 120;
 const PIXELS_PER_SIZE: f32 = 256.0;
 const ROUND_TIP_SHARE: f32 = 0.8157;
+const TILT_LOWEST_ALTITUDE: f32 = 0.28648;
+const TILT_SPAN: [f32; 2] = [0.19099, 0.80901];
+const RESPONSE_STEPS: usize = 6;
 const BEHIND_NUMBER: i64 = 18;
 const OLD_DARKEN: i64 = 19;
 const DARKEN: i64 = 34;
@@ -45,6 +48,27 @@ const OLD_GRAIN_HEIGHT: i64 = 27;
 const OLD_GRAIN_LINEAR_HEIGHT: i64 = 28;
 const GRAIN_HEIGHT: i64 = 30;
 const GRAIN_LINEAR_HEIGHT: i64 = 31;
+
+fn procreate_tilt_reach(lean: f32, angle: f32) -> f32 {
+    let altitude = (1.0 - lean / FRAC_PI_2).clamp(0.0, 1.0);
+    let span = TILT_SPAN[0] + (TILT_SPAN[1] - TILT_SPAN[0]) * angle.clamp(0.0, 1.0);
+    (1.0 - (altitude.max(TILT_LOWEST_ALTITUDE) - TILT_SPAN[0]) / span).clamp(0.0, 1.0)
+}
+
+fn response_from(start: f32, shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
+    let start = start.clamp(0.0, 1.0);
+    let mut points: Vec<[f32; 2]> = std::iter::once(0.0)
+        .chain((0..=RESPONSE_STEPS).map(|step| start + (1.0 - start) * step as f32 / RESPONSE_STEPS as f32))
+        .map(|x| [x, shape(x)])
+        .collect();
+    points.dedup_by(|later, earlier| later[0] <= earlier[0]);
+    points
+}
+
+fn procreate_tilt_curve(angle: f32, shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
+    let first_altitude = 2.0 * TILT_SPAN[0] + (TILT_SPAN[1] - TILT_SPAN[0]) * angle.clamp(0.0, 1.0);
+    response_from((1.0 - first_altitude) * FRAC_PI_2, |lean| shape(procreate_tilt_reach(lean, angle)))
+}
 
 fn is_folder_brush_archive(name: &str) -> bool {
     let Some(dir) = name.strip_suffix("/Brush.archive") else {
@@ -1041,8 +1065,28 @@ fn import_brush_in<R: Read + Seek>(
         let spacing = settings.contains_key("spacing@speed").then_some(("spacing@speed", LINEAR_CURVE.as_slice()));
         curves.extend(input_curves(PenInput::Speed, Some(FALLING_CURVE.as_slice()), spacing));
     }
-    if settings.contains_key("opacity@tilt") {
-        curves.extend(input_curves(PenInput::Tilt, Some(LINEAR_CURVE.as_slice()), [("opacity@tilt", FALLING_CURVE.as_slice())]));
+    let tilt_angle = |key: &str| f.num(key).or_else(|| f.num("dynamicsTiltAngle")).unwrap_or(0.0) as f32;
+    if let Some(growth) = settings.get("size@tilt").copied() {
+        let base = settings.get("size").copied().unwrap_or(1.0);
+        let leaned = (base + growth * unit * procreate_tilt_reach(1.0, tilt_angle("sizeTiltAngle"))).min(base.max(unit));
+        if leaned > base {
+            settings.insert("size".into(), leaned);
+            settings.insert("size@tilt".into(), 1.0 - base / leaned);
+        } else {
+            settings.remove("size@tilt");
+        }
+    }
+    if settings.keys().any(|key| key.ends_with("@tilt")) {
+        let size_angle = tilt_angle("sizeTiltAngle");
+        let widest = procreate_tilt_reach(1.0, size_angle).max(f32::EPSILON);
+        let own = [
+            ("size@tilt", procreate_tilt_curve(size_angle, |reach| reach / widest)),
+            ("opacity@tilt", procreate_tilt_curve(tilt_angle("opacityTiltAngle"), |reach| 1.0 - reach.sqrt())),
+            ("roundness@tilt", procreate_tilt_curve(tilt_angle("shapeRoundnessTiltAngle"), |reach| 1.0 - reach)),
+        ];
+        let shared = procreate_tilt_curve(tilt_angle("dynamicsTiltAngle"), |reach| reach);
+        curves.extend(input_curves(PenInput::Tilt, Some(shared.as_slice()),
+            own.iter().filter(|(key, _)| settings.contains_key(*key)).map(|(key, points)| (*key, points.as_slice()))));
     }
 
     let taper_start = f
