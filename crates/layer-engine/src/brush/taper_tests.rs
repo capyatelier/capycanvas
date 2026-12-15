@@ -352,6 +352,16 @@ fn round_and_blunt_ends_follow_their_profiles_over_the_last_width() {
 }
 
 #[test]
+fn stamp_brushes_with_wet_or_burnt_edges_still_taper() {
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+    brush.rendering.wet_edge = 0.4;
+    brush.rendering.burnt_edge = 0.25;
+    brush.taper = taper(TaperMode::Proportional, [0.25, 0.25]);
+    assert!(super::can_taper(&brush));
+    assert!(!super::can_taper(&layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash)));
+}
+
+#[test]
 fn pointiness_keeps_todays_range_above_half_and_blunts_the_end_below() {
     let exponent = super::taper::exponent;
     assert_eq!([0.5, 0.75, 1.].map(exponent), [0.5, 0.75, 1.]);

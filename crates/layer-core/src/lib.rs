@@ -882,6 +882,8 @@ pub struct BrushPath {
     pub particle_bias: f32,
     #[serde(default)]
     pub fade_steps: u32,
+    #[serde(default)]
+    pub spacing_offset_px: f32,
 }
 
 impl Default for BrushPath {
@@ -895,6 +897,7 @@ impl Default for BrushPath {
             scatter_radial: false,
             particle_bias: 0.0,
             fade_steps: 0,
+            spacing_offset_px: 0.0,
         }
     }
 }
@@ -1638,6 +1641,7 @@ impl BrushSnapshot {
             self.path.jitter_across,
             self.path.falloff_distance,
             self.path.continuous_rate_hz,
+            self.path.spacing_offset_px,
             self.rendering.edge_width,
             self.wet_mix.stretch,
             self.blender.rate,
@@ -1688,6 +1692,7 @@ impl BrushSnapshot {
             || !self.path.particle_bias.is_finite()
             || !(-1.0..=1.0).contains(&self.path.particle_bias)
             || self.path.fade_steps > 100_000
+            || self.path.spacing_offset_px > 16.0
             || self.path.jitter_along > MAX_BRUSH_SCATTER_DIAMETERS
             || self.path.jitter_across > MAX_BRUSH_SCATTER_DIAMETERS
             || self.path.continuous_rate_hz > 1_000.0
@@ -4133,6 +4138,7 @@ mod tests {
         assert!(!legacy_path.scatter_radial);
         assert_eq!(legacy_path.particle_bias, 0.0);
         assert_eq!(legacy_path.fade_steps, 0);
+        assert_eq!(legacy_path.spacing_offset_px, 0.0);
         let legacy_shape: BrushShape = serde_json::from_str(
             r#"{"count":1,"count_jitter":0.0,"size_jitter":0.0,"rotation_jitter":0.0,"follow_direction":0.0,"follow_tilt":0.0,"follow_twist":0.0,"flip_x_probability":0.0,"flip_y_probability":0.0}"#,
         )
@@ -4165,8 +4171,14 @@ mod tests {
             tilt_size_compression: true,
         });
         stamp.path.fade_steps = 40;
+        stamp.path.spacing_offset_px = 0.5;
         stamp.shape.initial_direction = true;
         stamp.validate().unwrap();
+        let mut invalid_offset = stamp.clone();
+        invalid_offset.path.spacing_offset_px = -0.1;
+        assert!(invalid_offset.validate().is_err());
+        invalid_offset.path.spacing_offset_px = 16.5;
+        assert!(invalid_offset.validate().is_err());
         let roundtrip: BrushSnapshot =
             serde_json::from_slice(&serde_json::to_vec(&stamp).unwrap()).unwrap();
         assert_eq!(roundtrip, stamp);

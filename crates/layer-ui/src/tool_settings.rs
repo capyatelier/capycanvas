@@ -1259,8 +1259,54 @@ pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
         .map(|d| localizer.text(d.label))
 }
 
+pub(crate) fn is_stored_setting(id: &str) -> bool {
+    matches!(id, "pressure_smoothing" | "spacing_offset_px" | "burnt_edge" | "wet_edge")
+}
+
+pub(crate) fn supports_stored(brush: &BrushSnapshot, id: &str) -> bool {
+    match id {
+        "pressure_smoothing" => true,
+        "spacing_offset_px" | "burnt_edge" | "wet_edge" => brush.is_stamp(),
+        _ => false,
+    }
+}
+
+pub(crate) fn apply_stored(
+    brush: &BrushSnapshot,
+    id: &str,
+    value: f32,
+) -> Result<BrushSnapshot, crate::WorkspaceValidationError> {
+    if !value.is_finite() {
+        return Err("Invalid brush setting value".into());
+    }
+    let mut next = brush.clone();
+    match id {
+        "pressure_smoothing" if (0.0..=1.0).contains(&value) => {
+            next.stabilization.pressure_smoothing = value;
+        }
+        "spacing_offset_px" if brush.is_stamp() && (0.0..=16.0).contains(&value) => {
+            next.path.spacing_offset_px = value;
+        }
+        "burnt_edge" if brush.is_stamp() && (0.0..=1.0).contains(&value) => {
+            next.rendering.burnt_edge = value;
+        }
+        "wet_edge" if brush.is_stamp() && (0.0..=1.0).contains(&value) => {
+            next.rendering.wet_edge = value;
+        }
+        _ => return Err("Invalid brush setting value".into()),
+    }
+    validate_settled(&next)?;
+    Ok(next)
+}
+
 pub(crate) fn readable(id: &str) -> bool {
-    defined(id) || dynamic(id).is_some() || choice(id).is_some() || id == TAPER || id == COLOR_MIXING || crate::brush_previews::PREVIEW_SETTINGS.contains(&id)
+    defined(id)
+        || dynamic(id).is_some()
+        || choice(id).is_some()
+        || id == TAPER
+        || id == COLOR_MIXING
+        || is_stored_setting(id)
+        || crate::brush_previews::PREVIEW_SETTINGS.contains(&id)
 }
 
 pub(crate) fn ring_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
@@ -2233,5 +2279,60 @@ mod tests {
                 .iter()
                 .all(|c| c.id != "bristle_scale")
         );
+    }
+
+    #[test]
+    fn stored_settings_configure_stamp_brushes_without_exposing_ui_controls() {
+        let english = Localizer::shared(UiLanguage::English);
+        let stamp_id = DefaultBrushPreset::Paintbrush as u32;
+        let stamp = default_brush(DefaultBrushPreset::Paintbrush);
+        let shown: Vec<_> = controls(stamp_id, &stamp, &english).into_iter().map(|c| c.id).collect();
+        let all_applicable: Vec<_> = applicable(stamp_id, &stamp, &english).into_iter().map(|c| c.id).collect();
+        let keys = [
+            "pressure_smoothing",
+            "spacing_offset_px",
+            "wet_edge",
+            "burnt_edge",
+        ];
+        for key in keys {
+            assert!(readable(key), "{key} must be readable");
+            assert!(!shown.contains(&key), "{key} must stay out of UI controls");
+            assert!(!all_applicable.contains(&key), "{key} must stay out of applicable controls");
+            assert!(edit(&stamp, key, 0.5, &english).is_err(), "{key} is not editable via UI controls");
+        }
+        let settings: std::collections::BTreeMap<String, f32> = [
+            ("pressure_smoothing", 0.25),
+            ("spacing_offset_px", 0.5),
+            ("wet_edge", 0.6),
+            ("burnt_edge", 0.35),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect();
+        let configured = crate::ToolMemory::configured_for_export(
+            stamp_id,
+            &settings,
+            &Default::default(),
+            &Default::default(),
+            Default::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(configured.stabilization.pressure_smoothing, 0.25);
+        assert_eq!(configured.path.spacing_offset_px, 0.5);
+        assert_eq!(configured.rendering.wet_edge, 0.6);
+        assert_eq!(configured.rendering.burnt_edge, 0.35);
+
+        let out_of_range: std::collections::BTreeMap<String, f32> =
+            [("spacing_offset_px".to_owned(), 20.0)].into_iter().collect();
+        assert!(crate::ToolMemory::configured_for_export(
+            stamp_id,
+            &out_of_range,
+            &Default::default(),
+            &Default::default(),
+            Default::default(),
+            None,
+        )
+        .is_err());
     }
 }

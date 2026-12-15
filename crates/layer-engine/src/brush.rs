@@ -139,6 +139,7 @@ pub struct DabGenerator {
     rest_history: Arc<VecDeque<StrokePoint>>,
     distance_until_next: f32,
     filtered_speed: f32,
+    speed_known: bool,
     rng: u32,
     stroke_seed: u32,
     dab_index: u32,
@@ -237,6 +238,7 @@ impl Default for DabGenerator {
             rest_history: Arc::default(),
             distance_until_next: 0.0,
             filtered_speed: 0.0,
+            speed_known: false,
             rng: 1,
             stroke_seed: 1,
             dab_index: 0,
@@ -852,7 +854,11 @@ impl DabGenerator {
                 self.tap_peak = Some(current);
             }
             self.last = Some(current);
-            if brush.is_stamp() && (brush.shape.follow_direction != 0.0 || second_path(brush).is_some_and(|second| second.follow != 0.0)) {
+            if brush.is_stamp()
+                && (brush.shape.follow_direction != 0.0
+                    || second_path(brush).is_some_and(|second| second.follow != 0.0)
+                    || brush.mappings.iter().any(|m| m.sensor == BrushSensor::Speed))
+            {
                 self.held_imprint = Some(current);
                 return damage;
             }
@@ -860,7 +866,7 @@ impl DabGenerator {
             let evaluated = self.evaluate(current, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
             if !is_swept_contact(brush) {
-                self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
+                self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
             }
             return damage;
         };
@@ -895,7 +901,7 @@ impl DabGenerator {
             } else if watercolor_due {
                 let evaluated = self.evaluate(current, brush);
                 self.emit_contacts(evaluated, brush, output, &mut damage);
-                self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
+                self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
             }
             self.last = Some(current);
             return damage;
@@ -910,6 +916,7 @@ impl DabGenerator {
         if last.stroke_distance == 0.0 && brush.is_stamp() {
             last.direction_turns = current.direction_turns;
             last.direction_unwrapped = current.direction_unwrapped;
+            last.speed = current.speed;
         }
         self.release_imprint(Some(last), brush, output, &mut damage);
         if let Some(second) = second_path(brush) {
@@ -929,13 +936,13 @@ impl DabGenerator {
             let sample = interpolate(last, current, traveled / distance);
             let evaluated = self.evaluate(sample, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
-            traveled += spacing_for(evaluated.dab, evaluated.spacing);
+            traveled += spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
             emitted += 1;
         }
         if emitted == 0 && watercolor_due {
             let evaluated = self.evaluate(current, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
-            self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
+            self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
         } else {
             self.distance_until_next = (traveled - distance).max(0.0);
         }
@@ -1103,12 +1110,13 @@ impl DabGenerator {
             let pose = moving.map_or(held, |moving| DynamicPoint {
                 direction_turns: moving.direction_turns,
                 direction_unwrapped: moving.direction_unwrapped,
+                speed: moving.speed,
                 ..held
             });
             self.open_second(pose, brush);
             let evaluated = self.evaluate(pose, brush);
             self.emit_contacts(evaluated, brush, output, damage);
-            self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
+            self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
         }
     }
 
@@ -1228,9 +1236,13 @@ impl DabGenerator {
         let seconds = micros as f32 / 1_000_000.0;
         if seconds > 0.0 {
             let instantaneous = distance / seconds;
-            let retained = (-seconds / SPEED_FILTER_SECONDS).exp();
-            self.filtered_speed =
-                retained.mul_add(self.filtered_speed, (1.0 - retained) * instantaneous);
+            self.filtered_speed = if self.speed_known {
+                let retained = (-seconds / SPEED_FILTER_SECONDS).exp();
+                retained.mul_add(self.filtered_speed, (1.0 - retained) * instantaneous)
+            } else {
+                self.speed_known = true;
+                instantaneous
+            };
         }
         let (direction_turns, direction_unwrapped) = if distance > f32::EPSILON {
             let turns = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
@@ -2268,8 +2280,8 @@ fn mix_angle_unwrapped(a: f32, b: f32, t: f32, period: f32) -> f32 {
     a + delta * t
 }
 
-fn spacing_for(dab: Dab, spacing: f32) -> f32 {
-    (dab.radii[0] * 2.0 * spacing.max(0.005)).max(MIN_DAB_DISTANCE)
+fn spacing_for(dab: Dab, spacing: f32, offset_px: f32) -> f32 {
+    (dab.radii[0] * 2.0 * spacing.max(0.005) + offset_px.max(0.0)).max(MIN_DAB_DISTANCE)
 }
 
 fn include_dab(damage: &mut Rect, dab: Dab) {
@@ -4128,5 +4140,88 @@ mod tests {
             slow.append(crate::test_support::point(100.0 + i as f32 * 0.2, 100.0, 0.8, i * 4_166), &brush, &mut slow_dabs);
         }
         assert_eq!(slow_dabs.len(), 5, "sub-spacing slow movement must emit at the 240 Hz interval");
+    }
+
+    #[test]
+    fn spacing_offset_px_adds_pixel_step_offset_without_affecting_zero_offset() {
+        let mut base = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        base.diameter = 10.0;
+        base.spacing = 0.01;
+        base.stabilization.strength = 0.0;
+        base.mappings = Arc::from([]);
+
+        let mut offset = base.clone();
+        offset.path.spacing_offset_px = 0.5;
+
+        let points = Arc::from([
+            crate::test_support::point(0.0, 0.0, 1.0, 0),
+            crate::test_support::point(60.0, 0.0, 1.0, 20_000),
+        ]);
+        let run = |brush: BrushSnapshot| {
+            let stroke = layer_core::Stroke::new(
+                StrokeId(1),
+                layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::INVALID),
+                layer_core::StrokeTool::Brush,
+                brush,
+                Arc::clone(&points),
+            )
+            .unwrap();
+            let mut dabs = Vec::new();
+            DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+            dabs
+        };
+        let base_dabs = run(base);
+        let offset_dabs = run(offset);
+        assert!(base_dabs.len() > 200, "tight spacing emits dense dabs: {}", base_dabs.len());
+        assert!((offset_dabs.len() as isize - 101).abs() <= 2, "0.5 px offset steps ~0.6 px: {}", offset_dabs.len());
+    }
+
+    #[test]
+    fn speed_mapped_stamp_uses_first_segment_speed_and_still_emits_taps() {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        brush.diameter = 40.0;
+        brush.spacing = 0.2;
+        brush.stabilization.strength = 0.0;
+        brush.mappings = Arc::from([layer_core::BrushMapping {
+            sensor: BrushSensor::Speed,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 6000.0,
+            output_scale: -0.75,
+            output_bias: 1.0,
+            curve: layer_core::BrushCurve::LINEAR,
+        }]);
+
+        let fast_points: Arc<[StrokePoint]> = Arc::from([
+            crate::test_support::point(0.0, 0.0, 1.0, 0),
+            crate::test_support::point(25.0, 0.0, 1.0, 4_167),
+            crate::test_support::point(50.0, 0.0, 1.0, 8_333),
+        ]);
+        let fast = layer_core::Stroke::new(
+            StrokeId(2),
+            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::INVALID),
+            layer_core::StrokeTool::Brush,
+            brush.clone(),
+            fast_points,
+        )
+        .unwrap();
+        let mut dabs = Vec::new();
+        DabGenerator::generate(&fast, RgbSpace::Srgb, &mut dabs);
+        assert!(dabs.len() >= 2);
+        assert!((dabs[0].radii[0] * 2.0 - 10.0).abs() < 1.0, "first dab should not bulb at speed 0: {}", dabs[0].radii[0] * 2.0);
+
+        let tap = layer_core::Stroke::new(
+            StrokeId(3),
+            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::INVALID),
+            layer_core::StrokeTool::Brush,
+            brush,
+            Arc::from([crate::test_support::point(10.0, 10.0, 1.0, 0)]),
+        )
+        .unwrap();
+        let mut tap_dabs = Vec::new();
+        DabGenerator::generate(&tap, RgbSpace::Srgb, &mut tap_dabs);
+        assert_eq!(tap_dabs.len(), 1);
+        assert!((tap_dabs[0].radii[0] * 2.0 - 40.0).abs() < 0.5);
     }
 }

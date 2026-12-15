@@ -1035,7 +1035,7 @@ impl ToolMemory {
     }
     fn prune_for_type(&mut self, id: u32, target: &BrushSnapshot) {
         if let Some(values) = self.overrides.get_mut(&id) {
-            values.retain(|key, _| crate::tool_settings::supports(target, key));
+            values.retain(|key, _| crate::tool_settings::supports(target, key) || crate::tool_settings::supports_stored(target, key));
             if values.is_empty() {
                 self.overrides.remove(&id);
             }
@@ -1393,6 +1393,13 @@ impl ToolMemory {
         for (setting, &value) in ordered_settings(values) {
             if !crate::tool_settings::readable_second_tip_value(setting, f64::from(value)) {
                 unreadable.push(setting.clone());
+                continue;
+            }
+            if crate::tool_settings::supports_stored(&current, setting) {
+                match crate::tool_settings::apply_stored(&current, setting, value) {
+                    Ok(next) => current = next,
+                    Err(_) => unreadable.push(setting.clone()),
+                }
                 continue;
             }
             let apply = if rebased {
@@ -1918,6 +1925,10 @@ impl ToolMemory {
         let mut brush = ordered_settings(values).try_fold(brush, |brush, (setting, &value)| {
             if !crate::tool_settings::readable_second_tip_value(setting, f64::from(value)) {
                 return Err(format!("Invalid second tip setting {setting}"));
+            }
+            if crate::tool_settings::supports_stored(&brush, setting) {
+                return crate::tool_settings::apply_stored(&brush, setting, value)
+                    .map_err(crate::WorkspaceValidationError::diagnostic);
             }
             let apply = if rebased {
                 crate::tool_settings::supports(&brush, setting)
