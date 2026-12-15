@@ -452,6 +452,21 @@ struct LeavingTile {
     original_saved: Option<(GalleryRef, u64)>,
 }
 
+enum HeldRead {
+    Open { target: GalleryRef, open_report: bool },
+    Duplicate { targets: Vec<GalleryRef>, dest_folder: FolderId },
+    Share(Vec<GalleryRef>),
+}
+
+impl HeldRead {
+    fn targets(&self) -> &[GalleryRef] {
+        match self {
+            Self::Open { target, .. } => std::slice::from_ref(target),
+            Self::Duplicate { targets, .. } | Self::Share(targets) => targets,
+        }
+    }
+}
+
 struct InFlightWrite {
     identity: DocumentIdentity,
     target: Option<GalleryRef>,
@@ -625,7 +640,7 @@ pub(super) struct OwnerGallery {
     in_flight_writes: HashMap<u64, InFlightWrite>,
     next_write_id: u64,
     opening: Option<GalleryRef>,
-    open_after_write: Option<(GalleryRef, bool)>,
+    held_reads: Vec<HeldRead>,
     wanted_thumbs: HashMap<u64, u64>,
     pending_thumbs: VecDeque<GalleryThumb>,
     in_flight_thumbs: HashSet<(u64, u64, u32)>,
@@ -697,7 +712,7 @@ impl OwnerGallery {
             in_flight_writes: HashMap::new(),
             next_write_id: 1,
             opening: None,
-            open_after_write: None,
+            held_reads: Vec::new(),
             wanted_thumbs: HashMap::new(),
             pending_thumbs: VecDeque::new(),
             in_flight_thumbs: HashSet::new(),
@@ -789,20 +804,30 @@ impl OwnerGallery {
         self.in_flight_writes.values().any(|write| write.target.as_ref() == Some(target))
     }
 
+    fn writes_to_any(&self, targets: &[GalleryRef]) -> bool {
+        targets.iter().any(|target| self.writes_to(target))
+    }
+
+    fn hold_read(&mut self, read: HeldRead) {
+        if let HeldRead::Open { target, .. } = &read {
+            self.opening = Some(target.clone());
+            self.held_reads.retain(|held| !matches!(held, HeldRead::Open { .. }));
+        }
+        self.held_reads.push(read);
+    }
+
     fn open_lane_after_writes(&mut self, target: &GalleryRef, open_report: bool) -> Option<JobLane> {
         if self.writes_to(target) {
-            self.opening = Some(target.clone());
-            self.open_after_write = Some((target.clone(), open_report));
+            self.hold_read(HeldRead::Open { target: target.clone(), open_report });
             return None;
         }
         self.open_lane.clone().or_else(|| self.lane.clone())
     }
 
-    fn take_open_after_write(&mut self) -> Option<(GalleryRef, bool)> {
-        if self.open_after_write.as_ref().is_some_and(|(target, _)| self.writes_to(target)) {
-            return None;
-        }
-        self.open_after_write.take()
+    fn take_written_reads(&mut self) -> Vec<HeldRead> {
+        let (ready, held) = std::mem::take(&mut self.held_reads).into_iter().partition(|read| !self.writes_to_any(read.targets()));
+        self.held_reads = held;
+        ready
     }
 
     fn active_write_for_document(&self, identity: DocumentIdentity) -> Option<u64> {
@@ -3890,6 +3915,13 @@ impl OwnerRuntime {
 
     fn duplicate_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
         let dest_folder = self.gallery.state.save_folder_id();
+        self.duplicate_gallery_into(targets, dest_folder);
+    }
+
+    fn duplicate_gallery_into(&mut self, targets: Vec<GalleryRef>, dest_folder: FolderId) {
+        if self.gallery.writes_to_any(&targets) {
+            return self.gallery.hold_read(HeldRead::Duplicate { targets, dest_folder });
+        }
         self.run_gallery_mutation(
             Vec::new(),
             None,
@@ -3985,6 +4017,9 @@ impl OwnerRuntime {
     fn share_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
         if targets.is_empty() {
             return;
+        }
+        if self.gallery.writes_to_any(&targets) {
+            return self.gallery.hold_read(HeldRead::Share(targets));
         }
         let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
             return;
@@ -4670,8 +4705,12 @@ impl OwnerRuntime {
                         self.start_gallery_save_tab(tab_id, trigger);
                     }
                 }
-                if let Some((target, open_report)) = self.gallery.take_open_after_write() {
-                    self.open_gallery_drawing_with_report(target, open_report);
+                for read in self.gallery.take_written_reads() {
+                    match read {
+                        HeldRead::Open { target, open_report } => self.open_gallery_drawing_with_report(target, open_report),
+                        HeldRead::Duplicate { targets, dest_folder } => self.duplicate_gallery_into(targets, dest_folder),
+                        HeldRead::Share(targets) => self.share_gallery_targets(targets),
+                    }
                 }
                 self.publish_gallery_snapshot();
                 self.drain_queued_requests();
@@ -9581,7 +9620,10 @@ mod tests {
 
     type OwnerStart = fn([u32; 2], layer_host::StorageRoots, Arc<dyn GalleryBackend>) -> OwnerFixture;
 
-    fn controlled_gallery_owner(name: &str, start: OwnerStart) -> (PathBuf, Arc<ControlledGalleryBackend>, OwnerFixture) {
+    fn controlled_gallery_owner(
+        name: &str,
+        start: impl FnOnce([u32; 2], layer_host::StorageRoots, Arc<dyn GalleryBackend>) -> OwnerFixture,
+    ) -> (PathBuf, Arc<ControlledGalleryBackend>, OwnerFixture) {
         let (dir, roots) = temp_roots(name);
         let _ = layer_core::temp_files::set_directory(roots.temp.clone());
         let primary = dir.join("documents");
@@ -9674,6 +9716,74 @@ mod tests {
         let moved = capy_files_named(&dir, "Alpha");
         assert_eq!(moved.len(), 1, "{moved:?}");
         assert_eq!(capy_layer_count(&moved[0]), 3, "the move carries the saved layer");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn leave_while_saving(owner: &mut OwnerFixture, backend: &ControlledGalleryBackend) -> (GalleryRef, GalleryRef) {
+        let layers = |owner: &OwnerFixture| owner.session().engine().document().artwork.paint.iter().count();
+        let beta = create_saved_drawing(owner, "Beta");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(owner, |owner| owner.runtime().gallery.tab_for_ref(&beta).is_none()));
+        let alpha = create_saved_drawing(owner, "Alpha");
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(owner, |owner| layers(owner) == 3));
+        owner.report_launch_presented();
+        owner.settle(64);
+        backend.set_hold_writes(true);
+        let started = backend.writes_started();
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(owner, |_| backend.writes_started() == started + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(owner, |owner| layers(owner) == 4));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Gallery));
+        (alpha, beta)
+    }
+
+    #[test]
+    fn a_browser_duplicate_of_a_drawing_left_while_saving_copies_its_last_edit() {
+        let (dir, backend, mut owner) = controlled_gallery_owner("browser-duplicate-left-while-saving", OwnerFixture::with_gallery_on_browser_lanes);
+        let (alpha, beta) = leave_while_saving(&mut owner, &backend);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Duplicate { targets: vec![alpha] } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Duplicate { targets: vec![beta] } });
+        for _ in 0..20 {
+            owner.turn();
+        }
+        assert_eq!(owner.runtime().gallery.mutations_in_flight, 1, "only the duplicate of the drawing being saved waits for its saves");
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |owner| {
+            let gallery = &owner.runtime().gallery;
+            gallery.in_flight_writes.is_empty() && gallery.mutations_in_flight == 0
+        }));
+        let copies = |stem: &str| capy_files_named(&dir.join("documents"), stem).into_iter()
+            .filter(|path| !path.ends_with(format!("{stem}.capy"))).collect::<Vec<_>>();
+        assert_eq!(copies("Beta").len(), 1);
+        let alpha_copies = copies("Alpha");
+        assert_eq!(alpha_copies.len(), 1, "{alpha_copies:?}");
+        assert_eq!(capy_layer_count(&alpha_copies[0]), 4, "the copy carries the layer added while the earlier save ran");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_export_of_a_drawing_left_while_saving_copies_its_last_edit() {
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.set_capabilities(ctk_runtime::services::ServiceCapabilities { save_picker_empties_file: true, ..Default::default() });
+        let platform = Arc::new(chooser.clone());
+        let (dir, backend, mut owner) = controlled_gallery_owner("export-left-while-saving", |size, roots, gallery| {
+            OwnerFixture::with_gallery_and_platform(size, roots, gallery, platform)
+        });
+        let (alpha, _) = leave_while_saving(&mut owner, &backend);
+        let copy = dir.join("Copy.capy");
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(&copy)]));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Share { targets: vec![alpha] } });
+        for _ in 0..20 {
+            owner.turn();
+        }
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |_| copy.exists()));
+        assert_eq!(capy_layer_count(&copy), 4, "the exported copy carries the layer added while the earlier save ran");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
