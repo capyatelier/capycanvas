@@ -352,8 +352,6 @@ impl ModelMsg for OwnerMsg {
 
 enum OwnerSignal {
     Local(Box<dyn FnOnce() + Send>),
-    Committed(u64, ctk_runtime::state::CanvasEpoch),
-    Offered(u64),
 }
 
 struct OwnerSignals {
@@ -377,8 +375,6 @@ impl OwnerSignals {
     fn take(&self) -> Vec<OwnerMsg> {
         let mut msgs: Vec<_> = std::mem::take(&mut *self.queued.lock().unwrap()).into_iter().map(|signal| match signal {
             OwnerSignal::Local(work) => OwnerMsg::LocalWork(work),
-            OwnerSignal::Committed(owner, epoch) => OwnerMsg::CanvasCommitted { owner, epoch },
-            OwnerSignal::Offered(owner) => OwnerMsg::CanvasFrameOffered { owner },
         }).collect();
         if self.workspace.load(Ordering::Acquire) {
             msgs.push(OwnerMsg::WorkspaceTick);
@@ -403,16 +399,6 @@ impl WakeHost for OwnerWakeHost {
 
     fn brush_stamp(&self, _owner: u64) {
         self.signals.waker.wake();
-    }
-
-    fn request_parent_commit(&self) {
-        self.geometry_gate.request_parent_commit();
-    }
-
-    fn publish_canvas_epoch(&self, owner: u64, geometry: u64, chrome: u64, extent: [u32; 2], publish: &mut dyn FnMut() -> Result<bool, String>) -> Result<bool, String> {
-        let published = self.geometry_gate.publish_canvas_epoch(owner, ctk_runtime::state::CanvasEpoch { geometry, chrome }, extent, publish)?;
-        if published { self.geometry_gate.canvas_ready(); }
-        Ok(published)
     }
 
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) {
@@ -481,15 +467,9 @@ pub fn start_owner_loop(
     comp_tx: CompSender,
 ) -> Result<Box<dyn ShellJoin>, String> {
     let signals = Arc::new(OwnerSignals { waker: slot.waker.clone(), queued: Mutex::default(), workspace: AtomicBool::new(false) });
-    let end_gate = shared.canvas_geometry.clone();
-    let committed = signals.clone();
-    shared.canvas_geometry.set_commit_sink(Arc::new(move |owner, epoch| committed.push(OwnerSignal::Committed(owner, epoch))));
-    let offered = signals.clone();
-    shared.canvas_geometry.set_offer_sink(Arc::new(move |owner| offered.push(OwnerSignal::Offered(owner))));
     let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost { signals: signals.clone(), geometry_gate: Arc::clone(&shared.canvas_geometry) });
     let inbox_waker = slot.waker.clone();
     slot.start(Box::new(move || {
-        let exit = OwnerExit { gate: end_gate };
         let inbox = Inbox::new(rx, inbox_waker);
         match OwnerRuntime::start(init, shared, owner, wake, signals, ui_tx, comp_tx) {
             Ok(rt) => Some(Box::new(ModelLoop::new(OwnerLoopState {
@@ -501,7 +481,6 @@ pub fn start_owner_loop(
                 last_workspace_tick: web_time::Instant::now(),
                 next_stats_sample_ns: 0,
                 closing_until: None,
-                _exit: exit,
             }, inbox)) as Box<dyn LoopBody>),
             Err(err) => {
                 ctk_runtime::platform::report_error(format_args!("capy-owner error: {err}"));
@@ -514,10 +493,6 @@ pub fn start_owner_loop(
 fn background_change(backgrounded: bool, state: Lifecycle) -> Option<bool> {
     let background = !state.presents();
     (background != backgrounded).then_some(background)
-}
-
-struct OwnerExit {
-    gate: Arc<ctk_runtime::state::CanvasGeometryGate>,
 }
 
 fn system_settings_actions(settings: &ctk_runtime::services::SystemSettings) -> [UiAction; 3] {
@@ -547,13 +522,6 @@ fn saved_launch_settings(services: &dyn HostServices, platform: &dyn ctk_runtime
     let languages = platform.system_settings().current().languages.clone();
     let preferred: Vec<&str> = languages.iter().map(String::as_str).collect();
     (saved.clone(), layer_ui::launch_localization(saved.as_deref().unwrap_or_default(), &preferred))
-}
-
-impl Drop for OwnerExit {
-    fn drop(&mut self) {
-        self.gate.register_owner(0);
-        self.gate.canvas_ready();
-    }
 }
 
 const THUMBNAILS_IN_FLIGHT: usize = 8;
@@ -1264,10 +1232,7 @@ fn configure_incoming_session(
 
 fn retire_session_for_switch(
     session: &mut UiSession<RenderWorker>,
-    geometry: &ctk_runtime::state::CanvasGeometryGate,
 ) -> (Option<CanvasTransition>, StartGate) {
-    geometry.register_owner(0);
-    geometry.canvas_ready();
     let transition = session
         .engine()
         .backend()
@@ -1974,18 +1939,6 @@ impl OwnerRuntime {
         }
     }
 
-    fn sync_chrome_status(&mut self) {
-        use layer_canvas_host::glass::ChromeState;
-        let status = self.session.renderer_mut().chrome_status();
-        let owner = status.owner();
-        let state = status.state();
-        let visible = matches!(state, ChromeState::Visible(_, _)) && status.accepting();
-        let active = visible && !self.session.rendering_suspended() && self.session.state().host_error.is_none();
-        if !self.shared.composed_chrome.composes() && self.shared.canvas_geometry.set_active(owner, active) {
-            self.shared.canvas_geometry.canvas_ready();
-        }
-    }
-
     fn request_thumbnails(&mut self, reqs: Vec<(u64, u64, bool)>) {
         self.thumbnails.enqueue(reqs);
         let now_ns = self.now_ns();
@@ -2045,7 +1998,6 @@ impl OwnerRuntime {
     fn close_drawing_tab(&mut self, target_id: &str) -> Result<(), String> {
         let close_open = self.close_state == WindowCloseState::Open;
         let geom = self.geometry();
-        let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
             loop_host: &self.loop_host,
             services: &self.services,
@@ -2070,7 +2022,7 @@ impl OwnerRuntime {
                     session,
                     tid,
                     |active, color| {
-                        let retired = retire_session_for_switch(active, &geometry);
+                        let retired = retire_session_for_switch(active);
                         env.spawn(color, retired)
                     },
                     |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -2702,7 +2654,7 @@ impl OwnerRuntime {
     }
 
     fn apply_canvas_chrome(&mut self) {
-        let request = self.chrome.for_canvas();
+        let request = self.chrome.latest();
         let pixels = request.pixels.as_ref();
         let surround = pixels.map_or(self.session.state().palette.surround_linear, |pixels| pixels.surround);
         let backdrop_full_cache = pixels.is_some_and(|pixels| pixels.full_cache);
@@ -2718,17 +2670,6 @@ impl OwnerRuntime {
         }
         renderer.backdrop_full_cache = backdrop_full_cache;
         renderer.chrome = request.revision;
-    }
-
-    fn offered_geometry_drawn(&mut self) -> bool {
-        let offered = self.shared.canvas_geometry.requested().geometry;
-        self.session.renderer_mut().geometry.is_some_and(|geometry| geometry.epoch == offered)
-    }
-
-    fn pair_offered_chrome(&mut self) {
-        self.apply_canvas_chrome();
-        let renderer = self.session.renderer_mut();
-        if renderer.present_chrome().is_ok() { renderer.wake_canvas_pair(); }
     }
 
     fn stop_canvas(&mut self, error: String) -> Result<(), String> {
@@ -2840,7 +2781,6 @@ impl OwnerRuntime {
         if (changed.regions & layer_ui::regions::HOST) != 0 {
             self.tick_workspaces();
         }
-        self.sync_chrome_status();
         self.poll_brush_swatches();
         self.poll_layer_thumbnails();
         let now_ns = self.now_ns();
@@ -2947,7 +2887,7 @@ impl OwnerRuntime {
     }
 
     fn retire_for_switch(&mut self) -> (Option<CanvasTransition>, StartGate) {
-        retire_session_for_switch(&mut self.session, &self.shared.canvas_geometry)
+        retire_session_for_switch(&mut self.session)
     }
 
     fn spawn_worker_for_color(
@@ -2989,7 +2929,6 @@ impl OwnerRuntime {
 
     fn finish_active_session_swap(&mut self) -> Result<(), String> {
         self.live_edit_dabs.reset_session();
-        self.shared.canvas_geometry.register_owner(self.session.renderer_mut().chrome_status().owner());
         self.brush_preview.invalidate();
         self.brush_pad.invalidate();
         self.brush_textures.reset_renderer();
@@ -3088,7 +3027,6 @@ impl OwnerRuntime {
     fn select_drawing_tab_inner(&mut self, target_id: &str, flush_outgoing: bool) -> Result<(), String> {
         let outgoing = self.drawing_tabs.selected();
         let geom = self.geometry();
-        let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
             loop_host: &self.loop_host,
             services: &self.services,
@@ -3107,7 +3045,7 @@ impl OwnerRuntime {
             &mut self.session,
             target_id,
             |active, color| {
-                let retired = retire_session_for_switch(active, &geometry);
+                let retired = retire_session_for_switch(active);
                 env.spawn(color, retired)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -3134,7 +3072,6 @@ impl OwnerRuntime {
             false
         };
         let geom = self.geometry();
-        let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
             loop_host: &self.loop_host,
             services: &self.services,
@@ -3152,7 +3089,7 @@ impl OwnerRuntime {
         let closed = self.drawing_tabs.close_active_tab(
             &mut self.session,
             |active, color| {
-                let retired = retire_session_for_switch(active, &geometry);
+                let retired = retire_session_for_switch(active);
                 env.spawn(color, retired)
             },
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
@@ -3352,7 +3289,6 @@ impl OwnerRuntime {
     fn reply_query(&mut self, reply: mpsc::Sender<OwnerQuery>) {
         self.flush_batch_snapshot();
         let _ = self.session.renderer_mut().ready();
-        self.sync_chrome_status();
         let _ = reply.send(self.query());
     }
 
@@ -3499,7 +3435,6 @@ impl OwnerRuntime {
             session.defer_publication(started);
         }
         let initial_corner_radius = shared.shell.layout.load().outer_corner_radius();
-        shared.canvas_geometry.register_owner(session.renderer_mut().chrome_status().owner());
         session.renderer_mut().geometry = Some(Geometry {
             epoch: 0,
             position: [0, 0],
@@ -3650,7 +3585,6 @@ struct OwnerLoopState {
     last_workspace_tick: web_time::Instant,
     next_stats_sample_ns: u64,
     closing_until: Option<u64>,
-    _exit: OwnerExit,
 }
 
 impl OwnerLoopState {
@@ -3871,25 +3805,6 @@ impl OwnerLoopState {
                     }, SnapshotSource::Action);
                 }
             }
-            OwnerMsg::CanvasCommitted { owner, epoch } => {
-                let renderer = self.rt.session.renderer_mut();
-                if renderer.chrome_status().owner() == owner {
-                    renderer.release_canvas_epoch(epoch.geometry, epoch.chrome);
-                    self.rt.comp_tx.waker().wake();
-                }
-            }
-            OwnerMsg::CanvasFrameOffered { owner } => {
-                if self.rt.session.renderer_mut().chrome_status().owner() == owner {
-                    if self.rt.offered_geometry_drawn() {
-                        self.rt.pair_offered_chrome();
-                    } else {
-                        self.rt.session.renderer_mut().wake_canvas_pair();
-                        self.rt.needs_present = true;
-                        *immediate_expedite = true;
-                    }
-                }
-            }
-            OwnerMsg::ChromeChanged => self.rt.needs_present = true,
             OwnerMsg::Dispatch(action, reply) if !self.rt.workspace_admits(&action) => {
                 let _ = reply.send(Ok(()));
             }
@@ -4565,7 +4480,6 @@ impl ModelApp for OwnerLoopState {
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
         self.rt.maybe_reveal_gallery_canvas();
-        self.rt.sync_chrome_status();
         self.rt.sync_canvas_cursor();
         self.rt.sync_status_activity();
         self.rt.poll_brush_swatches();
@@ -5384,22 +5298,6 @@ mod tests {
     }
 
     #[test]
-    fn owner_query_reports_frames_busy_while_a_chrome_change_awaits_its_owner_frame() {
-        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
-        owner.turn();
-        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
-        owner.worker.show_drawing();
-        owner.settle(64);
-        assert!(owner.runtime().query().frames_idle, "a settled owner reports idle frames");
-        owner.send(OwnerMsg::ChromeChanged);
-        owner.deliver();
-        assert_eq!(owner.frame_demand(), Demand::Work, "new chrome needs an owner frame");
-        assert!(!owner.runtime().query().frames_idle, "the owner is not idle while that frame is pending");
-        owner.settle(64);
-        assert!(owner.runtime().query().frames_idle, "the frame that carries the chrome leaves the owner idle");
-    }
-
-    #[test]
     fn owner_query_reports_frames_busy_while_the_drawing_fades_in() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();
@@ -5423,7 +5321,7 @@ mod tests {
             fn input_frame(&mut self) { self.0.push("frame"); }
             fn other(&mut self, msg: OwnerMsg) {
                 self.0.push(match msg {
-                    OwnerMsg::CanvasFrameOffered { .. } => "offered",
+                    OwnerMsg::LocalWork(_) => "local",
                     OwnerMsg::WorkspaceTick => "workspace",
                     _ => "queued",
                 });
@@ -5431,10 +5329,10 @@ mod tests {
         }
         let signals = OwnerSignals { waker: Arc::new(NoopWaker), queued: Mutex::default(), workspace: AtomicBool::new(false) };
         signals.workspace_due();
-        signals.push(OwnerSignal::Offered(1));
+        signals.push(OwnerSignal::Local(Box::new(|| {})));
         let mut recorder = Recorder(Vec::new());
         run_turn(&mut recorder, Batch { before_input: Vec::new(), input: vec![OwnerMsg::PointerHover(None), OwnerMsg::PointerHover(None)], queued: Vec::new() }, &signals);
-        assert_eq!(recorder.0, ["input", "input", "frame", "offered", "workspace"]);
+        assert_eq!(recorder.0, ["input", "input", "frame", "local", "workspace"]);
     }
 
     #[test]

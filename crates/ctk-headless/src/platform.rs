@@ -241,14 +241,9 @@ struct HeadlessCompositorAdapter {
     driver: HeadlessPresentationDriver,
     telemetry: Arc<SharedTelemetry>,
     comp_tx: CompSender,
-    composed_chrome: bool,
 }
 
 impl CompositorPlatform for HeadlessCompositorAdapter {
-    fn composes_chrome(&self) -> bool {
-        self.composed_chrome
-    }
-
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         Some(self.driver.format())
     }
@@ -257,7 +252,7 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        slot: Option<PopupSlot>,
+        slot: PopupSlot,
         texture: &wgpu::Texture,
         extent: [u32; 2],
         damage: &[wgpu::SurfaceDamageRect],
@@ -271,17 +266,10 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
         );
         if let Some(completion) = self
             .driver
-            .record_present(slot, snapshot)
+            .record_popup_present(slot, snapshot)
         {
             apply_completion(&self.telemetry, &self.comp_tx, completion);
         }
-    }
-
-    fn create_main_surface(
-        &self,
-        _instance: &wgpu::Instance,
-    ) -> Result<wgpu::Surface<'static>, String> {
-        Err("headless compositor renders offscreen".into())
     }
 
     fn create_popup_surface(
@@ -292,22 +280,8 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
         Err("headless compositor renders offscreen".into())
     }
 
-    fn set_main_viewport(&self, source: (f64, f64, f64, f64), dest: (i32, i32)) {
-        self.driver.set_main_viewport(source, dest);
-    }
-
-    fn ack_main_configure(&self, serial: u32, logical: [u32; 2]) {
-        self.driver.ack_main_configure(serial, logical);
-    }
-
     fn request_main_frame_callback(&self) {
         self.driver.request_main_frame_callback();
-    }
-
-    fn request_main_presentation_feedback(&self, seq: u64) -> bool {
-        if self.composed_chrome { return false; }
-        self.driver.request_main_feedback(seq);
-        true
     }
 
     fn set_popup_viewport(
@@ -326,12 +300,6 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
         true
     }
 
-    fn commit_main_only(&self) {
-        if let Some(completion) = self.driver.record_commit() {
-            apply_completion(&self.telemetry, &self.comp_tx, completion);
-        }
-    }
-
     fn flush(&self) {}
 
     fn composed_configure_committer(&self) -> Option<Arc<dyn ctk_runtime::platform::CommitConfigure>> {
@@ -343,7 +311,7 @@ impl CompositorPlatform for HeadlessCompositorAdapter {
         let (driver, telemetry, comp_tx) = (self.driver.clone(), self.telemetry.clone(), self.comp_tx.clone());
         Some(Arc::new(move |seq| {
             driver.request_main_feedback(seq);
-            if let Some(completion) = driver.record_composed_commit() {
+            if let Some(completion) = driver.record_composed_commit(seq) {
                 apply_completion(&telemetry, &comp_tx, completion);
             }
         }))
@@ -558,7 +526,6 @@ impl RuntimePlatform<HeadlessEmbeddedHost> for HeadlessRuntimePlatform {
             driver: self.driver.clone(),
             telemetry: shared.telemetry.clone(),
             comp_tx: comp_tx.clone(),
-            composed_chrome: self.window.composed_chrome,
         });
         let shell_handle: Arc<dyn ShellHandle> = Arc::new(HeadlessShellHandle { tx: tx.clone() });
 
@@ -730,7 +697,6 @@ impl ShellBridge {
     fn send_configure(&mut self, serial: u32, resizing: bool, focus_changed: bool, input_ns: u64) {
         self.publish_layout(true);
         let configure = ctk_runtime::state::SurfaceConfigure::from_layout(&self.shared.shell.layout.load(), serial, resizing, input_ns);
-        self.shared.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
         if focus_changed {
             self.ui_tx
                 .send(ShellUiMsg::WindowFocus(self.window.activated));

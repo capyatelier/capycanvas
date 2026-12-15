@@ -34,7 +34,6 @@ impl WakeHost for NoopWake {
     fn wake_canvas(&self) {}
     fn chrome_ready(&self, _: u64) {}
     fn brush_stamp(&self, _: u64) {}
-    fn request_parent_commit(&self) {}
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
 }
 
@@ -43,7 +42,6 @@ impl WakeHost for ChannelWake {
     fn wake_canvas(&self) {}
     fn chrome_ready(&self, _: u64) {}
     fn brush_stamp(&self, _: u64) {}
-    fn request_parent_commit(&self) {}
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { let _ = self.0.send(work); }
 }
 
@@ -1028,20 +1026,6 @@ fn switch_transition_parent_release_wakes_its_async_retirement() {
     drop(parent);
     assert_eq!(wake.0.load(Ordering::Acquire), 1);
     assert_eq!(wait.as_mut().poll(&mut context), Poll::Ready(()));
-}
-
-#[test]
-fn reused_child_initial_publication_commits_parent_without_geometry_change() {
-    let mut chrome = ChromeHandoff::default();
-    chrome.ready();
-    assert!(!chrome.needs_parent_commit(false));
-    assert!(chrome.grant(0));
-    assert!(chrome.needs_parent_commit(false));
-    assert_eq!(chrome.publish(), Some(0));
-    assert!(!chrome.needs_parent_commit(false));
-    assert!(chrome.initial_applied());
-    assert!(!chrome.needs_parent_commit(false));
-    assert!(chrome.needs_parent_commit(true));
 }
 
 #[test]
@@ -2046,7 +2030,6 @@ fn inp_r6_a_switch_hands_the_parked_canvas_surface_to_the_incoming_worker() {
         fn wake_canvas(&self) { let _ = self.1.send(()); }
         fn chrome_ready(&self, _: u64) { let _ = self.1.send(()); }
         fn brush_stamp(&self, _: u64) {}
-        fn request_parent_commit(&self) {}
         fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { let _ = self.0.send(work); }
     }
     let wait = Duration::from_secs(30);
@@ -2137,7 +2120,6 @@ struct QuietWorker {
     present_ms: Arc<AtomicU64>,
     canvas_frames: Arc<std::sync::Mutex<Vec<isize>>>,
     texels: PresentedTexels,
-    admit_chrome: Arc<AtomicU64>,
 }
 
 impl QuietWorker {
@@ -2155,19 +2137,14 @@ impl QuietWorker {
 
     fn start_with_first_present(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform,
         epoch: u64, chrome: Option<Arc<dyn ComposedLayer>>, on_first_present: impl FnOnce(&mut Self)) -> Self {
-        struct SignalWake(mpsc::Sender<()>, Arc<std::sync::Mutex<Vec<isize>>>, Arc<AtomicU64>);
+        struct SignalWake(mpsc::Sender<()>, Arc<std::sync::Mutex<Vec<isize>>>);
         impl WakeHost for SignalWake {
             fn wake_canvas(&self) { let _ = self.0.send(()); }
             fn chrome_ready(&self, _: u64) { let _ = self.0.send(()); }
             fn brush_stamp(&self, _: u64) {}
-            fn request_parent_commit(&self) {}
             fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
             fn canvas_frame_queued(&self) { self.1.lock().unwrap().push(1); }
             fn canvas_frames_submitted(&self, frames: usize) { self.1.lock().unwrap().push(-(frames as isize)); }
-            fn publish_canvas_epoch(&self, _: u64, _: u64, chrome: u64, _: [u32; 2], present: &mut dyn FnMut() -> Result<bool, String>) -> Result<bool, String> {
-                let gate = self.2.load(Ordering::Acquire);
-                if gate == 0 || gate == chrome { present() } else { Ok(false) }
-            }
         }
 
         let mut document = layer_core::Document::new(
@@ -2194,14 +2171,13 @@ impl QuietWorker {
         let present_ms = Arc::new(AtomicU64::new(0));
         let canvas_frames = Arc::new(std::sync::Mutex::new(Vec::new()));
         let texels = PresentedTexels::default();
-        let admit_chrome = Arc::new(AtomicU64::new(0));
         let mut worker = RenderWorker::new_with_host(
             &ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)),
             ctk_loop::LoopStage(0),
             platform,
             QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0, Arc::default(), texels.clone()),
             None,
-            Arc::new(SignalWake(woke_tx, canvas_frames.clone(), admit_chrome.clone())),
+            Arc::new(SignalWake(woke_tx, canvas_frames.clone())),
             color,
             localization,
             None,
@@ -2251,7 +2227,6 @@ impl QuietWorker {
             present_ms,
             canvas_frames,
             texels,
-            admit_chrome,
         };
         harness.submit_doc(&[], true);
         let chrome_status = harness.worker.chrome_status().clone();
@@ -2331,96 +2306,9 @@ impl QuietWorker {
     }
 }
 
-fn paired_worker() -> QuietWorker {
-    QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 3, None, |harness| {
-        harness.submit_doc(&[], true);
-        harness.worker.release_canvas_epoch(2, 0);
-        harness.worker.release_canvas_epoch(3, 1);
-        harness.worker.pending_dependency().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
-        harness.worker.release_canvas_epoch(3, 0);
-        let status = harness.worker.chrome_status().clone();
-        let owner = status.owner();
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while status.state() != crate::glass::ChromeState::Visible(owner, 0) && std::time::Instant::now() < deadline {
-            let _ = harness.woke_rx.recv_timeout(Duration::from_millis(5));
-        }
-        harness.worker.release_canvas_epoch(3, 0);
-    })
-}
-
-fn presents_next_frame(harness: &mut QuietWorker, offset: Option<f32>) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    let mut submitted = offset.is_none();
-    while std::time::Instant::now() < deadline {
-        let _ = harness.worker.ready();
-        if let Some(offset) = offset.filter(|_| !submitted && harness.worker.can_submit()) {
-            harness.view.document_to_surface[4] = offset;
-            harness.submit_doc(&[], false);
-            submitted = true;
-        }
-        if submitted && harness.presented_rx.try_recv().is_ok() {
-            return true;
-        }
-        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(2));
-    }
-    false
-}
-
-#[test]
-fn a_chrome_change_while_navigating_keeps_canvas_frames_presenting_without_the_pairing_hold() {
-    let mut harness = paired_worker();
-    assert!(presents_next_frame(&mut harness, Some(1.)) && presents_next_frame(&mut harness, Some(2.)), "panning presents every frame");
-    harness.worker.chrome = 1;
-    harness.worker.present_chrome().unwrap();
-    let presented: Vec<bool> = (3..7).map(|offset| presents_next_frame(&mut harness, Some(offset as f32))).collect();
-    harness.stop();
-    assert_eq!(presented, [true; 4], "a chrome change while panning does not hold the canvas for the window's commit");
-}
-
-#[test]
-fn a_chrome_only_change_on_a_still_canvas_presents_without_the_pairing_hold() {
-    let mut harness = paired_worker();
-    std::thread::sleep(Duration::from_millis(100));
-    harness.worker.chrome = 1;
-    harness.worker.present_chrome().unwrap();
-    let chrome = presents_next_frame(&mut harness, None);
-    std::thread::sleep(Duration::from_millis(100));
-    let presented: Vec<bool> = (1..4).map(|offset| presents_next_frame(&mut harness, Some(offset as f32))).collect();
-    harness.stop();
-    assert!(chrome, "the canvas presents the new chrome");
-    assert_eq!(presented, [true; 3], "chrome without canvas-anchored content never waits for the window's commit");
-}
-
-#[test]
-fn first_photo_releases_queued_work_on_its_parent_epoch_without_a_frame_callback() {
-    use crate::glass::ChromeState;
-    let harness = QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 3, None, |harness| {
-        harness.submit_doc(&[], true);
-        let worker = &harness.worker;
-        let status = worker.chrome_status().clone();
-        let owner = status.owner();
-        worker.release_canvas_epoch(2, 0);
-        worker.release_canvas_epoch(3, 1);
-        worker.pending_dependency().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
-        assert!(!worker.frames_drawn());
-        assert_eq!(status.state(), ChromeState::Ready(owner));
-        worker.release_canvas_epoch(3, 0);
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while status.state() != ChromeState::Visible(owner, 0) {
-            if harness.woke_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_err() {
-                harness.worker.stop();
-                panic!("matching first parent commit must release queued work");
-            }
-        }
-        harness.worker.release_canvas_epoch(3, 0);
-    });
-    harness.stop();
-}
-
 #[test]
 fn test_1_a_held_frame_defers_document_work_but_not_the_commits_and_wakes_it_waits_on() {
-    for command in [Command::Stop, Command::CanvasTransition(Default::default()), Command::Hidden(true), Command::Wake,
-        Command::CanvasFrameOffered, Command::PreparationReady, Command::ReleaseCanvasEpoch { geometry: 3, chrome: 0 }] {
+    for command in [Command::Stop, Command::CanvasTransition(Default::default()), Command::Hidden(true), Command::Wake, Command::PreparationReady] {
         assert!(!command.waits_behind_a_held_frame());
     }
     for command in [Command::FinishStartupCatalog, Command::RetireStrokeSources, Command::DisplayRate(60)] {
@@ -2496,7 +2384,6 @@ fn a_stopped_worker_reports_its_undrawn_frames_so_the_ui_stops_yielding_to_them(
         fn wake_canvas(&self) {}
         fn chrome_ready(&self, _: u64) {}
         fn brush_stamp(&self, _: u64) {}
-        fn request_parent_commit(&self) {}
         fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
         fn canvas_frame_queued(&self) { self.0.lock().unwrap().push(1); }
         fn canvas_frames_submitted(&self, frames: usize) { self.0.lock().unwrap().push(-(frames as isize)); }
@@ -2978,7 +2865,7 @@ fn a_frame_queued_behind_a_refused_stroke_presents_the_resident_layer_and_later_
 
 #[test]
 fn a_color_candidate_prepares_beside_the_inbox_while_a_capture_is_served() {
-    let mut harness = paired_worker();
+    let mut harness = QuietWorker::start([256, 256], false);
     let project = harness.document.clone();
     harness.worker.prepare_color(project, EvaluationContext::default(), layer_core::BrushSnapshot::default(), harness.view).unwrap();
     let capture = harness.worker.request_capture(crate::display_color::ViewColor::Srgb).unwrap();
@@ -3193,7 +3080,6 @@ fn a_composed_canvas_shows_the_ui_before_its_first_document_frame() {
         fn wake_canvas(&self) {}
         fn chrome_ready(&self, _: u64) {}
         fn brush_stamp(&self, _: u64) {}
-        fn request_parent_commit(&self) {}
         fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
     }
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
@@ -3221,7 +3107,6 @@ fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent_and_dr
         fn wake_canvas(&self) {}
         fn chrome_ready(&self, _: u64) {}
         fn brush_stamp(&self, _: u64) {}
-        fn request_parent_commit(&self) {}
         fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
     }
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
@@ -3313,7 +3198,6 @@ fn a_composed_canvas_crops_bucketed_ui_alone_and_waits_before_presenting_resized
         fn wake_canvas(&self) {}
         fn chrome_ready(&self, _: u64) {}
         fn brush_stamp(&self, _: u64) {}
-        fn request_parent_commit(&self) {}
         fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
     }
 
@@ -3432,51 +3316,6 @@ fn reopened_standalone_navigator_clears_stale_image_and_publishes_refresh_on_idl
     assert_ne!(reopened.texture, first.texture);
     assert!(harness.worker.showing_navigator());
     assert!(harness.presented_rx.try_recv().is_err(), "reopened standalone Navigator must publish without needing a main present");
-
-    harness.worker.set_navigator(None).unwrap();
-    while slot.lock().unwrap().is_some() || harness.worker.showing_navigator() {
-        assert!(std::time::Instant::now() < deadline, "second hide clears standalone Navigator slot");
-        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
-    }
-    let blue = layer_core::raster::TileBlob::encode(descriptor, &[0, 0, 255, 255].repeat((layer_core::raster::TILE_SIZE * layer_core::raster::TILE_SIZE) as usize)).unwrap();
-    let second_edit = layer_core::raster::RasterRevision::backed(layer_core::raster::RasterData { tiles: [(key, layer_core::raster::RasterTile::backed(blue))].into_iter().collect(), watercolor: None });
-    harness.document.apply(layer_core::Edit::SetRaster { target: harness.target, revision: second_edit.clone() }).unwrap();
-    harness.submit_doc(&[(harness.target, second_edit)], false);
-    drive_work(&mut harness);
-    assert!(harness.presented_rx.try_recv().is_ok(), "second edited main canvas presented");
-    while harness.presented_rx.try_recv().is_ok() {}
-    while harness.woke_rx.try_recv().is_ok() {}
-
-    harness.worker.geometry = Some(Geometry { epoch: 2, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
-    harness.view.document_to_surface[4] = 1.;
-    harness.submit_doc(&[], false);
-    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "geometry epoch 2 acquires hold on first present");
-    while harness.presented_rx.try_recv().is_ok() {}
-    while harness.woke_rx.try_recv().is_ok() {}
-
-    harness.worker.set_navigator(Some(target)).unwrap();
-    while harness.worker.next_frame() != FrameDemand::Work {
-        assert!(std::time::Instant::now() < deadline, "reopening standalone Navigator under geometry hold schedules work");
-        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
-    }
-    harness.view.document_to_surface[4] = 2.;
-    harness.submit_doc(&[], false);
-    let hold_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while slot.lock().unwrap().is_none() {
-        let _ = harness.worker.ready().unwrap();
-        if harness.worker.in_flight.load(Ordering::Acquire) == 0 && harness.worker.can_submit() && harness.worker.next_frame() == FrameDemand::Work {
-            harness.submit_doc(&[], false);
-        }
-        assert!(std::time::Instant::now() < hold_deadline, "reopened standalone Navigator must publish while main geometry epoch is held");
-        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
-        while harness.woke_rx.try_recv().is_ok() {}
-    }
-    let held_reopened = slot.lock().unwrap().clone().unwrap();
-    assert!(held_reopened.revision > reopened.revision, "standalone Navigator revision advances while main present is deferred");
-    assert!(harness.worker.showing_navigator());
-    assert!(harness.presented_rx.try_recv().is_err(), "zero additional main presents while geometry epoch is held");
-    harness.worker.release_canvas_epoch(2, 0);
-    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "releasing geometry epoch finishes the deferred main present");
     harness.stop();
 }
 
@@ -3702,7 +3541,6 @@ fn a_composed_switch_keeps_the_outgoing_picture_until_the_incoming_drawing_prese
         fn wake_canvas(&self) { let _ = self.0.send(()); }
         fn chrome_ready(&self, _: u64) { let _ = self.0.send(()); }
         fn brush_stamp(&self, _: u64) {}
-        fn request_parent_commit(&self) {}
         fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
     }
     let extent = [200, 120];
@@ -4106,22 +3944,6 @@ fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
         std::thread::sleep(Duration::from_millis(5));
     }
     harness.stop();
-
-    let mut split = QuietWorker::start([128, 128], false);
-    while split.presented_rx.try_recv().is_ok() {}
-    *split.texels.lock().unwrap() = Some(Vec::new());
-    split.worker.geometry = Some(Geometry { epoch: 3, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
-    split.worker.chrome = 5;
-    split.worker.backdrops = vec![glass(128.)];
-    split.worker.present_chrome().unwrap();
-    split.view.document_to_surface[4] += 1.;
-    split.submit_doc(&[], false);
-    assert!(split.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
-    let [_, split_px] = *split.texels.lock().unwrap().take().unwrap().last().unwrap();
-    assert!(split_px[1] > 140 && split_px[2] > 140, "split mode must still apply ChromeUpdate backdrops directly: {split_px:?}");
-    let split_published = split.worker.backdrop_handle().lock().unwrap().clone().unwrap();
-    assert_eq!(split_published.geometry_epoch, 3);
-    split.stop();
 }
 
 #[test]
@@ -4215,56 +4037,6 @@ fn composed_same_size_document_switch_rejects_previous_document_chrome() {
     assert!(
         harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
         "worker B must present once chrome clears doc A's sampled glass"
-    );
-    harness.stop();
-}
-
-#[test]
-fn split_mode_rejected_same_size_present_keeps_committed_masks() {
-    let mut harness = QuietWorker::start([128, 128], false);
-    while harness.presented_rx.try_recv().is_ok() {}
-    let glass = layer_render_wgpu::BackdropRegion::rounded([0., 0., 128., 128.], [8.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE)
-        .with_contrast([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
-    harness.admit_chrome.store(1, Ordering::Release);
-    harness.worker.geometry = Some(Geometry { epoch: 1, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
-    harness.worker.chrome = 1;
-    harness.worker.backdrops = vec![glass];
-    *harness.texels.lock().unwrap() = Some(Vec::new());
-    harness.worker.present_chrome().unwrap();
-    harness.view.document_to_surface[4] += 1.;
-    harness.submit_doc(&[], false);
-    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
-    harness.worker.release_canvas_epoch(1, 1);
-    let [_, committed_px] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();
-    assert!(committed_px[1] > 140 && committed_px[2] > 140, "committed rev 1 glass must be painted: {committed_px:?}");
-    let chrome_status = harness.worker.chrome_status().clone();
-    assert_eq!(chrome_status.state(), crate::glass::ChromeState::Visible(chrome_status.owner, 1));
-
-    while harness.presented_rx.try_recv().is_ok() {}
-    *harness.texels.lock().unwrap() = Some(Vec::new());
-    harness.worker.chrome = 2;
-    harness.worker.backdrops = Vec::new();
-    harness.worker.present_chrome().unwrap();
-    harness.view.document_to_surface[4] += 1.;
-    harness.submit_doc(&[], false);
-    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
-    let [_, rejected_px] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();
-    assert!(
-        rejected_px[1] > 140 && rejected_px[2] > 140,
-        "rejected same-size present must keep committed rev 1 glass masks instead of showing unpaired rev 2 masks: {rejected_px:?}"
-    );
-    assert_eq!(chrome_status.state(), crate::glass::ChromeState::Visible(chrome_status.owner, 1));
-
-    while harness.presented_rx.try_recv().is_ok() {}
-    *harness.texels.lock().unwrap() = Some(Vec::new());
-    harness.admit_chrome.store(2, Ordering::Release);
-    harness.view.document_to_surface[4] += 1.;
-    harness.submit_doc(&[], false);
-    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
-    let [_, admitted_px] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();
-    assert!(
-        admitted_px[0] > 170 && admitted_px[1] < 70 && admitted_px[2] < 70,
-        "once gate admits rev 2, worker must commit rev 2 empty masks: {admitted_px:?}"
     );
     harness.stop();
 }

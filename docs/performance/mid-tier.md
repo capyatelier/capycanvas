@@ -2556,4 +2556,9 @@ of 157 close presents, and redrew once more after the drawer settled.
 Gallery open and close and the rapid pinch stayed level in the same blocks:
 54.00 → 54.39, 58.23 → 58.20 and 54.49 → 54.79 presents/s.
 
+Deleting split presentation kept this level against the change above, in
+another A B B A on the same tablet: 14 → 14 new interface frames per open and
+19 → 19 per close, worst gap 33.41 → 33.62 ms, and the rapid pinch at
+54.38 → 56.58 presents/s with the same 50.00 ms p99 gap.
+
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/milestone-a-amended/tcl_9491g/`.

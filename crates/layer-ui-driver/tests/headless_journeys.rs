@@ -685,11 +685,12 @@ fn released_column_edge_reaches_quiet() {
     });
     let settled = || {
         let q = app.query_owner().unwrap();
-        let gate = &app.shared.canvas_geometry;
-        let epoch = gate.requested();
+        let committed = app.shared.composed_chrome.latest().is_some_and(|frame| {
+            frame.feedback != 0 && headless.presentation().committed_main_feedback() >= frame.feedback
+        });
         q.frames_idle && !q.pending_document_edits && !q.workspace_images_pending && !q.workspace_busy
             && !q.workspace_save_pending && !q.ui_snapshot_deferred && !q.thumbnails_pending && !q.navigator_resize_pending
-            && gate.can_commit(epoch) && !gate.requires_commit(epoch) && app.ui_settled()
+            && committed && app.ui_settled()
     };
     let timeout = Duration::from_secs(15);
     assert!(headless.wait_until(timeout, || { headless.tick_vblank(); settled() }));
@@ -740,14 +741,23 @@ fn scripted_window_resize_and_maximize_journey() {
         .expect("ready");
 
     let reconfig_initial = headless.app().swapchain_reconfigures();
+    let presents_before_in_bucket = headless.presentation().main_presents();
     headless.resize([1140, 768], 1.0, true);
     headless.sync_shell();
     assert!(
         headless.wait_until(Duration::from_secs(10), || {
-            headless
-                .presentation()
-                .last_main_frame()
-                .is_some_and(|f| f.extent == [1140, 768])
+            headless.presentation().main_presents() > presents_before_in_bucket
+                && headless
+                    .app()
+                    .shared
+                    .composed_chrome
+                    .latest()
+                    .is_some_and(|f| {
+                        f.physical == [1140, 768]
+                            && f.feedback != 0
+                            && headless.presentation().committed_main_feedback() >= f.feedback
+                    })
+                && headless.canvas().last_extent() == [1140, 768]
         }),
         "in-bucket resize did not present [1140, 768]"
     );
@@ -758,14 +768,23 @@ fn scripted_window_resize_and_maximize_journey() {
         "resize inside 128px bucket must not reconfigure swapchain"
     );
 
+    let presents_before_cross_bucket = headless.presentation().main_presents();
     headless.resize([1320, 920], 1.0, true);
     headless.sync_shell();
     assert!(
         headless.wait_until(Duration::from_secs(10), || {
-            headless
-                .presentation()
-                .last_main_frame()
-                .is_some_and(|f| f.extent == [1320, 920])
+            headless.presentation().main_presents() > presents_before_cross_bucket
+                && headless
+                    .app()
+                    .shared
+                    .composed_chrome
+                    .latest()
+                    .is_some_and(|f| {
+                        f.physical == [1320, 920]
+                            && f.feedback != 0
+                            && headless.presentation().committed_main_feedback() >= f.feedback
+                    })
+                && headless.canvas().last_extent() == [1320, 920]
         }),
         "cross-bucket resize did not present [1320, 920]"
     );
@@ -2665,9 +2684,11 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
         }
     };
 
+    let main_before_dark = headless.presentation().main_presents();
     app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
     app.sync_ui();
     present();
+    assert!(headless.presentation().main_presents() > main_before_dark);
     expect_theme(Theme::Dark, "in dark theme");
 
     let first_layer_id = app
@@ -2681,21 +2702,25 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
         .expect("initial layer id");
 
     let presents_before_light = app.ui_presents();
+    let main_before_light = headless.presentation().main_presents();
     app.dispatch(UiAction::SetTheme { theme: Some(Theme::Light) }).unwrap();
     app.sync_ui();
     app.dispatch(UiAction::SetLayerOpacity { id: Some(first_layer_id), opacity: 0.5 }).unwrap();
     app.sync_ui();
     assert_eq!(app.ui_presents(), presents_before_light, "manual mode must coalesce both scenes before tick_vblank");
     present();
+    assert!(headless.presentation().main_presents() > main_before_light);
     expect_theme(Theme::Light, "after coalesced switch");
 
     let presents_before_dark = app.ui_presents();
+    let main_before_return = headless.presentation().main_presents();
     app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
     app.sync_ui();
     app.dispatch(UiAction::SetTheme { theme: Some(Theme::Dark) }).unwrap();
     app.sync_ui();
     assert_eq!(app.ui_presents(), presents_before_dark, "manual mode must coalesce theme switch and follow-up rebuild before tick_vblank");
     present();
+    assert!(headless.presentation().main_presents() > main_before_return);
     expect_theme(Theme::Dark, "after coalesced return to dark");
 
     headless.close();
@@ -2988,7 +3013,6 @@ fn pencil_estimate_updates_reach_only_the_stroke_still_being_drawn() {
 
 fn quiesce(headless: &HeadlessApp) -> layer_ui_owner::owner_state::OwnerQuery {
     let app = headless.app();
-    let gate = &app.shared.canvas_geometry;
     let mut previous = None;
     loop {
         headless.sync_shell();
@@ -2997,12 +3021,13 @@ fn quiesce(headless: &HeadlessApp) -> layer_ui_owner::owner_state::OwnerQuery {
         let mut drawn = None;
         assert!(headless.wait_until(Duration::from_secs(30), || {
             let query = app.query_owner().expect("owner query");
-            let finished = query.frames_drawn && gate.offered_chrome().is_none();
+            let finished = query.frames_drawn;
             drawn = Some(query);
             finished
         }), "the canvas or the window never finished its frame");
         let query = drawn.unwrap();
-        let state = (query.frames_rendered, query.camera_revision, gate.requested(), gate.can_parent_commit(),
+        let chrome_rev = app.shared.composed_chrome.latest().map_or(0, |f| f.revision);
+        let state = (query.frames_rendered, query.camera_revision, chrome_rev,
             headless.canvas().presents(), headless.presentation().main_presents(), app.ui_presents());
         if previous == Some(state) {
             return query;
@@ -3114,19 +3139,31 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     }
     assert!(headless.wait_until(Duration::from_secs(30), || {
         headless.controller().advance_to_next_deadline();
-        stats.lock().unwrap().camera_views.len() >= headless.canvas().presents() as usize
+        if headless.presentation().main_frame_callback_pending() {
+            vblank = headless.tick_vblank_at(vblank + headless.clock().period_ns());
+        }
+        let chrome_committed = headless.app().shared.composed_chrome.latest().is_some_and(|frame| {
+            frame.feedback != 0 && headless.presentation().committed_main_feedback() >= frame.feedback
+        });
+        headless.app().ui_settled()
+            && chrome_committed
+            && stats.lock().unwrap().camera_views.len() >= headless.canvas().presents() as usize
     }), "canvas feedback never arrived");
     let (views, chromes): (Vec<[f32; 6]>, Vec<u64>) = {
         let stats = stats.lock().unwrap();
         (stats.camera_views.iter().map(|view| view.1).collect(), stats.camera_publications.iter().map(|publication| publication.1).collect())
     };
-    let gate = &headless.app().shared.canvas_geometry;
-    let (resting, requested) = (gate.can_parent_commit(), gate.requested().chrome);
+    let requested = headless
+        .app()
+        .shared
+        .composed_chrome
+        .latest()
+        .and_then(|frame| frame.backdrop.as_ref().map(|backdrop| backdrop.revision));
     headless.close();
     assert!(rendered[2..].iter().all(|&frames| frames == 1), "owner frames per refresh: {rendered:?}");
     assert!(chromes.windows(2).all(|pair| pair[0] <= pair[1]), "canvas chrome went back: {chromes:?}");
     assert!(chromes.iter().copied().collect::<std::collections::BTreeSet<_>>().len() >= 2, "the readout's new digit count did not change the chrome: {chromes:?}");
-    assert!(resting && chromes.last() == Some(&requested), "the canvas rests unpaired with the window chrome");
+    assert_eq!(chromes.last().copied(), requested, "the canvas rests unpaired with the window chrome");
     let mut shown: Vec<f32> = views.iter().map(|[a, b, ..]| a.hypot(*b)).collect();
     shown.dedup();
     let gesture = &poses[2..];
@@ -6030,43 +6067,56 @@ fn sketch_mouse_pullout_bubble_follows_every_frame_and_glides_on_release() {
     headless.sync_shell();
     app.sync_ui();
     let presentation = headless.presentation();
-    let awaiting_vblank = || presentation.main_frame_callback_pending() && presentation.main_presents() == app.ui_presents();
+    let awaiting_vblank = || {
+        presentation.main_frame_callback_pending()
+            && app.shared.composed_chrome.latest().is_some_and(|frame| {
+                frame.revision == app.ui_presents()
+                    && frame.feedback != 0
+                    && presentation.committed_main_feedback() >= frame.feedback
+            })
+    };
     assert!(headless.wait_until(timeout, || awaiting_vblank() || app.ui_settled()), "the frame in flight when presentation turned manual never finished");
-    let wait_step = |before: u64| {
+    let wait_step = |before: u64, main_before: u64| {
         let tick = || {
             if awaiting_vblank() {
                 headless.tick_vblank_at(headless.controller().clock().now_ns());
             }
         };
-        assert!(layer_ui_driver::wait::wait_until(timeout, &tick, || app.ui_presents() > before), "Timed out waiting for UI present > {before}");
+        assert!(
+            layer_ui_driver::wait::wait_until(timeout, &tick, || app.ui_presents() > before && presentation.main_presents() > main_before),
+            "Timed out waiting for distinct UI & composed present > ({before}, {main_before})"
+        );
         app.sync_ui();
     };
     let mut centers = Vec::new();
     for step in 1..=8 {
         let p = [spawn[0] + step as f32 * 25., spawn[1] + step as f32 * 12.];
         let before = app.ui_presents();
+        let main_before = presentation.main_presents();
         headless.advance_frame();
         headless.pointer_move(p);
         headless.sync_shell();
         app.sync_ui();
-        wait_step(before);
+        wait_step(before, main_before);
         let c = rect_center(app.target_rect(TargetQuery::Bubble(id)).unwrap());
         assert!((c[0] - p[0]).hypot(c[1] - p[1]) < 1.0, "step {step} bubble={c:?} must follow ptr={p:?}");
         centers.push((p, c));
     }
     let last_ptr = centers.last().unwrap().0;
     let before = app.ui_presents();
+    let main_before = presentation.main_presents();
     headless.advance_frame();
     headless.inject(HeadlessEvent::PointerButton { button: ctk_headless::MouseButton::Primary, pressed: false });
     headless.sync_shell();
     app.sync_ui();
-    wait_step(before);
+    wait_step(before, main_before);
     let mut glide_pos = rect_center(app.target_rect(TargetQuery::Bubble(id)).unwrap());
     let mut glide_frames = 0usize;
     for _ in 0..8 {
         let before = app.ui_presents();
+        let main_before = presentation.main_presents();
         headless.advance_frame();
-        wait_step(before);
+        wait_step(before, main_before);
         let next = rect_center(app.target_rect(TargetQuery::Bubble(id)).unwrap());
         if (next[0] - glide_pos[0]).hypot(next[1] - glide_pos[1]) > 0.5 {
             glide_frames += 1;
@@ -6402,8 +6452,7 @@ fn collapsed_column_open_and_close_composed_glass_stays_continuous_in_light_and_
             HeadlessAppConfig::default()
                 .with_initial_size([1400, 900])
                 .with_refresh_hz(60.)
-                .with_presentation_mode(PresentationMode::Manual)
-                .with_composed_chrome(true),
+                .with_presentation_mode(PresentationMode::Manual),
         )
         .unwrap();
         let timeout = Duration::from_secs(30);
@@ -6416,10 +6465,11 @@ fn collapsed_column_open_and_close_composed_glass_stays_continuous_in_light_and_
             headless.sync_shell();
             app.sync_ui();
             let cap = if wait_present { 40 } else { 15 };
-            let start = std::time::Instant::now();
-            while headless.canvas().presents() == prev && start.elapsed() < Duration::from_millis(cap) {
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_millis(cap),
+                &|| {},
+                || headless.canvas().presents() != prev,
+            );
             app.sync_ui();
         };
 
@@ -6772,8 +6822,7 @@ fn collapsed_column_delayed_composed_delivery_stays_continuous_without_sync_reco
             HeadlessAppConfig::default()
                 .with_initial_size([1400, 900])
                 .with_refresh_hz(60.)
-                .with_presentation_mode(PresentationMode::Auto)
-                .with_composed_chrome(true),
+                .with_presentation_mode(PresentationMode::Auto),
         )
         .unwrap();
         headless.wait_ready(Duration::from_secs(30)).unwrap();
@@ -6820,7 +6869,11 @@ fn collapsed_column_delayed_composed_delivery_stays_continuous_without_sync_reco
                     headless.advance_ms(17);
                     headless.sync_shell();
                     if step % 3 == 0 {
-                        std::thread::sleep(Duration::from_millis(6));
+                        let _ = layer_ui_driver::wait::wait_until(
+                            Duration::from_millis(80),
+                            &|| {},
+                            || headless.canvas().presents() > last_present,
+                        );
                         let cur = headless.canvas().presents();
                         if cur > last_present && let Some(frame) = headless.readback_composed_bgra8() {
                             last_present = cur;

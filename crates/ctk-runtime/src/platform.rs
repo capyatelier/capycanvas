@@ -51,9 +51,6 @@ pub trait CompositorPlatform: Send + 'static {
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         None
     }
-    fn composes_chrome(&self) -> bool {
-        false
-    }
     fn composed_configure_committer(&self) -> Option<Arc<dyn ctk_render::CommitConfigure>> {
         None
     }
@@ -64,15 +61,11 @@ pub trait CompositorPlatform: Send + 'static {
         &self,
         _device: &wgpu::Device,
         _queue: &wgpu::Queue,
-        _slot: Option<PopupSlot>,
+        _slot: PopupSlot,
         _texture: &wgpu::Texture,
         _extent: [u32; 2],
         _damage: &[wgpu::SurfaceDamageRect],
     ) {}
-    fn create_main_surface(
-        &self,
-        instance: &wgpu::Instance,
-    ) -> Result<wgpu::Surface<'static>, String>;
     fn create_popup_surface(
         &self,
         instance: &wgpu::Instance,
@@ -84,13 +77,9 @@ pub trait CompositorPlatform: Send + 'static {
     fn prefers_first_surface_format(&self) -> bool {
         false
     }
-    fn set_main_viewport(&self, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
-    fn finish_main_viewport(&self, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
     fn flush_before_main_present(&self) {}
     fn flush_main_commit(&self) {}
-    fn ack_main_configure(&self, serial: u32, logical: [u32; 2]);
     fn request_main_frame_callback(&self);
-    fn request_main_presentation_feedback(&self, seq: u64) -> bool;
     fn set_popup_viewport(
         &self,
         slot: PopupSlot,
@@ -99,7 +88,6 @@ pub trait CompositorPlatform: Send + 'static {
     );
     fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool;
     fn popup_closed(&self, _slot: PopupSlot, _generation: u64) {}
-    fn commit_main_only(&self);
     fn flush(&self);
     fn present_attached(&self, present: &mut dyn FnMut()) -> bool {
         present();
@@ -176,12 +164,6 @@ pub struct GpuContext {
 
 pub trait GpuBackendFactory: ctk_loop::MaybeSend + ctk_loop::MaybeSync + 'static {
     fn create_instance(&self) -> wgpu::Instance;
-    fn create_headless(&self, instance: &wgpu::Instance) -> Result<GpuContext, String>;
-    fn create_for_surface(
-        &self,
-        instance: &wgpu::Instance,
-        surface: &wgpu::Surface<'static>,
-    ) -> Result<GpuContext, String>;
     fn on_shutdown(&self) {}
 }
 

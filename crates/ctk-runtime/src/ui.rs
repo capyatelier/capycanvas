@@ -37,7 +37,6 @@ impl AppDirty {
 
 pub struct BuiltAppScene<A> {
     pub content_gesture: Option<Arc<dyn ctk::pointer::ContentGestureRegion>>,
-    pub canvas_chrome_revision: u64,
     pub chrome_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
     pub scene: SceneTransaction,
     pub motion: CompositorMotionState,
@@ -1227,7 +1226,6 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                     content_gesture: built.content_gesture,
                     scene_seq: self.scene_seq,
                     configure_generation: self.configure_generation,
-                    canvas_epoch: crate::state::CanvasEpoch { geometry: self.configure_generation, chrome: built.canvas_chrome_revision },
                     chrome_backdrop: built.chrome_backdrop,
                     hides_content: built.hides_content,
                     scene: built.scene,
@@ -1910,7 +1908,7 @@ pub(crate) mod tests {
             let scroll_id = crate::state::push_test_scroll(&mut scene.scrolls, tx);
             scene.scrolls.get_mut(scroll_id).unwrap().offset.base = [0., self.scroll_offset];
             BuiltAppScene {
-                content_gesture: None,                canvas_chrome_revision: 0,
+                content_gesture: None,
                 chrome_backdrop: None,
                 scene,
                 motion: CompositorMotionState::new(),

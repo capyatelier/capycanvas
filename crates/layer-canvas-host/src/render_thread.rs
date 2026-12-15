@@ -1,7 +1,7 @@
 //! Bounded frame handoff and canvas GPU/WSI owner. No GTK calls on the worker.
 //! Small dab/layer records cross threads; live canvas pixels remain on the GPU.
 use crate::{
-    composed::{ComposedChromeState, ComposedFrame, ComposedLayer, ComposedOverlay},
+    composed::{ComposedFrame, ComposedLayer, ComposedOverlay},
     frame_clock::{FrameClock, PresentTiming},
     pacing::{FrameAim, FrameFeedback},
     platform::{CanvasPlatform, InkPresentation},
@@ -38,13 +38,9 @@ fn error(e: impl std::fmt::Display) -> String {
 }
 
 pub trait WakeHost: Send + Sync + 'static {
-    fn publish_canvas_epoch(&self, _owner: u64, _geometry: u64, _chrome: u64, _extent: [u32; 2], publish: &mut dyn FnMut() -> Result<bool, String>) -> Result<bool, String> {
-        publish()
-    }
     fn wake_canvas(&self);
     fn chrome_ready(&self, owner: u64);
     fn brush_stamp(&self, owner: u64);
-    fn request_parent_commit(&self);
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>);
     fn canvas_frame_queued(&self) {}
     fn canvas_frames_submitted(&self, _frames: usize) {}
@@ -265,7 +261,6 @@ impl ChromeHandoff {
     fn can_present(&self) -> bool {
         matches!(self.first, FirstChrome::Granted | FirstChrome::Visible)
     }
-    fn needs_parent_commit(&self, moved: bool) -> bool { moved || self.first == FirstChrome::Granted }
     fn publish(&mut self) -> Option<u64> {
         assert!(self.can_present());
         if !self.changed() && self.first == FirstChrome::Visible { return None; }
@@ -983,10 +978,8 @@ enum Command {
     Navigator(Option<NavigatorTarget>),
     Frame(Box<Frame>, Option<Presentation>),
     Wake,
-    CanvasFrameOffered,
     PreparationReady,
     Present(Option<Presentation>),
-    ReleaseCanvasEpoch { geometry: u64, chrome: u64 },
     Asset(AssetId, layer_core::ProjectAsset),
     Release(AssetId),
     Capture(crate::display_color::ViewColor, ReadbackReply),
@@ -1001,8 +994,7 @@ impl Command {
         matches!(self, Self::Thumbnail(..) | Self::QuickMaskThumbnail(_) | Self::BrushStamp(..) | Self::EffectValidation(_) | Self::Navigator(_))
     }
     fn waits_behind_a_held_frame(&self) -> bool {
-        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::Hidden(_) | Self::Wake | Self::CanvasFrameOffered
-            | Self::PreparationReady | Self::ReleaseCanvasEpoch { .. })
+        !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady)
     }
     fn take_presentation(&mut self) -> Option<Presentation> {
         match self {
@@ -1414,10 +1406,6 @@ impl RenderWorker {
     }
     pub fn release_presentations(&self) {
         self.clock.release_presentations();
-    }
-    pub fn wake_canvas_pair(&self) { let _ = self.send(Command::CanvasFrameOffered); }
-    pub fn release_canvas_epoch(&self, geometry: u64, chrome: u64) {
-        let _ = self.send(Command::ReleaseCanvasEpoch { geometry, chrome });
     }
     pub fn set_hdr_view(&mut self, rendition: Option<layer_core::color::hdr::SdrRendition>) -> Result<(), String> {
         if self.hdr_view != Some(rendition) {
@@ -2630,7 +2618,6 @@ struct Worker {
     pending_presentation: Option<Presentation>,
     surround: [f32; 4],
     backdrop_hold: bool,
-    pending_chrome: Option<Arc<ComposedChromeState>>,
     geometry: Option<Geometry>,
     geometry_changed: bool,
     wake: Arc<dyn WakeHost>,
@@ -2658,8 +2645,6 @@ struct Worker {
     chrome_requests: ChromeRequests,
     presented_chrome: Arc<ChromeStatus>,
     initial_completion: Option<Arc<AtomicBool>>,
-    geometry_hold: Option<[u64; 2]>,
-    last_canvas_epoch: Option<[u64; 2]>,
     launch_frame: LaunchFrame,
     last_owner: Option<u64>,
     last_document: Option<(u64, layer_core::PortableId)>,
@@ -2727,7 +2712,6 @@ impl Worker {
                             }
                         },
                         ChromeUpdate::Initial(chrome) => if self.chrome.grant(chrome.revision) {
-                            self.pending_chrome = None;
                             self.apply_chrome(&chrome, false);
                             self.pending_present = true;
                             break;
@@ -2743,7 +2727,7 @@ impl Worker {
             if let Some(frame) = self.launch_frame.take_presented() {
                 reply.send(Reply::LaunchPresented(frame)).map_err(error)?;
             }
-            if self.chrome.first == FirstChrome::Submitted && self.geometry_hold.is_none() && self.child.take_initial_commit() {
+            if self.chrome.first == FirstChrome::Submitted && self.child.take_initial_commit() {
                 self.complete_initial_chrome()?;
             }
             self.prepare_initial_chrome();
@@ -3181,7 +3165,6 @@ impl Worker {
                     }
                 }
                 Command::Wake => (),
-                Command::CanvasFrameOffered => self.pending_present = true,
                 Command::PreparationReady => {
                     if let Some(wake) = &self.preparation_wake { wake.take(); }
                     self.check_backing_publications();
@@ -3189,15 +3172,6 @@ impl Worker {
                     if thumbnail_waiting {
                         thumbnail_progress = true;
                         thumbnail_waiting = false;
-                    }
-                }
-                Command::ReleaseCanvasEpoch { geometry, chrome } => {
-                    if self.geometry_hold == Some([geometry, chrome]) {
-                        self.geometry_hold = None;
-                        self.pending_present |= self.geometry.is_some_and(|g| [g.epoch, self.chrome.requested] != [geometry, chrome]);
-                        if !self.complete_initial_chrome()? && self.chrome.first == FirstChrome::Visible {
-                            self.child.synchronize()?;
-                        }
                     }
                 }
                 Command::Present(_) => {
@@ -3412,7 +3386,6 @@ impl Worker {
             pending_presentation: None,
             surround: [0.; 4],
             backdrop_hold: false,
-            pending_chrome: None,
             geometry: None,
             geometry_changed: false,
             chrome_layer: chrome,
@@ -3440,8 +3413,6 @@ impl Worker {
             chrome_requests: ChromeRequests::default(),
             presented_chrome,
             initial_completion: None,
-            geometry_hold: None,
-            last_canvas_epoch: None,
             launch_frame: LaunchFrame::default(),
             last_owner: None,
             last_document: None,
@@ -3532,7 +3503,7 @@ impl Worker {
         let demand = WgpuRasterizer::host_demand(outlook, stamp);
         let renderer_settled = demand != FrameDemand::Work && !settling && self.renderer.settled();
         let settled = renderer_settled
-            && (self.hidden || !self.pending_present && !self.presenter.backdrop_settling() && !self.chrome_unshown() && !self.chrome.changed() && self.geometry_hold.is_none());
+            && (self.hidden || !self.pending_present && !self.presenter.backdrop_settling() && !self.chrome_unshown() && !self.chrome.changed());
         report.settled.store(settled, Ordering::Release);
         if !report.renderer_settled.swap(renderer_settled, Ordering::AcqRel) && renderer_settled {
             wake_canvas(&self.wake, &self.presented_chrome);
@@ -3735,15 +3706,7 @@ impl Worker {
         let visible = self.chrome.first == FirstChrome::Visible;
         let owned = self.composed_chrome().is_some_and(|c| c.owns_chrome()) && visible;
         if !owned && !self.chrome.request(chrome.revision) { return Ok(()); }
-        let defer_split = !owned && visible && self.composed_chrome().is_none();
-        self.pending_chrome = defer_split.then(|| Arc::new(ComposedChromeState {
-            revision: chrome.revision,
-            surround: chrome.surround,
-            backdrops: chrome.backdrops.clone(),
-            style: chrome.style,
-            full_cache: chrome.backdrop_full_cache,
-        }));
-        self.apply_chrome(chrome, owned || defer_split);
+        self.apply_chrome(chrome, owned);
         Ok(())
     }
     fn clear_published_navigator(&mut self) {
@@ -4065,7 +4028,6 @@ impl Worker {
                 self.presenter.adopt_held(native.held);
             }
         }
-        if self.geometry_hold.is_some() { return Ok(()); }
         if let Some(chrome) = self.composed_chrome() {
             let Some(frame) = chrome.latest() else {
                 self.pending_present = false;
@@ -4074,7 +4036,7 @@ impl Worker {
             let doc = self.last_document.map_or([0; 16], |(_, id)| id.bytes());
             match self.last_view.filter(|_| self.canvas_ready_for_composed(chrome.as_ref())) {
                 Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), [view.width_px, view.height_px], doc) => {
-                    self.present_to_surface(view, None, true, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                    self.present_to_surface(view, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                 }
                 Some(_) => self.pending_present = false,
                 None if frame.revision != self.shown_chrome => self.present_ui_alone(&chrome, &frame)?,
@@ -4085,31 +4047,7 @@ impl Worker {
         if !self.chrome.can_present() { return Ok(()); }
         if !self.presenter.pipelines_ready(&self.renderer) || !self.presenter.chrome_ready() {return Ok(());}
         let Some(view) = self.last_view.filter(|_| self.renderer.has_presentable_frame()) else { return Ok(()); };
-        let epoch = [self.geometry.expect("rendered geometry").epoch, self.chrome.requested];
-        if epoch[0] == 0 || self.last_canvas_epoch == Some(epoch) {
-            self.present_to_surface(view, None, true, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
-        } else {
-            let wake = self.wake.clone();
-            let owner = self.presented_chrome.owner;
-            let holds = self.last_canvas_epoch.is_none_or(|last| last[0] != epoch[0]);
-            let held = holds.then_some(epoch);
-            let mut admitted = false;
-            let mut target = Some(aim);
-            #[cfg(any(test, feature = "test-support"))]
-            let mut timing = timing;
-            wake.publish_canvas_epoch(owner, epoch[0], epoch[1], [view.width_px, view.height_px], &mut || {
-                admitted = true;
-                self.present_to_surface(view, held, true, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
-            })?;
-            if admitted && !holds {
-                self.last_canvas_epoch = Some(epoch);
-            } else if !admitted && !holds {
-                self.present_to_surface(view, None, false, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
-            } else if !admitted {
-                self.pending_present = false;
-                self.geometry_changed = false;
-            }
-        }
+        self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         Ok(())
     }
 
@@ -4138,13 +4076,13 @@ impl Worker {
                 })
             }
             AcquiredCanvasTarget::Offscreen(texture) => {
-                chrome.commit(frame, frame.physical);
                 self.child.on_offscreen_frame(
                     self.renderer.device(),
                     self.renderer.queue(),
                     &texture,
                     [view.width_px, view.height_px],
                 );
+                chrome.commit(frame, frame.physical);
                 self.child.on_offscreen_present([view.width_px, view.height_px]);
                 true
             }
@@ -4160,8 +4098,6 @@ impl Worker {
     fn present_to_surface(
         &mut self,
         view: ViewState,
-        epoch: Option<[u64; 2]>,
-        commit_chrome: bool,
         composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>,
         aim: FrameAim,
         #[cfg(any(test, feature = "test-support"))] mut timing: Option<&mut crate::timing::Timing>,
@@ -4179,12 +4115,7 @@ impl Worker {
             self.pending_present = true;
             return Ok(false);
         };
-        if let Some(epoch) = epoch {
-            self.child.synchronize()?;
-            self.geometry_hold = Some(epoch);
-        }
-        self.publish_inner(surface, composed, commit_chrome, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
-        if let Some(epoch) = epoch { self.last_canvas_epoch = Some(epoch); }
+        self.publish_inner(surface, composed, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         Ok(true)
     }
 
@@ -4253,14 +4184,12 @@ impl Worker {
         &mut self,
         target: AcquiredCanvasTarget,
         composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>,
-        commit_chrome: bool,
         aim: FrameAim,
         #[cfg(any(test, feature = "test-support"))] timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<(), String> {
         let _presentation = self.renderer.prioritize_raster_presentation();
-        let chrome_state = composed.as_ref().and_then(|(_, frame)| frame.chrome.clone())
-            .or_else(|| commit_chrome.then(|| self.pending_chrome.take()).flatten());
+        let chrome_state = composed.as_ref().and_then(|(_, frame)| frame.chrome.clone());
         let mut full_cache_started = false;
         if let Some(state) = &chrome_state {
             self.surround = state.surround;
@@ -4298,9 +4227,11 @@ impl Worker {
             timing.encoded(&mut encoder);
         }
         let commands = encoder.finish();
-        if self.chrome.first == FirstChrome::Granted { self.child.synchronize()?; }
-        if self.chrome.first == FirstChrome::Granted && self.geometry_hold.is_none() { self.child.initial_commit(); }
-        let moved = self.child.geometry(self.geometry.expect("rendered geometry"));
+        if self.chrome.first == FirstChrome::Granted {
+            self.child.synchronize()?;
+            self.child.initial_commit();
+        }
+        let _ = self.child.geometry(self.geometry.expect("rendered geometry"));
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {
             timing.mark(1);
@@ -4368,18 +4299,17 @@ impl Worker {
             timing.mark(2);
         }
         let presented = self.preparation.clone().map(|preparation| Arc::new(move || preparation.notify()) as Arc<dyn Fn() + Send + Sync>);
-        let launch_commit = if let Some(completion) = self.launch_frame.submit(self.last_owner,
+        if let Some(completion) = self.launch_frame.submit(self.last_owner,
             self.renderer.showing_drawing() && !self.renderer.has_pending_submission(), presented) {
             let done = completion.clone();
             self.renderer.on_gpu_done(move || done.gpu_completed());
             self.child.launch_frame(completion);
-            true
-        } else { false };
+        }
         let ink = self.presented_view.is_none_or(|presented| presented == camera);
         let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)(), ink), ..FrameFeedback::new(aim) };
         let readiness = (aim.period_ns != 0).then(|| feedback.clone());
         #[cfg(any(test, feature = "test-support"))]
-        self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
+        self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), chrome_state.as_ref().map_or(self.chrome.requested, |s| s.revision), queued_frames_at_chrome_admission);
         #[cfg(not(any(test, feature = "test-support")))]
         self.child.feedback(0, feedback);
         #[cfg(any(test, feature = "test-support"))]
@@ -4415,15 +4345,15 @@ impl Worker {
                 presented
             }
             AcquiredCanvasTarget::Offscreen(texture) => {
-                if let Some((chrome, frame)) = &composed {
-                    chrome.commit(frame, [camera.width_px, camera.height_px]);
-                }
                 self.child.on_offscreen_frame(
                     self.renderer.device(),
                     self.renderer.queue(),
                     &texture,
                     [camera.width_px, camera.height_px],
                 );
+                if let Some((chrome, frame)) = &composed {
+                    chrome.commit(frame, [camera.width_px, camera.height_px]);
+                }
                 self.child.on_offscreen_present([camera.width_px, camera.height_px]);
                 true
             }
@@ -4445,11 +4375,6 @@ impl Worker {
         let presented_ns = (self.platform.monotonic_ns)();
         self.latency_trace.record_present(presented_ns);
         self.clock.submitted(presented_ns);
-        if (launch_commit || self.chrome.needs_parent_commit(moved))
-            && self.presented_chrome.accepting.load(Ordering::Acquire)
-        {
-            self.wake.request_parent_commit();
-        }
         if let Some(state) = composed.as_ref().and_then(|(_, frame)| frame.chrome.as_ref()) {
             if self.chrome.first == FirstChrome::Granted {
                 self.chrome.requested = state.revision;
@@ -4459,7 +4384,7 @@ impl Worker {
                 self.presented_chrome.publish(state.revision);
                 notify_chrome_ready(&self.wake, &self.presented_chrome);
             }
-        } else if commit_chrome && let Some(revision) = self.chrome.publish() {
+        } else if let Some(revision) = self.chrome.publish() {
             if self.chrome.first == FirstChrome::Visible { self.presented_chrome.publish(revision); }
             if self.chrome.first == FirstChrome::Submitted { notify_chrome_ready(&self.wake, &self.presented_chrome); }
         }

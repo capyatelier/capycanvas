@@ -23,7 +23,7 @@ use ctk_runtime::router::{
 use content_input::ContentBatch;
 use ctk_runtime::router::ContactInput;
 use ctk_runtime::state::{
-    CanvasGeometryGate, CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
+    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
     ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
 use ctk_scene::{CursorIcon, HitTestRegions, Rect, Size};
@@ -101,7 +101,6 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
             layers: opened.layers.clone(),
             feedback: [menu, tooltip],
             vsync: Arc::clone(&vsync),
-            geometry_gate: Arc::clone(&shared.canvas_geometry),
         });
         std::thread::Builder::new()
             .name("ctk-apple-bind".into())
@@ -356,7 +355,6 @@ struct AppleCompositorPlatform {
     layers: LayerHandles,
     feedback: [Arc<PresentationFeedback>; 2],
     vsync: Arc<Vsync>,
-    geometry_gate: Arc<CanvasGeometryGate>,
 }
 
 
@@ -368,14 +366,6 @@ impl AppleCompositorPlatform {
 }
 
 impl CompositorPlatform for AppleCompositorPlatform {
-    fn composes_chrome(&self) -> bool {
-        true
-    }
-
-    fn create_main_surface(&self, _instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
-        Err("The canvas layer composes the chrome".into())
-    }
-
     fn create_popup_surface(&self, instance: &wgpu::Instance, slot: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
         Self::surface(instance, self.layers.popup(slot))
     }
@@ -384,14 +374,8 @@ impl CompositorPlatform for AppleCompositorPlatform {
         false
     }
 
-    fn ack_main_configure(&self, _serial: u32, _logical: [u32; 2]) {}
-
     fn request_main_frame_callback(&self) {
         self.vsync.request_frame_callback();
-    }
-
-    fn request_main_presentation_feedback(&self, _seq: u64) -> bool {
-        false
     }
 
     fn set_popup_viewport(&self, _slot: PopupSlot, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
@@ -400,11 +384,7 @@ impl CompositorPlatform for AppleCompositorPlatform {
         self.feedback[match slot { PopupSlot::Menu => 0, PopupSlot::Tooltip => 1 }].tag_latest(seq)
     }
 
-    fn commit_main_only(&self) {}
-
-    fn flush(&self) {
-        self.geometry_gate.commit_parent_only(|| {});
-    }
+    fn flush(&self) {}
 }
 
 struct ActivePopup {
@@ -484,7 +464,6 @@ impl ShellState {
         };
         let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);
         self.shared.shell.layout.store(Arc::new(layout));
-        self.shared.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
         if let Some(sink) = &self.content_sink {

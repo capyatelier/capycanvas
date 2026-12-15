@@ -272,6 +272,13 @@ impl ComposedChrome {
         }
     }
 
+    pub fn gpu(&self) -> Option<CanvasGpu> {
+        match &*self.canvas_gpu.lock().unwrap() {
+            CanvasGpuOpening::Opened(gpu) => Some(gpu.clone()),
+            _ => None,
+        }
+    }
+
     pub fn canvas_gpu(&self, wake: &Present) -> Result<Option<CanvasGpu>, String> {
         match &mut *self.canvas_gpu.lock().unwrap() {
             CanvasGpuOpening::Opened(gpu) => Ok(Some(gpu.clone())),

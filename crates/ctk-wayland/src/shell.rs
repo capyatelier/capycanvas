@@ -1645,10 +1645,6 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         self.colors.prepare(slot, surface, &self.conn, &self.qh)
     }
 
-    fn composes_chrome(&self) -> bool {
-        true
-    }
-
     fn composed_configure_committer(&self) -> Option<Arc<dyn ctk_runtime::platform::CommitConfigure>> {
         let xdg_surface = self.xdg_surface.clone();
         let conn = self.conn.clone();
@@ -1669,10 +1665,6 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         Some(Arc::new(move |seq| {
             let _ = presentation.feedback(&surface, &qh, FeedbackTag { seq, popup_slot: None });
         }))
-    }
-
-    fn create_main_surface(&self, _instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
-        Err("The canvas composes the UI into the window surface".into())
     }
 
     fn create_popup_surface(
@@ -1702,14 +1694,8 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         }
     }
 
-    fn ack_main_configure(&self, _serial: u32, _logical: [u32; 2]) {}
-
     fn request_main_frame_callback(&self) {
         let _ = self.surface.frame(&self.qh, ());
-    }
-
-    fn request_main_presentation_feedback(&self, _seq: u64) -> bool {
-        false
     }
 
     fn set_popup_viewport(
@@ -1757,8 +1743,6 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         );
         true
     }
-
-    fn commit_main_only(&self) {}
 
     fn flush_before_main_present(&self) {
         self.flush();
@@ -2245,7 +2229,6 @@ impl ShellState {
     fn send_configure(&self, serial: u32, resizing: bool, input_ns: u64) {
         let layout = self.shared.shell.layout.load();
         let configure = ctk_runtime::state::SurfaceConfigure::from_layout(&layout, serial, resizing, input_ns);
-        self.shared.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
         self.notify_content_geometry();

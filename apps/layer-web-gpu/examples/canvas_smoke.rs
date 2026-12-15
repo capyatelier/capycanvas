@@ -18,7 +18,6 @@ impl WakeHost for Wake {
     fn wake_canvas(&self) {}
     fn chrome_ready(&self, _owner: u64) {}
     fn brush_stamp(&self, _owner: u64) {}
-    fn request_parent_commit(&self) {}
     fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) {
         wasm_bindgen_futures::spawn_local(async move { work() });
     }

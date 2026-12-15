@@ -109,7 +109,6 @@ impl ShellLink {
     pub fn send_configure(&mut self, serial: u32, resizing: bool, input_ns: u64) -> SurfaceConfigure {
         let layout = self.core.shell.layout.load_full();
         let configure = SurfaceConfigure::from_layout(&layout, serial, resizing, input_ns);
-        self.core.canvas_geometry.request_geometry(configure.generation, configure.physical_extent());
         let _ = self.comp_tx.send(CompMsg::Configure(configure));
         self.ui_tx.send(ShellUiMsg::Viewport(configure));
         self.content.send_geometry(&self.core);

@@ -5,7 +5,7 @@ use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase, Sti
 use ctk_render::UiRenderer;
 use ctk_runtime::compositor::upload_rgba_texture;
 use ctk_runtime::pacing::PresentationClock;
-use ctk_runtime::platform::{BackdropFrame, BackdropSource, GpuBackendFactory, GpuContext};
+use ctk_runtime::platform::{BackdropFrame, BackdropSource, GpuBackendFactory};
 use ctk_runtime::router::{ContentEventSink, InputDevice, RoutedContentEvent};
 use ctk_runtime::services::{DataKinds, DropInput, DropPhase};
 use layer_ui_app::FileDrag;
@@ -23,8 +23,8 @@ use layer_core::{Point, TiltAxes};
 use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
 use layer_render_wgpu::BackdropRegion;
 use layer_ui::{
-    CommandId, ContactPhase, KeyChord, Localizer, PenDeviceInfo,
-    Platform, PointerButton, Settings, UiAction, UiLanguage, UiSnapshot, shortcut_key,
+    CommandId, ContactPhase, KeyChord, PenDeviceInfo,
+    Platform, PointerButton, Settings, UiAction, UiSnapshot, shortcut_key,
 };
 use layer_ui_kit::components::{charts::NavigatorOverviewSpec, header::{SystemStatus, ids::{DRAWING_TABS_NODE_ID, ROOT_NODE_ID, drawing_tab_node_id}}};
 use layer_ui_app::{
@@ -207,16 +207,6 @@ pub(crate) struct ChromePixels {
     pub blur: layer_ui::BlurStyle,
 }
 
-impl ChromePixels {
-    fn is_reposition(&self, next: &Self) -> bool {
-        let same_size = |a: Rect, b: Rect| a.width == b.width && a.height == b.height;
-        self.surround == next.surround && self.blur == next.blur && self.full_cache == next.full_cache
-            && self.backdrops.triangles == next.backdrops.triangles
-            && self.backdrops.scale == next.backdrops.scale && self.backdrops.rects.len() == next.backdrops.rects.len()
-            && self.backdrops.rects.iter().zip(&next.backdrops.rects).all(|(a, b)| same_size(a.rect, b.rect) && a.radii == b.radii && a.contrast == b.contrast)
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct ChromeRequest {
     pub revision: u64,
@@ -225,53 +215,19 @@ pub(crate) struct ChromeRequest {
 }
 
 #[derive(Default)]
-struct ChromeRequests {
-    latest: Arc<ChromeRequest>,
-    pairable: Vec<Arc<ChromeRequest>>,
-}
-
-#[derive(Default)]
 pub struct CapyChrome {
-    requests: ArcSwap<ChromeRequests>,
-    gate: std::sync::OnceLock<Arc<ctk_runtime::state::CanvasGeometryGate>>,
-    composed: std::sync::OnceLock<Arc<ctk_render::ComposedChrome>>,
+    latest: ArcSwap<ChromeRequest>,
 }
 
 impl CapyChrome {
-    fn latest(&self) -> Arc<ChromeRequest> { self.requests.load().latest.clone() }
+    pub(crate) fn latest(&self) -> Arc<ChromeRequest> { self.latest.load_full() }
 
-    pub(crate) fn for_canvas(&self) -> Arc<ChromeRequest> {
-        let requests = self.requests.load();
-        self.gate.get().and_then(|gate| gate.canvas_chromes().into_iter().flatten().next())
-            .and_then(|revision| requests.pairable.iter().find(|request| request.revision == revision))
-            .unwrap_or(&requests.latest)
-            .clone()
-    }
-
-    pub(crate) fn bind_gate(&self, gate: Arc<ctk_runtime::state::CanvasGeometryGate>) {
-        let _ = self.gate.set(gate.clone());
-        gate.request_chrome(self.latest().revision);
-    }
-
-    pub(crate) fn bind_composed(&self, composed: Arc<ctk_render::ComposedChrome>) {
-        let _ = self.composed.set(composed);
-    }
-}
-
-struct ChromePublisher {
-    chrome: Arc<CapyChrome>,
-    owner: OwnerSender,
-}
-
-impl ChromePublisher {
-    fn publish(&mut self, pixels: ChromePixels, document: [u8; 16]) -> (u64, Option<Arc<ctk_render::ChromeBackdrop>>) {
-        let requests = self.chrome.requests.load();
-        let latest = &requests.latest;
+    fn publish(&self, pixels: ChromePixels, document: [u8; 16]) -> Option<Arc<ctk_render::ChromeBackdrop>> {
+        let latest = self.latest.load();
         if latest.pixels.as_ref() == Some(&pixels) && latest.composed.as_ref().is_some_and(|c| c.document == document) {
-            return (latest.revision, latest.composed.clone());
+            return latest.composed.clone();
         }
         let revision = latest.revision.wrapping_add(1).max(1);
-        let reposition = latest.pixels.as_ref().is_some_and(|old| old.is_reposition(&pixels));
         let composed = Arc::new(ctk_render::ChromeBackdrop {
             revision,
             document,
@@ -280,27 +236,12 @@ impl ChromePublisher {
             blur_offset: pixels.blur.offset,
             regions: pixels.backdrops.to_masks(),
         });
-        let paired = self.chrome.gate.get().map_or([None; 2], |gate| gate.canvas_chromes());
-        let pairable = std::iter::once(latest)
-            .chain(requests.pairable.iter().filter(|request| request.revision != latest.revision && paired.contains(&Some(request.revision))))
-            .cloned()
-            .collect();
-        self.chrome.requests.store(Arc::new(ChromeRequests {
-            latest: Arc::new(ChromeRequest {
-                revision,
-                pixels: Some(pixels),
-                composed: Some(Arc::clone(&composed)),
-            }),
-            pairable,
+        self.latest.store(Arc::new(ChromeRequest {
+            revision,
+            pixels: Some(pixels),
+            composed: Some(Arc::clone(&composed)),
         }));
-        let composed_owns = self.chrome.composed.get().is_some_and(|c| c.composes());
-        if !composed_owns {
-            let retained = self.chrome.gate.get().and_then(|gate| {
-                if reposition { gate.reposition_chrome(revision) } else { gate.request_chrome(revision); None }
-            });
-            if retained.is_none() { self.owner.send(OwnerMsg::ChromeChanged); }
-        }
-        (revision, Some(composed))
+        Some(composed)
     }
 }
 pub type CapyUiMsg = UiMsg<UiSnapshot, CapyUiEvent>;
@@ -618,7 +559,7 @@ impl ComposedUi {
 }
 
 impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
-    fn composes(&self) -> bool { self.chrome.composes() }
+    fn composes(&self) -> bool { true }
     fn owns_chrome(&self) -> bool { true }
     fn canvas_idle(&self) -> bool { self.chrome.canvas_idle() }
     fn canvas_hidden(&self) -> bool { self.chrome.canvas_hidden() }
@@ -730,46 +671,6 @@ pub struct CapyGpuFactory(pub layer_canvas_host::platform::CanvasPlatform);
 impl GpuBackendFactory for CapyGpuFactory {
     fn create_instance(&self) -> wgpu::Instance {
         self.0.create_instance()
-    }
-
-    fn create_headless(&self, instance: &wgpu::Instance) -> Result<GpuContext, String> {
-        let localization = Localizer::shared(UiLanguage::English);
-        #[cfg(not(target_arch = "wasm32"))]
-        let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
-            instance,
-            &localization,
-            wgpu::PowerPreference::HighPerformance,
-        ))?;
-        #[cfg(target_arch = "wasm32")]
-        let gpu = { let _ = instance; layer_host::gpu::resident_process_gpu(None, &localization)? };
-        Ok(GpuContext {
-            adapter: gpu.factory.adapter().clone(),
-            device: gpu.factory.device().clone(),
-            queue: gpu.factory.queue().clone(),
-        })
-    }
-
-    fn create_for_surface(
-        &self,
-        instance: &wgpu::Instance,
-        surface: &wgpu::Surface<'static>,
-    ) -> Result<GpuContext, String> {
-        let localization = Localizer::shared(UiLanguage::English);
-        #[cfg(not(target_arch = "wasm32"))]
-        let gpu = pollster::block_on(layer_host::gpu::process_gpu(
-            instance,
-            surface,
-            &localization,
-            wgpu::PowerPreference::HighPerformance,
-            &|_| None,
-        ))?;
-        #[cfg(target_arch = "wasm32")]
-        let gpu = { let _ = instance; layer_host::gpu::resident_process_gpu(Some(surface), &localization)? };
-        Ok(GpuContext {
-            adapter: gpu.factory.adapter().clone(),
-            device: gpu.factory.device().clone(),
-            queue: gpu.factory.queue().clone(),
-        })
     }
 }
 
@@ -1031,7 +932,8 @@ pub struct CapyCtkApp {
     navigator: Option<NavigatorOverviewSpec>,
     filter_preview_demand: FilterPreviewDemand,
     filter_preview_dirty: bool,
-    chrome: ChromePublisher,
+    chrome: Arc<CapyChrome>,
+    owner: OwnerSender,
     env_dark_override: Option<bool>,
     owner_keys: Vec<KeyPress>,
     owner_repeat: Option<ctk::HeldKey>,
@@ -1056,10 +958,8 @@ impl CapyCtkApp {
             navigator: None,
             filter_preview_demand: FilterPreviewDemand::default(),
             filter_preview_dirty: false,
-            chrome: ChromePublisher {
-                chrome,
-                owner,
-            },
+            chrome,
+            owner,
             env_dark_override: dark_theme_override_from_env(),
             owner_keys: Vec::new(),
             owner_repeat: None,
@@ -1099,7 +999,7 @@ impl CapyCtkApp {
         let visible = self.host.system_status_visible();
         if visible != self.status_visible {
             self.status_visible = visible;
-            self.chrome.owner.send(OwnerMsg::SystemStatusVisible(visible));
+            self.owner.send(OwnerMsg::SystemStatusVisible(visible));
         }
     }
 
@@ -1490,7 +1390,7 @@ impl CtkApp for CapyCtkApp {
             }
             AppEvent::AnimationTick => NotifyOutcome::rebuild(self.host.has_active_transitions()),
             AppEvent::Platform(event) => {
-                self.chrome.owner.send(OwnerMsg::Platform(event));
+                self.owner.send(OwnerMsg::Platform(event));
                 NotifyOutcome::default()
             }
             AppEvent::Custom { query, viewport, scale, now_ns } => {
@@ -1718,7 +1618,7 @@ impl CtkApp for CapyCtkApp {
                 actions.push(CapyAction(OwnerMsg::SetWaveform(Some(request))));
             },
         }
-        let (canvas_chrome_revision, chrome_backdrop) = self.host.snapshot().map_or((0, None), |snap| {
+        let chrome_backdrop = self.host.snapshot().and_then(|snap| {
             let dark = self.env_dark_override.unwrap_or(snap.settings.theme == layer_ui::Theme::Dark);
             let palette = snap.settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
             self.chrome.publish(ChromePixels {
@@ -1730,7 +1630,6 @@ impl CtkApp for CapyCtkApp {
         });
         BuiltAppScene {
             content_gesture: self.host.content_gesture_region(),
-            canvas_chrome_revision,
             chrome_backdrop,
             scene: built.scene,
             motion: built.motion,
@@ -1785,7 +1684,7 @@ mod tests {
     mod native_panel_popup { include!("tests/native_panel_popup.rs"); }
     use ctk_runtime::state::SurfaceSize;
     use ctk_runtime::ui::OutcomeOp;
-    use layer_ui::CloseDecision;
+    use layer_ui::{CloseDecision, Localizer, UiLanguage};
     use super::*;
 
     #[test]
@@ -3559,7 +3458,7 @@ mod tests {
     fn dragging_the_navigator_requests_no_canvas_frame_and_keeps_its_overview() {
         ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
         let (_session, snap) = make_test_session_and_snap();
-        let (owner, rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let chrome = Arc::new(CapyChrome::default());
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, chrome.clone());
         let vp = [1400., 900.];
@@ -3576,12 +3475,11 @@ mod tests {
             app.build_scene(vp, 1., t)
         };
         for step in 0..3 { drag(if step == 0 { PointerPhase::Down } else { PointerPhase::Move }, step); }
-        rx.try_iter().for_each(drop);
         let revision = chrome.latest().revision;
         for step in 3..9 {
             let overview = resized(drag(PointerPhase::Move, step));
-            assert!(overview.is_none() && chrome.latest().revision == revision && !rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)),
-                "moving the Navigator must neither wait on a canvas frame nor re-render its overview (step {step})");
+            assert!(overview.is_none() && chrome.latest().revision == revision,
+                "moving the Navigator must neither change canvas chrome nor re-render its overview (step {step})");
         }
     }
 
@@ -3941,7 +3839,7 @@ mod tests {
     fn resizing_the_open_right_column_at_a_fractional_scale_requests_canvas_chrome_only_when_it_settles() {
         ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
         let (mut session, snap) = make_test_session_and_snap();
-        let (owner, rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let chrome = Arc::new(CapyChrome::default());
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, chrome.clone());
         let (vp, scale) = ([1129., 706.], 1.7);
@@ -3973,14 +3871,13 @@ mod tests {
         };
         let mut width = drag(PointerPhase::Down, 0);
         for step in 1..3 { width = drag(PointerPhase::Move, step); }
-        rx.try_iter().for_each(drop);
         let revision = chrome.latest().revision;
         for step in 3..12 {
             let resized = drag(PointerPhase::Move, step);
             assert!(resized < width, "the column follows the contact (step {step})");
             width = resized;
-            assert!(chrome.latest().revision == revision && !rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)),
-                "resizing the column must not wait on a canvas frame (step {step})");
+            assert!(chrome.latest().revision == revision,
+                "resizing the column must not change still chrome before settle (step {step})");
         }
         drag(PointerPhase::Up, 12);
         assert!(chrome.latest().revision > revision && bridged(&chrome), "the settled column hands its still glass back to the canvas");
@@ -3991,8 +3888,6 @@ mod tests {
         let (_session, mut snap) = make_test_session_and_snap();
         let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let chrome = Arc::new(CapyChrome::default());
-        let gate = Arc::new(ctk_runtime::state::CanvasGeometryGate::default());
-        chrome.bind_gate(gate.clone());
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, chrome.clone());
         app.env_dark_override = None;
         let settings = Arc::make_mut(&mut snap.settings);
@@ -4000,24 +3895,23 @@ mod tests {
         settings.theme = layer_ui::Theme::Light;
         let viewport = [1400.0, 900.0];
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1 });
-        let first = app.build_scene(viewport, 1.0, 1).canvas_chrome_revision;
+        let first = app.build_scene(viewport, 1.0, 1).chrome_backdrop.unwrap().revision;
         assert_ne!(first, 0);
-        assert_eq!(gate.requested().chrome, first);
+        assert_eq!(chrome.latest().revision, first);
         assert_eq!(chrome.latest().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
-        assert_eq!(app.build_scene(viewport, 1.0, 1).canvas_chrome_revision, first);
+        assert_eq!(app.build_scene(viewport, 1.0, 1).chrome_backdrop.unwrap().revision, first);
         let settings = Arc::make_mut(&mut snap.settings);
         settings.palette = settings.palette_for(layer_ui::Theme::Dark);
         settings.theme = layer_ui::Theme::Dark;
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 2 });
-        let dark = app.build_scene(viewport, 1.0, 2).canvas_chrome_revision;
+        let dark = app.build_scene(viewport, 1.0, 2).chrome_backdrop.unwrap().revision;
         assert!(dark > first);
         assert_eq!(chrome.latest().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
-        let scaled = app.build_scene(viewport, 2.0, 3).canvas_chrome_revision;
+        let scaled = app.build_scene(viewport, 2.0, 3).chrome_backdrop.unwrap().revision;
         assert!(scaled > dark);
         let published = chrome.latest();
         assert_eq!(published.revision, scaled);
         assert_eq!(published.pixels.as_ref().unwrap().backdrops.scale, 2.0);
-        assert_eq!(gate.requested().chrome, scaled);
     }
 
     #[test]
@@ -4853,10 +4747,14 @@ mod tests {
         use ctk_scene::{DisplayList, DrawCmd, EffectId, GlassMode, PixelRect, Radii, Size, TransformId, TransformTree};
         use layer_canvas_host::composed::ComposedLayer;
 
-        let gpu = CapyGpuFactory(layer_canvas_host::platform::CanvasPlatform::test())
-            .create_headless(&layer_canvas_host::platform::CanvasPlatform::test().create_instance())
-            .expect("headless gpu");
-        let make_tex = |w: u32, h: u32| gpu.device.create_texture(&wgpu::TextureDescriptor {
+        let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+            &layer_canvas_host::platform::CanvasPlatform::test().create_instance(),
+            &localization,
+            layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+        ))
+        .expect("headless gpu");
+        let make_tex = |w: u32, h: u32| gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
             label: Some("composed adapter test"),
             size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
@@ -4866,9 +4764,6 @@ mod tests {
         let tex1 = make_tex(128, 64);
 
         let chrome = Arc::new(CapyChrome::default());
-        let (_ui_slot, _, _) = test_ui_channel();
-        let (owner_tx, owner_rx) = crate::owner::owner_channel(_ui_slot.waker.clone());
-        let mut publisher = ChromePublisher { chrome: Arc::clone(&chrome), owner: owner_tx };
 
         let mut list = DisplayList::new(Size::new(128., 64.), 1.);
         list.push(DrawCmd::GlassPath {
@@ -4889,16 +4784,14 @@ mod tests {
         let doc_b = [0xBB; 16];
         let blur = layer_ui::BlurStyle { levels: 3, offset: 2.9 };
         let rect_a = StillBackdropRect { rect: Rect::new(4., 4., 32., 48.), radii: Radii::uniform(8.), shape: ShapeKind::Squircle, contrast: None };
-        let (rev1, backdrop1) = publisher.publish(ChromePixels {
+        let backdrop1 = chrome.publish(ChromePixels {
             backdrops: ScaledStillBackdrops::from_scene(1., vec![rect_a], &scene),
             full_cache: false, surround: [0.1, 0.2, 0.3, 1.0], blur,
         }, doc_a);
-        assert_eq!(rev1, 1);
+        assert_eq!(backdrop1.as_ref().unwrap().revision, 1);
 
         let composed = Arc::new(ctk_render::ComposedChrome::default());
         composed.compose(Arc::new(|| {}));
-        chrome.bind_composed(Arc::clone(&composed));
-        owner_rx.try_iter().for_each(drop);
         composed.set_textures([tex0.clone(), tex1.clone()]);
         let adapter = ComposedUi::new(Arc::clone(&composed));
         let fallbacks = vec![
@@ -4919,16 +4812,12 @@ mod tests {
         let mut last_backdrop = None;
         for i in 0..36u32 {
             let next_rect = StillBackdropRect { rect: Rect::new(i as f32, 0., 20., 20.), radii: Radii::uniform(4.), shape: ShapeKind::Squircle, contrast: None };
-            let (_, next_bd) = publisher.publish(ChromePixels {
+            let next_bd = chrome.publish(ChromePixels {
                 backdrops: ScaledStillBackdrops { scale: 1., rects: vec![next_rect], triangles: Vec::new() },
                 full_cache: false, surround: [0.9, 0.9, 0.9, 1.0], blur,
             }, doc_b);
             last_backdrop = next_bd;
         }
-        assert!(
-            !owner_rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)),
-            "composed mode must deliver chrome changes via ComposedChrome without waking owner with ChromeChanged"
-        );
 
         let held = adapter.latest().expect("frame 1 from ComposedUi after 36 newer publisher requests");
         let held_again = adapter.latest().expect("second poll of unchanged frame 1");
@@ -4975,74 +4864,6 @@ mod tests {
         assert!(!frame.compatible(doc_a, [128, 64], 4, 3, 3.5), "wrong blur offset must be rejected");
         assert!(frame.covers(PixelRect { x: 4, y: 4, width: 32, height: 48 }));
         assert!(!frame.covers(PixelRect { x: 72, y: 4, width: 32, height: 48 }), "uncovered mask must not pass covers()");
-    }
-
-    #[test]
-    fn split_mode_active_gate_retains_predecessor_for_offered_reposition_race() {
-        use ctk_runtime::state::{CanvasEpoch, CanvasGeometryGate, SurfaceConfigure, test_support};
-        use ctk_scene::{Radii, Rect, SceneTransaction, ShapeKind, Size};
-
-        let chrome = Arc::new(CapyChrome::default());
-        let gate = Arc::new(CanvasGeometryGate::default());
-        gate.register_owner(1);
-        gate.set_active(1, true);
-        gate.request_geometry(1, [128, 64]);
-        chrome.bind_gate(Arc::clone(&gate));
-
-        let (slot, _, _) = test_ui_channel();
-        let (owner_tx, _owner_rx) = crate::owner::owner_channel(slot.waker.clone());
-        let mut publisher = ChromePublisher { chrome: Arc::clone(&chrome), owner: owner_tx };
-        let doc = [7u8; 16];
-        let blur = layer_ui::BlurStyle { levels: 3, offset: 2.9 };
-        let pixels = |x: f32, w: f32| ChromePixels {
-            backdrops: ScaledStillBackdrops {
-                scale: 1.,
-                rects: vec![StillBackdropRect { rect: Rect::new(x, 4., w, 40.), radii: Radii::uniform(6.), shape: ShapeKind::Squircle, contrast: None }],
-                triangles: Vec::new(),
-            },
-            full_cache: false, surround: [0.1, 0.1, 0.1, 1.0], blur,
-        };
-        let cfg = SurfaceConfigure {
-            generation: 1, serial: 1, size: ctk_runtime::state::SurfaceSize::Logical([128, 64]),
-            scale: 1.0, resizing: false, input_ns: 0, chrome: Default::default(),
-        };
-        let empty = || SceneTransaction::empty(Size::new(128., 64.), 1.);
-
-        let (rev1, _) = publisher.publish(pixels(4., 32.), doc);
-        assert_eq!(rev1, 1);
-        let ep1 = CanvasEpoch { geometry: 1, chrome: rev1 };
-        test_support::offer_scene(&gate, cfg, ep1, 1, empty());
-        assert!(gate.publish_canvas_epoch(1, ep1, [128, 64], || Ok(true)).unwrap());
-        assert!(test_support::present_published(&gate).is_some());
-
-        let (rev2, _) = publisher.publish(pixels(4., 44.), doc);
-        assert_eq!(rev2, 2);
-        let (rev3, _) = publisher.publish(pixels(12., 44.), doc);
-        assert_eq!(rev3, 3);
-        assert!(
-            chrome.requests.load().pairable.iter().any(|r| r.revision == rev2),
-            "reposition publish must retain its immediate predecessor even when not yet in gate.canvas_chromes()"
-        );
-
-        let (rev4, _) = publisher.publish(pixels(4., 52.), doc);
-        assert_eq!(rev4, 4);
-        let ep4 = CanvasEpoch { geometry: 1, chrome: rev4 };
-        test_support::offer_scene(&gate, cfg, ep4, 2, empty());
-        let (rev5, _) = publisher.publish(pixels(16., 52.), doc);
-        assert_eq!(rev5, 5);
-        assert_eq!(gate.offered_chrome(), Some(rev4), "active gate preserves offered candidate rev 4 across reposition rev 5");
-        assert_eq!(chrome.for_canvas().revision, rev4, "for_canvas must serve offered rev 4 instead of falling back to latest rev 5");
-        assert!(
-            gate.publish_canvas_epoch(1, ep4, [128, 64], || Ok(true)).unwrap(),
-            "active gate must admit offered rev 4 served by for_canvas"
-        );
-        assert!(test_support::present_published(&gate).is_some());
-
-        let ep5 = CanvasEpoch { geometry: 1, chrome: rev5 };
-        test_support::offer_scene(&gate, cfg, ep5, 3, empty());
-        assert_eq!(chrome.for_canvas().revision, rev5);
-        assert!(gate.publish_canvas_epoch(1, ep5, [128, 64], || Ok(true)).unwrap());
-        assert!(test_support::present_published(&gate).is_some());
     }
 
     #[test]
@@ -5113,7 +4934,6 @@ mod tests {
                     scene,
                     motion: Default::default(),
                     animating: false,
-                    canvas_chrome_revision: 1,
                     chrome_backdrop: Some(Arc::new(ctk_render::ChromeBackdrop {
                         revision: 1, document: self.doc, surround: [0.; 4], blur_levels: 3, blur_offset: 2.9, regions: Vec::new(),
                     })),
@@ -5151,8 +4971,7 @@ mod tests {
             HeadlessWindowConfig::default()
                 .with_initial_size([280, 280])
                 .with_refresh_hz(60.0)
-                .with_presentation_mode(PresentationMode::Auto)
-                .with_composed_chrome(true),
+                .with_presentation_mode(PresentationMode::Auto),
         );
         let (mut host, _) = CtkAppHost::launch(
             ShellLaunchConfig { app_id: "test".into(), title: "test".into(), initial_size: [280, 280], min_size: [280, 280] },

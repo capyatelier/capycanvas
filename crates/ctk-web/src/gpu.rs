@@ -1,10 +1,10 @@
-use ctk_runtime::platform::{GpuBackendFactory, GpuContext};
+use ctk_runtime::platform::GpuBackendFactory;
 
 pub struct WebGpu {
     instance: wgpu::Instance,
-    adapter: wgpu::Adapter,
-    device: wgpu::Device,
-    queue: wgpu::Queue,
+    _adapter: wgpu::Adapter,
+    _device: wgpu::Device,
+    _queue: wgpu::Queue,
 }
 
 impl WebGpu {
@@ -18,24 +18,12 @@ impl WebGpu {
             Err(_) => instance.request_adapter(&options).await.map_err(|error| format!("WebGPU adapter: {error}"))?,
         };
         let (device, queue) = adapter.request_device(&limits(&adapter)).await.map_err(|error| format!("WebGPU device: {error}"))?;
-        Ok(Self { instance, adapter, device, queue })
-    }
-
-    fn context(&self) -> GpuContext {
-        GpuContext { adapter: self.adapter.clone(), device: self.device.clone(), queue: self.queue.clone() }
+        Ok(Self { instance, _adapter: adapter, _device: device, _queue: queue })
     }
 }
 
 impl GpuBackendFactory for WebGpu {
     fn create_instance(&self) -> wgpu::Instance {
         self.instance.clone()
-    }
-
-    fn create_headless(&self, _instance: &wgpu::Instance) -> Result<GpuContext, String> {
-        Ok(self.context())
-    }
-
-    fn create_for_surface(&self, _instance: &wgpu::Instance, _surface: &wgpu::Surface<'static>) -> Result<GpuContext, String> {
-        Ok(self.context())
     }
 }

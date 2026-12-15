@@ -1142,7 +1142,6 @@ fn maximize_and_unmaximize_keep_window_geometry_and_ack_atomic_with_commits() {
     let top = server.wait_request(xdg, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
     server.wait_request(server.surface, wl_surface::REQ_COMMIT_OPCODE);
     let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    assert!(ready.compositor.composes_chrome());
     let committer = ready.compositor.composed_configure_committer().expect("Wayland defers configure ack to buffer commit");
     shell.shared.composed_chrome.set_configure_committer(committer);
     let surface = ready.embedded.surface_lease.downcast_ref::<WlSurface>().unwrap();
@@ -1208,7 +1207,6 @@ fn maximize_and_unmaximize_keep_window_geometry_and_ack_atomic_with_commits() {
     let cfg1 = shell.comp_rx.try_iter().find_map(|m| match m { CompMsg::Configure(c) => Some(c), _ => None }).unwrap();
     assert_eq!((cfg1.serial, cfg1.size.logical_size(ctk::OutputScale::new(cfg1.scale))), (10, [600, 500]));
 
-    ready.compositor.ack_main_configure(10, [600, 500]);
     ready.compositor.flush_before_main_present();
     shell.shared.composed_chrome.queue_configure(ChromeConfigure {
         generation: cfg1.generation, serial: cfg1.serial, logical: [600, 500], physical: [600, 500],

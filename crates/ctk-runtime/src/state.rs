@@ -193,116 +193,16 @@ impl Default for ShellLayout {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CanvasEpoch {
-    pub geometry: u64,
-    pub chrome: u64,
-}
-
-#[derive(Clone)]
-pub(crate) struct CanvasPair {
-    pub frame: Arc<Frame>,
-    pub configure: SurfaceConfigure,
-    pub input_ns: u64,
-    pub ui_build_ns: u64,
-}
-
-impl PartialEq for CanvasPair {
-    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.frame, &other.frame) && self.configure == other.configure }
-}
-
-#[derive(Clone, Default, PartialEq)]
-struct CanvasGeometryState {
-    requested: CanvasEpoch,
-    requested_extent: [u32; 2],
-    owner: u64,
-    active: bool,
-    ready: Option<CanvasEpoch>,
-    committed: Option<CanvasEpoch>,
-    candidate: Option<Arc<CanvasPair>>,
-    paired: Option<Arc<CanvasPair>>,
-}
-
-type CanvasCommitSink = Arc<dyn Fn(u64, CanvasEpoch) + Send + Sync>;
-type CanvasOfferSink = Arc<dyn Fn(u64) + Send + Sync>;
-
 #[derive(Default)]
 pub struct CanvasGeometryGate {
-    state: ArcSwap<CanvasGeometryState>,
-    update: Mutex<()>,
-    transaction: Mutex<()>,
-    commit_sink: Mutex<Option<CanvasCommitSink>>,
-    offer_sink: Mutex<Option<CanvasOfferSink>>,
     compositor: Mutex<Option<Arc<dyn LoopWaker>>>,
-    signals: AtomicU8,
+    content_ready: AtomicBool,
     content_frames: AtomicUsize,
 }
 
-const CANVAS_READY: u8 = 1;
-const PARENT_COMMIT: u8 = 2;
-
-pub(crate) struct ParentFrameCommit<'a> {
-    gate: &'a CanvasGeometryGate,
-    receipt: Option<CanvasEpoch>,
-}
-
-impl ParentFrameCommit<'_> {
-    pub(crate) fn present(self, present: impl FnOnce()) {
-        let _transaction = self.gate.transaction.lock().unwrap();
-        present();
-        if let Some(epoch) = self.receipt { self.gate.record_commit(epoch); }
-    }
-}
-
 impl CanvasGeometryGate {
-    fn update(&self, update: impl FnOnce(&mut CanvasGeometryState)) -> bool {
-        let _lock = self.update.lock().unwrap();
-        let old = self.state.load_full();
-        let mut next = (*old).clone();
-        update(&mut next);
-        if next == *old { return false; }
-        self.state.store(Arc::new(next));
-        true
-    }
-
-    pub(crate) fn offer_frame(&self, pair: CanvasPair) {
-        let current = self.state.load();
-        let epoch = pair.frame.canvas_epoch;
-        if current.requested != epoch || current.ready == current.committed && current.committed == Some(epoch)
-            || current.candidate.as_ref().is_some_and(|p| p.frame.scene_seq == pair.frame.scene_seq && p.configure == pair.configure) { return; }
-        drop(current);
-        let mut wake_owner = 0;
-        self.update(|state| {
-            if state.requested == epoch && state.requested_extent == pair.configure.physical_extent()
-                && state.candidate.as_ref().is_none_or(|p| p.frame.canvas_epoch == epoch)
-                && pair.configure.generation == epoch.geometry && pair.frame.configure_generation == epoch.geometry
-            {
-                if state.active && state.candidate.is_none() {
-                    wake_owner = state.owner;
-                }
-                state.candidate = Some(Arc::new(pair));
-            }
-        });
-        if wake_owner != 0 && let Some(sink) = self.offer_sink.lock().unwrap().clone() { sink(wake_owner); }
-    }
-
-    pub(crate) fn pending_pair(&self) -> Option<Arc<CanvasPair>> {
-        let state = self.state.load();
-        (state.ready != state.committed).then(|| state.paired.clone()).flatten()
-    }
-
-    pub fn set_offer_sink(&self, sink: CanvasOfferSink) { *self.offer_sink.lock().unwrap() = Some(sink); }
-
     pub(crate) fn set_compositor_waker(&self, waker: Arc<dyn LoopWaker>) {
         *self.compositor.lock().unwrap() = Some(waker);
-    }
-
-    pub fn canvas_ready(&self) {
-        self.signal(CANVAS_READY);
-    }
-
-    pub fn request_parent_commit(&self) {
-        self.signal(PARENT_COMMIT);
     }
 
     pub fn content_frame_queued(&self) {
@@ -312,7 +212,10 @@ impl CanvasGeometryGate {
     pub fn content_frames_submitted(&self, submitted: usize) {
         let before = self.content_frames.try_update(Ordering::AcqRel, Ordering::Acquire, |queued| Some(queued.saturating_sub(submitted)));
         if before.is_ok_and(|queued| queued != 0 && queued <= submitted) {
-            self.signal(CANVAS_READY);
+            self.content_ready.store(true, Ordering::Release);
+            if let Some(waker) = self.compositor.lock().unwrap().as_ref() {
+                waker.wake();
+            }
         }
     }
 
@@ -320,189 +223,9 @@ impl CanvasGeometryGate {
         self.content_frames.load(Ordering::Acquire) != 0
     }
 
-    fn signal(&self, signal: u8) {
-        self.signals.fetch_or(signal, Ordering::AcqRel);
-        if let Some(waker) = self.compositor.lock().unwrap().as_ref() {
-            waker.wake();
-        }
+    pub(crate) fn take_content_ready(&self) -> bool {
+        self.content_ready.swap(false, Ordering::AcqRel)
     }
-
-    pub(crate) fn take_signals(&self) -> Option<bool> {
-        let signals = self.signals.swap(0, Ordering::AcqRel);
-        (signals != 0).then_some(signals & PARENT_COMMIT != 0)
-    }
-
-    pub fn request_geometry(&self, geometry: u64, extent: [u32; 2]) {
-        self.update(|state| {
-            if geometry > state.requested.geometry {
-                state.requested.geometry = geometry;
-                state.requested_extent = extent;
-                state.candidate = None;
-            }
-        });
-    }
-
-    pub fn request_chrome(&self, chrome: u64) { self.update_chrome(chrome, false); }
-
-    pub fn reposition_chrome(&self, chrome: u64) -> Option<u64> { self.update_chrome(chrome, true) }
-
-    fn update_chrome(&self, chrome: u64, preserve_offer: bool) -> Option<u64> {
-        let mut offered = None;
-        self.update(|state| {
-            if chrome <= state.requested.chrome { return; }
-            state.requested.chrome = chrome;
-            if preserve_offer && state.active {
-                offered = state.candidate.as_ref().map(|pair| pair.frame.canvas_epoch.chrome);
-            } else {
-                state.candidate = None;
-            }
-        });
-        offered
-    }
-
-    pub fn offered_chrome(&self) -> Option<u64> {
-        self.state.load().candidate.as_ref().map(|pair| pair.frame.canvas_epoch.chrome)
-    }
-
-    pub fn canvas_chromes(&self) -> [Option<u64>; 2] {
-        let state = self.state.load();
-        [state.candidate.as_ref().map(|pair| pair.frame.canvas_epoch.chrome), state.ready.filter(|_| state.active).map(|epoch| epoch.chrome)]
-    }
-
-    pub fn requested(&self) -> CanvasEpoch { self.state.load().requested }
-
-    pub fn register_owner(&self, owner: u64) {
-        if self.state.load().owner == owner { return; }
-        self.update(|state| {
-            if state.owner != owner {
-                state.owner = owner;
-                state.active = false;
-                state.candidate = None;
-                state.ready = None;
-                state.committed = None;
-                state.paired = None;
-            }
-        });
-    }
-
-    pub fn set_active(&self, owner: u64, active: bool) -> bool {
-        let current = self.state.load();
-        if current.owner != owner || current.active == active { return false; }
-        drop(current);
-        self.update(|state| {
-            if owner != 0 && state.owner == owner {
-                if active && state.ready != state.committed && state.paired.is_none() { return; }
-                state.active = active;
-            }
-        })
-    }
-
-    fn can_publish(state: &CanvasGeometryState, owner: u64, epoch: CanvasEpoch, extent: [u32; 2]) -> bool {
-        owner != 0 && state.owner == owner
-            && (!state.active || state.requested.geometry == epoch.geometry && state.ready == state.committed
-                && state.committed != Some(epoch)
-                && state.candidate.as_ref().is_some_and(|p| p.frame.canvas_epoch == epoch))
-            && (state.requested.geometry != epoch.geometry || state.requested_extent == extent)
-    }
-
-    pub fn publish_canvas_epoch(&self, owner: u64, epoch: CanvasEpoch, extent: [u32; 2], present: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
-        let _transaction = self.transaction.lock().unwrap();
-        let state = self.state.load_full();
-        if !Self::can_publish(&state, owner, epoch, extent) { return Ok(false); }
-        let pair = state.candidate.as_ref().filter(|p| p.frame.canvas_epoch == epoch).cloned();
-        if !present()? { return Ok(false); }
-        self.update(|state| {
-            if state.owner == owner {
-                state.ready = Some(epoch);
-                state.paired = pair;
-                if !state.active { state.committed = None; }
-            }
-        });
-        Ok(true)
-    }
-
-    fn can_commit_state(state: &CanvasGeometryState, epoch: CanvasEpoch) -> bool {
-        if state.ready != state.committed && state.paired.is_some() { state.ready == Some(epoch) }
-        else { !state.active || state.requested == epoch && state.committed == Some(epoch) }
-    }
-
-    pub fn can_commit(&self, epoch: CanvasEpoch) -> bool {
-        Self::can_commit_state(&self.state.load(), epoch)
-    }
-
-    pub fn requires_commit(&self, epoch: CanvasEpoch) -> bool {
-        let state = self.state.load();
-        state.ready == Some(epoch) && state.committed != Some(epoch)
-    }
-
-    pub fn can_parent_commit(&self) -> bool {
-        let state = self.state.load();
-        state.paired.is_none() && (!state.active || state.ready == state.committed && state.committed == Some(state.requested))
-    }
-
-    pub fn set_commit_sink(&self, sink: CanvasCommitSink) {
-        *self.commit_sink.lock().unwrap() = Some(sink);
-    }
-
-    fn record_commit(&self, epoch: CanvasEpoch) {
-        let mut owner = 0;
-        self.update(|state| {
-            if state.ready == Some(epoch) && state.committed != Some(epoch) {
-                state.committed = Some(epoch);
-                state.paired = None;
-                state.candidate = None;
-                owner = state.owner;
-            }
-        });
-        if owner != 0 && let Some(sink) = self.commit_sink.lock().unwrap().clone() {
-            sink(owner, epoch);
-        }
-    }
-
-    pub fn commit_frame(&self, epoch: CanvasEpoch, present: impl FnOnce()) -> bool {
-        self.commit_frame_for_pair(epoch, None, present)
-    }
-
-    pub(crate) fn commit_frame_for_pair(&self, epoch: CanvasEpoch, pair: Option<&Arc<CanvasPair>>, present: impl FnOnce()) -> bool {
-        let Some((commit, ())) = self.acquire_frame_for_pair(epoch, pair, || ()) else { return false };
-        commit.present(present);
-        true
-    }
-
-    pub(crate) fn acquire_unpaired<T>(&self, acquire: impl FnOnce() -> T) -> (ParentFrameCommit<'_>, T) {
-        (ParentFrameCommit { gate: self, receipt: None }, acquire())
-    }
-
-    pub(crate) fn acquire_frame_for_pair<T>(&self, epoch: CanvasEpoch, pair: Option<&Arc<CanvasPair>>, acquire: impl FnOnce() -> T) -> Option<(ParentFrameCommit<'_>, T)> {
-        let receipt = {
-            let _transaction = self.transaction.lock().unwrap();
-            let state = self.state.load();
-            if !Self::can_commit_state(&state, epoch) { return None; }
-            if state.paired.as_ref().zip(pair).is_some_and(|(ready, pair)| !Arc::ptr_eq(ready, pair))
-                || state.paired.is_some() != pair.is_some() { return None; }
-            if state.active || pair.is_some() { Some(epoch) } else { state.ready }
-        };
-        Some((ParentFrameCommit { gate: self, receipt }, acquire()))
-    }
-
-    pub fn commit_parent_only(&self, present: impl FnOnce()) -> bool {
-        let _transaction = self.transaction.lock().unwrap();
-        self.commit_parent_locked(present)
-    }
-
-    pub fn try_commit_parent_only(&self, present: impl FnOnce()) -> bool {
-        let Ok(_transaction) = self.transaction.try_lock() else { return false; };
-        self.commit_parent_locked(present)
-    }
-
-    fn commit_parent_locked(&self, present: impl FnOnce()) -> bool {
-        if !self.can_parent_commit() { return false; }
-        let ready = self.state.load().ready;
-        present();
-        if let Some(epoch) = ready { self.record_commit(epoch); }
-        true
-    }
-
 }
 
 #[derive(Clone, Debug)]
@@ -1183,7 +906,6 @@ pub struct Frame {
     pub(crate) platform: Arc<crate::ui::FramePlatform>,
     pub scene_seq: u64,
     pub configure_generation: u64,
-    pub canvas_epoch: CanvasEpoch,
     pub chrome_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
     pub hides_content: bool,
     pub scene: SceneTransaction,
@@ -1591,29 +1313,6 @@ pub(crate) fn push_test_scroll(tree: &mut ctk_scene::ScrollTree, transform: ctk_
         content_size: ctk_scene::Size::new(200., 400.), viewport_size: ctk_scene::Size::new(200., 200.) })
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support {
-    use super::*;
-
-    pub fn offer_scene(gate: &CanvasGeometryGate, cfg: SurfaceConfigure, epoch: CanvasEpoch, seq: u64, scene: SceneTransaction) -> Arc<Frame> {
-        let frame = Arc::new(Frame { content_gesture: None, scene_seq: seq, configure_generation: cfg.generation, canvas_epoch: epoch, chrome_backdrop: None, hides_content: false,
-            scene, platform: Arc::default(), direct_scroll_targets: Vec::new() });
-        gate.offer_frame(CanvasPair { frame: frame.clone(), configure: cfg, input_ns: 0, ui_build_ns: 0 });
-        frame
-    }
-
-    pub fn present_published(gate: &CanvasGeometryGate) -> Option<Arc<Frame>> {
-        let pair = gate.pending_pair()?;
-        gate.commit_frame_for_pair(pair.frame.canvas_epoch, Some(&pair), || {}).then(|| pair.frame.clone())
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn offer_test_pair(gate: &CanvasGeometryGate, epoch: CanvasEpoch, cfg: SurfaceConfigure, scene_seq: u64) -> Arc<Frame> {
-    let size = ctk_scene::Size::new(cfg.logical_size()[0] as f32, cfg.logical_size()[1] as f32);
-    test_support::offer_scene(gate, cfg, epoch, scene_seq, SceneTransaction::empty(size, cfg.scale as f32))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1627,72 +1326,6 @@ mod tests {
     }
 
     #[test]
-    fn canvas_epoch_barrier_commits_only_the_matching_native_pair() {
-        let gate = CanvasGeometryGate::default();
-        let receipts = Arc::new(Mutex::new(Vec::new()));
-        let result = receipts.clone();
-        gate.set_commit_sink(Arc::new(move |owner, epoch| result.lock().unwrap().push((owner, epoch))));
-        let offers = Arc::new(Mutex::new(Vec::new()));
-        let offered = offers.clone();
-        gate.set_offer_sink(Arc::new(move |owner| offered.lock().unwrap().push(owner)));
-        let cfg = |generation, logical_size| SurfaceConfigure { generation, serial: generation as u32, size: SurfaceSize::Logical(logical_size), scale: 1., resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() };
-        let first = CanvasEpoch { geometry: 1, chrome: 1 };
-        let second = CanvasEpoch { geometry: 2, chrome: 1 };
-        let skipped = CanvasEpoch { geometry: 2, chrome: 2 };
-        let third = CanvasEpoch { geometry: 3, chrome: 3 };
-        gate.request_geometry(1, [640, 480]);
-        gate.request_chrome(1);
-        gate.register_owner(9);
-        assert!(gate.commit_frame(first, || {}));
-        assert!(receipts.lock().unwrap().is_empty());
-        assert!(gate.publish_canvas_epoch(9, first, [640, 480], || Ok(true)).unwrap());
-        assert!(gate.commit_frame(first, || {}));
-        assert_eq!(&*receipts.lock().unwrap(), &[(9, first)]);
-        gate.set_active(9, true);
-        gate.request_geometry(2, [1280, 960]);
-        assert!(!gate.commit_frame(first, || panic!("old frame admitted")));
-        assert!(!gate.commit_frame(second, || panic!("child not ready")));
-        assert!(!gate.commit_parent_only(|| panic!("pending child geometry exposed")));
-        assert!(!gate.publish_canvas_epoch(9, second, [1280, 960], || panic!("missing parent frame")).unwrap());
-        let frame = offer_test_pair(&gate, second, cfg(2, [1280, 960]), 2);
-        assert!(!gate.publish_canvas_epoch(8, second, [1280, 960], || panic!("retired child admitted")).unwrap());
-        assert!(gate.publish_canvas_epoch(9, second, [1280, 960], || {
-            assert!(!gate.try_commit_parent_only(|| panic!("shell committed an in-flight child")));
-            gate.request_chrome(2);
-            Ok(true)
-        }).unwrap());
-        let paired = gate.pending_pair().unwrap();
-        assert!(Arc::ptr_eq(&paired.frame, &frame));
-        assert_eq!(paired.configure.generation, 2);
-        offer_test_pair(&gate, skipped, cfg(2, [1280, 960]), 3);
-        gate.request_geometry(3, [1400, 1000]);
-        gate.request_chrome(3);
-        offer_test_pair(&gate, third, cfg(3, [1400, 1000]), 4);
-        assert!(Arc::ptr_eq(&gate.pending_pair().unwrap().frame, &frame));
-        assert!(!gate.commit_frame(third, || panic!("unpublished successor admitted")));
-        assert!(!gate.commit_parent_only(|| panic!("unpaired child exposed")));
-        assert!(!gate.publish_canvas_epoch(9, third, [1400, 1000], || panic!("new target acquired while held")).unwrap());
-        assert!(gate.commit_frame_for_pair(second, Some(&paired), || {}));
-        assert!(gate.pending_pair().is_none());
-        assert!(!gate.commit_frame_for_pair(second, Some(&paired), || panic!("retired pair admitted")));
-        assert!(!gate.publish_canvas_epoch(9, skipped, [1280, 960], || panic!("never staged request replayed")).unwrap());
-        assert!(!gate.publish_canvas_epoch(9, third, [1400, 1000], || panic!("an offer outlived its parent slot")).unwrap());
-        let newest = offer_test_pair(&gate, third, cfg(3, [1400, 1000]), 4);
-        assert!(!gate.publish_canvas_epoch(9, third, [640, 480], || panic!("wrong crop admitted")).unwrap());
-        assert!(gate.publish_canvas_epoch(9, third, [1400, 1000], || Ok(true)).unwrap());
-        let paired = gate.pending_pair().unwrap();
-        assert!(Arc::ptr_eq(&paired.frame, &newest));
-        assert!(gate.commit_frame_for_pair(third, Some(&paired), || {}));
-        assert!(!gate.publish_canvas_epoch(9, third, [1400, 1000], || panic!("committed epoch staged twice")).unwrap());
-        assert!(gate.state.load().candidate.is_none());
-        assert_eq!(&*receipts.lock().unwrap(), &[(9, first), (9, second), (9, third)]);
-        assert_eq!(&*offers.lock().unwrap(), &[9, 9, 9, 9]);
-        gate.register_owner(0);
-        assert!(gate.commit_parent_only(|| {}));
-        assert!(gate.commit_frame(third, || {}));
-    }
-
-    #[test]
     fn content_frames_stay_due_until_the_last_queued_one_is_submitted_and_then_wake_the_ui() {
         let gate = CanvasGeometryGate::default();
         assert!(!gate.content_frame_due());
@@ -1701,144 +1334,13 @@ mod tests {
         assert!(gate.content_frame_due());
         gate.content_frames_submitted(1);
         assert!(gate.content_frame_due(), "a second queued stroke frame keeps the UI yielding");
-        assert_eq!(gate.take_signals(), None);
+        assert!(!gate.take_content_ready());
         gate.content_frames_submitted(1);
         assert!(!gate.content_frame_due());
-        assert_eq!(gate.take_signals(), Some(false), "the last submission wakes the UI frame that yielded");
+        assert!(gate.take_content_ready(), "the last submission wakes the UI frame that yielded");
         gate.content_frames_submitted(1);
         assert!(!gate.content_frame_due());
-        assert_eq!(gate.take_signals(), None, "a report without a queued frame neither underflows nor wakes");
-    }
-
-    #[test]
-    fn w2_a_slow_ui_acquire_does_not_delay_a_canvas_present() {
-        let gate = Arc::new(CanvasGeometryGate::default());
-        let epoch = |chrome| CanvasEpoch { geometry: 1, chrome };
-        let extent = [640, 480];
-        gate.request_geometry(1, extent);
-        gate.register_owner(9);
-        gate.request_chrome(1);
-        assert!(gate.publish_canvas_epoch(9, epoch(1), extent, || Ok(true)).unwrap());
-        assert!(gate.commit_frame(epoch(1), || {}));
-        gate.request_chrome(2);
-        let (admitted, published) = gate.acquire_frame_for_pair(epoch(1), None, || {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let canvas = Arc::clone(&gate);
-            std::thread::spawn(move || {
-                let _ = tx.send(canvas.publish_canvas_epoch(9, epoch(2), extent, || Ok(true)));
-            });
-            rx.recv_timeout(std::time::Duration::from_secs(5))
-        }).expect("the UI frame is admitted");
-        admitted.present(|| {});
-        assert!(matches!(published, Ok(Ok(true))), "the canvas present waited on the UI acquire: {published:?}");
-        assert!(gate.requires_commit(epoch(2)));
-    }
-
-    #[test]
-    fn superseded_divider_frames_leave_a_parent_image_for_the_released_edge() {
-        use std::cell::Cell;
-        let gate = CanvasGeometryGate::default();
-        let epoch = |chrome| CanvasEpoch { geometry: 1, chrome };
-        let images = Cell::new(2);
-        let acquire = || {
-            let available = images.get();
-            assert!(available > 0, "parent swapchain exhausted");
-            images.set(available - 1);
-        };
-        let present = || images.set(images.get() + 1);
-        let cfg = SurfaceConfigure {
-            generation: 1, serial: 1, size: SurfaceSize::Logical([640, 480]), scale: 1.0,
-            resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(),
-        };
-        gate.request_geometry(1, cfg.physical_extent());
-        gate.register_owner(9);
-        gate.request_chrome(1);
-        assert!(gate.publish_canvas_epoch(9, epoch(1), cfg.physical_extent(), || Ok(true)).unwrap());
-        assert!(gate.commit_frame(epoch(1), || {}));
-        assert!(gate.set_active(9, true));
-
-        for revision in 1..=4 {
-            let (admitted, ()) = gate.acquire_frame_for_pair(epoch(revision), None, || {
-                acquire();
-                gate.request_chrome(revision + 1);
-            }).expect("an acquired image must keep its admitted frame");
-            admitted.present(present);
-            assert!(gate.acquire_frame_for_pair(epoch(revision), None, acquire).is_none());
-            assert_eq!(images.get(), 2, "a retired frame consumed an image");
-
-            let next = epoch(revision + 1);
-            offer_test_pair(&gate, next, cfg, revision + 1);
-            assert!(gate.publish_canvas_epoch(9, next, cfg.physical_extent(), || Ok(true)).unwrap());
-            let pair = gate.pending_pair().unwrap();
-            let (admitted, ()) = gate.acquire_frame_for_pair(next, Some(&pair), acquire).unwrap();
-            admitted.present(present);
-        }
-        assert_eq!(images.get(), 2);
-        assert!(gate.pending_pair().is_none());
-        assert!(gate.can_parent_commit());
-    }
-
-    #[test]
-    fn a_new_geometry_or_appearance_cancels_an_unpublished_motion_offer() {
-        let cfg = SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([640, 480]), scale: 1.,
-            resizing: false, input_ns: 0, chrome: Default::default() };
-        let first = CanvasEpoch { geometry: 1, chrome: 1 };
-        for resize in [false, true] {
-            let gate = CanvasGeometryGate::default();
-            gate.register_owner(7);
-            gate.set_active(7, true);
-            gate.request_geometry(1, cfg.physical_extent());
-            gate.request_chrome(1);
-            offer_test_pair(&gate, first, cfg, 1);
-            assert_eq!(gate.reposition_chrome(2), Some(1));
-            if resize { gate.request_geometry(2, [800, 600]); } else { gate.request_chrome(3); }
-            assert!(gate.offered_chrome().is_none());
-            assert!(!gate.publish_canvas_epoch(7, first, cfg.physical_extent(), || panic!("obsolete child")).unwrap());
-            assert!(gate.pending_pair().is_none());
-        }
-    }
-
-    #[test]
-    fn superseded_divider_frames_publish_every_acquired_child_image() {
-        use std::cell::Cell;
-
-        let gate = CanvasGeometryGate::default();
-        let epoch = |chrome| CanvasEpoch { geometry: 1, chrome };
-        let cfg = SurfaceConfigure {
-            generation: 1, serial: 1, size: SurfaceSize::Logical([640, 480]), scale: 1.0,
-            resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(),
-        };
-        gate.request_geometry(1, cfg.physical_extent());
-        gate.register_owner(9);
-        gate.set_active(9, true);
-        gate.request_chrome(1);
-
-        let available = Cell::new(2_u32);
-        let mut committed = Vec::new();
-        for revision in 1..=4 {
-            offer_test_pair(&gate, epoch(revision), cfg, revision);
-            let acquire = || {
-                let acquired = available.get() > 0;
-                if acquired { available.set(available.get() - 1); }
-                if revision < 4 {
-                    gate.request_chrome(revision + 1);
-                    offer_test_pair(&gate, epoch(revision + 1), cfg, revision + 1);
-                }
-                acquired
-            };
-            gate.publish_canvas_epoch(9, epoch(revision), cfg.physical_extent(), || Ok(acquire())).unwrap();
-            if let Some(pair) = gate.pending_pair() {
-                assert_eq!(pair.frame.canvas_epoch, epoch(revision));
-                assert!(gate.commit_frame_for_pair(epoch(revision), Some(&pair), || {
-                    available.set(available.get() + 1);
-                    committed.push(revision);
-                }));
-            }
-        }
-        assert_eq!(committed, [1, 2, 3, 4], "an acquired child image must reach its own parent frame");
-        assert_eq!(available.get(), 2);
-        assert!(gate.can_parent_commit());
-        assert!(gate.pending_pair().is_none());
+        assert!(!gate.take_content_ready(), "a report without a queued frame neither underflows nor wakes");
     }
 
     #[test]

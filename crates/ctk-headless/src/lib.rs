@@ -58,42 +58,43 @@ mod tests {
         }))
         .expect("device creation");
 
-        let mut surface =
-            OffscreenSurface::new(wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureUsages::empty());
-        let tex = surface.configure(&device, [64, 48]);
-        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
-            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("clear offscreen"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.25,
-                            g: 0.5,
-                            b: 0.75,
-                            a: 1.0,
-                        }),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                ..Default::default()
-            });
-        }
-        queue.submit(Some(encoder.finish()));
+        for format in [wgpu::TextureFormat::Bgra8Unorm, wgpu::TextureFormat::Rgba8Unorm] {
+            let mut surface = OffscreenSurface::new(format, wgpu::TextureUsages::empty());
+            let tex = surface.configure(&device, [64, 48]);
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear offscreen"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.25,
+                                g: 0.5,
+                                b: 0.75,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                });
+            }
+            queue.submit(Some(encoder.finish()));
 
-        let snapshot = surface
-            .snapshot(&device, &queue, Vec::new())
-            .expect("offscreen snapshot");
-        let pixels = snapshot.readback_bgra8();
-        assert_eq!(pixels.len(), 64 * 48 * 4);
-        assert!((pixels[0] as i32 - 191).abs() <= 2);
-        assert!((pixels[1] as i32 - 128).abs() <= 2);
-        assert!((pixels[2] as i32 - 64).abs() <= 2);
-        assert_eq!(pixels[3], 255);
+            let snapshot = surface
+                .snapshot(&device, &queue, Vec::new())
+                .expect("offscreen snapshot");
+            let pixels = snapshot.readback_bgra8();
+            assert_eq!(pixels.len(), 64 * 48 * 4);
+            assert!((pixels[0] as i32 - 191).abs() <= 2);
+            assert!((pixels[1] as i32 - 128).abs() <= 2);
+            assert!((pixels[2] as i32 - 64).abs() <= 2);
+            assert_eq!(pixels[3], 255);
+        }
 
         let clock = Arc::new(SyntheticClock::new(2_000_000_000, 120.0));
         let driver = HeadlessPresentationDriver::new(
@@ -106,7 +107,11 @@ mod tests {
         let before_present = driver.tick_vblank();
         assert!(!before_present.fire_frame_callback && before_present.main_feedback_seqs.is_empty(),
             "a vblank before the present completes nothing it requested");
-        assert!(driver.record_present(None, snapshot.clone()).is_none());
+        assert!(driver.record_composed_commit(7).is_none());
+        assert_eq!(driver.main_presents(), 1);
+        assert_eq!(driver.committed_main_feedback(), 7);
+        assert!(driver.record_composed_commit(7).is_none());
+        assert_eq!(driver.main_presents(), 1, "re-committing the same UI feedback before vblank does not double count");
         assert_eq!(driver.pending_main_feedback().len(), 1);
         assert!(driver.main_frame_callback_pending());
 
@@ -121,8 +126,10 @@ mod tests {
         driver.request_main_frame_callback();
         driver.request_main_feedback(8);
         let auto = driver
-            .record_present(None, snapshot)
+            .record_composed_commit(8)
             .expect("auto mode completes immediately");
+        assert_eq!(driver.main_presents(), 2);
+        assert_eq!(driver.committed_main_feedback(), 8);
         assert_eq!(auto.presented_ns, 2_024_999_999);
         assert_eq!(auto.main_feedback_seqs, vec![8]);
         assert!(auto.fire_frame_callback);
@@ -325,17 +332,18 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_only_commit_shows_the_canvas_frame_waiting_for_it_at_the_next_vblank() {
+    fn a_composed_commit_shows_the_canvas_frame_waiting_for_it_at_the_next_vblank() {
         let (ready, controller, _ui_rx, thread) = spawn_test_shell(Arc::new(ctk_runtime::state::RuntimeCore::default()));
         let driver = controller.presentation();
+        let commit = ready.compositor.composed_presentation_feedback().expect("headless composed presentation feedback");
         driver.set_mode(PresentationMode::Auto);
         let shown = driver.request_canvas_feedback();
-        ready.compositor.commit_main_only();
+        commit(1);
         assert_eq!(driver.take_canvas_presented(|token| token == shown).len(), 1, "an automatic display shows the commit at once");
 
         driver.set_mode(PresentationMode::Manual);
         let waiting = driver.request_canvas_feedback();
-        ready.compositor.commit_main_only();
+        commit(2);
         assert!(driver.take_canvas_presented(|token| token == waiting).is_empty(), "a manual display waits for its vblank");
         controller.tick_vblank();
         assert_eq!(driver.take_canvas_presented(|token| token == waiting).len(), 1);

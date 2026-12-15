@@ -966,14 +966,6 @@ impl WebCompositor {
 }
 
 impl CompositorPlatform for WebCompositor {
-    fn composes_chrome(&self) -> bool {
-        true
-    }
-
-    fn create_main_surface(&self, _instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
-        Err("The canvas composes the chrome".into())
-    }
-
     fn create_popup_surface(&self, instance: &wgpu::Instance, slot: PopupSlot) -> Result<wgpu::Surface<'static>, String> {
         Self::surface(instance, popup_layer(slot))
     }
@@ -986,16 +978,10 @@ impl CompositorPlatform for WebCompositor {
         true
     }
 
-    fn ack_main_configure(&self, _serial: u32, _logical: [u32; 2]) {}
-
     fn request_main_frame_callback(&self) {
         if self.frame_gate.request() {
             host::request_frame();
         }
-    }
-
-    fn request_main_presentation_feedback(&self, _seq: u64) -> bool {
-        false
     }
 
     fn set_popup_viewport(&self, _slot: PopupSlot, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
@@ -1003,8 +989,6 @@ impl CompositorPlatform for WebCompositor {
     fn request_popup_presentation_feedback(&self, _slot: PopupSlot, _seq: u64) -> bool {
         false
     }
-
-    fn commit_main_only(&self) {}
 
     fn flush_main_commit(&self) {
         host::main_presented();

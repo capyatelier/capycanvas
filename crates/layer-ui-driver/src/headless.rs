@@ -91,11 +91,6 @@ impl HeadlessAppConfig {
         self
     }
 
-    pub fn with_composed_chrome(mut self, composed: bool) -> Self {
-        self.window = self.window.with_composed_chrome(composed);
-        self
-    }
-
     pub fn with_workspaces_dir(mut self, dir: PathBuf) -> Self {
         self.workspaces_dir = Some(dir);
         self
@@ -261,6 +256,7 @@ impl CanvasSurface for HeadlessCanvasSurface {
             let bytes = snapshot.readback_bgra8();
             self.shared.recorded.lock().unwrap().push((seq, extent, bytes));
         }
+        *self.shared.last_extent.lock().unwrap() = extent;
         *self.shared.last_frame.lock().unwrap() = Some(snapshot);
     }
 
@@ -892,7 +888,11 @@ impl HeadlessApp {
                 self.tick_vblank();
             }
             let mut quiet = None;
-            if self.app.layout().configured && self.app.ui_presents() > 0 {
+            if self.app.layout().configured
+                && self.app.ui_presents() > 0
+                && self.presentation().main_presents() > 0
+                && self.canvas().presents() > 0
+            {
                 let query = self.app.query_owner()?;
                 if let Some(error) = &query.host_error {
                     return Err(error.clone());
@@ -999,16 +999,25 @@ impl HeadlessApp {
     }
 
     pub fn present_latest_frame(&self, timeout: Duration) -> Result<(), String> {
-        let gate = &self.app.shared.canvas_geometry;
         let deadline = Instant::now() + timeout;
         loop {
+            let latest = self.app.shared.composed_chrome.latest();
+            let committed = latest.as_ref().is_some_and(|frame| {
+                frame.feedback != 0
+                    && self.presentation().committed_main_feedback() >= frame.feedback
+            });
             let awaiting_vblank = self.presentation().main_frame_callback_pending()
-                && self.presentation().main_presents() == self.app.ui_presents();
-            if awaiting_vblank && gate.can_parent_commit() {
+                && latest.as_ref().is_some_and(|frame| frame.revision == self.app.ui_presents());
+            if self.app.ui_settled() && committed && awaiting_vblank {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(format!("Timed out presenting canvas epoch {:?}", gate.requested()));
+                return Err(format!(
+                    "Timed out presenting composed frame (ui_settled={} committed={} awaiting_vblank={})",
+                    self.app.ui_settled(),
+                    committed,
+                    awaiting_vblank,
+                ));
             }
             if awaiting_vblank {
                 self.tick_vblank();
@@ -1040,8 +1049,19 @@ impl HeadlessApp {
     }
 
     pub fn readback_main_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
-        let frame = self.presentation().last_main_frame()?;
-        Some((frame.extent, frame.readback_bgra8()))
+        let gpu = self.app.shared.composed_chrome.gpu()?;
+        let frame = self.app.shared.composed_chrome.latest()?;
+        let extent = frame.physical;
+        let snapshot = ctk_headless::OffscreenFrameSnapshot::new(
+            gpu.device,
+            gpu.queue,
+            frame.texture.clone(),
+            extent,
+            Vec::new(),
+        );
+        let pixels = snapshot.readback_bgra8();
+        drop(frame);
+        Some((extent, pixels))
     }
 
     pub fn readback_canvas_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
@@ -1049,20 +1069,7 @@ impl HeadlessApp {
     }
 
     pub fn readback_composed_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
-        if self.app.shared.composed_chrome.composes() {
-            return self.readback_canvas_bgra8();
-        }
-        let (extent, mut bgra) = self.readback_main_bgra8()?;
-        if let Some((_, canvas)) = self.readback_canvas_bgra8().filter(|(canvas, _)| *canvas == extent) {
-            for (ui, below) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(canvas.as_chunks::<4>().0) {
-                let uncovered = 255 - u16::from(ui[3]);
-                for channel in 0..3 {
-                    ui[channel] = (u16::from(ui[channel]) + (u16::from(below[channel]) * uncovered + 127) / 255).min(255) as u8;
-                }
-                ui[3] = 255;
-            }
-        }
-        Some((extent, bgra))
+        self.readback_canvas_bgra8()
     }
 
     pub fn into_parts(self) -> (GpuApp, HeadlessController) {

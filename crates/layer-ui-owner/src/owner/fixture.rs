@@ -524,7 +524,6 @@ impl OwnerFixture {
             last_workspace_tick: web_time::Instant::now(),
             next_stats_sample_ns: 0,
             closing_until: None,
-            _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
         Self { body: Box::new(ModelLoop::new(state, Inbox::new(owner_rx, waker))), owner, dispatched: 0, storage: gate, platform, lanes, worker, detached_pool, clock, ui, comp, tasks: Vec::new(), keys_handled }
     }

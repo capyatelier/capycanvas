@@ -108,9 +108,6 @@ pub enum OwnerMsg {
     },
     Scroll(ctk_runtime::router::ContentScroll),
     CanvasGeometry { layout: Arc<ctk_runtime::state::ShellLayout> },
-    CanvasCommitted { owner: u64, epoch: ctk_runtime::state::CanvasEpoch },
-    CanvasFrameOffered { owner: u64 },
-    ChromeChanged,
     Dispatch(UiAction, mpsc::Sender<Result<(), String>>),
     DispatchAsync {
         action: UiAction,

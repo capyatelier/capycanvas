@@ -106,6 +106,11 @@ impl OffscreenFrameSnapshot {
         }
         drop(mapped);
         buffer.unmap();
+        if matches!(self.texture.format(), wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Rgba8UnormSrgb) {
+            for px in out.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+        }
         out
     }
 }
@@ -200,13 +205,12 @@ struct PresentationDriverInner {
     canvas_feedback: Mutex<CanvasFeedback>,
     canvas_tokens: AtomicU64,
     main_frame_callback_pending: AtomicBool,
+    committed_main_feedback: AtomicU64,
     main_presents: AtomicU64,
     popup_presents: AtomicU64,
-    main_viewport: Mutex<Option<Viewport>>,
     popup_viewports: Mutex<HashMap<PopupSlot, Viewport>>,
     acked_main_configure: Mutex<Option<(u32, [u32; 2])>>,
     acked_popup_configures: Mutex<Vec<(PopupSlot, u32, [u32; 2])>>,
-    last_main_frame: Mutex<Option<OffscreenFrameSnapshot>>,
     last_popup_frames: Mutex<HashMap<PopupSlot, OffscreenFrameSnapshot>>,
 }
 
@@ -233,13 +237,12 @@ impl HeadlessPresentationDriver {
                 canvas_feedback: Mutex::default(),
                 canvas_tokens: AtomicU64::new(0),
                 main_frame_callback_pending: AtomicBool::new(false),
+                committed_main_feedback: AtomicU64::new(0),
                 main_presents: AtomicU64::new(0),
                 popup_presents: AtomicU64::new(0),
-                main_viewport: Mutex::new(None),
                 popup_viewports: Mutex::new(HashMap::new()),
                 acked_main_configure: Mutex::new(None),
                 acked_popup_configures: Mutex::new(Vec::new()),
-                last_main_frame: Mutex::new(None),
                 last_popup_frames: Mutex::new(HashMap::new()),
             }),
         }
@@ -267,6 +270,10 @@ impl HeadlessPresentationDriver {
 
     pub fn main_presents(&self) -> u64 {
         self.inner.main_presents.load(Ordering::Acquire)
+    }
+
+    pub fn committed_main_feedback(&self) -> u64 {
+        self.inner.committed_main_feedback.load(Ordering::Acquire)
     }
 
     pub fn popup_presents(&self) -> u64 {
@@ -314,10 +321,6 @@ impl HeadlessPresentationDriver {
         }
     }
 
-    pub(crate) fn set_main_viewport(&self, source: (f64, f64, f64, f64), dest: (i32, i32)) {
-        *self.inner.main_viewport.lock().unwrap() = Some((source, dest));
-    }
-
     pub(crate) fn set_popup_viewport(
         &self,
         slot: PopupSlot,
@@ -347,34 +350,22 @@ impl HeadlessPresentationDriver {
         self.inner.acked_popup_configures.lock().unwrap().clone()
     }
 
-    pub fn last_main_frame(&self) -> Option<OffscreenFrameSnapshot> {
-        self.inner.last_main_frame.lock().unwrap().clone()
-    }
-
     pub fn last_popup_frame(&self, slot: PopupSlot) -> Option<OffscreenFrameSnapshot> {
         self.inner.last_popup_frames.lock().unwrap().get(&slot).cloned()
     }
 
-    pub(crate) fn record_present(
+    pub(crate) fn record_popup_present(
         &self,
-        slot: Option<PopupSlot>,
+        slot: PopupSlot,
         snapshot: OffscreenFrameSnapshot,
     ) -> Option<PresentationCompletion> {
-        match slot {
-            None => {
-                *self.inner.last_main_frame.lock().unwrap() = Some(snapshot);
-                self.inner.main_presents.fetch_add(1, Ordering::AcqRel);
-            }
-            Some(popup_slot) => {
-                self.inner
-                    .last_popup_frames
-                    .lock()
-                    .unwrap()
-                    .insert(popup_slot, snapshot);
-                self.inner.popup_presents.fetch_add(1, Ordering::AcqRel);
-            }
-        }
-        self.commit_requests(slot);
+        self.inner
+            .last_popup_frames
+            .lock()
+            .unwrap()
+            .insert(slot, snapshot);
+        self.inner.popup_presents.fetch_add(1, Ordering::AcqRel);
+        self.commit_requests(Some(slot));
         self.record_commit()
     }
 
@@ -382,7 +373,10 @@ impl HeadlessPresentationDriver {
         (self.mode() == PresentationMode::Auto).then(|| self.tick_vblank())
     }
 
-    pub(crate) fn record_composed_commit(&self) -> Option<PresentationCompletion> {
+    pub(crate) fn record_composed_commit(&self, seq: u64) -> Option<PresentationCompletion> {
+        if self.inner.committed_main_feedback.fetch_max(seq, Ordering::AcqRel) < seq {
+            self.inner.main_presents.fetch_add(1, Ordering::AcqRel);
+        }
         self.commit_requests(None);
         self.record_commit()
     }
