@@ -1371,7 +1371,6 @@ impl CtkApp for CapyCtkApp {
                 }
             }
             AppEvent::ScenePresented { scene_seq, retain_from, scroll_offsets, pointer, now_ns } => {
-                self.host.note_frame_presented(scene_seq);
                 let popup_changed = self.host.ack_scene_presented_retaining(scene_seq, retain_from);
                 let scroll_changed = self.host.ack_presented_scrolls(scene_seq, scroll_offsets);
                 let hover = self.host.presented_hover(
@@ -1388,7 +1387,10 @@ impl CtkApp for CapyCtkApp {
                 let changed = self.host.on_compositor_settled(now_ns);
                 AppDirty { rebuild: changed, a11y: changed }.into()
             }
-            AppEvent::AnimationTick => NotifyOutcome::rebuild(self.host.has_active_transitions()),
+            AppEvent::AnimationTick => {
+                self.host.note_animation_tick();
+                NotifyOutcome::rebuild(self.host.has_active_transitions())
+            }
             AppEvent::Platform(event) => {
                 self.owner.send(OwnerMsg::Platform(event));
                 NotifyOutcome::default()
@@ -1645,7 +1647,6 @@ impl CtkApp for CapyCtkApp {
 
     fn on_scene_submitted(&mut self, scene_seq: u64) {
         self.host.record_submitted_scene(scene_seq);
-        self.host.note_frame_submitted(scene_seq);
     }
 
     fn active_popup(&self, slot: PopupSlot, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
@@ -4435,6 +4436,117 @@ mod tests {
         });
         let _inv2 = rx2.recv().expect("steady inventory reply");
         assert!(!steady_query.dirty.rebuild);
+    }
+
+    #[test]
+    fn screen_switch_advances_every_ticked_frame_when_presented_acks_lag() {
+        use layer_ui::gallery::ScreenMode;
+        let viewport = [1280.0_f32, 860.0_f32];
+        let step_ns = 17_000_000u64;
+        for ack_lag in [1usize, 2, 3] {
+            let (mut app, mut snap) = single_drawing_app(viewport, ScreenMode::Gallery);
+            let active = snap.gallery.active_drawing.clone().expect("active drawing");
+            let key_id = layer_ui_app::gallery_thumb_key(&active);
+            let thumb_tex = TextureNamespace::GalleryThumb.texture(1);
+            let _ = app.notify(AppEvent::TextureReady {
+                key: TextureKey {
+                    namespace: TextureNamespace::GalleryThumb.id(),
+                    id: key_id,
+                    sub_id: (1920u64 << 32) | 1080,
+                    revision: 1,
+                },
+                texture_id: thumb_tex,
+            });
+            let mut seq = 1u64;
+            let _ = app.build_scene(viewport, 1.0, 1_000_000_000);
+            app.on_scene_submitted(seq);
+            let _ = app.notify(AppEvent::ScenePresented {
+                scene_seq: seq,
+                retain_from: seq,
+                scroll_offsets: Arc::from([]),
+                pointer: None,
+                now_ns: 1_000_000_000,
+            });
+            let _ = app.notify(AppEvent::AnimationTick);
+
+            let t0 = 2_000_000_000u64;
+            Arc::make_mut(&mut snap.gallery).screen = ScreenMode::Canvas;
+            let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: t0 });
+            let mut pending = std::collections::VecDeque::new();
+            let hero_rect = |scene: &ctk_scene::SceneTransaction| {
+                scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+                    ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == thumb_tex => Some(*rect),
+                    _ => None,
+                })
+            };
+
+            let first = app.build_scene(viewport, 1.0, t0);
+            seq += 1;
+            app.on_scene_submitted(seq);
+            pending.push_back(seq);
+            let _dup = app.build_scene(viewport, 1.0, t0);
+            seq += 1;
+            app.on_scene_submitted(seq);
+            pending.push_back(seq);
+
+            let _ = app.notify(AppEvent::Custom {
+                query: CapyUiEvent::CanvasReady,
+                viewport,
+                scale: 1.0,
+                now_ns: t0,
+            });
+
+            let first_rect = hero_rect(&first.scene).expect("initial hero rect");
+            let mut prev_rect = first_rect;
+            let mut growing_steps = 0usize;
+            let mut settled_step = None;
+            for step in 1..=120u64 {
+                let now_ns = t0 + step * step_ns;
+                let _ = app.notify(AppEvent::AnimationTick);
+                let built = app.build_scene(viewport, 1.0, now_ns);
+                seq += 1;
+                app.on_scene_submitted(seq);
+                pending.push_back(seq);
+                if pending.len() > ack_lag {
+                    let ack = pending.pop_front().unwrap();
+                    let _ = app.notify(AppEvent::ScenePresented {
+                        scene_seq: ack,
+                        retain_from: ack,
+                        scroll_offsets: Arc::from([]),
+                        pointer: None,
+                        now_ns,
+                    });
+                }
+                if !built.animating {
+                    settled_step = Some(step);
+                    break;
+                }
+                assert!(
+                    built.scene.full_redraw,
+                    "ack_lag={ack_lag} step={step}: ticked switch frame repeated the previous pose"
+                );
+                if let Some(rect) = hero_rect(&built.scene) {
+                    if rect.width > prev_rect.width + 0.01 {
+                        growing_steps += 1;
+                    }
+                    assert!(
+                        rect.width >= prev_rect.width - 0.01,
+                        "ack_lag={ack_lag} step={step}: hero shrank backwards from {prev_rect:?} to {rect:?}"
+                    );
+                    prev_rect = rect;
+                }
+            }
+            assert!(
+                growing_steps >= 10,
+                "ack_lag={ack_lag}: expected smooth flight frames, got {growing_steps} (first={first_rect:?}, last={prev_rect:?}, settled={settled_step:?})"
+            );
+            let settled_step = settled_step.expect("switch must settle");
+            assert!(
+                settled_step <= 80,
+                "ack_lag={ack_lag}: switch took {settled_step} frames (~{} ms), stretched by lagged acks",
+                settled_step * 17
+            );
+        }
     }
 
     #[derive(Default)]

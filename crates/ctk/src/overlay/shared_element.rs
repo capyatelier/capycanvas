@@ -147,19 +147,11 @@ struct Glide {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ClockFrame {
-    scene_seq: u64,
-    frame_ns: u64,
-    motion_ns: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameClock {
-    motion_ns: u64,
-    frame_ns: Option<u64>,
+    motion_ns: Option<u64>,
+    last_ns: Option<u64>,
     paced: bool,
-    built: Option<(u64, u64)>,
-    submitted: [Option<ClockFrame>; 4],
+    tick_pending: bool,
 }
 
 impl FrameClock {
@@ -167,34 +159,39 @@ impl FrameClock {
         if !self.paced {
             return now_ns;
         }
-        self.frame_ns.map_or(self.motion_ns, |frame_ns| {
-            self.motion_ns.saturating_add(now_ns.saturating_sub(frame_ns).min(MAX_FRAME_STEP_NS))
+        let motion_ns = self.motion_ns.unwrap_or(now_ns);
+        if !self.tick_pending {
+            return motion_ns;
+        }
+        self.last_ns.map_or(motion_ns, |last_ns| {
+            motion_ns.saturating_add(now_ns.saturating_sub(last_ns).min(MAX_FRAME_STEP_NS))
         })
     }
 
-    fn built(&mut self, now_ns: u64) {
-        self.built = Some((now_ns, self.at(now_ns)));
-    }
-
-    fn submitted(&mut self, scene_seq: u64) {
-        if let Some((frame_ns, motion_ns)) = self.built.take() {
-            self.submitted.rotate_right(1);
-            self.submitted[0] = Some(ClockFrame { scene_seq, frame_ns, motion_ns });
+    fn advance(&mut self, now_ns: u64) -> u64 {
+        if !self.paced {
+            self.motion_ns = Some(now_ns);
+            self.last_ns = Some(now_ns);
+            return now_ns;
         }
+        let next = self.at(now_ns);
+        let first = self.last_ns.is_none();
+        let ticked = std::mem::take(&mut self.tick_pending);
+        if self.motion_ns.is_none() || first || ticked {
+            self.motion_ns = Some(next);
+            self.last_ns = Some(now_ns);
+        }
+        next
     }
 
-    fn presented(&mut self, scene_seq: u64) {
-        let Some(frame) = self.submitted.iter().flatten().find(|frame| frame.scene_seq <= scene_seq).copied() else { return };
-        self.submitted.iter_mut().filter(|entry| entry.is_some_and(|entry| entry.scene_seq <= scene_seq)).for_each(|entry| *entry = None);
-        self.motion_ns = frame.motion_ns;
-        self.frame_ns = Some(frame.frame_ns);
+    fn tick(&mut self) {
         self.paced = true;
+        self.tick_pending = true;
     }
 
     fn restart(&mut self) {
-        self.frame_ns = None;
-        self.built = None;
-        self.submitted = [None; 4];
+        self.last_ns = None;
+        self.tick_pending = false;
     }
 }
 
@@ -213,7 +210,7 @@ impl Default for ScreenSwitch {
 
 impl ScreenSwitch {
     pub const fn new(initial: ScreenTarget) -> Self {
-        Self { state: SwitchState::Settled(initial), glide: None, clock: FrameClock { motion_ns: 0, frame_ns: None, paced: false, built: None, submitted: [None; 4] } }
+        Self { state: SwitchState::Settled(initial), glide: None, clock: FrameClock { motion_ns: None, last_ns: None, paced: false, tick_pending: false } }
     }
 
     pub fn target(&self) -> ScreenTarget {
@@ -378,7 +375,6 @@ impl ScreenSwitch {
     }
 
     pub fn commit_scrub(&mut self, now_ns: u64, _motion: SharedElementMotion) {
-        let now_ns = self.clock.at(now_ns);
         if let SwitchState::Scrubbing {
             key,
             tile,
@@ -390,6 +386,8 @@ impl ScreenSwitch {
             ..
         } = self.state
         {
+            self.clock.restart();
+            let now_ns = self.clock.at(now_ns);
             self.state = SwitchState::Closing {
                 key,
                 tile,
@@ -405,7 +403,6 @@ impl ScreenSwitch {
     }
 
     pub fn cancel_scrub(&mut self, now_ns: u64, _motion: SharedElementMotion) {
-        let now_ns = self.clock.at(now_ns);
         if let SwitchState::Scrubbing {
             key,
             tile,
@@ -417,6 +414,8 @@ impl ScreenSwitch {
             ..
         } = self.state
         {
+            self.clock.restart();
+            let now_ns = self.clock.at(now_ns);
             self.state = SwitchState::Opening {
                 key,
                 tile,
@@ -502,12 +501,8 @@ impl ScreenSwitch {
         }
     }
 
-    pub fn note_scene_submitted(&mut self, scene_seq: u64) {
-        self.clock.submitted(scene_seq);
-    }
-
-    pub fn note_scene_presented(&mut self, scene_seq: u64) {
-        self.clock.presented(scene_seq);
+    pub fn note_frame_tick(&mut self) {
+        self.clock.tick();
     }
 
     fn motion_now(&mut self, now_ns: u64) -> u64 {
@@ -518,8 +513,8 @@ impl ScreenSwitch {
     }
 
     pub fn advance(&mut self, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
-        self.clock.built(now_ns);
-        let sample = self.sample(now_ns, motion);
+        let motion_ns = self.clock.advance(now_ns);
+        let sample = self.sample_at(motion_ns, motion);
         if !sample.active && !matches!(self.state, SwitchState::Settled(_)) {
             self.state = SwitchState::Settled(sample.target);
             self.glide = None;
@@ -801,10 +796,8 @@ mod tests {
     }
 
     fn frame(sw: &mut ScreenSwitch, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
-        let sample = sw.advance(now_ns, motion);
-        sw.note_scene_submitted(now_ns);
-        sw.note_scene_presented(now_ns);
-        sample
+        sw.note_frame_tick();
+        sw.advance(now_ns, motion)
     }
 
     fn reporting_switch(target: ScreenTarget, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitch {
@@ -872,34 +865,78 @@ mod tests {
     }
 
     #[test]
-    fn builds_that_are_not_presented_do_not_advance_the_switch_clock() {
+    fn rebuilds_without_a_tick_do_not_advance_the_switch_clock() {
         let motion = MotionTokens::DEFAULT.shared_element();
         let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
         let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
         let mut sw = reporting_switch(ScreenTarget::Secondary, 0, motion);
         sw.begin_open(3, Some(tile), canvas, false, 0, motion);
-        frame(&mut sw, 0, motion);
-        let one_step = {
-            let mut reference = reporting_switch(ScreenTarget::Secondary, 0, motion);
-            reference.begin_open(3, Some(tile), canvas, false, 0, motion);
-            frame(&mut reference, 0, motion);
-            reference.sample(MAX_FRAME_STEP_NS, motion)
-        };
-        for step in 1..=12 {
-            assert_eq!(sw.advance(step * 4_000_000 + 30_000_000, motion), one_step, "unsubmitted build {step}");
-            sw.note_scene_submitted(step);
-            assert_eq!(sw.sample(step * 4_000_000 + 31_000_000, motion), one_step, "unpresented frame {step}");
-        }
-        sw.note_scene_presented(12);
+        let first = sw.advance(0, motion);
         let mut reference = reporting_switch(ScreenTarget::Secondary, 0, motion);
         reference.begin_open(3, Some(tile), canvas, false, 0, motion);
-        frame(&mut reference, 0, motion);
-        frame(&mut reference, MAX_FRAME_STEP_NS, motion);
-        assert_eq!(sw.advance(500_000_000, motion), reference.sample(2 * MAX_FRAME_STEP_NS, motion), "one submit commits one clamped frame");
+        assert_eq!(first, frame(&mut reference, 0, motion));
+
+        for step in 1..=5 {
+            let now_ns = step * 35_000_000;
+            assert_eq!(sw.advance(now_ns, motion), first, "cold-open unticked rebuild {step}");
+            assert_eq!(sw.sample(now_ns + 1_000_000, motion), first, "cold-open sample {step}");
+        }
+
+        let after_first_tick = frame(&mut sw, 200_000_000, motion);
+        let one_step = frame(&mut reference, MAX_FRAME_STEP_NS, motion);
+        assert_eq!(after_first_tick, one_step, "first tick after stall advances one clamped step");
+
+        for step in 1..=5 {
+            let now_ns = 200_000_000 + step * 35_000_000;
+            assert_eq!(sw.advance(now_ns, motion), one_step, "mid-flight unticked rebuild {step}");
+        }
+
+        let after_second_tick = frame(&mut sw, 500_000_000, motion);
+        let two_steps = frame(&mut reference, 2 * MAX_FRAME_STEP_NS, motion);
+        assert_eq!(after_second_tick, two_steps, "next tick advances one more clamped step");
     }
 
     #[test]
-    fn a_host_that_never_reports_frames_runs_the_switch_on_wall_time() {
+    fn repeated_same_now_start_builds_advance_every_ticked_frame_and_settle_on_time() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
+        let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
+        let t0 = 2_000_000_000u64;
+        let step_ns = 17_000_000u64;
+        let mut steady = reporting_switch(ScreenTarget::Secondary, 1_000_000_000, motion);
+        steady.begin_open(7, Some(tile), canvas, false, t0, motion);
+        let steady_first = frame(&mut steady, t0, motion);
+        steady.note_primary_ready(t0);
+        let expected_steps = (1..=120u64)
+            .find(|&step| !frame(&mut steady, t0 + step * step_ns, motion).active)
+            .expect("steady switch must settle");
+
+        let mut sw = reporting_switch(ScreenTarget::Secondary, 1_000_000_000, motion);
+        sw.begin_open(7, Some(tile), canvas, false, t0, motion);
+        let first = sw.advance(t0, motion);
+        assert_eq!(first, steady_first);
+        assert_eq!(sw.advance(t0, motion), first, "same-now unticked rebuild holds first pose");
+        sw.note_primary_ready(t0);
+
+        let mut prev = first;
+        let mut settled_step = None;
+        for step in 1..=120u64 {
+            let next = frame(&mut sw, t0 + step * step_ns, motion);
+            if !next.active {
+                settled_step = Some(step);
+                break;
+            }
+            assert_ne!(next, prev, "step {step}: consecutive ticked samples must differ");
+            if let (Some(a), Some(b)) = (prev.hero_rect, next.hero_rect) {
+                assert!(b.width >= a.width - 0.001, "step {step}: hero shrank backwards");
+            }
+            prev = next;
+        }
+        assert_eq!(settled_step, Some(expected_steps), "switch must settle in the exact steady frame count");
+    }
+
+    #[test]
+    fn a_host_that_never_ticks_runs_the_switch_on_wall_time() {
         let motion = MotionTokens::DEFAULT.shared_element();
         let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
         let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
@@ -907,7 +944,7 @@ mod tests {
         sw.begin_open(3, Some(tile), canvas, false, 0, motion);
         sw.note_primary_ready(0);
         sw.advance(0, motion);
-        assert!(!sw.advance(2_000_000_000, motion).active, "an unreported host never freezes the switch");
+        assert!(!sw.advance(2_000_000_000, motion).active, "an unticked host never freezes the switch");
     }
 
     #[test]

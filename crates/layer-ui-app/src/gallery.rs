@@ -2072,8 +2072,7 @@ mod tests {
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
         host.set_gallery_thumb(crate::textures::gallery_thumb_key(&alpha), 1, alpha_thumb, [1920, 1080]);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-        host.note_frame_submitted(1);
-        host.note_frame_presented(1);
+        host.note_animation_tick();
         let tile = host
             .latest_layout()
             .hits
@@ -2090,8 +2089,6 @@ mod tests {
         host.update_snapshot(gallery_snapshot(&base, view), open_start);
         let first_ns = open_start + 170_000_000;
         let built = host.build_scene(viewport, 1.0, Some(true), first_ns);
-        host.note_frame_submitted(2);
-        host.note_frame_presented(2);
         let thumbnails: Vec<ctk_scene::Rect> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
             ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == alpha_thumb => Some(*rect),
             _ => None,
@@ -2101,6 +2098,7 @@ mod tests {
         assert!(first.hides_tile && first.hero_progress > 0.95 && first.hero_progress < 1.0, "{first:?}");
 
         let stalled_ns = first_ns + 170_000_000;
+        host.note_animation_tick();
         let _ = host.build_scene(viewport, 1.0, Some(true), stalled_ns);
         let next = switch_sample(&host, stalled_ns);
         assert!(next.hero_progress > 0.7 && next.hero_progress < first.hero_progress, "a stalled frame advances the flight one clamped step: {next:?}");
@@ -3269,12 +3267,9 @@ mod tests {
             let mut host = WorkspaceHost::with_platform(Platform::Gtk);
             host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
             let tap_at = 2_000_000_000u64;
-            let mut seq = 0;
-            let mut frame = |host: &mut WorkspaceHost, at: u64| {
+            let frame = |host: &mut WorkspaceHost, at: u64| {
+                host.note_animation_tick();
                 let _ = host.build_scene(viewport, 1.0, Some(true), at);
-                seq += 1;
-                host.note_frame_submitted(seq);
-                host.note_frame_presented(seq);
                 switch_sample(host, at).hero_rect
             };
             let _ = frame(&mut host, tap_at - period);

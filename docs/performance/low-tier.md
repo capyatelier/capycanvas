@@ -3563,6 +3563,21 @@ counts match. Both builds miss the 57 presents/s floor.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/cheaper-dissolve/`.
 
+Pacing the gallery switch on the compositor's frame ticks, measured
+2026-12-15 on TCL TAB 11 Gen 2: control `44cfd2ffff` → candidate: this
+change, dev-perf APKs, blocks A B B A with eight opens and eight closes each,
+light theme, Medium transparency, `Tier-12MP.capy` opened into Sketch.
+Timing is level within block-to-block variation. The traces do not record
+the switch's poses, so they cannot show the repeated poses this change
+removes.
+
+| Motion | Presents/s, median | New interface frames | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- |
+| Open | 42.69 → 41.68 | 49.5 → 49 | 116.78 → 116.74 | 1285 → 1287 |
+| Close | 47.66 → 47.48 | 29 → 28 | 50.20 → 33.51 | 664 → 658 |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/clock/tcl/`.
+
 ## Drawer open and close
 
 Measured 2026-12-14 on TCL TAB 11 Gen 2: control `8229066e29` → candidate:

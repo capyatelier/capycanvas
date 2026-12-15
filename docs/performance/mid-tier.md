@@ -2536,6 +2536,21 @@ the display rephases.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/`.
 
+Pacing the gallery switch on the compositor's frame ticks, measured
+2026-12-15 on the TCL 9491G as a 60 Hz stand-in for the MovinkPad 11:
+control `44cfd2ffff` → candidate: this change, dev-perf APKs, blocks A B B A
+with eight opens and eight closes each, light theme, Medium transparency,
+`Tier-24MP.capy` opened into Sketch. Timing is level. The traces do not
+record the switch's poses, so they cannot show the repeated poses this
+change removes.
+
+| Motion | Presents/s, median | New interface frames | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- |
+| Open | 43.94 → 43.94 | 51 → 51 | 116.67 → 116.67 | 1258 → 1259 |
+| Close | 49.56 → 49.41 | 29 → 29 | 50.00 → 50.00 | 630 → 629 |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/clock/tcl_9491g/`.
+
 ## Drawer open and close
 
 The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same
