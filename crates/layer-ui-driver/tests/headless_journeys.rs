@@ -4228,29 +4228,8 @@ fn brush_library_journey_light_and_dark() {
                 })
         });
 
-        let more_label = loc.text(MessageId::COMMON_MORE).to_string();
-        let panel_bounds = snap().brush_settings.as_deref().unwrap().bounds;
-        let mut set_menu_rect = None;
-        assert!(
-            headless.wait_until(Duration::from_secs(10), || {
-                headless.advance_frame();
-                headless.sync_shell();
-                set_menu_rect = headless.accessibility().latest_tree().and_then(|tree| {
-                    tree.nodes
-                        .iter()
-                        .filter_map(|(_, n)| {
-                            (n.role() == Role::Button && n.label() == Some(more_label.as_str()) && in_panel(n, panel_bounds))
-                                .then(|| n.bounds())
-                                .flatten()
-                        })
-                        .max_by(|a, b| a.y0.total_cmp(&b.y0))
-                        .map(|b| [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32])
-                });
-                set_menu_rect.is_some()
-            }),
-            "{theme:?}: Set header More button not found"
-        );
-        click_point(rect_center(set_menu_rect.unwrap()));
+        let new_set_menu_rect = wait_rect("selected set row for menu", &|n| n.author_id() == Some(new_set_author.as_str()));
+        click_point(rect_center(new_set_menu_rect));
         click_popup_row("Delete Set");
         wait_panel("Delete Set removes set immediately with Undo", &|v| {
             v.is_some_and(|v| {
@@ -4259,16 +4238,19 @@ fn brush_library_journey_light_and_dark() {
             })
         });
 
-        let (panel_bounds, undo_tip, close_tip) = {
+        let (panel_bounds, close_tip) = {
             let s = snap();
             let v = s.brush_settings.as_deref().unwrap();
-            (v.bounds, v.undo_tooltip.clone(), v.close_tooltip.to_string())
+            (v.bounds, v.close_tooltip.to_string())
         };
-        let undo_rect = wait_rect("Library Undo button", &|n| {
-            n.role() == Role::Button && n.label() == Some(undo_tip.as_str()) && in_panel(n, panel_bounds)
+        headless.key_press(KeyEvent {
+            keysym: 0x007a,
+            utf8: String::new(),
+            modifiers: KeyModifiers { ctrl: true, ..Default::default() },
         });
-        click_point(rect_center(undo_rect));
-        wait_panel("Undo restores deleted set and both brushes", &|v| {
+        headless.advance_frame();
+        headless.sync_shell();
+        wait_panel("Ctrl+Z restores deleted set and both brushes", &|v| {
             v.is_some_and(|v| {
                 v.library.as_ref().is_some_and(|l| {
                     l.sets.iter().any(|s| s.key == new_set && s.label.as_ref() == "Studio Inks" && s.count == 2)

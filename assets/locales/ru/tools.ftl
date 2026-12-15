@@ -747,7 +747,6 @@ brush-edit-last-stroke-out-of-memory = Не хватает памяти, что�
 brush-edit-last-stroke-could-not-redraw = Не удалось перерисовать последний штрих. Изменение настройки кисти сохранено.
 brush-settings-section-main = Основные
 brush-settings-about-main = Основные настройки этой кисти.
-brush-library-keep-open = Оставить открытой
 brush-library-new-brush-from-current = Новая кисть
 brush-library-add-menu = Создать или импортировать
 brush-library-share-action = Поделиться

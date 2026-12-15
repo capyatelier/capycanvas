@@ -735,7 +735,6 @@ brush-edit-last-stroke-out-of-memory = Son fırça darbesini yeniden çizmek iç
 brush-edit-last-stroke-could-not-redraw = Son fırça darbesi yeniden çizilemedi. Fırça ayarı korundu.
 brush-settings-section-main = Temel
 brush-settings-about-main = Bu fırça için sık kullanılan ayarlar.
-brush-library-keep-open = Açık Tut
 brush-library-new-brush-from-current = Yeni Fırça
 brush-library-add-menu = Yeni veya içe aktar
 brush-library-share-action = Paylaş

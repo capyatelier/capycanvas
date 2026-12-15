@@ -96,6 +96,79 @@ pub struct ContentDrawer {
     pub compact: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawerScale(f32);
+
+impl DrawerScale {
+    pub const ONE: Self = Self(1.0);
+
+    pub fn from_factor(k: f32) -> Self {
+        Self(if k.is_finite() { k.max(1.0) } else { 1.0 })
+    }
+
+    pub fn from_tile_height(tile_height: f32) -> Self {
+        Self::from_factor(tile_height / TILE_SIZE)
+    }
+
+    pub const fn factor(self) -> f32 {
+        self.0
+    }
+
+    pub fn tile_height(self) -> f32 {
+        (TILE_SIZE * self.0).round()
+    }
+
+    pub fn corner_radius(self) -> f32 {
+        (SURFACE_RADIUS * self.0).round()
+    }
+
+    pub fn padding(self) -> f32 {
+        (8.0 * self.0).round()
+    }
+
+    pub fn row_radius(self) -> f32 {
+        (self.corner_radius() - self.padding()).max(0.0)
+    }
+
+    pub fn row_height(self) -> f32 {
+        self.tile_height()
+    }
+
+    pub fn brush_preview_height(self) -> f32 {
+        (54.0 * self.0).round()
+    }
+
+    pub fn icon_size(self) -> f32 {
+        (16.0 * self.0).round()
+    }
+
+    pub fn header_height(self) -> f32 {
+        self.tile_height() + 12.0
+    }
+
+    pub fn header_button_visual(self) -> f32 {
+        (self.icon_size() + 16.0).min(self.tile_height()).max(32.0)
+    }
+
+    pub fn header_button_hit(self) -> f32 {
+        self.header_button_visual().max(44.0)
+    }
+
+    pub fn brush_sidebar_width(self) -> f32 {
+        crate::BRUSH_SETTINGS_SIDEBAR_WIDTH + (self.icon_size() - 16.0) + 5.0 * (self.padding() - 8.0)
+    }
+
+    pub fn brush_drawer_width(self) -> f32 {
+        crate::BRUSH_SETTINGS_WIDTH
+            + (self.brush_sidebar_width() - crate::BRUSH_SETTINGS_SIDEBAR_WIDTH)
+            + 2.0 * (self.padding() - 8.0)
+    }
+
+    pub fn color_wheel_target(self) -> f32 {
+        240.0 * self.0
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DrawerPlacement {
     pub bounds: Bounds,
@@ -105,6 +178,8 @@ pub struct DrawerPlacement {
     pub columns: Vec<Bounds>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub tab_presentations: Vec<TabPresentation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_scale: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -314,9 +389,10 @@ impl DrawerSource {
     pub fn corners(&self, container: Bounds) -> [bool; 4] {
         let a = self.anchor;
         let b = container;
+        let reach = (a.width.min(a.height) * 0.5).max(SURFACE_RADIUS);
         let [reach_x, reach_y] = match self.direction {
-            Edge::Top | Edge::Bottom => [SURFACE_RADIUS, 0.5],
-            Edge::Left | Edge::Right => [0.5, SURFACE_RADIUS],
+            Edge::Top | Edge::Bottom => [reach, 0.5],
+            Edge::Left | Edge::Right => [0.5, reach],
         };
         let facing = match self.direction {
             Edge::Top => [true, true, false, false],
@@ -341,6 +417,12 @@ impl DrawerSource {
 }
 
 impl DrawerPlacement {
+    pub fn scale(&self) -> Option<DrawerScale> {
+        self.tile_scale.map(DrawerScale::from_factor)
+    }
+    pub fn corner_radius(&self) -> f32 {
+        self.scale().map_or(SURFACE_RADIUS, DrawerScale::corner_radius)
+    }
     pub fn snapped(mut self, scale: f32) -> Self {
         let snap = |b: Bounds| b.snapped(scale);
         let origin=self.bounds;self.bounds=snap(origin);self.anchor=snap(self.anchor);
@@ -391,13 +473,14 @@ impl DrawerPlacement {
         if depth <= 0.0 || length <= 0.0 {
             return None;
         }
+        let corner_radius = self.corner_radius();
         let distances = [start - body_start, body_end - end];
         let radii = distances.map(|d| {
-            (d - if attached { 0.0 } else { SURFACE_RADIUS }).clamp(0.0, WORKSPACE_SPACING.min(depth))
+            (d - if attached { 0.0 } else { corner_radius }).clamp(0.0, WORKSPACE_SPACING.min(depth))
         });
         let mut square_corners = [false; 4];
         for (corner, distance) in corners.into_iter().zip(distances) {
-            square_corners[corner] = attached || distance < SURFACE_RADIUS;
+            square_corners[corner] = attached || distance < corner_radius;
         }
         Some(DrawerConnection {
             bounds: if vertical {
@@ -578,6 +661,18 @@ impl ContentDrawer {
     pub fn is_brush(&self) -> bool {
         self.brush_family.is_some()
     }
+    pub fn opener_scale(&self, layout: &DockLayout) -> Option<DrawerScale> {
+        match self.anchor {
+            DrawerAnchor::Header { .. } => Some(DrawerScale::from_tile_height(layout.header.size.tile())),
+            DrawerAnchor::Tile { panel, .. } => Some(DrawerScale::from_tile_height(
+                layout.panel(panel).ok().map_or(TILE_SIZE, |p| p.tile_style.size()[1]),
+            )),
+            DrawerAnchor::Column { .. } | DrawerAnchor::Phone { .. } => None,
+        }
+    }
+    pub fn tile_scale(&self, layout: &DockLayout) -> Option<DrawerScale> {
+        self.is_brush().then(|| self.opener_scale(layout)).flatten()
+    }
     pub(crate) fn for_control(control: ToolbarControl, anchor: DrawerAnchor) -> Result<Self, String> {
         if let Some(family) = control.drawer_brush_family() {
             return Ok(Self {
@@ -683,8 +778,16 @@ impl ContentDrawer {
         }
     }
     pub fn column_widths(&self, viewport_width: f32) -> Vec<f32> {
+        self.column_widths_scaled(viewport_width, None)
+    }
+
+    pub fn column_widths_for(&self, layout: &DockLayout, viewport_width: f32) -> Vec<f32> {
+        self.column_widths_scaled(viewport_width, self.tile_scale(layout))
+    }
+
+    fn column_widths_scaled(&self, viewport_width: f32, scale: Option<DrawerScale>) -> Vec<f32> {
         if self.brush_family.is_some() {
-            return vec![crate::BRUSH_SETTINGS_WIDTH];
+            return vec![scale.map_or(crate::BRUSH_SETTINGS_WIDTH, DrawerScale::brush_drawer_width)];
         }
         if self.compact {
             return self.columns.iter().map(|panels| {
@@ -896,7 +999,8 @@ impl ContentDrawer {
                 }
             }
         };
-        let natural_widths = self.column_widths(viewport[0]);
+        let tile_scale = self.tile_scale(layout);
+        let natural_widths = self.column_widths_scaled(viewport[0], tile_scale);
         let gaps = (natural_widths.len() - 1) as f32;
         let total = natural_widths.iter().sum::<f32>();
         let mut width = (total + gaps).min(available.width);
@@ -929,6 +1033,7 @@ impl ContentDrawer {
             placement:DrawerPlacement {
                 bounds, anchor, direction, columns,
                 tab_presentations:self.tabs.as_ref().map_or_else(Vec::new,|tabs|layout.tab_presentations(tabs.group,bounds.width)),
+                tile_scale: tile_scale.map(DrawerScale::factor),
             },
             color: self.columns.iter().position(|panels| panels.contains(&Panel::Color)),
             phone: None, available, viewport_height:viewport[1], options:options.is_some(),
@@ -1402,6 +1507,7 @@ mod tests {
                     anchor,
                     direction,
                     columns: vec![],
+                    tile_scale: None,
                 };
                 let facing = match direction {
                     Edge::Top => [true, true, false, false],

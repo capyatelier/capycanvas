@@ -710,7 +710,6 @@ brush-edit-last-stroke-out-of-memory = 記憶體不足，無法重繪上一筆�
 brush-edit-last-stroke-could-not-redraw = 無法重繪上一筆。筆刷設定的變更已保留。
 brush-settings-section-main = 常用
 brush-settings-about-main = 此筆刷的常用設定。
-brush-library-keep-open = 保持開啟
 brush-library-new-brush-from-current = 新增筆刷
 brush-library-add-menu = 新增或匯入
 brush-library-share-action = 分享

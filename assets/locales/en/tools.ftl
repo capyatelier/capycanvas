@@ -736,7 +736,6 @@ brush-edit-last-stroke-out-of-memory = Not enough memory to redraw the last stro
 brush-edit-last-stroke-could-not-redraw = Couldn't redraw the last stroke. The brush setting was kept.
 brush-settings-section-main = Main
 brush-settings-about-main = Everyday settings for this brush.
-brush-library-keep-open = Keep Open
 brush-library-new-brush-from-current = New Brush
 brush-library-add-menu = New or import
 brush-library-share-action = Share

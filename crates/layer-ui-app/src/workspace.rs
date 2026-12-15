@@ -949,7 +949,7 @@ impl MountedDockSurface {
                 }
                 self.panel_output.inventory_panel(f.want_inventory, active, rect);
                 out.with_surface_motion(content_moving, |out| {
-                    paint_mounted_panel(s, f, out, slot, active, body, group_node_id, snapshot,
+                    paint_mounted_panel(s, f, theme, out, slot, active, body, group_node_id, snapshot,
                         Some((layout, g)), joined.map(|(config, _, view, _)| (view, config)), &mut self.panel_output);
                 });
                 if let Some(grip) = footer_grip {

@@ -269,7 +269,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn sync_edit_last_stroke_presentation(&mut self) -> u32 {
-        if !self.edit_last_stroke.enabled || self.edit_last_stroke_control_presented() {
+        let kept_in_library = self.state.brush_settings.as_ref().is_some_and(|view| {
+            view.page == crate::brush_library::LibraryPage::Library && self.brush_editable()
+        });
+        if !self.edit_last_stroke.enabled || self.edit_last_stroke_control_presented() || kept_in_library {
             return 0;
         }
         self.disable_edit_last_stroke()

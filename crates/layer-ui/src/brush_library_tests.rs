@@ -227,7 +227,7 @@ fn ctrl_z_under_selection_tool_undoes_brush_library_and_painting_returns_focus_t
     assert!(s.layer_interaction.tool.selection_tool().is_some());
     brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
     assert_eq!(s.tools.sets.len(), 1);
-    assert!(library_view(&s).undo_tooltip.contains("Undo"));
+    assert!(s.state.brush_settings.as_ref().unwrap().can_undo);
 
     assert!(key(&mut s, "z", true, false));
     assert!(s.tools.sets.is_empty());
@@ -568,9 +568,11 @@ fn history_notices_drawing_switch_curve_cancel_id_monotonicity_and_localization(
     brush_library(&mut jp, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
     brush_library(&mut jp, BrushLibraryAction::PinBrush { id: gpen }).unwrap();
     let jp_view = library_view(&jp);
-    assert!(!jp_view.undo_tooltip.contains("Favorite "), "{}", jp_view.undo_tooltip);
     assert!(jp_view.sets.iter().all(|r| !r.accessible_name.contains("brush set in")));
     assert!(jp_view.brushes.iter().all(|r| !r.accessible_name.contains(" of ")));
+    brush_library(&mut jp, BrushLibraryAction::OpenBrush { id: gpen }).unwrap();
+    let jp_bs = jp.state.brush_settings.as_ref().unwrap();
+    assert!(!jp_bs.undo_tooltip.contains("Favorite "), "{}", jp_bs.undo_tooltip);
 }
 
 #[test]
@@ -1402,8 +1404,9 @@ fn sketch_brush_and_sculpt_drawers_use_full_window_height_across_sets_and_pages(
     let lib = bs.library.as_ref().expect("library page");
     assert_eq!(lib.family, Some(BrushSetFamily::Drawing));
     assert_eq!(lib.sets.len(), 7);
+    let expected_width = crate::DrawerScale::from_tile_height(crate::HeaderSize::Medium.tile()).brush_drawer_width();
     let initial_bounds = drawer.placement_in(&s.layout_resolve_input(), viewport, &[], None).unwrap().bounds;
-    assert_eq!(initial_bounds.width, crate::BRUSH_SETTINGS_WIDTH);
+    assert_eq!(initial_bounds.width, expected_width);
     assert!(initial_bounds.height > 750.0, "expected full-window height, got {:?}", initial_bounds);
 
     for set in [SetKey::Builtin(ToolGroup::Oil), SetKey::Builtin(ToolGroup::Paint), SetKey::Builtin(ToolGroup::Pen)] {
@@ -1481,7 +1484,7 @@ fn set_order_is_unified_with_scoped_reorder_undo_backup_and_legacy_upgrade() {
     brush_settings(&mut s, BrushSettingsAction::Redo).unwrap();
     assert_eq!(s.tools.set_order, after_step);
 
-    brush_library(&mut s, BrushLibraryAction::KeepOpen).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
     brush_library(&mut s, BrushLibraryAction::ReorderSet { set: own_paint, to_index: 0 }).unwrap();
     let after_reorder = ResolvedLibrary::of(&s.tools);
     assert_eq!(after_reorder.sets_of_family(BrushSetFamily::Drawing)[0], own_paint);
@@ -1514,7 +1517,7 @@ fn set_order_is_unified_with_scoped_reorder_undo_backup_and_legacy_upgrade() {
 }
 
 #[test]
-fn anchored_brush_drawer_dismissal_changes_by_page_escape_and_keep_open() {
+fn anchored_brush_drawer_dismissal_changes_by_page_and_escape() {
     use crate::{BrushLibraryAction, BrushSettingsAction, ChromeEvent, ChromeFacts, DrawerDismissal, LibraryPage, UiInput};
     let viewport = [1280.0, 900.0];
     let mut s = session(Platform::Gtk);
@@ -1556,6 +1559,9 @@ fn anchored_brush_drawer_dismissal_changes_by_page_escape_and_keep_open() {
     let active = s.state.brush.preset;
     brush_library(&mut s, BrushLibraryAction::OpenBrush { id: active }).unwrap();
     assert_eq!(s.state.customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::Explicit);
+    let settings_menu_labels: Vec<_> = s.state.brush_settings.as_ref().unwrap().menu.sections
+        .iter().flatten().map(|i| i.label.as_str()).collect();
+    assert!(!settings_menu_labels.iter().any(|l| l.eq_ignore_ascii_case("keep open")));
 
     let canvas_contact = s.input(UiInput::Chrome {
         event: ChromeEvent::Contact { position: [200.0, 400.0], canvas: true },
@@ -1588,12 +1594,12 @@ fn anchored_brush_drawer_dismissal_changes_by_page_escape_and_keep_open() {
     assert!(s.state.customization.drawer.is_none());
     assert!(s.state.brush_settings.is_none());
 
-    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
-    brush_library(&mut s, BrushLibraryAction::KeepOpen).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
     assert!(s.state.customization.drawer.is_none());
-    let detached = s.state.brush_settings.as_ref().expect("detached floating panel");
-    assert!(!detached.anchored);
-    assert_eq!(detached.page, LibraryPage::Library);
+    let floating = s.state.brush_settings.as_ref().expect("floating brushes window");
+    assert!(!floating.anchored);
+    assert_eq!(floating.tile_scale, None);
+    assert_eq!(floating.page, LibraryPage::Library);
     assert!(s.brush_settings.as_ref().unwrap().focused);
 }
 
@@ -2266,7 +2272,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     let liquify_set = library_view(&sketch).active_set().expect("imported liquify set stays selected");
     assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Sculpt");
     assert_eq!(ResolvedLibrary::of(&sketch.tools).primary_family_of_set(liquify_set), Some(BrushSetFamily::Sculpt));
-    brush_library(&mut sketch, BrushLibraryAction::KeepOpen).unwrap();
+    sketch.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
     assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Brushes");
 
     sketch.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();

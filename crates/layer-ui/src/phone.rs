@@ -419,7 +419,7 @@ impl PhoneLayout {
         }
         let x = match direction { Edge::Right => anchor.x + anchor.width + 8., Edge::Left => anchor.x - width - 8., _ => anchor.x.clamp(available.x, available.x + (available.width - width).max(0.)) };
         let y = match direction { Edge::Top => bottom - height, _ => top };
-        Some(DrawerPlacement { bounds: Bounds { x, y, width, height }, anchor, direction, columns, tab_presentations: Vec::new() })
+        Some(DrawerPlacement { bounds: Bounds { x, y, width, height }, anchor, direction, columns, tab_presentations: Vec::new(), tile_scale: None })
     }
     pub fn native_control(&self, side: usize, index: u32) -> Option<Bounds> {
         let mut bounds = *self.controls.get(side)?;

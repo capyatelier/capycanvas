@@ -140,19 +140,21 @@ between Layers and Filters keeps Properties visible and leaves the group heights
 unchanged.
 
 Sketch's Brush button opens the **Brushes** drawer anchored to its title-bar
-opener, hosting the shared Brushes and Brush Settings pages at 560 logical
-pixels wide (clamped to the window) and full usable height. The Brushes page
-lists every drawing set (Pen, Pencil, Pastel, Paint, Watercolor, Oil, Airbrush
-and custom sets) on the left and the chosen set's brushes with stroke previews on
-the right; tapping the chosen brush again opens its Settings page inside the same
-drawer, starting on **Main** (Size, Strength and eye-marked controls). **Sculpt**
-opens the same drawer scoped to the Sculpt sets (Blend, Paint mixing, Effects,
-Liquify and Retouch, where Retouch holds Clone Stamp, Healing Brush and Spot
-Healing Brush). Sets with mixed brushes appear under both drawers, and choosing
-any brush activates its own tool. On the Brushes page, touching the canvas
-dismisses the drawer
-without painting; on the Settings page, painting on the canvas keeps the drawer
-open and **Keep open** detaches it into a floating window. Brush restores the
+opener, hosting the shared Brushes and Brush Settings pages scaled to the
+opener tile (`DrawerScale`: `k = tile height / 36`, widening from 560 px by
+scaled icon and padding deltas, clamped to the window, full usable height). The
+Brushes page lists every drawing set (Pen, Pencil, Pastel, Paint, Watercolor,
+Oil, Airbrush and custom sets) on the left and the chosen set's brushes with
+full-width stroke previews above their names on the right; tapping the chosen
+brush again opens its Settings page inside the same drawer, starting on
+**Main** (Size, Strength and eye-marked controls). **Sculpt** opens the same
+drawer scoped to the Sculpt sets (Blend, Paint mixing, Effects, Liquify and
+Retouch, where Retouch holds Clone Stamp, Healing Brush and Spot Healing
+Brush). Sets with mixed brushes appear under both drawers, and choosing any
+brush activates its own tool. On the Brushes page, touching the canvas
+dismisses the drawer without painting; on the Settings page, painting on the
+canvas keeps the drawer open, and the floating Brushes window remains available
+from the **Brushes…** command. Brush restores the
 most recently selected drawing tool, and Sculpt restores the most recently
 selected sculpt tool; clicking either button while selected opens or closes its
 drawer, and Eraser opens Tool settings directly on paint layers (vector layers

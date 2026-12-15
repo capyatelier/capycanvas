@@ -958,6 +958,49 @@ impl DisplayType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DrawerMetrics {
+    pub tile_scale: Option<layer_ui::DrawerScale>,
+    pub padding: f32,
+    pub row_radius: f32,
+    pub set_row_height: f32,
+    pub set_row_gap: f32,
+    pub brush_row_height: f32,
+    pub brush_row_gap: f32,
+    pub sidebar_width: f32,
+    pub section_row_height: f32,
+    pub header_height: f32,
+    pub header_button_visual: f32,
+    pub header_button_hit: f32,
+    pub header_button_radius: f32,
+    pub chip_strip_height: f32,
+    pub chip_gap: f32,
+    pub chip_pad_x: f32,
+    pub plus_chip_width: f32,
+}
+
+impl DrawerMetrics {
+    pub const DEFAULT: Self = Self {
+        tile_scale: None,
+        padding: PANEL_CONTROL_METRICS.group_spacing,
+        row_radius: PANEL_CONTROL_METRICS.control_radius,
+        set_row_height: crate::metrics::brush_library::SET_ROW_HEIGHT,
+        set_row_gap: crate::metrics::brush_library::SET_ROW_GAP,
+        brush_row_height: crate::metrics::brush_library::BRUSH_ROW_COMPACT,
+        brush_row_gap: crate::metrics::brush_library::BRUSH_ROW_GAP,
+        sidebar_width: layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH,
+        section_row_height: 0.0,
+        header_height: 55.0,
+        header_button_visual: FormMetrics::ADWAITA.panel_header_button[0],
+        header_button_hit: FormMetrics::ADWAITA.panel_header_button[0],
+        header_button_radius: FormMetrics::ADWAITA.panel_header_button[1],
+        chip_strip_height: crate::metrics::brush_library::CHIP_STRIP_HEIGHT,
+        chip_gap: crate::metrics::brush_library::CHIP_GAP,
+        chip_pad_x: crate::metrics::brush_library::CHIP_PAD_X,
+        plus_chip_width: crate::metrics::brush_library::PLUS_CHIP_WIDTH,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapyMetrics {
     pub typography: TypographyTokens,
     pub display: DisplayType,
@@ -1035,9 +1078,76 @@ pub struct CapyMetrics {
     pub field: FieldMetrics,
     pub segmented: SegmentedMetrics,
     pub boxed_list: BoxedListMetrics,
+    pub drawer: DrawerMetrics,
 }
 
 impl CapyMetrics {
+    pub fn for_drawer(mut self, scale: layer_ui::DrawerScale) -> Self {
+        let k = scale.factor();
+        let pad = scale.padding();
+        let corner = scale.corner_radius();
+        let row_radius = scale.row_radius();
+        let row_h = scale.row_height();
+        let icon = scale.icon_size();
+        let header_h = scale.header_height();
+        let btn_visual = scale.header_button_visual();
+        let btn_hit = scale.header_button_hit();
+        let header_pad_y = ((header_h - btn_visual) * 0.5).max(0.0);
+        let row_gap = (4.0 * k).round().max(2.0);
+
+        self.control_height = (self.control_height * k).round();
+        self.form.field_height = self.form.field_height.max(self.control_height);
+        self.radius.surface = corner;
+        self.radius.control = row_radius;
+        self.spacing.xs = (self.spacing.xs * k).round();
+        self.spacing.sm = (self.spacing.sm * k).round();
+        self.spacing.md = pad;
+        self.spacing.lg = (self.spacing.lg * k).round();
+        self.spacing.xl = (self.spacing.xl * k).round();
+        self.spacing.panel_inset = pad;
+        self.icon.xs = (self.icon.xs * k).round();
+        self.icon.sm = (self.icon.sm * k).round();
+        self.icon.md = icon;
+        self.icon.lg = (self.icon.lg * k).round();
+        self.icon.chevron = (self.icon.chevron * k).round();
+
+        self.form.panel_nav_radius = row_radius;
+        self.form.panel_nav_pad = [pad, self.form.panel_nav_pad[1]];
+        self.form.nav_row_gap = row_gap;
+        self.form.panel_rail_pad = [pad, pad];
+        self.form.pad_radius = row_radius;
+        self.form.panel_header_pad = [header_pad_y, pad, header_pad_y, pad];
+        self.form.panel_header_button = [btn_visual, row_radius];
+
+        self.drawer = DrawerMetrics {
+            tile_scale: Some(scale),
+            padding: pad,
+            row_radius,
+            set_row_height: row_h,
+            set_row_gap: row_gap,
+            brush_row_height: scale.brush_preview_height(),
+            brush_row_gap: pad,
+            sidebar_width: scale.brush_sidebar_width(),
+            section_row_height: row_h,
+            header_height: header_h,
+            header_button_visual: btn_visual,
+            header_button_hit: btn_hit,
+            header_button_radius: row_radius,
+            chip_strip_height: row_h,
+            chip_gap: (crate::metrics::brush_library::CHIP_GAP * k).round(),
+            chip_pad_x: (crate::metrics::brush_library::CHIP_PAD_X * k).round(),
+            plus_chip_width: row_h,
+        };
+        self
+    }
+
+    pub fn for_drawer_opt(self, scale: Option<layer_ui::DrawerScale>) -> Self {
+        match scale {
+            Some(scale) => self.for_drawer(scale),
+            None => self,
+        }
+    }
+
     pub(crate) fn choice_field_metrics(&self) -> ctk::style::MenuButtonMetrics {
         let pad = PANEL_CONTROL_METRICS.field_padding;
         ctk::style::MenuButtonMetrics { pad_x: pad, icon_pad_x: pad, icon_size: self.icon.md,
@@ -1150,6 +1260,7 @@ impl CapyMetrics {
             field: FIELD_METRICS,
             segmented: SEGMENTED_METRICS,
             boxed_list: BOXED_LIST_METRICS,
+            drawer: DrawerMetrics::DEFAULT,
         }
     };
 
@@ -1436,6 +1547,16 @@ impl CapyTheme {
     pub const fn with_backdrop(mut self, backdrop: Backdrop) -> Self {
         self.backdrop = backdrop;
         self
+    }
+
+    pub fn for_drawer(&self, scale: Option<layer_ui::DrawerScale>) -> Self {
+        let Some(scale) = scale else { return *self };
+        let metrics = self.metrics.for_drawer(scale);
+        Self {
+            tokens: Self::build_tokens(self.palette, metrics),
+            metrics,
+            ..*self
+        }
     }
 
     pub fn paint_window_outline<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, viewport: [f32; 2], radius: f32, shape: ctk::WindowControlShape) {
@@ -1988,6 +2109,7 @@ impl SegmentedCatalog for CapyTheme {
     fn segmented_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> SegmentedStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let mut s = self.ctk_base().segmented_style(DefaultClass, tone, state);
+        s.icon_size = m.icon.md;
         s.container_fill = Color::TRANSPARENT;
         s.container_border = Border::NONE;
         s.pad = 0.0;
@@ -2145,7 +2267,7 @@ impl TextInputCatalog for CapyTheme {
             fill: dim(fill),
             border: self.high_contrast_border(),
             error_border: Border::new(Color::rgba(red, green, blue, 1.0), f.error_width),
-            radius: if dialog && !matches!(class, CapyTextInput::Alert | CapyTextInput::Picker) { squircle_radius(f.dialog_radius) } else { m.radius.control },
+            radius: if m.drawer.tile_scale.is_some() { m.drawer.row_radius } else if dialog && !matches!(class, CapyTextInput::Alert | CapyTextInput::Picker) { squircle_radius(f.dialog_radius) } else { m.radius.control },
             icon: (kind == TextFieldKind::Search).then_some(("system-search-symbolic", f.icon_size)),
             clear: (kind == TextFieldKind::Search).then_some(("edit-clear-symbolic", f.icon_size)),
             text_color: dim(ink),
@@ -2369,10 +2491,18 @@ impl DialogCatalog for CapyTheme {
             s.surface_fill = self.palette.popup_surface;
             s.surface_border = self.std_border(self.palette.popover_border);
             if class == CapyDialog::Floating {
-                s.radius = FLOATING_PANEL_RADIUS;
+                s.radius = if self.metrics.drawer.tile_scale.is_some() {
+                    self.metrics.radius.surface
+                } else {
+                    FLOATING_PANEL_RADIUS
+                };
             }
             if class == CapyDialog::FloatingSheet {
-                s.radius = self.metrics.form.phone_panel_radius;
+                s.radius = if self.metrics.drawer.tile_scale.is_some() {
+                    self.metrics.radius.surface
+                } else {
+                    self.metrics.form.phone_panel_radius
+                };
             }
             if class == CapyDialog::Search {
                 s.radius = layer_ui::COMMAND_SEARCH_STYLE.radius as f32;

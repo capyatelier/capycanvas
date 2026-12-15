@@ -710,7 +710,6 @@ brush-edit-last-stroke-out-of-memory = 直前のストロークを描き直す�
 brush-edit-last-stroke-could-not-redraw = 直前のストロークを描き直せませんでした。ブラシ設定の変更は残ります。
 brush-settings-section-main = 基本
 brush-settings-about-main = このブラシでよく使う設定。
-brush-library-keep-open = 開いたままにする
 brush-library-new-brush-from-current = 新規ブラシ
 brush-library-add-menu = 新規作成または読み込む
 brush-library-share-action = 共有

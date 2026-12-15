@@ -37,6 +37,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     session.browsing_tool = tool;
                     session.family = family;
                     session.source = crate::brush_library::LibrarySource::Set { set };
+                    session.search_return_source = None;
                 }
                 session.page = crate::brush_library::LibraryPage::Brush;
                 session.focused = true;
@@ -1392,17 +1393,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         let brush_available = self.brush_editable();
         let available = is_library || brush_available;
         let viewport = self.logical_viewport.or(last_viewport);
+        let mut tile_scale = None;
         if anchored {
-            if let Some(viewport) = viewport
-                && let Some(drawer) = self.state.customization.drawer.as_ref().filter(|d| d.is_brush())
-                && let Some(placed) = self.state.customization.drawer_placement(drawer, &self.layout_resolve_input(), viewport, &[])
-            {
-                let phone = self.state.phone_presentation(viewport).is_some();
-                let narrow = phone || placed.bounds.width < brush_settings::BRUSH_SETTINGS_MIN_WIDTH;
-                let session = self.brush_settings.as_mut().unwrap();
-                session.frame.bounds = Some(placed.bounds);
-                session.narrow = narrow;
-                session.phone = phone;
+            if let Some(drawer) = self.state.customization.drawer.as_ref().filter(|d| d.is_brush()) {
+                tile_scale = drawer.tile_scale(&self.state.workspace.layout).map(DrawerScale::factor);
+                if let Some(viewport) = viewport
+                    && let Some(placed) = self.state.customization.drawer_placement(drawer, &self.layout_resolve_input(), viewport, &[])
+                {
+                    let phone = self.state.phone_presentation(viewport).is_some();
+                    let narrow = phone || placed.bounds.width < brush_settings::BRUSH_SETTINGS_MIN_WIDTH;
+                    tile_scale = (!phone).then_some(placed.tile_scale).flatten();
+                    let session = self.brush_settings.as_mut().unwrap();
+                    session.frame.bounds = Some(placed.bounds);
+                    session.narrow = narrow;
+                    session.phone = phone;
+                }
             }
         } else if !dragging && let Some(viewport) = viewport {
             let (bounds, narrow, phone) = self.compute_brush_settings_bounds([0., collapsed_height], viewport, available);
@@ -1433,21 +1438,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                 &self.state.localization,
             );
             view.anchored = session_ref.anchored;
+            view.tile_scale = tile_scale;
             view.family = session_ref.family;
             view.available = true;
             view.preset = self.state.brush.preset;
             view.page = crate::brush_library::LibraryPage::Library;
             view.can_back = false;
             view.title = library.eyebrow.clone();
-            view.can_undo = library.can_undo;
-            view.can_redo = library.can_redo;
-            view.undo_tooltip = library.undo_tooltip.clone();
-            view.redo_tooltip = library.redo_tooltip.clone();
+            view.can_undo = self.brush_history.can(false);
+            view.can_redo = self.brush_history.can(true);
             view.highlighted_brush = session_ref.highlight_brush;
             view.library = Some(Arc::new(library));
-            if brush_available && self.state.command_available(CommandId::EditLastStroke) {
-                view.edit_last_stroke = Some(self.edit_last_stroke_bar(Some(bounds)));
-            }
             self.state.brush_settings = Some(view);
             return;
         }
@@ -1465,6 +1466,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 &self.state.localization,
             );
             view.anchored = session.anchored;
+            view.tile_scale = tile_scale;
             view.family = session.family;
             view.can_undo = self.brush_history.can(false);
             view.can_redo = self.brush_history.can(true);
@@ -1633,6 +1635,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             bounds,
         };
         let mut view = brush_settings::view(input, session, &self.brush_history, &self.state.localization);
+        view.tile_scale = tile_scale;
         if session.library_sheet.is_some() {
             view.library = Some(Arc::new(self.build_brush_library_view(session)));
         }

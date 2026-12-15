@@ -435,6 +435,7 @@ impl DockLayout {
                             anchor,
                             direction,
                             columns: Vec::new(),
+                            tile_scale: None,
                         }
                         .connection()
                         .map(|connection| (g.active, connection))

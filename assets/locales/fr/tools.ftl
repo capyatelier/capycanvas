@@ -735,7 +735,6 @@ brush-edit-last-stroke-out-of-memory = Mémoire insuffisante pour redessiner le 
 brush-edit-last-stroke-could-not-redraw = Le dernier trait n’a pas pu être redessiné. Le réglage du pinceau a été conservé.
 brush-settings-section-main = Essentiel
 brush-settings-about-main = Réglages courants pour ce pinceau.
-brush-library-keep-open = Garder ouvert
 brush-library-new-brush-from-current = Nouveau pinceau
 brush-library-add-menu = Nouveau ou importer
 brush-library-share-action = Partager

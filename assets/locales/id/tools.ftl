@@ -873,7 +873,6 @@ brush-edit-last-stroke-out-of-memory = Memori tidak cukup untuk menggambar ulang
 brush-edit-last-stroke-could-not-redraw = Goresan terakhir tidak dapat digambar ulang. Pengaturan kuas tetap berlaku.
 brush-settings-section-main = Utama
 brush-settings-about-main = Pengaturan utama untuk kuas ini.
-brush-library-keep-open = Tetap Buka
 brush-library-new-brush-from-current = Kuas Baru
 brush-library-add-menu = Baru atau impor
 brush-library-share-action = Bagikan

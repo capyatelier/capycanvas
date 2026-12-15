@@ -710,7 +710,6 @@ brush-edit-last-stroke-out-of-memory = Không đủ bộ nhớ để vẽ lại 
 brush-edit-last-stroke-could-not-redraw = Không thể vẽ lại nét gần nhất. Cài đặt cọ đã chỉnh vẫn được giữ.
 brush-settings-section-main = Chính
 brush-settings-about-main = Các thiết lập thường dùng cho cọ này.
-brush-library-keep-open = Giữ mở
 brush-library-new-brush-from-current = Cọ mới
 brush-library-add-menu = Tạo mới hoặc nhập
 brush-library-share-action = Chia sẻ

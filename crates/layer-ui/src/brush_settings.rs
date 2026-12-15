@@ -223,6 +223,7 @@ pub(crate) struct BrushCurveDrag {
 pub(crate) struct BrushSettingsSession {
     pub page: crate::brush_library::LibraryPage,
     pub source: crate::brush_library::LibrarySource,
+    pub search_return_source: Option<crate::brush_library::LibrarySource>,
     pub browsing_tool: crate::Tool,
     pub family: Option<crate::brush_library::BrushSetFamily>,
     pub anchored: bool,
@@ -1337,11 +1338,12 @@ pub struct BrushSettingsView {
     pub narrow: bool,
     pub phone: bool,
     pub anchored: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_scale: Option<f32>,
     pub family: Option<crate::brush_library::BrushSetFamily>,
     pub available: bool,
     pub empty_message: Arc<str>,
     pub close_tooltip: Arc<str>,
-    pub keep_open_tooltip: Arc<str>,
     pub has_changes: bool,
     pub reset_label: Arc<str>,
     pub preset: u32,
@@ -1623,12 +1625,12 @@ pub(crate) fn unavailable_view(
         narrow,
         phone,
         anchored: false,
+        tile_scale: None,
         family: None,
         available: false,
         title: empty_message.clone(),
         empty_message,
         close_tooltip: localizer.text(MessageId::COMMON_CLOSE),
-        keep_open_tooltip: localizer.text(MessageId::BRUSH_LIBRARY_KEEP_OPEN),
         has_changes: false,
         reset_label: localizer.text(MessageId::BRUSH_SETTINGS_RESET),
         preset: 0,
@@ -2350,14 +2352,6 @@ pub(crate) fn view(
         ..crate::ContextMenuItem::command(localizer.text(label).to_string(), scoped(crate::UiAction::BrushSettings { action }))
     };
     let menu = crate::ContextMenu { title: String::new(), sections: [
-        if session.anchored && !session.phone {
-            vec![crate::ContextMenuItem::command(
-                localizer.text(MessageId::BRUSH_LIBRARY_KEEP_OPEN).to_string(),
-                crate::UiAction::BrushLibrary { action: crate::BrushLibraryAction::KeepOpen },
-            )]
-        } else {
-            Vec::new()
-        },
         vec![
             item(MessageId::BRUSH_MENU_DUPLICATE, BrushSettingsAction::Duplicate, true),
             item(MessageId::BRUSH_SETTINGS_SAVE_AS_NEW, BrushSettingsAction::SaveAsNew, input.has_changes),
@@ -2417,11 +2411,11 @@ pub(crate) fn view(
         narrow: session.narrow,
         phone: session.phone,
         anchored: session.anchored,
+        tile_scale: None,
         family: session.family,
         available: true,
         empty_message,
         close_tooltip: localizer.text(MessageId::COMMON_CLOSE),
-        keep_open_tooltip: localizer.text(MessageId::BRUSH_LIBRARY_KEEP_OPEN),
         has_changes: input.has_changes,
         reset_label: localizer.text(MessageId::BRUSH_SETTINGS_RESET),
         preset: input.preset,

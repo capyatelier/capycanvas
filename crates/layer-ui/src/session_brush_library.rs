@@ -288,6 +288,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some(s) = self.brush_settings.as_mut() {
                     s.browsing_tool = tool;
                     s.source = LibrarySource::Set { set: key };
+                    s.search_return_source = None;
                     s.renaming_set = Some(key);
                 }
                 self.sync_active_brush_tool_after_library_change()?;
@@ -448,6 +449,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         s.family = target_family;
         s.browsing_tool = browsing_tool;
         s.source = LibrarySource::Set { set };
+        s.search_return_source = None;
         s.renaming_set = None;
         s.library_sheet = None;
         s.highlight_brush = brush;
@@ -555,12 +557,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     BrushLibraryAction::OpenLibrary => {
                         let (tool, set) = self.brush_location(self.state.brush.preset);
                         let family = BrushSetFamily::of_tool(tool);
+                        if self.state.customization.drawer.as_ref().is_some_and(crate::ContentDrawer::is_brush) {
+                            self.state.customization.drawer = None;
+                            extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
+                        }
                         let s = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
-                        let anchored = s.anchored;
+                        s.anchored = false;
                         (s.page, s.browsing_tool, s.family, s.source, s.focused, s.undo_focus) =
                             (LibraryPage::Library, tool, family, LibrarySource::Set { set }, true, true);
-                        (s.naming, s.renaming_set, s.highlight_brush, s.highlight_set) = (false, None, None, None);
-                        if !anchored && self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
+                        (s.naming, s.renaming_set, s.search_return_source, s.highlight_brush, s.highlight_set) = (false, None, None, None, None);
+                        if self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
                             extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
                         }
                         self.refresh_commands();
@@ -593,28 +599,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;
                         (s.page, s.naming, s.renaming_set, s.curve_drag) = (LibraryPage::Library, false, None, None);
                         if let LibrarySource::Set { set } = s.source && !resolved.has_set(set) {
-                            (s.browsing_tool, s.source) = (active_tool, LibrarySource::Set { set: active_set });
+                            (s.browsing_tool, s.source, s.search_return_source) = (active_tool, LibrarySource::Set { set: active_set }, None);
                         }
-                    }
-                    BrushLibraryAction::KeepOpen => {
-                        if !self.brush_settings.as_ref().is_some_and(|s| s.anchored) {
-                            return Ok(UiChange::default());
-                        }
-                        let viewport = self.logical_viewport.or_else(|| self.brush_settings.as_ref().and_then(|s| s.last_viewport));
-                        let start = self.state.customization.drawer.as_ref()
-                            .and_then(|drawer| viewport.and_then(|vp| self.state.customization.drawer_placement(drawer, &self.layout_resolve_input(), vp, &[])))
-                            .map(|p| p.bounds);
-                        self.state.customization.drawer = None;
-                        if let Some(s) = self.brush_settings.as_mut() {
-                            s.anchored = false;
-                            s.focused = true;
-                            s.undo_focus = true;
-                            if let Some(bounds) = start {
-                                s.frame.bounds = Some(bounds);
-                            }
-                        }
-                        self.refresh_commands();
-                        extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT | crate::regions::COMMANDS;
                     }
                     BrushLibraryAction::SelectSet { set } => {
                         let resolved = &self.state.library_faces.resolved;
@@ -624,32 +610,54 @@ impl<R: CanvasRenderer> UiSession<R> {
                             Some(f) if BrushSetFamily::of_tool(tool) != Some(f) => f.default_tool(),
                             _ => tool,
                         };
-                        (s.browsing_tool, s.source, s.renaming_set, s.highlight_brush, s.highlight_set) =
-                            (browsing_tool, LibrarySource::Set { set }, None, None, None);
+                        (s.browsing_tool, s.source, s.search_return_source, s.renaming_set, s.highlight_brush, s.highlight_set) =
+                            (browsing_tool, LibrarySource::Set { set }, None, None, None, None);
                     }
                     BrushLibraryAction::SelectRecent => {
                         let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;
-                        (s.source, s.renaming_set, s.highlight_brush, s.highlight_set) = (LibrarySource::Recent, None, None, None);
+                        (s.source, s.search_return_source, s.renaming_set, s.highlight_brush, s.highlight_set) =
+                            (LibrarySource::Recent, None, None, None, None);
                     }
                     BrushLibraryAction::SetSearch { query } => {
                         let resolved = &self.state.library_faces.resolved;
                         let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;
-                        s.source = if query.trim().is_empty() {
-                            if let Some(family) = s.family {
-                                let set = resolved.set_of(self.state.brush.preset)
-                                    .filter(|&set| resolved.set_in_family(set, family))
-                                    .or_else(|| resolved.sets_of_family(family).first().copied())
-                                    .unwrap_or_else(|| family.default_set());
-                                s.browsing_tool = family.default_tool();
-                                LibrarySource::Set { set }
-                            } else {
-                                let tool = library_tool(s.browsing_tool);
-                                let set = resolved.sets_of(tool).first().copied().unwrap_or(SetKey::Builtin(ToolGroup::Pen));
-                                LibrarySource::Set { set }
+                        if !matches!(s.source, LibrarySource::Search { .. }) && s.search_return_source.is_none() {
+                            s.search_return_source = Some(s.source.clone());
+                        }
+                        if query.trim().is_empty() {
+                            if matches!(s.source, LibrarySource::Search { .. }) {
+                                let restored = s.search_return_source.take().filter(|src| match src {
+                                    LibrarySource::Set { set } => resolved.has_set(*set)
+                                        && s.family.is_none_or(|f| resolved.set_in_family(*set, f)),
+                                    LibrarySource::Recent => true,
+                                    LibrarySource::Search { .. } => false,
+                                });
+                                if let Some(src) = restored {
+                                    if let LibrarySource::Set { set } = src
+                                        && let Some(tool) = resolved.primary_tool_of_set(set)
+                                    {
+                                        s.browsing_tool = match s.family {
+                                            Some(f) if BrushSetFamily::of_tool(tool) != Some(f) => f.default_tool(),
+                                            _ => tool,
+                                        };
+                                    }
+                                    s.source = src;
+                                } else if let Some(family) = s.family {
+                                    let set = resolved.set_of(self.state.brush.preset)
+                                        .filter(|&set| resolved.set_in_family(set, family))
+                                        .or_else(|| resolved.sets_of_family(family).first().copied())
+                                        .unwrap_or_else(|| family.default_set());
+                                    s.browsing_tool = family.default_tool();
+                                    s.source = LibrarySource::Set { set };
+                                } else {
+                                    let tool = library_tool(s.browsing_tool);
+                                    let set = resolved.sets_of(tool).first().copied().unwrap_or(SetKey::Builtin(ToolGroup::Pen));
+                                    s.source = LibrarySource::Set { set };
+                                }
                             }
                         } else {
-                            LibrarySource::Search { query }
-                        };
+                            s.source = LibrarySource::Search { query };
+                        }
                         s.renaming_set = None;
                     }
                     BrushLibraryAction::BeginRenameSet { set } => {
@@ -663,6 +671,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             _ => tool,
                         };
                         s.source = LibrarySource::Set { set };
+                        s.search_return_source = None;
                         s.highlight_brush = None;
                         s.highlight_set = None;
                         s.renaming_set = Some(set);
@@ -764,6 +773,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let LibrarySource::Set { set } = s.source && !visible(set) {
                 if let Some(dest) = preferred_set.filter(|&dest| visible(dest)) {
                     s.source = LibrarySource::Set { set: dest };
+                    s.search_return_source = None;
                 } else if let Some(family) = s.family {
                     let next_set = resolved.first_set_of_family(family)
                         .or_else(|| resolved.sets_of_family(family).first().copied())
@@ -940,10 +950,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }).collect();
 
-        let (set_title, set_own, brush_ids, show_location, search_query) = match &session.source {
-            LibrarySource::Set { set } => (resolved.set_label(&self.tools, *set, l), set.is_own(), resolved.brushes_of(*set).to_vec(), false, String::new()),
-            LibrarySource::Recent => (l.text(MessageId::BRUSH_LIBRARY_RECENT), false, resolved.recent_brushes_in(&self.tools, session.family).into_iter().map(|(id, _)| id).collect(), true, String::new()),
-            LibrarySource::Search { query } => (l.text(MessageId::BRUSH_LIBRARY_SEARCH), false, self.search_library_brushes(query, session.family), true, query.clone()),
+        let (set_title, brush_ids, show_location, search_query) = match &session.source {
+            LibrarySource::Set { set } => (resolved.set_label(&self.tools, *set, l), resolved.brushes_of(*set).to_vec(), false, String::new()),
+            LibrarySource::Recent => (l.text(MessageId::BRUSH_LIBRARY_RECENT), resolved.recent_brushes_in(&self.tools, session.family).into_iter().map(|(id, _)| id).collect(), true, String::new()),
+            LibrarySource::Search { query } => (l.text(MessageId::BRUSH_LIBRARY_SEARCH), self.search_library_brushes(query, session.family), true, query.clone()),
         };
         let is_recent = matches!(session.source, LibrarySource::Recent);
         let share_preferred = self.share_preferred();
@@ -1001,15 +1011,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             sets,
             set_title,
             set_count: brushes.len(),
-            set_own,
             renaming_set: session.renaming_set,
             set_name_check: session.renaming_set.map(|s| resolved.set_name_check(&self.tools, Some(s), l)),
             brushes,
             search_query,
-            can_undo: self.brush_history.can(false),
-            can_redo: self.brush_history.can(true),
-            undo_tooltip: brush_settings::undo_step_tooltip(&self.brush_history, false, l),
-            redo_tooltip: brush_settings::undo_step_tooltip(&self.brush_history, true, l),
             share_preferred,
             destinations,
             sheet,

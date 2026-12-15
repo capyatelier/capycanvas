@@ -688,8 +688,15 @@ impl crate::ScrollView {
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, area: DialogScrollArea<'_, K, C>, target: T,
         content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect) -> R,
     ) -> R {
+        self.paint_at(ctx, theme, area, self.offset_y(), target, content)
+    }
+
+    pub fn paint_at<K: Eq + Hash, T, O, C: Copy, Th: ScrollbarCatalog<Class = C>, R>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, area: DialogScrollArea<'_, K, C>, offset_y: f32, target: T,
+        content: impl FnOnce(&mut PaintCtx<'_, T, O>, Rect) -> R,
+    ) -> R {
         let DialogScrollArea { pool, key, class, viewport, content_height, scrollbars } = area;
-        let spec = ScrollSpec { key, viewport, content_height, offset_y: self.offset_y(), axis: contact_gestures::Axis::Vertical };
+        let spec = ScrollSpec { key, viewport, content_height, offset_y, axis: contact_gestures::Axis::Vertical };
         let guard = ctx.begin_scroll(pool, spec, |_, _| target);
         let result = content(ctx, Rect::new(viewport.x, viewport.y, viewport.width, content_height.max(viewport.height)));
         if let Some(presentation) = scrollbars.presentation(self.key(), self.has_active_drag()) {

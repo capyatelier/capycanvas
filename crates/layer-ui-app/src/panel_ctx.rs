@@ -101,7 +101,7 @@ impl PanelRenderOutput {
 }
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_mounted_panel<'a>(
-    s: &HostState, f: &BuildFrameCtx<'a>, out: &mut CapyPaintCtx<'_>,
+    s: &HostState, f: &BuildFrameCtx<'a>, theme: &'a CapyTheme, out: &mut CapyPaintCtx<'_>,
     slot: PanelSlot, panel: Panel, body: Rect, a11y_parent: NodeId,
     snapshot: &'a UiSnapshot, group: Option<(&'a DockLayout, &'a GroupPlacement)>,
     configuration: Option<(&layer_ui_kit::components::panel_configuration::PresentedExpansion, Rect)>, output: &mut PanelRenderOutput,
@@ -114,7 +114,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             paint: out.reborrow(), parts: &mut mounted.hits, a11y_bindings: &mut mounted.a11y,
             panel_mount, slot,
             is_primary: s.panels.is_primary(panel_mount), panel, shared: &s.panels.shared,
-            snapshot, group, theme: &f.theme, drawers: f.drawers,
+            snapshot, group, theme, drawers: f.drawers,
             optimistic_sdr: f.optimistic_sdr, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
             output, panel_clip: body, viewport: f.viewport, scrollbars: f.scrollbars,
@@ -125,13 +125,13 @@ pub(crate) fn paint_mounted_panel<'a>(
             let disclosure = &snapshot.document.layer_properties.disclosure;
             let has_summary = card.full && !card.properties && !disclosure.summary.is_empty();
             let summary_lines = if has_summary && disclosure.import_note_warning {
-                let m = &f.theme.metrics;
+                let m = &theme.metrics;
                 let avail = (body.width - m.spacing.panel_inset * 2.0 - m.icon.md - m.icon.sm - m.spacing.sm * 2.0).max(1.0);
                 layer_ui_kit::components::charts::wrapped_caption_lines(&disclosure.summary, avail, m.typography.caption, 2)
             } else {
                 usize::from(has_summary)
             };
-            let layout = BubbleCardLayout::compute_with_summary_lines(body, card.full, card.properties, summary_lines, &f.theme.metrics);
+            let layout = BubbleCardLayout::compute_with_summary_lines(body, card.full, card.properties, summary_lines, &theme.metrics);
             (card, layout)
         });
         let content = card.as_ref().map_or(body, |(_, layout)| layout.content);

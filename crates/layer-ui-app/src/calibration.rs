@@ -112,7 +112,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         page: state.calibration.form.page(state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::Calibration.node()))),
         bounds: state.calibration.drag.as_ref().map_or(rect, |d| d.clamped_rect([rect.width, rect.height], frame.viewport, frame.now_ns)), narrow: false, modal: panel.dialog.modal,
         start: None,
-        eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, title_tooltip: "", title_part: None, name: None, name_error: None, rename: None,
+        eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, title_tooltip: "", title_part: None, name: None, name_error: None, rename: None, search: None,
         grip: part(CalibrationItem::Grip, FormTarget::Activate),
         tools: vec![PageButton { icon: Some("layer-window-close-symbolic"), ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true) }],
         tool_rule_before: None,

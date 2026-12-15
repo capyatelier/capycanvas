@@ -735,7 +735,6 @@ brush-edit-last-stroke-out-of-memory = Nicht genug Speicher, um den letzten Stri
 brush-edit-last-stroke-could-not-redraw = Der letzte Strich konnte nicht neu gezeichnet werden. Die Änderung an den Pinseleinstellungen bleibt erhalten.
 brush-settings-section-main = Basis
 brush-settings-about-main = Wichtige Einstellungen für diesen Pinsel.
-brush-library-keep-open = Offen halten
 brush-library-new-brush-from-current = Neuer Pinsel
 brush-library-add-menu = Neu oder importieren
 brush-library-share-action = Teilen

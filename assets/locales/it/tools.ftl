@@ -735,7 +735,6 @@ brush-edit-last-stroke-out-of-memory = Memoria insufficiente per ridisegnare l�
 brush-edit-last-stroke-could-not-redraw = Impossibile ridisegnare l’ultimo tratto. L’impostazione del pennello è stata mantenuta.
 brush-settings-section-main = Principali
 brush-settings-about-main = Impostazioni principali di questo pennello.
-brush-library-keep-open = Mantieni aperto
 brush-library-new-brush-from-current = Nuovo pennello
 brush-library-add-menu = Nuovo o importa
 brush-library-share-action = Condividi

@@ -31,7 +31,7 @@ use crate::property_nodes::PropertyTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BrushItem {
-    Grip, Name, Undo, Redo, Add, KeepOpen, ResetAll, Menu, Close, Type, Search, Sections, More,
+    Grip, Name, Undo, Redo, Add, SearchToggle, ResetAll, Menu, Close, Type, Search, Sections, More,
     Section(BrushSettingsSection), PenHeading(PenInput),
     Setting(&'static str), Choice(&'static str), TipShape(TipTarget), TipImages(TipTarget), Textures,
     ToolAction(layer_ui::CommandId),
@@ -49,6 +49,7 @@ pub(crate) struct BrushSettingsHost {
     pub(crate) library: BrushLibraryHost,
     pub(crate) numeric: NumericControlsState<BrushItem, NumericControlPolicy>,
     pub(crate) pad: Option<u64>,
+    pub(crate) search_open: bool,
     mount: std::cell::Cell<Option<ctk::MountId>>,
     dynamics: ctk::Popover<&'static str>,
     dynamics_anchor: Rect,
@@ -145,15 +146,15 @@ pub(crate) fn naming_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId
 
 pub(crate) fn initial_focus_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId> {
     let view = view(snap)?;
+    let fallback = if view.tile_scale.is_some() { BrushItem::SearchToggle } else { BrushItem::Close };
     if view.page == LibraryPage::Library {
-        let fallback = if view.anchored && !view.phone { BrushItem::KeepOpen } else { BrushItem::Close };
         return BrushLibraryHost::initial_focus_node(view)
             .or_else(|| OverlayPart::Form(part(fallback, FormTarget::Activate)).node());
     }
     let section = view.sections.iter().position(|group| group.section == view.section);
     section
         .and_then(|index| OverlayPart::Form(part(BrushItem::Sections, FormTarget::Option(index))).node())
-        .or_else(|| OverlayPart::Form(part(BrushItem::Close, FormTarget::Activate)).node())
+        .or_else(|| OverlayPart::Form(part(fallback, FormTarget::Activate)).node())
 }
 
 pub(crate) fn open_pen_dynamics(state: &mut HostState, setting: &str) -> bool {
@@ -189,6 +190,16 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
             _ => None,
         };
         state.brush_settings.last_page = next_page;
+        state.brush_settings.search_open = false;
+    }
+    if let Some(view) = current.filter(|v| v.page == LibraryPage::Brush) {
+        if view.naming {
+            state.brush_settings.search_open = false;
+        } else if !view.query.is_empty() {
+            state.brush_settings.search_open = true;
+        }
+    } else {
+        state.brush_settings.search_open = false;
     }
     let scale = state.last_scale.max(0.5);
     state.brush_settings.library.sync(current, focused, font_size, scale);
@@ -269,7 +280,7 @@ fn header_kind(view: &BrushSettingsView) -> Option<FloatingKind<'_, DialogItem>>
     })
 }
 
-fn rail<'a>(view: &'a BrushSettingsView, field: Option<&'a ctk::TextField>, search: &'a str) -> Form<'a, DialogItem> {
+fn rail<'a>(view: &'a BrushSettingsView) -> Form<'a, DialogItem> {
     let mut blocks = Vec::new();
     let compact = view.narrow || view.phone;
     if let Some(kind) = view.brush_type.as_ref().filter(|_| compact) {
@@ -279,8 +290,6 @@ fn rail<'a>(view: &'a BrushSettingsView, field: Option<&'a ctk::TextField>, sear
             reset: kind.changed.then_some(&*kind.default_tooltip),
         });
     }
-    blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::Search), label: "", description: "", enabled: true,
-        control: FormControl::Field { field, placeholder: search, unit: "", steps: false } }));
     let entries = view.sections.iter().map(|group| FormEntry {
         icon: (!compact).then_some(group.icon),
         selected: view.query.is_empty() && group.section == view.section, marked: group.changed, ..entry(&group.label)
@@ -478,7 +487,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     let ctx = inputs.current_frame();
     let frame = ctx.frame();
     let Some(snap) = frame.snapshot else { return };
-    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, PanelHost::Floating { viewport: frame.viewport }, None) else {
+    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, &frame.theme, PanelHost::Floating { viewport: frame.viewport }, None) else {
         return;
     };
     inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
@@ -491,11 +500,12 @@ pub(crate) fn build_in_drawer(
     ctx: &CapyCtx<'_>,
     snap: &UiSnapshot,
     out: &mut crate::retained::CapyPaintCtx<'_>,
+    theme: &layer_ui_kit::CapyTheme,
     rect: Rect,
     parent: accesskit::NodeId,
 ) {
     let Some(mount) = out.mount_id(&ComponentKey::BrushSettings) else { return };
-    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, PanelHost::Embedded { parent }, Some(rect)) else {
+    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, theme, PanelHost::Embedded { parent }, Some(rect)) else {
         return;
     };
     ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
@@ -507,6 +517,7 @@ fn paint_panel(
     snap: &UiSnapshot,
     out: &mut crate::retained::CapyPaintCtx<'_>,
     mount: ctk::MountId,
+    theme: &layer_ui_kit::CapyTheme,
     host: PanelHost,
     drawer_rect: Option<Rect>,
 ) -> Option<(ctk::PartTable<OverlayPart>, Vec<crate::TileImageRequest>)> {
@@ -549,17 +560,21 @@ fn paint_panel(
     if view.page == LibraryPage::Library && let Some(lib) = view.library.as_ref() {
         let compact = view.narrow || view.phone;
         let add_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_ADD_MENU);
-        let end_button = if view.anchored && !view.phone {
-            tool(BrushItem::KeepOpen, &view.keep_open_tooltip, "layer-pin-outline-symbolic", true)
-        } else {
-            close
-        };
-        let tools = vec![
-            tool(BrushItem::Undo, &view.undo_tooltip, "layer-undo-symbolic", view.can_undo),
-            tool(BrushItem::Redo, &view.redo_tooltip, "layer-redo-symbolic", view.can_redo),
+        let lib_search = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_SEARCH);
+        let search_open = state.brush_settings.library.search_open;
+        let search_btn = tool(
+            BrushItem::SearchToggle,
+            if search_open { view.close_tooltip.as_ref() } else { lib_search.as_ref() },
+            if search_open { "layer-window-close-symbolic" } else { "system-search-symbolic" },
+            true,
+        );
+        let mut tools = vec![
+            search_btn,
             tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true),
-            end_button,
         ];
+        if view.tile_scale.is_none() {
+            tools.push(close);
+        }
         let panel = FloatingPanel {
             bounds,
             narrow: compact,
@@ -572,9 +587,14 @@ fn paint_panel(
             name: None,
             name_error: None,
             rename: None,
+            search: search_open.then(|| (
+                crate::brush_library::form_part(LibraryItem::Search, FormTarget::Field),
+                state.brush_settings.library.search_field(),
+                lib_search.as_ref(),
+            )),
             grip: part(BrushItem::Grip, FormTarget::Activate),
             tools,
-            tool_rule_before: Some(2),
+            tool_rule_before: None,
             kind: None,
             side: None,
             form: Form { blocks: Vec::new() },
@@ -587,13 +607,7 @@ fn paint_panel(
             slider_key: PropertyTarget::FormSlider,
             scrollbars: frame.scrollbars,
             pad: None,
-            toggle_bar: view.edit_last_stroke.as_ref().map(|bar| FloatingToggleBar {
-                toggle: part(BrushItem::EditLastStroke, FormTarget::Activate),
-                label: &bar.label,
-                active: bar.active,
-                status: bar.status.as_deref(),
-                action: bar.show_action.as_deref().map(|label| (part(BrushItem::ShowLastStroke, FormTarget::Activate), label)),
-            }),
+            toggle_bar: None,
             id: FloatingPanelId::BrushSettings,
             motion,
             page: page_motion,
@@ -604,11 +618,11 @@ fn paint_panel(
             out,
             ComponentKey::BrushSettings,
             mount,
-            &frame.theme,
+            theme,
             &panel,
             host,
             |out, body_mount, content, style| {
-                state.brush_settings.library.paint(ctx, out, body_mount, bounds, content, view, loc, &frame.theme, style);
+                state.brush_settings.library.paint(ctx, out, body_mount, bounds, content, view, loc, theme, style);
             },
         );
         return Some((parts, Vec::new()));
@@ -616,16 +630,26 @@ fn paint_panel(
 
     let base_eyebrow = if view.set_label.is_empty() { default_eyebrow.as_ref() } else { view.set_label.as_ref() };
     let eyebrow = if view.changes_text.is_empty() { base_eyebrow.to_string() } else { format!("{base_eyebrow} · {}", view.changes_text) };
-    let tools = if view.available {
+    let search_open = view.available && state.brush_settings.search_open;
+    let search_btn = tool(
+        BrushItem::SearchToggle,
+        if search_open { view.close_tooltip.as_ref() } else { search.as_ref() },
+        if search_open { "layer-window-close-symbolic" } else { "system-search-symbolic" },
+        true,
+    );
+    let mut tools = if view.available {
         vec![
             tool(BrushItem::Undo, &view.undo_tooltip, "layer-undo-symbolic", view.can_undo),
             tool(BrushItem::Redo, &view.redo_tooltip, "layer-redo-symbolic", view.can_redo),
+            search_btn,
             tool(BrushItem::Menu, &*more, "layer-more-symbolic", true),
-            close,
         ]
     } else {
-        vec![close]
+        Vec::new()
     };
+    if view.tile_scale.is_none() {
+        tools.push(close);
+    }
     let name_field = form.field(item(BrushItem::Name)).filter(|_| view.naming);
     let name_text = name_field.map(|field| field.value());
     let name_error = name_text.as_deref().and_then(|text| view.name_check.as_ref()?.error(text));
@@ -646,10 +670,13 @@ fn paint_panel(
         name: name_field.map(|field| (part(BrushItem::Name, FormTarget::Field), field)),
         name_error,
         rename: (view.own && !view.naming).then(|| part(BrushItem::Name, FormTarget::Activate)),
+        search: search_open
+            .then(|| form.field(item(BrushItem::Search)).map(|field| (part(BrushItem::Search, FormTarget::Field), field, search.as_ref())))
+            .flatten(),
         grip: part(BrushItem::Grip, FormTarget::Activate), tools,
         tool_rule_before: view.available.then_some(2),
         kind: view.available.then(|| header_kind(view)).flatten(),
-        side: view.available.then(|| PanelRail { width: layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH, form: rail(view, form.field(item(BrushItem::Search)), &search) }),
+        side: view.available.then(|| PanelRail { width: theme.metrics.drawer.sidebar_width, form: rail(view) }),
         form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
         form_style: FormStyle::BrushColumn,
         scroll: form.scroll(),
@@ -673,7 +700,7 @@ fn paint_panel(
         footer: PanelFooter { buttons: Vec::new(), lead: 0 },
     };
     let mut missing = Vec::new();
-    let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, loc, &frame.theme, &panel, host, &mut missing);
+    let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, loc, theme, &panel, host, &mut missing);
     let pen_parent = match host {
         PanelHost::Floating { .. } => FloatingPanelId::BrushSettings.node(),
         PanelHost::Embedded { parent } => parent,
@@ -717,12 +744,17 @@ pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_k
             && view.available
             && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active))
     })?;
-    let rect = FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(
-        theme,
+    let drawer_theme = theme.for_drawer(view.tile_scale.map(layer_ui::DrawerScale::from_factor));
+    let pad = FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(
+        &drawer_theme,
         layer_ui_kit::bounds_to_rect(view.bounds),
-        view.edit_last_stroke.is_some(),
     );
-    let size = [rect.width, rect.height];
+    let stroke = FloatingPanel::<DialogItem, PropertyTarget>::pad_stroke_rect(
+        &drawer_theme,
+        pad,
+        view.edit_last_stroke.as_ref().map(|bar| bar.label.as_ref()),
+    );
+    let size = [stroke.width, stroke.height];
     size.iter().all(|v| *v > 0.0).then(|| brush(BrushSettingsAction::PadSize { size, scale }))
 }
 
@@ -737,14 +769,11 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
     let edit = |action: &UiAction| ui(UiAction::ToolbarEdit { context: context(snap), action: Box::new(action.clone()) });
     let scoped = |action| edit(&brush(action));
     match (brush_item, part.target) {
-        (B::Undo, _) if view.page == LibraryPage::Library => action(BrushSettingsAction::Undo),
-        (B::Redo, _) if view.page == LibraryPage::Library => action(BrushSettingsAction::Redo),
         (B::Undo, _) => scoped(BrushSettingsAction::Undo),
         (B::Redo, _) => scoped(BrushSettingsAction::Redo),
         (B::Close, _) => action(BrushSettingsAction::Close),
         (B::EditLastStroke, _) => ui(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }),
         (B::ShowLastStroke, _) => action(BrushSettingsAction::ShowLastStroke),
-        (B::KeepOpen, _) => ui(UiAction::BrushLibrary { action: BrushLibraryAction::KeepOpen }),
         (B::ResetAll, _) => scoped(BrushSettingsAction::ResetAll),
         (B::Add, _) => {
             let lib = view.library.as_ref()?;
@@ -827,7 +856,10 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Redo, _) => return Some(if view.redo_tooltip.is_empty() { loc.text(M::BRUSH_SETTINGS_REDO).to_string() } else { view.redo_tooltip.clone() }),
         (B::Library(lib_item), _) => return crate::brush_library::tooltip(view, lib_item, loc),
         (B::Add, _) => return Some(loc.text(M::BRUSH_LIBRARY_ADD_MENU).to_string()),
-        (B::KeepOpen, _) => &view.keep_open_tooltip,
+        (B::SearchToggle, _) => {
+            let msg = if view.page == LibraryPage::Library { M::BRUSH_LIBRARY_SEARCH } else { M::BRUSH_SETTINGS_SEARCH };
+            return Some(loc.text(msg).to_string());
+        }
         (B::ResetAll, _) => &view.reset_label,
         (B::Menu, _) => return Some(loc.text(M::COMMON_MORE).to_string()),
         (B::Search, _) => return Some(loc.text(M::BRUSH_SETTINGS_SEARCH).to_string()),
@@ -1027,8 +1059,36 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
             }
         }
         FormEvent::Escape(Some((DialogItem::Brush(BrushItem::Name), _))) => action(Some(brush(BrushSettingsAction::CancelRename))),
-        FormEvent::Escape(Some((DialogItem::Brush(BrushItem::Search), query))) if !query.is_empty() =>
-            action(Some(brush(BrushSettingsAction::Search { query: String::new() }))),
+        FormEvent::Escape(Some((DialogItem::Brush(BrushItem::Search), query))) => {
+            ctx.state_mut().brush_settings.search_open = false;
+            if let Some(search_node) = OverlayPart::Form(part(BrushItem::Search, FormTarget::Field)).node() {
+                let _ = ctx.state_mut().brush_settings.form.set_text(search_node, "");
+            }
+            let mut upd = if !query.is_empty() {
+                action(Some(brush(BrushSettingsAction::Search { query: String::new() })))
+            } else {
+                Update::consumed()
+            };
+            if let Some(toggle) = OverlayPart::Form(part(BrushItem::SearchToggle, FormTarget::Activate)).node() {
+                upd = upd.with_focus(toggle);
+            }
+            upd.with_rebuild().with_ime_changed()
+        }
+        FormEvent::Escape(_) if ctx.state().brush_settings.search_open || !view.query.is_empty() => {
+            ctx.state_mut().brush_settings.search_open = false;
+            if let Some(search_node) = OverlayPart::Form(part(BrushItem::Search, FormTarget::Field)).node() {
+                let _ = ctx.state_mut().brush_settings.form.set_text(search_node, "");
+            }
+            let mut upd = if !view.query.is_empty() {
+                action(Some(brush(BrushSettingsAction::Search { query: String::new() })))
+            } else {
+                Update::consumed()
+            };
+            if let Some(toggle) = OverlayPart::Form(part(BrushItem::SearchToggle, FormTarget::Activate)).node() {
+                upd = upd.with_focus(toggle);
+            }
+            upd.with_rebuild().with_ime_changed()
+        }
         FormEvent::Escape(_) => action(Some(brush(BrushSettingsAction::Close))),
         FormEvent::Reset(DialogItem::Brush(brush_item)) => match snap.as_deref().and_then(|snap| activate(snap, view, part(brush_item, FormTarget::Reset))) {
             Some(Activation::Action(reset)) => action(Some(reset)),
@@ -1062,9 +1122,42 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
         let update = Update::consumed().with_rebuild();
         return match node { Some(node) => update.with_focus(node), None => update };
     }
-    let Some(snap) = presented_snap(ctx) else { return Update::consumed() };
+    let Some(snap) = presented_snap(ctx).cloned() else { return Update::consumed() };
     let Some(view) = snap.brush_settings.as_deref() else { return Update::consumed() };
-    let update = match activate(snap, view, part) {
+    if matches!(part.item, DialogItem::Brush(BrushItem::SearchToggle)) {
+        if view.page == LibraryPage::Library {
+            return crate::brush_library::toggle_search(ctx, &snap, view);
+        }
+        let open = !ctx.state().brush_settings.search_open;
+        ctx.state_mut().brush_settings.search_open = open;
+        if open {
+            let mut upd = if view.naming {
+                Update::intent(AppIntent::from(brush(BrushSettingsAction::CancelRename)))
+            } else {
+                Update::consumed()
+            };
+            if let Some(search) = OverlayPart::Form(self::part(BrushItem::Search, FormTarget::Field)).node() {
+                upd = upd.with_focus(search);
+            }
+            return upd.with_rebuild().with_ime_changed();
+        }
+        if let Some(search) = OverlayPart::Form(self::part(BrushItem::Search, FormTarget::Field)).node() {
+            let _ = ctx.state_mut().brush_settings.form.set_text(search, "");
+        }
+        let mut upd = if !view.query.is_empty() {
+            Update::intent(AppIntent::from(brush(BrushSettingsAction::Search { query: String::new() })))
+        } else {
+            Update::consumed()
+        };
+        if let Some(node) = node {
+            upd = upd.with_focus(node);
+        }
+        return upd.with_rebuild().with_ime_changed();
+    }
+    if matches!(part.item, DialogItem::Brush(BrushItem::Sections)) {
+        ctx.state_mut().brush_settings.search_open = false;
+    }
+    let update = match activate(&snap, view, part) {
         Some(Activation::Action(action)) => Update::intent(AppIntent::from(action)),
         Some(Activation::Sequence(actions)) => actions.into_iter().fold(Update::consumed(), |mut update, action| {
             update.push_intent(AppIntent::from(action));
@@ -1081,9 +1174,6 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
         Some(Activation::Effect(effect)) => Update::consumed().with_effect(effect),
         Some(Activation::MenuAfter(..) | Activation::Copy { .. }) | None => Update::consumed(),
     };
-    if matches!(part.item, DialogItem::Brush(BrushItem::KeepOpen)) {
-        return update;
-    }
     match node { Some(node) => update.with_focus(node), None => update }
 }
 
@@ -1094,7 +1184,7 @@ fn find_form_hit(ctx: &CapyEventCtx<'_>, node: accesskit::NodeId) -> Option<(For
     }).flatten())
 }
 
-fn click(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) -> Option<Update<AppIntent>> {
+pub(crate) fn click(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) -> Option<Update<AppIntent>> {
     let (part, hit) = find_form_hit(ctx, node)?;
     Some(part_update(ctx, part, hit))
 }
@@ -1128,13 +1218,9 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
             && matches!(
                 part.item,
                 DialogItem::Brush(
-                    BrushItem::Undo
-                        | BrushItem::Redo
+                    BrushItem::SearchToggle
                         | BrushItem::Add
-                        | BrushItem::KeepOpen
                         | BrushItem::Close
-                        | BrushItem::EditLastStroke
-                        | BrushItem::ShowLastStroke
                 )
             )
         {
@@ -1239,6 +1325,7 @@ fn is_edit_brush_shortcut(snap: &UiSnapshot, key: &ctk::KeyPress) -> bool {
 fn can_type_to_search(view: &BrushSettingsView, focused: Option<accesskit::NodeId>) -> bool {
     focused.is_none()
         || focused == Some(FloatingPanelId::BrushSettings.node())
+        || focused == OverlayPart::Form(part(BrushItem::SearchToggle, FormTarget::Activate)).node()
         || (0..view.sections.len()).any(|index| {
             OverlayPart::Form(part(BrushItem::Sections, FormTarget::Option(index))).node() == focused
         })
@@ -1288,7 +1375,8 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
         && let Some(search) = OverlayPart::Form(part(BrushItem::Search, FormTarget::Field)).node()
         && view(presented_snap(ctx)).is_some_and(|view| view.available)
     {
-        return Update::consumed().with_focus(search);
+        ctx.state_mut().brush_settings.search_open = true;
+        return Update::consumed().with_focus(search).with_rebuild().with_ime_changed();
     }
     let surface_curve = view(presented_snap(ctx)).and_then(|view| {
         view.pen.active.iter().find(|input| {
@@ -1313,8 +1401,9 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
         && let Some(search) = OverlayPart::Form(part(BrushItem::Search, FormTarget::Field)).node()
     {
         let query = format!("{}{}", view.query, key.utf8);
+        ctx.state_mut().brush_settings.search_open = true;
         let _ = ctx.state_mut().brush_settings.form.set_text(search, &query);
-        return Update::intent(AppIntent::from(brush(BrushSettingsAction::Search { query }))).with_focus(search).with_ime_changed();
+        return Update::intent(AppIntent::from(brush(BrushSettingsAction::Search { query }))).with_focus(search).with_rebuild().with_ime_changed();
     }
     if ctk::dialog_key(key) == ctk::DialogKey::Swallow && ctx.state().brush_settings.form.focused(focused).is_none() {
         return Update::ignored();

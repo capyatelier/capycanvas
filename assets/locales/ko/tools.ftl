@@ -710,7 +710,6 @@ brush-edit-last-stroke-out-of-memory = 마지막 획을 다시 그릴 메모리�
 brush-edit-last-stroke-could-not-redraw = 마지막 획을 다시 그리지 못했습니다. 브러시 설정은 그대로 유지됩니다.
 brush-settings-section-main = 기본
 brush-settings-about-main = 이 브러시에서 자주 쓰는 설정입니다.
-brush-library-keep-open = 열어 두기
 brush-library-new-brush-from-current = 새 브러시
 brush-library-add-menu = 새로 만들기 또는 가져오기
 brush-library-share-action = 공유

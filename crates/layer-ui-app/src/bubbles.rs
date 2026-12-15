@@ -221,7 +221,7 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
         if let (Some(card), Some(output)) = (&bubble.view.card, output) {
             out.stamp_owner(owner);
             out.with_clip(painted.clip.0, painted.clip.1, |out| out.with_surface_motion(bubble_moving, |out| {
-                paint_mounted_panel(s, f, out, PanelSlot::Bubble(id), card_panel(card), painted.face_rect, ids.card, snap, None, None, output);
+                paint_mounted_panel(s, f, &f.theme, out, PanelSlot::Bubble(id), card_panel(card), painted.face_rect, ids.card, snap, None, None, output);
             }));
         }
         painted

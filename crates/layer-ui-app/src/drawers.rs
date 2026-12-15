@@ -32,7 +32,8 @@ pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDra
 pub(crate) fn panel_body(drawers: &[PresentedDrawer], snap: &UiSnapshot, id: DrawerId, panel: Panel) -> Option<ctk_scene::Rect> {
     let drawer = find_drawer(snap, id)?;
     let frame = drawers.iter().find(|d| d.anchor == drawer.anchor)?;
-    let (_, bodies) = drawer_panel_bodies(&layer_ui_kit::CAPY_METRICS, drawer, &snap.layout.workspace.layout, &frame.placement, &frame.geometry, hdr_paint(snap));
+    let metrics = CAPY_METRICS.for_drawer_opt(frame.placement.scale());
+    let (_, bodies) = drawer_panel_bodies(&metrics, drawer, &snap.layout.workspace.layout, &frame.placement, &frame.geometry, hdr_paint(snap));
     bodies.into_iter().find_map(|(shown, body)| (shown == panel).then_some(body))
 }
 pub use layer_ui_kit::components::surface::{drawer_slide_progress, resolve_drawer_placement};
@@ -196,7 +197,8 @@ pub(crate) fn presented_drawers(state: &HostState, next: Option<&UiSnapshot>, la
                 placement.bounds = transition.sample(&placement, swipe.as_ref(), now_ns, state.motion.reduced_motion());
             }
             let placement = placement.snapped(scale);
-            let geometry = DrawerSurfaceGeometry::resolve(&placement, full, &CAPY_METRICS)?;
+            let metrics = CAPY_METRICS.for_drawer_opt(placement.scale());
+            let geometry = DrawerSurfaceGeometry::resolve(&placement, full, &metrics)?;
             Some(PresentedDrawer { anchor: drawer.anchor, placement, geometry })
         }).collect()
 }
@@ -210,9 +212,11 @@ impl MountedDockSurface {
         let Some(snapshot) = retiring.or(f.snapshot) else { return };
         let Some(drawer) = find_drawer(snapshot, id) else { return };
         if drawer.tabs.is_none() { self.tabs.clear(); }
-        let (theme, loc) = (&f.theme, &snapshot.settings.localization);
+        let (base_theme, loc) = (&f.theme, &snapshot.settings.localization);
         let Some(frame) = f.drawers.iter().find(|d| d.anchor == drawer.anchor) else { return };
         let (placement, geometry) = (&frame.placement, &frame.geometry);
+        let drawer_theme = base_theme.for_drawer(placement.scale());
+        let theme = &drawer_theme;
         let (rect, content, radii) = (geometry.rect, geometry.content, geometry.radii);
         let animating = transition.is_some();
         let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Drawer(id), animating);
@@ -265,7 +269,7 @@ impl MountedDockSurface {
 
                 if drawer.is_brush() {
                     out.with_surface_motion(animating, |out| {
-                        crate::brush_settings::build_in_drawer(ctx, snapshot, out, content, drawer_parent);
+                        crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, drawer_parent);
                     });
                 } else {
                     let bodies = drawer_panel_bodies(&theme.metrics, drawer, &snapshot.layout.workspace.layout,
@@ -273,7 +277,7 @@ impl MountedDockSurface {
                     paint_drawer_columns(out, theme, bodies, |out, panel, body| {
                         self.panel_output.inventory_panel(f.want_inventory && !animating, panel, body);
                         out.with_surface_motion(animating, |out| {
-                            paint_mounted_panel(s, f, out, PanelSlot::Drawer(id), panel, body,
+                            paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(id), panel, body,
                                 drawer_parent, snapshot, None, None, &mut self.panel_output);
                         });
                     });

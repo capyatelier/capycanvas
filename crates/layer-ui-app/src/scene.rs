@@ -601,30 +601,15 @@ pub(crate) fn update_snapshot(
     let was_brush_page = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref()).map(|v| v.page);
     let was_brush_open = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref())
         .is_some_and(|v| v.available || v.page == layer_ui::LibraryPage::Library);
-    let was_brush_anchored = state.snapshot.as_deref().and_then(|s| s.brush_settings.as_ref())
-        .is_some_and(|v| v.anchored);
     let now_brush_page = next.brush_settings.as_ref().map(|v| v.page);
     let now_brush_open = next.brush_settings.as_ref()
         .is_some_and(|v| v.available || v.page == layer_ui::LibraryPage::Library);
-    let now_brush_anchored = next.brush_settings.as_ref().is_some_and(|v| v.anchored);
     crate::brush_settings::sync(state, Some(&next), components.focused_node(), CAPY_METRICS.typography.body.size);
     crate::calibration::sync(state, Some(&next), components.focused_node(), CAPY_METRICS.typography.body.size);
     let prev_naming = crate::brush_settings::naming_node(state.snapshot.as_deref());
     let next_naming = crate::brush_settings::naming_node(Some(&next));
     reconcile_rename_focus(components, prev_naming, next_naming);
-    let keep_open_node = crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
-        item: crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::KeepOpen),
-        target: layer_ui_kit::components::form::FormTarget::Activate,
-    }).node();
-    let close_node = crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
-        item: crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Close),
-        target: layer_ui_kit::components::form::FormTarget::Activate,
-    }).node();
-    let detached_from_keep_open = was_brush_anchored && !now_brush_anchored
-        && components.focused_node() == keep_open_node;
-    if detached_from_keep_open && let Some(node) = close_node {
-        components.focus_when_mounted(node);
-    } else if (!was_brush_open || was_brush_page != now_brush_page) && now_brush_open && next_naming.is_none()
+    if (!was_brush_open || was_brush_page != now_brush_page) && now_brush_open && next_naming.is_none()
         && let Some(node) = crate::brush_settings::initial_focus_node(Some(&next))
     {
         components.focus_when_mounted(node);
@@ -1086,7 +1071,7 @@ pub(crate) fn build_scene_inner(
                 state.panels.shared.desired_waveform_key = Some(source.revision);
             }
         }
-        state.brush_settings.library.flush_chip_reveal();
+        state.brush_settings.library.flush_reveals();
         for (&key, b) in scroll_bindings.iter() {
             let live = state.scroll_view_mut(key).map_or(b.built_offset_y, |view| { view.on_binding(*b); view.offset_y() });
             if live != b.built_offset_y {

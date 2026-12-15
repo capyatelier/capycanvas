@@ -23,8 +23,11 @@ divider lines grow across their allocated slot with the shared end insets.
   ends exactly. `TileStyle::corner_radius` is published per panel as
   `tile_corner_radius`. A slider's brush preview uses its toolbar's tile
   radius; its tile-sized bookmark button fills the top-end corner.
-- **Surfaces** (panels, tab tops, drawers, collapsed columns, the title-bar
-  editor and notices) use `SURFACE_RADIUS`, 18px or half a small tile.
+- **Surfaces** (panels, tab tops, collapsed columns, the title-bar editor and
+  notices) use `SURFACE_RADIUS`, 18px or half a small tile. Tile-scaled
+  drawers (`DrawerPlacement::tile_scale`) match their opener tile's corner
+  radius (`tile / 2`), and rows inside them use `drawer radius - padding` so
+  nested curves stay concentric.
 - **Panel controls** (buttons, entries, dropdowns, segmented choices and list
   highlights) use the shared 13px control radius. Compact panel content has one
   8px inset; the control radius is independent of that inset. Controls 26px tall

@@ -501,6 +501,8 @@ pub fn resolve_drawer_placement(
         return drawer.placement_in(input, viewport, &[], None);
     }
     let layout: &DockLayout = input;
+    let scaled = metrics.for_drawer_opt(drawer.tile_scale(layout));
+    let metrics = &scaled;
     let tab_h = if drawer.tabs.is_some() { metrics.tab_bar_height } else { 0.0 };
     let body = |panel| drawer_body_height(drawer, layout, panel, metrics);
     let heights: Vec<_> = drawer.columns.iter().map(|col| {
@@ -784,6 +786,7 @@ mod tests {
             direction: Edge::Right,
             columns: vec![Bounds { x: 0.0, y: 36.0, width: 260.0, height: 284.0 }],
             tab_presentations: Vec::new(),
+            tile_scale: None,
         };
         let geometry = DrawerSurfaceGeometry::resolve(&placement, placement.bounds, &theme.metrics).unwrap();
         assert!(geometry.connection.is_some());
@@ -839,6 +842,7 @@ mod tests {
                     direction: Edge::Bottom,
                     columns: vec![Bounds { x: 0.0, y: 0.0, width: 364.0, height }],
                     tab_presentations: Vec::new(),
+                    tile_scale: None,
                 };
                 let geometry = DrawerSurfaceGeometry::resolve(&placement, placement.bounds, m).unwrap();
                 let (_, bodies) = drawer_panel_bodies(m, &drawer, &layout, &placement, &geometry, hdr);

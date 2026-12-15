@@ -19,22 +19,36 @@ Hosts lay out the view and forward slider drags through `ToolSettingContact`
 discrete edits through `SetToolSetting` and `ResetToolSetting`.
 
 - **Frame.** Shared between the anchored Brush/Sculpt `ContentDrawer` (560 px
-  wide clamped to the window, full usable height, anchored with its connector to
-  the opener) and the non-modal floating window (`DialogIntent::canvas_panel(false)`,
-  560 px wide with a 176 px sidebar and a 384 px settings column and no footer).
-  Edits apply live. **Keep open** detaches an anchored drawer into the floating
-  window on the same page without losing scroll or focus. One header spans the
-  panel: on the Brushes page, the Brush drawer and floating window are titled
-  "Brushes" (the Sculpt drawer keeps "Sculpt"), Undo/Redo, `+` (New Brush, New
-  Set, Import Brushes…, Back Up Brushes…), and Keep open (or × when floating or
-  on phones); on the
-  Settings page, Back (`‹`), the eyebrow with change count over the brush name,
-  Type (`brush_type`), Undo and Redo, ⋮ (including Keep open when anchored), and
-  ×.
-  Every item keeps its slot: the title block and Type have fixed widths and the
-  right-side groups stay pinned regardless of brush name, Type or change count.
-  A 64 px preview strip spans the panel under the header on the Settings page;
-  the section list with search sits below it on the left and the page on the right.
+  wide at Small tiles, widening by scaled icon and padding deltas for larger
+  opener tiles and clamped to the window, full usable height, anchored with its
+  connector to the opener) and the non-modal floating window
+  (`DialogIntent::canvas_panel(false)`, 560 px wide with a 176 px sidebar and a
+  384 px settings column and no footer). Edits apply live. The floating Brushes
+  window opens through the **Brushes…** command. Tile-anchored Brush/Sculpt
+  drawers scale with their opener tile (`DrawerScale`: `k = tile height / 36`),
+  matching the opener's corner radius (`tile / 2`) with inner row corners at
+  `drawer radius - padding`, header height `tile + 12` (header button hit area
+  at least 44 px), sidebar rows at tile height, brush preview rows at `1.5 ×`
+  tile with full-width strokes above non-overlapping names, and unchanged text
+  sizes. One header spans the panel: on the Brushes page, the Brush drawer and
+  floating window are titled "Brushes" (the Sculpt drawer keeps "Sculpt") with a
+  header search magnifier and `+` (New Brush, New Set, Import Brushes…, Back Up
+  Brushes…), plus `×` only when floating or on phones (tile drawers close from
+  their opener or Escape); on the Settings page, Back (`‹`), the eyebrow with
+  change count over the brush name, Type (`brush_type`), Undo and Redo, the same
+  header search magnifier in the same slot, ⋮, and `×` only when floating or on
+  phones. Tapping the magnifier turns the header title (and Type on Brush
+  Settings, keeping Back at the left) into a focused search field and turns the
+  magnifier into `×`, replacing the list below with matches until `×` or Escape
+  ends the search; keyboard type-to-search opens and feeds the same field. On
+  the Brushes page, tapping the already-selected set opens its menu (Rename,
+  Duplicate, Export… and Delete Set for own sets), matching long press and
+  right-click, with inline rename in place on the set row; rows reorder without
+  handles (plain drag with a mouse, hold-then-drag on touch and pen, stationary
+  hold opens the row menu). An 84 px preview strip spans the panel under the
+  header on the Settings page, with the compact **Edit last stroke** switch and
+  its status in the bottom corners of the strip (absent on the Brushes page);
+  the section list sits below it on the left and the page on the right.
 - **Placement, dismissal and painting.** In an anchored drawer, the Library page
   uses `DrawerDismissal::OutsideContact` (the first canvas touch dismisses the
   drawer without painting) and the Settings page uses `DrawerDismissal::Explicit`
@@ -177,15 +191,18 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   undoes brush edits and Esc closes the panel; after painting on the canvas,
   Ctrl+Z undoes the document stroke and canvas shortcuts work normally.
 - **Narrow windows and phones.** Below 560 px of free width, the sidebar becomes
-  a sideways-scrolling chip row inside the panel with Type and search above it.
+  a sideways-scrolling chip row inside the panel with Type above it on Settings,
+  while search expands in the header on both pages.
   Phones present a narrow sheet (about 45% height in portrait, narrow side sheet
   in landscape) so the canvas stays drawable beside or above it, and switching
   between Library and Settings keeps the same drawer open.
-- **Preview strip.** The 64 px card under the title bar renders a non-drawable
+- **Preview strip.** The 84 px card under the title bar renders a non-drawable
   sample S stroke with a pressure swell through the brush preview renderer
   (`brush_pad_stamp` / `request_brush_stamp`), scaled to fit (~55% of strip
   height) from the size and scale reported with `PadSize`, redrawing whenever a
-  setting changes. Wet paint renders in colour over a half ground, a second tip
+  setting changes, and hosts the compact **Edit last stroke** switch and its
+  status in its bottom corners (falling back to a compact row only when the
+  strip is hidden on phones while editing the last stroke). Wet paint renders in colour over a half ground, a second tip
   that shades (Tone, or Relief and Gloss lit from 225°) renders in colour on a
   clear strip, and other brushes tint with the brush colour, or neutral ink for
   brushes that only shape or move paint.

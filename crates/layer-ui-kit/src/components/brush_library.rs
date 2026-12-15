@@ -1,15 +1,10 @@
 use ctk::layout::place;
 use ctk::{Button, DialogStyle, Interaction, PaintCtx};
 use ctk_scene::{Radii, Rect, TextAlign, TextTruncate};
-use layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH;
 
 use crate::components::layer_row::paint_layer_drag_ghost;
 use crate::metrics::brush_library as bl;
 use crate::{CapyButton, CapyTheme};
-
-pub fn brush_row_grip_hit_width() -> f32 {
-    bl::GRIP_WIDTH + 14.0
-}
 
 pub fn default_row_width() -> f32 {
     280.0
@@ -22,32 +17,18 @@ pub fn default_set_width() -> f32 {
 pub struct LibraryDesktopLayout {
     pub sidebar: Rect,
     pub sidebar_border: Rect,
-    pub search: Rect,
     pub sets_viewport: Rect,
     pub main: Rect,
 }
 
 impl LibraryDesktopLayout {
     pub fn compute(rect: Rect, theme: &CapyTheme) -> Self {
-        let side_w = BRUSH_SETTINGS_SIDEBAR_WIDTH.min((rect.width * 0.42).max(120.0));
+        let side_w = theme.metrics.drawer.sidebar_width.min((rect.width * 0.42).max(120.0));
         let sidebar = Rect::new(rect.x, rect.y, side_w, rect.height);
         let sidebar_border = Rect::new(sidebar.max_x() - 1.0, sidebar.y, 1.0, sidebar.height);
         let main = Rect::new(sidebar.max_x(), rect.y, (rect.width - side_w).max(0.0), rect.height);
-        let pad = theme.metrics.spacing.md;
-        let search = Rect::new(
-            sidebar.x + pad,
-            sidebar.y + pad,
-            (sidebar.width - pad * 2.0 - 1.0).max(0.0),
-            bl::SEARCH_HEIGHT,
-        );
-        let list_top = search.max_y() + theme.metrics.spacing.sm;
-        let sets_viewport = Rect::new(
-            sidebar.x,
-            list_top,
-            (sidebar.width - 1.0).max(0.0),
-            (sidebar.max_y() - list_top).max(0.0),
-        );
-        Self { sidebar, sidebar_border, search, sets_viewport, main }
+        let sets_viewport = Rect::new(sidebar.x, sidebar.y, (sidebar.width - 1.0).max(0.0), sidebar.height);
+        Self { sidebar, sidebar_border, sets_viewport, main }
     }
 
     pub fn paint_chrome<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, style: &DialogStyle, embedded: bool) {
@@ -62,7 +43,6 @@ impl LibraryDesktopLayout {
 }
 
 pub struct LibraryNarrowLayout {
-    pub search: Rect,
     pub strip_viewport: Rect,
     pub divider: Rect,
     pub main: Rect,
@@ -70,14 +50,17 @@ pub struct LibraryNarrowLayout {
 
 impl LibraryNarrowLayout {
     pub fn compute(rect: Rect, theme: &CapyTheme) -> Self {
-        let pad = theme.metrics.spacing.md;
-        let search = Rect::new(rect.x + pad, rect.y + pad, (rect.width - pad * 2.0).max(0.0), bl::SEARCH_HEIGHT);
-        let strip_y = search.max_y() + theme.metrics.spacing.sm;
-        let strip_viewport = Rect::new(rect.x + pad, strip_y, (rect.width - pad * 2.0).max(0.0), bl::CHIP_STRIP_HEIGHT);
+        let pad = theme.metrics.drawer.padding;
+        let strip_viewport = Rect::new(
+            rect.x + pad,
+            rect.y + pad,
+            (rect.width - pad * 2.0).max(0.0),
+            theme.metrics.drawer.chip_strip_height,
+        );
         let rule_y = strip_viewport.max_y() + theme.metrics.spacing.sm;
         let divider = Rect::new(rect.x, rule_y, rect.width, 1.0);
         let main = Rect::new(rect.x, rule_y + 1.0, rect.width, (rect.max_y() - rule_y - 1.0).max(0.0));
-        Self { search, strip_viewport, divider, main }
+        Self { strip_viewport, divider, main }
     }
 
     pub fn paint_chrome<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) {
@@ -86,20 +69,21 @@ impl LibraryNarrowLayout {
 }
 
 pub struct LibraryMainLayout {
-    pub bar: Option<Rect>,
+    pub rename_bar: Option<Rect>,
     pub divider: Option<Rect>,
     pub list_viewport: Rect,
 }
 
 impl LibraryMainLayout {
-    pub fn compute(rect: Rect, show_header: bool) -> Self {
-        if show_header {
-            let bar = Rect::new(rect.x, rect.y, rect.width, bl::HEADER_ROW_HEIGHT);
+    pub fn compute(rect: Rect, theme: &CapyTheme, show_rename_bar: bool) -> Self {
+        if show_rename_bar {
+            let bar_h = theme.metrics.control_height + theme.metrics.spacing.sm * 2.0;
+            let bar = Rect::new(rect.x, rect.y, rect.width, bar_h);
             let divider = Rect::new(rect.x, bar.max_y(), rect.width, 1.0);
             let list_viewport = Rect::new(rect.x, divider.max_y(), rect.width, (rect.max_y() - divider.max_y()).max(0.0));
-            return Self { bar: Some(bar), divider: Some(divider), list_viewport };
+            return Self { rename_bar: Some(bar), divider: Some(divider), list_viewport };
         }
-        Self { bar: None, divider: None, list_viewport: rect }
+        Self { rename_bar: None, divider: None, list_viewport: rect }
     }
 
     pub fn paint_divider<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) {
@@ -110,67 +94,9 @@ impl LibraryMainLayout {
 }
 
 pub fn narrow_chip_width<T, O>(out: &PaintCtx<'_, T, O>, theme: &CapyTheme, label: &str) -> f32 {
-    (out.measure_text(label, theme.metrics.typography.body, None).width.ceil() + bl::CHIP_PAD_X * 2.0).max(56.0)
-}
-
-pub struct LibrarySetHeaderLayout {
-    pub more_button: Option<Rect>,
-    pub count_rect: Rect,
-    pub title_rect: Rect,
-    pub rename_field: Rect,
-    pub rename_hit: Rect,
-}
-
-impl LibrarySetHeaderLayout {
-    pub fn compute<T, O>(
-        out: &PaintCtx<'_, T, O>,
-        theme: &CapyTheme,
-        rect: Rect,
-        has_menu: bool,
-        count_text: &str,
-        title: &str,
-    ) -> Self {
-        let m = &theme.metrics;
-        let pad_x = m.spacing.lg;
-        let mut right = rect.max_x() - pad_x;
-        let more_button = has_menu.then(|| {
-            let btn_sz = m.control_height.min(rect.height - m.spacing.xs);
-            let btn_r = Rect::new(right - btn_sz, rect.y + (rect.height - btn_sz) * 0.5, btn_sz, btn_sz);
-            right = btn_r.x - m.spacing.sm;
-            btn_r
-        });
-        let count_w = out.measure_text(count_text, m.typography.caption, None).width.ceil().max(16.0);
-        let count_rect = Rect::new(
-            right - count_w,
-            rect.y + (rect.height - m.typography.caption.line_height) * 0.5,
-            count_w,
-            m.typography.caption.line_height,
-        );
-        right = count_rect.x - m.spacing.sm;
-        let title_area_w = (right - rect.x - pad_x).max(0.0);
-        let lh = m.typography.header.line_height;
-        let title_rect = Rect::new(rect.x + pad_x, rect.y + (rect.height - lh) * 0.5, title_area_w, lh);
-        let field_h = m.control_height.min(rect.height - 4.0);
-        let rename_field = Rect::new(title_rect.x, rect.y + (rect.height - field_h) * 0.5, title_area_w.min(240.0), field_h);
-        let measured = out.measure_text(title, m.typography.header, None).width.ceil().min(title_rect.width);
-        let rename_hit = Rect::new(title_rect.x, title_rect.y, measured.max(24.0), title_rect.height);
-        Self { more_button, count_rect, title_rect, rename_field, rename_hit }
-    }
-
-    pub fn paint_count<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, count_text: &str) {
-        out.declare(self.count_rect)
-            .text(count_text, theme.metrics.typography.caption, theme.palette.secondary_text, TextAlign::End)
-            .max_lines(Some(1))
-            .finish();
-    }
-
-    pub fn paint_title<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, title: &str) {
-        out.declare(self.title_rect)
-            .text(title, theme.metrics.typography.header, theme.palette.text, TextAlign::Start)
-            .text_truncate(TextTruncate::Ellipsis)
-            .max_lines(Some(1))
-            .finish();
-    }
+    let dr = &theme.metrics.drawer;
+    (out.measure_text(label, theme.metrics.typography.body, None).width.ceil() + dr.chip_pad_x * 2.0)
+        .max(56.0_f32.max(dr.chip_strip_height))
 }
 
 pub struct LibraryEmptyLayout {
@@ -215,6 +141,22 @@ pub fn paint_library_button<T, O>(
     button.paint(out, theme);
 }
 
+pub fn library_set_rename_field_rect(theme: &CapyTheme, row: Rect) -> Rect {
+    let m = &theme.metrics;
+    let pad = m.drawer.padding;
+    let field_h = m.control_height.min((row.height - 4.0).max(20.0));
+    let x = row.x + pad + m.icon.md + m.spacing.sm;
+    let w = (row.max_x() - pad - x).max(40.0);
+    Rect::new(x, row.y + (row.height - field_h) * 0.5, w, field_h)
+}
+
+pub fn library_narrow_rename_field_rect(theme: &CapyTheme, bar: Rect) -> Rect {
+    let m = &theme.metrics;
+    let pad = m.drawer.padding;
+    let field_h = m.control_height.min((bar.height - 4.0).max(20.0));
+    Rect::new(bar.x + pad, bar.y + (bar.height - field_h) * 0.5, (bar.width - pad * 2.0).max(40.0), field_h)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_library_set_row<T, O>(
     out: &mut PaintCtx<'_, T, O>,
@@ -229,15 +171,16 @@ pub fn paint_library_set_row<T, O>(
     drop_target: bool,
 ) {
     let (m, c) = (&theme.metrics, &theme.palette);
+    let pad = m.drawer.padding;
     Button::new(CapyButton::ListRow, rect).state(state).paint(out, theme);
     if accent_ring {
         let width = if drop_target { m.border.emphasis } else { m.border.selected };
         out.declare(rect).radius(m.radius.control).border(ctk::Border::new(c.accent, width)).finish();
     }
     let fg = if lifted { c.secondary_text.with_alpha(0.6) } else { c.text };
-    let icon_r = place(rect, ctk::layout::Span::start(m.spacing.sm, m.icon.md), ctk::layout::Span::Center { size: m.icon.md });
+    let icon_r = place(rect, ctk::layout::Span::start(pad, m.icon.md), ctk::layout::Span::Center { size: m.icon.md });
     out.declare(icon_r).icon(icon, fg, None).finish();
-    let mut right = rect.max_x() - m.spacing.sm;
+    let mut right = rect.max_x() - pad;
     if let Some(count) = count {
         let text = count.to_string();
         let cw = out.measure_text(&text, m.typography.caption, None).width.ceil().max(12.0);

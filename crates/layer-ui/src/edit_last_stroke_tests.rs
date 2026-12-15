@@ -237,8 +237,18 @@ fn edit_last_stroke_presentation_auto_off_and_invoke_opens_brush_settings() {
     assert!(s.command(CommandId::EditLastStroke).selected);
     s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }).unwrap();
     assert!(
+        s.state.brush_settings.as_ref().is_some_and(|v| v.edit_last_stroke.is_none()),
+        "Brushes page must not present EditLastStroke"
+    );
+    assert!(
         s.command(CommandId::EditLastStroke).selected,
-        "BackToLibrary keeps EditLastStroke ON with its toggle bar visible in the library chrome"
+        "BackToLibrary within the same drawer keeps EditLastStroke ON"
+    );
+    let current_brush = s.state.brush.preset;
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: current_brush } }).unwrap();
+    assert!(
+        s.command(CommandId::EditLastStroke).selected,
+        "returning from Brushes to Brush Settings keeps EditLastStroke ON"
     );
     assert!(
         s.state
@@ -247,6 +257,8 @@ fn edit_last_stroke_presentation_auto_off_and_invoke_opens_brush_settings() {
             .and_then(|v| v.edit_last_stroke.as_ref())
             .is_some_and(|bar| bar.active)
     );
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }).unwrap();
+    assert!(s.command(CommandId::EditLastStroke).selected);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
     assert!(
         !s.command(CommandId::EditLastStroke).selected,
@@ -1376,6 +1388,7 @@ fn edit_last_stroke_curve_drag_cancels_on_back_to_library_and_pen_down() {
         action: BrushLibraryAction::OpenBrush { id: preset },
     })
     .unwrap();
+    assert!(s.command(CommandId::EditLastStroke).selected);
     start_drag(&mut s);
     assert_ne!(s.engine.configured_brush().mappings, committed_mappings);
     assert!(s.engine.live_edit_preview_active());

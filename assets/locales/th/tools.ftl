@@ -709,7 +709,6 @@ brush-edit-last-stroke-out-of-memory = หน่วยความจำไม�
 brush-edit-last-stroke-could-not-redraw = วาดเส้นล่าสุดใหม่ไม่ได้ การตั้งค่าพู่กันที่ปรับไว้ยังมีผล
 brush-settings-section-main = หลัก
 brush-settings-about-main = การตั้งค่าที่ใช้บ่อยสำหรับแปรงนี้
-brush-library-keep-open = เปิดค้างไว้
 brush-library-new-brush-from-current = แปรงใหม่
 brush-library-add-menu = สร้างใหม่หรือนำเข้า
 brush-library-share-action = แชร์

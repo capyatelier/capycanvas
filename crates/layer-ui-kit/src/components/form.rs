@@ -472,7 +472,7 @@ impl Metrics {
         let text_w = (width - reserved).max(16.0);
         let measured = ctx.measure_text(entry.label, self.label, Some(text_w)).height.min(self.label.line_height * 2.0);
         let lines = measured.max(self.label.line_height) + if entry.detail.is_empty() { 0.0 } else { self.subtitle.line_height };
-        (lines + 2.0 * self.f.panel_nav_pad[1]).max(self.nav_row_height())
+        (lines + 2.0 * self.f.panel_nav_pad[1]).max(self.nav_row_height()).max(theme.metrics.drawer.section_row_height)
     }
     fn nav_height(&self, ctx: &PaintCtx<'_, impl Sized, impl Sized>, theme: &CapyTheme, entries: &[FormEntry<'_>], width: f32) -> f32 {
         entries.iter().map(|entry| self.nav_entry_height(ctx, theme, entry, width) + self.f.nav_row_gap).sum()
