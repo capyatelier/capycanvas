@@ -3068,6 +3068,74 @@ fn float_documents_keep_samples_only_for_matrix_profiles_with_built_in_primaries
     converted(&icc, primaries, RgbSpace::DisplayP3);
 }
 
+#[test]
+fn fills_in_a_linear_srgb_float_document_keep_their_linear_colors_through_export() {
+    let mut icc = layer_color::profile_bytes(&ColorProfile::Builtin(RgbSpace::Srgb)).unwrap();
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    for tag in [b"rTRC", b"gTRC", b"bTRC"] {
+        let entry = (0..tags).map(|i| 132 + i * 12).find(|&at| &icc[at..at + 4] == tag).unwrap();
+        let at = u32::from_be_bytes(icc[entry + 4..entry + 8].try_into().unwrap()) as usize;
+        icc[entry + 8..entry + 12].copy_from_slice(&16u32.to_be_bytes());
+        icc[at..at + 16].copy_from_slice(&[b'p', b'a', b'r', b'a', 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    }
+    let linear = [[0.05f32, 0.2, 0.6], [0.9, 0.4, 0.01]];
+    let color = |rgb: [f32; 3]| DVal::Descriptor(rgb_desc(f64::from(rgb[0]) * 255.0, f64::from(rgb[1]) * 255.0, f64::from(rgb[2]) * 255.0));
+    let stop = |loc: i32, rgb| {
+        DVal::Descriptor(Descriptor::new("Clrt").with("Lctn", DVal::Integer(loc)).with("Mdpn", DVal::Integer(50)).with("Clr ", color(rgb)))
+    };
+    let gradient = Descriptor::new("Grdn")
+        .with("GrdF", DVal::Enumerated { type_id: Id::new("GrdF"), value: Id::new("CstS") })
+        .with("Intr", DVal::Double(4096.0))
+        .with("Clrs", DVal::List(vec![stop(0, linear[0]), stop(4096, linear[1])]))
+        .with("Trns", DVal::List(Vec::new()));
+    let gradient_fill = Descriptor::new("null")
+        .with("Type", DVal::Enumerated { type_id: Id::new("GrdT"), value: Id::new("Lnr ") })
+        .with("Angl", DVal::UnitFloat { unit: *b"#Ang", value: 90.0 })
+        .with("Grad", DVal::Descriptor(gradient));
+    let fill = |name: &str, key: [u8; 4], desc: Descriptor| LayerRecord {
+        name: name.as_bytes().to_vec(),
+        blocks: vec![TaggedBlock::unicode_name(name), TaggedBlock::new(key, VersionedDescriptor::new(desc).to_bytes())],
+        ..LayerRecord::default()
+    };
+    let file = PsdFile {
+        header: Header { version: Version::Psd, reserved: [0; 6], channels: 3, height: 4, width: 4, depth: 32, color_mode: ColorMode::Rgb },
+        color_mode_data: Vec::new(),
+        resources: vec![ImageResource::new(res_ids::ICC_PROFILE, icc)],
+        layer_info: Some(LayerInfo {
+            layers: vec![
+                fill("Solid", *b"SoCo", Descriptor::new("null").with("Clr ", color(linear[0]))),
+                fill("Gradient", *b"GdFl", gradient_fill),
+            ],
+            merged_alpha: false,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, [0.5f32; 48].iter().flat_map(|v| v.to_be_bytes()).collect()),
+        write_as_psb: false,
+    };
+    let imported = default_import(&file.to_bytes().unwrap());
+    let color = imported.document.composition().color;
+    assert_eq!((color.space, color.depth), (RgbSpace::Srgb, SampleDepth::F32));
+    let encoded = |rgb: [f32; 3]| rgb.map(|v| RgbSpace::Srgb.encode(f64::from(v)) as f32);
+    for outcome in [&imported, &export_and_reimport(&imported)] {
+        let effect = |name: &str, key: &str| {
+            let occurrence = root_occurrences(&outcome.document).into_iter().find(|o| o.name.as_ref() == name).unwrap();
+            let OccurrenceContent::Effect(handle) = occurrence.content else { panic!("{name}: {:?}", outcome.report.items) };
+            effect_param(outcome.document.artwork.effects.get(handle).unwrap(), key).cloned().unwrap()
+        };
+        let layer_core::EffectValue::Color(solid) = effect("Solid", "color") else { panic!("solid fill color") };
+        let layer_core::EffectValue::Gradient(ramp) = effect("Gradient", "gradient") else { panic!("gradient fill") };
+        let ends = [ramp.sample(0.0, RgbSpace::Srgb).unwrap(), ramp.sample(1.0, RgbSpace::Srgb).unwrap()];
+        for (rendered, expected) in [(solid, linear[0]), (ends[0], linear[0]), (ends[1], linear[1])] {
+            let expected = encoded(expected);
+            assert!(rendered.rgba[..3].iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3), "{:?} vs {expected:?}", rendered.rgba);
+        }
+    }
+}
+
 fn synthetic_linear_gray_icc() -> Vec<u8> {
     let mut ktrc = Vec::new();
     ktrc.extend_from_slice(b"curv");

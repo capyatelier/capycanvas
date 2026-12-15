@@ -62,6 +62,7 @@ pub struct PsdColorPlan {
     pub converter: PixelConverter,
     cmyk_swatch_decoder: Option<WorkingDecoder>,
     gray_swatch_decoder: Option<WorkingDecoder>,
+    linear_rgb_swatches: bool,
 }
 
 impl PsdColorPlan {
@@ -97,6 +98,7 @@ impl PsdColorPlan {
                     converter: PixelConverter::DirectRgb,
                     cmyk_swatch_decoder: None,
                     gray_swatch_decoder: None,
+                    linear_rgb_swatches: false,
                 })
             }
             ColorModeClassification::NativeRgb => Self::plan_rgb(header.depth, icc_arc),
@@ -130,6 +132,7 @@ impl PsdColorPlan {
                 converter: PixelConverter::DirectRgb,
                 cmyk_swatch_decoder: None,
                 gray_swatch_decoder: None,
+                linear_rgb_swatches: false,
             });
         };
 
@@ -157,7 +160,7 @@ impl PsdColorPlan {
             let probe_decoder =
                 WorkingDecoder::new(&probe_interp, target, ConversionOptions::default())
                     .map_err(PsdImportError::UnsupportedColorProfile)?;
-            let matrix = probe_validated_linear_matrix(&probe_decoder)?;
+            let (matrix, linear_tone_curve) = probe_validated_linear_matrix(&probe_decoder)?;
             let converted = has_lut
                 || matrix.iter().enumerate().any(|(row, values)| {
                     values.iter().enumerate().any(|(col, v)| (v - f64::from(u8::from(row == col))).abs() > BUILTIN_MATCH_TOLERANCE)
@@ -177,6 +180,7 @@ impl PsdColorPlan {
                 converter: if converted { PixelConverter::FloatMatrix { matrix } } else { PixelConverter::DirectRgb },
                 cmyk_swatch_decoder: None,
                 gray_swatch_decoder: None,
+                linear_rgb_swatches: converted || linear_tone_curve,
             });
         }
 
@@ -210,6 +214,7 @@ impl PsdColorPlan {
                 converter: PixelConverter::DirectRgb,
                 cmyk_swatch_decoder: None,
                 gray_swatch_decoder: None,
+                linear_rgb_swatches: false,
             });
         }
 
@@ -236,6 +241,7 @@ impl PsdColorPlan {
             converter: PixelConverter::IccRgbToWorking { decoder, target },
             cmyk_swatch_decoder: None,
             gray_swatch_decoder: None,
+            linear_rgb_swatches: false,
         })
     }
 
@@ -263,6 +269,7 @@ impl PsdColorPlan {
                 converter: PixelConverter::DirectGray,
                 cmyk_swatch_decoder: None,
                 gray_swatch_decoder: None,
+                linear_rgb_swatches: false,
             });
         };
 
@@ -302,6 +309,7 @@ impl PsdColorPlan {
                 converter: PixelConverter::DirectGray,
                 cmyk_swatch_decoder: None,
                 gray_swatch_decoder: Some(probe_decoder),
+                linear_rgb_swatches: false,
             });
         }
 
@@ -323,6 +331,7 @@ impl PsdColorPlan {
                 converter: PixelConverter::DirectGray,
                 cmyk_swatch_decoder: None,
                 gray_swatch_decoder: None,
+                linear_rgb_swatches: false,
             });
         }
 
@@ -349,6 +358,7 @@ impl PsdColorPlan {
             converter: PixelConverter::IccGrayToWorking { decoder, target },
             cmyk_swatch_decoder: None,
             gray_swatch_decoder: Some(probe_decoder),
+            linear_rgb_swatches: false,
         })
     }
 
@@ -407,6 +417,7 @@ impl PsdColorPlan {
             converter: PixelConverter::IccCmykToWorking { decoder, target },
             cmyk_swatch_decoder: Some(swatch_decoder),
             gray_swatch_decoder: None,
+            linear_rgb_swatches: false,
         })
     }
 
@@ -433,6 +444,7 @@ impl PsdColorPlan {
             converter: PixelConverter::LabToProPhoto { xyz_to_prophoto },
             cmyk_swatch_decoder: None,
             gray_swatch_decoder: None,
+            linear_rgb_swatches: false,
         })
     }
 
@@ -501,26 +513,14 @@ impl PsdColorPlan {
         if rgb_encoded.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        if self.document_color.depth.is_float() {
-            if let PixelConverter::FloatMatrix { matrix } = &self.converter {
-                let lin = rgb::apply(
-                    *matrix,
-                    [
-                        f64::from(rgb_encoded[0]),
-                        f64::from(rgb_encoded[1]),
-                        f64::from(rgb_encoded[2]),
-                    ],
-                );
-                let enc = [
-                    target.encode(lin[0].max(0.0)).clamp(0.0, 1.0) as f32,
-                    target.encode(lin[1].max(0.0)).clamp(0.0, 1.0) as f32,
-                    target.encode(lin[2].max(0.0)).clamp(0.0, 1.0) as f32,
-                    1.0,
-                ];
-                return RgbColor::new(target, enc).ok();
-            }
-            let clamped = rgb_encoded.map(|v| v.clamp(0.0, 1.0));
-            return RgbColor::new(target, [clamped[0], clamped[1], clamped[2], 1.0]).ok();
+        if self.linear_rgb_swatches {
+            let samples = rgb_encoded.map(f64::from);
+            let linear = match &self.converter {
+                PixelConverter::FloatMatrix { matrix } => rgb::apply(*matrix, samples),
+                _ => samples,
+            };
+            let [r, g, b] = linear.map(|v| target.encode(v.max(0.0)).clamp(0.0, 1.0) as f32);
+            return RgbColor::new(target, [r, g, b, 1.0]).ok();
         }
         if let PixelConverter::IccRgbToWorking { decoder, target } = &self.converter {
             let mut linear = [[0.0f32; 4]; 1];
@@ -740,7 +740,7 @@ fn icc_matches_builtin_gray(
 
 fn probe_validated_linear_matrix(
     decoder: &WorkingDecoder,
-) -> Result<rgb::Matrix3, PsdImportError> {
+) -> Result<(rgb::Matrix3, bool), PsdImportError> {
     let hi = u16::MAX;
     let mid = 32768u16;
     let qtr = 16384u16;
@@ -871,7 +871,8 @@ fn probe_validated_linear_matrix(
         ));
     }
 
-    Ok(matrix)
+    let linear_tone_curve = trc_mid.iter().all(|v| (v - f64::from(mid) / f64::from(hi)).abs() <= MATRIX_LINEARITY_TOLERANCE);
+    Ok((matrix, linear_tone_curve))
 }
 
 fn has_icc_lut_tag(bytes: &[u8]) -> bool {
