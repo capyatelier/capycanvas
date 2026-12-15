@@ -1057,13 +1057,13 @@ fn procreate_fast_strokes_get_thinner_and_fainter() {
     let (speed, fade, pressure) = (layer_core::BrushSensor::Speed, layer_core::BrushSensor::FadeSteps, layer_core::BrushSensor::Pressure);
     let (diameter, opacity) = (layer_core::BrushTarget::Diameter, layer_core::BrushTarget::Opacity);
     let both = || vec![("dynamicsSpeedSize", 0.6), ("dynamicsSpeedOpacity", 0.3), ("dynamicsFalloff", 0.5), ("dynamicsPressureSize", 1.0)];
-    assert_eq!(factors(both(), diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 0.7, 0.4]));
-    assert_eq!(factors(both(), opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 0.85, 0.7]));
+    assert_eq!(factors(both(), diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.827]));
+    assert_eq!(factors(both(), opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.913]));
     assert_eq!(factors(both(), opacity, fade, [0.0, 0.5, 1.0]), Some([1.0, 0.5, 0.0]));
     assert_eq!(factors(both(), diameter, pressure, [0.0, 0.5, 1.0]), Some([0.0, 0.5, 1.0]));
-    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 0.7, 0.4]));
+    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.827]));
     assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], opacity, speed, [0.0, 0.5, 1.0]), None);
-    assert_eq!(factors(vec![("dynamicsSpeedOpacity", 0.3)], opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 0.85, 0.7]));
+    assert_eq!(factors(vec![("dynamicsSpeedOpacity", 0.3)], opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.913]));
     assert!(curve_keys(&procreate_brush(vec![("dynamicsSpeedSize", -0.5)])).is_empty());
 }
 
@@ -1101,11 +1101,11 @@ fn procreate_spacing_jitter_and_speed_only_widen_the_gap() {
         let base = brush.base_preset().unwrap() as u32;
         let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
         snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Speed)
-            .map(|m| [0.0, 1.0].map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0))
+            .map(|m| [0.0, 0.7, 1.0].map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0))
     };
-    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], layer_core::BrushTarget::Spacing), Some([0.667, 1.0]));
-    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], layer_core::BrushTarget::Diameter), Some([1.0, 0.4]));
-    assert_eq!(factors(vec![], layer_core::BrushTarget::Spacing), Some([0.667, 1.0]));
+    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], layer_core::BrushTarget::Spacing), Some([0.667, 0.667, 0.763]));
+    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], layer_core::BrushTarget::Diameter), Some([1.0, 1.0, 0.827]));
+    assert_eq!(factors(vec![], layer_core::BrushTarget::Spacing), Some([0.667, 0.667, 0.763]));
 }
 
 #[test]

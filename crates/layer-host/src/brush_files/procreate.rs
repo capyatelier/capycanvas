@@ -1,6 +1,6 @@
 use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
 use super::{
-    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, input_curves, manifest_refusal,
+    BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, input_curves, manifest_refusal,
     normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor,
 };
@@ -40,6 +40,8 @@ const PIXELS_PER_SIZE: f32 = 256.0;
 const ROUND_TIP_SHARE: f32 = 0.8157;
 const TILT_LOWEST_ALTITUDE: f32 = 0.28648;
 const TILT_SPAN: [f32; 2] = [0.19099, 0.80901];
+const FAST_SPEED: f32 = 1500.0;
+const FASTEST_SPAN: f32 = 6000.0;
 const RESPONSE_STEPS: usize = 6;
 const BEHIND_NUMBER: i64 = 18;
 const OLD_DARKEN: i64 = 19;
@@ -68,6 +70,11 @@ fn response_from(start: f32, shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
 fn procreate_tilt_curve(angle: f32, shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
     let first_altitude = 2.0 * TILT_SPAN[0] + (TILT_SPAN[1] - TILT_SPAN[0]) * angle.clamp(0.0, 1.0);
     response_from((1.0 - first_altitude) * FRAC_PI_2, |lean| shape(procreate_tilt_reach(lean, angle)))
+}
+
+fn procreate_speed_curve(shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
+    let fastest = layer_core::BrushSensor::Speed.natural_range().1;
+    response_from(FAST_SPEED / fastest, |x| shape(((x * fastest - FAST_SPEED) / FASTEST_SPAN).clamp(0.0, 1.0).sqrt()))
 }
 
 fn is_folder_brush_archive(name: &str) -> bool {
@@ -1061,9 +1068,12 @@ fn import_brush_in<R: Read + Seek>(
     let shared = overall.or_else(|| responses.iter().find(|(key, _)| *key == "size@pressure").map(|(_, size)| size.clone())
         .filter(|size| responses.iter().all(|(_, points)| layer_ui::same_curve_points(points, size))));
     curves.extend(input_curves(PenInput::Pressure, Some(shared.as_deref().unwrap_or(&LINEAR_CURVE)), responses.iter().map(|(key, points)| (*key, points.as_slice()))));
-    if ["size@speed", "opacity@speed"].into_iter().any(|key| settings.contains_key(key)) {
-        let spacing = settings.contains_key("spacing@speed").then_some(("spacing@speed", LINEAR_CURVE.as_slice()));
-        curves.extend(input_curves(PenInput::Speed, Some(FALLING_CURVE.as_slice()), spacing));
+    let speed_keys: Vec<&'static str> = ["size@speed", "opacity@speed", "spacing@speed"].into_iter().filter(|key| settings.contains_key(*key)).collect();
+    if !speed_keys.is_empty() {
+        let (slower, wider) = (procreate_speed_curve(|fast| 1.0 - fast), procreate_speed_curve(|fast| fast));
+        let shared = if speed_keys.iter().all(|key| *key == "spacing@speed") { &wider } else { &slower };
+        curves.extend(input_curves(PenInput::Speed, Some(shared.as_slice()),
+            speed_keys.iter().map(|&key| (key, if key == "spacing@speed" { wider.as_slice() } else { slower.as_slice() }))));
     }
     let tilt_angle = |key: &str| f.num(key).or_else(|| f.num("dynamicsTiltAngle")).unwrap_or(0.0) as f32;
     if let Some(growth) = settings.get("size@tilt").copied() {
