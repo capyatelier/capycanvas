@@ -5007,3 +5007,69 @@ fn bridge_under_floating_panel_keeps_same_colour_resting_and_moving() {
         "floating panel over bridge must not swap to flat fallback tint when bridge moves: resting={resting:?} moving={moving:?}"
     );
 }
+
+#[test]
+fn delegated_glass_replace_preserves_backdrop_when_fading_opacity_below_one() {
+    let (device, queue) = headless_device();
+    let extent = [64, 64];
+    let (texture, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
+
+    let bg = [0.2f32, 0.4, 0.8, 1.0];
+    let tint = [0.8f32, 0.8, 0.8, 1.0];
+    let weight = 0.4f32;
+    let opacity = 0.5f32;
+
+    let mut list = DisplayList::new(Size::new(64., 64.), 1.);
+    list.glass_fallback_weight = weight;
+    let mut effects = EffectTree::new();
+    let half = effects.push(Some(EffectId::ROOT), opacity);
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(0., 0., 64., 64.),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
+        fill: bg,
+        border_color: [0.; 4],
+        border_width: 0.,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    list.push(DrawCmd::GlassPanel {
+        rect: Rect::new(8., 8., 48., 48.),
+        radii: Radii::uniform(8.),
+        shape: ShapeKind::Squircle,
+        tint,
+        border_color: [0.; 4],
+        border_width: 0.,
+        mode: GlassMode::StillContentBlur,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: half,
+        contrast: Some(rule),
+    });
+    let tx = SceneTransaction {
+        display_list: Arc::new(list),
+        transforms: TransformTree::new(),
+        clips: ClipTree::new(),
+        effects,
+        scrolls: Default::default(),
+        hit_regions: Default::default(),
+        dirty_rects: Vec::new(),
+        full_redraw: true,
+    };
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
+    let expected = [
+        ((opacity * weight * tint[0] + (1.0 - opacity) * bg[0]) * 255.0).round() as u8,
+        ((opacity * weight * tint[1] + (1.0 - opacity) * bg[1]) * 255.0).round() as u8,
+        ((opacity * weight * tint[2] + (1.0 - opacity) * bg[2]) * 255.0).round() as u8,
+        ((opacity * weight + (1.0 - opacity)) * 255.0).round() as u8,
+    ];
+    assert!(
+        px.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2),
+        "fading replace must keep (1-opacity)*bg + opacity*w*tint with alpha=1-opacity*(1-w): got={px:?} expected={expected:?}"
+    );
+}

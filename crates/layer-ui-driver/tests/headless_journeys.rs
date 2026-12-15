@@ -6350,7 +6350,7 @@ fn color_mixing_bar_side_panel_and_editor_journey() {
     }
 }
 
-fn orange_composed_doc() -> layer_core::Document {
+fn solid_composed_doc(rgba: [u8; 4]) -> layer_core::Document {
     use layer_core::authored::{Artwork, Occurrence, OccurrenceContent, PaintBase, PaintSource, PortableId};
     use layer_core::color::source::{SourceBuilder, SourceChannels, SourceInterpretation};
     use layer_core::color::{LayerColorMode, SampleDepth};
@@ -6366,7 +6366,7 @@ fn orange_composed_doc() -> layer_core::Document {
         layer_core::ProjectLimits::default().asset_bytes as usize,
     )
     .unwrap();
-    let row: Vec<u8> = std::iter::repeat_n([235u8, 140, 26, 255], extent[0] as usize).flatten().collect();
+    let row: Vec<u8> = std::iter::repeat_n(rgba, extent[0] as usize).flatten().collect();
     for _ in 0..extent[1] {
         builder.push_row(&row).unwrap();
     }
@@ -6384,11 +6384,15 @@ fn orange_composed_doc() -> layer_core::Document {
     ).unwrap();
     let occ = art.occurrences.insert(
         PortableId::random(),
-        Occurrence::new(OccurrenceContent::Paint(paint), "Orange"),
+        Occurrence::new(OccurrenceContent::Paint(paint), "Solid"),
     ).unwrap();
     let root = art.compositions.get(art.root).unwrap().result;
     art.stacks.get_mut(root).unwrap().entries = vec![occ];
     layer_core::Document::from_artwork(art).unwrap()
+}
+
+fn orange_composed_doc() -> layer_core::Document {
+    solid_composed_doc([235, 140, 26, 255])
 }
 
 #[test]
@@ -6911,3 +6915,669 @@ fn collapsed_column_delayed_composed_delivery_stays_continuous_without_sync_reco
     }
 }
 
+#[test]
+fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_light_and_dark() {
+    use layer_ui::gallery::ScreenMode;
+
+    let sample_rect = |bgra: &[u8], extent: [u32; 2], r: [u32; 4]| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        let x1 = (r[0] + r[2]).min(extent[0]);
+        let y1 = (r[1] + r[3]).min(extent[1]);
+        for y in r[1].min(y1)..y1 {
+            for x in r[0].min(x1)..x1 {
+                let i = ((y * extent[0] + x) * 4) as usize;
+                sum[0] += bgra[i + 2] as f32;
+                sum[1] += bgra[i + 1] as f32;
+                sum[2] += bgra[i] as f32;
+                count += 1.0;
+            }
+        }
+        assert!(count > 0.0, "empty sample rect {r:?} in {extent:?}");
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+    let max_delta = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+    };
+
+    let mut failures = Vec::new();
+    for theme in [Theme::Light, Theme::Dark] {
+        let directory = unique_workspaces_dir(&format!("sketch-grow-{theme:?}"));
+        let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_refresh_hz(60.)
+                .with_workspaces_dir(roots.workspaces())
+                .with_settings_path(roots.settings())
+                .with_storage_roots(roots.clone()),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(30);
+        headless.wait_gallery_ready(timeout).unwrap();
+        let app = headless.app();
+        let new_btn = app.target_rect(TargetQuery::GalleryNew).expect("+ New button");
+        headless.pointer_click(rect_center(new_btn));
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            snapshot(&headless).document.new_drawing.is_some()
+        }));
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing {
+            action: layer_ui::NewDrawingAction::PaperColorValue {
+                color: layer_core::color::RgbColor::new(
+                    layer_core::color::RgbSpace::Srgb,
+                    [35.0 / 255.0, 95.0 / 255.0, 195.0 / 255.0, 1.0],
+                )
+                .unwrap(),
+            },
+        })
+        .unwrap();
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create }).unwrap();
+        headless.wait_ready(timeout).unwrap();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
+        app.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState { layout, ..Default::default() }),
+        })
+        .unwrap();
+        for _ in 0..7 {
+            app.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap();
+        }
+        headless.wait_idle(timeout).unwrap();
+        app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+            let s = snapshot(&headless);
+            !s.document.document_file.busy && s.document.document_file.location.is_some()
+        }));
+        headless.wait_settled(timeout).unwrap();
+        for _ in 0..10 {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+        }
+        headless.wait_idle(timeout).unwrap();
+
+        let inv = app.query_inventory().unwrap();
+        let resolved = snapshot(&headless).layout_input.resolve([1400., 900.]);
+        let work = resolved.work_area;
+        let slider = resolved.groups.iter()
+            .find(|g| g.bounds.x < work.x && g.bounds.height > 100.0)
+            .expect("Sketch left slider dock");
+        let switcher = inv.header.workspace_switcher.expect("header workspace switcher");
+
+        let header_gap = [
+            (switcher[0] - 40.0).max(work.x + 20.0).round() as u32,
+            (work.y * 0.4).round() as u32,
+            20,
+            10,
+        ];
+        let slider_above = [
+            (slider.bounds.x + slider.bounds.width * 0.5 - 6.0).max(2.0).round() as u32,
+            (work.y + 8.0).min((slider.bounds.y - 16.0).max(work.y + 2.0)).round() as u32,
+            12,
+            12,
+        ];
+        let slider_below = [
+            (slider.bounds.x + slider.bounds.width * 0.5 - 6.0).max(2.0).round() as u32,
+            (slider.bounds.y + slider.bounds.height + 16.0).min(880.0).round() as u32,
+            12,
+            12,
+        ];
+        let slider_side = [
+            (slider.bounds.x + slider.bounds.width + 2.0).min(work.x - 4.0).round() as u32,
+            (slider.bounds.y + slider.bounds.height * 0.5 - 6.0).round() as u32,
+            ((work.x - (slider.bounds.x + slider.bounds.width) - 3.0).clamp(2.0, 8.0)).round() as u32,
+            12,
+        ];
+        let switcher_strip = [
+            (switcher[0] + 10.0).round() as u32,
+            (switcher[1] + 2.0).round() as u32,
+            (switcher[2] - 20.0).max(16.0).round() as u32,
+            4,
+        ];
+
+        let (settled_ext, settled_bgra) = headless.readback_composed_bgra8().unwrap();
+        let settled_art = sample_rect(&settled_bgra, settled_ext, [
+            (work.x + work.width * 0.5 - 10.0).round() as u32,
+            (work.y + work.height * 0.5 - 10.0).round() as u32,
+            20,
+            20,
+        ]);
+        let settled_hdr = sample_rect(&settled_bgra, settled_ext, header_gap);
+        let settled_above = sample_rect(&settled_bgra, settled_ext, slider_above);
+        let settled_below = sample_rect(&settled_bgra, settled_ext, slider_below);
+        let settled_side = sample_rect(&settled_bgra, settled_ext, slider_side);
+        let settled_sw = sample_rect(&settled_bgra, settled_ext, switcher_strip);
+        assert!(max_delta(settled_hdr, settled_art) <= 4.0, "{theme:?}: header gap {settled_hdr:?} != art {settled_art:?} (rect={header_gap:?})");
+        assert!(max_delta(settled_above, settled_art) <= 4.0, "{theme:?}: slider_above {settled_above:?} != art {settled_art:?}");
+        assert!(max_delta(settled_below, settled_art) <= 4.0, "{theme:?}: slider_below {settled_below:?} != art {settled_art:?}");
+        assert!(max_delta(settled_side, settled_art) <= 20.0, "{theme:?}: slider_side {settled_side:?} far from art {settled_art:?} (rect={slider_side:?})");
+
+        app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
+        headless.wait_gallery_ready(timeout).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+            snapshot(&headless).gallery.screen == ScreenMode::Gallery
+                && app.target_rect(TargetQuery::GalleryItem(0)).is_some()
+        }));
+
+        headless.presentation().set_mode(PresentationMode::Manual);
+        headless.sync_shell();
+        app.sync_ui();
+        let step_vblank = || {
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_secs(2),
+                &|| {
+                    headless.sync_shell();
+                    app.sync_ui();
+                },
+                || headless.presentation().main_frame_callback_pending() || app.ui_settled(),
+            );
+            let prev_canvas = headless.canvas().presents();
+            let prev_ui = app.ui_presents();
+            let ui_wanted = headless.presentation().main_frame_callback_pending();
+            headless.advance_ms(17);
+            headless.tick_vblank_at(headless.controller().clock().now_ns());
+            headless.sync_shell();
+            app.sync_ui();
+            if ui_wanted {
+                let _ = layer_ui_driver::wait::wait_until(
+                    Duration::from_secs(2),
+                    &|| {
+                        headless.sync_shell();
+                        app.sync_ui();
+                    },
+                    || app.ui_presents() != prev_ui,
+                );
+                let target_ui = app.ui_presents();
+                let _ = layer_ui_driver::wait::wait_until(
+                    Duration::from_secs(2),
+                    &|| {
+                        headless.sync_shell();
+                        app.sync_ui();
+                    },
+                    || {
+                        app.shared.composed_chrome.latest().is_some_and(|frame| {
+                            frame.revision >= target_ui
+                                && frame.feedback != 0
+                                && headless.presentation().committed_main_feedback() >= frame.feedback
+                        })
+                    },
+                );
+            } else {
+                let _ = layer_ui_driver::wait::wait_until(
+                    Duration::from_millis(40),
+                    &|| {},
+                    || headless.canvas().presents() != prev_canvas,
+                );
+            }
+            app.sync_ui();
+        };
+
+        let tile = rect_center(app.target_rect(TargetQuery::GalleryItem(0)).unwrap());
+        let t_start = headless.controller().clock().now_ns();
+        headless.pointer_click(tile);
+        headless.sync_shell();
+        app.sync_ui();
+
+        let mut grow_frames = Vec::new();
+        let mut last_seq = headless.canvas().presents();
+        for _ in 0..80 {
+            step_vblank();
+            let seq = headless.canvas().presents();
+            let ms = (headless.controller().clock().now_ns() - t_start) / 1_000_000;
+            if seq != last_seq && let Some((ext, bgra)) = headless.readback_composed_bgra8() {
+                last_seq = seq;
+                grow_frames.push((
+                    ms,
+                    sample_rect(&bgra, ext, header_gap),
+                    sample_rect(&bgra, ext, slider_above),
+                    sample_rect(&bgra, ext, slider_below),
+                    sample_rect(&bgra, ext, slider_side),
+                    sample_rect(&bgra, ext, switcher_strip),
+                ));
+            }
+        }
+        assert!(grow_frames.len() >= 25, "{theme:?}: too few grow frames: {}", grow_frames.len());
+
+        let mut max_hdr_step = 0.0f32;
+        let mut max_above_step = 0.0f32;
+        let mut max_below_step = 0.0f32;
+        let mut max_side_step = 0.0f32;
+        let mut max_sw_reveal_step = 0.0f32;
+        let mut late_hdr_err = 0.0f32;
+        let mut late_above_err = 0.0f32;
+        let mut late_below_err = 0.0f32;
+        for w in grow_frames.windows(2) {
+            let (ms1, h1, a1, b1, s1, sw1) = w[1];
+            let (_, h0, a0, b0, s0, sw0) = w[0];
+            max_hdr_step = max_hdr_step.max(max_delta(h1, h0));
+            max_above_step = max_above_step.max(max_delta(a1, a0));
+            max_below_step = max_below_step.max(max_delta(b1, b0));
+            max_side_step = max_side_step.max(max_delta(s1, s0));
+            if ms1 >= 420 {
+                max_sw_reveal_step = max_sw_reveal_step.max(max_delta(sw1, sw0));
+            }
+            if (380..=520).contains(&ms1) {
+                late_hdr_err = late_hdr_err.max(max_delta(h1, settled_art));
+                late_above_err = late_above_err.max(max_delta(a1, settled_art));
+                late_below_err = late_below_err.max(max_delta(b1, settled_art));
+            }
+        }
+        if late_hdr_err > 12.0 || late_above_err > 12.0 || late_below_err > 12.0 {
+            failures.push(format!("{theme:?}: exterior picture missing in late travel (380..520ms): hdr_err={late_hdr_err:.1} above_err={late_above_err:.1} below_err={late_below_err:.1}"));
+        }
+        if max_hdr_step > 45.0 || max_above_step > 45.0 || max_below_step > 45.0 || max_side_step > 45.0 {
+            failures.push(format!("{theme:?}: exterior gap popped during grow: hdr={max_hdr_step:.1} above={max_above_step:.1} below={max_below_step:.1} side={max_side_step:.1}"));
+        }
+        if max_sw_reveal_step > 14.0 || !max_sw_reveal_step.is_finite() {
+            failures.push(format!("{theme:?}: workspace switcher jumped during reveal: max_sw_reveal_step={max_sw_reveal_step:.1}"));
+        }
+        let end_sw_err = max_delta(grow_frames.last().unwrap().5, settled_sw);
+        if end_sw_err > 4.0 || !end_sw_err.is_finite() {
+            failures.push(format!("{theme:?}: workspace switcher did not settle to live glass: err={end_sw_err:.1}"));
+        }
+
+        let mut close_frames = Vec::new();
+        if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
+            close_frames.push((
+                sample_rect(&bgra, ext, header_gap),
+                sample_rect(&bgra, ext, slider_above),
+                sample_rect(&bgra, ext, slider_below),
+                sample_rect(&bgra, ext, switcher_strip),
+            ));
+        }
+        app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
+        headless.sync_shell();
+        app.sync_ui();
+        let mut last_close_seq = headless.canvas().presents();
+        for _ in 0..45 {
+            step_vblank();
+            let seq = headless.canvas().presents();
+            if seq != last_close_seq && let Some((ext, bgra)) = headless.readback_composed_bgra8() {
+                last_close_seq = seq;
+                close_frames.push((
+                    sample_rect(&bgra, ext, header_gap),
+                    sample_rect(&bgra, ext, slider_above),
+                    sample_rect(&bgra, ext, slider_below),
+                    sample_rect(&bgra, ext, switcher_strip),
+                ));
+            }
+        }
+        let mut max_close_hdr = 0.0f32;
+        let mut max_close_above = 0.0f32;
+        let mut max_close_below = 0.0f32;
+        let mut max_close_sw = 0.0f32;
+        for w in close_frames.windows(2) {
+            max_close_hdr = max_close_hdr.max(max_delta(w[1].0, w[0].0));
+            max_close_above = max_close_above.max(max_delta(w[1].1, w[0].1));
+            max_close_below = max_close_below.max(max_delta(w[1].2, w[0].2));
+            max_close_sw = max_close_sw.max(max_delta(w[1].3, w[0].3));
+        }
+        if max_close_hdr > 65.0 || max_close_above > 65.0 || max_close_below > 65.0 {
+            failures.push(format!("{theme:?}: exterior gap popped on close: hdr={max_close_hdr:.1} above={max_close_above:.1} below={max_close_below:.1}"));
+        }
+        if max_close_sw > 28.0 || !max_close_sw.is_finite() {
+            failures.push(format!("{theme:?}: workspace switcher jumped on close: max_close_sw={max_close_sw:.1}"));
+        }
+
+        assert!(headless.wait_until(timeout, || {
+            step_vblank();
+            snapshot(&headless).gallery.screen == ScreenMode::Gallery
+                && !snapshot(&headless).gallery.items.is_empty()
+        }));
+        app.dispatch(UiAction::Gallery {
+            action: layer_ui::GalleryAction::OpenDrawing {
+                target: snapshot(&headless).gallery.items[0].picture().unwrap().0.clone(),
+            },
+        })
+        .unwrap();
+        assert!(headless.wait_until(timeout, || {
+            step_vblank();
+            snapshot(&headless).gallery.screen == ScreenMode::Canvas
+        }));
+        for _ in 0..75 {
+            step_vblank();
+        }
+        let zoom_before_reset = snapshot(&headless).camera.zoom;
+        app.dispatch(UiAction::Invoke { command: CommandId::ResetView }).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            step_vblank();
+            snapshot(&headless).camera.zoom < zoom_before_reset * 0.6
+        }));
+        let zoom_at_reset = snapshot(&headless).camera.zoom;
+        app.dispatch(UiAction::Invoke { command: CommandId::ZoomOut }).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            step_vblank();
+            snapshot(&headless).camera.zoom < zoom_at_reset * 0.9
+        }));
+        for _ in 0..8 {
+            step_vblank();
+        }
+        let drag_x = work.x + work.width * 0.5;
+        let drag_y0 = work.y + work.height * 0.5;
+        let mut pan_sw = Vec::new();
+        if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
+            pan_sw.push(sample_rect(&bgra, ext, switcher_strip));
+        }
+        for _ in 1..=35 {
+            let prev_rev = app.query_owner().unwrap().camera_revision;
+            let prev_presents = headless.canvas().presents();
+            headless.scroll([drag_x, drag_y0], [0.0, 4.0]);
+            headless.sync_shell();
+            app.sync_ui();
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_millis(200),
+                &|| {
+                    headless.sync_shell();
+                    app.sync_ui();
+                },
+                || app.query_owner().unwrap().camera_revision > prev_rev,
+            );
+            step_vblank();
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_millis(200),
+                &|| {
+                    headless.sync_shell();
+                    app.sync_ui();
+                },
+                || app.query_owner().unwrap().frames_drawn && headless.canvas().presents() > prev_presents,
+            );
+            if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
+                pan_sw.push(sample_rect(&bgra, ext, switcher_strip));
+            }
+        }
+        let max_pan_step = pan_sw.windows(2).map(|w| max_delta(w[1], w[0])).fold(0.0f32, f32::max);
+        let pan_span = max_delta(*pan_sw.first().unwrap(), *pan_sw.last().unwrap());
+        if pan_span < 80.0 || max_pan_step > 18.0 || !pan_span.is_finite() || !max_pan_step.is_finite() {
+            failures.push(format!("{theme:?}: switcher pan across paper edge was not continuous: span={pan_span:.1} max_4px_step={max_pan_step:.1}"));
+        }
+
+        headless.close();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    assert!(failures.is_empty(), "Sketch grow regressions:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn pen_press_during_glass_tail_lands_stroke_without_snapping_glass() {
+    use ctk_headless::{PenPhase, PenTool};
+    use layer_ui::gallery::ScreenMode;
+    let sample_rect = |bgra: &[u8], extent: [u32; 2], r: [u32; 4]| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in r[1]..(r[1] + r[3]).min(extent[1]) {
+            for x in r[0]..(r[0] + r[2]).min(extent[0]) {
+                let i = ((y * extent[0] + x) * 4) as usize;
+                sum[0] += bgra[i + 2] as f32;
+                sum[1] += bgra[i + 1] as f32;
+                sum[2] += bgra[i] as f32;
+                count += 1.0;
+            }
+        }
+        assert!(count > 0.0, "empty sample rect {r:?} in {extent:?}");
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+    let max_delta = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+    };
+
+    let mut failures = Vec::new();
+    for theme in [Theme::Light, Theme::Dark] {
+        let directory = unique_workspaces_dir(&format!("glass-tail-pen-{theme:?}"));
+        let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_refresh_hz(60.)
+                .with_workspaces_dir(roots.workspaces())
+                .with_settings_path(roots.settings())
+                .with_storage_roots(roots.clone()),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(30);
+        headless.wait_gallery_ready(timeout).unwrap();
+        let app = headless.app();
+        let new_btn = app.target_rect(TargetQuery::GalleryNew).expect("+ New button");
+        headless.pointer_click(rect_center(new_btn));
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            snapshot(&headless).document.new_drawing.is_some()
+        }));
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing {
+            action: layer_ui::NewDrawingAction::PaperColorValue {
+                color: layer_core::color::RgbColor::new(
+                    layer_core::color::RgbSpace::Srgb,
+                    [35.0 / 255.0, 95.0 / 255.0, 195.0 / 255.0, 1.0],
+                )
+                .unwrap(),
+            },
+        })
+        .unwrap();
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create }).unwrap();
+        headless.wait_ready(timeout).unwrap();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
+        app.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState { layout, ..Default::default() }),
+        })
+        .unwrap();
+        for _ in 0..7 {
+            app.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap();
+        }
+        app.dispatch(UiAction::SetBrushSize { value: 48.0 }).unwrap();
+        app.dispatch(UiAction::SetColor { rgba: [1.0, 0.9, 0.1, 1.0] }).unwrap();
+        headless.wait_idle(timeout).unwrap();
+        app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+            let s = snapshot(&headless);
+            !s.document.document_file.busy && s.document.document_file.location.is_some()
+        }));
+        headless.wait_settled(timeout).unwrap();
+        for _ in 0..8 {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+        }
+        headless.wait_idle(timeout).unwrap();
+
+        let inv = app.query_inventory().unwrap();
+        let resolved = snapshot(&headless).layout_input.resolve([1400., 900.]);
+        let work = resolved.work_area;
+        let switcher = inv.header.workspace_switcher.expect("header workspace switcher");
+        let switcher_strip = [
+            (switcher[0] + 10.0).round() as u32,
+            (switcher[1] + 2.0).round() as u32,
+            (switcher[2] - 20.0).max(16.0).round() as u32,
+            4,
+        ];
+        let (settled_ext, settled_bgra) = headless.readback_composed_bgra8().unwrap();
+        let settled_sw = sample_rect(&settled_bgra, settled_ext, switcher_strip);
+        let stroke_box = [
+            (work.x + work.width * 0.5 - 12.0).round() as u32,
+            (work.y + work.height * 0.5 - 12.0).round() as u32,
+            24,
+            24,
+        ];
+        let before_stroke_px = sample_rect(&settled_bgra, settled_ext, stroke_box);
+
+        app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
+        headless.wait_gallery_ready(timeout).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+            snapshot(&headless).gallery.screen == ScreenMode::Gallery
+                && app.target_rect(TargetQuery::GalleryItem(0)).is_some()
+        }));
+
+        headless.presentation().set_mode(PresentationMode::Manual);
+        headless.sync_shell();
+        app.sync_ui();
+        let step_vblank = || {
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_secs(2),
+                &|| {
+                    headless.sync_shell();
+                    app.sync_ui();
+                },
+                || headless.presentation().main_frame_callback_pending() || app.ui_settled(),
+            );
+            let prev_canvas = headless.canvas().presents();
+            let prev_ui = app.ui_presents();
+            let ui_wanted = headless.presentation().main_frame_callback_pending();
+            headless.advance_ms(17);
+            headless.tick_vblank_at(headless.controller().clock().now_ns());
+            headless.sync_shell();
+            app.sync_ui();
+            if ui_wanted {
+                let _ = layer_ui_driver::wait::wait_until(
+                    Duration::from_secs(2),
+                    &|| {
+                        headless.sync_shell();
+                        app.sync_ui();
+                    },
+                    || app.ui_presents() != prev_ui,
+                );
+                let target_ui = app.ui_presents();
+                let _ = layer_ui_driver::wait::wait_until(
+                    Duration::from_secs(2),
+                    &|| {
+                        headless.sync_shell();
+                        app.sync_ui();
+                    },
+                    || {
+                        app.shared.composed_chrome.latest().is_some_and(|frame| {
+                            frame.revision >= target_ui
+                                && frame.feedback != 0
+                                && headless.presentation().committed_main_feedback() >= frame.feedback
+                        })
+                    },
+                );
+            } else {
+                let _ = layer_ui_driver::wait::wait_until(
+                    Duration::from_millis(40),
+                    &|| {},
+                    || headless.canvas().presents() != prev_canvas,
+                );
+            }
+            app.sync_ui();
+        };
+
+        let tile = rect_center(app.target_rect(TargetQuery::GalleryItem(0)).unwrap());
+        headless.pointer_click(tile);
+        headless.sync_shell();
+        app.sync_ui();
+
+        let mut entered_tail = false;
+        let mut sw_samples: Vec<(u64, [f32; 3])> = Vec::new();
+        let mut last_scene_seq = 0u64;
+        let mut prev_sw = None;
+        for frame in 0..80 {
+            step_vblank();
+            if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
+                let sw = sample_rect(&bgra, ext, switcher_strip);
+                let dist_to_settled = max_delta(sw, settled_sw);
+                if frame >= 30
+                    && snapshot(&headless).gallery.screen == ScreenMode::Canvas
+                    && dist_to_settled > 35.0
+                    && prev_sw.is_some_and(|p| max_delta(sw, p) > 0.5)
+                {
+                    entered_tail = true;
+                    last_scene_seq = app.shared.ui.presented_scene_seq();
+                    sw_samples.push((headless.controller().clock().now_ns(), sw));
+                    break;
+                }
+                prev_sw = Some(sw);
+            }
+        }
+        assert!(entered_tail, "{theme:?}: did not observe active glass reveal ease after open");
+
+        let mut record_sw = |samples: &mut Vec<(u64, [f32; 3])>| {
+            let scene_seq = app.shared.ui.presented_scene_seq();
+            if scene_seq == last_scene_seq {
+                return;
+            }
+            if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
+                last_scene_seq = scene_seq;
+                samples.push((headless.controller().clock().now_ns(), sample_rect(&bgra, ext, switcher_strip)));
+            }
+        };
+
+        let center = [work.x + work.width * 0.5, work.y + work.height * 0.5];
+        let pen = |phase, position_logical, pressure| {
+            headless.inject(HeadlessEvent::Pen {
+                phase,
+                position_logical,
+                pressure,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                tool: PenTool::Pen,
+            });
+        };
+        pen(PenPhase::Down, [center[0] - 10.0, center[1]], 0.8);
+        headless.sync_shell();
+        app.sync_ui();
+        step_vblank();
+        record_sw(&mut sw_samples);
+        for i in 1..=5 {
+            pen(PenPhase::Move, [center[0] - 10.0 + i as f32 * 4.0, center[1]], 0.8);
+            headless.sync_shell();
+            app.sync_ui();
+            step_vblank();
+            record_sw(&mut sw_samples);
+        }
+        pen(PenPhase::Up, [center[0] + 10.0, center[1]], 0.0);
+        headless.inject(HeadlessEvent::PenLeave);
+        headless.sync_shell();
+        app.sync_ui();
+        for _ in 0..30 {
+            step_vblank();
+            record_sw(&mut sw_samples);
+        }
+
+        let (after_ext, after_bgra) = headless.readback_composed_bgra8().unwrap();
+        let after_stroke_px = sample_rect(&after_bgra, after_ext, stroke_box);
+        let stroke_delta = max_delta(after_stroke_px, before_stroke_px);
+        let (max_sw_rate, max_sw_step, max_dt_ms, max_idx) = sw_samples
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| {
+                let dt_ms = w[1].0.saturating_sub(w[0].0) as f32 / 1_000_000.0;
+                let vblanks = (dt_ms / 17.0).max(1.0);
+                let step = max_delta(w[1].1, w[0].1);
+                (step / vblanks, step, dt_ms, i)
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        let end_sw_err = max_delta(sw_samples.last().unwrap().1, settled_sw);
+        if stroke_delta < 40.0 {
+            failures.push(format!("{theme:?}: pen stroke during glass tail did not land (delta={stroke_delta:.1}, before={before_stroke_px:?}, after={after_stroke_px:?})"));
+        }
+        if max_sw_rate > 14.0 || !max_sw_rate.is_finite() {
+            failures.push(format!(
+                "{theme:?}: pen press during glass tail snapped switcher glass: max_rate={max_sw_rate:.1}/vblank (step={max_sw_step:.1} over {max_dt_ms:.1}ms at sample {max_idx})"
+            ));
+        }
+        if end_sw_err > 4.0 {
+            failures.push(format!("{theme:?}: switcher did not settle to live glass after tail stroke: err={end_sw_err:.1}"));
+        }
+
+        headless.close();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    assert!(failures.is_empty(), "Glass tail pen press regressions:\n{}", failures.join("\n"));
+}

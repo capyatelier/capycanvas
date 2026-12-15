@@ -645,7 +645,7 @@ pub(crate) fn update_snapshot(
                 let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
                 let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
                 let reversing_same = hero_key != 0
-                    && state.screen_switch.is_animating()
+                    && state.screen_switch.has_layout_motion()
                     && state.screen_switch.hero_key() == Some(flown_key);
                 if hero_key == 0 {
                     state.transition_hero_presented = None;
@@ -761,7 +761,7 @@ pub(crate) fn build_scene_inner(
     let mut snapshot = state.snapshot.clone();
     let (mut motion_settled, snapshot_missing) = (false, snapshot.is_none());
     let motion_tokens = CAPY_METRICS.motion.shared_element();
-    if viewport != prev_viewport && state.screen_switch.is_animating() {
+    if viewport != prev_viewport && state.screen_switch.has_layout_motion() {
         let hero_key = state.last_gallery_hero_key;
         let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, scale, false);
         let fallback_slot_zero = snapshot.as_deref().is_some_and(|s| s.gallery.active_drawing.is_none());
@@ -797,12 +797,13 @@ pub(crate) fn build_scene_inner(
         switch_sample.presence(ctk::ScreenTarget::Primary),
     );
     let transition_backdrop_fill = switch_sample.hide_live_canvas && switch_sample.secondary_opacity < 1.0;
+    let transition_backdrop_picture_opacity = switch_sample.backdrop_picture_opacity;
     let transition_backdrop = if switch_sample.active
         && (switch_sample.target == ctk::ScreenTarget::Secondary || state.gallery_open.is_some())
         && captured_owner != Some(ComponentKey::Gallery)
     {
         ctk::Presence::Live
-    } else if transition_backdrop_fill {
+    } else if transition_backdrop_fill || transition_backdrop_picture_opacity > 0.0 {
         ctk::Presence::Inert
     } else {
         ctk::Presence::Hidden
@@ -995,8 +996,8 @@ pub(crate) fn build_scene_inner(
         zen_effect, zen_hidden, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
         gallery, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome, canvas_chrome_effect,
-        canvas_chrome_moving: switch_sample.active, document_stand_in_texture,
-        transition_backdrop, transition_backdrop_fill,
+        canvas_chrome_moving: switch_sample.has_layout_motion(), document_stand_in_texture,
+        transition_backdrop, transition_backdrop_fill, transition_backdrop_picture_opacity,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
@@ -1078,7 +1079,11 @@ pub(crate) fn build_scene_inner(
     }
 
     let force_full = snapshot_missing || std::mem::take(&mut state.pending_full_redraw);
-    let glass_fallback_weight = switch_sample.glass_fallback_weight();
+    let glass_fallback_weight = if transition_backdrop_fill && switch_sample.show_primary {
+        switch_sample.glass_fallback_weight().max(f32::EPSILON)
+    } else {
+        switch_sample.glass_fallback_weight()
+    };
     let surface_hash = hash_key((
         viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp,
         (theme.palette.blur_levels, theme.palette.blur_offset.to_bits()),
@@ -1092,7 +1097,7 @@ pub(crate) fn build_scene_inner(
             gallery_sidebar_width.to_bits(),
             switch_sample.hero_opacity.to_bits(),
             (switch_sample.hide_live_canvas, glass_fallback_weight.to_bits()),
-            transition_backdrop_fill,
+            (transition_backdrop_fill, transition_backdrop_picture_opacity.to_bits()),
             transition_backdrop,
             gallery_hidden_hero_index,
             hero_frame.map(|(r, rad)| (r.to_array().map(f32::to_bits), rad.to_bits())),
@@ -1103,7 +1108,9 @@ pub(crate) fn build_scene_inner(
                 state.transition_hero_whole,
                 state.transition_hero_canvas_bounds.map(|b| (
                     b.clip_rect.to_array().map(f32::to_bits),
+                    b.opening.to_array().map(f32::to_bits),
                     b.paper_rect.map(|r| r.to_array().map(f32::to_bits)),
+                    b.viewport_rect.map(|r| r.to_array().map(f32::to_bits)),
                     b.presented_uv.map(f32::to_bits),
                 )),
             ),

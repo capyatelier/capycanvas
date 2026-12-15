@@ -1109,6 +1109,7 @@ impl UiRenderer {
             && max_r <= 0.0
             && is_int_rect(px_bounds)
             && !matches!(resolved_clip, ResolvedClip::Rounded(_, _, _))
+            && (!replace || fill_rgba[3] >= 0.999)
         {
             let mut solid = [
                 px_bounds.x.round(),
@@ -1154,15 +1155,19 @@ impl UiRenderer {
             return;
         }
 
-        let hollow = hollow_interior_rect(
-            px_bounds,
-            clamped_r,
-            if has_border { bw_px } else { 0.0 },
-            is_circle,
-            12.0,
-            512.0,
-        )
-        .and_then(|inner| resolved_clip.clip_inner_box(inner))
+        let hollow = (!replace || fill_rgba[3] >= 0.999)
+            .then(|| {
+                hollow_interior_rect(
+                    px_bounds,
+                    clamped_r,
+                    if has_border { bw_px } else { 0.0 },
+                    is_circle,
+                    12.0,
+                    512.0,
+                )
+            })
+            .flatten()
+            .and_then(|inner| resolved_clip.clip_inner_box(inner))
         .filter(|inner| {
             let iw = inner[2] - inner[0];
             let ih = inner[3] - inner[1];
@@ -2315,7 +2320,7 @@ impl UiRenderer {
                     let opacity = tx.effects.effective_opacity(*effect);
                     let delegated = contrast.is_some() && !sample_glass_backdrop && (ui_backdrop_base || !owns_blur_without_plane(tx, cmd));
                     let weight = tx.display_list.glass_fallback_weight;
-                    let replace = delegated && !backdrop_pass && opacity >= 0.999 && weight > 0.0 && weight < 1.0 && tint[3] >= 0.999;
+                    let replace = delegated && !backdrop_pass && weight > 0.0 && weight < 1.0 && tint[3] >= 0.999;
                     let tint = if backdrop_pass { [0.; 4] } else if replace { *tint } else if delegated { scale_alpha(*tint, weight) } else { *tint };
                     if opacity <= 0.0 || (!sample_glass_backdrop && tint[3] <= 0.0) { continue; }
                     let world = device_rect(&tx.transforms, *transform, *rect, scale).scale(scale);
@@ -2330,7 +2335,7 @@ impl UiRenderer {
                         let start = self.quads.len() as u32;
                         for &(bounds, cov) in spans.iter() {
                             self.quads.push(QuadInstance { bounds: bounds.translate(crop.x, crop.y).to_array(), radii: [0.; 4],
-                                fill: [tint[0], tint[1], tint[2], cov], border_color: [0.; 4], clip_rect, clip_radii, params: [0.; 4], draw_rect: [0.; 4], aabb_clip: [0.; 4] });
+                                fill: [tint[0], tint[1], tint[2], opacity * cov], border_color: [0.; 4], clip_rect, clip_radii, params: [0.; 4], draw_rect: [0.; 4], aabb_clip: [0.; 4] });
                         }
                         if !spans.is_empty() { self.push_batch(PipelineKind::QuadSdfReplace, 0, start, spans.len() as u32, visible); }
                         continue;
@@ -2378,14 +2383,14 @@ impl UiRenderer {
                     let blur_mode = if sample_backdrop { 1.0 } else { 0.0 };
                     let delegated = contrast.is_some() && !sample_backdrop && (ui_backdrop_base || !owns_blur_without_plane(tx, cmd));
                     let weight = tx.display_list.glass_fallback_weight;
-                    let replace = delegated && !backdrop_pass && opacity >= 0.999 && weight > 0.0 && weight < 1.0
+                    let replace = delegated && !backdrop_pass && weight > 0.0 && weight < 1.0
                         && tint[3] >= 0.999 && (bw_px <= 0.0 || border_color[3] <= 0.0);
                     let delegated_tint = if replace { *tint } else { scale_alpha(*tint, weight) };
                     let (tint, border_color) = if backdrop_pass { (&[0.0; 4], &[0.0; 4]) }
                         else if delegated { (&delegated_tint, border_color) } else { (tint, border_color) };
                     let (contrast, contrast_options) = contrast.map_or(([0.0; 4], [0.0; 4]), |c| (c.rule(), c.options()));
-                    if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0) {
-                        let fill_rgba = if replace { [tint[0], tint[1], tint[2], 1.0] } else { scale_alpha(*tint, opacity) };
+                    if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0 || border_color[3] <= 0.0) {
+                        let fill_rgba = if replace { [tint[0], tint[1], tint[2], opacity] } else { scale_alpha(*tint, opacity) };
                         let border_rgba = scale_alpha(*border_color, opacity);
                         if has_neg {
                             let bw = bw_px.max(0.0);

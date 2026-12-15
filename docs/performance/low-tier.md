@@ -3578,6 +3578,26 @@ removes.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/clock/tcl/`.
 
+Painting the picture around the controls during the grow, easing the glass
+in after landing and keeping glass continuous across the window edges,
+measured 2026-12-15 on TCL TAB 11 Gen 2: control `44cfd2ffff` → candidate:
+these changes with the gallery clock change, dev-perf APKs, blocks A B B A,
+light theme, Medium transparency, `Tier-12MP.capy`, eight gallery opens and
+closes into Sketch and eight Layers column opens and closes in Paint per
+block, rapid pinch in Paint. The candidate's first block after install ran
+gallery opens at 35.01 presents/s against 51.57 in its second block and
+43.11 and 41.42 in the control blocks. The other rows are level.
+
+| Motion | Presents/s, median | New interface frames | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- | --- |
+| Gallery open | 42.26 → 43.47 | 49.5 → 50.5 | 116.62 → 113.24 | 116.71 → 116.63 | 1281 → 1277 |
+| Gallery close | 47.34 → 49.35 | 28 → 28.5 | 33.49 → 33.52 | 49.97 → 50.05 | 670 → 655 |
+| Layers column open | 48.77 → 45.89 | 14 → 14 | 33.46 → 33.41 | 33.51 → 33.57 | |
+| Layers column close | 52.02 → 52.01 | 17 → 17 | 33.41 → 33.40 | 33.49 → 33.51 | |
+| Rapid pinch | 53.38 → 53.18 | | 66.64 → 66.62 | 83.38 → 83.31 | |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing/tcl/`.
+
 ## Drawer open and close
 
 Measured 2026-12-14 on TCL TAB 11 Gen 2: control `8229066e29` → candidate:

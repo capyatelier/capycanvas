@@ -299,8 +299,29 @@ pub(crate) fn holds_for_context(gallery: Option<&GalleryView>, part: GalleryPart
 pub(crate) fn build_transition_backdrop(inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let ctx = inputs.current_frame();
     let f = ctx.frame();
-    if f.transition_backdrop_fill {
-        layer_ui_kit::components::gallery::paint_transition_backdrop(out, &f.theme, f.viewport);
+    let picture = f
+        .hero_frame
+        .filter(|_| f.transition_backdrop_picture_opacity > 0.0)
+        .map(|(hero_rect, _)| layer_ui_kit::components::gallery::TransitionBackdropPicture {
+            hero_rect,
+            images: TransitionHeroImages {
+                presented: ctx.state().transition_hero_presented,
+                whole: ctx.state().transition_hero_whole,
+                canvas_bounds: ctx.state().transition_hero_canvas_bounds,
+                progress: f.hero_progress,
+                doc_aspect: f.hero_doc_aspect,
+            },
+            backing: f.hero_backing,
+            opacity: f.transition_backdrop_picture_opacity,
+        });
+    if f.transition_backdrop_fill || picture.is_some() {
+        layer_ui_kit::components::gallery::paint_transition_backdrop(
+            out,
+            &f.theme,
+            f.viewport,
+            f.transition_backdrop_fill,
+            picture,
+        );
     }
     if let Some(mount) = out.mount_id(&ComponentKey::TransitionBackdrop) {
         out.hit_unconditional(Rect::from_size(f.viewport), LocalHit::probe(mount, 0));
@@ -377,7 +398,7 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
     let canvas_size = canvas_size.or_else(|| state.gallery_thumbs.get(&key).map(|(_, _, size)| *size));
     let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
     let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
-    let keep_live_hero = state.screen_switch.is_animating()
+    let keep_live_hero = state.screen_switch.has_layout_motion()
         && state.screen_switch.hero_key() == Some(key)
         && (state.transition_hero_whole == Some(live_whole_slot)
             || state.transition_hero_presented.map(|(tex, _)| tex) == Some(live_presented_slot));
@@ -1995,7 +2016,11 @@ mod tests {
             let s = switch_sample(&host, t);
             let hero = s.hero_rect.expect("the drawing flies home");
             assert!(s.hide_live_canvas, "{ms}ms: {s:?}");
-            assert_eq!(hero_images(&built, hero), [whole_slot], "{ms}ms: the hero shows the drawing's current picture");
+            let images = hero_images(&built, hero);
+            assert!(
+                !images.is_empty() && images.iter().all(|&id| id == whole_slot),
+                "{ms}ms: transition pictures must show only the drawing's current picture: {images:?}"
+            );
             if ms == 0 {
                 assert_eq!(s.hero_progress, 0.0, "the flight starts from the canvas once the picture is ready");
             }
@@ -5112,6 +5137,96 @@ mod tests {
                 }
             }
             assert!(saw_mid && settled_redraw == Some(true), "dark={dark}: scene must cross-fade and redraw on settle");
+        }
+    }
+
+    #[test]
+    fn press_during_glass_tail_reaches_canvas_without_snapping_glass_weight() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let mut item = sample_drawing("Alpha", false, false);
+        if let GalleryItem::Drawing(d) = &mut item {
+            d.open_tab = None;
+        }
+        let gallery = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![item],
+            ..GalleryView::default()
+        };
+
+        for reduced in [false, true] {
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_reduced_motion(reduced);
+            host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+
+            let tap_at = 2_000_000_000u64;
+            let _ = host.pointer_click(rect_center(gallery_part_rect(&host, GalleryPart::Item(0))), viewport, tap_at);
+            owner_answers(&mut host, &base, GalleryView {
+                screen: ScreenMode::Canvas,
+                active_drawing: Some(alpha.clone()),
+                active_canvas_size: Some([1920, 1080]),
+                active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
+                can_return_to_canvas: true,
+                ..gallery.clone()
+            }, tap_at + 40_000_000);
+            let ready_t = tap_at + 850_000_000;
+            let _ = host.build_scene(viewport, 1.0, Some(true), ready_t);
+            assert!(host.note_canvas_ready(ready_t));
+
+            let mut tail = None;
+            for step in 1..60u64 {
+                let t = ready_t + step * 16_000_000;
+                let built = host.build_scene(viewport, 1.0, Some(true), t);
+                let s = switch_sample(&host, t);
+                let w = built.scene.display_list.glass_fallback_weight;
+                let in_target_phase = if reduced {
+                    s.active && !s.has_layout_motion() && s.hero_opacity == 0.0 && w > 0.02 && w < 0.85
+                } else {
+                    s.active && !s.has_layout_motion() && w > 0.2 && w < 0.85
+                };
+                if in_target_phase {
+                    tail = Some((t, w));
+                    break;
+                }
+            }
+            let (tail_t, weight_before) = tail.expect("open reaches the post-landing glass ease");
+            assert!(!host.is_gallery_visible(), "reduced={reduced}: gallery is not visible during reveal tail");
+            assert!(!host.screen_switch().has_layout_motion());
+            assert!(host.screen_switch().is_animating());
+
+            let canvas_center = [viewport[0] * 0.5, viewport[1] * 0.5];
+            let down = host.dispatch_pointer(ctk::PointerEvent::pen(
+                1,
+                ctk::PointerPhase::Down,
+                canvas_center,
+                viewport,
+                tail_t + 2_000_000,
+            ));
+            assert!(!down.consumed, "reduced={reduced}: canvas pen press during glass tail must pass through");
+            assert!(host.screen_switch().is_animating(), "reduced={reduced}: pen press must not snap glass");
+            if reduced {
+                assert!(!host.snap_screen_switch_for_input(), "reduced glass-only tail snap is a no-op");
+            } else {
+                assert!(host.snap_screen_switch_for_input(), "first stroke snap clears the stand-in overlay");
+                assert!(!host.snap_screen_switch_for_input(), "second snap in glass-only tail is a no-op");
+            }
+            assert!(host.screen_switch().is_animating());
+
+            let _ = host.key_press(&key(0x62), ctk::KeyPhase::Down(None), tail_t + 4_000_000);
+            assert!(host.screen_switch().is_animating(), "reduced={reduced}: key press must not snap glass");
+
+            let next_t = tail_t + 8_000_000;
+            let next = host.build_scene(viewport, 1.0, Some(true), next_t);
+            let weight_after = next.scene.display_list.glass_fallback_weight;
+            assert!(
+                weight_after > 0.0 && weight_after < weight_before && (weight_before - weight_after) < 0.25,
+                "reduced={reduced}: glass weight must continue easing after pen press instead of snapping: {weight_before} -> {weight_after}"
+            );
         }
     }
 }

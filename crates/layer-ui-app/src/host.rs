@@ -405,6 +405,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) document_stand_in_texture: Option<u64>,
     pub(crate) transition_backdrop: ctk::Presence,
     pub(crate) transition_backdrop_fill: bool,
+    pub(crate) transition_backdrop_picture_opacity: f32,
     pub(crate) gallery_hidden_hero_index: Option<usize>,
     pub(crate) hero_frame: Option<(Rect, f32)>,
     pub(crate) hero_progress: f32,
@@ -663,7 +664,7 @@ impl WorkspaceHost {
     }
     fn sync_canvas_cursor(&mut self) -> bool {
         let switch = &self.state.screen_switch;
-        let canvas_live = !switch.is_animating() && switch.target() == ctk::ScreenTarget::Primary;
+        let canvas_live = !switch.has_layout_motion() && switch.target() == ctk::ScreenTarget::Primary;
         let cursor = if canvas_live { self.state.canvas_cursor } else { CursorIcon::Default };
         self.state.set_canvas_cursor_hint(cursor)
     }
@@ -965,12 +966,12 @@ impl WorkspaceHost {
         if !pending {
             self.state.screen_switch.note_close_hero_ready(now_ns);
         }
-        self.state.screen_switch.is_animating()
+        self.state.screen_switch.has_layout_motion()
     }
 
     pub fn note_canvas_ready(&mut self, now_ns: u64) -> bool {
-        let was_animating = self.state.screen_switch.is_animating();
-        if was_animating {
+        let was_switching = self.state.screen_switch.has_layout_motion();
+        if was_switching {
             let bounds = scene::gallery_canvas_bounds(
                 &self.state,
                 self.state.snapshot.as_deref(),
@@ -984,25 +985,24 @@ impl WorkspaceHost {
             self.state.transition_hero_canvas_bounds = Some(bounds);
         }
         self.state.screen_switch.note_primary_ready(now_ns);
-        was_animating
+        was_switching
     }
 
     pub fn snap_screen_switch_for_input(&mut self) -> bool {
-        let was_animating = self.state.screen_switch.is_animating();
-        self.state.screen_switch.snap_for_input();
-        if was_animating {
+        let snapped = self.state.screen_switch.snap_for_input();
+        if snapped {
             self.state.pending_full_redraw = true;
         }
-        was_animating
+        snapped
     }
 
     pub fn is_gallery_visible(&self) -> bool {
         self.state.snapshot.as_ref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Gallery)
-            || self.state.screen_switch.is_animating()
+            || self.state.screen_switch.has_layout_motion()
     }
 
     pub fn is_gallery_settled(&self) -> bool {
-        !self.state.screen_switch.is_animating()
+        !self.state.screen_switch.has_layout_motion()
             && self.state.screen_switch.target() == ctk::ScreenTarget::Secondary
     }
 
@@ -1048,7 +1048,7 @@ impl WorkspaceHost {
     }
 
     fn snap_screen_switch_and_rebuild(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
-        if !self.state.screen_switch.is_animating() || self.state.gallery_open.is_some() {
+        if !self.state.screen_switch.has_layout_motion() || self.state.gallery_open.is_some() {
             return None;
         }
         self.state.screen_switch.snap_for_input();
@@ -1499,7 +1499,7 @@ impl WorkspaceHost {
     }
 
     fn is_same_target_key_reversal(&self, key: &KeyPress) -> bool {
-        if !self.state.screen_switch.is_animating() || self.popup_takes_keys() || self.text_input_active() {
+        if !self.state.screen_switch.has_layout_motion() || self.popup_takes_keys() || self.text_input_active() {
             return false;
         }
         let Some(snap) = self.state.snapshot.as_deref() else {
@@ -1808,7 +1808,7 @@ impl WorkspaceHost {
         let lane = ctk::ContactLane::of(event.source);
         let down = event.phase == PointerPhase::Down;
         let mut reversed_press = false;
-        let snapped = if down && self.state.screen_switch.is_animating() {
+        let snapped = if down && self.state.screen_switch.has_layout_motion() {
             let saved_switch = self.state.screen_switch;
             let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
             if self.is_same_target_pointer_reversal(saved_switch, &self.state.layout, event.pos) {
@@ -1857,7 +1857,7 @@ impl WorkspaceHost {
         if down
             && !use_current_layout
             && geometry_seq != 0
-            && !self.state.screen_switch.is_animating()
+            && !self.state.screen_switch.has_layout_motion()
             && layout
                 .hits
                 .iter()

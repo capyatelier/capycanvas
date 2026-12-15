@@ -2551,6 +2551,27 @@ change removes.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/clock/tcl_9491g/`.
 
+Painting the picture around the controls during the grow, easing the glass
+in after landing and keeping glass continuous across the window edges,
+measured 2026-12-15 on the TCL 9491G as a 60 Hz stand-in for the MovinkPad
+11: control `44cfd2ffff` → candidate: these changes with the gallery clock
+change, dev-perf APKs, blocks A B B A, light theme, Medium transparency,
+`Tier-24MP.capy`, eight gallery opens and closes into Sketch and eight
+Layers column opens and closes in Paint per block, rapid pinch in Paint.
+The candidate's first block after install ran gallery opens at 35.34
+presents/s against 53.91 in its second block and 44.16 and 54.00 in the
+control blocks, which lowers its median. The other rows are level.
+
+| Motion | Presents/s, median | New interface frames | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- | --- |
+| Gallery open | 48.70 → 44.86 | 56.5 → 52 | 100.00 → 100.01 | 116.67 → 116.74 | 1254 → 1268 |
+| Gallery close | 53.87 → 51.87 | 31 → 30 | 33.34 → 39.86 | 49.97 → 50.00 | 637 → 637 |
+| Layers column open | 51.43 → 55.71 | 14 → 14 | 33.39 → 33.35 | 37.25 → 33.38 | |
+| Layers column close | 55.39 → 55.86 | 19 → 19 | 33.37 → 33.36 | 33.39 → 33.39 | |
+| Rapid pinch | 52.78 → 52.68 | | 83.32 → 83.31 | 100.01 → 100.03 | |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing/tcl_9491g/`.
+
 ## Drawer open and close
 
 The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same

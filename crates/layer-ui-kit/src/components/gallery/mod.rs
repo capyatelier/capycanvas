@@ -944,20 +944,80 @@ pub(crate) fn menu_button_node(author_id: impl Into<String>, label: &str, rect: 
     node
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionBackdropPicture {
+    pub hero_rect: Rect,
+    pub images: TransitionHeroImages,
+    pub backing: Option<ctk_scene::Color>,
+    pub opacity: f32,
+}
+
 pub fn paint_transition_backdrop<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     viewport: [f32; 2],
+    fill_surround: bool,
+    picture: Option<TransitionBackdropPicture>,
 ) {
-    ctx.declare(Rect::from_size(viewport))
-        .fill(theme.palette.surround)
-        .finish();
+    if fill_surround {
+        ctx.declare(Rect::from_size(viewport))
+            .fill(theme.palette.surround)
+            .finish();
+    }
+    let Some(picture) = picture else { return };
+    if picture.opacity <= 0.0 || picture.hero_rect.is_empty() {
+        return;
+    }
+    let Some(bounds) = picture.images.canvas_bounds else { return };
+    let extends_outside_opening = bounds.paper_rect.or(bounds.viewport_rect).is_some_and(|r| {
+        r.x < bounds.opening.x - 0.5
+            || r.y < bounds.opening.y - 0.5
+            || r.max_x() > bounds.opening.max_x() + 0.5
+            || r.max_y() > bounds.opening.max_y() + 0.5
+    });
+    if !extends_outside_opening {
+        return;
+    }
+    let plan = resolve_transition_picture(picture.hero_rect, picture.images, true);
+    let draw_backing = picture.backing.filter(|_| {
+        (plan.draws[0].is_none() && plan.draws[1].is_none()) || picture.opacity >= 0.999
+    });
+    if draw_backing.is_none() && plan.draws[0].is_none() && plan.draws[1].is_none() {
+        return;
+    }
+    let strips = exterior_strips(viewport, bounds.opening);
+    ctx.with_opacity(picture.opacity.clamp(0.0, 1.0), |ctx| {
+        for strip in strips {
+            if strip.is_empty() {
+                continue;
+            }
+            let intersects_backing = draw_backing
+                .zip(plan.backing_rect)
+                .is_some_and(|(_, rect)| !rect.intersect(strip).is_empty());
+            let intersects_image = plan
+                .draws
+                .iter()
+                .flatten()
+                .any(|draw| !draw.rect.intersect(strip).is_empty());
+            if !intersects_backing && !intersects_image {
+                continue;
+            }
+            ctx.with_clip(strip, Radii::ZERO, |ctx| {
+                if let (Some(color), Some(rect)) = (draw_backing, plan.backing_rect) {
+                    ctx.declare(rect).fill(color).finish();
+                }
+                paint_transition_draws(ctx, &plan.draws);
+            });
+        }
+    });
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CanvasHeroBounds {
     pub clip_rect: Rect,
+    pub opening: Rect,
     pub paper_rect: Option<Rect>,
+    pub viewport_rect: Option<Rect>,
     pub presented_uv: [f32; 4],
 }
 
@@ -978,6 +1038,9 @@ pub fn canvas_hero_bounds(
     doc: Option<[u32; 2]>,
     live_camera: Option<&layer_ui::Camera>,
 ) -> CanvasHeroBounds {
+    let vp = Rect::from_size(viewport);
+    let opening = visible_area.intersect(vp);
+    let opening = if opening.is_empty() { vp } else { opening };
     let Some([w, h]) = doc else {
         let fallback = Rect::new(
             area.x + area.width * 0.05,
@@ -987,7 +1050,9 @@ pub fn canvas_hero_bounds(
         );
         return CanvasHeroBounds {
             clip_rect: fallback,
+            opening,
             paper_rect: Some(fallback),
+            viewport_rect: Some(fallback),
             presented_uv: [0.0, 0.0, 1.0, 1.0],
         };
     };
@@ -1007,7 +1072,9 @@ pub fn canvas_hero_bounds(
     );
     CanvasHeroBounds {
         clip_rect: fitted,
+        opening,
         paper_rect: Some(fitted),
+        viewport_rect: Some(fitted),
         presented_uv: [0.0, 0.0, 1.0, 1.0],
     }
 }
@@ -1043,7 +1110,9 @@ fn camera_hero_bounds(
         }
         return Some(CanvasHeroBounds {
             clip_rect,
+            opening: visible,
             paper_rect: Some(paper),
+            viewport_rect: Some(paper.intersect(vp)),
             presented_uv: [0.0, 0.0, 1.0, 1.0],
         });
     }
@@ -1069,7 +1138,9 @@ fn camera_hero_bounds(
     let v1 = ((clip_rect.max_y() - bbox_in_vp.y) / bbox_in_vp.height).clamp(v0, 1.0);
     Some(CanvasHeroBounds {
         clip_rect,
+        opening: visible,
         paper_rect: None,
+        viewport_rect: Some(bbox_in_vp),
         presented_uv: [u0, v0, u1, v1],
     })
 }
@@ -1126,6 +1197,138 @@ fn aspect_cover_rect(bounds: Rect, aspect: Option<f32>) -> Rect {
     Rect::new(bounds.x + (bounds.width - w) * 0.5, bounds.y + (bounds.height - h) * 0.5, w, h)
 }
 
+#[derive(Clone, Copy)]
+struct TransitionImageDraw {
+    texture: u64,
+    rect: Rect,
+    uv: [f32; 4],
+    alpha: f32,
+}
+
+struct TransitionPicturePlan {
+    backing_rect: Option<Rect>,
+    draws: [Option<TransitionImageDraw>; 2],
+}
+
+fn exterior_strips(viewport: [f32; 2], opening: Rect) -> [Rect; 4] {
+    let vp = Rect::from_size(viewport);
+    let open = opening.intersect(vp);
+    if open.is_empty() {
+        return [vp, Rect::ZERO, Rect::ZERO, Rect::ZERO];
+    }
+    [
+        Rect::new(0.0, 0.0, vp.width, open.y),
+        Rect::new(0.0, open.max_y(), vp.width, (vp.height - open.max_y()).max(0.0)),
+        Rect::new(0.0, open.y, open.x, open.height),
+        Rect::new(open.max_x(), open.y, (vp.width - open.max_x()).max(0.0), open.height),
+    ]
+}
+
+fn resolve_transition_picture(
+    hero_rect: Rect,
+    images: TransitionHeroImages,
+    exterior: bool,
+) -> TransitionPicturePlan {
+    let progress = images.progress.clamp(0.0, 1.0);
+    if let Some(bounds) = images.canvas_bounds
+        && let Some(paper_start) = bounds.paper_rect
+    {
+        let whole_rect = zoom_out_whole_rect(paper_start, bounds.clip_rect, hero_rect, progress);
+        let draw = if let Some(whole_tex) = images.whole {
+            (!whole_rect.is_empty()).then_some(TransitionImageDraw {
+                texture: whole_tex,
+                rect: whole_rect,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                alpha: 1.0,
+            })
+        } else if let Some((presented_tex, [x0, y0, x1, y1])) = images.presented {
+            let image_rect = Rect::new(
+                whole_rect.x + x0 * whole_rect.width,
+                whole_rect.y + y0 * whole_rect.height,
+                (x1 - x0).max(0.0) * whole_rect.width,
+                (y1 - y0).max(0.0) * whole_rect.height,
+            );
+            (!image_rect.is_empty()).then_some(TransitionImageDraw {
+                texture: presented_tex,
+                rect: image_rect,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                alpha: 1.0,
+            })
+        } else {
+            None
+        };
+        return TransitionPicturePlan {
+            backing_rect: (!whole_rect.is_empty()).then_some(whole_rect),
+            draws: [draw, None],
+        };
+    }
+
+    let presented_alpha = if images.whole.is_some() {
+        (1.0 - progress / 0.65).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let mapped_vp = images.canvas_bounds.and_then(|bounds| {
+        let vp_rect = bounds.viewport_rect?;
+        if bounds.clip_rect.is_empty() || vp_rect.is_empty() {
+            return None;
+        }
+        let sx = hero_rect.width / bounds.clip_rect.width;
+        let sy = hero_rect.height / bounds.clip_rect.height;
+        Some(Rect::new(
+            hero_rect.x + (vp_rect.x - bounds.clip_rect.x) * sx,
+            hero_rect.y + (vp_rect.y - bounds.clip_rect.y) * sy,
+            vp_rect.width * sx,
+            vp_rect.height * sy,
+        ))
+    });
+    let whole_draw = (!exterior)
+        .then_some(images.whole)
+        .flatten()
+        .map(|whole_tex| TransitionImageDraw {
+            texture: whole_tex,
+            rect: aspect_cover_rect(hero_rect, images.doc_aspect),
+            uv: [0.0, 0.0, 1.0, 1.0],
+            alpha: 1.0,
+        });
+    let presented_draw = images.presented.filter(|_| presented_alpha > 0.0).and_then(|(tex, _)| {
+        if let Some(full_rect) = mapped_vp {
+            Some(TransitionImageDraw {
+                texture: tex,
+                rect: full_rect,
+                uv: [0.0, 0.0, 1.0, 1.0],
+                alpha: presented_alpha,
+            })
+        } else if !exterior {
+            let uv = images
+                .canvas_bounds
+                .map_or([0.0, 0.0, 1.0, 1.0], |bounds| bounds.presented_uv);
+            Some(TransitionImageDraw {
+                texture: tex,
+                rect: hero_rect,
+                uv,
+                alpha: presented_alpha,
+            })
+        } else {
+            None
+        }
+    });
+    TransitionPicturePlan {
+        backing_rect: mapped_vp.filter(|r| !r.is_empty()),
+        draws: [whole_draw, presented_draw],
+    }
+}
+
+fn paint_transition_draws<T, O>(ctx: &mut PaintCtx<'_, T, O>, draws: &[Option<TransitionImageDraw>; 2]) {
+    for draw in draws.iter().flatten() {
+        if !draw.rect.is_empty() && draw.alpha > 0.0 {
+            ctx.declare(draw.rect)
+                .image(draw.texture, draw.uv, ctk_scene::Color::WHITE.with_alpha(draw.alpha))
+                .finish();
+        }
+    }
+}
+
 pub fn paint_transition_hero<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -1146,63 +1349,10 @@ pub fn paint_transition_hero<T, O>(
             .fill(backing)
             .finish();
     }
-    let progress = images.progress.clamp(0.0, 1.0);
-    if let Some(bounds) = images.canvas_bounds
-        && let Some(paper_start) = bounds.paper_rect
-    {
-        let whole_rect = zoom_out_whole_rect(paper_start, bounds.clip_rect, rect, progress);
-        if let Some(whole_tex) = images.whole {
-            if !whole_rect.is_empty() {
-                ctx.with_clip(rect, radii, |ctx| {
-                    ctx.declare(whole_rect)
-                        .image(whole_tex, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE)
-                        .finish();
-                });
-            }
-        } else if let Some((presented_tex, [x0, y0, x1, y1])) = images.presented {
-            let image_rect = Rect::new(
-                whole_rect.x + x0 * whole_rect.width,
-                whole_rect.y + y0 * whole_rect.height,
-                (x1 - x0).max(0.0) * whole_rect.width,
-                (y1 - y0).max(0.0) * whole_rect.height,
-            );
-            if !image_rect.is_empty() {
-                ctx.with_clip(rect, radii, |ctx| {
-                    ctx.declare(image_rect)
-                        .image(presented_tex, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE)
-                        .finish();
-                });
-            }
-        }
-        return;
-    }
-    let presented_alpha = if images.whole.is_some() {
-        (1.0 - progress / 0.65).clamp(0.0, 1.0)
-    } else {
-        1.0
-    };
-    let presented_uv = images
-        .canvas_bounds
-        .map_or([0.0, 0.0, 1.0, 1.0], |bounds| bounds.presented_uv);
-    if images.whole.is_some() || images.presented.is_some() {
+    let plan = resolve_transition_picture(rect, images, false);
+    if plan.draws[0].is_some() || plan.draws[1].is_some() {
         ctx.with_clip(rect, radii, |ctx| {
-            if let Some(whole_tex) = images.whole {
-                let whole_rect = aspect_cover_rect(rect, images.doc_aspect);
-                ctx.declare(whole_rect)
-                    .image(whole_tex, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE)
-                    .finish();
-            }
-            if let Some((presented_tex, _)) = images.presented
-                && presented_alpha > 0.0
-            {
-                ctx.declare(rect)
-                    .image(
-                        presented_tex,
-                        presented_uv,
-                        ctk_scene::Color::WHITE.with_alpha(presented_alpha),
-                    )
-                    .finish();
-            }
+            paint_transition_draws(ctx, &plan.draws);
         });
     }
 }
