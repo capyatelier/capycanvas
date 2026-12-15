@@ -527,7 +527,7 @@ impl InputRouter {
     }
 
     fn dismisses_menu_at(&self, pos: [f32; 2]) -> bool {
-        self.menu_generation.is_some() && !self.shared.ui.presented_hits.load().regions.popup_trigger_at(pos)
+        self.menu_generation.is_some() && self.shared.ui.menu_takes_input() && !self.shared.ui.presented_hits.load().regions.popup_trigger_at(pos)
     }
 
     fn dismiss_nonmodal_outside(&mut self, pos: [f32; 2], input_ns: u64) {

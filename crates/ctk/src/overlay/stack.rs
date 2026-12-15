@@ -1313,6 +1313,10 @@ impl<M, A> PopupStack<M, A> {
         self.mounted_surface.as_ref().filter(|s| slot == crate::PopupSlot::Menu && s.spec.id == self.menu_surface_id)
     }
 
+    pub fn menu_takes_input(&self) -> bool {
+        !self.menus.is_empty() || self.mounted_surface(crate::PopupSlot::Menu).is_some()
+    }
+
     pub fn mounted_surface_generation(&self) -> Option<u64> {
         self.mounted_surface(crate::PopupSlot::Menu).map(|s| s.generation)
     }
@@ -1999,8 +2003,10 @@ mod tests {
         assert_eq!((root(&menus).0, root(&menus).1), (1., 1.), "a switch never fades");
         assert!(!menus.step_motion(2_000 * ms + 400 * ms));
         let id = menus.surface_spec(crate::PopupSlot::Menu, 1., || 0).unwrap().id;
+        assert!(menus.menu_takes_input());
         assert!(menus.close_menu() && menus.top_menu().is_none());
         assert_eq!(menus.surface_spec(crate::PopupSlot::Menu, 1., || 0).unwrap().id, id);
+        assert!(!menus.menu_takes_input(), "a fading menu takes no input from the moment it closes");
         assert!(menus.step_motion(2_500 * ms));
         let (opacity, _, hits) = root(&menus);
         assert!(opacity == 1. && hits.0.is_empty());

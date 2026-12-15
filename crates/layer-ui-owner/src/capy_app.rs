@@ -1695,6 +1695,10 @@ impl CtkApp for CapyCtkApp {
         self.host.popup_surface(slot, self.env_dark_override, scale)
     }
 
+    fn menu_takes_input(&self) -> bool {
+        self.host.menu_takes_input()
+    }
+
     fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
         self.host.popup_scene(slot, self.env_dark_override, scale)
     }

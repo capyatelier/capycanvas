@@ -823,6 +823,7 @@ pub struct UiOwned {
     pub(crate) input_pins: Mutex<Vec<(u64, u32)>>,
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
     caption_band: Mutex<CaptionBandWatch>,
+    menu_takes_input: AtomicBool,
 }
 
 #[derive(Default)]
@@ -832,6 +833,14 @@ struct CaptionBandWatch {
 }
 
 impl UiOwned {
+    pub(crate) fn publish_menu_input(&self, takes_input: bool) {
+        self.menu_takes_input.store(takes_input, Ordering::Release);
+    }
+
+    pub(crate) fn menu_takes_input(&self) -> bool {
+        self.menu_takes_input.load(Ordering::Acquire)
+    }
+
     pub fn on_caption_band_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
         self.caption_band.lock().unwrap().listener = Some(listener);
     }
@@ -1009,6 +1018,7 @@ impl RuntimeCore {
                 input_pins: Mutex::new(Vec::new()),
                 direct_scrolls: Mutex::new(DirectScrollState::default()),
                 caption_band: Mutex::default(),
+                menu_takes_input: AtomicBool::new(true),
             },
             compositor: CompositorOwned {
                 ui_clock,

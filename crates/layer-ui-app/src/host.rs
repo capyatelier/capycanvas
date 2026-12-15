@@ -698,6 +698,7 @@ impl WorkspaceHost {
     pub fn popup_surface(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
         self.state.popups.surface_spec(slot, scale, || self.state.frame_theme(dark).colors_fingerprint())
     }
+    pub fn menu_takes_input(&self) -> bool { self.state.popups.menu_takes_input() }
     pub fn layer_rename_text(&self) -> Option<String> { self.state.panels.inline_rename_editor().map(|(_, field)| field.text().to_owned()) }
     fn dialog_focus(&self) -> Option<(NodeId, bool)> {
         if self.state.workspace_close_recovery_open || self.state.pending_close_confirm().is_some() { return None; }

@@ -305,6 +305,10 @@ pub trait CtkApp: MaybeSend + 'static {
         None
     }
 
+    fn menu_takes_input(&self) -> bool {
+        true
+    }
+
     fn build_popup_scene(&mut self, _slot: PopupSlot, _scale: f32) -> Option<SceneTransaction> {
         None
     }
@@ -1162,6 +1166,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             let out = self.app.handle_input(AppInput::TimerTick { now_ns });
             self.dispatch_input_outcome(out, now_ns, 0);
         }
+        self.shared.ui.publish_menu_input(self.app.menu_takes_input());
     }
 
     fn now_ns(&self) -> u64 {
@@ -1207,6 +1212,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             if repaint && !dirty.rebuild { self.app.prepare_repaint(); }
             let built = self.app.build_scene(vp, sc, now_ns);
             let ui_build_ns = build_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+            self.shared.ui.publish_menu_input(self.app.menu_takes_input());
             for action in built.actions {
                 self.action_sink.send_action(action);
             }
@@ -1945,6 +1951,10 @@ pub(crate) mod tests {
                     opened_input_ns: 10,
                     content_rev: self.popup_content_rev, scale_bits: scale.to_bits(),
                 })
+        }
+
+        fn menu_takes_input(&self) -> bool {
+            self.popup_id.is_some()
         }
 
         fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
@@ -2948,6 +2958,39 @@ pub(crate) mod tests {
         ui_tx.send(UiMsg::Key { key: escape.into(), input_ns: 20 }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         assert_eq!(handled.load(std::sync::atomic::Ordering::SeqCst), 1);
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn a_press_after_escape_closed_the_menu_reaches_the_canvas_before_the_closed_menu_presents() {
+        use crate::router::{InputRouter, InputTimestamp, RouterAction, RouterInput};
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let mut app = ToyApp::new();
+        app.popup_id = Some(1);
+        let shell = Arc::new(RecordingShell::default());
+        let handle = start_ui_loop(ui_slot, app, Arc::clone(&shared), ui_tx.clone(), ui_rx, CompSender::new(raw_comp_tx.clone(), Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })), Arc::new(RecordingSink::default()), shell,
+            Arc::new(crate::services::UnsupportedServices::default())).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let (router_ui_tx, router_ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(Arc::clone(&shared.core), CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            crate::state::ShellUiSender::from_channel(router_ui_tx));
+        router.set_popup_generation(PopupSlot::Menu, Some(1));
+        let escape = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+        ui_tx.send(UiMsg::Key { key: escape.into(), input_ns: 10 }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        let mut actions = Vec::new();
+        router.handle(RouterInput::PointerEnter { surface: None, position_logical: [400.0, 300.0] }, |action| actions.push(action));
+        router.handle(RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: KeyModifiers::default(),
+            press_grant: None, time: InputTimestamp::same(20),
+        }, |action| actions.push(action));
+        assert!(actions.iter().any(|action| matches!(action, RouterAction::ContentPointer { phase: PointerPhase::Down, .. })),
+            "the press starts a stroke instead of dismissing the menu Escape already closed: {actions:?}");
+        assert!(router_ui_rx.try_iter().all(|msg| !matches!(msg, crate::state::ShellUiMsg::PopupDismissed { .. })));
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
     }
