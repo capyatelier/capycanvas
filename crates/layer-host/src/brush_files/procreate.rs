@@ -43,6 +43,7 @@ const TILT_SPAN: [f32; 2] = [0.19099, 0.80901];
 const FAST_SPEED: f32 = 1500.0;
 const FASTEST_SPAN: f32 = 6000.0;
 const RESPONSE_STEPS: usize = 6;
+const SMALL_PREVIEW_UNITS: f32 = 4.0;
 const DILUTION_POWER: f32 = 2.4;
 const BEHIND_NUMBER: i64 = 18;
 const OLD_DARKEN: i64 = 19;
@@ -1102,6 +1103,19 @@ fn import_brush_in<R: Read + Seek>(
         curves.extend(input_curves(PenInput::Tilt, Some(shared.as_slice()),
             own.iter().filter(|(key, _)| settings.contains_key(*key)).map(|(key, points)| (*key, points.as_slice()))));
     }
+
+    let least = f.num("minSize").map_or(0.0, |v| v as f32).clamp(0.0, max_size) * unit;
+    let small = if max_size < SMALL_PREVIEW_UNITS { (0.1 - max_size.min(0.08)) * 9.5 } else { 0.0 };
+    let share = (f.num("previewSize").unwrap_or(0.3) as f32 / (max_size / 2.0).max(1.0) + small).clamp(0.0, 1.0);
+    let upright = 1.0 - settings.get("size@tilt").copied().unwrap_or(0.0);
+    let canvas_scale = layer_ui::PREVIEW_CANVAS[1] as f32 / layer_ui::PROCREATE_PREVIEW_CANVAS[1];
+    let preview = layer_ui::BrushPreview {
+        size: (least + (max_size * unit - least) * share) * canvas_scale / upright.max(0.01),
+        pressure_min: f.num("previewPressureMinimum").unwrap_or(0.0) as f32,
+        pressure_scale: f.num("previewPressureScale").unwrap_or(1.0) as f32,
+        tilt_angle: f.flag("previewTiltEnabled").then(|| f.num("previewTiltAngleOffset").unwrap_or(0.0) as f32),
+    };
+    settings.extend(preview.clamped().settings().map(|(key, value)| (key.to_owned(), value)));
 
     let taper_start = f
         .num("pencilTaperStartLength")

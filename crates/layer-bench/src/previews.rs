@@ -21,19 +21,14 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
             let preset = layer_ui::preset(choice.id)?;
             let subtractive = choice.group == layer_ui::ToolGroup::Watercolor;
             let tones = if subtractive { Tones::INK } else { Tones::of(theme) };
-            let mut canvas = Canvas::configured(layer_ui::SWATCH_FRAME, [0.0; 4])?;
-            match choice.group {
-                _ if choice.group.tool() == layer_ui::Tool::Blend => blender(&mut canvas, preset, &tones)?,
-                layer_ui::ToolGroup::Liquify => liquify(&mut canvas, preset, &tones)?,
-                layer_ui::ToolGroup::Retouch => retouch(&mut canvas, preset, &tones)?,
-                _ if preset == Preset::Eraser => eraser(&mut canvas, &tones)?,
-                _ if matches!(preset, Preset::ClearWater | Preset::LiftingBrush) => clear_water(&mut canvas, preset, &tones)?,
-                _ => {
-                    canvas.set_brush(brush(preset, layer_ui::SWATCH_DIAMETER, 1.0, tones.strong))?;
-                    stroke(&mut canvas)?;
-                }
-            }
-            let ([width, height], mut rgba) = canvas.settled_rgba()?;
+            let ([width, height], mut rgba) = match choice.group {
+                _ if choice.group.tool() == layer_ui::Tool::Blend => staged(|canvas| blender(canvas, preset, &tones))?,
+                layer_ui::ToolGroup::Liquify => staged(|canvas| liquify(canvas, preset, &tones))?,
+                layer_ui::ToolGroup::Retouch => staged(|canvas| retouch(canvas, preset, &tones))?,
+                _ if preset == Preset::Eraser => staged(|canvas| eraser(canvas, &tones))?,
+                _ if matches!(preset, Preset::ClearWater | Preset::LiftingBrush) => staged(|canvas| clear_water(canvas, preset, &tones))?,
+                _ => sample_stroke(preset, &tones)?,
+            };
             if subtractive {
                 for pixel in rgba.as_chunks_mut::<4>().0 {
                     let gray = ((u16::from(pixel[0]) + u16::from(pixel[1]) + u16::from(pixel[2])) / 3) as u8;
@@ -347,16 +342,56 @@ fn retouch(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
     }
 }
 
-fn stroke(canvas: &mut Canvas) -> Result<(), String> {
-    for (i, [x, y, pressure]) in layer_ui::swatch_stroke().enumerate() {
-        let mut event = canvas.next_event(Sample { x, y, pressure }, phase(i, 121));
-        if canvas.engine.brush().contact.is_some_and(|c| c.dry.is_some()) {
-            event.tilt_radians = [std::f32::consts::FRAC_PI_4, 0.];
-        }
+fn staged(scene: impl FnOnce(&mut Canvas) -> Result<(), String>) -> Result<([u32; 2], Vec<u8>), Box<dyn Error>> {
+    let mut canvas = Canvas::configured(layer_ui::SWATCH_FRAME, [0.0; 4])?;
+    scene(&mut canvas)?;
+    canvas.settled_rgba()
+}
+
+fn sample_stroke(preset: Preset, tones: &Tones) -> Result<([u32; 2], Vec<u8>), Box<dyn Error>> {
+    let preview = layer_ui::BrushPreview::for_diameter(default_brush(preset).diameter);
+    let mut canvas = Canvas::configured(layer_ui::PREVIEW_CANVAS, [0.0; 4])?;
+    canvas.set_brush(brush(preset, preview.size, 1.0, tones.strong))?;
+    let events = layer_ui::swatch_events(&preview, layer_ui::swatch_lean(canvas.engine.brush()));
+    let (sequence, start) = (canvas.sequence, canvas.real_timestamp_ns);
+    for (i, mut event) in events.iter().copied().enumerate() {
+        event.sequence += sequence + 1;
+        event.timestamp_ns += start;
+        event.tool = ToolKind::Pen;
+        (canvas.sequence, canvas.real_timestamp_ns) = (event.sequence, event.timestamp_ns);
         canvas.submit(&[event])?;
-        if i % 8 == 0 || i == 120 {
+        if i % 8 == 0 || i + 1 == events.len() {
             canvas.draw()?;
         }
     }
-    canvas.wait_idle()
+    canvas.wait_idle()?;
+    let (extent, rgba) = canvas.settled_rgba()?;
+    Ok((layer_ui::SWATCH_FRAME, shrink(extent, &rgba, layer_ui::SWATCH_FRAME)))
+}
+
+fn shrink([width, height]: [u32; 2], rgba: &[u8], [to_width, to_height]: [u32; 2]) -> Vec<u8> {
+    let (step_x, step_y) = ((width / to_width) as usize, (height / to_height) as usize);
+    let mut out = Vec::with_capacity(to_width as usize * to_height as usize * 4);
+    for y in 0..to_height as usize {
+        for x in 0..to_width as usize {
+            let mut sum = [0.0f32; 4];
+            for dy in 0..step_y {
+                for dx in 0..step_x {
+                    let at = ((y * step_y + dy) * width as usize + x * step_x + dx) * 4;
+                    let alpha = f32::from(rgba[at + 3]) / 255.0;
+                    for channel in 0..3 {
+                        sum[channel] += layer_core::color::srgb_decode(f32::from(rgba[at + channel]) / 255.0) * alpha;
+                    }
+                    sum[3] += alpha;
+                }
+            }
+            let alpha = sum[3] / (step_x * step_y) as f32;
+            for channel in 0..3 {
+                let linear = if sum[3] > 0.0 { sum[channel] / sum[3] } else { 0.0 };
+                out.push((layer_core::color::srgb_encode(linear) * 255.0).round() as u8);
+            }
+            out.push((alpha * 255.0).round() as u8);
+        }
+    }
+    out
 }

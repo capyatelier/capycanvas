@@ -263,27 +263,15 @@ impl PadGeometry {
         (Rect { min: Point { x: 0., y: 0. }, max: Point { x: width / scale, y: height / scale } }, [columns, rows])
     }
 }
-pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc<layer_core::paper::PaperSurface>>, Option<PadGeometry>);
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum StampGeometry { Pad(PadGeometry), Swatch(crate::BrushPreview) }
+pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc<layer_core::paper::PaperSurface>>, Option<StampGeometry>);
 
 const PAD_TIP_HEIGHT: f32 = 0.55;
 const PAD_FIT_ATTEMPTS: u32 = 4;
 const PAD_SYNTHETIC_STEP_MICROS: u32 = 5_000;
 pub const SWATCH_FRAME: [u32; 2] = [400, 80];
-pub const SWATCH_DIAMETER: f32 = 42.;
-const SWATCH_STROKE_X: [f32; 2] = [26., 374.];
-const SWATCH_STROKE_Y: [f32; 2] = [24., 50.];
-const SWATCH_STROKE_LENGTH: f32 = 360.;
-const SWATCH_MARGIN_X: f32 = 2.;
-const SWATCH_MARGIN_TOP: f32 = 2.;
-const SWATCH_MARGIN_BOTTOM: f32 = 6.;
 const SWATCH_FIT_ATTEMPTS: u32 = 4;
-
-pub fn swatch_stroke() -> impl Iterator<Item = [f32; 3]> {
-    (0..=120).map(|i| {
-        let t = i as f32 / 120.;
-        [26. + 348. * t, 37. + 13. * (t * std::f32::consts::TAU).sin(), 0.16 + 0.84 * (t * std::f32::consts::PI).sin().max(0.).powf(0.65)]
-    })
-}
 
 pub(crate) fn sample_pad_events([width, height]: [f32; 2], surface_scale: f32) -> Vec<layer_engine::PenEvent> {
     let samples = 120u32;
@@ -322,36 +310,34 @@ pub(crate) fn sample_pad_events([width, height]: [f32; 2], surface_scale: f32) -
     }).collect()
 }
 
-fn swatch_events(tilt: f32) -> Vec<layer_engine::PenEvent> {
-    let mut flags = layer_engine::SampleFlags::PRIMARY;
-    if tilt != 0. {
-        flags.0 |= layer_engine::SampleFlags::MEASURED_TILT.0;
-    }
-    let points: Vec<[f32; 3]> = swatch_stroke().collect();
-    let last = points.len().saturating_sub(1);
-    points.into_iter().enumerate().map(|(i, [x, y, pressure])| {
-        let phase = if i == 0 {
-            layer_engine::PenPhase::Down
-        } else if i == last {
-            layer_engine::PenPhase::Up
-        } else {
-            layer_engine::PenPhase::Move
-        };
+pub fn swatch_events(preview: &crate::BrushPreview, lean: Option<f32>) -> Vec<layer_engine::PenEvent> {
+    let samples: Vec<_> = preview.samples().collect();
+    let last = samples.len().saturating_sub(1);
+    samples.into_iter().enumerate().map(|(i, sample)| {
+        let tilt = lean.map(|lean| [lean, 0.0]).or(sample.tilt);
+        let mut flags = layer_engine::SampleFlags::PRIMARY;
+        if tilt.is_some() {
+            flags.0 |= layer_engine::SampleFlags::MEASURED_TILT.0;
+        }
         layer_engine::PenEvent {
             device_id: 1,
             sequence: i as u64,
-            timestamp_ns: (i as u64) * u64::from(PAD_SYNTHETIC_STEP_MICROS) * 1_000,
+            timestamp_ns: sample.micros * 1_000,
             view_revision: 0,
-            surface_position: Point { x, y },
-            pressure,
-            tilt_radians: [tilt, 0.0],
+            surface_position: Point { x: sample.position[0], y: sample.position[1] },
+            pressure: sample.pressure,
+            tilt_radians: tilt.unwrap_or_default(),
             twist_radians: 0.0,
             distance: 0.0,
-            phase,
+            phase: if i == 0 { layer_engine::PenPhase::Down } else if i == last { layer_engine::PenPhase::Up } else { layer_engine::PenPhase::Move },
             tool: layer_engine::ToolKind::Mouse,
             flags,
         }
     }).collect()
+}
+
+pub fn swatch_lean(brush: &BrushSnapshot) -> Option<f32> {
+    brush.contact.is_some_and(|c| c.dry.is_some()).then_some(std::f32::consts::FRAC_PI_4)
 }
 
 pub(crate) fn shape_only(tool: Tool, brush: &BrushSnapshot) -> bool {
@@ -376,17 +362,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         let purpose = if self.ring_previews_taper() { StampPurpose::Taper } else { StampPurpose::Dab };
         self.preview_key_with(purpose, self.shown_brush(), None)
     }
-    pub(crate) fn preview_key_with(&self, purpose: StampPurpose, brush: BrushSnapshot, pad: Option<PadGeometry>) -> PreviewKey {
+    pub(crate) fn preview_key_with(&self, purpose: StampPurpose, brush: BrushSnapshot, geometry: Option<StampGeometry>) -> PreviewKey {
         let document = self.engine().document();
         let paper = brush.grain.is_some().then(|| std::sync::Arc::new(document.paper(document.working.target)));
-        (purpose, brush, paper, pad)
+        (purpose, brush, paper, geometry)
     }
     #[cfg(test)]
     pub(crate) fn stamp_request(&self) -> Result<(BrushStampRequest, f32), String> {
         self.stamp_request_for(self.preview_key(), self.state().brush.tool)
     }
     fn stamp_request_for(&self, key: PreviewKey, tool: Tool) -> Result<(BrushStampRequest, f32), String> {
-        let (purpose, mut brush, paper, pad) = key;
+        let (purpose, mut brush, paper, geometry) = key;
         let tilt = if brush.contact.is_some_and(|c| c.dry.is_some()) {
             layer_core::BrushDryMedia::WRITING_TILT_RADIANS
         } else { std::f32::consts::FRAC_PI_4 };
@@ -429,58 +415,31 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             StampPurpose::Swatch(_) => {
-                let swatch_tilt = if brush.contact.is_some_and(|c| c.dry.is_some()) { std::f32::consts::FRAC_PI_4 } else { 0. };
-                let events = swatch_events(swatch_tilt);
-                let initial_scatter = brush.path.jitter_across.max(brush.path.jitter_along).max(0.);
-                brush.diameter = (SWATCH_DIAMETER / (1. + 2. * initial_scatter)).clamp(0.05, SWATCH_DIAMETER);
+                let Some(StampGeometry::Swatch(preview)) = geometry else { return Err("The swatch has no preview".into()) };
+                let events = swatch_events(&preview, swatch_lean(&brush));
+                brush.diameter = preview.size;
                 brush.bounds.minimum_size = brush.bounds.minimum_size.min(brush.diameter).max(0.01);
-                brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.bounds.minimum_size);
+                brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.diameter);
+                brush.stabilization.strength = 0.;
+                brush.stabilization.pressure_smoothing = 0.;
                 let target_dabs = (MAX_BRUSH_PAD_DABS * 7 / 8) as f32;
-                let min_spacing = SWATCH_STROKE_LENGTH * f32::from(brush.shape.count.max(1))
-                    / (target_dabs * brush.diameter.max(0.05));
-                if brush.spacing < min_spacing {
-                    brush.spacing = min_spacing.clamp(0.005, 10.0);
-                }
-                let allow_left = SWATCH_STROKE_X[0] - SWATCH_MARGIN_X;
-                let allow_right = SWATCH_FRAME[0] as f32 - SWATCH_MARGIN_X - SWATCH_STROKE_X[1];
-                let allow_top = SWATCH_STROKE_Y[0] - SWATCH_MARGIN_TOP;
-                let allow_bottom = SWATCH_FRAME[1] as f32 - SWATCH_MARGIN_BOTTOM - SWATCH_STROKE_Y[1];
                 let mut attempts = 1;
                 loop {
                     let (resolved, points, mut dabs) = self
                         .engine()
                         .resolve_preview_stroke(&brush, &events, [1., 0., 0., 1., 0., 0.], 1., false)
                         .map_err(|e| e.to_string())?;
-                    let swept = dabs.iter().fold(Rect::EMPTY, |bounds, dab| bounds.union(dab.bounds()));
-                    let over = if swept.is_empty() {
-                        1.0
-                    } else {
-                        ((SWATCH_STROKE_X[0] - swept.min.x) / allow_left)
-                            .max((swept.max.x - SWATCH_STROKE_X[1]) / allow_right)
-                            .max((SWATCH_STROKE_Y[0] - swept.min.y) / allow_top)
-                            .max((swept.max.y - SWATCH_STROKE_Y[1]) / allow_bottom)
-                            .max(1.0)
-                    };
-                    let shrink = if over > 1.01 { over * 1.02 } else { 1.0 };
-                    let projected = dabs.len() as f32 * shrink;
-                    if (shrink <= 1.0 && dabs.len() <= MAX_BRUSH_PAD_DABS) || attempts == SWATCH_FIT_ATTEMPTS {
+                    if dabs.len() <= MAX_BRUSH_PAD_DABS || attempts == SWATCH_FIT_ATTEMPTS {
                         brush = resolved;
                         dabs.truncate(MAX_BRUSH_PAD_DABS);
                         break (points, dabs);
                     }
-                    if shrink > 1.0 {
-                        brush.diameter = (brush.diameter / shrink).clamp(0.05, SWATCH_DIAMETER);
-                        brush.bounds.minimum_size = brush.bounds.minimum_size.min(brush.diameter).max(0.01);
-                        brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.bounds.minimum_size);
-                    }
-                    if projected > MAX_BRUSH_PAD_DABS as f32 {
-                        brush.spacing = (brush.spacing * (projected / target_dabs)).clamp(0.005, 10.0);
-                    }
+                    brush.spacing = (brush.spacing * dabs.len() as f32 / target_dabs).clamp(0.005, 10.0);
                     attempts += 1;
                 }
             }
             StampPurpose::Pad => {
-                let pad = pad.ok_or("The pad has no size")?;
+                let Some(StampGeometry::Pad(pad)) = geometry else { return Err("The pad has no size".into()) };
                 let events = sample_pad_events(pad.size, pad.scale);
                 let mut tip_brush = brush.clone();
                 tip_brush.taper.mode = TaperMode::Off;
@@ -526,7 +485,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 });
                 Rect { min: Point {x:-radius,y:-radius}, max: Point {x:radius,y:radius} }
             }
-            StampPurpose::Swatch(_) => Rect { min: Point { x: 0., y: 0. }, max: Point { x: SWATCH_FRAME[0] as f32, y: SWATCH_FRAME[1] as f32 } },
+            StampPurpose::Swatch(_) => Rect { min: Point { x: 0., y: 0. }, max: Point { x: crate::PREVIEW_CANVAS[0] as f32, y: crate::PREVIEW_CANVAS[1] as f32 } },
             StampPurpose::Pad => pad_frame.0,
             StampPurpose::Taper => {
                 let swept = geometry()?.iter().fold(Rect::EMPTY, |bounds, dab| bounds.union(dab.bounds()));
@@ -587,7 +546,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.brush_editable() { return Ok(None); }
         let Some(pad) = self.brush_pad() else { return Ok(None) };
         let context = self.state().toolbar_context();
-        let key = self.preview_key_with(StampPurpose::Pad, self.shown_brush(), Some(pad));
+        let key = self.preview_key_with(StampPurpose::Pad, self.shown_brush(), Some(StampGeometry::Pad(pad)));
         self.stamp_for(context, key, known_request, self.state().brush.tool)
     }
 

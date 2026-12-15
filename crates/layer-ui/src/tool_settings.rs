@@ -1260,7 +1260,7 @@ pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
 }
 
 pub(crate) fn readable(id: &str) -> bool {
-    defined(id) || dynamic(id).is_some() || choice(id).is_some() || id == TAPER || id == COLOR_MIXING
+    defined(id) || dynamic(id).is_some() || choice(id).is_some() || id == TAPER || id == COLOR_MIXING || crate::brush_previews::PREVIEW_SETTINGS.contains(&id)
 }
 
 pub(crate) fn ring_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {

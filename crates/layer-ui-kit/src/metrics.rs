@@ -40,7 +40,6 @@ pub mod brush_settings_header {
 pub mod brush_library {
     pub const SET_ROW_HEIGHT: f32 = 34.0;
     pub const SET_ROW_GAP: f32 = 2.0;
-    pub const BRUSH_ROW_COMPACT: f32 = 54.0;
     pub const BRUSH_ROW_GAP: f32 = 4.0;
     pub const CHIP_STRIP_HEIGHT: f32 = 34.0;
     pub const CHIP_GAP: f32 = 6.0;

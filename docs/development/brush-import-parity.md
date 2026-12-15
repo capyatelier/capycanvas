@@ -107,6 +107,7 @@ also limits what an import can reproduce:
 | Wet and burnt edges | Left out; any amount of either is reported once per file | Both edges |
 | Metallic and roughness | Left out; reported for material images, bundled paths or metallic above 1%. Roughness alone isn't reported | Materials for 3D painting |
 | Procreate's built-in tips and textures | Similar Capy images; reported. A named blank grain gets no stand-in | — |
+| Brush previews | **Silent.** Preview size, pressure and tilt import, and the brush list draws Procreate's sample stroke with them. The extra size Procreate gives fast brushes in its preview and the wet mix preview switch are left out | Both |
 
 ## Losses shared by all three
 

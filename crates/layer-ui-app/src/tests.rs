@@ -19791,7 +19791,7 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
         let brush_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(lib.brushes[0].id))), T::Activate));
         let search_btn_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
         assert_eq!(set_r.height, scale.row_height(), "header {header_size:?} set row height");
-        assert_eq!(brush_r.height, scale.brush_preview_height(), "header {header_size:?} brush row height");
+        assert_eq!(brush_r.height, layer_ui_kit::components::controls::brush_library_row_height(&layer_ui_kit::CapyTheme::dark_default().for_drawer(Some(scale)), brush_r.width), "header {header_size:?} brush row height");
         assert!(search_btn_r.width >= 44.0 && search_btn_r.height >= 44.0, "header {header_size:?} button hit >= 44: {search_btn_r:?}");
 
         let body_font = layer_ui_kit::CAPY_METRICS.typography.body.size;
@@ -19874,7 +19874,7 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
         let set_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(active_set))), T::Activate));
         let brush_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(lib.brushes[0].id))), T::Activate));
         assert_eq!(set_r.height, scale.row_height(), "toolbar {style:?} set row height");
-        assert_eq!(brush_r.height, scale.brush_preview_height(), "toolbar {style:?} brush row height");
+        assert_eq!(brush_r.height, layer_ui_kit::components::controls::brush_library_row_height(&layer_ui_kit::CapyTheme::dark_default().for_drawer(Some(scale)), brush_r.width), "toolbar {style:?} brush row height");
         assert!(
             built_lib.scene.display_list.commands.iter().any(|c| match c {
                 DrawCmd::GlassPanel { rect, radii, transform, .. } => {
@@ -20149,7 +20149,7 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
     let floating_brush_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(floating_lib.brushes[0].id))), T::Activate));
     assert_eq!(snap.brush_settings.as_ref().unwrap().bounds.width, layer_ui::BRUSH_SETTINGS_WIDTH);
     assert_eq!(floating_set_r.height, layer_ui_kit::metrics::brush_library::SET_ROW_HEIGHT);
-    assert_eq!(floating_brush_r.height, layer_ui_kit::metrics::brush_library::BRUSH_ROW_COMPACT);
+    assert_eq!(floating_brush_r.height, layer_ui_kit::components::controls::brush_library_row_height(&layer_ui_kit::CapyTheme::dark_default(), floating_brush_r.width));
 }
 
 #[test]

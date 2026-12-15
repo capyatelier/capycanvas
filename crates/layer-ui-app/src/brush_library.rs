@@ -26,7 +26,7 @@ use layer_ui_kit::components::brush_library::{
     paint_library_drag_overlay, paint_library_error_pill, paint_library_set_row,
 };
 use layer_ui_kit::components::controls::{
-    BrushLibraryRowSpec, BrushPreviewRowSpec, paint_brush_preview_row,
+    BrushLibraryRowSpec, BrushPreviewRowSpec, brush_library_row_height, paint_brush_preview_row,
 };
 use layer_ui_kit::components::form::{FormPart, FormTarget};
 use layer_ui_kit::components::header::ids::FloatingPanelId;
@@ -584,9 +584,10 @@ impl BrushLibraryHost {
             return;
         }
 
-        let row_h = theme.metrics.drawer.brush_row_height;
         let row_gap = theme.metrics.drawer.brush_row_gap;
         let (pad_x, pad_y) = (theme.metrics.drawer.padding, theme.metrics.drawer.padding);
+        let row_w = (vp.width - pad_x * 2.0).max(0.0);
+        let row_h = brush_library_row_height(theme, row_w);
         let list = VirtualList::new(lib.brushes.len(), row_h + row_gap, row_h);
         let state = frame_ctx.state();
         let generation = frame_ctx.frame().snapshot.map_or(0, |s| s.brush.toolbar_context_generation);
@@ -616,7 +617,6 @@ impl BrushLibraryHost {
 
         self.rows_scroll.paint_at(out, theme, area, offset_y, scroll_hit, |out, _| {
             let visible = list.rows(pad_y - offset_y, vp.height);
-            let row_w = (vp.width - pad_x * 2.0).max(0.0);
             for idx in visible.clone() {
                 let row = &lib.brushes[idx];
                 self.visible_swatches.borrow_mut().push(row.id);

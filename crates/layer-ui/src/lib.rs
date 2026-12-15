@@ -127,7 +127,7 @@ pub use brush_pack::{
 };
 mod brush_settings;
 mod brush_previews;
-pub use brush_previews::bundled_brush_preview;
+pub use brush_previews::{BrushPreview, PreviewSample, PREVIEW_CANVAS, PREVIEW_PRESSURE_MIN, PREVIEW_PRESSURE_SCALE, PREVIEW_SIZE, PREVIEW_TILT_ANGLE, PROCREATE_PREVIEW_CANVAS, bundled_brush_preview};
 pub use brush_settings::{
     tool_action_label, BrushCurveKey, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,

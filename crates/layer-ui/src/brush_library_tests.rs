@@ -1309,7 +1309,34 @@ fn abr_export_sheet_surfaces_loss_notes_and_emits_request() {
 }
 
 #[test]
-fn swatch_preview_fits_scattered_imported_brush_inside_preview_lane() {
+fn own_brush_preview_settings_survive_loading_and_set_its_preview() {
+    let id = tools::OWN_BRUSH_FIRST;
+    let settings = std::collections::BTreeMap::from([(crate::PREVIEW_SIZE.to_string(), 42.0), (crate::PREVIEW_PRESSURE_MIN.to_string(), 0.25), (crate::PREVIEW_TILT_ANGLE.to_string(), 0.5)]);
+    let mut memory = tools::ToolMemory::default();
+    memory.brushes.insert(id, crate::OwnBrush {
+        base: DefaultBrushPreset::Paintbrush as u32,
+        name: "Mine".into(),
+        settings: settings.clone(),
+        colors: std::collections::BTreeMap::new(),
+        curves: std::collections::BTreeMap::new(),
+        tip: None,
+        second_tip: None,
+        texture: None,
+        brush_type: None,
+        original: None,
+        uid: None,
+        meta: None,
+        generation: 0,
+    });
+    memory.drop_unreadable();
+    assert_eq!(memory.brushes.get(&id).map(|own| &own.settings), Some(&settings));
+    assert_eq!(memory.preview_of(id), Ok(crate::BrushPreview { size: 42.0, pressure_min: 0.25, pressure_scale: 1.0, tilt_angle: Some(0.5) }));
+    let built_in = memory.preview_of(DefaultBrushPreset::Paintbrush as u32).unwrap();
+    assert_eq!(built_in, crate::BrushPreview::for_diameter(tools::defaults(DefaultBrushPreset::Paintbrush).diameter));
+}
+
+#[test]
+fn imported_brush_swatch_draws_its_saved_preview_on_the_preview_canvas() {
     use crate::brush_pack::{BrushArchiveKind, BrushArchiveManifest, ImportPackFilePlan, PackBrush, PortableBrushRef};
     use layer_core::authored::PortableId;
 
@@ -1321,10 +1348,9 @@ fn swatch_preview_fits_scattered_imported_brush_inside_preview_lane() {
         ("hardness".into(), 1.0),
         ("spacing".into(), 0.01),
         ("roundness".into(), 1.0),
-        ("scatter_across".into(), 5.0),
-        ("scatter_along".into(), 5.0),
-        ("count".into(), 1.0),
         ("flow@pressure".into(), 1.0),
+        (crate::PREVIEW_SIZE.into(), 120.0),
+        (crate::PREVIEW_PRESSURE_MIN.into(), 0.5),
         ("overlap".into(), layer_core::BrushAccumulation::Flow as u8 as f32),
     ]);
     let pack = BrushArchiveManifest {
@@ -1356,15 +1382,13 @@ fn swatch_preview_fits_scattered_imported_brush_inside_preview_lane() {
     assert!(s.brush_swatch(swatch_id, None).unwrap().is_none());
     let (_, req) = s.renderer_mut().requests.last().cloned().expect("swatch request");
     assert_eq!(req.size, crate::SWATCH_FRAME);
+    assert_eq!(req.bounds, layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 1600.0, y: 320.0 } });
     assert!(!req.dabs.is_empty() && req.dabs.len() <= layer_render::MAX_BRUSH_PAD_DABS);
-    let swept = req.dabs.iter().fold(layer_core::Rect::EMPTY, |r, d| r.union(d.bounds()));
-    assert!(swept.min.x >= 0.0 && swept.max.x <= crate::SWATCH_FRAME[0] as f32, "horizontal overflow: {swept:?}");
-    assert!(swept.min.y >= 0.0 && swept.max.y <= 76.0, "vertical overflow: {swept:?}");
-    assert!(swept.max.x >= 340.0, "stroke truncated early: {swept:?}");
-    let caption_zone_max_y = req.dabs.iter()
-        .filter(|d| (240.0..=340.0).contains(&d.center.x))
-        .fold(0.0_f32, |m, d| m.max(d.bounds().max.y));
-    assert!(caption_zone_max_y <= 56.0, "caption zone obscured: max_y={caption_zone_max_y}");
+    let widest = req.dabs.iter().fold(0.0f32, |widest, dab| widest.max(dab.radii[0] * 2.0));
+    assert!((widest - 120.0).abs() < 0.5, "the brush draws at its preview size: {widest}");
+    let flows: Vec<f32> = req.dabs.iter().map(|dab| dab.flow).collect();
+    let (least, most) = flows.iter().fold((f32::MAX, 0.0f32), |(least, most), &flow| (least.min(flow), most.max(flow)));
+    assert!(least > 0.55 && most > 0.95, "pressure swells from the preview's least pressure: {least}..{most}");
 }
 
 #[test]

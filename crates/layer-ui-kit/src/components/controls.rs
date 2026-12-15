@@ -521,6 +521,15 @@ impl BrushSwatchTexture {
     }
 }
 
+fn library_row_pad_y(theme: &CapyTheme) -> f32 {
+    (theme.metrics.drawer.padding * 0.5).round().clamp(4.0, 8.0)
+}
+
+pub fn brush_library_row_height(theme: &CapyTheme, width: f32) -> f32 {
+    let [frame_w, frame_h] = layer_ui::SWATCH_FRAME.map(|v| v as f32);
+    ((width - theme.metrics.drawer.padding * 2.0).max(16.0) * frame_h / frame_w + library_row_pad_y(theme) * 2.0).round()
+}
+
 pub struct BrushLibraryRowSpec<'a> {
     pub subtitle: &'a str,
     pub own: bool,
@@ -591,23 +600,19 @@ pub fn paint_brush_preview_row<T, O>(
         let fg = c.text.with_alpha(content_alpha);
 
         if let Some(lib) = lib {
-            let pad_x = m.drawer.padding;
-            let pad_y = (m.drawer.padding * 0.5).round().clamp(4.0, 8.0);
-            let band_gap = if row_rect.height >= 72.0 { 4.0 } else { 2.0 };
+            let (pad_x, pad_y) = (m.drawer.padding, library_row_pad_y(theme));
             let name_style = m.typography.body;
             let chevron_h = if lib.chevron.is_some() { m.icon.md.max(name_style.line_height) } else { name_style.line_height };
-            let label_band_h = name_style.line_height.max(chevron_h).min(row_rect.height * 0.42);
-            let label_band_y = row_rect.max_y() - pad_y - label_band_h;
-            let preview_top = row_rect.y + pad_y;
-            let preview_h = (label_band_y - band_gap - preview_top).max(8.0);
             let preview_w = (row_rect.width - pad_x * 2.0).max(16.0);
-            let preview_rect = Rect::new(row_rect.x + pad_x, preview_top, preview_w, preview_h);
+            let preview_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
             if let Some(swatch) = spec.swatch {
                 swatch.paint(ctx, theme, preview_rect, content_alpha);
             }
+            let label_band_h = name_style.line_height.max(chevron_h).min(preview_rect.height * 0.42);
+            let label_band_y = preview_rect.max_y() - label_band_h;
 
-            let mut cursor_x = row_rect.x + pad_x;
-            let mut trail_max_x = row_rect.max_x() - pad_x;
+            let lead_x = preview_rect.x;
+            let mut trail_max_x = preview_rect.max_x();
             let mut chevron_rect = None;
             if let Some(chev_state) = lib.chevron {
                 let cw = (m.icon.md + 8.0).min(preview_w * 0.25);
@@ -618,7 +623,7 @@ pub fn paint_brush_preview_row<T, O>(
             }
 
             if !lib.subtitle.is_empty() {
-                let sub_max_w = ((trail_max_x - cursor_x) * 0.36).max(0.0);
+                let sub_max_w = ((trail_max_x - lead_x) * 0.36).max(0.0);
                 if sub_max_w >= 16.0 {
                     let sub_w = ctx.measure_text(lib.subtitle, m.typography.caption, None).width.ceil().min(sub_max_w);
                     let sub_lh = m.typography.caption.line_height.min(label_band_h);
@@ -629,6 +634,10 @@ pub fn paint_brush_preview_row<T, O>(
             }
 
             let icon_sz = m.icon.xs.min(label_band_h);
+            let lead_w = [(spec.changed, BRUSH_SETTING_DOT_SIZE), (lib.own, icon_sz), (lib.pinned, icon_sz)]
+                .iter().filter(|(shown, _)| *shown).map(|(_, w)| w + m.spacing.xs).sum::<f32>();
+            let label_w = ctx.measure_text(spec.label, name_style, None).width.ceil().min((trail_max_x - lead_x - lead_w).max(8.0));
+            let mut cursor_x = trail_max_x - label_w - lead_w;
             let dot_rect = spec.changed.then(|| {
                 let r = paint_changed_dot(ctx, theme, [cursor_x, label_band_y + (label_band_h - BRUSH_SETTING_DOT_SIZE) * 0.5]);
                 cursor_x += BRUSH_SETTING_DOT_SIZE + m.spacing.xs;
@@ -645,7 +654,6 @@ pub fn paint_brush_preview_row<T, O>(
                 cursor_x += icon_sz + m.spacing.xs;
             }
             let lh = name_style.line_height.min(label_band_h);
-            let label_w = (trail_max_x - cursor_x).max(8.0);
             let label_rect = Rect::new(cursor_x, label_band_y + (label_band_h - lh) * 0.5, label_w, lh);
             paint_text_styled(ctx, label_rect, spec.label, name_style, fg, TextAlign::Start, Some(1));
 
@@ -2044,11 +2052,11 @@ mod tests {
     }
 
     #[test]
-    fn brush_library_row_drops_grip_and_tool_glyph_places_name_under_full_width_stroke_and_shows_chevron_only_when_active() {
+    fn brush_library_row_drops_grip_and_tool_glyph_sets_name_over_the_stroke_corner_and_shows_chevron_only_when_active() {
         for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             for scale in [None, Some(layer_ui::DrawerScale::ONE), Some(layer_ui::DrawerScale::from_tile_height(48.0)), Some(layer_ui::DrawerScale::from_tile_height(54.0)), Some(layer_ui::DrawerScale::from_tile_height(72.0))] {
                 let theme = base.for_drawer(scale);
-                let row_h = theme.metrics.drawer.brush_row_height;
+                let row_h = brush_library_row_height(&theme, 340.0);
                 let paint = |active: bool, own: bool, pinned: bool, subtitle: &str| {
                     capture([380.0, row_h + 16.0], |ctx| {
                         paint_brush_preview_row(
@@ -2085,8 +2093,13 @@ mod tests {
                 let expected_w = 340.0 - 2.0 * theme.metrics.drawer.padding;
                 assert!((active_layout.preview_rect.width - expected_w).abs() < 0.01);
                 assert!((idle_layout.preview_rect.width - expected_w).abs() < 0.01);
-                assert!(active_layout.preview_rect.max_y() <= active_layout.label_rect.y);
-                assert!(idle_layout.preview_rect.max_y() <= idle_layout.label_rect.y);
+                let preview = idle_layout.preview_rect;
+                assert!((preview.width / preview.height - 5.0).abs() < 0.1, "the stroke keeps its shape: {preview:?}");
+                for layout in [active_layout, idle_layout] {
+                    assert!(layout.label_rect.y >= preview.y + preview.height * 0.5 && layout.label_rect.max_y() <= preview.max_y(), "{layout:?}");
+                }
+                assert!((idle_layout.label_rect.max_x() - preview.max_x()).abs() < 0.5, "the name ends at the stroke's right edge");
+                assert!(active_layout.chevron_rect.is_some_and(|chevron| (chevron.max_x() - preview.max_x()).abs() < 0.5));
                 assert!(active_layout.chevron_rect.is_some());
                 assert!(idle_layout.chevron_rect.is_none());
 

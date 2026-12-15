@@ -1824,6 +1824,10 @@ impl ToolMemory {
         }
         Ok(brush)
     }
+    pub(crate) fn preview_of(&self, id: u32) -> Result<crate::BrushPreview, String> {
+        let fallback = crate::BrushPreview::for_diameter(self.defaults(id)?.diameter);
+        Ok(self.brushes.get(&id).map_or(fallback, |own| crate::BrushPreview::read(&own.settings, fallback)))
+    }
     pub(crate) fn path_blocker(&self, id: u32) -> Option<&str> {
         let defaults = self.defaults(id).ok()?;
         if !defaults.draws_vector_lines() { return None; }

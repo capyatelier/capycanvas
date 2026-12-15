@@ -613,11 +613,7 @@ impl<I, K> FloatingPanel<'_, I, K> {
     const TOGGLE_FOLD_BODY_MIN: f32 = 120.0;
 
     pub fn pad_strip_height(theme: &CapyTheme) -> f32 {
-        if theme.metrics.drawer.tile_scale.is_some() {
-            theme.metrics.drawer.brush_row_height
-        } else {
-            layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT
-        }
+        theme.metrics.drawer.tile_scale.map_or(layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT, layer_ui::DrawerScale::brush_preview_height)
     }
 
     pub fn pad_fits_in(theme: &CapyTheme, bounds: Rect) -> bool {

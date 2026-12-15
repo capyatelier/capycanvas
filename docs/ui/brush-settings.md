@@ -28,9 +28,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   drawers scale with their opener tile (`DrawerScale`: `k = tile height / 36`),
   matching the opener's corner radius (`tile / 2`) with inner row corners at
   `drawer radius - padding`, header height `tile + 12` (header button hit area
-  at least 44 px), sidebar rows at tile height, brush preview rows at `1.5 ×`
-  tile with full-width strokes above non-overlapping names, and unchanged text
-  sizes. One header spans the panel: on the Brushes page, the Brush drawer and
+  at least 44 px), sidebar rows at tile height, brush rows as tall as their
+  full-width stroke preview at its 5:1 shape (`brush_library_row_height`) with
+  the name in the stroke's bottom-right corner, and unchanged text sizes. One header spans the panel: on the Brushes page, the Brush drawer and
   floating window are titled "Brushes" (the Sculpt drawer keeps "Sculpt") with a
   header search magnifier and `+` (New Brush, New Set, Import Brushes…, Back Up
   Brushes…), plus `×` only when floating or on phones (tile drawers close from
@@ -180,7 +180,11 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   applied, so a new copy shows no changes. Update Default moves the brush's
   changes into that baseline; Undo restores both. Tool Set lists own brushes after the
   built-in brushes of their base's set, with a preview drawn from the brush
-  (`brush_swatch`). Toolbar tiles, tool slots and bubbles hold built-in
+  (`brush_swatch`). Every brush preview, built-in or own, draws one sample
+  stroke (`BrushPreview`): Procreate's wave and pressure swell across a
+  1600 × 320 canvas at the brush's preview size, which own brushes save as
+  `preview_*` settings and built-in brushes take from their default size,
+  kept within 16–100 px. Toolbar tiles, tool slots and bubbles hold built-in
   brushes only; a tool slot shows an own brush as its base. Deleting returns
   the remembered tools and sets to the base brush, and the notice's Undo puts
   the brush back.

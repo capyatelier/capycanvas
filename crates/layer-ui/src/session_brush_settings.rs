@@ -1271,7 +1271,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut brush = self.tools.brush_in(id, space)?;
         let tool = self.tools.tool_of(id).ok_or("Unknown brush")?;
         self.prepare_brush_tips(&mut brush, false)?;
-        let key = self.preview_key_with(crate::toolbar_preview::StampPurpose::Swatch(id), brush, None);
+        let preview = crate::toolbar_preview::StampGeometry::Swatch(self.tools.preview_of(id)?);
+        let key = self.preview_key_with(crate::toolbar_preview::StampPurpose::Swatch(id), brush, Some(preview));
         self.stamp_for(self.state.toolbar_context(), key, known_request, tool)
     }
 

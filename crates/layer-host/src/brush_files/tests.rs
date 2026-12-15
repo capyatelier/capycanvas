@@ -1148,6 +1148,26 @@ fn procreate_wet_mix_lays_paint_unless_the_brush_is_only_water() {
 }
 
 #[test]
+fn procreate_preview_size_pressure_and_tilt_become_the_brush_preview() {
+    let preview = |fields: Vec<(&'static str, f64)>| {
+        let brush = procreate_brush(fields);
+        (layer_ui::BrushPreview::read(&brush.settings, layer_ui::BrushPreview::at_size(1.0)), brush.settings.get("size@tilt").copied())
+    };
+    let (unit, canvas) = (256.0 * 0.8157, 320.0 / 324.0);
+    let round = |v: f32| (v * 100.0).round() / 100.0;
+    let (oil, _) = preview(vec![("maxSize", 3.004), ("minSize", 0.0493), ("previewSize", 0.096), ("previewPressureMinimum", 0.324), ("previewPressureScale", 0.679), ("previewTiltEnabled", 1.0), ("previewTiltAngleOffset", 0.524)]);
+    let share = 0.096 / (3.004 / 2.0) + 0.02 * 9.5;
+    assert_eq!(round(oil.size), round((0.0493 * unit + (3.004 - 0.0493) * unit * share) * canvas));
+    assert_eq!((oil.pressure_min, oil.pressure_scale, oil.tilt_angle), (0.324, 0.679, Some(0.524)));
+    let (pencil, _) = preview(vec![("maxSize", 0.041), ("minSize", 0.011), ("previewSize", 1.0)]);
+    assert_eq!(round(pencil.size), round(0.041 * unit * canvas), "a small brush previews at its largest size");
+    let (plain, _) = preview(vec![]);
+    assert_eq!((round(plain.size), plain.pressure_min, plain.pressure_scale, plain.tilt_angle), (round(unit * 0.49 * canvas), 0.0, 1.0, None));
+    let (leaning, tilt) = preview(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("previewSize", 0.5)]);
+    assert_eq!(round(leaning.size * (1.0 - tilt.unwrap())), round(0.25 * unit * 0.69 * canvas), "an upright pen previews at Procreate's size");
+}
+
+#[test]
 fn procreate_size_sits_within_its_saved_range() {
     let shape = layer_core::tip_masks::encode_tip_png(16, 16, &[200; 256]).unwrap();
     let size = |fields: Vec<(&'static str, f64)>, image: bool| {
