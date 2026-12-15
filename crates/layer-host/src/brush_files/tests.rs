@@ -2572,15 +2572,17 @@ fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_
         ("textureBrightness", PVal::Real(0.0)),
         ("textureContrast", PVal::Real(0.0)),
     ]);
-    let gap = (fading.settings["size"] * fading.settings.get("spacing").copied().unwrap_or(1.0).max(0.005)).max(0.25);
-    let opacity_after = |length: f32| {
-        let progress = length / gap / fading.settings["fade_steps"];
+    let opacity_after = |brush: &PackBrush, length: f32| {
+        let gap = (brush.settings["size"] * brush.settings.get("spacing").copied().unwrap_or(1.0).max(0.005)).max(0.25);
+        let progress = length / gap / brush.settings["fade_steps"];
         assert!(progress <= 1.0, "{length} px lies past the fade");
-        fade_multiplier(&fading, layer_core::BrushTarget::Opacity, progress)
+        fade_multiplier(brush, layer_core::BrushTarget::Opacity, progress)
     };
-    assert!((opacity_after(0.0) - 1.0).abs() < 1e-4);
-    for (length, procreate) in [(2_200.0, 0.594), (17_600.0, 0.189), (33_000.0, 0.0)] {
-        assert!((opacity_after(length) - procreate).abs() < 0.02, "{length} px: {} against {procreate}", opacity_after(length));
+    assert!((opacity_after(&fading, 0.0) - 1.0).abs() < 1e-4);
+    let faint = procreate(vec![("dynamicsFalloff", PVal::Real(0.043)), ("plotSpacing", PVal::Real(0.005))]);
+    for (brush, length, procreate) in [(&fading, 2_200.0, 0.594), (&fading, 17_600.0, 0.189), (&fading, 33_000.0, 0.0), (&faint, 4_000.0, 0.788)] {
+        let opacity = opacity_after(brush, length);
+        assert!((opacity - procreate).abs() < 0.02, "{length} px: {opacity} against {procreate}");
     }
     assert_eq!(fading.settings.get("smoothing_strength"), Some(&0.0));
     assert_eq!(fading.settings.get("grain_brightness"), Some(&0.0));

@@ -307,7 +307,7 @@ const PROCREATE_FALL_OFF_LENGTH: f64 = 33.0;
 
 fn procreate_fall_off(falloff: f64, gap: f64) -> (f32, Vec<[f32; 2]>) {
     let faded_length = PROCREATE_FALL_OFF_LENGTH / falloff.powi(3);
-    let steps = (faded_length / gap).ceil().clamp(1.0, 100_000.0);
+    let steps = (faded_length / gap).ceil().clamp(1.0, 10_000.0);
     let reach = (falloff * (steps * gap / PROCREATE_FALL_OFF_LENGTH).cbrt()).min(1.0);
     let points = (0..32).map(|i| {
         let along = f64::from(i) / 31.0;
