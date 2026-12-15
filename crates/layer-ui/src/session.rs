@@ -180,7 +180,7 @@ pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCaptur
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
 pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarSide, CanvasBarView, place_canvas_bar};
 pub use art_layers::{
-    GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow,
+    GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
 };
 #[path = "application_menu.rs"]
 mod application_menu;

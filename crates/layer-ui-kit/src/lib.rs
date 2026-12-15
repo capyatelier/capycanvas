@@ -662,4 +662,43 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn drawer_scale_one_keeps_default_tokens_and_layers_metrics() {
+        for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let scaled = base.for_drawer(Some(layer_ui::DrawerScale::ONE));
+            assert_eq!(scaled.metrics.spacing, base.metrics.spacing);
+            assert_eq!(scaled.metrics.radius, base.metrics.radius);
+            assert_eq!(scaled.metrics.icon, base.metrics.icon);
+            assert_eq!(scaled.metrics.control_height, base.metrics.control_height);
+            assert_eq!(scaled.metrics.layer_row_height, base.metrics.layer_row_height);
+            assert_eq!(scaled.metrics.drawer.layer_thumb_size, base.metrics.drawer.layer_thumb_size);
+            assert_eq!(scaled.metrics.drawer.layer_edge_inset, base.metrics.drawer.layer_edge_inset);
+            assert_eq!(scaled.metrics.drawer.layer_depth_step, base.metrics.drawer.layer_depth_step);
+            assert_eq!(scaled.metrics.drawer.layer_depth_max, base.metrics.drawer.layer_depth_max);
+            assert_eq!(scaled.metrics.drawer.layer_mask_link_width, base.metrics.drawer.layer_mask_link_width);
+            assert_eq!(scaled.metrics.drawer.layer_type_badge_size, base.metrics.drawer.layer_type_badge_size);
+            assert_eq!(scaled.metrics.drawer.layer_type_badge_icon, base.metrics.drawer.layer_type_badge_icon);
+            assert_eq!(scaled.metrics.drawer.layer_import_note_badge_size, base.metrics.drawer.layer_import_note_badge_size);
+            assert_eq!(scaled.metrics.drawer.layer_disclosure_footer_height, base.metrics.drawer.layer_disclosure_footer_height);
+            assert_eq!(
+                scaled.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Glass, Interaction::NONE).metrics,
+                base.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Glass, Interaction::NONE).metrics,
+            );
+            assert_eq!(
+                scaled.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Glass, Interaction::NONE).radius,
+                base.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Glass, Interaction::NONE).radius,
+            );
+            assert_eq!(
+                scaled.text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Text, SurfaceTone::Glass, Interaction::FOCUSED).radius,
+                base.text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Text, SurfaceTone::Glass, Interaction::FOCUSED).radius,
+            );
+            assert_eq!(
+                base.for_drawer(Some(layer_ui::DrawerScale::from_factor(2.0)))
+                    .text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Text, SurfaceTone::Glass, Interaction::FOCUSED)
+                    .radius,
+                26.0,
+            );
+        }
+    }
 }

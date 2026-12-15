@@ -163,24 +163,50 @@ pub struct LayerPanelLayout {
 }
 
 impl LayerPanelLayout {
+    pub fn header_height(m: &CapyMetrics) -> f32 {
+        2.0 * m.control_height + m.spacing.xs
+    }
+    pub fn footer_height(m: &CapyMetrics) -> f32 {
+        m.control_height
+    }
     pub fn measure(count: usize, compact: bool, m: &CapyMetrics) -> (f32, PanelScrollMeasurement) {
-        let fixed_height = if compact { layer_ui::PANEL_CONTENT_INSET * 2.0 } else { layers::HEADER_HEIGHT + layers::FOOTER_HEIGHT + layers::MEASURE_EXTRA_HEIGHT };
+        let fixed_height = if compact {
+            m.spacing.panel_inset * 2.0
+        } else {
+            Self::header_height(m) + Self::footer_height(m) + m.spacing.sm * 4.0
+        };
         let unit_height = m.layer_row_height;
         (fixed_height + count as f32 * unit_height, PanelScrollMeasurement { fixed_height, unit_height })
     }
     pub fn new(body: Rect, compact: bool, m: &CapyMetrics) -> Self {
         let pad = m.spacing.sm;
-        let across = Span::inset(layer_ui::LAYER_EDGE_INSET, 0.);
-        let header = (!compact).then(|| place(body, across, Span::start(pad, layers::HEADER_HEIGHT)));
-        let footer = (!compact && body.height >= layers::HEADER_HEIGHT + layers::FOOTER_HEIGHT + layers::FOOTER_SHOW_MIN_LIST_HEIGHT)
-            .then(|| place(body, Span::FILL, Span::End { inset: pad, size: layers::FOOTER_HEIGHT }));
-        let before = header.map_or(layer_ui::PANEL_CONTENT_INSET, |r| r.max_y() - body.y + m.spacing.sm);
-        let bottom_pad = if compact { layer_ui::PANEL_CONTENT_INSET } else { pad };
+        let across = Span::inset(m.drawer.layer_edge_inset, 0.);
+        let header_h = Self::header_height(m);
+        let footer_h = Self::footer_height(m);
+        let min_list = layers::FOOTER_SHOW_MIN_LIST_HEIGHT.max(m.layer_row_height);
+        let header = (!compact).then(|| place(body, across, Span::start(pad, header_h)));
+        let footer = (!compact && body.height >= header_h + footer_h + min_list)
+            .then(|| place(body, Span::FILL, Span::End { inset: pad, size: footer_h }));
+        let before = header.map_or(m.spacing.panel_inset, |r| r.max_y() - body.y + m.spacing.sm);
+        let bottom_pad = if compact { m.spacing.panel_inset } else { pad };
         let after = bottom_pad + footer.map_or(0.0, |r| r.height + pad);
         Self { header, list: place(body, Span::FILL, Span::Fill { before, after, min: layers::LIST_MIN_HEIGHT }), footer }
     }
-    pub fn bubble_card(size: [f32; 2], full: bool, m: &CapyMetrics) -> Self {
-        let content = super::layer_row::BubbleCardLayout::compute(Rect::new(0.0, 0.0, size[0], size[1]), full, false, false, m).content;
+    pub fn bubble_card(
+        size: [f32; 2],
+        full: bool,
+        properties: bool,
+        disclosure: &layer_ui::PropertyDisclosure,
+        m: &CapyMetrics,
+    ) -> Self {
+        let content = super::layer_row::BubbleCardLayout::for_disclosure(
+            Rect::new(0.0, 0.0, size[0], size[1]),
+            full,
+            properties,
+            disclosure,
+            m,
+        )
+        .content;
         Self::new(content, !full, m)
     }
 }

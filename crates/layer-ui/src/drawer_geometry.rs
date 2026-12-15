@@ -54,9 +54,10 @@ pub(crate) fn layer_sizes(measure:Option<&DrawerMeasure>,measurement:PanelScroll
         .all(|value|value.is_finite()&&value>=0.) {
         return Err("Invalid layer drawer measurements".into());
     }
-    let heights=LayerDrawerSizing::presented_pages(measurement,rows,viewport_height,properties_height,measure.and_then(DrawerMeasure::phone_layout));
-    let placements=heights.map(|height|measure.and_then(|measure|measure.placement(&[height])));
-    Ok(json!({"measurement":measurement,"properties_height":properties_height,"heights":heights,"placements":placements,"footer_height":LayerDrawerSizing::FOOTER_HEIGHT}))
+    let footer_height = measure.and_then(|m| m.placement.scale()).map_or(LayerDrawerSizing::FOOTER_HEIGHT, DrawerScale::layer_disclosure_footer_height);
+    let heights = LayerDrawerSizing::presented_pages_with_footer(measurement, rows, viewport_height, properties_height, measure.and_then(DrawerMeasure::phone_layout), footer_height);
+    let placements = heights.map(|height| measure.and_then(|measure| measure.placement(&[height])));
+    Ok(json!({"measurement":measurement,"properties_height":properties_height,"heights":heights,"placements":placements,"footer_height":footer_height}))
 }
 
 impl LayoutResolveInput<'_> {

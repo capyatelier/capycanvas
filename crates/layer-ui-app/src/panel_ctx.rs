@@ -122,16 +122,13 @@ pub(crate) fn paint_mounted_panel<'a>(
             document_stand_in_texture: f.document_stand_in_texture,
         };
         let card = pctx.layer_card().map(|card| {
-            let disclosure = &snapshot.document.layer_properties.disclosure;
-            let has_summary = card.full && !card.properties && !disclosure.summary.is_empty();
-            let summary_lines = if has_summary && disclosure.import_note_warning {
-                let m = &theme.metrics;
-                let avail = (body.width - m.spacing.panel_inset * 2.0 - m.icon.md - m.icon.sm - m.spacing.sm * 2.0).max(1.0);
-                layer_ui_kit::components::charts::wrapped_caption_lines(&disclosure.summary, avail, m.typography.caption, 2)
-            } else {
-                usize::from(has_summary)
-            };
-            let layout = BubbleCardLayout::compute_with_summary_lines(body, card.full, card.properties, summary_lines, &theme.metrics);
+            let layout = BubbleCardLayout::for_disclosure(
+                body,
+                card.full,
+                card.properties,
+                &snapshot.document.layer_properties.disclosure,
+                &theme.metrics,
+            );
             (card, layout)
         });
         let content = card.as_ref().map_or(body, |(_, layout)| layout.content);

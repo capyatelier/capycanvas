@@ -1647,7 +1647,8 @@ where
                     right -= slot_gap;
                 }
             }
-            let free = (right - left - m.spacing.md).max(0.0);
+            let title_gap = if scaled_header { m.drawer.padding } else { m.spacing.md };
+            let free = (right - left - title_gap).max(0.0);
             if let Some((field, node, hit, placeholder)) = header_search {
                 let field_h = m.control_height.max(32.0).min(rect.height);
                 let field_rect = Rect::new(left, rect.y + (rect.height - field_h) * 0.5, free, field_h);

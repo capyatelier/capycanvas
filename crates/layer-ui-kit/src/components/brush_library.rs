@@ -175,7 +175,7 @@ pub fn paint_library_set_row<T, O>(
     Button::new(CapyButton::ListRow, rect).state(state).paint(out, theme);
     if accent_ring {
         let width = if drop_target { m.border.emphasis } else { m.border.selected };
-        out.declare(rect).radius(m.radius.control).border(ctk::Border::new(c.accent, width)).finish();
+        out.declare(rect).radius(m.drawer.row_radius).border(ctk::Border::new(c.accent, width)).finish();
     }
     let fg = if lifted { c.secondary_text.with_alpha(0.6) } else { c.text };
     let icon_r = place(rect, ctk::layout::Span::start(pad, m.icon.md), ctk::layout::Span::Center { size: m.icon.md });

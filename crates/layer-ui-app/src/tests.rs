@@ -19840,16 +19840,9 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
     for (style, expected_tile) in [(TileStyle::Small, 36.0f32), (TileStyle::Medium, 54.0), (TileStyle::Large, 72.0)] {
         let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
         let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
-        let panel_id = layout.panels.iter()
-            .find(|p| layout.active_panel(p.id) == Some(p.id) && matches!(p.content, layer_ui::PanelContent::Toolbar { .. }))
-            .expect("Sketch visible toolbar").id;
-        let first_tile = layout.panel(panel_id).unwrap().tiles().first().map(|t| t.id);
-        layout.insert_tools(panel_id, first_tile, &[layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush }]).unwrap();
-        let bar_panel = layout.panels.iter_mut().find(|p| p.id == panel_id).unwrap();
-        bar_panel.tile_style = style;
-        let tile_id = bar_panel.tiles().iter()
-            .find(|t| t.control == layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush })
-            .unwrap().id;
+        let panel_id = layout.add_toolbar(None, "Brush", &[layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush }]).unwrap();
+        layout.set_tile_style(panel_id, style, viewport).unwrap();
+        let tile_id = layout.panel(panel_id).unwrap().tiles()[0].id;
         session.dispatch(UiAction::RestoreWorkspace {
             workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
         }).unwrap();
@@ -20020,16 +20013,10 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
     let narrow_vp = [580.0, 900.0];
     let mut narrow_session = test_session_with_preset(Platform::Gtk, [narrow_vp[0] as u32, narrow_vp[1] as u32], WorkspacePreset::Painter);
     let mut narrow_layout = WorkspacePreset::Painter.layout(Platform::Gtk);
-    let narrow_bar = narrow_layout.panels.iter()
-        .find(|p| narrow_layout.active_panel(p.id) == Some(p.id) && matches!(p.content, layer_ui::PanelContent::Toolbar { .. }))
-        .expect("narrow visible toolbar").id;
-    let narrow_first = narrow_layout.panel(narrow_bar).unwrap().tiles().first().map(|t| t.id);
-    narrow_layout.insert_tools(narrow_bar, narrow_first, &[layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush }]).unwrap();
-    let narrow_panel = narrow_layout.panels.iter_mut().find(|p| p.id == narrow_bar).unwrap();
-    narrow_panel.tile_style = TileStyle::Large;
-    let narrow_tile = narrow_panel.tiles().iter()
-        .find(|t| t.control == layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush })
-        .unwrap().id;
+    let narrow_bar = narrow_layout.add_toolbar(None, "Brush", &[layer_ui::ToolbarControl::Command { command: CommandId::DrawingBrush }]).unwrap();
+    narrow_layout.move_panel(narrow_vp, narrow_bar, layer_ui::DockTarget::Edge { edge: layer_ui::Edge::Left, outer: false }).unwrap();
+    narrow_layout.set_tile_style(narrow_bar, TileStyle::Large, narrow_vp).unwrap();
+    let narrow_tile = narrow_layout.panel(narrow_bar).unwrap().tiles()[0].id;
     narrow_session.dispatch(UiAction::RestoreWorkspace {
         workspace: Box::new(WorkspaceState { layout: narrow_layout, ..WorkspaceState::default() }),
     }).unwrap();
@@ -20163,4 +20150,711 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
     assert_eq!(snap.brush_settings.as_ref().unwrap().bounds.width, layer_ui::BRUSH_SETTINGS_WIDTH);
     assert_eq!(floating_set_r.height, layer_ui_kit::metrics::brush_library::SET_ROW_HEIGHT);
     assert_eq!(floating_brush_r.height, layer_ui_kit::metrics::brush_library::BRUSH_ROW_COMPACT);
+}
+
+#[test]
+fn layers_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
+    use ctk_scene::DrawCmd;
+    use layer_ui::{DrawerScale, HeaderSize, Panel, TileStyle, ToolbarControl, WorkspacePreset, WorkspaceState};
+    let viewport = [1600.0, 900.0];
+    let body_font = layer_ui_kit::CAPY_METRICS.typography.body.size;
+    let author_bounds = |host: &WorkspaceHost, author: &str| -> ctk_scene::Rect {
+        let tree = host.build_accessibility_tree();
+        let b = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(author))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("expected a11y node with author_id {author:?}"));
+        ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    };
+
+    let mut baseline_label_width = None;
+    for (header_size, expected_tile, dark) in [
+        (HeaderSize::Small, 36.0f32, true),
+        (HeaderSize::Medium, 48.0, false),
+        (HeaderSize::Medium, 48.0, true),
+        (HeaderSize::Large, 60.0, true),
+    ] {
+        let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        layout.header.size = header_size;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), 0);
+
+        let tool = host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Panel { panel: Panel::Layers })).unwrap();
+        let pt = [tool.x + tool.width * 0.5, tool.y + tool.height * 0.5];
+        for a in host.pointer_click(pt, viewport, 100_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(dark), 800_000_000);
+
+        let scale = DrawerScale::from_tile_height(expected_tile);
+        let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert_eq!(drawer_rect.width, scale.layers_drawer_width(), "header {header_size:?} Layers drawer width");
+
+        let layer = &snap.document.layers[0];
+        let row_r = author_bounds(&host, &format!("layer-row-{}", layer.id));
+        let thumb_r = author_bounds(&host, &format!("layer-{}-content", layer.id));
+        let name_r = author_bounds(&host, &format!("layer-{}-name", layer.id));
+        let blend_r = author_bounds(&host, "layer-blend");
+        let disclosure_r = author_bounds(&host, "layer-properties-disclosure");
+        assert_eq!(row_r.height, scale.layer_row_height(), "header {header_size:?} row height");
+        assert_eq!(thumb_r.width, scale.layer_thumb_size(), "header {header_size:?} thumb width");
+        assert_eq!(thumb_r.height, scale.layer_thumb_size(), "header {header_size:?} thumb height");
+        assert_eq!(blend_r.height, scale.layer_action_button(), "header {header_size:?} blend height");
+        assert_eq!(disclosure_r.height, scale.layer_disclosure_footer_height() - 1.0, "header {header_size:?} disclosure height");
+        let expected_label_w = *baseline_label_width.get_or_insert(name_r.width);
+        assert!(
+            name_r.width >= expected_label_w - 0.01,
+            "header {header_size:?} label width ({}) must not shrink below baseline ({expected_label_w})",
+            name_r.width
+        );
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::TextRun(run) if run.text.as_ref() == layer.label.as_str() && (run.font_size - body_font).abs() < 0.01
+            )),
+            "header {header_size:?} layer title text size must stay unchanged"
+        );
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::Icon { icon, rect, .. }
+                if icon.as_str() == "layer-eye-symbolic" && (rect.width - scale.icon_size()).abs() < 0.01
+            )),
+            "header {header_size:?} layer row icon must scale to {}", scale.icon_size()
+        );
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    (wr.x - drawer_rect.x).abs() < 1.0
+                        && (wr.width - drawer_rect.width).abs() < 1.0
+                        && radii.0.iter().any(|&r| (r - scale.corner_radius()).abs() < 0.01)
+                }
+                _ => false,
+            }),
+            "header {header_size:?} painted drawer GlassPanel must use corner radius {}",
+            scale.corner_radius()
+        );
+
+        let disc_pt = [disclosure_r.x + disclosure_r.width * 0.5, disclosure_r.y + disclosure_r.height * 0.5];
+        for a in host.pointer_click(disc_pt, viewport, 850_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        assert_eq!(session.state().customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true));
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+        host.update_snapshot(snap.clone(), 900_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), 1_500_000_000);
+        let props_disc = author_bounds(&host, "layer-properties-disclosure");
+        assert_eq!(props_disc.height, scale.layer_disclosure_footer_height() - 1.0, "header {header_size:?} Properties disclosure height");
+    }
+
+    for (style, expected_tile) in [(TileStyle::Small, 36.0f32), (TileStyle::Medium, 54.0), (TileStyle::Large, 72.0)] {
+        let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let bar_id = layout.add_toolbar(None, "Layers", &[ToolbarControl::Panel { panel: Panel::Layers }]).unwrap();
+        layout.set_tile_style(bar_id, style, viewport).unwrap();
+        let tile_id = layout.panel(bar_id).unwrap().tiles()[0].id;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+        let tile_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+            _ => None,
+        }).expect("toolbar Layers tile rect");
+        let pt = [tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5];
+        for a in host.pointer_click(pt, viewport, 100_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+
+        let scale = DrawerScale::from_tile_height(expected_tile);
+        let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert_eq!(drawer_rect.width, scale.layers_drawer_width(), "toolbar {style:?} Layers drawer width");
+        let layer = &snap.document.layers[0];
+        let row_r = author_bounds(&host, &format!("layer-row-{}", layer.id));
+        let thumb_r = author_bounds(&host, &format!("layer-{}-content", layer.id));
+        let name_r = author_bounds(&host, &format!("layer-{}-name", layer.id));
+        let blend_r = author_bounds(&host, "layer-blend");
+        assert_eq!(row_r.height, scale.layer_row_height(), "toolbar {style:?} row height");
+        assert_eq!(thumb_r.width, scale.layer_thumb_size(), "toolbar {style:?} thumb size");
+        assert_eq!(blend_r.height, scale.layer_action_button(), "toolbar {style:?} blend height");
+        assert!(name_r.width >= baseline_label_width.unwrap() - 0.01, "toolbar {style:?} must not narrow label column");
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    (wr.x - drawer_rect.x).abs() < 1.0
+                        && (wr.width - drawer_rect.width).abs() < 1.0
+                        && radii.0.iter().any(|&r| (r - scale.corner_radius()).abs() < 0.01)
+                }
+                _ => false,
+            }),
+            "toolbar {style:?} painted drawer corner radius must equal {}",
+            scale.corner_radius()
+        );
+        let control_radius = (layer_ui::PANEL_CONTROL_METRICS.control_radius * scale.factor()).round();
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    (wr.x - blend_r.x).abs() < 1.0
+                        && (wr.y - blend_r.y).abs() < 1.0
+                        && (wr.height - blend_r.height).abs() < 1.0
+                        && (radii.0[0] - control_radius).abs() < 0.01
+                }
+                _ => false,
+            }),
+            "toolbar {style:?} painted blend button radius must equal {control_radius}"
+        );
+    }
+
+    let mut docked_session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Illustrator);
+    let docked_snap = apply_host_measurements(&mut docked_session, viewport, 1.0, 1);
+    let mut docked_host = WorkspaceHost::with_platform(Platform::Gtk);
+    docked_host.set_accessibility_active(true);
+    docked_host.update_snapshot(docked_snap.clone(), 0);
+    let _ = docked_host.build_scene(viewport, 1.0, Some(true), 0);
+    let docked_layer = &docked_snap.document.layers[0];
+    assert_eq!(author_bounds(&docked_host, &format!("layer-row-{}", docked_layer.id)).height, 40.0);
+    assert_eq!(author_bounds(&docked_host, &format!("layer-{}-content", docked_layer.id)).width, 30.0);
+    assert_eq!(author_bounds(&docked_host, "layer-blend").height, 26.0);
+
+    let phone_vp = [390.0, 844.0];
+    let mut phone_session = test_session_with_preset(Platform::Gtk, [phone_vp[0] as u32, phone_vp[1] as u32], WorkspacePreset::Painter);
+    phone_session.set_viewport(phone_vp, [phone_vp[0] as u32, phone_vp[1] as u32]).unwrap();
+    let phone_layout = phone_session.state().phone_presentation(phone_vp).expect("phone presentation");
+    let phone_tiles = phone_session.state().workspace.layout.phone.clone().expect("phone tiles");
+    let layers_idx = phone_tiles.iter().position(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers }).expect("phone Layers tile");
+    let mut phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 1);
+    let mut phone_host = WorkspaceHost::with_platform(Platform::Gtk);
+    phone_host.set_accessibility_active(true);
+    phone_host.update_snapshot(phone_snap.clone(), 0);
+    let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 0);
+    let phone_btn = phone_layout.tools[layers_idx];
+    let phone_pt = [phone_btn.x + phone_btn.width * 0.5, phone_btn.y + phone_btn.height * 0.5];
+    for a in phone_host.pointer_click(phone_pt, phone_vp, 50_000_000).into_ui_actions() { phone_session.dispatch(a).unwrap(); }
+    phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 2);
+    phone_host.update_snapshot(phone_snap.clone(), 100_000_000);
+    let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 800_000_000);
+    let phone_layer = &phone_snap.document.layers[0];
+    assert_eq!(author_bounds(&phone_host, &format!("layer-row-{}", phone_layer.id)).height, 40.0);
+    assert_eq!(author_bounds(&phone_host, &format!("layer-{}-content", phone_layer.id)).width, 30.0);
+    assert_eq!(author_bounds(&phone_host, "layer-blend").height, 26.0);
+}
+
+#[test]
+fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures() {
+    use ctk_scene::DrawCmd;
+    use layer_ui::{
+        CommandId, DockTarget, DrawerScale, Edge, EdgeAlignment, HeaderSize, LayerAction, Panel,
+        TileStyle, ToolbarControl, WorkspacePreset, WorkspaceState,
+    };
+    let author_bounds = |host: &WorkspaceHost, author: &str| -> ctk_scene::Rect {
+        let tree = host.build_accessibility_tree();
+        let b = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(author))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("expected a11y node with author_id {author:?}"));
+        ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    };
+
+    {
+        let viewport = [1600.0, 900.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1600, 900], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        layout.header.size = HeaderSize::Large;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        for _ in 0..9 {
+            session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+        }
+        let tenth_id = session.state().layers.last().unwrap().id;
+        session.dispatch(UiAction::Layer {
+            action: LayerAction::SelectRow { id: tenth_id, extend: false, toggle: false },
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let tool = host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Panel { panel: Panel::Layers })).unwrap();
+        let pt = [tool.x + tool.width * 0.5, tool.y + tool.height * 0.5];
+        for a in host.pointer_click(pt, viewport, 100_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+        let list_r = author_bounds(&host, "layer-list");
+        let tenth_r = author_bounds(&host, &format!("layer-row-{tenth_id}"));
+        assert!(
+            tenth_r.y >= list_r.y - 0.5 && tenth_r.max_y() <= list_r.max_y() + 0.5,
+            "tenth row {tenth_r:?} must be revealed inside visible list {list_r:?}"
+        );
+    }
+
+    {
+        let viewport = [500.0, 700.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [500, 700], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let tools = [
+            ToolbarControl::Panel { panel: Panel::Layers },
+            ToolbarControl::Command { command: CommandId::DrawingBrush },
+            ToolbarControl::Command { command: CommandId::Sculpt },
+            ToolbarControl::Command { command: CommandId::Eraser },
+            ToolbarControl::Command { command: CommandId::Select },
+            ToolbarControl::Command { command: CommandId::Fill },
+            ToolbarControl::Command { command: CommandId::Move },
+            ToolbarControl::Command { command: CommandId::Undo },
+            ToolbarControl::Command { command: CommandId::Redo },
+            ToolbarControl::Color,
+        ];
+        let bar_id = layout.add_toolbar(None, "Compact", &tools).unwrap();
+        layout.move_panel([1200.0, 900.0], bar_id, DockTarget::CompactEdge { edge: Edge::Top, alignment: EdgeAlignment::Center }).unwrap();
+        layout.set_tile_style(bar_id, TileStyle::Large, [1200.0, 900.0]).unwrap();
+        let bar_tiles = layout.panel(bar_id).unwrap().tiles().to_vec();
+        let layers_tile = bar_tiles[0].id;
+        let brush_tile = bar_tiles[1].id;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        session.set_viewport(viewport, [500, 700]).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+        let tile_rect = |host: &WorkspaceHost, tile: u32| {
+            host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+                Some((p, PanelPart::ToolbarTile { tile_id, .. })) if p == bar_id && tile_id == tile => Some(*r),
+                _ => None,
+            }).expect("compact toolbar tile")
+        };
+        let lr = tile_rect(&host, layers_tile);
+        assert_eq!(lr.height, 36.0);
+        for a in host.pointer_click([lr.x + lr.width * 0.5, lr.y + lr.height * 0.5], viewport, 100_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+        let layers_drawer_r = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert_eq!(layers_drawer_r.width, 280.0);
+        let layer_id = snap.document.layers[0].id;
+        assert_eq!(author_bounds(&host, &format!("layer-row-{layer_id}")).height, 40.0);
+        assert_eq!(author_bounds(&host, &format!("layer-{layer_id}-content")).width, 30.0);
+        assert!(built.scene.display_list.commands.iter().any(|c| match c {
+            DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                (wr.width - layers_drawer_r.width).abs() < 1.0 && radii.0.iter().any(|&r| (r - 18.0).abs() < 0.01)
+            }
+            _ => false,
+        }));
+
+        let br = tile_rect(&host, brush_tile);
+        assert_eq!(br.height, 36.0);
+        for a in host.pointer_click([br.x + br.width * 0.5, br.y + br.height * 0.5], viewport, 900_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+        host.update_snapshot(snap.clone(), 950_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(true), 1_600_000_000);
+        assert_eq!(snap.brush_settings.as_ref().unwrap().tile_scale, Some(1.0));
+        let brush_drawer_r = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert!(built.scene.display_list.commands.iter().any(|c| match c {
+            DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                (wr.width - brush_drawer_r.width).abs() < 1.0 && radii.0.iter().any(|&r| (r - 18.0).abs() < 0.01)
+            }
+            _ => false,
+        }));
+    }
+
+    for viewport in [[1600.0, 1000.0], [500.0, 900.0]] {
+        let measure_deep_masked = |style: TileStyle| -> (f32, f32, f32, f32, f32, f32) {
+            let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
+            let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+            let bar_id = layout.add_toolbar(None, "Layers", &[ToolbarControl::Panel { panel: Panel::Layers }]).unwrap();
+            layout.move_panel(viewport, bar_id, DockTarget::Edge { edge: Edge::Left, outer: false }).unwrap();
+            layout.set_tile_style(bar_id, style, viewport).unwrap();
+            let tile_id = layout.panel(bar_id).unwrap().tiles()[0].id;
+            session.dispatch(UiAction::RestoreWorkspace {
+                workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+            }).unwrap();
+            session.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+            let mut target_id = session.state().layers[0].id;
+            for _ in 0..3 {
+                session.dispatch(UiAction::Layer { action: LayerAction::GroupSelected }).unwrap();
+                target_id = session.state().layers.iter().find(|l| !l.group).unwrap().id;
+                session.dispatch(UiAction::Layer { action: LayerAction::SelectRow { id: target_id, extend: false, toggle: false } }).unwrap();
+            }
+            session.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: target_id, replace: false } }).unwrap();
+            session.dispatch(UiAction::Layer { action: LayerAction::AlphaLock { id: target_id, value: true } }).unwrap();
+            let layer_state = session.state().layers.iter().find(|l| l.id == target_id).unwrap().clone();
+            assert_eq!(layer_state.depth, 3);
+            assert!(layer_state.has_mask && layer_state.alpha_locked);
+
+            let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_accessibility_active(true);
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+            let tile_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+                Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+                _ => None,
+            }).unwrap();
+            for a in host.pointer_click([tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5], viewport, 100_000_000).into_ui_actions() {
+                session.dispatch(a).unwrap();
+            }
+            snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+            host.update_snapshot(snap.clone(), 150_000_000);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+            let drawer_w = host.target_rect(TargetQuery::Drawer).unwrap().width;
+            let name_r = author_bounds(&host, &format!("layer-{target_id}-name"));
+            let lock_r = author_bounds(&host, &format!("layer-{target_id}-lock"));
+
+            session.dispatch(UiAction::Layer { action: LayerAction::BeginRename { id: target_id } }).unwrap();
+            snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+            host.update_snapshot(snap.clone(), 850_000_000);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 900_000_000);
+            let rename_r = author_bounds(&host, &format!("layer-{target_id}-rename"));
+            (drawer_w, name_r.width, name_r.max_x(), lock_r.x, rename_r.width, rename_r.max_x())
+        };
+        let (_, small_w, small_max, small_lock_x, small_rename_w, _) = measure_deep_masked(TileStyle::Small);
+        let (large_drawer_w, large_w, large_max, large_lock_x, large_rename_w, large_rename_max) = measure_deep_masked(TileStyle::Large);
+        if viewport[0] == 500.0 {
+            assert!(large_drawer_w < DrawerScale::from_tile_height(72.0).layers_drawer_width(), "500x900 must exercise clamped drawer width: {large_drawer_w}");
+        }
+        assert!(small_max <= small_lock_x);
+        assert!(large_w >= small_w - 0.01, "{viewport:?}: Large 3-deep masked name {large_w} must be >= Small {small_w}");
+        assert!(large_max < large_lock_x, "{viewport:?}: Large 3-deep masked name end {large_max} must clear lock {large_lock_x}");
+        assert!(large_rename_w >= small_rename_w - 0.01, "{viewport:?}: Large rename {large_rename_w} must be >= Small {small_rename_w}");
+        assert!(large_rename_max < large_lock_x, "{viewport:?}: Large rename end {large_rename_max} must clear lock {large_lock_x}");
+    }
+
+    {
+        let viewport = [500.0, 900.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [500, 900], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let bar_id = layout.add_toolbar(None, "Layers", &[ToolbarControl::Panel { panel: Panel::Layers }]).unwrap();
+        layout.move_panel(viewport, bar_id, DockTarget::Edge { edge: Edge::Left, outer: false }).unwrap();
+        layout.set_tile_style(bar_id, TileStyle::Large, viewport).unwrap();
+        let tile_id = layout.panel(bar_id).unwrap().tiles()[0].id;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        session.set_viewport(viewport, [500, 900]).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let tile_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+            _ => None,
+        }).unwrap();
+        for a in host.pointer_click([tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5], viewport, 100_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+        let layer_id = snap.document.layers[0].id;
+        let large_eye = author_bounds(&host, &format!("layer-{layer_id}-visibility"));
+        assert_eq!(large_eye.height, 72.0, "Large eye target must be 36 * k = 72");
+        let disc = author_bounds(&host, "layer-properties-disclosure");
+        for a in host.pointer_click([disc.x + disc.width * 0.5, disc.y + disc.height * 0.5], viewport, 850_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+        let import_note = layer_ui::LayerImportNoteView {
+            layer: layer_id,
+            summary: "Imported adjustment settings were approximated when opening this file".into(),
+            report_label: std::sync::Arc::from("Import report"),
+            dismiss_label: std::sync::Arc::from("Dismiss"),
+            accessible_label: std::sync::Arc::from("Import notes"),
+        };
+        let mut snap_with_note = snap.clone();
+        std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snap_with_note).document).layer_properties.import_note = Some(import_note.clone());
+        let batch = measure_panel_batch(&snap_with_note, viewport, 1.0, true, 4);
+        session.dispatch(UiAction::MeasurePanels { measurements: batch }).unwrap();
+        snap = snap_from(&mut session, Some(&snap), 5);
+        std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut snap).document).layer_properties.import_note = Some(import_note);
+        host.update_snapshot(snap.clone(), 900_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_500_000_000);
+        let drawer_r = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert!(drawer_r.width < DrawerScale::from_tile_height(72.0).layers_drawer_width());
+        assert!(
+            host.latest_layout().scroll_bindings.iter().all(|(_, b)| b.max_scroll_y <= 0.5),
+            "Properties with wrapped import note at clamped 500x900 Large width must fit without scrolling: {:?}",
+            host.latest_layout().scroll_bindings
+        );
+        let props_disc = author_bounds(&host, "layer-properties-disclosure");
+        let props_controls = &snap.document.layer_properties.controls;
+        assert!(props_controls.len() >= 3);
+        assert!(drawer_r.height >= props_disc.height + 330.0, "drawer height {} must fit scaled Properties and wrapped note", drawer_r.height);
+    }
+
+    {
+        let viewport = [1600.0, 900.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1600, 900], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        layout.header.size = HeaderSize::Small;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let tool = host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Panel { panel: Panel::Layers })).unwrap();
+        for a in host.pointer_click([tool.x + tool.width * 0.5, tool.y + tool.height * 0.5], viewport, 100_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+        let drawer_r = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert_eq!(drawer_r.width, 280.0);
+        let blend_r = author_bounds(&host, "layer-blend");
+        assert!((blend_r.x - (drawer_r.x + 6.0)).abs() < 0.01, "Small blend left inset must be 6 px");
+        assert!((blend_r.y - (drawer_r.y + 4.0)).abs() < 0.01, "Small blend top inset must be 4 px");
+        assert!((blend_r.width - 131.0).abs() < 0.01, "Small blend width must be 131 px");
+        assert!((blend_r.height - 26.0).abs() < 0.01, "Small blend height must be 26 px");
+        let main_control_radius = layer_ui::PANEL_CONTROL_METRICS.control_radius;
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    (wr.x - blend_r.x).abs() < 0.5
+                        && (wr.y - blend_r.y).abs() < 0.5
+                        && (wr.width - blend_r.width).abs() < 0.5
+                        && (radii.0[0] - main_control_radius).abs() < 0.01
+                }
+                _ => false,
+            }),
+            "Small blend button corner radius must match main ({main_control_radius} px)"
+        );
+        let normal_r = built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Normal" => {
+                let wr = world_rect_of_cmd(&built.scene, run.rect, run.transform);
+                (wr.x >= blend_r.x && wr.y >= blend_r.y && wr.max_y() <= blend_r.max_y() + 0.5).then_some(wr)
+            }
+            _ => None,
+        }).expect("Small blend Normal label");
+        assert!((normal_r.x - (blend_r.x + 6.0)).abs() < 0.01, "Small Normal label x must keep main's 6 px pad, got {}", normal_r.x - blend_r.x);
+        let chevron_r = built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-chevron-down-symbolic" => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                (wr.x >= blend_r.x && wr.max_x() <= blend_r.max_x() + 0.5 && wr.y >= blend_r.y && wr.max_y() <= blend_r.max_y() + 0.5).then_some(wr)
+            }
+            _ => None,
+        }).expect("Small blend chevron icon");
+        assert!((blend_r.max_x() - chevron_r.max_x() - 6.0).abs() < 0.01, "Small blend chevron right inset must keep main's 6 px pad, got {}", blend_r.max_x() - chevron_r.max_x());
+        let slider_x = blend_r.max_x() + 6.0;
+        let track_r = built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::QuadSdf { rect, transform, .. } => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                ((wr.x - slider_x).abs() < 0.5 && (wr.height - 4.0).abs() < 0.1 && wr.y >= blend_r.y && wr.max_y() <= blend_r.max_y()).then_some(wr)
+            }
+            _ => None,
+        }).expect("Small opacity slider track");
+        let readout_r = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((_, PanelPart::NumericReadout { .. })) if r.y >= blend_r.y - 0.5 && r.max_y() <= blend_r.max_y() + 0.5 => Some(*r),
+            _ => None,
+        }).expect("Small opacity slider readout");
+        assert!((readout_r.max_x() - (drawer_r.max_x() - 6.0)).abs() < 0.01, "Small opacity readout right edge must keep 6 px edge inset");
+        assert!((readout_r.x - track_r.max_x() - 6.0).abs() < 0.01, "Small opacity track-to-readout gap must keep main's 6 px gap, got {}", readout_r.x - track_r.max_x());
+        let layer_id = snap.document.layers[0].id;
+        let row_r = author_bounds(&host, &format!("layer-row-{layer_id}"));
+        let eye_r = author_bounds(&host, &format!("layer-{layer_id}-visibility"));
+        let sel_r = author_bounds(&host, &format!("layer-{layer_id}-selection"));
+        assert_eq!(row_r.height, 40.0);
+        assert_eq!(eye_r.height, 36.0);
+        assert_eq!(sel_r.height, 36.0);
+        assert!((eye_r.y - (row_r.y + 2.0)).abs() < 0.01);
+        assert!((sel_r.y - (row_r.y + 2.0)).abs() < 0.01);
+        let edge_click = host.pointer_click([eye_r.x + eye_r.width * 0.5, row_r.y + 1.0], viewport, 850_000_000);
+        assert!(edge_click.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::SelectRow { id, .. } } if *id == layer_id)));
+        assert!(!edge_click.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Visibility { .. } })));
+        let eye_click = host.pointer_click([eye_r.x + eye_r.width * 0.5, eye_r.y + 1.0], viewport, 900_000_000);
+        assert!(eye_click.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Visibility { id, .. } } if *id == layer_id)));
+        let sel_click = host.pointer_click([sel_r.x + sel_r.width * 0.5, sel_r.max_y() - 1.0], viewport, 950_000_000);
+        assert!(sel_click.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::ToggleSelection { id } } if *id == layer_id)));
+
+        session.dispatch(UiAction::SetLayerOpacity { id: Some(layer_id), opacity: 0.5 }).unwrap();
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+        host.update_snapshot(snap.clone(), 1_000_000_000);
+        let built_two_line = host.build_scene(viewport, 1.0, Some(true), 1_050_000_000);
+        let layer = &snap.document.layers[0];
+        assert!(!layer.description.is_empty(), "50% opacity paint layer must show a subtitle description");
+        let row_r = author_bounds(&host, &format!("layer-row-{layer_id}"));
+        assert_eq!(row_r.height, 40.0);
+        let name_run = built_two_line.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == layer.label.as_str() => {
+                let wr = world_rect_of_cmd(&built_two_line.scene, run.rect, run.transform);
+                (wr.y >= row_r.y - 0.5 && wr.max_y() <= row_r.max_y() + 0.5).then_some(wr)
+            }
+            _ => None,
+        }).expect("Small two-line layer name run");
+        let desc_run = built_two_line.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == layer.description.as_str() => {
+                let wr = world_rect_of_cmd(&built_two_line.scene, run.rect, run.transform);
+                (wr.y >= row_r.y - 0.5 && wr.max_y() <= row_r.max_y() + 0.5).then_some(wr)
+            }
+            _ => None,
+        }).expect("Small two-line layer description run");
+        assert!((name_run.y - (row_r.y + 2.0)).abs() < 0.01, "Small two-line name top must be row.y + 2, got {}", name_run.y - row_r.y);
+        assert!((desc_run.y - (row_r.y + 21.0)).abs() < 0.01, "Small two-line description top must be row.y + 21, got {}", desc_run.y - row_r.y);
+
+        session.dispatch(UiAction::Layer { action: LayerAction::BeginRename { id: layer_id } }).unwrap();
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 4);
+        host.update_snapshot(snap.clone(), 1_100_000_000);
+        let built_rename = host.build_scene(viewport, 1.0, Some(true), 1_150_000_000);
+        let rename_r = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((_, PanelPart::LayerRenameInput { id })) if id == layer_id => Some(*r),
+            _ => None,
+        }).expect("Small layer rename input rect");
+        assert!(rename_r.width >= 60.0, "Small rename field width {}", rename_r.width);
+        assert!(
+            built_rename.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&built_rename.scene, *rect, *transform);
+                    (wr.x - rename_r.x).abs() < 0.5
+                        && (wr.y - rename_r.y).abs() < 0.5
+                        && (wr.width - rename_r.width).abs() < 0.5
+                        && (radii.0[0] - main_control_radius).abs() < 0.01
+                }
+                _ => false,
+            }),
+            "Small rename field corner radius must match main ({main_control_radius} px)"
+        );
+    }
+
+    {
+        use crate::brush_library::LibraryItem;
+        use crate::brush_settings::BrushItem as B;
+        use crate::dialogs::DialogItem;
+        use layer_ui_kit::components::form::FormTarget as T;
+        let viewport = [1600.0, 900.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1600, 900], WorkspacePreset::Painter);
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let tool = host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Command { command: CommandId::DrawingBrush })).unwrap();
+        for a in host.pointer_click([tool.x + tool.width * 0.5, tool.y + tool.height * 0.5], viewport, 100_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+        let search_btn = host.build_accessibility_tree().nodes.into_iter()
+            .find(|(id, _)| *id == dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate))
+            .and_then(|(_, n)| n.bounds())
+            .expect("Brush header SearchToggle");
+        for a in host.pointer_click([(search_btn.x0 + search_btn.x1) as f32 * 0.5, (search_btn.y0 + search_btn.y1) as f32 * 0.5], viewport, 850_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+        host.update_snapshot(snap.clone(), 900_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 950_000_000);
+        let tree = host.build_accessibility_tree();
+        let node_r = |item: B, target: T| {
+            let b = tree.nodes.iter()
+                .find(|(id, _)| *id == dialog_node(DialogItem::Brush(item), target))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap();
+            ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+        };
+        let field_r = node_r(B::Library(LibraryItem::Search), T::Field);
+        let toggle_r = node_r(B::SearchToggle, T::Activate);
+        let sketch_pad = DrawerScale::from_tile_height(HeaderSize::Medium.tile()).padding();
+        assert!((toggle_r.x - field_r.max_x() - sketch_pad).abs() < 0.01, "Sketch Brushes header search gap must be {sketch_pad}, got {}", toggle_r.x - field_r.max_x());
+    }
+
+    {
+        let viewport = [1600.0, 900.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1600, 900], WorkspacePreset::Painter);
+        session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let tool = host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Panel { panel: Panel::Layers })).unwrap();
+        for a in host.pointer_click([tool.x + tool.width * 0.5, tool.y + tool.height * 0.5], viewport, 100_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+
+        let rows: Vec<_> = host.latest_layout().hits.iter().filter_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::LayerRow { id, geometry, .. })) => Some((id, geometry.at_hit(*rect))),
+            _ => None,
+        }).collect();
+        let (src_id, src_geom) = rows.iter().copied().find(|(_, g)| g.grip.is_some()).expect("scaled row grip");
+        assert_eq!(src_geom.row.height, 48.0);
+        let (dst_id, dst_geom) = rows.iter().copied().find(|(id, _)| *id != src_id).expect("second scaled row");
+        let grip = src_geom.grip.unwrap();
+        let body_start = [src_geom.row.x + src_geom.row.width * 0.5, src_geom.row.y + src_geom.row.height * 0.5];
+        let end = [dst_geom.row.x + dst_geom.row.width * 0.5, dst_geom.row.y + dst_geom.row.height * 0.75];
+        assert!(host.touch_event(14, ContactPhase::Down, body_start, viewport, 810_000_000).consumed);
+        let _ = host.touch_event(14, ContactPhase::Move, end, viewport, 820_000_000);
+        let body_up = host.touch_event(14, ContactPhase::Up, end, viewport, 830_000_000);
+        assert!(
+            !body_up.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Drop { .. } })),
+            "touch drag off the grip must not reorder"
+        );
+        let start = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+        assert!(host.touch_event(15, ContactPhase::Down, start, viewport, 850_000_000).consumed);
+        assert!(host.touch_event(15, ContactPhase::Move, end, viewport, 860_000_000).needs_rebuild);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 860_000_000);
+        let drop = host.touch_event(15, ContactPhase::Up, end, viewport, 870_000_000);
+        assert!(
+            drop.ui_actions().any(|a| matches!(a, UiAction::Layer { action: LayerAction::Drop { id, target, .. } } if *id == src_id && *target == dst_id)),
+            "touch grip drag on k=4/3 Layers row must dispatch Drop"
+        );
+        for a in drop.into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+        host.update_snapshot(snap.clone(), 900_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 950_000_000);
+
+        let swipe_row = host.latest_layout().hits.iter().find_map(|(rect, hit)| match host.latest_layout().parts.panel(*hit) {
+            Some((_, PanelPart::LayerRow { id, .. }))
+                if snap.document.layers.iter().any(|l| l.id == id && l.swipe_actions.iter().any(|a| a.enabled)) => Some((id, *rect)),
+            _ => None,
+        }).expect("scaled swipeable row");
+        let s_start = [swipe_row.1.x + swipe_row.1.width * 0.5, swipe_row.1.y + swipe_row.1.height * 0.5];
+        let s_end = [s_start[0] - 240.0, s_start[1]];
+        assert!(host.touch_event(17, ContactPhase::Down, s_start, viewport, 1_000_000_000).consumed);
+        assert!(host.touch_event(17, ContactPhase::Move, s_end, viewport, 1_010_000_000).needs_rebuild);
+        let _ = host.touch_event(17, ContactPhase::Up, s_end, viewport, 1_020_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_400_000_000);
+        assert!(
+            host.latest_layout().hits.iter().any(|(_, hit)| matches!(
+                host.latest_layout().parts.panel(*hit),
+                Some((_, PanelPart::LayerSwipeAction { id, .. })) if id == swipe_row.0
+            )),
+            "touch swipe on k=4/3 Layers row must open swipe actions"
+        );
+    }
 }

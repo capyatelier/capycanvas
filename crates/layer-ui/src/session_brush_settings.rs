@@ -1396,7 +1396,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut tile_scale = None;
         if anchored {
             if let Some(drawer) = self.state.customization.drawer.as_ref().filter(|d| d.is_brush()) {
-                tile_scale = drawer.tile_scale(&self.state.workspace.layout).map(DrawerScale::factor);
+                let resolved_vp = viewport.unwrap_or([1440., 900.]);
+                tile_scale = drawer.tile_scale(&self.state.workspace.layout, resolved_vp).map(DrawerScale::factor);
                 if let Some(viewport) = viewport
                     && let Some(placed) = self.state.customization.drawer_placement(drawer, &self.layout_resolve_input(), viewport, &[])
                 {

@@ -179,7 +179,12 @@ The retouching tools also remain available in Sketch's Sculpt drawer.
 
 The Layers toolbar item opens a combined Layers/Properties drawer on every host,
 from the title bar or any toolbar in any workspace. It uses the same shared
-content-drawer composition as Brush Color's Color/Palettes pair.
+content-drawer composition as Brush Color's Color/Palettes pair, and scales
+rows (`max(40, tile)`), thumbnails, icons, padding, gaps and corners from its
+presented opener tile (`DrawerScale`: `k = presented tile height / 36`, widening
+from 280 px only by its scaled indent, thumbnail, icon and padding deltas while
+keeping text size and worst-case name width unchanged; docked Layers panels,
+column drawers, Layer bubbles and phone sheets keep their base metrics).
 The Layers drawer has a fixed footer below a divider. Paint layers
 label it **Layer properties**, and groups use **Group properties**; filters and
 other targets use their localized type.

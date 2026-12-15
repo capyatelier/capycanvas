@@ -45,16 +45,24 @@ pub struct LayerThumbSpec<'a> {
 }
 
 pub fn layer_import_note_badge_rect(thumb: Rect) -> Rect {
+    layer_import_note_badge_rect_sized(thumb, LAYER_IMPORT_NOTE_BADGE_SIZE)
+}
+
+pub fn layer_import_note_badge_rect_sized(thumb: Rect, size: f32) -> Rect {
     Rect::new(
-        thumb.max_x() - LAYER_IMPORT_NOTE_BADGE_SIZE,
+        thumb.max_x() - size,
         thumb.y,
-        LAYER_IMPORT_NOTE_BADGE_SIZE,
-        LAYER_IMPORT_NOTE_BADGE_SIZE,
+        size,
+        size,
     )
 }
 
 pub fn layer_depth_indent(depth: u32) -> f32 {
     (depth as f32 * lm::DEPTH_STEP).min(lm::DEPTH_MAX)
+}
+
+pub fn layer_depth_indent_for(depth: u32, m: &CapyMetrics) -> f32 {
+    (depth as f32 * m.drawer.layer_depth_step).min(m.drawer.layer_depth_max)
 }
 
 pub fn layer_swipe_tone(id: &str) -> super::swipe::SwipeTone {
@@ -66,7 +74,7 @@ pub fn layer_swipe_tone(id: &str) -> super::swipe::SwipeTone {
 }
 
 pub fn layer_rename_box_rect(row_r: Rect, label_r: Rect, m: &CapyMetrics) -> Rect {
-    let bh = lm::RENAME_BOX_HEIGHT.min(row_r.height - m.spacing.sm).max(lm::RENAME_BOX_MIN_HEIGHT);
+    let bh = m.control_height.min(row_r.height - m.spacing.sm).max(lm::RENAME_BOX_MIN_HEIGHT);
     Rect::new(label_r.x, row_r.y + (row_r.height - bh) * 0.5, label_r.width, bh)
 }
 
@@ -92,10 +100,10 @@ impl LayerHeaderSlots {
     pub fn compute(rect: Rect, m: &CapyMetrics) -> Self {
         let gap = m.spacing.md.min(rect.width);
         let width = (rect.width - gap) * 0.5;
-        let blend = Rect::new(rect.x, rect.y, width, lm::ACTION_BTN_SIZE);
+        let btn_sz = m.control_height;
+        let blend = Rect::new(rect.x, rect.y, width, btn_sz);
         let slider = blend.translate(width + gap, 0.);
         let row2_y = blend.max_y() + m.spacing.xs;
-        let btn_sz = lm::ACTION_BTN_SIZE;
         let row2 = (0..4).fold(Flex::row().gap(m.spacing.xs).overflow(0.5), |f, _| f.slot(Main::Fixed(btn_sz), Span::FILL));
         let mut toggles = [Rect::ZERO; 4];
         for (i, r) in row2.place(Rect::new(rect.x, row2_y, rect.width, btn_sz)) { toggles[i] = r; }
@@ -111,9 +119,9 @@ pub struct LayerFooterSlots {
 
 impl LayerFooterSlots {
     pub fn compute(rect: Rect, count: usize, m: &CapyMetrics) -> Self {
-        let rect = place(rect, Span::inset(layer_ui::LAYER_EDGE_INSET, 0.), Span::FILL);
+        let rect = place(rect, Span::inset(m.drawer.layer_edge_inset, 0.), Span::FILL);
         let gap = m.spacing.xs;
-        let btn_sz = lm::ACTION_BTN_SIZE.min(rect.height).max(lm::FOOTER_BTN_MIN_SIZE);
+        let btn_sz = m.control_height.min(rect.height).max(lm::FOOTER_BTN_MIN_SIZE);
         let icon_span = Span::Center { size: m.icon.md };
         let more_r = place(rect, Span::End { inset: 0.0, size: btn_sz }, Span::Center { size: btn_sz });
         let row = (0..count).fold(Flex::row().gap(gap).overflow(0.5), |f, _| f.slot(Main::Fixed(btn_sz), Span::Center { size: btn_sz }));
@@ -130,14 +138,25 @@ pub fn layer_connection_span(
     a: usize,
     b: usize,
 ) -> (f32, f32) {
-    let inset = (row_h - lm::THUMB_SIZE) * 0.5;
+    layer_connection_span_sized(kind, list_y, row_h, lm::THUMB_SIZE, a, b)
+}
+
+pub fn layer_connection_span_sized(
+    kind: LayerConnectionKind,
+    list_y: f32,
+    row_h: f32,
+    thumb_size: f32,
+    a: usize,
+    b: usize,
+) -> (f32, f32) {
+    let inset = (row_h - thumb_size) * 0.5;
     match kind {
         LayerConnectionKind::Clip => (
             list_y + a as f32 * row_h + inset,
-            list_y + b as f32 * row_h + inset + lm::THUMB_SIZE,
+            list_y + b as f32 * row_h + inset + thumb_size,
         ),
         LayerConnectionKind::Effect => (
-            list_y + a as f32 * row_h + inset + lm::THUMB_SIZE,
+            list_y + a as f32 * row_h + inset + thumb_size,
             list_y + b as f32 * row_h + inset,
         ),
     }
@@ -161,21 +180,25 @@ impl LayerRowSlots {
         Self::for_mode(row, layer, m, false)
     }
     fn for_mode(row: Rect, layer: &LayerState, m: &CapyMetrics, compact: bool) -> Self {
-        let (sp, ic) = (m.spacing, m.icon);
-        let thumb = (Main::Fixed(lm::THUMB_SIZE), Span::Center { size: lm::THUMB_SIZE });
-        let mut slots = Flex::row().gap(sp.xs).slot(Main::Fixed(lm::ACTION_BTN_SIZE), Span::FILL);
-        if !compact { slots = slots.slot(Main::Fixed(lm::ACTION_BTN_SIZE), Span::FILL); }
+        let fitted = m.fit_layer_row_width(row.width);
+        let m = &fitted;
+        let (sp, ic, dr) = (m.spacing, m.icon, m.drawer);
+        let thumb_sz = dr.layer_thumb_size;
+        let thumb = (Main::Fixed(thumb_sz), Span::Center { size: thumb_sz });
+        let action_btn = m.control_height;
+        let mut slots = Flex::row().gap(sp.xs).slot(Main::Fixed(action_btn), Span::FILL);
+        if !compact { slots = slots.slot(Main::Fixed(action_btn), Span::FILL); }
         let gutter = 3. + sp.xs;
-        slots = slots.slot_after(sp.xs + layer_depth_indent(layer.depth) + gutter, thumb.0, thumb.1);
+        slots = slots.slot_after(sp.xs + layer_depth_indent_for(layer.depth, m) + gutter, thumb.0, thumb.1);
         let (load, mask, paper, grip) = (!compact && layer.selection_layer, !compact && layer.has_mask,
             !compact && layer.paper.is_some(), !compact && layer.can_drop_below);
         if load { slots = slots.slot(thumb.0, thumb.1); }
-        if mask { slots = slots.slot(Main::Fixed(10.), Span::FILL).slot(thumb.0, thumb.1); }
+        if mask { slots = slots.slot(Main::Fixed(dr.layer_mask_link_width), Span::FILL).slot(thumb.0, thumb.1); }
         if paper { slots = slots.slot(thumb.0, thumb.1); }
         slots = slots.slot_after(sp.xs + sp.md, Main::Fill { min: lm::LABEL_MIN_WIDTH }, Span::FILL)
             .slot(Main::Fixed(ic.chevron), Span::FILL);
         if grip { slots = slots.slot(Main::Fixed(ic.md), Span::FILL); }
-        let inner = place(row, Span::inset(layer_ui::LAYER_EDGE_INSET, 0.), Span::inset(sp.xs, 0.));
+        let inner = place(row, Span::inset(m.drawer.layer_edge_inset, 0.), Span::inset(sp.xs, 0.));
         let mut rects = slots.place(inner).map(|(_, r)| r);
         let mut next = || rects.next().unwrap_or(Rect::ZERO);
         Self {
@@ -251,6 +274,8 @@ pub struct LayerRowView<'a> {
     pub layer: &'a LayerState,
     rename: Option<&'a TextField>,
     subtitle: Option<String>,
+    import_note_badge_size: f32,
+    tile_scale: Option<layer_ui::DrawerScale>,
 }
 
 impl<'a> LayerRowView<'a> {
@@ -258,14 +283,28 @@ impl<'a> LayerRowView<'a> {
         Self::with_mode(row, layer, m, rename, opacity_override, false)
     }
     pub fn with_mode(row: Rect, layer: &'a LayerState, m: &CapyMetrics, rename: Option<&'a TextField>, opacity_override: Option<f32>, compact: bool) -> Self {
+        let tile_scale = m.drawer.tile_scale;
+        let fitted = m.fit_layer_row_width(row.width);
+        let m = &fitted;
         let slots = LayerRowSlots::for_mode(row, layer, m, compact);
         let body = Rect::new(slots.thumb.x, row.y, (row.max_x() - slots.thumb.x).max(lm::BODY_HIT_MIN_WIDTH), row.height);
         let rename_box = rename.map(|_| layer_rename_box_rect(row, slots.label, m));
         let subtitle = (!compact).then(|| layer_row_subtitle(rename.is_some(), opacity_override, &layer.description)).flatten();
         let lh = m.typography.body.line_height;
-        let title = Rect::new(slots.label.x, if subtitle.is_some() { row.y + m.spacing.xs } else { row.y + (row.height - lh) * 0.5 }, slots.label.width, lh);
-        let subtitle_rect = subtitle.as_ref().map(|_| Rect::new(title.x, row.y + lm::SUBTITLE_TOP_OFFSET, title.width, m.typography.sm.line_height));
-        Self { row, slots, body, layer, rename, rename_box, title, subtitle, subtitle_rect }
+        let sub_lh = m.typography.sm.line_height;
+        let (title_y, subtitle_y) = if subtitle.is_some() {
+            if tile_scale.is_some_and(|s| s.factor() > 1.0) {
+                let top = row.y + ((row.height - lh - sub_lh) * 0.5).max(0.0);
+                (top, top + lh)
+            } else {
+                (row.y + m.spacing.xs, row.y + lm::SUBTITLE_TOP_OFFSET)
+            }
+        } else {
+            (row.y + (row.height - lh) * 0.5, row.y + lm::SUBTITLE_TOP_OFFSET)
+        };
+        let title = Rect::new(slots.label.x, title_y, slots.label.width, lh);
+        let subtitle_rect = subtitle.as_ref().map(|_| Rect::new(title.x, subtitle_y, title.width, sub_lh));
+        Self { row, slots, body, layer, rename, rename_box, title, subtitle, subtitle_rect, import_note_badge_size: m.drawer.layer_import_note_badge_size, tile_scale }
     }
 
     pub fn wants_thumbnail(&self) -> bool { self.layer.has_thumbnail && !self.layer.adjustment_effect }
@@ -273,7 +312,16 @@ impl<'a> LayerRowView<'a> {
     pub fn controls(&self) -> impl Iterator<Item = (LayerRowControl, Rect)> {
         use LayerRowControl as C;
         let s = self.slots;
-        [Some((C::Visibility, s.eye)), Some((C::Selection, s.sel)), Some((C::Content, s.thumb)), s.load.map(|r| (C::Load, r)),
+        let vertical_target = |r: Rect| {
+            if let Some(scale) = self.tile_scale && !r.is_empty() {
+                let height = (layer_ui::TILE_SIZE * scale.factor()).round().min(self.row.height);
+                let top = self.row.y + (self.row.height - height) * 0.5;
+                Rect::new(r.x, top, r.width, height)
+            } else {
+                r
+            }
+        };
+        [Some((C::Visibility, vertical_target(s.eye))), Some((C::Selection, vertical_target(s.sel))), Some((C::Content, s.thumb)), s.load.map(|r| (C::Load, r)),
          s.mask.map(|(r, _)| (C::Link, r)), s.mask.map(|(_, r)| (C::Mask, r)), s.paper.map(|r| (C::Paper, r))]
             .into_iter().flatten().filter(|(_, rect)| !rect.is_empty())
     }
@@ -353,7 +401,7 @@ impl<'a> LayerRowView<'a> {
                 Role::Image, author("lock"), loc.text(if layer.locked { MessageId::NATIVE_LAYERS_LOCKED } else { MessageId::NATIVE_LAYERS_ALPHA_LOCKED }).as_ref(), Some(visible(lock))));
         }
         if let Some(label) = layer.import_note_label.as_deref() {
-            let badge = layer_import_note_badge_rect(self.slots.thumb);
+            let badge = layer_import_note_badge_rect_sized(self.slots.thumb, self.import_note_badge_size);
             let bounds = visible(badge);
             if !bounds.is_empty() {
                 ctx.a11y_owned_scrolled(Some(ids.row), child("import-note"), owner, badge, clip, || labeled_node(
@@ -369,6 +417,8 @@ impl<'a> LayerRowView<'a> {
         mut element: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
         use {LayerIconTone as Tone, LayerRowControl as C, super::ElementKind as E};
+        let fitted = theme.fit_layer_row_width(self.row.width);
+        let theme = &fitted;
         let (layer, row, slots, ic) = (self.layer, self.row, self.slots, theme.metrics.icon);
         let state = interaction.row.with(Interaction::SELECTED, layer.selected);
         element(E::ListRow, row, Some(&layer.label));
@@ -401,7 +451,7 @@ impl<'a> LayerRowView<'a> {
             state: interaction.get(C::Content),
         });
         if let Some(label) = layer.import_note_label.as_deref() {
-            element(E::Icon, layer_import_note_badge_rect(slots.thumb), Some(label));
+            element(E::Icon, layer_import_note_badge_rect_sized(slots.thumb, self.import_note_badge_size), Some(label));
         }
         if let Some(r) = slots.load {
             let icon = "layer-selection-load-symbolic";
@@ -450,11 +500,13 @@ pub fn paint_layer_connections_mode<T, O>(
     layers: &[LayerState], connections: &[LayerConnection], visible: std::ops::Range<usize>, compact: bool, offset: impl Fn(usize) -> f32,
 ) {
     if connections.is_empty() || visible.is_empty() { return; }
+    let fitted = theme.fit_layer_row_width(list.width);
+    let theme = &fitted;
     let m = &theme.metrics;
     let order: std::collections::HashMap<_, _> = layers.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
     let anchor = &layers[visible.start];
     let row = Rect::new(list.x, list.y + visible.start as f32 * m.layer_row_height, list.width, m.layer_row_height);
-    let column = LayerRowSlots::for_mode(row, anchor, m, compact).thumb.x - layer_depth_indent(anchor.depth);
+    let column = LayerRowSlots::for_mode(row, anchor, m, compact).thumb.x - layer_depth_indent_for(anchor.depth, m);
     for conn in connections {
         let (Some(&a), Some(&b)) = (order.get(&conn.from), order.get(&conn.to)) else { continue; };
         if a >= b || a >= visible.end || b < visible.start { continue; }
@@ -463,8 +515,8 @@ pub fn paint_layer_connections_mode<T, O>(
             LayerRelationKind::Effect if b == a + 1 => LayerConnectionKind::Effect,
             LayerRelationKind::Effect => continue,
         };
-        let (top, bottom) = layer_connection_span(kind, list.y, m.layer_row_height, a, b);
-        paint_layer_connection(ctx, theme, kind, column + layer_depth_indent(conn.depth), top + offset(a), bottom + offset(b));
+        let (top, bottom) = layer_connection_span_sized(kind, list.y, m.layer_row_height, m.drawer.layer_thumb_size, a, b);
+        paint_layer_connection(ctx, theme, kind, column + layer_depth_indent_for(conn.depth, m), top + offset(a), bottom + offset(b));
     }
 }
 
@@ -517,7 +569,7 @@ pub fn paint_layer_row_frame<T, O>(
 fn tile_background<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, solid: Option<Color>) {
     let (c, inner) = (&theme.palette, rect.inset(Edges::all(1.0)));
     if inner.is_empty() { return; }
-    let element = ctx.declare(inner).radii(Radii::uniform(lm::THUMB_PICTURE_RADIUS)).shape(theme.metrics.radius.corner_shape);
+    let element = ctx.declare(inner).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_picture_radius())).shape(theme.metrics.radius.corner_shape);
     match solid {
         Some(color) => element.fill(color),
         None => element.fill_style(FillStyle::checker(4.0, c.checker_light.0, c.checker_dark.0)),
@@ -527,7 +579,7 @@ fn tile_background<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: 
 fn tile_content<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, texture_id: Option<u64>, tint: Color, fill: Option<Color>) {
     let inset = rect.inset(Edges::all(1.0));
     if inset.is_empty() { return; }
-    let picture = ctx.declare(inset).radii(Radii::uniform(lm::THUMB_PICTURE_RADIUS)).shape(theme.metrics.radius.corner_shape);
+    let picture = ctx.declare(inset).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_picture_radius())).shape(theme.metrics.radius.corner_shape);
     if let Some(tex) = texture_id {
         picture.image(tex, [0.0, 0.0, 1.0, 1.0], tint).finish();
     } else if let Some(color) = fill {
@@ -550,21 +602,23 @@ fn tile_state<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
         else { 0.0 };
     let alpha = ctx.transition_value(("tile-state", key), target, Some(theme.metrics.motion.control_state()));
     if alpha <= 0.0 { return; }
-    ctx.declare(rect).radii(Radii::uniform(lm::THUMB_RADIUS)).shape(theme.metrics.radius.corner_shape)
+    ctx.declare(rect).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_radius())).shape(theme.metrics.radius.corner_shape)
         .fill(theme.palette.text.with_alpha(alpha)).finish();
 }
 
 fn tile_frame<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, ring: impl Hash, editing: bool, state: Interaction) {
     let ink = if editing { theme.palette.accent } else { theme.palette.text.with_alpha(0.10) };
-    ctx.declare(rect).radii(Radii::uniform(lm::THUMB_RADIUS)).shape(theme.metrics.radius.corner_shape)
+    let radius = theme.metrics.drawer.layer_thumb_radius();
+    ctx.declare(rect).radii(Radii::uniform(radius)).shape(theme.metrics.radius.corner_shape)
         .stroke(ink, 1.0, 0.0, StrokeAlign::Inside).finish();
-    paint_selection_ring(ctx, theme, rect, lm::THUMB_RADIUS, ring, editing || state.is_focus_visible());
+    paint_selection_ring(ctx, theme, rect, radius, ring, editing || state.is_focus_visible());
 }
 
 pub fn paint_layer_thumbnail<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: &LayerThumbSpec<'_>,
 ) {
     let c = &theme.palette;
+    let dr = theme.metrics.drawer;
     if let Some(icon) = spec.fallback_icon && spec.texture_id.is_none() && spec.fill_color.is_none() {
         tile_state(ctx, theme, spec.rect, spec.ring, spec.state);
         ctx.declare(spec.rect).icon_id(IconId::intern(icon), c.text, Some(theme.metrics.icon.xl)).finish();
@@ -575,16 +629,16 @@ pub fn paint_layer_thumbnail<T, O>(
     }
     tile_frame(ctx, theme, spec.rect, spec.ring, spec.editing, spec.state);
     for (icon, x, ink) in [
-        (spec.type_badge_icon, spec.rect.max_x() - LAYER_TYPE_BADGE_SIZE, c.text),
+        (spec.type_badge_icon, spec.rect.max_x() - dr.layer_type_badge_size, c.text),
         (spec.pass_through_icon, spec.rect.x, c.accent),
     ] {
         let Some(icon) = icon else { continue };
-        let badge = Rect::new(x, spec.rect.max_y() - LAYER_TYPE_BADGE_SIZE, LAYER_TYPE_BADGE_SIZE, LAYER_TYPE_BADGE_SIZE);
+        let badge = Rect::new(x, spec.rect.max_y() - dr.layer_type_badge_size, dr.layer_type_badge_size, dr.layer_type_badge_size);
         ctx.declare(badge).fill(c.text_input_fill).radii(Radii::uniform(2.0)).finish();
-        ctx.declare(badge.inset(Edges::all(1.0))).icon_id(IconId::intern(icon), ink, Some(LAYER_TYPE_BADGE_ICON)).finish();
+        ctx.declare(badge.inset(Edges::all(1.0))).icon_id(IconId::intern(icon), ink, Some(dr.layer_type_badge_icon)).finish();
     }
     if spec.import_note {
-        let badge = layer_import_note_badge_rect(spec.rect);
+        let badge = layer_import_note_badge_rect_sized(spec.rect, dr.layer_import_note_badge_size);
         let ink = if c.dark { c.panel_opaque } else { c.accent_fg };
         ctx.declare(badge)
             .fill(c.warning)
@@ -608,7 +662,7 @@ pub fn paint_layer_mask_thumbnail<T, O>(
     let fill = if disabled { c.surface_strip.with_alpha(0.45) } else { c.text.with_alpha(0.72) };
     tile_content(ctx, theme, rect, texture_id, tint, Some(fill));
     if disabled {
-        ctx.declare(rect).icon("layer-close-symbolic", c.error.with_alpha(0.85), Some(LAYER_TYPE_BADGE_ICON)).finish();
+        ctx.declare(rect).icon("layer-close-symbolic", c.error.with_alpha(0.85), Some(theme.metrics.drawer.layer_type_badge_icon)).finish();
     }
     tile_frame(ctx, theme, rect, ring, editing, state);
 }
@@ -655,10 +709,10 @@ pub fn paint_add_paper_row<T, O>(
         c.view_foreground
     };
     let ts = m.typography.body;
-    let tw = ctx.measure_text(label, ts, Some((rect.width - m.icon.md - 18.0).max(12.0))).width;
-    let gap = 6.0;
+    let gap = m.spacing.md;
+    let tw = ctx.measure_text(label, ts, Some((rect.width - m.icon.md - m.drawer.layer_edge_inset * 2.0 - gap).max(12.0))).width;
     let total = m.icon.md + gap + tw;
-    let start_x = (rect.x + (rect.width - total) * 0.5).max(rect.x + layer_ui::LAYER_EDGE_INSET);
+    let start_x = (rect.x + (rect.width - total) * 0.5).max(rect.x + m.drawer.layer_edge_inset);
     let ir = Rect::new(start_x, rect.y + (rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
     ctx.declare(ir).icon_id(IconId::intern(icon), ink, Some(m.icon.md)).finish();
     let tr = Rect::new(
@@ -752,9 +806,47 @@ impl BubbleCardLayout {
         Self::compute_with_summary_lines(body, full, properties, usize::from(has_summary), m)
     }
 
+    fn disclosure_summary_lines(
+        width: f32,
+        full: bool,
+        properties: bool,
+        disclosure: &layer_ui::PropertyDisclosure,
+        m: &CapyMetrics,
+    ) -> usize {
+        let has_summary = full && !properties && !disclosure.summary.is_empty();
+        if has_summary && disclosure.import_note_warning {
+            let avail = (width - m.spacing.panel_inset * 2.0 - m.icon.md - m.icon.sm - m.spacing.sm * 2.0).max(1.0);
+            super::charts::wrapped_caption_lines(&disclosure.summary, avail, m.typography.caption, 2)
+        } else {
+            usize::from(has_summary)
+        }
+    }
+
+    pub fn disclosure_footer_height(
+        width: f32,
+        full: bool,
+        properties: bool,
+        disclosure: &layer_ui::PropertyDisclosure,
+        m: &CapyMetrics,
+    ) -> f32 {
+        let lines = Self::disclosure_summary_lines(width, full, properties, disclosure, m);
+        m.drawer.layer_disclosure_footer_height + lines.saturating_sub(1) as f32 * m.typography.caption.line_height
+    }
+
+    pub fn for_disclosure(
+        body: Rect,
+        full: bool,
+        properties: bool,
+        disclosure: &layer_ui::PropertyDisclosure,
+        m: &CapyMetrics,
+    ) -> Self {
+        let lines = Self::disclosure_summary_lines(body.width, full, properties, disclosure, m);
+        Self::compute_with_summary_lines(body, full, properties, lines, m)
+    }
+
     pub fn compute_with_summary_lines(body: Rect, full: bool, properties: bool, summary_lines: usize, m: &CapyMetrics) -> Self {
         let extra = summary_lines.saturating_sub(1) as f32 * m.typography.caption.line_height;
-        let footer_h = layer_ui::LayerDrawerSizing::FOOTER_HEIGHT + extra;
+        let footer_h = m.drawer.layer_disclosure_footer_height + extra;
         let content = Rect::new(body.x, body.y, body.width, (body.height - footer_h).max(0.));
         let footer = Rect::new(body.x, content.max_y(), body.width, body.height - content.height);
         let divider = Rect::new(footer.x, footer.y, footer.width, 1.0);
@@ -827,10 +919,11 @@ pub fn paint_layer_connection<T, O>(
                 .finish();
         }
         LayerConnectionKind::Effect => {
-            let x = thumb_x + 15.0;
+            let x = thumb_x + theme.metrics.drawer.layer_thumb_size * 0.5;
             let color = c.text.with_alpha(0.55);
             let mid = (y_top + y_bottom) * 0.5;
-            let half_glyph = LAYER_TYPE_BADGE_ICON * 0.5 + 1.0;
+            let glyph = theme.metrics.drawer.layer_type_badge_icon;
+            let half_glyph = glyph * 0.5 + 1.0;
             let upper_h = (mid - half_glyph - y_top).max(0.0);
             if upper_h >= 1.0 {
                 ctx.declare(Rect::new(x - 0.5, y_top, 1.0, upper_h))
@@ -845,13 +938,13 @@ pub fn paint_layer_connection<T, O>(
                     .finish();
             }
             let glyph_r = Rect::new(
-                x - LAYER_TYPE_BADGE_ICON * 0.5,
-                mid - LAYER_TYPE_BADGE_ICON * 0.5,
-                LAYER_TYPE_BADGE_ICON,
-                LAYER_TYPE_BADGE_ICON,
+                x - glyph * 0.5,
+                mid - glyph * 0.5,
+                glyph,
+                glyph,
             );
             ctx.declare(glyph_r)
-                .icon("layer-effect-link-symbolic", color, Some(LAYER_TYPE_BADGE_ICON))
+                .icon("layer-effect-link-symbolic", color, Some(glyph))
                 .finish();
         }
     }
@@ -885,7 +978,7 @@ pub fn paint_layer_drop_hint<T, O>(
                 .finish();
         }
         LayerDropPosition::Attach => {
-            let radii = Radii::uniform(lm::THUMB_RADIUS);
+            let radii = Radii::uniform(theme.metrics.drawer.layer_thumb_radius());
             ctx.declare(thumb_rect)
                 .radii(radii)
                 .shape(theme.metrics.radius.corner_shape)

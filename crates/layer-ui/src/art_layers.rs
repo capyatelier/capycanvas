@@ -185,6 +185,11 @@ impl LayerFooterButton {
         let m = crate::PANEL_CONTROL_METRICS;
         2. * crate::LAYER_EDGE_INSET + (rank + 1.) * m.control_height + rank * m.compound_spacing
     }
+    pub fn min_width_for(self, scale: Option<crate::DrawerScale>) -> f32 {
+        let Some(scale) = scale else { return self.min_width() };
+        let rank = Self::PRIORITY.iter().position(|button| *button == self).unwrap_or(Self::PRIORITY.len()) as f32 + 1.;
+        2. * scale.layer_edge_inset() + (rank + 1.) * scale.layer_action_button() + rank * scale.layer_gap_xs()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -195,10 +200,16 @@ pub struct LayerFooterSlot {
 }
 impl LayerFooterSlot {
     pub fn shown(&self, width: f32) -> bool { width + 0.5 >= self.min_width }
+    pub fn shown_for(&self, width: f32, scale: Option<crate::DrawerScale>) -> bool {
+        width + 0.5 >= self.button.min_width_for(scale)
+    }
 }
 /// The footer buttons a footer of `width` moves into its actions menu.
 pub fn layer_footer_overflow(footer: &[LayerFooterSlot], width: f32) -> Vec<ContextMenuItem> {
-    footer.iter().filter(|slot| !slot.shown(width)).map(|slot| slot.item.clone()).collect()
+    layer_footer_overflow_for(footer, width, None)
+}
+pub fn layer_footer_overflow_for(footer: &[LayerFooterSlot], width: f32, scale: Option<crate::DrawerScale>) -> Vec<ContextMenuItem> {
+    footer.iter().filter(|slot| !slot.shown_for(width, scale)).map(|slot| slot.item.clone()).collect()
 }
 impl LayersView {
     pub fn presented_rows(&self, rows: &[LayerState]) -> usize { rows.len() + usize::from(self.add_paper.is_some()) }

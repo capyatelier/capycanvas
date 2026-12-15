@@ -115,10 +115,16 @@ pub(crate) fn action_panel(
                 }
                 (K::Row, Action::ScrollIntoView) => {
                     let layout = ctx.layout();
-                    let index = layout.snapshot.as_ref()?.document.layers.iter().position(|row| row.id == id)?;
+                    let snap = layout.snapshot.as_ref()?;
+                    let index = snap.document.layers.iter().position(|row| row.id == id)?;
                     let key = ctx.state().panels.scroll_key_for(mount)?;
                     let binding = *layout.scroll_bindings.get(&key)?;
-                    let metrics = &layer_ui_kit::CAPY_METRICS;
+                    let scale = match ctx.state().panels.slot_for(mount) {
+                        Some(PanelSlot::Drawer(drawer_id)) => crate::drawers::find_drawer(snap, drawer_id)
+                            .and_then(|d| d.tile_scale(&snap.layout.workspace.layout, ctx.state().last_viewport)),
+                        _ => None,
+                    };
+                    let metrics = layer_ui_kit::CAPY_METRICS.for_drawer_opt(scale);
                     Some(ctx.state_mut().panels.layers_mut(mount)?.scroll.reveal(
                         index as f32 * metrics.layer_row_height, metrics.layer_row_height, binding,
                     ))

@@ -268,8 +268,8 @@ impl LayersPanel {
         }
     }
 
-    pub(super) fn reveal_editing_row(&mut self, snapshot: &UiSnapshot, list: Rect) {
-        let (document, m) = (&snapshot.document, &layer_ui_kit::CAPY_METRICS);
+    pub(super) fn reveal_editing_row(&mut self, snapshot: &UiSnapshot, list: Rect, m: &layer_ui_kit::CapyMetrics) {
+        let document = &snapshot.document;
         let epoch = document.document_file.epoch;
         let target = (epoch, document.layer_tools.editing_layer.as_ref().map(|layer| layer.id));
         let Some(index) = document.layer_tools.drawer_reveal_row(&document.layers, epoch, self.revealed.replace(target)) else { return };
@@ -279,7 +279,7 @@ impl LayersPanel {
     }
 
     fn open_footer_more(part: &PanelPart, anchor: Rect, ctx: &mut PanelEventCtx<'_>) -> Update<AppIntent> {
-        let PanelPart::LayerFooterMore { document, width, target } = part else { return Update::ignored() };
+        let PanelPart::LayerFooterMore { document, width, scale, target } = part else { return Update::ignored() };
         let Some(snapshot) = ctx.snapshot.filter(|s| s.document.document_file.epoch == *document) else { return Update::ignored() };
         let tools = &snapshot.document.layer_tools;
         let current = tools.editing_layer.as_ref().map(|l| layer_ui::LayerContextTarget { document_epoch: *document, layer: l.id, mask: l.mask_selected });
@@ -287,7 +287,7 @@ impl LayersPanel {
         let key = footer_more_key();
         let base = crate::panel_ctx::panel_button_base_node(layer_ui::Panel::Layers, &super::PanelPartKey::Local(key)).unwrap();
         let node = ctx.scoped_node(base);
-        let overflow = layer_ui::layer_footer_overflow(&tools.footer, *width);
+        let overflow = layer_ui::layer_footer_overflow_for(&tools.footer, *width, *scale);
         if let Some(target) = target {
             return Update::intent(AppIntent::RequestLayerContextMenu { request: ctx.alloc_action_seq(), target: *target, anchor, mount: ctx.panel_mount, opener: Some(node), overflow }).with_focus(node);
         }
@@ -861,7 +861,8 @@ fn paint_layer_row(ctx: &mut PanelContentContext<'_>, state: &LayersPaintState<'
 fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) {
     let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
     let loc = &*snapshot.settings.localization;
-    let slots = snapshot.document.layer_tools.footer.iter().filter(|s| s.shown(rect.width));
+    let scale = m.drawer.tile_scale;
+    let slots = snapshot.document.layer_tools.footer.iter().filter(|s| s.shown_for(rect.width, scale));
     let layout = LayerFooterSlots::compute(rect, slots.clone().count(), &m);
     for (slot, (r, icon_r)) in slots.zip(layout.buttons) {
         let item = &slot.item;
@@ -890,7 +891,7 @@ fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) {
         }
     }
     let ((more_r, more_ir), more_k) = (layout.more, footer_more_key());
-    let enabled = snapshot.document.layer_tools.editing_layer.is_some() || snapshot.document.layer_tools.footer.iter().any(|slot| !slot.shown(rect.width));
+    let enabled = snapshot.document.layer_tools.editing_layer.is_some() || snapshot.document.layer_tools.footer.iter().any(|slot| !slot.shown_for(rect.width, scale));
     let more_st = ctx.interaction_for_part(&super::PanelPartKey::Local(more_k), None).with(Interaction::DISABLED, !enabled);
     paint_layer_footer_button(&mut ctx.paint, ctx.theme, more_r, more_ir, "layer-more-small-symbolic", more_st);
     let label = loc.text(MessageId::WORKSPACE_CONTROL_LAYER_ACTIONS);
@@ -898,7 +899,7 @@ fn paint_layers_footer(ctx: &mut PanelContentContext<'_>, rect: Rect) {
     ctx.record(ElementKind::Icon, more_ir, Some("layer-more-small-symbolic"));
     let document = snapshot.document.document_file.epoch;
     let target = snapshot.document.layer_tools.editing_layer.as_ref().map(|l| layer_ui::LayerContextTarget { document_epoch: document, layer: l.id, mask: l.mask_selected });
-    let part = PanelPart::LayerFooterMore { document, width: rect.width, target };
+    let part = PanelPart::LayerFooterMore { document, width: rect.width, scale, target };
     let node = ctx.button_node(&part.key()).unwrap();
     super::bind_button_target(ctx, more_r, part, node, &label, PanelButtonOptions { enabled, has_popup: true, icon_only: true, ..Default::default() });
 }

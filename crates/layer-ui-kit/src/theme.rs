@@ -976,6 +976,15 @@ pub struct DrawerMetrics {
     pub chip_gap: f32,
     pub chip_pad_x: f32,
     pub plus_chip_width: f32,
+    pub layer_thumb_size: f32,
+    pub layer_edge_inset: f32,
+    pub layer_depth_step: f32,
+    pub layer_depth_max: f32,
+    pub layer_mask_link_width: f32,
+    pub layer_type_badge_size: f32,
+    pub layer_type_badge_icon: f32,
+    pub layer_import_note_badge_size: f32,
+    pub layer_disclosure_footer_height: f32,
 }
 
 impl DrawerMetrics {
@@ -997,7 +1006,25 @@ impl DrawerMetrics {
         chip_gap: crate::metrics::brush_library::CHIP_GAP,
         chip_pad_x: crate::metrics::brush_library::CHIP_PAD_X,
         plus_chip_width: crate::metrics::brush_library::PLUS_CHIP_WIDTH,
+        layer_thumb_size: crate::metrics::layers::THUMB_SIZE,
+        layer_edge_inset: layer_ui::LAYER_EDGE_INSET,
+        layer_depth_step: crate::metrics::layers::DEPTH_STEP,
+        layer_depth_max: crate::metrics::layers::DEPTH_MAX,
+        layer_mask_link_width: 10.0,
+        layer_type_badge_size: crate::components::layer_row::LAYER_TYPE_BADGE_SIZE,
+        layer_type_badge_icon: crate::components::layer_row::LAYER_TYPE_BADGE_ICON,
+        layer_import_note_badge_size: crate::components::layer_row::LAYER_IMPORT_NOTE_BADGE_SIZE,
+        layer_disclosure_footer_height: layer_ui::LayerDrawerSizing::FOOTER_HEIGHT,
     };
+
+    pub const fn layer_thumb_radius(self) -> f32 {
+        self.layer_thumb_size * 0.5
+    }
+
+    pub const fn layer_thumb_picture_radius(self) -> f32 {
+        let r = self.layer_thumb_radius() - 1.0;
+        if r > 0.0 { r } else { 0.0 }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1095,13 +1122,14 @@ impl CapyMetrics {
         let header_pad_y = ((header_h - btn_visual) * 0.5).max(0.0);
         let row_gap = (4.0 * k).round().max(2.0);
 
-        self.control_height = (self.control_height * k).round();
+        self.control_height = scale.layer_action_button();
+        self.layer_row_height = scale.layer_row_height();
         self.form.field_height = self.form.field_height.max(self.control_height);
         self.radius.surface = corner;
-        self.radius.control = row_radius;
-        self.spacing.xs = (self.spacing.xs * k).round();
+        self.radius.control = (self.radius.control * k).round();
+        self.spacing.xs = scale.layer_gap_xs();
         self.spacing.sm = (self.spacing.sm * k).round();
-        self.spacing.md = pad;
+        self.spacing.md = scale.layer_gap_md();
         self.spacing.lg = (self.spacing.lg * k).round();
         self.spacing.xl = (self.spacing.xl * k).round();
         self.spacing.panel_inset = pad;
@@ -1109,7 +1137,8 @@ impl CapyMetrics {
         self.icon.sm = (self.icon.sm * k).round();
         self.icon.md = icon;
         self.icon.lg = (self.icon.lg * k).round();
-        self.icon.chevron = (self.icon.chevron * k).round();
+        self.icon.xl = (self.icon.xl * k).round();
+        self.icon.chevron = scale.layer_lock_icon();
 
         self.form.panel_nav_radius = row_radius;
         self.form.panel_nav_pad = [pad, self.form.panel_nav_pad[1]];
@@ -1137,6 +1166,15 @@ impl CapyMetrics {
             chip_gap: (crate::metrics::brush_library::CHIP_GAP * k).round(),
             chip_pad_x: (crate::metrics::brush_library::CHIP_PAD_X * k).round(),
             plus_chip_width: row_h,
+            layer_thumb_size: scale.layer_thumb_size(),
+            layer_edge_inset: scale.layer_edge_inset(),
+            layer_depth_step: scale.layer_depth_step(),
+            layer_depth_max: scale.layer_depth_max(),
+            layer_mask_link_width: scale.layer_mask_link_width(),
+            layer_type_badge_size: (crate::components::layer_row::LAYER_TYPE_BADGE_SIZE * k).round(),
+            layer_type_badge_icon: (crate::components::layer_row::LAYER_TYPE_BADGE_ICON * k).round(),
+            layer_import_note_badge_size: (crate::components::layer_row::LAYER_IMPORT_NOTE_BADGE_SIZE * k).round(),
+            layer_disclosure_footer_height: scale.layer_disclosure_footer_height(),
         };
         self
     }
@@ -1146,6 +1184,18 @@ impl CapyMetrics {
             Some(scale) => self.for_drawer(scale),
             None => self,
         }
+    }
+
+    pub fn fit_layer_row_width(&self, row_width: f32) -> Self {
+        let Some(scale) = self.drawer.tile_scale else { return *self; };
+        let fitted = scale.fit_layers_width(row_width);
+        if (fitted.factor() - scale.factor()).abs() < 1e-4 {
+            return *self;
+        }
+        let mut out = CAPY_METRICS.for_drawer(fitted);
+        out.layer_row_height = self.layer_row_height;
+        out.drawer.layer_disclosure_footer_height = self.drawer.layer_disclosure_footer_height;
+        out
     }
 
     pub(crate) fn choice_field_metrics(&self) -> ctk::style::MenuButtonMetrics {
@@ -1559,6 +1609,18 @@ impl CapyTheme {
         }
     }
 
+    pub fn fit_layer_row_width(&self, row_width: f32) -> Self {
+        let metrics = self.metrics.fit_layer_row_width(row_width);
+        if metrics == self.metrics {
+            return *self;
+        }
+        Self {
+            tokens: Self::build_tokens(self.palette, metrics),
+            metrics,
+            ..*self
+        }
+    }
+
     pub fn paint_window_outline<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, viewport: [f32; 2], radius: f32, shape: ctk::WindowControlShape) {
         let alpha = if self.high_contrast { WINDOW_OUTLINE_HIGH_CONTRAST } else { WINDOW_OUTLINE };
         let color = if shape == ctk::WindowControlShape::Breeze {
@@ -1868,6 +1930,7 @@ impl ButtonCatalog for CapyTheme {
                 }
             }
             CapyButton::ListRow => {
+                s.radius = m.drawer.row_radius;
                 if sel {
                     s.fill = c.selection;
                 }
@@ -2267,7 +2330,11 @@ impl TextInputCatalog for CapyTheme {
             fill: dim(fill),
             border: self.high_contrast_border(),
             error_border: Border::new(Color::rgba(red, green, blue, 1.0), f.error_width),
-            radius: if m.drawer.tile_scale.is_some() { m.drawer.row_radius } else if dialog && !matches!(class, CapyTextInput::Alert | CapyTextInput::Picker) { squircle_radius(f.dialog_radius) } else { m.radius.control },
+            radius: if dialog && !matches!(class, CapyTextInput::Alert | CapyTextInput::Picker) {
+                if m.drawer.tile_scale.is_some() { m.drawer.row_radius } else { squircle_radius(f.dialog_radius) }
+            } else {
+                m.radius.control
+            },
             icon: (kind == TextFieldKind::Search).then_some(("system-search-symbolic", f.icon_size)),
             clear: (kind == TextFieldKind::Search).then_some(("edit-clear-symbolic", f.icon_size)),
             text_color: dim(ink),

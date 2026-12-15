@@ -574,7 +574,7 @@ pub fn paint_brush_preview_row<T, O>(
         };
         if row_fill.0[3] > 0.0 || accent_ring || theme.high_contrast {
             ctx.declare(row_rect)
-                .radius(m.radius.control)
+                .radius(m.drawer.row_radius)
                 .fill(row_fill)
                 .border(border)
                 .finish();

@@ -106,7 +106,7 @@ pub(crate) enum PanelPart {
     Scrollbar { key: ScrollAreaKey, track: ctk::widget::ScrollbarTrack },
     ToolbarTile { tile_id: u32, control: ToolbarControl },
     LayerBlendButton { document_id: Option<Arc<str>>, layer_id: u64, node: NodeId },
-    LayerFooterMore { document: u64, width: f32, target: Option<layer_ui::LayerContextTarget> },
+    LayerFooterMore { document: u64, width: f32, scale: Option<layer_ui::DrawerScale>, target: Option<layer_ui::LayerContextTarget> },
     LayerRow {
         document: u64, id: u64, geometry: layer_ui_kit::components::layer_row::LayerRowHitGeometry,
         swipe: layer_ui::LayerSwipePolicy, right_swipe: Option<LayerAction>,
@@ -796,14 +796,42 @@ impl PanelRegistry {
             }
             for instance in self.instances.values_mut() {
                 let PanelBody::Layers(layers) = &mut instance.body else { continue };
-                let list = match instance.slot {
-                    PanelSlot::Bubble(id) => snap.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref())
-                        .map(|card| layer_ui_kit::components::panel_layout::LayerPanelLayout::bubble_card(card.size, card.full, &CAPY_METRICS).list),
-                    PanelSlot::Drawer(id) => crate::drawers::panel_body(drawers, snap, id, Panel::Layers)
-                        .map(|body| layer_ui_kit::components::panel_layout::LayerPanelLayout::new(body, false, &CAPY_METRICS).list),
-                    _ => None,
+                let (metrics, list) = match instance.slot {
+                    PanelSlot::Bubble(id) => (
+                        CAPY_METRICS,
+                        snap.bubbles.iter().find(|bubble| bubble.view.id == id).and_then(|bubble| bubble.view.card.as_ref()).map(|card| {
+                            layer_ui_kit::components::panel_layout::LayerPanelLayout::bubble_card(
+                                card.size,
+                                card.full,
+                                card.properties,
+                                &snap.document.layer_properties.disclosure,
+                                &CAPY_METRICS,
+                            )
+                            .list
+                        }),
+                    ),
+                    PanelSlot::Drawer(id) => {
+                        let metrics = CAPY_METRICS.for_drawer_opt(crate::drawers::drawer_scale(drawers, id));
+                        let list = crate::drawers::panel_body(drawers, snap, id, Panel::Layers).map(|body| {
+                            let content = crate::drawers::find_drawer(snap, id)
+                                .and_then(|d| d.layer_properties)
+                                .map_or(body, |properties| {
+                                    layer_ui_kit::components::layer_row::BubbleCardLayout::for_disclosure(
+                                        body,
+                                        true,
+                                        properties,
+                                        &snap.document.layer_properties.disclosure,
+                                        &metrics,
+                                    )
+                                    .content
+                                });
+                            layer_ui_kit::components::panel_layout::LayerPanelLayout::new(content, false, &metrics).list
+                        });
+                        (metrics, list)
+                    }
+                    _ => (CAPY_METRICS, None),
                 };
-                if let Some(list) = list { layers.reveal_editing_row(snap, list); }
+                if let Some(list) = list { layers.reveal_editing_row(snap, list, &metrics); }
             }
         }
     }
@@ -842,6 +870,9 @@ impl PanelRegistry {
     }
     pub(crate) fn scroll_key_for(&self, mount: MountId) -> Option<ScrollAreaKey> {
         self.instances.get(&mount)?.body.scroll().map(ScrollView::key)
+    }
+    pub(crate) fn slot_for(&self, mount: MountId) -> Option<PanelSlot> {
+        self.instances.get(&mount).map(|i| i.slot)
     }
     pub(crate) fn is_primary(&self, mount: MountId) -> bool {
         self.instances.get(&mount).is_none_or(|i| i.is_primary)

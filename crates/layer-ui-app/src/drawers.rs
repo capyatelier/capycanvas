@@ -29,6 +29,9 @@ pub(crate) fn all_drawers(snap: &UiSnapshot) -> impl Iterator<Item = &ContentDra
 pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDrawer> {
     all_drawers(snap).find(|d| DrawerId::from_anchor(d.anchor) == id)
 }
+pub(crate) fn drawer_scale(drawers: &[PresentedDrawer], id: DrawerId) -> Option<layer_ui::DrawerScale> {
+    drawers.iter().find(|d| DrawerId::from_anchor(d.anchor) == id)?.placement.scale()
+}
 pub(crate) fn panel_body(drawers: &[PresentedDrawer], snap: &UiSnapshot, id: DrawerId, panel: Panel) -> Option<ctk_scene::Rect> {
     let drawer = find_drawer(snap, id)?;
     let frame = drawers.iter().find(|d| d.anchor == drawer.anchor)?;
@@ -40,7 +43,15 @@ pub use layer_ui_kit::components::surface::{drawer_slide_progress, resolve_drawe
 pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) -> UiAction {
     let measurements = snapshot.customization.column_drawers.iter().filter_map(|drawer| {
         let DrawerAnchor::Column { group, .. } = drawer.anchor else { return None };
-        let b = resolve_drawer_placement(drawer, &snapshot.layout_input, viewport, hdr_paint(snapshot), &CAPY_METRICS)?.bounds;
+        let b = resolve_drawer_placement(
+            drawer,
+            &snapshot.layout_input,
+            viewport,
+            hdr_paint(snapshot),
+            &CAPY_METRICS,
+            Some(&snapshot.document.layer_properties),
+        )?
+        .bounds;
         let ok = [b.x, b.y, b.width, b.height].into_iter().all(f32::is_finite);
         (ok && b.width > 0.0 && b.height > 0.0).then_some(ColumnDrawerMeasurement { group, bounds: b })
     }).collect();
@@ -106,8 +117,16 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
     let reduced = state.motion.reduced_motion();
     let torn_away = next.workspace_update.drag.is_some();
     let viewport = state.last_viewport;
-    let place = |snap: &UiSnapshot, drawer: &ContentDrawer|
-        resolve_drawer_placement(drawer, &snap.layout_input, viewport, hdr_paint(snap), &CAPY_METRICS);
+    let place = |snap: &UiSnapshot, drawer: &ContentDrawer| {
+        resolve_drawer_placement(
+            drawer,
+            &snap.layout_input,
+            viewport,
+            hdr_paint(snap),
+            &CAPY_METRICS,
+            Some(&snap.document.layer_properties),
+        )
+    };
     let current_swipe = state.drawer_swipe;
     let swiped = |id: DrawerId| current_swipe.filter(|swipe| swipe.id() == id);
     if let Some(snap) = previous.as_ref() {
@@ -177,11 +196,18 @@ pub(crate) fn presented_drawers(state: &HostState, next: Option<&UiSnapshot>, la
     let current = next.layout_input.with_layout(layout.unwrap_or(&next.layout.workspace.layout));
     let retiring = state.drawer_transitions.iter().filter_map(|(id, transition)| {
         let previous = transition.retiring.as_deref()?;
-        Some((find_drawer(previous, *id)?, previous.layout_input.with_layout(&previous.layout.workspace.layout), hdr_paint(previous)))
+        Some((
+            find_drawer(previous, *id)?,
+            previous.layout_input.with_layout(&previous.layout.workspace.layout),
+            hdr_paint(previous),
+            &previous.document.layer_properties,
+        ))
     });
-    all_drawers(next).map(|drawer| (drawer, current.clone(), hdr_paint(next))).chain(retiring)
-        .filter_map(|(drawer, input, hdr)| {
-            let mut placement = resolve_drawer_placement(drawer, &input, viewport, hdr, &CAPY_METRICS)?;
+    all_drawers(next)
+        .map(|drawer| (drawer, current.clone(), hdr_paint(next), &next.document.layer_properties))
+        .chain(retiring)
+        .filter_map(|(drawer, input, hdr, properties)| {
+            let mut placement = resolve_drawer_placement(drawer, &input, viewport, hdr, &CAPY_METRICS, Some(properties))?;
             let full = placement.bounds;
             if let Some(transition) = state.drawer_transitions.get(&DrawerId::from_anchor(drawer.anchor)) {
                 let swipe = state.drawer_swipe.filter(|swipe| swipe.id() == DrawerId::from_anchor(drawer.anchor));

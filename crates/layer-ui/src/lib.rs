@@ -214,7 +214,7 @@ pub use glass::{BlurStyle, GlassColor, GlassContrast, GlassPalette, Transparency
 mod workspace;
 mod workspace_manager_ui;
 mod workspace_manager_view;
-pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow};
+pub use session::{FillScope, FillGestureView, FillPillView, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for};
 pub use workspace_manager_ui::{ManagedWorkspace, WorkspaceChoice, WorkspaceCommand};
 pub use workspace_manager_view::{WORKSPACE_TOOLBAR_PANES, FocusTarget, ManagerAction, ManagerButton, ManagerChoice, ManagerCopy, input_action as workspace_input_action, ManagerDetails, ManagerLayout, ManagerPage, ManagerPrompt,
     ManagerStatus, PackageKind, SwitcherEdit, WorkspaceInput, WorkspacePin, WorkspaceRow, WorkspaceView};
