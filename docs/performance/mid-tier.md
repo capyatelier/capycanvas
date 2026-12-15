@@ -2572,6 +2572,23 @@ control blocks, which lowers its median. The other rows are level.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing/tcl_9491g/`.
 
+Blending the contrast glass's step direction across its clipping band,
+measured 2026-12-15 on TCL 9491G: control `706fef4756` → candidate: this
+change, dev-perf APKs, blocks A B B A, light theme, Medium transparency,
+`Tier-24MP.capy`, eight gallery opens and closes into Sketch and eight Layers
+column opens and closes in Paint per block, three rapid pinches in Paint.
+Timing is level.
+
+| Motion | Presents/s, median | Pooled p99 gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- |
+| Gallery open | 54.77 → 53.95 | 99.96 → 100.00 | 1240 → 1241 |
+| Gallery close | 58.18 → 58.12 | 33.32 → 33.34 | 634 → 627 |
+| Layers column open | 53.85 → 55.23 | 33.39 → 33.40 | |
+| Layers column close | 55.70 → 55.87 | 33.42 → 33.34 | |
+| Rapid pinch | 51.29 → 52.99 | 83.34 → 83.31 | |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/contrast/tcl_9491g/`.
+
 ## Drawer open and close
 
 The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same

@@ -1109,7 +1109,7 @@ fn contrast_direction(inst: GlassInstance, flags: u32) -> f32 {
             if settled != 0.0 {
                 return settled;
             }
-            spread = glass_contrast_include(spread, resting, inst.contrast, limit);
+            spread = glass_contrast_include(spread, resting);
         }
     }
     return glass_contrast_direction(spread, inst.contrast, limit);

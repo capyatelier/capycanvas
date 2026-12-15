@@ -171,7 +171,7 @@ fn contrast_direction(bounds: vec4<f32>, radii: vec4<f32>, shape: vec4<f32>, rul
             if settled != 0.0 {
                 return settled;
             }
-            spread = glass_contrast_include(spread, resting, rule, limit);
+            spread = glass_contrast_include(spread, resting);
         }
     }
     return glass_contrast_direction(spread, rule, limit);

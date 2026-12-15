@@ -1311,49 +1311,54 @@ fn contrast_triangle_region_matches_contrast_rounded_region() {
     }
 }
 
+fn solid_paper_doc(paper: [f32; 4]) -> WgpuRasterizer {
+    let mut r = document([512, 256]);
+    let mut dab = crate::layer_tests::dab(paper);
+    dab.center = layer_core::Point { x: 128., y: 128. };
+    dab.radii = [512.; 2];
+    let scene = r.artwork_frame.as_ref().unwrap().scene.clone();
+    let target = scene.view().targets().find(|t| matches!(t, SourceTarget::Paint(_))).unwrap();
+    let mut batch = crate::layer_tests::batch(target);
+    batch.damage = layer_core::Rect { min: layer_core::Point { x: 0., y: 0. }, max: layer_core::Point { x: 256., y: 256. } };
+    crate::test_support::submit_ready(&mut r, FramePacket {
+        view: view([256, 256], 0.),
+        dabs: &[dab],
+        dab_batches: &[batch],
+        composite_all: true,
+        ..packet(scene.view(), [256, 256])
+    }).unwrap();
+    r
+}
+
+fn sample_rgb_box(bytes: &[u8], width: u32, [x0, y0, w, h]: [u32; 4]) -> [f32; 3] {
+    let mut sum = [0.0f32; 3];
+    let n = (w * h) as f32;
+    for y in y0..y0 + h {
+        for x in x0..x0 + w {
+            let i = ((y * width + x) * 4) as usize;
+            sum[0] += bytes[i] as f32;
+            sum[1] += bytes[i + 1] as f32;
+            sum[2] += bytes[i + 2] as f32;
+        }
+    }
+    [sum[0] / n, sum[1] / n, sum[2] / n]
+}
+
+fn max_rgb_delta(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+}
+
 #[test]
 fn glass_stays_continuous_when_paper_edge_crosses_window_edges_in_1px_steps() {
     let size = [256, 256];
-    let make_doc = |paper: [f32; 4]| {
-        let mut r = document([512, 256]);
-        let mut dab = crate::layer_tests::dab(paper);
-        dab.center = layer_core::Point { x: 128., y: 128. };
-        dab.radii = [512.; 2];
-        let scene = r.artwork_frame.as_ref().unwrap().scene.clone();
-        let target = scene.view().targets().find(|t| matches!(t, SourceTarget::Paint(_))).unwrap();
-        let mut batch = crate::layer_tests::batch(target);
-        batch.damage = layer_core::Rect { min: layer_core::Point { x: 0., y: 0. }, max: layer_core::Point { x: 256., y: 256. } };
-        crate::test_support::submit_ready(&mut r, FramePacket {
-            view: view(size, 0.),
-            dabs: &[dab],
-            dab_batches: &[batch],
-            composite_all: true,
-            ..packet(scene.view(), [256, 256])
-        }).unwrap();
-        r
-    };
-    let r_blue = make_doc([35. / 255., 95. / 255., 195. / 255., 1.]);
-    let r_white = make_doc([1., 1., 1., 1.]);
+    let r_blue = solid_paper_doc([35. / 255., 95. / 255., 195. / 255., 1.]);
+    let r_white = solid_paper_doc([1., 1., 1., 1.]);
     let light_switcher = ([0.302748, 0.32, 0.32, -0.0812], [0.6, 1., 0., 0.]);
-    let dark_switcher = ([0.985383, -0.32, 0.32, 0.0199], [0.6, 1., 0., 0.]);
+    let dark_switcher = ([0.985383, -0.32, 0.32, -0.0199], [0.6, 1., 0., 0.]);
     let light_surround = [184u8, 184, 184].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
     let dark_surround = [51u8, 51, 51].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
-    let sample_box = |bytes: &[u8], [x0, y0, w, h]: [u32; 4]| -> [f32; 3] {
-        let mut sum = [0.0f32; 3];
-        let n = (w * h) as f32;
-        for y in y0..y0 + h {
-            for x in x0..x0 + w {
-                let i = ((y * size[0] + x) * 4) as usize;
-                sum[0] += bytes[i] as f32;
-                sum[1] += bytes[i + 1] as f32;
-                sum[2] += bytes[i + 2] as f32;
-            }
-        }
-        [sum[0] / n, sum[1] / n, sum[2] / n]
-    };
-    let max_delta = |a: [f32; 3], b: [f32; 3]| {
-        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
-    };
+    let sample_box = |bytes: &[u8], rect: [u32; 4]| sample_rgb_box(bytes, size[0], rect);
+    let max_delta = max_rgb_delta;
     let rotate_box = |[x0, y0, w, h]: [u32; 4], turns: u32| -> [u32; 4] {
         match turns % 4 {
             1 => [size[1] - y0 - h, x0, h, w],
@@ -1443,3 +1448,55 @@ fn glass_stays_continuous_when_paper_edge_crosses_window_edges_in_1px_steps() {
     assert!(failures.is_empty(), "Window-edge glass discontinuities:\n{}", failures.join("\n"));
 }
 
+#[test]
+fn contrast_switcher_stays_continuous_when_white_paper_pans_under_it_in_1px_steps() {
+    let size = [256, 256];
+    let r_white = solid_paper_doc([1., 1., 1., 1.]);
+    let surface = texture(&r_white, size);
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    let light_surround = [decode(184), decode(184), decode(184), 1.];
+    let dark_surround = [decode(51), decode(51), decode(51), 1.];
+    let mut failures = Vec::new();
+    for (label, rule, surround, expect_paper, expect_surround) in [
+        ("light-sw", [0.302748, 0.32, 0.32, -0.0812], light_surround, 228.0f32, 210.0f32),
+        ("dark-sw", [0.985383, -0.32, 0.32, -0.0199], dark_surround, 142.0f32, 46.0f32),
+    ] {
+        let switcher = [region([48., 8., 160., 32.], [12.; 4]).with_contrast(rule, PROBED)];
+        for continuous in [false, true] {
+            let mut presenter = ViewportPresenter::for_renderer(&r_white, FORMAT);
+            presenter.set_backdrop(&r_white, &switcher, Default::default(), false);
+            let mut top_samples = Vec::new();
+            let mut mid_samples = Vec::new();
+            for step in -40i32..=80 {
+                let v = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [1., 0., 0., 1., 0., step as f32] };
+                if !continuous {
+                    presenter = ViewportPresenter::for_renderer(&r_white, FORMAT);
+                    presenter.set_backdrop(&r_white, &switcher, Default::default(), false);
+                }
+                pollster::block_on(presenter.prepare(&r_white)).unwrap();
+                presenter.present(&r_white, &surface.create_view(&Default::default()), v, surround).unwrap();
+                let bytes = crate::layer_tests::page_bytes(&r_white, &surface);
+                top_samples.push((step, sample_rgb_box(&bytes, size[0], [64, 10, 128, 4])));
+                mid_samples.push((step, sample_rgb_box(&bytes, size[0], [64, 22, 128, 4])));
+            }
+            for (part, samples) in [("top", &top_samples), ("mid", &mid_samples)] {
+                let first = samples.first().unwrap().1;
+                let last = samples.last().unwrap().1;
+                let worst = samples.windows(2)
+                    .map(|w| (max_rgb_delta(w[1].1, w[0].1), w[0].0, w[1].0))
+                    .max_by(|a, b| a.0.total_cmp(&b.0))
+                    .unwrap();
+                if max_rgb_delta(first, [expect_paper; 3]) > 2.5
+                    || max_rgb_delta(last, [expect_surround; 3]) > 2.5
+                    || worst.0 > 13.0
+                {
+                    failures.push(format!(
+                        "{label} {part} cont={continuous}: first={first:.1?} (want {expect_paper:.0}) last={last:.1?} (want {expect_surround:.0}) worst={:.1}({}->{})",
+                        worst.0, worst.1, worst.2
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "White-paper switcher contrast discontinuities:\n{}", failures.join("\n"));
+}

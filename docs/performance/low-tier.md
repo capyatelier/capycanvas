@@ -3598,6 +3598,24 @@ gallery opens at 35.01 presents/s against 51.57 in its second block and
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing/tcl/`.
 
+Blending the contrast glass's step direction across its clipping band,
+measured 2026-12-15 on TCL TAB 11 Gen 2: control `706fef4756` → candidate:
+this change, dev-perf APKs, blocks A B B (the closing control block did not
+run because the tablet was taken), light theme, Medium transparency,
+`Tier-12MP.capy`, eight gallery opens and closes into Sketch and eight Layers
+column opens and closes in Paint per block, three rapid pinches in Paint.
+Candidate figures are the mean of its two block medians. Timing is level.
+
+| Motion | Presents/s, median | Pooled p99 gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- |
+| Gallery open | 51.57 → 51.54 | 99.97 → 99.96 | 1215 → 1214 |
+| Gallery close | 56.27 → 55.83 | 33.35 → 33.38 | 586 → 579 |
+| Layers column open | 52.01 → 51.85 | 33.41 → 33.42 | |
+| Layers column close | 55.74 → 55.95 | 33.34 → 33.34 | |
+| Rapid pinch | 53.39 → 53.18 | 66.42 → 66.63 | |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/contrast/tcl/`.
+
 ## Drawer open and close
 
 Measured 2026-12-14 on TCL TAB 11 Gen 2: control `8229066e29` → candidate:

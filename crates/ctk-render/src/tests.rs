@@ -2671,11 +2671,46 @@ fn contrast_glass_picks_its_step_from_its_unsnapped_bounds_like_the_canvas_prese
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let mut list = DisplayList::new(Size::new(51.2, 51.2), 1.25);
     list.push(contrast_panel(Rect::new(4., 6., 40., 36.), GlassMode::MovingOwnsBlur, [0.5, 0.5, 0.5, 1.],
-        contrast(0.302748, Lighter, Some((0.0611, AwayFromInk)))));
+        contrast(0.302748, Lighter, Some((0.0812, AwayFromInk)))));
     driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(list, ClipTree::new())));
     let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 30, 40);
-    assert!(got[..3].iter().all(|v| v.abs_diff(182) <= 2) && got[3] == 255,
-        "the probes at 7.5 px, as the presenter takes them, find the light edge too light to step away, so the well steps toward the text: {got:?}");
+    assert!(got[..3].iter().all(|v| v.abs_diff(210) <= 2) && got[3] == 255,
+        "the probes at 7.5 px, as the presenter takes them, blend toward the text more than snapped 8 px bounds would: {got:?}");
+}
+
+#[test]
+fn moving_contrast_glass_blends_step_direction_continuously_across_the_clipping_band() {
+    use ctk_scene::{ContrastSide::*, StepDirection::*};
+    let (device, queue) = headless_device();
+    let extent = [64, 64];
+    let (texture, view) = create_target(&device, extent);
+    let (blur, blur_view, size) = create_backdrop(&device, &queue, extent);
+    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    for (name, rule, base, ramp, expect_start, expect_end) in [
+        ("light-sw", contrast(0.302748, Lighter, Some((0.0812, AwayFromInk))), 184u8, (184u8..=255).collect::<Vec<_>>(), 210u8, 159u8),
+        ("dark-hv", contrast(0.985383, Darker, Some((0.0566, TowardInk))), 51u8, (128u8..=200).collect::<Vec<_>>(), 66u8, 36u8),
+    ] {
+        let mut samples = Vec::new();
+        for edge in ramp {
+            let rows: Vec<u8> = (0..size[1])
+                .flat_map(|row| [if row <= 2 { edge } else { base }; 3].into_iter().chain([255]).cycle().take(size[0] as usize * 4))
+                .collect();
+            queue.write_texture(blur.as_image_copy(), &rows, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: None }, blur.size());
+            let mut list = DisplayList::new(Size::new(64., 64.), 1.);
+            list.push(contrast_panel(Rect::new(0., 0., 64., 64.), GlassMode::MovingOwnsBlur, [0.5, 0.5, 0.5, 1.], rule));
+            driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(list, ClipTree::new())));
+            let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 48);
+            samples.push((edge, got[0]));
+        }
+        assert!(samples.first().unwrap().1.abs_diff(expect_start) <= 2, "{name}: start {:?}, want {expect_start}", samples.first());
+        assert!(samples.last().unwrap().1.abs_diff(expect_end) <= 2, "{name}: end {:?}, want {expect_end}", samples.last());
+        let worst = samples.windows(2).map(|w| (w[1].1.abs_diff(w[0].1), w[0].0, w[1].0, w[0].1, w[1].1))
+            .max_by_key(|t| t.0).unwrap();
+        assert!(worst.0 <= 6, "{name}: discontinuous contrast blend across edge {} -> {}: {} -> {} (jump {})",
+            worst.1, worst.2, worst.3, worst.4, worst.0);
+    }
 }
 
 #[test]
