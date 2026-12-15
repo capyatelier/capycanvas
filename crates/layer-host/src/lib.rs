@@ -3665,7 +3665,8 @@ mod tests {
         assert!(host.query(json!({"type":"drawer","heights":[],"progress":1})).unwrap().is_null());
         let open = host.query(json!({"type":"drawer","heights":[360],"progress":1})).unwrap();
         let placement = open["placement"].clone();
-        let width = host.session.state().customization.drawer.as_ref().unwrap().column_widths(1600.)[0];
+        let width = host.session.state().customization.drawer.as_ref().unwrap()
+            .placed_column_widths(&host.session.layout_resolve_input(), [1600., 1000.]).unwrap()[0];
         assert_eq!(placement["bounds"]["width"], width);
         assert_eq!(placement["bounds"]["height"], 360.);
         assert!(open["connection"].is_object());
@@ -3678,6 +3679,23 @@ mod tests {
             else { assert_eq!(closed["placement"]["bounds"]["height"], 0.); }
         }
         assert_eq!(host.session.engine().document().revision, revision);
+
+        let mut narrow_layout = layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Windows);
+        let narrow_vp = [500., 900.];
+        let bar = narrow_layout.add_toolbar(None, "LargeColor", &[ToolbarControl::Color]).unwrap();
+        narrow_layout.move_panel(narrow_vp, bar, layer_ui::DockTarget::Edge { edge: layer_ui::Edge::Left, outer: false }).unwrap();
+        narrow_layout.set_tile_style(bar, layer_ui::TileStyle::Large, narrow_vp).unwrap();
+        let narrow_tile = narrow_layout.panel(bar).unwrap().tiles()[0].id;
+        host.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState { layout: narrow_layout, ..layer_ui::WorkspaceState::default() }),
+        }).unwrap();
+        host.resize(500, 900, 1.).unwrap();
+        host.dispatch(UiAction::ActivateTile { panel: bar, tile: narrow_tile }).unwrap();
+        let narrow_open = host.query(json!({"type":"drawer","heights":[400],"progress":1})).unwrap();
+        let narrow_width = host.session.state().customization.drawer.as_ref().unwrap()
+            .placed_column_widths(&host.session.layout_resolve_input(), narrow_vp).unwrap()[0];
+        assert!(narrow_width < layer_ui::DrawerScale::from_tile_height(72.).color_drawer_width());
+        assert_eq!(narrow_open["placement"]["bounds"]["width"], narrow_width);
     }
 
     #[test]

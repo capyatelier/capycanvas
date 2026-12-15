@@ -169,10 +169,17 @@ fn supplied_drawer_geometry_rejects_invalid_measurements() {
 
 #[test]
 fn layer_drawer_width_is_stable_across_scaled_viewports() {
-    let drawer=ContentDrawer {brush_family:None,anchor:DrawerAnchor::Header {id:1},columns:vec![vec![Panel::Layers]],
-        tabs:None,compact:false,layer_properties:None,tool_set:None,sets_column:false,dismissal:DrawerDismissal::OutsideContact};
-    assert_eq!(drawer.column_widths(1920.),[280.]);
-    for scale in [1.,1.25,1.5,2.] {assert_eq!(drawer.column_widths(1920./scale),[280.]);}
+    let mut layout=DockLayout::default();
+    layout.header.add(HeaderZone::Left,None,&[HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}]).unwrap();
+    let id=layout.header.entries().find(|e| e.item==HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
+    layout.header_presentation=HeaderPresentation {
+        height:48.,
+        items:vec![HeaderItemBounds {id,bounds:Bounds {x:400.,y:6.,width:36.,height:36.}}],
+    };
+    let drawer=ContentDrawer::for_header(&layout,id).unwrap();
+    let input=LayoutResolveInput::new(&layout,None);
+    assert_eq!(drawer.placed_column_widths(&input,[1920.,1080.]).unwrap(),[280.]);
+    for scale in [1.,1.25,1.5,2.] {assert_eq!(drawer.placed_column_widths(&input,[1920./scale,1080./scale]).unwrap(),[280.]);}
 }
 
 #[test]

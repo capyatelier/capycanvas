@@ -1287,6 +1287,9 @@ impl ColorArcCaption {
     const BOTTOM: f32 = 4.;
     pub const FONT_FAMILY: &str = "Adwaita Sans";
     pub fn font_size(size: f32) -> f32 { (size * 0.044).clamp(9., 12.) }
+    pub fn drawer_font_size(size: f32) -> f32 {
+        (size / 20.).clamp(9., 12.)
+    }
     fn new(center: [f32; 2], mut radius: f32, font_size: f32, controls: [[f32; 4]; 4]) -> Self {
         loop {
             let (mut min_angle, mut max_angle) = (0f32, std::f32::consts::PI);
@@ -1347,10 +1350,13 @@ fn arc_baseline(center: [f32; 2], radius: f32, angle: f32, tangent: f32) -> [f32
 }
 
 impl ColorState {
-    pub fn readout_arc(&self, half: f32, mut measure: impl FnMut(char, f32) -> f32) -> Option<ColorReadoutArc> {
+    pub fn readout_arc(&self, half: f32, measure: impl FnMut(char, f32) -> f32) -> Option<ColorReadoutArc> {
+        self.readout_arc_with_font(half, ColorArcCaption::font_size(half * 2.), measure)
+    }
+    pub fn readout_arc_with_font(&self, half: f32, initial_font: f32, mut measure: impl FnMut(char, f32) -> f32) -> Option<ColorReadoutArc> {
         if !half.is_finite() || half < 64. { return None; }
         let radius = ColorPanelLayout::channel_radius(half * 2.);
-        let mut font = ColorArcCaption::font_size(half * 2.);
+        let mut font = initial_font;
         let texts = self.readout_layout_text();
         let rgb = self.readout == ColorReadout::Rgb;
         let available = radius * std::f32::consts::FRAC_PI_2 - 4.;
@@ -1427,16 +1433,22 @@ impl ColorPanelLayout {
         crate::HeightRequest { minimum, natural }
     }
     pub fn fit(width: f32, height: Option<f32>, fixed_height: f32, hdr: bool) -> Option<ColorPanelFit> {
-        Self::fit_minimum(width, height, fixed_height, hdr, 128.)
+        Self::fit_minimum_scaled(width, height, fixed_height, hdr, 128., None)
+    }
+    pub fn fit_scaled(width: f32, height: Option<f32>, fixed_height: f32, hdr: bool, scale: Option<crate::DrawerScale>) -> Option<ColorPanelFit> {
+        Self::fit_minimum_scaled(width, height, fixed_height, hdr, 128., scale)
     }
     pub fn fit_wheel(width: f32, height: f32, fixed_height: f32, hdr: bool, minimum_wheel: f32) -> Option<ColorPanelFit> {
-        Self::fit_minimum(width, Some(height), fixed_height, hdr, Self::stage_for_wheel(minimum_wheel)?.ceil())
+        Self::fit_wheel_scaled(width, height, fixed_height, hdr, minimum_wheel, None)
     }
-    fn fit_minimum(width: f32, height: Option<f32>, fixed_height: f32, hdr: bool, minimum: f32) -> Option<ColorPanelFit> {
+    pub fn fit_wheel_scaled(width: f32, height: f32, fixed_height: f32, hdr: bool, minimum_wheel: f32, scale: Option<crate::DrawerScale>) -> Option<ColorPanelFit> {
+        Self::fit_minimum_scaled(width, Some(height), fixed_height, hdr, Self::stage_for_wheel(minimum_wheel)?.ceil(), scale)
+    }
+    fn fit_minimum_scaled(width: f32, height: Option<f32>, fixed_height: f32, hdr: bool, minimum: f32, scale: Option<crate::DrawerScale>) -> Option<ColorPanelFit> {
         if !width.is_finite() || width < 0. || !fixed_height.is_finite() || fixed_height < 0.
             || height.is_some_and(|h| !h.is_finite() || h < 0.) { return None; }
         let width = width.max(minimum);
-        let geometry = |size| if hdr { Self::with_hdr(size) } else { Self::new(size) };
+        let geometry = |size| if hdr { Self::with_hdr_scaled(size, scale) } else { Self::new_scaled(size, scale) };
         let natural = geometry(width)?;
         let natural_height = natural.height().max(width);
         let room = height.map(|h| (h - fixed_height).max(0.));
@@ -1459,8 +1471,19 @@ impl ColorPanelLayout {
                         None => (minimum, geometry(minimum)?),
                     }
                 } else {
-                    let size = width.min(room).floor().max(minimum);
-                    (size, geometry(size)?)
+                    let upper = width.min(room).floor().max(minimum);
+                    let candidate = geometry(upper)?;
+                    if candidate.height().max(upper) <= room {
+                        (upper, candidate)
+                    } else {
+                        match (minimum as u32..=upper as u32).rev().find_map(|size| {
+                            let layout = geometry(size as f32)?;
+                            (layout.height().max(size as f32) <= room).then_some((size as f32, layout))
+                        }) {
+                            Some(fit) => fit,
+                            None => (minimum, geometry(minimum)?),
+                        }
+                    }
                 }
             }
             _ => (width, natural),
@@ -1497,7 +1520,10 @@ impl ColorPanelLayout {
     }
     /// Preserve each swatch's SDR edge clearance from the new outer arc.
     pub fn with_hdr(size: f32) -> Option<Self> {
-        let mut layout = Self::new(size)?;
+        Self::with_hdr_scaled(size, None)
+    }
+    pub fn with_hdr_scaled(size: f32, scale: Option<crate::DrawerScale>) -> Option<Self> {
+        let mut layout = Self::new_scaled(size, scale)?;
         let wheel = ColorWheelGeometry::new(layout.wheel[2])?;
         let arc = HdrIntensityArc::new(size)?;
         let expansion = arc.radius + arc.width * 0.5 - wheel.outer;
@@ -1509,7 +1535,7 @@ impl ColorPanelLayout {
             b[1] = arc.center[1] + (distance * distance - dx * dx).sqrt() - b[3] * 0.5;
         }
         layout.swap[1] += layout.background[1] - old_background_y;
-        let font = ColorArcCaption::font_size(size);
+        let font = if scale.is_some() { ColorArcCaption::drawer_font_size(size) } else { ColorArcCaption::font_size(size) };
         let radius = arc.radius + arc.width * 0.5 + font + layout.readout_radius - wheel.outer;
         layout.intensity_caption = ColorArcCaption::new(arc.center, radius, font,
             [layout.foreground, layout.background, layout.swap, layout.transparent]);
@@ -1522,20 +1548,53 @@ impl ColorPanelLayout {
             .max(self.intensity_caption.center[1] + self.intensity_caption.radius + ColorArcCaption::BOTTOM)
     }
     pub fn new(size: f32) -> Option<Self> {
+        Self::new_scaled(size, None)
+    }
+    pub fn new_scaled(size: f32, scale: Option<crate::DrawerScale>) -> Option<Self> {
         if !size.is_finite() || size < 128. {
             return None;
         }
         let inset = Self::wheel_inset(size);
         let wheel = [inset, inset, size - 2. * inset, size - 2. * inset];
         let outer = wheel[2] * 0.49;
-        let fg = (size * 0.17).round().clamp(30., 44.);
-        let bg = (fg * 0.8).round();
+        let (fg, bg, swap, swap_gap, shape) = match scale {
+            Some(scale) => {
+                let k = scale.factor();
+                let full_stage = Self::stage_for_wheel(scale.color_wheel_target()).unwrap_or(240. * k + 28.);
+                let ratio = (size / full_stage).min(1.0);
+                let max_fg = (44. * k).round();
+                let fg = (44. * k * ratio).round().clamp(30., max_fg);
+                let bg = (fg * (35. / 44.)).round();
+                let max_swap = (24. * k).round();
+                let swap = (24. * k * ratio).round().clamp(20., max_swap);
+                let max_gap = (2. * k).round();
+                let swap_gap = (2. * k * ratio).round().clamp(2., max_gap);
+                let max_shape = (28. * k).round();
+                let shape = (28. * k * ratio).round().clamp(24., max_shape);
+                (fg, bg, swap, swap_gap, shape)
+            }
+            None => {
+                let fg = (size * 0.17).round().clamp(30., 44.);
+                let bg = (fg * 0.8).round();
+                let swap = (size * 0.085).round().clamp(20., 24.);
+                let shape = (size * 0.1).round().clamp(24., 28.);
+                (fg, bg, swap, 2., shape)
+            }
+        };
         let background = [(fg * 0.54).round(), size - bg, bg, bg];
         let c = size * 0.5;
         let distance = (background[0] + bg * 0.5 - c).hypot(background[1] + bg * 0.5 - c);
         let transparent = (c + distance / std::f32::consts::SQRT_2 - bg * 0.5).round();
-        let swap = (size * 0.085).round().clamp(20., 24.);
-        let shape = (size * 0.1).round().clamp(24., 28.);
+        let swap_x = background[0] + bg + swap_gap;
+        let mut swap_y = size - swap;
+        if scale.is_some() {
+            let min_dist = outer + swap * 0.5;
+            let dx = (swap_x + swap * 0.5 - c).abs();
+            if dx < min_dist {
+                let min_cy = c + (min_dist * min_dist - dx * dx).sqrt();
+                swap_y = swap_y.max((min_cy - swap * 0.5).ceil());
+            }
+        }
         let angles = [-57_f32, -33.];
         Some(Self {
             wheel,
@@ -1543,7 +1602,7 @@ impl ColorPanelLayout {
             background,
             transparent: [transparent, transparent, bg, bg],
             edit: [size - swap, 0., swap, swap],
-            swap: [background[0] + bg + 2., size - swap, swap, swap],
+            swap: [swap_x, swap_y, swap, swap],
             shapes: angles.map(|angle| {
                 let r = outer + shape * 0.5 + 0.5;
                 let a = angle.to_radians();
@@ -2723,6 +2782,64 @@ mod managed_view_tests {
                 assert!(point[1] >= 0. && point[1] <= layout.height());
                 assert!(point[0] >= layout.wheel[0] && point[0] <= layout.wheel[0] + layout.wheel[2]);
                 assert!(point[1] >= layout.wheel[1] && point[1] <= layout.wheel[1] + layout.wheel[3]);
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_wheel_controls_scale_with_k_clear_ring_and_keep_twelve_px_readout() {
+        for (k, expected_fg, expected_bg, expected_swap, expected_gap) in [
+            (1.0_f32, 44.0_f32, 35.0_f32, 24.0_f32, 2.0_f32),
+            (4.0 / 3.0, 59.0, 47.0, 32.0, 3.0),
+            (1.5, 66.0, 53.0, 36.0, 3.0),
+            (2.0, 88.0, 70.0, 48.0, 4.0),
+        ] {
+            let scale = crate::DrawerScale::from_factor(k);
+            let full_stage = ColorPanelLayout::stage_for_wheel(scale.color_wheel_target()).unwrap().ceil();
+            let layout = ColorPanelLayout::new_scaled(full_stage, Some(scale)).unwrap();
+            assert_eq!(layout.foreground[2], expected_fg, "k={k}");
+            assert_eq!(layout.background[2], expected_bg, "k={k}");
+            assert_eq!(layout.transparent[2], expected_bg, "k={k}");
+            assert_eq!(layout.edit[2], expected_swap, "k={k}");
+            assert_eq!(layout.swap[2], expected_swap, "k={k}");
+            assert_eq!(layout.swap[0] - (layout.background[0] + layout.background[2]), expected_gap, "k={k}");
+            assert_eq!(ColorArcCaption::drawer_font_size(full_stage), 12.0, "k={k}");
+            assert_eq!(ColorArcCaption::drawer_font_size(240.0), 12.0);
+            assert!((ColorArcCaption::drawer_font_size(240.0) - ColorArcCaption::drawer_font_size(238.0)).abs() < 0.2);
+            assert!((ColorArcCaption::font_size(240.0) - 240.0 * 0.044).abs() < 1e-4);
+            let hdr = ColorPanelLayout::with_hdr_scaled(full_stage, Some(scale)).unwrap();
+            assert_eq!(hdr.intensity_caption.font_size, 12.0, "hdr k={k}");
+            for size in 128..=full_stage as u32 {
+                let s = size as f32;
+                let sdr = ColorPanelLayout::new_scaled(s, Some(scale)).unwrap();
+                let c = s * 0.5;
+                let outer = sdr.wheel[2] * 0.49;
+                for b in [sdr.foreground, sdr.background, sdr.transparent, sdr.swap, sdr.edit, sdr.shapes[0], sdr.shapes[1]] {
+                    assert!(
+                        b[0] >= 0. && b[1] >= 0. && b[0] + b[2] <= s + 0.5 && b[1] + b[3] <= sdr.height() + 0.5,
+                        "k={k} size={size}: {b:?}"
+                    );
+                    let d = (b[0] + b[2] * 0.5 - c).hypot(b[1] + b[3] * 0.5 - c);
+                    assert!(d - b[2] * 0.5 >= outer - 0.5, "k={k} size={size}: {b:?} covers ring");
+                }
+                let hdr_l = ColorPanelLayout::with_hdr_scaled(s, Some(scale)).unwrap();
+                let arc = HdrIntensityArc::new(s).unwrap();
+                for fraction in [0., 0.25, 0.5, 0.75, 1.] {
+                    let p = arc.point(fraction);
+                    for b in [hdr_l.foreground, hdr_l.background, hdr_l.transparent, hdr_l.swap] {
+                        let d = (p[0] - b[0] - b[2] * 0.5).hypot(p[1] - b[1] - b[3] * 0.5);
+                        assert!(d > (arc.width + b[2]) * 0.5 - 0.5, "hdr k={k} size={size}: {b:?}");
+                    }
+                }
+            }
+            for room in [128., 200., 300., full_stage - 2., full_stage + 10.] {
+                for hdr_on in [false, true] {
+                    let fit = ColorPanelLayout::fit_scaled(full_stage, Some(room), 0., hdr_on, Some(scale)).unwrap();
+                    let min_h = ColorPanelLayout::fit_scaled(128., None, 0., hdr_on, Some(scale)).unwrap().height;
+                    if room >= min_h {
+                        assert!(fit.height <= room + 0.001, "k={k} hdr={hdr_on} room={room}: {fit:?}");
+                    }
+                }
             }
         }
     }

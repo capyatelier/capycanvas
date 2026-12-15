@@ -26,12 +26,17 @@ are kept per paint, so neutral colors keep their hue. Hit testing, conversions,
 component values and the selected swatch live in Rust
 ([`color.rs`](../../crates/layer-ui/src/color.rs)).
 
-Tablet and desktop color drawers, and phone drawers in landscape, aim for a
-320-point wheel (`ContentDrawer::COLOR_WHEEL`), with Palettes below or beside
-it; portrait phone drawers span the phone's width. When the window is too short,
-the wheel shrinks first, down to 128; then Palettes shrink to two rows and
-scroll; then the wheel shrinks to the smallest size it can draw, and Palettes
-take what is left.
+Tile- and header-opened color drawers scale with their presented opener tile
+(`DrawerScale`: `k = presented tile height / 36`), targeting a `240 × k` wheel
+(240 at Small, 320 in Sketch's 48 px header, 360 at Medium, 400 in a 60 px
+header and 480 at Large) and scaling palette swatches, browser rows, padding,
+gaps and corners while keeping text sizes unchanged; collapsed-column drawers
+and landscape phone drawers keep the 320-point base target
+(`ContentDrawer::COLOR_WHEEL`), docked panels and Color bubbles keep base
+metrics, and portrait phone drawers span the phone's width. When the window is
+too short, the wheel shrinks first, down to 128; then Palettes shrink to two
+rows and scroll; then the wheel shrinks to the smallest size it can draw, and
+Palettes take what is left.
 
 While a pen, mouse or finger holds the wheel's field, the field marker grows
 into one circle with the paint being chosen on top and the paint at the press

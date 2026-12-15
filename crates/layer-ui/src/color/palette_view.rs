@@ -4,6 +4,7 @@ use super::*;
 pub struct PaletteGridLayout {
     pub columns: i32,
     pub pitch: i32,
+    pub gap: i32,
     width: i32,
 }
 impl PaletteGridLayout {
@@ -12,16 +13,23 @@ impl PaletteGridLayout {
     pub const VIEWPORT_MIN_ROWS: usize = 2;
     pub const VIEWPORT_MAX_ROWS: usize = 4;
     pub fn new(width: i32) -> Self {
+        Self::new_scaled(width, Self::TILE, Self::GAP)
+    }
+    pub fn new_scaled(width: i32, tile: i32, gap: i32) -> Self {
         let width = width.max(1);
-        let columns = (((width + Self::GAP) as f32 / (Self::TILE + Self::GAP) as f32).round() as i32).max(6)
-            .min(((width + Self::GAP) / (Self::GAP + 1)).max(1));
-        Self { columns, pitch: ((width + Self::GAP) / columns).max(Self::GAP + 1), width }
+        let gap = gap.max(1);
+        let tile = tile.max(1);
+        let min_columns = if tile > Self::TILE { 4 } else { 6 };
+        let columns = (((width + gap) as f32 / (tile + gap) as f32).round() as i32)
+            .max(min_columns)
+            .min(((width + gap) / (gap + 1)).max(1));
+        Self { columns, pitch: ((width + gap) / columns).max(gap + 1), gap, width }
     }
     pub fn rows_for_cells(self, cells: usize) -> usize {
         cells.div_ceil(self.columns as usize).max(1)
     }
     pub fn height_for_rows(self, rows: usize) -> i32 {
-        rows.max(1) as i32 * self.pitch - Self::GAP
+        rows.max(1) as i32 * self.pitch - self.gap
     }
     pub fn preferred_viewport_height(self, cells: usize) -> i32 {
         self.height_for_rows(self.rows_for_cells(cells).clamp(Self::VIEWPORT_MIN_ROWS, Self::VIEWPORT_MAX_ROWS))
@@ -30,18 +38,18 @@ impl PaletteGridLayout {
         if point[0] < 0. || point[0] >= self.width as f32 || point[1] < 0. || !point.into_iter().all(f32::is_finite) {
             return None;
         }
-        let column = (point[0] * self.columns as f32 / (self.width + Self::GAP) as f32) as usize;
+        let column = (point[0] * self.columns as f32 / (self.width + self.gap) as f32) as usize;
         let row = (point[1] / self.pitch as f32) as usize;
         let index = row.checked_mul(self.columns as usize)?.checked_add(column)?;
         (index < cells).then_some(index)
     }
     pub fn cell(self, index: usize) -> crate::Bounds {
-        let cell = (self.width + Self::GAP) as f32 / self.columns as f32;
+        let cell = (self.width + self.gap) as f32 / self.columns as f32;
         let index = index as i32;
         let x = ((index % self.columns) as f32 * cell).round();
         let next = (((index % self.columns) + 1) as f32 * cell).round();
         crate::Bounds { x, y: (index / self.columns * self.pitch) as f32,
-            width: next - x - Self::GAP as f32, height: (self.pitch - Self::GAP) as f32 }
+            width: next - x - self.gap as f32, height: (self.pitch - self.gap) as f32 }
     }
 }
 
@@ -463,6 +471,31 @@ mod tests {
             for index in 0..grid.columns as usize {
                 let cell = grid.cell(index);
                 assert!((cell.width - cell.height).abs() <= 1., "{width}: {cell:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_palette_grid_keeps_seven_square_columns_across_opener_sizes() {
+        for (width, tile, gap, expected_pitch) in [
+            (268, 34, 4, 38),
+            (348, 45, 5, 50),
+            (388, 51, 6, 56),
+            (428, 57, 7, 62),
+            (508, 68, 8, 73),
+        ] {
+            let grid = PaletteGridLayout::new_scaled(width, tile, gap);
+            assert_eq!((grid.columns, grid.pitch, grid.gap), (7, expected_pitch, gap), "{width}");
+            let cells = 21;
+            for index in 0..cells {
+                let cell = grid.cell(index);
+                assert!(cell.x >= 0. && cell.x + cell.width <= width as f32, "{width}: {cell:?}");
+                assert!((cell.width - cell.height).abs() <= 1., "{width}: {cell:?}");
+                if index % grid.columns as usize > 0 {
+                    let prev = grid.cell(index - 1);
+                    assert_eq!(cell.x - prev.x - prev.width, gap as f32);
+                }
+                assert_eq!(grid.slot_at([cell.x + cell.width * 0.5, cell.y + cell.height * 0.5], cells), Some(index));
             }
         }
     }

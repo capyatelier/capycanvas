@@ -20858,3 +20858,563 @@ fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures(
         );
     }
 }
+
+#[test]
+fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
+    use ctk_scene::DrawCmd;
+    use layer_ui::{
+        DockTarget, DrawerScale, Edge, EdgeAlignment, HeaderSize, Panel, TileStyle, ToolbarControl,
+        WorkspacePreset, WorkspaceState,
+    };
+    let body_font = layer_ui_kit::CAPY_METRICS.typography.body.size;
+    let author_bounds = |host: &WorkspaceHost, author: &str| -> ctk_scene::Rect {
+        let tree = host.build_accessibility_tree();
+        let b = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(author))
+            .and_then(|(_, n)| n.bounds())
+            .unwrap_or_else(|| panic!("expected a11y node with author_id {author:?}"));
+        ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    };
+    let color_well_bounds = |host: &WorkspaceHost| -> ctk_scene::Rect {
+        let tree = host.build_accessibility_tree();
+        let b = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == accesskit::Role::ColorWell)
+            .and_then(|(_, n)| n.bounds())
+            .expect("expected ColorWell a11y node");
+        ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)
+    };
+    let palette_add_rect = |host: &WorkspaceHost| -> ctk_scene::Rect {
+        host.latest_layout()
+            .hits
+            .iter()
+            .find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+                Some((
+                    Panel::Palettes,
+                    PanelPart::Action {
+                        action: UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Store { .. } } },
+                        ..
+                    },
+                )) => Some(*r),
+                _ => None,
+            })
+            .expect("expected palette add tile rect")
+    };
+
+    let header_vp = [1600.0, 1000.0];
+    for (header_size, expected_tile, dark) in [
+        (HeaderSize::Small, 36.0f32, true),
+        (HeaderSize::Medium, 48.0, false),
+        (HeaderSize::Medium, 48.0, true),
+        (HeaderSize::Large, 60.0, true),
+    ] {
+        let mut session = test_session_with_preset(Platform::Gtk, [header_vp[0] as u32, header_vp[1] as u32], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        layout.header.size = header_size;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, header_vp, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(header_vp, 1.0, Some(dark), 0);
+
+        let tool = host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Color)).unwrap();
+        let pt = [tool.x + tool.width * 0.5, tool.y + tool.height * 0.5];
+        for a in host.pointer_click(pt, header_vp, 100_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, header_vp, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let built = host.build_scene(header_vp, 1.0, Some(dark), 800_000_000);
+
+        let scale = DrawerScale::from_tile_height(expected_tile);
+        let scaled_m = layer_ui_kit::CAPY_METRICS.for_drawer(scale);
+        let expected_grid = layer_ui_kit::components::charts::PalettePanelRects::grid(scale.color_drawer_width(), &scaled_m);
+        let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert_eq!(drawer_rect.width, scale.color_drawer_width(), "header {header_size:?} Color drawer width");
+
+        let wheel_r = color_well_bounds(&host);
+        assert!(
+            wheel_r.width >= scale.color_wheel_target() - 0.5 && wheel_r.height >= scale.color_wheel_target() - 0.5,
+            "header {header_size:?} wheel {wheel_r:?} must meet target {}",
+            scale.color_wheel_target()
+        );
+        let add_r = palette_add_rect(&host);
+        let expected_cell = expected_grid.cell(0);
+        assert!(
+            (add_r.height - expected_cell.height).abs() < 1.0,
+            "header {header_size:?} swatch height {} must match scaled grid {}",
+            add_r.height,
+            expected_cell.height
+        );
+        let chooser_r = author_bounds(&host, "palette-chooser");
+        assert_eq!(chooser_r.height, scale.layer_action_button(), "header {header_size:?} palette chooser height");
+
+        let palette_name = snap.brush.color_library.active_palette().name.clone();
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| matches!(
+                c,
+                DrawCmd::TextRun(run) if run.text.as_ref() == palette_name.as_str() && (run.font_size - body_font).abs() < 0.01
+            )),
+            "header {header_size:?} palette text size must stay unchanged"
+        );
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    (wr.x - drawer_rect.x).abs() < 1.0
+                        && (wr.width - drawer_rect.width).abs() < 1.0
+                        && radii.0.iter().any(|&r| (r - scale.corner_radius()).abs() < 0.01)
+                }
+                _ => false,
+            }),
+            "header {header_size:?} painted drawer GlassPanel must use corner radius {}",
+            scale.corner_radius()
+        );
+        let expected_inner_h = add_r.height - 2.0 * scaled_m.drawer.palette_tile_inset;
+        let expected_add_radius = layer_ui::squircle_radius(scaled_m.radius.control * layer_ui::CORNER_FIT + 3.0);
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    (wr.height - expected_inner_h).abs() < 1.0
+                        && (wr.x - (add_r.x + scaled_m.drawer.palette_tile_inset)).abs() < 1.0
+                        && (radii.0[0] - expected_add_radius).abs() < 0.05
+                }
+                _ => false,
+            }),
+            "header {header_size:?} painted add tile must use scaled control radius {expected_add_radius}"
+        );
+
+        let chooser_pt = [chooser_r.x + chooser_r.width * 0.5, chooser_r.y + chooser_r.height * 0.5];
+        for a in host.pointer_click(chooser_pt, header_vp, 850_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        let _ = host.build_scene(header_vp, 1.0, Some(dark), 900_000_000);
+        let choice_id = format!("palette-choice-{}", snap.brush.color_library.active);
+        let choice_r = author_bounds(&host, &choice_id);
+        assert_eq!(choice_r.height, scale.layer_action_button(), "header {header_size:?} palette choice row height");
+        let choice_click = host.pointer_click([choice_r.x + choice_r.width * 0.5, choice_r.y + choice_r.height * 0.5], header_vp, 950_000_000);
+        assert!(
+            choice_click.ui_actions().any(|a| matches!(a, UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::SelectPalette { .. } } })),
+            "header {header_size:?} clicking scaled palette choice row must select palette"
+        );
+    }
+
+    let toolbar_vp = [1600.0, 1200.0];
+    for (style, expected_tile) in [(TileStyle::Small, 36.0f32), (TileStyle::Medium, 54.0), (TileStyle::Large, 72.0)] {
+        let mut session = test_session_with_preset(Platform::Gtk, [toolbar_vp[0] as u32, toolbar_vp[1] as u32], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let bar_id = layout.add_toolbar(None, "Colors", &[ToolbarControl::Color]).unwrap();
+        layout.set_tile_style(bar_id, style, toolbar_vp).unwrap();
+        let tile_id = layout.panel(bar_id).unwrap().tiles()[0].id;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, toolbar_vp, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(toolbar_vp, 1.0, Some(true), 0);
+
+        let tile_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+            _ => None,
+        }).expect("toolbar Color tile rect");
+        let pt = [tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5];
+        for a in host.pointer_click(pt, toolbar_vp, 100_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, toolbar_vp, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let built = host.build_scene(toolbar_vp, 1.0, Some(true), 800_000_000);
+
+        let scale = DrawerScale::from_tile_height(expected_tile);
+        let scaled_m = layer_ui_kit::CAPY_METRICS.for_drawer(scale);
+        let expected_grid = layer_ui_kit::components::charts::PalettePanelRects::grid(scale.color_drawer_width(), &scaled_m);
+        let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert_eq!(drawer_rect.width, scale.color_drawer_width(), "toolbar {style:?} Color drawer width");
+        let wheel_r = color_well_bounds(&host);
+        assert!(
+            wheel_r.width >= scale.color_wheel_target() - 0.5 && wheel_r.height >= scale.color_wheel_target() - 0.5,
+            "toolbar {style:?} wheel {wheel_r:?} must meet target {}",
+            scale.color_wheel_target()
+        );
+        let add_r = palette_add_rect(&host);
+        assert!((add_r.height - expected_grid.cell(0).height).abs() < 1.0, "toolbar {style:?} swatch height");
+        assert_eq!(author_bounds(&host, "palette-chooser").height, scale.layer_action_button(), "toolbar {style:?} chooser height");
+        if matches!(style, TileStyle::Small | TileStyle::Large) {
+            let k = scale.factor();
+            let color_hit = |pred: fn(&UiAction) -> bool| {
+                host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+                    Some((Panel::Color, PanelPart::CircleAction { action, .. } | PanelPart::Action { action, .. })) if pred(&action) => Some(*r),
+                    _ => None,
+                }).expect("expected color wheel control hit rect")
+            };
+            let fg_r = color_hit(|a| matches!(a, UiAction::Color { action: layer_ui::ColorAction::Select { slot: layer_ui::ColorSlot::Foreground } }));
+            let bg_r = color_hit(|a| matches!(a, UiAction::Color { action: layer_ui::ColorAction::Select { slot: layer_ui::ColorSlot::Background } }));
+            let edit_r = color_hit(|a| matches!(a, UiAction::ColorSlotMenu { .. }));
+            let swap_r = color_hit(|a| matches!(a, UiAction::Color { action: layer_ui::ColorAction::Swap }));
+            let expected_fg = (44.0 * k).round();
+            let expected_bg = (35.0 * k).round();
+            let expected_btn = (24.0 * k).round();
+            let expected_gap = (2.0 * k).round();
+            let expected_icon = (16.0 * k).round();
+            assert_eq!((fg_r.width, fg_r.height), (expected_fg, expected_fg), "toolbar {style:?} foreground swatch");
+            assert_eq!((bg_r.width, bg_r.height), (expected_bg, expected_bg), "toolbar {style:?} background swatch");
+            assert_eq!((edit_r.width, edit_r.height), (expected_btn, expected_btn), "toolbar {style:?} edit button");
+            assert_eq!((swap_r.width, swap_r.height), (expected_btn, expected_btn), "toolbar {style:?} swap button");
+            assert_eq!(swap_r.x - bg_r.max_x(), expected_gap, "toolbar {style:?} swap gap");
+            for (icon_name, btn_r) in [("document-edit-symbolic", edit_r), ("layer-color-swap-symbolic", swap_r)] {
+                assert!(
+                    built.scene.display_list.commands.iter().any(|c| match c {
+                        DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == icon_name => {
+                            let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                            wr.x >= btn_r.x - 1.0
+                                && wr.max_x() <= btn_r.max_x() + 1.0
+                                && (wr.width - expected_icon).abs() < 0.01
+                                && (wr.height - expected_icon).abs() < 0.01
+                        }
+                        _ => false,
+                    }),
+                    "toolbar {style:?} {icon_name} must paint {expected_icon}px icon"
+                );
+            }
+            let readout_r = author_bounds(&host, "color-readout");
+            let readout_label = snap.brush.colors.readout_label();
+            let readout_runs: Vec<_> = built.scene.display_list.commands.iter().filter_map(|c| match c {
+                DrawCmd::TextRun(run) => {
+                    let wr = world_rect_of_cmd(&built.scene, run.rect, run.transform);
+                    (!wr.intersect(readout_r).is_empty()).then_some(run)
+                }
+                _ => None,
+            }).collect();
+            assert!(
+                readout_runs.iter().any(|run| run.text.as_ref() == readout_label && (run.font_size - 12.0).abs() < 0.01),
+                "toolbar {style:?} readout label {readout_label:?} must stay 12px"
+            );
+            assert!(
+                readout_runs.iter().all(|run| (run.font_size - 12.0).abs() < 0.01),
+                "toolbar {style:?} every readout text run must stay 12px"
+            );
+        }
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    (wr.x - drawer_rect.x).abs() < 1.0
+                        && (wr.width - drawer_rect.width).abs() < 1.0
+                        && radii.0.iter().any(|&r| (r - scale.corner_radius()).abs() < 0.01)
+                }
+                _ => false,
+            }),
+            "toolbar {style:?} painted drawer corner radius must equal {}",
+            scale.corner_radius()
+        );
+
+        if style == TileStyle::Large {
+            let add_click = host.pointer_click([add_r.x + add_r.width * 0.5, add_r.y + add_r.height * 0.5], toolbar_vp, 850_000_000);
+            assert!(
+                add_click.ui_actions().any(|a| matches!(a, UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Store { .. } } })),
+                "Large Color drawer add swatch click must store current color"
+            );
+
+            for (short_vp, min_wheel, generation, t_update, t_build) in [
+                ([1280.0, 720.0], 128.0, 3, 900_000_000, 1_500_000_000),
+                ([1280.0, 480.0], 92.0, 4, 1_600_000_000, 2_200_000_000),
+            ] {
+                session.set_viewport(short_vp, [short_vp[0] as u32, short_vp[1] as u32]).unwrap();
+                snap = apply_host_measurements(&mut session, short_vp, 1.0, generation);
+                host.update_snapshot(snap.clone(), t_update);
+                let _ = host.build_scene(short_vp, 1.0, Some(true), t_build);
+                let shrunk_drawer = host.target_rect(TargetQuery::Drawer).unwrap();
+                let shrunk_wheel = color_well_bounds(&host);
+                let shrunk_chooser = author_bounds(&host, "palette-chooser");
+                assert!(shrunk_drawer.y + shrunk_drawer.height <= short_vp[1] + 0.5, "short drawer {short_vp:?} must stay inside viewport");
+                assert!(
+                    shrunk_wheel.width < scale.color_wheel_target() && shrunk_wheel.width >= min_wheel,
+                    "short viewport {short_vp:?} must shrink wheel from 480 while keeping >= {min_wheel}: {shrunk_wheel:?}"
+                );
+                assert!(
+                    shrunk_chooser.max_y() <= shrunk_drawer.max_y() + 0.5,
+                    "short viewport {short_vp:?} palette chooser must stay inside drawer"
+                );
+            }
+        }
+    }
+
+    {
+        let tight_vp = [1280.0, 480.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [1280, 480], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        layout.header.size = HeaderSize::Small;
+        let bar_id = layout.add_toolbar(None, "TopColor", &[ToolbarControl::Color]).unwrap();
+        layout.move_panel(tight_vp, bar_id, DockTarget::Edge { edge: Edge::Top, outer: false }).unwrap();
+        layout.set_tile_style(bar_id, TileStyle::Large, tight_vp).unwrap();
+        let tile_id = layout.panel(bar_id).unwrap().tiles()[0].id;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        session.set_viewport(tight_vp, [1280, 480]).unwrap();
+        let mut snap = apply_host_measurements(&mut session, tight_vp, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(tight_vp, 1.0, Some(true), 0);
+
+        let tile_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+            _ => None,
+        }).expect("tight Large top Color tile rect");
+        for a in host.pointer_click([tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5], tight_vp, 100_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, tight_vp, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let _ = host.build_scene(tight_vp, 1.0, Some(true), 800_000_000);
+
+        let tight_drawer = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert!(tight_drawer.max_y() <= tight_vp[1] + 0.5);
+        let tight_wheel = color_well_bounds(&host);
+        assert!(tight_wheel.width >= 92.0 && tight_wheel.height >= 92.0, "tight wheel must stay drawable: {tight_wheel:?}");
+
+        let (swatch_id, swatch_r) = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((Panel::Palettes, PanelPart::PaletteSwatch { id, .. })) if r.height >= 30.0 && r.max_y() <= tight_drawer.max_y() + 0.5 => Some((id, *r)),
+            _ => None,
+        }).expect("tight 1280x480 Large Color drawer must show a clickable saved color swatch");
+        let swatch_click = host.pointer_click([swatch_r.x + swatch_r.width * 0.5, swatch_r.y + swatch_r.height * 0.5], tight_vp, 850_000_000);
+        assert!(
+            swatch_click.ui_actions().any(|a| matches!(
+                a,
+                UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::Use { id } } } if *id == swatch_id
+            )),
+            "clicking saved swatch in tight 1280x480 Large Color drawer must select it"
+        );
+
+        let chooser_r = author_bounds(&host, "palette-chooser");
+        for a in host.pointer_click([chooser_r.x + chooser_r.width * 0.5, chooser_r.y + chooser_r.height * 0.5], tight_vp, 900_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        let _ = host.build_scene(tight_vp, 1.0, Some(true), 950_000_000);
+        let original_palette = snap.brush.color_library.active;
+        let other_palette = snap.brush.color_library.palettes.iter().find(|p| p.id != original_palette).expect("second starter palette").id;
+        let other_r = author_bounds(&host, &format!("palette-choice-{other_palette}"));
+        assert!(
+            other_r.height >= 26.0 && other_r.max_y() <= tight_drawer.max_y() + 0.5,
+            "tight 1280x480 palette chooser must show clickable palette row: {other_r:?}"
+        );
+        let switch_click = host.pointer_click([other_r.x + other_r.width * 0.5, other_r.y + other_r.height * 0.5], tight_vp, 1_000_000_000);
+        let switch_actions: Vec<_> = switch_click.into_ui_actions().collect();
+        assert!(
+            switch_actions.iter().any(|a| matches!(
+                a,
+                UiAction::Color { action: layer_ui::ColorAction::Library { action: layer_ui::ColorLibraryAction::SelectPalette { id } } } if *id == other_palette
+            )),
+            "clicking palette row in tight 1280x480 chooser must switch palettes"
+        );
+        for a in switch_actions { session.dispatch(a).unwrap(); }
+        assert_eq!(session.state().color_library.active, other_palette);
+    }
+
+    {
+        let mut session = test_session_with_preset(Platform::Gtk, [toolbar_vp[0] as u32, toolbar_vp[1] as u32], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let bar_id = layout.add_toolbar(None, "StandalonePalettes", &[ToolbarControl::Panel { panel: Panel::Palettes }]).unwrap();
+        layout.set_tile_style(bar_id, TileStyle::Small, toolbar_vp).unwrap();
+        let tile_id = layout.panel(bar_id).unwrap().tiles()[0].id;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, toolbar_vp, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(toolbar_vp, 1.0, Some(true), 0);
+        let tile_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+            _ => None,
+        }).expect("standalone Small Palettes tile rect");
+        for a in host.pointer_click([tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5], toolbar_vp, 100_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, toolbar_vp, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let _ = host.build_scene(toolbar_vp, 1.0, Some(true), 800_000_000);
+        let pal_drawer = host.target_rect(TargetQuery::Drawer).unwrap();
+        assert_eq!(pal_drawer.width, 364.0, "standalone Small Palettes drawer must keep main's 364px width");
+        let mut row0_xs: Vec<i32> = host.latest_layout().hits.iter().filter_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((Panel::Palettes, PanelPart::PaletteSwatch { .. })) => Some((r.y.round() as i32, r.x.round() as i32)),
+            _ => None,
+        }).collect::<Vec<_>>().into_iter().fold((None::<i32>, Vec::new()), |(min_y, mut xs), (y, x)| {
+            match min_y {
+                None => (Some(y), vec![x]),
+                Some(my) if y < my => (Some(y), vec![x]),
+                Some(my) if y == my => { xs.push(x); (Some(my), xs) }
+                Some(my) => (Some(my), xs),
+            }
+        }).1;
+        row0_xs.sort_unstable();
+        row0_xs.dedup();
+        assert_eq!(row0_xs.len(), 9, "standalone Small Palettes drawer must keep 9 swatch columns");
+        let chooser_r = author_bounds(&host, "palette-chooser");
+        assert_eq!(chooser_r.height, 26.0);
+        for a in host.pointer_click([chooser_r.x + chooser_r.width * 0.5, chooser_r.y + chooser_r.height * 0.5], toolbar_vp, 850_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        let browser_built = host.build_scene(toolbar_vp, 1.0, Some(true), 900_000_000);
+        let choice_r = author_bounds(&host, &format!("palette-choice-{}", snap.brush.color_library.active));
+        assert_eq!(choice_r.height, 26.0, "standalone Small Palettes chooser rows must stay 26px");
+        let expected_search_r = layer_ui::squircle_radius(layer_ui::FIELD_METRICS.dialog_radius);
+        let search_node = host.build_accessibility_tree().nodes.into_iter().find_map(|(_, n)| {
+            (n.role() == accesskit::Role::SearchInput).then(|| n.bounds()).flatten()
+        }).expect("Small Palettes chooser search field a11y bounds");
+        let search_r = ctk_scene::Rect::new(
+            search_node.x0 as f32,
+            search_node.y0 as f32,
+            (search_node.x1 - search_node.x0) as f32,
+            (search_node.y1 - search_node.y0) as f32,
+        );
+        assert!(
+            browser_built.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&browser_built.scene, *rect, *transform);
+                    (wr.x - search_r.x).abs() < 1.0
+                        && (wr.y - search_r.y).abs() < 1.0
+                        && (wr.width - search_r.width).abs() < 1.0
+                        && (radii.0[0] - expected_search_r).abs() < 0.05
+                }
+                _ => false,
+            }),
+            "Small Palettes chooser search field must keep main's radius {expected_search_r}"
+        );
+    }
+
+    {
+        let narrow_vp = [500.0, 900.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [500, 900], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let bar_id = layout.add_toolbar(None, "Colors", &[ToolbarControl::Color]).unwrap();
+        layout.move_panel(narrow_vp, bar_id, DockTarget::Edge { edge: Edge::Left, outer: false }).unwrap();
+        layout.set_tile_style(bar_id, TileStyle::Large, narrow_vp).unwrap();
+        let tile_id = layout.panel(bar_id).unwrap().tiles()[0].id;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        session.set_viewport(narrow_vp, [500, 900]).unwrap();
+        let mut snap = apply_host_measurements(&mut session, narrow_vp, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(narrow_vp, 1.0, Some(true), 0);
+        let tile_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+            _ => None,
+        }).expect("narrow left-docked Large Color tile rect");
+        assert_eq!(tile_rect.height, 72.0);
+        for a in host.pointer_click([tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5], narrow_vp, 100_000_000).into_ui_actions() {
+            session.dispatch(a).unwrap();
+        }
+        snap = apply_host_measurements(&mut session, narrow_vp, 1.0, 2);
+        host.update_snapshot(snap.clone(), 150_000_000);
+        let _ = host.build_scene(narrow_vp, 1.0, Some(true), 800_000_000);
+        let drawer_r = host.target_rect(TargetQuery::Drawer).unwrap();
+        let placed_w = snap.customization.drawer.as_ref().unwrap().placed_column_widths(&snap.layout_input, narrow_vp).unwrap()[0];
+        assert!((drawer_r.width - placed_w).abs() < 1.0, "clamped drawer width {} must match placed_column_widths {}", drawer_r.width, placed_w);
+        assert!(drawer_r.width < DrawerScale::from_tile_height(72.0).color_drawer_width(), "500x900 must clamp 540 px Large Color drawer");
+        assert!(drawer_r.max_x() <= narrow_vp[0] + 0.5);
+        let wheel_r = color_well_bounds(&host);
+        assert!(wheel_r.x >= drawer_r.x && wheel_r.max_x() <= drawer_r.max_x() + 0.5, "clamped wheel {wheel_r:?} must fit drawer {drawer_r:?}");
+        let first_swatch = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((Panel::Palettes, PanelPart::PaletteSwatch { .. })) => Some(*r),
+            _ => None,
+        }).expect("clamped visible palette swatch");
+        assert!(first_swatch.x >= drawer_r.x && first_swatch.max_x() <= drawer_r.max_x() + 0.5, "clamped swatch {first_swatch:?} must fit drawer {drawer_r:?}");
+        assert!(first_swatch.height >= 60.0, "clamped Large palette swatch should keep scaled size: {first_swatch:?}");
+        let chooser_r = author_bounds(&host, "palette-chooser");
+        assert!(chooser_r.max_y() <= drawer_r.max_y() + 0.5 && chooser_r.max_x() <= drawer_r.max_x() + 0.5);
+
+        let compact_vp = [500.0, 700.0];
+        let mut compact_session = test_session_with_preset(Platform::Gtk, [500, 700], WorkspacePreset::Painter);
+        let mut compact_layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let compact_tools = [
+            ToolbarControl::Color,
+            ToolbarControl::Command { command: layer_ui::CommandId::DrawingBrush },
+            ToolbarControl::Command { command: layer_ui::CommandId::Sculpt },
+            ToolbarControl::Command { command: layer_ui::CommandId::Eraser },
+            ToolbarControl::Command { command: layer_ui::CommandId::Select },
+            ToolbarControl::Command { command: layer_ui::CommandId::Fill },
+            ToolbarControl::Command { command: layer_ui::CommandId::Move },
+            ToolbarControl::Command { command: layer_ui::CommandId::Undo },
+            ToolbarControl::Command { command: layer_ui::CommandId::Redo },
+            ToolbarControl::Panel { panel: Panel::Layers },
+        ];
+        let bar_id = compact_layout.add_toolbar(None, "CompactColor", &compact_tools).unwrap();
+        compact_layout.move_panel([1200.0, 900.0], bar_id, DockTarget::CompactEdge { edge: Edge::Top, alignment: EdgeAlignment::Center }).unwrap();
+        compact_layout.set_tile_style(bar_id, TileStyle::Large, [1200.0, 900.0]).unwrap();
+        let tile_id = compact_layout.panel(bar_id).unwrap().tiles()[0].id;
+        compact_session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout: compact_layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        compact_session.set_viewport(compact_vp, [500, 700]).unwrap();
+        let mut csnap = apply_host_measurements(&mut compact_session, compact_vp, 1.0, 1);
+        let mut chost = WorkspaceHost::with_platform(Platform::Gtk);
+        chost.set_accessibility_active(true);
+        chost.update_snapshot(csnap.clone(), 0);
+        let _ = chost.build_scene(compact_vp, 1.0, Some(true), 0);
+        let ctile = chost.latest_layout().hits.iter().find_map(|(r, h)| match chost.latest_layout().parts.panel(*h) {
+            Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+            _ => None,
+        }).expect("compact Color tile rect");
+        assert_eq!(ctile.height, 36.0);
+        for a in chost.pointer_click([ctile.x + ctile.width * 0.5, ctile.y + ctile.height * 0.5], compact_vp, 100_000_000).into_ui_actions() {
+            compact_session.dispatch(a).unwrap();
+        }
+        csnap = apply_host_measurements(&mut compact_session, compact_vp, 1.0, 2);
+        chost.update_snapshot(csnap.clone(), 150_000_000);
+        let cbuilt = chost.build_scene(compact_vp, 1.0, Some(true), 800_000_000);
+        let cdrawer = chost.target_rect(TargetQuery::Drawer).unwrap();
+        assert_eq!(cdrawer.width, DrawerScale::ONE.color_drawer_width());
+        assert!(
+            cbuilt.scene.display_list.commands.iter().any(|c| match c {
+                DrawCmd::GlassPanel { rect, radii, transform, .. } => {
+                    let wr = world_rect_of_cmd(&cbuilt.scene, *rect, *transform);
+                    (wr.x - cdrawer.x).abs() < 1.0
+                        && (wr.width - cdrawer.width).abs() < 1.0
+                        && radii.0.iter().any(|&r| (r - 18.0).abs() < 0.01)
+                }
+                _ => false,
+            }),
+            "compact Large toolbar Color drawer must downgrade to k=1 (18 px corners)"
+        );
+    }
+
+    let mut docked_session = test_session_with_preset(Platform::Gtk, [header_vp[0] as u32, header_vp[1] as u32], WorkspacePreset::Illustrator);
+    let pal_group = docked_session.state().workspace.layout.panel_group(Panel::Palettes).expect("Paint Palettes group");
+    docked_session.dispatch(UiAction::SelectPanelTab { group: pal_group, panel: Panel::Palettes }).unwrap();
+    let docked_snap = apply_host_measurements(&mut docked_session, header_vp, 1.0, 1);
+    let mut docked_host = WorkspaceHost::with_platform(Platform::Gtk);
+    docked_host.set_accessibility_active(true);
+    docked_host.update_snapshot(docked_snap.clone(), 0);
+    let _ = docked_host.build_scene(header_vp, 1.0, Some(true), 0);
+    assert_eq!(author_bounds(&docked_host, "palette-chooser").height, 26.0);
+    assert!(palette_add_rect(&docked_host).height <= 36.0);
+
+    let phone_vp = [390.0, 844.0];
+    let mut phone_session = test_session_with_preset(Platform::Gtk, [phone_vp[0] as u32, phone_vp[1] as u32], WorkspacePreset::Painter);
+    phone_session.set_viewport(phone_vp, [phone_vp[0] as u32, phone_vp[1] as u32]).unwrap();
+    let phone_layout = phone_session.state().phone_presentation(phone_vp).expect("phone presentation");
+    let phone_tiles = phone_session.state().workspace.layout.phone.clone().expect("phone tiles");
+    let color_idx = phone_tiles.iter().position(|t| t.control == ToolbarControl::Color).expect("phone Color tile");
+    let mut phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 1);
+    let mut phone_host = WorkspaceHost::with_platform(Platform::Gtk);
+    phone_host.set_accessibility_active(true);
+    phone_host.update_snapshot(phone_snap.clone(), 0);
+    let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 0);
+    let phone_btn = phone_layout.tools[color_idx];
+    let phone_pt = [phone_btn.x + phone_btn.width * 0.5, phone_btn.y + phone_btn.height * 0.5];
+    for a in phone_host.pointer_click(phone_pt, phone_vp, 50_000_000).into_ui_actions() { phone_session.dispatch(a).unwrap(); }
+    phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 2);
+    phone_host.update_snapshot(phone_snap.clone(), 100_000_000);
+    let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 800_000_000);
+    assert_eq!(author_bounds(&phone_host, "palette-chooser").height, 26.0);
+    assert!(palette_add_rect(&phone_host).height <= 38.0);
+}

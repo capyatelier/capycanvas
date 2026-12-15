@@ -249,6 +249,27 @@ impl DrawerScale {
     pub fn color_wheel_target(self) -> f32 {
         240.0 * self.0
     }
+
+    pub fn color_drawer_width(self) -> f32 {
+        crate::ColorPanelLayout::stage_for_wheel(self.color_wheel_target())
+            .map_or(crate::PANEL_MIN_WIDTH, |stage| stage.ceil() + 2.0 * self.padding())
+    }
+
+    pub fn palettes_drawer_width(self) -> f32 {
+        let base = ContentDrawer::color_width();
+        let cols = crate::PaletteGridLayout::new((base - 2.0 * crate::PANEL_CONTENT_INSET).round() as i32).columns as f32;
+        let tile_delta = (self.palette_tile_size() - crate::PaletteGridLayout::TILE) as f32;
+        let gap_delta = (self.palette_gap() - crate::PaletteGridLayout::GAP) as f32;
+        base + cols * tile_delta + (cols - 1.0) * gap_delta + 2.0 * (self.padding() - crate::PANEL_CONTENT_INSET)
+    }
+
+    pub fn palette_tile_size(self) -> i32 {
+        (crate::PaletteGridLayout::TILE as f32 * self.0).round() as i32
+    }
+
+    pub fn palette_gap(self) -> i32 {
+        (crate::PaletteGridLayout::GAP as f32 * self.0).round().max(1.0) as i32
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -753,6 +774,9 @@ impl ContentDrawer {
     pub fn is_layers(&self) -> bool {
         self.columns.iter().flatten().any(|&panel| panel == Panel::Layers)
     }
+    pub fn is_color(&self) -> bool {
+        self.columns.iter().flatten().any(|&panel| matches!(panel, Panel::Color | Panel::Palettes))
+    }
     pub fn opener_scale(&self, layout: &DockLayout, resolved: &ResolvedLayout) -> Option<DrawerScale> {
         match self.anchor {
             DrawerAnchor::Header { .. } => Some(DrawerScale::from_tile_height(layout.header.size.tile())),
@@ -771,12 +795,12 @@ impl ContentDrawer {
         }
     }
     pub fn tile_scale_in(&self, layout: &DockLayout, resolved: &ResolvedLayout) -> Option<DrawerScale> {
-        (self.is_brush() || self.is_layers())
+        (self.is_brush() || self.is_layers() || self.is_color())
             .then(|| self.opener_scale(layout, resolved))
             .flatten()
     }
     pub fn tile_scale(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<DrawerScale> {
-        (self.is_brush() || self.is_layers())
+        (self.is_brush() || self.is_layers() || self.is_color())
             .then(|| self.opener_scale(layout, &layout.resolved(viewport)))
             .flatten()
     }
@@ -890,14 +914,6 @@ impl ContentDrawer {
             _ => 0.,
         }
     }
-    pub fn column_widths(&self, viewport_width: f32) -> Vec<f32> {
-        self.column_widths_scaled(viewport_width, None)
-    }
-
-    pub fn column_widths_for(&self, layout: &DockLayout, viewport: [f32; 2]) -> Vec<f32> {
-        self.column_widths_scaled(viewport[0], self.tile_scale(layout, viewport))
-    }
-
     fn column_widths_scaled(&self, viewport_width: f32, scale: Option<DrawerScale>) -> Vec<f32> {
         if self.brush_family.is_some() {
             return vec![scale.map_or(crate::BRUSH_SETTINGS_WIDTH, DrawerScale::brush_drawer_width)];
@@ -907,8 +923,17 @@ impl ContentDrawer {
                 if panels.contains(&Panel::ToolSettings) { 240. } else { 184. }
             }).collect();
         }
+        let has_color = self.columns.iter().flatten().any(|&p| p == Panel::Color);
         let width = |panel: &Panel| match (*panel, scale) {
             (Panel::Layers, Some(scale)) => scale.layers_drawer_width(),
+            (Panel::Color, Some(scale)) => scale.color_drawer_width(),
+            (Panel::Palettes, Some(scale)) => {
+                if has_color {
+                    scale.color_drawer_width()
+                } else {
+                    scale.palettes_drawer_width()
+                }
+            }
             _ => Self::column_width(*panel, viewport_width),
         };
         if let Some(tabs) = &self.tabs {
@@ -1137,21 +1162,25 @@ impl ContentDrawer {
         };
         width = width.min(room.max(1.0));
         let bounds = Bounds {x:0., y:0., width, height:available.height};
-        let scale = (width - gaps).max(0.0) / total;
-        let mut x = 0.0;
-        let columns = natural_widths
-            .into_iter()
-            .map(|width| {
-                let bounds = Bounds {
-                    x,
-                    y: 0.0,
-                    width: width * scale,
-                    height:available.height,
-                };
-                x += bounds.width + 1.0;
-                bounds
-            })
-            .collect();
+        let columns = if natural_widths.len() == 1 {
+            vec![Bounds { x: 0.0, y: 0.0, width, height: available.height }]
+        } else {
+            let scale = (width - gaps).max(0.0) / total;
+            let mut x = 0.0;
+            natural_widths
+                .into_iter()
+                .map(|width| {
+                    let bounds = Bounds {
+                        x,
+                        y: 0.0,
+                        width: width * scale,
+                        height: available.height,
+                    };
+                    x += bounds.width + 1.0;
+                    bounds
+                })
+                .collect()
+        };
         Some(DrawerMeasure {
             placement:DrawerPlacement {
                 bounds, anchor, direction, columns,
@@ -1200,9 +1229,11 @@ impl DrawerMeasure {
             Some((phone, viewport, _)) => phone.drawer_area(*viewport).height,
             None => self.bounds(f32::MAX).height,
         };
-        crate::ColorPanelLayout::fit_wheel(
-            (self.placement.columns[color].width - 2. * crate::PANEL_CONTENT_INSET).max(0.),
-            height, fixed_height + other, hdr, 128.,
+        let scale = self.placement.scale();
+        let inset = scale.map_or(crate::PANEL_CONTENT_INSET, DrawerScale::padding);
+        crate::ColorPanelLayout::fit_wheel_scaled(
+            (self.placement.columns[color].width - 2. * inset).max(0.),
+            height, fixed_height + other, hdr, 128., scale,
         )
     }
     pub fn placement(&self, heights:&[f32])->Option<DrawerPlacement> {
@@ -1460,29 +1491,81 @@ mod tests {
     }
 
     #[test]
-    fn a_color_drawer_aims_for_one_wheel_size_and_shrinks_the_wheel_to_fit() {
-        let mut layout = DockLayout::default();
-        layout.header.add(HeaderZone::Left, None, &[HeaderItem::Tool { control: ToolbarControl::Color }]).unwrap();
-        let id = layout.header.entries().find(|entry| entry.item == HeaderItem::Tool { control: ToolbarControl::Color }).unwrap().id;
-        layout.header_presentation = HeaderPresentation {
-            height: 48., items: vec![HeaderItemBounds { id, bounds: Bounds { x: 600., y: 6., width: 36., height: 36. } }],
-        };
-        let drawer = ContentDrawer::for_header(&layout, id).unwrap();
-        let input = crate::LayoutResolveInput::new(&layout, None);
-        let stage = crate::ColorPanelLayout::stage_for_wheel(ContentDrawer::COLOR_WHEEL).unwrap().ceil();
-        let fixed = 200. + 6. + 2. * crate::PANEL_CONTENT_INSET;
-        for hdr in [false, true] {
-            for (viewport, full) in [([1366., 1024.], true), ([1024., 1366.], true), ([1133., 744.], true), ([1280., 480.], false)] {
-                let measure = CustomizationState::default().drawer_measure(&drawer, &input, viewport).unwrap();
-                let mut heights = vec![240. + fixed];
-                let fit = measure.fit_color(&mut heights, 0, fixed, hdr).unwrap();
-                let p = measure.placement(&heights).unwrap();
-                assert_eq!(p.columns[0].width, stage + 2. * crate::PANEL_CONTENT_INSET, "{viewport:?}");
-                assert_eq!(fit.size == stage, full, "{viewport:?}/{hdr}: {}", fit.size);
-                assert!(fit.layout.wheel[2] >= if full { ContentDrawer::COLOR_WHEEL } else { 128. }, "{viewport:?}/{hdr}");
-                assert!(p.bounds.height + 0.001 >= fit.height + fixed, "{viewport:?}/{hdr}: {p:?}");
-                contained(&p, viewport);
+    fn a_color_drawer_scales_its_wheel_target_with_its_opener_and_shrinks_to_fit() {
+        for (size, expected_wheel, short_h) in [
+            (HeaderSize::Small, 240.0, 480.0),
+            (HeaderSize::Medium, 320.0, 600.0),
+            (HeaderSize::Large, 400.0, 700.0),
+        ] {
+            let mut layout = DockLayout::default();
+            layout.header.size = size;
+            layout.header.add(HeaderZone::Left, None, &[HeaderItem::Tool { control: ToolbarControl::Color }]).unwrap();
+            let id = layout.header.entries().find(|entry| entry.item == HeaderItem::Tool { control: ToolbarControl::Color }).unwrap().id;
+            let tile = size.tile();
+            layout.header_presentation = HeaderPresentation {
+                height: tile + 12.0,
+                items: vec![HeaderItemBounds { id, bounds: Bounds { x: 600., y: 6., width: tile, height: tile } }],
+            };
+            let drawer = ContentDrawer::for_header(&layout, id).unwrap();
+            let scale = drawer.tile_scale(&layout, [1366., 1024.]).unwrap();
+            assert_eq!(scale.color_wheel_target(), expected_wheel);
+            let input = crate::LayoutResolveInput::new(&layout, None);
+            let stage = crate::ColorPanelLayout::stage_for_wheel(expected_wheel).unwrap().ceil();
+            let pad = scale.padding();
+            let fixed = (200.0 * scale.factor()).round() + 6.0 + 2.0 * pad;
+            for hdr in [false, true] {
+                for (viewport, full) in [([1366., 1024.], true), ([1024., 1366.], true), ([1280., short_h], false)] {
+                    let measure = CustomizationState::default().drawer_measure(&drawer, &input, viewport).unwrap();
+                    let mut heights = vec![expected_wheel + fixed];
+                    let fit = measure.fit_color(&mut heights, 0, fixed, hdr).unwrap();
+                    let p = measure.placement(&heights).unwrap();
+                    assert_eq!(p.tile_scale, Some(scale.factor()));
+                    assert_eq!(p.columns[0].width, stage + 2.0 * pad, "{size:?}/{viewport:?}");
+                    assert_eq!(fit.size == stage, full, "{size:?}/{viewport:?}/{hdr}: {}", fit.size);
+                    assert!(fit.layout.wheel[2] >= if full { expected_wheel } else { 128.0 }, "{size:?}/{viewport:?}/{hdr}");
+                    assert!(p.bounds.height + 0.001 >= fit.height + fixed, "{size:?}/{viewport:?}/{hdr}: {p:?}");
+                    contained(&p, viewport);
+                }
             }
+        }
+        let mut layout = DockLayout::default();
+        let tb = layout.add_toolbar(None, "Colors", &[ToolbarControl::Color]).unwrap();
+        layout.set_tile_style(tb, TileStyle::Large, [1600., 1200.]).unwrap();
+        let tile = layout.panel(tb).unwrap().tiles()[0].id;
+        let drawer = ContentDrawer::for_tile(&layout, TileAnchor { panel: tb, tile }).unwrap();
+        let scale = drawer.tile_scale(&layout, [1600., 1200.]).unwrap();
+        assert_eq!(scale.color_wheel_target(), 480.0);
+        assert_eq!(scale.color_drawer_width(), 540.0);
+        let input = crate::LayoutResolveInput::new(&layout, None);
+        let fixed = 360.0 + 2.0 * scale.padding();
+        let measure = CustomizationState::default().drawer_measure(&drawer, &input, [1600., 1200.]).unwrap();
+        let mut heights = vec![480.0 + fixed];
+        let fit = measure.fit_color(&mut heights, 0, fixed, false).unwrap();
+        assert!(fit.layout.wheel[2] >= 480.0);
+        let shrunk_measure = CustomizationState::default().drawer_measure(&drawer, &input, [1280., 560.]).unwrap();
+        let mut shrunk_heights = vec![480.0 + fixed];
+        let shrunk_fit = shrunk_measure.fit_color(&mut shrunk_heights, 0, fixed, false).unwrap();
+        assert!(shrunk_fit.layout.wheel[2] < 480.0 && shrunk_fit.layout.wheel[2] >= 128.0);
+
+        for (style, expected_width) in [
+            (TileStyle::Small, 364.0_f32),
+            (TileStyle::Medium, DrawerScale::from_tile_height(54.0).palettes_drawer_width()),
+            (TileStyle::Large, DrawerScale::from_tile_height(72.0).palettes_drawer_width()),
+        ] {
+            let mut pal_layout = DockLayout::default();
+            let pal_tb = pal_layout.add_toolbar(None, "Palettes", &[ToolbarControl::Panel { panel: Panel::Palettes }]).unwrap();
+            pal_layout.set_tile_style(pal_tb, style, [1600., 1200.]).unwrap();
+            let pal_tile = pal_layout.panel(pal_tb).unwrap().tiles()[0].id;
+            let pal_drawer = ContentDrawer::for_tile(&pal_layout, TileAnchor { panel: pal_tb, tile: pal_tile }).unwrap();
+            let pal_scale = pal_drawer.tile_scale(&pal_layout, [1600., 1200.]).unwrap();
+            assert_eq!(
+                pal_drawer.placed_column_widths(&crate::LayoutResolveInput::new(&pal_layout, None), [1600., 1200.]).unwrap(),
+                vec![expected_width],
+                "{style:?}"
+            );
+            let inner = (expected_width - 2.0 * pal_scale.padding()).round() as i32;
+            let grid = crate::PaletteGridLayout::new_scaled(inner, pal_scale.palette_tile_size(), pal_scale.palette_gap());
+            assert_eq!(grid.columns, 9, "standalone {style:?} Palettes drawer keeps 9 columns");
         }
     }
 
@@ -1538,7 +1621,10 @@ mod tests {
                 )
                 .unwrap();
             let d = drawer(&layout);
-            assert_eq!(d.column_widths(VIEWPORT[0]), [242., 242.]);
+            assert_eq!(
+                d.placed_column_widths(&crate::LayoutResolveInput::new(&layout, None), VIEWPORT).unwrap(),
+                [242., 242.]
+            );
             for viewport in [VIEWPORT, [640.0, 480.0], [320.0, 240.0]] {
                 for heights in [[80.0, 120.0], [700.0, 3000.0]] {
                     let Some(p) = d.placement(&layout, viewport, &heights) else {
@@ -1756,7 +1842,10 @@ mod tests {
                 .unwrap();
             let mut d = drawer(&layout);
             d.columns = vec![vec![Panel::Sizes, Panel::Layers], vec![Panel::Color]];
-            assert_eq!(d.column_widths(VIEWPORT[0]), [280., 364.]);
+            assert_eq!(
+                d.placed_column_widths(&crate::LayoutResolveInput::new(&layout, None), VIEWPORT).unwrap(),
+                [280., 284.]
+            );
             let p = d.placement(&layout, VIEWPORT, &[500.0, 200.0]).unwrap();
             contained(&p, VIEWPORT);
             if matches!(p.direction, Edge::Left | Edge::Top) {
@@ -1789,12 +1878,20 @@ mod tests {
             (HeaderSize::Large, 437.0, 60.0, 30.0, 50.0, 81.0),
         ] {
             layout.header.size = size;
+            let tile = size.tile();
+            layout.header_presentation = HeaderPresentation {
+                height: tile + 12.0,
+                items: vec![HeaderItemBounds { id: header_layers, bounds: Bounds { x: 600., y: 6., width: tile, height: tile } }],
+            };
             let scale = header_drawer.tile_scale(&layout, VIEWPORT).expect("header Layers scale");
             assert_eq!(scale.layer_row_height(), expected_row);
             assert_eq!(scale.corner_radius(), expected_r);
             assert_eq!(scale.layer_thumb_size(), expected_thumb);
             assert_eq!(scale.layers_drawer_width(), expected_w);
-            assert_eq!(header_drawer.column_widths_for(&layout, VIEWPORT), vec![expected_w]);
+            assert_eq!(
+                header_drawer.placed_column_widths(&crate::LayoutResolveInput::new(&layout, None), VIEWPORT).unwrap(),
+                vec![expected_w]
+            );
             assert_eq!(header_drawer.footer_height_for(Some(scale)), expected_footer);
         }
 
@@ -1819,7 +1916,10 @@ mod tests {
             assert_eq!(scale.layer_thumb_size(), expected_thumb);
             assert_eq!(scale.icon_size(), expected_icon);
             assert_eq!(scale.layers_drawer_width(), expected_w);
-            assert_eq!(tile_drawer.column_widths_for(&layout, VIEWPORT), vec![expected_w]);
+            assert_eq!(
+                tile_drawer.placed_column_widths(&crate::LayoutResolveInput::new(&layout, None), VIEWPORT).unwrap(),
+                vec![expected_w]
+            );
         }
 
         let mut compact_layout = WorkspacePreset::Painter.layout(Platform::Gtk);
@@ -1841,17 +1941,21 @@ mod tests {
         let compact_tiles = compact_layout.panel(compact_bar).unwrap().tiles();
         let compact_layers = ContentDrawer::for_tile(&compact_layout, TileAnchor { panel: compact_bar, tile: compact_tiles[0].id }).unwrap();
         let compact_brush = ContentDrawer::for_tile(&compact_layout, TileAnchor { panel: compact_bar, tile: compact_tiles[1].id }).unwrap();
+        let compact_color = ContentDrawer::for_tile(&compact_layout, TileAnchor { panel: compact_bar, tile: compact_tiles[9].id }).unwrap();
         let compact_vp = [500.0, 700.0];
         assert_eq!(compact_layers.tile_scale(&compact_layout, compact_vp), Some(DrawerScale::from_tile_height(36.0)));
         assert_eq!(compact_brush.tile_scale(&compact_layout, compact_vp), Some(DrawerScale::from_tile_height(36.0)));
-        assert_eq!(compact_layers.column_widths_for(&compact_layout, compact_vp), vec![280.0]);
+        assert_eq!(compact_color.tile_scale(&compact_layout, compact_vp), Some(DrawerScale::from_tile_height(36.0)));
+        let compact_input = crate::LayoutResolveInput::new(&compact_layout, None);
+        assert_eq!(compact_color.placed_column_widths(&compact_input, compact_vp).unwrap(), vec![DrawerScale::ONE.color_drawer_width()]);
+        assert_eq!(compact_layers.placed_column_widths(&compact_input, compact_vp).unwrap(), vec![280.0]);
 
         let mut paint = WorkspacePreset::Illustrator.layout(Platform::Gtk);
         let group = paint.panel_group(Panel::Layers).unwrap();
         paint.set_column_collapsed(group, true, VIEWPORT).unwrap();
         let col_drawer = ContentDrawer::for_column(&paint, group, Panel::Layers).unwrap();
         assert!(col_drawer.tile_scale(&paint, VIEWPORT).is_none());
-        assert_eq!(col_drawer.column_widths_for(&paint, VIEWPORT), vec![280.0]);
+        assert_eq!(col_drawer.placed_column_widths(&crate::LayoutResolveInput::new(&paint, None), VIEWPORT).unwrap(), vec![280.0]);
 
         let phone_layers_tile = layout
             .phone

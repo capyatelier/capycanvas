@@ -529,13 +529,21 @@ pub struct PalettePanelRects {
 
 impl PalettePanelRects {
     pub fn grid(body_width: f32, m: &CapyMetrics) -> PaletteGridLayout {
-        PaletteGridLayout::new((body_width - m.spacing.panel_inset * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH).round() as i32)
+        PaletteGridLayout::new_scaled(
+            (body_width - m.spacing.panel_inset * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH).round() as i32,
+            m.drawer.palette_tile,
+            m.drawer.palette_gap,
+        )
     }
     pub fn measured_height(grid: PaletteGridLayout, count: usize, m: &CapyMetrics) -> (f32, layer_ui::PanelScrollMeasurement) {
+        let rows = grid.rows_for_cells(count).clamp(PaletteGridLayout::VIEWPORT_MIN_ROWS, PaletteGridLayout::VIEWPORT_MAX_ROWS);
+        Self::measured_height_for_rows(grid, rows, m)
+    }
+    pub fn measured_height_for_rows(grid: PaletteGridLayout, rows: usize, m: &CapyMetrics) -> (f32, layer_ui::PanelScrollMeasurement) {
         let pitch = grid.pitch as f32;
         let fixed = m.spacing.panel_inset * 2. + grid.height_for_rows(1) as f32
             + 4. * m.spacing.md + 2. * m.spacing.separator + PaletteInfoRects::height(m);
-        (fixed + grid.preferred_viewport_height(count) as f32, layer_ui::PanelScrollMeasurement { fixed_height: fixed, unit_height: pitch })
+        (fixed + grid.height_for_rows(rows) as f32, layer_ui::PanelScrollMeasurement { fixed_height: fixed, unit_height: pitch })
     }
     pub fn footer_widths<T, O>(
         ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme,
@@ -565,7 +573,7 @@ impl PalettePanelRects {
         let foot_y = body.max_y() - pad - footer_height;
         let sep2_y = foot_y - m.spacing.md - m.spacing.separator;
         let history_room = sep2_y - 2.0 * m.spacing.md - m.spacing.separator - (body.y + pad);
-        let fitting = ((history_room + PaletteGridLayout::GAP as f32) / grid.pitch as f32).floor().max(1.0) as usize;
+        let fitting = ((history_room + grid.gap as f32) / grid.pitch as f32).floor().max(1.0) as usize;
         let history = Rect::new(x, body.y + pad, inner_w, grid.height_for_rows(hist_rows.min(fitting)) as f32);
         let sep1_y = history.max_y() + m.spacing.md;
         let scroll_y = sep1_y + m.spacing.separator + m.spacing.md;
@@ -620,7 +628,7 @@ impl PaletteCell<'_> {
 }
 
 pub fn palette_choice_rows(count: usize, m: &CapyMetrics) -> ctk::VirtualList {
-    let height = m.typography.body.line_height.max(18.) + 2. * m.spacing.sm;
+    let height = (m.typography.body.line_height.max(18.) + 2. * m.spacing.sm).max(m.control_height);
     ctk::VirtualList::new(count, height, height)
 }
 
@@ -634,13 +642,21 @@ pub fn paint_palette_choice<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThem
     let content = row.expand(-m.spacing.sm);
     let colors = layer_ui::ColorLibrary::preview_colors(palette);
     let count = colors.len();
-    let width = (12. * count as f32).min(content.width);
-    let preview = place(content, Span::End { inset: 0., size: width }, Span::Center { size: 18. });
+    let scale = m.drawer.tile_scale.map_or(1.0, layer_ui::DrawerScale::factor);
+    let swatch_w = (12.0 * scale).round();
+    let swatch_h = (18.0 * scale).round().min(content.height);
+    let width = (swatch_w * count as f32).min(content.width);
+    let preview = place(content, Span::End { inset: 0., size: width }, Span::Center { size: swatch_h });
     let label = place(content, Span::Fill { before: 0., after: width + m.spacing.md, min: 0. },
         Span::Center { size: m.typography.body.line_height });
     ctx.declare(label).text(&palette.name[..], m.typography.body, ink, TextAlign::Start)
         .text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
-    ctx.with_clip(preview, Radii::uniform(PALETTE_PREVIEW_RADIUS), |ctx| {
+    let preview_radii = if m.drawer.tile_scale.is_some() {
+        Radii::uniform((PALETTE_PREVIEW_RADIUS * scale).round())
+    } else {
+        Radii::uniform(PALETTE_PREVIEW_RADIUS)
+    };
+    ctx.with_clip(preview, preview_radii, |ctx| {
         for (index, color) in colors.enumerate() {
             let dx = width / count as f32;
             let rect = Rect::new(preview.x + index as f32 * dx, preview.y, dx, preview.height);
@@ -692,7 +708,7 @@ impl<'a> PalettePanelPaint<'a> {
     pub fn history_cells(&self) -> impl Iterator<Item = (Rect, PaletteCell<'a>)> + '_ {
         let cols = self.grid.columns as usize;
         let expand_index = cols.saturating_sub(1);
-        let rows = (self.rects.history.height.round() as i32 + PaletteGridLayout::GAP) / self.grid.pitch;
+        let rows = (self.rects.history.height.round() as i32 + self.grid.gap) / self.grid.pitch;
         (0..cols * rows.max(1) as usize).map(move |slot| {
             let cell = if slot == expand_index {
                 PaletteCell::Expand { expanded: self.expanded }
@@ -1220,7 +1236,7 @@ pub fn paint_palette_swatch_tile<T, O>(
 ) {
     if rect.is_empty() { return; }
     let radii = Radii::uniform(theme.metrics.radius.control);
-    let inner = rect.inset(Edges::all(PALETTE_TILE_INSET));
+    let inner = rect.inset(Edges::all(theme.metrics.drawer.palette_tile_inset));
     if !inner.is_empty() {
         let mut spec = HdrSwatchTileSpec::tile(inner, linear_rgba, headroom, rendition, selected, true, state);
         spec.radii = radii;
@@ -1237,7 +1253,7 @@ pub fn paint_palette_add_tile<T, O>(
 ) {
     if rect.is_empty() { return; }
     let (c, m) = (&theme.palette, &theme.metrics);
-    let inner = rect.inset(Edges::all(PALETTE_TILE_INSET));
+    let inner = rect.inset(Edges::all(m.drawer.palette_tile_inset));
     if inner.is_empty() { return; }
     let disabled = state.contains(Interaction::DISABLED);
     let fill = if disabled {
@@ -1358,8 +1374,9 @@ pub fn paint_color_utility_button<T, O>(
             .finish();
     }
     let ink = if disabled { c.secondary_text.with_alpha(0.40) } else { c.text };
+    let icon_size = theme.metrics.icon.md.min((rect.width * (16. / 24.)).round().max(16.));
     ctx.declare(rect)
-        .icon_id(IconId::intern(icon), ink, Some(16.))
+        .icon_id(IconId::intern(icon), ink, Some(icon_size))
         .finish();
 }
 
@@ -1385,7 +1402,8 @@ pub fn paint_color_shape_button<T, O>(
         ColorShape::Square => "layer-color-square-symbolic",
         ColorShape::Triangle => "layer-color-triangle-symbolic",
     };
-    ctx.declare(rect).icon(icon, ink, Some(16.)).atlas_rotation(rotation_deg).finish();
+    let icon_size = theme.metrics.icon.md.min((rect.width * (16. / 28.)).round().max(16.));
+    ctx.declare(rect).icon(icon, ink, Some(icon_size)).atlas_rotation(rotation_deg).finish();
 }
 
 const WHEEL_FONT: ctk_scene::FontFamilyKind = ctk_scene::FontFamilyKind::Named(layer_ui::ColorArcCaption::FONT_FAMILY);
@@ -1409,10 +1427,14 @@ fn paint_arc_glyph<T, O>(ctx: &mut PaintCtx<'_, T, O>, baseline: [f32; 2], angle
 fn paint_color_readout<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
     colors: &layer_ui::ColorState, preview_sdr: bool, state: Interaction) -> Option<(Rect, [Rect; 3])> {
     let size = rect.width * 2.;
-    let arc = colors.readout_arc(rect.width, |c, size| {
+    let font = if theme.metrics.drawer.tile_scale.is_some() {
+        layer_ui::ColorArcCaption::drawer_font_size(size)
+    } else {
+        layer_ui::ColorArcCaption::font_size(size)
+    };
+    let arc = colors.readout_arc_with_font(rect.width, font, |c, size| {
         wheel_text_width(ctx, c.encode_utf8(&mut [0; 4]), wheel_text_style(size, 400.))
     })?;
-    let font = layer_ui::ColorArcCaption::font_size(size);
     let style = wheel_text_style(font, 700.);
     let ink = if state.contains(Interaction::FOCUSED) { theme.palette.accent } else { theme.palette.text };
     let origin = [rect.x + 2., rect.y + 1.];
@@ -2350,6 +2372,94 @@ mod tests {
             }
         }
         assert!(missing.is_empty(), "missing 16px wheel symbols: {missing:?}");
+    }
+
+    #[test]
+    fn scaled_color_wheel_scales_controls_and_icons_while_keeping_twelve_px_readout() {
+        let colors = layer_ui::ColorState::default();
+        for (k, fg, bg, btn, gap, icon) in [
+            (1.0_f32, 44.0_f32, 35.0_f32, 24.0_f32, 2.0_f32, 16.0_f32),
+            (2.0_f32, 88.0_f32, 70.0_f32, 48.0_f32, 4.0_f32, 32.0_f32),
+        ] {
+            let scale = layer_ui::DrawerScale::from_factor(k);
+            let theme = CapyTheme::dark_default().for_drawer(Some(scale));
+            let w = scale.color_drawer_width();
+            let stage = super::super::panel_layout::ColorPanelStage::fit(
+                Rect::new(0., 0., w, w + 40.),
+                false,
+                &theme.metrics,
+            )
+            .unwrap();
+            let items = stage.buttons(&colors);
+            let find = |pred: fn(&ColorPanelButton) -> bool| items.into_iter().find(|i| pred(&i.kind)).unwrap();
+            let fg_item = find(|b| matches!(b, ColorPanelButton::Swatch(layer_ui::ColorSlot::Foreground)));
+            let bg_item = find(|b| matches!(b, ColorPanelButton::Swatch(layer_ui::ColorSlot::Background)));
+            let edit_item = find(|b| matches!(b, ColorPanelButton::Edit));
+            let swap_item = find(|b| matches!(b, ColorPanelButton::Swap));
+            let readout_item = find(|b| matches!(b, ColorPanelButton::Readout));
+            assert_eq!((fg_item.rect.width, fg_item.rect.height), (fg, fg), "k={k} fg");
+            assert_eq!((bg_item.rect.width, bg_item.rect.height), (bg, bg), "k={k} bg");
+            assert_eq!((edit_item.rect.width, edit_item.rect.height), (btn, btn), "k={k} edit");
+            assert_eq!((swap_item.rect.width, swap_item.rect.height), (btn, btn), "k={k} swap");
+            assert_eq!(swap_item.rect.x - bg_item.rect.max_x(), gap, "k={k} swap gap");
+
+            let paint_with_theme = |item: ColorPanelItem| {
+                let mut comps = Components::new();
+                comps.push(TestComp(Some(|ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
+                    item.paint(ctx, t, &colors, 0., SdrRendition::default(), false, Interaction::NONE);
+                })));
+                let mut asm = SceneAssembly::new(TransformTree::new(), [600., 600.], 1., 0.);
+                let mut splice = asm.splice_target();
+                comps.build_scene(&theme, [600., 600.], 1., &mut splice);
+                asm.list.commands
+            };
+
+            for (item, name) in [(edit_item, "document-edit-symbolic"), (swap_item, "layer-color-swap-symbolic")] {
+                let cmds = paint_with_theme(item);
+                assert!(
+                    cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon: id, rect, .. } if id.as_str() == name && rect.width == icon && rect.height == icon)),
+                    "k={k} {name} must paint {icon}px icon"
+                );
+            }
+
+            let readout_cmds = paint_with_theme(readout_item);
+            let runs: Vec<_> = readout_cmds.iter().filter_map(|c| match c {
+                DrawCmd::TextRun(run) => Some(run),
+                _ => None,
+            }).collect();
+            assert!(!runs.is_empty(), "k={k} readout must paint text");
+            for run in runs {
+                assert_eq!(run.font_size, 12.0, "k={k} readout text {:?} must stay 12px", run.text);
+            }
+        }
+        let large_theme = CapyTheme::dark_default().for_drawer(Some(layer_ui::DrawerScale::from_factor(2.0)));
+        let readout_font_at = |stage_size: f32| {
+            let pad = large_theme.metrics.spacing.panel_inset;
+            let stage = super::super::panel_layout::ColorPanelStage::fit(
+                Rect::new(0., 0., stage_size + 2. * pad, stage_size + 2. * pad),
+                false,
+                &large_theme.metrics,
+            )
+            .unwrap();
+            assert_eq!(stage.rect.width, stage_size);
+            let readout = stage.buttons(&colors).into_iter().find(|i| matches!(i.kind, ColorPanelButton::Readout)).unwrap();
+            let mut comps = Components::new();
+            comps.push(TestComp(Some(|ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
+                readout.paint(ctx, t, &colors, 0., SdrRendition::default(), false, Interaction::NONE);
+            })));
+            let mut asm = SceneAssembly::new(TransformTree::new(), [600., 600.], 1., 0.);
+            let mut splice = asm.splice_target();
+            comps.build_scene(&large_theme, [600., 600.], 1., &mut splice);
+            let label = colors.readout_label();
+            asm.list.commands.iter().find_map(|c| match c {
+                DrawCmd::TextRun(run) if run.text.as_ref() == label => Some(run.font_size),
+                _ => None,
+            }).unwrap()
+        };
+        let at_240 = readout_font_at(240.0);
+        let at_238 = readout_font_at(238.0);
+        assert_eq!(at_240, 12.0);
+        assert!((at_240 - at_238).abs() < 0.2, "readout font must shrink smoothly across 240->238: {at_240} vs {at_238}");
     }
 
     #[test]

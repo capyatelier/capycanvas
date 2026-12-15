@@ -984,6 +984,9 @@ pub struct DrawerMetrics {
     pub layer_type_badge_icon: f32,
     pub layer_import_note_badge_size: f32,
     pub layer_disclosure_footer_height: f32,
+    pub palette_tile: i32,
+    pub palette_gap: i32,
+    pub palette_tile_inset: f32,
 }
 
 impl DrawerMetrics {
@@ -1013,6 +1016,9 @@ impl DrawerMetrics {
         layer_type_badge_icon: crate::components::layer_row::LAYER_TYPE_BADGE_ICON,
         layer_import_note_badge_size: crate::components::layer_row::LAYER_IMPORT_NOTE_BADGE_SIZE,
         layer_disclosure_footer_height: layer_ui::LayerDrawerSizing::FOOTER_HEIGHT,
+        palette_tile: layer_ui::PaletteGridLayout::TILE,
+        palette_gap: layer_ui::PaletteGridLayout::GAP,
+        palette_tile_inset: crate::components::charts::PALETTE_TILE_INSET,
     };
 
     pub const fn layer_thumb_radius(self) -> f32 {
@@ -1123,6 +1129,9 @@ impl CapyMetrics {
         self.control_height = scale.layer_action_button();
         self.layer_row_height = scale.layer_row_height();
         self.form.field_height = self.form.field_height.max(self.control_height);
+        self.field.icon_size = icon;
+        self.field.dialog_height = self.field.dialog_height.max(self.control_height);
+        self.field.dialog_radius = (self.field.dialog_radius * k).round();
         self.radius.surface = corner;
         self.radius.control = (self.radius.control * k).round();
         self.spacing.xs = scale.layer_gap_xs();
@@ -1172,6 +1181,9 @@ impl CapyMetrics {
             layer_type_badge_icon: (crate::components::layer_row::LAYER_TYPE_BADGE_ICON * k).round(),
             layer_import_note_badge_size: (crate::components::layer_row::LAYER_IMPORT_NOTE_BADGE_SIZE * k).round(),
             layer_disclosure_footer_height: scale.layer_disclosure_footer_height(),
+            palette_tile: scale.palette_tile_size(),
+            palette_gap: scale.palette_gap(),
+            palette_tile_inset: (crate::components::charts::PALETTE_TILE_INSET * k).round(),
         };
         self
     }
@@ -2328,7 +2340,7 @@ impl TextInputCatalog for CapyTheme {
             border: self.high_contrast_border(),
             error_border: Border::new(Color::rgba(red, green, blue, 1.0), f.error_width),
             radius: if dialog && !matches!(class, CapyTextInput::Alert | CapyTextInput::Picker) {
-                if m.drawer.tile_scale.is_some() { m.drawer.row_radius } else { squircle_radius(f.dialog_radius) }
+                squircle_radius(f.dialog_radius)
             } else {
                 m.radius.control
             },

@@ -46,7 +46,7 @@ impl ColorPanelStage {
         let pad = m.spacing.panel_inset;
         let inner_width = (body.width - pad * 2.0).max(min);
         let inner_height = (body.height - pad * 2.0).max(min);
-        let fit = layer_ui::ColorPanelLayout::fit(inner_width, Some(inner_height), 0.0, hdr)?;
+        let fit = layer_ui::ColorPanelLayout::fit_scaled(inner_width, Some(inner_height), 0.0, hdr, m.drawer.tile_scale)?;
         let height = fit.layout.height();
         let top = pad + ((inner_height - height).max(0.0) * 0.5).min(pad);
         Some(Self { rect: place(body, Span::Center { size: fit.size }, Span::start(top, height)), layout: fit.layout })

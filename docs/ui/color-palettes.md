@@ -17,11 +17,17 @@ a divider, and the saved palette. A second divider separates the footer, with th
 the left and the current color’s name, hex preview, and conditional EV on the
 right.
 
-- Swatch targets stay about 34 logical pixels square. The minimum width of 242
-  fits six, and wider panels add columns; after four rows, the grid scrolls;
-  shared sizing reserves two rows of minimum space to keep the in-place chooser usable
-  with empty palettes. The saved grid scrolls within its allocated space, leaving
-  the recent colors and footer outside that viewport.
+- In docked panels, column drawers and phone sheets, swatch targets stay about
+  34 logical pixels square with 4-pixel gaps; the minimum width of 242 fits six,
+  and wider panels add columns. In header- and toolbar-opened Color and Palettes
+  drawers, swatch tiles, gaps, insets and controls grow with the presented
+  opener tile (`k = tile height / 36`, keeping text sizes unchanged; a
+  standalone Small Palettes drawer keeps its 364 px width and column count).
+  After four rows, the grid scrolls; shared sizing reserves two rows of minimum
+  space to keep the in-place chooser usable with empty palettes, and tight
+  drawer heights shrink the wheel and then scale back toward base size before
+  hiding saved colors or the chooser list. The saved grid scrolls within its
+  allocated space, leaving the recent colors and footer outside that viewport.
 - The last history cell expands recent colors over the saved grid. The final
   visible cell collapses it. Expansion fits at most four rows within the existing
   body; neither overlay changes the footer position. Covered controls cannot
@@ -73,12 +79,16 @@ or Ctrl+Z / Ctrl+Shift+Z / Ctrl+Y while a palette control has focus. Reordering
 keeps color IDs, definitions, selection, and usage history unchanged. Adding or
 removing swatches clears that palette’s reorder undo/redo; renaming does not.
 
-The footer name and selector use the tool panels’ compact 26-pixel controls.
-Search and inline editing share their input background and padding; the + menu
-button is a 26-pixel square. Palette rows, color tiles and the + menu use the
-shared menu rows, separators and disabled states, with the same arrow-free
-presentation as Layers. Swatches stay about 34 pixels square, with gaps of 4. Radius, text, and
-selection colors use existing panel theme values in both dock and drawer views.
+In docked panels, column drawers and phone sheets, the footer name, selector,
+chooser rows and `+` menu button use the tool panels’ compact 26-pixel controls,
+and swatches stay about 34 pixels square with gaps of 4. In header- and
+toolbar-opened drawers, those controls, chooser rows, swatches, gaps, insets and
+corner radii grow with the presented opener tile (`k = tile height / 36`) while
+keeping text sizes unchanged; at Small (`k = 1`) they match the base sizes.
+Search and inline editing share their input background and padding. Palette
+rows, color tiles and the `+` menu use the shared menu rows, separators and
+disabled states, with the same arrow-free presentation as Layers, using existing
+panel theme colours in both dock and drawer views.
 
 Fitted dock groups reserve the largest measured minimum body height among their
 tabs. Compact pages stay whole; scrollers prefer four rows and retain one row

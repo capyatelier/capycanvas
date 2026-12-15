@@ -12079,7 +12079,10 @@ mod tests {
             let drawer = s.state.customization.drawer.clone().unwrap();
             assert_eq!(drawer.brush_family, Some(crate::BrushSetFamily::Drawing));
             assert!(drawer.columns.is_empty());
-            assert_eq!(drawer.column_widths(1200.), [crate::BRUSH_SETTINGS_WIDTH]);
+            assert_eq!(
+                drawer.placed_column_widths(&s.layout_resolve_input(), [1200., 800.]).unwrap(),
+                [crate::DrawerScale::from_tile_height(s.state.workspace.layout.header.size.tile()).brush_drawer_width()]
+            );
             let lib = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
             let sets: Vec<_> = lib.sets.iter().map(|set| (set.key, set.label.clone())).collect();
             assert_eq!(sets.len(), 7);
@@ -16623,7 +16626,7 @@ mod tests {
         open(&mut s, 8, Panel::Layers);
         open(&mut s, 5, Panel::Brushes);
         assert_eq!(s.state.customization.column_drawers.len(), 2);
-        let width = s.state.customization.column_drawers[0].column_widths(viewport[0]);
+        let width = s.state.customization.column_drawers[0].placed_column_widths(&s.layout_resolve_input(), viewport).unwrap();
         assert_eq!(
             width,
             vec![
@@ -16637,9 +16640,9 @@ mod tests {
             panel: Panel::Properties,
         })
         .unwrap();
-        let d = &s.state.customization.column_drawers[0];
+        let d = s.state.customization.column_drawers[0].clone();
         assert_eq!(d.tabs.as_ref().unwrap().active, Panel::Properties);
-        assert_eq!(d.column_widths(viewport[0]), width);
+        assert_eq!(d.placed_column_widths(&s.layout_resolve_input(), viewport).unwrap(), width);
         assert_eq!(d.dismissal, DrawerDismissal::Explicit);
         s.input(UiInput::Chrome {
             event: ChromeEvent::Contact {

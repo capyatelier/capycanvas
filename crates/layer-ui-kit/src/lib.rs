@@ -681,6 +681,23 @@ mod tests {
             assert_eq!(scaled.metrics.drawer.layer_type_badge_icon, base.metrics.drawer.layer_type_badge_icon);
             assert_eq!(scaled.metrics.drawer.layer_import_note_badge_size, base.metrics.drawer.layer_import_note_badge_size);
             assert_eq!(scaled.metrics.drawer.layer_disclosure_footer_height, base.metrics.drawer.layer_disclosure_footer_height);
+            assert_eq!(scaled.metrics.drawer.palette_tile, base.metrics.drawer.palette_tile);
+            assert_eq!(scaled.metrics.drawer.palette_gap, base.metrics.drawer.palette_gap);
+            assert_eq!(scaled.metrics.drawer.palette_tile_inset, base.metrics.drawer.palette_tile_inset);
+            assert_eq!(
+                components::charts::palette_choice_rows(1, &scaled.metrics).height(),
+                components::charts::palette_choice_rows(1, &base.metrics).height(),
+            );
+            assert_eq!(components::charts::palette_choice_rows(1, &scaled.metrics).height(), 26.0);
+            assert_eq!(
+                components::charts::palette_choice_rows(
+                    1,
+                    &base.for_drawer(Some(layer_ui::DrawerScale::from_factor(2.0))).metrics,
+                )
+                .height(),
+                52.0,
+            );
+            assert_eq!(scaled.metrics.field, base.metrics.field);
             assert_eq!(
                 scaled.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Glass, Interaction::NONE).metrics,
                 base.menu_button_style(CapyMenuButton::Standard, SurfaceTone::Glass, Interaction::NONE).metrics,
@@ -692,6 +709,22 @@ mod tests {
             assert_eq!(
                 scaled.text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Text, SurfaceTone::Glass, Interaction::FOCUSED).radius,
                 base.text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Text, SurfaceTone::Glass, Interaction::FOCUSED).radius,
+            );
+            assert_eq!(
+                scaled.text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Search, SurfaceTone::Glass, Interaction::FOCUSED).radius,
+                base.text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Search, SurfaceTone::Glass, Interaction::FOCUSED).radius,
+            );
+            assert!(
+                (scaled.text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Search, SurfaceTone::Glass, Interaction::FOCUSED).radius
+                    - layer_ui::squircle_radius(layer_ui::FIELD_METRICS.dialog_radius))
+                    .abs()
+                    < 0.01
+            );
+            assert_eq!(
+                base.for_drawer(Some(layer_ui::DrawerScale::from_factor(2.0)))
+                    .text_input_style(CapyTextInput::Field, ctk::TextFieldKind::Search, SurfaceTone::Glass, Interaction::FOCUSED)
+                    .radius,
+                layer_ui::squircle_radius((layer_ui::FIELD_METRICS.dialog_radius * 2.0).round()),
             );
             assert_eq!(
                 base.for_drawer(Some(layer_ui::DrawerScale::from_factor(2.0)))
