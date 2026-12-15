@@ -993,43 +993,28 @@ fn convert_row_for_paint(
             }
             encode_linear_rgba_row(scratch_lin, *target, plan.document_color.depth, out);
         }
-        PixelConverter::LabToProPhoto { .. } => match depth {
-            8 => {
-                for x in 0..width {
-                    let i = row_start + x;
-                    let a = alpha_plane.map_or(255, |p| p[i]);
-                    let rgb = plan.convert_lab_u8_matted_to_prophoto_u8(
-                        color_planes[0][i],
-                        color_planes[1][i],
-                        color_planes[2][i],
-                        a,
-                        unmatte_white,
-                    );
-                    let o = x * 4;
-                    out[o] = rgb[0];
-                    out[o + 1] = rgb[1];
-                    out[o + 2] = rgb[2];
-                    out[o + 3] = a;
-                }
+        PixelConverter::LabToProPhoto { .. } => {
+            let sample = |plane: &[u8], x: usize, scale: u16| match depth {
+                8 => Ok(u16::from(plane[row_start + x]) * scale),
+                16 => Ok(u16::from_be_bytes([plane[(row_start + x) * 2], plane[(row_start + x) * 2 + 1]])),
+                other => Err(PsdImportError::UnsupportedDepth(other)),
+            };
+            for x in 0..width {
+                let a = alpha_plane.map_or(Ok(u16::MAX), |p| sample(p, x, 257))?;
+                let rgb = plan.convert_lab_u16_matted_to_prophoto_u16(
+                    sample(color_planes[0], x, 257)?,
+                    sample(color_planes[1], x, 256)?,
+                    sample(color_planes[2], x, 256)?,
+                    a,
+                    unmatte_white,
+                );
+                let o = x * 8;
+                out[o..o + 2].copy_from_slice(&rgb[0].to_le_bytes());
+                out[o + 2..o + 4].copy_from_slice(&rgb[1].to_le_bytes());
+                out[o + 4..o + 6].copy_from_slice(&rgb[2].to_le_bytes());
+                out[o + 6..o + 8].copy_from_slice(&a.to_le_bytes());
             }
-            16 => {
-                for x in 0..width {
-                    let i = (row_start + x) * 2;
-                    let a = alpha_plane.map_or(u16::MAX, |p| u16::from_be_bytes([p[i], p[i + 1]]));
-                    let l = u16::from_be_bytes([color_planes[0][i], color_planes[0][i + 1]]);
-                    let ca = u16::from_be_bytes([color_planes[1][i], color_planes[1][i + 1]]);
-                    let cb = u16::from_be_bytes([color_planes[2][i], color_planes[2][i + 1]]);
-                    let rgb =
-                        plan.convert_lab_u16_matted_to_prophoto_u16(l, ca, cb, a, unmatte_white);
-                    let o = x * 8;
-                    out[o..o + 2].copy_from_slice(&rgb[0].to_le_bytes());
-                    out[o + 2..o + 4].copy_from_slice(&rgb[1].to_le_bytes());
-                    out[o + 4..o + 6].copy_from_slice(&rgb[2].to_le_bytes());
-                    out[o + 6..o + 8].copy_from_slice(&a.to_le_bytes());
-                }
-            }
-            other => return Err(PsdImportError::UnsupportedDepth(other)),
-        },
+        }
         PixelConverter::FloatMatrix { matrix } => {
             for x in 0..width {
                 let i = (row_start + x) * 4;

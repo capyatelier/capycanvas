@@ -3,7 +3,7 @@ use crate::{
     smart::{SmartFilterCache, SmartFilterMaskLookup},
     vector::{parse_vector_mask, vector_mask_pixel_bounds},
 };
-use layer_core::{MemoryBudget, ProjectLimits, authored::GraphLimits, raster::TILE_SIZE};
+use layer_core::{MemoryBudget, ProjectLimits, authored::GraphLimits, color::SampleDepth, raster::TILE_SIZE};
 use psd_format::{Header, PsdFile, Rect, SectionType};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -105,20 +105,39 @@ pub fn preflight_header(header: &Header, limits: &PsdImportLimits) -> Result<(),
     Ok(())
 }
 
-pub fn estimate_merged_working_bytes(header: &Header) -> u64 {
+pub(crate) fn unconverted_depth(header: &Header) -> SampleDepth {
+    match (header.color_mode, header.depth) {
+        (
+            psd_format::ColorMode::Bitmap
+            | psd_format::ColorMode::Indexed
+            | psd_format::ColorMode::Duotone
+            | psd_format::ColorMode::Multichannel,
+            _,
+        )
+        | (_, 1 | 8) => SampleDepth::U8,
+        (_, 16) => SampleDepth::U16,
+        _ => SampleDepth::F32,
+    }
+}
+
+pub fn estimate_merged_working_bytes(header: &Header, stored: SampleDepth) -> u64 {
+    merged_decode_bytes(header, stored).saturating_add(tile_packing_bytes(stored.bytes() as u64))
+}
+
+fn tile_packing_bytes(bytes_per_sample: u64) -> u64 {
+    let tile = u64::from(TILE_SIZE).pow(2) * 4 * bytes_per_sample;
+    let copies = if bytes_per_sample > 1 { 2 } else { 1 };
+    tile * copies + lz4_flex::block::get_maximum_output_size(tile as usize) as u64
+}
+
+fn merged_decode_bytes(header: &Header, stored: SampleDepth) -> u64 {
     let source_bps: u64 = match header.depth {
         1 | 8 => 1,
         16 => 2,
         32 => 4,
         _ => 4,
     };
-    let out_bps: u64 = match header.color_mode {
-        psd_format::ColorMode::Bitmap
-        | psd_format::ColorMode::Indexed
-        | psd_format::ColorMode::Duotone
-        | psd_format::ColorMode::Multichannel => 1,
-        _ => source_bps,
-    };
+    let out_bps = stored.bytes() as u64;
     let pixels = u64::from(header.width).saturating_mul(u64::from(header.height));
     let decoded_merged = pixels
         .saturating_mul(u64::from(header.channels.max(1)))
@@ -136,6 +155,7 @@ pub fn estimate_merged_working_bytes(header: &Header) -> u64 {
 pub fn preflight_flattened_bytes(
     file_bytes: u64,
     header: &Header,
+    stored: SampleDepth,
     limits: &PsdImportLimits,
 ) -> Result<u64, PsdImportError> {
     if file_bytes > limits.max_file_bytes {
@@ -146,7 +166,7 @@ pub fn preflight_flattened_bytes(
     }
     preflight_header(header, limits)?;
     let budget = effective_memory_budget(limits);
-    let estimated = estimate_merged_working_bytes(header);
+    let estimated = estimate_merged_working_bytes(header, stored);
     if estimated > budget {
         return Err(PsdImportError::MemoryLimitExceeded {
             estimated_bytes: estimated,
@@ -179,7 +199,7 @@ pub fn head_retained_bytes(
     total
 }
 
-pub fn estimate_import_bytes(file: &PsdFile) -> u64 {
+pub fn estimate_import_bytes(file: &PsdFile, stored: SampleDepth, decodes_merged: bool) -> u64 {
     let source_bps: u64 = match file.header.depth {
         1 | 8 => 1,
         16 => 2,
@@ -191,23 +211,22 @@ pub fn estimate_import_bytes(file: &PsdFile) -> u64 {
         _ => 4,
     };
     let source_color_channels = u64::from(file.header.color_mode.color_channels().unwrap_or(3));
-    let bpp = source_bps.saturating_mul(output_channels);
-    let coverage_bps: u64 = if file.header.depth <= 8 { 1 } else { 2 };
+    let out_bps = source_bps.max(stored.bytes() as u64);
+    let bpp = out_bps.saturating_mul(output_channels);
+    let coverage_bps = (stored.coverage().bytes() as u64).max(if file.header.depth <= 8 { 1 } else { 2 });
     let mut retained = head_retained_bytes(&file.color_mode_data, &file.resources);
     let mut peak_scratch = 0u64;
 
-    let merged_pixels = u64::from(file.header.width).saturating_mul(u64::from(file.header.height));
-    let merged_work = estimate_merged_working_bytes(&file.header);
-    retained = retained.saturating_add(merged_pixels.saturating_mul(4).saturating_mul(source_bps));
-    peak_scratch = peak_scratch.max(merged_work);
-
-    let extra_channels = file
-        .header
-        .color_mode
-        .color_channels()
-        .map(|c| file.header.channels.saturating_sub(c))
-        .unwrap_or(0);
-    if extra_channels > 0 {
+    if decodes_merged {
+        let merged_pixels = u64::from(file.header.width).saturating_mul(u64::from(file.header.height));
+        retained = retained.saturating_add(merged_pixels.saturating_mul(4).saturating_mul(out_bps));
+        peak_scratch = merged_decode_bytes(&file.header, stored);
+        let extra_channels = file
+            .header
+            .color_mode
+            .color_channels()
+            .map(|c| file.header.channels.saturating_sub(c))
+            .unwrap_or(0);
         retained = retained.saturating_add(merged_pixels.saturating_mul(u64::from(extra_channels)));
     }
 
@@ -289,7 +308,7 @@ pub fn estimate_import_bytes(file: &PsdFile) -> u64 {
         }
     }
 
-    retained.saturating_add(peak_scratch)
+    retained.saturating_add(peak_scratch).saturating_add(tile_packing_bytes(out_bps))
 }
 
 pub(crate) fn compute_mask_bounds(
@@ -426,6 +445,8 @@ pub(crate) fn estimate_layer_mask_bounds(
 
 pub fn preflight_file(
     file: &PsdFile,
+    stored: SampleDepth,
+    decodes_merged: bool,
     limits: &PsdImportLimits,
     cancelled: &AtomicBool,
 ) -> Result<(), PsdImportError> {
@@ -486,7 +507,7 @@ pub fn preflight_file(
             });
         }
     }
-    let estimated = estimate_import_bytes(file);
+    let estimated = estimate_import_bytes(file, stored, decodes_merged);
     let budget = effective_memory_budget(limits);
     if estimated > budget {
         return Err(PsdImportError::MemoryLimitExceeded {

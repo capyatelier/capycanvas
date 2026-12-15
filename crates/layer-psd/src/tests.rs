@@ -2848,7 +2848,7 @@ fn artboards_psb_damaged_layer_lut_formats_and_txt2_fonts_work() {
     assert_eq!(txt_item.fonts, vec!["SourceSerif4".to_string()]);
 }
 
-fn synthetic_rgb_lut_icc(
+pub(crate) fn synthetic_rgb_lut_icc(
     name: &str,
     version: u32,
     tables: &[[u8; 4]],
@@ -2942,7 +2942,7 @@ fn synthetic_rgb_lut_icc(
     profile
 }
 
-fn prophoto_xyz(rgb: [f64; 3]) -> [f64; 3] {
+pub(crate) fn prophoto_xyz(rgb: [f64; 3]) -> [f64; 3] {
     layer_core::color::rgb::apply(RgbSpace::ProPhoto.to_xyz(), rgb)
 }
 
@@ -3623,8 +3623,12 @@ pub(crate) fn sample_paint_rgba(doc: &layer_core::Document, occ: &layer_core::Oc
     let Some(data) = paint.raster.try_data().map(|r| r.unwrap()) else { return [0, 0, 0, 0] };
     let Some(tile) = data.tiles.get(&key) else { return [0, 0, 0, 0] };
     let raw = tile.wait_backing().unwrap().decode_on_worker().unwrap();
-    let idx = (ry * (TILE_SIZE as usize) + rx) * 4;
-    [raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3]]
+    let sample = doc.composition().color.depth.bytes();
+    let idx = (ry * (TILE_SIZE as usize) + rx) * 4 * sample;
+    std::array::from_fn(|c| match sample {
+        1 => raw[idx + c],
+        _ => ((u32::from(u16::from_le_bytes([raw[idx + 2 * c], raw[idx + 2 * c + 1]])) + 128) / 257) as u8,
+    })
 }
 
 fn root_occurrences(doc: &layer_core::Document) -> Vec<&layer_core::Occurrence> {
@@ -4095,15 +4099,10 @@ fn sf6_lab_merged_composite_unmattes_white_in_lab_space() {
     let lab_bytes = lab_file.to_bytes().unwrap();
     let out = default_import(&lab_bytes);
     let saved = out.saved_composite.expect("has saved composite");
-    let raw = saved
-        .image
-        .tiles
-        .get(&[0, 0])
-        .unwrap()
-        .decode_on_worker()
-        .unwrap();
-    assert!(raw[0] <= 3 && raw[1] <= 3 && raw[2] <= 3, "expected black unmatted Lab pixel, got {:?}", &raw[0..4]);
-    assert_eq!(raw[3], 128);
+    let first_u16_pixel = |raw: Vec<u8>| -> [u16; 4] { std::array::from_fn(|i| u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]])) };
+    let raw = first_u16_pixel(saved.image.tiles.get(&[0, 0]).unwrap().decode_on_worker().unwrap());
+    assert!(raw[..3].iter().all(|&v| v <= 3 * 257), "expected black unmatted Lab pixel, got {raw:?}");
+    assert_eq!(raw[3], 128 * 257);
 
     let flat = import_psd_flattened_image(
         &lab_bytes,
@@ -4111,15 +4110,72 @@ fn sf6_lab_merged_composite_unmattes_white_in_lab_space() {
         &AtomicBool::new(false),
     )
     .unwrap();
-    let flat_raw = flat
-        .image
-        .tiles
-        .get(&[0, 0])
-        .unwrap()
-        .decode_on_worker()
-        .unwrap();
-    assert!(flat_raw[0] <= 3 && flat_raw[1] <= 3 && flat_raw[2] <= 3);
-    assert_eq!(flat_raw[3], 128);
+    let flat_raw = first_u16_pixel(flat.image.tiles.get(&[0, 0]).unwrap().decode_on_worker().unwrap());
+    assert!(flat_raw[..3].iter().all(|&v| v <= 3 * 257), "{flat_raw:?}");
+    assert_eq!(flat_raw[3], 128 * 257);
+}
+
+fn lab8_ramps_file(width: u32) -> PsdFile {
+    let ramp: Vec<u8> = (0..width).map(|x| (x * 255 / (width - 1)) as u8).collect();
+    let flat = vec![128u8; width as usize];
+    let planes = [[&ramp, &flat, &flat], [&flat, &ramp, &flat], [&flat, &flat, &ramp]];
+    let header = Header { version: Version::Psd, reserved: [0; 6], channels: 3, height: 3, width, depth: 8, color_mode: ColorMode::Lab };
+    let merged: Vec<u8> = (0..3).flat_map(|channel| planes.iter().flat_map(move |row| row[channel].iter().copied())).collect();
+    PsdFile {
+        image_data: ImageData::encode(Compression::Raw, &merged, &header).unwrap(),
+        header,
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: None,
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        write_as_psb: false,
+    }
+}
+
+#[test]
+fn eight_bit_lab_ramps_keep_every_level_in_prophoto() {
+    let flat = import_psd_flattened_image(&lab8_ramps_file(256).to_bytes().unwrap(), &PsdImportLimits::default(), &AtomicBool::new(false)).unwrap();
+    let raw = flat.image.tiles.get(&[0, 0]).unwrap().decode_on_worker().unwrap();
+    let sample = flat.color.depth.bytes();
+    for (row, channel) in ["L*", "a*", "b*"].into_iter().enumerate() {
+        let levels: std::collections::BTreeSet<&[u8]> = raw.chunks_exact(4 * sample).skip(row * 256).take(256).map(|px| &px[..3 * sample]).collect();
+        assert_eq!(levels.len(), 256, "{channel} ramp in {:?}", flat.color);
+    }
+    assert_eq!(flat.color, layer_core::color::DocumentColor { space: RgbSpace::ProPhoto, depth: SampleDepth::U16 });
+}
+
+#[test]
+fn import_estimates_count_eight_bit_sources_stored_at_sixteen_bits() {
+    let file = lab8_ramps_file(4096);
+    let plan = crate::color::PsdColorPlan::from_header_and_icc(&file.header, None).unwrap();
+    assert_eq!(plan.document_color.depth, SampleDepth::U16);
+    let sixteen = Header { depth: 16, ..file.header };
+    assert_eq!(
+        crate::limits::estimate_merged_working_bytes(&file.header, plan.document_color.depth),
+        crate::limits::estimate_merged_working_bytes(&sixteen, SampleDepth::U16) - 4096 * 3 * 3,
+    );
+    let needed = crate::limits::estimate_import_bytes(&file, plan.document_color.depth, true);
+    assert!(needed > crate::limits::estimate_import_bytes(&file, SampleDepth::U8, true));
+    let bytes = file.to_bytes().unwrap();
+    let mut limits = PsdImportLimits::default();
+    limits.project.raster_bytes = needed - 1;
+    assert!(matches!(
+        import_psd_bytes(&bytes, "lab.psd", &limits, &AtomicBool::new(false)),
+        Err(PsdImportError::MemoryLimitExceeded { estimated_bytes, .. }) if estimated_bytes == needed
+    ));
+    limits.project.raster_bytes = needed;
+    import_psd_bytes(&bytes, "lab.psd", &limits, &AtomicBool::new(false)).unwrap();
+
+    let merged = crate::limits::estimate_merged_working_bytes(&file.header, SampleDepth::U16);
+    let flattened = |raster_bytes| {
+        let limits = PsdImportLimits { project: layer_core::ProjectLimits { raster_bytes, ..layer_core::ProjectLimits::for_import() }, ..PsdImportLimits::default() };
+        crate::import_psd_flattened_image_from_reader(&mut std::io::Cursor::new(&bytes), &limits, &AtomicBool::new(false))
+    };
+    assert!(matches!(flattened(merged), Err(PsdImportError::MemoryLimitExceeded { .. })));
+    assert_eq!(flattened(merged + bytes.len() as u64).unwrap().color.depth, SampleDepth::U16);
 }
 
 fn flat_rgb8_merge_second_pixel(planes: [[u8; 2]; 4], pairs: usize, resources: Vec<ImageResource>) -> [[u8; 4]; 2] {
@@ -5206,7 +5262,7 @@ fn f1_preflight_counts_smart_filter_mask_rect_and_feather_third_buffer() {
     smart_file
         .global_blocks
         .push(TaggedBlock::new(*b"FEid", fe.to_bytes()));
-    let est = crate::limits::estimate_import_bytes(&smart_file);
+    let est = crate::limits::estimate_import_bytes(&smart_file, crate::limits::unconverted_depth(&smart_file.header), true);
     assert!(
         est >= 16 * 1024 * 1024,
         "preflight must include 4096x4096 smart-filter mask (16 MiB), got {est}"
@@ -5626,7 +5682,7 @@ fn flattened_reader_skips_huge_layer_section_within_tight_memory_budget() {
     let budget = MemoryBudget::new();
     let headroom = budget.import_headroom_bytes();
     let _drain = budget
-        .admit_import(headroom.saturating_sub(512 * 1024))
+        .admit_import(headroom.saturating_sub(1024 * 1024))
         .unwrap();
     assert!(budget.import_headroom_bytes() < psd_bytes.len() as u64);
     let limits = PsdImportLimits {
@@ -5921,7 +5977,7 @@ fn head_color_mode_and_retained_resources_share_one_memory_budget() {
         .resources
         .push(ImageResource::new(res_ids::ICC_PROFILE, vec![0x33; 768 * 1024]));
     let combined_icc_bytes = combined_icc.to_bytes().unwrap();
-    let (limits_flat, _drain2) = make_limits(1024 * 1024 + crate::limits::estimate_merged_working_bytes(&combined_icc.header));
+    let (limits_flat, _drain2) = make_limits(1024 * 1024 + crate::limits::estimate_merged_working_bytes(&combined_icc.header, crate::limits::unconverted_depth(&combined_icc.header)));
     let flat_reads = Arc::new(AtomicUsize::new(0));
     let mut flat_reader = CountingReader {
         inner: std::io::Cursor::new(combined_icc_bytes.clone()),

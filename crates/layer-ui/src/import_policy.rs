@@ -1724,7 +1724,7 @@ mod tests {
         let budget = layer_core::MemoryBudget::new();
         let headroom = budget.import_headroom_bytes();
         let _drain = budget
-            .admit_import(headroom.saturating_sub(512 * 1024))
+            .admit_import(headroom.saturating_sub(1024 * 1024))
             .unwrap();
         assert!(budget.import_headroom_bytes() < psd_bytes.len() as u64);
 

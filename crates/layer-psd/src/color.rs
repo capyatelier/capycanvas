@@ -224,7 +224,7 @@ impl PsdColorPlan {
         Ok(Self {
             document_color: DocumentColor {
                 space: target,
-                depth: sample_depth,
+                depth: converted_depth(sample_depth, target),
             },
             blend_space,
             layer_color_mode: LayerColorMode::FullColor,
@@ -395,7 +395,7 @@ impl PsdColorPlan {
         Ok(Self {
             document_color: DocumentColor {
                 space: target,
-                depth: sample_depth,
+                depth: converted_depth(sample_depth, target),
             },
             blend_space: BlendSpace::Perceptual,
             layer_color_mode: LayerColorMode::FullColor,
@@ -421,7 +421,7 @@ impl PsdColorPlan {
         Ok(Self {
             document_color: DocumentColor {
                 space: target,
-                depth: sample_depth,
+                depth: converted_depth(sample_depth, target),
             },
             blend_space: BlendSpace::Perceptual,
             layer_color_mode: LayerColorMode::FullColor,
@@ -524,8 +524,8 @@ impl PsdColorPlan {
         }
         if let PixelConverter::IccRgbToWorking { decoder, target } = &self.converter {
             let mut linear = [[0.0f32; 4]; 1];
-            let ok = match self.document_color.depth {
-                SampleDepth::U8 => {
+            let ok = match self.source_depth {
+                8 => {
                     let px = [
                         (rgb_encoded[0].clamp(0.0, 1.0) * 255.0).round() as u8,
                         (rgb_encoded[1].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -534,7 +534,7 @@ impl PsdColorPlan {
                     ];
                     decoder.decode_pixels(&px, &mut linear).is_ok()
                 }
-                SampleDepth::U16 => {
+                16 => {
                     let mut bytes = [0u8; 8];
                     for i in 0..3 {
                         let q = (rgb_encoded[i].clamp(0.0, 1.0) * 65535.0).round() as u16;
@@ -629,39 +629,6 @@ impl PsdColorPlan {
         self.convert_source_rgb_swatch(rgb)
     }
 
-    pub fn convert_lab_u8_to_prophoto_u8(&self, l: u8, a: u8, b: u8) -> [u8; 3] {
-        let l_star = f64::from(l) * (100.0 / 255.0);
-        let a_star = f64::from(a) - 128.0;
-        let b_star = f64::from(b) - 128.0;
-        let encoded = self.lab_to_prophoto_encoded([l_star, a_star, b_star]);
-        encoded.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-    }
-
-    pub fn convert_lab_u8_matted_to_prophoto_u8(
-        &self,
-        l: u8,
-        a: u8,
-        b: u8,
-        alpha: u8,
-        unmatte_white: bool,
-    ) -> [u8; 3] {
-        if !unmatte_white || alpha == 255 {
-            return self.convert_lab_u8_to_prophoto_u8(l, a, b);
-        }
-        if alpha == 0 {
-            return [0, 0, 0];
-        }
-        let af = f64::from(alpha) / 255.0;
-        let l_m = f64::from(l) * (100.0 / 255.0);
-        let a_m = f64::from(a) - 128.0;
-        let b_m = f64::from(b) - 128.0;
-        let l_star = ((l_m - 100.0 * (1.0 - af)) / af).clamp(0.0, 100.0);
-        let a_star = (a_m / af).clamp(-128.0, 127.0);
-        let b_star = (b_m / af).clamp(-128.0, 127.0);
-        let encoded = self.lab_to_prophoto_encoded([l_star, a_star, b_star]);
-        encoded.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-    }
-
     pub fn convert_lab_u16_to_prophoto_u16(&self, l: u16, a: u16, b: u16) -> [u16; 3] {
         let l_star = f64::from(l) * (100.0 / 65535.0);
         let a_star = (f64::from(a) / LAB16_CHROMA_MAX) * 255.0 - 128.0;
@@ -704,6 +671,10 @@ impl PsdColorPlan {
         let linear = rgb::apply(matrix, xyz);
         linear.map(|v| RgbSpace::ProPhoto.encode(v.max(0.0)))
     }
+}
+
+fn converted_depth(source: SampleDepth, target: RgbSpace) -> SampleDepth {
+    if source == SampleDepth::U8 && target == RgbSpace::ProPhoto { SampleDepth::U16 } else { source }
 }
 
 fn icc_matches_builtin_rgb(

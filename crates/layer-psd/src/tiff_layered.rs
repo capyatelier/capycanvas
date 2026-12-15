@@ -692,6 +692,21 @@ mod tests {
     }
 
     #[test]
+    fn layered_tiff_layers_open_without_memory_for_a_merged_image_they_never_decode() {
+        let mut builder = PsdBuilder::new(1024, 1024);
+        for (i, color) in [[255, 0, 0, 255], [0, 0, 255, 255]].into_iter().enumerate() {
+            builder.push_layer(LayerSpec::new(format!("Layer {i}"), 0, 0, 256, 256, PixelData::Rgba8(color.repeat(256 * 256))));
+        }
+        let tiff = tiff_from_psd(&builder.to_bytes().unwrap(), true, None, None);
+        let limits = PsdImportLimits {
+            project: layer_core::ProjectLimits { raster_bytes: 4 << 20, ..layer_core::ProjectLimits::for_import() },
+            ..PsdImportLimits::default()
+        };
+        let outcome = import_psd_bytes(&tiff, "layers.tif", &limits, &AtomicBool::new(false)).unwrap();
+        assert_eq!(outcome.document.scene().order().len(), 2);
+    }
+
+    #[test]
     fn layered_tiff_16bit_grayscale_and_cmyk_icc() {
         let cancel = AtomicBool::new(false);
         let p3_icc = layer_color::profile_bytes(&layer_core::color::ColorProfile::Builtin(

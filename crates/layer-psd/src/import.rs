@@ -13,7 +13,7 @@ use crate::{
     },
     limits::{
         PsdImportLimits, check_cancelled, effective_memory_budget, estimate_merged_working_bytes, max_kept_group_depth,
-        preflight_file, preflight_flattened_bytes, preflight_header,
+        preflight_file, preflight_flattened_bytes, preflight_header, unconverted_depth,
     },
     pixels::{
         decode_alpha_channels_as_selections, decode_flattened_paint_source, decode_layer_mask,
@@ -360,7 +360,7 @@ pub fn import_psd_bytes(
     let (file, decoded_merged, merged_damaged) = match PsdFile::from_bytes_and_merged_preflight(
         bytes,
         |parsed| {
-            if let Err(err) = preflight_file(parsed, limits, cancelled) {
+            if let Err(err) = preflight_file(parsed, color_plan.document_color.depth, true, limits, cancelled) {
                 preflight_error = Some(err);
                 return Err(psd_format::PsdError::Unsupported("preflight".into()));
             }
@@ -375,7 +375,7 @@ pub fn import_psd_bytes(
             if let Some(err) = preflight_error.take() {
                 return Err(err);
             }
-            preflight_flattened_bytes(bytes.len() as u64, &header, limits)?;
+            preflight_flattened_bytes(bytes.len() as u64, &header, color_plan.document_color.depth, limits)?;
             match PsdFile::from_bytes_salvaging(bytes) {
                 Ok((file, Some(_))) => {
                     salvaged = true;
@@ -391,7 +391,7 @@ pub fn import_psd_bytes(
         }
     };
 
-    preflight_file(&file, limits, cancelled)?;
+    preflight_file(&file, color_plan.document_color.depth, true, limits, cancelled)?;
     import_parsed_file(
         &file,
         source_name,
@@ -487,7 +487,7 @@ pub fn import_psd_source(
         source.clone(),
         head,
         |parsed| {
-            if let Err(err) = preflight_file(parsed, limits, cancelled) {
+            if let Err(err) = preflight_file(parsed, color_plan.document_color.depth, true, limits, cancelled) {
                 preflight_error = Some(err);
                 return Err(psd_format::PsdError::Unsupported("preflight".into()));
             }
@@ -504,8 +504,8 @@ pub fn import_psd_source(
                 return Err(preflight);
             }
             check_cancelled(cancelled)?;
-            let budget = preflight_flattened_bytes(source_len, &header, limits)?;
-            let combined = source_len.saturating_add(estimate_merged_working_bytes(&header));
+            let budget = preflight_flattened_bytes(source_len, &header, color_plan.document_color.depth, limits)?;
+            let combined = source_len.saturating_add(estimate_merged_working_bytes(&header, color_plan.document_color.depth));
             if combined > budget {
                 return Err(PsdImportError::MemoryLimitExceeded {
                     estimated_bytes: combined,
@@ -530,7 +530,7 @@ pub fn import_psd_source(
         }
     };
 
-    preflight_file(&file, limits, cancelled)?;
+    preflight_file(&file, color_plan.document_color.depth, true, limits, cancelled)?;
     import_parsed_file(
         &file,
         source_name,
@@ -868,9 +868,9 @@ pub fn import_psd_flattened_image(
         });
     }
     let header = Header::from_bytes(bytes).map_err(PsdImportError::Parse)?;
-    let budget = preflight_flattened_bytes(bytes.len() as u64, &header, limits)?;
+    let budget = preflight_flattened_bytes(bytes.len() as u64, &header, unconverted_depth(&header), limits)?;
     let head_view = HeadView::from_bytes(bytes).map_err(PsdImportError::Parse)?;
-    let head_budget = budget.saturating_sub(estimate_merged_working_bytes(&header));
+    let head_budget = budget.saturating_sub(estimate_merged_working_bytes(&header, unconverted_depth(&header)));
     let mut head_retained = head_view.color_mode_data.len() as u64;
     if head_retained > head_budget {
         return Err(PsdImportError::MemoryLimitExceeded {
@@ -898,13 +898,21 @@ pub fn import_psd_flattened_image(
         }
     }
     let color_plan = PsdColorPlan::from_header_and_icc(&header, icc)?;
+    let stored = color_plan.document_color.depth;
+    let head_budget = budget.saturating_sub(estimate_merged_working_bytes(&header, stored));
+    if head_retained > head_budget {
+        return Err(PsdImportError::MemoryLimitExceeded {
+            estimated_bytes: head_retained,
+            budget_bytes: head_budget,
+        });
+    }
 
     let want_merged = color_plan.flattened_mode_label.is_none();
     let mut preflight_error: Option<PsdImportError> = None;
     let (file, decoded_merged) = match PsdFile::from_bytes_and_merged_preflight(
         bytes,
         |parsed| {
-            if let Err(err) = preflight_flattened_bytes(bytes.len() as u64, &parsed.header, limits) {
+            if let Err(err) = preflight_flattened_bytes(bytes.len() as u64, &parsed.header, stored, limits) {
                 preflight_error = Some(err);
                 return Err(psd_format::PsdError::Unsupported("preflight".into()));
             }
@@ -1184,7 +1192,7 @@ pub fn import_psd_flattened_image_from_reader<R: std::io::Read + std::io::Seek>(
                 }
                 if !is_clip {
                     let header = Header::from_bytes(&header_bytes).map_err(PsdImportError::Parse)?;
-                    preflight_flattened_bytes(0, &header, limits)?;
+                    preflight_flattened_bytes(0, &header, unconverted_depth(&header), limits)?;
                 }
                 let dir = psd_spool_directory();
                 let spool = layer_core::package::spool::BoundedSpool::new(
@@ -1256,8 +1264,8 @@ fn import_psd_flattened_image_from_seekable<R: std::io::Read + std::io::Seek>(
     probe.extend_from_slice(&header_bytes);
     probe.extend_from_slice(&[0u8; 12]);
     let probe_head = Head::from_bytes(&probe).map_err(PsdImportError::Parse)?;
-    let budget = preflight_flattened_bytes(0, &probe_head.header, limits)?;
-    let working_est = crate::limits::estimate_merged_working_bytes(&probe_head.header);
+    let budget = preflight_flattened_bytes(0, &probe_head.header, unconverted_depth(&probe_head.header), limits)?;
+    let working_est = crate::limits::estimate_merged_working_bytes(&probe_head.header, unconverted_depth(&probe_head.header));
     let buffer_budget = budget.saturating_sub(working_est);
 
     let mut cm_len_bytes = [0u8; 4];
@@ -1304,7 +1312,12 @@ fn import_psd_flattened_image_from_seekable<R: std::io::Read + std::io::Seek>(
         .stream_position()
         .map_err(|e| PsdImportError::Io(e.to_string()))?;
     let image_len = total_end.saturating_sub(image_pos);
-    let remaining_budget = buffer_budget.saturating_sub(head_buf.len() as u64);
+    let stored = PsdColorPlan::from_header_and_icc(&head.header, head.resource(res_ids::ICC_PROFILE).map(|r| r.data.as_slice()))?
+        .document_color
+        .depth;
+    let remaining_budget = budget
+        .saturating_sub(crate::limits::estimate_merged_working_bytes(&head.header, stored))
+        .saturating_sub(head_buf.len() as u64);
     let image_data = read_section_bounded(reader, image_len, remaining_budget, cancelled)?;
     if transparency.mask_length_cut
         && let [high, low, planes @ ..] = image_data.as_slice()
@@ -1370,11 +1383,12 @@ pub(crate) fn import_built_psd_file(
     cancelled: &AtomicBool,
 ) -> Result<PsdImportOutcome, PsdImportError> {
     preflight_header(&file.header, limits)?;
-    preflight_file(file, limits, cancelled)?;
     let icc = file
         .resource(res_ids::ICC_PROFILE)
         .map(|r| r.data.as_slice());
     let color_plan = PsdColorPlan::from_header_and_icc(&file.header, icc)?;
+    let decodes_merged = decoded_merged.is_some() || color_plan.flattened_mode_label.is_some();
+    preflight_file(file, color_plan.document_color.depth, decodes_merged, limits, cancelled)?;
     import_parsed_file_with_clip_extras(
         file,
         source_name,

@@ -7,7 +7,7 @@ use crate::{
     PsdImportError, PsdImportLimits, ReportKind, SavedComposite, import_psd_bytes, import_psd_flattened_image,
     import_psd_flattened_image_from_reader, plist::Value, tests::{sample_paint_rgba, synthetic_cmyk_icc},
 };
-use layer_core::{LayerBlend, Occurrence, authored::{Attachment, OccurrenceContent}, color::RgbSpace};
+use layer_core::{LayerBlend, Occurrence, authored::{Attachment, OccurrenceContent}, color::{RgbSpace, SampleDepth}};
 use std::sync::atomic::AtomicBool;
 
 const INK: &str = "A0000000-0000-0000-0000-000000000001";
@@ -239,6 +239,22 @@ fn a_cmyk_canvas_profile_is_refused_as_an_unsupported_profile() {
     let (limits, cancel) = (PsdImportLimits::default(), AtomicBool::new(false));
     assert!(matches!(import_psd_bytes(&bytes, "Proof.procreate", &limits, &cancel), Err(PsdImportError::UnsupportedColorProfile(_))));
     assert!(matches!(import_psd_flattened_image(&bytes, &limits, &cancel), Err(PsdImportError::UnsupportedColorProfile(_))));
+}
+
+#[test]
+fn place_checks_the_composite_and_its_sixteen_bit_copy_together_against_the_budget() {
+    let mut document = doc((64, 64), TestCodec::Lzo, vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (16, 16), [255, 0, 0, 255])]))]);
+    let wide = crate::tests::synthetic_rgb_lut_icc("Wide", 0x0440_0000, &[*b"A2B0", *b"A2B1"], 2, crate::tests::prophoto_xyz);
+    document.objects = vec![("colorProfile", vec![("SiColorProfileArchiveICCDataKey", Value::Data(wide))])];
+    document.composite = Some(vec![solid_tile(0, 0, (16, 16), [255, 0, 0, 255])]);
+    let bytes = procreate_file(&document);
+    let needed = crate::limits::estimate_merged_working_bytes(&super::map::rgb_header(64, 64, 4), SampleDepth::U16);
+    let place = |raster_bytes| {
+        let limits = PsdImportLimits { project: layer_core::ProjectLimits { raster_bytes, ..layer_core::ProjectLimits::for_import() }, ..PsdImportLimits::default() };
+        import_psd_flattened_image(&bytes, &limits, &AtomicBool::new(false))
+    };
+    assert!(matches!(place(needed - 1), Err(PsdImportError::MemoryLimitExceeded { estimated_bytes, .. }) if estimated_bytes == needed));
+    assert_eq!(place(needed).unwrap().color.depth, SampleDepth::U16);
 }
 
 #[test]

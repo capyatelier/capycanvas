@@ -3,7 +3,7 @@ use crate::{
     color::PsdColorPlan,
     error::PsdImportError,
     import::SkippedResourceExtras,
-    limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header},
+    limits::{PsdImportLimits, check_cancelled, effective_memory_budget, estimate_merged_working_bytes, preflight_header},
     pixels::decode_saved_composite,
     plist::{ArchiveError, KeyedArchive, KeyedObject, Value},
     procreate::{
@@ -61,7 +61,7 @@ fn canvas_of(root: &KeyedObject<'_>) -> Result<Canvas, PsdImportError> {
     Ok(Canvas { width, height, tile, orientation })
 }
 
-fn rgb_header(width: u32, height: u32, channels: u16) -> Header {
+pub(super) fn rgb_header(width: u32, height: u32, channels: u16) -> Header {
     Header { version: Version::Psb, reserved: [0; 6], channels, height, width, depth: 8, color_mode: ColorMode::Rgb }
 }
 
@@ -455,7 +455,8 @@ pub(crate) fn saved_image(package: &Package, input: &mut (impl Read + Seek), lim
     let root = archive.root().ok_or_else(|| damaged("document"))?;
     let canvas = canvas_of(&root)?;
     let (width, height) = canvas.orientation.shown_size((canvas.width, canvas.height));
-    preflight_header(&rgb_header(width, height, 4), limits)?;
+    let header = rgb_header(width, height, 4);
+    preflight_header(&header, limits)?;
     let paint = paint_profile(&root)?;
     let mut admission = ClipAdmission::new(budget);
     let Some(merged) = composite_planes(package, input, &root, &canvas, &mut admission, cancelled)? else {
@@ -464,6 +465,10 @@ pub(crate) fn saved_image(package: &Package, input: &mut (impl Read + Seek), lim
     };
     let file = document_file(&root, (width, height), paint, Vec::new(), Some(&merged));
     let plan = PsdColorPlan::from_header_and_icc(&file.header, file.resource(res_ids::ICC_PROFILE).map(|r| r.data.as_slice()))?;
+    let estimated = estimate_merged_working_bytes(&header, plan.document_color.depth);
+    if estimated > budget {
+        return Err(PsdImportError::MemoryLimitExceeded { estimated_bytes: estimated, budget_bytes: budget });
+    }
     let max_bytes = usize::try_from(limits.project.asset_bytes.min(budget)).unwrap_or(usize::MAX);
     decode_saved_composite(&file, &plan, Some(&merged.0), max_bytes, cancelled)?.ok_or(PsdImportError::NoMergedImage)
 }
