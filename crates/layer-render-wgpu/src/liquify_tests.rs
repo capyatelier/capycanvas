@@ -69,6 +69,10 @@ fn liquify_modes_move_a_marker_in_their_labelled_direction() {
 /// 4×4-page layer when each of its `batches` contacts covers `radius` around
 /// the centre.
 fn committed_frame_passes(style: &DabStyle, radius: f32, batches: usize) -> u64 {
+    committed_frame(style, radius, batches).1
+}
+
+fn committed_frame(style: &DabStyle, radius: f32, batches: usize) -> (crate::test_support::Fixture, u64) {
     let mut fixture = crate::test_support::Fixture::new(paint_document([4 * PAGE_SIZE; 2], "material batch pages"));
     let layer = target(&fixture.document);
     let (r, packet) = fixture.frame();
@@ -92,7 +96,14 @@ fn committed_frame_passes(style: &DabStyle, radius: f32, batches: usize) -> u64 
     let before = r.metrics().command_passes;
     crate::test_support::submit_ready(r, frame(&contacts, &strokes)).unwrap();
     r.wait_idle().unwrap();
-    r.metrics().command_passes - before
+    let passes = r.metrics().command_passes - before;
+    (fixture, passes)
+}
+
+fn first_contact_on_next_frame(mut fixture: crate::test_support::Fixture) -> [f32; 4] {
+    let (r, packet) = fixture.frame();
+    crate::test_support::submit_ready(r, packet).unwrap();
+    crate::test_support::canonical_pixels(r)[400 * 4 * PAGE_SIZE as usize + 400]
 }
 
 #[test]
@@ -103,12 +114,19 @@ fn committed_brush_pass_counts_are_independent_of_page_count() {
     let liquify = [P::LiquifyTwirl, P::LiquifyPush].map(|preset| (format!("{preset:?}"), preset_style(preset), [3, 3, 6]));
     let destination = [P::Smudge, P::NaturalBlender, P::WetRound, P::LoadedOil,
         P::PaletteKnife].map(|preset| (format!("{preset:?}"), preset_style(preset), [1; 3]));
-    let dry = [(P::GPen, [1, 1, 4]), (P::Pencil, [1, 1, 4]), (P::Airbrush, [2, 2, 5])]
+    let dry = [(P::GPen, [1, 1, 4]), (P::Pencil, [1, 1, 4]), (P::Airbrush, [1, 1, 1])]
         .map(|(preset, passes)| (format!("{preset:?}"), preset_style(preset), passes));
     for (name, style, expected) in liquify.into_iter().chain(destination).chain(dry).chain([("GPen Multiply".to_string(), multiply, [1, 1, 4])]) {
-        let passes = [(40., 1), (380., 1), (380., 4)].map(|(radius, batches)| committed_frame_passes(&style, radius, batches));
+        let frames = [(40., 1), (380., 1), (380., 4)].map(|(radius, batches)| committed_frame(&style, radius, batches));
+        let passes = frames.each_ref().map(|(_, passes)| *passes);
         println!("{name}: one page {}, sixteen pages {}, four batches {}", passes[0], passes[1], passes[2]);
         assert_eq!(passes, expected, "{name} adds passes per page or batch");
+        if style.is_stamp() {
+            for (fixture, _) in frames {
+                let shown = first_contact_on_next_frame(fixture);
+                assert!(shown[2] < 0.2, "{name} shows its committed contacts on the next frame: {shown:?}");
+            }
+        }
     }
     for preset in [P::LiquifyTwirl, P::LiquifyPush] {
         let style=preset_style(preset);
