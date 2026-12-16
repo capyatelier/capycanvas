@@ -447,7 +447,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             .icon(bubble.view.icon, c.text.with_alpha(alpha), Some(icon_sz))
             .finish();
         if let Some(swatch) = bubble.view.preview.and_then(&brush_swatch) {
-            let preview = super::controls::fit_swatch_rect(Rect::new(-16.0 * scale, 7.0 * scale, 32.0 * scale, 8.0 * scale), true);
+            let preview = super::controls::fit_swatch_rect(Rect::new(-16.0 * scale, 7.0 * scale, 32.0 * scale, 8.0 * scale));
             swatch.paint(ctx, theme, preview, 0.78 * alpha);
         }
     }
@@ -520,7 +520,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         ctx.declare(r).shape(ShapeKind::Circle).radii(radii).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur).border(style.border).finish();
         if item.kind == ChooserKind::Brush {
             if let Some(swatch) = item.preview.and_then(&brush_swatch) {
-                let preview = super::controls::fit_swatch_rect(Rect::new(x - w * 0.38, r.y + 3. * scale, w * 0.76, 22. * scale), true);
+                let preview = super::controls::fit_swatch_rect(Rect::new(x - w * 0.38, r.y + 3. * scale, w * 0.76, 22. * scale));
                 swatch.paint(ctx, theme, preview, item_alpha);
             } else if item.preview.is_none() {
                 ctx.declare(square_at([x, r.y + 13. * scale], 18. * scale)).icon(item.icon, c.text.with_alpha(item_alpha), Some(18. * scale)).finish();

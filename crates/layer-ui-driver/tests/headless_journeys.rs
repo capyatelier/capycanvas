@@ -6036,35 +6036,89 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
 #[test]
 fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark() {
     use layer_ui::{
-        BrushLibraryAction, BrushSettingsAction, BubbleAction, BubbleGrab, DrawerScale,
+        BrushLibraryAction, BrushSettingsAction, BubbleAction, BubbleGrab, DockNode, DrawerScale,
         HeaderSize, LibraryPage, NoticeActionId, TileStyle, ToolGroup, ToolVariant, ToolbarControl,
         WorkspacePreset, WorkspaceState,
     };
 
     let shots = std::env::var_os("LAYER_TEST_ARTIFACTS")
-        .map(|dir| std::path::PathBuf::from(dir).join("m1-drawers"));
+        .map(|dir| std::path::PathBuf::from(dir).join("brush-rows"));
     if let Some(dir) = &shots {
         std::fs::create_dir_all(dir).unwrap();
     }
     let timeout = Duration::from_secs(15);
 
-    let region_has_contrast = |h: &HeadlessApp, rect: [f32; 4]| -> bool {
-        let Some(([w, h_px], bgra)) = h.readback_composed_bgra8() else { return false };
-        let x0 = (rect[0].max(0.0) as u32).min(w);
-        let y0 = (rect[1].max(0.0) as u32).min(h_px);
-        let x1 = ((rect[0] + rect[2]).max(0.0) as u32).min(w);
-        let y1 = ((rect[1] + rect[3]).max(0.0) as u32).min(h_px);
-        let (mut lo, mut hi) = (255u8, 0u8);
-        for y in (y0..y1).step_by(2) {
-            for x in (x0..x1).step_by(2) {
-                let i = ((y * w + x) * 4) as usize;
-                let luma = ((u16::from(bgra[i]) + u16::from(bgra[i + 1]) + u16::from(bgra[i + 2])) / 3) as u8;
-                lo = lo.min(luma);
-                hi = hi.max(luma);
+    let ink_columns = |h: &HeadlessApp, area: [f32; 4], skip: [f32; 2]| -> Vec<u32> {
+        let Some(([w, h_px], bgra)) = h.readback_composed_bgra8() else { return Vec::new() };
+        let luma = |x: u32, y: u32| {
+            let i = ((y.min(h_px - 1) * w + x.min(w - 1)) * 4) as usize;
+            (u16::from(bgra[i]) + u16::from(bgra[i + 1]) + u16::from(bgra[i + 2])) / 3
+        };
+        let (x0, x1) = (area[0].max(0.0) as u32, (area[0] + area[2]).max(0.0) as u32);
+        let (y0, y1) = (area[1].max(0.0) as u32, (area[1] + area[3]).max(0.0) as u32);
+        let mut ground: Vec<u16> = (y0..y1).map(|y| luma(x0, y)).collect();
+        ground.sort_unstable();
+        let Some(&ground) = ground.get(ground.len() / 2) else { return Vec::new() };
+        (x0..x1)
+            .filter(|&x| (y0..y1).any(|y| !(x as f32 >= skip[0] && y as f32 >= skip[1]) && luma(x, y).abs_diff(ground) >= 40))
+            .collect()
+    };
+    let names_on_strokes = |h: &HeadlessApp, rows: &[(&str, [f32; 4])]| -> Result<(), String> {
+        let runs = h.app().query_inventory().ok_or("no inventory")?.text_runs;
+        for &(label, row @ [x, y, w, height]) in rows {
+            let inside = |r: [f32; 4]| r[0] >= x - 0.5 && r[1] >= y - 0.5 && r[0] + r[2] <= x + w + 0.5 && r[1] + r[3] <= y + height + 0.5;
+            let name = runs.iter().find(|run| run.text == label && inside(run.rect)).map(|run| run.rect)
+                .ok_or(format!("{label}: no name inside its row {row:?}"))?;
+            let pad = x + w - (name[0] + name[2]);
+            if !(0.0..=w * 0.1).contains(&pad) || name[1] < y + height * 0.4 {
+                return Err(format!("{label}: name {name:?} is not over the bottom-right corner of the stroke in {row:?}"));
+            }
+            let (left, span) = (x + pad, w - 2.0 * pad);
+            let ink = ink_columns(h, [x + 1.0, y + 2.0, w - 2.0, height - 4.0], [name[0] - 2.0, name[1] - 2.0]);
+            let (Some(&first), Some(&last)) = (ink.first(), ink.last()) else { return Err(format!("{label}: no stroke in {row:?}")) };
+            if first as f32 > left + span * 0.5 || (last as f32) < left + span * 0.65 {
+                return Err(format!("{label}: stroke covers x {first}..{last}, not the width of the row {row:?}"));
             }
         }
-        hi.saturating_sub(lo) >= 24
+        Ok(())
     };
+    type Rows = Vec<(&'static str, [f32; 4])>;
+    let library_rows = |h: &HeadlessApp, labels: &[&'static str]| -> Rows {
+        let runs = h.app().query_inventory().map(|inv| inv.text_runs).unwrap_or_default();
+        let items: Vec<[f32; 4]> = h.accessibility().latest_tree().map(|tree| tree.nodes.iter()
+            .filter(|(_, n)| n.role() == Role::ListItem)
+            .filter_map(|(_, n)| n.bounds().map(|b| [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32]))
+            .collect()).unwrap_or_default();
+        labels.iter().filter_map(|&label| runs.iter().filter(|run| run.text == label).find_map(|run| {
+            let [cx, cy] = rect_center(run.rect);
+            items.iter().find(|r| cx >= r[0] && cx <= r[0] + r[2] && cy >= r[1] && cy <= r[1] + r[3]).map(|row| (label, *row))
+        })).collect()
+    };
+    let docked_rows = |h: &HeadlessApp, labels: &[&'static str]| -> Rows {
+        let Some(inv) = h.app().query_inventory() else { return Vec::new() };
+        let Some(panel) = inv.panels.get("Brushes") else { return Vec::new() };
+        labels.iter().filter_map(|&label| panel.elements.iter()
+            .find(|e| e.kind == layer_ui_app::ElementKind::ListRow && e.text.as_deref() == Some(label))
+            .map(|e| (label, e.rect))).collect()
+    };
+    let check_rows = |h: &HeadlessApp, what: &str, rows: &dyn Fn(&HeadlessApp) -> Rows, count: usize| {
+        let mut outcome = Err(String::from("not checked"));
+        let passed = h.wait_until(timeout, || {
+            h.advance_ms(20);
+            h.sync_shell();
+            let found = rows(h);
+            outcome = if found.len() < count { Err(format!("found rows {found:?}")) } else { names_on_strokes(h, &found) };
+            outcome.is_ok()
+        });
+        assert!(passed, "{what}: {outcome:?}");
+    };
+    fn docked_panels(node: &DockNode) -> Vec<Panel> {
+        match node {
+            DockNode::Tabs { panels, .. } => panels.clone(),
+            DockNode::Split { first, second, .. } => [docked_panels(first), docked_panels(second)].concat(),
+        }
+    }
+    const INKING: [&str; 3] = ["Monoline", "Rough G-Pen", "Blotty Ink"];
 
     let settle_swatches = |h: &HeadlessApp, app_ms: u64| {
         for _ in 0..app_ms / 20 {
@@ -6121,14 +6175,7 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
                     && l.brushes.iter().any(|b| b.label.as_ref() == "Bristle Dry")
             })
         }), "{tag}: imported Procreate set rows did not open");
-        assert!(headless.wait_until(timeout, || {
-            headless.advance_frame();
-            headless.sync_shell();
-            let Some(panel) = snap().brush_settings.as_deref().map(|v| v.bounds) else { return false };
-            let row1 = [panel.x + 190.0, panel.y + 64.0, 200.0, 66.0];
-            let row2 = [panel.x + 190.0, panel.y + 150.0, 200.0, 66.0];
-            region_has_contrast(&headless, row1) && region_has_contrast(&headless, row2)
-        }), "{tag}: both imported Procreate brush swatches did not render");
+        check_rows(&headless, &format!("{tag}: imported Procreate set"), &|h| library_rows(h, &["Oil Wash", "Bristle Dry"]), 2);
         settle_swatches(&headless, 150);
         if let Some(dir) = &shots {
             write_window_png(&headless, &dir.join(format!("procreate-set-{tag}.png")));
@@ -6161,9 +6208,10 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
                 app.target_rect(TargetQuery::Drawer).is_some_and(|r| (r[2] - expected_width).abs() < 2.0)
                     && snap().brush_settings.as_deref().is_some_and(|v| v.page == LibraryPage::Library && v.library.is_some())
             }), "{tag}/Small: anchored brush drawer width did not reach {expected_width}");
+            check_rows(&headless, &format!("{tag}: library in the small drawer"), &|h| library_rows(h, &INKING), 3);
             settle_swatches(&headless, 250);
             if let Some(dir) = &shots {
-                write_window_png(&headless, &dir.join(format!("drawer-small-k1-{tag}.png")));
+                write_window_png(&headless, &dir.join(format!("library-small-{tag}.png")));
             }
             headless.pointer_click(brush_pt);
             headless.wait_settled(timeout).unwrap();
@@ -6207,9 +6255,10 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
                 app.target_rect(TargetQuery::Drawer).is_some_and(|r| (r[2] - expected_width).abs() < 2.0)
                     && snap().brush_settings.as_deref().is_some_and(|v| v.page == LibraryPage::Library && v.library.is_some())
             }), "{tag}/Large: anchored brush drawer width did not reach {expected_width}");
+            check_rows(&headless, &format!("{tag}: library in the large drawer"), &|h| library_rows(h, &INKING), 3);
             settle_swatches(&headless, 250);
             if let Some(dir) = &shots {
-                write_window_png(&headless, &dir.join(format!("drawer-large-k2-{tag}.png")));
+                write_window_png(&headless, &dir.join(format!("library-large-{tag}.png")));
             }
             headless.pointer_click(click_pt);
             headless.wait_settled(timeout).unwrap();
@@ -6241,10 +6290,46 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
             headless.sync_shell();
             snap().bubbles.iter().any(|b| b.view.id == bubble_id && !b.view.chooser.is_empty())
         }), "{tag}: brush chooser bubble did not open");
+        let mut chooser = Vec::new();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_ms(20);
+            headless.sync_shell();
+            let s = snap();
+            let (Some(bubble), Some(place)) = (s.bubbles.iter().find(|b| b.view.id == bubble_id), s.bubble_placements.iter().find(|p| p.id == bubble_id)) else { return false };
+            chooser = bubble.view.chooser.iter().filter(|item| item.preview.is_some()).map(|item| {
+                let ([cx, cy], [w, h]) = ([place.center[0] + item.center[0], place.center[1] + item.center[1]], item.size());
+                let ink = ink_columns(&headless, [cx - w * 0.38, cy - h * 0.5 + 3.0, w * 0.76, 18.0], [f32::MAX; 2]);
+                (ink.last().zip(ink.first()).map_or(0.0, |(last, first)| (last - first) as f32), w * 0.76)
+            }).collect();
+            chooser.iter().all(|&(span, _)| span > 0.0) && chooser.iter().any(|&(span, width)| span >= width * 0.6)
+        }), "{tag}: chooser swatches do not span their pills: {chooser:?}");
         settle_swatches(&headless, 350);
         if let Some(dir) = &shots {
-            write_window_png(&headless, &dir.join(format!("bubble-chooser-{tag}.png")));
+            write_window_png(&headless, &dir.join(format!("chooser-{tag}.png")));
         }
+
+        app.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 }).unwrap();
+        let mut widths = Vec::new();
+        for (extent, name) in [(1.0, "narrowest"), (layer_ui::COLUMN_MAX_WIDTH, "widest")] {
+            let mut layout = WorkspacePreset::Illustrator.layout(snap().settings.platform);
+            let band = layout.bands.iter_mut().find(|band| docked_panels(&band.root).contains(&Panel::Brushes)).expect("Illustrator docks the Tool Set");
+            band.extent = extent;
+            for panel in docked_panels(&band.root.clone()).into_iter().filter(|panel| *panel != Panel::Brushes) {
+                layout.set_panel_visible(panel, false).unwrap();
+            }
+            app.dispatch(UiAction::RestoreWorkspace {
+                workspace: Box::new(WorkspaceState { layout, ..Default::default() }),
+            })
+            .unwrap();
+            headless.wait_settled(timeout).unwrap();
+            check_rows(&headless, &format!("{tag}: docked Tool Set at its {name} width"), &|h| docked_rows(h, &INKING), 3);
+            widths.push(docked_rows(&headless, &INKING)[0].1[2]);
+            settle_swatches(&headless, 250);
+            if let Some(dir) = &shots {
+                write_window_png(&headless, &dir.join(format!("toolset-{name}-{tag}.png")));
+            }
+        }
+        assert!(widths[0] < 200.0 && widths[1] > 500.0, "{tag}: docked Tool Set rows were {widths:?} wide");
 
         let layout = WorkspacePreset::Painter.layout(snap().settings.platform);
         app.dispatch(UiAction::RestoreWorkspace {
@@ -6262,9 +6347,10 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
                 v.page == LibraryPage::Library && v.narrow && v.bounds.width <= 324.0 && v.library.is_some()
             })
         }), "{tag}: narrow single-pane 320 px brush library did not open: {:?}", snap().brush_settings.as_deref().map(|v| (v.page, v.narrow, v.bounds)));
+        check_rows(&headless, &format!("{tag}: library in a 320 px window"), &|h| library_rows(h, &INKING[..2]), 2);
         settle_swatches(&headless, 200);
         if let Some(dir) = &shots {
-            write_window_png(&headless, &dir.join(format!("drawer-narrow-320-{tag}.png")));
+            write_window_png(&headless, &dir.join(format!("library-narrow-{tag}.png")));
         }
         headless.close();
         let _ = std::fs::remove_dir_all(dir);

@@ -2480,16 +2480,25 @@ fn paint_left_stack_fits_actual_palette_and_color_body_at_native_capture_size() 
 #[test]
 fn paint_brush_captions_use_the_native_label_allocation() {
     let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
+    let metrics = layer_ui_kit::CapyTheme::light_default().metrics;
+    let (pad, style) = (metrics.drawer.padding, metrics.typography.body);
+    let pad_y = (pad * 0.5).round().clamp(4., 8.);
     for dark in [false, true] {
         let (frame, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
-        for (label, row_y, lines) in [("G-Pen", 92., 1.), ("Monoline", 148., 1.), ("Rough G-Pen", 204., 2.), ("Blotty Ink", 260., 1.)] {
-            let h = 18. * lines;
-            let expected = [224., row_y + (54. - h) * 0.5, 90., h];
-            let caption = inv.panels["Brushes"].elements.iter().find(|e| e.kind == ElementKind::TextRun && e.text.as_deref() == Some(label)).unwrap();
-            assert_eq!(caption.rect, expected, "{label}");
+        let elements = &inv.panels["Brushes"].elements;
+        for (label, row_y) in [("G-Pen", 92.), ("Monoline", 148.), ("Rough G-Pen", 204.), ("Blotty Ink", 260.)] {
+            let row = elements.iter().find(|e| e.kind == ElementKind::ListRow && e.text.as_deref() == Some(label)).unwrap().rect;
+            assert_eq!([row[1], row[3]], [row_y, 54.], "{label}");
+            let stroke = [row[0] + pad, row[1] + pad_y, row[2] - 2. * pad, row[3] - 2. * pad_y];
+            let width = natural_text_width(label, style.size, style.weight, false);
+            let band = style.line_height.min(stroke[3] * 0.42);
+            let line = style.line_height.min(band);
+            let expected = [stroke[0] + stroke[2] - width, stroke[1] + stroke[3] - band + (band - line) * 0.5, width, line];
+            let caption = elements.iter().find(|e| e.kind == ElementKind::TextRun && e.text.as_deref() == Some(label)).unwrap();
+            assert!(caption.rect.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.01), "{label}: {:?} != {expected:?}", caption.rect);
             assert!(frame.scene.display_list.commands.iter().any(|cmd| matches!(cmd,
                 DrawCmd::TextRun(run) if run.text.as_ref() == label && run.align == ctk_scene::TextAlign::Start
-                    && world_rect_of_cmd(&frame.scene, run.rect, run.transform).to_array() == expected)));
+                    && world_rect_of_cmd(&frame.scene, run.rect, run.transform).to_array() == caption.rect)));
         }
     }
 }

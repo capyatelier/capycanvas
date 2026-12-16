@@ -458,10 +458,10 @@ mod tests {
         for (i, dark) in [true, false, true].into_iter().enumerate() {
             let built = host.build_scene(vp, 1., Some(dark), i as u64 + 1);
             assert!(!built.panels.requested_brush_swatches.contains(&brush));
-            let expected_w = 22. * layer_ui::PREVIEW_CANVAS[0] as f32 / layer_ui::PREVIEW_CANVAS[1] as f32;
+            let aspect = layer_ui::SWATCH_FRAME[0] as f32 / layer_ui::SWATCH_FRAME[1] as f32;
             assert!(built.scene.display_list.commands.iter().any(|c| matches!(*c,
                 DrawCmd::Image { texture_id: 0x1234, rect, uv, tint, .. } if (uv[1] > 0.5) == dark
-                    && tint[..3] == [1.; 3] && (rect.width - expected_w).abs() < 0.05 && rect.height == 22.)));
+                    && tint[..3] == [1.; 3] && (rect.width / rect.height - aspect).abs() < 0.01 && rect.height <= 22.)));
         }
         for phase in [ContactPhase::Down, ContactPhase::Up] {
             let update = host.pointer_event(phase, PointerButton::Primary, point, vp, 2_000_000);
@@ -954,11 +954,11 @@ mod tests {
         let tex = 0x1234_u64;
         assert!(built.panels.requested_brush_swatches.contains(&1));
         assert!(host.set_brush_swatch(1, 1, tex, 32, 8));
-        let expected_w = 8. * layer_ui::PREVIEW_CANVAS[0] as f32 / layer_ui::PREVIEW_CANVAS[1] as f32;
+        let expected_h = 32. * layer_ui::SWATCH_FRAME[1] as f32 / layer_ui::SWATCH_FRAME[0] as f32;
         let matches_face_swatch = |c: &DrawCmd| matches!(*c,
             DrawCmd::Image { texture_id, rect, .. }
-            if texture_id == tex && (rect.x + expected_w * 0.5).abs() < 0.05 && rect.y == 7.
-                && (rect.width - expected_w).abs() < 0.05 && rect.height == 8.
+            if texture_id == tex && rect.x == -16. && rect.width == 32.
+                && (rect.y - (11. - expected_h * 0.5)).abs() < 0.01 && (rect.height - expected_h).abs() < 0.01
         );
         let preview = host.build_scene(vp, 1.0, Some(true), 100);
         assert!(preview.scene.display_list.commands.iter().any(matches_face_swatch), "idle brush bubble must use a real swatch texture receipt");

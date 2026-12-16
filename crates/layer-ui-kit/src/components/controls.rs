@@ -521,19 +521,15 @@ impl BrushSwatchTexture {
     }
 }
 
-const BRUSH_LIBRARY_ROW_ASPECT: f32 = 5.0;
-
-pub(crate) fn fit_swatch_rect(container: Rect, centered: bool) -> Rect {
-    let [frame_w, frame_h] = layer_ui::PREVIEW_CANVAS.map(|v| v as f32);
+pub(crate) fn fit_swatch_rect(container: Rect) -> Rect {
+    let [frame_w, frame_h] = layer_ui::SWATCH_FRAME.map(|v| v as f32);
     let by_height = container.height * frame_w / frame_h;
     let (width, height) = if by_height <= container.width {
         (by_height.max(1.0), container.height.max(1.0))
     } else {
         (container.width.max(1.0), (container.width * frame_h / frame_w).max(1.0))
     };
-    let x = if centered { container.x + (container.width - width) * 0.5 } else { container.x };
-    let y = container.y + (container.height - height) * 0.5;
-    Rect::new(x, y, width, height)
+    Rect::new(container.x + (container.width - width) * 0.5, container.y + (container.height - height) * 0.5, width, height)
 }
 
 fn library_row_pad_y(theme: &CapyTheme) -> f32 {
@@ -541,7 +537,8 @@ fn library_row_pad_y(theme: &CapyTheme) -> f32 {
 }
 
 pub fn brush_library_row_height(theme: &CapyTheme, width: f32) -> f32 {
-    ((width - theme.metrics.drawer.padding * 2.0).max(16.0) / BRUSH_LIBRARY_ROW_ASPECT + library_row_pad_y(theme) * 2.0).round()
+    let [frame_w, frame_h] = layer_ui::SWATCH_FRAME.map(|v| v as f32);
+    ((width - theme.metrics.drawer.padding * 2.0).max(16.0) * frame_h / frame_w + library_row_pad_y(theme) * 2.0).round()
 }
 
 pub struct BrushLibraryRowSpec<'a> {
@@ -617,79 +614,61 @@ pub fn paint_brush_preview_row<T, O>(
         let name_style = m.typography.body;
         let chevron = lib.and_then(|l| l.chevron);
         let chevron_h = if chevron.is_some() { m.icon.md.max(name_style.line_height) } else { name_style.line_height };
-        let content_w = (row_rect.width - pad_x * 2.0).max(16.0);
-        let content_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, content_w, (row_rect.height - pad_y * 2.0).max(8.0));
-        let min_label_w = 90.0_f32.min(content_rect.width * 0.5);
-        let preview_box = Rect::new(
-            content_rect.x,
-            content_rect.y,
-            (content_rect.width - min_label_w - m.spacing.sm).max(content_rect.width * 0.45),
-            content_rect.height,
-        );
-        let preview_rect = fit_swatch_rect(preview_box, false);
+        let preview_w = (row_rect.width - pad_x * 2.0).max(16.0);
+        let preview_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
         if let Some(swatch) = spec.swatch {
             swatch.paint(ctx, theme, preview_rect, content_alpha);
         }
+        let label_band_h = name_style.line_height.max(chevron_h).min(preview_rect.height * 0.42);
+        let label_band_y = preview_rect.max_y() - label_band_h;
 
-        let right_x = preview_rect.max_x() + m.spacing.sm;
-        let free_w = (content_rect.max_x() - right_x).max(8.0);
-        let mut trail_max_x = content_rect.max_x();
+        let lead_x = preview_rect.x;
+        let mut trail_max_x = preview_rect.max_x();
         let mut chevron_rect = None;
-
         if let Some(chev_state) = chevron {
-            let cw = (m.icon.md + 8.0).min(free_w * 0.4);
-            let ch = chevron_h.min(content_rect.height);
-            let r = Rect::new(trail_max_x - cw, content_rect.y + (content_rect.height - ch) * 0.5, cw, ch);
+            let cw = (m.icon.md + 8.0).min(preview_w * 0.25);
+            let r = Rect::new(trail_max_x - cw, label_band_y, cw, label_band_h);
             Button::new(CapyButton::Ghost, r).icon(m.icons.submenu_arrow).state(chev_state).paint(ctx, theme);
             chevron_rect = Some(r);
             trail_max_x = r.x - m.spacing.xs;
         }
-        let col_w = (trail_max_x - right_x).max(8.0);
-        let line_h = name_style.line_height.min(content_rect.height);
-        let icon_sz = m.icon.xs.min(line_h);
-        let own = lib.is_some_and(|l| l.own);
-        let pinned = lib.is_some_and(|l| l.pinned);
+
         let subtitle = lib.map_or("", |l| l.subtitle);
+        if !subtitle.is_empty() {
+            let sub_max_w = ((trail_max_x - lead_x) * 0.36).max(0.0);
+            if sub_max_w >= 16.0 {
+                let sub_w = ctx.measure_text(subtitle, m.typography.caption, None).width.ceil().min(sub_max_w);
+                let sub_lh = m.typography.caption.line_height.min(label_band_h);
+                let sub_r = Rect::new(trail_max_x - sub_w, label_band_y + (label_band_h - sub_lh) * 0.5, sub_w, sub_lh);
+                paint_text_styled(ctx, sub_r, subtitle, m.typography.caption, c.secondary_text.with_alpha(content_alpha), TextAlign::End, Some(1));
+                trail_max_x = sub_r.x - m.spacing.sm;
+            }
+        }
+
+        let (own, pinned) = (lib.is_some_and(|l| l.own), lib.is_some_and(|l| l.pinned));
+        let icon_sz = m.icon.xs.min(label_band_h);
         let lead_w = [(spec.changed, BRUSH_SETTING_DOT_SIZE), (own, icon_sz), (pinned, icon_sz)]
             .iter().filter(|(shown, _)| *shown).map(|(_, w)| w + m.spacing.xs).sum::<f32>();
-        let name_avail = (col_w - lead_w).max(8.0);
-        let sub_lh = m.typography.caption.line_height.min((content_rect.height - line_h).max(0.0));
-        let stack_sub = !subtitle.is_empty() && sub_lh >= 10.0;
-        let (label_h, max_lines) = if stack_sub {
-            (line_h, Some(1))
-        } else {
-            let single_w = ctx.measure_text(spec.label, name_style, None).width.ceil();
-            if single_w > name_avail && content_rect.height >= line_h * 2.0 {
-                let wrapped_h = ctx.measure_text(spec.label, name_style, Some(name_avail)).height.ceil();
-                (wrapped_h.clamp(line_h, (line_h * 2.0).min(content_rect.height)), Some(2))
-            } else {
-                (line_h, Some(1))
-            }
-        };
-        let block_h = if stack_sub { label_h + 2.0 + sub_lh } else { label_h };
-        let top_y = content_rect.y + (content_rect.height - block_h) * 0.5;
-        let mut cursor_x = right_x;
+        let label_w = ctx.measure_text(spec.label, name_style, None).width.ceil().min((trail_max_x - lead_x - lead_w).max(8.0));
+        let mut cursor_x = trail_max_x - label_w - lead_w;
         let dot_rect = spec.changed.then(|| {
-            let r = paint_changed_dot(ctx, theme, [cursor_x, top_y + (line_h - BRUSH_SETTING_DOT_SIZE) * 0.5]);
+            let r = paint_changed_dot(ctx, theme, [cursor_x, label_band_y + (label_band_h - BRUSH_SETTING_DOT_SIZE) * 0.5]);
             cursor_x += BRUSH_SETTING_DOT_SIZE + m.spacing.xs;
             r
         });
         if own {
-            let own_r = Rect::new(cursor_x, top_y + (line_h - icon_sz) * 0.5, icon_sz, icon_sz);
+            let own_r = Rect::new(cursor_x, label_band_y + (label_band_h - icon_sz) * 0.5, icon_sz, icon_sz);
             ctx.declare(own_r).icon("layer-document-edit-symbolic", c.secondary_text.with_alpha(content_alpha), None).finish();
             cursor_x += icon_sz + m.spacing.xs;
         }
         if pinned {
-            let pin_r = Rect::new(cursor_x, top_y + (line_h - icon_sz) * 0.5, icon_sz, icon_sz);
+            let pin_r = Rect::new(cursor_x, label_band_y + (label_band_h - icon_sz) * 0.5, icon_sz, icon_sz);
             ctx.declare(pin_r).icon("layer-star-fill-symbolic", c.standalone_accent.with_alpha(content_alpha), None).finish();
             cursor_x += icon_sz + m.spacing.xs;
         }
-        let label_rect = Rect::new(cursor_x, top_y, name_avail, label_h);
-        paint_text_styled(ctx, label_rect, spec.label, name_style, fg, TextAlign::Start, max_lines);
-        if stack_sub {
-            let sub_r = Rect::new(right_x, top_y + label_h + 2.0, col_w, sub_lh);
-            paint_text_styled(ctx, sub_r, subtitle, m.typography.caption, c.secondary_text.with_alpha(content_alpha), TextAlign::Start, Some(1));
-        }
+        let lh = name_style.line_height.min(label_band_h);
+        let label_rect = Rect::new(cursor_x, label_band_y + (label_band_h - lh) * 0.5, label_w, lh);
+        paint_text_styled(ctx, label_rect, spec.label, name_style, fg, TextAlign::Start, Some(1));
         BrushPreviewRowLayout {
             preview_rect,
             icon_rect: Rect::ZERO,
@@ -2030,14 +2009,15 @@ mod tests {
                 },
             )
         });
-        let expected_aspect = layer_ui::PREVIEW_CANVAS[0] as f32 / layer_ui::PREVIEW_CANVAS[1] as f32;
-        assert!((layout.preview_rect.width / layout.preview_rect.height - expected_aspect).abs() < 0.05);
+        let pad = theme.metrics.drawer.padding;
+        let preview = layout.preview_rect;
+        assert_eq!((preview.x, preview.width), (pad, 226.0 - 2.0 * pad), "the stroke spans the row");
         assert_eq!(layout.icon_rect, Rect::ZERO);
         let dot = layout.dot_rect.unwrap();
         assert_eq!(dot.width, BRUSH_SETTING_DOT_SIZE);
-        assert!(dot.x >= layout.preview_rect.max_x());
-        assert!(layout.label_rect.x >= dot.max_x());
-        assert!(layout.label_rect.max_x() <= 226.0 - theme.metrics.drawer.padding + 0.5);
+        assert!(dot.x > preview.x && layout.label_rect.x >= dot.max_x());
+        assert!((layout.label_rect.max_x() - preview.max_x()).abs() < 0.5, "the name ends at the stroke's right edge");
+        assert!(layout.label_rect.y >= preview.y + preview.height * 0.5 && layout.label_rect.max_y() <= preview.max_y());
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 9001, .. })));
         let row_bg = cmds.iter().find_map(|c| match c {
             DrawCmd::QuadSdf { rect, border_width, .. } if rect.height == 54.0 => Some(*border_width),
@@ -2085,16 +2065,17 @@ mod tests {
 
                 assert_eq!(active_layout.icon_rect, Rect::ZERO);
                 assert_eq!(idle_layout.icon_rect, Rect::ZERO);
-                let content_max_x = 340.0 - theme.metrics.drawer.padding;
+                let expected_w = 340.0 - 2.0 * theme.metrics.drawer.padding;
+                assert!((active_layout.preview_rect.width - expected_w).abs() < 0.01);
+                assert!((idle_layout.preview_rect.width - expected_w).abs() < 0.01);
                 let preview = idle_layout.preview_rect;
-                let expected_aspect = layer_ui::PREVIEW_CANVAS[0] as f32 / layer_ui::PREVIEW_CANVAS[1] as f32;
-                assert!((active_layout.preview_rect.width - preview.width).abs() < 0.01);
-                assert!((preview.width / preview.height - expected_aspect).abs() < 0.05, "the stroke keeps its shape: {preview:?}");
+                let [frame_w, frame_h] = layer_ui::SWATCH_FRAME.map(|v| v as f32);
+                assert!((preview.width / preview.height - frame_w / frame_h).abs() < 0.1, "the stroke keeps its shape: {preview:?}");
                 for layout in [active_layout, idle_layout] {
-                    assert!(layout.label_rect.x >= preview.max_x() && layout.label_rect.max_x() <= content_max_x + 0.5, "{layout:?}");
-                    assert!(layout.label_rect.y >= preview.y && layout.label_rect.max_y() <= preview.max_y(), "{layout:?}");
+                    assert!(layout.label_rect.y >= preview.y + preview.height * 0.5 && layout.label_rect.max_y() <= preview.max_y(), "{layout:?}");
                 }
-                assert!(active_layout.chevron_rect.is_some_and(|chevron| (chevron.max_x() - content_max_x).abs() < 0.5));
+                assert!((idle_layout.label_rect.max_x() - preview.max_x()).abs() < 0.5, "the name ends at the stroke's right edge");
+                assert!(active_layout.chevron_rect.is_some_and(|chevron| (chevron.max_x() - preview.max_x()).abs() < 0.5));
                 assert!(active_layout.chevron_rect.is_some());
                 assert!(idle_layout.chevron_rect.is_none());
 

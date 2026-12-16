@@ -184,7 +184,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   stroke (`BrushPreview`): Procreate's wave and pressure swell across a
   1600 × 320 canvas at the brush's preview size, which own brushes save as
   `preview_*` settings and built-in brushes take from their default size,
-  kept within 16–100 px. Toolbar tiles, tool slots and bubbles hold built-in
+  kept within 16–100 px. `swatch_stroke` takes the canvas, so parity renders
+  draw the same stroke on Procreate's 1060 × 324 canvas
+  (`PROCREATE_PREVIEW_CANVAS`). Toolbar tiles, tool slots and bubbles hold built-in
   brushes only; a tool slot shows an own brush as its base. Deleting returns
   the remembered tools and sets to the base brush, and the notice's Undo puts
   the brush back.

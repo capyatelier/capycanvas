@@ -270,10 +270,7 @@ pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc
 const PAD_TIP_HEIGHT: f32 = 0.55;
 const PAD_FIT_ATTEMPTS: u32 = 4;
 const PAD_SYNTHETIC_STEP_MICROS: u32 = 5_000;
-pub const SWATCH_FRAME: [u32; 2] = [
-    ((crate::PREVIEW_CANVAS[0] + 8) / 16) * 4,
-    (crate::PREVIEW_CANVAS[1] + 2) / 4,
-];
+pub const SWATCH_FRAME: [u32; 2] = [400, 80];
 const SWATCH_FIT_ATTEMPTS: u32 = 4;
 
 pub(crate) fn sample_pad_events([width, height]: [f32; 2], surface_scale: f32) -> Vec<layer_engine::PenEvent> {
@@ -313,8 +310,17 @@ pub(crate) fn sample_pad_events([width, height]: [f32; 2], surface_scale: f32) -
     }).collect()
 }
 
-pub fn swatch_events(preview: &crate::BrushPreview, lean: Option<f32>) -> Vec<layer_engine::PenEvent> {
-    let samples: Vec<_> = preview.samples().collect();
+pub fn swatch_stroke(preview: &crate::BrushPreview, brush: &mut BrushSnapshot, canvas: [f32; 2]) -> Vec<layer_engine::PenEvent> {
+    let lean = brush.contact.is_some_and(|c| c.dry.is_some()).then_some(std::f32::consts::FRAC_PI_4);
+    brush.diameter = preview.diameter(canvas);
+    if !preview.wet_mix {
+        brush.wet_mix.dilution = 0.0;
+    }
+    brush.bounds.minimum_size = brush.bounds.minimum_size.min(brush.diameter).max(0.01);
+    brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.diameter);
+    brush.stabilization.strength = 0.;
+    brush.stabilization.pressure_smoothing = 0.;
+    let samples: Vec<_> = preview.samples(canvas).collect();
     let last = samples.len().saturating_sub(1);
     samples.into_iter().enumerate().map(|(i, sample)| {
         let tilt = lean.map(|lean| [lean, 0.0]).or(sample.tilt);
@@ -337,10 +343,6 @@ pub fn swatch_events(preview: &crate::BrushPreview, lean: Option<f32>) -> Vec<la
             flags,
         }
     }).collect()
-}
-
-pub fn swatch_lean(brush: &BrushSnapshot) -> Option<f32> {
-    brush.contact.is_some_and(|c| c.dry.is_some()).then_some(std::f32::consts::FRAC_PI_4)
 }
 
 pub(crate) fn shape_only(tool: Tool, brush: &BrushSnapshot) -> bool {
@@ -419,15 +421,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             StampPurpose::Swatch(_) => {
                 let Some(StampGeometry::Swatch(preview)) = geometry else { return Err("The swatch has no preview".into()) };
-                let events = swatch_events(&preview, swatch_lean(&brush));
-                brush.diameter = preview.size;
-                if !preview.wet_mix {
-                    brush.wet_mix.dilution = 0.0;
-                }
-                brush.bounds.minimum_size = brush.bounds.minimum_size.min(brush.diameter).max(0.01);
-                brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.diameter);
-                brush.stabilization.strength = 0.;
-                brush.stabilization.pressure_smoothing = 0.;
+                let events = swatch_stroke(&preview, &mut brush, crate::PREVIEW_CANVAS.map(|side| side as f32));
                 let target_dabs = (MAX_BRUSH_PAD_DABS * 7 / 8) as f32;
                 let mut attempts = 1;
                 loop {

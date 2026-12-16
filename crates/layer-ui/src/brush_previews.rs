@@ -23,7 +23,7 @@ pub fn bundled_brush_preview(id: u32, theme: crate::Theme) -> Option<&'static [u
     }
 }
 
-pub const PREVIEW_CANVAS: [u32; 2] = [1060, 324];
+pub const PREVIEW_CANVAS: [u32; 2] = [1600, 320];
 pub const PREVIEW_SIZE: &str = "preview_size";
 pub const PREVIEW_PRESSURE_MIN: &str = "preview_pressure_min";
 pub const PREVIEW_PRESSURE_SCALE: &str = "preview_pressure_scale";
@@ -108,7 +108,11 @@ impl BrushPreview {
         (self.pressure_min + PRESSURE_GAIN * self.pressure_scale * swell).clamp(0.0, 1.0)
     }
 
-    pub fn samples(&self) -> impl Iterator<Item = PreviewSample> + '_ {
+    pub fn diameter(&self, [_, height]: [f32; 2]) -> f32 {
+        self.size * height / PREVIEW_CANVAS[1] as f32
+    }
+
+    pub fn samples(&self, canvas: [f32; 2]) -> impl Iterator<Item = PreviewSample> + '_ {
         let tilt = self.tilt_angle.map(|angle| {
             let (sin, cos) = ((angle - 1.0) * FRAC_PI_2).sin_cos();
             [TURNED_PEN_LEAN * cos, TURNED_PEN_LEAN * sin]
@@ -116,7 +120,7 @@ impl BrushPreview {
         (0..=SAMPLES).map(move |i| {
             let along = i as f32 / SAMPLES as f32;
             PreviewSample {
-                position: path(along),
+                position: path(along, canvas),
                 pressure: self.pressure(along),
                 micros: (u64::from(i) * 1_000_000 + SAMPLE_RATE_HZ / 2) / SAMPLE_RATE_HZ,
                 tilt,
@@ -125,8 +129,7 @@ impl BrushPreview {
     }
 }
 
-fn path(along: f32) -> [f32; 2] {
-    let [width, height] = PREVIEW_CANVAS.map(|side| side as f32);
+fn path(along: f32, [width, height]: [f32; 2]) -> [f32; 2] {
     let (sin, cos) = PATH_SLOPE_DEGREES.to_radians().sin_cos();
     let forward = PATH_LENGTH * along;
     let across = SWING * (SWING_PHASE + SWING_TURN * along).sin();
@@ -150,20 +153,29 @@ mod tests {
     }
 
     #[test]
-    fn the_sample_stroke_crosses_the_preview_canvas_at_240_hz_on_procreates_wave() {
-        let samples: Vec<_> = BrushPreview::at_size(40.0).samples().collect();
-        let [width, height] = PREVIEW_CANVAS.map(|side| side as f32);
-        assert_eq!((samples.len(), samples[0].micros, samples[samples.len() - 1].micros), (36, 0, 145_833));
-        assert!(samples.iter().all(|s| (0.0..width).contains(&s.position[0]) && (0.0..height).contains(&s.position[1]) && s.tilt.is_none()));
-        let (sin, cos, swing) = (6f32.to_radians().sin(), 6f32.to_radians().cos(), 60.0 * FRAC_PI_3.sin());
-        let start = [(122.07 - sin * swing) * width / PROCREATE_PREVIEW_CANVAS[0], (133.71 + cos * swing) * height / PROCREATE_PREVIEW_CANVAS[1]];
-        assert!((samples[0].position[0] - start[0]).abs() < 0.01 && (samples[0].position[1] - start[1]).abs() < 0.01);
-        assert!(samples.windows(2).all(|pair| pair[1].position[0] > pair[0].position[0]));
+    fn the_sample_stroke_crosses_either_preview_canvas_at_240_hz_on_procreates_wave() {
+        let preview = BrushPreview { tilt_angle: Some(0.5), wet_mix: false, ..BrushPreview::at_size(40.0) };
+        let procreate: Vec<_> = preview.samples(PROCREATE_PREVIEW_CANVAS).collect();
+        for [width, height] in [PREVIEW_CANVAS.map(|side| side as f32), PROCREATE_PREVIEW_CANVAS] {
+            let samples: Vec<_> = preview.samples([width, height]).collect();
+            assert_eq!((samples.len(), samples[0].micros, samples[samples.len() - 1].micros), (36, 0, 145_833));
+            assert!(samples.iter().all(|s| (0.0..width).contains(&s.position[0]) && (0.0..height).contains(&s.position[1])));
+            let (sin, cos, swing) = (6f32.to_radians().sin(), 6f32.to_radians().cos(), 60.0 * FRAC_PI_3.sin());
+            let start = [(122.07 - sin * swing) * width / PROCREATE_PREVIEW_CANVAS[0], (133.71 + cos * swing) * height / PROCREATE_PREVIEW_CANVAS[1]];
+            assert!((samples[0].position[0] - start[0]).abs() < 0.01 && (samples[0].position[1] - start[1]).abs() < 0.01);
+            assert!(samples.windows(2).all(|pair| pair[1].position[0] > pair[0].position[0]));
+            for (drawn, original) in samples.iter().zip(&procreate) {
+                let scaled = [drawn.position[0] * PROCREATE_PREVIEW_CANVAS[0] / width, drawn.position[1] * PROCREATE_PREVIEW_CANVAS[1] / height];
+                assert!((scaled[0] - original.position[0]).abs() < 0.01 && (scaled[1] - original.position[1]).abs() < 0.01);
+                assert_eq!((drawn.pressure, drawn.micros, drawn.tilt), (original.pressure, original.micros, original.tilt));
+            }
+            assert!((preview.diameter([width, height]) - 40.0 * height / PREVIEW_CANVAS[1] as f32).abs() < 1e-4);
+        }
     }
 
     #[test]
     fn a_preview_tilt_turns_the_pen_a_quarter_turn_from_its_angle() {
-        let turned = |angle: f32| BrushPreview { tilt_angle: Some(angle), ..BrushPreview::at_size(40.0) }.samples().next().unwrap().tilt.unwrap();
+        let turned = |angle: f32| BrushPreview { tilt_angle: Some(angle), ..BrushPreview::at_size(40.0) }.samples(PROCREATE_PREVIEW_CANVAS).next().unwrap().tilt.unwrap();
         let direction = |[x, y]: [f32; 2]| (y.atan2(x) / FRAC_PI_2 * 1000.0).round() / 1000.0;
         assert_eq!([direction(turned(1.0)), direction(turned(0.5)), direction(turned(0.0))], [0.0, -0.5, -1.0]);
         assert_eq!([direction(turned(2.0)), direction(turned(-0.5))], [1.0, -1.5]);

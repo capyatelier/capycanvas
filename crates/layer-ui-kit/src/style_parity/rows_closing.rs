@@ -50,16 +50,16 @@ fn image_grid() -> Vec<Row> {
 
 fn tool_preview() -> Vec<Row> {
     const C: &str = "components/controls.rs";
-    const SIDE_LABEL: &str = "ctk brush rows place the stroke on the left and the name beside it without a caption overlay pill";
+    const NAME_ON_STROKE: &str = "ctk brush rows draw the stroke across the row and set the name over its bottom-right corner without a caption pill";
     vec![
-        excluded!("toolpreview.caption.fill", ".tool-caption-surface background alpha(var(--panel-bg), var(--tool-caption-opacity))", |d| c(d.hex(d.pal.panel).with_alpha(TOOL_PREVIEW_METRICS.caption_opacity)), SIDE_LABEL),
-        excluded!("toolpreview.caption.selected.fill", ".tool-preview-choice.selected-tool .tool-caption-surface background alpha(var(--selection-bg), opacity)", |d| c(d.hex(d.pal.selection).with_alpha(TOOL_PREVIEW_METRICS.caption_opacity)), SIDE_LABEL),
-        excluded!("toolpreview.caption.radius", ".tool-caption-surface border-radius var(--control-radius)", |_d| n(fit(13.0)), SIDE_LABEL),
+        excluded!("toolpreview.caption.fill", ".tool-caption-surface background alpha(var(--panel-bg), var(--tool-caption-opacity))", |d| c(d.hex(d.pal.panel).with_alpha(TOOL_PREVIEW_METRICS.caption_opacity)), NAME_ON_STROKE),
+        excluded!("toolpreview.caption.selected.fill", ".tool-preview-choice.selected-tool .tool-caption-surface background alpha(var(--selection-bg), opacity)", |d| c(d.hex(d.pal.selection).with_alpha(TOOL_PREVIEW_METRICS.caption_opacity)), NAME_ON_STROKE),
+        excluded!("toolpreview.caption.radius", ".tool-caption-surface border-radius var(--control-radius)", |_d| n(fit(13.0)), NAME_ON_STROKE),
         src!("toolpreview.caption.hover", ".tool-preview-choice:hover --tool-caption-bg mix(row base, window-fg, .08)", |_d| n(0.08), C, "CapyTheme::state_amount(spec.state, 0.08, 0.16)", |_d| n(0.08)),
         src!("toolpreview.caption.press", ".tool-preview-choice:active --tool-caption-bg mix(row base, window-fg, .16)", |_d| n(0.16), C, "CapyTheme::state_amount(spec.state, 0.08, 0.16)", |_d| n(0.16)),
-        excluded!("toolpreview.pad_x", ".dock-panel .tool-preview-choice padding 0 6px", |_d| n(6.0), SIDE_LABEL),
+        excluded!("toolpreview.pad_x", ".dock-panel .tool-preview-choice padding 0 6px", |_d| n(6.0), NAME_ON_STROKE),
         row!("toolpreview.caption.height", ".tool-caption-surface min-height var(--panel-control-height)", |_d| n(26.0), |_d| n(layer_ui::PANEL_CONTROL_METRICS.control_height)),
-        excluded!("toolpreview.opacity", "--tool-caption-opacity from TOOL_PREVIEW_METRICS", |_d| n(TOOL_PREVIEW_METRICS.caption_opacity), SIDE_LABEL),
+        excluded!("toolpreview.opacity", "--tool-caption-opacity from TOOL_PREVIEW_METRICS", |_d| n(TOOL_PREVIEW_METRICS.caption_opacity), NAME_ON_STROKE),
     ]
 }
 
