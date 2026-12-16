@@ -174,7 +174,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 reply.change = reply.change.merged(change);
             }
             ShortcutAction::Action { action } => {
-                if !matches!(*action, UiAction::Invoke { command } if !self.command(command).enabled) {
+                if !matches!(*action, UiAction::Invoke { command } if !self.command(command).enabled && !self.defers(&action)) {
                     let change = self.dispatch(*action)?;
                     reply.change = reply.change.merged(change);
                 }

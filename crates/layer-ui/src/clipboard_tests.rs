@@ -276,6 +276,91 @@ mod clipboard_checks {
         assert!(matches!(pending(&s).1, DocumentRequest::Paste { mode: PasteMode::Paste }));
     }
 
+    #[test]
+    fn deferrable_shortcuts_after_pen_lift_queue_while_active_stroke_commits() {
+        for settle_before_shortcut in [false, true] {
+            let mut s = clip_session();
+            let original = s.engine.document().clone();
+            let checkpoint = s.engine.checkpoint();
+            pen_at(&mut s, 10, PenPhase::Down, [100., 100.]);
+            pen_at(&mut s, 11, PenPhase::Move, [120., 100.]);
+            s.frame(20_000_000, 20_000_000).unwrap();
+            assert!(s.engine.has_active_stroke());
+            pen_at(&mut s, 12, PenPhase::Up, [140., 100.]);
+            if settle_before_shortcut {
+                s.renderer_mut().settling = true;
+                s.frame(30_000_000, 30_000_000).unwrap();
+            }
+            assert!(!s.pen_contact && s.engine.has_active_stroke());
+            shortcut(&mut s, "z");
+            s.renderer_mut().settling = false;
+            for tick in 4..14 { s.frame(tick * 10_000_000, tick * 10_000_000).unwrap(); }
+            assert_eq!(s.engine.metrics().committed_strokes, 1);
+            assert_eq!(s.engine.checkpoint(), checkpoint, "settle_before_shortcut={settle_before_shortcut}");
+            assert_eq!(s.engine.undo_len(), 0);
+            assert_eq!(s.engine.redo_len(), 1);
+            assert!(s.command(CommandId::Redo).enabled);
+            assert!(!s.command(CommandId::Undo).enabled);
+            assert_live_artwork_eq(s.engine.document(), &original);
+        }
+
+        let mut paste = clip_session();
+        pen_at(&mut paste, 10, PenPhase::Down, [100., 100.]);
+        pen_at(&mut paste, 11, PenPhase::Move, [120., 100.]);
+        paste.frame(20_000_000, 20_000_000).unwrap();
+        assert!(paste.engine.has_active_stroke());
+        pen_at(&mut paste, 12, PenPhase::Up, [140., 100.]);
+        assert!(!paste.pen_contact && paste.engine.has_active_stroke());
+        shortcut(&mut paste, "v");
+        assert!(!has_document_request(&paste));
+        for tick in 4..14 { paste.frame(tick * 10_000_000, tick * 10_000_000).unwrap(); }
+        assert_eq!(paste.engine.metrics().committed_strokes, 1);
+        assert!(matches!(pending(&paste).1, DocumentRequest::Paste { mode: PasteMode::Paste }));
+
+        let mut button = clip_session();
+        let checkpoint = button.engine.checkpoint();
+        bind(&mut button, "pen.button.secondary", "command.Undo");
+        pen_at(&mut button, 10, PenPhase::Down, [100., 100.]);
+        pen_at(&mut button, 11, PenPhase::Move, [120., 100.]);
+        button.frame(20_000_000, 20_000_000).unwrap();
+        assert!(button.engine.has_active_stroke());
+        pen_at(&mut button, 12, PenPhase::Up, [140., 100.]);
+        button.input(UiInput::PenButton { button: PenButton::Secondary, pressed: true }).unwrap();
+        button.input(UiInput::PenButton { button: PenButton::Secondary, pressed: false }).unwrap();
+        for tick in 4..14 { button.frame(tick * 10_000_000, tick * 10_000_000).unwrap(); }
+        assert_eq!(button.engine.metrics().committed_strokes, 1);
+        assert_eq!(button.engine.checkpoint(), checkpoint);
+        assert_eq!(button.engine.redo_len(), 1);
+    }
+
+    #[test]
+    fn shortcuts_during_held_contact_stay_blocked_and_leave_stroke_intact() {
+        for held_unready in [false, true] {
+            let mut s = clip_session();
+            let before = s.engine.checkpoint();
+            let preset = s.state.brush.preset;
+            if held_unready {
+                s.renderer_mut().painting_unready = true;
+            }
+            pen_at(&mut s, 10, PenPhase::Down, [100., 100.]);
+            pen_at(&mut s, 11, PenPhase::Move, [120., 100.]);
+            s.frame(20_000_000, 20_000_000).unwrap();
+            shortcut(&mut s, "z");
+            shortcut(&mut s, "v");
+            key(&mut s, "e", true, false, false);
+            key(&mut s, "e", false, false, false);
+            pen_at(&mut s, 12, PenPhase::Up, [140., 100.]);
+            s.renderer_mut().painting_unready = false;
+            for tick in 4..14 { s.frame(tick * 10_000_000, tick * 10_000_000).unwrap(); }
+            assert_eq!(s.engine.metrics().committed_strokes, 1, "held_unready={held_unready}");
+            assert_ne!(s.engine.checkpoint(), before, "held_unready={held_unready}");
+            assert_eq!(s.engine.undo_len(), 1);
+            assert_eq!(s.engine.redo_len(), 0);
+            assert!(!has_document_request(&s));
+            assert!(painting_with(&s, preset));
+        }
+    }
+
     fn contact_sizes_across_brush_change(deferred: bool, during_contact: bool, toolbar: bool) -> Vec<Vec<[f32; 2]>> {
         let mut s = clip_session();
         let resize = |s: &mut UiSession<Recorder>, value: f32| {

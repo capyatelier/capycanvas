@@ -8022,3 +8022,110 @@ fn glass_stays_continuous_when_panning_paper_across_window_edges_1px() {
     assert!(failures.is_empty(), "Window-edge 1px pan regressions:\n{}", failures.join("\n"));
 }
 
+#[test]
+fn paintbrush_ctrl_z_at_pen_lift_undoes_stroke() {
+    use ctk_headless::{PenPhase, PenTool};
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::BrushSettingsAction;
+    let idle = Duration::from_secs(30);
+    let viewport = [1280u32, 800];
+    let refresh_hz = 120u32;
+    let samples = 240u32;
+    let dir = unique_workspaces_dir("paintbrush-ctrl-z-at-pen-lift");
+    let roots = layer_ui_owner::StorageRoots::within(&dir);
+    let headless = HeadlessApp::launch(
+        HeadlessAppConfig::default()
+            .with_initial_size(viewport)
+            .with_form_factor(ctk_runtime::platform::FormFactor::Tablet)
+            .with_refresh_hz(f64::from(refresh_hz))
+            .with_workspaces_dir(roots.workspaces())
+            .with_storage_roots(roots),
+    )
+    .unwrap();
+    headless.open_new_drawing_from_gallery(idle).unwrap();
+    let app = headless.app();
+    let photo = dir.join("photo.png");
+    let row: Vec<u8> = (0..1200u32).flat_map(|x| [(x * 255 / 1200) as u8, 120, 255 - (x * 255 / 1200) as u8]).collect();
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&photo).unwrap()), 1200, 800);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap().into_stream_writer().unwrap();
+    for _ in 0..800 {
+        std::io::Write::write_all(&mut writer, &row).unwrap();
+    }
+    writer.finish().unwrap();
+    assert_eq!(app.open_photo(photo).unwrap(), [1200, 800]);
+    headless.wait_idle(idle).unwrap();
+    app.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    app.dispatch(UiAction::Invoke { command: CommandId::FitCanvas }).unwrap();
+    app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    app.dispatch(UiAction::SetBrushSize { value: 256.0 }).unwrap();
+    app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+    let before = headless.wait_compiled(idle).unwrap();
+    headless.wait_settled(idle).unwrap();
+    let center = [viewport[0] as f32 * 0.5, viewport[1] as f32 * 0.49];
+    assert!(!app.blocks_canvas([center[0] + 155.0, center[1]]));
+    let crop = |headless: &HeadlessApp| {
+        let ([width, height], image) = headless.readback_canvas_bgra8().expect("presented viewport");
+        let x = center[0].round() as usize - 171;
+        let y = center[1].round() as usize - 91;
+        assert!(x + 210 <= width as usize && y + 182 <= height as usize);
+        (y..y + 182)
+            .flat_map(|row| {
+                let start = (row * width as usize + x) * 4;
+                image[start..start + 210 * 4].iter().copied()
+            })
+            .collect::<Vec<u8>>()
+    };
+    let original = crop(&headless);
+    let base_revision = before.document_revision;
+    let mut frame = 0u64;
+    for i in 0..=samples {
+        let current_ns = u64::from(i) * 1_000_000_000 / u64::from(samples);
+        if i != 0 {
+            let prev_ns = u64::from(i - 1) * 1_000_000_000 / u64::from(samples);
+            headless.advance_ns(current_ns - prev_ns);
+        }
+        let angle = i as f32 * std::f32::consts::TAU / samples as f32;
+        headless.inject(HeadlessEvent::Pen {
+            phase: if i == 0 { PenPhase::Down } else if i == samples { PenPhase::Up } else { PenPhase::Move },
+            position_logical: [center[0] + 155.0 * angle.cos(), center[1] + 75.0 * angle.sin()],
+            pressure: if i == samples { 0.0 } else { 1.0 },
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            tool: PenTool::Pen,
+        });
+        let next_frame = u64::from(refresh_hz) * current_ns / 1_000_000_000;
+        if next_frame != frame {
+            headless.sync_shell();
+            frame = next_frame;
+        }
+    }
+    headless.inject(HeadlessEvent::PenLeave);
+    headless.sync_shell();
+    headless.key_press(KeyEvent {
+        keysym: 0x007a,
+        utf8: String::new(),
+        modifiers: KeyModifiers { ctrl: true, ..Default::default() },
+    });
+    headless.sync_shell();
+    let undone = headless.wait_idle(idle).unwrap();
+    let after = crop(&headless);
+    let remaining = original
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<4>().0.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    let snapshot = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+    let redo_enabled = snapshot.commands.iter().find(|c| c.id == CommandId::Redo).map(|c| c.enabled);
+    headless.close();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(undone.document_revision, base_revision + 2);
+    assert_eq!(remaining, 0);
+    assert_eq!(undone.layer_labels, before.layer_labels);
+    assert_eq!(redo_enabled, Some(true));
+}
+

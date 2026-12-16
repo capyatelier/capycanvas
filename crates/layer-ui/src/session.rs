@@ -7852,12 +7852,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.transform_touch_hit(position) || self.clone_disc_hit(position) || self.object_touch_target(position)
             || self.vector_move_touch_target(point) || self.vector_points_touch_target(point)
     }
-    fn stroke_contact_active(&self) -> bool {
+    fn stroke_contact_held(&self) -> bool {
         self.painted_selections.has_contact() || (self.layer_interaction.tool==LayerCanvasTool::Paint
             && !self.objects.placing() && !self.operation.active()
-            && (self.pen_contact || self.engine.has_active_stroke()
+            && (self.pen_contact
                 || (self.deferred_contact()==Some(true) && !self.brush_assets_pending(true))
                 || self.vector_lines.active() || self.vector_lines.erasing()))
+    }
+    fn stroke_contact_active(&self) -> bool {
+        self.stroke_contact_held() || (self.layer_interaction.tool==LayerCanvasTool::Paint
+            && !self.objects.placing() && !self.operation.active()
+            && self.engine.has_active_stroke())
     }
     pub fn stroke_lifecycle(&self) -> StrokeLifecycle {
         if self.finger.withdrawn {
