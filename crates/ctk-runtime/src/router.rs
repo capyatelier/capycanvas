@@ -2212,6 +2212,7 @@ mod tests {
             platform: Arc::default(),
             scene_seq,
             configure_generation: 1,
+            glass_still: None,
             hides_content: false,
             scene,
             direct_scroll_targets: Vec::new(),

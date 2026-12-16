@@ -22,7 +22,6 @@ impl<'a> SceneExtract<'a> {
         let list = Arc::make_mut(&mut scene.display_list);
         list.blur_levels = source.display_list.blur_levels;
         list.blur_offset = source.display_list.blur_offset;
-        list.glass_fallback_weight = source.display_list.glass_fallback_weight;
         Self {
             source, origin, base_clip: None, base_opacity: 1.0,
             scene,

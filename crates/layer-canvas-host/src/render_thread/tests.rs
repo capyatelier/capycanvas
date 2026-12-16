@@ -3004,6 +3004,7 @@ const COMPOSED_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHME
 struct PublishedLayer {
     idle: AtomicBool,
     fallbacks: std::sync::Mutex<Vec<(layer_render_wgpu::BackdropRegion, [f32; 4])>>,
+    chrome: std::sync::Mutex<Option<Arc<crate::composed::ComposedChromeState>>>,
     frame: std::sync::Mutex<Option<ComposedFrame>>,
     present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
 }
@@ -3018,7 +3019,7 @@ impl PublishedLayer {
             let mut frame = self.frame.lock().unwrap();
             let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
             let glass_fallbacks = self.fallbacks.lock().unwrap().clone();
-            *frame = Some(ComposedFrame { texture: texture.clone(), elevated: Vec::new(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), glass_fallbacks, chrome: None, feedback: 0, lease: None });
+            *frame = Some(ComposedFrame { texture: texture.clone(), elevated: Vec::new(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), glass_fallbacks, chrome: self.chrome.lock().unwrap().clone(), feedback: 0, lease: None });
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
@@ -3101,10 +3102,10 @@ fn a_composed_canvas_shows_the_ui_before_its_first_document_frame() {
 }
 
 #[test]
-fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent_and_draws_still_glass_fallbacks() {
-    struct Idle;
-    impl WakeHost for Idle {
-        fn wake_canvas(&self) {}
+fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent_and_draws_glass_without_a_canvas() {
+    struct Woken(mpsc::Sender<()>);
+    impl WakeHost for Woken {
+        fn wake_canvas(&self) { let _ = self.0.send(()); }
         fn chrome_ready(&self, _: u64) {}
         fn brush_stamp(&self, _: u64) {}
         fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
@@ -3118,19 +3119,40 @@ fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent_and_dr
         format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
     });
     let (presented, presented_rx) = mpsc::channel();
+    let (woken, woken_rx) = mpsc::channel();
     let texels = PresentedTexels::new(std::sync::Mutex::new(Some(Vec::new())));
     let platform = CanvasPlatform::test();
     let chrome = Arc::new(PublishedLayer::default());
+    let region = layer_render_wgpu::BackdropRegion::rounded([8., 16., 48., 32.], [4.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE);
     let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
-        platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default(), texels.clone()), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
-    *chrome.fallbacks.lock().unwrap() = vec![(layer_render_wgpu::BackdropRegion::rounded([8., 16., 48., 32.], [4.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE), [0.5, 0.5, 0.5, 1.])];
+        platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default(), texels.clone()), None, Arc::new(Woken(woken)), Default::default(), localization, None, Some(chrome.clone())).unwrap();
+    *chrome.fallbacks.lock().unwrap() = vec![(region, [0.5, 0.5, 0.5, 1.])];
     chrome.publish(&texture, 0);
     assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the first UI frame presents before the canvas has a document");
-    drop(worker.stop());
     let [corner, inside] = texels.lock().unwrap().take().unwrap()[0];
     assert_eq!(corner[3], 0, "the first frame of a floating window leaves the area outside its rounded corner transparent: {corner:?}");
     assert!(inside[..3].iter().all(|v| v.abs_diff(128) <= 1) && inside[3] == 255,
         "the first frame already shows the body of still glass whose canvas is not drawn yet: {inside:?}");
+    while !worker.glass_ready() {
+        woken_rx.recv_timeout(Duration::from_secs(30)).expect("the owner hears that glass can be drawn");
+    }
+    let still = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("glass still"), size: texture.size(), mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+    });
+    gpu.factory.queue().write_texture(still.as_image_copy(), &[200, 80, 40, 255].repeat(96 * 64),
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(96 * 4), rows_per_image: None }, still.size());
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState {
+        revision: 1, surround: [0., 0., 0., 1.], backdrops: vec![region], elevated_backdrops: Vec::new(), style: Default::default(),
+        still: Some((still, [0., 0., 96., 64.])),
+    }));
+    while presented_rx.try_recv().is_ok() {}
+    *texels.lock().unwrap() = Some(Vec::new());
+    chrome.publish(&texture, 0);
+    assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok());
+    drop(worker.stop());
+    let [_, glass] = *texels.lock().unwrap().take().unwrap().last().unwrap();
+    assert!(glass.iter().zip([200, 80, 40, 255]).all(|(got, want)| got.abs_diff(want) <= 1), "glass blurs the still while the drawing has no canvas: {glass:?}");
 }
 
 #[test]
@@ -3757,6 +3779,7 @@ fn composed_chrome_frame_never_uses_another_revisions_still_backdrops() {
         backdrops: vec![glass_region],
         elevated_backdrops: Vec::new(),
         style: Default::default(),
+        still: None,
     });
     let state_rev2 = Arc::new(ComposedChromeState {
         revision: 2,
@@ -3764,6 +3787,7 @@ fn composed_chrome_frame_never_uses_another_revisions_still_backdrops() {
         backdrops: Vec::new(),
         elevated_backdrops: Vec::new(),
         style: Default::default(),
+        still: None,
     });
 
     let chrome = Arc::new(OwnedChromeLayer::new());
@@ -3889,7 +3913,7 @@ fn startup_chrome_grants_visibility_and_moving_masks_do_not_wake_owner() {
     let make_state = |revision: u64, x: f32, surround: [f32; 4]| {
         let r = layer_render_wgpu::BackdropRegion::rounded([x, 16., 48., 96.], [8.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE)
             .with_contrast([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
-        Arc::new(ComposedChromeState { revision, surround, backdrops: vec![r], elevated_backdrops: Vec::new(), style: Default::default() })
+        Arc::new(ComposedChromeState { revision, surround, backdrops: vec![r], elevated_backdrops: Vec::new(), style: Default::default(), still: None })
     };
 
     let layer = Arc::new(MovingMaskLayer::new());
@@ -3995,6 +4019,7 @@ fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
     let chrome = Arc::new(OrderLayer::new());
     chrome.publish(&tex_a, 0, Arc::new(ComposedChromeState {
         revision: 1, surround: [0., 0., 0., 1.], backdrops: Vec::new(), elevated_backdrops: Vec::new(), style: Default::default(),
+        still: None,
     }));
     let mut harness = QuietWorker::start_with_first_present([128, 128], [128, 128], false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
     while harness.presented_rx.try_recv().is_ok() {}
@@ -4002,6 +4027,7 @@ fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
 
     chrome.publish(&tex_a, 0, Arc::new(ComposedChromeState {
         revision: 2, surround: [0., 0., 0., 1.], backdrops: vec![glass(128.)], elevated_backdrops: Vec::new(), style: Default::default(),
+        still: None,
     }));
     assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
     let [_, with_glass] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();
@@ -4022,6 +4048,7 @@ fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
     harness.view.width_px = 160;
     chrome.publish(&tex_b, 2, Arc::new(ComposedChromeState {
         revision: 3, surround: [0., 0., 0., 1.], backdrops: vec![glass(160.)], elevated_backdrops: Vec::new(), style: Default::default(),
+        still: None,
     }));
     harness.submit_doc(&[], false);
     let expected_rev3 = crate::glass::ChromeState::Visible(harness.worker.chrome_status().owner, 3);
@@ -4090,6 +4117,7 @@ fn composed_same_size_document_switch_refreshes_glass_without_stale_previous_doc
     let chrome = Arc::new(DocLayer::new());
     chrome.publish(&tex, 0, Arc::new(ComposedChromeState {
         revision: 1, surround: [0., 0., 0., 1.], backdrops: vec![glass], elevated_backdrops: Vec::new(), style: Default::default(),
+        still: None,
     }));
     let mut harness = QuietWorker::start_with_first_present([128, 128], [128, 128], false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
     let doc_a = harness.document.clone();
@@ -4097,6 +4125,7 @@ fn composed_same_size_document_switch_refreshes_glass_without_stale_previous_doc
     *harness.texels.lock().unwrap() = Some(Vec::new());
     chrome.publish(&tex, 0, Arc::new(ComposedChromeState {
         revision: 2, surround: [0., 0., 0., 1.], backdrops: vec![glass], elevated_backdrops: Vec::new(), style: Default::default(),
+        still: None,
     }));
     assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "doc A chrome present did not arrive");
     let [_, doc_a_sample] = *harness.texels.lock().unwrap().take().unwrap().last().unwrap();

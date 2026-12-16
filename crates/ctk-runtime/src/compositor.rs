@@ -837,7 +837,6 @@ struct CompositorLoop<App: CtkApp> {
     glass_classification: ctk_render::GlassClassification,
     latest_frame: Option<Arc<crate::state::Frame>>,
     last_published_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
-    last_presented_glass_weight: u32,
     active_elevated: usize,
     elevated_idle_deadline_ns: Option<u64>,
     host_texture_revisions: HashMap<u64, (u64, wgpu::Texture)>,
@@ -1036,7 +1035,6 @@ impl<App: CtkApp> CompositorLoop<App> {
             glass_classification: ctk_render::GlassClassification::default(),
             latest_frame: None,
             last_published_backdrop: None,
-            last_presented_glass_weight: 0,
             active_elevated: 0,
             elevated_idle_deadline_ns: None,
             host_texture_revisions: HashMap::new(),
@@ -1090,7 +1088,6 @@ impl<App: CtkApp> CompositorLoop<App> {
         self.frame_callback_inflight = false;
         self.current_extent = None;
         self.last_published_backdrop = None;
-        self.last_presented_glass_weight = 0;
         self.active_elevated = 0;
         self.elevated_idle_deadline_ns = None;
         self.pending_damage.mark_full();
@@ -1552,17 +1549,18 @@ impl<App: CtkApp> CompositorLoop<App> {
 
         ctk_render::classify_glass_into(active_scene, extent.physical, &mut self.glass_classification);
         let chrome_backdrop_style = render_frame.and_then(|f| f.chrome_backdrop.as_ref());
+        let still = self.driver.glass_still(&self.device, &self.queue, render_frame.and_then(|f| f.glass_still.as_ref()), extent.swapchain);
         let backdrop_changed = match (chrome_backdrop_style, self.last_published_backdrop.as_deref()) {
             (None, None) => false,
             (Some(s), Some(p)) => p.revision != s.revision
                 || p.regions != self.glass_classification.masks
                 || p.elevated.len() != self.glass_classification.elevated.len()
                 || p.elevated.iter().zip(&self.glass_classification.elevated).any(|(a, b)| a != &b.masks)
+                || p.still != still
                 || !self.outgoing_masks.is_empty(),
             _ => true,
         };
-        let glass_weight_key = ctk_scene::f32_key(active_scene.display_list.glass_fallback_weight);
-        if !backdrop_changed && glass_weight_key == self.last_presented_glass_weight && self.outgoing_scene.is_none() && !scene_needs_present(
+        if !backdrop_changed && self.outgoing_scene.is_none() && !scene_needs_present(
             self.has_presented_once,
             needs_reconfig,
             force_full,
@@ -1657,7 +1655,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             let elevated = self.glass_classification.elevated.iter().map(|e| e.masks.clone()).collect();
             let next = ctk_render::ChromeBackdrop {
                 revision: style.revision, document: style.document, surround: style.surround,
-                blur_levels: style.blur_levels, blur_offset: style.blur_offset, regions, elevated,
+                blur_levels: style.blur_levels, blur_offset: style.blur_offset, regions, elevated, still,
             };
             match self.last_published_backdrop.as_ref() {
                 Some(prev) if **prev == next => Arc::clone(prev),
@@ -1735,7 +1733,6 @@ impl<App: CtkApp> CompositorLoop<App> {
         }
         self.current_extent = Some(extent);
         self.has_presented_once = true;
-        self.last_presented_glass_weight = glass_weight_key;
         self.configure.presented(cfg);
         if let Some(frame) = render_frame
             && (frame.scene_seq != self.last_presented_scene_seq || scroll_motion_before)

@@ -128,9 +128,10 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     soft edges never meet. A selected tab scrolled narrower than the strip's
     corner shows the strip there.
   - Without a canvas behind them they show the base color, the switcher and
-    tab strips show the tab bar color, and panel bodies the panel color. While
-    a drawing opens or closes, contrast glass draws that resting color and
-    cross-fades to the canvas glass as the transition dissolves.
+    tab strips show the tab bar color, and panel bodies the panel color.
+  - When a drawing opens, its panels fade in as glass over one picture of the
+    drawing at its final place, so they look the same once the canvas replaces
+    it. The fade waits until the glass shaders are ready.
 - The zoom readout and window control discs off the title-bar glass are filled
   with the base color, so they stay invisible over the canvas surround in
   every level. Their per-level alpha is tuned separately from the panels':

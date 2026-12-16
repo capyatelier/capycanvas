@@ -1070,6 +1070,7 @@ struct FrameReport {
     showing_drawing: AtomicBool,
     presented_drawing: AtomicBool,
     presented_whole: AtomicBool,
+    glass_ready: AtomicBool,
     renderer_settled: AtomicBool,
     showing_navigator: AtomicBool,
     region_cache_prepared: AtomicBool,
@@ -1807,6 +1808,9 @@ impl RenderWorker {
     pub fn drawing_presented(&self) -> bool {
         self.report.presented_drawing.load(Ordering::Acquire)
     }
+    pub fn glass_ready(&self) -> bool {
+        self.report.glass_ready.load(Ordering::Acquire)
+    }
     pub fn drawing_complete(&self) -> bool {
         self.drawing_presented()
             && (self.report.presented_whole.load(Ordering::Acquire) || self.report.renderer_settled.load(Ordering::Acquire))
@@ -2473,6 +2477,7 @@ impl DetachedWorker {
         self.report.showing_drawing.store(true, Ordering::Release);
         self.report.presented_drawing.store(true, Ordering::Release);
         self.report.presented_whole.store(true, Ordering::Release);
+        self.report.glass_ready.store(true, Ordering::Release);
     }
     pub fn set_drawing_whole(&self, whole: bool) {
         self.report.presented_whole.store(whole, Ordering::Release);
@@ -2717,6 +2722,9 @@ impl Worker {
             }
             let mut progress = self.renderer.poll_startup().map_err(error)?;
             let presenter_ready = self.presenter.prepare_chrome(&self.renderer);
+            if self.presenter.glass_ready() && !report.glass_ready.swap(true, Ordering::AcqRel) {
+                wake_canvas(&self.wake, &self.presented_chrome);
+            }
             progress.canvas_ready &= presenter_ready;
             progress.brush_ready &= presenter_ready;
             progress.complete &= presenter_ready;
@@ -2930,7 +2938,7 @@ impl Worker {
                         submission: self.renderer.has_pending_submission(),
                         head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
                         visible: !self.hidden,
-                        presenting: self.pending_present || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
+                        presenting: self.pending_present || !report.glass_ready.load(Ordering::Acquire) || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
                             || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted,
                         polls: [optional.then_some(quiet), self.revisit(stamp)],
                     };
@@ -3947,6 +3955,19 @@ impl Worker {
         })
     }
 
+    fn show_chrome(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame) {
+        if let Some(state) = &frame.chrome {
+            self.surround = state.surround;
+            self.presenter.set_still(&self.renderer, state.still.as_ref().map(|(texture, paper)| (texture, *paper)));
+            self.presenter.set_backdrop(&self.renderer, &state.backdrops, state.style, self.backdrop_hold);
+            self.presenter.set_elevated_backdrop(&self.renderer, &state.elevated_backdrops, state.style, self.backdrop_hold);
+        }
+        let (base, base_damage, elevated, elevated_damage) = self.chrome_overlay(chrome, frame)
+            .map_or_else(Default::default, |draw| (Some(draw.base), draw.base_damage, draw.elevated, draw.elevated_damage));
+        self.presenter.overlay(base, base_damage);
+        self.presenter.elevated_overlays(elevated, elevated_damage);
+    }
+
     fn configure_surface(&mut self) {
         let shared = self.config.present_mode == wgpu::PresentMode::SharedDemandRefresh;
         self.config.usage = if shared { wgpu::TextureUsages::RENDER_ATTACHMENT } else { self.presentation.navigation_usage };
@@ -4052,16 +4073,13 @@ impl Worker {
         let Some(target) = self.acquire_target(view, present_mode)? else { return Ok(()) };
         let target_view = target.texture().create_view(&Default::default());
         let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
-        let overlay = self.chrome_overlay(chrome, frame);
-        self.presenter.elevated_overlays(Vec::new(), Vec::new());
-        self.presenter.set_elevated_backdrop(&self.renderer, &[], Default::default(), false);
+        self.show_chrome(chrome, frame);
+        if frame.chrome.as_ref().is_none_or(|state| state.still.is_none()) {
+            self.presenter.set_elevated_backdrop(&self.renderer, &[], Default::default(), false);
+        }
         let scale = OutputScale::new(frame.scale);
         self.presenter.set_corner_radius(frame.corner_radius * scale.factor());
-        let elevated_refs: Vec<_> = overlay.as_ref().map_or_else(Vec::new, |draw| {
-            draw.elevated.iter().map(|(p, g, _, cov)| (p, g, cov.as_slice())).collect()
-        });
-        self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, !chrome.canvas_idle(),
-            overlay.as_ref().map(|draw| (&draw.base.0, &draw.base.1)), &elevated_refs, &frame.glass_fallbacks).map_err(error)?;
+        self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, !chrome.canvas_idle(), &frame.glass_fallbacks).map_err(error)?;
         self.renderer.submit_commands([encoder.finish()]);
         drop(target_view);
         self.child.geometry(Geometry { epoch: frame.geometry, position: [0, 0], scale, corner_radius: frame.corner_radius });
@@ -4188,11 +4206,12 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<(), String> {
         let _presentation = self.renderer.prioritize_raster_presentation();
-        let chrome_state = composed.as_ref().and_then(|(_, frame)| frame.chrome.clone());
-        if let Some(state) = &chrome_state {
-            self.surround = state.surround;
-            self.presenter.set_backdrop(&self.renderer, &state.backdrops, state.style, self.backdrop_hold);
-            self.presenter.set_elevated_backdrop(&self.renderer, &state.elevated_backdrops, state.style, self.backdrop_hold);
+        match &composed {
+            Some((chrome, frame)) => self.show_chrome(chrome, frame),
+            None => {
+                self.presenter.overlay(None, []);
+                self.presenter.elevated_overlays(Vec::new(), Vec::new());
+            }
         }
         let camera = self.last_view.expect("rendered document");
         let surround = self.surround;
@@ -4206,16 +4225,6 @@ impl Worker {
             .renderer
             .device()
             .create_command_encoder(&Default::default());
-        match composed.as_ref().and_then(|(chrome, frame)| self.chrome_overlay(chrome, frame)) {
-            Some(draw) => {
-                self.presenter.overlay(Some(draw.base), draw.base_damage);
-                self.presenter.elevated_overlays(draw.elevated, draw.elevated_damage);
-            }
-            None => {
-                self.presenter.overlay(None, []);
-                self.presenter.elevated_overlays(Vec::new(), Vec::new());
-            }
-        }
         self.presenter
             .encode(&self.renderer, &mut encoder, &view, camera, surround)
             .map_err(error)?;

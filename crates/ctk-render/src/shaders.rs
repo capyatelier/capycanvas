@@ -1348,14 +1348,14 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-const REPLACE_WEIGHTED_COMPONENT: wgpu::BlendComponent = wgpu::BlendComponent {
-    src_factor: wgpu::BlendFactor::Constant,
+const PUNCH_COMPONENT: wgpu::BlendComponent = wgpu::BlendComponent {
+    src_factor: wgpu::BlendFactor::Zero,
     dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
     operation: wgpu::BlendOperation::Add,
 };
-const REPLACE_WEIGHTED_BLEND: wgpu::BlendState = wgpu::BlendState {
-    color: REPLACE_WEIGHTED_COMPONENT,
-    alpha: REPLACE_WEIGHTED_COMPONENT,
+const PUNCH_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: PUNCH_COMPONENT,
+    alpha: PUNCH_COMPONENT,
 };
 
 #[derive(Clone, Copy)]
@@ -1390,9 +1390,9 @@ impl LazyKind {
             Self::Stroke => ("ui stroke", STROKE_WGSL, premul),
             Self::Concave => ("ui concave", CONCAVE_WGSL, premul),
             Self::Polyline => ("ui polyline", POLYLINE_WGSL, premul),
-            Self::ConcaveReplace => ("ui concave_replace", CONCAVE_WGSL, REPLACE_WEIGHTED_BLEND),
-            Self::QuadSdfReplace => ("ui quad_sdf_replace", QUAD_SDF_WGSL, REPLACE_WEIGHTED_BLEND),
-            Self::StrokeReplace => ("ui stroke_replace", STROKE_WGSL, REPLACE_WEIGHTED_BLEND),
+            Self::ConcaveReplace => ("ui concave_replace", CONCAVE_WGSL, PUNCH_BLEND),
+            Self::QuadSdfReplace => ("ui quad_sdf_replace", QUAD_SDF_WGSL, PUNCH_BLEND),
+            Self::StrokeReplace => ("ui stroke_replace", STROKE_WGSL, PUNCH_BLEND),
         }
     }
 }

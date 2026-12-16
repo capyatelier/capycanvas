@@ -711,7 +711,7 @@ fn contrast_glass_and_its_fallback_keep_their_color_on_every_float_output() {
         let glass = crate::test_support::float_pixels(&raster, &target)[16 * 64 + 32];
         assert!(glass[..3].iter().all(|v| (v - body).abs() < 0.003), "{color:?}: glass {glass:?}, want {body}");
         let mut encoder = raster.device().create_command_encoder(&Default::default());
-        presenter.encode_ui(&raster, &mut encoder, &view_target, view(size, 0.), false, None, &[],
+        presenter.encode_ui(&raster, &mut encoder, &view_target, view(size, 0.), false,
             &[(region([8., 4., 48., 24.], [8.; 4]), [0.5, 0.5, 0.5, 1.])]).unwrap();
         raster.queue().submit([encoder.finish()]);
         let held = crate::test_support::float_pixels(&raster, &target)[16 * 64 + 32];
@@ -780,7 +780,7 @@ fn ui_alone_frames_draw_still_glass_fallbacks_on_rotated_surfaces() {
         let surface = texture(&r, buffer);
         presenter.set_surface_rotation(turns);
         let mut encoder = r.device().create_command_encoder(&Default::default());
-        presenter.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, None, &[], &fallback).unwrap();
+        presenter.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, &fallback).unwrap();
         r.queue().submit([encoder.finish()]);
         let bytes = crate::layer_tests::page_bytes(&r, &surface);
         let at = |[x, y]: [f32; 2]| {
@@ -791,6 +791,35 @@ fn ui_alone_frames_draw_still_glass_fallbacks_on_rotated_surfaces() {
         assert_eq!([at([20., 16.]), at([48., 16.]), at([54., 9.]), at([62., 1.])], [lit.clone(), bare.clone(), lit, bare],
             "turn {turns}: the concave foot corner stays cut");
     }
+}
+
+#[test]
+fn glass_over_a_still_matches_the_canvas_that_replaces_it() {
+    let size = [256, 128];
+    let r = document(size);
+    let (surface, still) = (texture(&r, size), texture(&r, size));
+    present(&r, &mut ViewportPresenter::for_renderer(&r, FORMAT), &still, 0.);
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    let (base, window) = ([32., 24., 112., 80.], [96., 40., 128., 64.]);
+    presenter.set_backdrop(&r, &[region(base, [12.; 4]).with_contrast(DARK, PROBED)], Default::default(), false);
+    presenter.set_elevated_backdrop(&r, &[vec![region(window, [12.; 4])]], Default::default(), false);
+    let canvas = present(&r, &mut presenter, &surface, 0.);
+    presenter.set_still(&r, Some((&still, [0., 0., 128., 128.])));
+    let ui_alone = |presenter: &mut ViewportPresenter| {
+        let mut encoder = r.device().create_command_encoder(&Default::default());
+        presenter.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, &[]).unwrap();
+        r.submit_commands([encoder.finish()]);
+        crate::layer_tests::page_bytes(&r, &surface)
+    };
+    let over_still = ui_alone(&mut presenter);
+    for [x, y] in [[40u32, 60], [80, 34], [80, 90], [110, 64], [128, 64], [150, 50], [210, 64]] {
+        let at = |bytes: &[u8]| -> [u8; 4] { bytes[((y * size[0] + x) * 4) as usize..][..4].try_into().unwrap() };
+        assert!(at(&over_still).iter().zip(at(&canvas)).all(|(a, b)| a.abs_diff(b) <= 2), "{x},{y}: {:?} over the still, {:?} over the canvas", at(&over_still), at(&canvas));
+    }
+    present(&r, &mut ViewportPresenter::for_renderer(&r, FORMAT), &still, 64.);
+    assert_eq!(ui_alone(&mut presenter), over_still, "one still is blurred once");
+    presenter.set_still(&r, None);
+    assert_eq!(present(&r, &mut presenter, &surface, 0.), canvas, "nothing of the still stays under the canvas");
 }
 
 #[test]
@@ -1262,7 +1291,7 @@ fn contrast_triangle_region_matches_contrast_rounded_region() {
         let tint = [0.8, 0.4, 0.2, 1.];
         let tri = BackdropRegion::triangle([72., 8., 120., 8., 120., 56.], 7);
         let mut encoder = r.device().create_command_encoder(&Default::default());
-        held.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, None, &[], &[(tri, tint)]).unwrap();
+        held.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, &[(tri, tint)]).unwrap();
         r.queue().submit([encoder.finish()]);
         let held_bytes = crate::layer_tests::page_bytes(&r, &surface);
         assert_eq!(at(&held_bytes, [108., 20.]), vec![204, 102, 51], "turn={turns}: held fallback triangle interior must be tinted");

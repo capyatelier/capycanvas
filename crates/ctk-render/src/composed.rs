@@ -75,6 +75,7 @@ pub struct ChromeBackdrop {
     pub blur_offset: f32,
     pub regions: Vec<BackdropMask>,
     pub elevated: Vec<Vec<BackdropMask>>,
+    pub still: Option<(wgpu::Texture, [f32; 4])>,
 }
 
 #[derive(Clone)]
@@ -808,12 +809,12 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
     let scale = scene.display_list.scale.max(0.1);
     let viewport = Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32);
     resolve_scene_clips(scene, scale, &mut out.clips);
-    let weight = scene.display_list.glass_fallback_weight;
-    let mut layer = 0usize;
+    let (mut layer, mut covered) = (0usize, false);
 
     for (cmd_idx, cmd) in scene.display_list.commands.iter().enumerate() {
         while layer < out.elevated.len() && cmd_idx >= out.elevated[layer].split_idx {
             layer += 1;
+            covered = false;
             out.ink.clear();
         }
         let opacity = scene.effects.effective_opacity(cmd.effect());
@@ -825,6 +826,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 if let Some((_, _, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) {
                     let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
                     push_fill_or_border(&mut out.ink, px, vis, fill[3] * opacity, border_color[3] * opacity, bw);
+                    covered |= fill[3] * opacity >= 0.999 && vis.expand(1.0).intersect(viewport) == viewport && matches!(cmd, DrawCmd::QuadSdf { radii, .. } if radii.0 == [0.0; 4]);
                 }
             }
             DrawCmd::Popover { outline, fill, border_color, border_width, transform, clip, .. } => {
@@ -859,9 +861,10 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                     let r_px = radii.scale(avg_world_scale(&scene.transforms, *transform, scale)).0;
                     let mask_shape = BackdropMaskShape::Rounded { bounds: px.to_array(), radii: r_px, circle: *shape == ShapeKind::Circle };
                     let probe = at_rest(scene.transforms.transform_rect(*transform, *rect), scene.transforms.world_scale(*transform)).scale(scale).to_array();
-                    push_layer_mask(out, layer, BackdropMask { shape: mask_shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: 0 });
-                    if contrast.is_some() && weight < 1.0 && tint[3] > 0.0 {
-                        out.fallbacks.push(GlassFallback { shape: mask_shape, color: [tint[0], tint[1], tint[2], strength] });
+                    let body = if covered { 1.0 } else { strength };
+                    push_layer_mask(out, layer, BackdropMask { shape: mask_shape, strength: body, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: 0 });
+                    if contrast.is_some() {
+                        out.fallbacks.push(GlassFallback { shape: mask_shape, color: [tint[0], tint[1], tint[2], body] });
                     }
                     record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis);
                 }
@@ -874,11 +877,12 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 let strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
                 if strength > 0.0 {
                     let probe = at_rest(scene.transforms.transform_rect(*transform, *rect), scene.transforms.world_scale(*transform)).scale(scale).to_array();
+                    let body = if covered { 1.0 } else { strength };
                     if let Some(mesh) = backdrop {
                         for shape in glass_path_triangles(scene, scale, *origin, *transform, mesh) {
-                            push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: (cmd_idx as u64) + 1 });
-                            if contrast.is_some() && weight < 1.0 && tint[3] > 0.0 {
-                                out.fallbacks.push(GlassFallback { shape, color: [tint[0], tint[1], tint[2], strength] });
+                            push_layer_mask(out, layer, BackdropMask { shape, strength: body, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: (cmd_idx as u64) + 1 });
+                            if contrast.is_some() {
+                                out.fallbacks.push(GlassFallback { shape, color: [tint[0], tint[1], tint[2], body] });
                             }
                         }
                     }
@@ -905,7 +909,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                     center: [cx, cy], radius: (r_inner + r_outer) * 0.5, band: r_outer - r_inner,
                     start: *start_angle, sweep: *sweep_angle, round_caps: *round_caps,
                 };
-                push_layer_mask(out, layer, BackdropMask { shape, strength: opacity, contrast: None, probe: outer.to_array(), clip_rect, clip_radii, mesh_id: 0 });
+                push_layer_mask(out, layer, BackdropMask { shape, strength: if covered { 1.0 } else { opacity }, contrast: None, probe: outer.to_array(), clip_rect, clip_radii, mesh_id: 0 });
                 record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis);
                 if tint[3] * opacity > 0.0 { out.ink.push(vis); }
             }

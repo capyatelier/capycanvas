@@ -363,7 +363,9 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
                 animating: false,
                 chrome_backdrop: Some(Arc::new(ctk_render::ChromeBackdrop {
                     revision: 1, document: [1; 16], surround: [0.; 4], blur_levels: 3, blur_offset: 2.9, regions: Vec::new(), elevated: Vec::new(),
+                    still: None,
                 })),
+                glass_still: None,
                 hides_content: false,
                 effects: Vec::new(),
                 ime_active: false,

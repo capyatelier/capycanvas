@@ -2671,6 +2671,28 @@ overlap ended.
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing-b1/tcl_9491g/`,
 `landing-b1-fixed/tcl_9491g/` and `landing-b1-split/tcl_9491g/` beside it.
 
+Opening drawings with the glass panels already in place, with the floating
+brush editor as glass, measured 2026-12-16 on the TCL 9491G as a 60 Hz
+stand-in for the MovinkPad 11: control `728c0aeff9` → candidate: this change
+on it, dev-perf APKs, blocks A B B A, light theme, Medium transparency,
+`Tier-24MP.capy`, twelve opens and closes per block and workspace. The glass
+now fades in with the panels; an opening misses half a frame more in Sketch
+and one more in Paint.
+
+| Motion | Presents/s, median | Missed frames per run | Pooled p99 gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- |
+| Open, Sketch | 42.86 → 42.25 | 20.4 → 20.9 | 100.00 → 116.67 | 1217 → 1214 |
+| Open, Paint | 53.83 → 53.04 | 7.4 → 8.4 | 99.96 → 100.00 | 1197 → 1198 |
+| Close, Sketch | 47.27 → 47.27 | 7.2 → 6.8 | 33.39 → 33.39 | 578 → 578 |
+| Close, Paint | 58.12 → 58.18 | 1.5 → 1.0 | 33.34 → 33.34 | 594 → 583 |
+
+In the same blocks, presents/s: brush editor open 58.18 → 58.23, Zen hide
+54.30 → 54.44 and show 54.25 → 53.68, drawer open 58.00 → 55.56 with 1.1 → 1.2
+missed frames per run, panel drag 56.89 → 56.84 and default pinch
+50.89 → 52.09, with gaps over 25 ms down from 289 to 209.
+
+Raw runs: `/mnt/localssd/titlebar-glass/transition/perf/tcl_9491g/`.
+
 ## Drawer open and close
 
 The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same

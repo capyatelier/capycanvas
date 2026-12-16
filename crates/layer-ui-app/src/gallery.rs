@@ -327,6 +327,28 @@ pub(crate) fn build_transition_hero(inputs: &mut BuildInputs<'_, '_>, out: &mut 
     });
 }
 
+pub(crate) fn glass_still(state: &mut HostState, theme: &layer_ui_kit::CapyTheme, viewport: [f32; 2], scale: f32, doc_aspect: Option<f32>, backing: Option<ctk_scene::Color>) -> Option<Arc<ctk_scene::GlassStill>> {
+    let canvas = state.transition_hero_canvas_bounds?;
+    let paper = canvas.paper_rect.unwrap_or(canvas.clip_rect);
+    let images = TransitionHeroImages {
+        presented: state.transition_hero_presented, whole: state.transition_hero_whole,
+        canvas_bounds: Some(canvas), progress: 0.0, doc_aspect,
+    };
+    let key = hash_key((
+        viewport.map(f32::to_bits), scale.to_bits(), theme.colors_fingerprint(), ctk::rect_bits(canvas.clip_rect), ctk::rect_bits(paper),
+        images.whole, images.presented.map(|(texture, placed)| (texture, placed.map(f32::to_bits))),
+        doc_aspect.map(f32::to_bits), backing.map(|color| color.0.map(f32::to_bits)),
+    ));
+    if state.glass_still.as_ref().is_none_or(|(drawn, _)| *drawn != key) {
+        let scene = ctk::SceneAssembly::standalone(viewport, scale, |out| {
+            layer_ui_kit::components::gallery::paint_transition_backdrop(out, theme, viewport);
+            paint_transition_hero(out, theme, canvas.clip_rect, 0.0, images, backing);
+        });
+        state.glass_still = Some((key, Arc::new(ctk_scene::GlassStill { scene, paper })));
+    }
+    state.glass_still.as_ref().map(|(_, still)| Arc::clone(still))
+}
+
 pub(crate) fn sync_rename(state: &mut HostState, gallery: &GalleryView, scale: f32) -> Option<accesskit::NodeId> {
     match gallery.rename.as_ref() {
         Some(draft) => {
@@ -5119,154 +5141,91 @@ mod tests {
         assert_eq!(press(&mut host, KEYSYM_LEFT), vec![SIDEBAR_MIN_WIDTH], "the edge stops at the drag's minimum");
     }
 
+    fn tapped_open(base: &Arc<UiSnapshot>, viewport: [f32; 2], dark: bool, reduced: bool) -> (WorkspaceHost, u64) {
+        let mut item = sample_drawing("Alpha", false, false);
+        if let GalleryItem::Drawing(d) = &mut item {
+            d.open_tab = None;
+        }
+        let gallery = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![item], ..GalleryView::default() };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_reduced_motion(reduced);
+        host.update_snapshot(gallery_snapshot(base, gallery.clone()), 0);
+        assert!(host.build_scene(viewport, 1.0, Some(dark), 1_000_000_000).glass_still.is_none());
+        let tap_at = 2_000_000_000u64;
+        let _ = host.pointer_click(rect_center(gallery_part_rect(&host, GalleryPart::Item(0))), viewport, tap_at);
+        owner_answers(&mut host, base, GalleryView {
+            screen: ScreenMode::Canvas,
+            active_drawing: Some(sample_ref("Alpha")),
+            active_canvas_size: Some([1920, 1080]),
+            active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
+            can_return_to_canvas: true,
+            ..gallery
+        }, tap_at + 40_000_000);
+        (host, tap_at)
+    }
+
     #[test]
-    fn gallery_open_scene_publishes_glass_fallback_weight_through_flight_dissolve_and_settle() {
+    fn opening_panels_rest_on_the_drawings_still_until_its_canvas_is_ready() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
         let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let alpha = sample_ref("Alpha");
-        let mut item = sample_drawing("Alpha", false, false);
-        if let GalleryItem::Drawing(d) = &mut item {
-            d.open_tab = None;
-        }
-        let gallery = GalleryView {
-            screen: ScreenMode::Gallery,
-            route: GalleryRoute::Root,
-            items: vec![item],
-            ..GalleryView::default()
-        };
-
         for dark in [false, true] {
-            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
-            host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
-            assert_eq!(host.build_scene(viewport, 1.0, Some(dark), 1_000_000_000).scene.display_list.glass_fallback_weight, 0.0);
-
-            let tap_at = 2_000_000_000u64;
-            let _ = host.pointer_click(rect_center(gallery_part_rect(&host, GalleryPart::Item(0))), viewport, tap_at);
-            owner_answers(&mut host, &base, GalleryView {
-                screen: ScreenMode::Canvas,
-                active_drawing: Some(alpha.clone()),
-                active_canvas_size: Some([1920, 1080]),
-                active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
-                can_return_to_canvas: true,
-                ..gallery.clone()
-            }, tap_at + 40_000_000);
-
-            let flight = host.build_scene(viewport, 1.0, Some(dark), tap_at + 400_000_000);
-            assert!(flight.hides_live_canvas);
-            assert_eq!(flight.scene.display_list.glass_fallback_weight, 1.0);
-
-            let ready_t = tap_at + 850_000_000;
-            let _ = host.build_scene(viewport, 1.0, Some(dark), ready_t);
-            assert!(host.note_canvas_ready(ready_t));
-            let (mut saw_mid, mut settled_redraw) = (false, None);
-            for step in 1..160u64 {
-                let t = ready_t + step * 8_000_000;
+            let (mut host, tap_at) = tapped_open(&base, viewport, dark, false);
+            let fills = |scene: &ctk_scene::SceneTransaction, area: ctk_scene::Rect| scene.display_list.commands.iter().position(|cmd|
+                matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, fill, .. } if *rect == area && fill[3] == 1.0) && scene.effects.effective_opacity(cmd.effect()) == 1.0);
+            let screen = ctk_scene::Rect::from_size(viewport);
+            let build = |host: &mut WorkspaceHost, ms: u64| {
+                let t = tap_at + ms * 1_000_000;
                 let built = host.build_scene(viewport, 1.0, Some(dark), t);
-                let s = switch_sample(&host, t);
-                let w = built.scene.display_list.glass_fallback_weight;
-                assert_eq!(w, s.glass_fallback_weight());
-                if !s.active {
-                    assert_eq!(w, 0.0);
-                    settled_redraw = Some(built.scene.full_redraw);
-                    break;
-                }
-                if !s.hide_live_canvas && w > 0.0 && w < 1.0 {
-                    saw_mid = true;
-                }
+                let panel = built.scene.display_list.commands.iter().position(|cmd|
+                    matches!(cmd, ctk_scene::DrawCmd::GlassPanel { .. }) && built.scene.effects.effective_opacity(cmd.effect()) > 0.0);
+                (built, switch_sample(host, t), panel)
+            };
+            host.note_glass_ready(false, tap_at);
+            for ms in (60..=700).step_by(20) {
+                let (built, switch, panel) = build(&mut host, ms);
+                assert!(switch.primary_chrome_opacity == 0.0 && panel.is_none() && built.glass_still.is_none(), "dark={dark} at {ms} ms: panels wait for their glass");
             }
-            assert!(saw_mid && settled_redraw == Some(true), "dark={dark}: scene must cross-fade and redraw on settle");
+            host.note_glass_ready(true, tap_at + 700_000_000);
+            let (fading, switch, panel) = build(&mut host, 780);
+            assert!(switch.primary_chrome_opacity > 0.1 && switch.primary_chrome_opacity < 0.9);
+            assert!(fills(&fading.scene, screen) < panel && panel.is_some(), "dark={dark}: fading panels lie on the opaque screen that hides the canvas");
+            let still = fading.glass_still.expect("panels blur the drawing's preview");
+            assert_eq!(Some(still.paper), switch.hero_rect);
+            assert!(fills(&still.scene, screen).is_some() && fills(&still.scene, still.paper).is_some());
+            let (shown, switch, _) = build(&mut host, 860);
+            assert!(switch.primary_chrome_opacity == 1.0 && shown.hides_live_canvas);
+            assert!(Arc::ptr_eq(&still, &shown.glass_still.unwrap()), "an unchanged preview is painted once");
+
+            assert!(host.note_canvas_ready(tap_at + 870_000_000));
+            assert!(build(&mut host, 880).0.glass_still.is_none(), "the canvas replaces the preview as soon as it can be drawn");
+            let settled = (890..2_000).step_by(10).map(|ms| build(&mut host, ms)).find(|(_, switch, _)| !switch.active);
+            assert!(settled.is_some_and(|(built, ..)| built.scene.full_redraw), "dark={dark}");
         }
     }
 
     #[test]
-    fn press_during_glass_tail_reaches_canvas_without_snapping_glass_weight() {
+    fn pressing_while_the_preview_dissolves_paints_on_the_canvas() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
         let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let alpha = sample_ref("Alpha");
-        let mut item = sample_drawing("Alpha", false, false);
-        if let GalleryItem::Drawing(d) = &mut item {
-            d.open_tab = None;
-        }
-        let gallery = GalleryView {
-            screen: ScreenMode::Gallery,
-            route: GalleryRoute::Root,
-            items: vec![item],
-            ..GalleryView::default()
-        };
-
         for reduced in [false, true] {
-            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
-            host.set_reduced_motion(reduced);
-            host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
-            let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
-
-            let tap_at = 2_000_000_000u64;
-            let _ = host.pointer_click(rect_center(gallery_part_rect(&host, GalleryPart::Item(0))), viewport, tap_at);
-            owner_answers(&mut host, &base, GalleryView {
-                screen: ScreenMode::Canvas,
-                active_drawing: Some(alpha.clone()),
-                active_canvas_size: Some([1920, 1080]),
-                active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
-                can_return_to_canvas: true,
-                ..gallery.clone()
-            }, tap_at + 40_000_000);
+            let (mut host, tap_at) = tapped_open(&base, viewport, true, reduced);
             let ready_t = tap_at + 850_000_000;
             let _ = host.build_scene(viewport, 1.0, Some(true), ready_t);
             assert!(host.note_canvas_ready(ready_t));
-
-            let mut tail = None;
-            for step in 1..60u64 {
-                let t = ready_t + step * 16_000_000;
-                let built = host.build_scene(viewport, 1.0, Some(true), t);
+            let dissolve_t = (1..60u64).map(|step| ready_t + step * 16_000_000).find(|&t| {
+                let _ = host.build_scene(viewport, 1.0, Some(true), t);
                 let s = switch_sample(&host, t);
-                let w = built.scene.display_list.glass_fallback_weight;
-                let in_target_phase = if reduced {
-                    s.active && !s.has_layout_motion() && s.hero_opacity == 0.0 && w > 0.02 && w < 0.85
-                } else {
-                    s.active && !s.has_layout_motion() && w > 0.2 && w < 0.85
-                };
-                if in_target_phase {
-                    tail = Some((t, w));
-                    break;
-                }
-            }
-            let (tail_t, weight_before) = tail.expect("open reaches the post-landing glass ease");
-            assert!(!host.is_gallery_visible(), "reduced={reduced}: gallery is not visible during reveal tail");
-            assert!(!host.screen_switch().has_layout_motion());
-            assert!(host.screen_switch().is_animating());
-
-            let canvas_center = [viewport[0] * 0.5, viewport[1] * 0.5];
-            let down = host.dispatch_pointer(ctk::PointerEvent::pen(
-                1,
-                ctk::PointerPhase::Down,
-                canvas_center,
-                viewport,
-                tail_t + 2_000_000,
-            ));
-            assert!(!down.consumed, "reduced={reduced}: canvas pen press during glass tail must pass through");
-            assert!(host.screen_switch().is_animating(), "reduced={reduced}: pen press must not snap glass");
-            if reduced {
-                assert!(!host.snap_screen_switch_for_input(), "reduced glass-only tail snap is a no-op");
-            } else {
-                assert!(host.snap_screen_switch_for_input(), "first stroke snap clears the stand-in overlay");
-                assert!(!host.snap_screen_switch_for_input(), "second snap in glass-only tail is a no-op");
-            }
-            assert!(host.screen_switch().is_animating());
-
-            let _ = host.key_press(&key(0x62), ctk::KeyPhase::Down(None), tail_t + 4_000_000);
-            assert!(host.screen_switch().is_animating(), "reduced={reduced}: key press must not snap glass");
-
-            let next_t = tail_t + 8_000_000;
-            let next = host.build_scene(viewport, 1.0, Some(true), next_t);
-            let weight_after = next.scene.display_list.glass_fallback_weight;
-            assert!(
-                weight_after > 0.0 && weight_after < weight_before && (weight_before - weight_after) < 0.25,
-                "reduced={reduced}: glass weight must continue easing after pen press instead of snapping: {weight_before} -> {weight_after}"
-            );
+                s.active && !s.has_layout_motion() && s.hero_opacity < 0.9
+            }).expect("the preview dissolves into the canvas");
+            assert!(!host.is_gallery_visible() && host.screen_switch().is_animating());
+            let down = host.dispatch_pointer(ctk::PointerEvent::pen(1, ctk::PointerPhase::Down, [viewport[0] * 0.5, viewport[1] * 0.5], viewport, dissolve_t + 2_000_000));
+            assert!(!down.consumed, "reduced={reduced}");
+            assert!(host.snap_screen_switch_for_input(), "the first stroke clears the preview");
+            assert!(!host.snap_screen_switch_for_input() && !host.screen_switch().is_animating());
         }
     }
 }

@@ -7578,6 +7578,7 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
             (switcher[2] - 20.0).max(16.0).round() as u32,
             4,
         ];
+        let beside_switcher = [header_gap[0], switcher_strip[1], header_gap[2], switcher_strip[3]];
 
         let (settled_ext, settled_bgra) = headless.readback_composed_bgra8().unwrap();
         let settled_art = sample_rect(&settled_bgra, settled_ext, [
@@ -7736,6 +7737,7 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
                 sample_rect(&bgra, ext, slider_above),
                 sample_rect(&bgra, ext, slider_below),
                 sample_rect(&bgra, ext, switcher_strip),
+                sample_rect(&bgra, ext, beside_switcher),
             ));
         }
         app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
@@ -7754,6 +7756,7 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
                     sample_rect(&bgra, ext, slider_above),
                     sample_rect(&bgra, ext, slider_below),
                     sample_rect(&bgra, ext, switcher_strip),
+                    sample_rect(&bgra, ext, beside_switcher),
                 ));
             }
         }
@@ -7761,8 +7764,7 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
         let mut max_close_tail_hdr = 0.0f32;
         let mut max_close_tail_above = 0.0f32;
         let mut max_close_tail_below = 0.0f32;
-        let mut max_close_sw = 0.0f32;
-        if let Some(&(_, h1, a1, b1, _)) = close_frames.get(1) {
+        if let Some(&(_, h1, a1, b1, ..)) = close_frames.get(1) {
             close_handoff_err = max_delta(h1, settled_art)
                 .max(max_delta(a1, settled_art))
                 .max(max_delta(b1, settled_art));
@@ -7773,7 +7775,6 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
                 max_close_tail_above = max_close_tail_above.max(max_delta(w[1].2, w[0].2));
                 max_close_tail_below = max_close_tail_below.max(max_delta(w[1].3, w[0].3));
             }
-            max_close_sw = max_close_sw.max(max_delta(w[1].4, w[0].4));
         }
         if close_handoff_err > 12.0 {
             failures.push(format!("{theme:?}: exterior picture dropped at close handoff: err={close_handoff_err:.1}"));
@@ -7781,9 +7782,13 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
         if max_close_tail_hdr > 25.0 || max_close_tail_above > 25.0 || max_close_tail_below > 25.0 {
             failures.push(format!("{theme:?}: exterior gap flickered after card retreat on close: hdr={max_close_tail_hdr:.1} above={max_close_tail_above:.1} below={max_close_tail_below:.1}"));
         }
-        let close_sw_span = max_delta(close_frames[0].4, close_frames[close_frames.len() - 1].4);
-        if max_close_sw > 0.4 * close_sw_span || !max_close_sw.is_finite() {
-            failures.push(format!("{theme:?}: workspace switcher jumped on close: max_close_sw={max_close_sw:.1} span={close_sw_span:.1}"));
+        let panel = close_frames[0].4;
+        let shown: Vec<f32> = close_frames.iter().filter_map(|&(.., strip, beside)| {
+            let c = (0..3).max_by(|&a, &b| (panel[a] - beside[a]).abs().total_cmp(&(panel[b] - beside[b]).abs())).unwrap();
+            ((panel[c] - beside[c]).abs() >= 30.0).then(|| (strip[c] - beside[c]) / (panel[c] - beside[c]))
+        }).collect();
+        if shown.windows(2).any(|w| w[1] > w[0] + 0.05 || w[0] - w[1] > 0.4) || shown.last().is_none_or(|last| last.abs() > 0.05) {
+            failures.push(format!("{theme:?}: the workspace switcher does not fade out steadily on close: {shown:.2?}"));
         }
 
         assert!(headless.wait_until(timeout, || {
@@ -7865,7 +7870,7 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
 }
 
 #[test]
-fn pen_press_during_glass_tail_lands_stroke_without_snapping_glass() {
+fn pen_press_while_a_drawing_opens_lands_the_stroke_and_leaves_its_glass_alone() {
     use ctk_headless::{PenPhase, PenTool};
     use layer_ui::gallery::ScreenMode;
     let sample_rect = |bgra: &[u8], extent: [u32; 2], r: [u32; 4]| -> [f32; 3] {
@@ -7889,7 +7894,7 @@ fn pen_press_during_glass_tail_lands_stroke_without_snapping_glass() {
 
     let mut failures = Vec::new();
     for theme in [Theme::Light, Theme::Dark] {
-        let directory = unique_workspaces_dir(&format!("glass-tail-pen-{theme:?}"));
+        let directory = unique_workspaces_dir(&format!("open-pen-{theme:?}"));
         let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
         let headless = HeadlessApp::launch(
             HeadlessAppConfig::default()
@@ -8039,40 +8044,19 @@ fn pen_press_during_glass_tail_lands_stroke_without_snapping_glass() {
         headless.sync_shell();
         app.sync_ui();
 
-        let mut entered_tail = false;
-        let mut sw_samples: Vec<(u64, u64, [f32; 3])> = Vec::new();
-        let mut last_scene_seq = 0u64;
-        let mut prev_sw = None;
-        for frame in 0..80 {
-            step_vblank();
-            if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
-                let sw = sample_rect(&bgra, ext, switcher_strip);
-                let dist_to_settled = max_delta(sw, settled_sw);
-                if frame >= 30
-                    && snapshot(&headless).gallery.screen == ScreenMode::Canvas
-                    && dist_to_settled > 50.0
-                    && prev_sw.is_some_and(|p| max_delta(sw, p) > 0.5)
-                {
-                    entered_tail = true;
-                    last_scene_seq = app.shared.ui.presented_scene_seq();
-                    sw_samples.push((headless.controller().clock().now_ns(), last_scene_seq, sw));
-                    break;
-                }
-                prev_sw = Some(sw);
-            }
-        }
-        assert!(entered_tail, "{theme:?}: did not observe active glass reveal ease after open");
-
-        let mut record_sw = |samples: &mut Vec<(u64, u64, [f32; 3])>| {
-            let scene_seq = app.shared.ui.presented_scene_seq();
-            if scene_seq == last_scene_seq {
-                return;
-            }
-            if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
-                last_scene_seq = scene_seq;
-                samples.push((headless.controller().clock().now_ns(), scene_seq, sample_rect(&bgra, ext, switcher_strip)));
-            }
+        let mut arrived = false;
+        let mut sw_samples: Vec<[f32; 3]> = Vec::new();
+        let mut record_sw = |samples: &mut Vec<[f32; 3]>| {
+            let (ext, bgra) = headless.readback_composed_bgra8().unwrap();
+            let sw = sample_rect(&bgra, ext, switcher_strip);
+            arrived |= max_delta(sw, settled_sw) <= 4.0;
+            if arrived { samples.push(sw); }
+            arrived
         };
+        assert!((0..400).any(|_| {
+            step_vblank();
+            record_sw(&mut sw_samples) && !app.shared.composed_chrome.canvas_idle()
+        }), "{theme:?}: the panels arrive and the canvas takes the place of its preview");
 
         let center = [work.x + work.width * 0.5, work.y + work.height * 0.5];
         let pen = |phase, position_logical, pressure| {
@@ -8110,35 +8094,18 @@ fn pen_press_during_glass_tail_lands_stroke_without_snapping_glass() {
         let (after_ext, after_bgra) = headless.readback_composed_bgra8().unwrap();
         let after_stroke_px = sample_rect(&after_bgra, after_ext, stroke_box);
         let stroke_delta = max_delta(after_stroke_px, before_stroke_px);
-        let (max_sw_rate, max_sw_step, max_dt_ms, max_seq_gap, max_idx) = sw_samples
-            .windows(2)
-            .enumerate()
-            .map(|(i, w)| {
-                let dt_ms = w[1].0.saturating_sub(w[0].0) as f32 / 1_000_000.0;
-                let seq_gap = w[1].1.saturating_sub(w[0].1).max(1);
-                let anim_vblanks = (dt_ms / 17.0).max(1.0) + if seq_gap > 1 { 1.0 } else { 0.0 };
-                let step = max_delta(w[1].2, w[0].2);
-                (step / anim_vblanks, step, dt_ms, seq_gap, i)
-            })
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .unwrap();
-        let end_sw_err = max_delta(sw_samples.last().unwrap().2, settled_sw);
+        let drift = sw_samples.iter().map(|sw| max_delta(*sw, settled_sw)).fold(0.0f32, f32::max);
         if stroke_delta < 40.0 {
-            failures.push(format!("{theme:?}: pen stroke during glass tail did not land (delta={stroke_delta:.1}, before={before_stroke_px:?}, after={after_stroke_px:?})"));
+            failures.push(format!("{theme:?}: the stroke did not land (delta={stroke_delta:.1}, before={before_stroke_px:?}, after={after_stroke_px:?})"));
         }
-        if max_sw_rate > 14.0 || !max_sw_rate.is_finite() {
-            failures.push(format!(
-                "{theme:?}: pen press during glass tail snapped switcher glass: max_rate={max_sw_rate:.1}/vblank (step={max_sw_step:.1} over {max_dt_ms:.1}ms seq_gap={max_seq_gap} at sample {max_idx})"
-            ));
-        }
-        if end_sw_err > 4.0 {
-            failures.push(format!("{theme:?}: switcher did not settle to live glass after tail stroke: err={end_sw_err:.1}"));
+        if drift > 4.0 {
+            failures.push(format!("{theme:?}: the switcher's glass moved by {drift:.1} after it arrived"));
         }
 
         headless.close();
         std::fs::remove_dir_all(directory).unwrap();
     }
-    assert!(failures.is_empty(), "Glass tail pen press regressions:\n{}", failures.join("\n"));
+    assert!(failures.is_empty(), "Drawing while a drawing opens:\n{}", failures.join("\n"));
 }
 
 #[test]

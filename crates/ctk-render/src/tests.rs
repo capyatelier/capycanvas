@@ -2290,139 +2290,53 @@ fn still_contrast_glass_leaves_its_body_to_the_canvas_and_falls_back_to_its_tint
     let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
-    for (weight, want) in [
-        (0.0, [0, 0, 0, 0]),
-        (1.0, [128, 64, 32, 255]),
-    ] {
-        let mut list = DisplayList::new(Size::new(64., 64.), 1.);
-        list.glass_fallback_weight = weight;
-        list.push(contrast_panel(Rect::new(0., 0., 64., 64.), GlassMode::CanvasBlur, [128. / 255., 64. / 255., 32. / 255., 1.], rule));
-        driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx(list, ClipTree::new())));
-        let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
-        assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1), "weight={weight}: {got:?}, want {want:?}");
-    }
+    let tint = [128. / 255., 64. / 255., 32. / 255., 1.];
+    let mut list = DisplayList::new(Size::new(64., 64.), 1.);
+    list.push(contrast_panel(Rect::new(0., 0., 64., 64.), GlassMode::CanvasBlur, tint, rule));
+    let tx = empty_tx(list, ClipTree::new());
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+    assert_eq!(px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32), [0; 4]);
+    assert_eq!(crate::classify_glass(&tx, extent).fallbacks[0].color, tint);
 }
 
 #[test]
-fn still_contrast_glass_fallback_weight_cross_fades_and_dissolves_stacks() {
+fn glass_over_an_opaque_screen_fades_in_the_interface_above_a_full_strength_body() {
     let (device, queue) = headless_device();
     let extent = [96, 96];
     let (texture, view) = create_target(&device, extent);
     let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
-    let fallback = [200. / 255., 160. / 255., 120. / 255., 1.];
-    let surround = [40. / 255., 60. / 255., 80. / 255., 1.];
-    let make_scene = |with_surround: bool, weight: f32, opacity: f32, border_width: f32| {
+    let (screen, whole) = ([40. / 255., 60. / 255., 80. / 255., 1.], Rect::new(0., 0., 96., 96.));
+    let scene = |cover: Option<(Rect, f32)>, opacity: f32| {
         let mut effects = EffectTree::new();
-        let effect = if opacity < 1.0 { effects.push(None, opacity) } else { EffectId::ROOT };
+        let effect = effects.push(Some(EffectId::ROOT), opacity);
         let mut list = DisplayList::new(Size::new(96., 96.), 1.);
-        list.glass_fallback_weight = weight;
-        if with_surround {
+        if let Some((rect, alpha)) = cover {
             list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(0., 0., 96., 96.), radii: Radii::ZERO, shape: ShapeKind::Squircle,
-                fill: surround, border_color: [0.; 4], border_width: 0.,
-                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+                rect, radii: Radii::ZERO, shape: ShapeKind::Squircle, fill: [screen[0], screen[1], screen[2], alpha],
+                border_color: [0.; 4], border_width: 0., transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
             });
         }
         list.push(DrawCmd::GlassPanel {
             rect: Rect::new(16., 16., 48., 48.), radii: Radii::uniform(12.), shape: ShapeKind::Squircle,
-            tint: fallback, border_color: [1., 1., 1., if border_width > 0. { 0.5 } else { 0. }], border_width,
-            mode: GlassMode::CanvasBlur, transform: TransformId::ROOT, clip: None, effect, contrast: Some(rule),
-        });
-        list.push(DrawCmd::GlassPanel {
-            rect: Rect::new(63., 58., 7., 7.), radii: Radii::new(0., -6., 0., 0.), shape: ShapeKind::Squircle,
-            tint: fallback, border_color: [0.; 4], border_width: 0.,
+            tint: [0.8, 0.6, 0.5, 1.], border_color: [0.; 4], border_width: 0.,
             mode: GlassMode::CanvasBlur, transform: TransformId::ROOT, clip: None, effect, contrast: Some(rule),
         });
         SceneTransaction { effects, ..empty_tx(list, ClipTree::new()) }
     };
-
-    for border_width in [0., 1.] {
-        driver.render(&device, &queue, &view, extent, 0, Some(&make_scene(true, 1.0, 0.5, border_width)));
+    for opacity in [0.25, 0.5, 1.0] {
+        let covered = scene(Some((whole, 1.0)), opacity);
+        let glass = crate::classify_glass(&covered, extent);
+        assert_eq!((glass.masks[0].strength, glass.fallbacks[0].color), (1.0, [0.8, 0.6, 0.5, 1.]), "the body beneath the screen never shows the canvas through it");
+        driver.render(&device, &queue, &view, extent, 0, Some(&covered));
         let px = readback_rgba8(&device, &queue, &texture, extent);
-        let inside = px_at(&px, extent[0], 40, 40);
-        let outside = px_at(&px, extent[0], 4, 4);
-        assert!(inside.iter().zip([120, 110, 100, 255]).all(|(g, w)| g.abs_diff(w) <= 2), "border {border_width}: {inside:?}");
-        assert!(outside.iter().zip([40, 60, 80, 255]).all(|(g, w)| g.abs_diff(w) <= 1), "border {border_width}: {outside:?}");
-    }
-
-    for (weight, want) in [(1.0, [200, 160, 120, 255]), (0.5, [100, 80, 60, 128]), (0.0, [0, 0, 0, 0])] {
-        driver.render(&device, &queue, &view, extent, 0, Some(&make_scene(false, weight, 1.0, 0.)));
-        let px = readback_rgba8(&device, &queue, &texture, extent);
-        for (label, got) in [("body", px_at(&px, extent[0], 40, 40)), ("foot", px_at(&px, extent[0], 64, 63))] {
-            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2), "weight {weight} {label}: {got:?}, want {want:?}");
+        let want = [40, 60, 80, 255].map(|v| (v as f32 * (1.0 - opacity)).round() as u8);
+        assert!(px_at(&px, extent[0], 40, 40).iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1), "{opacity}: {:?}, want {want:?}", px_at(&px, extent[0], 40, 40));
+        assert_eq!(px_at(&px, extent[0], 4, 4), [40, 60, 80, 255]);
+        for open in [None, Some((whole, 0.9)), Some((Rect::new(0., 0., 96., 80.), 1.0))] {
+            assert_eq!(crate::classify_glass(&scene(open, opacity), extent).masks[0].strength, opacity, "{open:?}: the canvas shows beside or through it");
         }
-        assert_eq!(px_at(&px, extent[0], 4, 4), [0, 0, 0, 0]);
-    }
-    assert!(crate::classify_glass(&make_scene(false, 1.0, 1.0, 0.), extent).fallbacks.is_empty());
-    assert!(!crate::classify_glass(&make_scene(false, 0.5, 1.0, 0.), extent).fallbacks.is_empty());
-
-    let stack_scene = |panel: [f32; 4], strip: [f32; 4]| {
-        let mut list = DisplayList::new(Size::new(96., 96.), 1.);
-        list.glass_fallback_weight = 0.5;
-        let part = |rect, radii, tint| DrawCmd::GlassPanel {
-            rect, radii, shape: ShapeKind::Squircle, tint, border_color: [0.; 4], border_width: 0.,
-            mode: GlassMode::CanvasBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, contrast: Some(rule),
-        };
-        list.push(part(Rect::new(8., 45., 80., 43.), Radii::uniform(8.), panel));
-        list.push(part(Rect::new(20., 16., 68., 30.), Radii::new(0., 8., 0., 0.), strip));
-        list.push(part(Rect::new(8., 16., 44., 30.), Radii::new(8., 8., 0., 0.), panel));
-        list.push(part(Rect::new(51., 39., 7., 7.), Radii::new(0., -6., 0., 0.), panel));
-        empty_tx(list, ClipTree::new())
-    };
-    let composite = |chrome: [u8; 4], presenter: [u8; 3]| -> [u8; 3] {
-        let inv_a = 1.0 - f32::from(chrome[3]) / 255.0;
-        std::array::from_fn(|i| (f32::from(chrome[i]) + f32::from(presenter[i]) * inv_a).round().clamp(0., 255.) as u8)
-    };
-    let mix_half = |top: [u8; 3], presenter: [u8; 3]| -> [u8; 3] {
-        std::array::from_fn(|i| ((f32::from(top[i]) + f32::from(presenter[i])) * 0.5).round() as u8)
-    };
-    let rgb_f = |c: [u8; 3]| [f32::from(c[0]) / 255., f32::from(c[1]) / 255., f32::from(c[2]) / 255., 1.];
-    for (theme, panel, strip, presenter) in [
-        ("light", [237, 237, 237], [210, 210, 210], [248, 244, 236]),
-        ("light-dark-canvas", [237, 237, 237], [210, 210, 210], [40, 80, 140]),
-        ("dark", [42, 42, 45], [56, 56, 60], [220, 210, 200]),
-    ] {
-        driver.render(&device, &queue, &view, extent, 0, Some(&stack_scene(rgb_f(panel), rgb_f(strip))));
-        let px = readback_rgba8(&device, &queue, &texture, extent);
-        for (label, (x, y), top) in [
-            ("body", (40, 66), panel),
-            ("strip", (70, 30), strip),
-            ("strip-body-seam", (70, 45), strip),
-            ("tab-only", (14, 30), panel),
-            ("tab-over-strip", (36, 30), panel),
-            ("tab-body-seam", (36, 45), panel),
-            ("foot-over-strip", (52, 44), panel),
-            ("foot-over-seam", (52, 45), panel),
-        ] {
-            let chrome = px_at(&px, extent[0], x, y);
-            let got = composite(chrome, presenter);
-            let want = mix_half(top, presenter);
-            assert!(
-                got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2),
-                "{theme} {label} chrome={chrome:?} composite={got:?}, want {want:?}"
-            );
-        }
-        assert!(px_at(&px, extent[0], 52, 43)[3].abs_diff(128) <= 2, "{theme} foot-aa-edge");
-    }
-
-    let srgb_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("srgb dissolve stack target"),
-        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
-        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let srgb_view = srgb_tex.create_view(&wgpu::TextureViewDescriptor::default());
-    let srgb_renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, SurfaceColorSpace::Srgb, None);
-    let mut srgb_driver = CompositorDriver::new(&device, &queue, srgb_renderer);
-    srgb_driver.render(&device, &queue, &srgb_view, extent, 0, Some(&stack_scene(rgb_f([237, 237, 237]), rgb_f([210, 210, 210]))));
-    let srgb_px = readback_rgba8(&device, &queue, &srgb_tex, extent);
-    for (label, (x, y)) in [("tab-only", (14, 30)), ("tab-over-strip", (36, 30)), ("foot-over-strip", (52, 44))] {
-        let got = px_at(&srgb_px, extent[0], x, y);
-        assert!(got.iter().zip([175, 175, 175, 128]).all(|(g, w)| g.abs_diff(w) <= 2), "srgb {label}: {got:?}");
     }
 }
 
@@ -3958,7 +3872,7 @@ fn composed_chrome_configure_commits_only_for_matching_generation_and_physical_s
 }
 
 #[test]
-fn contrast_glass_path_delegates_and_falls_back_in_light_and_dark() {
+fn contrast_glass_path_leaves_its_body_to_the_canvas_in_light_and_dark() {
     use ctk_scene::display::{PathMask, PathSegment::*};
     use ctk_scene::{ContrastSide::*, ContrastStep, GlassContrast, StepDirection::*, StepMode};
     let (device, queue) = headless_device();
@@ -3985,31 +3899,21 @@ fn contrast_glass_path_delegates_and_falls_back_in_light_and_dark() {
         ..contrast(0.985383, Darker, None)
     };
     for (name, rule, fallback) in [("light", light_rule, [0.93, 0.93, 0.93, 1.0]), ("dark", dark_rule, [0.25, 0.25, 0.25, 1.0])] {
-        for (weight, expect_alpha) in [(0.0f32, 0u8), (1.0f32, 255u8)] {
-            let mut still_list = DisplayList::new(Size::new(64., 64.), 1.);
-            still_list.glass_fallback_weight = weight;
-            still_list.push(DrawCmd::GlassPath {
-                rect: Rect::new(0., 0., 64., 64.),
-                origin: [0., 0.],
-                path: path.clone(),
-                backdrop: None,
-                tint: fallback,
-                contrast: Some(rule),
-                mode: GlassMode::CanvasBlur,
-                transform: TransformId::ROOT,
-                clip: None,
-                effect: EffectId::ROOT,
-            });
-            driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx(still_list, ClipTree::new())));
-            let still_px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
-            assert_eq!(still_px[3], expect_alpha, "{name} weight={weight}: GlassPath got {still_px:?}");
-            if expect_alpha == 0 {
-                assert_eq!(still_px, [0, 0, 0, 0], "{name}: delegated GlassPath must leave pixels transparent");
-            } else {
-                let want = (fallback[0] * 255.0).round() as u8;
-                assert!(still_px[..3].iter().all(|v| v.abs_diff(want) <= 2), "{name}: fallback GlassPath {still_px:?} != {want}");
-            }
-        }
+        let mut list = DisplayList::new(Size::new(64., 64.), 1.);
+        list.push(DrawCmd::GlassPath {
+            rect: Rect::new(0., 0., 64., 64.),
+            origin: [0., 0.],
+            path: path.clone(),
+            backdrop: None,
+            tint: fallback,
+            contrast: Some(rule),
+            mode: GlassMode::CanvasBlur,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx(list, ClipTree::new())));
+        assert_eq!(px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32), [0; 4], "{name}");
     }
 }
 
@@ -4039,6 +3943,7 @@ fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
             strength: 1.0, contrast: None, probe: [0., 0., 16., 16.], clip_rect: [0., 0., -1., -1.], clip_radii: [0.; 4], mesh_id: 0,
         }],
         elevated: Vec::new(),
+        still: None,
     });
     chrome.publish(&tex0, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(Arc::clone(&backdrop1)));
     let held = chrome.latest().expect("published chrome frame");
@@ -4050,6 +3955,7 @@ fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
         let next = Arc::new(crate::ChromeBackdrop {
             revision: rev, document: [2; 16], surround: [0.8, 0.8, 0.8, 1.0],
             blur_levels: 3, blur_offset: 2.9, regions: Vec::new(), elevated: Vec::new(),
+            still: None,
         });
         chrome.publish(&tex1, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(next));
     }
@@ -4093,108 +3999,5 @@ fn glass_fallbacks_collects_still_contrast_glass_path_triangles() {
             },
             color: [0.8, 0.8, 0.8, 1.0],
         }]
-    );
-}
-
-#[test]
-fn contrast_glass_path_dissolves_without_double_bleed_over_overlapping_panel() {
-    use ctk_scene::display::{PathMask, PathSegment::*};
-    let (device, queue) = headless_device();
-    let extent = [64, 64];
-    let (texture, view) = create_target(&device, extent);
-    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
-    let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
-    let tint = [0.8, 0.4, 0.2, 1.0];
-    let path = Arc::new(PathMask {
-        fill: vec![Move([0., 0.]), Line([48., 0.]), Line([48., 48.]), Line([0., 48.]), Close],
-        subtract: Vec::new(),
-    });
-    let mut list = DisplayList::new(Size::new(64., 64.), 1.);
-    list.glass_fallback_weight = 0.5;
-    list.push(contrast_panel(Rect::new(8., 8., 48., 48.), GlassMode::CanvasBlur, tint, rule));
-    list.push(DrawCmd::GlassPath {
-        rect: Rect::new(8., 8., 48., 48.),
-        origin: [8., 8.],
-        path,
-        backdrop: None,
-        tint,
-        contrast: Some(rule),
-        mode: GlassMode::CanvasBlur,
-        transform: TransformId::ROOT,
-        clip: None,
-        effect: EffectId::ROOT,
-    });
-    driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx(list, ClipTree::new())));
-    let px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
-    assert!(
-        px[3].abs_diff(128) <= 2,
-        "overlapping panel + path at weight=0.5 must stay single-weight alpha ~128 without double-bleed, got {px:?}"
-    );
-}
-
-#[test]
-fn delegated_glass_replace_preserves_backdrop_when_fading_opacity_below_one() {
-    let (device, queue) = headless_device();
-    let extent = [64, 64];
-    let (texture, view) = create_target(&device, extent);
-    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
-    let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
-
-    let bg = [0.2f32, 0.4, 0.8, 1.0];
-    let tint = [0.8f32, 0.8, 0.8, 1.0];
-    let weight = 0.4f32;
-    let opacity = 0.5f32;
-
-    let mut list = DisplayList::new(Size::new(64., 64.), 1.);
-    list.glass_fallback_weight = weight;
-    let mut effects = EffectTree::new();
-    let half = effects.push(Some(EffectId::ROOT), opacity);
-    list.push(DrawCmd::QuadSdf {
-        rect: Rect::new(0., 0., 64., 64.),
-        radii: Radii::ZERO,
-        shape: ShapeKind::Squircle,
-        fill: bg,
-        border_color: [0.; 4],
-        border_width: 0.,
-        transform: TransformId::ROOT,
-        clip: None,
-        effect: EffectId::ROOT,
-    });
-    list.push(DrawCmd::GlassPanel {
-        rect: Rect::new(8., 8., 48., 48.),
-        radii: Radii::uniform(8.),
-        shape: ShapeKind::Squircle,
-        tint,
-        border_color: [0.; 4],
-        border_width: 0.,
-        mode: GlassMode::CanvasBlur,
-        transform: TransformId::ROOT,
-        clip: None,
-        effect: half,
-        contrast: Some(rule),
-    });
-    let tx = SceneTransaction {
-        display_list: Arc::new(list),
-        transforms: TransformTree::new(),
-        clips: ClipTree::new(),
-        effects,
-        scrolls: Default::default(),
-        hit_regions: Default::default(),
-        dirty_rects: Vec::new(),
-        full_redraw: true,
-    };
-    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
-    let px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
-    let expected = [
-        ((opacity * weight * tint[0] + (1.0 - opacity) * bg[0]) * 255.0).round() as u8,
-        ((opacity * weight * tint[1] + (1.0 - opacity) * bg[1]) * 255.0).round() as u8,
-        ((opacity * weight * tint[2] + (1.0 - opacity) * bg[2]) * 255.0).round() as u8,
-        ((opacity * weight + (1.0 - opacity)) * 255.0).round() as u8,
-    ];
-    assert!(
-        px.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2),
-        "fading replace must keep (1-opacity)*bg + opacity*w*tint with alpha=1-opacity*(1-w): got={px:?} expected={expected:?}"
     );
 }

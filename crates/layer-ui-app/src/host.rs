@@ -75,6 +75,7 @@ pub struct BuiltScene {
     pub a11y_changed: bool,
     pub animating: bool,
     pub hides_live_canvas: bool,
+    pub glass_still: Option<Arc<ctk_scene::GlassStill>>,
     pub actions: Vec<UiAction>, pub effects: Vec<Effect>,
     pub chrome: Option<ChromeChange>,
 }
@@ -199,6 +200,7 @@ pub(crate) struct HostState {
     pub(crate) transition_hero_whole: Option<u64>,
     pub(crate) transition_hero_pending: bool,
     pub(crate) transition_hero_canvas_bounds: Option<layer_ui_kit::components::gallery::CanvasHeroBounds>,
+    pub(crate) glass_still: Option<(u64, Arc<ctk_scene::GlassStill>)>,
     pub(crate) gallery_open: Option<crate::gallery::GalleryOpen>,
     pub(crate) closing_document: Option<(Arc<layer_ui::snapshot::DocumentSnapshot>, Arc<layer_ui::snapshot::DocumentSnapshot>)>,
     pub(crate) last_gallery_hero_key: u64,
@@ -278,6 +280,7 @@ impl HostState {
             transition_hero_whole: None,
             transition_hero_pending: false,
             transition_hero_canvas_bounds: None,
+            glass_still: None,
             gallery_open: None,
             closing_document: None,
             last_gallery_hero_key: 0,
@@ -981,6 +984,11 @@ impl WorkspaceHost {
         }
         self.state.screen_switch.note_primary_ready(now_ns);
         was_switching
+    }
+
+    pub fn note_glass_ready(&mut self, ready: bool, now_ns: u64) -> bool {
+        self.state.screen_switch.set_chrome_ready(ready, now_ns);
+        self.state.screen_switch.is_animating()
     }
 
     pub fn snap_screen_switch_for_input(&mut self) -> bool {

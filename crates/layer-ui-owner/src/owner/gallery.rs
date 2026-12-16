@@ -658,6 +658,7 @@ pub(super) struct OwnerGallery {
     launch: Launch,
     canvas_idle: bool,
     canvas_reveal: bool,
+    glass_ready: bool,
     pub(super) pending_new_stack: Option<Option<String>>,
     device_name: String,
     snapshot_gpu: Option<SnapshotGpu>,
@@ -730,6 +731,7 @@ impl OwnerGallery {
             launch: Launch::Waiting,
             canvas_idle: false,
             canvas_reveal: false,
+            glass_ready: true,
             pending_new_stack: None,
             device_name: resolve_device_name(),
             snapshot_gpu: None,
@@ -1523,6 +1525,10 @@ impl OwnerRuntime {
     }
 
     pub(super) fn maybe_reveal_gallery_canvas(&mut self) {
+        let glass_ready = self.session.engine().backend().glass_ready();
+        if std::mem::replace(&mut self.gallery.glass_ready, glass_ready) != glass_ready {
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::GlassReady(glass_ready), Delivery::Inline));
+        }
         if self.gallery.canvas_reveal && self.awaiting_document_frame.is_none() && self.session.engine().backend().drawing_complete() {
             self.gallery.canvas_reveal = false;
             let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
@@ -10599,8 +10605,14 @@ mod tests {
         .unwrap();
 
         let mut owner = OwnerFixture::with_gallery([800, 600], roots, backend);
+        let glass = |owner: &mut OwnerFixture| -> Vec<bool> {
+            owner.turn();
+            owner.ui_messages().iter().filter_map(|msg| match msg { UiMsg::App(CapyUiEvent::GlassReady(ready), _) => Some(*ready), _ => None }).collect()
+        };
+        assert_eq!(glass(&mut owner), [false], "panels wait while their glass compiles");
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         owner.worker.show_drawing();
+        assert_eq!(glass(&mut owner), [true]);
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
                 && owner.runtime().gallery.state.screen == ScreenMode::Gallery

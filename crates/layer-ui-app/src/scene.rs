@@ -1083,10 +1083,11 @@ pub(crate) fn build_scene_inner(
     }
 
     let force_full = snapshot_missing || std::mem::take(&mut state.pending_full_redraw);
-    let glass_fallback_weight = if transition_backdrop_fill && switch_sample.show_primary {
-        switch_sample.glass_fallback_weight().max(f32::EPSILON)
+    let glass_still = if switch_sample.awaits_primary && switch_sample.primary_chrome_opacity > 0.0 {
+        crate::gallery::glass_still(state, &theme, viewport, scale, hero_doc_aspect, hero_backing)
     } else {
-        switch_sample.glass_fallback_weight()
+        state.glass_still = None;
+        None
     };
     let surface_hash = hash_key((
         viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp,
@@ -1100,7 +1101,7 @@ pub(crate) fn build_scene_inner(
             gallery_chrome_progress.to_bits(),
             gallery_sidebar_width.to_bits(),
             switch_sample.hero_opacity.to_bits(),
-            (switch_sample.hide_live_canvas, glass_fallback_weight.to_bits()),
+            switch_sample.hide_live_canvas,
             transition_backdrop_fill,
             transition_backdrop,
             gallery_hidden_hero_index,
@@ -1124,7 +1125,6 @@ pub(crate) fn build_scene_inner(
         let list = Arc::make_mut(&mut scene.display_list);
         list.blur_levels = theme.palette.blur_levels;
         list.blur_offset = theme.palette.blur_offset;
-        list.glass_fallback_weight = glass_fallback_weight;
     }
     if let Some(inv) = inventory { inv.record_text_runs(&scene); }
     if !scene.full_redraw { scene.dirty_rects.extend(scroll_damage); }
@@ -1191,7 +1191,7 @@ pub(crate) fn build_scene_inner(
         scene,
         motion: state.motion.clone(), zen_effect, panels: output,
         a11y_changed: motion_settled || unmount_out.a11y_changed,
-        animating: state.is_animating(components), hides_live_canvas: switch_sample.hide_live_canvas, actions, effects, chrome: None,
+        animating: state.is_animating(components), hides_live_canvas: switch_sample.hide_live_canvas, glass_still, actions, effects, chrome: None,
     }
 }
 

@@ -3698,6 +3698,27 @@ overlapped, and 268.0 → 267.9 MiB two seconds after the overlap ended.
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing-b1/tcl/`,
 `landing-b1-fixed/tcl/` and `landing-b1-split/tcl/` beside it.
 
+Opening drawings with the glass panels already in place, with the floating
+brush editor as glass, measured 2026-12-16 on the TCL 9465X: control
+`728c0aeff9` → candidate: this change on it, dev-perf APKs, blocks A B B A,
+light theme, Medium transparency, `Tier-24MP.capy`, twelve opens and closes
+per block and workspace. The glass now fades in with the panels. Opening
+keeps its misses; going back to the gallery in Paint misses fewer frames.
+
+| Motion | Presents/s, median | Missed frames per run | Pooled p99 gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- |
+| Open, Sketch | 41.42 → 41.42 | 22.2 → 22.3 | 116.62 → 116.62 | 1228 → 1231 |
+| Open, Paint | 50.58 → 50.59 | 11.2 → 11.0 | 116.62 → 116.62 | 1215 → 1214 |
+| Close, Sketch | 43.96 → 44.59 | 9.5 → 8.9 | 48.78 → 49.94 | 609 → 606 |
+| Close, Paint | 53.16 → 58.12 | 3.9 → 1.0 | 33.48 → 33.35 | 620 → 584 |
+
+In the same blocks, presents/s: brush editor open 60.02 → 60.02, Zen hide
+45.01 → 48.01 and show 44.36 → 42.02 with control blocks at 44.97 and 42.45,
+drawer open 57.99 → 59.99, panel drag 57.66 → 57.85 and default pinch
+53.99 → 57.99, with gaps over 25 ms down from 360 to 36.
+
+Raw runs: `/mnt/localssd/titlebar-glass/transition/perf/tcl/`.
+
 ## Drawer open and close
 
 Measured 2026-12-14 on TCL TAB 11 Gen 2: control `8229066e29` → candidate:

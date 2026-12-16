@@ -476,18 +476,7 @@ impl ResolvedClip {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuadBlend {
     Normal,
-    Dissolve,
     Punch,
-}
-
-impl QuadBlend {
-    fn is_replace(self) -> bool {
-        !matches!(self, Self::Normal)
-    }
-
-    fn texture_id(self) -> u64 {
-        u64::from(matches!(self, Self::Punch))
-    }
 }
 
 pub(crate) fn resolve_scene_clips(
@@ -568,7 +557,6 @@ pub struct UiRenderer {
     texture_generation: u64,
     window_clip_px: [f32; 3],
     clips_window: bool,
-    glass_fallback_weight: f32,
     total_allocs: u64,
 }
 
@@ -741,7 +729,6 @@ impl UiRenderer {
             texture_generation: 0,
             window_clip_px: [0.0; 3],
             clips_window: true,
-            glass_fallback_weight: 0.0,
             total_allocs: 0,
         }
     }
@@ -963,7 +950,7 @@ impl UiRenderer {
         let crop = Rect::new(crop_px.x as f32, crop_px.y as f32, crop_px.width as f32, crop_px.height as f32);
         let spans = self.path_masks.spans(path, crop, origin, factors);
         if spans.is_empty() { return; }
-        if blend.is_replace() { let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace); }
+        if blend == QuadBlend::Punch { let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace); }
         let start = self.quads.len() as u32;
         for &(bounds, cov) in spans.iter() {
             self.quads.push(QuadInstance {
@@ -971,8 +958,8 @@ impl UiRenderer {
                 clip_rect, clip_radii, ..Default::default()
             });
         }
-        let pipe = if blend.is_replace() { PipelineKind::QuadSdfReplace } else { PipelineKind::QuadSdf };
-        self.push_batch(pipe, blend.texture_id(), start, spans.len() as u32, crop_px);
+        let pipe = if blend == QuadBlend::Punch { PipelineKind::QuadSdfReplace } else { PipelineKind::QuadSdf };
+        self.push_batch(pipe, 0, start, spans.len() as u32, crop_px);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -982,12 +969,12 @@ impl UiRenderer {
         target_extent: [u32; 2], damage_cull: Option<PixelRect>, blend: QuadBlend,
     ) {
         let Some((clip_rect, clip_radii, px_rect)) = self.prepare_item_clip(cmd_idx, clip, px_bounds, outer_rect, target_extent, damage_cull) else { return };
-        let (lazy, pipe) = if blend.is_replace() { (LazyKind::ConcaveReplace, PipelineKind::ConcaveReplace) } else { (LazyKind::Concave, PipelineKind::Concave) };
+        let (lazy, pipe) = if blend == QuadBlend::Punch { (LazyKind::ConcaveReplace, PipelineKind::ConcaveReplace) } else { (LazyKind::Concave, PipelineKind::Concave) };
         let _ = self.pipelines.ensure_lazy(device, lazy);
         let start = self.concaves.push_one(ConcaveInstance {
             bounds: px_bounds.to_array(), radii: r_px, fill, border_color, clip_rect, clip_radii, params: [bw, f32::from(is_circle), 1.0, 0.0],
         });
-        self.push_batch(pipe, blend.texture_id(), start, 1, px_rect);
+        self.push_batch(pipe, 0, start, 1, px_rect);
     }
 
     fn prepare_item_clip(
@@ -1029,14 +1016,13 @@ impl UiRenderer {
         }
         let fill = match blend {
             QuadBlend::Normal => fill_rgba,
-            QuadBlend::Dissolve => scale_alpha(fill_rgba, self.glass_fallback_weight),
             QuadBlend::Punch => [0.0; 4],
         };
         if blend != QuadBlend::Punch && fill[3] <= 0.0 {
             return;
         }
         let (pieces, count) = subtract_occluders(inner, cmd_idx, &self.occluders);
-        let pipe = if blend.is_replace() || fill[3] >= 0.999 {
+        let pipe = if blend == QuadBlend::Punch || fill[3] >= 0.999 {
             PipelineKind::QuadSolidOpaque
         } else {
             PipelineKind::QuadSolid
@@ -1108,7 +1094,7 @@ impl UiRenderer {
             }
         }
 
-        let replace = blend.is_replace();
+        let replace = blend == QuadBlend::Punch;
         if !has_border
             && max_r <= 0.0
             && is_int_rect(px_bounds)
@@ -1178,7 +1164,6 @@ impl UiRenderer {
             iw >= 12.0 && ih >= 12.0 && iw * ih >= 512.0
         });
 
-        let tex_id = blend.texture_id();
         if let Some(inner) = hollow {
             let start = self.quads.len() as u32;
             self.quads.push(QuadInstance {
@@ -1198,7 +1183,7 @@ impl UiRenderer {
                 aabb_clip,
             });
             let pipe = if replace { PipelineKind::QuadHollowReplace } else { PipelineKind::QuadHollow };
-            self.push_batch(pipe, tex_id, start, 1, px_rect);
+            self.push_batch(pipe, 0, start, 1, px_rect);
             self.emit_quad_solid_pieces(cmd_idx, inner, fill_rgba, target_extent, damage_cull, blend, overlap);
         } else {
             let start = self.quads.len() as u32;
@@ -1219,7 +1204,7 @@ impl UiRenderer {
                 aabb_clip,
             });
             let pipe = if replace { PipelineKind::QuadSdfReplace } else { PipelineKind::QuadSdf };
-            self.push_batch(pipe, tex_id, start, 1, px_rect);
+            self.push_batch(pipe, 0, start, 1, px_rect);
         }
     }
 
@@ -1982,7 +1967,6 @@ impl UiRenderer {
         self.resolved_clips.clear();
         self.merged_batch_count = 0;
         self.batches.clear();
-        self.glass_fallback_weight = tx.display_list.glass_fallback_weight;
 
         let scale = tx.display_list.scale.max(0.1);
         resolve_scene_clips(tx, scale, &mut self.resolved_clips);
@@ -2301,13 +2285,8 @@ impl UiRenderer {
 
                 DrawCmd::GlassPath { rect, origin, path, tint, contrast, transform, clip, effect, .. } => {
                     let opacity = tx.effects.effective_opacity(*effect);
-                    let delegated = contrast.is_some();
-                    let weight = tx.display_list.glass_fallback_weight;
-                    let replace = delegated && weight > 0.0 && weight < 1.0 && tint[3] >= 0.999;
-                    let punch_overlap = (main_pass && !replace && (!delegated || weight < 1.0))
-                        .then(|| self.punch_overlap(cmd_idx)).flatten();
-                    let punch_strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
-                    let tint = if replace { *tint } else if delegated { scale_alpha(*tint, weight) } else { *tint };
+                    let punch_overlap = main_pass.then(|| self.punch_overlap(cmd_idx)).flatten();
+                    let (punch_strength, tint) = if contrast.is_some() { (opacity * tint[3], [0.0; 4]) } else { (opacity, *tint) };
                     if opacity <= 0.0 || (tint[3] <= 0.0 && (punch_overlap.is_none() || punch_strength <= 0.0)) { continue; }
                     let world = device_rect(&tx.transforms, *transform, *rect, scale).scale(scale);
                     let Some((clip_rect, clip_radii, visible)) = self.prepare_item_clip(
@@ -2319,8 +2298,7 @@ impl UiRenderer {
                         self.emit_path_quad_spans(device, path, punch_vis, [origin.x, origin.y], factors, [0.0; 3], punch_strength, clip_rect, clip_radii, QuadBlend::Punch);
                         if tint[3] <= 0.0 { continue; }
                     }
-                    let (alpha, blend) = if replace { (opacity, QuadBlend::Dissolve) } else { (tint[3] * opacity, QuadBlend::Normal) };
-                    self.emit_path_quad_spans(device, path, visible, [origin.x, origin.y], factors, [tint[0], tint[1], tint[2]], alpha, clip_rect, clip_radii, blend);
+                    self.emit_path_quad_spans(device, path, visible, [origin.x, origin.y], factors, [tint[0], tint[1], tint[2]], tint[3] * opacity, clip_rect, clip_radii, QuadBlend::Normal);
                 }
                 DrawCmd::GlassPanel { rect, radii, shape, tint, border_color, border_width, contrast, transform, clip, effect, .. } => {
                     let opacity = tx.effects.effective_opacity(*effect);
@@ -2332,12 +2310,8 @@ impl UiRenderer {
                     let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
                     let is_circle = *shape == ShapeKind::Circle;
                     let has_neg = radii.has_negative();
-                    let delegated = contrast.is_some();
-                    let weight = tx.display_list.glass_fallback_weight;
-                    let replace = delegated && weight > 0.0 && weight < 1.0 && tint[3] >= 0.999 && (bw_px <= 0.0 || border_color[3] <= 0.0);
-                    let punch_overlap = (main_pass && !replace && (!delegated || weight < 1.0))
-                        .then(|| self.punch_overlap(cmd_idx)).flatten();
-                    let punch_strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
+                    let punch_overlap = main_pass.then(|| self.punch_overlap(cmd_idx)).flatten();
+                    let (punch_strength, tint) = if contrast.is_some() { (opacity * tint[3], [0.0; 4]) } else { (opacity, *tint) };
                     if let Some(overlap) = punch_overlap.filter(|_| punch_strength > 0.0 && !px_bounds.is_empty()) {
                         let ov = overlap.expand(1.5);
                         if has_neg {
@@ -2350,23 +2324,19 @@ impl UiRenderer {
                                 [0.0; 4], resolved_clip, target_extent, damage_cull, QuadBlend::Punch, Some(ov_box));
                         }
                     }
-                    let delegated_tint = if replace { *tint } else { scale_alpha(*tint, weight) };
-                    let tint = if delegated { &delegated_tint } else { tint };
-                    let fill_rgba = if replace { [tint[0], tint[1], tint[2], opacity] } else { scale_alpha(*tint, opacity) };
+                    let fill_rgba = scale_alpha(tint, opacity);
                     let border_rgba = scale_alpha(*border_color, opacity);
                     let has_fill = fill_rgba[3] > 0.0;
                     let has_border = bw_px > 0.0 && border_rgba[3] > 0.0;
-                    if !replace && !has_fill && !has_border { continue; }
-                    let blend = if replace { QuadBlend::Dissolve } else { QuadBlend::Normal };
+                    if !has_fill && !has_border { continue; }
                     if has_neg {
                         if !px_bounds.is_empty() {
                             self.emit_signed_concave(device, cmd_idx, *clip, px_bounds, px_bounds.expand(1.5),
-                                r_px, bw_px.max(0.0), is_circle, fill_rgba, border_rgba, target_extent, damage_cull, blend);
+                                r_px, bw_px.max(0.0), is_circle, fill_rgba, border_rgba, target_extent, damage_cull, QuadBlend::Normal);
                         }
                     } else {
-                        if replace { let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace); }
                         self.emit_quad_cmd(cmd_idx, px_bounds, r_px, bw_px, *shape, fill_rgba, border_rgba,
-                            resolved_clip, target_extent, damage_cull, blend, None);
+                            resolved_clip, target_extent, damage_cull, QuadBlend::Normal, None);
                     }
                 }
 
@@ -2533,7 +2503,7 @@ impl UiRenderer {
                             clip_radii,
                             params: [full_circle, f32::from(*round_caps), 0.0, 1.0],
                         });
-                        self.push_batch(PipelineKind::StrokeReplace, QuadBlend::Punch.texture_id(), start, 1, px_rect);
+                        self.push_batch(PipelineKind::StrokeReplace, 0, start, 1, px_rect);
                         if color_rgba[3] <= 0.0 { continue; }
                     }
                     let _ = self.pipelines.ensure_lazy(device, LazyKind::Stroke);
@@ -3101,7 +3071,6 @@ impl UiRenderer {
             let mut active_pipeline: Option<u8> = None;
             let mut active_globals: u64 = u64::MAX;
             let mut active_texture: Option<(u8, u64)> = None;
-            let mut active_blend_const: Option<u64> = None;
 
             for batch in &self.batches {
                 if !is_full && batch.bounds.intersect(*rect).is_empty() {
@@ -3116,7 +3085,6 @@ impl UiRenderer {
                         active_pipeline = None;
                         active_texture = None;
                         active_globals = u64::MAX;
-                        active_blend_const = None;
                         draw_calls += 1;
                     }
                     continue;
@@ -3159,17 +3127,11 @@ impl UiRenderer {
                     };
                     active_pipeline = Some(pipe_id);
                     active_texture = None;
-                    active_blend_const = None;
                     pass.set_pipeline(pipeline);
                     pass.set_bind_group(1, inst_bg, &[]);
                     if let Some(bg2) = extra_bg {
                         pass.set_bind_group(2, bg2, &[]);
                     }
-                }
-                if matches!(pipe_id, 15..=17) && active_blend_const != Some(batch.texture_id) {
-                    let w = if batch.texture_id == 1 { 0.0 } else { f64::from(self.glass_fallback_weight) };
-                    pass.set_blend_constant(wgpu::Color { r: w, g: w, b: w, a: w });
-                    active_blend_const = Some(batch.texture_id);
                 }
                 if active_globals != 0 {
                     pass.set_bind_group(0, &self.globals_bind_group, &[]);
@@ -3623,7 +3585,6 @@ struct LayerSnapshotHeader {
     scale: u32,
     working_space: crate::ChromeWorkingSpace,
     texture_generation: u64,
-    fallback_weight: u32,
     corner_radius: u32,
     clips_window: bool,
 }
@@ -3690,7 +3651,6 @@ impl LayerSnapshot {
             scale: f32_key(tx.display_list.scale.max(0.1)),
             working_space: renderer.working_space,
             texture_generation: renderer.texture_generation,
-            fallback_weight: f32_key(tx.display_list.glass_fallback_weight),
             corner_radius: f32_key(tx.display_list.corner_radius.max(0.0)),
             clips_window: renderer.clips_window,
         }
@@ -3746,9 +3706,9 @@ pub struct CompositorDriver {
     pub renderer: UiRenderer,
     pub damage: DamageTracker,
     pub composition: crate::SurfaceComposition,
+    still: Option<(std::sync::Arc<ctk_scene::GlassStill>, u64, wgpu::Texture)>,
     timestamps: TimestampRing,
     prev_punches: Vec<(PixelRect, u32)>,
-    prev_punch_weight: u32,
     prev_elevated_count: usize,
     last_layer_extent: [u32; 2],
     prev_layer_snapshots: Vec<Option<LayerSnapshot>>,
@@ -3765,9 +3725,9 @@ impl CompositorDriver {
             composition: crate::SurfaceComposition::new(renderer.pipelines.format),
             renderer,
             damage: DamageTracker::new(),
+            still: None,
             timestamps,
             prev_punches: Vec::new(),
-            prev_punch_weight: 0,
             prev_elevated_count: 0,
             last_layer_extent: [0; 2],
             prev_layer_snapshots: Vec::new(),
@@ -3783,8 +3743,8 @@ impl CompositorDriver {
         self.renderer = renderer;
         self.damage.clear();
         self.composition.reopen();
+        self.still = None;
         self.prev_punches.clear();
-        self.prev_punch_weight = 0;
         self.clear_layer_state();
     }
 
@@ -3811,12 +3771,45 @@ impl CompositorDriver {
         target_extent: [u32; 2],
     ) {
         self.composition.select(&mut self.renderer, device);
-        self.renderer.classify_frame_glass(scene, target_extent);
-        self.renderer.prepare_scene(device, queue, scene, target_extent, None);
         let view = self.composition.outgoing_target(device, self.renderer.pipeline_host(), target_extent);
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui outgoing frame encoder") });
-        let full = [PixelRect::full(target_extent)];
-        self.renderer.encode_pass(&mut encoder, PassTarget { view: &view, redraw_rects: &full, is_full: true }, None);
+        self.draw_aside(device, queue, scene, target_extent, &view);
+    }
+
+    pub fn glass_still(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, still: Option<&std::sync::Arc<ctk_scene::GlassStill>>, extent: [u32; 2]) -> Option<(wgpu::Texture, [f32; 4])> {
+        let Some(still) = still else {
+            self.still = None;
+            return None;
+        };
+        self.composition.select(&mut self.renderer, device);
+        let textures = self.renderer.texture_generation;
+        let drawn = self.still.take().filter(|(drawn, _, texture)| std::sync::Arc::ptr_eq(drawn, still) && [texture.width(), texture.height()] == extent);
+        let texture = match drawn {
+            Some((_, at, texture)) if at == textures => texture,
+            _ => {
+                let texture = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("ui glass still"),
+                    size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: self.renderer.pipeline_format(),
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                });
+                self.draw_aside(device, queue, &still.scene, extent, &texture.create_view(&Default::default()));
+                texture
+            }
+        };
+        self.still = Some((std::sync::Arc::clone(still), textures, texture.clone()));
+        Some((texture, still.paper.scale(still.scene.display_list.scale).to_array()))
+    }
+
+    fn draw_aside(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, scene: &SceneTransaction, extent: [u32; 2], view: &wgpu::TextureView) {
+        self.renderer.classify_frame_glass(scene, extent);
+        self.renderer.prepare_scene(device, queue, scene, extent, None);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui still encoder") });
+        let full = [PixelRect::full(extent)];
+        self.renderer.encode_pass(&mut encoder, PassTarget { view, redraw_rects: &full, is_full: true }, None);
         queue.submit(Some(encoder.finish()));
     }
 
@@ -3884,14 +3877,11 @@ impl CompositorDriver {
                     (!px.is_empty()).then_some((px, f32_key(p.strength)))
                 })
                 .collect();
-            let weight_key = f32_key(active_scene.display_list.glass_fallback_weight);
             if !explicit_full {
-                let weight_changed = weight_key != self.prev_punch_weight;
-                present_damage.extend(self.prev_punches.iter().filter(|e| weight_changed || !next_punches.contains(e)).map(|&(r, _)| r));
-                present_damage.extend(next_punches.iter().filter(|e| weight_changed || !self.prev_punches.contains(e)).map(|&(r, _)| r));
+                present_damage.extend(self.prev_punches.iter().filter(|e| !next_punches.contains(e)).map(|&(r, _)| r));
+                present_damage.extend(next_punches.iter().filter(|e| !self.prev_punches.contains(e)).map(|&(r, _)| r));
             }
             self.prev_punches = next_punches;
-            self.prev_punch_weight = weight_key;
         }
 
         if let Some(active_scene) = scene.filter(|_| !elevated_views.is_empty()) {

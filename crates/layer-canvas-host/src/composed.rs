@@ -9,6 +9,7 @@ pub struct ComposedChromeState {
     pub backdrops: Vec<layer_render_wgpu::BackdropRegion>,
     pub elevated_backdrops: Vec<Vec<layer_render_wgpu::BackdropRegion>>,
     pub style: layer_render_wgpu::BackdropBlurStyle,
+    pub still: Option<(wgpu::Texture, [f32; 4])>,
 }
 
 #[derive(Clone)]

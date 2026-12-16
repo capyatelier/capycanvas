@@ -907,6 +907,7 @@ pub struct Frame {
     pub scene_seq: u64,
     pub configure_generation: u64,
     pub chrome_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
+    pub glass_still: Option<Arc<ctk_scene::GlassStill>>,
     pub hides_content: bool,
     pub scene: SceneTransaction,
     pub direct_scroll_targets: Vec<DirectScrollTarget>,

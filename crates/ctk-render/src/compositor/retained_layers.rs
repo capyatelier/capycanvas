@@ -42,13 +42,8 @@ pub(super) fn blit_covers(blits: &[LayerBlit], cmd_idx: usize) -> bool {
     blits.iter().any(|blit| (blit.start..blit.end).contains(&cmd_idx))
 }
 
-fn is_contrast_glass(cmd: &DrawCmd) -> bool {
-    matches!(cmd, DrawCmd::GlassPanel { contrast: Some(_), .. } | DrawCmd::GlassPath { contrast: Some(_), .. })
-}
-
-fn samples_backdrop(tx: &SceneTransaction, cmd_idx: usize, cmd: &DrawCmd, punches: &[crate::GlassPunch]) -> bool {
+fn punches_at(cmd_idx: usize, punches: &[crate::GlassPunch]) -> bool {
     punches.binary_search_by_key(&cmd_idx, |p| p.cmd_idx).is_ok()
-        || (tx.display_list.glass_fallback_weight > 0.0 && tx.display_list.glass_fallback_weight < 1.0 && is_contrast_glass(cmd))
 }
 
 fn layer_signature(tx: &SceneTransaction, layer: &RetainedLayer, textures: u64, punches: &[crate::GlassPunch]) -> Option<u64> {
@@ -61,11 +56,8 @@ fn layer_signature(tx: &SceneTransaction, layer: &RetainedLayer, textures: u64, 
     textures.hash(&mut hasher);
     let mut previous = None;
     for (offset, cmd) in tx.display_list.commands.get(layer.commands())?.iter().enumerate() {
-        if samples_backdrop(tx, layer.start + offset, cmd, punches) {
+        if punches_at(layer.start + offset, punches) {
             return None;
-        }
-        if is_contrast_glass(cmd) {
-            f32_key(tx.display_list.glass_fallback_weight).hash(&mut hasher);
         }
         let properties = (cmd.transform(), cmd.clip(), cmd.effect());
         if previous.replace(properties) == Some(properties) {

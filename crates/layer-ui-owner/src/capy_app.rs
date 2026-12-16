@@ -152,6 +152,7 @@ pub enum CapyUiEvent {
     TransitionHeroWhole(Option<u64>),
     TransitionHeroPending(bool),
     CanvasReady,
+    GlassReady(bool),
     SnapScreenSwitch,
     QueryTarget(TargetQuery, mpsc::Sender<Option<Rect>>),
     Sync(mpsc::Sender<()>),
@@ -201,6 +202,7 @@ impl CapyChrome {
             blur_offset: style.blur.offset,
             regions: Vec::new(),
             elevated: Vec::new(),
+            still: None,
         });
         self.latest.store(Arc::new(ChromeRequest {
             revision,
@@ -517,6 +519,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
                         levels: b.blur_levels,
                         offset: b.blur_offset,
                     },
+                    still: b.still.clone(),
                 });
                 *guard = Some(CachedComposedChrome {
                     backdrop: Arc::clone(b),
@@ -1418,6 +1421,10 @@ impl CtkApp for CapyCtkApp {
                         rebuild: self.host.note_canvas_ready(now_ns),
                         ..Default::default()
                     },
+                    CapyUiEvent::GlassReady(ready) => AppDirty {
+                        rebuild: self.host.note_glass_ready(ready, now_ns),
+                        ..Default::default()
+                    },
                     CapyUiEvent::SnapScreenSwitch => AppDirty {
                         rebuild: self.host.snap_screen_switch_for_input(),
                         ..Default::default()
@@ -1605,6 +1612,7 @@ impl CtkApp for CapyCtkApp {
             effects: built.effects,
             direct_scroll_targets: self.host.direct_scroll_targets(),
             animating: built.animating,
+            glass_still: built.glass_still,
             hides_content: built.hides_live_canvas,
             ime_active: self.host.text_input_active(),
             a11y_changed: built.a11y_changed,

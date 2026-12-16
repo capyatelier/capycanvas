@@ -345,13 +345,26 @@ struct ChromeLayerOverlay {
 
 impl ChromeLayerOverlay {
     fn ensure_blur_group(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout) -> &wgpu::BindGroup {
-        let tex = &self.texture;
-        self.blur_group.get_or_insert_with(|| {
-            crate::bindings::group(device, "backdrop chrome", layout, [
-                wgpu::BindingResource::TextureView(&tex.create_view(&Default::default())),
-            ])
-        })
+        self.blur_group.get_or_insert_with(|| chrome_group(device, layout, &self.texture))
     }
+}
+
+fn chrome_group(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, texture: &wgpu::Texture) -> wgpu::BindGroup {
+    crate::bindings::group(device, "backdrop chrome", layout, [wgpu::BindingResource::TextureView(&texture.create_view(&Default::default()))])
+}
+
+struct BackdropStill {
+    texture: wgpu::Texture,
+    group: wgpu::BindGroup,
+    paper: [f32; 4],
+    blurred: bool,
+}
+
+struct GlassChanges<'a> {
+    content: Option<&'a [crate::pixel_rect::PixelRect]>,
+    moved: bool,
+    base: &'a [crate::pixel_rect::PixelRect],
+    elevated: &'a [Vec<crate::pixel_rect::PixelRect>],
 }
 
 pub struct ViewportPresenter {
@@ -422,6 +435,7 @@ pub struct ViewportPresenter {
     overlays_changed: bool,
     backdrop: Option<crate::backdrop_blur::BackdropBlur>,
     elevated_backdrops: Vec<ElevatedBackdropSlot>,
+    still: Option<BackdropStill>,
     panels: Option<crate::panel_surface::PanelSurfaces>,
     panel_surfaces_changed: bool,
     source_camera: Option<[f32; 164]>,
@@ -1231,6 +1245,7 @@ impl ViewportPresenter {
             overlays_changed: false,
             backdrop: None,
             elevated_backdrops: Vec::new(),
+            still: None,
             panels: None,
             panel_surfaces_changed: false,
             source_camera: None,
@@ -1382,6 +1397,25 @@ impl ViewportPresenter {
         if !layers.is_empty() {
             self.pipelines_ready(renderer);
         }
+    }
+
+    pub fn set_still(&mut self, renderer: &WgpuRasterizer, still: Option<(&wgpu::Texture, [f32; 4])>) {
+        if self.still.as_ref().map(|still| (&still.texture, still.paper)) == still {
+            return;
+        }
+        self.presented_variant = None;
+        let (device, format, color) = (&renderer.device, self.format, self.color);
+        let recipes = self.recipes.backdrop.get_or_init(|| crate::backdrop_blur::Recipes::new(device, format, color));
+        self.still = still.map(|(texture, paper)| BackdropStill {
+            texture: texture.clone(),
+            group: chrome_group(device, &recipes.chrome_layout, texture),
+            paper,
+            blurred: false,
+        });
+    }
+
+    pub fn glass_ready(&self) -> bool {
+        self.backdrop.as_ref().is_some_and(|backdrop| backdrop.pipelines().chain(backdrop.quarter_pipelines()).all(crate::Deferred::ready))
     }
 
     pub fn glass_fallbacks_ready(&mut self, renderer: &WgpuRasterizer) -> bool {
@@ -2029,11 +2063,101 @@ impl ViewportPresenter {
         }
     }
     #[allow(clippy::too_many_arguments)]
+    fn encode_glass(&mut self, renderer: &WgpuRasterizer, encoder: &mut wgpu::CommandEncoder, view: ViewState, artwork: Option<&wgpu::RenderPipeline>,
+        changes: GlassChanges<'_>, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, repaint: &mut Vec<crate::pixel_rect::PixelRect>) -> Result<bool, GpuRasterError> {
+        let Self { backdrop, elevated_backdrops, overlay, elevated_overlays, still, uploads, recipes, held_draw, bind_group, quarter_turns, document_extent, .. } = self;
+        let (camera, extent, moved, content) = match still {
+            Some(still) => {
+                let [x, y, width, height] = still.paper;
+                (layer_core::Affine([width, 0., 0., height, x, y]), [1, 1], false, std::mem::replace(&mut still.blurred, true).then_some(&[][..]))
+            }
+            None => (layer_core::Affine(view.document_to_surface), *document_extent, changes.moved, changes.content),
+        };
+        let size = [view.width_px, view.height_px];
+        let timestamps = |began: bool| timestamps.filter(|_| !began).map(|t| wgpu::RenderPassTimestampWrites { end_of_pass_write_index: None, ..t.clone() });
+        let picture = |blur: &crate::backdrop_blur::BackdropBlur, pass: &mut wgpu::RenderPass| {
+            if let Some(still) = &still {
+                blur.draw_chrome_quarter(pass, &still.group);
+            } else if let (Some(artwork), Some(group)) = (artwork, &bind_group) {
+                pass.set_pipeline(artwork);
+                pass.set_bind_group(0, group, &[SOURCE_CAMERA]);
+                pass.draw(0..3, 0..1);
+                if let Some(draw) = &held_draw { draw.draw(&recipes.transition, pass, 1); }
+            }
+        };
+        let mut began = false;
+        if let Some(backdrop) = backdrop.as_mut() {
+            began = backdrop.encode(renderer, encoder, uploads, size, *quarter_turns, camera, extent, moved, content,
+                |blur, pass, _| picture(blur, pass), timestamps(false), repaint)?;
+            crate::performance_trace::counter(c"Capy viewport glass pixels", repaint.iter().map(|r| r.area()).sum());
+            if let Some(overlay) = &overlay {
+                backdrop.bind_chrome(renderer.device(), &overlay.texture);
+            }
+        }
+        let active = elevated_backdrops.iter().rposition(|s| !s.blur.regions().is_empty()).map_or(0, |i| i + 1);
+        if active > 0 && let Some(recipes) = recipes.backdrop.get() {
+            for lower in overlay.iter_mut().chain(elevated_overlays.iter_mut().take(active - 1)) {
+                lower.ensure_blur_group(renderer.device(), &recipes.chrome_layout);
+            }
+        }
+        let mut stacked = content.map(|content| [content, repaint, changes.base].concat());
+        for k in 0..active {
+            let (earlier, rest) = elevated_backdrops.split_at_mut(k);
+            let slot = &mut rest[0];
+            slot.idle_frames = 0;
+            let mut glass = Vec::new();
+            began |= slot.blur.encode(renderer, encoder, uploads, size, *quarter_turns, camera, extent, false, stacked.as_deref(),
+                |blur, pass, area| {
+                    picture(blur, pass);
+                    let glass = std::iter::once(backdrop.as_ref()).chain(earlier.iter().map(|slot| Some(&slot.blur)));
+                    let chrome = std::iter::once(overlay.as_ref()).chain(elevated_overlays.iter().map(Some)).chain(std::iter::repeat(None));
+                    for (glass, chrome) in glass.zip(chrome) {
+                        if let Some(glass) = glass { glass.draw_regions_quarter(pass, area); }
+                        if let Some(group) = chrome.and_then(|chrome| chrome.blur_group.as_ref()) { blur.draw_chrome_quarter(pass, group); }
+                    }
+                }, timestamps(began), &mut glass)?;
+            if let Some(stacked) = &mut stacked {
+                stacked.extend_from_slice(&glass);
+                stacked.extend(changes.elevated.get(k).into_iter().flatten());
+            }
+            repaint.extend(glass);
+        }
+        for slot in elevated_backdrops.iter_mut().skip(active) {
+            repaint.extend(slot.blur.invalidate());
+            slot.idle_frames = slot.idle_frames.saturating_add(1);
+        }
+        while elevated_backdrops.last().is_some_and(|s| s.blur.regions().is_empty() && s.idle_frames >= ELEVATED_IDLE_FRAMES) {
+            elevated_backdrops.pop();
+        }
+        Ok(began)
+    }
+
+    fn draw_elevated(&self, pass: &mut wgpu::RenderPass, repaint: crate::pixel_rect::PixelRect) {
+        for k in 0..self.elevated_backdrops.len().max(self.elevated_overlays.len()) {
+            if let Some(slot) = self.elevated_backdrops.get(k) && !slot.blur.regions().is_empty() {
+                slot.blur.draw_regions(pass, repaint, slot.blur.interiors_in(repaint));
+            }
+            if let Some(layer) = self.elevated_overlays.get(k) {
+                pass.set_pipeline(&layer.pipeline);
+                pass.set_bind_group(0, &layer.group, &[]);
+                for area in layer.coverage.iter().map(|c| c.intersect(repaint)).filter(|a| !a.is_empty()) {
+                    pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
+                    pass.draw(0..3, 0..1);
+                }
+            }
+        }
+    }
+
     pub fn encode_ui(&mut self, renderer:&WgpuRasterizer, encoder:&mut wgpu::CommandEncoder, target:&wgpu::TextureView, view:ViewState,
-        canvas:bool, overlay:Option<(&wgpu::RenderPipeline,&wgpu::BindGroup)>,
-        elevated:&[(&wgpu::RenderPipeline,&wgpu::BindGroup,&[[u32;4]])],
-        glass_fallbacks:&[(BackdropRegion,[f32;4])])->Result<(),GpuRasterError> {
+        canvas:bool, glass_fallbacks:&[(BackdropRegion,[f32;4])])->Result<(),GpuRasterError> {
+        self.presented_variant = None;
         let held=if canvas {self.prepare_held(renderer,encoder,view)?} else {None};
+        let (base, elevated) = (std::mem::take(&mut self.overlay_damage), std::mem::take(&mut self.elevated_damage));
+        self.retired_elevated_damage.clear();
+        if self.still.is_some() {
+            self.encode_glass(renderer, encoder, view, None, GlassChanges { content: None, moved: false, base: &base, elevated: &elevated }, None, &mut Vec::new())?;
+        }
+        self.uploads.finish_raw(encoder);
         let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {label:Some("UI over the held canvas"),color_attachments:&[Some(wgpu::RenderPassColorAttachment {
             view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations {load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],
             depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
@@ -2048,26 +2172,19 @@ impl ViewportPresenter {
             }
         }
         if let Some(backdrop)=&self.backdrop {
-            backdrop.draw_fallbacks(renderer.device(),&mut pass,glass_fallbacks,self.quarter_turns,[size.width,size.height]);
-        }
-        if let Some((pipeline,group))=overlay {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0,group,&[]);
-            pass.draw(0..3,0..1);
-        }
-        for &(pipeline, group, coverage) in elevated {
-            let areas: Vec<_> = coverage.iter()
-                .map(|&[x, y, w, h]| crate::pixel_rect::PixelRect::new(x, y, x + w, y + h).intersect(bounds))
-                .filter(|area| !area.is_empty())
-                .collect();
-            if areas.is_empty() { continue; }
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            for area in areas {
-                pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
-                pass.draw(0..3, 0..1);
+            if self.still.is_some() {
+                backdrop.draw_regions(&mut pass, bounds, backdrop.interiors_in(bounds));
+            } else {
+                backdrop.draw_fallbacks(renderer.device(),&mut pass,glass_fallbacks,self.quarter_turns,[size.width,size.height]);
             }
         }
+        if let Some(overlay)=&self.overlay {
+            pass.set_pipeline(&overlay.pipeline);
+            pass.set_bind_group(0,&overlay.group,&[]);
+            pass.set_scissor_rect(0,0,size.width,size.height);
+            pass.draw(0..3,0..1);
+        }
+        self.draw_elevated(&mut pass, bounds);
         if self.corner_radius>0. {
             pass.set_scissor_rect(0, 0, size.width, size.height);
             let (format,radius)=(self.format,self.corner_radius);
@@ -2566,14 +2683,17 @@ impl ViewportPresenter {
             TargetRetention::Copied => image.as_ref().is_some_and(|(_, current)| *current),
             TargetRetention::Discarded => false,
         };
-        let timestamp_writes = if regions.is_empty() && retained_regions {
+        let timing = if regions.is_empty() && retained_regions {
             None
         } else {
             self.timing.as_mut().and_then(|timer| {
                 timer.poll(renderer.device(), renderer.queue());
                 timer.begin_render_pass(timer.stats().requested)
-            })
+            }).map(|t| (t.query_set.clone(), t.beginning_of_pass_write_index, t.end_of_pass_write_index))
         };
+        let timestamp_writes = timing.as_ref().map(|(query_set, beginning_of_pass_write_index, end_of_pass_write_index)| wgpu::RenderPassTimestampWrites {
+            query_set, beginning_of_pass_write_index: *beginning_of_pass_write_index, end_of_pass_write_index: *end_of_pass_write_index,
+        });
         let mut began = false;
         let pipeline = &pipeline;
         let capture_before=renderer.fill_reveal.filter(|reveal|!overview_only && reveal.radius<0. && self.fill_before.as_ref().is_none_or(|(id,_)|*id!=reveal.transaction));
@@ -2589,112 +2709,14 @@ impl ViewportPresenter {
             pass.set_pipeline(pipeline);pass.set_bind_group(0,self.bind_group.as_ref().unwrap(),&[0]);pass.draw(0..3,0..1);drop(pass);
             self.fill_before=Some((reveal.transaction,target));
         }
-        let mut lower_glass_repaint = Vec::new();
-        if let Some(backdrop) = self.backdrop.as_mut().filter(|_| !overview_only) {
-            let group = self.bind_group.as_ref().unwrap();
-            began = backdrop.encode(
-                renderer,
-                encoder,
-                &mut self.uploads,
-                [view.width_px, view.height_px],
-                self.quarter_turns,
-                layer_core::Affine(view.document_to_surface),
-                self.document_extent,
-                moved,
-                content_damage.as_deref(),
-                |_, pass, _| {
-                    pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, group, &[SOURCE_CAMERA]);
-                    pass.draw(0..3, 0..1);
-                    if let Some(draw)=&self.held_draw {draw.draw(&self.recipes.transition,pass,1);}
-                },
-                timestamp_writes.as_ref().map(|t| wgpu::RenderPassTimestampWrites { end_of_pass_write_index: None, ..t.clone() }),
-                &mut lower_glass_repaint,
-            )?;
-            crate::performance_trace::counter(c"Capy viewport glass pixels", lower_glass_repaint.iter().map(|r| r.area()).sum());
+        if !overview_only {
+            let mut glass_repaint = Vec::new();
+            let changes = GlassChanges { content: content_damage.as_deref(), moved, base: &base_chrome_damage, elevated: &elevated_chrome_damage };
+            began = self.encode_glass(renderer, encoder, view, Some(pipeline), changes, timestamp_writes.as_ref(), &mut glass_repaint)?;
             if !full {
-                for area in &lower_glass_repaint {
-                    crate::present_damage::add_region(&mut regions, *area);
+                for area in glass_repaint {
+                    crate::present_damage::add_region(&mut regions, area);
                 }
-            }
-            if let Some(overlay) = &self.overlay {
-                backdrop.bind_chrome(renderer.device(), &overlay.texture);
-            }
-        }
-        if !overview_only && !self.elevated_backdrops.is_empty() {
-            let active_elevated = self.elevated_backdrops.iter().rposition(|s| !s.blur.regions().is_empty()).map_or(0, |i| i + 1);
-            if active_elevated > 0 && let Some(recipes) = self.recipes.backdrop.get() {
-                if let Some(base) = self.overlay.as_mut() {
-                    base.ensure_blur_group(renderer.device(), &recipes.chrome_layout);
-                }
-                for elev in self.elevated_overlays.iter_mut().take(active_elevated.saturating_sub(1)) {
-                    elev.ensure_blur_group(renderer.device(), &recipes.chrome_layout);
-                }
-            }
-            let base_chrome_group = self.overlay.as_ref().and_then(|o| o.blur_group.as_ref());
-            let group = self.bind_group.as_ref().unwrap();
-            let mut stacked_damage = content_damage.as_ref().map(|dmg| {
-                let mut acc = dmg.clone();
-                acc.extend_from_slice(&lower_glass_repaint);
-                acc.extend_from_slice(&base_chrome_damage);
-                acc
-            });
-            for k in 0..active_elevated {
-                let (earlier, rest) = self.elevated_backdrops.split_at_mut(k);
-                let slot = &mut rest[0];
-                slot.idle_frames = 0;
-                let mut elev_glass = Vec::new();
-                let ts = (!began).then(|| timestamp_writes.as_ref().map(|t| wgpu::RenderPassTimestampWrites { end_of_pass_write_index: None, ..t.clone() })).flatten();
-                began |= slot.blur.encode(
-                    renderer,
-                    encoder,
-                    &mut self.uploads,
-                    [view.width_px, view.height_px],
-                    self.quarter_turns,
-                    layer_core::Affine(view.document_to_surface),
-                    self.document_extent,
-                    false,
-                    stacked_damage.as_deref(),
-                    |blur, pass, area| {
-                        pass.set_pipeline(pipeline);
-                        pass.set_bind_group(0, group, &[SOURCE_CAMERA]);
-                        pass.draw(0..3, 0..1);
-                        if let Some(draw) = &self.held_draw { draw.draw(&self.recipes.transition, pass, 1); }
-                        if let Some(lower) = &self.backdrop { lower.draw_regions_quarter(pass, area); }
-                        if let Some(bg) = base_chrome_group { blur.draw_chrome_quarter(pass, bg); }
-                        for (j, prev) in earlier.iter().enumerate() {
-                            prev.blur.draw_regions_quarter(pass, area);
-                            if let Some(bg) = self.elevated_overlays.get(j).and_then(|o| o.blur_group.as_ref()) {
-                                blur.draw_chrome_quarter(pass, bg);
-                            }
-                        }
-                    },
-                    ts,
-                    &mut elev_glass,
-                )?;
-                if !full {
-                    for area in &elev_glass {
-                        crate::present_damage::add_region(&mut regions, *area);
-                    }
-                }
-                if let Some(acc) = &mut stacked_damage {
-                    acc.extend_from_slice(&elev_glass);
-                    if let Some(dmg) = elevated_chrome_damage.get(k) {
-                        acc.extend_from_slice(dmg);
-                    }
-                }
-            }
-            for slot in self.elevated_backdrops.iter_mut().skip(active_elevated) {
-                let drained = slot.blur.invalidate();
-                if !full {
-                    for area in drained {
-                        crate::present_damage::add_region(&mut regions, area);
-                    }
-                }
-                slot.idle_frames = slot.idle_frames.saturating_add(1);
-            }
-            while self.elevated_backdrops.last().is_some_and(|s| s.blur.regions().is_empty() && s.idle_frames >= ELEVATED_IDLE_FRAMES) {
-                self.elevated_backdrops.pop();
             }
         }
         if !overview_only && let Some(panels)=self.panels.as_mut() {
@@ -2715,8 +2737,7 @@ impl ViewportPresenter {
         let artwork = crate::present_damage::damage(crate::pixel_rect::PixelRect::full(self.document_extent), view, self.quarter_turns);
         crate::performance_trace::counter(c"Capy viewport regions", regions.len() as u64);
         let window = [extent[0].min(size.width), extent[1].min(size.height)];
-        let format = self.format;
-        let mut corner_mask = (self.corner_radius > 0.).then(|| self.corner_mask.get_or_insert_with(|| CornerMask::new(renderer.device(), format)));
+        let (format, radius) = (self.format, self.corner_radius);
         for (index, repaint) in regions.iter().enumerate() {
             // Each pass needs its own view: wgpu can defer encoding until
             // finish(), so mutating one view would reuse the last area.
@@ -2859,26 +2880,10 @@ impl ViewportPresenter {
                     backdrop.draw_chrome_interiors(&mut pass, std::mem::take(&mut fused_interiors));
                 }
             }
-            if !overview_only && (!self.elevated_backdrops.is_empty() || !self.elevated_overlays.is_empty()) {
-                let layers = self.elevated_backdrops.len().max(self.elevated_overlays.len());
-                for k in 0..layers {
-                    if let Some(slot) = self.elevated_backdrops.get(k) && !slot.blur.regions().is_empty() {
-                        slot.blur.draw_regions(&mut pass, *repaint, slot.blur.interiors_in(*repaint));
-                    }
-                    if let Some(elev) = self.elevated_overlays.get(k) {
-                        let areas: Vec<_> = elev.coverage.iter().map(|c| c.intersect(*repaint)).filter(|a| !a.is_empty()).collect();
-                        if !areas.is_empty() {
-                            pass.set_pipeline(&elev.pipeline);
-                            pass.set_bind_group(0, &elev.group, &[]);
-                            for area in areas {
-                                pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
-                                pass.draw(0..3, 0..1);
-                            }
-                        }
-                    }
-                }
+            if !overview_only {
+                self.draw_elevated(&mut pass, *repaint);
             }
-            if let Some(mask) = corner_mask.as_mut().filter(|mask| mask.touches(window, self.corner_radius, *repaint)) {
+            if radius > 0. && let mask = self.corner_mask.get_or_insert_with(|| CornerMask::new(renderer.device(), format)) && mask.touches(window, radius, *repaint) {
                 pass.set_scissor_rect(repaint.min_x(), repaint.min_y(), repaint.width(), repaint.height());
                 mask.draw(renderer.queue(), &mut pass, window, self.corner_radius);
             }
@@ -3189,7 +3194,7 @@ mod tests {
             check(frame, Some(ui));
         }
         let mut encoder = device.create_command_encoder(&Default::default());
-        presenter.encode_ui(&renderer, &mut encoder, &target, view, false, Some((&pipeline, &group)), &[], &[]).unwrap();
+        presenter.encode_ui(&renderer, &mut encoder, &target, view, false, &[]).unwrap();
         renderer.submit_commands([encoder.finish()]);
         check("UI alone", Some(ui));
     }
