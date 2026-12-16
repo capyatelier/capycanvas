@@ -1253,12 +1253,27 @@ mod tests {
         let damage = layer_core::Rect { min: layer_core::Point { x: 1., y: 1. }, max: layer_core::Point { x: 12., y: 12. } };
         let batches = [crate::test_support::dab_batch(document.drawing_target().unwrap(), style, damage)];
         let packet = layer_render::FramePacket { dab_batches: &batches, ..crate::test_support::packet(document.scene(), [128; 2]) };
-        assert!(!renderer.raster_dependencies_ready(packet, None));
-        while !renderer.raster_dependencies_ready(packet, None) {
-            renderer.poll_startup().unwrap();
-            assert!(std::time::Instant::now() < deadline, "the new paper and Pencil pipelines prepare");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        let prepare = |renderer: &mut WgpuRasterizer, packet: layer_render::FramePacket<'_>, what: &str| {
+            assert!(!renderer.raster_dependencies_ready(packet, None), "a frame went ahead before {what} was prepared");
+            while !renderer.raster_dependencies_ready(packet, None) {
+                renderer.poll_startup().unwrap();
+                assert!(std::time::Instant::now() < deadline, "{what} must prepare before submission");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        prepare(&mut renderer, packet, "the new paper and Pencil pipelines");
+        renderer.validate_and_prepare_brush_resources(&batches).unwrap();
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        brush.grain = Some(layer_core::BrushGrain {
+            texture: Some(layer_core::AssetId::from(layer_core::paper::paper_asset_id("cold_press").as_str())),
+            placement: layer_core::GrainPlacement::Moving, mode: layer_core::GrainBlendMode::Multiply,
+            scale: 4.05, invert: true, offset_jitter: true, ..brush.grain.unwrap()
+        });
+        let style = brush_style(&document, &brush, StrokeTool::Brush);
+        assert!(style.is_stamp());
+        let batches = [DabBatch { kind: DabBatchKind::Preview, ..crate::test_support::dab_batch(document.drawing_target().unwrap(), style, damage) }];
+        prepare(&mut renderer, layer_render::FramePacket { dab_batches: &batches, ..crate::test_support::packet(document.scene(), [128; 2]) },
+            "a stamp preview's own grain paper");
         renderer.validate_and_prepare_brush_resources(&batches).unwrap();
         document.set_paper_texture(layer_core::paper::built_in_paper("bristol").unwrap().texture.clone());
         let target = document.drawing_target().unwrap();
@@ -1270,12 +1285,7 @@ mod tests {
         let batches = [DabBatch { kind: DabBatchKind::RasterOperation(0), dab_count: 0,
             ..crate::test_support::dab_batch(target, brush_style(&document, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), StrokeTool::Brush), damage) }];
         let packet = layer_render::FramePacket { dab_batches: &batches, ..crate::test_support::packet(document.scene(), [128; 2]) };
-        assert!(!renderer.raster_dependencies_ready(packet, None));
-        while !renderer.raster_dependencies_ready(packet, None) {
-            renderer.poll_startup().unwrap();
-            assert!(std::time::Instant::now() < deadline, "fill paper must prepare before submission");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        prepare(&mut renderer, packet, "fill paper");
     }
     #[test]
     fn a_style_change_the_brush_key_ignores_needs_no_new_preparation() {

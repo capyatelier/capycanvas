@@ -2363,17 +2363,13 @@ impl WgpuRasterizer {
                 }
                 if batch.dab_count==0 {continue;}
             }
+            texture = texture.or(self.missing_brush_texture(&batch.style));
             if is_stamp_batch(batch) {
-                if batch.kind != DabBatchKind::Preview {
-                    texture = texture.or(self.missing_brush_texture(&batch.style));
-                    if batch.style.selection.is_some() {
-                        self.require_brush(self.selection_clip.pipelines(), &mut compiling.compute);
-                    }
+                if batch.kind != DabBatchKind::Preview && batch.style.selection.is_some() {
+                    self.require_brush(self.selection_clip.pipelines(), &mut compiling.compute);
                 }
                 continue;
             }
-            let missing = self.missing_brush_texture(&batch.style);
-            texture = texture.or(missing);
             let dabs = packet.dabs.get(batch.first_dab as usize..(batch.first_dab + batch.dab_count) as usize).unwrap_or_default();
             let far = destination_material::far_entries(BrushPassPlan::for_style(&batch.style), packet.dab_batches, position, dabs,
                 packet.scene.target_extent(batch.target));
