@@ -1376,6 +1376,10 @@ impl ViewportPresenter {
         self.backdrop.as_ref()?.cached_unrotated().map(|(texture, transform)| (texture, transform, self.color))
     }
 
+    pub fn backdrop_paper_axes(&self) -> [[f32; 4]; 2] {
+        self.backdrop.as_ref().map_or([[0.0; 4]; 2], crate::backdrop_blur::BackdropBlur::paper_axes)
+    }
+
     pub fn damage_area_pixels(&self) -> u64 { self.presented_area }
     pub fn content_revision(&self, renderer: &WgpuRasterizer) -> Option<(u64,u64)> {
         if self.canvas_revision()!=Some(renderer.canvas_preview_revision()) {return None;}
@@ -2445,6 +2449,7 @@ impl ViewportPresenter {
                 [view.width_px, view.height_px],
                 self.quarter_turns,
                 layer_core::Affine(view.document_to_surface),
+                self.document_extent,
                 moved,
                 content_damage.as_deref(),
                 |pass| {

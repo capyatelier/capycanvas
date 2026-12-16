@@ -946,14 +946,14 @@ mod tests {
     #[test]
     fn a_contrast_strip_lays_the_selected_tab_and_its_feet_over_one_band() {
         use crate::style::TabBarStyle;
-        use ctk_scene::{ContrastSide, ContrastStep, DrawCmd, GlassContrast, StepDirection};
+        use ctk_scene::{ContrastSide, ContrastStep, DrawCmd, GlassContrast, StepDirection, StepMode};
 
         struct ContrastTabs(DefaultTheme);
         impl TabBarCatalog for ContrastTabs {
             type Class = DefaultTabBarClass;
             fn tab_bar_style(&self, class: DefaultTabBarClass, tone: SurfaceTone, state: Interaction) -> TabBarStyle {
                 let rule = |ink| GlassContrast { ink, side: ContrastSide::Lighter, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6, chroma_cut: 0.0, step: None };
-                let panel = GlassContrast { step: Some(ContrastStep { magnitude: 0.16, prefer: StepDirection::AwayFromInk, fixed: true }), ..rule(0.3) };
+                let panel = GlassContrast { step: Some(ContrastStep { magnitude: 0.16, prefer: StepDirection::AwayFromInk, mode: StepMode::Fixed }), ..rule(0.3) };
                 TabBarStyle {
                     strip_contrast: Some(ContrastFill { rule: rule(0.3), fallback: Color::rgba(0.8, 0.8, 0.8, 1.0) }),
                     tab_contrast: Some(ContrastFill { rule: rule(0.4), fallback: Color::rgba(0.7, 0.7, 0.7, 1.0) }),

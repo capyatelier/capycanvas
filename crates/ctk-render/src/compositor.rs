@@ -118,6 +118,7 @@ pub struct BackdropBinding<'a> {
     pub color_space: BackdropSampleSpace,
     blur_size: [u32; 2],
     reprojection: [f32; 6],
+    paper_axes: [[f32; 4]; 2],
     pub(crate) revision: u64,
     valid: Option<(&'a [PixelRect], [u32; 2])>,
 }
@@ -126,7 +127,12 @@ impl<'a> BackdropBinding<'a> {
     pub const IDENTITY_REPROJECTION: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
     pub fn new(view: &'a wgpu::TextureView, blur_size: [u32; 2], reprojection: [f32; 6], color_space: BackdropSampleSpace) -> Self {
-        Self { view, blur_size, reprojection, color_space, revision: 0, valid: None }
+        Self { view, blur_size, reprojection, paper_axes: [[0.0; 4]; 2], color_space, revision: 0, valid: None }
+    }
+
+    pub fn with_paper_axes(mut self, paper_axes: [[f32; 4]; 2]) -> Self {
+        self.paper_axes = paper_axes;
+        self
     }
 
     pub fn with_revision(mut self, revision: u64) -> Self {
@@ -1716,6 +1722,8 @@ impl UiRenderer {
                 reproj_linear: [1.0, 0.0, 0.0, 1.0],
                 reproj_offset: [0.0; 4],
                 window_clip: [0.0; 4],
+                paper_x: [0.0; 4],
+                paper_y: [0.0; 4],
             };
             queue.write_buffer(&self.bake_globals_buffer, 0, slice_as_bytes(&[bake_globals]));
             self.bake_shadow_pool.upload_slice(
@@ -1783,6 +1791,8 @@ impl UiRenderer {
                     reproj_linear: [1.0, 0.0, 0.0, 1.0],
                     reproj_offset: [0.0; 4],
                     window_clip: [0.0; 4],
+                    paper_x: [0.0; 4],
+                    paper_y: [0.0; 4],
                 };
                 queue.write_buffer(&self.bake_globals_buffer, 0, slice_as_bytes(&[bake_globals]));
                 let view = self.layer_cache.view(bake.handle.id).unwrap();
@@ -1972,7 +1982,7 @@ impl UiRenderer {
                 });
             self.resolved_clips.push(entry);
         }
-        let (blur_uv_scale, reproj_linear, reproj_offset) = match backdrop {
+        let (blur_uv_scale, reproj_linear, reproj_offset, [paper_x, paper_y]) = match backdrop {
             Some(b) => {
                 let [a, b_c, c, d, tx_x, ty_y] = b.reprojection;
                 (
@@ -1982,9 +1992,10 @@ impl UiRenderer {
                     ],
                     [a, b_c, c, d],
                     [tx_x, ty_y, 1.0, b.color_space as u8 as f32],
+                    b.paper_axes,
                 )
             }
-            None => ([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
+            None => ([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0], [[0.0; 4]; 2]),
         };
 
         let win_w = tx.display_list.viewport.width * scale;
@@ -2002,6 +2013,8 @@ impl UiRenderer {
             reproj_linear,
             reproj_offset,
             window_clip: [win_w, win_h, win_r, 0.0],
+            paper_x,
+            paper_y,
         };
         queue.write_buffer(&self.globals_buffer, 0, slice_as_bytes(&[globals]));
 

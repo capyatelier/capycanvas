@@ -83,11 +83,18 @@ pub enum StepDirection {
     AwayFromInk,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StepMode {
+    Probed,
+    Fixed,
+    SurroundOnly,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ContrastStep {
     pub magnitude: f32,
     pub prefer: StepDirection,
-    pub fixed: bool,
+    pub mode: StepMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -116,11 +123,16 @@ impl GlassContrast {
     }
 
     pub fn options(&self) -> [f32; 4] {
-        [self.chroma_falloff, if self.step.is_some_and(|step| step.fixed) { 2.0 } else { 1.0 }, self.chroma_cut, self.headroom]
+        let kind = match self.step.map(|step| step.mode) {
+            Some(StepMode::Fixed) => 2.0,
+            Some(StepMode::SurroundOnly) => 3.0,
+            _ => 1.0,
+        };
+        [self.chroma_falloff, kind, self.chroma_cut, self.headroom]
     }
 
     pub fn probes(&self) -> bool {
-        self.step.is_some_and(|step| !step.fixed)
+        self.step.is_some_and(|step| step.mode == StepMode::Probed)
     }
 }
 

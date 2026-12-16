@@ -48,6 +48,7 @@ fn region(bounds: [f32; 4], radii: [f32; 4]) -> BackdropRegion {
 }
 
 const PROBED: [f32; 4] = [0.6, 1., 0., 0.];
+const SURROUND_ONLY: [f32; 4] = [0.6, 3., 0., 0.];
 
 #[test]
 fn glass_blurs_only_inside_rounded_regions() {
@@ -221,7 +222,7 @@ fn region_list_changes_repaint_only_added_and_removed_glass() {
         let mut encoder = r.device().create_command_encoder(&Default::default());
         let mut repaint = Vec::new();
         let mut uploads = crate::Uploads::new(&r.device, 4096);
-        blur.encode(&r, &mut encoder, &mut uploads, [512, 256], 0, layer_core::Affine::IDENTITY, false, Some(&[]), |_| {}, None, &mut repaint).unwrap();
+        blur.encode(&r, &mut encoder, &mut uploads, [512, 256], 0, layer_core::Affine::IDENTITY, [0, 0], false, Some(&[]), |_| {}, None, &mut repaint).unwrap();
         uploads.finish_raw(&encoder);
         r.queue().submit([encoder.finish()]);
         repaint
@@ -253,7 +254,7 @@ fn zero_strength_regions_keep_blur_demand_without_composite_draws() {
     let mut encoder=r.device().create_command_encoder(&Default::default());
     let mut uploads=crate::Uploads::new(&r.device,4096);
     let mut repaint=Vec::new();
-    blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,false,None,|_|{},None,&mut repaint).unwrap();
+    blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,[0,0],false,None,|_|{},None,&mut repaint).unwrap();
     uploads.finish_raw(&encoder);
     r.queue().submit([encoder.finish()]);
     assert!(blur.cached().is_some() && blur.frames()[0]==1,"panel consumers retain a prepared backdrop");
@@ -271,7 +272,7 @@ fn opaque_contrast_pills_skip_the_artwork_under_their_straight_band() {
     blur.set_regions(&[pill,region([200.,8.,48.,48.],[24.;4]).with_contrast(LIGHT, PROBED),pill.with_strength(0.5)]);
     let mut encoder=r.device().create_command_encoder(&Default::default());
     let mut uploads=crate::Uploads::new(&r.device,4096);
-    blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,false,None,|_|{},None,&mut Vec::new()).unwrap();
+    blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,[0,0],false,None,|_|{},None,&mut Vec::new()).unwrap();
     uploads.finish_raw(&encoder);
     r.queue().submit([encoder.finish()]);
     assert_eq!(blur.solid(),[PixelRect::new(41,10,151,54)],"only the opaque pill's straight band hides the artwork; the circle and the fading pill do not");
@@ -491,14 +492,14 @@ fn a_rule_keeps_its_body_slot_until_it_falls_out_of_the_largest_three() {
     assert_eq!(assign_body_slots(&mut slots, &mut first, true), [true; 3]);
     let mut second = [glass(0., 400., 0.6), glass(500., 300., 0.61), glass(900., 200., 0.62), glass(1200., 250., 0.63)];
     assert_eq!(assign_body_slots(&mut slots, &mut second, true), [false, false, true], "only the slot that changes rule is rebuilt");
-    assert_eq!(second.map(|r| r.contrast_options[1]), [3., 4., 1., 5.], "the evicted rule goes per pixel and the newcomer takes its slot");
+    assert_eq!(second.map(|r| r.contrast_options[1]), [4., 5., 1., 6.], "the evicted rule goes per pixel and the newcomer takes its slot");
     let mut repaint = Vec::new();
     repaint_changed_regions(&first.map(|r| (r, rect(&r))), &second.map(|r| (r, rect(&r))), &mut repaint);
     assert!(repaint.contains(&rect(&second[2])) && repaint.contains(&rect(&second[3])), "the glass whose body moved repaints: {repaint:?}");
     assert!(!repaint.contains(&rect(&second[0])) && !repaint.contains(&rect(&second[1])), "glass that kept its slot does not repaint: {repaint:?}");
     let mut third = [glass(0., 260., 0.6), glass(500., 300., 0.61), glass(900., 200., 0.62), glass(1200., 400., 0.63)];
     assert_eq!(assign_body_slots(&mut slots, &mut third, true), [false; 3], "a new order among the same three rebuilds nothing");
-    assert_eq!(third.map(|r| r.contrast_options[1]), [3., 4., 1., 5.]);
+    assert_eq!(third.map(|r| r.contrast_options[1]), [4., 5., 1., 6.]);
 }
 
 #[test]
@@ -540,7 +541,7 @@ fn round_glass_draws_its_straight_band_as_an_interior() {
         blur.set_regions(&[pill]);
         let mut encoder = r.device().create_command_encoder(&Default::default());
         let mut uploads = crate::Uploads::new(&r.device, 4096);
-        blur.encode(&r, &mut encoder, &mut uploads, [256, 128], 0, layer_core::Affine::IDENTITY, false, None, |_| {}, None, &mut Vec::new()).unwrap();
+        blur.encode(&r, &mut encoder, &mut uploads, [256, 128], 0, layer_core::Affine::IDENTITY, [0, 0], false, None, |_| {}, None, &mut Vec::new()).unwrap();
         uploads.finish_raw(&encoder);
         r.queue().submit([encoder.finish()]);
         assert_eq!(blur.interiors().iter().map(|(area, _)| *area).collect::<Vec<_>>(), [PixelRect::new(41, 10, 151, 54)], "{:?}", pill.contrast);
@@ -1353,8 +1354,8 @@ fn glass_stays_continuous_when_paper_edge_crosses_window_edges_in_1px_steps() {
     let size = [256, 256];
     let r_blue = solid_paper_doc([35. / 255., 95. / 255., 195. / 255., 1.]);
     let r_white = solid_paper_doc([1., 1., 1., 1.]);
-    let light_switcher = ([0.302748, 0.32, 0.32, -0.0812], [0.6, 1., 0., 0.]);
-    let dark_switcher = ([0.985383, -0.32, 0.32, -0.0199], [0.6, 1., 0., 0.]);
+    let light_switcher = ([0.302748, 0.32, 0.32, -0.0812], SURROUND_ONLY);
+    let dark_switcher = ([0.985383, -0.32, 0.32, -0.0199], SURROUND_ONLY);
     let light_surround = [184u8, 184, 184].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
     let dark_surround = [51u8, 51, 51].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
     let sample_box = |bytes: &[u8], rect: [u32; 4]| sample_rgb_box(bytes, size[0], rect);
@@ -1457,11 +1458,12 @@ fn contrast_switcher_stays_continuous_when_white_paper_pans_under_it_in_1px_step
     let light_surround = [decode(184), decode(184), decode(184), 1.];
     let dark_surround = [decode(51), decode(51), decode(51), 1.];
     let mut failures = Vec::new();
-    for (label, rule, surround, expect_paper, expect_surround) in [
-        ("light-sw", [0.302748, 0.32, 0.32, -0.0812], light_surround, 228.0f32, 210.0f32),
-        ("dark-sw", [0.985383, -0.32, 0.32, -0.0199], dark_surround, 142.0f32, 46.0f32),
+    for (label, rule, options, surround, expect_paper, expect_surround) in [
+        ("light-sw", [0.302748, 0.32, 0.32, -0.0812], SURROUND_ONLY, light_surround, 255.0f32, 210.0f32),
+        ("dark-sw", [0.985383, -0.32, 0.32, -0.0199], SURROUND_ONLY, dark_surround, 148.0f32, 46.0f32),
+        ("light-hv", [0.302748, 0.32, 0.32, 0.0438], PROBED, light_surround, 239.0f32, 170.0f32),
     ] {
-        let switcher = [region([48., 8., 160., 32.], [12.; 4]).with_contrast(rule, PROBED)];
+        let switcher = [region([48., 8., 160., 32.], [12.; 4]).with_contrast(rule, options)];
         for continuous in [false, true] {
             let mut presenter = ViewportPresenter::for_renderer(&r_white, FORMAT);
             presenter.set_backdrop(&r_white, &switcher, Default::default(), false);
@@ -1495,6 +1497,58 @@ fn contrast_switcher_stays_continuous_when_white_paper_pans_under_it_in_1px_step
                         worst.0, worst.1, worst.2
                     ));
                 }
+            }
+        }
+    }
+
+    for (theme, sw_rule, plain_rule, surround, want_surround) in [
+        ("light", [0.302748, 0.32, 0.32, -0.0812], [0.302748, 0.32, 0.32, 0.0], light_surround, 210.0f32),
+        ("dark", [0.985383, -0.32, 0.32, -0.0199], [0.985383, -0.32, 0.32, 0.0], dark_surround, 46.0f32),
+    ] {
+        for (paper_name, paper_rgba) in [
+            ("white", [1.0, 1.0, 1.0, 1.0]),
+            ("yellow", [1.0, 0.92, 0.0, 1.0]),
+            ("black", [0.0, 0.0, 0.0, 1.0]),
+        ] {
+            let r_doc = solid_paper_doc(paper_rgba);
+            let surf = texture(&r_doc, size);
+            let sw = [region([48., 8., 160., 32.], [12.; 4]).with_contrast(sw_rule, SURROUND_ONLY)];
+            let plain = [region([48., 8., 160., 32.], [12.; 4]).with_contrast(plain_rule, PROBED)];
+            let present_once = |regions: &[BackdropRegion], doc_to_surf: [f32; 6]| -> Vec<u8> {
+                let mut presenter = ViewportPresenter::for_renderer(&r_doc, FORMAT);
+                presenter.set_backdrop(&r_doc, regions, Default::default(), false);
+                pollster::block_on(presenter.prepare(&r_doc)).unwrap();
+                let v = ViewState { width_px: size[0], height_px: size[1], document_to_surface: doc_to_surf };
+                presenter.present(&r_doc, &surf.create_view(&Default::default()), v, surround).unwrap();
+                crate::layer_tests::page_bytes(&r_doc, &surf)
+            };
+            let sw_over = sample_rgb_box(&present_once(&sw, [1., 0., 0., 1., 0., -40.]), size[0], [64, 16, 128, 12]);
+            let plain_over = sample_rgb_box(&present_once(&plain, [1., 0., 0., 1., 0., -40.]), size[0], [64, 16, 128, 12]);
+            if max_rgb_delta(sw_over, plain_over) > 1.5 {
+                failures.push(format!("{theme} {paper_name}: over-paper switcher {sw_over:.1?} != plain glass {plain_over:.1?}"));
+            }
+            let half = present_once(&sw, [1., 0., 0., 1., 128., -40.]);
+            let left_surround = sample_rgb_box(&half, size[0], [54, 16, 16, 12]);
+            let right_paper = sample_rgb_box(&half, size[0], [180, 16, 16, 12]);
+            if max_rgb_delta(left_surround, [want_surround; 3]) > 2.5 {
+                failures.push(format!("{theme} {paper_name} half: surround side {left_surround:.1?} != {want_surround:.0}"));
+            }
+            if max_rgb_delta(right_paper, plain_over) > 2.5 {
+                failures.push(format!("{theme} {paper_name} half: paper side {right_paper:.1?} != plain glass {plain_over:.1?}"));
+            }
+            let angle = 0.45f32;
+            let (cs, sn) = (angle.cos(), angle.sin());
+            let rot_mat = [cs, sn, -sn, cs, 140., -40.];
+            let rot_sw = present_once(&sw, rot_mat);
+            let rot_plain = present_once(&plain, rot_mat);
+            let rot_left = sample_rgb_box(&rot_sw, size[0], [54, 16, 12, 12]);
+            let rot_right_sw = sample_rgb_box(&rot_sw, size[0], [184, 16, 12, 12]);
+            let rot_right_plain = sample_rgb_box(&rot_plain, size[0], [184, 16, 12, 12]);
+            if max_rgb_delta(rot_left, [want_surround; 3]) > 3.0 {
+                failures.push(format!("{theme} {paper_name} rotated: surround side {rot_left:.1?} != {want_surround:.0}"));
+            }
+            if max_rgb_delta(rot_right_sw, rot_right_plain) > 3.0 {
+                failures.push(format!("{theme} {paper_name} rotated: paper side {rot_right_sw:.1?} != plain {rot_right_plain:.1?}"));
             }
         }
     }

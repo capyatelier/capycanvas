@@ -1589,7 +1589,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         let backdrop_view = compatible_backdrop.map(|b| b.texture.create_view(&wgpu::TextureViewDescriptor::default()));
         let backdrop_binding = compatible_backdrop.zip(backdrop_view.as_ref()).map(|(b, v)| {
             BackdropBinding::new(v, b.extent, b.reprojection, ctk_render::BackdropSampleSpace::for_view(b.color_space, b.texture.format()))
-                .with_revision(self.backdrop_revision).with_valid(&b.valid, b.cache_extent)
+                .with_revision(self.backdrop_revision).with_valid(&b.valid, b.cache_extent).with_paper_axes(b.paper_axes)
         });
         let sample_rects = ctk_render::glass_sample_rects(active_scene, extent.physical);
         let inv_scale = 1.0 / active_scene.display_list.scale.max(f32::EPSILON);

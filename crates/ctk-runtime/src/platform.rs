@@ -126,6 +126,7 @@ pub struct BackdropFrame {
     pub blur_levels: u32, pub blur_offset: f32,
     pub valid: Vec<ctk_scene::PixelRect>, pub revision: u64,
     pub reprojection: [f32; 6],
+    pub paper_axes: [[f32; 4]; 2],
     pub damage: Vec<ctk_scene::PixelRect>,
 }
 

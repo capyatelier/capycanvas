@@ -8454,3 +8454,166 @@ fn zoomed_paint_open_has_no_surround_grey_seam_at_panel_borders() {
     }
     assert!(seam_frames.is_empty(), "Surround grey seams along panel borders during zoomed Paint open:\n{}", seam_frames.join("\n"));
 }
+
+#[test]
+fn switcher_keeps_surround_step_and_drops_step_over_paper_in_1px_steps() {
+    let sample_rect = |bgra: &[u8], extent: [u32; 2], r: [u32; 4]| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let mut count = 0.0f32;
+        for y in r[1]..(r[1] + r[3]).min(extent[1]) {
+            for x in r[0]..(r[0] + r[2]).min(extent[0]) {
+                let i = ((y * extent[0] + x) * 4) as usize;
+                sum[0] += bgra[i + 2] as f32;
+                sum[1] += bgra[i + 1] as f32;
+                sum[2] += bgra[i] as f32;
+                count += 1.0;
+            }
+        }
+        [sum[0] / count, sum[1] / count, sum[2] / count]
+    };
+    let max_delta = |a: [f32; 3], b: [f32; 3]| -> f32 {
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+    };
+    let mut failures = Vec::new();
+    for theme in [Theme::Light, Theme::Dark] {
+        let directory = unique_workspaces_dir(&format!("switcher-surround-step-{theme:?}"));
+        let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_refresh_hz(60.)
+                .with_workspaces_dir(roots.workspaces())
+                .with_settings_path(roots.settings())
+                .with_storage_roots(roots.clone()),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(30);
+        headless.wait_gallery_ready(timeout).unwrap();
+        let app = headless.app();
+        let new_btn = app.target_rect(TargetQuery::GalleryNew).expect("+ New button");
+        headless.pointer_click(rect_center(new_btn));
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            snapshot(&headless).document.new_drawing.is_some()
+        }));
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing {
+            action: layer_ui::NewDrawingAction::PaperColorValue {
+                color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [1.0, 1.0, 1.0, 1.0]).unwrap(),
+            },
+        })
+        .unwrap();
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create }).unwrap();
+        headless.wait_ready(timeout).unwrap();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
+        app.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState { layout, ..Default::default() }),
+        })
+        .unwrap();
+        for _ in 0..3 {
+            app.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap();
+        }
+        headless.wait_settled(timeout).unwrap();
+        headless.wait_idle(timeout).unwrap();
+
+        let inv = app.query_inventory().unwrap();
+        let resolved = snapshot(&headless).layout_input.resolve([1400., 900.]);
+        let work = resolved.work_area;
+        let sw = inv.header.workspace_switcher.expect("header workspace switcher");
+        let sw_left = [(sw[0] + 10.0).round() as u32, (sw[1] + 2.0).round() as u32, 16, 4];
+        let sw_right = [(sw[0] + sw[2] - 28.0).round() as u32, (sw[1] + 2.0).round() as u32, 16, 4];
+
+        headless.presentation().set_mode(PresentationMode::Manual);
+        headless.sync_shell();
+        app.sync_ui();
+        let step_vblank = || {
+            let prev = headless.canvas().presents();
+            headless.advance_ms(17);
+            headless.tick_vblank_at(headless.controller().clock().now_ns());
+            headless.sync_shell();
+            app.sync_ui();
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_millis(120),
+                &|| { headless.sync_shell(); app.sync_ui(); },
+                || headless.canvas().presents() != prev,
+            );
+            app.sync_ui();
+        };
+        let drag_pos = [work.x + work.width * 0.5, work.y + work.height * 0.5];
+        let scroll_and_present = |delta: [f32; 2]| {
+            let prev_rev = app.query_owner().unwrap().camera_revision;
+            let prev_p = headless.canvas().presents();
+            headless.scroll(drag_pos, delta);
+            headless.sync_shell();
+            app.sync_ui();
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_millis(200),
+                &|| { headless.sync_shell(); app.sync_ui(); },
+                || app.query_owner().unwrap().camera_revision > prev_rev,
+            );
+            step_vblank();
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_millis(200),
+                &|| { headless.sync_shell(); app.sync_ui(); },
+                || app.query_owner().unwrap().frames_drawn && headless.canvas().presents() > prev_p,
+            );
+        };
+
+        let before = snapshot(&headless).camera.document_to_surface();
+        scroll_and_present([1.0, 1.0]);
+        let after = snapshot(&headless).camera.document_to_surface();
+        let (sx, sy) = (after[4] - before[4], after[5] - before[5]);
+        let pan_to = |tx: f32, ty: f32| {
+            let cur = snapshot(&headless).camera.document_to_surface();
+            scroll_and_present([(tx - cur[4]) / sx, (ty - cur[5]) / sy]);
+            for _ in 0..4 { step_vblank(); }
+        };
+
+        pan_to(-100.0, 100.0);
+        let (ext, bgra) = headless.readback_composed_bgra8().unwrap();
+        let over_surround = sample_rect(&bgra, ext, sw_right);
+        let mut samples = vec![over_surround];
+        for step in 0..140 {
+            let ty = 100.0 - (step + 1) as f32;
+            let cur = snapshot(&headless).camera.document_to_surface();
+            scroll_and_present([0.0, (ty - cur[5]) / sy]);
+            let (ext, bgra) = headless.readback_composed_bgra8().unwrap();
+            samples.push(sample_rect(&bgra, ext, sw_right));
+        }
+        let over_paper = *samples.last().unwrap();
+        let (max_1px, max_idx) = samples.windows(2).enumerate()
+            .map(|(i, w)| (max_delta(w[1], w[0]), i))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        if max_1px > 13.0 {
+            failures.push(format!("{theme:?}: discontinuous white-paper pan max_1px={max_1px:.1} at step {max_idx}"));
+        }
+
+        pan_to(sw[0] + sw[2] * 0.5, -100.0);
+        let (ext, bgra) = headless.readback_composed_bgra8().unwrap();
+        let half_left = sample_rect(&bgra, ext, sw_left);
+        let half_right = sample_rect(&bgra, ext, sw_right);
+
+        let (want_surround, want_paper) = match theme {
+            Theme::Light => (210.0f32, 255.0f32),
+            Theme::Dark => (46.0f32, 148.0f32),
+        };
+        if (over_surround[0] - want_surround).abs() > 3.0 {
+            failures.push(format!("{theme:?} surround shifted: {over_surround:.1?} (want {want_surround:.0})"));
+        }
+        if (over_paper[0] - want_paper).abs() > 3.0 {
+            failures.push(format!("{theme:?} over white paper shifted: {over_paper:.1?} (want {want_paper:.0})"));
+        }
+        if (half_left[0] - want_surround).abs() > 3.5 {
+            failures.push(format!("{theme:?} half-covered surround side shifted: {half_left:.1?} (want {want_surround:.0})"));
+        }
+        if (half_right[0] - want_paper).abs() > 3.5 {
+            failures.push(format!("{theme:?} half-covered paper side shifted: {half_right:.1?} (want {want_paper:.0})"));
+        }
+        headless.close();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    assert!(failures.is_empty(), "Switcher surround-step regressions:\n{}", failures.join("\n"));
+}

@@ -7,6 +7,8 @@ struct Pass {
     reprojection: mat3x2<f32>,
     uv_origin: vec2<f32>,
     bodies: array<vec4<f32>, 6>,
+    paper_x: vec4<f32>,
+    paper_y: vec4<f32>,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -121,6 +123,7 @@ struct ContrastRegion {
     @location(3) @interpolate(flat) contrast: vec4<f32>,
     @location(4) @interpolate(flat) contrast_options: vec4<f32>,
     @location(5) @interpolate(flat) direction: f32,
+    @location(6) paper_t: vec2<f32>,
 };
 
 const CONTRAST_TAP_STRIDE: f32 = 8.0;
@@ -177,10 +180,14 @@ fn contrast_direction(bounds: vec4<f32>, radii: vec4<f32>, shape: vec4<f32>, rul
     return glass_contrast_direction(spread, rule, limit);
 }
 
-fn region_position(index: u32, area: vec4<f32>) -> vec4<f32> {
+fn region_pixel(index: u32, area: vec4<f32>) -> vec2<f32> {
     let quad = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
     let c = vec2<f32>(f32(quad[index] & 1u), f32((quad[index] >> 1u) & 1u));
-    let pixel = area.xy + c * area.zw;
+    return area.xy + c * area.zw;
+}
+
+fn region_position(index: u32, area: vec4<f32>) -> vec4<f32> {
+    let pixel = region_pixel(index, area);
     return vec4<f32>(pixel * pass_data.inverse_target * vec2<f32>(2., -2.) + vec2<f32>(-1., 1.), 0., 1.);
 }
 
@@ -205,8 +212,27 @@ fn region_contrast_vertex(
     @location(4) contrast_options: vec4<f32>,
     @location(5) area: vec4<f32>,
 ) -> ContrastRegion {
-    let direction = contrast_direction(bounds, radii, shape, contrast, contrast_options);
-    return ContrastRegion(region_position(index, area), bounds, radii, shape, contrast, contrast_options, direction);
+    var options = contrast_options;
+    var direction = contrast_direction(bounds, radii, shape, contrast, options);
+    var paper_t = vec2<f32>(0.0);
+    if options.y > 2.5 && options.y < 3.5 {
+        let half = vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w);
+        let t00 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy, 1.0), pass_data.paper_x, pass_data.paper_y);
+        let t10 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy + vec2<f32>(area.z, 0.0), 1.0), pass_data.paper_x, pass_data.paper_y);
+        let t01 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy + vec2<f32>(0.0, area.w), 1.0), pass_data.paper_x, pass_data.paper_y);
+        let t11 = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(area.xy + area.zw, 1.0), pass_data.paper_x, pass_data.paper_y);
+        let state = glass_contrast_paper_quad_state(t00, t10, t01, t11, half);
+        if state == 0 {
+            options.y = 2.0;
+        } else if state == 2 {
+            options.y = 1.0;
+            direction = 0.0;
+        } else {
+            let pixel = region_pixel(index, area);
+            paper_t = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(pixel, 1.0), pass_data.paper_x, pass_data.paper_y);
+        }
+    }
+    return ContrastRegion(region_position(index, area), bounds, radii, shape, contrast, options, direction, paper_t);
 }
 
 fn superellipse(v: vec2<f32>, n: f32) -> f32 {
@@ -300,21 +326,26 @@ fn region_fragment(in: Region) -> @location(0) vec4<f32> {
     return vec4<f32>(color, 1.) * coverage * in.shape.y;
 }
 
-fn contrast_output(blurred: vec4<f32>, rule: vec4<f32>, options: vec4<f32>, direction: f32) -> vec3<f32> {
+fn contrast_output(blurred: vec4<f32>, rule: vec4<f32>, options: vec4<f32>, direction: f32, step_weight: f32) -> vec3<f32> {
     let backdrop = backdrop_linear_srgb(blurred.rgb / max(blurred.a, 1e-4));
-    return backdrop_from_linear_srgb(glass_contrast_body(backdrop, rule, options.x, options.z, direction, glass_contrast_limit(rule, options.w)));
+    return backdrop_from_linear_srgb(glass_contrast_body(backdrop, rule, options.x, options.z, direction, step_weight, glass_contrast_limit(rule, options.w)));
 }
 
 @fragment
 fn region_contrast_fragment(in: ContrastRegion) -> @location(0) vec4<f32> {
     let p = in.position.xy;
     let coverage = region_coverage(p, in.bounds, in.radii, in.shape);
+    let uv = backdrop_uv(p);
     var rgb: vec3<f32>;
-    if in.contrast_options.y > 2.5 {
-        let body = textureSampleLevel(contrast_body, linear, backdrop_uv(p), i32(round(in.contrast_options.y - 3.)), 0.);
+    if in.contrast_options.y > 3.5 {
+        let body = textureSampleLevel(contrast_body, linear, uv, i32(round(in.contrast_options.y - 4.)), 0.);
         rgb = body.rgb / max(body.a, 1e-4);
     } else {
-        rgb = contrast_output(tap(backdrop_uv(p)), in.contrast, in.contrast_options, in.direction);
+        var step_weight = 1.0;
+        if in.contrast_options.y > 2.5 {
+            step_weight = glass_contrast_surround_weight_t(in.paper_t, vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w));
+        }
+        rgb = contrast_output(tap(uv), in.contrast, in.contrast_options, in.direction, step_weight);
     }
     return vec4<f32>(dither_backdrop(rgb, p), 1.) * coverage * in.shape.y;
 }
@@ -333,7 +364,7 @@ fn contrast_body_of(blurred: vec4<f32>, slot: u32) -> vec4<f32> {
         return vec4<f32>(0.);
     }
     let direction = glass_contrast_fixed_direction(rule, options.y);
-    return vec4<f32>(contrast_output(blurred, rule, options, direction) * blurred.a, blurred.a);
+    return vec4<f32>(contrast_output(blurred, rule, options, direction, 1.0) * blurred.a, blurred.a);
 }
 
 @fragment

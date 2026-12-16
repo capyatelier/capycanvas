@@ -461,6 +461,8 @@ impl UiRenderer {
                         reproj_linear: [1.0, 0.0, 0.0, 1.0],
                         reproj_offset: [0.0, 0.0, 1.0, UI_BACKDROP_SAMPLE_SOURCE],
                         window_clip: [0.0; 4],
+                        paper_x: [0.0; 4],
+                        paper_y: [0.0; 4],
                     };
                     queue.write_buffer(&plane.globals_buf, 0, slice_as_bytes(&[globals]));
                     plane.globals_extent = target_extent;

@@ -15,7 +15,7 @@ use ctk::{
     ToggleCatalog, ToggleStyle, Tokens, TooltipCatalog, TooltipStyle, TypeStyle,
     TypographyTokens, WindowControlsCatalog, WindowControlsStyle, hash_key,
 };
-use ctk_scene::{Color, ContrastSide, ContrastStep, GlassContrast, Rect, ShapeKind, StepDirection};
+use ctk_scene::{Color, ContrastSide, ContrastStep, GlassContrast, Rect, ShapeKind, StepDirection, StepMode};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProgressStyle {
@@ -282,19 +282,19 @@ impl HeaderGlass {
             chroma_cut: 0.0,
             step: None,
         };
-        let stepped = |magnitude, prefer, fixed| GlassContrast { step: Some(ContrastStep { magnitude, prefer, fixed }), ..pill };
+        let stepped = |magnitude, prefer, mode| GlassContrast { step: Some(ContrastStep { magnitude, prefer, mode }), ..pill };
         let panel_prefer = if contrast.panel_toward > 0.0 { StepDirection::TowardInk } else { StepDirection::AwayFromInk };
         Self {
             pill,
-            hover: stepped(contrast.hover, StepDirection::TowardInk, false),
-            switcher: stepped(contrast.switcher, StepDirection::AwayFromInk, false),
-            strip: GlassContrast { floor: contrast.strip_floor, headroom: contrast.strip_headroom, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.switcher, StepDirection::AwayFromInk, true) },
-            tab_hover: GlassContrast { headroom: contrast.strip_headroom + contrast.hover, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.hover, StepDirection::TowardInk, true) },
+            hover: stepped(contrast.hover, StepDirection::TowardInk, StepMode::Probed),
+            switcher: stepped(contrast.switcher, StepDirection::AwayFromInk, StepMode::SurroundOnly),
+            strip: GlassContrast { floor: contrast.strip_floor, headroom: contrast.strip_headroom, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.switcher, StepDirection::AwayFromInk, StepMode::Fixed) },
+            tab_hover: GlassContrast { headroom: contrast.strip_headroom + contrast.hover, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.hover, StepDirection::TowardInk, StepMode::Fixed) },
             panel: GlassContrast {
                 floor: contrast.panel_floor,
                 headroom: contrast.panel_headroom,
                 chroma_cut: contrast.panel_chroma_cut,
-                step: Some(ContrastStep { magnitude: contrast.panel_toward.abs(), prefer: panel_prefer, fixed: true }),
+                step: Some(ContrastStep { magnitude: contrast.panel_toward.abs(), prefer: panel_prefer, mode: StepMode::Fixed }),
                 ..pill
             },
             hover_fallback: alpha_over(surround, text, HEADER_HOVER_TINT),

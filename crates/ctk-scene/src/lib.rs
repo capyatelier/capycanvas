@@ -14,7 +14,7 @@ pub use display::{
     DEFAULT_BACKDROP_BLUR_OFFSET, DisplayList, DrawCmd, FillQuad,
     FillStyle, GlassContrast, GlassMode, GradientStop, GradientStops, HitArc, HitMask, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient, PopupOutline, PopupPointer,
     IconId, MAX_CUSTOM_PARAM_BYTES, RetainedLayer, MAX_GRADIENT_STOPS, ParamReader, ParamWriter, PolylineVertex,
-    SceneTransaction, ShadowCutout, ShapeKind, StepDirection, StrokeAlign, TextAlign, TextBaseline, TextRun, TextTruncate,
+    SceneTransaction, ShadowCutout, ShapeKind, StepDirection, StepMode, StrokeAlign, TextAlign, TextBaseline, TextRun, TextTruncate,
     WHITE_TEXTURE, WindowPart, f32_key, rect_contains_shape,
 };
 pub use extract::SceneExtract;

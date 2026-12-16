@@ -60,6 +60,8 @@ pub(crate) struct GlobalsUniform {
     pub(crate) reproj_linear: [f32; 4],
     pub(crate) reproj_offset: [f32; 4],
     pub(crate) window_clip: [f32; 4],
+    pub(crate) paper_x: [f32; 4],
+    pub(crate) paper_y: [f32; 4],
 }
 
 #[repr(C)]
@@ -421,8 +423,8 @@ fn backdrop_to_output(sample: vec4<f32>, flags: u32) -> vec3<f32> {
     return linear_srgb_to_output(backdrop_to_linear_srgb(sample, flags), 1.0).rgb;
 }
 
-fn contrast_glass_output(sample: vec4<f32>, flags: u32, rule: vec4<f32>, options: vec4<f32>, p: vec2<f32>) -> vec4<f32> {
-    let body = glass_contrast_body(backdrop_to_linear_srgb(sample, flags), rule, options.x, options.w, options.y, glass_contrast_limit(rule, options.z));
+fn contrast_glass_output(sample: vec4<f32>, flags: u32, rule: vec4<f32>, options: vec4<f32>, step_weight: f32, p: vec2<f32>) -> vec4<f32> {
+    let body = glass_contrast_body(backdrop_to_linear_srgb(sample, flags), rule, options.x, options.w, options.y, step_weight, glass_contrast_limit(rule, options.z));
     return vec4<f32>(dither_8bit_rgb(linear_srgb_to_output(body, 1.0).rgb, p), 1.0);
 }
 
@@ -473,6 +475,8 @@ struct Globals {
     reproj_linear: vec4<f32>,
     reproj_offset: vec4<f32>,
     window_clip: vec4<f32>,
+    paper_x: vec4<f32>,
+    paper_y: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -1073,14 +1077,18 @@ struct VertexOut {
     @location(5) @interpolate(flat) clip_packed: vec3<u32>,
     @location(6) @interpolate(flat) contrast: vec4<f32>,
     @location(7) @interpolate(flat) contrast_options: vec4<f32>,
+    @location(8) paper: vec4<f32>,
 };
 
 const CONTRAST_TAP_STRIDE: f32 = 8.0;
 
-fn backdrop_uv(pixel: vec2<f32>) -> vec2<f32> {
+fn backdrop_pixel(pixel: vec2<f32>) -> vec2<f32> {
     let tf = globals.reproj_linear;
-    return (vec2<f32>(tf.x * pixel.x + tf.z * pixel.y, tf.y * pixel.x + tf.w * pixel.y) + globals.reproj_offset.xy)
-        * globals.viewport_and_blur.zw;
+    return vec2<f32>(tf.x * pixel.x + tf.z * pixel.y, tf.y * pixel.x + tf.w * pixel.y) + globals.reproj_offset.xy;
+}
+
+fn backdrop_uv(pixel: vec2<f32>) -> vec2<f32> {
+    return backdrop_pixel(pixel) * globals.viewport_and_blur.zw;
 }
 
 fn contrast_direction(inst: GlassInstance, flags: u32) -> f32 {
@@ -1134,17 +1142,34 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let source = u32(globals.reproj_offset.w);
     let sampled = inst.params.y > 0.5 && globals.reproj_offset.z > 0.5;
     let contrast = sampled && inst.contrast_options.y > 0.5 && source != 7u;
-    let flags = select(0u, 1u, sampled)
+    var surround_edge = false;
+    var paper = vec4<f32>(0.0);
+    var direction = 0.0;
+    let base_flags = select(0u, 1u, sampled)
         | select(0u, 2u, inst.clip_rect.z >= 0.0)
         | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0)
         | select(0u, 8u, inst.params.w > 0.5)
         | select(0u, 16u, has_concave)
         | select(0u, 32u, contrast)
         | (opacity_q << 8u) | (border_q << 16u) | (source << 28u);
-    var direction = 0.0;
     if contrast {
-        direction = contrast_direction(inst, flags);
+        direction = contrast_direction(inst, base_flags);
+        if inst.contrast_options.y > 2.5 {
+            let half = vec2<f32>(globals.paper_x.w, globals.paper_y.w);
+            let t00 = glass_contrast_paper_t(backdrop_pixel(rect.xy), globals.paper_x, globals.paper_y);
+            let t10 = glass_contrast_paper_t(backdrop_pixel(vec2<f32>(rect.z, rect.y)), globals.paper_x, globals.paper_y);
+            let t01 = glass_contrast_paper_t(backdrop_pixel(vec2<f32>(rect.x, rect.w)), globals.paper_x, globals.paper_y);
+            let t11 = glass_contrast_paper_t(backdrop_pixel(rect.zw), globals.paper_x, globals.paper_y);
+            let state = glass_contrast_paper_quad_state(t00, t10, t01, t11, half);
+            if state == 2 {
+                direction = 0.0;
+            } else if state == 1 {
+                surround_edge = true;
+                paper = vec4<f32>(glass_contrast_paper_t(backdrop_pixel(pixel), globals.paper_x, globals.paper_y), half);
+            }
+        }
     }
+    let flags = base_flags | select(0u, 64u, surround_edge);
     let shape_p = vec3<u32>(
         pack_half_u16(max(inst.bounds.zw, vec2<f32>(0.0)) * 0.5),
         pack2x16float(r_signed.xy),
@@ -1165,6 +1190,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         pack_shape(inst.clip_rect, inst.clip_radii),
         inst.contrast,
         vec4<f32>(inst.contrast_options.x, direction, inst.contrast_options.w, inst.contrast_options.z),
+        paper,
     );
 }
 
@@ -1184,7 +1210,11 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (flags & 1u) != 0u {
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
         if (flags & 32u) != 0u {
-            body = contrast_glass_output(blurred, flags, in.contrast, in.contrast_options, in.position.xy) * tint_out.a;
+            var step_weight = 1.0;
+            if (flags & 64u) != 0u {
+                step_weight = glass_contrast_surround_weight_t(in.paper.xy, in.paper.zw);
+            }
+            body = contrast_glass_output(blurred, flags, in.contrast, in.contrast_options, step_weight, in.position.xy) * tint_out.a;
         } else {
             body = composite_glass_backdrop(tint_out, blurred, flags, in.position.xy);
         }
@@ -1307,6 +1337,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 const WINDOW_CORNER_MASK_WGSL: &str = r#"
 struct Globals {
     viewport_and_blur: vec4<f32>, reproj_linear: vec4<f32>, reproj_offset: vec4<f32>, window_clip: vec4<f32>,
+    paper_x: vec4<f32>, paper_y: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -2318,6 +2349,6 @@ mod tests {
         let (vert, frag) = WINDOW_CORNER_MASK_WGSL.split_once("@fragment").unwrap();
         assert!(vert.contains("globals.window_clip"));
         assert!(!frag.contains("globals."));
-        assert_eq!(std::mem::size_of::<GlobalsUniform>(), 64);
+        assert_eq!(std::mem::size_of::<GlobalsUniform>(), 96);
     }
 }

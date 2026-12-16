@@ -155,7 +155,7 @@ fn mesh_pixels(r: &WgpuRasterizer,white: &wgpu::RenderPipeline,surface: &PanelSu
     pollster::block_on(r.compilation.prepare_all(blur.pipelines())).unwrap();
     let mut encoder=r.device().create_command_encoder(&Default::default());
     let mut uploads=crate::Uploads::new(&r.device,4096);
-    blur.encode(r,&mut encoder,&mut uploads,size,0,layer_core::Affine::IDENTITY,false,None,
+    blur.encode(r,&mut encoder,&mut uploads,size,0,layer_core::Affine::IDENTITY,size,false,None,
         |pass| {pass.set_pipeline(white);pass.draw(0..3,0..1);},None,&mut Vec::new()).unwrap();
     let target=crate::create_target(r.device(),size,wgpu::TextureFormat::Rgba8Unorm,"mesh blur coverage").0;
     let view=target.create_view(&Default::default());

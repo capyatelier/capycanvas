@@ -514,7 +514,7 @@ impl BackdropSource for PublishedBackdropSource {
             texture: b.texture.clone(), color_space: chrome_space(b.color_space), extent: b.extent,
             logical_extent: b.logical_extent, cache_extent: b.cache_extent, document: b.document,
             geometry_epoch: b.geometry_epoch, blur_levels: b.style.levels, blur_offset: b.style.offset,
-            valid: b.valid.iter().map(px).collect(), reprojection: b.reprojection.0, revision: b.revision,
+            valid: b.valid.iter().map(px).collect(), reprojection: b.reprojection.0, paper_axes: b.paper_axes, revision: b.revision,
             damage: b.damage.drain(..).map(|r| px(&r)).collect(),
         })
     }
@@ -1730,7 +1730,7 @@ mod tests {
     #[test]
     fn still_backdrop_regions_keep_the_glass_corner_shape_and_contrast() {
         let contrast = ctk_scene::GlassContrast { ink: 0.3, side: ctk_scene::ContrastSide::Lighter, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6, chroma_cut: 0.0,
-            step: Some(ctk_scene::ContrastStep { magnitude: 0.06, prefer: ctk_scene::StepDirection::AwayFromInk, fixed: false }) };
+            step: Some(ctk_scene::ContrastStep { magnitude: 0.06, prefer: ctk_scene::StepDirection::AwayFromInk, mode: ctk_scene::StepMode::Probed }) };
         let backdrop = |shape, contrast| StillBackdropRect { rect: Rect::new(2., 4., 20., 20.), radii: ctk_scene::Radii::uniform(10.), shape, contrast };
         let backdrops = ScaledStillBackdrops { scale: 2., rects: vec![backdrop(ShapeKind::Circle, None), backdrop(ShapeKind::Squircle, Some(contrast))], triangles: vec![] };
         let regions: Vec<_> = to_backdrop_regions(&backdrops).iter().map(|region| (region.shape, region.contrast, region.contrast_options)).collect();
@@ -4966,6 +4966,7 @@ mod tests {
             texture: make_tex(32, 16),
             color_space: layer_render_wgpu::SdrSurfaceColor::Srgb,
             reprojection: layer_core::Affine::IDENTITY,
+            paper_axes: [[0.0; 4]; 2],
             extent: [32, 16], logical_extent: [128, 64], cache_extent: [128, 64],
             document: doc_a, geometry_epoch: 4,
             style: layer_render_wgpu::BackdropBlurStyle { levels: 3, offset: 2.9 },
@@ -5145,6 +5146,7 @@ mod tests {
                 texture: tex,
                 color_space: layer_render_wgpu::SdrSurfaceColor::Srgb,
                 reprojection: layer_core::Affine::IDENTITY,
+                paper_axes: [[0.0; 4]; 2],
                 extent: [32, 32], logical_extent: [280, 280], cache_extent: [280, 280],
                 document: doc_a, geometry_epoch: host.layout().geometry_epoch,
                 style: layer_render_wgpu::BackdropBlurStyle { levels: 3, offset: 2.9 },

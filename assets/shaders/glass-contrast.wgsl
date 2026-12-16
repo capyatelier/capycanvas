@@ -103,16 +103,50 @@ fn glass_contrast_direction(spread: GlassContrastSpread, rule: vec4<f32>, limit:
     return glass_contrast_encode_step(toward_weight);
 }
 
-fn glass_contrast_body(linear_srgb: vec3<f32>, rule: vec4<f32>, chroma_falloff: f32, chroma_cut: f32, direction: f32, limit: f32) -> vec3<f32> {
+fn glass_contrast_paper_t(q: vec2<f32>, paper_x: vec4<f32>, paper_y: vec4<f32>) -> vec2<f32> {
+    return vec2<f32>(dot(q, paper_x.xy) + paper_x.z + 0.5, dot(q, paper_y.xy) + paper_y.z + 0.5);
+}
+
+fn glass_contrast_paper_quad_state(
+    t00: vec2<f32>,
+    t10: vec2<f32>,
+    t01: vec2<f32>,
+    t11: vec2<f32>,
+    half: vec2<f32>,
+) -> i32 {
+    if any(half <= vec2<f32>(0.0)) {
+        return 0;
+    }
+    let lo = min(min(t00, t10), min(t01, t11));
+    let hi = max(max(t00, t10), max(t01, t11));
+    if any(hi + half <= vec2<f32>(0.0)) || any(lo - half >= vec2<f32>(1.0)) {
+        return 0;
+    }
+    if all(lo + half >= vec2<f32>(1.0)) && all(hi - half <= vec2<f32>(0.0)) {
+        return 2;
+    }
+    return 1;
+}
+
+fn glass_contrast_surround_weight_t(t: vec2<f32>, half: vec2<f32>) -> f32 {
+    let lo = clamp(t + half, vec2<f32>(0.0), vec2<f32>(1.0));
+    let hi = clamp(t - half, vec2<f32>(0.0), vec2<f32>(1.0));
+    let c = lo * lo * (3.0 - 2.0 * lo) - hi * hi * (3.0 - 2.0 * hi);
+    return 1.0 - c.x * c.y;
+}
+
+fn glass_contrast_body(linear_srgb: vec3<f32>, rule: vec4<f32>, chroma_falloff: f32, chroma_cut: f32, direction: f32, step_weight: f32, limit: f32) -> vec3<f32> {
     let roots = glass_contrast_roots(linear_srgb);
     let base = dot(roots, GLASS_CONTRAST_L);
     let side = glass_contrast_side(rule);
     var depth = glass_contrast_resting(base, rule);
     let blend = glass_contrast_decode_step(direction);
     if blend.stepped {
-        let away = glass_contrast_moved(depth, rule, false, limit);
-        let toward = glass_contrast_moved(depth, rule, true, limit);
-        depth = mix(away, toward, blend.toward_weight);
+        var moved = glass_contrast_moved(depth, rule, false, limit);
+        if blend.toward_weight > 0.0 {
+            moved = mix(moved, glass_contrast_moved(depth, rule, true, limit), blend.toward_weight);
+        }
+        depth = mix(depth, moved, step_weight);
     }
     let lightness = rule.x + side * depth;
     let ratio = lightness / max(base, 1e-4);

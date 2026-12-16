@@ -54,8 +54,12 @@ impl BackdropRegion {
         (self.shape[0] > 0. || self.shape[0] <= -2.) && self.contrast_options[1] > 0.
     }
 
-    fn stepped(&self) -> bool {
+    fn probes(&self) -> bool {
         self.has_contrast() && self.contrast[3] != 0. && self.contrast_options[1] < 1.5
+    }
+
+    fn surround_step(&self) -> bool {
+        self.has_contrast() && self.contrast_options[1] > 2.5 && self.contrast_options[1] < 3.5
     }
 
     fn is_arc(&self) -> bool {
@@ -141,6 +145,45 @@ impl BackdropBlurStyle {
         let align = 1u32 << self.levels;
         ((down + up).ceil().max(0.) as u32).next_multiple_of(align)
     }
+
+    pub fn blur_half_width(self) -> f32 {
+        let mut var = 4.0f32;
+        for shift in 3..=self.levels {
+            let h = 0.5 * self.offset * (1u32 << (shift - 1)) as f32;
+            var += 0.5 * h * h;
+        }
+        for shift in 2..self.levels {
+            let h = 0.5 * self.offset * (1u32 << (shift + 1)) as f32;
+            var += (4.0 / 3.0) * h * h;
+        }
+        (1.88 * var.sqrt()).max(1.0)
+    }
+}
+
+pub(crate) fn paper_coverage_axes(document: Affine, doc_extent: [u32; 2], blur_half_width: f32) -> [[f32; 4]; 2] {
+    if doc_extent[0] == 0 || doc_extent[1] == 0 || !blur_half_width.is_finite() || blur_half_width <= 0.0 {
+        return [[0.0; 4]; 2];
+    }
+    let [a, b, c, d, tx, ty] = document.0.map(f64::from);
+    let det = a * d - b * c;
+    if !det.is_finite() || det.abs() < 1e-12 {
+        return [[0.0; 4]; 2];
+    }
+    let inv = 1.0 / det;
+    let [ia, ib, ic, id] = [d * inv, -b * inv, -c * inv, a * inv];
+    let itx = -(ia * tx + ic * ty);
+    let ity = -(ib * tx + id * ty);
+    let inv_w = 1.0 / (2.0 * f64::from(blur_half_width));
+    let axis = |nx: f64, ny: f64, t: f64, side: u32| -> [f32; 4] {
+        let g = nx.hypot(ny);
+        if !g.is_finite() || g <= 1e-12 {
+            return [0.0; 4];
+        }
+        let scale = inv_w / g;
+        let half = 0.5 * f64::from(side);
+        [(nx * scale) as f32, (ny * scale) as f32, ((t - half) * scale) as f32, (half * scale) as f32]
+    };
+    [axis(ia, ic, itx, doc_extent[0]), axis(ib, id, ity, doc_extent[1])]
 }
 
 const BODY_LAYERS: usize = 3;
@@ -149,7 +192,7 @@ type ContrastRule = [[f32; 4]; 2];
 
 fn still_rules_by_area(regions: &[BackdropRegion]) -> Vec<ContrastRule> {
     let mut areas: Vec<(ContrastRule, f32)> = Vec::new();
-    for region in regions.iter().filter(|region| region.has_contrast() && !region.stepped()) {
+    for region in regions.iter().filter(|region| region.has_contrast() && !region.probes() && !region.surround_step()) {
         let rule = [region.contrast, region.contrast_options];
         let area = region.bounds[2] * region.bounds[3];
         match areas.iter_mut().find(|(known, _)| *known == rule) {
@@ -175,7 +218,7 @@ fn assign_body_slots(slots: &mut [Option<ContrastRule>; BODY_LAYERS], regions: &
     }
     for region in regions.iter_mut() {
         if let Some(slot) = slots.iter().position(|slot| *slot == Some([region.contrast, region.contrast_options])) {
-            region.contrast_options[1] = 3. + slot as f32;
+            region.contrast_options[1] = 4. + slot as f32;
         }
     }
     entered
@@ -193,8 +236,9 @@ fn merge(rects: &mut Vec<PixelRect>, mut rect: PixelRect) {
 }
 
 const PASS_STRIDE: u64 = 256;
-const PASS_SIZE: u64 = 160;
+const PASS_SIZE: u64 = 192;
 const REPROJECTION_OFFSET: u64 = 32;
+const PAPER_AXES_OFFSET: u64 = 160;
 const SLACK: u32 = 96;
 const MOTION_SLACK: u32 = 48;
 const REFRESH_FRAMES: u32 = 4;
@@ -203,7 +247,7 @@ fn repaint_changed_glass(drawn: &[(BackdropRegion, PixelRect)], cached: &[PixelR
     for bounds in cached {
         repaint.extend(changed.iter().map(|c| c.intersect(*bounds)).filter(|r| !r.is_empty()));
     }
-    for (_, bounds) in drawn.iter().filter(|(region, b)| region.stepped() && cached.iter().any(|c| contains(*c, *b))) {
+    for (_, bounds) in drawn.iter().filter(|(region, b)| region.probes() && cached.iter().any(|c| contains(*c, *b))) {
         if changed.iter().any(|c| !c.intersect(*bounds).is_empty()) && !repaint.contains(bounds) {
             repaint.push(*bounds);
         }
@@ -295,6 +339,7 @@ pub(crate) struct BackdropBlur {
     held: Vec<PixelRect>,
     moving: bool,
     document: Option<Affine>,
+    paper_axes: [[f32; 4]; 2],
     reprojection: Affine,
     age: u32,
     edge_areas: Vec<(PixelRect, bool)>,
@@ -523,6 +568,7 @@ impl BackdropBlur {
             held: Vec::new(),
             moving: false,
             document: None,
+            paper_axes: [[0.0; 4]; 2],
             reprojection: Affine::IDENTITY,
             age: 0,
             edge_areas: Vec::new(),
@@ -623,6 +669,10 @@ impl BackdropBlur {
         let [width, height] = self.extent.map(|v| v as f32);
         let logical = if self.turns % 2 == 1 { [height, width] } else { [width, height] };
         self.cached().map(|(texture, reprojection)| (texture, surface_rotation(self.turns, logical).then(reprojection)))
+    }
+
+    pub fn paper_axes(&self) -> [[f32; 4]; 2] {
+        self.paper_axes
     }
 
     fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
@@ -766,7 +816,8 @@ impl BackdropBlur {
             .into_iter()
             .chain(reprojection)
             .chain(uv_origin)
-            .chain(bodies.clone());
+            .chain(bodies.clone())
+            .chain(self.paper_axes.into_iter().flatten());
             let bytes: Vec<u8> = values.flat_map(f32::to_ne_bytes).collect();
             data[index as usize * PASS_STRIDE as usize..][..bytes.len()].copy_from_slice(&bytes);
         };
@@ -801,7 +852,7 @@ impl BackdropBlur {
             let [xs, ys] = [lines(x, w, extent[0]), lines(y, h, extent[1])];
             let edge = |area: PixelRect| Edge { region: *region, area: [area.min_x(), area.min_y(), area.width(), area.height()].map(|v| v as f32) };
             let whole = PixelRect::new(xs[0], ys[0], xs[5], ys[5]);
-            let body = (region.contrast_options[1] >= 3.).then(|| (region.contrast_options[1] - 3.) as usize);
+            let body = (region.contrast_options[1] >= 4.).then(|| (region.contrast_options[1] - 4.) as usize);
             let rounded = region.shape[0] > 0. && region.shape[1] >= 1. && region.radii.iter().all(|r| *r >= 0.);
             let column = PixelRect::new(xs[2], ys[1], xs[3], ys[4]);
             let cross: Vec<PixelRect> = std::iter::once(column).chain(PixelRect::new(xs[1], ys[2], xs[4], ys[3]).subtract(column))
@@ -886,6 +937,7 @@ impl BackdropBlur {
         logical: [u32; 2],
         turns: u32,
         camera: Affine,
+        document_extent: [u32; 2],
         moved: bool,
         damage: Option<&[PixelRect]>,
         viewport: impl Fn(&mut wgpu::RenderPass),
@@ -919,6 +971,7 @@ impl BackdropBlur {
             self.held.clear();
             self.moving = false;
             self.document = None;
+            self.paper_axes = [[0.0; 4]; 2];
             self.extent = [0; 2];
             return Ok(false);
         }
@@ -943,6 +996,12 @@ impl BackdropBlur {
         let damage = if settled { None } else { damage };
         self.age = 0;
         self.document = Some(document);
+        let paper_axes = paper_coverage_axes(document, document_extent, self.style.blur_half_width());
+        let axes_changed = self.paper_axes != paper_axes;
+        if axes_changed {
+            self.paper_axes = paper_axes;
+            self.write_paper_axes(uploads, encoder)?;
+        }
         if self.reprojection != Affine::IDENTITY {
             self.reprojection = Affine::IDENTITY;
             self.changed = vec![PixelRect::full(extent)];
@@ -995,6 +1054,13 @@ impl BackdropBlur {
         let work: Vec<PixelRect> = whole.into_iter().chain(self.work_for(&affected, reach)).collect();
         crate::performance_trace::counter(c"Capy backdrop work pixels", work.iter().map(|r| r.area()).sum());
         if work.is_empty() {
+            if axes_changed {
+                for (_, bounds) in self.drawn.iter().filter(|(r, _)| r.surround_step()) {
+                    if !repaint.contains(bounds) {
+                        repaint.push(*bounds);
+                    }
+                }
+            }
             self.frames[1] += 1;
             return Ok(false);
         }
@@ -1015,6 +1081,14 @@ impl BackdropBlur {
         let write = crate::submission::CacheWrite::shared(self.uploaded.clone());
         uploads.write_at(encoder, &self.uniforms, REPROJECTION_OFFSET, &bytes)?;
         write.track_raw(&uploads.device,encoder);
+        Ok(())
+    }
+
+    fn write_paper_axes(&self, uploads: &mut crate::Uploads, encoder: &mut wgpu::CommandEncoder) -> Result<(), crate::GpuRasterError> {
+        let bytes: Vec<u8> = self.paper_axes.into_iter().flatten().flat_map(f32::to_ne_bytes).collect();
+        let write = crate::submission::CacheWrite::shared(self.uploaded.clone());
+        uploads.write_at(encoder, &self.uniforms, PAPER_AXES_OFFSET, &bytes)?;
+        write.track_raw(&uploads.device, encoder);
         Ok(())
     }
 
