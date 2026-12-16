@@ -73,6 +73,7 @@ fn main(
         var edge = 0.0;
         var gd = frame.grain_params.x;
         var gxform = vec4<f32>(0.0);
+        var glod = 0.0;
         var fade = vec2<f32>(0.0);
         if has_extra {
             let extra = dab_extras[cd.ay_packed.w];
@@ -82,7 +83,8 @@ fn main(
             edge = extra.params.y;
             gd = extra.params.z;
             gxform = extra.grain_xform;
-            fade = extra.fade.xy;
+            glod = extra.fade_grain_lod.z;
+            fade = extra.fade_grain_lod.xy;
         } else {
             let le = unpack2x16float(cd.ay_packed.w);
             lod = le.x;
@@ -95,10 +97,10 @@ fn main(
         var gr2 = gc2;
         var gr3 = gc3;
         if has_grain && moving_grain {
-            gr0 = sample_grain_moving(d0, gxform, invert_grain);
-            gr1 = sample_grain_moving(d0 + vec2<f32>(1.0, 0.0), gxform, invert_grain);
-            gr2 = sample_grain_moving(d0 + vec2<f32>(2.0, 0.0), gxform, invert_grain);
-            gr3 = sample_grain_moving(d0 + vec2<f32>(3.0, 0.0), gxform, invert_grain);
+            gr0 = sample_grain_moving(d0, gxform, glod, invert_grain);
+            gr1 = sample_grain_moving(d0 + vec2<f32>(1.0, 0.0), gxform, glod, invert_grain);
+            gr2 = sample_grain_moving(d0 + vec2<f32>(2.0, 0.0), gxform, glod, invert_grain);
+            gr3 = sample_grain_moving(d0 + vec2<f32>(3.0, 0.0), gxform, glod, invert_grain);
         }
 
         var t0 = eval_tip(tip_local(vec2<f32>(wx0, wy), center, ax, ay), lod, edge, no_aa);

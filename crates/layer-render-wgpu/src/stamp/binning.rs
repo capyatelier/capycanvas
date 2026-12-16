@@ -26,11 +26,11 @@ pub(crate) struct DabExtra {
     pub color: [f32; 4],
     pub params: [f32; 4],
     pub grain_xform: [f32; 4],
-    pub fade: [f32; 4],
+    pub fade_grain_lod: [f32; 4],
 }
 
 impl DabExtra {
-    pub(crate) const EMPTY: Self = Self { color: [0.0; 4], params: [0.0; 4], grain_xform: [0.0; 4], fade: [0.0; 4] };
+    pub(crate) const EMPTY: Self = Self { color: [0.0; 4], params: [0.0; 4], grain_xform: [0.0; 4], fade_grain_lod: [0.0; 4] };
 }
 
 pub(crate) fn dab_has_tilt_fade(dab: &Dab) -> bool {
@@ -232,6 +232,7 @@ pub(crate) struct PreviewDab {
     pub ay_packed: [u32; 4],
     pub extra: [f32; 4],
     pub grain_xform: [f32; 4],
+    pub grain_lod: [f32; 4],
 }
 
 pub(crate) fn native_quant_params(
@@ -436,6 +437,18 @@ pub(crate) fn dab_moving_grain_xform(
     ]
 }
 
+pub(crate) fn grain_lod(texels_per_px: [f32; 2]) -> f32 {
+    let rate = texels_per_px[0].max(texels_per_px[1]);
+    if rate > 1.0 { rate.log2() } else { 0.0 }
+}
+
+pub(crate) fn moving_grain_lod(xform: [f32; 4], grain_extent: [u32; 2], step: [f32; 2]) -> f32 {
+    grain_lod([
+        (xform[0] * step[0]).hypot(xform[1] * step[1]) * grain_extent[0].max(1) as f32,
+        (xform[2] * step[0]).hypot(xform[3] * step[1]) * grain_extent[1].max(1) as f32,
+    ])
+}
+
 pub(crate) fn pack2x16unorm(a: f32, b: f32) -> u32 {
     let lo = (a.clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
     let hi = (b.clamp(0.0, 1.0) * 65535.0 + 0.5) as u32;
@@ -523,9 +536,7 @@ pub(crate) fn stroke_grain_transform(
     ];
     let rate_x = (rot_axes[0].hypot(rot_axes[2]) / tile_x) * grain_extent[0].max(1) as f32;
     let rate_y = (rot_axes[1].hypot(rot_axes[3]) / tile_y) * grain_extent[1].max(1) as f32;
-    let texels_per_px = rate_x.max(rate_y);
-    let lod = if texels_per_px > 1.0 { texels_per_px.log2() } else { 0.0 };
-    (tile, rot_axes, lod)
+    (tile, rot_axes, grain_lod([rate_x, rate_y]))
 }
 
 pub(crate) struct BinnedBatch {
@@ -910,6 +921,7 @@ pub(crate) fn bin_dabs(
     relief: f32,
     grain_tile: [f32; 4],
     grain_axes: [f32; 4],
+    grain_extent: [u32; 2],
     reduced_pitch: Option<u32>,
 ) -> BinnedBatch {
     bin_dabs_shifted(
@@ -922,6 +934,7 @@ pub(crate) fn bin_dabs(
         relief,
         grain_tile,
         grain_axes,
+        grain_extent,
         reduced_pitch,
         0,
     )
@@ -938,6 +951,7 @@ pub(crate) fn bin_dabs_shifted(
     relief: f32,
     grain_tile: [f32; 4],
     grain_axes: [f32; 4],
+    grain_extent: [u32; 2],
     reduced_pitch: Option<u32>,
     display_shift: u32,
 ) -> BinnedBatch {
@@ -1007,7 +1021,7 @@ pub(crate) fn bin_dabs_shifted(
                 color: [rgb[0], rgb[1], rgb[2], cap],
                 params: [lod, edge, gd, eff_flow],
                 grain_xform,
-                fade: [fade_x, fade_y, 0.0, 0.0],
+                fade_grain_lod: [fade_x, fade_y, moving_grain_lod(grain_xform, grain_extent, [1.0, 1.0]), 0.0],
             });
             extra_idx
         } else {

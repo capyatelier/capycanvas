@@ -3816,6 +3816,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         0.0,
         [1.0, 1.0, 0.0, 0.0],
         [1.0, 0.0, 0.0, 1.0],
+        [1, 1],
         None,
     );
     assert_eq!(binned_small.tile_size, 16);
@@ -3832,6 +3833,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         0.0,
         [1.0, 1.0, 0.0, 0.0],
         [1.0, 0.0, 0.0, 1.0],
+        [1, 1],
         None,
     );
     assert_eq!(binned_mixed.tile_size, 16);
@@ -3847,6 +3849,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         0.0,
         [1.0, 1.0, 0.0, 0.0],
         [1.0, 0.0, 0.0, 1.0],
+        [1, 1],
         None,
     );
     assert_eq!(binned_big.tile_size, 64);
@@ -3865,6 +3868,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         0.0,
         [1.0, 1.0, 0.0, 0.0],
         [1.0, 0.0, 0.0, 1.0],
+        [1, 1],
         None,
     );
     assert!(binned_unfed.sub_tiles.is_empty());
@@ -10644,7 +10648,7 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
     let mut dab = make_dab([32.25, 32.5], 1.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
     dab.material = [0.0, 0.5, 1.0, 0.0];
     let expanded = expand_wet_dabs(&style, &[dab], &mut None);
-    let mut binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], None);
+    let mut binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
     let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [64, 64], &mut WetCursor::default(), &mut binned, |_| 0, |_| 0).unwrap();
     let [_, _, rx, ry] = pickup[0].center_radii;
     let [_, _, ax, _] = binned.dabs[0].c_ax;
@@ -10824,7 +10828,7 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     };
     let last_exchange = |dabs: &[Dab]| {
         let expanded = expand_wet_dabs(&style, dabs, &mut None);
-        let mut binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], None);
+        let mut binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
         let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [128, 64], &mut WetCursor::default(), &mut binned, |_| 0, |_| 0).unwrap();
         pickup.last().unwrap().rot_fresh_carry
     };
@@ -12821,4 +12825,90 @@ fn wet_stamp_tight_spacing_and_oversized_batch_bound_passes_and_match_split() {
     let undone = canonical_pixels(engine.backend_mut());
     let max_alpha = undone.iter().map(|p| p[3]).fold(0.0f32, f32::max);
     assert!(max_alpha <= 1e-4, "undo must clear the wet stroke, max_alpha={max_alpha}");
+}
+
+#[test]
+fn stamp_grain_samples_take_their_lod_from_uniform_or_dab_data() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/stamp");
+    let mut samples = 0;
+    for path in std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path()) {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if !(name.ends_with(".wgsl") || name == "pipelines.rs") {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert!(!source.contains("textureDimensions(grain_tex"), "{name} sizes the grain texture in the kernel");
+        for (at, _) in source.match_indices("textureSampleLevel(grain_tex, grain_sampler, uv, ") {
+            samples += 1;
+            let lod = source[at..].split_once(", uv, ").unwrap().1.split_once(')').unwrap().0;
+            let function = &source[source[..at].rfind("\nfn ").unwrap()..at];
+            let parameter = function.split_once('{').unwrap().0.contains(&format!("{lod}: f32"));
+            assert!(
+                lod.contains('.') || (parameter && !function.contains(&format!("let {lod}"))),
+                "{name} computes the grain LOD {lod} in the kernel"
+            );
+        }
+    }
+    assert!(samples >= 6, "found {samples} grain samples");
+}
+
+#[test]
+fn moving_grain_lods_follow_each_dab_grain_transform() {
+    let shader_rule = |xform: [f32; 4], dims: [u32; 2], step: [f32; 2]| {
+        let rate = ((xform[0] * step[0]).hypot(xform[1] * step[1]) * dims[0] as f32)
+            .max((xform[2] * step[0]).hypot(xform[3] * step[1]) * dims[1] as f32);
+        rate.max(1.0).log2().max(0.0)
+    };
+    let moriarty = [1.0 / 4268.88, 0.0, 0.0, 1.0 / 4268.88];
+    assert_eq!(moving_grain_lod(moriarty, [4096, 4096], [1.0, 1.0]), 0.0);
+    let fine = [1.0 / 1000.0, 0.0, 0.0, 1.0 / 1000.0];
+    assert!((moving_grain_lod(fine, [4096, 4096], [1.0, 1.0]) - 4.096f32.log2()).abs() < 1e-6);
+    let turned = [0.0021, -0.0013, 0.0008, 0.0034];
+    for (dims, step) in [([4096, 1024], [1.0, 1.0]), ([512, 2048], [3.5, 0.75]), ([1, 1], [1.0, 1.0])] {
+        assert!((moving_grain_lod(turned, dims, step) - shader_rule(turned, dims, step)).abs() < 1e-6);
+    }
+
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.grain = Some(BrushGrain {
+        depth: 0.75,
+        texture: Some(AssetId::from("test:moving-grain-lod")),
+        placement: GrainPlacement::Moving,
+        scale: 0.05,
+        scale_with_size: 1.0,
+        rotate_with_stroke: 1.0,
+        tilt_size_compression: true,
+        ..Default::default()
+    });
+    let dabs: Vec<Dab> = [(24.0, 0.0, 0.6), (96.0, 0.7, -0.4), (200.0, 0.3, 1.1)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (size, tilt, angle))| {
+            let mut dab = make_dab([64.0 + 80.0 * i as f32, 128.0], size, [0.8, 0.3, 0.1, 1.0], 0.7, 0.4);
+            dab.material[0] = 0.75;
+            dab.contact[1] = tilt;
+            dab.previous_contact = [0.0, 0.0, angle, 48.0];
+            dab
+        })
+        .collect();
+    let (grain_tile, grain_axes, _) =
+        stroke_grain_transform(&style, paper::Grain::FLAT, [2048, 512], None);
+    let binned = bin_dabs(
+        &style,
+        &dabs,
+        [512, 256],
+        TipMetrics { side: 1, coverage: &[1.0] },
+        RgbSpace::Srgb,
+        StorageMode::ColorHdr16,
+        1.0,
+        grain_tile,
+        grain_axes,
+        [2048, 512],
+        None,
+    );
+    assert!(binned.moving_grain && binned.extras.len() == dabs.len());
+    let lods: Vec<f32> = binned.extras.iter().map(|extra| extra.fade_grain_lod[2]).collect();
+    for (extra, lod) in binned.extras.iter().zip(&lods) {
+        assert!((lod - shader_rule(extra.grain_xform, [2048, 512], [1.0, 1.0])).abs() < 1e-6);
+    }
+    assert!(lods.iter().all(|&lod| lod > 0.0) && lods[0] > lods[2], "{lods:?}");
 }

@@ -817,6 +817,7 @@ mod tests {
             0.0,
             [1.0, 1.0, 0.0, 0.0],
             [1.0, 0.0, 0.0, 1.0],
+            [1, 1],
             None,
         );
         let left = binned.touched_slots.iter().filter(|s| s[0] < 4).count();

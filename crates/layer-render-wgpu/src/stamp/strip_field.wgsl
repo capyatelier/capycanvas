@@ -3,6 +3,7 @@ struct PreviewDab {
     ay_packed: vec4<u32>,
     extra: vec4<f32>,
     grain_xform: vec4<f32>,
+    grain_lod: vec4<f32>,
 }
 
 @group(0) @binding(1) var<storage, read> hits: array<PreviewDab>;

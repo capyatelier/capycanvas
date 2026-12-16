@@ -7,7 +7,7 @@ struct DabExtra {
     color: vec4<f32>,
     params: vec4<f32>,
     grain_xform: vec4<f32>,
-    fade: vec4<f32>,
+    fade_grain_lod: vec4<f32>,
 }
 
 struct TileJob {

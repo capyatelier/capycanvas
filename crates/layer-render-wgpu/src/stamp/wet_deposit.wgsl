@@ -7,7 +7,7 @@ struct DabExtra {
     color: vec4<f32>,
     params: vec4<f32>,
     grain_xform: vec4<f32>,
-    fade: vec4<f32>,
+    fade_grain_lod: vec4<f32>,
 }
 
 struct TileJob {
@@ -160,12 +160,12 @@ fn eval_wet_mask(world: vec2<f32>, cd: CompactDab, extra: DabExtra, canvas_g: f3
     let loc = vec2<f32>(dot(d, ax), dot(d, ay));
     var m = eval_tip(loc, extra.params.x, extra.params.y, (flags & FLAG_NO_AA) != 0u);
     if (flags & FLAG_TILT_FADE) != 0u {
-        m *= clamp(1.0 - dot(d, extra.fade.xy), 0.0, 1.0);
+        m *= clamp(1.0 - dot(d, extra.fade_grain_lod.xy), 0.0, 1.0);
     }
     if m > 0.0 && (flags & FLAG_HAS_GRAIN) != 0u {
         let moving = (flags & FLAG_MOVING_GRAIN) != 0u;
         let invert = (flags & FLAG_INVERT_GRAIN) != 0u;
-        let g = select(canvas_g, sample_grain_moving(d, extra.grain_xform, invert), moving);
+        let g = select(canvas_g, sample_grain_moving(d, extra.grain_xform, extra.fade_grain_lod.z, invert), moving);
         m = apply_grain_mode(m, g, extra.params.z, grain_mode);
     }
     return vec3<f32>(loc.x, loc.y, m);

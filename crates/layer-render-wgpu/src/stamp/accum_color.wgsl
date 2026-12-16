@@ -26,7 +26,7 @@ fn eval_color_grain(
     if tip <= 0.0 || !has_grain {
         return tip;
     }
-    let g = select(canvas_g, sample_grain_moving(d, extra.grain_xform, invert_grain), moving_grain);
+    let g = select(canvas_g, sample_grain_moving(d, extra.grain_xform, extra.fade_grain_lod.z, invert_grain), moving_grain);
     return apply_grain_mode(tip, g, extra.params.z, grain_mode);
 }
 
@@ -133,7 +133,7 @@ fn main(
         let loc0 = tip_local(vec2<f32>(wx0, wy), center, ax, ay);
         var tip0 = eval_tip(loc0, extra.params.x, extra.params.y, no_aa);
         if tilted {
-            tip0 *= tilt_fade(d0, extra.fade.xy);
+            tip0 *= tilt_fade(d0, extra.fade_grain_lod.xy);
         }
         let m0 = eval_color_grain(tip0, d0, grain0, extra, has_grain, moving_grain, invert_grain, grain_mode);
         if m0 > 0.0 {
@@ -148,7 +148,7 @@ fn main(
             let loc1 = tip_local(vec2<f32>(wx0 + 1.0, wy), center, ax, ay);
             var tip1 = eval_tip(loc1, extra.params.x, extra.params.y, no_aa);
             if tilted {
-                tip1 *= tilt_fade(d0 + vec2<f32>(1.0, 0.0), extra.fade.xy);
+                tip1 *= tilt_fade(d0 + vec2<f32>(1.0, 0.0), extra.fade_grain_lod.xy);
             }
             let m1 = eval_color_grain(tip1, d0 + vec2<f32>(1.0, 0.0), grain1, extra, has_grain, moving_grain, invert_grain, grain_mode);
             if m1 > 0.0 {

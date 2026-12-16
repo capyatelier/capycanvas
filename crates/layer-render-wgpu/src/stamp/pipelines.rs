@@ -506,15 +506,12 @@ fn sample_grain_canvas(world: vec2<f32>, invert: bool) -> f32 {
     let raw = textureSampleLevel(grain_tex, grain_sampler, uv, frame.grain_params.y).r;
     return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, invert);
 }
-fn sample_grain_moving(dp: vec2<f32>, xform: vec4<f32>, invert: bool) -> f32 {
+fn sample_grain_moving(dp: vec2<f32>, xform: vec4<f32>, lod: f32, invert: bool) -> f32 {
     let off = vec2<f32>(
         dot(frame.grain_axes.xz, frame.grain_tile.zw),
         dot(frame.grain_axes.yw, frame.grain_tile.zw),
     ) / frame.grain_tile.xy;
     let uv = vec2<f32>(dot(dp, xform.xy), dot(dp, xform.zw)) + off;
-    let dims = vec2<f32>(textureDimensions(grain_tex, 0));
-    let rate = max(length(xform.xy) * dims.x, length(xform.zw) * dims.y);
-    let lod = max(log2(max(rate, 1.0)), 0.0);
     let raw = textureSampleLevel(grain_tex, grain_sampler, uv, lod).r;
     return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, invert);
 }
