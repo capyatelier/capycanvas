@@ -293,7 +293,7 @@ impl WgpuRasterizer {
         let restore = self.restore_preparation();
         let display_selection = || self.pending_display_selection.as_ref().and_then(|(_, wait)| wait.demand(self));
         let settling = || self.settling.as_ref().map(|pending| if !self.settling_ready() { Blocked(Input::Gpu) }
-            else if self.retouch.as_ref().is_some_and(|retouch| retouch.heal_pending()) || self.stamp.merge_pending() || pending.capture.as_ref().is_some_and(|capture| !capture.complete()) { Runnable }
+            else if self.retouch.as_ref().is_some_and(|retouch| retouch.heal_pending()) || self.stamp.wet_flush_pending() || self.stamp.merge_pending() || pending.capture.as_ref().is_some_and(|capture| !capture.complete()) { Runnable }
             else { Outstanding::either(self.held_frame.as_ref().and_then(|wait| wait.demand(self)), restore).unwrap_or(Runnable) });
         let display_retention = || if self.retention_above_grant() || self.reclaim_due() || self.victims_marked() { Some(Runnable) }
             else { self.memory.reclaim_unanswered().then_some(Blocked(Input::Residency)) };

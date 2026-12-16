@@ -96,12 +96,28 @@ impl FrameSteps {
 pub(super) fn material_page_jobs(batches: &[DabBatch]) -> u32 {
     batches
         .iter()
-        .filter(|batch| batch.kind == DabBatchKind::Persistent && !matches!(batch.style.execution, BrushExecution::Dry | BrushExecution::Watercolor)
-            && !batch.style.execution.retouches())
-        .map(|batch| covered_tiles(batch.damage).saturating_mul(if batch.style.execution == BrushExecution::Smudge
-            && batch.style.blender.kind == layer_core::BlenderKind::Dither {
-                batch.dab_count.div_ceil(super::MAX_SMUDGE_DABS_PER_BATCH as u32)
-            } else { 1 }))
+        .filter(|batch| batch.kind == DabBatchKind::Persistent && !batch.style.execution.retouches())
+        .map(|batch| {
+            if batch.style.stamp_wet_mix() && !batch.target.is_coverage() {
+                let microbatches = batch
+                    .dab_count
+                    .saturating_mul(batch.style.wet_substeps() as u32)
+                    .div_ceil(batch.style.wet_microbatch_k() as u32);
+                microbatches.saturating_mul(covered_tiles(batch.damage).max(32))
+            } else if matches!(batch.style.execution, BrushExecution::Dry | BrushExecution::Watercolor) {
+                0
+            } else {
+                covered_tiles(batch.damage).saturating_mul(
+                    if batch.style.execution == BrushExecution::Smudge
+                        && batch.style.blender.kind == layer_core::BlenderKind::Dither
+                    {
+                        batch.dab_count.div_ceil(super::MAX_SMUDGE_DABS_PER_BATCH as u32)
+                    } else {
+                        1
+                    },
+                )
+            }
+        })
         .sum()
 }
 

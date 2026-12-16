@@ -341,6 +341,19 @@ impl DabStyle {
         self.is_stamp() && self.mode == DabMode::Paint && self.wet_mix.is_active()
     }
 
+    pub fn wet_substeps(&self) -> usize {
+        if self.spacing > 0.06 && self.spacing <= 0.35 {
+            (self.spacing / 0.05).ceil().clamp(1.0, 4.0) as usize
+        } else {
+            1
+        }
+    }
+
+    pub fn wet_microbatch_k(&self) -> usize {
+        let eff_spacing = self.spacing / self.wet_substeps() as f32;
+        if eff_spacing >= 0.08 { 1 } else { 3 }
+    }
+
     pub fn for_brush(brush: &layer_core::BrushSnapshot, tool: layer_core::StrokeTool) -> Self {
         let watercolor_erase = brush.execution_class() == BrushExecution::Watercolor
             && tool == layer_core::StrokeTool::Eraser;

@@ -51,6 +51,7 @@ const BATCH_CAPACITY: usize = 64;
 pub(crate) const MAX_CONTACT_POINTS: usize = 131_072;
 const MEMORY_REFUSAL: &str = "Not enough memory to submit the raster edit";
 const MAX_WET_DABS_PER_BATCH: u32 = 3;
+const MAX_STAMP_WET_MICROBATCHES_PER_BATCH: u32 = 2;
 // Smudge contacts compose into one bounded semi-Lagrangian backtrace. Live
 // input retains an incomplete chunk as replaceable GPU preview work, so these
 // boundaries depend on the stroke rather than display-frame packet cadence.
@@ -2945,19 +2946,23 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let first_dab = self.dabs.len().min(u32::MAX as usize) as u32;
         let dab_count = dabs.len().min(u32::MAX as usize) as u32;
         self.dabs.extend(dabs);
-        self.batches.push(DabBatch {
-            preview_end: None,
-            stroke_id: attempt,
-            target,
-            kind: DabBatchKind::Persistent,
-            stroke_start: true,
-            stroke_end: true,
-            first_dab,
-            dab_count,
-            first_stroke_dab: 0,
-            style,
-            damage: bounds,
-        });
+        push_batches(
+            &mut self.batches,
+            &self.dabs,
+            DabBatch {
+                preview_end: None,
+                stroke_id: attempt,
+                target,
+                kind: DabBatchKind::Persistent,
+                stroke_start: true,
+                stroke_end: true,
+                first_dab,
+                dab_count,
+                first_stroke_dab: 0,
+                style,
+                damage: bounds,
+            },
+        );
         self.live_edit.frame_tag = Some(layer_render::LiveEditFrame {
             attempt,
             candidate,
@@ -4190,7 +4195,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) && !event.flags.contains(SampleFlags::CORRECTION) {
                     break;
                 }
-                if self.active_stroke.as_ref().is_some_and(|stroke| stroke.style.execution != BrushExecution::Dry && !stroke.style.execution.retouches()) {
+                if self.active_stroke.as_ref().is_some_and(|stroke| {
+                    (stroke.style.execution != BrushExecution::Dry
+                        || (stroke.style.stamp_wet_mix() && !stroke.target.is_coverage()))
+                        && !stroke.style.execution.retouches()
+                }) {
                     self.advance_finalized_prefix(0);
                     if let Some(active) = &self.active_stroke
                         && active.style.execution == BrushExecution::Watercolor
@@ -5768,7 +5777,7 @@ fn push_slice(
     }
     let first_dab = dabs.len();
     dabs.extend_from_slice(slice);
-    batches.push(DabBatch {
+    let batch = DabBatch {
         preview_end: None,
         stroke_id,
         target,
@@ -5780,7 +5789,28 @@ fn push_slice(
         first_stroke_dab: 0,
         style: style.clone(),
         damage: damage_for_dabs(slice),
-    });
+    };
+    let max_dabs = stamp_persistent_max_dabs(&batch);
+    if batch.dab_count <= max_dabs {
+        batches.push(batch);
+    } else {
+        let original_first = batch.first_dab;
+        let original_end = original_first.saturating_add(batch.dab_count);
+        let mut cursor = original_first;
+        while cursor < original_end {
+            let dab_count = (original_end - cursor).min(max_dabs);
+            let start = cursor as usize;
+            let end = start.saturating_add(dab_count as usize).min(dabs.len());
+            batches.push(DabBatch {
+                stroke_start: batch.stroke_start && cursor == original_first,
+                first_dab: cursor,
+                dab_count,
+                damage: damage_for_dabs(&dabs[start..end]),
+                ..batch.clone()
+            });
+            cursor += dab_count;
+        }
+    }
     *started = true;
 }
 
@@ -5813,6 +5843,18 @@ fn push_translated_dabs(dabs: &mut Vec<Dab>, start: usize, count: usize, delta: 
     (first, damage_for_dabs(&dabs[first..]))
 }
 
+fn stamp_persistent_max_dabs(batch: &DabBatch) -> u32 {
+    if batch.kind != DabBatchKind::Persistent
+        || !batch.style.stamp_wet_mix()
+        || batch.target.is_coverage()
+    {
+        return u32::MAX;
+    }
+    (MAX_STAMP_WET_MICROBATCHES_PER_BATCH * batch.style.wet_microbatch_k() as u32)
+        .div_ceil(batch.style.wet_substeps() as u32)
+        .max(1)
+}
+
 fn push_batches(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBatch) {
     if batch.style.execution == BrushExecution::Smudge {
         let original_first = batch.first_dab;
@@ -5835,6 +5877,7 @@ fn push_batches(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBatch) {
         return;
     }
     let max_dabs = match (batch.style.execution, batch.kind) {
+        (BrushExecution::Dry, DabBatchKind::Persistent) => stamp_persistent_max_dabs(&batch),
         (BrushExecution::Dry | BrushExecution::Watercolor | BrushExecution::Clone | BrushExecution::Heal | BrushExecution::SpotHeal, _) => u32::MAX,
         (BrushExecution::Wet, _) => MAX_WET_DABS_PER_BATCH,
         (BrushExecution::Liquify, DabBatchKind::Preview) => u32::MAX,
@@ -5870,8 +5913,10 @@ fn push_batches(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBatch) {
 }
 
 fn push_mergeable_batch(batches: &mut Vec<DabBatch>, dabs: &[Dab], batch: DabBatch) {
+    let stamp_limit = stamp_persistent_max_dabs(&batch);
     if let Some(last) = batches.last_mut()
-        && (batch.style.execution == BrushExecution::Dry
+        && ((batch.style.execution == BrushExecution::Dry
+                && last.dab_count.saturating_add(batch.dab_count) <= stamp_limit)
             || batch.style.execution.retouches()
             || (batch.style.execution == BrushExecution::Wet
                 && last.dab_count.saturating_add(batch.dab_count) <= MAX_WET_DABS_PER_BATCH)
@@ -12480,6 +12525,83 @@ mod tests {
             assert!(frames > 3, "{preset:?} drained in {frames} frames");
             assert_replays_completed_stroke(&engine, preset);
         }
+    }
+
+    #[test]
+    fn stamp_wet_mix_backlog_and_replay_stay_bounded_per_frame() {
+        let (mut producer, mut engine) = engine("wet-stamp-bound", 4096, 4096);
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 512.0;
+        brush.spacing = 0.005;
+        brush.shape.count = 4;
+        brush.wet_mix = layer_core::BrushWetMix {
+            pull: 0.9,
+            blur: 0.02,
+            mix_space: layer_core::ColorMixSpace::Classic,
+            ..Default::default()
+        };
+        engine.set_brush(brush.clone()).unwrap();
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        assert!(style.stamp_wet_mix());
+
+        let count = 80usize;
+        for index in 0..count {
+            let t = index as f32 / (count - 1) as f32;
+            let angle = t * std::f32::consts::TAU;
+            let phase = if index == 0 {
+                PenPhase::Down
+            } else if index + 1 == count {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            let mut sample = event(index as u64 + 1, phase, 2048.0 + 900.0 * angle.cos());
+            sample.surface_position.y = 2048.0 + 600.0 * angle.sin();
+            producer.push(sample).unwrap();
+        }
+
+        let mut live_frames = 0usize;
+        let mut live_max_dabs = 0usize;
+        let mut live_max_jobs = 0u32;
+        while engine.has_pending_input() || engine.has_pending_document_edits() || engine.completed_stroke.is_none() {
+            assert!(live_frames < 5000, "wet stamp backlog did not drain");
+            let before = engine.backend().persistent.len();
+            engine.render_frame_at((count + live_frames) as u64 * 1_000_000).unwrap();
+            let frame_dabs = engine.backend().persistent.len() - before;
+            live_max_dabs = live_max_dabs.max(frame_dabs);
+            live_max_jobs = live_max_jobs.max(engine.backend().material_page_jobs);
+            live_frames += 1;
+        }
+        assert!(live_frames > 10, "expected multi-frame wet drain, got {live_frames}");
+        assert!(live_max_dabs <= 96, "per-frame wet dabs exceeded bound: {live_max_dabs}");
+        assert!(
+            live_max_jobs <= 2 * frame_steps::MATERIAL_PAGE_JOBS_PER_FRAME,
+            "per-frame wet page jobs exceeded bound: {live_max_jobs}"
+        );
+        let live_dabs = engine.backend().persistent.clone();
+        assert!(live_dabs.len() > 2000, "stroke must emit dense wet dabs, got {}", live_dabs.len());
+
+        engine.replay_completed().unwrap();
+        let mut replay_frames = 0usize;
+        let mut replay_max_dabs = 0usize;
+        let mut replay_max_jobs = 0u32;
+        while engine.has_pending_document_edits() || replay_frames == 0 {
+            assert!(replay_frames < 5000, "wet stamp replay did not finish");
+            let before = if replay_frames == 0 { 0 } else { engine.backend().persistent.len() };
+            engine.render_frame_at((count + live_frames + replay_frames) as u64 * 1_000_000).unwrap();
+            let frame_dabs = engine.backend().persistent.len() - before;
+            replay_max_dabs = replay_max_dabs.max(frame_dabs);
+            replay_max_jobs = replay_max_jobs.max(engine.backend().material_page_jobs);
+            replay_frames += 1;
+        }
+        assert!(replay_frames > 10, "expected multi-frame wet replay, got {replay_frames}");
+        assert!(replay_max_dabs <= 96, "per-frame replay wet dabs exceeded bound: {replay_max_dabs}");
+        assert!(
+            replay_max_jobs <= 2 * frame_steps::MATERIAL_PAGE_JOBS_PER_FRAME,
+            "per-frame replay wet page jobs exceeded bound: {replay_max_jobs}"
+        );
+        assert_eq!(engine.backend().persistent, live_dabs, "bounded wet replay must match live dabs");
+        assert!(engine.undo().unwrap());
     }
 
     #[test]
