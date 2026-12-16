@@ -6066,12 +6066,10 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
         hi.saturating_sub(lo) >= 24
     };
 
-    let settle_swatches = |h: &HeadlessApp, wait_ms: u64| {
-        let end = std::time::Instant::now() + Duration::from_millis(wait_ms);
-        while std::time::Instant::now() < end {
+    let settle_swatches = |h: &HeadlessApp, app_ms: u64| {
+        for _ in 0..app_ms / 20 {
             h.advance_ms(20);
             h.sync_shell();
-            std::thread::sleep(Duration::from_millis(10));
         }
         h.wait_settled(timeout).unwrap();
     };
