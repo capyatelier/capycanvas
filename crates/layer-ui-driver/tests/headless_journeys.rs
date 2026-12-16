@@ -6315,14 +6315,18 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
                 row.is_ok()
             }), "{tag}: {label} row in the {place}: {row:?}");
             let row = row.unwrap();
-            app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id } }).unwrap();
-            check_strip(&headless, &format!("{tag}: Brush Settings strip for {label} in the {place}"), label, matches_row.then_some(&row));
+            app.dispatch(UiAction::SelectBrush { id }).unwrap();
             settle_swatches(&headless, 250);
-            if let Some(dir) = &shots {
-                write_window_png(&headless, &dir.join(format!("settings-{place}-{}-{tag}.png", label.to_lowercase().replace(' ', "-"))));
+            for visit in ["opened", "reopened"] {
+                app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id } }).unwrap();
+                check_strip(&headless, &format!("{tag}: Brush Settings strip for {label} {visit} in the {place}"), label, matches_row.then_some(&row));
+                settle_swatches(&headless, 250);
+                if let Some(dir) = &shots {
+                    write_window_png(&headless, &dir.join(format!("settings-{place}-{}-{visit}-{tag}.png", label.to_lowercase().replace(' ', "-"))));
+                }
+                app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }).unwrap();
+                headless.wait_settled(timeout).unwrap();
             }
-            app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }).unwrap();
-            headless.wait_settled(timeout).unwrap();
             row
         };
 
