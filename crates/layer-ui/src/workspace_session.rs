@@ -105,7 +105,7 @@ impl EditingState {
         let brushes = &tools.brushes;
         tools.recent.retain(|&id| tools::preset(id).is_ok() || brushes.contains_key(&id));
         let mut tools_map = std::mem::take(&mut tools.tools);
-        retain_map(&mut tools_map, |t, id| fallback(id, tools).filter(|&b| tools.valid_tool_brush(t, b)));
+        retain_map(&mut tools_map, |t, id| fallback(id, tools).filter(|&b| tools.valid_tool_brush_in(&resolved, t, b)));
         tools.tools = tools_map;
         let mut groups_map = std::mem::take(&mut tools.groups);
         retain_map(&mut groups_map, |g, id| fallback(id, tools).filter(|&b| resolved.set_of(b) == Some(crate::brush_library::SetKey::Builtin(g))));
@@ -113,10 +113,10 @@ impl EditingState {
         let mut sets_map = std::mem::take(&mut tools.remembered_sets);
         retain_map(&mut sets_map, |s, id| fallback(id, tools).filter(|&b| resolved.set_of(b) == Some(s)));
         tools.remembered_sets = sets_map;
-        tools.drawing = tools.drawing.and_then(|id| fallback(id, tools)).filter(|&id| tools.operation_tool(id).is_ok_and(tools::is_drawing));
-        tools.sculpt = tools.sculpt.and_then(|id| fallback(id, tools)).filter(|&id| tools.operation_tool(id).is_ok_and(tools::is_sculpt));
+        tools.drawing = tools.drawing.and_then(|id| fallback(id, tools)).filter(|&id| resolved.brush_family(tools, id) == Some(crate::BrushSetFamily::Drawing));
+        tools.sculpt = tools.sculpt.and_then(|id| fallback(id, tools)).filter(|&id| resolved.brush_family(tools, id) == Some(crate::BrushSetFamily::Sculpt));
         if let Some(p) = preset && !tools.exists(*p) {
-            *p = fallback(*p, tools).or_else(|| Some(tools.tool(Tool::Pencil)).filter(|&id| tools.exists(id))).unwrap_or(layer_core::DefaultBrushPreset::Pencil as u32);
+            *p = fallback(*p, tools).or_else(|| Some(tools.tool_in(&resolved, Tool::Pencil)).filter(|&id| tools.exists(id))).unwrap_or(layer_core::DefaultBrushPreset::Pencil as u32);
         }
         if let Some(slots) = tool_slots { Self::repair_tool_slots(slots, tools, &resolved); }
     }

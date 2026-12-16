@@ -132,7 +132,7 @@ fn default_toolbar_warming_matches_presented_tile_and_header_models() {
         for control in controls {
             let id = match control {
                 ToolbarControl::Brush { id } => Some(id),
-                ToolbarControl::Command { command } => s.tools.command_preset_in(command, &s.state.brush, s.layer_interaction.tool),
+                ToolbarControl::Command { command } => s.tools.command_preset_in(&s.state.library_faces.resolved, command, &s.state.brush, s.layer_interaction.tool),
                 _ => None,
             };
             if let Some(id) = id.filter(|&id| id != s.state.brush.preset && !ids.contains(&id)) { ids.push(id); }

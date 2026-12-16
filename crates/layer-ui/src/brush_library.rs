@@ -589,13 +589,39 @@ impl ResolvedLibrary {
         let sets = self.sets_of_family(family);
         sets.iter().copied().find(|&s| self.first_brush_in_set(s).is_some()).or_else(|| sets.first().copied())
     }
+    pub fn brush_family_for(&self, set: SetKey, base_tool: Tool) -> Option<BrushSetFamily> {
+        if base_tool == Tool::Eraser {
+            return None;
+        }
+        if let Some(family) = BrushSetFamily::of_tool(base_tool) && self.set_in_family(set, family) {
+            return Some(family);
+        }
+        self.primary_family_of_set(set)
+    }
+    pub fn brush_family(&self, memory: &ToolMemory, id: u32) -> Option<BrushSetFamily> {
+        let set = self.set_of(id)?;
+        let base_tool = memory.operation_tool(id).ok()?;
+        self.brush_family_for(set, base_tool)
+    }
+    pub fn brush_memory_tool_for(&self, set: SetKey, base_tool: Tool) -> Option<Tool> {
+        if self.set_has_tool(set, base_tool) {
+            return Some(base_tool);
+        }
+        if base_tool == Tool::Eraser {
+            return None;
+        }
+        self.primary_tool_of_set(set)
+    }
+    pub fn brush_memory_tool(&self, memory: &ToolMemory, id: u32) -> Option<Tool> {
+        let set = self.set_of(id)?;
+        let base_tool = memory.operation_tool(id).ok()?;
+        self.brush_memory_tool_for(set, base_tool)
+    }
     pub fn recent_brushes(&self, memory: &ToolMemory) -> Vec<(u32, bool)> {
         self.recent_brushes_in(memory, None)
     }
     pub fn recent_brushes_in(&self, memory: &ToolMemory, family: Option<BrushSetFamily>) -> Vec<(u32, bool)> {
-        let matches_family = |id: u32| family.is_none_or(|f| {
-            memory.operation_tool(id).ok().and_then(BrushSetFamily::of_tool) == Some(f)
-        });
+        let matches_family = |id: u32| family.is_none_or(|f| self.brush_family(memory, id) == Some(f));
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for &id in &memory.pins {
@@ -2771,12 +2797,12 @@ impl ToolMemory {
     pub(crate) fn reconcile_remembered(&mut self) {
         let resolved = ResolvedLibrary::of(self);
         let mut tools_map = std::mem::take(&mut self.tools);
-        tools_map.retain(|&t, &mut id| self.operation_tool(id) == Ok(t));
+        tools_map.retain(|&t, &mut id| self.valid_tool_brush_in(&resolved, t, id));
         self.tools = tools_map;
         self.groups.retain(|&g, &mut id| resolved.set_of(id) == Some(SetKey::Builtin(g)));
         self.remembered_sets.retain(|&s, &mut id| resolved.set_of(id) == Some(s));
-        self.drawing = self.drawing.filter(|&id| self.operation_tool(id).is_ok_and(tools::is_drawing));
-        self.sculpt = self.sculpt.filter(|&id| self.operation_tool(id).is_ok_and(tools::is_sculpt));
+        self.drawing = self.drawing.filter(|&id| resolved.brush_family(self, id) == Some(BrushSetFamily::Drawing));
+        self.sculpt = self.sculpt.filter(|&id| resolved.brush_family(self, id) == Some(BrushSetFamily::Sculpt));
     }
 }
 
@@ -2803,6 +2829,18 @@ impl LibraryFaces {
     }
     pub fn fallback_brush(&self, id: u32) -> Option<u32> {
         self.brushes.contains_key(&id).then_some(id).or_else(|| self.deleted_bases.get(&id).copied())
+    }
+    pub fn brush_family(&self, id: u32, fallback_tool: Tool) -> Option<BrushSetFamily> {
+        match self.brush_face(id) {
+            Some(face) => self.resolved.brush_family_for(face.set, face.tool),
+            None => BrushSetFamily::of_tool(fallback_tool),
+        }
+    }
+    pub fn brush_memory_tool(&self, id: u32, fallback_tool: Tool) -> Tool {
+        match self.brush_face(id) {
+            Some(face) => self.resolved.brush_memory_tool_for(face.set, face.tool).unwrap_or(face.tool),
+            None => fallback_tool,
+        }
     }
     pub fn build(tools: &ToolMemory, active_brush: u32, l: &Localizer, prev: &Self) -> Self {
         let resolved = ResolvedLibrary::of(tools);

@@ -437,7 +437,7 @@ const PRESET_ICONS: [(DefaultBrushPreset, &str); 3] = [
 pub(crate) fn icon(id: u32) -> &'static str {
     PRESET_ICONS.iter().find(|p| p.0 as u32 == id).map_or_else(|| {
         let tool = tool(id);
-        if is_sculpt(tool) { tool.command().icon().expect("sculpting tools have icons") } else { group(id).icon() }
+        if crate::BrushSetFamily::of_tool(tool) == Some(crate::BrushSetFamily::Sculpt) { tool.command().icon().expect("sculpting tools have icons") } else { group(id).icon() }
     }, |p| p.1)
 }
 
@@ -664,14 +664,6 @@ impl crate::UiState {
         self.tool_panels.view(panel, &self.tool_set)
     }
 }
-pub(crate) fn is_drawing(tool: Tool) -> bool {
-    !matches!(tool, Tool::Eraser | Tool::Blend | Tool::Liquify) && !is_retouching(tool)
-}
-
-pub(crate) fn is_sculpt(tool: Tool) -> bool {
-    matches!(tool, Tool::Blend | Tool::Liquify) || is_retouching(tool)
-}
-
 /// Retouching tools paint with pixels from the image rather than a color.
 pub(crate) fn is_retouching(tool: Tool) -> bool {
     matches!(tool, Tool::Clone | Tool::Heal | Tool::SpotHeal)
@@ -919,25 +911,39 @@ fn ordered_settings(values: &BTreeMap<String, f32>) -> impl Iterator<Item = (&St
 }
 
 impl ToolMemory {
-    pub(crate) fn command_preset(&self, command: CommandId) -> Option<u32> {
+    pub(crate) fn command_preset(&self, resolved: &crate::brush_library::ResolvedLibrary, command: CommandId) -> Option<u32> {
         Some(match command {
-            CommandId::DrawingBrush => self.drawing(),
-            CommandId::Sculpt => self.sculpt(),
-            _ => self.tool(command.paint_tool()?),
+            CommandId::DrawingBrush => self.drawing_in(resolved),
+            CommandId::Sculpt => self.sculpt_in(resolved),
+            _ => self.tool_in(resolved, command.paint_tool()?),
         })
     }
-    pub(crate) fn command_preset_in(&self, command: CommandId, brush: &BrushState, canvas_tool: LayerCanvasTool) -> Option<u32> {
-        let remembered = self.command_preset(command)?;
+    pub(crate) fn command_preset_in(
+        &self,
+        resolved: &crate::brush_library::ResolvedLibrary,
+        command: CommandId,
+        brush: &BrushState,
+        canvas_tool: LayerCanvasTool,
+    ) -> Option<u32> {
+        let remembered = self.command_preset(resolved, command)?;
         let active = canvas_tool == LayerCanvasTool::Paint && match command {
-            CommandId::DrawingBrush => is_drawing(brush.tool),
-            CommandId::Sculpt => is_sculpt(brush.tool),
-            _ => command.paint_tool() == Some(brush.tool),
+            CommandId::DrawingBrush => resolved.brush_family(self, brush.preset) == Some(crate::BrushSetFamily::Drawing),
+            CommandId::Sculpt => resolved.brush_family(self, brush.preset) == Some(crate::BrushSetFamily::Sculpt),
+            _ => command.paint_tool().is_some_and(|t| resolved.brush_memory_tool(self, brush.preset).unwrap_or(brush.tool) == t),
         };
         Some(if active { brush.preset } else { remembered })
     }
-    pub(crate) fn tooltip_label(&self, command: CommandId, label: &str, brush: &BrushState, canvas_tool: LayerCanvasTool, localizer: &Localizer) -> String {
+    pub(crate) fn tooltip_label(
+        &self,
+        resolved: &crate::brush_library::ResolvedLibrary,
+        command: CommandId,
+        label: &str,
+        brush: &BrushState,
+        canvas_tool: LayerCanvasTool,
+        localizer: &Localizer,
+    ) -> String {
         if command == CommandId::CenterZoomClicks { return localizer.text(MessageId::ZOOM_TOOL_CENTER_ON_CLICK_TOOLTIP).to_string(); }
-        let Some(preset) = self.command_preset_in(command, brush, canvas_tool) else { return label.to_string(); };
+        let Some(preset) = self.command_preset_in(resolved, command, brush, canvas_tool) else { return label.to_string(); };
         let medium = group(self.base_id(preset)).localized_label(localizer);
         if medium.as_ref() == label { label.to_string() } else { format!("{medium} · {label}") }
     }
@@ -945,14 +951,25 @@ impl ToolMemory {
         let base = self.base_id(id);
         let resolved = crate::brush_library::ResolvedLibrary::of(self);
         let set = resolved.set_of(id).unwrap_or_else(|| crate::brush_library::SetKey::Builtin(group(base)));
-        let op_tool = self.operation_tool(id).unwrap_or_else(|_| tool(base));
-        let mut changed = self.tools.insert(op_tool, id) != Some(id);
+        let mut changed = false;
+        if let Some(mem_tool) = resolved.brush_memory_tool(self, id) {
+            changed |= self.tools.insert(mem_tool, id) != Some(id);
+        }
         changed |= self.remembered_sets.insert(set, id) != Some(id);
         if let crate::brush_library::SetKey::Builtin(g) = set {
             changed |= self.groups.insert(g, id) != Some(id);
         }
-        if is_drawing(op_tool) { changed |= self.drawing != Some(id); self.drawing = Some(id); }
-        if is_sculpt(op_tool) { changed |= self.sculpt != Some(id); self.sculpt = Some(id); }
+        match resolved.brush_family(self, id) {
+            Some(crate::BrushSetFamily::Drawing) => {
+                changed |= self.drawing != Some(id);
+                self.drawing = Some(id);
+            }
+            Some(crate::BrushSetFamily::Sculpt) => {
+                changed |= self.sculpt != Some(id);
+                self.sculpt = Some(id);
+            }
+            None => {}
+        }
         changed
     }
     pub(crate) fn bump_brush_generation(&mut self, id: u32) {
@@ -1332,14 +1349,15 @@ impl ToolMemory {
                 return Err("Invalid own brush set name".into());
             }
         }
-        for (id, includes) in [(self.drawing, is_drawing as fn(Tool) -> bool), (self.sculpt, is_sculpt)] {
+        for (id, expected) in [(self.drawing, crate::BrushSetFamily::Drawing), (self.sculpt, crate::BrushSetFamily::Sculpt)] {
             if let Some(id) = id {
-                let effective_tool = self.operation_tool(id)?;
-                if !includes(effective_tool) { return Err("Invalid remembered tool class".into()); }
+                self.base(id)?;
+                if resolved.brush_family(self, id) != Some(expected) { return Err("Invalid remembered tool class".into()); }
             }
         }
         for (&saved_tool, &id) in &self.tools {
-            if self.operation_tool(id)? != saved_tool {
+            self.base(id)?;
+            if !self.valid_tool_brush_in(&resolved, saved_tool, id) {
                 return Err("Invalid remembered tool".into());
             }
         }
@@ -1513,7 +1531,7 @@ impl ToolMemory {
         }
         let resolved = crate::brush_library::ResolvedLibrary::of(self);
         let mut tools_map = std::mem::take(&mut self.tools);
-        tools_map.retain(|&saved_tool, &mut id| self.operation_tool(id) == Ok(saved_tool));
+        tools_map.retain(|&saved_tool, &mut id| self.valid_tool_brush_in(&resolved, saved_tool, id));
         self.tools = tools_map;
         let mut groups_map = std::mem::take(&mut self.groups);
         groups_map.retain(|&saved_group, &mut id| {
@@ -1521,8 +1539,8 @@ impl ToolMemory {
                 || self.base(id).ok().is_some_and(|b| group(b as u32) == saved_group)
         });
         self.groups = groups_map;
-        self.drawing = self.drawing.filter(|&id| self.operation_tool(id).is_ok_and(is_drawing));
-        self.sculpt = self.sculpt.filter(|&id| self.operation_tool(id).is_ok_and(is_sculpt));
+        self.drawing = self.drawing.filter(|&id| resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Drawing));
+        self.sculpt = self.sculpt.filter(|&id| resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Sculpt));
     }
     pub fn exists(&self, id: u32) -> bool {
         preset(id).is_ok() || self.brushes.contains_key(&id)
@@ -1531,8 +1549,8 @@ impl ToolMemory {
         let resolved = crate::brush_library::ResolvedLibrary::of(self);
         slot.member_in_library(variant, self, &resolved).is_some()
     }
-    pub(crate) fn valid_tool_brush(&self, saved_tool: Tool, id: u32) -> bool {
-        self.exists(id) && self.operation_tool(id) == Ok(saved_tool)
+    pub(crate) fn valid_tool_brush_in(&self, resolved: &crate::brush_library::ResolvedLibrary, saved_tool: Tool, id: u32) -> bool {
+        self.exists(id) && resolved.brush_memory_tool(self, id) == Some(saved_tool)
     }
     pub fn accepts_remembered_path(&self, resolved: &crate::brush_library::ResolvedLibrary, path: &str, value: &serde_json::Value) -> bool {
         let parse_id = |v: &serde_json::Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
@@ -1541,30 +1559,16 @@ impl ToolMemory {
         }
         let Some(id) = parse_id(value).filter(|&id| self.exists(id)) else { return false };
         match path {
-            "/tools/drawing" => self.operation_tool(id).is_ok_and(is_drawing),
-            "/tools/sculpt" => self.operation_tool(id).is_ok_and(is_sculpt),
-            p if let Some(k) = p.strip_prefix("/tools/tools/") => serde_json::from_value::<Tool>(k.into()).is_ok_and(|t| self.valid_tool_brush(t, id)),
+            "/tools/drawing" => resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Drawing),
+            "/tools/sculpt" => resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Sculpt),
+            p if let Some(k) = p.strip_prefix("/tools/tools/") => serde_json::from_value::<Tool>(k.into()).is_ok_and(|t| self.valid_tool_brush_in(resolved, t, id)),
             p if let Some(k) = p.strip_prefix("/tools/groups/") => serde_json::from_value::<ToolGroup>(k.into()).is_ok_and(|g| resolved.set_of(id) == Some(crate::brush_library::SetKey::Builtin(g))),
             p if let Some(k) = p.strip_prefix("/tools/remembered_sets/") => k.replace("~1", "/").replace("~0", "~").parse().is_ok_and(|s| resolved.set_of(id) == Some(s)),
             _ => true,
         }
     }
     pub(crate) fn operation_tool(&self, id: u32) -> Result<Tool, String> {
-        let base_tool = tool(self.base(id)? as u32);
-        if is_retouching(base_tool) {
-            return Ok(base_tool);
-        }
-        let effective_type = self.brush_types.get(&id).copied()
-            .or_else(|| self.brushes.get(&id).and_then(|own| own.brush_type));
-        Ok(match effective_type {
-            Some(crate::BrushType::Blender) => Tool::Blend,
-            Some(crate::BrushType::Liquify) => Tool::Liquify,
-            Some(_) if base_tool == Tool::Eraser || is_drawing(base_tool) => base_tool,
-            Some(crate::BrushType::Ink) => Tool::Pen,
-            Some(crate::BrushType::DryMedia) => Tool::Pencil,
-            Some(crate::BrushType::Stamp | crate::BrushType::Bristle | crate::BrushType::WetPaint | crate::BrushType::Watercolor) => Tool::Brush,
-            None => base_tool,
-        })
+        Ok(tool(self.base(id)? as u32))
     }
     pub(crate) fn base_id(&self, id: u32) -> u32 {
         self.brushes.get(&id).map_or(id, |own| own.base)
@@ -1797,17 +1801,52 @@ impl ToolMemory {
         }
         true
     }
-    pub fn tool(&self, tool: Tool) -> u32 {
+    pub(crate) fn tool_in(&self, resolved: &crate::brush_library::ResolvedLibrary, tool: Tool) -> u32 {
+        let valid = |id: u32| self.valid_tool_brush_in(resolved, tool, id);
         self.tools
             .get(&tool)
             .copied()
+            .filter(|&id| valid(id))
+            .or_else(|| Some(tool.default_preset()).filter(|&id| valid(id)))
+            .or_else(|| {
+                resolved
+                    .first_set_of(tool)
+                    .and_then(|set| resolved.first_brush_in_set(set))
+            })
             .unwrap_or_else(|| tool.default_preset())
     }
-    pub(crate) fn drawing(&self) -> u32 {
-        self.drawing.unwrap_or_else(|| self.tool(Tool::Pencil))
+    pub fn tool(&self, tool: Tool) -> u32 {
+        self.tool_in(&crate::brush_library::ResolvedLibrary::of(self), tool)
     }
-    pub(crate) fn sculpt(&self) -> u32 {
-        self.sculpt.unwrap_or_else(|| self.tool(Tool::Blend))
+    fn family_preset_in(
+        &self,
+        resolved: &crate::brush_library::ResolvedLibrary,
+        family: crate::BrushSetFamily,
+        remembered: Option<u32>,
+        fallback_tool: Tool,
+    ) -> u32 {
+        remembered
+            .filter(|&id| resolved.brush_family(self, id) == Some(family))
+            .or_else(|| {
+                let fallback = self.tool_in(resolved, fallback_tool);
+                (resolved.brush_family(self, fallback) == Some(family)).then_some(fallback)
+            })
+            .or_else(|| {
+                resolved
+                    .first_set_of_family(family)
+                    .and_then(|set| resolved.first_brush_in_set(set))
+            })
+            .unwrap_or_else(|| fallback_tool.default_preset())
+    }
+    pub(crate) fn drawing_in(&self, resolved: &crate::brush_library::ResolvedLibrary) -> u32 {
+        self.family_preset_in(resolved, crate::BrushSetFamily::Drawing, self.drawing, Tool::Pencil)
+    }
+    pub(crate) fn sculpt_in(&self, resolved: &crate::brush_library::ResolvedLibrary) -> u32 {
+        self.family_preset_in(resolved, crate::BrushSetFamily::Sculpt, self.sculpt, Tool::Blend)
+    }
+    #[cfg(test)]
+    pub(crate) fn drawing(&self) -> u32 {
+        self.drawing_in(&crate::brush_library::ResolvedLibrary::of(self))
     }
     pub fn group(&self, group: ToolGroup) -> u32 {
         self.groups

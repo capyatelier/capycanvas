@@ -1073,7 +1073,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(crate) fn header_tool_label(&self, control: ToolbarControl) -> String {
         if let ToolbarControl::Command { command } = control {
-            if self.tools.command_preset(command).is_some()
+            if self.tools.command_preset(&self.state.library_faces.resolved, command).is_some()
                 && let Some(view) = self.state.commands.iter().find(|c| c.id == command) {
                 return view.tooltip.clone();
             }
@@ -1195,7 +1195,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let outline = painting && !trim_eraser && match self.state.settings.brush_outline {
             BrushOutline::Always => true,
             BrushOutline::HideWhilePainting => !contact || erasing
-                || matches!(self.state.brush.tool, Tool::Blend | Tool::Liquify | Tool::Clone | Tool::Heal | Tool::SpotHeal),
+                || tools::is_retouching(self.state.brush.tool)
+                || self.engine.configured_brush().moves_paint_only(),
             BrushOutline::Never => false,
         };
         let selection_brush = self.selection_stroke_active();
@@ -2736,7 +2737,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.canvas_idle() { self.idle_gates() } else { self.published_idle }
     }
     fn command_tooltip(&self, id: CommandId, label: &str) -> String {
-        let label = self.tools.tooltip_label(id, label, &self.state.brush, self.layer_interaction.tool, &self.state.localization);
+        let label = self.tools.tooltip_label(&self.state.library_faces.resolved, id, label, &self.state.brush, self.layer_interaction.tool, &self.state.localization);
         self.state.settings.action_tooltip_localized(&label, &UiAction::Invoke { command: id }, self.state.platform, &self.state.localization)
     }
     fn command_label(&self, id: CommandId) -> std::sync::Arc<str> {
@@ -2768,7 +2769,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Select => self.selection_tools.options.tool.command().icon(),
             CommandId::ZenMode => Some(self.state.settings.zen_icon.icon()),
             CommandId::Fullscreen if self.state.fullscreen => Some("fullscreen-exit"),
-            _ => self.tools.command_preset_in(id, &self.state.brush, self.layer_interaction.tool).map(|preset| tools::icon(self.tools.base_id(preset))).or_else(||id.icon()),
+            _ => self.tools.command_preset_in(&self.state.library_faces.resolved, id, &self.state.brush, self.layer_interaction.tool).map(|preset| tools::icon(self.tools.base_id(preset))).or_else(||id.icon()),
         }
     }
     /// Zen keeps a column open unless it shows a panel Zen keeps visible.
@@ -3285,9 +3286,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | (CommandId::SelectionEditing, Some((_, RegionSource::Editing, _)))
                 | (CommandId::SelectionReference, Some((_, RegionSource::Reference, _))))
             || (self.layer_interaction.tool == LayerCanvasTool::Paint
-            && ((id == CommandId::DrawingBrush && tools::is_drawing(self.state.brush.tool))
-                || (id == CommandId::Sculpt && tools::is_sculpt(self.state.brush.tool))
-                || id.paint_tool() == Some(self.state.brush.tool)))
+            && ((id == CommandId::DrawingBrush && self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool) == Some(crate::BrushSetFamily::Drawing))
+                || (id == CommandId::Sculpt && self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool) == Some(crate::BrushSetFamily::Sculpt))
+                || id.paint_tool().is_some_and(|t| self.state.library_faces.brush_memory_tool(self.state.brush.preset, self.state.brush.tool) == t)))
             || matches!(
                 (id, self.layer_interaction.tool),
                 (CommandId::Lasso, LayerCanvasTool::Select)
@@ -6615,11 +6616,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((BRUSH | DOCUMENT, true))
             }
             CommandId::Sculpt => {
-                self.select_brush(self.tools.sculpt())?;
+                let id = self.tools.sculpt_in(&self.state.library_faces.resolved);
+                self.select_brush(id)?;
                 Ok((BRUSH, false))
             }
             CommandId::DrawingBrush => {
-                self.select_brush(self.tools.drawing())?;
+                let id = self.tools.drawing_in(&self.state.library_faces.resolved);
+                self.select_brush(id)?;
                 Ok((BRUSH, false))
             }
             CommandId::Pen
@@ -6632,7 +6635,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::Clone
             | CommandId::Heal
             | CommandId::SpotHeal => {
-                self.select_brush(self.tools.tool(command.paint_tool().unwrap()))?;
+                let id = self.tools.tool_in(&self.state.library_faces.resolved, command.paint_tool().unwrap());
+                self.select_brush(id)?;
                 Ok((BRUSH, false))
             }
             CommandId::LiquifyReset | CommandId::LiquifyAdjust => {
@@ -8111,7 +8115,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let id = match resolved {
                 ToolbarControl::Brush { id } => id,
                 ToolbarControl::BrushSet { set } => self.tools.brush_for_set_in(&self.state.library_faces.resolved, set)?,
-                ToolbarControl::Command { command } => self.tools.command_preset_in(command, &self.state.brush, self.layer_interaction.tool)?,
+                ToolbarControl::Command { command } => self.tools.command_preset_in(&self.state.library_faces.resolved, command, &self.state.brush, self.layer_interaction.tool)?,
                 _ => return None,
             };
             if id == self.state.brush.preset || presets.contains(&id) { return None; }
@@ -8190,7 +8194,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if bindings_changed {
             self.customization_copy.borrow_mut().color_picker_buttons.clear();
             for command in &mut self.state.commands {
-                let label = self.tools.tooltip_label(command.id, &command.label, &self.state.brush, self.layer_interaction.tool, &self.state.localization);
+                let label = self.tools.tooltip_label(&self.state.library_faces.resolved, command.id, &command.label, &self.state.brush, self.layer_interaction.tool, &self.state.localization);
                 command.tooltip = self.state.settings.action_tooltip_localized(
                     &label,
                     &UiAction::Invoke {

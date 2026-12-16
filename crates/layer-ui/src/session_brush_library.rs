@@ -32,7 +32,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn open_library_sheet(&mut self, sheet: BrushLibrarySheet, force_library: bool) -> UiChange {
         let (tool, set) = self.brush_location(self.state.brush.preset);
-        let family = BrushSetFamily::of_tool(tool);
+        let family = self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool);
         let s = self.brush_settings.get_or_insert_with(|| BrushSettingsSession {
             page: LibraryPage::Library,
             browsing_tool: tool,
@@ -462,7 +462,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn brush_location(&self, id: u32) -> (Tool, SetKey) {
         let resolved = &self.state.library_faces.resolved;
         let set = resolved.set_of(id).unwrap_or_else(|| SetKey::Builtin(tools::group(self.tools.base_id(id))));
-        let tool = self.tools.tool_of(id).map(library_tool)
+        let tool = resolved.brush_memory_tool(&self.tools, id)
+            .or_else(|| self.tools.tool_of(id))
+            .map(library_tool)
             .or_else(|| resolved.primary_tool_of_set(set))
             .unwrap_or(Tool::Brush);
         (tool, set)
@@ -556,7 +558,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Err(action) => match action {
                     BrushLibraryAction::OpenLibrary => {
                         let (tool, set) = self.brush_location(self.state.brush.preset);
-                        let family = BrushSetFamily::of_tool(tool);
+                        let family = self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool);
                         if self.state.customization.drawer.as_ref().is_some_and(crate::ContentDrawer::is_brush) {
                             self.state.customization.drawer = None;
                             extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
@@ -580,7 +582,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let s = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
                         let anchored = s.anchored;
                         if !was_open {
-                            (s.browsing_tool, s.family, s.source) = (tool, BrushSetFamily::of_tool(tool), LibrarySource::Set { set });
+                            let family = self.state.library_faces.brush_family(id, self.state.brush.tool);
+                            (s.browsing_tool, s.family, s.source) = (tool, family, LibrarySource::Set { set });
                         }
                         (s.page, s.focused, s.undo_focus, s.naming, s.renaming_set, s.highlight_brush, s.highlight_set) =
                             (LibraryPage::Brush, true, true, false, None, None, None);

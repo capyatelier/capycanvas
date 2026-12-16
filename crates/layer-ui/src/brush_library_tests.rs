@@ -2449,7 +2449,7 @@ fn viewed_set_reconciles_after_move_type_change_undo_and_redo() {
     brush_settings(&mut s, BrushSettingsAction::SetType { brush_type: BrushType::Blender }).unwrap();
     let after_type = library_view(&s);
     let active_after_type = after_type.active_set().unwrap();
-    assert_ne!(active_after_type, single_set);
+    assert_eq!(active_after_type, single_set);
     assert!(after_type.sets.iter().any(|row| row.key == active_after_type));
 }
 
@@ -2663,4 +2663,113 @@ fn undo_and_redo_follow_moved_brush_when_viewed_set_leaves_family() {
     brush_library(&mut s, BrushLibraryAction::SelectSet { set: smudge_set }).unwrap();
     brush_settings(&mut s, BrushSettingsAction::Redo).unwrap();
     assert_eq!(library_view(&s).active_set(), Some(SetKey::Builtin(ToolGroup::Pencil)));
+}
+
+#[test]
+fn retyping_brush_keeps_set_family_and_sculpt_always_opens() {
+    use crate::{BrushSetFamily, BrushSettingsAction, BrushType, ResolvedLibrary, SetKey};
+
+    let sketch_with_sculpt = || {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState {
+                layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+                ..WorkspaceState::default()
+            }),
+        }).unwrap();
+        let brush_id = s.state.workspace.layout.header.entries().find(|e| {
+            e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } }
+        }).unwrap().id;
+        let sculpt_id = s.state.workspace.layout.header.entries().find(|e| {
+            e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Sculpt } }
+        }).unwrap().id;
+        s.dispatch(UiAction::MeasureHeader {
+            height: 60.,
+            items: vec![
+                HeaderItemBounds { id: brush_id, bounds: Bounds { x: 750., y: 0., width: 40., height: 60. } },
+                HeaderItemBounds { id: sculpt_id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } },
+            ],
+        }).unwrap();
+        (s, brush_id, sculpt_id)
+    };
+
+    let gpen = DefaultBrushPreset::GPen as u32;
+    let pencil = DefaultBrushPreset::Pencil as u32;
+    let blender = DefaultBrushPreset::SoftBlender as u32;
+    assert_eq!(gpen, 1);
+
+    let (mut s, brush_id, sculpt_id) = sketch_with_sculpt();
+    s.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Open).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::SetType { brush_type: BrushType::Blender }).unwrap();
+    assert_eq!(BrushType::of(s.engine.configured_brush()), Some(BrushType::Blender));
+    assert!(s.command(CommandId::DrawingBrush).selected);
+    assert!(!s.command(CommandId::Sculpt).selected);
+    assert_eq!(s.tools.drawing, Some(gpen));
+    assert_ne!(s.tools.sculpt, Some(gpen));
+    assert_ne!(s.tools.tools.get(&Tool::Blend), Some(&gpen));
+
+    s.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
+    s.dispatch(UiAction::ActivateHeaderItem { id: sculpt_id }).unwrap();
+    let resolved = ResolvedLibrary::of(&s.tools);
+    let opened_set = resolved.set_of(s.state.brush.preset).unwrap();
+    assert!(resolved.set_in_family(opened_set, BrushSetFamily::Sculpt));
+    assert!(s.command(CommandId::Sculpt).selected);
+    s.dispatch(UiAction::ActivateHeaderItem { id: sculpt_id }).unwrap();
+    assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Sculpt));
+
+    s.dispatch(UiAction::SelectBrush { id: blender }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Open).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::SetType { brush_type: BrushType::Ink }).unwrap();
+    assert_eq!(BrushType::of(s.engine.configured_brush()), Some(BrushType::Ink));
+    assert!(s.command(CommandId::Sculpt).selected);
+    assert!(!s.command(CommandId::DrawingBrush).selected);
+    assert_eq!(s.tools.sculpt, Some(blender));
+    assert_ne!(s.tools.drawing, Some(blender));
+    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+    let resolved = ResolvedLibrary::of(&s.tools);
+    assert!(resolved.set_in_family(resolved.set_of(s.state.brush.preset).unwrap(), BrushSetFamily::Drawing));
+
+    let saved = serde_json::json!({
+        "version": 4,
+        "preset": pencil,
+        "tools": {
+            "sculpt": gpen,
+            "tools": { "blend": gpen },
+            "brush_types": { "1": "blender" }
+        }
+    });
+    let restored_editing = EditingState::restore(&saved.to_string(), &Localizer::shared(UiLanguage::English));
+
+    restored_editing.validate().unwrap();
+    assert_eq!(restored_editing.tools.brush_types.get(&gpen), Some(&BrushType::Blender));
+    assert_ne!(restored_editing.tools.sculpt, Some(gpen));
+    assert_ne!(restored_editing.tools.tools.get(&Tool::Blend), Some(&gpen));
+
+    let (mut restored, _, sculpt_id) = sketch_with_sculpt();
+    restored.restore_editing(restored_editing).unwrap();
+    restored.dispatch(UiAction::ActivateHeaderItem { id: sculpt_id }).unwrap();
+    let resolved = ResolvedLibrary::of(&restored.tools);
+    let sculpt_set = resolved.set_of(restored.state.brush.preset).unwrap();
+    assert!(resolved.set_in_family(sculpt_set, BrushSetFamily::Sculpt));
+    assert_ne!(restored.state.brush.preset, gpen);
+    restored.dispatch(UiAction::SelectBrush { id: gpen }).unwrap();
+    assert_eq!(BrushType::of(restored.engine.configured_brush()), Some(BrushType::Blender));
+    assert_eq!(resolved.set_of(gpen), Some(SetKey::Builtin(ToolGroup::Pen)));
+    assert!(restored.command(CommandId::DrawingBrush).selected);
+
+    let smudge = DefaultBrushPreset::Smudge as u32;
+    brush_library(&mut restored, crate::BrushLibraryAction::MoveBrushes {
+        ids: [smudge].into(),
+        destination: SetKey::Builtin(ToolGroup::Pen),
+        index: None,
+    }).unwrap();
+    restored.dispatch(UiAction::SelectBrush { id: smudge }).unwrap();
+    assert!(restored.command(CommandId::DrawingBrush).selected);
+    assert!(!restored.command(CommandId::Sculpt).selected);
+    assert_ne!(restored.tools.sculpt, Some(smudge));
+    restored.dispatch(UiAction::ActivateHeaderItem { id: sculpt_id }).unwrap();
+    let resolved = ResolvedLibrary::of(&restored.tools);
+    assert!(resolved.set_in_family(resolved.set_of(restored.state.brush.preset).unwrap(), BrushSetFamily::Sculpt));
+    assert_ne!(restored.state.brush.preset, smudge);
 }

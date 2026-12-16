@@ -28,8 +28,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let set = resolved
                     .set_of(preset)
                     .unwrap_or_else(|| crate::brush_library::SetKey::Builtin(tools::group(self.state.brush.base)));
-                let tool = crate::brush_library::library_tool(self.state.brush.tool);
-                let family = crate::brush_library::BrushSetFamily::of_tool(tool);
+                let tool = crate::brush_library::library_tool(self.state.library_faces.brush_memory_tool(preset, self.state.brush.tool));
+                let family = self.state.library_faces.brush_family(preset, self.state.brush.tool);
                 let was_open = self.brush_settings.is_some();
                 let session = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
                 let anchored = session.anchored;

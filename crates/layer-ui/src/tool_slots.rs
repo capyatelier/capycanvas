@@ -157,9 +157,12 @@ impl ToolControlGroup {
             Self::Slot(slot) => slot.active(state).is_some(),
             Self::Navigation => matches!(state.layer_tools.tool, LayerCanvasTool::Hand | LayerCanvasTool::RotateView),
             Self::Selection => state.layer_tools.tool.selection_tool().is_some(),
-            Self::Brush(tool) => state.layer_tools.tool == LayerCanvasTool::Paint && state.brush.tool == tool,
-            Self::Drawing => state.layer_tools.tool == LayerCanvasTool::Paint && tools::is_drawing(state.brush.tool),
-            Self::Sculpt => state.layer_tools.tool == LayerCanvasTool::Paint && tools::is_sculpt(state.brush.tool),
+            Self::Brush(tool) => state.layer_tools.tool == LayerCanvasTool::Paint
+                && state.library_faces.brush_memory_tool(state.brush.preset, state.brush.tool) == tool,
+            Self::Drawing => state.layer_tools.tool == LayerCanvasTool::Paint
+                && state.library_faces.brush_family(state.brush.preset, state.brush.tool) == Some(crate::BrushSetFamily::Drawing),
+            Self::Sculpt => state.layer_tools.tool == LayerCanvasTool::Paint
+                && state.library_faces.brush_family(state.brush.preset, state.brush.tool) == Some(crate::BrushSetFamily::Sculpt),
         }
     }
 }
@@ -917,15 +920,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
     pub(super) fn group_variant(&self, group: ToolControlGroup) -> ToolVariant {
+        let resolved = &self.state.library_faces.resolved;
         let id = match group {
             ToolControlGroup::Slot(slot) => return self.state.slot_variant(slot),
             ToolControlGroup::Navigation => return ToolVariant::active(&self.state).filter(|v| group.contains_in(*v, &self.state.library_faces)).unwrap_or(command(CommandId::Hand)),
             ToolControlGroup::Selection => return command(self.selection_tools.options.tool.command()),
-            ToolControlGroup::Brush(tool) => self.tools.command_preset_in(tool.command(), &self.state.brush, self.layer_interaction.tool).unwrap(),
-            ToolControlGroup::Drawing => self.tools.command_preset_in(CommandId::DrawingBrush, &self.state.brush, self.layer_interaction.tool).unwrap(),
-            ToolControlGroup::Sculpt => self.tools.command_preset_in(CommandId::Sculpt, &self.state.brush, self.layer_interaction.tool).unwrap(),
+            ToolControlGroup::Brush(tool) => self.tools.command_preset_in(resolved, tool.command(), &self.state.brush, self.layer_interaction.tool).unwrap(),
+            ToolControlGroup::Drawing => self.tools.command_preset_in(resolved, CommandId::DrawingBrush, &self.state.brush, self.layer_interaction.tool).unwrap(),
+            ToolControlGroup::Sculpt => self.tools.command_preset_in(resolved, CommandId::Sculpt, &self.state.brush, self.layer_interaction.tool).unwrap(),
         };
-        let resolved = &self.state.library_faces.resolved;
         if let Some(set) = resolved.set_of(id) {
             let variant = match set {
                 crate::brush_library::SetKey::Builtin(g) => ToolVariant::BrushGroup { group: g },
