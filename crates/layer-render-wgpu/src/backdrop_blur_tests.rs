@@ -5,6 +5,9 @@ use layer_core::authored::*;
 use std::sync::Arc;
 use layer_render::{FramePacket, ViewState};
 
+#[path = "../../ctk-runtime/tests/support/count_allocations.rs"]
+mod allocations;
+
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 impl BackdropBlur {
     pub(crate) fn new(device: &crate::PipelineDevice, format: wgpu::TextureFormat) -> Self { Self::from_recipes(device, format, &Recipes::new(device, format, crate::SdrSurfaceColor::Srgb)) }
@@ -1754,4 +1757,78 @@ fn moving_bridge_mesh_damage_scoped_body_slots_pinned_and_rotated() {
             assert!(worst.0 <= max_diff, "turn {turns} diverged from turn 0 on extent {logical:?}: worst={} at ({},{})", worst.0, worst.1, worst.2);
         }
     }
+}
+
+#[test]
+fn blur_interior_clipping_excludes_other_outlines_and_covers_each_region() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let extent = [128u32, 96u32];
+    let mut blur = BackdropBlur::new(&r.device, FORMAT);
+    let mut uploads = crate::Uploads::new(&r.device, 16 * 1024);
+    blur.placed = vec![
+        region([10., 10., 60., 50.], [8.; 4]),
+        region([24., 22., 24., 20.], [4.; 4]),
+        region([70., 10., 44., 50.], [8.; 4]),
+        region([40., 36., 50., 44.], [6.; 4]).with_clip([44., 40., 38., 36.], [4.; 4]),
+        region([88., 66., 30., 24.], [4.; 4]),
+        region([10., 68., 30., 20.], [4.; 4]).with_strength(0.),
+        region([120., 80., 0., 0.], [4.; 4]),
+        region([14., 14., 36., 32.], [6.; 4]).with_contrast([0.3, 0.3, 0.3, 0.], [0.6, 4., 0., 0.]),
+    ];
+    let mut enc = r.device().create_command_encoder(&Default::default());
+    blur.prepare(r.device(), &mut uploads, &mut enc, extent).unwrap();
+    uploads.finish_raw(&enc);
+    r.queue().submit([enc.finish()]);
+    let _ = r.device().poll(wgpu::PollType::wait_indefinitely());
+
+    let outlines: Vec<PixelRect> = blur.placed.iter().map(|reg| {
+        if reg.shape[1] == 0. { return PixelRect::EMPTY; }
+        let o = rect_to_pixels(reg.bounds, extent, 1.);
+        if reg.has_clip() { o.intersect(rect_to_pixels(reg.clip_rect, extent, 1.)) } else { o }
+    }).collect();
+    assert!(!blur.interiors.is_empty());
+    for &(rect, _) in &blur.interiors {
+        let owners = outlines.iter().filter(|o| !o.intersect(rect).is_empty()).count();
+        assert_eq!(owners, 1, "interior {rect:?} must not overlap any other region's outline");
+    }
+    let all_pieces: Vec<PixelRect> = blur.interiors.iter().map(|(r, _)| *r)
+        .chain(blur.edge_areas.iter().map(|(r, _)| *r))
+        .collect();
+    for y in 0..extent[1] {
+        for x in 0..extent[0] {
+            let p = PixelRect::new(x, y, x + 1, y + 1);
+            let expected = outlines.iter().filter(|o| !o.intersect(p).is_empty()).count();
+            let covered = all_pieces.iter().filter(|a| !a.intersect(p).is_empty()).count();
+            assert_eq!(covered, expected, "pixel ({x},{y}): covered {covered} times, expected {expected}");
+        }
+    }
+}
+
+#[test]
+fn prepare_on_separate_regions_allocates_in_proportion_to_regions() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let extent = [2560u32, 1600u32];
+    let mut blur = BackdropBlur::new(&r.device, FORMAT);
+    let mut uploads = crate::Uploads::new(&r.device, 64 * 1024);
+    blur.placed = (0..64)
+        .map(|i| region([16. + (i % 16) as f32 * 150., 16. + (i / 16) as f32 * 150., 120., 120.], [12.; 4]))
+        .collect();
+    {
+        let mut enc = r.device().create_command_encoder(&Default::default());
+        blur.prepare(r.device(), &mut uploads, &mut enc, extent).unwrap();
+        uploads.finish_raw(&enc);
+        r.queue().submit([enc.finish()]);
+        let _ = r.device().poll(wgpu::PollType::wait_indefinitely());
+    }
+    blur.uploaded.store(false, Ordering::Release);
+    let mut enc = r.device().create_command_encoder(&Default::default());
+    let (res, allocs) = allocations::count_heap_allocs(|| {
+        blur.prepare(r.device(), &mut uploads, &mut enc, extent)
+    });
+    res.unwrap();
+    uploads.finish_raw(&enc);
+    r.queue().submit([enc.finish()]);
+    let _ = r.device().poll(wgpu::PollType::wait_indefinitely());
+    assert!(blur.interiors.len() >= 64);
+    assert!(allocs <= 64 * 4, "prepare on 64 separate regions must allocate O(N), got {allocs}");
 }

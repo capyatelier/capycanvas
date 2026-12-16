@@ -868,13 +868,12 @@ impl BackdropBlur {
         self.interiors.clear();
         self.solid.clear();
         let mut edges = Vec::with_capacity(8 * self.placed.len());
-        let outline = |region: &BackdropRegion| {
-            let mut r = rect_to_pixels(region.bounds, extent, 1.);
-            if region.has_clip() {
-                r = r.intersect(rect_to_pixels(region.clip_rect, extent, 1.));
-            }
-            r
-        };
+        let outlines: Vec<PixelRect> = self.placed.iter().map(|region| {
+            if region.shape[1] == 0. { return PixelRect::EMPTY; }
+            let r = rect_to_pixels(region.bounds, extent, 1.);
+            if region.has_clip() { r.intersect(rect_to_pixels(region.clip_rect, extent, 1.)) } else { r }
+        }).collect();
+        let (mut cross, mut rest, mut next_rest, mut free, mut kept) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for (index, region) in self.placed.iter().enumerate() {
             if region.shape[1] == 0. { continue; }
             let [x, y, w, h] = region.bounds;
@@ -902,34 +901,37 @@ impl BackdropBlur {
             let body = (region.contrast_options[1] >= 4.).then(|| (region.contrast_options[1] - 4.) as usize);
             let rounded = region.shape[0] > 0. && region.shape[1] >= 1. && region.radii.iter().all(|r| *r >= 0.);
             let column = PixelRect::new(xs[2], ys[1], xs[3], ys[4]);
-            let cross: Vec<PixelRect> = std::iter::once(column).chain(PixelRect::new(xs[1], ys[2], xs[4], ys[3]).subtract(column))
-                .map(|piece| clip_safe.map_or(piece, |safe| piece.intersect(safe)))
-                .filter(|piece| rounded && !piece.is_empty()).collect();
+            cross.clear();
+            if rounded {
+                cross.extend(std::iter::once(column).chain(PixelRect::new(xs[1], ys[2], xs[4], ys[3]).subtract(column))
+                    .map(|piece| clip_safe.map_or(piece, |safe| piece.intersect(safe)))
+                    .filter(|piece| !piece.is_empty()));
+            }
             self.solid.extend(&cross);
-            if region.has_contrast() && body.is_none() {
+            if cross.is_empty() || (region.has_contrast() && body.is_none()) {
                 edges.push(edge(whole));
                 continue;
             }
-            let mut rest = vec![whole];
-            for piece in cross {
-                rest = rest.into_iter().flat_map(|r| r.subtract(piece)).filter(|r| !r.is_empty()).collect();
-                let mut free = vec![piece];
-                for (_, other) in self.placed.iter().enumerate().filter(|(other, region)| *other != index && region.shape[1] != 0.) {
-                    let cutter = outline(other);
-                    let mut kept = Vec::with_capacity(free.len());
-                    for fragment in free {
-                        rest.push(fragment.intersect(cutter));
-                        kept.extend(fragment.subtract(cutter));
+            rest.clear();
+            rest.push(whole);
+            for &piece in &cross {
+                next_rest.clear();
+                next_rest.extend(rest.drain(..).flat_map(|r| r.subtract(piece)).filter(|r| !r.is_empty()));
+                std::mem::swap(&mut rest, &mut next_rest);
+                free.clear();
+                free.push(piece);
+                for (other, &cutter) in outlines.iter().enumerate() {
+                    if other == index || piece.intersect(cutter).is_empty() { continue; }
+                    kept.clear();
+                    for fragment in free.drain(..) {
+                        rest.extend(Some(fragment.intersect(cutter)).filter(|hit| !hit.is_empty()));
+                        kept.extend(fragment.subtract(cutter).into_iter().filter(|f| !f.is_empty()));
                     }
-                    free = kept.into_iter().filter(|f| !f.is_empty()).collect();
-                    if free.is_empty() {
-                        break;
-                    }
+                    std::mem::swap(&mut free, &mut kept);
                 }
-                self.interiors.extend(free.into_iter().map(|f| (f, body)));
+                self.interiors.extend(free.drain(..).map(|f| (f, body)));
             }
-            rest.retain(|r| !r.is_empty());
-            edges.extend(rest.into_iter().map(edge));
+            edges.extend(rest.drain(..).map(edge));
         }
         self.edge_areas = edges.iter().map(|edge| {
             let [x, y, w, h] = edge.area;
