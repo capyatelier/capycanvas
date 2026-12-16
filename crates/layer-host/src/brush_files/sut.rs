@@ -27,90 +27,87 @@ use std::f32::consts::FRAC_PI_2;
 use std::io::Cursor;
 use std::sync::atomic::AtomicBool;
 
-const MOST_BRUSHES: usize = 256;
-const MOST_PNGS: usize = 32;
-const MOST_TAR_FILES: usize = 64;
-const MOST_CURVE_POINTS: u32 = 64;
+const BRUSHES_PER_FILE: usize = 256;
+const PNG_CANDIDATES: usize = 32;
+const TAR_ENTRIES_PER_ARCHIVE: usize = 64;
+const CURVE_POINT_LIMIT: u32 = 64;
+const TAPER_TARGET_LIMIT: u32 = 64;
+const SIZE_TAPER_TARGET: u32 = 1001;
 const MAX_FOLDER_DEPTH: usize = 32;
 const MAX_KEY_LEN: usize = 512;
 const DEFAULT_CSP_PPI: f64 = 350.0;
-const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const C2F_MAGIC: [u8; 8] = [0x89, b'C', b'2', b'F', 0x0D, 0x0A, 0x1A, 0x0A];
 const MATERIAL_SCRATCH: u64 = 1 << 20;
+const PALE_INK_RATIO: u64 = 50;
+const STRAIGHT_RESPONSE: [(f32, f32); 2] = [(0.0, 0.0), (1.0, 1.0)];
 
-const TURNS_WITH_TILT: i64 = 0x20;
-const TURNS_WITH_STROKE: i64 = 0x40;
-const TURNS_AT_RANDOM: i64 = 0x80;
+struct Reader<'a> { rest: &'a [u8] }
 
-const BY_PRESSURE: u32 = 0x10;
-const BY_TILT: u32 = 0x20;
-const BY_SPEED: u32 = 0x40;
-const BY_CHANCE: u32 = 0x80;
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self { Self { rest: bytes } }
 
-const TAPERS_OPACITY: u32 = 112;
-const TAPERS_SIZE: u32 = 1001;
-const TAPERS_FLOW: u32 = 1021;
-
-struct EffectorCurve {
-    least: f32,
-    points: Vec<(f32, f32)>,
-}
-
-struct Effector {
-    pressure: Option<EffectorCurve>,
-    tilt: Option<EffectorCurve>,
-    speed: Option<f32>,
-    random: Option<f32>,
-}
-
-fn find_bytes(hay: &[u8], from: usize, needle: &[u8]) -> Option<usize> {
-    hay.get(from..)?.windows(needle.len()).position(|w| w == needle).map(|p| p + from)
-}
-
-fn parse_effector(blob: &[u8]) -> Option<Effector> {
-    let word = |at: usize| blob.get(at..at.checked_add(4)?).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-    let head = word(0)? as usize;
-    if !(40..=48).contains(&head) || !head.is_multiple_of(4) || head > blob.len() { return None; }
-    let on = word(8)?;
-    let least = |k: usize| word(12 + 4 * k).map_or(0.0, |v| (v as i32).clamp(0, 100) as f32 / 100.0);
-    let (p_bytes, t_bytes) = (word(32)? as usize, word(36)? as usize);
-    let p_curve = (p_bytes > 0).then(|| curve_points(blob, head, p_bytes)).flatten().and_then(|raw| bent_curve(&raw).or_else(|| tidy_curve(raw)));
-    let t_curve = head.checked_add(p_bytes)
-        .filter(|_| t_bytes > 0 && (p_bytes == 0 || p_curve.is_some()))
-        .and_then(|at| tidy_curve(curve_points(blob, at, t_bytes)?));
-    let straight = || vec![(0.0, 0.0), (1.0, 1.0)];
-    let source = |bit: u32, k: usize, pts: Option<Vec<(f32, f32)>>| {
-        (on & bit != 0).then(|| EffectorCurve { least: least(k), points: pts.unwrap_or_else(straight) })
-    };
-    Some(Effector {
-        pressure: source(BY_PRESSURE, 0, p_curve),
-        tilt: source(BY_TILT, 1, t_curve),
-        speed: (on & BY_SPEED != 0).then(|| least(2)),
-        random: (on & BY_CHANCE != 0).then(|| least(3)),
-    })
-}
-
-fn random_minimum(blob: &[u8]) -> Option<(u32, i32)> {
-    let word = |at: usize| blob.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-    parse_effector(blob)?;
-    Some((word(8)?, word(24)? as i32))
-}
-
-fn curve_points(blob: &[u8], at: usize, bytes: usize) -> Option<Vec<(f64, f64)>> {
-    let word = |p: usize| blob.get(p..p.checked_add(4)?).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-    let (kind, count, stride) = (word(at)?, word(at.checked_add(4)?)?, word(at.checked_add(8)?)?);
-    if kind != 12 || stride != 16 || !(2..=MOST_CURVE_POINTS).contains(&count) || bytes != 12 + 16 * count as usize {
-        return None;
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, tail) = self.rest.split_at_checked(len)?;
+        self.rest = tail;
+        Some(head)
     }
-    let dbl = |p: usize| blob.get(p..p.checked_add(8)?).and_then(|b| b.try_into().ok()).map(f64::from_be_bytes);
-    let mut pts = Vec::with_capacity(count as usize);
-    for k in 0..count as usize {
-        let p = at.checked_add(12 + 16 * k)?;
-        let (x, y) = (dbl(p)?, dbl(p.checked_add(8)?)?);
-        if !x.is_finite() || !y.is_finite() { return None; }
-        pts.push((x, y));
+
+    fn words<const WORDS: usize>(&mut self) -> Option<[u32; WORDS]> {
+        let (words, _) = self.take(4 * WORDS)?.as_chunks::<4>();
+        Some(std::array::from_fn(|i| u32::from_be_bytes(words[i])))
     }
-    Some(pts)
+}
+
+#[derive(Clone, Copy)]
+enum Dynamic { Pressure, Tilt, Motion, Random }
+
+impl Dynamic {
+    fn bit(self) -> u32 { 0x10 << self as u32 }
+
+    fn drives(self, bits: i64) -> bool { bits & i64::from(self.bit()) != 0 }
+}
+
+struct Effector { drivers: u32, floors: [i32; 4], curves: [Option<Vec<(f32, f32)>>; 2] }
+
+impl Effector {
+    fn read(blob: &[u8]) -> Option<Self> {
+        let [size, _, drivers, pressure, tilt, motion, random, _, pressure_curve, tilt_curve] = Reader::new(blob).words()?;
+        let size = size as usize;
+        if !matches!(size, 40 | 44 | 48) || size > blob.len() { return None; }
+        let mut curves = [None, None];
+        let mut records = Reader::new(&blob[size..]);
+        for (dynamic, length) in [(Dynamic::Pressure, pressure_curve), (Dynamic::Tilt, tilt_curve)] {
+            if length == 0 { continue; }
+            let shaped = records.take(length as usize).and_then(curve_record).and_then(|raw| match dynamic {
+                Dynamic::Pressure => bent_curve(&raw).or_else(|| tidy_curve(raw)),
+                _ => tidy_curve(raw),
+            });
+            let Some(points) = shaped else { break };
+            curves[dynamic as usize] = Some(points);
+        }
+        Some(Self { drivers, floors: [pressure, tilt, motion, random].map(|floor| floor as i32), curves })
+    }
+
+    fn floor(&self, dynamic: Dynamic) -> Option<f32> {
+        dynamic.drives(self.drivers.into()).then(|| self.floors[dynamic as usize].clamp(0, 100) as f32 / 100.0)
+    }
+
+    fn random_floor(&self) -> Option<i32> { self.floor(Dynamic::Random).map(|_| self.floors[Dynamic::Random as usize]) }
+
+    fn random_floor_alone(&self) -> Option<i32> { (self.drivers == Dynamic::Random.bit()).then_some(self.floors[Dynamic::Random as usize]) }
+}
+
+fn curve_record(record: &[u8]) -> Option<Vec<(f64, f64)>> {
+    let mut fields = Reader::new(record);
+    let [12, count @ 2..=CURVE_POINT_LIMIT, 16] = fields.words()? else { return None };
+    let (values, []) = fields.rest.as_chunks::<8>() else { return None };
+    let (points, []) = values.as_chunks::<2>() else { return None };
+    if points.len() != count as usize { return None; }
+    points.iter().map(|&[x, y]| {
+        let (x, y) = (f64::from_be_bytes(x), f64::from_be_bytes(y));
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }).collect()
 }
 
 fn bent_curve(raw: &[(f64, f64)]) -> Option<Vec<(f32, f32)>> {
@@ -122,122 +119,133 @@ fn bent_curve(raw: &[(f64, f64)]) -> Option<Vec<(f32, f32)>> {
 }
 
 fn tidy_curve(raw: Vec<(f64, f64)>) -> Option<Vec<(f32, f32)>> {
-    let mut pts: Vec<(f32, f32)> = raw.into_iter().map(|(x, y)| (x.clamp(0.0, 1.0) as f32, y.clamp(0.0, 1.0) as f32)).collect();
-    pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    pts.dedup_by(|later, earlier| later.0 == earlier.0);
-    (pts.len() >= 2).then_some(pts)
+    let unit = |v: f64| v.clamp(0.0, 1.0) as f32;
+    let mut by_x: Vec<(f32, f32)> = raw.into_iter().map(|(x, y)| (unit(x), unit(y))).collect();
+    by_x.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut kept: Vec<(f32, f32)> = Vec::with_capacity(by_x.len());
+    for point in by_x {
+        if kept.last().is_none_or(|last| point.0 > last.0) { kept.push(point); }
+    }
+    (kept.len() > 1).then_some(kept)
 }
 
-fn parse_taper_targets(blob: &[u8]) -> Option<(f32, f32)> {
-    let word = |at: usize| blob.get(at..at.checked_add(4)?).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-    let (head, count, stride) = (word(0)?, word(4)?, word(8)?);
-    if stride != 12 { return None; }
-    let entries: Vec<(u32, f32)> = (0..count.min(64) as usize).map_while(|k| {
-        let at = (head as usize).checked_add(12 * k)?;
-        Some((word(at)?, word(at.checked_add(4)?)?, word(at.checked_add(8)?)?))
-    }).filter(|&(_, on, _)| on != 0).map(|(id, _, amt)| (id, amt.min(100) as f32 / 100.0)).collect();
-    if entries.is_empty() { return None; }
-    let amount = |ids: &[u32]| entries.iter().filter(|(id, _)| ids.contains(id)).map(|e| e.1).fold(0.0f32, f32::max);
-    Some((amount(&[TAPERS_SIZE]), amount(&[TAPERS_OPACITY, TAPERS_FLOW])))
+struct TaperTarget { id: u32, enabled: bool, percent: u32 }
+
+fn taper_targets(blob: &[u8]) -> Option<(u32, Vec<TaperTarget>)> {
+    let [first, declared, 12] = Reader::new(blob).words()? else { return None };
+    let mut records = Reader::new(blob.get(first as usize..)?);
+    let targets = (0..declared.min(TAPER_TARGET_LIMIT))
+        .map_while(|_| records.words().map(|[id, enabled, percent]| TaperTarget { id, enabled: enabled != 0, percent }))
+        .collect();
+    Some((declared, targets))
 }
 
-fn ends_select_nothing(blob: &[u8]) -> bool {
-    let word = |at: usize| blob.get(at..at.checked_add(4)?).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-    let (Some(head), Some(count @ 1..=64), Some(12)) = (word(0), word(4), word(8)) else { return false };
-    let records: Option<Vec<(u32, u32)>> = (0..count as usize).map(|k| {
-        let at = (head as usize).checked_add(12 * k)?;
-        word(at.checked_add(8)?)?;
-        Some((word(at)?, word(at + 4)?))
-    }).collect();
-    records.is_some_and(|records| records.iter().any(|&(id, _)| id == TAPERS_SIZE) && records.iter().all(|&(_, on)| on == 0))
+fn size_taper(blob: &[u8]) -> Option<f32> {
+    let (_, targets) = taper_targets(blob)?;
+    let strongest = targets.iter().filter(|t| t.enabled && t.id == SIZE_TAPER_TARGET).map(|t| t.percent.min(100)).max()?;
+    Some(strongest as f32 / 100.0)
+}
+
+fn ends_change_nothing(blob: &[u8]) -> bool {
+    taper_targets(blob).is_some_and(|(declared, targets)| (1..=TAPER_TARGET_LIMIT).contains(&declared) && targets.len() == declared as usize
+        && targets.iter().any(|t| t.id == SIZE_TAPER_TARGET) && targets.iter().all(|t| !t.enabled))
 }
 
 pub(super) fn pattern_keys(blob: &[u8]) -> Vec<String> {
+    let listed = listed_pattern_keys(blob);
+    if listed.is_empty() { scanned_pattern_keys(blob) } else { listed }
+}
+
+fn listed_pattern_keys(blob: &[u8]) -> Vec<String> {
     let mut keys = Vec::new();
-    let mut seen = HashSet::new();
-    let i32_be = |at: usize| blob.get(at..at + 4).and_then(|b| b.try_into().ok()).map(i32::from_be_bytes);
-    if blob.len() >= 8 && i32_be(0) == Some(8) {
-        let count = i32_be(4).unwrap_or(0).clamp(0, MAX_BRUSH_TIP_IMAGES as i32) as usize;
-        let mut pos = 8usize;
-        for _ in 0..count {
-            let Some(rec_len) = i32_be(pos).filter(|&l| l > 8).map(|l| l as usize) else { break };
-            let Some(rec) = blob.get(pos + 4..pos + rec_len) else { break };
-            let path_len = rec.get(0..4).and_then(|b| b.try_into().ok()).map(i32::from_be_bytes).unwrap_or(0).max(0) as usize;
-            if path_len <= MAX_KEY_LEN * 2 && let Some(raw) = rec.get(4..4 + path_len) {
-                let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-                let s = String::from_utf16_lossy(&units).trim_end_matches('\0').to_string();
-                if s.contains(":data:") {
-                    keys.push(s);
-                    if keys.len() >= MAX_BRUSH_TIP_IMAGES { return keys; }
-                }
+    let mut list = Reader::new(blob);
+    let Some([8, count]) = list.words() else { return keys };
+    for _ in 0..(count as i32).clamp(0, MAX_BRUSH_TIP_IMAGES as i32) {
+        let Some(record) = list.words().map(|[len]| len as i32).filter(|&len| len > 8).and_then(|len| list.take(len as usize - 4)) else { break };
+        let mut record = Reader::new(record);
+        let path_len = record.words().map_or(0, |[len]| len as i32).max(0) as usize;
+        if path_len <= MAX_KEY_LEN * 2 && let Some(path) = record.take(path_len) {
+            let units: Vec<u16> = path.as_chunks::<2>().0.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
+            let key = String::from_utf16_lossy(&units).trim_end_matches('\0').to_string();
+            if key.contains(":data:") {
+                keys.push(key);
+                if keys.len() >= MAX_BRUSH_TIP_IMAGES { break; }
             }
-            pos = pos.saturating_add(rec_len);
-        }
-        if !keys.is_empty() { return keys; }
-    }
-    let mut current = String::new();
-    let mut overflowed = false;
-    let mut flush = |cur: &mut String, ov: &mut bool| -> bool {
-        if !*ov && cur.len() >= 8 && cur.contains(":data:") && seen.insert(cur.clone()) {
-            keys.push(cur.clone());
-        }
-        cur.clear();
-        *ov = false;
-        keys.len() >= MAX_BRUSH_TIP_IMAGES
-    };
-    for pair in blob.as_chunks::<2>().0 {
-        match char::from_u32(u32::from(u16::from_le_bytes(*pair))).filter(|c| c.is_ascii_graphic()) {
-            Some(c) => {
-                if !overflowed {
-                    if current.len() < MAX_KEY_LEN { current.push(c); }
-                    else { current.clear(); overflowed = true; }
-                }
-            }
-            None => if flush(&mut current, &mut overflowed) { return keys; },
         }
     }
-    let _ = flush(&mut current, &mut overflowed);
     keys
 }
 
-fn tar_files(bytes: &[u8]) -> Option<Vec<(&[u8], &[u8])>> {
-    if bytes.get(257..262)? != b"ustar" { return None; }
-    let (mut out, mut at) = (Vec::new(), 0usize);
-    while out.len() < MOST_TAR_FILES {
-        let Some(header) = at.checked_add(512).and_then(|end| bytes.get(at..end)) else { break };
-        let name = header.get(..100).unwrap_or_default().split(|&b| b == 0).next().unwrap_or_default();
-        let size = header.get(124..136).unwrap_or_default().iter()
-            .skip_while(|&&b| b == b' ')
-            .take_while(|b| (b'0'..=b'7').contains(*b))
-            .try_fold(0usize, |n, &d| n.checked_mul(8)?.checked_add(usize::from(d - b'0')));
-        let (Some(size), false) = (size, name.is_empty()) else { break };
-        let start = at + 512;
-        let Some(file) = start.checked_add(size).and_then(|end| bytes.get(start..end)) else { break };
-        out.push((name, file));
-        let Some(next) = size.div_ceil(512).checked_mul(512).and_then(|s| start.checked_add(s)) else { break };
-        at = next;
-    }
-    Some(out)
-}
-
-fn png_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    let start = find_bytes(bytes, 0, &PNG_MAGIC)?;
-    let num = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-    Some((num(start + 16)?, num(start + 20)?)).filter(|&(w, h)| w > 0 && h > 0)
-}
-
-fn scan_pngs(bytes: &[u8]) -> Vec<(u64, &[u8])> {
-    let (mut out, mut from) = (Vec::new(), 0);
-    while out.len() < MOST_PNGS {
-        let Some(start) = find_bytes(bytes, from, &PNG_MAGIC) else { break };
-        let Some(end) = find_bytes(bytes, start + 8, b"IEND").map(|e| e + 8) else { break };
-        let num = |at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-        if let (Some(w), Some(h), Some(png)) = (num(start + 16), num(start + 20), bytes.get(start..end)) {
-            out.push((u64::from(w) * u64::from(h), png));
+fn scanned_pattern_keys(blob: &[u8]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    let (units, _) = blob.as_chunks::<2>();
+    for run in units.split(|unit| !matches!(unit, [b, 0] if b.is_ascii_graphic())) {
+        if !(8..=MAX_KEY_LEN).contains(&run.len()) { continue; }
+        let key: String = run.iter().map(|&[b, _]| char::from(b)).collect();
+        if key.contains(":data:") && !keys.contains(&key) {
+            keys.push(key);
+            if keys.len() >= MAX_BRUSH_TIP_IMAGES { break; }
         }
-        from = end;
     }
-    out
+    keys
+}
+
+struct TarEntries<'a> { rest: &'a [u8] }
+
+impl<'a> TarEntries<'a> {
+    fn new(archive: &'a [u8]) -> Option<Self> {
+        (archive.get(257..262)? == b"ustar").then_some(Self { rest: archive })
+    }
+}
+
+impl<'a> Iterator for TarEntries<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (header, body) = self.rest.split_at_checked(512)?;
+        let name = &header[..header[..100].iter().position(|&b| b == 0).unwrap_or(100)];
+        let size = octal_field(&header[124..136])?;
+        let file = body.get(..size).filter(|_| !name.is_empty())?;
+        self.rest = body.get(size.next_multiple_of(512)..).unwrap_or_default();
+        Some((name, file))
+    }
+}
+
+fn octal_field(field: &[u8]) -> Option<usize> {
+    let digits = &field[field.iter().take_while(|&&b| b == b' ').count()..];
+    let digits = &digits[..digits.iter().take_while(|b| matches!(b, b'0'..=b'7')).count()];
+    if digits.is_empty() { return Some(0); }
+    usize::from_str_radix(std::str::from_utf8(digits).ok()?, 8).ok()
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    (0..=haystack.len().checked_sub(needle.len())?).find(|&at| haystack[at..].starts_with(needle))
+}
+
+fn png_extent(from_signature: &[u8]) -> Option<(u32, u32)> {
+    Reader::new(from_signature.get(16..)?).words().map(|[w, h]| (w, h))
+}
+
+fn first_png_extent(bytes: &[u8]) -> Option<(u32, u32)> {
+    png_extent(&bytes[find(bytes, PNG_SIGNATURE)?..]).filter(|&(w, h)| w.min(h) > 0)
+}
+
+struct EmbeddedPngs<'a> { rest: &'a [u8] }
+
+impl<'a> Iterator for EmbeddedPngs<'a> {
+    type Item = (u64, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let from_signature = &self.rest[find(self.rest, PNG_SIGNATURE)?..];
+            let end = 16 + find(&from_signature[8..], b"IEND")?;
+            let png = from_signature.get(..end)?;
+            self.rest = &from_signature[end..];
+            if let Some((w, h)) = png_extent(from_signature) {
+                return Some((u64::from(w) * u64::from(h), png));
+            }
+        }
+    }
 }
 
 type InkImage = (u32, u32, Vec<u8>);
@@ -245,42 +253,40 @@ type MaterialInk = (u32, u32, Vec<u8>, Option<(u32, u32)>, bool);
 type TipCacheEntry = (String, u32, u32, bool);
 type TexCacheEntry = (String, f32, bool);
 
+fn material_blobs<'t>(table: &'t Table, key: &str) -> Vec<&'t [u8]> {
+    if let (Some(path), Some(data)) = (table.col("OriginalPath"), table.col("FileData")) {
+        let own: Vec<&[u8]> = table.rows.iter()
+            .filter(|row| row.get(path).and_then(Value::as_text) == Some(key))
+            .filter_map(|row| row.get(data).and_then(Value::as_blob))
+            .collect();
+        if !own.is_empty() { return own; }
+    }
+    let mentions_key = |row: &&Vec<Value>| row.iter().filter_map(Value::as_text).any(|text| text.contains(key));
+    table.rows.iter().filter(mentions_key).flat_map(|row| row.iter().filter_map(Value::as_blob)).collect()
+}
+
 fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> {
-    let column = |name: &str| table.columns.iter().position(|c| c.eq_ignore_ascii_case(name));
-    let exact: Vec<&[u8]> = column("OriginalPath").zip(column("FileData")).map_or_else(Vec::new, |(path, data)| {
-        table.rows.iter().filter(|r| r.get(path).and_then(Value::as_text) == Some(key)).filter_map(|r| r.get(data).and_then(Value::as_blob)).collect()
-    });
-    let blobs: Vec<&[u8]> = if exact.is_empty() {
-        table.rows.iter()
-            .filter(|r| r.iter().any(|v| v.as_text().is_some_and(|t| t.contains(key))))
-            .flat_map(|r| r.iter().filter_map(Value::as_blob))
-            .collect()
-    } else { exact };
-    if blobs.is_empty() { return None; }
-    let (mut thumb, mut layer_size) = (None, None);
-    for files in blobs.iter().filter_map(|b| tar_files(b)) {
-        for (name, file) in files {
-            if name.ends_with(b".layer") {
-                let (extent, decoded) = layer_ink(file, headroom, cancelled);
-                if let Some((w, h, pixels)) = decoded { return Some((w, h, pixels, Some((w, h)), false)); }
-                layer_size = layer_size.or(extent).or_else(|| png_size(file));
-            } else if thumb.is_none() && name.ends_with(b".png") && file.starts_with(&PNG_MAGIC) {
-                thumb = Some(file.to_vec());
-            }
+    let blobs = material_blobs(table, key);
+    let entries: Vec<(&[u8], &[u8])> = blobs.iter()
+        .filter_map(|blob| TarEntries::new(blob))
+        .flat_map(|archive| archive.take(TAR_ENTRIES_PER_ARCHIVE))
+        .collect();
+    let mut layer_size = None;
+    for &(_, layer) in entries.iter().filter(|(name, _)| name.ends_with(b".layer")) {
+        match layer_ink(layer, headroom, cancelled) {
+            (_, Some((w, h, pixels))) => return Some((w, h, pixels, Some((w, h)), false)),
+            (extent, None) => layer_size = layer_size.or(extent).or_else(|| first_png_extent(layer)),
         }
     }
-    let (png, is_thumb) = match thumb {
-        Some(png) => {
-            let is_thumb = layer_size.is_some() || png_size(&png).is_some_and(|(w, h)| w.max(h) <= 300);
-            (png, is_thumb)
-        }
+    let preview = entries.iter().find(|(name, file)| name.ends_with(b".png") && file.starts_with(PNG_SIGNATURE));
+    let (png, is_thumb) = match preview {
+        Some(&(_, png)) => (png, layer_size.is_some() || first_png_extent(png).is_some_and(|(w, h)| w.max(h) <= 300)),
         None => {
-            let mut found: Vec<(u64, &[u8])> = blobs.into_iter().flat_map(scan_pngs).take(MOST_PNGS).collect();
-            found.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
-            (found.first()?.1.to_vec(), false)
+            let candidates = blobs.iter().flat_map(|blob| EmbeddedPngs { rest: blob }).take(PNG_CANDIDATES);
+            (candidates.min_by_key(|&(area, _)| std::cmp::Reverse(area))?.1, false)
         }
     };
-    let (w, h, pixels) = decode_csp_ink(&png, cancelled)?;
+    let (w, h, pixels) = decode_csp_ink(png, cancelled)?;
     Some((w, h, pixels, layer_size, is_thumb))
 }
 
@@ -296,49 +302,48 @@ fn decode_csp_ink(png: &[u8], cancelled: &AtomicBool) -> Option<InkImage> {
     let mut ink = Ink::filled((w as usize).saturating_mul(h as usize), 255, 0);
     for y in 0..h {
         rows.read(y, &mut buf).ok()?;
-        let at_u8 = |idx: usize| -> u32 {
-            match depth {
-                SampleDepth::U8 => u32::from(buf[idx]),
-                SampleDepth::U16 => u32::from(u16::from_le_bytes([buf[2 * idx], buf[2 * idx + 1]]) >> 8),
-                _ => 0,
-            }
+        let samples: Vec<u32> = match depth {
+            SampleDepth::U8 => buf.iter().map(|&sample| u32::from(sample)).collect(),
+            SampleDepth::U16 => buf.as_chunks::<2>().0.iter().map(|&sample| u32::from(u16::from_le_bytes(sample) >> 8)).collect(),
+            _ => vec![0; buf.len()],
         };
-        for x in 0..w as usize {
-            let base = x * channels;
-            let (grey, alpha) = match channels {
-                1 => (at_u8(base), 255),
-                2 => (at_u8(base), at_u8(base + 1)),
-                3 => (luma(at_u8(base), at_u8(base + 1), at_u8(base + 2)), 255),
-                _ => (luma(at_u8(base), at_u8(base + 1), at_u8(base + 2)), at_u8(base + 3)),
+        let row_start = y as usize * w as usize;
+        for (x, pixel) in samples.chunks_exact(channels).take(w as usize).enumerate() {
+            let (grey, alpha) = match *pixel {
+                [grey] => (grey, 255),
+                [grey, alpha] => (grey, alpha),
+                [red, green, blue] => (luma(red, green, blue), 255),
+                [red, green, blue, alpha, ..] => (luma(red, green, blue), alpha),
+                [] => continue,
             };
-            ink.set(y as usize * w as usize + x, grey, alpha);
+            ink.set(row_start + x, grey, alpha);
         }
     }
     ink.finish(w, h)
 }
 
-fn luma(red: u32, green: u32, blue: u32) -> u32 { (red * 299 + green * 587 + blue * 114) / 1000 }
+fn luma(red: u32, green: u32, blue: u32) -> u32 { (299 * red + 587 * green + 114 * blue) / 1000 }
 
-struct Ink {
-    dark: Vec<u8>,
-    cover: Vec<u8>,
-}
+fn darkness(grey: u8, alpha: u8) -> u8 { ((255 - u32::from(grey)) * u32::from(alpha) / 255) as u8 }
+
+struct Ink { grey: Vec<u8>, alpha: Vec<u8> }
 
 impl Ink {
-    fn filled(len: usize, grey: u8, alpha: u8) -> Self {
-        Self { dark: vec![((255 - u32::from(grey)) * u32::from(alpha) / 255) as u8; len], cover: vec![alpha; len] }
-    }
+    fn filled(len: usize, grey: u8, alpha: u8) -> Self { Self { grey: vec![grey; len], alpha: vec![alpha; len] } }
 
     fn set(&mut self, at: usize, grey: u32, alpha: u32) {
-        let (grey, alpha) = (grey.min(255), alpha.min(255));
-        self.dark[at] = ((255 - grey) * alpha / 255) as u8;
-        self.cover[at] = alpha as u8;
+        self.grey[at] = grey.min(255) as u8;
+        self.alpha[at] = alpha.min(255) as u8;
     }
 
     fn finish(self, w: u32, h: u32) -> Option<InkImage> {
-        let sum = |v: &[u8]| v.iter().map(|&x| u64::from(x)).sum::<u64>();
-        let pixels = if sum(&self.dark) * 50 < sum(&self.cover) { self.cover } else { self.dark };
-        pixels.iter().any(|&v| v > 0).then_some((w, h, pixels))
+        let Self { mut grey, alpha } = self;
+        let (dark, covered) = grey.iter().zip(&alpha)
+            .fold((0u64, 0u64), |(dark, covered), (&g, &a)| (dark + u64::from(darkness(g, a)), covered + u64::from(a)));
+        if covered == 0 { return None; }
+        if dark * PALE_INK_RATIO < covered { return Some((w, h, alpha)); }
+        grey.iter_mut().zip(&alpha).for_each(|(g, &a)| *g = darkness(*g, a));
+        Some((w, h, grey))
     }
 }
 
@@ -395,18 +400,13 @@ fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<(u3
     (Some((attr.width, attr.height)), decoded.ok().and_then(|()| ink.finish(attr.width, attr.height)))
 }
 
-fn csp_grain_mode(n: i64) -> GrainBlendMode {
-    match n {
-        2 => GrainBlendMode::Subtract,
-        3 => GrainBlendMode::Compare,
-        4 => GrainBlendMode::Outline,
-        5 => GrainBlendMode::Overlay,
-        6 => GrainBlendMode::Burn,
-        7 => GrainBlendMode::Dodge,
-        8 => GrainBlendMode::Height,
-        9 => GrainBlendMode::HardMix,
-        _ => GrainBlendMode::Multiply,
-    }
+const GRAIN_MODE_CODES: [(i64, GrainBlendMode); 8] = [
+    (2, GrainBlendMode::Subtract), (3, GrainBlendMode::Compare), (4, GrainBlendMode::Outline), (5, GrainBlendMode::Overlay),
+    (6, GrainBlendMode::Burn), (7, GrainBlendMode::Dodge), (8, GrainBlendMode::Height), (9, GrainBlendMode::HardMix),
+];
+
+fn csp_grain_mode(code: i64) -> GrainBlendMode {
+    GRAIN_MODE_CODES.iter().find(|&&(listed, _)| listed == code).map_or(GrainBlendMode::Multiply, |&(_, mode)| mode)
 }
 
 struct ColIndex(HashMap<String, usize>);
@@ -490,24 +490,23 @@ fn apply_effector(
     eff: &Effector,
     priority: u8,
 ) {
-    for (input, source) in [(PenInput::Pressure, &eff.pressure), (PenInput::Tilt, &eff.tilt)] {
-        let Some(source) = source else { continue };
+    for (input, dynamic) in [(PenInput::Pressure, Dynamic::Pressure), (PenInput::Tilt, Dynamic::Tilt), (PenInput::Speed, Dynamic::Motion)] {
+        let Some(floor) = eff.floor(dynamic) else { continue };
         let key = format!("{base}@{}", input.key());
-        let amount = (1.0 - source.least).clamp(0.0, 1.0);
+        let amount = (1.0 - floor).clamp(0.0, 1.0);
         settings.insert(key.clone(), amount);
         if amount > 0.0 && let Some(layer_ui::BrushCurveKey::Setting(key)) = layer_ui::BrushCurveKey::parse(&key) {
-            responses.push((priority, input, key, normalize_capy_curve(&source.points).unwrap_or_else(|| LINEAR_CURVE.to_vec())));
+            let curve = match dynamic {
+                Dynamic::Motion => FALLING_CURVE.to_vec(),
+                _ => {
+                    let drawn = eff.curves.get(dynamic as usize).and_then(Option::as_deref).unwrap_or(&STRAIGHT_RESPONSE);
+                    normalize_capy_curve(drawn).unwrap_or_else(|| LINEAR_CURVE.to_vec())
+                }
+            };
+            responses.push((priority, input, key, curve));
         }
     }
-    if let Some(s) = eff.speed {
-        let key = format!("{base}@speed");
-        let amount = (1.0 - s).clamp(0.0, 1.0);
-        settings.insert(key.clone(), amount);
-        if amount > 0.0 && let Some(layer_ui::BrushCurveKey::Setting(key)) = layer_ui::BrushCurveKey::parse(&key) {
-            responses.push((priority, PenInput::Speed, key, FALLING_CURVE.to_vec()));
-        }
-    }
-    if let Some(r) = eff.random {
+    if let Some(r) = eff.floor(Dynamic::Random) {
         let amt = (1.0 - r).clamp(0.0, 1.0);
         if base == "size" { settings.insert("size_jitter".into(), amt); }
         else { settings.insert(format!("{base}@random"), amt); }
@@ -525,9 +524,8 @@ pub fn read_sut(
     budget.charge_file()?;
     budget.charge_bytes(bytes.len() as u64)?;
     let db = sqlite::open(bytes).ok_or(BrushImportRefusal::Unreadable)?;
-    let nodes = db.table("Node").ok_or(BrushImportRefusal::DamagedFile)?;
-    let variants = db.table("Variant");
-    let materials = db.table("MaterialFile");
+    let [nodes, variants, materials] = ["Node", "Variant", "MaterialFile"].map(|name| db.table(name));
+    let nodes = nodes.ok_or(BrushImportRefusal::DamagedFile)?;
     let ppi = document_ppi.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(DEFAULT_CSP_PPI);
     let px_per_mm = ppi / 25.4;
 
@@ -566,11 +564,13 @@ pub fn read_sut(
         let vr = &vt.rows[vr_idx];
         let num = |k: &str| vc.get(vr, k).and_then(Value::as_real).filter(|v| v.is_finite());
         let blob = |k: &str| vc.get(vr, k).and_then(Value::as_blob);
+        let percent = |k: &str, least: f64| num(k).filter(|v| (least..=100.0).contains(v)).map(|v| (v / 100.0) as f32);
+        let effector = |k: &str| blob(k).and_then(Effector::read);
         if num("brushsize").is_none() {
             skipped_non_brush += 1;
             continue;
         }
-        if manifest.brushes.len() >= MOST_BRUSHES {
+        if manifest.brushes.len() >= BRUSHES_PER_FILE {
             truncated = true;
             break;
         }
@@ -590,11 +590,8 @@ pub fn read_sut(
         let in_pixels = num("brushusespray").is_none_or(|v| v == 0.0) && num("brushsizeunit").unwrap_or(0.0) == 0.0;
         let brush_size = length("brushsize", "brushsizeunit").unwrap_or(24.0).clamp(0.5, if in_pixels { largest_brush_size() } else { 2048.0 });
         settings.insert("size".into(), brush_size);
-        if let Some(op) = num("opacity").filter(|v| (0.0..=100.0).contains(v)) {
-            settings.insert("opacity".into(), (op / 100.0) as f32);
-        }
-        if let Some(fl) = num("brushflow").filter(|v| (0.0..=100.0).contains(v)) {
-            settings.insert("flow".into(), (fl / 100.0) as f32);
+        for (column, key) in [("opacity", "opacity"), ("brushflow", "flow")] {
+            if let Some(share) = percent(column, 0.0) { settings.insert(key.into(), share); }
         }
         if num("compositemode") == Some(2.0) && num("brushusewatercolor") == Some(0.0) && num("brushusewatercolor2").is_none_or(|v| v == 0.0) {
             settings.insert("blend_mode".into(), BrushBlendMode::Multiply as u8 as f32);
@@ -605,7 +602,7 @@ pub fn read_sut(
                 settings.insert("stroke_hue_jitter".into(), hue);
             }
             if num("brushchangepatterncolor") == Some(1.0)
-                && blob("brushhuechangeeffector").and_then(random_minimum) == Some((BY_CHANCE, -100))
+                && effector("brushhuechangeeffector").and_then(|e| e.random_floor_alone()) == Some(-100)
                 && let Some(hue) = turn("brushhuechange")
             {
                 settings.insert("stamp_hue_jitter".into(), hue);
@@ -613,7 +610,7 @@ pub fn read_sut(
         }
         let share = |k: &str| num(k).filter(|v| *v > 0.0 && *v <= 100.0).map(|v| (v / 100.0) as f32);
         if !["brushchangepatterncolor", "brushchangestrokecolor"].into_iter().any(|k| vc.0.contains_key(k))
-            && blob("brushsubcoloreffector").and_then(random_minimum) == Some((BY_CHANCE, 0))
+            && effector("brushsubcoloreffector").and_then(|e| e.random_floor_alone()) == Some(0)
             && let Some(amount) = share("brushsubcolor")
         {
             settings.insert("stamp_secondary_jitter".into(), amount);
@@ -670,8 +667,8 @@ pub fn read_sut(
         } else {
             SavedBrushTip::Round
         };
-        if matches!(tip, SavedBrushTip::Round) && let Some(h) = num("brushhardness").filter(|v| (0.0..=100.0).contains(v)) {
-            settings.insert("hardness".into(), (h / 100.0) as f32);
+        if matches!(tip, SavedBrushTip::Round) && let Some(hardness) = percent("brushhardness", 0.0) {
+            settings.insert("hardness".into(), hardness);
         }
         let mut vert = num("brushverticalthicknes").is_some_and(|v| v != 0.0);
         if let Some(t) = num("brushthickness").filter(|v| *v >= 1.0 && *v <= 2000.0) {
@@ -681,10 +678,10 @@ pub fn read_sut(
         }
         let turns = num("brushrotationeffector").map_or(0, |v| v as i64);
         let ribbon = num("brushribbon").is_some_and(|v| v != 0.0);
-        let follows = ribbon || (turns & TURNS_WITH_STROKE != 0);
+        let follows = ribbon || Dynamic::Motion.drives(turns);
         if follows {
             settings.insert("angle_follow".into(), 1.0);
-        } else if turns & TURNS_WITH_TILT != 0 {
+        } else if Dynamic::Tilt.drives(turns) {
             settings.insert("angle_follow".into(), 2.0);
         }
         let plain_spray = num("brushusespray") == Some(1.0) && num("brushribbon") == Some(0.0) && num("brushrotation") == Some(0.0);
@@ -704,7 +701,7 @@ pub fn read_sut(
         settings.insert("angle".into(), normalize_angle_radians(adj_angle));
         if let Some((_, share)) = random_particles {
             settings.insert("rotation_jitter".into(), (share / 200.0) as f32);
-        } else if turns & TURNS_AT_RANDOM != 0 {
+        } else if Dynamic::Random.drives(turns) {
             let full_turn = if whole_spray_turns || num("brushusespray") == Some(0.0) && num("brushribbon") == Some(0.0) { 200.0 } else { 100.0 };
             let rand = num("brushrotationrandomscale").filter(|v| (0.0..=100.0).contains(v)).map_or(1.0, |v| (v / full_turn) as f32);
             settings.insert("rotation_jitter".into(), rand);
@@ -725,7 +722,7 @@ pub fn read_sut(
             settings.insert("spacing".into(), ((iv / 100.0) as f32).clamp(0.005, 10.0));
             if !ribbon
                 && num("brushusespray").is_none_or(|v| v == 0.0)
-                && let Some(eff) = blob("brushintervaleffector").and_then(parse_effector)
+                && let Some(eff) = effector("brushintervaleffector")
             {
                 apply_effector(&mut settings, &mut responses, "spacing", &eff, 6);
             }
@@ -752,7 +749,7 @@ pub fn read_sut(
             if let Some(bias) = num("brushspraybias") {
                 settings.insert("scatter_bias".into(), ((bias / 100.0) as f32).clamp(-1.0, 1.0));
             }
-            if let Some(eff) = blob("brushspraydensityeffector").and_then(parse_effector) {
+            if let Some(eff) = effector("brushspraydensityeffector") {
                 apply_effector(&mut settings, &mut responses, "count", &eff, 4);
             }
         }
@@ -762,16 +759,16 @@ pub fn read_sut(
             ("brushfloweffector", "flow"),
             ("brushthicknesseffector", "roundness"),
         ].into_iter().enumerate() {
-            if let Some(eff) = blob(col).and_then(parse_effector) {
+            if let Some(eff) = effector(col) {
                 apply_effector(&mut settings, &mut responses, target, &eff, priority as u8);
             }
         }
         let thinnest = (num("brushthickness") == Some(100.0) && num("brushverticalthicknes") == Some(1.0) && !ribbon
             && num("brushusespray").is_some_and(|v| v == 0.0 || v == 1.0))
-            .then(|| blob("brushthicknesseffector").and_then(random_minimum))
+            .then(|| effector("brushthicknesseffector").and_then(|e| e.random_floor_alone()))
             .flatten()
-            .filter(|&(on, least)| on == BY_CHANCE && (2..=99).contains(&least))
-            .map(|(_, least)| least as f32 / 100.0);
+            .filter(|least| (2..=99).contains(least))
+            .map(|least| least as f32 / 100.0);
         if let Some(least) = thinnest {
             settings.insert("roundness".into(), least);
             let even_heights = (0..16).map(|i| i as f32 / 15.0).map(|u| [u, least * u / ((1.0 - u) + least * u)]).collect();
@@ -785,8 +782,7 @@ pub fn read_sut(
             if of_stroke { num("brushoutratio").map(|v| (v / 100.0) as f32) } else { length("brushoutlength", "brushoutlengthunit") }
         } else { None };
         if (taper_start.is_some() || taper_end.is_some())
-            && let Some((size_taper, _)) = blob("brushinouttarget").map_or(Some((1.0, 0.0)), parse_taper_targets)
-            && size_taper > 0.0
+            && let Some(size_taper) = blob("brushinouttarget").map_or(Some(1.0), size_taper).filter(|share| *share > 0.0)
         {
             if of_stroke {
                 settings.insert("taper".into(), TaperMode::Proportional as u8 as f32);
@@ -799,22 +795,21 @@ pub fn read_sut(
             }
             settings.insert("taper_pointiness".into(), size_taper.clamp(0.0, 1.0));
         } else if (num("brushusein") == Some(0.0) && num("brushuseout") == Some(0.0))
-            || ([num("brushusein"), num("brushuseout")].contains(&Some(1.0)) && blob("brushinouttarget").is_some_and(ends_select_nothing))
+            || ([num("brushusein"), num("brushuseout")].contains(&Some(1.0)) && blob("brushinouttarget").is_some_and(ends_change_nothing))
         {
             settings.insert("taper".into(), TaperMode::Off as u8 as f32);
         }
         if num("brushusespray") == Some(0.0)
             && settings.get("taper") == Some(&(TaperMode::Off as u8 as f32))
-            && let Some((_, least)) = blob("brushsizeeffector").and_then(random_minimum).filter(|&(on, least)| on & BY_CHANCE != 0 && (0..100).contains(&least))
+            && let Some(least) = effector("brushsizeeffector").and_then(|e| e.random_floor()).filter(|least| (0..100).contains(least))
         {
             settings.remove("size_jitter");
             settings.insert("size@random".into(), 1.0 - least as f32 / 100.0);
         }
         let random_floor = |column: &str, off_means_full: bool, allowed: std::ops::RangeInclusive<i32>| {
-            blob(column).and_then(random_minimum).and_then(|(on, least)| match on {
-                0 if off_means_full => Some(100.0),
-                BY_CHANCE if allowed.contains(&least) => Some(f64::from(least)),
-                _ => None,
+            effector(column).and_then(|e| match e.random_floor_alone() {
+                Some(least) if allowed.contains(&least) => Some(f64::from(least)),
+                _ => (off_means_full && e.drivers == 0).then_some(100.0),
             })
         };
         let separate_particles = (num("brushusespray") == Some(1.0) && num("brushribbon") == Some(0.0)
@@ -889,7 +884,7 @@ pub fn read_sut(
                 any_thumb_tip |= is_thumb;
                 texture = Some(SavedBrushTexture::Image { asset });
                 let em = num("texturestressdensity").is_some_and(|v| v != 0.0);
-                let density = num("texturedensity").filter(|v| (0.0..=100.0).contains(v)).map_or(1.0, |v| (v / 100.0) as f32);
+                let density = percent("texturedensity", 0.0).unwrap_or(1.0);
                 settings.insert("grain_depth".into(), (density * if em { 2.0 } else { 1.0 }).clamp(0.0, 1.0));
                 let scale = num("texturescale2").filter(|v| *v > 0.0).map_or(1.0, |v| (v / 100.0) as f32);
                 settings.insert("grain_scale".into(), (scale * own_scale).clamp(0.05, 16.0));
@@ -901,13 +896,10 @@ pub fn read_sut(
                 if let Some(rot) = num("texturerotate") {
                     settings.insert("grain_rotation".into(), normalize_angle_radians((rot as f32).to_radians()));
                 }
-                if let Some(br) = num("texturebrightness").filter(|v| (-100.0..=100.0).contains(v)) {
-                    settings.insert("grain_brightness".into(), (br / 100.0) as f32);
+                for (column, key) in [("texturebrightness", "grain_brightness"), ("texturecontrast", "grain_contrast")] {
+                    if let Some(share) = percent(column, -100.0) { settings.insert(key.into(), share); }
                 }
-                if let Some(ct) = num("texturecontrast").filter(|v| (-100.0..=100.0).contains(v)) {
-                    settings.insert("grain_contrast".into(), (ct / 100.0) as f32);
-                }
-                if let Some(eff) = blob("texturedensityeffector").and_then(parse_effector) {
+                if let Some(eff) = effector("texturedensityeffector") {
                     apply_effector(&mut settings, &mut responses, "grain_depth", &eff, 5);
                 }
             } else {
@@ -946,7 +938,7 @@ pub fn read_sut(
         push_note(&mut notes, BrushImportNote::TipsScaledDown);
     }
     if truncated {
-        push_note(&mut notes, BrushImportNote::SutBrushLimit { limit: MOST_BRUSHES });
+        push_note(&mut notes, BrushImportNote::SutBrushLimit { limit: BRUSHES_PER_FILE });
     }
     if manifest.brushes.is_empty() {
         return Err(BrushImportRefusal::NoImportableBrushes);
@@ -954,4 +946,148 @@ pub fn read_sut(
     finalize_pack(&mut manifest, &assets);
     manifest.validate().map_err(manifest_refusal)?;
     Ok(ReadBrushArchive { manifest, assets, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn be_words(words: &[u32]) -> Vec<u8> {
+        words.iter().flat_map(|word| word.to_be_bytes()).collect()
+    }
+
+    fn curve_bytes(points: &[(f64, f64)]) -> Vec<u8> {
+        let mut out = be_words(&[12, points.len() as u32, 16]);
+        out.extend(points.iter().flat_map(|&(x, y)| [x.to_be_bytes(), y.to_be_bytes()]).flatten());
+        out
+    }
+
+    fn effector_bytes(drivers: u32, floors: [i32; 4], pressure: &[u8], tilt: &[u8]) -> Vec<u8> {
+        let [p, t, m, r] = floors.map(|floor| floor as u32);
+        let mut out = be_words(&[40, 0, drivers, p, t, m, r, 0, pressure.len() as u32, tilt.len() as u32]);
+        out.extend_from_slice(pressure);
+        out.extend_from_slice(tilt);
+        out
+    }
+
+    fn tar_entry(name: &str, size_field: &[u8], file: &[u8]) -> Vec<u8> {
+        let mut entry = vec![0u8; 512];
+        entry[..name.len()].copy_from_slice(name.as_bytes());
+        entry[124..124 + size_field.len()].copy_from_slice(size_field);
+        entry[257..262].copy_from_slice(b"ustar");
+        entry.extend_from_slice(file);
+        entry.resize(entry.len().next_multiple_of(512), 0);
+        entry
+    }
+
+    fn png_bytes(width: u32, height: u32) -> Vec<u8> {
+        let mut png = PNG_SIGNATURE.to_vec();
+        png.extend(be_words(&[13]));
+        png.extend_from_slice(b"IHDR");
+        png.extend(be_words(&[width, height]));
+        png.extend_from_slice(&[8, 6, 0, 0, 0, 1, 2, 3, 4]);
+        png.extend(be_words(&[0]));
+        png.extend_from_slice(b"IEND");
+        png.extend_from_slice(&[5, 6, 7, 8]);
+        png
+    }
+
+    #[test]
+    fn reader_takes_big_endian_words_and_leaves_short_tails_unread() {
+        let bytes = [0, 0, 0, 12, 0xff, 0xff, 0xff, 0xfe, 1, 2];
+        let mut reader = Reader::new(&bytes);
+        assert_eq!(reader.words(), Some([12, 0xffff_fffe]));
+        assert_eq!(reader.words::<1>(), None);
+        assert_eq!(reader.rest, [1, 2]);
+        assert_eq!(reader.take(3), None);
+        assert_eq!(reader.take(2), Some([1u8, 2].as_slice()));
+        assert_eq!(reader.words::<0>(), Some([]));
+    }
+
+    #[test]
+    fn tar_walk_yields_padded_files_until_an_empty_name_or_a_short_file() {
+        let layer = vec![7u8; 512];
+        let mut archive = tar_entry("thumbnail.png", b"00000000003\0", b"abc");
+        archive.extend(tar_entry("data/material.layer", b"  1000 \0", &layer));
+        archive.extend(tar_entry("empty", b"\0", b""));
+        archive.extend(vec![0u8; 512]);
+        archive.extend(tar_entry("after-the-end.png", b"1", b"x"));
+        let entries: Vec<(&[u8], &[u8])> = TarEntries::new(&archive).unwrap().collect();
+        assert_eq!(entries, [
+            (b"thumbnail.png".as_slice(), b"abc".as_slice()),
+            (b"data/material.layer".as_slice(), layer.as_slice()),
+            (b"empty".as_slice(), b"".as_slice()),
+        ]);
+
+        let mut short = tar_entry("whole.png", b"2", b"ok");
+        short.extend(&tar_entry("cut.png", b"20", b"")[..512]);
+        short.extend_from_slice(b"partial");
+        assert_eq!(TarEntries::new(&short).unwrap().map(|(name, _)| name).collect::<Vec<_>>(), [b"whole.png".as_slice()]);
+
+        let mut overflowing = tar_entry("huge.png", b"77777777777777777777", b"");
+        overflowing.truncate(512);
+        assert_eq!(TarEntries::new(&overflowing).unwrap().count(), 0);
+        assert!(TarEntries::new(&archive[..300]).is_some());
+        assert!(TarEntries::new(&archive[..261]).is_none());
+        assert!(TarEntries::new(&[0u8; 512]).is_none());
+    }
+
+    #[test]
+    fn embedded_pngs_run_from_signature_to_end_chunk_and_stop_at_an_unended_one() {
+        let (small, large) = (png_bytes(3, 2), png_bytes(5, 5));
+        let mut blob = b"header".to_vec();
+        blob.extend(&small);
+        blob.extend_from_slice(b"between");
+        blob.extend(&large);
+        blob.extend(&PNG_SIGNATURE[..]);
+        blob.extend_from_slice(b"never ends");
+        let found: Vec<(u64, &[u8])> = EmbeddedPngs { rest: &blob }.collect();
+        assert_eq!(found, [(6, small.as_slice()), (25, large.as_slice())]);
+        assert_eq!(first_png_extent(&blob), Some((3, 2)));
+        assert_eq!(first_png_extent(&png_bytes(0, 4)), None);
+    }
+
+    #[test]
+    fn effector_reads_floors_and_stops_at_the_first_unreadable_curve() {
+        let pressure = curve_bytes(&[(1.5, 0.2), (0.5, 0.5), (1.2, 0.9), (0.0, 0.1)]);
+        let tilt = curve_bytes(&[(0.0, 1.0), (1.0, 0.0)]);
+        let broken = curve_bytes(&[(0.0, 1.0)]);
+        let drivers = Dynamic::Pressure.bit() | Dynamic::Random.bit();
+
+        let both = Effector::read(&effector_bytes(drivers, [20, 150, 0, -100], &pressure, &tilt)).unwrap();
+        assert_eq!(both.curves, [Some(vec![(0.0, 0.1), (0.5, 0.5), (1.0, 0.2)]), Some(vec![(0.0, 1.0), (1.0, 0.0)])]);
+        assert_eq!([Dynamic::Pressure, Dynamic::Tilt, Dynamic::Random].map(|d| both.floor(d)), [Some(0.2), None, Some(0.0)]);
+        assert_eq!((both.random_floor(), both.random_floor_alone()), (Some(-100), None));
+
+        let after_broken = Effector::read(&effector_bytes(Dynamic::Random.bit(), [0; 4], &broken, &tilt)).unwrap();
+        assert_eq!((after_broken.random_floor_alone(), after_broken.curves), (Some(0), [None, None]));
+        let tilt_only = Effector::read(&effector_bytes(0, [0; 4], &[], &tilt)).unwrap();
+        assert_eq!(tilt_only.curves, [None, Some(vec![(0.0, 1.0), (1.0, 0.0)])]);
+
+        let mut oversized = effector_bytes(0, [0; 4], &[], &[]);
+        oversized[3] = 44;
+        assert!(Effector::read(&oversized).is_none());
+        oversized.extend([0; 4]);
+        assert!(Effector::read(&oversized).is_some());
+        oversized[3] = 42;
+        assert!(Effector::read(&oversized).is_none());
+    }
+
+    #[test]
+    fn taper_records_choose_the_strongest_enabled_size_target() {
+        let targets = |records: &[[u32; 3]], declared: u32| {
+            let mut out = be_words(&[12, declared, 12]);
+            out.extend(records.iter().flat_map(|record| be_words(record)));
+            out
+        };
+        let mixed = targets(&[[SIZE_TAPER_TARGET, 1, 40], [112, 1, 90], [SIZE_TAPER_TARGET, 1, 250], [SIZE_TAPER_TARGET, 0, 100]], 4);
+        assert_eq!(size_taper(&mixed), Some(1.0));
+        assert_eq!(size_taper(&targets(&[[112, 1, 90]], 1)), None);
+        assert!(!ends_change_nothing(&mixed));
+
+        let off = [[SIZE_TAPER_TARGET, 0, 100], [1021, 0, 100]];
+        assert!(ends_change_nothing(&targets(&off, 2)));
+        assert!(!ends_change_nothing(&targets(&off, 3)));
+        assert_eq!(size_taper(&targets(&[[SIZE_TAPER_TARGET, 1, 30]], 3)), Some(0.3));
+    }
 }
