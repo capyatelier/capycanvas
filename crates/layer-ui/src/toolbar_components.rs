@@ -351,7 +351,6 @@ impl UiState {
                     | B::ChooseCurve { .. } | B::UseSharedCurve { .. }
                     | B::SetTipShape { .. } | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::ImportTip { .. }
                     | B::SelectTextureImage { .. } | B::ImportTexture | B::SetType { .. } => available,
-                    B::ShowLastStroke => self.brush_settings.is_some(),
                     _ => false,
                 }
             }

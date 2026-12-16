@@ -621,13 +621,13 @@ fn the_preview_strip_scales_the_standard_s_stroke_to_fit_from_2px_to_2000px() {
     assert!(s.brush_pad_stamp(None).unwrap().is_none() && s.renderer_mut().requests.is_empty(), "the strip waits for its size");
     assert!(s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [0., 64.], scale: 1. } }).is_err());
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
-    let target = 0.55 * 64.;
+    let target = 0.35 * 64.;
     for diameter in [2., 20., 40., 200., 2000., 10_000.] {
         s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: diameter }).unwrap();
         let request = pad_request(&mut s);
         assert_eq!(request.size, [536, 64]);
         let px = pad_tip_pixels(&request);
-        assert!(px <= target * 1.05 && px >= target * 0.75, "diameter {diameter} fills ~55% of strip height: {px} vs {target}");
+        assert!(px <= target * 1.05 && px >= target * 0.75, "diameter {diameter} fills ~35% of strip height: {px} vs {target}");
     }
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Marker as u32 }).unwrap();
     let chisel = pad_tip_pixels(&pad_request(&mut s));
@@ -1459,8 +1459,8 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
                                bounds_max_x: f32|
      -> Vec<layer_render::Dab> {
         canvas.engine.set_brush(brush.clone()).unwrap();
-        let doc_per_surface = bounds_max_x / 536.0;
         let input_scale = 536.0 / bounds_max_x;
+        let doc_per_surface = 1.0 / input_scale;
         let transform = [doc_per_surface, 0.0, 0.0, doc_per_surface, 0.0, 0.0];
         let (_, _, mut dabs) = canvas
             .engine

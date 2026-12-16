@@ -195,7 +195,6 @@ pub enum BrushSettingsAction {
     ImportTexture,
     SetType { brush_type: BrushType },
     Menu { id: u32, action: BrushMenuAction },
-    ShowLastStroke,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1351,7 +1350,6 @@ pub struct EditLastStrokeBar {
     pub active: bool,
     pub label: Arc<str>,
     pub status: Option<Arc<str>>,
-    pub show_action: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1389,6 +1387,7 @@ pub struct BrushSettingsView {
     pub menu: crate::ContextMenu,
     pub naming: bool,
     pub pad_color: [f32; 4],
+    pub pad_hint: Arc<str>,
     pub can_undo: bool,
     pub can_redo: bool,
     pub undo_tooltip: String,
@@ -1720,6 +1719,7 @@ pub(crate) fn unavailable_view(
         menu: crate::ContextMenu::default(),
         naming: false,
         pad_color: [0.0; 4],
+        pad_hint: localizer.text(MessageId::BRUSH_EDIT_LAST_STROKE_HINT),
         can_undo: false,
         can_redo: false,
         undo_tooltip: localizer.text(MessageId::BRUSH_SETTINGS_UNDO).to_string(),
@@ -2562,6 +2562,7 @@ pub(crate) fn view(
         menu,
         naming: session.naming,
         pad_color: input.pad_color,
+        pad_hint: localizer.text(MessageId::BRUSH_EDIT_LAST_STROKE_HINT),
         can_undo: history.can(false),
         can_redo: history.can(true),
         undo_tooltip: undo_step_tooltip(history, false, localizer),

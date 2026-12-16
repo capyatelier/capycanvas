@@ -511,7 +511,6 @@ pub struct FloatingToggleBar<'a, I> {
     pub label: &'a str,
     pub active: bool,
     pub status: Option<&'a str>,
-    pub action: Option<(FormPart<I>, &'a str)>,
 }
 
 pub struct FloatingPanel<'a, I, K> {
@@ -543,7 +542,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub scroll_key: K,
     pub slider_key: fn(u64) -> K,
     pub scrollbars: &'a ctk::ScrollbarReveal,
-    pub pad: Option<FloatingPad>,
+    pub pad: Option<FloatingPad<'a>>,
     pub toggle_bar: Option<FloatingToggleBar<'a, I>>,
     pub motion: DialogMotion,
     pub page: DialogPage,
@@ -574,9 +573,10 @@ pub struct PanelFooter<'a, I> {
     pub lead: usize,
 }
 
-pub struct FloatingPad {
+pub struct FloatingPad<'a> {
     pub texture: Option<u64>,
     pub ink: [f32; 4],
+    pub hint: &'a str,
 }
 
 impl<I, K> FloatingPanel<'_, I, K> {
@@ -618,17 +618,6 @@ impl<I, K> FloatingPanel<'_, I, K> {
         let top = Self::brush_header_height(theme);
         let inset_x = if theme.metrics.drawer.tile_scale.is_some() { theme.metrics.drawer.padding } else { 12.0 };
         Rect::new(bounds.x + inset_x, bounds.y + top, (bounds.width - inset_x * 2.0).max(0.0), Self::pad_strip_height(theme))
-    }
-
-    pub fn pad_stroke_rect(theme: &CapyTheme, area: Rect, toggle_label: Option<&str>) -> Rect {
-        let Some(label) = toggle_label else { return area };
-        if area.is_empty() {
-            return Rect::ZERO;
-        }
-        let label_w = ctk::with_shared_measurer(|m| {
-            m.measure(ctk_scene::TextMeasureRequest::new(label, theme.metrics.typography.caption.into())).width.ceil()
-        });
-        pad_stroke_rect_for_toggle(area, pad_toggle_pill_rect(theme, area, label_w))
     }
 
     pub fn collapsed_extent(theme: &CapyTheme, width: f32) -> [f32; 2] {
@@ -1022,14 +1011,9 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let strip = page.strip.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
     let scroll_toggle = page.toggle_bar.map(|bar| {
         let toggle_overlay = OverlayPart::Form(bar.toggle);
-        let toggle_node = toggle_overlay.node().expect("toggle bar switch has a node");
+        let toggle_node = toggle_overlay.node().expect("toggle bar checkbox has a node");
         let toggle_hit = controls.hit(toggle_overlay);
-        let action = bar.action.map(|(part, label)| {
-            let overlay = OverlayPart::Form(part);
-            let node = overlay.node().expect("toggle bar action has a node");
-            (controls.hit(overlay), node, label)
-        });
-        (bar, toggle_hit, toggle_node, action)
+        (bar, toggle_hit, toggle_node)
     });
     let mut bind = |part: FormPart<I>, tip: &str| {
         let part = OverlayPart::Form(part);
@@ -1089,9 +1073,9 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
         scrollbars: page.scrollbars };
     let scrolled = |ctx: &mut PaintCtx<'_, LocalHit, O>| page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
-        if let Some((bar, toggle_hit, toggle_node, action)) = scroll_toggle {
+        if let Some((bar, toggle_hit, toggle_node)) = scroll_toggle {
             let bar_rect = Rect::new(rect.x, rect.y, rect.width, bar_h);
-            paint_floating_toggle_bar_mounted(ctx, owner, page.parent, theme, bar_rect, bar, toggle_hit, toggle_node, action);
+            paint_floating_toggle_bar_mounted(ctx, owner, page.parent, theme, bar_rect, bar, toggle_hit, toggle_node);
             ctx.declare(Rect::new(rect.x, bar_rect.max_y(), rect.width, 1.0)).fill(theme.palette.sidebar_border).finish();
         }
         if let Some((side, height)) = leading {
@@ -1230,14 +1214,9 @@ fn paint_floating_toggle_bar<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + H
     bar: &FloatingToggleBar<'_, I>,
 ) {
     let toggle_overlay = OverlayPart::Form(bar.toggle);
-    let toggle_node = toggle_overlay.node().expect("toggle bar switch has a node");
+    let toggle_node = toggle_overlay.node().expect("toggle bar checkbox has a node");
     let toggle_hit = controls.hit(toggle_overlay);
-    let action = bar.action.map(|(part, label)| {
-        let overlay = OverlayPart::Form(part);
-        let node = overlay.node().expect("toggle bar action has a node");
-        (controls.hit(overlay), node, label)
-    });
-    paint_floating_toggle_bar_mounted(ctx, controls.owner, dialog, theme, rect, bar, toggle_hit, toggle_node, action);
+    paint_floating_toggle_bar_mounted(ctx, controls.owner, dialog, theme, rect, bar, toggle_hit, toggle_node);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1250,38 +1229,19 @@ fn paint_floating_toggle_bar_mounted<O: Copy + Eq + std::hash::Hash, I>(
     bar: &FloatingToggleBar<'_, I>,
     toggle_hit: LocalHit,
     toggle_node: NodeId,
-    action: Option<(LocalHit, NodeId, &str)>,
 ) {
     let m = &theme.metrics;
     let pad_x = 12.0;
     let inner = Rect::new(rect.x + pad_x, rect.y, (rect.width - 2.0 * pad_x).max(0.0), rect.height);
-    let mut right = inner.max_x();
+    let right = inner.max_x();
     let caption = m.typography.caption;
     let scaled = m.drawer.tile_scale.is_some();
-    if let Some((hit, node, action_label)) = action {
-        let btn_w = (ctx.measure_text(action_label, caption, None).width.ceil() + 14.0).clamp(44.0, (inner.width * 0.35).max(44.0));
-        let btn_h = (rect.height - 8.0).clamp(20.0, 24.0);
-        let btn_rect = Rect::new(right - btn_w, rect.y + ((rect.height - btn_h) * 0.5).round(), btn_w, btn_h);
-        let btn_hit = if scaled {
-            let hit_w = btn_rect.width.max(44.0).min(inner.width);
-            let hit_h = btn_rect.height.max(44.0).min(rect.height);
-            Rect::new((btn_rect.max_x() - hit_w).max(inner.x), rect.y + (rect.height - hit_h) * 0.5, hit_w, hit_h)
-        } else {
-            btn_rect
-        };
-        let state = ctk::paint::MountedButton { hit, node, enabled: true }
-            .bind(ctx, owner, btn_hit, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(action_label, btn_hit));
-        ctk::Button::new(CapyButton::Standard, btn_rect).label(action_label).state(state).paint(ctx, theme);
-        right = btn_hit.x - 6.0;
-    }
-    let switch_w = m.prop_toggle_width;
-    let switch_h = m.prop_toggle_height;
-    let label_style = m.typography.body;
-    let label_w = ctx.measure_text(bar.label, label_style, None).width.ceil();
-    let toggle_w = (switch_w + 8.0 + label_w).min((right - inner.x).max(0.0));
+    let box_sz = m.histogram_checkbox_size;
+    let label_w = ctx.measure_text(bar.label, caption, None).width.ceil();
+    let toggle_w = (box_sz + PAD_OVERLAY_GAP + label_w).min(inner.width);
     let toggle_rect = Rect::new(inner.x, rect.y, toggle_w, rect.height);
     let toggle_hit_rect = if scaled {
-        let hit_w = toggle_rect.width.max(44.0).min((right - inner.x).max(toggle_rect.width));
+        let hit_w = toggle_rect.width.max(44.0).min(inner.width.max(toggle_rect.width));
         let hit_h = toggle_rect.height.max(44.0).min(rect.height);
         Rect::new(inner.x, rect.y + (rect.height - hit_h) * 0.5, hit_w, hit_h)
     } else {
@@ -1289,19 +1249,26 @@ fn paint_floating_toggle_bar_mounted<O: Copy + Eq + std::hash::Hash, I>(
     };
     let state = ctk::paint::MountedButton { hit: toggle_hit, node: toggle_node, enabled: true }
         .bind(ctx, owner, toggle_hit_rect, ctk::paint::ButtonParent::Node(dialog), || {
-            let mut a11y = ctk::a11y::labeled_node(Role::Switch, "", bar.label, Some(toggle_hit_rect));
+            let mut a11y = ctk::a11y::labeled_node(Role::CheckBox, "", bar.label, Some(toggle_hit_rect));
             a11y.set_toggled(ctk::a11y::toggled(bar.active));
+            if let Some(status) = bar.status {
+                a11y.set_description(status);
+            }
             a11y
         });
-    let switch_rect = Rect::new(inner.x, rect.y + ((rect.height - switch_h) * 0.5).round(), switch_w, switch_h);
-    ctk::ToggleSwitch { class: crate::CapyToggle::Panel, rect: switch_rect, on: bar.active, state }.paint(ctx, theme);
-    let text_x = switch_rect.max_x() + 8.0;
-    let text_rect = Rect::new(text_x, rect.y + ((rect.height - label_style.line_height) * 0.5).round(), (toggle_rect.max_x() - text_x).max(0.0), label_style.line_height);
-    ctx.declare(text_rect)
-        .text(bar.label, label_style, theme.palette.text, ctk_scene::TextAlign::Start)
-        .text_truncate(ctk_scene::TextTruncate::Ellipsis)
-        .max_lines(Some(1))
-        .finish();
+    let box_rect = Rect::new(inner.x, rect.y + ((rect.height - box_sz) * 0.5).round(), box_sz.min(toggle_w), box_sz);
+    ctk::Checkbox { class: crate::CapyCheckbox::Compact, rect: box_rect, checked: bar.active, label: None, state }
+        .paint(ctx, theme);
+    let text_x = box_rect.max_x() + PAD_OVERLAY_GAP;
+    let text_w = (toggle_rect.max_x() - text_x).max(0.0);
+    if text_w > 4.0 {
+        let text_rect = Rect::new(text_x, rect.y + ((rect.height - caption.line_height) * 0.5).round(), text_w, caption.line_height);
+        ctx.declare(text_rect)
+            .text(bar.label, caption, theme.palette.text, ctk_scene::TextAlign::Start)
+            .text_truncate(ctk_scene::TextTruncate::Ellipsis)
+            .max_lines(Some(1))
+            .finish();
+    }
     if let Some(status) = bar.status {
         let status_x = toggle_rect.max_x() + 8.0;
         let status_w = (right - status_x).max(0.0);
@@ -1316,44 +1283,31 @@ fn paint_floating_toggle_bar_mounted<O: Copy + Eq + std::hash::Hash, I>(
     }
 }
 
-const PAD_OVERLAY_INSET: f32 = 6.0;
-const PAD_OVERLAY_PAD_X: f32 = 8.0;
-const PAD_OVERLAY_PAD_Y: f32 = 3.0;
+const PAD_OVERLAY_INSET_X: f32 = 11.0;
+const PAD_OVERLAY_INSET_Y: f32 = 6.0;
 const PAD_OVERLAY_GAP: f32 = 6.0;
 
-fn pad_toggle_pill_rect(theme: &CapyTheme, area: Rect, label_w: f32) -> Rect {
+fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, area: Rect, pad: &FloatingPad<'_>) {
     let m = &theme.metrics;
-    let pill_h = (m.prop_toggle_height.max(m.typography.caption.line_height) + PAD_OVERLAY_PAD_Y * 2.0)
-        .min((area.height - PAD_OVERLAY_INSET * 2.0).max(20.0));
-    let max_toggle_w = (area.width - PAD_OVERLAY_INSET * 2.0).max(0.0);
-    let toggle_w = (PAD_OVERLAY_PAD_X * 2.0 + m.prop_toggle_width + PAD_OVERLAY_GAP + label_w).min(max_toggle_w);
-    Rect::new(area.max_x() - PAD_OVERLAY_INSET - toggle_w, area.max_y() - PAD_OVERLAY_INSET - pill_h, toggle_w, pill_h)
-}
-
-fn pad_stroke_rect_for_toggle(area: Rect, toggle_pill: Rect) -> Rect {
-    Rect::new(area.x, area.y, (toggle_pill.x - PAD_OVERLAY_INSET - area.x).max(0.0), area.height)
-}
-
-fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, area: Rect, pad: &FloatingPad, toggle_label: Option<&str>) {
-    let m = &theme.metrics;
-    ctx.declare(area).radii(ctk_scene::Radii::uniform(m.form.pad_radius)).fill(theme.palette.brush_pad_fill)
+    let radii = ctk_scene::Radii::uniform(m.form.pad_radius);
+    ctx.declare(area).radii(radii).fill(theme.palette.brush_pad_fill)
         .border(ctk::Border::new(theme.palette.brush_pad_border, m.border.thin)).finish();
-    if let Some(texture) = pad.texture {
-        let (stroke_area, radii) = match toggle_label {
-            Some(label) => {
-                let label_w = ctx.measure_text(label, m.typography.caption, None).width.ceil();
-                let pill = pad_toggle_pill_rect(theme, area, label_w);
-                (
-                    pad_stroke_rect_for_toggle(area, pill),
-                    ctk_scene::Radii::new(m.form.pad_radius, 0.0, 0.0, m.form.pad_radius),
-                )
-            }
-            None => (area, ctk_scene::Radii::uniform(m.form.pad_radius)),
-        };
-        if stroke_area.width > 0.0 && stroke_area.height > 0.0 {
-            let [r, g, b, a] = pad.ink;
-            ctx.declare(stroke_area).radii(radii)
-                .image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::rgba(r, g, b, a)).finish();
+    if let Some(texture) = pad.texture && area.width > 0.0 && area.height > 0.0 {
+        let [r, g, b, a] = pad.ink;
+        ctx.declare(area).radii(radii)
+            .image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::rgba(r, g, b, a)).finish();
+    }
+    if !pad.hint.is_empty() {
+        let paper = theme.on_light_paper();
+        let style = m.typography.caption;
+        let max_w = (area.width - PAD_OVERLAY_INSET_X * 2.0).max(0.0);
+        if max_w > 4.0 {
+            let hint_rect = Rect::new(area.x + PAD_OVERLAY_INSET_X, area.y + PAD_OVERLAY_INSET_Y, max_w, style.line_height);
+            ctx.declare(hint_rect)
+                .text(pad.hint, style, paper.palette.secondary_text, ctk_scene::TextAlign::Start)
+                .text_truncate(ctk_scene::TextTruncate::Ellipsis)
+                .max_lines(Some(1))
+                .finish();
         }
     }
 }
@@ -1367,102 +1321,61 @@ fn paint_floating_pad_toggle<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + H
     bar: &FloatingToggleBar<'_, I>,
 ) {
     let m = &theme.metrics;
+    let paper = theme.on_light_paper();
     let owner = controls.owner;
-    let inset = PAD_OVERLAY_INSET;
-    let pad_x = PAD_OVERLAY_PAD_X;
-    let gap = PAD_OVERLAY_GAP;
     let label_style = m.typography.caption;
-    let switch_w = m.prop_toggle_width;
-    let switch_h = m.prop_toggle_height;
-    let label_w = ctx.measure_text(bar.label, label_style, None).width.ceil();
-    let toggle_pill = pad_toggle_pill_rect(theme, area, label_w);
-    let pill_h = toggle_pill.height;
-    let pill_radius = pill_h * 0.5;
-    let pill_bg = theme.palette.panel_opaque.with_alpha(0.92);
-    let pill_border = ctk::Border::new(theme.palette.border, m.border.thin);
+    let box_sz = m.histogram_checkbox_size;
+    let text = bar.status.unwrap_or(bar.label);
+    let text_w = ctx.measure_text(text, label_style, None).width.ceil();
+    let max_w = (area.width - PAD_OVERLAY_INSET_X * 2.0).max(0.0);
+    let content_h = box_sz.max(label_style.line_height);
+    let content_w = (box_sz + PAD_OVERLAY_GAP + text_w).min(max_w);
+    let content_rect = Rect::new(
+        area.max_x() - PAD_OVERLAY_INSET_X - content_w,
+        area.max_y() - PAD_OVERLAY_INSET_Y - content_h,
+        content_w,
+        content_h,
+    );
 
     let toggle_overlay = OverlayPart::Form(bar.toggle);
-    let toggle_node = toggle_overlay.node().expect("toggle bar switch has a node");
+    let toggle_node = toggle_overlay.node().expect("toggle bar checkbox has a node");
     let toggle_hit = controls.hit(toggle_overlay);
-    let hit_w = toggle_pill.width.max(44.0).min(area.width);
-    let hit_h = toggle_pill.height.max(44.0).min(area.height);
-    let toggle_hit_rect = Rect::new((toggle_pill.max_x() - hit_w).max(area.x), (toggle_pill.max_y() - hit_h).max(area.y), hit_w, hit_h);
+    let hit_w = (content_w + PAD_OVERLAY_INSET_X).max(44.0).min(area.width);
+    let hit_h = (content_h + PAD_OVERLAY_INSET_Y).max(44.0).min(area.height);
+    let toggle_hit_rect = Rect::new((area.max_x() - hit_w).max(area.x), (area.max_y() - hit_h).max(area.y), hit_w, hit_h);
     let state = ctk::paint::MountedButton { hit: toggle_hit, node: toggle_node, enabled: true }
         .bind(ctx, owner, toggle_hit_rect, ctk::paint::ButtonParent::Node(dialog), || {
-            let mut a11y = ctk::a11y::labeled_node(Role::Switch, "", bar.label, Some(toggle_hit_rect));
+            let mut a11y = ctk::a11y::labeled_node(Role::CheckBox, "", bar.label, Some(toggle_hit_rect));
             a11y.set_toggled(ctk::a11y::toggled(bar.active));
+            if let Some(status) = bar.status {
+                a11y.set_description(status);
+            }
             a11y
         });
-    ctx.declare(toggle_pill).radii(Radii::uniform(pill_radius)).fill(pill_bg).border(pill_border).finish();
-    let switch_rect = Rect::new(
-        toggle_pill.x + pad_x,
-        toggle_pill.y + ((toggle_pill.height - switch_h) * 0.5).round(),
-        switch_w,
-        switch_h,
+
+    let box_rect = Rect::new(
+        content_rect.x,
+        content_rect.y + ((content_rect.height - box_sz) * 0.5).round(),
+        box_sz.min(content_rect.width),
+        box_sz,
     );
-    ctk::ToggleSwitch { class: crate::CapyToggle::Panel, rect: switch_rect, on: bar.active, state }.paint(ctx, theme);
-    let text_x = switch_rect.max_x() + gap;
-    let text_w = (toggle_pill.max_x() - pad_x - text_x).max(0.0);
-    if text_w > 4.0 {
+    ctk::Checkbox { class: crate::CapyCheckbox::Strip, rect: box_rect, checked: bar.active, label: None, state }
+        .paint(ctx, &paper);
+    let text_x = box_rect.max_x() + PAD_OVERLAY_GAP;
+    let avail_w = (content_rect.max_x() - text_x).max(0.0);
+    if avail_w > 4.0 {
         let text_rect = Rect::new(
             text_x,
-            toggle_pill.y + ((toggle_pill.height - label_style.line_height) * 0.5).round(),
-            text_w,
+            content_rect.y + ((content_rect.height - label_style.line_height) * 0.5).round(),
+            avail_w,
             label_style.line_height,
         );
+        let ink = if bar.active && bar.status.is_none() { paper.palette.text } else { paper.palette.secondary_text };
         ctx.declare(text_rect)
-            .text(bar.label, label_style, theme.palette.text, ctk_scene::TextAlign::Start)
+            .text(text, label_style, ink, ctk_scene::TextAlign::Start)
             .text_truncate(ctk_scene::TextTruncate::Ellipsis)
             .max_lines(Some(1))
             .finish();
-    }
-
-    if bar.status.is_none() && bar.action.is_none() {
-        return;
-    }
-    let avail_left = (toggle_pill.x - area.x - inset * 2.0).max(0.0);
-    if avail_left < 48.0 {
-        return;
-    }
-    let action_data = bar.action.map(|(part, action_label)| {
-        let overlay = OverlayPart::Form(part);
-        let node = overlay.node().expect("toggle bar action has a node");
-        let hit = controls.hit(overlay);
-        let btn_w = (ctx.measure_text(action_label, label_style, None).width.ceil() + 14.0).clamp(44.0, (avail_left * 0.45).max(44.0));
-        (hit, node, action_label, btn_w)
-    });
-    let status_w = bar.status.map_or(0.0, |s| ctx.measure_text(s, label_style, None).width.ceil());
-    let btn_w = action_data.as_ref().map_or(0.0, |(_, _, _, w)| *w);
-    let inner_gap = if bar.status.is_some() && action_data.is_some() { gap } else { 0.0 };
-    let left_w = (pad_x * 2.0 + status_w + inner_gap + btn_w).min(avail_left);
-    let left_pill = Rect::new(area.x + inset, area.max_y() - inset - pill_h, left_w, pill_h);
-    ctx.declare(left_pill).radii(Radii::uniform(pill_radius)).fill(pill_bg).border(pill_border).finish();
-    let mut right = left_pill.max_x() - pad_x;
-    if let Some((hit, node, action_label, bw)) = action_data {
-        let bw = bw.min((left_pill.width - pad_x * 2.0).max(0.0));
-        let btn_h = (pill_h - 6.0).clamp(20.0, 26.0);
-        let btn_rect = Rect::new(right - bw, left_pill.y + ((left_pill.height - btn_h) * 0.5).round(), bw, btn_h);
-        let max_btn_hit_w = (toggle_hit_rect.x - area.x).max(btn_rect.width);
-        let btn_hit_w = btn_rect.width.max(44.0).min(max_btn_hit_w);
-        let btn_hit_h = btn_rect.height.max(44.0).min(area.height);
-        let btn_hit_x = (btn_rect.x + (btn_rect.width - btn_hit_w) * 0.5).clamp(area.x, (toggle_hit_rect.x - btn_hit_w).max(area.x));
-        let btn_hit_rect = Rect::new(btn_hit_x, (left_pill.max_y() - btn_hit_h).max(area.y), btn_hit_w, btn_hit_h);
-        let st = ctk::paint::MountedButton { hit, node, enabled: true }
-            .bind(ctx, owner, btn_hit_rect, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(action_label, btn_hit_rect));
-        ctk::Button::new(CapyButton::Standard, btn_rect).label(action_label).state(st).paint(ctx, theme);
-        right = btn_rect.x - gap;
-    }
-    if let Some(status) = bar.status {
-        let sx = left_pill.x + pad_x;
-        let sw = (right - sx).max(0.0);
-        if sw > 12.0 {
-            let status_rect = Rect::new(sx, left_pill.y + ((left_pill.height - label_style.line_height) * 0.5).round(), sw, label_style.line_height);
-            ctx.declare(status_rect)
-                .text(status, label_style, theme.palette.text, ctk_scene::TextAlign::Start)
-                .text_truncate(ctk_scene::TextTruncate::Ellipsis)
-                .max_lines(Some(1))
-                .finish();
-        }
     }
 }
 
@@ -1584,7 +1497,6 @@ where
                     theme,
                     FloatingPanel::<I, K>::pad_rect(theme, panel.bounds),
                     pad,
-                    panel.toggle_bar.as_ref().map(|bar| bar.label),
                 );
             }
             let full = Rect::new(rect.x, rect.y, rect.width, header_height);
@@ -1804,7 +1716,7 @@ where
                             (body_rect.width - pad_inset_x * 2.0).max(0.0),
                             FloatingPanel::<I, K>::pad_strip_height(theme),
                         );
-                        paint_floating_pad(ctx, theme, pad_area, pad, panel.toggle_bar.as_ref().map(|bar| bar.label));
+                        paint_floating_pad(ctx, theme, pad_area, pad);
                         if let Some(bar) = panel.toggle_bar.as_ref() {
                             paint_floating_pad_toggle(ctx, controls, dialog, theme, pad_area, bar);
                         }

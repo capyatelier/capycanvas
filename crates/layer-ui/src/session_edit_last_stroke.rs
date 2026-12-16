@@ -5,7 +5,6 @@ use layer_engine::{LiveBrushEdit, LiveContactMetadata, LiveEditNotice, LiveEditS
 
 use super::*;
 use crate::brush_settings::{BrushSettingsAction, EditLastStrokeBar, TipTarget};
-use crate::camera::{MAX_ZOOM, MIN_ZOOM};
 
 const LAST_STROKE_OUTLINE_DURATION_NS: u64 = 450_000_000;
 const SESSION_GESTURE_PREFIX: u64 = 0x01 << 56;
@@ -169,53 +168,6 @@ fn apply_setting_edits(
     Some(settled)
 }
 
-fn rect_intersection(a: Bounds, b: Bounds) -> Bounds {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = (a.x + a.width).min(b.x + b.width);
-    let y1 = (a.y + a.height).min(b.y + b.height);
-    Bounds {
-        x: x0,
-        y: y0,
-        width: (x1 - x0).max(0.0),
-        height: (y1 - y0).max(0.0),
-    }
-}
-
-fn free_rects_outside(area: Bounds, obstacle: Bounds) -> [Bounds; 4] {
-    let a_right = area.x + area.width;
-    let a_bottom = area.y + area.height;
-    let o_right = obstacle.x + obstacle.width;
-    let o_bottom = obstacle.y + obstacle.height;
-    let left = Bounds {
-        x: area.x,
-        y: area.y,
-        width: (obstacle.x - area.x).clamp(0.0, area.width),
-        height: area.height,
-    };
-    let right_x = o_right.clamp(area.x, a_right);
-    let right = Bounds {
-        x: right_x,
-        y: area.y,
-        width: (a_right - right_x).max(0.0),
-        height: area.height,
-    };
-    let top = Bounds {
-        x: area.x,
-        y: area.y,
-        width: area.width,
-        height: (obstacle.y - area.y).clamp(0.0, area.height),
-    };
-    let bottom_y = o_bottom.clamp(area.y, a_bottom);
-    let bottom = Bounds {
-        x: area.x,
-        y: bottom_y,
-        width: area.width,
-        height: (a_bottom - bottom_y).max(0.0),
-    };
-    [left, right, top, bottom]
-}
-
 fn live_notice_message(notice: LiveEditNotice, l: &Localizer) -> String {
     let id = match notice {
         LiveEditNotice::TooLong => MessageId::BRUSH_EDIT_LAST_STROKE_TOO_LONG,
@@ -297,7 +249,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn toggle_edit_last_stroke(&mut self) -> GateResult<(u32, bool)> {
         if !self.state.command_available(CommandId::EditLastStroke) {
-            return Err("Edit last stroke is unavailable on this platform".into());
+            return Err("Update last stroke is unavailable on this platform".into());
         }
         if self.edit_last_stroke.enabled {
             let regions = self.disable_edit_last_stroke();
@@ -1114,8 +1066,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         if self.edit_last_stroke.enabled && self.state.brush_settings.is_some() {
-            let bounds = self.state.brush_settings.as_ref().map(|v| v.bounds);
-            let next_bar = self.edit_last_stroke_bar(bounds);
+            let next_bar = self.edit_last_stroke_bar();
             if let Some(view) = self.state.brush_settings.as_mut()
                 && view.edit_last_stroke.as_ref() != Some(&next_bar)
                 && view.edit_last_stroke.is_some()
@@ -1174,44 +1125,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         )
     }
 
-    fn last_stroke_document_bounds(&self) -> Option<Rect> {
-        let (_, target) = self.engine.live_edit_target()?;
-        let visible_bounds = match self.engine.live_edit_status() {
-            LiveEditStatus::Ready { visible_bounds }
-            | LiveEditStatus::FallbackOnRelease { visible_bounds } => visible_bounds,
-            _ => return None,
-        };
-        if visible_bounds.is_empty() {
-            return None;
-        }
-        let offset = layer_core::offsets::point(self.engine.document().target_offset(target));
-        Some(Rect {
-            min: Point { x: visible_bounds.min.x + offset.x, y: visible_bounds.min.y + offset.y },
-            max: Point { x: visible_bounds.max.x + offset.x, y: visible_bounds.max.y + offset.y },
-        })
-    }
-
-    fn last_stroke_logical_bounds(&self, doc_bounds: Rect) -> Bounds {
-        let transform = self.document_to_logical();
-        let corners = [
-            transform(Point { x: doc_bounds.min.x, y: doc_bounds.min.y }),
-            transform(Point { x: doc_bounds.max.x, y: doc_bounds.min.y }),
-            transform(Point { x: doc_bounds.max.x, y: doc_bounds.max.y }),
-            transform(Point { x: doc_bounds.min.x, y: doc_bounds.max.y }),
-        ];
-        let min_x = corners.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
-        let min_y = corners.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
-        let max_x = corners.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
-        let max_y = corners.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
-        Bounds {
-            x: min_x,
-            y: min_y,
-            width: (max_x - min_x).max(0.0),
-            height: (max_y - min_y).max(0.0),
-        }
-    }
-
-    pub(super) fn edit_last_stroke_bar(&self, panel_bounds: Option<Bounds>) -> EditLastStrokeBar {
+    pub(super) fn edit_last_stroke_bar(&self) -> EditLastStrokeBar {
         let l = &self.state.localization;
         let label = l.text(MessageId::COMMAND_EDIT_LAST_STROKE);
         if !self.edit_last_stroke.enabled {
@@ -1219,155 +1133,25 @@ impl<R: CanvasRenderer> UiSession<R> {
                 active: false,
                 label,
                 status: None,
-                show_action: None,
             };
         }
-        match self.engine.live_edit_status() {
-            LiveEditStatus::NoStroke => {
-                let status = if self.configured_brush_live_editable() {
-                    l.text(MessageId::BRUSH_EDIT_LAST_STROKE_DRAW_FIRST)
-                } else {
-                    let brush_name = self.tools.label(self.state.brush.preset, l).unwrap_or_default();
-                    let mut args = fluent_bundle::FluentArgs::new();
-                    args.set("brush", brush_name.as_ref());
-                    Arc::from(l.format(MessageId::BRUSH_EDIT_LAST_STROKE_NOT_AVAILABLE, &args))
-                };
-                EditLastStrokeBar {
-                    active: true,
-                    label,
-                    status: Some(status),
-                    show_action: None,
-                }
+        let status = match self.engine.live_edit_status() {
+            LiveEditStatus::NoStroke => (!self.configured_brush_live_editable()).then(|| {
+                let brush_name = self.tools.label(self.state.brush.preset, l).unwrap_or_default();
+                let mut args = fluent_bundle::FluentArgs::new();
+                args.set("brush", brush_name.as_ref());
+                Arc::from(l.format(MessageId::BRUSH_EDIT_LAST_STROKE_NOT_AVAILABLE, &args))
+            }),
+            LiveEditStatus::TooLong => Some(l.text(MessageId::BRUSH_EDIT_LAST_STROKE_TOO_LONG)),
+            LiveEditStatus::FallbackOnRelease { .. } => {
+                Some(l.text(MessageId::BRUSH_EDIT_LAST_STROKE_UPDATES_ON_RELEASE))
             }
-            LiveEditStatus::TooLong => EditLastStrokeBar {
-                active: true,
-                label,
-                status: Some(l.text(MessageId::BRUSH_EDIT_LAST_STROKE_TOO_LONG)),
-                show_action: None,
-            },
-            LiveEditStatus::PendingPublication => EditLastStrokeBar {
-                active: true,
-                label,
-                status: None,
-                show_action: None,
-            },
-            LiveEditStatus::FallbackOnRelease { .. } => EditLastStrokeBar {
-                active: true,
-                label,
-                status: Some(l.text(MessageId::BRUSH_EDIT_LAST_STROKE_UPDATES_ON_RELEASE)),
-                show_action: None,
-            },
-            LiveEditStatus::Ready { visible_bounds } => {
-                if visible_bounds.is_empty() {
-                    return EditLastStrokeBar {
-                        active: true,
-                        label,
-                        status: None,
-                        show_action: None,
-                    };
-                }
-                let Some(doc_bounds) = self.last_stroke_document_bounds() else {
-                    return EditLastStrokeBar {
-                        active: true,
-                        label,
-                        status: None,
-                        show_action: None,
-                    };
-                };
-                let (work_area, _) = self.logical_work_area();
-                let stroke_rect = self.last_stroke_logical_bounds(doc_bounds);
-                let visible_in_work = rect_intersection(stroke_rect, work_area);
-                let visible_area = visible_in_work.width * visible_in_work.height;
-                if visible_area <= 1.0 {
-                    return EditLastStrokeBar {
-                        active: true,
-                        label,
-                        status: Some(l.text(MessageId::BRUSH_EDIT_LAST_STROKE_OFF_SCREEN)),
-                        show_action: Some(l.text(MessageId::BRUSH_EDIT_LAST_STROKE_SHOW)),
-                    };
-                }
-                if let Some(panel) = panel_bounds {
-                    let covered = rect_intersection(visible_in_work, panel);
-                    let covered_area = covered.width * covered.height;
-                    if covered_area >= visible_area * 0.95 {
-                        return EditLastStrokeBar {
-                            active: true,
-                            label,
-                            status: Some(l.text(MessageId::BRUSH_EDIT_LAST_STROKE_BEHIND_PANEL)),
-                            show_action: Some(l.text(MessageId::BRUSH_EDIT_LAST_STROKE_SHOW)),
-                        };
-                    }
-                }
-                EditLastStrokeBar {
-                    active: true,
-                    label,
-                    status: None,
-                    show_action: None,
-                }
-            }
-        }
-    }
-
-    fn logical_work_area(&self) -> (Bounds, f32) {
-        let dpi = self.logical_viewport.map_or(1.0, |v| {
-            (self.state.camera.viewport[0] as f32 / v[0].max(1.0)).max(f32::EPSILON)
-        });
-        let [x, y, width, height] = self.state.camera.work_area;
-        (
-            Bounds {
-                x: x / dpi,
-                y: y / dpi,
-                width: width / dpi,
-                height: height / dpi,
-            },
-            dpi,
-        )
-    }
-
-    pub(super) fn show_last_stroke(&mut self) -> Result<UiChange, String> {
-        self.require_navigation_idle()?;
-        let Some(doc_bounds) = self.last_stroke_document_bounds() else {
-            return Ok(UiChange::default());
+            LiveEditStatus::PendingPublication | LiveEditStatus::Ready { .. } => None,
         };
-        let (work_area, dpi) = self.logical_work_area();
-        let target_logical = if let Some(panel) = self.state.brush_settings.as_ref().map(|v| v.bounds) {
-            free_rects_outside(work_area, panel)
-                .into_iter()
-                .filter(|r| r.width >= 48.0 && r.height >= 48.0)
-                .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))
-                .unwrap_or(work_area)
-        } else {
-            work_area
-        };
-        let phys_left = target_logical.x * dpi;
-        let phys_top = target_logical.y * dpi;
-        let phys_w = (target_logical.width * dpi).max(1.0);
-        let phys_h = (target_logical.height * dpi).max(1.0);
-        let margin = (16.0 * dpi).min(phys_w * 0.25).min(phys_h * 0.25);
-        let (sin, cos) = self.state.camera.rotation.sin_cos();
-        let bw = (doc_bounds.max.x - doc_bounds.min.x).max(1.0);
-        let bh = (doc_bounds.max.y - doc_bounds.min.y).max(1.0);
-        let rw = (cos.abs() * bw + sin.abs() * bh).max(1.0);
-        let rh = (sin.abs() * bw + cos.abs() * bh).max(1.0);
-        let fit_zoom = (((phys_w - 2.0 * margin).max(1.0) / rw)
-            .min((phys_h - 2.0 * margin).max(1.0) / rh))
-            .clamp(MIN_ZOOM, MAX_ZOOM);
-        self.remember_view();
-        if self.state.camera.zoom > fit_zoom {
-            self.state.camera.zoom = fit_zoom;
+        EditLastStrokeBar {
+            active: true,
+            label,
+            status,
         }
-        let doc_center = [
-            (doc_bounds.min.x + doc_bounds.max.x) * 0.5,
-            (doc_bounds.min.y + doc_bounds.max.y) * 0.5,
-        ];
-        self.state.camera.place(
-            doc_center,
-            [phys_left + phys_w * 0.5, phys_top + phys_h * 0.5],
-        );
-        self.initial_fit = false;
-        self.sync_camera();
-        self.arm_last_stroke_outline();
-        self.refresh_brush_settings();
-        Ok(self.changed(regions::CAMERA | regions::BRUSH, true))
     }
 }

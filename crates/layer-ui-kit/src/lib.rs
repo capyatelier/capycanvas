@@ -548,9 +548,33 @@ mod tests {
     #[test]
     fn dialog_checks_are_adwaita_checks_and_panel_checks_stay_compact() {
         let theme = CapyTheme::light_default();
-        let [dialog, panel] = [CapyCheckbox::Dialog, CapyCheckbox::Standard].map(|class| theme.checkbox_style(class, SurfaceTone::Opaque, Interaction::NONE));
+        let [dialog, panel, compact] = [CapyCheckbox::Dialog, CapyCheckbox::Standard, CapyCheckbox::Compact]
+            .map(|class| theme.checkbox_style(class, SurfaceTone::Opaque, Interaction::NONE));
         assert_eq!((dialog.box_size, dialog.box_radius, dialog.check_size), (20.0, 6.0, 14.0));
         assert_eq!((panel.box_size, panel.box_radius), (16.0, 4.0));
+        assert_eq!((compact.box_size, compact.box_radius, compact.label_text), (16.0, 4.0, theme.metrics.typography.caption));
+
+        let mut dark = CapyTheme::dark_default();
+        dark.palette.accent = ctk_scene::Color::rgba(0.85, 0.25, 0.40, 1.0);
+        let paper = dark.on_light_paper();
+        assert!(!paper.palette.dark);
+        assert_eq!(paper.palette.accent, dark.palette.accent);
+        assert_eq!(paper.palette.accent_fg, dark.palette.accent_fg);
+        let strip_rest = paper.checkbox_style(CapyCheckbox::Strip, SurfaceTone::Opaque, Interaction::NONE);
+        let strip_hover = paper.checkbox_style(CapyCheckbox::Strip, SurfaceTone::Opaque, Interaction::HOVER);
+        let strip_press = paper.checkbox_style(CapyCheckbox::Strip, SurfaceTone::Opaque, Interaction::PRESSED);
+        assert_eq!((strip_rest.box_size, strip_rest.box_radius, strip_rest.label_text), (16.0, 4.0, theme.metrics.typography.caption));
+        assert!((strip_rest.box_border.color.0[3] - 0.32).abs() < 0.01 && strip_rest.box_border.color.0[0] < 0.35);
+        assert!(strip_hover.box_border.color.0[3] > strip_rest.box_border.color.0[3]);
+        assert!(strip_press.box_fill.0[3] > strip_hover.box_border.color.0[3]);
+        assert!((paper.checkbox_style(CapyCheckbox::Compact, SurfaceTone::Opaque, Interaction::NONE).box_border.color.0[3] - 0.15).abs() < 0.01);
+
+        dark.high_contrast = true;
+        let hc_paper = dark.on_light_paper();
+        assert!(hc_paper.high_contrast);
+        let hc_strip = hc_paper.checkbox_style(CapyCheckbox::Strip, SurfaceTone::Opaque, Interaction::NONE);
+        assert!(hc_strip.box_border.color.0[3] <= 1.0 && hc_strip.box_border.color.0[3] >= 0.99);
+        assert_eq!(theme.on_light_paper().palette.text, theme.palette.text);
     }
 
     #[test]

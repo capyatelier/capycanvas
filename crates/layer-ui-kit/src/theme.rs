@@ -1387,6 +1387,7 @@ pub enum CapyCheckbox {
     #[default]
     Standard,
     Compact,
+    Strip,
     Dialog,
     Radio,
 }
@@ -1613,6 +1614,20 @@ impl CapyTheme {
         Self {
             tokens: Self::build_tokens(self.palette, metrics),
             metrics,
+            ..*self
+        }
+    }
+
+    pub fn on_light_paper(&self) -> Self {
+        if !self.palette.dark {
+            return *self;
+        }
+        let mut palette = Self::light_default().palette;
+        palette.accent = self.palette.accent;
+        palette.accent_fg = self.palette.accent_fg;
+        Self {
+            tokens: Self::build_tokens(palette, self.metrics),
+            palette,
             ..*self
         }
     }
@@ -2135,19 +2150,24 @@ impl CheckboxCatalog for CapyTheme {
         if state.is_selected() {
             s.box_border = Border::NONE;
         } else {
-            let opacity = match (self.high_contrast, state.is_pressed(), state.is_hovered()) {
+            let base: f32 = match (self.high_contrast, state.is_pressed(), state.is_hovered()) {
                 (true, true, _) | (true, _, true) => 0.60,
                 (true, _, _) => 0.50,
                 (_, true, _) => 0.25,
                 (_, _, true) => 0.20,
                 _ => 0.15,
             };
+            let opacity = if class == CapyCheckbox::Strip {
+                (base * (0.32 / 0.15)).min(1.0)
+            } else {
+                base
+            };
             let ink = self.palette.text.with_alpha(opacity * if state.is_disabled() { 0.5 } else { 1. });
             s.box_fill = if state.is_pressed() { ink } else { Color::TRANSPARENT };
             s.box_border = if state.is_pressed() { Border::NONE } else { Border::new(ink, 2.) };
         }
         s.focus_ring = self.focus_ring(state);
-        if class == CapyCheckbox::Compact {
+        if matches!(class, CapyCheckbox::Compact | CapyCheckbox::Strip) {
             s.box_size = m.histogram_checkbox_size;
             s.check_size = m.icon.sm;
             s.label_text = m.typography.caption;

@@ -511,14 +511,27 @@ fn edit_last_stroke_invalidation_matrix_and_color_keeps_original() {
 }
 
 #[test]
-fn edit_last_stroke_outline_and_show_framing() {
+fn edit_last_stroke_outline_label_search_alias_and_removed_framing_statuses() {
     let mut s = session(Platform::Gtk);
     s.set_viewport([1280.0, 800.0], [1280, 800]).unwrap();
     select_dry_paintbrush(&mut s);
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
-    invoke(&mut s, CommandId::EditLastStroke);
-    draw_live_stroke(&mut s, 100_000_000);
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert_eq!(view.pad_hint.as_ref(), "Draw on the canvas to try");
+    let bar = view.edit_last_stroke.as_ref().unwrap();
+    assert!(!bar.active);
+    assert_eq!(bar.label.as_ref(), "Update last stroke");
+    assert_eq!(bar.status, None);
 
+    invoke(&mut s, CommandId::EditLastStroke);
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert_eq!(view.pad_hint.as_ref(), "Draw on the canvas to try");
+    let bar = view.edit_last_stroke.as_ref().unwrap();
+    assert!(bar.active);
+    assert_eq!(bar.label.as_ref(), "Update last stroke");
+    assert_eq!(bar.status, None);
+
+    draw_live_stroke(&mut s, 100_000_000);
     let mut segments = Vec::new();
     s.append_layer_overlay(&mut segments);
     assert_eq!(segments.len(), 4);
@@ -531,14 +544,24 @@ fn edit_last_stroke_outline_and_show_framing() {
     s.state.camera.translation[0] += 10_000.0;
     s.sync_camera();
     s.refresh_brush_settings();
-    let bar = s.state.brush_settings.as_ref().unwrap().edit_last_stroke.as_ref().unwrap();
-    assert_eq!(bar.status.as_deref(), Some("Off screen"));
-    assert_eq!(bar.show_action.as_deref(), Some("Show"));
-
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowLastStroke }).unwrap();
-    let bar = s.state.brush_settings.as_ref().unwrap().edit_last_stroke.as_ref().unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert_eq!(view.pad_hint.as_ref(), "Draw on the canvas to try");
+    let bar = view.edit_last_stroke.as_ref().unwrap();
     assert_eq!(bar.status, None);
-    assert_eq!(bar.show_action, None);
+
+    invoke(&mut s, CommandId::SearchCommands);
+    s.dispatch(UiAction::CommandSearch {
+        action: crate::CommandSearchAction::Query { text: "edit last stroke".into() },
+    })
+    .unwrap();
+    let search = s.state.command_search.as_ref().unwrap();
+    assert!(
+        search.results.iter().any(|r| {
+            r.id == "command.edit_last_stroke" && r.label == "Update last stroke"
+        }),
+        "command search for 'edit last stroke' must find Update last stroke: {:?}",
+        search.results,
+    );
 }
 
 #[test]

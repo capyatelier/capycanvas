@@ -61,9 +61,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_commands();
                 extra_regions |= crate::regions::COMMANDS;
             }
-            BrushSettingsAction::ShowLastStroke => {
-                return Ok(self.show_last_stroke()?);
-            }
             BrushSettingsAction::Section { section } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
                 session.section = section;
@@ -1668,7 +1665,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             view.library = Some(Arc::new(self.build_brush_library_view(session)));
         }
         if self.state.command_available(CommandId::EditLastStroke) {
-            view.edit_last_stroke = Some(self.edit_last_stroke_bar(Some(bounds)));
+            view.edit_last_stroke = Some(self.edit_last_stroke_bar());
         }
         self.state.brush_settings = Some(view);
     }

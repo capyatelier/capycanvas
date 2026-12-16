@@ -37,7 +37,7 @@ pub enum BrushItem {
     ToolAction(layer_ui::CommandId),
     PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
     PenCurve(PenInput), PenSharedCurve(PenInput),
-    EditLastStroke, ShowLastStroke, About(usize),
+    EditLastStroke, About(usize),
     Library(LibraryItem),
 }
 
@@ -710,13 +710,12 @@ fn paint_panel(
         pool: &state.allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::BrushSettings.key()), slider_key: PropertyTarget::FormSlider,
         scrollbars: frame.scrollbars,
         pad: (view.available && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active)))
-            .then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
+            .then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color, hint: &view.pad_hint }),
         toggle_bar: view.edit_last_stroke.as_ref().map(|bar| FloatingToggleBar {
             toggle: part(BrushItem::EditLastStroke, FormTarget::Activate),
             label: &bar.label,
             active: bar.active,
             status: bar.status.as_deref(),
-            action: bar.show_action.as_deref().map(|label| (part(BrushItem::ShowLastStroke, FormTarget::Activate), label)),
         }),
         id: FloatingPanelId::BrushSettings,
         motion,
@@ -774,12 +773,7 @@ pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_k
         &drawer_theme,
         layer_ui_kit::bounds_to_rect(view.bounds),
     );
-    let stroke = FloatingPanel::<DialogItem, PropertyTarget>::pad_stroke_rect(
-        &drawer_theme,
-        pad,
-        view.edit_last_stroke.as_ref().map(|bar| bar.label.as_ref()),
-    );
-    let size = [stroke.width, stroke.height];
+    let size = [pad.width, pad.height];
     size.iter().all(|v| *v > 0.0).then(|| brush(BrushSettingsAction::PadSize { size, scale }))
 }
 
@@ -798,7 +792,6 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Redo, _) => scoped(BrushSettingsAction::Redo),
         (B::Close, _) => action(BrushSettingsAction::Close),
         (B::EditLastStroke, _) => ui(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }),
-        (B::ShowLastStroke, _) => action(BrushSettingsAction::ShowLastStroke),
         (B::ResetAll, _) => scoped(BrushSettingsAction::ResetAll),
         (B::Add, _) => {
             let lib = view.library.as_ref()?;
@@ -908,6 +901,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Menu, _) => return Some(loc.text(M::COMMON_MORE).to_string()),
         (B::Search, _) => return Some(loc.text(M::BRUSH_SETTINGS_SEARCH).to_string()),
         (B::Close, _) => &view.close_tooltip,
+        (B::EditLastStroke, _) => return Some(loc.text(M::COMMANDS_HELP_EDIT_LAST_STROKE).to_string()),
         (B::Name, _) | (B::Grip, T::Label) => &view.name_tooltip,
         (B::Type, T::Reset) => &view.brush_type.as_ref()?.default_tooltip,
         (B::Type, _) => &view.brush_type.as_ref()?.description,

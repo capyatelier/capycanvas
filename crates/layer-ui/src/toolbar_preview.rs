@@ -267,7 +267,7 @@ impl PadGeometry {
 pub(crate) enum StampGeometry { Pad(PadGeometry), Swatch(crate::BrushPreview) }
 pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc<layer_core::paper::PaperSurface>>, Option<StampGeometry>);
 
-const PAD_TIP_HEIGHT: f32 = 0.55;
+const PAD_TIP_HEIGHT: f32 = 0.35;
 const PAD_FIT_ATTEMPTS: u32 = 4;
 const PAD_SYNTHETIC_STEP_MICROS: u32 = 5_000;
 pub const SWATCH_FRAME: [u32; 2] = [400, 80];

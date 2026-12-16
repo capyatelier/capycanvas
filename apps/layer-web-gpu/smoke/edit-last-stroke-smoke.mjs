@@ -253,7 +253,7 @@ const runJourney = async (theme, checkStalledReadback) => {
   assert.ok(editMenu, `${theme}: Edit menu button visible`);
   await tap(editMenu.cx, editMenu.cy);
   const editLastMenuItem = await until(`(() => {
-    const el = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(n => n.getAttribute('aria-label')?.startsWith('Edit last stroke') && n.getBoundingClientRect().width > 0);
+    const el = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(n => n.getAttribute('aria-label')?.startsWith('Update last stroke') && n.getBoundingClientRect().width > 0);
     if (!el) return null;
     const r = el.getBoundingClientRect();
     return {cx: r.left + r.width / 2, cy: r.top + r.height / 2};

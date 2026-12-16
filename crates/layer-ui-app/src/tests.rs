@@ -19724,21 +19724,30 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
         assert!(!has_node(&mut host, undo_node), "Brushes page omits Undo button");
         assert!(!has_node(&mut host, redo_node), "Brushes page omits Redo button");
         assert!(!has_node(&mut host, close_node), "tile-anchored Brushes drawer omits Close button");
-        assert!(!has_node(&mut host, edit_last_node), "Brushes page omits Edit last stroke switch");
+        assert!(!has_node(&mut host, edit_last_node), "Brushes page omits Update last stroke checkbox");
 
         let active_brush = snap.brush_settings.as_ref().unwrap().preset;
         let active_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(active_brush))), T::Activate));
         for a in host.pointer_click(active_pt, viewport, now).into_ui_actions() { session.dispatch(a).unwrap(); }
         snap = snap_from(&mut session, Some(&snap), 11);
         host.update_snapshot(snap.clone(), now);
+        host.set_brush_pad(Some(776));
         now += 50_000_000;
         let _ = host.build_scene(viewport, 1.0, Some(dark), now);
+        now += 500_000_000;
+        let built_off = host.build_scene(viewport, 1.0, Some(dark), now);
         assert_eq!(snap.brush_settings.as_ref().unwrap().page, LibraryPage::Brush);
 
         assert!(has_node(&mut host, undo_node), "Brush Settings keeps Undo button");
         assert!(has_node(&mut host, redo_node), "Brush Settings keeps Redo button");
         assert!(!has_node(&mut host, close_node), "tile-anchored Brush Settings drawer omits Close button");
-        assert!(has_node(&mut host, edit_last_node), "Brush Settings mounts Edit last stroke switch");
+        assert!(has_node(&mut host, edit_last_node), "Brush Settings mounts Update last stroke checkbox");
+
+        let tree_off = host.build_accessibility_tree();
+        let check_a11y = tree_off.nodes.iter().find(|(id, _)| *id == edit_last_node).map(|(_, n)| n).unwrap();
+        assert_eq!(check_a11y.role(), accesskit::Role::CheckBox);
+        assert_eq!(check_a11y.label(), Some("Update last stroke"));
+        assert_eq!(check_a11y.toggled(), Some(accesskit::Toggled::False));
 
         let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
         let drawer_theme = layer_ui_kit::CapyTheme::from_palette(&snap.settings.palette_for(theme), dark)
@@ -19748,10 +19757,58 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
         assert!(
             switch_r.x >= pad_r.x && switch_r.max_x() <= pad_r.max_x() + 0.5
                 && switch_r.y >= pad_r.y && switch_r.max_y() <= pad_r.max_y() + 0.5,
-            "Edit last stroke switch ({switch_r:?}) must sit inside stroke preview strip ({pad_r:?})"
+            "Update last stroke checkbox ({switch_r:?}) must sit inside stroke preview strip ({pad_r:?})"
         );
-        assert!(switch_r.x > pad_r.x + pad_r.width * 0.4, "switch sits in bottom-right corner of preview strip");
-        assert!(switch_r.max_y() >= pad_r.max_y() - 12.0, "switch sits near bottom edge of preview strip");
+        assert!(switch_r.x > pad_r.x + pad_r.width * 0.4, "checkbox sits in bottom-right corner of preview strip");
+        assert!(switch_r.max_y() >= pad_r.max_y() - 0.5, "checkbox hit reaches bottom edge of preview strip");
+        assert!(switch_r.width >= 44.0 && switch_r.height >= 44.0, "checkbox hit >= 44: {switch_r:?}");
+
+        let stroke_off = built_off.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::Image { texture_id: 776, rect, transform, .. } => Some(world_rect_of_cmd(&built_off.scene, *rect, *transform)),
+            _ => None,
+        }).expect("preview stroke image");
+        assert!((stroke_off.width - pad_r.width).abs() < 0.5, "stroke ({stroke_off:?}) spans full pad ({pad_r:?})");
+
+        let hint_off = built_off.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Draw on the canvas to try" => Some((world_rect_of_cmd(&built_off.scene, run.rect, run.transform), run.color)),
+            _ => None,
+        }).expect("hint shown before toggling");
+        let label_off = built_off.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Update last stroke" => Some((world_rect_of_cmd(&built_off.scene, run.rect, run.transform), run.color)),
+            _ => None,
+        }).expect("caption shown when off");
+        assert!(hint_off.0.max_y() < label_off.0.y, "hint ({:?}) sits strictly above caption ({:?})", hint_off.0, label_off.0);
+        assert!(hint_off.1[0] < 0.6 && label_off.1[0] < 0.6, "strip text stays dark-ink on paper in dark={dark}");
+
+        let quads_in_pad: Vec<_> = built_off.scene.display_list.commands.iter().filter_map(|c| match c {
+            DrawCmd::QuadSdf { rect, transform, border_color, border_width, .. } => {
+                let wr = world_rect_of_cmd(&built_off.scene, *rect, *transform);
+                (wr.x >= pad_r.x - 0.5 && wr.max_x() <= pad_r.max_x() + 0.5
+                    && wr.y >= pad_r.y - 0.5 && wr.max_y() <= pad_r.max_y() + 0.5
+                    && wr.width < pad_r.width - 4.0)
+                    .then_some((wr, *border_color, *border_width))
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(quads_in_pad.len(), 1, "only the 16px checkbox box sits inside the pad, no pill: {quads_in_pad:?}");
+        assert!((quads_in_pad[0].0.width - 16.0).abs() < 0.5 && quads_in_pad[0].2 >= 1.5);
+        assert!(
+            quads_in_pad[0].1[0] < 0.35 && quads_in_pad[0].1[3] >= 0.30,
+            "unchecked strip box border must use darker ~32% dark ink on paper in dark={dark}: {:?}",
+            quads_in_pad[0].1
+        );
+
+        let edit_hit = host.latest_layout().hits.iter().find_map(|(_, h)| {
+            host.latest_layout().parts.with_overlay(*h, |p| {
+                (*p == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
+                    item: DialogItem::Brush(B::EditLastStroke),
+                    target: T::Activate,
+                })).then_some(*h)
+            }).flatten()
+        }).expect("Update last stroke hit");
+        let tip = crate::targets::tooltip_for(&host.latest_layout().parts, Some(&snap), edit_hit, &snap.settings.localization, false)
+            .map(|t| t.text);
+        assert_eq!(tip.as_deref(), Some("Redraw your last stroke as you adjust brush settings."));
 
         let switch_pt = [switch_r.x + switch_r.width * 0.5, switch_r.y + switch_r.height * 0.5];
         for a in host.pointer_click(switch_pt, viewport, now + 10_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
@@ -19761,8 +19818,60 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
         let built = host.build_scene(viewport, 1.0, Some(dark), now);
         assert!(session.command(CommandId::EditLastStroke).selected);
         assert!(
-            built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Draw a stroke first")),
-            "enabling Edit last stroke with no stroke must show 'Draw a stroke first' inside preview strip"
+            built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Draw on the canvas to try")),
+            "hint stays visible after enabling Update last stroke"
+        );
+        assert!(
+            built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Update last stroke")),
+            "label stays 'Update last stroke' when enabled before first stroke"
+        );
+        assert!(
+            !built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Draw a stroke first")),
+            "removed 'Draw a stroke first' status must never render"
+        );
+
+        session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+        snap = snap_from(&mut session, Some(&snap), 13);
+        host.update_snapshot(snap.clone(), now + 20_000_000);
+        now += 40_000_000;
+        let built_unavail = host.build_scene(viewport, 1.0, Some(dark), now);
+        assert!(
+            built_unavail.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.starts_with("Not available for "))),
+            "unavailable status takes caption's place inside preview strip"
+        );
+        assert!(
+            !built_unavail.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Update last stroke")),
+            "status replaces Update last stroke caption text"
+        );
+        let status_r = node_bounds(&host, edit_last_node);
+        let status_pt = [status_r.x + status_r.width * 0.5, status_r.y + status_r.height * 0.5];
+        for a in host.pointer_click(status_pt, viewport, now + 10_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        assert!(!session.command(CommandId::EditLastStroke).selected, "checkbox beside status turns Update last stroke off in one click");
+    }
+
+    let caption_style = layer_ui_kit::CAPY_METRICS.typography.caption;
+    let strip_w_400 = 400.0 - 2.0 * 12.0;
+    let strip_inner_400 = strip_w_400 - 2.0 * 11.0;
+    let strip_mid_400 = strip_w_400 * 0.5;
+    for lang in layer_ui::UiLanguage::ALL {
+        let loc = layer_ui::Localizer::shared(lang);
+        let label = CommandId::EditLastStroke.localized_label(&loc);
+        let hint = loc.text(layer_ui::MessageId::BRUSH_EDIT_LAST_STROKE_HINT);
+        let (label_w, hint_w) = ctk::with_shared_measurer(|m| {
+            (
+                m.measure(ctk_scene::TextMeasureRequest::new(&label, caption_style.into())).width.ceil(),
+                m.measure(ctk_scene::TextMeasureRequest::new(&hint, caption_style.into())).width.ceil(),
+            )
+        });
+        assert!(
+            16.0 + 6.0 + label_w <= strip_inner_400,
+            "{lang:?} Update last stroke ({label:?}, {}px) must fit 400px strip ({strip_inner_400}px)",
+            16.0 + 6.0 + label_w
+        );
+        assert!(
+            11.0 + hint_w < strip_mid_400,
+            "{lang:?} hint ({hint:?}, ends at {}px) must end before 400px strip midpoint ({strip_mid_400}px)",
+            11.0 + hint_w
         );
     }
 }
@@ -19836,7 +19945,10 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
         host.set_brush_pad(Some(778));
         let _ = host.build_scene(viewport, 1.0, Some(true), 900_000_000);
         let built_hdr_settings = host.build_scene(viewport, 1.0, Some(true), 1_500_000_000);
-        let switch_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::EditLastStroke), T::Activate));
+        let pad_hdr = layer_ui_kit::components::header::overlays::FloatingPanel::<DialogItem, crate::property_nodes::PropertyTarget>::pad_rect(
+            &layer_ui_kit::CapyTheme::dark_default().for_drawer(Some(scale)),
+            drawer_rect,
+        );
         let stroke_img = built_hdr_settings
             .scene
             .display_list
@@ -19850,7 +19962,7 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
             })
             .expect("header Brush Settings preview stroke image");
         assert_eq!(stroke_img.height, scale.brush_preview_height(), "header {header_size:?} preview strip height");
-        assert!(stroke_img.max_x() <= switch_r.x, "header {header_size:?} stroke ({stroke_img:?}) clear of Edit last stroke switch ({switch_r:?})");
+        assert!((stroke_img.width - pad_hdr.width).abs() < 0.5, "header {header_size:?} stroke ({stroke_img:?}) spans full pad ({pad_hdr:?})");
     }
 
     for (style, expected_tile) in [(TileStyle::Small, 36.0f32), (TileStyle::Medium, 54.0), (TileStyle::Large, 72.0)] {
@@ -19926,8 +20038,7 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
         if let Some(bs) = std::sync::Arc::make_mut(&mut snap).brush_settings.as_mut()
             && let Some(bar) = std::sync::Arc::make_mut(bs).edit_last_stroke.as_mut()
         {
-            bar.status = Some(std::sync::Arc::from("Behind panel"));
-            bar.show_action = Some(std::sync::Arc::from("Show"));
+            bar.status = Some(std::sync::Arc::from("Updates when you let go"));
         }
         host.update_snapshot(snap.clone(), 850_000_000);
         host.set_brush_pad(Some(777));
@@ -19956,6 +20067,10 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
         assert!(switch_a11y.height >= 44.0 && switch_a11y.width >= 44.0, "toolbar {style:?} Edit last stroke a11y >= 44: {switch_a11y:?}");
         assert!(switch_hit.height >= 44.0 && switch_hit.width >= 44.0, "toolbar {style:?} Edit last stroke hit >= 44: {switch_hit:?}");
 
+        let pad_tb = layer_ui_kit::components::header::overlays::FloatingPanel::<DialogItem, crate::property_nodes::PropertyTarget>::pad_rect(
+            &layer_ui_kit::CapyTheme::dark_default().for_drawer(Some(scale)),
+            drawer_rect,
+        );
         let stroke_img = built_settings
             .scene
             .display_list
@@ -19975,8 +20090,8 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
             scale.brush_preview_height()
         );
         assert!(
-            stroke_img.max_x() <= switch_hit.x,
-            "toolbar {style:?} preview stroke ({stroke_img:?}) must stay clear left of Edit last stroke switch ({switch_hit:?})"
+            (stroke_img.width - pad_tb.width).abs() < 0.5,
+            "toolbar {style:?} preview stroke ({stroke_img:?}) must span full pad ({pad_tb:?})"
         );
         let pad_action = crate::brush_settings::pad_size(Some(&snap), 1.0, &layer_ui_kit::CapyTheme::dark_default())
             .expect("pad_size action");
@@ -19984,28 +20099,16 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
             matches!(
                 pad_action,
                 UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::PadSize { size, .. } }
-                if (size[1] - scale.brush_preview_height()).abs() < 0.01 && (size[0] - stroke_img.width).abs() < 1.0
+                if (size[1] - scale.brush_preview_height()).abs() < 0.01 && (size[0] - pad_tb.width).abs() < 0.5
             ),
-            "toolbar {style:?} pad_size must match stroke rect {stroke_img:?}, got {pad_action:?}"
-        );
-
-        let show_a11y = node_bounds(&host, dialog_node(DialogItem::Brush(B::ShowLastStroke), T::Activate));
-        let show_hit = hit_for(&host, B::ShowLastStroke, T::Activate);
-        assert!(show_a11y.height >= 44.0 && show_a11y.width >= 44.0, "toolbar {style:?} Show a11y >= 44: {show_a11y:?}");
-        assert!(show_hit.height >= 44.0 && show_hit.width >= 44.0, "toolbar {style:?} Show hit >= 44: {show_hit:?}");
-        assert!(show_hit.max_x() <= switch_hit.x, "toolbar {style:?} Show hit ({show_hit:?}) must not overlap switch ({switch_hit:?})");
-        let show_top_pt = [show_hit.x + show_hit.width * 0.5, show_hit.y + 4.0];
-        let show_actions = host.pointer_click(show_top_pt, viewport, 1_505_000_000).into_ui_actions().collect::<Vec<_>>();
-        assert!(
-            show_actions.iter().any(|a| *a == UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::ShowLastStroke }),
-            "toolbar {style:?} clicking top of 44px Show hit area must trigger ShowLastStroke: {show_actions:?}"
+            "toolbar {style:?} pad_size must match full pad rect {pad_tb:?}, got {pad_action:?}"
         );
 
         let top_hit_pt = [switch_hit.x + switch_hit.width * 0.5, switch_hit.max_y() - 40.0];
         let toggle_actions = host.pointer_click(top_hit_pt, viewport, 1_510_000_000).into_ui_actions().collect::<Vec<_>>();
         assert!(
             toggle_actions.iter().any(|a| *a == UiAction::Invoke { command: CommandId::EditLastStroke }),
-            "toolbar {style:?} clicking 40px above Edit last stroke switch bottom must toggle it: {toggle_actions:?}"
+            "toolbar {style:?} clicking 40px above Update last stroke checkbox bottom must toggle it: {toggle_actions:?}"
         );
 
         session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WetRound as u32 }).unwrap();
@@ -20109,8 +20212,7 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
     if let Some(bs) = std::sync::Arc::make_mut(&mut short_snap).brush_settings.as_mut()
         && let Some(bar) = std::sync::Arc::make_mut(bs).edit_last_stroke.as_mut()
     {
-        bar.status = Some(std::sync::Arc::from("Behind panel"));
-        bar.show_action = Some(std::sync::Arc::from("Show"));
+        bar.status = Some(std::sync::Arc::from("Updates when you let go"));
     }
     short_host.update_snapshot(short_snap.clone(), 100_000_000);
     short_host.set_brush_pad(Some(779));
@@ -20122,25 +20224,28 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
         !built_short.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 779, .. })),
         "short 300px Large drawer must fold the preview into the fallback toggle row"
     );
-    let short_hit_for = |item: B| {
-        short_host.latest_layout().hits.iter().find_map(|(r, h)| {
-            short_host.latest_layout().parts.with_overlay(*h, |p| {
-                (*p == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
-                    item: DialogItem::Brush(item),
-                    target: T::Activate,
-                })).then_some(*r)
-            }).flatten()
-        }).expect("fallback row hit rect")
-    };
+    let short_hit = short_host.latest_layout().hits.iter().find_map(|(r, h)| {
+        short_host.latest_layout().parts.with_overlay(*h, |p| {
+            (*p == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
+                item: DialogItem::Brush(B::EditLastStroke),
+                target: T::Activate,
+            })).then_some((*r, *h))
+        }).flatten()
+    }).expect("fallback row hit rect");
     let fb_switch_a11y = node_bounds(&short_host, dialog_node(DialogItem::Brush(B::EditLastStroke), T::Activate));
-    let fb_switch_hit = short_hit_for(B::EditLastStroke);
-    let fb_show_a11y = node_bounds(&short_host, dialog_node(DialogItem::Brush(B::ShowLastStroke), T::Activate));
-    let fb_show_hit = short_hit_for(B::ShowLastStroke);
-    assert!(fb_switch_a11y.width >= 44.0 && fb_switch_a11y.height >= 44.0, "fallback Edit last stroke a11y >= 44: {fb_switch_a11y:?}");
-    assert!(fb_switch_hit.width >= 44.0 && fb_switch_hit.height >= 44.0, "fallback Edit last stroke hit >= 44: {fb_switch_hit:?}");
-    assert!(fb_show_a11y.width >= 44.0 && fb_show_a11y.height >= 44.0, "fallback Show a11y >= 44: {fb_show_a11y:?}");
-    assert!(fb_show_hit.width >= 44.0 && fb_show_hit.height >= 44.0, "fallback Show hit >= 44: {fb_show_hit:?}");
-    assert!(fb_switch_hit.max_x() <= fb_show_hit.x, "fallback switch ({fb_switch_hit:?}) must stay clear of Show ({fb_show_hit:?})");
+    assert!(fb_switch_a11y.width >= 44.0 && fb_switch_a11y.height >= 44.0, "fallback Update last stroke a11y >= 44: {fb_switch_a11y:?}");
+    assert!(short_hit.0.width >= 44.0 && short_hit.0.height >= 44.0, "fallback Update last stroke hit >= 44: {:?}", short_hit.0);
+    let fb_tree = short_host.build_accessibility_tree();
+    let fb_node = fb_tree.nodes.iter().find(|(id, _)| *id == dialog_node(DialogItem::Brush(B::EditLastStroke), T::Activate)).map(|(_, n)| n).unwrap();
+    assert_eq!(fb_node.role(), accesskit::Role::CheckBox);
+    assert_eq!(fb_node.label(), Some("Update last stroke"));
+    let fb_tip = crate::targets::tooltip_for(&short_host.latest_layout().parts, Some(&short_snap), short_hit.1, &short_snap.settings.localization, false)
+        .map(|t| t.text);
+    assert_eq!(fb_tip.as_deref(), Some("Redraw your last stroke as you adjust brush settings."));
+    assert!(
+        built_short.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Updates when you let go")),
+        "fallback row keeps status text"
+    );
 
     let (mut session, mut host, mut snap, mut now) = open_sketch_brush_drawer(viewport);
     let sculpt_btn = host.target_rect(TargetQuery::HeaderTool(layer_ui::ToolbarControl::Command { command: CommandId::Sculpt })).unwrap();

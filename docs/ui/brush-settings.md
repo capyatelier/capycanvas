@@ -49,8 +49,9 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   right-click, with inline rename in place on the set row; rows reorder without
   handles (plain drag with a mouse, hold-then-drag on touch and pen, stationary
   hold opens the row menu). An 84 px preview strip spans the panel under the
-  header on the Settings page, with the compact **Edit last stroke** switch and
-  its status in the bottom corners of the strip (absent on the Brushes page);
+  header on the Settings page, with the quiet **Draw on the canvas to try** hint
+  at the top left and the compact **Update last stroke** checkbox (or its status)
+  at the bottom right of the paper (absent on the Brushes page);
   the section list sits below it on the left with the brush **Type** (`brush_type`)
   label and quiet edit button pinned at the bottom of the sidebar, and the page
   sits on the right. Hovering (or touch-holding when unchanged) the Type label
@@ -228,11 +229,12 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   between Library and Settings keeps the same drawer open.
 - **Preview strip.** The 84 px card under the title bar renders a non-drawable
   sample S stroke with a pressure swell through the brush preview renderer
-  (`brush_pad_stamp` / `request_brush_stamp`), scaled to fit (~55% of strip
+  (`brush_pad_stamp` / `request_brush_stamp`), scaled to fit (~35% of strip
   height) from the size and scale reported with `PadSize`, redrawing whenever a
-  setting changes, and hosts the compact **Edit last stroke** switch and its
-  status in its bottom corners (falling back to a compact row only when the
-  strip is hidden on phones while editing the last stroke). Wet paint renders in colour over a half ground, a second tip
+  setting changes, and hosts the **Draw on the canvas to try** hint at top left
+  and the compact **Update last stroke** checkbox (or its status beside the box)
+  at bottom right (falling back to a compact checkbox row only when the strip is
+  hidden on short sheets or on phones while updating the last stroke). Wet paint renders in colour over a half ground, a second tip
   that shades (Tone, or Relief and Gloss lit from 225°) renders in colour on a
   clear strip, and other brushes tint with the brush colour, or neutral ink for
   brushes that only shape or move paint.
