@@ -972,12 +972,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Pure-Rust SQLite, binary plist, Clip Studio `.sut`/`.sutg` and Procreate `.brush`/`.brushset` import (`crates/layer-psd/src/sqlite.rs`, `crates/layer-host/src/brush_files/sut.rs`, `plist.rs`, `procreate.rs`) — MIT OR Apache-2.0
+### Pure-Rust SQLite, binary plist, Clip Studio `.sut`/`.sutg` and Procreate `.brush`/`.brushset` import (`crates/layer-psd/src/sqlite.rs`, `crates/layer-psd/src/procreate/map.rs`, `crates/layer-host/src/brush_files/sut.rs`, `plist.rs`, `procreate.rs`) — MIT OR Apache-2.0
 
-`crates/layer-psd/src/sqlite.rs` and `crates/layer-host/src/brush_files/sut.rs`,
-`plist.rs` and `procreate.rs` adapt ProCraft's `crates/engine/src/sqlite.rs`,
-`csp.rs`, `plist.rs`, `keyed.rs`, `brushfile.rs`, `native.rs`, and
-`crates/core/src/brush_files.rs` at revision
+`crates/layer-psd/src/sqlite.rs`, `crates/layer-psd/src/procreate/map.rs` and
+`crates/layer-host/src/brush_files/sut.rs`, `plist.rs` and `procreate.rs` adapt
+ProCraft's `crates/engine/src/sqlite.rs`, `csp.rs`, `plist.rs`, `keyed.rs`,
+`brushfile.rs`, `native.rs`, and `crates/core/src/brush_files.rs` at revision
 `bb301494a92532fb7f6aed46c752ffb844a42d4a`. Their MIT license option follows.
 
 ```text
