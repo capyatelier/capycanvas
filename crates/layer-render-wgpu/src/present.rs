@@ -2779,7 +2779,7 @@ impl ViewportPresenter {
                 repaint.height(),
             );
             pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[0]);
-            let mut fused_interiors: Vec<(crate::PixelRect, Option<usize>)> = Vec::new();
+            let mut fused_interiors = Vec::new();
             if !overview_only {
                 let mut visible = vec![*repaint];
                 for hole in self.backdrop.iter().flat_map(|b| b.solid()) {

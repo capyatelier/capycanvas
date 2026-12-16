@@ -11,7 +11,7 @@ mod allocations;
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 impl BackdropBlur {
     pub(crate) fn new(device: &crate::PipelineDevice, format: wgpu::TextureFormat) -> Self { Self::from_recipes(device, format, &Recipes::new(device, format, crate::SdrSurfaceColor::Srgb)) }
-    fn interiors(&self) -> &[(PixelRect, Option<usize>)] { &self.interiors }
+    fn interiors(&self) -> &[(PixelRect, InteriorFill)] { &self.interiors }
 }
 
 fn texture(r: &WgpuRasterizer, size: [u32; 2]) -> wgpu::Texture {
@@ -529,6 +529,9 @@ fn every_precomputed_body_shows_its_own_rule_with_and_without_chrome() {
             let (alone, together) = (centre(slot, &bodies[slot..=slot], tint), centre(slot, &bodies, tint));
             assert!(alone.iter().zip(&plain).any(|(a, p)| a.abs_diff(*p) > 8), "slot {slot}, chrome {tint:?}: the body {alone:?} differs from plain glass {plain:?}");
             assert!(alone.iter().zip(&together).all(|(a, t)| a.abs_diff(*t) <= 1), "slot {slot}, chrome {tint:?}: alone {alone:?}, beside the others {together:?}");
+            let [none, half] = [0., 0.5].map(|strength| centre(slot, &bodies.iter().map(|body| body.with_strength(strength)).collect::<Vec<_>>(), tint));
+            assert!(half.iter().zip(none.iter().zip(&alone)).all(|(h, (n, a))| h.abs_diff(n.midpoint(*a)) <= 1),
+                "slot {slot}, chrome {tint:?}: half-strength glass {half:?} lies midway between none {none:?} and full {alone:?}");
         }
     }
 }
@@ -538,14 +541,17 @@ fn round_glass_draws_its_straight_band_as_an_interior() {
     let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut blur = BackdropBlur::new(&r.device, FORMAT);
     pollster::block_on(r.compilation.prepare_all(blur.pipelines())).unwrap();
-    for pill in [region([16., 8., 160., 48.], [24.; 4]), region([16., 8., 160., 48.], [24.; 4]).with_contrast(LIGHT, PROBED)] {
+    let plain = region([16., 8., 160., 48.], [24.; 4]);
+    let contrast = plain.with_contrast(LIGHT, PROBED);
+    for pill in [plain, contrast, plain.with_strength(0.5), contrast.with_strength(0.5)] {
         blur.set_regions(&[pill]);
         let mut encoder = r.device().create_command_encoder(&Default::default());
         let mut uploads = crate::Uploads::new(&r.device, 4096);
         blur.encode(&r, &mut encoder, &mut uploads, [256, 128], 0, layer_core::Affine::IDENTITY, [0, 0], false, None, |_, _, _| {}, None, &mut Vec::new()).unwrap();
         uploads.finish_raw(&encoder);
         r.queue().submit([encoder.finish()]);
-        assert_eq!(blur.interiors().iter().map(|(area, _)| *area).collect::<Vec<_>>(), [PixelRect::new(41, 10, 151, 54)], "{:?}", pill.contrast);
+        let interiors: Vec<_> = blur.interiors().iter().map(|(area, fill)| (*area, fill.strength)).collect();
+        assert_eq!(interiors, [(PixelRect::new(41, 10, 151, 54), pill.shape[1])], "{:?}", pill.contrast);
     }
 }
 

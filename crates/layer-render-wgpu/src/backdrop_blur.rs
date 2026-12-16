@@ -204,6 +204,12 @@ pub(crate) fn paper_coverage_axes(document: Affine, doc_extent: [u32; 2], blur_h
 
 const BODY_LAYERS: usize = 3;
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InteriorFill {
+    body: Option<usize>,
+    strength: f32,
+}
+
 type ContrastRule = [[f32; 4]; 2];
 
 fn still_rules_by_area(regions: &[BackdropRegion]) -> Vec<ContrastRule> {
@@ -334,6 +340,7 @@ pub(crate) struct Recipes {
     down: crate::Deferred<wgpu::RenderPipeline>,
     up: crate::Deferred<wgpu::RenderPipeline>,
     fill: crate::Deferred<wgpu::RenderPipeline>,
+    fill_faded: crate::Deferred<wgpu::RenderPipeline>,
     fill_quarter: crate::Deferred<wgpu::RenderPipeline>,
     fill_chrome: Option<crate::Deferred<wgpu::RenderPipeline>>,
     chrome_quarter: crate::Deferred<wgpu::RenderPipeline>,
@@ -363,6 +370,7 @@ pub(crate) struct BackdropBlur {
     down: crate::Deferred<wgpu::RenderPipeline>,
     up: crate::Deferred<wgpu::RenderPipeline>,
     fill: crate::Deferred<wgpu::RenderPipeline>,
+    fill_faded: crate::Deferred<wgpu::RenderPipeline>,
     fill_quarter: crate::Deferred<wgpu::RenderPipeline>,
     fill_chrome: Option<crate::Deferred<wgpu::RenderPipeline>>,
     chrome_quarter: crate::Deferred<wgpu::RenderPipeline>,
@@ -384,7 +392,7 @@ pub(crate) struct BackdropBlur {
     regions: Vec<BackdropRegion>,
     placed: Vec<BackdropRegion>,
     drawn: Vec<(BackdropRegion, PixelRect)>,
-    interiors: Vec<(PixelRect, Option<usize>)>,
+    interiors: Vec<(PixelRect, InteriorFill)>,
     solid: Vec<PixelRect>,
     valid: Vec<PixelRect>,
     hold: bool,
@@ -478,8 +486,15 @@ impl Recipes {
         };
         let down = pipeline("backdrop blur down", "fullscreen", "down", &[], None);
         let up = pipeline("backdrop blur up", "fullscreen", "up", &[], None);
+        let by_strength = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Constant,
+            dst_factor: wgpu::BlendFactor::OneMinusConstant,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let by_strength = Some(wgpu::BlendState { color: by_strength, alpha: by_strength });
         let fill = pipeline("backdrop glass interiors", "fullscreen", "fill", &[], None);
-        let fill_quarter = pipeline("backdrop glass interiors quarter", "fullscreen", "fill_quarter", &[], None);
+        let fill_faded = pipeline("backdrop faded glass interiors", "fullscreen", "fill", &[], by_strength);
+        let fill_quarter = pipeline("backdrop glass interiors quarter", "fullscreen", "fill_quarter", &[], by_strength);
         let fill_chrome = output_8bit.then(|| {
             crate::present::surface_pipeline(
                 device,
@@ -559,7 +574,7 @@ impl Recipes {
                 attributes: &FALLBACK_ATTRS,
             }),
             format, Some(keep_alpha));
-        Self { layout, chrome_layout, body_layout, down, up, fill, fill_quarter, fill_chrome, chrome_quarter, region, region_quarter, region_contrast, region_contrast_quarter, up_bodies, fallback, sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+        Self { layout, chrome_layout, body_layout, down, up, fill, fill_faded, fill_quarter, fill_chrome, chrome_quarter, region, region_quarter, region_contrast, region_contrast_quarter, up_bodies, fallback, sampler: device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("backdrop blur"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
         }) }
     }
@@ -590,14 +605,14 @@ impl BackdropBlur {
 
 impl BackdropBlur {
     pub fn pipelines(&self) -> impl Iterator<Item = &crate::Deferred<wgpu::RenderPipeline>> {
-        [&self.down, &self.up, &self.fill, &self.region, &self.region_contrast, &self.fallback]
+        [&self.down, &self.up, &self.fill, &self.fill_faded, &self.region, &self.region_contrast, &self.fallback]
             .into_iter().chain(self.fill_chrome.as_ref()).chain(self.up_bodies.as_ref())
     }
     pub fn quarter_pipelines(&self) -> [&crate::Deferred<wgpu::RenderPipeline>; 4] {
         [&self.fill_quarter, &self.region_quarter, &self.region_contrast_quarter, &self.chrome_quarter]
     }
     pub fn from_recipes(device: &crate::PipelineDevice, format: wgpu::TextureFormat, recipes: &Recipes) -> Self {
-        let Recipes { layout, chrome_layout, body_layout, sampler, down, up, fill, fill_quarter, fill_chrome, chrome_quarter, region, region_quarter, region_contrast, region_contrast_quarter, up_bodies, fallback } = recipes;
+        let Recipes { layout, chrome_layout, body_layout, sampler, down, up, fill, fill_faded, fill_quarter, fill_chrome, chrome_quarter, region, region_quarter, region_contrast, region_contrast_quarter, up_bodies, fallback } = recipes;
         Self {
             style: BackdropBlurStyle::default(),
             format,
@@ -608,6 +623,7 @@ impl BackdropBlur {
             down: down.clone(),
             up: up.clone(),
             fill: fill.clone(),
+            fill_faded: fill_faded.clone(),
             fill_quarter: fill_quarter.clone(),
             fill_chrome: fill_chrome.clone(),
             chrome_quarter: chrome_quarter.clone(),
@@ -929,7 +945,7 @@ impl BackdropBlur {
             });
             if whole.is_empty() { continue; }
             let body = (region.contrast_options[1] >= 4.).then(|| (region.contrast_options[1] - 4.) as usize);
-            let rounded = region.shape[0] > 0. && region.shape[1] >= 1. && region.radii.iter().all(|r| *r >= 0.);
+            let rounded = region.shape[0] > 0. && region.radii.iter().all(|r| *r >= 0.);
             let column = PixelRect::new(xs[2], ys[1], xs[3], ys[4]);
             cross.clear();
             if rounded {
@@ -937,7 +953,7 @@ impl BackdropBlur {
                     .map(|piece| clip_safe.map_or(piece, |safe| piece.intersect(safe)))
                     .filter(|piece| !piece.is_empty()));
             }
-            self.solid.extend(&cross);
+            if region.shape[1] >= 1. { self.solid.extend(&cross); }
             if cross.is_empty() || (region.has_contrast() && body.is_none()) {
                 edges.push(edge(whole));
                 continue;
@@ -959,7 +975,7 @@ impl BackdropBlur {
                     }
                     std::mem::swap(&mut free, &mut kept);
                 }
-                self.interiors.extend(free.drain(..).map(|f| (f, body)));
+                self.interiors.extend(free.drain(..).map(|f| (f, InteriorFill { body, strength: region.shape[1] })));
             }
             edges.extend(rest.drain(..).map(edge));
         }
@@ -994,25 +1010,27 @@ impl BackdropBlur {
         }
     }
 
-    fn fill_interiors(&self, pass: &mut wgpu::RenderPass, mut areas: Vec<(PixelRect, Option<usize>)>, dyn_offset: u32) {
-        areas.sort_by_key(|(_, body)| *body);
+    fn fill_interiors(&self, pass: &mut wgpu::RenderPass, mut areas: Vec<(PixelRect, InteriorFill)>, dyn_offset: u32) {
+        areas.sort_by(|(_, a), (_, b)| a.body.cmp(&b.body).then(a.strength.total_cmp(&b.strength)));
         let mut bound = None;
-        for (area, body) in areas {
-            if bound != Some(body) {
-                let Some(group) = self.interior_group(body) else { continue };
+        for (area, fill) in areas {
+            if bound != Some(fill) {
+                let Some(group) = self.interior_group(fill.body) else { continue };
                 pass.set_bind_group(0, group, &[dyn_offset]);
-                bound = Some(body);
+                let strength = f64::from(fill.strength);
+                pass.set_blend_constant(wgpu::Color { r: strength, g: strength, b: strength, a: strength });
+                bound = Some(fill);
             }
             pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
             pass.draw(0..3, 0..1);
         }
     }
 
-    pub fn interiors_in(&self, repaint: PixelRect) -> Vec<(PixelRect, Option<usize>)> {
+    pub fn interiors_in(&self, repaint: PixelRect) -> Vec<(PixelRect, InteriorFill)> {
         self.interiors.iter()
-            .filter_map(|&(r, body)| {
+            .filter_map(|&(r, fill)| {
                 let hit = r.intersect(repaint);
-                (!hit.is_empty()).then_some((hit, body))
+                (!hit.is_empty()).then_some((hit, fill))
             })
             .collect()
     }
@@ -1324,7 +1342,7 @@ impl BackdropBlur {
             && self.fill_chrome.as_ref().is_some_and(crate::Deferred::ready)
     }
 
-    pub fn partition_interiors(&self, repaint: PixelRect, fused_over: &[PixelRect], cutouts: &[PixelRect]) -> [Vec<(PixelRect, Option<usize>)>; 2] {
+    pub fn partition_interiors(&self, repaint: PixelRect, fused_over: &[PixelRect], cutouts: &[PixelRect]) -> [Vec<(PixelRect, InteriorFill)>; 2] {
         let split = |pieces: Vec<PixelRect>, by: PixelRect, outside: &mut Vec<PixelRect>| -> Vec<PixelRect> {
             let mut inside = Vec::with_capacity(pieces.len());
             for piece in pieces {
@@ -1335,7 +1353,8 @@ impl BackdropBlur {
             inside
         };
         let [mut ordinary, mut fused] = [Vec::new(), Vec::new()];
-        for (interior, body) in &self.interiors {
+        for (interior, fill) in &self.interiors {
+            let fused_over = if fill.strength < 1. { &[] } else { fused_over };
             let mut rest = vec![interior.intersect(repaint)];
             rest.retain(|r| !r.is_empty());
             let mut covered = Vec::new();
@@ -1349,19 +1368,22 @@ impl BackdropBlur {
                 rest.extend(split(std::mem::take(&mut covered), *cutout, &mut outside));
                 covered = outside;
             }
-            ordinary.extend(rest.into_iter().map(|r| (r, *body)));
-            fused.extend(covered.into_iter().map(|r| (r, *body)));
+            ordinary.extend(rest.into_iter().map(|r| (r, *fill)));
+            fused.extend(covered.into_iter().map(|r| (r, *fill)));
         }
         [ordinary, fused]
     }
 
-    pub fn draw_regions(&self, pass: &mut wgpu::RenderPass, repaint: PixelRect, interiors: Vec<(PixelRect, Option<usize>)>) {
+    pub fn draw_regions(&self, pass: &mut wgpu::RenderPass, repaint: PixelRect, interiors: Vec<(PixelRect, InteriorFill)>) {
         if self.drawn.is_empty() || self.cache.is_none() {
             return;
         }
-        if !interiors.is_empty() {
-            pass.set_pipeline(&self.fill);
-            self.fill_interiors(pass, interiors, 0);
+        let (faded, opaque): (Vec<_>, Vec<_>) = interiors.into_iter().partition(|(_, fill)| fill.strength < 1.);
+        for (pipeline, interiors) in [(&self.fill, opaque), (&self.fill_faded, faded)] {
+            if !interiors.is_empty() {
+                pass.set_pipeline(pipeline);
+                self.fill_interiors(pass, interiors, 0);
+            }
         }
         pass.set_bind_group(0, &self.cache.as_ref().unwrap().1, &[0]);
         pass.set_scissor_rect(repaint.min_x(), repaint.min_y(), repaint.width(), repaint.height());
@@ -1413,12 +1435,12 @@ impl BackdropBlur {
                 let band = PixelRect::new(xs[qx], ys[qy], xs[qx + 1], ys[qy + 1]).intersect(work_area_q);
                 if band.is_empty() { continue; }
                 let dyn_off = (QUARTER_PASS_BASE + qx as u32 * 3 + qy as u32) * PASS_STRIDE as u32;
-                let interiors: Vec<(PixelRect, Option<usize>)> = self.interiors.iter()
-                    .filter_map(|&(r, body)| {
+                let interiors: Vec<(PixelRect, InteriorFill)> = self.interiors.iter()
+                    .filter_map(|&(r, fill)| {
                         let (x0, x1) = map_axis(r.min_x(), r.max_x(), qx, self.extent[0]);
                         let (y0, y1) = map_axis(r.min_y(), r.max_y(), qy, self.extent[1]);
                         let hit = PixelRect::new(x0, y0, x1, y1).intersect(band);
-                        (!hit.is_empty()).then_some((hit, body))
+                        (!hit.is_empty()).then_some((hit, fill))
                     })
                     .collect();
                 if !interiors.is_empty() {
@@ -1456,7 +1478,7 @@ impl BackdropBlur {
         pass.draw(0..3, 0..1);
     }
 
-    pub fn draw_chrome_interiors(&self, pass: &mut wgpu::RenderPass, areas: Vec<(PixelRect, Option<usize>)>) {
+    pub fn draw_chrome_interiors(&self, pass: &mut wgpu::RenderPass, areas: Vec<(PixelRect, InteriorFill)>) {
         let (Some((_, chrome_group)), Some(pipeline)) = (&self.chrome_group, &self.fill_chrome) else {
             return;
         };
