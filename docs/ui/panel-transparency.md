@@ -5,8 +5,8 @@
 **Appearance → Panel transparency** offers Off, Low, Medium (the default) and
 High. It is a shared setting (`Settings::transparency`) presented on every client. The
 other levels show a blurred copy of the artwork behind panels, tab strips,
-drawers, their connectors, title-bar controls and the
-[command bar](command-search.md). The [canvas action bar](canvas-action-bar.md)
+drawers, their connectors, title-bar controls, the floating
+[brush editor](brush-settings.md) and the [command bar](command-search.md). The [canvas action bar](canvas-action-bar.md)
 is a glass surface in the panel layer on every client that presents it, and it
 keeps its glass in Zen. Controls inside panels, such as inputs, lists and
 sliders, stay opaque. Menus, popovers and tooltips stay opaque.
@@ -36,8 +36,8 @@ artwork beneath them:
   is still, moving or elevated. A body drawn under opacity blurs only as
   strongly as it is drawn, so fading glass fades its blur too. Where a body
   covers interface drawn before it, the ctk compositor erases that interface
-  beneath the body. When a floating or dragged panel or a drawer
-  (`GlassMode::ElevatedBlur`) has earlier interface within blur reach,
+  beneath the body. When a floating or dragged panel, a drawer or the floating
+  brush editor (`GlassMode::ElevatedBlur`) has earlier interface within blur reach,
   `ctk-render` splits the interface into a base chrome texture and up to three
   elevated chrome textures; the presenter blurs the ordered lower stack
   (artwork, lower glass, base chrome and any earlier elevated layers) at padded

@@ -55,7 +55,6 @@ pub(crate) struct BrushSettingsHost {
     dynamics_anchor: Rect,
     last_preset: Option<u32>,
     last_page: Option<LibraryPage>,
-    page_direction: Option<std::cmp::Ordering>,
     drag: Option<ctk::DirectDrag<()>>,
     curve_points: usize,
     next_gesture_id: u64,
@@ -184,10 +183,6 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
     }
     let next_page = current.map(|v| v.page);
     if next_page != state.brush_settings.last_page {
-        state.brush_settings.page_direction = match (state.brush_settings.last_page, next_page) {
-            (Some(prev), Some(next)) => Some((next == LibraryPage::Brush).cmp(&(prev == LibraryPage::Brush))),
-            _ => None,
-        };
         state.brush_settings.last_page = next_page;
         state.brush_settings.search_open = false;
     }
@@ -550,12 +545,11 @@ fn paint_panel(
     let close = tool(BrushItem::Close, &*view.close_tooltip, "layer-window-close-symbolic", true);
     let section_node = ctk::a11y::keyed_node(FloatingPanelId::BrushSettings.node().0, "section");
     let page_motion = form.page(state.allocator.id_for(PropertyTarget::DialogPage(section_node)));
-    let stack_page = ctk::DialogPage {
-        key: ctk::hash_key(("brush-window-page", view.page == LibraryPage::Brush)),
-        direction: state.brush_settings.page_direction.unwrap_or(std::cmp::Ordering::Equal),
+    let stack = Some(ctk::DialogPage {
+        key: u64::from(view.page == LibraryPage::Brush),
+        direction: std::cmp::Ordering::Equal,
         transform: state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::BrushSettings.node())),
-    };
-    let stack = Some((stack_page, ctk::StackTransition::Over, ctk::PageSwipe::Rest));
+    });
     let motion = ctk::DialogMotion {
         transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::BrushSettings.node())),
         present: if view.narrow || view.phone { ctk::Presented::Slide } else { ctk::Presented::Panel },

@@ -12355,11 +12355,11 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
     use crate::property_nodes::PropertyTarget;
     use ctk_scene::{DrawCmd, Rect, TransformId, TransformTree};
     use layer_ui::{
-        BrushLibraryAction, ColorEditorAction, ColorEditorDialogAction, ColorSlot, ExportDialogAction,
+        ColorEditorAction, ColorEditorDialogAction, ColorSlot, ExportDialogAction,
         ExportDialogCapabilities, ExportDialogContext, ExportDialogPage, ExportFormat, ExportPresets,
         HostRequestKind, NewDrawingAction, PreferenceAction, SettingsPage,
     };
-    use layer_ui_kit::components::header::ids::{FloatingPanelId, PAGE_DIALOG_NODE_ID};
+    use layer_ui_kit::components::header::ids::PAGE_DIALOG_NODE_ID;
 
     let ms = 1_000_000u64;
     let descends_from = |tree: &TransformTree, mut id: TransformId, ancestor: TransformId| {
@@ -12614,36 +12614,62 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
         let _ = host.build_scene(narrow, 1.0, Some(dark), opened + 50 * ms);
         let built = host.build_scene(narrow, 1.0, Some(dark), opened + 80 * ms);
         check_frame(&format!("Preferences->Appearance ({theme:?})"), &built, pref_pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+    }
+}
 
-        let mut session = test_session();
+#[test]
+fn brush_pages_slide_side_by_side_on_glass_in_the_floating_window_and_the_drawer() {
+    use crate::property_nodes::PropertyTarget;
+    use layer_ui::{BrushLibraryAction, LibraryPage};
+    use layer_ui_kit::components::header::ids::FloatingPanelId;
+    const MS: u64 = 1_000_000;
+    let area = |rect: ctk_scene::Rect| rect.width * rect.height;
+    let viewport = [1400.0, 900.0];
+    let stack = ctk::hash_key(("floating-panel", FloatingPanelId::BrushSettings.node().0));
+    for (theme, anchored) in [(layer_ui::Theme::Dark, true), (layer_ui::Theme::Dark, false), (layer_ui::Theme::Light, false)] {
+        let dark = theme == layer_ui::Theme::Dark;
+        let palette = if dark { layer_ui_kit::CapyTheme::dark_default() } else { layer_ui_kit::CapyTheme::light_default() }.palette;
+        let (mut session, mut host, mut snap, mut now) = open_sketch_brush_drawer(viewport);
         session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
-        session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
-        let mut host = WorkspaceHost::new();
-        host.set_accessibility_active(true);
-        let mut snap = snap_from(&mut session, None, 1);
-        host.update_snapshot(snap.clone(), 0);
-        let init = host.build_scene([1400.0, 900.0], 1.0, Some(dark), 0);
-        for a in init.actions.iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })).cloned() {
-            session.dispatch(a).unwrap();
+        if !anchored { session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap(); }
+        for _ in 0..3 {
+            now += 600 * MS;
+            snap = snap_from(&mut session, Some(&snap), now);
+            host.update_snapshot(snap.clone(), now);
+            for action in host.build_scene(viewport, 1.0, Some(dark), now).actions { session.dispatch(action).unwrap(); }
         }
-        publish(&mut host, &mut session, &mut snap, ms);
-        host.build_scene([1400.0, 900.0], 1.0, Some(dark), ms);
-        host.build_scene([1400.0, 900.0], 1.0, Some(dark), opened);
-        let first_brush = snap.brush_settings.as_deref().unwrap().library.as_ref().unwrap().brushes[0].id;
-        let bs_stack = ctk::hash_key(("floating-panel", FloatingPanelId::BrushSettings.node().0));
-        let bs_role = |host: &WorkspaceHost, role: &str| host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((bs_stack, role))));
-        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: first_brush } }).unwrap();
-        publish(&mut host, &mut session, &mut snap, opened + 50 * ms);
-        let _ = host.build_scene([1400.0, 900.0], 1.0, Some(dark), opened + 50 * ms);
-        let built = host.build_scene([1400.0, 900.0], 1.0, Some(dark), opened + 80 * ms);
-        let bs_layer_tx = bs_role(&host, "layer");
-        let bs_clip = built.scene.display_list.commands.iter()
-            .find(|cmd| descends_from(&built.scene.transforms, cmd.transform(), bs_layer_tx))
-            .and_then(|cmd| cmd.clip())
-            .and_then(|cid| built.scene.clips.resolved(cid, &built.scene.transforms))
-            .map(|(r, _)| r)
-            .expect("brush settings covering layer clip");
-        check_frame(&format!("BrushLibrary->BrushSettings ({theme:?})"), &built, bs_clip, bs_role(&host, "below"), bs_layer_tx, true);
+        assert_eq!(snap.brush_settings.as_ref().unwrap().anchored, anchored);
+        let surface = if anchored { host.target_rect(TargetQuery::Drawer).unwrap() } else { node_bounds(&host, FloatingPanelId::BrushSettings.node()) };
+        let check = |host: &mut WorkspaceHost, now: u64, label: &str| {
+            let scene = host.build_scene(viewport, 1.0, Some(dark), now).scene;
+            let world = |cmd: &DrawCmd| cmd.world_bounds(&scene.transforms);
+            assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, tint, .. }
+                if *tint == palette.surface.0) && area(world(cmd).intersect(surface)) > area(surface) * 0.9), "{label}: the body is elevated panel glass");
+            let covers: Vec<_> = scene.display_list.commands.iter().filter(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if fill[3] >= 0.99)
+                && area(world(cmd).intersect(surface)) > area(surface) * 0.5).collect();
+            assert!(covers.is_empty(), "{label}: an opaque card hides the glass: {covers:?}");
+            let page = |role: &str| {
+                let root = host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, role))));
+                scene.transforms.get(root).map(|_| scene.transforms.world_offset(root)[0])
+            };
+            page("layer").zip(page("below"))
+        };
+        let brush = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes[0].id;
+        check(&mut host, now, "resting library");
+        for (action, page, sign) in [(BrushLibraryAction::OpenBrush { id: brush }, LibraryPage::Brush, 1.0), (BrushLibraryAction::BackToLibrary, LibraryPage::Library, -1.0)] {
+            session.dispatch(UiAction::BrushLibrary { action }).unwrap();
+            now += 16 * MS;
+            snap = snap_from(&mut session, Some(&snap), now);
+            host.update_snapshot(snap.clone(), now);
+            assert_eq!(snap.brush_settings.as_ref().unwrap().page, page);
+            for step in [0, 50, 100, 150] {
+                let label = format!("{theme:?} anchored={anchored} {page:?} +{step}ms");
+                let (entering, leaving) = check(&mut host, now + step * MS, &label).unwrap_or_else(|| panic!("{label}: both pages move"));
+                assert!((entering - leaving - sign * surface.width).abs() < 1.0, "{label}: pages sit side by side: {entering} {leaving}");
+            }
+            now += 600 * MS;
+            check(&mut host, now, "resting page");
+        }
     }
 }
 
@@ -18236,6 +18262,12 @@ fn dialog_open_zoom_keeps_rigid_uniform_transform_and_constant_interior_layout()
             .collect::<Vec<_>>()
     };
 
+    let card = |cmd: &DrawCmd| match cmd {
+        DrawCmd::QuadSdf { rect, fill, transform, .. } if fill[3] >= 0.99 => Some((*rect, *transform)),
+        DrawCmd::GlassPanel { rect, mode: ctk_scene::GlassMode::ElevatedBlur, transform, .. } => Some((*rect, *transform)),
+        _ => None,
+    };
+
     let check_open_frames = |label: &str, setup: &[UiAction], close: Option<UiAction>, expect_zoom: bool| {
         let mut session = Box::new(test_session());
         let mut host = Box::new(WorkspaceHost::new());
@@ -18261,12 +18293,7 @@ fn dialog_open_zoom_keeps_rigid_uniform_transform_and_constant_interior_layout()
             .display_list
             .commands
             .iter()
-            .rposition(|cmd| matches!(
-                cmd,
-                DrawCmd::QuadSdf { rect, fill, .. }
-                    if fill[3] >= 0.99 && rect.width >= 260.0 && rect.height >= 140.0
-                        && rect.width < viewport[0] - 10.0
-            ))
+            .rposition(|cmd| card(cmd).is_some_and(|(rect, _)| rect.width >= 260.0 && rect.height >= 140.0 && rect.width < viewport[0] - 10.0))
             .unwrap_or_else(|| panic!("{label}: could not find settled dialog card"));
         let settled_card = settled.display_list.commands[settled_card_idx].world_bounds(&settled.transforms);
         let settled_interior = collect_relative(settled, settled_card_idx, settled_card, [1.0, 1.0], label, 600);
@@ -18279,16 +18306,9 @@ fn dialog_open_zoom_keeps_rigid_uniform_transform_and_constant_interior_layout()
                 .iter()
                 .enumerate()
                 .rev()
-                .find_map(|(i, cmd)| match cmd {
-                    DrawCmd::QuadSdf { rect, fill, transform, .. }
-                        if fill[3] >= 0.99
-                            && (rect.width - settled_card.width).abs() < 1.0
-                            && (rect.height - settled_card.height).abs() < 1.0 =>
-                    {
-                        Some((i, *rect, *transform))
-                    }
-                    _ => None,
-                })
+                .find_map(|(i, cmd)| card(cmd)
+                    .filter(|(rect, _)| (rect.width - settled_card.width).abs() < 1.0 && (rect.height - settled_card.height).abs() < 1.0)
+                    .map(|(rect, transform)| (i, rect, transform)))
                 .unwrap_or_else(|| panic!("{label} {phase} +{dt}ms: missing dialog card at settled size {settled_card:?}"));
             let card_scale = scene.transforms.world_scale(card_tx);
             let card_world = scene.transforms.transform_rect(card_tx, card_rect);
@@ -21739,7 +21759,7 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let float_bounds = layer_ui_kit::bounds_to_rect(float_snap.brush_settings.as_ref().unwrap().bounds);
     assert!(
         built_float.scene.display_list.commands.iter().any(|c| match c {
-            DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+            DrawCmd::GlassPanel { rect, radii, transform, .. } => {
                 let wr = world_rect_of_cmd(&built_float.scene, *rect, *transform);
                 (wr.width - float_bounds.width).abs() < 1.0
                     && (wr.height - float_bounds.height).abs() < 1.0

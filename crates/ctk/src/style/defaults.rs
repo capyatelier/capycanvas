@@ -431,7 +431,7 @@ impl DialogCatalog for DefaultTheme {
         };
         DialogStyle {
             motion: t.motion, scrim: if class == DefaultDialogClass::Search { Color::TRANSPARENT } else { c.scrim },
-            surface_fill: c.surface.with_alpha(1.0), surface_border: b_std, radius: 16.0, shape: ShapeKind::Squircle, shadows: [BoxShadow::NONE; 3],
+            surface_fill: c.surface.with_alpha(1.0), glass: None, surface_border: b_std, radius: 16.0, shape: ShapeKind::Squircle, shadows: [BoxShadow::NONE; 3],
             page_shadow: BoxShadow { color: c.shadow.with_alpha(if c.dark { 0.28 } else { 0.14 }), offset: [0.0, 0.0], blur: 16.0, spread: 0.0 },
             highlight: Color::TRANSPARENT,
             heading_color: c.text, heading: TypeStyle { size: 15.0, line_height: 24.0, weight: 600.0 },

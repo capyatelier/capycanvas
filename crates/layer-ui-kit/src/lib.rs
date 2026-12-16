@@ -182,7 +182,7 @@ mod tests {
             for class in [CapyButton::CircleIcon, CapyButton::WindowClose, CapyButton::Chip] {
                 assert_eq!(theme.button_style(class, SurfaceTone::Opaque, Interaction::default()).shape, ctk_scene::ShapeKind::Circle);
             }
-            for class in [CapyDialog::Modal, CapyDialog::Manager, CapyDialog::Alert, CapyDialog::Sheet, CapyDialog::Floating, CapyDialog::FloatingSheet, CapyDialog::Search] {
+            for class in [CapyDialog::Modal, CapyDialog::Manager, CapyDialog::Alert, CapyDialog::Sheet, CapyDialog::Floating, CapyDialog::FloatingGlass, CapyDialog::FloatingSheet, CapyDialog::Search] {
                 assert_eq!(theme.dialog_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
             }
             assert_eq!(theme.toggle_style(CapyToggle::Panel, SurfaceTone::Opaque, Interaction::default()).shape, corner);

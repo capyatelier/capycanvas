@@ -25,8 +25,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   (`DialogIntent::canvas_panel(false)`, 560 px wide with 18 px `SURFACE_RADIUS`
   corners, a 176 px sidebar, a 384 px settings column and no footer). Edits apply live. The floating Brushes
   window opens through the **Brushes…** command. Both pages and both hosts share
-  one surface with no sidebar fill, no vertical divider and no line under the
-  header; only the selected row is highlighted, and scrolled rows fade out under
+  one [glass](panel-transparency.md) surface with no sidebar fill, no vertical
+  divider and no line under the header, and their pages slide side by side on it; only the selected row is highlighted, and scrolled rows fade out under
   the top edge (`with_scroll_top_fade`). Tile-anchored Brush/Sculpt
   drawers scale with their opener tile (`DrawerScale`: `k = tile height / 36`),
   matching the opener's corner radius (`tile / 2`) with inner row corners at

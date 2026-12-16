@@ -71,6 +71,9 @@ impl BackdropRegion {
     fn surround_step(&self) -> bool { self.has_contrast() && self.contrast_options[1] > 2.5 && self.contrast_options[1] < 3.5 }
     fn is_arc(&self) -> bool { self.shape[0] > -0.75 && self.shape[0] < 0.5 }
     fn has_clip(&self) -> bool { self.clip_rect[2] > 0. && self.clip_rect[3] > 0. }
+    fn clipped(&self, area: PixelRect, extent: [u32; 2]) -> PixelRect {
+        if self.has_clip() { area.intersect(rect_to_pixels(self.clip_rect, extent, 0.)) } else { area }
+    }
     fn probe_rect(&self) -> [f32; 4] { if self.probe[2] > 0. && self.probe[3] > 0. { self.probe } else { self.bounds } }
 
     pub fn rounded(bounds: [f32; 4], radii: [f32; 4], shape: [f32; 4]) -> Self {
@@ -752,13 +755,7 @@ impl BackdropBlur {
     fn placed_bounds(&self) -> Vec<(BackdropRegion, PixelRect)> {
         self.placed
             .iter()
-            .map(|r| {
-                let mut bounds = rect_to_pixels(r.bounds, self.extent, 0.);
-                if r.has_clip() {
-                    bounds = bounds.intersect(rect_to_pixels(r.clip_rect, self.extent, 0.));
-                }
-                (*r, bounds)
-            })
+            .map(|r| (*r, r.clipped(rect_to_pixels(r.bounds, self.extent, 0.), self.extent)))
             .filter(|(_, b)| !b.is_empty())
             .collect()
     }
@@ -1091,7 +1088,11 @@ impl BackdropBlur {
         }
         let bounds: Vec<PixelRect> = self.drawn
             .iter()
-            .map(|(r, b)| if r.probes() { b.union(rect_to_pixels(r.probe_rect(), extent, 1.)) } else { *b })
+            .map(|(r, b)| match r {
+                _ if r.probes() => b.union(rect_to_pixels(r.probe_rect(), extent, 1.)),
+                _ if r.mesh_id != 0 => *b,
+                _ => b.union(r.clipped(rect_to_pixels(r.probe_rect(), extent, 0.), extent)),
+            })
             .collect();
         let reach = self.style.reach();
         let document = camera.then(surface_rotation(turns, size));

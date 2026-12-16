@@ -1247,6 +1247,41 @@ fn active_split_keeps_docked_label_and_command_count_edits_incremental() {
 }
 
 #[test]
+fn a_window_growing_into_place_blurs_the_interface_once_for_its_resting_size() {
+    let extent = [1400u32, 900u32];
+    let r = rasterizer_with_artwork(extent, |x, _| if x < 700 { [220, 130, 40, 255] } else { [40, 110, 210, 255] });
+    let mut rig = ComposedRig::new(&r, extent);
+    let window = Rect::new(150.0, 100.0, 1100.0, 700.0);
+    let mut shown: Option<Rect> = None;
+    for scale in [0.8f32, 0.86, 0.93, 1.0, 1.02, 1.0] {
+        let mut transforms = TransformTree::new();
+        let centre = [window.x + window.width * 0.5, window.y + window.height * 0.5];
+        let grow = transforms.push(Some(TransformId::ROOT), centre.map(|c| c * (1.0 - scale)), [scale, scale]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 100.0, 900.0), radii: Radii::ZERO, shape: ShapeKind::Squircle, fill: [0.2, 0.2, 0.2, 1.0],
+            border_color: [0.0; 4], border_width: 0.0, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: window, radii: Radii::uniform(12.0), shape: ShapeKind::Squircle, tint: [0.95, 0.95, 0.96, 1.0],
+            border_color: [0.0; 4], border_width: 0.0, mode: GlassMode::ElevatedBlur, transform: grow, clip: None, effect: EffectId::ROOT,
+            contrast: Some(light_contrast()),
+        });
+        let drawn = transforms.transform_rect(grow, window).expand(2.0);
+        let scene = SceneTransaction {
+            full_redraw: shown.is_none(),
+            dirty_rects: shown.iter().map(|shown| shown.union(drawn)).collect(),
+            ..empty_tx(list, transforms)
+        };
+        shown = Some(drawn);
+        assert_eq!(classify_glass(&scene, extent).elevated.len(), 1, "the window has its own layer from the first frame, at {scale}");
+        rig.present_scene(&r, &scene, [0.1, 0.1, 0.1, 1.0], false);
+        assert_eq!(rig.presenter.elevated_backdrop_frames()[0], 1, "growing to {scale} reuses the first blur");
+    }
+}
+
+#[test]
 fn closed_drawer_evicts_elevated_textures_and_backdrops_to_zero_without_extra_input() {
     let hi_res = [2560u32, 1600u32];
     let r = rasterizer_with_artwork([128, 128], |_, _| [180, 120, 60, 255]);

@@ -437,9 +437,11 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
         let card_exit = dismiss.map(|(settle, captured, travel)| crate::retained::SurfaceExit::SlideSettle { settle, captured, travel });
         ctx.surface_with_exit(self.dialog, motion, self.motion.transform, pivot, card_exit, |ctx| ctx.translated(pull, |ctx| {
             ctx.box_shadows_shaped(card, Radii::uniform(style.radius), style.shape, &style.shadows);
-            ctx.declare(card)
-                .radius(style.radius).shape(style.shape).fill(style.surface_fill).border(style.surface_border)
-                .finish();
+            let surface = ctx.declare(card).radius(style.radius).shape(style.shape).border(style.surface_border);
+            match style.glass {
+                Some(mode) => surface.glass(style.surface_fill, mode),
+                None => surface.fill(style.surface_fill),
+            }.finish();
             ctx.hit_unconditional(card, self.card);
             let mut slots = |ctx: &mut PaintCtx<'_, T, O>| {
                 if header.height > 0.0 { slot(ctx, &style, DialogSlot::Header, header); }

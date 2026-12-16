@@ -682,6 +682,12 @@ fn visible_cmd_bounds(tx: &SceneTransaction, cmd: &DrawCmd) -> Rect {
     }
 }
 
+fn at_rest(rect: Rect, scale: [f32; 2]) -> Rect {
+    let [w, h] = [rect.width, rect.height];
+    let [grow_x, grow_y] = [(w, scale[0]), (h, scale[1])].map(|(size, scale)| if scale > 0.0 && scale < 1.0 { size / scale - size } else { 0.0 });
+    Rect::new(rect.x - grow_x * 0.5, rect.y - grow_y * 0.5, w + grow_x, h + grow_y)
+}
+
 fn glass_mode(cmd: &DrawCmd) -> Option<GlassMode> {
     match cmd {
         DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } => Some(*mode),
@@ -695,7 +701,7 @@ fn collect_elevated_splits(tx: &SceneTransaction) -> Vec<usize> {
         if glass_mode(cmd) != Some(GlassMode::ElevatedBlur) {
             continue;
         }
-        let bounds = visible_cmd_bounds(tx, cmd);
+        let bounds = at_rest(visible_cmd_bounds(tx, cmd), tx.transforms.world_scale(cmd.transform()));
         if bounds.is_empty() {
             continue;
         }
@@ -852,7 +858,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 if strength > 0.0 {
                     let r_px = radii.scale(avg_world_scale(&scene.transforms, *transform, scale)).0;
                     let mask_shape = BackdropMaskShape::Rounded { bounds: px.to_array(), radii: r_px, circle: *shape == ShapeKind::Circle };
-                    let probe = scene.transforms.transform_rect(*transform, *rect).scale(scale).to_array();
+                    let probe = at_rest(scene.transforms.transform_rect(*transform, *rect), scene.transforms.world_scale(*transform)).scale(scale).to_array();
                     push_layer_mask(out, layer, BackdropMask { shape: mask_shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: 0 });
                     if contrast.is_some() && weight < 1.0 && tint[3] > 0.0 {
                         out.fallbacks.push(GlassFallback { shape: mask_shape, color: [tint[0], tint[1], tint[2], strength] });
@@ -867,7 +873,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 let Some((clip_rect, clip_radii, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) else { continue };
                 let strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
                 if strength > 0.0 {
-                    let probe = scene.transforms.transform_rect(*transform, *rect).scale(scale).to_array();
+                    let probe = at_rest(scene.transforms.transform_rect(*transform, *rect), scene.transforms.world_scale(*transform)).scale(scale).to_array();
                     if let Some(mesh) = backdrop {
                         for shape in glass_path_triangles(scene, scale, *origin, *transform, mesh) {
                             push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: (cmd_idx as u64) + 1 });

@@ -545,7 +545,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub toggle_bar: Option<FloatingToggleBar<'a, I>>,
     pub motion: DialogMotion,
     pub page: DialogPage,
-    pub stack: Option<(DialogPage, ctk::StackTransition, ctk::PageSwipe)>,
+    pub stack: Option<DialogPage>,
     pub footer: PanelFooter<'a, I>,
 }
 
@@ -1755,15 +1755,13 @@ where
                 }
             };
             match panel.stack {
-                Some((stack_page, transition, swipe)) => {
+                Some(page) => {
                     let bottom = if panel.footer.buttons.is_empty() { style.radius } else { 0.0 };
-                    let radii = Radii::new(0.0, 0.0, bottom, bottom);
-                    let look = transition.with_cover(ctk::StackCover::from_dialog(style, transition, radii));
                     ctk::PageStack {
                         stack: hash_key(("floating-panel", stack_id.0)),
-                        page: stack_page,
-                        swipe,
-                        look,
+                        page,
+                        swipe: ctk::PageSwipe::Rest,
+                        look: ctk::StackLook::Slide { vertical: false, radii: Radii::new(0.0, 0.0, bottom, bottom) },
                         pool: panel.pool,
                         key: panel.slider_key,
                     }.paint(ctx, &style.motion, layout.body, |ctx, _| {
@@ -1775,7 +1773,11 @@ where
         }
         DialogSlot::Footer => DialogFooter { responses: &footer, lead: panel.footer.lead, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
     };
-    let class = if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating };
+    let class = match panel.id {
+        a11y::FloatingPanelId::Calibration => CapyDialog::Floating,
+        a11y::FloatingPanelId::BrushSettings if panel.narrow => CapyDialog::FloatingSheet,
+        a11y::FloatingPanelId::BrushSettings => CapyDialog::FloatingGlass,
+    };
     match host {
         PanelHost::Floating { viewport } => {
             DialogSurface {
