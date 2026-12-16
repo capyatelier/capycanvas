@@ -774,7 +774,10 @@ pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_k
         layer_ui_kit::bounds_to_rect(view.bounds),
     );
     let size = [pad.width, pad.height];
-    size.iter().all(|v| *v > 0.0).then(|| brush(BrushSettingsAction::PadSize { size, scale }))
+    let toggle = view.edit_last_stroke.as_ref().map(|bar| bar.status.as_deref().unwrap_or(&bar.label));
+    let text = FloatingPanel::<DialogItem, PropertyTarget>::pad_text_rects(&drawer_theme, pad, &view.pad_hint, toggle)
+        .map(|rect| [rect.x - pad.x, rect.y - pad.y, rect.width, rect.height]);
+    size.iter().all(|v| *v > 0.0).then(|| brush(BrushSettingsAction::PadSize { size, scale, text }))
 }
 
 fn context(snap: &UiSnapshot) -> ToolbarContext { snap.brush.toolbar_context }

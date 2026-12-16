@@ -141,7 +141,7 @@ pub enum BrushSettingsAction {
     Section { section: BrushSettingsSection },
     More { section: BrushSettingsSection },
     Search { query: String },
-    PadSize { size: [f32; 2], scale: f32 },
+    PadSize { size: [f32; 2], scale: f32, text: [[f32; 4]; 2] },
     Drag { phase: crate::ContactPhase, position: [f32; 2], viewport: [f32; 2] },
     Measure { extent: [f32; 2], viewport: [f32; 2] },
     Focus { focused: bool },

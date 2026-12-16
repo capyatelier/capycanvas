@@ -7,10 +7,10 @@ use layer_render_wgpu::WgpuRasterizer;
 use std::{sync::Arc,time::{Duration,Instant}};
 
 const SIZE:[u32;2]=[192;2];
-fn packet(doc:&Document)->FramePacket<'_> {
+fn packet(doc:&Document,extent:[u32;2])->FramePacket<'_> {
     FramePacket {commit_rasters:true,restore_rasters:&[],stamp_publication:None,time_seconds:0.,
-        view:ViewState {width_px:192,height_px:192,document_to_surface:[1.,0.,0.,1.,0.,0.]},
-        document_extent:SIZE,scene:doc.scene(),selection_overlays:None,inspect_mask:None,
+        view:ViewState {width_px:extent[0],height_px:extent[1],document_to_surface:[1.,0.,0.,1.,0.,0.]},
+        document_extent:extent,scene:doc.scene(),selection_overlays:None,inspect_mask:None,
         dabs:&[],dab_batches:&[],reset_layers:false,composite_all:true,blend_space:BlendSpace::Perceptual}
 }
 fn tap(brush:&BrushSnapshot)->Vec<layer_render::Dab> {
@@ -34,18 +34,18 @@ fn preview(r:&mut WgpuRasterizer,id:u64,request:&BrushStampRequest)->Vec<u8> {
         assert!(Instant::now()<deadline,"stamp{id}: asynchronous completion");std::thread::sleep(Duration::from_millis(1));
     }
 }
-fn reference(r:&mut WgpuRasterizer,doc:&Document,id:u64,style:DabStyle,dabs:&[layer_render::Dab])->Vec<u8> {
+fn reference(r:&mut WgpuRasterizer,doc:&Document,extent:[u32;2],id:u64,style:DabStyle,dabs:&[layer_render::Dab])->Vec<u8> {
     let batch = DabBatch {
         preview_end: None,
         stroke_id: StrokeId(id),
         target: doc.working.target.unwrap(),
         kind: DabBatchKind::Persistent,
-        stroke_start:true,stroke_end:true,first_dab:0,dab_count:dabs.len() as u32,first_stroke_dab:0,style,damage:Rect::from_extent(SIZE)};
-    support::submit_settled(r,FramePacket {reset_layers:true,dabs,dab_batches:std::slice::from_ref(&batch),..packet(doc)});
+        stroke_start:true,stroke_end:true,first_dab:0,dab_count:dabs.len() as u32,first_stroke_dab:0,style,damage:Rect::from_extent(extent)};
+    support::submit_settled(r,FramePacket {reset_layers:true,dabs,dab_batches:std::slice::from_ref(&batch),..packet(doc,extent)});
     r.readback_srgb_rgba8().unwrap()
 }
 fn check(r:&mut WgpuRasterizer,doc:&Document,id:u64,name:&str,request:BrushStampRequest,style:DabStyle,dabs:&[layer_render::Dab]) {
-    let before=reference(r,doc,id,style,dabs);
+    let before=reference(r,doc,SIZE,id,style,dabs);
     let stamp=preview(r,id,&request);
     let after=r.readback_srgb_rgba8().unwrap();assert_eq!(after,before,"{name}: preview must not change live artwork");
     let maximum=stamp.iter().zip(before.as_chunks::<4>().0.iter()).map(|(a,p)|a.abs_diff(p[3])).max().unwrap();
@@ -108,6 +108,35 @@ fn asynchronous_brush_stamp_matches_completed_production_taps_and_preserves_artw
     }}
     let style=DabStyle::for_brush(&brush,StrokeTool::Brush);let empty=preview(&mut r,id+1,&BrushStampRequest {style,dabs:Vec::new(),bounds,shape_strength:None,size:SIZE,colored_ground:false});
     assert!(empty.iter().all(|a|*a==0),"zero input clears every output byte after a populated stamp");
+}
+
+#[test]
+fn a_stamp_coarser_than_the_canvas_keeps_the_canvas_ink_in_each_column() {
+    let (extent,size)=([1600,320],[400,80]);
+    let mut doc=support::named_document(&["Ink"],extent,BlendSpace::Perceptual);
+    let paper=support::named_occurrence(&doc,"Paper");doc.artwork.occurrences.get_mut(paper).unwrap().visible=false;
+    let mut r=WgpuRasterizer::new_native_headless(doc.composition().color).expect("hardware GPU required");
+    let surface=Arc::new(doc.paper(doc.working.target));
+    for (id,preset,every_column) in [(1,DefaultBrushPreset::GPen,true),(2,DefaultBrushPreset::Charcoal,false)] {
+        let mut brush=default_brush(preset);brush.color_rgba_linear=[0.,0.,0.,1.];
+        let events=layer_ui::swatch_stroke(&layer_ui::BrushPreview::for_diameter(brush.diameter),&mut brush,extent.map(|side|side as f32));
+        let points:Vec<StrokePoint>=events.iter().map(|e|StrokePoint {position:e.surface_position,pressure:e.pressure,
+            tilt:e.tilt_radians,twist:e.twist_radians,elapsed_micros:(e.timestamp_ns/1000) as u32}).collect();
+        let stroke=Stroke::new(StrokeId(id),doc.working.target.unwrap(),StrokeTool::Brush,brush,points).unwrap();
+        let mut dabs=Vec::new();layer_engine::DabGenerator::generate(&stroke,color::RgbSpace::Srgb,&mut dabs);
+        let mut style=DabStyle::for_brush(&stroke.brush,StrokeTool::Brush);
+        style.paper=stroke.brush.grain.is_some().then(||layer_core::paper::PaperBinding {surface:surface.clone(),target_offset:[0;2]});
+        let canvas=reference(&mut r,&doc,extent,id,style.clone(),&dabs);
+        let stamp=preview(&mut r,id,&BrushStampRequest {style,dabs,bounds:Rect::from_extent(extent),shape_strength:None,size,colored_ground:false});
+        let (side,[width,height])=((extent[0]/size[0]) as usize,size.map(|v|v as usize));
+        let stamped:Vec<f32>=(0..width).map(|x|(0..height).map(|y|f32::from(stamp[y*width+x])).sum::<f32>()/255.).collect();
+        let painted:Vec<f32>=(0..width).map(|x|(0..height*side).flat_map(|y|(0..side).map(move|dx|(y,x*side+dx)))
+            .map(|(y,x)|f32::from(canvas[(y*extent[0] as usize+x)*4+3])).sum::<f32>()/(255.*(side*side) as f32)).collect();
+        let total=stamped.iter().sum::<f32>()/painted.iter().sum::<f32>();
+        assert!((0.9..=1.1).contains(&total),"{preset:?}: a stamp at a quarter of the canvas resolution holds {total:.3} times the canvas ink");
+        let uneven:Vec<usize>=(0..width).filter(|&x|every_column && painted[x]>=0.25 && !(0.5..=2.).contains(&(stamped[x]/painted[x]))).collect();
+        assert!(uneven.is_empty(),"{preset:?}: stamp columns {uneven:?} hold less than half or more than twice the canvas ink");
+    }
 }
 
 #[test]

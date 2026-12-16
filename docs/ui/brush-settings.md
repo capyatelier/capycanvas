@@ -33,7 +33,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   `drawer radius - padding`, header height `tile + 12` (header button hit area
   at least 44 px), sidebar rows at tile height, brush rows as tall as their
   full-width stroke preview at its 5:1 shape (`brush_library_row_height`) with
-  the name in the stroke's bottom-right corner, and unchanged text sizes. One header spans the panel: on the Brushes and Sculpt pages, there is no
+  the name in the stroke's bottom-right corner, the selected row's chevron
+  centred at its right edge, and unchanged text sizes. One header spans the panel: on the Brushes and Sculpt pages, there is no
   visible title; the search magnifier sits at the left lined up with the sidebar
   icons and `+` (New Brush, New Set, Import Brushes…, Back Up Brushes…) sits at
   the right, followed by `×` only when floating or on phones (tile drawers close
@@ -227,14 +228,18 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   Phones present a narrow sheet (about 45% height in portrait, narrow side sheet
   in landscape) so the canvas stays drawable beside or above it, and switching
   between Library and Settings keeps the same drawer open.
-- **Preview strip.** The 84 px card under the title bar renders a non-drawable
-  sample S stroke with a pressure swell through the brush preview renderer
-  (`brush_pad_stamp` / `request_brush_stamp`), scaled to fit (~35% of strip
-  height) from the size and scale reported with `PadSize`, redrawing whenever a
+- **Preview strip.** The 84 px card under the title bar renders the brush rows'
+  sample stroke (`swatch_stroke`) at the brush's preview size through the brush
+  preview renderer (`brush_pad_stamp` / `request_brush_stamp`), on a canvas as
+  tall as the rows' and shaped like the strip area reported with `PadSize`, so
+  the stroke spans that area, redrawing whenever a
   setting changes, and hosts the **Draw on the canvas to try** hint at top left
   and the compact **Update last stroke** checkbox (or its status beside the box)
   at bottom right (falling back to a compact checkbox row only when the strip is
-  hidden on short sheets or on phones while updating the last stroke). Wet paint renders in colour over a half ground, a second tip
+  hidden on short sheets or on phones while updating the last stroke).
+  `PadSize` also reports where that text sits, and the stroke keeps 2 px clear
+  of it: moved up or down at full size when that clears it, otherwise flattened
+  into the band between the two texts, still full width. Wet paint renders in colour over a half ground, a second tip
   that shades (Tone, or Relief and Gloss lit from 225°) renders in colour on a
   clear strip, and other brushes tint with the brush colour, or neutral ink for
   brushes that only shape or move paint.

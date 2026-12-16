@@ -122,6 +122,9 @@ pub(crate) fn record_wet_microbatches(submission:crate::submission::Submission,c
     });
 }
 pub(crate) fn wet_microbatches_per_submission()->Vec<usize> {WET_SUBMISSIONS.with(|recorded|recorded.borrow().iter().map(|(_,count)|*count).collect())}
+std::thread_local! {static BRUSH_STAMP_PAIRS:std::cell::RefCell<Vec<u64>>=const {std::cell::RefCell::new(Vec::new())};}
+pub(crate) fn record_brush_stamp_pairs(pairs:u64) {BRUSH_STAMP_PAIRS.with(|recorded|recorded.borrow_mut().push(pairs));}
+pub(crate) fn take_brush_stamp_pairs()->Vec<u64> {BRUSH_STAMP_PAIRS.with(|recorded|std::mem::take(&mut *recorded.borrow_mut()))}
 std::thread_local! {static SOURCE_ARRAYS:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};}
 pub(crate) fn record_source_array() {SOURCE_ARRAYS.with(|created|created.set(created.get()+1));}
 pub(crate) fn source_arrays()->u64 {SOURCE_ARRAYS.with(std::cell::Cell::get)}

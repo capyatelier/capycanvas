@@ -620,6 +620,14 @@ impl<I, K> FloatingPanel<'_, I, K> {
         Rect::new(bounds.x + inset_x, bounds.y + top, (bounds.width - inset_x * 2.0).max(0.0), Self::pad_strip_height(theme))
     }
 
+    pub fn pad_text_rects(theme: &CapyTheme, area: Rect, hint: &str, toggle: Option<&str>) -> [Rect; 2] {
+        let width = |text: &str| ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(text, theme.metrics.typography.caption.into())).width.ceil());
+        [
+            if hint.is_empty() { Rect::ZERO } else { pad_hint_rect(theme, area, width(hint)) },
+            toggle.map_or(Rect::ZERO, |text| pad_toggle_rect(theme, area, width(text))),
+        ]
+    }
+
     pub fn collapsed_extent(theme: &CapyTheme, width: f32) -> [f32; 2] {
         [width.max(FLOATING_PANEL_MIN_WIDTH), Self::header_height(theme) + theme.metrics.spacing.lg * 2.0]
     }
@@ -1287,6 +1295,19 @@ const PAD_OVERLAY_INSET_X: f32 = 11.0;
 const PAD_OVERLAY_INSET_Y: f32 = 6.0;
 const PAD_OVERLAY_GAP: f32 = 6.0;
 
+fn pad_hint_rect(theme: &CapyTheme, area: Rect, text_w: f32) -> Rect {
+    let max_w = (area.width - PAD_OVERLAY_INSET_X * 2.0).max(0.0);
+    Rect::new(area.x + PAD_OVERLAY_INSET_X, area.y + PAD_OVERLAY_INSET_Y, text_w.min(max_w), theme.metrics.typography.caption.line_height)
+}
+
+fn pad_toggle_rect(theme: &CapyTheme, area: Rect, text_w: f32) -> Rect {
+    let box_sz = theme.metrics.histogram_checkbox_size;
+    let max_w = (area.width - PAD_OVERLAY_INSET_X * 2.0).max(0.0);
+    let content_h = box_sz.max(theme.metrics.typography.caption.line_height);
+    let content_w = (box_sz + PAD_OVERLAY_GAP + text_w).min(max_w);
+    Rect::new(area.max_x() - PAD_OVERLAY_INSET_X - content_w, area.max_y() - PAD_OVERLAY_INSET_Y - content_h, content_w, content_h)
+}
+
 fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, area: Rect, pad: &FloatingPad<'_>) {
     let m = &theme.metrics;
     let radii = ctk_scene::Radii::uniform(m.form.pad_radius);
@@ -1300,9 +1321,8 @@ fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme,
     if !pad.hint.is_empty() {
         let paper = theme.on_light_paper();
         let style = m.typography.caption;
-        let max_w = (area.width - PAD_OVERLAY_INSET_X * 2.0).max(0.0);
-        if max_w > 4.0 {
-            let hint_rect = Rect::new(area.x + PAD_OVERLAY_INSET_X, area.y + PAD_OVERLAY_INSET_Y, max_w, style.line_height);
+        let hint_rect = pad_hint_rect(theme, area, f32::INFINITY);
+        if hint_rect.width > 4.0 {
             ctx.declare(hint_rect)
                 .text(pad.hint, style, paper.palette.secondary_text, ctk_scene::TextAlign::Start)
                 .text_truncate(ctk_scene::TextTruncate::Ellipsis)
@@ -1326,16 +1346,8 @@ fn paint_floating_pad_toggle<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + H
     let label_style = m.typography.caption;
     let box_sz = m.histogram_checkbox_size;
     let text = bar.status.unwrap_or(bar.label);
-    let text_w = ctx.measure_text(text, label_style, None).width.ceil();
-    let max_w = (area.width - PAD_OVERLAY_INSET_X * 2.0).max(0.0);
-    let content_h = box_sz.max(label_style.line_height);
-    let content_w = (box_sz + PAD_OVERLAY_GAP + text_w).min(max_w);
-    let content_rect = Rect::new(
-        area.max_x() - PAD_OVERLAY_INSET_X - content_w,
-        area.max_y() - PAD_OVERLAY_INSET_Y - content_h,
-        content_w,
-        content_h,
-    );
+    let content_rect = pad_toggle_rect(theme, area, ctx.measure_text(text, label_style, None).width.ceil());
+    let [content_w, content_h] = [content_rect.width, content_rect.height];
 
     let toggle_overlay = OverlayPart::Form(bar.toggle);
     let toggle_node = toggle_overlay.node().expect("toggle bar checkbox has a node");

@@ -8876,7 +8876,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         session.dispatch(layer_ui::UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
-        session.dispatch(layer_ui::UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::PadSize { size: [400., 64.], scale: 1. } }).unwrap();
+        session.dispatch(layer_ui::UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::PadSize { size: [400., 64.], scale: 1., text: Default::default() } }).unwrap();
         let mut pad = BrushPreviewUpload::new(PreviewSource::Pad);
         pad.set_token(Some(5));
         uploads.set_preview_token(PreviewSource::Pad, Some(5));

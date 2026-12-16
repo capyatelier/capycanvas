@@ -1,12 +1,73 @@
 use super::*;
+use layer_core::Rect;
 use layer_render::{BrushStampRequest, MAX_BRUSH_PAD_DABS, MAX_BRUSH_STAMP_SIDE};
+use std::collections::VecDeque;
 use wgpu::util::DeviceExt;
+
+const MAX_PAIRS_PER_SUBMISSION: u64 = 1<<20;
 
 pub(super) struct BrushStamps {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: Vec<(u32, Deferred<wgpu::ComputePipeline>)>,
     pending: Option<stamp::StampPreview>,
+}
+
+fn pixel_footprint(dab:Dab,pixel:f32,swept:bool)->(Dab,f32) {
+    let mut wide=dab;
+    for radius in wide.radii.iter_mut().chain(wide.previous[..2].iter_mut().filter(|radius|**radius>0.)) {*radius=radius.max(0.5*pixel);}
+    if pixel<=1. || (wide.radii==dab.radii && wide.previous==dab.previous) {return (dab,1.);}
+    (wide,footprint_area(&dab,swept)/footprint_area(&wide,swept))
+}
+
+fn footprint_area(dab:&Dab,swept:bool)->f32 {
+    let axes=[0,1].map(|i|if dab.previous[i]>0. {0.5*(dab.radii[i]+dab.previous[i])} else {dab.radii[i]}.max(0.005));
+    let travel=if swept {dab.motion[0].hypot(dab.motion[1])} else {0.};
+    let [cos,sin]=dab.rotation;
+    let across=if travel>0. {
+        let normal=[-dab.motion[1]/travel,dab.motion[0]/travel];
+        (axes[0]*(normal[0]*cos+normal[1]*sin)).hypot(axes[1]*(normal[1]*cos-normal[0]*sin))
+    } else {0.};
+    std::f32::consts::PI*axes[0]*axes[1]+2.*across*travel
+}
+
+pub(crate) struct ContactStamp {
+    id: u64,
+    size: [u32; 2],
+    pipeline: Deferred<wgpu::ComputePipeline>,
+    textures: wgpu::BindGroup,
+    bands: VecDeque<(wgpu::BindGroup, u32, u64)>,
+    output: wgpu::Buffer,
+    step: Option<submission::Submission>,
+}
+
+impl ContactStamp {
+    pub(crate) fn step_done(&self) -> bool { self.step.as_ref().is_none_or(submission::Submission::complete) }
+}
+
+fn bands(bounds:Rect,[width,height]:[u32;2],extents:&[Rect])->Vec<([u32;2],Vec<u32>)> {
+    let columns=(width/4) as usize;
+    let scale=width as f32/(bounds.max.x-bounds.min.x);
+    let spans:Vec<Option<[usize;2]>>=extents.iter().map(|extent|{
+        let low=((extent.min.x-bounds.min.x)*scale-1.5).floor();
+        let high=((extent.max.x-bounds.min.x)*scale+0.5).ceil();
+        (high>=low.max(0.) && low<width as f32).then(||[low.max(0.) as usize/4,high.min(width as f32-1.) as usize/4])
+    }).collect();
+    let mut starts=vec![0u64;columns];
+    let mut cover=vec![0i64;columns+1];
+    for &[low,high] in spans.iter().flatten() {starts[low]+=1;cover[low]+=1;cover[high+1]-=1;}
+    let cover:Vec<u64>=cover.iter().scan(0,|active,change|{*active+=change;Some(*active as u64)}).collect();
+    let pairs=|groups:usize,count:u64|groups as u64*4*u64::from(height)*(count+1);
+    let mut bands=Vec::new();
+    let mut start=0;
+    while start<columns {
+        let (mut end,mut count)=(start+1,cover[start]);
+        while end<columns && pairs(end+1-start,count+starts[end])<=MAX_PAIRS_PER_SUBMISSION {count+=starts[end];end+=1;}
+        let dabs=spans.iter().enumerate().filter(|(_,span)|span.is_some_and(|[low,high]|low<end && high>=start)).map(|(index,_)|index as u32).collect();
+        bands.push(([start as u32,end as u32],dabs));
+        start=end;
+    }
+    bands
 }
 
 fn shader_source(flags:u32) -> Cow<'static,str> {
@@ -17,8 +78,8 @@ fn shader_source(flags:u32) -> Cow<'static,str> {
 
 impl BrushStamps {
     fn new(r: &WgpuRasterizer) -> Self {
-        let entries=[0,1,2,3,4].map(|binding| bindings::buffer(binding,wgpu::ShaderStages::COMPUTE,
-            match binding {1|4=>wgpu::BufferBindingType::Storage {read_only:true},3=>wgpu::BufferBindingType::Storage {read_only:false},
+        let entries=[0,1,2,3,4,5].map(|binding| bindings::buffer(binding,wgpu::ShaderStages::COMPUTE,
+            match binding {1|4|5=>wgpu::BufferBindingType::Storage {read_only:true},3=>wgpu::BufferBindingType::Storage {read_only:false},
                 _=>wgpu::BufferBindingType::Uniform},false,None));
         let layout=bindings::layout(&r.device,"brush stamp",&entries);
         let pipeline_layout=r.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -39,9 +100,11 @@ impl BrushStamps {
             self.pending = Some(pending);
             return Ok(true);
         }
-        let completion=request.style.contact.is_some_and(|c|c.dry.is_some()) && request.dabs.iter().any(|d|d.is_completion());
+        let step=[(request.bounds.max.x-request.bounds.min.x)/width as f32,(request.bounds.max.y-request.bounds.min.y)/height as f32];
+        let (footprints,weights):(Vec<Dab>,Vec<f32>)=request.dabs.iter().map(|dab|pixel_footprint(*dab,step[0].max(step[1]),request.style.contact.is_some())).unzip();
+        let completion=request.style.contact.is_some_and(|c|c.dry.is_some()) && footprints.iter().any(|d|d.is_completion());
         let fine=(request.style.contact.is_some_and(|c|c.dry.is_some_and(|d|d.corner==0.)) || completion)
-            && request.dabs.iter().any(|d|(0..2).any(|i|0.5*(d.radii[i]+d.previous[i])<8.));
+            && footprints.iter().any(|d|(0..2).any(|i|0.5*(d.radii[i]+d.previous[i])<8.));
         let flags=dry_material::contact_flags(request.style.contact)
             | if request.style.rendering.accumulation==BrushAccumulation::Uniform {128} else {0}
             | if fine {16384} else {0}
@@ -63,36 +126,57 @@ impl BrushStamps {
         self.pipelines.push((flags,pipeline.clone()));
         if !r.background_pipeline_ready(&pipeline) || !r.paper_ready(&request.style, startup::OTHER)? {return Ok(false);}
         let key=r.ensure_texture_set(&request.style)?;
-        let mut dabs:Vec<DabGpu>=request.dabs.iter().copied().map(DabGpu::from).collect();
+        let mut dabs:Vec<DabGpu>=footprints.iter().copied().map(DabGpu::from).collect();
         dry_material::prepare_geometry(&request.style,&mut dabs);
         let mut contacts=dab_bytes(&dabs).to_vec();
         contacts.resize(contacts.len().max(mem::size_of::<DabGpu>()),0);
-        let mut extents:Vec<u8>=request.dabs.iter().map(|dab|dab.bounds())
+        let bounds:Vec<Rect>=footprints.iter().map(|dab|dab.bounds()).collect();
+        let mut extents:Vec<u8>=bounds.iter()
             .flat_map(|bounds|[bounds.min.x,bounds.min.y,bounds.max.x,bounds.max.y]).flat_map(f32::to_ne_bytes).collect();
         extents.resize(extents.len().max(4*mem::size_of::<f32>()),0);
-        let style=StyleGpu::for_brush(request.size,&request.style,0,request.dabs.len() as u32,&r.device,r.paper_style(&request.style));
-        let params=[request.bounds.min.x.to_bits(),request.bounds.min.y.to_bits(),
-            request.bounds.max.x.to_bits(),request.bounds.max.y.to_bits(),request.dabs.len() as u32,
-            u32::from(request.shape_strength.is_some()),request.shape_strength.unwrap_or(1.).to_bits(),width,height,0,0,0];
-        let params:Vec<u8>=params.iter().flat_map(|v|v.to_ne_bytes()).collect();
-        let inputs=[(style_bytes(&style),wgpu::BufferUsages::UNIFORM),(contacts.as_slice(),wgpu::BufferUsages::STORAGE),
-            (params.as_slice(),wgpu::BufferUsages::UNIFORM),(extents.as_slice(),wgpu::BufferUsages::STORAGE)].map(|(contents,usage)|
+        let bands=bands(request.bounds,request.size,&bounds);
+        let mut entries:Vec<u8>=bands.iter().flat_map(|(_,dabs)|dabs).flat_map(|&dab|[dab,weights[dab as usize].to_bits()]).flat_map(u32::to_ne_bytes).collect();
+        entries.resize(entries.len().max(2*mem::size_of::<u32>()),0);
+        let grain=r.paper_style(&request.style);
+        let textures=r.stamp_textures(&key,&grain.0,step)?;
+        let style=StyleGpu::for_brush(request.size,&request.style,0,request.dabs.len() as u32,&r.device,grain);
+        let shared=[(style_bytes(&style),wgpu::BufferUsages::UNIFORM),(contacts.as_slice(),wgpu::BufferUsages::STORAGE),
+            (extents.as_slice(),wgpu::BufferUsages::STORAGE),(entries.as_slice(),wgpu::BufferUsages::STORAGE)].map(|(contents,usage)|
             r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label:Some("brush stamp input"),contents,usage,
             }));
         let output = r.create_stamp_output_buffer("brush stamp output", width, height);
-        let mut entries:Vec<_>=inputs.iter().zip([0,1,2,4]).map(|(buffer,binding)|wgpu::BindGroupEntry {
-            binding,resource:buffer.as_entire_binding(),
+        let mut first=0;
+        let bands=bands.iter().map(|&([start,end],ref dabs)|{
+            let params=[request.bounds.min.x.to_bits(),request.bounds.min.y.to_bits(),
+                request.bounds.max.x.to_bits(),request.bounds.max.y.to_bits(),dabs.len() as u32,
+                u32::from(request.shape_strength.is_some()),request.shape_strength.unwrap_or(1.).to_bits(),width,height,first,start,end-start];
+            first+=dabs.len() as u32;
+            let params=r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label:Some("brush stamp band"),contents:&params.iter().flat_map(|v|v.to_ne_bytes()).collect::<Vec<u8>>(),usage:wgpu::BufferUsages::UNIFORM,
+            });
+            let entries=[(0,&shared[0]),(1,&shared[1]),(2,&params),(3,&output),(4,&shared[2]),(5,&shared[3])]
+                .map(|(binding,buffer)|wgpu::BindGroupEntry {binding,resource:buffer.as_entire_binding()});
+            let group=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("brush stamp"),layout:&self.layout,entries:&entries});
+            (group,end-start,u64::from(end-start)*4*u64::from(height)*(dabs.len() as u64+1))
         }).collect();
-        entries.push(wgpu::BindGroupEntry {binding:3,resource:output.as_entire_binding()});
-        let binding=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("brush stamp"),layout:&self.layout,entries:&entries});
-        let group1 = r.texture_sets.iter().find(|set|set.key==key).unwrap().bind_group.clone();
-        self.pending = Some(stamp::StampPreview::Reading(r.dispatch_stamp_readback(id, [width, height, 1], "brush stamp", &[(&*pipeline, &binding, &group1)], &output)));
+        self.pending = Some(r.step_contact_stamp(Box::new(ContactStamp {id,size:request.size,pipeline,textures,bands,output,step:None})));
         Ok(true)
     }
 }
 
 impl WgpuRasterizer {
+    fn stamp_textures(&self,key:&TextureSetKey,grain:&paper::Grain,step:[f32;2])->Result<wgpu::BindGroup,GpuRasterError> {
+        let texture=self.texture_view(&key.grain)?.texture();
+        let texels=[texture.width(),texture.height()];
+        let rate=|i:usize|(grain.axes[i]*step[0]).hypot(grain.axes[i+2]*step[1])/grain.tile[i].max(1e-4)*texels[i] as f32;
+        let level=(rate(0).max(rate(1)).max(1.).log2().round() as u32).min(texture.mip_level_count()-1);
+        if level==0 {return Ok(self.texture_sets.iter().find(|set|set.key==*key).unwrap().bind_group.clone());}
+        let grain_level=texture.create_view(&wgpu::TextureViewDescriptor {base_mip_level:level,mip_level_count:Some(1),..Default::default()});
+        Ok(create_advanced_texture_bind_group(&self.device,&self.advanced_texture_layout,
+            [self.texture_view(&key.primary)?,&grain_level,self.texture_view(&key.transport)?],&self.brush_sampler))
+    }
+
     pub(super) fn create_stamp_output_buffer(&self, label: &str, width: u32, height: u32) -> wgpu::Buffer {
         self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
@@ -110,14 +194,6 @@ impl WgpuRasterizer {
         passes: &[(&wgpu::ComputePipeline, &wgpu::BindGroup, &wgpu::BindGroup)],
         output: &wgpu::Buffer,
     ) -> crate::frame_demand::Delivery<ReadbackImage> {
-        let size = u64::from(width * height * channels);
-        let readback_label = format!("{label} readback");
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(&readback_label),
-            size,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
         let mut encoder = submission::CommandEncoder::new(
             &self.device,
             &wgpu::CommandEncoderDescriptor { label: Some(label) },
@@ -134,6 +210,23 @@ impl WgpuRasterizer {
                 pass.dispatch_workgroups((width / 4).div_ceil(64), height, 1);
             }
         }
+        self.read_stamp(encoder, id, [width, height, channels], &format!("{label} readback"), output)
+    }
+    fn read_stamp(
+        &mut self,
+        mut encoder: submission::CommandEncoder,
+        id: u64,
+        [width, height, channels]: [u32; 3],
+        readback_label: &str,
+        output: &wgpu::Buffer,
+    ) -> crate::frame_demand::Delivery<ReadbackImage> {
+        let size = u64::from(width * height * channels);
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(readback_label),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
         encoder.copy_buffer_to_buffer(output, 0, &readback, 0, size);
         self.last_submission = encoder.submit(&self.queue);
         let (tx, delivery) = crate::frame_demand::Delivery::channel(self.device.loss());
@@ -157,6 +250,26 @@ impl WgpuRasterizer {
         );
         delivery
     }
+    fn step_contact_stamp(&mut self,mut stamp:Box<ContactStamp>)->stamp::StampPreview {
+        if !stamp.step_done() {return stamp::StampPreview::Contact(stamp);}
+        let mut encoder=submission::CommandEncoder::new(&self.device,&wgpu::CommandEncoderDescriptor {label:Some("brush stamp")});
+        if let Some((group,columns,pairs))=stamp.bands.pop_front() {
+            debug_assert!(pairs<=MAX_PAIRS_PER_SUBMISSION || columns==1);
+            #[cfg(test)] crate::test_support::record_brush_stamp_pairs(pairs);
+            let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("brush stamp"),timestamp_writes:None});
+            pass.set_pipeline(&stamp.pipeline);
+            pass.set_bind_group(0,&group,&[]);
+            pass.set_bind_group(1,&stamp.textures,&[]);
+            pass.dispatch_workgroups(columns.div_ceil(16),stamp.size[1].div_ceil(4),1);
+        }
+        if !stamp.bands.is_empty() {
+            stamp.step=Some(encoder.submission());
+            self.last_submission=encoder.submit(&self.queue);
+            return stamp::StampPreview::Contact(stamp);
+        }
+        let [width,height]=stamp.size;
+        stamp::StampPreview::Reading(self.read_stamp(encoder,stamp.id,[width,height,1],"brush stamp readback",&stamp.output))
+    }
     pub(super) fn start_brush_stamp(&mut self,id:u64,request:&BrushStampRequest)->Result<bool,GpuRasterError> {
         let mut stamps=self.brush_stamps.take().unwrap_or_else(||BrushStamps::new(self));
         let result=stamps.request(self,id,request);self.brush_stamps=Some(stamps);result
@@ -164,8 +277,10 @@ impl WgpuRasterizer {
     pub(super) fn brush_stamp_pending(&self)->bool {self.brush_stamps.as_ref().is_some_and(|stamps|stamps.pending.is_some())}
     pub(super) fn brush_stamp_ready(&self)->bool {self.brush_stamps.as_ref().is_some_and(|stamps|stamps.pending.as_ref().is_some_and(stamp::StampPreview::ready))}
     pub(super) fn poll_brush_stamp(&mut self)->Option<Result<ReadbackImage,GpuRasterError>> {
-        let preview=self.brush_stamps.as_mut()?.pending.take()?;
-        let preview=self.step_stamp_preview(preview);
+        let preview=match self.brush_stamps.as_mut()?.pending.take()? {
+            stamp::StampPreview::Contact(contact)=>self.step_contact_stamp(contact),
+            preview=>self.step_stamp_preview(preview),
+        };
         if let stamp::StampPreview::Reading(delivery)=&preview && let Some(result)=delivery.take() {return Some(result);}
         self.brush_stamps.as_mut()?.pending=Some(preview);None
     }
@@ -320,5 +435,58 @@ mod tests {
                 req_id += 1;
             }
         }
+    }
+
+    #[test]
+    fn a_dense_contact_preview_submits_its_columns_in_bounded_bands() {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let doc = layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            1600,
+            320,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let brush = layer_core::default_brush(DefaultBrushPreset::WetRound);
+        let points: Vec<StrokePoint> = (0..=64)
+            .map(|i| StrokePoint {
+                position: Point { x: 40. + 1520. * i as f32 / 64., y: 160. + 90. * (i as f32 * 0.3).sin() },
+                pressure: 1.,
+                tilt: [0.; 2],
+                twist: 0.,
+                elapsed_micros: i * 4000,
+            })
+            .collect();
+        let stroke = Stroke::new(StrokeId(1), doc.working.target.unwrap(), StrokeTool::Brush, brush.clone(), std::sync::Arc::from(points)).unwrap();
+        let mut dabs = Vec::new();
+        layer_engine::DabGenerator::generate(&stroke, doc.composition().color.space, &mut dabs);
+        dabs.truncate(MAX_BRUSH_PAD_DABS);
+        let size = [732, 128];
+        let request = BrushStampRequest {
+            style: layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush),
+            dabs,
+            bounds: Rect { min: Point { x: 0., y: 0. }, max: Point { x: 1600., y: 320. } },
+            shape_strength: None,
+            size,
+            colored_ground: false,
+        };
+        assert!(!request.style.is_stamp());
+        let whole = u64::from(size[0] * size[1]) * (request.dabs.len() as u64 + 1);
+        assert!(whole > MAX_PAIRS_PER_SUBMISSION);
+        crate::test_support::take_brush_stamp_pairs();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !r.request_brush_stamp(1, &request).unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let image = loop {
+            if let Some(image) = r.take_brush_stamp() { break image.unwrap(); }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
+        let pairs = crate::test_support::take_brush_stamp_pairs();
+        assert!(pairs.iter().all(|&band| band <= MAX_PAIRS_PER_SUBMISSION),
+            "a brush preview submission evaluated more than {MAX_PAIRS_PER_SUBMISSION} pixel-dab pairs: {pairs:?}");
+        assert!(pairs.iter().sum::<u64>() < whole, "the bands evaluated {} of {whole} pixel-dab pairs", pairs.iter().sum::<u64>());
+        assert!(image.bytes.iter().filter(|&&alpha| alpha > 128).count() > (size[0] * size[1] / 20) as usize);
     }
 }

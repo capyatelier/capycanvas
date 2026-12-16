@@ -76,11 +76,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             BrushSettingsAction::Search { query } => {
                 self.brush_settings.as_mut().ok_or("Brush Settings is closed")?.query = query;
             }
-            BrushSettingsAction::PadSize { size, scale } => {
-                if !size.into_iter().chain([scale]).all(|value| value.is_finite() && value > 0.) {
+            BrushSettingsAction::PadSize { size, scale, text } => {
+                if !size.into_iter().chain([scale]).all(|value| value.is_finite() && value > 0.) || !text.as_flattened().iter().all(|value| value.is_finite()) {
                     return Err("The pad has no size".into());
                 }
-                self.brush_pad = Some(crate::toolbar_preview::PadGeometry { size, scale });
+                self.brush_pad = Some(crate::toolbar_preview::PadGeometry { size, scale, text });
             }
             BrushSettingsAction::Measure { extent, viewport } => {
                 if self.brush_settings.as_ref().is_none_or(|s| s.anchored) {
@@ -1294,7 +1294,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut brush = self.tools.brush_in(id, space)?;
         let tool = self.tools.tool_of(id).ok_or("Unknown brush")?;
         self.prepare_brush_tips(&mut brush, false)?;
-        let preview = crate::toolbar_preview::StampGeometry::Swatch(self.tools.preview_of(id)?);
+        let preview = crate::toolbar_preview::StampGeometry::swatch(self.tools.preview_of(id)?);
         let key = self.preview_key_with(crate::toolbar_preview::StampPurpose::Swatch(id), brush, Some(preview));
         self.stamp_for(self.state.toolbar_context(), key, known_request, tool)
     }

@@ -712,6 +712,7 @@ type DecodeStamp = Box<dyn FnOnce(&[u8]) -> Result<ReadbackImage, GpuRasterError
 
 pub(crate) enum StampPreview {
     Stepping(Box<WetStampPreview>),
+    Contact(Box<crate::brush_stamp::ContactStamp>),
     Reading(crate::frame_demand::Delivery<ReadbackImage>),
 }
 
@@ -719,6 +720,7 @@ impl StampPreview {
     pub(crate) fn ready(&self) -> bool {
         match self {
             Self::Stepping(wet) => wet.step_done(),
+            Self::Contact(contact) => contact.step_done(),
             Self::Reading(delivery) => delivery.arrived(),
         }
     }

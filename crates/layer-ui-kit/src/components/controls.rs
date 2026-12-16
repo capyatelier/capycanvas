@@ -642,22 +642,21 @@ pub fn paint_brush_preview_row<T, O>(
 
         let (pad_x, pad_y) = (m.drawer.padding, library_row_pad_y(theme));
         let name_style = m.typography.body;
-        let chevron = lib.and_then(|l| l.chevron);
-        let chevron_h = if chevron.is_some() { m.icon.md.max(name_style.line_height) } else { name_style.line_height };
         let preview_w = (row_rect.width - pad_x * 2.0).max(16.0);
         let preview_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
         if let Some(swatch) = spec.swatch {
             swatch.paint(ctx, theme, preview_rect, content_alpha);
         }
-        let label_band_h = name_style.line_height.max(chevron_h).min(preview_rect.height * 0.42);
+        let label_band_h = name_style.line_height.min(preview_rect.height * 0.42);
         let label_band_y = preview_rect.max_y() - label_band_h;
 
         let lead_x = preview_rect.x;
         let mut trail_max_x = preview_rect.max_x();
         let mut chevron_rect = None;
-        if let Some(chev_state) = chevron {
+        if let Some(chev_state) = lib.and_then(|l| l.chevron) {
             let cw = (m.icon.md + 8.0).min(preview_w * 0.25);
-            let r = Rect::new(trail_max_x - cw, label_band_y, cw, label_band_h);
+            let ch = m.icon.md.max(name_style.line_height).min(row_rect.height);
+            let r = Rect::new(trail_max_x - cw, row_rect.y + (row_rect.height - ch) * 0.5, cw, ch);
             Button::new(CapyButton::Ghost, r).icon(m.icons.submenu_arrow).state(chev_state).paint(ctx, theme);
             chevron_rect = Some(r);
             trail_max_x = r.x - m.spacing.xs;
@@ -2114,8 +2113,11 @@ mod tests {
                     assert!(layout.label_rect.y >= preview.y + preview.height * 0.5 && layout.label_rect.max_y() <= preview.max_y(), "{layout:?}");
                 }
                 assert!((idle_layout.label_rect.max_x() - preview.max_x()).abs() < 0.5, "the name ends at the stroke's right edge");
-                assert!(active_layout.chevron_rect.is_some_and(|chevron| (chevron.max_x() - preview.max_x()).abs() < 0.5));
-                assert!(active_layout.chevron_rect.is_some());
+                let chevron = active_layout.chevron_rect.expect("the active row shows its chevron");
+                assert!((chevron.max_x() - preview.max_x()).abs() < 0.5, "the chevron sits at the right edge: {chevron:?}");
+                assert!((chevron.y + chevron.height * 0.5 - row_h * 0.5).abs() < 0.5, "the chevron is centred in the row: {chevron:?} in {row_h}");
+                assert!(active_layout.label_rect.max_x() <= chevron.x, "the name clears the chevron: {active_layout:?}");
+                assert_eq!(active_layout.label_rect.y, idle_layout.label_rect.y, "the chevron leaves the name where it was");
                 assert!(idle_layout.chevron_rect.is_none());
 
                 assert!(!active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-grip-symbolic")));

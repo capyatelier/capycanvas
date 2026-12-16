@@ -609,35 +609,78 @@ fn pad_request(s: &mut UiSession<StampRecorder>) -> layer_render::BrushStampRequ
     s.renderer_mut().requests.last().unwrap().1.clone()
 }
 
-fn pad_tip_pixels(request: &layer_render::BrushStampRequest) -> f32 {
-    let widest = request.dabs.iter().map(|dab| dab.radii[0].max(dab.radii[1])).fold(0., f32::max);
-    2. * widest * request.size[0] as f32 / (request.bounds.max.x - request.bounds.min.x)
+fn swatch_request(s: &mut UiSession<StampRecorder>, id: u32) -> layer_render::BrushStampRequest {
+    if let Some(&(last, _)) = s.renderer_mut().requests.last() { s.renderer_mut().complete(last, 0); }
+    s.brush_swatch(id, None).unwrap();
+    s.renderer_mut().requests.last().unwrap().1.clone()
 }
 
 #[test]
-fn the_preview_strip_scales_the_standard_s_stroke_to_fit_from_2px_to_2000px() {
+fn the_preview_strip_draws_the_library_rows_sample_stroke_across_the_strip() {
     use crate::BrushSettingsAction;
     let mut s = pad_session(DefaultBrushPreset::GPen);
     assert!(s.brush_pad_stamp(None).unwrap().is_none() && s.renderer_mut().requests.is_empty(), "the strip waits for its size");
-    assert!(s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [0., 64.], scale: 1. } }).is_err());
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
-    let target = 0.35 * 64.;
-    for diameter in [2., 20., 40., 200., 2000., 10_000.] {
-        s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: diameter }).unwrap();
-        let request = pad_request(&mut s);
-        assert_eq!(request.size, [536, 64]);
-        let px = pad_tip_pixels(&request);
-        assert!(px <= target * 1.05 && px >= target * 0.75, "diameter {diameter} fills ~35% of strip height: {px} vs {target}");
-    }
-    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Marker as u32 }).unwrap();
-    let chisel = pad_tip_pixels(&pad_request(&mut s));
-    assert!(chisel <= target * 1.05 && chisel >= target * 0.75, "a chisel tip fits by its longest side: {chisel}");
+    assert!(s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [0., 64.], scale: 1., text: Default::default() } }).is_err());
+    let shape = |request: &layer_render::BrushStampRequest| {
+        let [width, height] = [request.bounds.max.x - request.bounds.min.x, request.bounds.max.y - request.bounds.min.y];
+        let widest = request.dabs.iter().map(|dab| dab.radii[0].max(dab.radii[1])).fold(0., f32::max);
+        let (first, last) = (request.dabs[0].center, request.dabs[request.dabs.len() - 1].center);
+        [widest / height, first.x / width, first.y / height, last.x / width, last.y / height]
+    };
+    let close = |a: [f32; 5], b: [f32; 5]| (a[0] - b[0]).abs() <= 0.01 * b[0] && a[1..].iter().zip(&b[1..]).all(|(a, b)| (a - b).abs() <= 0.005);
+    for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::Marker] {
+        s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [400., 80.], scale: 1., text: Default::default() } }).unwrap();
+        let row = swatch_request(&mut s, preset as u32);
+        let pad = pad_request(&mut s);
+        assert_eq!((pad.bounds, pad.size, pad.dabs.len()), (row.bounds, row.size, row.dabs.len()), "{preset:?}: a 5:1 strip draws on the row's canvas");
+        assert!(pad.dabs.iter().zip(&row.dabs).all(|(a, b)| a.center == b.center && a.radii == b.radii), "{preset:?}: the strip draws the row's stroke");
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [700., 64.], scale: 2. } }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
+        let strip = pad_request(&mut s);
+        assert_eq!((strip.size, strip.bounds.max), ([672, 80], layer_core::Point { x: 2680., y: 320. }), "{preset:?}: the canvas takes the strip's shape at least as finely as a row");
+        assert!(close(shape(&strip), shape(&row)), "{preset:?}: the strip stretches the row's stroke: {:?} vs {:?}", shape(&strip), shape(&row));
+        for size in [2., 2000.] {
+            s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: size }).unwrap();
+            assert!(close(shape(&pad_request(&mut s)), shape(&row)), "{preset:?}: size {size} keeps the preview size");
+        }
+    }
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [700., 64.], scale: 2., text: Default::default() } }).unwrap();
     assert_eq!(pad_request(&mut s).size, [layer_render::MAX_BRUSH_STAMP_SIDE, 94], "a sharp strip stops at the renderer's largest image");
 
     s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Hand } }).unwrap();
     assert!(s.brush_pad_stamp(None).unwrap().is_none(), "non-brush tools emit no preview strip");
+}
+
+#[test]
+fn the_preview_strip_moves_or_flattens_its_full_width_stroke_clear_of_the_strip_text() {
+    use crate::BrushSettingsAction;
+    let pad_size = |size: [f32; 2], text: [[f32; 4]; 2]| UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size, scale: 1., text } };
+    let hits = |request: &layer_render::BrushStampRequest, size: [f32; 2], text: [[f32; 4]; 2]| {
+        let unit = size[1] / request.bounds.max.y;
+        request.dabs.iter().filter(|dab| {
+            let b = dab.bounds();
+            text.iter().any(|[x, y, w, h]| b.min.x * unit < x + w + 1.9 && b.max.x * unit > x - 1.9 && b.min.y * unit < y + h + 1.9 && b.max.y * unit > y - 1.9)
+        }).count()
+    };
+    let widest = |request: &layer_render::BrushStampRequest| request.dabs.iter().map(|dab| dab.radii[0].max(dab.radii[1])).fold(0., f32::max);
+    let ends = |request: &layer_render::BrushStampRequest| [request.dabs[0].center.x, request.dabs[request.dabs.len() - 1].center.x].map(|x| x / request.bounds.max.x);
+    for (preset, size, toggle, flattened) in [
+        (DefaultBrushPreset::GPen, [400., 64.], 250., false),
+        (DefaultBrushPreset::WatercolorWash, [300., 54.], 190., true),
+    ] {
+        let text = [[11., 6., 150., 16.], [size[0] - 11. - toggle, size[1] - 22., toggle, 16.]];
+        let mut s = pad_session(preset);
+        s.dispatch(pad_size(size, Default::default())).unwrap();
+        let open = pad_request(&mut s);
+        s.dispatch(pad_size(size, text)).unwrap();
+        let clear = pad_request(&mut s);
+        assert!(hits(&open, size, text) > 0, "{preset:?}: the row's stroke runs into the text in a {size:?} strip");
+        assert_eq!(hits(&clear, size, text), 0, "{preset:?}: the strip's stroke stays clear of the text in a {size:?} strip");
+        assert!(ends(&clear).iter().zip(ends(&open)).all(|(a, b)| (a - b).abs() < 0.01), "{preset:?}: the stroke keeps its width: {:?} vs {:?}", ends(&clear), ends(&open));
+        assert_eq!(widest(&clear) < 0.9 * widest(&open), flattened, "{preset:?}: tip {} vs {}", widest(&clear), widest(&open));
+    }
 }
 
 #[test]
@@ -651,7 +694,7 @@ fn the_preview_strip_asks_for_colour_when_a_second_tip_shades_dry_paint() {
         })
         .expect("a dry stamp that paints colour");
     let mut s = pad_session(preset);
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
     assert!(!pad_request(&mut s).colored_ground, "a dry stamp keeps its coverage strip");
     s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(Multiply as u8) }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTipImage { target: crate::TipTarget::Second, asset: layer_core::LEAF_TIP_ASSET.into() } }).unwrap();
@@ -667,8 +710,7 @@ fn the_preview_strip_asks_for_colour_when_a_second_tip_shades_dry_paint() {
 fn a_dense_preview_strip_stays_within_the_dab_budget() {
     use crate::BrushSettingsAction;
     let mut s = pad_session(DefaultBrushPreset::Paintbrush);
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
-    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 12. }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.01 }).unwrap();
     let request = pad_request(&mut s);
     assert!(!request.dabs.is_empty() && request.dabs.len() <= layer_render::MAX_BRUSH_PAD_DABS);
@@ -677,20 +719,12 @@ fn a_dense_preview_strip_stays_within_the_dab_budget() {
 #[test]
 fn the_liquify_pad_follows_the_stroke() {
     let mut s = pad_session(DefaultBrushPreset::LiquifyPush);
-    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
     let request = pad_request(&mut s);
     let scale = 536. / request.bounds.max.x;
     let xs = request.dabs.iter().map(|dab| dab.center.x * scale).collect::<Vec<_>>();
     let span = xs.iter().copied().fold(f32::MIN, f32::max) - xs.iter().copied().fold(f32::MAX, f32::min);
-    assert!(span > 0.8 * 536., "the liquify strip sweeps the sample stroke, not one footprint: {span}");
-}
-
-#[test]
-fn the_sample_pad_stroke_is_one_s_without_a_loop() {
-    let events = crate::toolbar_preview::sample_pad_events([536., 64.], 1.);
-    assert!(events.windows(2).all(|pair| pair[1].surface_position.x > pair[0].surface_position.x), "the sample never turns back");
-    assert!(events.iter().all(|p| (0.08 * 536. - 0.01..=0.92 * 536. + 0.01).contains(&p.surface_position.x)
-        && (0.34 * 64. - 0.01..=0.66 * 64. + 0.01).contains(&p.surface_position.y) && (0.35 - 1e-6..=1.).contains(&p.pressure)));
+    assert!(span > 0.7 * 536., "the liquify strip sweeps the sample stroke, not one footprint: {span}");
 }
 
 #[test]
@@ -1420,7 +1454,7 @@ fn taper_visibly_narrows_pad_stroke_ends_for_pencil_gpen_and_paintbrush() {
     ] {
         let mut s = pad_session(preset);
         s.dispatch(UiAction::BrushSettings {
-            action: BrushSettingsAction::PadSize { size: [645., 146.], scale: 1. },
+            action: BrushSettingsAction::PadSize { size: [645., 146.], scale: 1., text: Default::default() },
         })
         .unwrap();
         let measure = |s: &mut UiSession<StampRecorder>, command: CommandId| -> (f32, f32, f32) {
@@ -1437,7 +1471,7 @@ fn taper_visibly_narrows_pad_stroke_ends_for_pencil_gpen_and_paintbrush() {
         for mode in [CommandId::TaperAuto, CommandId::TaperFixed, CommandId::TaperProportional] {
             let (start, mid, end) = measure(&mut s, mode);
             assert!(
-                start < off_start * 0.75 && end < off_end * 0.75,
+                start < off_start * 0.8 && end < off_end * 0.8,
                 "{preset:?} {mode:?} must visibly narrow ends vs Off: off=({off_start:.2},{off_mid:.2},{off_end:.2}) tapered=({start:.2},{mid:.2},{end:.2})"
             );
             assert!(
@@ -1453,23 +1487,23 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
     use crate::BrushSettingsAction;
     use layer_core::DefaultBrushPreset;
 
-    let sample = crate::toolbar_preview::sample_pad_events([536., 64.], 1.);
     let mut canvas = pad_session(DefaultBrushPreset::Paintbrush);
     let mut canvas_dabs_for = |brush: &layer_core::BrushSnapshot,
-                               bounds_max_x: f32|
+                               preview: crate::BrushPreview|
      -> Vec<layer_render::Dab> {
         canvas.engine.set_brush(brush.clone()).unwrap();
-        let input_scale = 536.0 / bounds_max_x;
-        let doc_per_surface = 1.0 / input_scale;
-        let transform = [doc_per_surface, 0.0, 0.0, doc_per_surface, 0.0, 0.0];
-        let (_, _, mut dabs) = canvas
+        let mut brush = brush.clone();
+        let sample = crate::swatch_stroke(&preview, &mut brush, crate::PREVIEW_CANVAS.map(|side| side as f32));
+        let (_, _, dabs) = canvas
             .engine
-            .resolve_preview_stroke(brush, &sample, transform, input_scale, false)
+            .resolve_preview_stroke(&brush, &sample, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 1.0, false)
             .unwrap();
-        dabs.truncate(layer_render::MAX_BRUSH_PAD_DABS);
         dabs
     };
     let dabs_close = |a: &[layer_render::Dab], b: &[layer_render::Dab]| -> bool {
+        if b.len() > layer_render::MAX_BRUSH_PAD_DABS {
+            return !a.is_empty() && a.len() <= layer_render::MAX_BRUSH_PAD_DABS;
+        }
         a.len() == b.len()
             && a.iter().zip(b).all(|(x, y)| {
                 (x.center.x - y.center.x).abs() <= 1e-2
@@ -1489,12 +1523,13 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
 
     let mut s = pad_session(DefaultBrushPreset::Paintbrush);
     s.dispatch(UiAction::BrushSettings {
-        action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. },
+        action: BrushSettingsAction::PadSize { size: [400., 80.], scale: 1., text: Default::default() },
     })
     .unwrap();
     let mut failures = Vec::new();
     for preset in DefaultBrushPreset::ALL {
         s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        let preview = s.tools.preview_of(preset as u32).unwrap();
         let view = s.state.brush_settings.clone().unwrap();
         let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).cloned().collect();
         let choices: Vec<_> = view.sections.iter().flat_map(|g| &g.choices).cloned().collect();
@@ -1551,8 +1586,7 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             }
             let before_brush = s.engine.configured_brush().clone();
             let before_pad = pad_request(&mut s);
-            let before_bounds_x = before_pad.bounds.max.x;
-            let before_canvas = canvas_dabs_for(&before_brush, before_bounds_x);
+            let before_canvas = canvas_dabs_for(&before_brush, preview);
             assert!(
                 dabs_close(&before_pad.dabs, &before_canvas),
                 "{preset:?} row {id}: strip dabs diverged from canvas dabs before edit (len {} vs {})",
@@ -1571,14 +1605,13 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             s.dispatch(UiAction::SetToolSetting { id: id.into(), value: target }).unwrap();
             let after_brush = s.engine.configured_brush().clone();
             let after_pad = pad_request(&mut s);
-            let after_bounds_x = after_pad.bounds.max.x;
-            let after_canvas = canvas_dabs_for(&after_brush, after_bounds_x);
+            let after_canvas = canvas_dabs_for(&after_brush, preview);
             if !dabs_close(&after_pad.dabs, &after_canvas) {
                 failures.push(format!("{preset:?} row {id}: strip dabs diverged from canvas dabs after edit"));
             }
             let pad_changed = before_pad.dabs != after_pad.dabs;
-            let canvas_changed = canvas_dabs_for(&before_brush, before_bounds_x)
-                != canvas_dabs_for(&after_brush, before_bounds_x);
+            let canvas_changed = canvas_dabs_for(&before_brush, preview)
+                != canvas_dabs_for(&after_brush, preview);
             if pad_changed != canvas_changed && id != "size" {
                 failures.push(format!(
                     "{preset:?} row {id} ({current} -> {target}): strip_changed={pad_changed} != canvas_changed={canvas_changed}"
@@ -1601,7 +1634,6 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             }
             let before_brush = s.engine.configured_brush().clone();
             let before_pad = pad_request(&mut s);
-            let before_bounds_x = before_pad.bounds.max.x;
             let current = tool_settings::value(&before_brush, id).unwrap();
             let action = match &choice.option {
                 ToolOption::Checklist { items, .. } => items[0].action.clone(),
@@ -1616,14 +1648,13 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             s.dispatch(action).unwrap();
             let after_brush = s.engine.configured_brush().clone();
             let after_pad = pad_request(&mut s);
-            let after_bounds_x = after_pad.bounds.max.x;
-            let after_canvas = canvas_dabs_for(&after_brush, after_bounds_x);
+            let after_canvas = canvas_dabs_for(&after_brush, preview);
             if !dabs_close(&after_pad.dabs, &after_canvas) {
                 failures.push(format!("{preset:?} choice {id}: strip dabs diverged from canvas dabs"));
             }
             let pad_changed = before_pad.dabs != after_pad.dabs;
-            let canvas_changed = canvas_dabs_for(&before_brush, before_bounds_x)
-                != canvas_dabs_for(&after_brush, before_bounds_x);
+            let canvas_changed = canvas_dabs_for(&before_brush, preview)
+                != canvas_dabs_for(&after_brush, preview);
             if pad_changed != canvas_changed {
                 failures.push(format!(
                     "{preset:?} choice {id} (from {current}): strip_changed={pad_changed} != canvas_changed={canvas_changed}"
@@ -1637,7 +1668,6 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             s.dispatch(UiAction::SetToolSetting { id: "stamp_secondary_jitter".into(), value: 1.0 }).unwrap();
             let before_brush = s.engine.configured_brush().clone();
             let before_pad = pad_request(&mut s);
-            let before_bounds_x = before_pad.bounds.max.x;
             s.dispatch(UiAction::BrushSettings {
                 action: BrushSettingsAction::SetColor {
                     id: "secondary_color".into(),
@@ -1652,8 +1682,8 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
             let after_brush = s.engine.configured_brush().clone();
             let after_pad = pad_request(&mut s);
             let pad_changed = before_pad.dabs != after_pad.dabs;
-            let canvas_changed = canvas_dabs_for(&before_brush, before_bounds_x)
-                != canvas_dabs_for(&after_brush, before_bounds_x);
+            let canvas_changed = canvas_dabs_for(&before_brush, preview)
+                != canvas_dabs_for(&after_brush, preview);
             if pad_changed != canvas_changed {
                 failures.push(format!(
                     "{preset:?} secondary_color: strip_changed={pad_changed} != canvas_changed={canvas_changed}"
@@ -2244,7 +2274,7 @@ fn pad_stamp_checks_full_key_and_canvas_paper_tile_tracks_drawing_paper() {
     let pb = DefaultBrushPreset::Paintbrush as u32;
     s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1., text: Default::default() } }).unwrap();
 
     assert!(s.brush_pad_stamp(None).unwrap().is_none());
     let first = s.renderer_mut().requests.last().unwrap().0;

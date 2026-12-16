@@ -6051,9 +6051,10 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
 fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark() {
     use layer_ui::{
         BrushLibraryAction, BrushSettingsAction, BubbleAction, BubbleGrab, DockNode, DrawerScale,
-        HeaderSize, LibraryPage, NoticeActionId, TileStyle, ToolGroup, ToolVariant, ToolbarControl,
-        WorkspacePreset, WorkspaceState,
+        HeaderSize, LibraryPage, NoticeActionId, PreferenceAction, PreferenceId, PreferenceValue, TileStyle, ToolGroup,
+        ToolVariant, ToolbarControl, UiLanguage, WorkspacePreset, WorkspaceState,
     };
+    use layer_core::DefaultBrushPreset;
 
     let shots = std::env::var_os("LAYER_TEST_ARTIFACTS")
         .map(|dir| std::path::PathBuf::from(dir).join("brush-rows"));
@@ -6062,19 +6063,28 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
     }
     let timeout = Duration::from_secs(15);
 
-    let ink_columns = |h: &HeadlessApp, area: [f32; 4], skip: [f32; 2]| -> Vec<u32> {
-        let Some(([w, h_px], bgra)) = h.readback_composed_bgra8() else { return Vec::new() };
+    let luma_grid = |h: &HeadlessApp, area: [f32; 4]| -> Option<([u32; 2], Vec<Vec<f32>>)> {
+        let ([w, h_px], bgra) = h.readback_composed_bgra8()?;
         let luma = |x: u32, y: u32| {
             let i = ((y.min(h_px - 1) * w + x.min(w - 1)) * 4) as usize;
-            (u16::from(bgra[i]) + u16::from(bgra[i + 1]) + u16::from(bgra[i + 2])) / 3
+            f32::from((u16::from(bgra[i]) + u16::from(bgra[i + 1]) + u16::from(bgra[i + 2])) / 3)
         };
         let (x0, x1) = (area[0].max(0.0) as u32, (area[0] + area[2]).max(0.0) as u32);
         let (y0, y1) = (area[1].max(0.0) as u32, (area[1] + area[3]).max(0.0) as u32);
-        let mut ground: Vec<u16> = (y0..y1).map(|y| luma(x0, y)).collect();
-        ground.sort_unstable();
-        let Some(&ground) = ground.get(ground.len() / 2) else { return Vec::new() };
-        (x0..x1)
-            .filter(|&x| (y0..y1).any(|y| !(x as f32 >= skip[0] && y as f32 >= skip[1]) && luma(x, y).abs_diff(ground) >= 40))
+        Some(([x0, y0], (x0..x1).map(|x| (y0..y1).map(|y| luma(x, y)).collect()).collect()))
+    };
+    let ink_grid = |h: &HeadlessApp, area: [f32; 4]| -> Option<([u32; 2], Vec<Vec<f32>>)> {
+        let (origin, grid) = luma_grid(h, area)?;
+        let mut ground = grid.first()?.clone();
+        ground.sort_by(f32::total_cmp);
+        let ground = *ground.get(ground.len() / 2)?;
+        Some((origin, grid.into_iter().map(|column| column.into_iter().map(|luma| (luma - ground).abs()).collect()).collect()))
+    };
+    let ink_columns = |h: &HeadlessApp, area: [f32; 4], skip: [f32; 2]| -> Vec<u32> {
+        let Some(([x0, y0], grid)) = ink_grid(h, area) else { return Vec::new() };
+        (x0..).zip(grid)
+            .filter(|(x, column)| (y0..).zip(column).any(|(y, ink)| !(*x as f32 >= skip[0] && y as f32 >= skip[1]) && *ink >= 40.0))
+            .map(|(x, _)| x)
             .collect()
     };
     let names_on_strokes = |h: &HeadlessApp, rows: &[(&str, [f32; 4])]| -> Result<(), String> {
@@ -6133,6 +6143,135 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
         }
     }
     const INKING: [&str; 3] = ["Monoline", "Rough G-Pen", "Blotty Ink"];
+    let settings_view = |h: &HeadlessApp| h.app().shared.model.snapshot.load().as_ref().as_ref().and_then(|s| s.brush_settings.clone());
+    let drawer_theme = |view: &layer_ui::BrushSettingsView| {
+        layer_ui_kit::CapyTheme::light_default().for_drawer(view.tile_scale.map(DrawerScale::from_factor))
+    };
+    let name_and_chevron = |h: &HeadlessApp, label: &str, row: [f32; 4]| -> Option<([f32; 4], Option<[f32; 4]>)> {
+        let inside = |r: [f32; 4]| r[0] >= row[0] - 0.5 && r[1] >= row[1] - 0.5 && r[0] + r[2] <= row[0] + row[2] + 0.5 && r[1] + r[3] <= row[1] + row[3] + 0.5;
+        let name = h.app().query_inventory()?.text_runs.into_iter().find(|run| run.text == label && inside(run.rect))?.rect;
+        let chevron = h.accessibility().latest_tree().and_then(|tree| tree.nodes.iter()
+            .filter(|(_, n)| n.role() == Role::Button)
+            .filter_map(|(_, n)| n.bounds().map(|b| [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32]))
+            .find(|b| inside(*b)));
+        Some((name, chevron))
+    };
+    let chevron_centred = |h: &HeadlessApp, label: &'static str| -> Result<(), String> {
+        let (_, row) = library_rows(h, &[label]).pop().ok_or(format!("{label}: no row"))?;
+        let (name, chevron) = name_and_chevron(h, label, row).ok_or(format!("{label}: no name in {row:?}"))?;
+        let chevron = chevron.ok_or(format!("{label}: no chevron in {row:?}"))?;
+        let off_centre = chevron[1] + chevron[3] * 0.5 - (row[1] + row[3] * 0.5);
+        if off_centre.abs() > 1.0 || chevron[0] + chevron[2] < row[0] + row[2] * 0.9 || name[0] + name[2] > chevron[0] + 0.5 {
+            return Err(format!("{label}: chevron {chevron:?} is not centred at the right edge of {row:?} clear of the name {name:?}"));
+        }
+        Ok(())
+    };
+    let near_text = |text: &[[f32; 4]], x: u32, y: u32, grow: f32| {
+        let [px, py] = [x as f32 + 0.5, y as f32 + 0.5];
+        text.iter().any(|r| px > r[0] - grow && px < r[0] + r[2] + grow && py > r[1] - grow && py < r[1] + r[3] + grow)
+    };
+    let alpha_profile = |h: &HeadlessApp, area: [f32; 4], cut: f32, text: &[[f32; 4]]| -> Option<(f32, Vec<f32>)> {
+        const BINS: usize = 16;
+        let ([x0, y0], grid) = luma_grid(h, [area[0], area[1], area[2] * cut, area[3]])?;
+        let grid: Vec<Vec<f32>> = (x0..).zip(grid)
+            .map(|(x, column)| {
+                let ground = (column.first().copied().unwrap_or_default() + column.last().copied().unwrap_or_default()) * 0.5;
+                (y0..).zip(column).map(|(y, luma)| if near_text(text, x, y, 1.0) { 0.0 } else { (luma - ground).abs() }).collect()
+            })
+            .collect();
+        let contrast = grid.iter().flatten().copied().fold(0.0, f32::max);
+        let inked: Vec<usize> = (0..grid.first()?.len()).filter(|&y| grid.iter().any(|column| column[y] >= 40.0)).collect();
+        if contrast < 40.0 || grid.len() < BINS {
+            return None;
+        }
+        let tall = (inked.last()? - inked.first()? + 1) as f32;
+        let columns: Vec<f32> = grid.iter().map(|column| column.iter().map(|ink| (ink - 6.0).max(0.0)).sum::<f32>() / contrast / tall).collect();
+        let bins: Vec<f32> = (0..BINS).map(|bin| {
+            let span = &columns[bin * columns.len() / BINS..(bin + 1) * columns.len() / BINS];
+            span.iter().sum::<f32>() / span.len() as f32
+        }).collect();
+        let peak = bins.iter().copied().fold(0.0, f32::max);
+        Some((peak, bins.into_iter().map(|bin| bin / peak).collect()))
+    };
+    let row_profile = |h: &HeadlessApp, label: &'static str| -> Result<(f32, f32, Vec<f32>), String> {
+        let (_, row) = library_rows(h, &[label]).pop().ok_or(format!("{label}: no row"))?;
+        let view = settings_view(h).ok_or("Brushes closed")?;
+        let pad_x = drawer_theme(&view).metrics.drawer.padding;
+        let pad_y = (pad_x * 0.5).round().clamp(4.0, 8.0);
+        let preview = [row[0] + pad_x, row[1] + pad_y, row[2] - 2.0 * pad_x, row[3] - 2.0 * pad_y];
+        let (name, chevron) = name_and_chevron(h, label, row).ok_or(format!("{label}: no name in {row:?}"))?;
+        let cut = (chevron.map_or(name[0], |c| c[0]).min(name[0]) - 48.0 - preview[0]) / preview[2];
+        let (peak, bins) = alpha_profile(h, preview, cut, &[]).ok_or(format!("{label}: no stroke in {preview:?}"))?;
+        Ok((cut, peak, bins))
+    };
+    let strip_text = |h: &HeadlessApp, view: &layer_ui::BrushSettingsView, theme: &layer_ui_kit::CapyTheme, pad: [f32; 4]| -> Result<Vec<[f32; 4]>, String> {
+        let caption = theme.metrics.typography.caption;
+        let width = |text: &str| ctk::with_shared_measurer(|m| m.measure(ctk_scene::TextMeasureRequest::new(text, caption.into())).width.ceil());
+        let runs = h.app().query_inventory().ok_or("no inventory")?.text_runs;
+        let inside = |r: [f32; 4]| r[0] >= pad[0] - 0.5 && r[1] >= pad[1] - 0.5 && r[0] + r[2] <= pad[0] + pad[2] + 0.5 && r[1] + r[3] <= pad[1] + pad[3] + 0.5;
+        let ink = |text: &str| runs.iter().find(|run| run.text == text && inside(run.rect))
+            .map(|run| [run.rect[0], run.rect[1], width(text).min(run.rect[2]), run.rect[3]])
+            .ok_or(format!("no {text:?} in the strip {pad:?}"));
+        let bar = view.edit_last_stroke.as_ref().ok_or("no Update last stroke checkbox")?;
+        let [x, y, w, height] = ink(bar.status.as_deref().unwrap_or(&bar.label))?;
+        let check = theme.metrics.histogram_checkbox_size + 6.0;
+        Ok(vec![ink(&view.pad_hint)?, [x - check, y, w + check, height]])
+    };
+    let strip_matches_row = |h: &HeadlessApp, label: &str, row: Option<&(f32, f32, Vec<f32>)>| -> Result<(), String> {
+        use layer_ui_kit::components::header::overlays::FloatingPanel;
+        let view = settings_view(h).filter(|v| v.page == LibraryPage::Brush).ok_or("Brush Settings is not open")?;
+        let theme = drawer_theme(&view);
+        let pad = FloatingPanel::<(), ()>::pad_rect(&theme, layer_ui_kit::bounds_to_rect(view.bounds));
+        let text = strip_text(h, &view, &theme, [pad.x, pad.y, pad.width, pad.height])?;
+        let corner = theme.metrics.form.pad_radius.max(3.0);
+        let area = [pad.x + corner, pad.y + 3.0, pad.width - 2.0 * corner, pad.height - 6.0];
+        let ([x0, y0], grid) = ink_grid(h, area).ok_or("no readback")?;
+        let touching: Vec<[u32; 2]> = (x0..).zip(&grid)
+            .flat_map(|(x, column)| (y0..).zip(column).filter(|&(y, ink)| *ink >= 40.0 && near_text(&text, x, y, 1.0) && !near_text(&text, x, y, 0.0)).map(move |(y, _)| [x, y]).collect::<Vec<_>>())
+            .collect();
+        if !touching.is_empty() {
+            return Err(format!("{label}: the stroke touches the strip text {text:?} at {:?}", &touching[..touching.len().min(6)]));
+        }
+        let spread: Vec<f32> = (x0..).zip(&grid)
+            .map(|(x, column)| (y0..).zip(column).filter(|&(y, _)| !near_text(&text, x, y, 1.0)).map(|(_, ink)| *ink).fold(0.0, f32::max))
+            .collect();
+        let inked: Vec<usize> = (0..spread.len()).filter(|&x| spread[x] >= 40.0).collect();
+        let (Some(&first), Some(&last)) = (inked.first(), inked.last()) else { return Err(format!("{label}: no stroke in the strip {area:?}")) };
+        if first as f32 > area[2] * 0.2 || (last as f32) < area[2] * 0.8 {
+            return Err(format!("{label}: the stroke covers x {}..{}, not the strip {area:?}", x0 + first as u32, x0 + last as u32));
+        }
+        let breaks: Vec<u32> = (first..=last).filter(|&x| spread[x] < 12.0).map(|x| x0 + x as u32).collect();
+        if !breaks.is_empty() {
+            return Err(format!("{label}: the stroke breaks at x {breaks:?}"));
+        }
+        let Some((cut, row_peak, row_bins)) = row else { return Ok(()) };
+        let (peak, bins) = alpha_profile(h, area, *cut, &text).ok_or(format!("{label}: no stroke in the strip {area:?}"))?;
+        let apart = bins.iter().zip(row_bins).map(|(a, b)| (a - b).abs()).sum::<f32>() / bins.len() as f32;
+        if apart > 0.12 || !(0.67..1.5).contains(&(peak / row_peak)) {
+            return Err(format!("{label}: strip profile {bins:.2?} (peak {peak:.3}) differs from the row's {row_bins:.2?} (peak {row_peak:.3}) by {apart:.3}"));
+        }
+        Ok(())
+    };
+    let check_strip = |h: &HeadlessApp, what: &str, label: &str, row: Option<&(f32, f32, Vec<f32>)>| {
+        let mut outcome = Err(String::from("not checked"));
+        let passed = h.wait_until(timeout, || {
+            h.advance_ms(20);
+            h.sync_shell();
+            outcome = strip_matches_row(h, label, row);
+            outcome.is_ok()
+        });
+        assert!(passed, "{what}: {outcome:?}");
+    };
+    let check_chevron = |h: &HeadlessApp, what: &str| {
+        let mut outcome = Err(String::from("not checked"));
+        let passed = h.wait_until(timeout, || {
+            h.advance_ms(20);
+            h.sync_shell();
+            outcome = chevron_centred(h, "G-Pen");
+            outcome.is_ok()
+        });
+        assert!(passed, "{what}: {outcome:?}");
+    };
 
     let settle_swatches = |h: &HeadlessApp, app_ms: u64| {
         for _ in 0..app_ms / 20 {
@@ -6165,6 +6304,27 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
             headless.advance_frame();
             snap().settings.theme == theme
         }));
+        let strip_case = |preset: DefaultBrushPreset, label: &'static str, place: &str, matches_row: bool| {
+            let id = preset as u32;
+            app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ShowInLibrary { id } }).unwrap();
+            let mut row = Err(String::from("not checked"));
+            assert!(headless.wait_until(timeout, || {
+                headless.advance_ms(20);
+                headless.sync_shell();
+                row = row_profile(&headless, label);
+                row.is_ok()
+            }), "{tag}: {label} row in the {place}: {row:?}");
+            let row = row.unwrap();
+            app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id } }).unwrap();
+            check_strip(&headless, &format!("{tag}: Brush Settings strip for {label} in the {place}"), label, matches_row.then_some(&row));
+            settle_swatches(&headless, 250);
+            if let Some(dir) = &shots {
+                write_window_png(&headless, &dir.join(format!("settings-{place}-{}-{tag}.png", label.to_lowercase().replace(' ', "-"))));
+            }
+            app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }).unwrap();
+            headless.wait_settled(timeout).unwrap();
+            row
+        };
 
         let brushset_path = dir.join("studio-procreate.brushset");
         write_test_procreate_brushset(&brushset_path);
@@ -6193,6 +6353,15 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
         settle_swatches(&headless, 150);
         if let Some(dir) = &shots {
             write_window_png(&headless, &dir.join(format!("procreate-set-{tag}.png")));
+        }
+        let bristle = row_profile(&headless, "Bristle Dry").unwrap_or_else(|error| panic!("{tag}: {error}"));
+        let bristle_id = snap().brush_settings.as_deref().and_then(|v| v.library.as_ref())
+            .and_then(|l| l.brushes.iter().find(|b| b.label.as_ref() == "Bristle Dry").map(|b| b.id)).unwrap();
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: bristle_id } }).unwrap();
+        check_strip(&headless, &format!("{tag}: Brush Settings strip for an imported Procreate brush"), "Bristle Dry", Some(&bristle));
+        settle_swatches(&headless, 150);
+        if let Some(dir) = &shots {
+            write_window_png(&headless, &dir.join(format!("settings-procreate-{tag}.png")));
         }
         app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
         app.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 }).unwrap();
@@ -6223,10 +6392,13 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
                     && snap().brush_settings.as_deref().is_some_and(|v| v.page == LibraryPage::Library && v.library.is_some())
             }), "{tag}/Small: anchored brush drawer width did not reach {expected_width}");
             check_rows(&headless, &format!("{tag}: library in the small drawer"), &|h| library_rows(h, &INKING), 3);
+            check_chevron(&headless, &format!("{tag}: G-Pen row in the small drawer"));
             settle_swatches(&headless, 250);
             if let Some(dir) = &shots {
                 write_window_png(&headless, &dir.join(format!("library-small-{tag}.png")));
             }
+            strip_case(DefaultBrushPreset::WatercolorWash, "Round Wash", "small-drawer", false);
+            strip_case(DefaultBrushPreset::GPen, "G-Pen", "small-drawer", true);
             headless.pointer_click(brush_pt);
             headless.wait_settled(timeout).unwrap();
         }
@@ -6270,10 +6442,13 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
                     && snap().brush_settings.as_deref().is_some_and(|v| v.page == LibraryPage::Library && v.library.is_some())
             }), "{tag}/Large: anchored brush drawer width did not reach {expected_width}");
             check_rows(&headless, &format!("{tag}: library in the large drawer"), &|h| library_rows(h, &INKING), 3);
+            check_chevron(&headless, &format!("{tag}: G-Pen row in the large drawer"));
             settle_swatches(&headless, 250);
             if let Some(dir) = &shots {
                 write_window_png(&headless, &dir.join(format!("library-large-{tag}.png")));
             }
+            strip_case(DefaultBrushPreset::WatercolorWash, "Round Wash", "large-drawer", false);
+            strip_case(DefaultBrushPreset::GPen, "G-Pen", "large-drawer", true);
             headless.pointer_click(click_pt);
             headless.wait_settled(timeout).unwrap();
         }
@@ -6362,9 +6537,30 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
             })
         }), "{tag}: narrow single-pane 320 px brush library did not open: {:?}", snap().brush_settings.as_deref().map(|v| (v.page, v.narrow, v.bounds)));
         check_rows(&headless, &format!("{tag}: library in a 320 px window"), &|h| library_rows(h, &INKING[..2]), 2);
+        check_chevron(&headless, &format!("{tag}: G-Pen row in a 320 px window"));
         settle_swatches(&headless, 200);
         if let Some(dir) = &shots {
             write_window_png(&headless, &dir.join(format!("library-narrow-{tag}.png")));
+        }
+        headless.resize([400, 760], 1.0, true);
+        headless.wait_settled(timeout).unwrap();
+        let g_pen = strip_case(DefaultBrushPreset::GPen, "G-Pen", "400px-english", true);
+        for language in [UiLanguage::German, UiLanguage::French, UiLanguage::Russian] {
+            let choice = UiLanguage::ALL.iter().position(|shipped| *shipped == language).unwrap() as u32 + 1;
+            app.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::Language, value: PreferenceValue::Choice(choice) } }).unwrap();
+            assert!(headless.wait_until(timeout, || {
+                headless.advance_frame();
+                headless.sync_shell();
+                snap().settings.localization.language() == language
+            }), "{tag}: the UI did not switch to {language:?}");
+            app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: DefaultBrushPreset::GPen as u32 } }).unwrap();
+            check_strip(&headless, &format!("{tag}: Brush Settings strip for G-Pen in {language:?} in a 400 px window"), "G-Pen", Some(&g_pen));
+            settle_swatches(&headless, 250);
+            if let Some(dir) = &shots {
+                write_window_png(&headless, &dir.join(format!("settings-400px-{language:?}-g-pen-{tag}.png").to_lowercase()));
+            }
+            app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }).unwrap();
+            headless.wait_settled(timeout).unwrap();
         }
         headless.close();
         let _ = std::fs::remove_dir_all(dir);
