@@ -2915,6 +2915,7 @@ fn procreate_imports_edges_pressure_smoothing_and_preview_fields() {
     assert_eq!(preview.tilt_angle, Some(-0.675));
     assert!(!preview.wet_mix);
     let share = (0.3_f32 * 0.8 + 0.02 * 9.5 + 0.3).clamp(0.0, 1.0);
-    let expected_size = 0.1 * unit + (2.0 - 0.1) * unit * share;
+    let canvas = layer_ui::PREVIEW_CANVAS[1] as f32 / layer_ui::PROCREATE_PREVIEW_CANVAS[1];
+    let expected_size = (0.1 * unit + (2.0 - 0.1) * unit * share) * canvas;
     assert!((preview.size - expected_size).abs() < 0.1, "preview size {} vs {}", preview.size, expected_size);
 }
