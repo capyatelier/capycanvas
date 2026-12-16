@@ -2257,7 +2257,7 @@ impl WgpuRasterizer {
         for (blob, coordinate) in self.papers.wanted_images(held.as_ref())? {
             if !self.request_paper_decode(blob, coordinate)? { break; }
         }
-        self.papers.advance(&self.device, &self.queue, wait, held.as_ref())
+        self.papers.advance(&self.device, &self.queue, wait, held.as_ref(), self.preparation_wake.as_ref())
     }
 
     fn paper_shade_work_pending(&self) -> bool {

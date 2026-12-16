@@ -1,6 +1,7 @@
 use super::*;
 use layer_core::{TextureSource, paper::{PaperBinding, PaperSurface}};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use crate::residency::Wake;
 
 const PROBE_SIZE: u32 = 256;
 const PAGE_SIZE: u32 = 256;
@@ -608,7 +609,7 @@ impl Papers {
         self.bakes.iter().find_map(|b| match &b.stage { Stage::Ready { relief, .. } if b.id == *id => Some(*relief), _ => None })
     }
 
-    pub fn advance(&mut self, device: &PipelineDevice, queue: &wgpu::Queue, wait: bool, held: Option<&TextureSource>) -> Result<(), GpuRasterError> {
+    pub fn advance(&mut self, device: &PipelineDevice, queue: &wgpu::Queue, wait: bool, held: Option<&TextureSource>, wake: Option<&Wake>) -> Result<(), GpuRasterError> {
         #[cfg(not(target_arch="wasm32"))]
         if wait {
             pollster::block_on(device.compilation()?.prepare_all(self.programs.iter().flat_map(|program|[&program.probe,&program.bake])
@@ -624,12 +625,13 @@ impl Papers {
                 .min_by_key(|(_, b)| (b.priority, matches!(b.stage, Stage::Waiting), std::cmp::Reverse(b.used))).map(|(i, _)| i) else {
                 return Ok(());
             };
-            let progressed = self.step(index, device, queue, wait)?;
+            let progressed = self.step(index, device, queue, wait, wake)?;
             if !wait {
                 if progressed {
                     let submitted = Arc::new(AtomicBool::new(false));
                     let signal = crate::CompletionFlag(submitted.clone());
-                    device.on_queue_done(queue,move || drop(signal));
+                    let wake = wake.cloned();
+                    device.on_queue_done(queue,move || {drop(signal);if let Some(wake)=wake {wake();}});
                     self.submitted = submitted;
                     device.request_poll();
                 }
@@ -641,7 +643,7 @@ impl Papers {
         }
     }
 
-    fn step(&mut self, index: usize, device: &PipelineDevice, queue: &wgpu::Queue, wait: bool) -> Result<bool, GpuRasterError> {
+    fn step(&mut self, index: usize, device: &PipelineDevice, queue: &wgpu::Queue, wait: bool, wake: Option<&Wake>) -> Result<bool, GpuRasterError> {
         if !wait && !self.ready_to_step(&self.bakes[index]) { return Ok(false); }
         if let Stage::Ready { view, relief } = &self.bakes[index].stage {
             let bake = &self.bakes[index];
@@ -694,8 +696,10 @@ impl Papers {
                 let state = Arc::new(AtomicU8::new(MAPPING));
                 let signal = state.clone();
                 let abandoned=MappingCompletion(signal.clone());
+                let mapped=wake.cloned();
                 readback.slice(..).map_async(wgpu::MapMode::Read, {let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
                     signal.store(if result.is_ok() { MAPPED } else { FAILED }, Ordering::Release);drop(abandoned);
+                    if let Some(wake)=mapped {wake();}
                 }; #[cfg(not(target_arch="wasm32"))] let callback=device.callback(callback);callback});
                 device.request_poll();
                 Stage::Probing { readback, state, image }

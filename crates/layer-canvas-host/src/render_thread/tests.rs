@@ -2141,7 +2141,7 @@ impl QuietWorker {
         impl WakeHost for SignalWake {
             fn wake_canvas(&self) { let _ = self.0.send(()); }
             fn chrome_ready(&self, _: u64) { let _ = self.0.send(()); }
-            fn brush_stamp(&self, _: u64) {}
+            fn brush_stamp(&self, _: u64) { let _ = self.0.send(()); }
             fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
             fn canvas_frame_queued(&self) { self.1.lock().unwrap().push(1); }
             fn canvas_frames_submitted(&self, frames: usize) { self.1.lock().unwrap().push(-(frames as isize)); }
@@ -4151,4 +4151,37 @@ fn composed_same_size_document_switch_refreshes_glass_without_stale_previous_doc
         "returning to doc A must refresh blurred glass to red doc A instead of showing stale green doc B: {doc_a2_sample:?}"
     );
     harness.stop();
+}
+
+#[test]
+fn a_brush_preview_whose_paper_bakes_after_startup_arrives_without_canvas_frames() {
+    let mut harness = QuietWorker::start([256, 256], false);
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+    brush.diameter = 24.;
+    brush.grain = Some(layer_core::BrushGrain {
+        texture: Some(AssetId(layer_core::paper::paper_asset_id("sand").into())),
+        ..layer_core::BrushGrain::paper(1.)
+    });
+    let points: Vec<_> = (0..=16).map(|i| layer_core::StrokePoint {
+        position: layer_core::Point { x: 16. + i as f32 * 14., y: 64. }, pressure: 1., tilt: [0.; 2], twist: 0., elapsed_micros: i * 4000,
+    }).collect();
+    let stroke = layer_core::Stroke::new(layer_core::StrokeId(1), harness.target, layer_core::StrokeTool::Brush, brush.clone(), Arc::from(points)).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, harness.document.composition().color.space, &mut dabs);
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    assert!(style.is_stamp());
+    let request = layer_render::BrushStampRequest {
+        style, dabs, bounds: layer_core::Rect::from_extent([256, 128]), shape_strength: None, size: [256, 128], colored_ground: false,
+    };
+    assert!(harness.worker.request_brush_stamp(3, &request).unwrap());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let image = loop {
+        if let Some(image) = harness.worker.take_brush_stamp() { break image; }
+        if harness.woke_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_err() {
+            harness.stop();
+            panic!("the brush preview never arrived while its paper waited to bake");
+        }
+    };
+    harness.stop();
+    assert_eq!(image.unwrap().request_id, 3);
 }
