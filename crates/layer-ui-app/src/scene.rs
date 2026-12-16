@@ -883,7 +883,7 @@ pub(crate) fn build_scene_inner(
     ctk::DirectDrag::reconcile_slot(&mut state.gallery_sidebar_resize, now_ns, snapshot.as_deref().map_or(0, |s| s.acked_action_seq));
     let gallery_sidebar_width = state.gallery_sidebar_resize.as_ref().map_or(saved_sidebar_width, crate::gallery::SidebarResize::width);
     state.gallery_sidebar_width = gallery_sidebar_width;
-    let zen_effect = assembly.effects.push(Some(EffectId::ROOT), zen_opacity);
+    let zen_effect = assembly.effects.push(Some(canvas_chrome_effect), zen_opacity);
     let launch = state.launch.frame(&CAPY_METRICS.motion, now_ns, reduced);
     let launch_effect = assembly.effects.push(Some(EffectId::ROOT), launch.map_or(0.0, |frame| frame.opacity));
     let launch = launch.map(|frame| (launch_effect, frame));

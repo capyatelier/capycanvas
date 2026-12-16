@@ -7781,8 +7781,9 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
         if max_close_tail_hdr > 25.0 || max_close_tail_above > 25.0 || max_close_tail_below > 25.0 {
             failures.push(format!("{theme:?}: exterior gap flickered after card retreat on close: hdr={max_close_tail_hdr:.1} above={max_close_tail_above:.1} below={max_close_tail_below:.1}"));
         }
-        if max_close_sw > 28.0 || !max_close_sw.is_finite() {
-            failures.push(format!("{theme:?}: workspace switcher jumped on close: max_close_sw={max_close_sw:.1}"));
+        let close_sw_span = max_delta(close_frames[0].4, close_frames[close_frames.len() - 1].4);
+        if max_close_sw > 0.4 * close_sw_span || !max_close_sw.is_finite() {
+            failures.push(format!("{theme:?}: workspace switcher jumped on close: max_close_sw={max_close_sw:.1} span={close_sw_span:.1}"));
         }
 
         assert!(headless.wait_until(timeout, || {

@@ -886,7 +886,7 @@ impl MountedDockSurface {
         let (f, s) = (ctx.frame(), ctx.state());
         let (Some(snapshot), Some(layout)) = (f.snapshot, f.effective_layout) else { return };
         let interactive = !f.zen_hidden || g.zen_kept;
-        let effect = if g.zen_kept { EffectId::ROOT } else { f.zen_effect };
+        let effect = if g.zen_kept { f.canvas_chrome_effect } else { f.zen_effect };
         let expansion_moving = s.expansion.moving() && f.expansion.is_some_and(|(e, _)| e.group == g.id);
         let external_motion = expansion_moving || (f.zen_fading && !g.zen_kept) || f.splice_moved.contains(&ComponentKey::Group(g.id));
         let content_moving = (f.zen_hidden && !g.zen_kept)

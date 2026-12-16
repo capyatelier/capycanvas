@@ -1944,6 +1944,54 @@ mod tests {
     }
 
     #[test]
+    fn every_drawing_control_fades_with_the_flight_including_toolbars_kept_in_zen() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        for zen in [false, true] {
+            let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+            if zen {
+                let layout = &session.state().workspace.layout;
+                let bar = layout.panels.iter().map(|panel| panel.id)
+                    .find(|&id| id.kind() == layer_ui::PanelKind::Tiles && layout.panel_group(id).is_some()).unwrap();
+                let keep = session.context_menu(layer_ui::ContextTarget::Ribbon { panel: bar }).unwrap().sections.into_iter().flatten()
+                    .find(|item| item.label == "Show in Zen mode").unwrap().action.unwrap();
+                session.dispatch(keep).unwrap();
+                session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::ZenMode }).unwrap();
+            }
+            let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+            let mut view = GalleryView {
+                screen: ScreenMode::Canvas,
+                items: vec![sample_drawing("Alpha", true, false)],
+                active_drawing: Some(sample_ref("Alpha")),
+                active_canvas_size: Some([1920, 1080]),
+                can_return_to_canvas: true,
+                ..GalleryView::default()
+            };
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+            for (screen, start) in [(ScreenMode::Gallery, 2_000_000_000u64), (ScreenMode::Canvas, 4_000_000_000)] {
+                view.screen = screen;
+                host.update_snapshot(gallery_snapshot(&base, view.clone()), start);
+                for ms in [60u64, 93, 135, 180] {
+                    let t = start + ms * 1_000_000;
+                    let scene = host.build_scene(viewport, 1.0, Some(true), t).scene;
+                    let shown = switch_sample(&host, t);
+                    let commands = &scene.display_list.commands;
+                    let picture = commands.iter()
+                        .rposition(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, .. } if Some(*rect) == shown.hero_rect))
+                        .expect("the flying picture's paper");
+                    let controls: Vec<f32> = commands[picture + 1..].iter().map(|cmd| scene.effects.effective_opacity(cmd.effect())).collect();
+                    let brightest = controls.iter().copied().fold(0.0, f32::max);
+                    assert!((brightest - shown.primary_chrome_opacity).abs() < 1e-4,
+                        "zen={zen} {screen:?} +{ms}ms: {} controls reach {brightest} while the flight fades them to {}", controls.len(), shown.primary_chrome_opacity);
+                }
+                let _ = host.build_scene(viewport, 1.0, Some(true), start + 1_500_000_000);
+            }
+        }
+    }
+
+    #[test]
     fn close_waits_for_the_drawings_picture_and_never_flies_its_stale_thumbnail() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
