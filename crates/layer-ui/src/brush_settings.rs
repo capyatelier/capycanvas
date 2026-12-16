@@ -472,6 +472,19 @@ impl BrushType {
         }
     }
 
+    pub(crate) fn about(self) -> MessageId {
+        match self {
+            Self::Stamp => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_STAMP,
+            Self::DryMedia => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_DRY_MEDIA,
+            Self::Ink => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_INK,
+            Self::Bristle => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_BRISTLE,
+            Self::WetPaint => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_WET_PAINT,
+            Self::Watercolor => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_WATERCOLOR,
+            Self::Blender => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_BLENDER,
+            Self::Liquify => MessageId::BRUSH_SETTINGS_TYPE_ABOUT_LIQUIFY,
+        }
+    }
+
     pub(crate) fn template_preset(self) -> layer_core::DefaultBrushPreset {
         use layer_core::DefaultBrushPreset::*;
         match self {
@@ -661,6 +674,7 @@ pub struct BrushTypeView {
 pub struct BrushTypeOption {
     pub kind: BrushType,
     pub label: Arc<str>,
+    pub description: Arc<str>,
     pub selected: bool,
     pub action: crate::UiAction,
 }
@@ -2207,6 +2221,7 @@ pub(crate) fn view(
             .map(|kind| BrushTypeOption {
                 kind,
                 label: localizer.text(kind.label()),
+                description: localizer.text(kind.about()),
                 selected: kind == current,
                 action: crate::UiAction::BrushSettings {
                     action: BrushSettingsAction::SetType { brush_type: kind },
@@ -2219,7 +2234,7 @@ pub(crate) fn view(
             .collect();
         BrushTypeView {
             label: localizer.text(MessageId::BRUSH_SETTINGS_TYPE),
-            description: about("brush_type"),
+            description: localizer.text(current.about()),
             current,
             default,
             changed: type_changed,

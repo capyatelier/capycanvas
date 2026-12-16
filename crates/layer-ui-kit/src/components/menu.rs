@@ -13,9 +13,10 @@ pub fn menu_sections<A>(
         let submenu = menu_sections(&item.sections, platform, loc, bind);
         let shortcut = item.bindings.first().map(|binding| binding.localized_label(platform, loc))
             .or_else(|| (!item.hint.is_empty()).then(|| item.hint.clone()));
+        let tooltip = item.tooltip.as_deref().filter(|s| !s.is_empty()).map(|text| ctk::TooltipContent::titled(item.label.as_str(), text));
         PopupItemSpec {
             label: item.label.clone(), icon: item.icon.as_deref().filter(|s| !s.is_empty()).map(IconId::intern),
-            shortcut, enabled: item.enabled, selected: item.selected.map(if item.exclusive { ChoiceIndicator::Radio } else { ChoiceIndicator::Check }),
+            shortcut, tooltip, enabled: item.enabled, selected: item.selected.map(if item.exclusive { ChoiceIndicator::Radio } else { ChoiceIndicator::Check }),
             heading: false, keep_open: item.keep_open(),
             has_submenu: !submenu.is_empty(), submenu, action: bind(item),
         }
@@ -131,7 +132,7 @@ mod tests {
             let mut checked = PopupItemSpec::command("Checked", Some(0usize));
             checked.selected = Some(ChoiceIndicator::Check(true));
             let disabled = PopupItemSpec {
-                label: "Disabled".into(), icon: None, shortcut: None, enabled: false, selected: None,
+                label: "Disabled".into(), icon: None, shortcut: None, tooltip: None, enabled: false, selected: None,
                 heading: false, keep_open: false, has_submenu: false, submenu: Vec::new(), action: None,
             };
             let second = PopupItemSpec::command("Second", Some(1usize));
@@ -234,5 +235,18 @@ mod tests {
                 theme.scrollbar_style(CapyClass, SurfaceTone::Opaque, Interaction::NONE).thumb_fill,
             );
         }
+    }
+
+    #[test]
+    fn menu_sections_maps_item_tooltips_to_titled_popup_tooltips() {
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let item = ContextMenuItem::command("Dry media", layer_ui::UiAction::Invoke { command: CommandId::EditBrush })
+            .radio(false)
+            .with_tooltip("Graphite simulation.");
+        let sections = menu_sections(&[vec![item]], Platform::Gtk, &loc, |_| Some(1usize));
+        assert_eq!(
+            sections[0][0].tooltip,
+            Some(ctk::TooltipContent::titled("Dry media", "Graphite simulation.")),
+        );
     }
 }

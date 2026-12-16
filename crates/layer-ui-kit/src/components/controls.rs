@@ -31,6 +31,36 @@ pub fn paint_separator<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, re
     Separator { class, rect }.paint(ctx, theme);
 }
 
+pub const SCROLL_TOP_FADE_ZONE: f32 = 20.0;
+const SCROLL_TOP_FADE_RAMP: f32 = 12.0;
+const SCROLL_TOP_FADE_MAX_ROW: f32 = 84.0;
+
+pub fn scroll_top_fade_opacity(row: Rect, viewport: Rect, offset_y: f32) -> f32 {
+    if offset_y <= 0.0 || row.height <= 0.0 {
+        return 1.0;
+    }
+    let scroll_factor = (offset_y / SCROLL_TOP_FADE_RAMP).clamp(0.0, 1.0);
+    let vis_bottom = row.max_y() - offset_y;
+    let span = row.height.min(SCROLL_TOP_FADE_MAX_ROW) + SCROLL_TOP_FADE_ZONE;
+    let t = ((vis_bottom - viewport.y) / span).clamp(0.0, 1.0);
+    1.0 - scroll_factor * (1.0 - t)
+}
+
+pub fn with_scroll_top_fade<T, O, R>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    row: Rect,
+    viewport: Rect,
+    offset_y: f32,
+    f: impl FnOnce(&mut PaintCtx<'_, T, O>) -> R,
+) -> R {
+    let opacity = scroll_top_fade_opacity(row, viewport, offset_y);
+    if opacity >= 0.999 {
+        f(ctx)
+    } else {
+        ctx.with_opacity(opacity, f)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn paint_panel_menu<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, class: CapyMenuButton, rect: Rect,
@@ -2090,16 +2120,6 @@ mod tests {
                 assert!(!idle_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Watercolor")));
             }
         }
-
-        for mut theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
-            let (glass_sidebar, _) = capture([200.0, 200.0], |ctx| theme.drawer_sidebar(ctx, "rail"));
-            assert!(glass_sidebar.0[3] < 1.0);
-            theme.palette.surface.0[3] = 1.0;
-            let ((opaque_drawer, opaque_floating), _) = capture([200.0, 200.0], |ctx| {
-                (theme.drawer_sidebar(ctx, "rail"), theme.backdrop_sidebar(ctx, "rail"))
-            });
-            assert_eq!(opaque_drawer, opaque_floating);
-        }
     }
 
     #[test]
@@ -2299,5 +2319,19 @@ mod tests {
         });
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, tint, .. } if icon.as_str() == "pencil" && (tint[3] - UNAVAILABLE_TOOL_ALPHA).abs() < 1e-3)), "group chip icon dims: {cmds:?}");
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Pencil" && (run.color[3] - UNAVAILABLE_TOOL_ALPHA).abs() < 1e-3)), "group chip label dims");
+    }
+
+    #[test]
+    fn scroll_top_fade_only_fades_scrolled_rows_near_the_top_edge() {
+        let vp = Rect::new(0.0, 100.0, 300.0, 400.0);
+        let top_row = Rect::new(8.0, 108.0, 284.0, 36.0);
+        let mid_row = Rect::new(8.0, 240.0, 284.0, 36.0);
+        assert_eq!(scroll_top_fade_opacity(top_row, vp, 0.0), 1.0);
+        assert_eq!(scroll_top_fade_opacity(mid_row, vp, 0.0), 1.0);
+        assert!(scroll_top_fade_opacity(top_row, vp, 1.0) > 0.9);
+        let half_out = scroll_top_fade_opacity(top_row, vp, 26.0);
+        let almost_gone = scroll_top_fade_opacity(top_row, vp, 40.0);
+        assert!(half_out < 0.5 && half_out > almost_gone && almost_gone > 0.0);
+        assert_eq!(scroll_top_fade_opacity(mid_row, vp, 26.0), 1.0);
     }
 }

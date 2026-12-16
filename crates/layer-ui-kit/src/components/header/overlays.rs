@@ -6,7 +6,10 @@ use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_node, toggled};
 use ctk::{AlertContent, AlertSpacing, DialogAlign, DialogCatalog, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton, DialogMotion, DialogPage, DialogResponse, ScrollAreaKey, ScrollView,
     DialogScrollArea, DialogSlot, DialogStyle, DialogSurface, Interaction, LocalHit, MountId, PaintCtx, SearchDialog, SearchDialogIds, SearchResult, StableTransformPool, hash_key};
-use crate::components::form::{Form, FormBinding, FormPart, FormStyle, FormTarget, StripScroll};
+use crate::components::form::{
+    BrushTypeFooter, Form, FormBinding, FormPart, FormStyle, FormTarget, StripScroll,
+    brush_type_footer_height, paint_brush_type_footer,
+};
 use ctk::{BoxShadow, TypeStyle};
 use ctk_scene::TextAlign;
 use crate::components::progress::Progress;
@@ -15,7 +18,7 @@ use layer_ui::RestoreChoice;
 use ctk_scene::{Radii, Rect, TransformId};
 use layer_ui::{ALERT_RESPONSE_GAP, AlertMetrics, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView,
     CloseDecision, CommandSearchView, DialogEscape, DialogPresentation, Localizer, MessageId, NoticeActionId, NoticePlacement};
-use crate::{CapyButton, CapyClass, CapyDialog, CapyMenuButton, CapyTextInput, CapyTheme, bounds_to_rect, rect_to_bounds};
+use crate::{CapyButton, CapyClass, CapyDialog, CapyTextInput, CapyTheme, bounds_to_rect, rect_to_bounds};
 use crate::metrics::brush_settings_header as bsh;
 
 const NOTICE_ACTION_NODE_BASE: u64 = a11y::CANVAS_BAR_ITEM_BASE + 200;
@@ -519,16 +522,17 @@ pub struct FloatingPanel<'a, I, K> {
     pub start: Option<PageButton<'a, I>>,
     pub eyebrow: &'a str,
     pub title: &'a str,
+    pub dialog_label: &'a str,
     pub title_tooltip: &'a str,
     pub title_part: Option<FormPart<I>>,
     pub name: Option<(FormPart<I>, &'a ctk::TextField)>,
     pub name_error: Option<&'a str>,
     pub rename: Option<FormPart<I>>,
     pub search: Option<(FormPart<I>, &'a ctk::TextField, &'a str)>,
+    pub search_clear: Option<PageButton<'a, I>>,
     pub grip: FormPart<I>,
     pub tools: Vec<PageButton<'a, I>>,
     pub tool_rule_before: Option<usize>,
-    pub kind: Option<FloatingKind<'a, I>>,
     pub side: Option<PanelRail<'a, I>>,
     pub form: Form<'a, I>,
     pub form_style: FormStyle,
@@ -563,14 +567,6 @@ impl<O: Copy, A, I: Hash> FloatingBodyMount<'_, O, A, I> {
         let node = overlay.node().expect("form parts have nodes");
         (self.controls.tipped_hit(overlay, tip), node)
     }
-}
-
-pub struct FloatingKind<'a, I> {
-    pub label: &'a str,
-    pub value: &'a str,
-    pub description: &'a str,
-    pub menu: FormPart<I>,
-    pub reset: Option<(FormPart<I>, &'a str)>,
 }
 
 pub struct PanelFooter<'a, I> {
@@ -612,7 +608,7 @@ impl<I, K> FloatingPanel<'_, I, K> {
 
     pub fn pad_fits_in(theme: &CapyTheme, bounds: Rect) -> bool {
         let body_height = (bounds.height - Self::brush_header_height(theme)).max(0.0);
-        body_height >= Self::pad_strip_height(theme) + 11.0 + Self::TOGGLE_FOLD_BODY_MIN
+        body_height >= Self::pad_strip_height(theme) + 10.0 + Self::TOGGLE_FOLD_BODY_MIN
     }
 
     pub fn pad_rect(theme: &CapyTheme, bounds: Rect) -> Rect {
@@ -657,8 +653,8 @@ impl<I, K> FloatingPanel<'_, I, K> {
         let full_bleed = self.is_full_bleed();
         let pad_extra = if full_bleed {
             self.pad.as_ref().map_or_else(
-                || 1.0 + self.toggle_bar.as_ref().map_or(0.0, |_| floating_toggle_bar_height(theme) + 1.0),
-                |_| Self::pad_strip_height(theme) + 11.0,
+                || self.toggle_bar.as_ref().map_or(0.0, |_| floating_toggle_bar_height(theme) + 1.0),
+                |_| Self::pad_strip_height(theme) + 10.0,
             )
         } else {
             0.0
@@ -673,11 +669,13 @@ impl<I, K> FloatingPanel<'_, I, K> {
 pub struct PanelRail<'a, I> {
     pub width: f32,
     pub form: Form<'a, I>,
+    pub footer: Option<BrushTypeFooter<'a, I>>,
 }
 
 struct PaneForms<'p, 'a, I, K> {
     side: Option<&'p Form<'a, I>>,
     rail: Option<f32>,
+    rail_footer: Option<&'p BrushTypeFooter<'a, I>>,
     form: &'p Form<'a, I>,
     scroll: &'p ScrollView,
     pool: &'p StableTransformPool<K>,
@@ -693,13 +691,12 @@ struct PaneForms<'p, 'a, I, K> {
     rail_scroll: Option<(&'p ScrollView, &'p K)>,
     strip: Option<(&'p ScrollView, &'p K)>,
     toggle_bar: Option<&'p FloatingToggleBar<'a, I>>,
-    embedded: bool,
 }
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
-        Self { side: page.side.as_ref().map(|side| &side.form), rail: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None, toggle_bar: None, embedded: false }
+        Self { side: page.side.as_ref().map(|side| &side.form), rail: None, rail_footer: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
+            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None, toggle_bar: None }
     }
 }
 
@@ -1050,23 +1047,35 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         transform: &row_tx,
     });
     if let (Some(side), Some(pane)) = (page.side, pane) {
-        if brush_panel {
-            let sidebar = if page.embedded { theme.drawer_sidebar(ctx, "rail") } else { theme.backdrop_sidebar(ctx, "rail") };
-            ctx.declare(pane).shape(style.shape).radii(Radii::new(0.0, 0.0, 0.0, style.radius)).fill(sidebar).finish();
-            ctx.declare(Rect::new(pane.max_x() - 1.0, pane.y, 1.0, pane.height)).fill(theme.palette.sidebar_border).finish();
-        }
         let [pad_x, pad_y] = if brush_panel { theme.metrics.form.panel_rail_pad } else { [0.0; 2] };
         let side_w = (pane.width - 2.0 * pad_x).max(0.0);
+        let footer_h = page.rail_footer.map_or(0.0, |_| brush_type_footer_height(theme));
+        let rail_vp = if footer_h > 0.0 {
+            Rect::new(pane.x, pane.y, pane.width, (pane.height - footer_h - pad_y).max(0.0))
+        } else {
+            pane
+        };
         let side_h = side.height(ctx, theme, side_w, page.style) + 2.0 * pad_y;
         if let Some((rail_view, rail_key, rail_hit)) = rail_target {
-            let rail_area = DialogScrollArea { pool: page.pool, key: rail_key.clone(), class: CapyClass, viewport: pane, content_height: side_h, scrollbars: page.scrollbars };
+            let rail_area = DialogScrollArea { pool: page.pool, key: rail_key.clone(), class: CapyClass, viewport: rail_vp, content_height: side_h, scrollbars: page.scrollbars };
             rail_view.paint(ctx, theme, rail_area, rail_hit, |ctx, rect| {
                 let inner = Rect::new(rect.x + pad_x, rect.y + pad_y, side_w, (rect.height - 2.0 * pad_y).max(0.0));
-                side.paint(ctx, theme, inner, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc, missing_images: Some(missing_images) });
+                side.paint(ctx, theme, inner, page.style, &mut FormBinding { owner, parent: page.parent, clip: rail_vp, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc, missing_images: Some(missing_images), top_fade: brush_panel });
             });
         } else {
-            let side_area = Rect::new(pane.x + pad_x, pane.y + pad_y, side_w, (pane.height - 2.0 * pad_y).max(0.0));
-            side.paint(ctx, theme, side_area, page.style, &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc, missing_images: Some(missing_images) });
+            let side_area = Rect::new(rail_vp.x + pad_x, rail_vp.y + pad_y, side_w, (rail_vp.height - 2.0 * pad_y).max(0.0));
+            side.paint(ctx, theme, side_area, page.style, &mut FormBinding { owner, parent: page.parent, clip: rail_vp, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: None, loc, missing_images: Some(missing_images), top_fade: false });
+        }
+        if let Some(footer) = page.rail_footer {
+            let footer_rect = Rect::new(pane.x + pad_x, rail_vp.max_y(), side_w, footer_h);
+            paint_brush_type_footer(
+                ctx,
+                theme,
+                footer_rect,
+                footer,
+                &mut FormBinding { owner, parent: page.parent, clip: pane, bind: &mut bind, thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false },
+                true,
+            );
         }
     }
     if let Some((side, head)) = head {
@@ -1075,7 +1084,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
             ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content, offset_y: view.offset_y(), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
         };
         let strip_scroll: Option<&mut StripScroll<'_, O>> = strip.map(|_| &mut begin_strip as &mut StripScroll<'_, O>);
-        side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images) });
+        side.paint(ctx, theme, head, page.style, &mut FormBinding { owner, parent: page.parent, clip: head, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images), top_fade: false });
     }
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
         scrollbars: page.scrollbars };
@@ -1097,10 +1106,10 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
                 ctx.begin_scroll(pool, ctk::ScrollSpec { key: key.clone(), viewport, content_height: content_w, offset_y: view.offset_y(), axis: ctk::GestureAxis::Horizontal }, |_, _| target)
             };
             let strip_scroll: Option<&mut StripScroll<'_, O>> = (brush_panel && strip.is_some()).then_some(&mut begin_strip as &mut StripScroll<'_, O>);
-            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images) });
+            side.paint(ctx, theme, top, page.style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("side"), strip: strip_scroll, loc, missing_images: Some(missing_images), top_fade: brush_panel });
         }
         let rest = Rect::new(rect.x + col_pad_x, rect.y + lead + col_pad_top, (rect.width - 2.0 * col_pad_x).max(0.0), (rect.height - lead - col_pad_top - col_pad_bottom).max(0.0));
-        page.form.paint(ctx, theme, rest, form_style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form"), strip: None, loc, missing_images: Some(missing_images) });
+        page.form.paint(ctx, theme, rest, form_style, &mut FormBinding { owner, parent: page.parent, clip: content, bind: &mut bind, thumb: &mut thumb, rows: rows("form"), strip: None, loc, missing_images: Some(missing_images), top_fade: brush_panel });
     });
     match page.page {
         Some(motion) => motion.paint(ctx, style, content, scrolled),
@@ -1137,7 +1146,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         paint_page_header(ctx, controls, bar, PageHeader { title: side.title, subtitle: None, dialog, buttons: [side.start.as_ref(), None], pane: true }, style, theme);
         let list = Rect::new(r.x, bar.max_y() + f.sidebar_pad, r.width, (r.max_y() - bar.max_y() - f.sidebar_pad).max(0.0));
         side.form.paint(ctx, theme, list, FormStyle::Preferences,
-            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images) });
+            &mut FormBinding { owner, parent: dialog, clip: list, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
     }
     let mut paint_pane = |ctx: &mut PaintCtx<'_, LocalHit, O>, still: bool| {
         let chrome = PageChrome::of(page, theme);
@@ -1152,7 +1161,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             let width = (pane.width - pad_x * 2.0).min(f.top_bar_width).max(0.0);
             let rect = Rect::new(pane.x + ((pane.width - width) * 0.5).floor(), pane.y + header + pad_y, width, side.form.height(ctx, theme, width, page.style));
             side.form.paint(ctx, theme, rect, page.style,
-                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images) });
+                &mut FormBinding { owner, parent: dialog, clip: rect, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
             rect.height + pad_y * 2.0
         }).unwrap_or(0.0);
         let header = header + top_bar;
@@ -1171,7 +1180,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
             let lead = Rect::new(row.x, row.y, (row.width - buttons.width(ctx, theme) - f.footer_gap).max(0.0), row.height);
             let lead_height = page.footer.lead.height(ctx, theme, lead.width, page.style);
             page.footer.lead.paint(ctx, theme, Rect::new(lead.x, lead.y + ((lead.height - lead_height) * 0.5).round(), lead.width, lead_height), page.style,
-                &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images) });
+                &mut FormBinding { owner, parent: dialog, clip: lead, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
             buttons.paint(ctx, theme, style, Rect::new(row.x, row.y + ((row.height - f.field_height) * 0.5).round(), row.width, f.field_height));
         }
         let body = Rect::new(pane.x, pane.y + header, pane.width, (pane.height - header - footer).max(0.0));
@@ -1191,7 +1200,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
                 ctx.declare(Rect::new(heading.x, heading.y, heading.width, title.line_height)).text(page.title, title, style.heading_color, TextAlign::Center).max_lines(Some(1)).finish();
             }
             page.form.paint(ctx, theme, column, page.style,
-                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images) });
+                &mut FormBinding { owner, parent: dialog, clip: body, bind: &mut |part, tip| bind(controls, part, tip), thumb: &mut thumb, rows: None, strip: None, loc, missing_images: Some(missing_images), top_fade: false });
         }));
         if !chrome.plain && page.scroll.offset_y() > 0.0 {
             let bar = Rect::new(pane.x, pane.y, pane.width, header);
@@ -1472,13 +1481,12 @@ pub fn mount_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
         PanelHost::Embedded { parent } => parent,
     };
     let m = &theme.metrics;
-    let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
+    let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), rail_footer: panel.side.as_ref().and_then(|rail| rail.footer.as_ref()), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
         slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, form_style: panel.form_style,
         page: Some(panel.page), rows: Some(m.motion.list()),
         rail_scroll: panel.rail_scroll.as_ref().map(|(view, key)| (*view, key)),
         strip: panel.strip.as_ref().map(|(view, key)| (*view, key)),
-        toggle_bar: None,
-        embedded: matches!(host, PanelHost::Embedded { .. }) };
+        toggle_bar: None };
     mount_panel_inner(out, owner, mount, theme, panel, host, true, |ctx, body_mount, content, style| {
         let mut pane = pane;
         if body_mount.toggle_folded {
@@ -1550,15 +1558,10 @@ where
         let overlay = OverlayPart::<A, I>::Form(part);
         (field, overlay.node().expect("form parts have nodes"), controls.hit(overlay), placeholder)
     });
-    let mounted = |controls: &mut ChromeMount<O, OverlayPart<A, I>>, part: FormPart<I>| {
-        let part = OverlayPart::<A, I>::Form(part);
-        (part.node().expect("form parts have nodes"), controls.hit(part))
-    };
-    let kind = panel.kind.as_ref().filter(|_| !panel.narrow)
-        .map(|kind| {
-            let label_hit = controls.tipped_hit(OverlayPart::Form(FormPart { item: kind.menu.item, target: FormTarget::Row }), kind.description);
-            (kind, label_hit, mounted(&mut controls, kind.menu), kind.reset.map(|(part, tip)| (mounted(&mut controls, part), tip)))
-        });
+    let search_clear = panel.search_clear.as_ref().map(|btn| {
+        let part = OverlayPart::<A, I>::Form(btn.item);
+        (btn, part.node().expect("form parts have nodes"), controls.tipped_hit(part, btn.label))
+    });
     let stack_id = panel.id.node();
     let dialog = match host {
         PanelHost::Floating { .. } => stack_id,
@@ -1605,19 +1608,48 @@ where
             let hit_h = hit_side.min(full.height);
             let slot_gap = if scaled_header { (side + m.spacing.xs - hit_side).max(0.0) } else { m.spacing.xs };
             let mut left = rect.x;
+            let search_input_style = ctk::TextInputCatalog::text_input_style(
+                theme, CapyTextInput::Field, ctk::TextFieldKind::Search, ctx.tone, Interaction::NONE,
+            );
+            let search_field_icon_offset = search_input_style.pad_x
+                + search_input_style.icon.map_or(0.0, |(_, size)| size * 0.5);
+            let min_search_cx = full.x + 4.0 + (side * 0.5).max(search_field_icon_offset);
+            let search_icon_cx = if !panel.narrow {
+                (full.x + 2.0 * m.drawer.padding + m.icon.md * 0.5).max(min_search_cx)
+            } else if scaled_header {
+                (left + hit_side * 0.5).max(min_search_cx)
+            } else {
+                (left + side * 0.5).max(min_search_cx)
+            };
             if let Some((btn, node, hit)) = start_btn {
-                let hit_r = Rect::new(left, full.y + (full.height - hit_h) * 0.5, hit_side, hit_h);
-                let r = if scaled_header {
-                    Rect::new(hit_r.x + (hit_r.width - side) * 0.5, hit_r.y + (hit_r.height - side) * 0.5, side, side)
+                let is_search = matches!(btn.kind, PageButtonKind::Search { .. });
+                let visual_x = if is_search {
+                    search_icon_cx - side * 0.5
                 } else {
-                    Rect::new(left, rect.y + (rect.height - side) * 0.5, side, side)
+                    left
+                };
+                let hit_r = if scaled_header {
+                    let hit_x = if is_search {
+                        (search_icon_cx - hit_side * 0.5).max(full.x)
+                    } else {
+                        left
+                    };
+                    Rect::new(hit_x, full.y + (full.height - hit_h) * 0.5, hit_side, hit_h)
+                } else {
+                    Rect::new(visual_x, rect.y + (rect.height - side) * 0.5, side, side)
+                };
+                let r = if scaled_header {
+                    let x = if is_search { visual_x } else { hit_r.x + (hit_r.width - side) * 0.5 };
+                    Rect::new(x, hit_r.y + (hit_r.height - side) * 0.5, side, side)
+                } else {
+                    hit_r
                 };
                 let state = ctk::paint::MountedButton { hit, node, enabled: btn.enabled }
                     .bind(ctx, owner, if scaled_header { hit_r } else { r }, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(btn.label, if scaled_header { hit_r } else { r }));
                 let icon = btn.icon.or(match btn.kind { PageButtonKind::Back => Some(m.icons.submenu_back), _ => None });
                 let button = ctk::Button::new(btn.class, r).radius(button_radius).state(state.with(Interaction::DISABLED, !btn.enabled));
                 match icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(btn.label).paint(ctx, theme) };
-                left += hit_side + if scaled_header { slot_gap.max(bsh::BACK_GAP) } else { bsh::BACK_GAP };
+                left = hit_r.max_x() + if scaled_header { slot_gap.max(bsh::BACK_GAP) } else { bsh::BACK_GAP };
             }
             let mut right = rect.max_x();
             for (index, (tool, node, hit)) in tools.iter().enumerate().rev() {
@@ -1647,7 +1679,15 @@ where
             let free = (right - left - title_gap).max(0.0);
             if let Some((field, node, hit, placeholder)) = header_search {
                 let field_h = m.control_height.max(32.0).min(rect.height);
-                let field_rect = Rect::new(left, rect.y + (rect.height - field_h) * 0.5, free, field_h);
+                let (field_x, field_w) = if search_clear.is_some() {
+                    let x = search_icon_cx - search_field_icon_offset;
+                    let extra_gap = if scaled_header { (m.drawer.padding - slot_gap).max(0.0) } else { m.spacing.xs };
+                    (x, (right - x - extra_gap).max(0.0))
+                } else {
+                    (left, free)
+                };
+                let field_rect = Rect::new(field_x, rect.y + (rect.height - field_h) * 0.5, field_w, field_h);
+                let clear_side = search_clear.map_or(0.0, |_| field_h.min(field_rect.width));
                 let world = ctk::paint::MountedControl {
                     hit,
                     spec: ctk::paint::MountedFocus::Text.control(node, ctk_scene::CursorIcon::Text),
@@ -1663,57 +1703,36 @@ where
                     state,
                     placeholder: Some(placeholder),
                     invalid: false,
-                }.paint(ctx, theme);
+                }.paint_with_trailing(ctx, theme, clear_side);
                 if ctx.declares_a11y() {
                     ctx.a11y_owned(Some(dialog), node, owner, || field.accessibility("", placeholder, field_rect, false));
                     ctx.a11y_owned(Some(node), ctk::a11y::text_run_id(node), owner, || field.text_run(field_rect));
                 }
+                if let Some((clear_btn, clear_node, clear_hit)) = search_clear && clear_side > 0.0 {
+                    let clear_rect = Rect::new(field_rect.max_x() - clear_side, field_rect.y, clear_side, field_h);
+                    let clear_hit_r = if scaled_header {
+                        let w = clear_side.max(44.0).min(field_rect.width);
+                        let h = field_h.max(44.0).min(full.height);
+                        Rect::new(field_rect.max_x() - w, full.y + (full.height - h) * 0.5, w, h)
+                    } else {
+                        clear_rect
+                    };
+                    let clear_state = ctk::paint::MountedButton { hit: clear_hit, node: clear_node, enabled: clear_btn.enabled }
+                        .bind(ctx, owner, clear_hit_r, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(clear_btn.label, clear_hit_r));
+                    let visual_r = clear_rect.inset(ctk_scene::Edges::all(2.0));
+                    ctk::Button::new(CapyButton::Standard, visual_r).radius(button_radius).state(clear_state).paint(ctx, theme);
+                    let icon = clear_btn.icon.unwrap_or("layer-window-close-symbolic");
+                    let icon_size = m.icon.sm.min(visual_r.width.min(visual_r.height));
+                    let alpha = if clear_state.is_hovered() || clear_state.is_pressed() || clear_state.is_focus_visible() { 1.0 } else { 0.70 };
+                    let icon_r = Rect::new(clear_rect.x + ((clear_rect.width - icon_size) * 0.5).round(), clear_rect.y + ((clear_rect.height - icon_size) * 0.5).round(), icon_size, icon_size);
+                    ctx.declare(icon_r).icon_id(ctk_scene::IconId::intern(icon), theme.palette.text.with_alpha(theme.palette.text.0[3] * alpha), Some(icon_size)).finish();
+                }
             } else {
                 let fixed_title = panel.id == a11y::FloatingPanelId::BrushSettings && !panel.narrow;
-                let title_w = if kind.is_some() {
-                    (free - bsh::TYPE_SLOT_WIDTH - bsh::GAP).max(80.0_f32.min(free)).min(bsh::TITLES_WIDTH).min(free)
-                } else if fixed_title {
-                    free.min(bsh::TITLES_WIDTH)
-                } else {
-                    free
-                };
+                let title_w = if fixed_title { free.min(bsh::TITLES_WIDTH) } else { free };
                 let has_eyebrow = !panel.eyebrow.is_empty();
                 let titles = Rect::new(left, rect.y + (rect.height - caption.line_height - heading.line_height) * 0.5,
                     title_w, caption.line_height);
-                if let Some((kind, label_hit, (node, hit), reset)) = kind {
-                    let slot_x = left + title_w + bsh::GAP;
-                    let slot = Rect::new(slot_x, rect.y, bsh::TYPE_SLOT_WIDTH.min((right - slot_x).max(0.0)), rect.height);
-                    let label_style = TypeStyle { size: m.form.quiet_label_size, ..m.typography.caption };
-                    let label_width = ctx.measure_text(kind.label, label_style, None).width.ceil().min(slot.width);
-                    let label = Rect::new(slot.x, slot.y + (slot.height - label_style.line_height) * 0.5, label_width, label_style.line_height);
-                    ctx.hit(label, label_hit);
-                    ctx.declare(label).text(kind.label, label_style, theme.palette.secondary_text, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
-                    let menu_x = label.max_x() + bsh::TYPE_GAP;
-                    let menu_h = m.control_height.min(slot.height);
-                    let menu = Rect::new(menu_x, slot.y + (slot.height - menu_h) * 0.5, bsh::TYPE_MENU_WIDTH.min((slot.max_x() - menu_x).max(0.0)), menu_h);
-                    let menu_hit = if scaled_header {
-                        let menu_hit_w = menu.width.max(44.0).min((slot.max_x() - menu.x).max(menu.width));
-                        let menu_hit_h = menu.height.max(44.0).min(full.height);
-                        Rect::new(menu.x, full.y + (full.height - menu_hit_h) * 0.5, menu_hit_w, menu_hit_h)
-                    } else {
-                        menu
-                    };
-                    let state = ctk::paint::MountedButton { hit, node, enabled: true }.bind(ctx, owner, menu_hit, ctk::paint::ButtonParent::Node(dialog), || {
-                        let mut node = ctk::a11y::labeled_node(Role::ComboBox, "", kind.label, Some(menu_hit));
-                        node.set_value(kind.value);
-                        node.set_has_popup(accesskit::HasPopup::Menu);
-                        node
-                    });
-                    ctk::MenuButton { class: CapyMenuButton::ChoiceField, rect: menu, icon: None, label: kind.value, state }.paint(ctx, theme);
-                    if let Some(((node, hit), tip)) = reset {
-                        let side = m.form.change_button;
-                        let target = Rect::new(menu.max_x() + bsh::TYPE_GAP, slot.y + (slot.height - side) * 0.5, side, side);
-                        let state = ctk::paint::MountedButton { hit, node, enabled: true }.bind(ctx, owner, target, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tip, target));
-                        let dot = crate::components::controls::BRUSH_SETTING_DOT_SIZE;
-                        ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
-                            .circle().fill(theme.state_tint(theme.palette.accent, state, 0.16, 0.32)).finish();
-                    }
-                }
                 if has_eyebrow {
                     ctx.declare(titles).text(panel.eyebrow, caption, style.body_color, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
                 }
@@ -1752,7 +1771,7 @@ where
                             ctx.a11y_owned(Some(node), ctk::a11y::text_run_id(node), owner, || field.text_run(field_rect));
                         }
                     }
-                    None => {
+                    None if !panel.title.is_empty() => {
                         if let Some((node, hit)) = rename {
                             let width = ctx.measure_text(panel.title, heading, None).width.ceil().min(title.width);
                             let target = Rect::new(title.x, title.y, width, title.height);
@@ -1768,6 +1787,7 @@ where
                         ctx.declare(title).text(panel.title, heading, style.heading_color, ctk_scene::TextAlign::Start)
                             .text_truncate(ctk_scene::TextTruncate::Ellipsis).max_lines(Some(1)).finish();
                     }
+                    None => {}
                 }
             }
         }
@@ -1788,12 +1808,10 @@ where
                         if let Some(bar) = panel.toggle_bar.as_ref() {
                             paint_floating_pad_toggle(ctx, controls, dialog, theme, pad_area, bar);
                         }
-                        let rule_y = pad_area.max_y() + 10.0;
-                        ctx.declare(Rect::new(body_rect.x, rule_y, body_rect.width, 1.0)).fill(theme.palette.sidebar_border).finish();
-                        Rect::new(body_rect.x, rule_y + 1.0, body_rect.width, (body_rect.max_y() - rule_y - 1.0).max(0.0))
+                        let next_y = pad_area.max_y() + 10.0;
+                        Rect::new(body_rect.x, next_y, body_rect.width, (body_rect.max_y() - next_y).max(0.0))
                     } else {
-                        ctx.declare(Rect::new(body_rect.x, body_rect.y, body_rect.width, 1.0)).fill(theme.palette.sidebar_border).finish();
-                        Rect::new(body_rect.x, body_rect.y + 1.0, body_rect.width, (body_rect.height - 1.0).max(0.0))
+                        body_rect
                     }
                 } else {
                     body_rect
@@ -1850,10 +1868,11 @@ where
         DialogSlot::Footer => DialogFooter { responses: &footer, lead: panel.footer.lead, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
     };
     let class = if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating };
+    let dialog_label = if panel.dialog_label.is_empty() { panel.title } else { panel.dialog_label };
     match host {
         PanelHost::Floating { viewport } => {
             DialogSurface {
-                class, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
+                class, viewport, layout, role: Role::Dialog, author: "floating-panel", label: dialog_label, description: "",
                 parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,
                 scrim: scrim.expect("floating panel scrim"), card, owner, motion: panel.motion,
             }.paint(out, theme, paint_slot);

@@ -87,7 +87,6 @@ pub const LIST_ROW_TINT: [f32; 2] = [0.04, 0.08];
 const ADW_WINDOW_BG: [Color; 2] = [Color::rgba(0xfa as f32 / 255.0, 0xfa as f32 / 255.0, 0xfb as f32 / 255.0, 1.0), Color::rgba(0x22 as f32 / 255.0, 0x22 as f32 / 255.0, 0x26 as f32 / 255.0, 1.0)];
 const PILL_RADIUS: f32 = 999.0;
 const RAISED_FILL_ALPHA: [[f32; 2]; 2] = [[0.2255, 0.4216], [0.0905, 0.1910]];
-const FLOATING_PANEL_RADIUS: f32 = 12.0;
 const BRUSH_SETTINGS_TROUGH_ALPHA: f32 = 0.12;
 const BRUSH_SETTINGS_HIGHLIGHT_ALPHA: f32 = 0.45;
 const COMMAND_BAR_SHADOW: [f32; 3] = [8.0, 24.0, 0.20];
@@ -1649,17 +1648,6 @@ impl CapyTheme {
         ctk::Lerp::lerp(self.palette.sidebar, self.palette.sidebar_backdrop, self.backdrop_amount(ctx, part))
     }
 
-    pub fn drawer_sidebar<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> Color {
-        if self.palette.surface.0[3] >= 0.999 {
-            return self.backdrop_sidebar(ctx, part);
-        }
-        if self.palette.dark {
-            Color::rgba(0.0, 0.0, 14.0 / 255.0, 0.28)
-        } else {
-            Color::rgba(0.0, 0.0, 16.0 / 255.0, 0.03)
-        }
-    }
-
     pub fn backdrop_content_opacity<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> f32 {
         ctk::Lerp::lerp(1.0, BACKDROP_CONTENT_OPACITY, self.backdrop_amount(ctx, part))
     }
@@ -2567,11 +2555,7 @@ impl DialogCatalog for CapyTheme {
             s.surface_fill = self.palette.popup_surface;
             s.surface_border = self.std_border(self.palette.popover_border);
             if class == CapyDialog::Floating {
-                s.radius = if self.metrics.drawer.tile_scale.is_some() {
-                    self.metrics.radius.surface
-                } else {
-                    FLOATING_PANEL_RADIUS
-                };
+                s.radius = self.metrics.radius.surface;
             }
             if class == CapyDialog::FloatingSheet {
                 s.radius = if self.metrics.drawer.tile_scale.is_some() {

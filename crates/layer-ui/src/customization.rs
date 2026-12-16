@@ -701,6 +701,7 @@ pub struct ContextMenuItem {
     pub page: Option<crate::MenuPageId>,
     pub icon: Option<std::sync::Arc<str>>,
     pub label: String,
+    pub tooltip: Option<std::sync::Arc<str>>,
     pub selected: Option<bool>,
     pub exclusive: bool,
     pub action: Option<UiAction>,
@@ -712,10 +713,11 @@ pub struct ContextMenuItem {
 impl Serialize for ContextMenuItem {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.exclusive) + usize::from(self.icon.is_some()) + usize::from(self.page.is_some()))?;
+        let mut fields = serializer.serialize_struct("ContextMenuItem", 9 + usize::from(self.exclusive) + usize::from(self.icon.is_some()) + usize::from(self.page.is_some()) + usize::from(self.tooltip.is_some()))?;
         if let Some(page) = &self.page { fields.serialize_field("page", page)?; }
         if let Some(icon) = &self.icon { fields.serialize_field("icon", icon)?; }
         fields.serialize_field("label", &self.label)?;
+        if let Some(tooltip) = &self.tooltip { fields.serialize_field("tooltip", tooltip)?; }
         fields.serialize_field("selected", &self.selected)?;
         if self.exclusive { fields.serialize_field("exclusive", &true)?; }
         fields.serialize_field("action", &self.action)?;
@@ -776,6 +778,7 @@ impl ContextMenuItem {
             page: None,
             label: label.into(),
             icon: None,
+            tooltip: None,
             selected: None,
             exclusive: false,
             action: Some(action),
@@ -784,6 +787,10 @@ impl ContextMenuItem {
             bindings: Vec::new(),
             sections: Vec::new(),
         }
+    }
+    pub fn with_tooltip(mut self, tooltip: impl Into<std::sync::Arc<str>>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
     }
     pub fn radio(mut self, selected: bool) -> Self {
         self.selected = Some(selected);
@@ -805,6 +812,7 @@ impl ContextMenuItem {
             page: None,
             label: label.into(),
             icon: None,
+            tooltip: None,
             selected: None,
             exclusive: false,
             action: None,

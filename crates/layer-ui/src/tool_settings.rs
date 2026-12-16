@@ -1223,7 +1223,6 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "secondary_color" => MessageId::TOOL_SETTING_ABOUT_SECONDARY_COLOR,
         "tip_shape" => MessageId::TOOL_SETTING_ABOUT_TIP_SHAPE,
         "tip_images" => MessageId::TOOL_SETTING_ABOUT_TIP_IMAGES,
-        "brush_type" => MessageId::TOOL_SETTING_ABOUT_BRUSH_TYPE,
         "texture_image" => MessageId::TOOL_SETTING_ABOUT_TEXTURE_IMAGE,
         "second_mode" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP,
         "second_follow" => MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_FOLLOW,
@@ -2008,7 +2007,7 @@ mod tests {
     #[test]
     fn every_brush_setting_and_choice_has_a_short_description_in_every_language() {
         let ids = DEFINITIONS.iter().map(|d| row(d.id)).chain(CHOICES.iter().map(|c| c.id))
-            .chain([TAPER, COLOR_MIXING, "tip_order", "secondary_color", "tip_shape", "tip_images", "brush_type", "texture_image"]);
+            .chain([TAPER, COLOR_MIXING, "tip_order", "secondary_color", "tip_shape", "tip_images", "texture_image"]);
         for id in ids {
             let about = about(id).unwrap_or_else(|| panic!("{id} has no description"));
             let english = Localizer::shared(UiLanguage::English).text(about);

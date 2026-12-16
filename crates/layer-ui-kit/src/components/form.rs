@@ -12,10 +12,9 @@ use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, TextAl
 
 use layer_ui::{BoxedListMetrics, NumericControl, NumericOperation};
 
-use super::controls::{BRUSH_SETTING_DOT_SIZE, ToolNumberStyle};
+use super::controls::{BRUSH_SETTING_DOT_SIZE, ToolNumberStyle, scroll_top_fade_opacity, with_scroll_top_fade};
 use super::field::FieldFrame;
 use super::number_row::{MountedNumericControl, NUMBER_ROW_HEIGHT, NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsButton, resolve_slider_fill_and_text};
-use crate::metrics::brush_settings_header as bsh;
 
 use crate::theme::{CapyCheckbox, CapySlider};
 use crate::components::curve::CurveEditor;
@@ -222,6 +221,90 @@ impl TileSize {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct BrushTypeFooter<'a, I> {
+    pub item: I,
+    pub label: &'a str,
+    pub value: &'a str,
+    pub description: &'a str,
+    pub reset: Option<&'a str>,
+}
+
+pub fn brush_type_footer_height(theme: &CapyTheme) -> f32 {
+    let m = &theme.metrics;
+    let label_style = TypeStyle { size: m.form.quiet_label_size, ..m.typography.caption };
+    let text_h = label_style.line_height + m.typography.body.line_height;
+    let min_h = if m.drawer.tile_scale.is_some() { 44.0 } else { 32.0 };
+    (text_h + 8.0).max(min_h)
+}
+
+pub fn paint_brush_type_footer<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    footer: &BrushTypeFooter<'_, I>,
+    binding: &mut FormBinding<'_, O, I>,
+    indented: bool,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let label_style = TypeStyle { size: m.form.quiet_label_size, ..m.typography.caption };
+    let value_style = m.typography.body;
+    let btn_size = m.drawer.tile_scale.map_or(32.0, |_| m.drawer.header_button_visual.min(36.0)).min(rect.height);
+    let hit_size = if m.drawer.tile_scale.is_some() { btn_size.max(44.0).min(rect.height) } else { btn_size };
+    let btn_rect = Rect::new(rect.max_x() - btn_size, rect.y + ((rect.height - btn_size) * 0.5).round(), btn_size, btn_size);
+    let btn_hit = Rect::new(
+        (btn_rect.x + (btn_size - hit_size) * 0.5).clamp(rect.x, (rect.max_x() - hit_size).max(rect.x)),
+        rect.y + ((rect.height - hit_size) * 0.5).round(),
+        hit_size.min(rect.width),
+        hit_size.min(rect.height),
+    );
+    let label_area = Rect::new(rect.x, rect.y, (btn_hit.x - rect.x).max(0.0), rect.height);
+    if !label_area.is_empty() {
+        let hit = (binding.bind)(FormPart { item: footer.item, target: FormTarget::Row }, "").0;
+        ctx.hit(label_area, hit);
+    }
+    let pad_left = if indented { m.form.panel_nav_pad[0] } else { 0.0 };
+    let text_x = rect.x + pad_left;
+    let reset_reserve = if footer.reset.is_some() { m.form.change_button + m.spacing.xs } else { 0.0 };
+    let text_w = (btn_rect.x - m.spacing.xs - text_x - reset_reserve).max(0.0);
+    let text_h = label_style.line_height + value_style.line_height;
+    let text_top = rect.y + ((rect.height - text_h) * 0.5).round();
+    let caption_r = Rect::new(text_x, text_top, (btn_rect.x - m.spacing.xs - text_x).max(0.0), label_style.line_height);
+    ctx.declare(caption_r)
+        .text(footer.label, label_style, c.secondary_text, TextAlign::Start)
+        .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+    let value_r = Rect::new(text_x, caption_r.max_y(), text_w, value_style.line_height);
+    ctx.declare(value_r)
+        .text(footer.value, value_style, c.text, TextAlign::Start)
+        .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+    if let Some(reset_tip) = footer.reset {
+        let side = m.form.change_button;
+        let value_w = ctx.measure_text(footer.value, value_style, None).width.ceil().min(text_w);
+        let dx = (text_x + value_w + m.spacing.xs).min((btn_rect.x - side).max(text_x));
+        let target = Rect::new(dx, value_r.y + ((value_r.height - side) * 0.5).round(), side, side);
+        let state = bind_tipped_control(ctx, binding, FormPart { item: footer.item, target: FormTarget::Reset }, target, true, MountedFocus::Button, reset_tip,
+            |r| labeled_node(Role::Button, "", reset_tip, Some(r)));
+        super::controls::paint_reset_dot(ctx, theme, target, state);
+    }
+    let btn_state = bind_tipped_control(ctx, binding, FormPart { item: footer.item, target: FormTarget::Activate }, btn_hit, true, MountedFocus::Button, "", |r| {
+        let mut node = labeled_node(Role::ComboBox, "", footer.label, Some(r));
+        node.set_value(footer.value);
+        node.set_has_popup(accesskit::HasPopup::Menu);
+        node
+    });
+    Button::new(CapyButton::Standard, btn_rect).state(btn_state).paint(ctx, theme);
+    let icon_size = m.icon.sm.max(15.0).min(btn_rect.width);
+    let icon_alpha = if btn_state.is_hovered() || btn_state.is_pressed() || btn_state.is_focus_visible() { 0.85 } else { 0.50 };
+    let icon_rect = Rect::new(btn_rect.x + ((btn_rect.width - icon_size) * 0.5).round(), btn_rect.y + ((btn_rect.height - icon_size) * 0.5).round(), icon_size, icon_size);
+    ctx.declare(icon_rect)
+        .icon_id(ctk_scene::IconId::intern("layer-document-edit-symbolic"), c.text.with_alpha(c.text.0[3] * icon_alpha), Some(icon_size))
+        .finish();
+}
+
 pub enum FormBlock<'a, I> {
     Heading(&'a str),
     GroupHeader { warning: bool, heading: &'a str, hint: &'a str },
@@ -233,7 +316,7 @@ pub enum FormBlock<'a, I> {
     Error(&'a str),
     Row(FormRow<'a, I>),
     Flat(FormRow<'a, I>),
-    Quiet { row: FormRow<'a, I>, reset: Option<&'a str> },
+    TypeFooter(BrushTypeFooter<'a, I>),
     Break,
     Setting(FormSetting<'a, I>),
     Number(FormNumberRow<'a, I>),
@@ -266,7 +349,8 @@ impl<I: Hash> FormBlock<'_, I> {
             Self::Heading(text) | Self::Title(text) | Self::Lead(text) | Self::Note(text) | Self::Error(text) => hash_key((kind, text)),
             Self::GroupHeader { heading, hint, .. } => hash_key((kind, heading, hint)),
             Self::SectionHeading { id, text, .. } => hash_key((kind, id, text)),
-            Self::Row(row) | Self::Flat(row) | Self::Quiet { row, .. } | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
+            Self::Row(row) | Self::Flat(row) | Self::Setting(FormSetting { row, .. }) => hash_key((kind, &row.id)),
+            Self::TypeFooter(footer) => hash_key((kind, &footer.item)),
             Self::Number(row) => hash_key((kind, &row.id)),
             Self::More { id, .. }
             | Self::List { id, .. } | Self::Checks { id, .. } | Self::Choices { id, .. } | Self::Links { id, .. } | Self::Picks { id, .. } | Self::Caption { id, .. } | Self::Ordered { id, .. } | Self::Chips { id, .. } | Self::Strip { id, .. } | Self::Tiles { id, .. } | Self::Well { id, .. }
@@ -312,6 +396,7 @@ pub struct FormBinding<'b, O, I> {
     pub strip: Option<&'b mut StripScroll<'b, O>>,
     pub loc: &'b layer_ui::Localizer,
     pub missing_images: Option<&'b mut Vec<u64>>,
+    pub top_fade: bool,
 }
 
 pub type StripScroll<'b, O> = dyn FnMut(&mut PaintCtx<'_, LocalHit, O>, Rect, f32) -> ctk::ScrollGuard + 'b;
@@ -325,7 +410,7 @@ pub enum FormStyle { #[default] Preferences, Sheet, Compact, Picker, Panel, Brus
 
 #[derive(Clone, Copy)]
 struct Metrics { narrow: bool, control: f32, gap: f32, pad: f32, cell_gap: f32, label: TypeStyle, detail: TypeStyle, heading: TypeStyle, subtitle: TypeStyle,
-    slider: CapySlider, ink: Color, muted: Color, fg: Color, dim: Color, affix: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, brush_column: bool, inline_menu: bool, panel_check: f32, picker: bool, f: FormMetrics, list: BoxedListMetrics }
+    slider: CapySlider, ink: Color, muted: Color, fg: Color, dim: Color, affix: Color, off: Color, group_gap: f32, note_gap: f32, boxed: bool, panel: bool, brush_column: bool, panel_check: f32, picker: bool, f: FormMetrics, list: BoxedListMetrics }
 
 const BRUSH_EYE_GAP: f32 = 8.0;
 const BRUSH_ROW_GAP: f32 = 12.0;
@@ -364,7 +449,7 @@ impl Metrics {
         };
         Self { narrow: false, control: m.control_height, gap: m.spacing.sm, pad: m.spacing.md, cell_gap: m.spacing.xs, label: body, detail: m.typography.caption,
             heading: m.typography.header, subtitle, group_gap, note_gap,
-            slider: match style { FormStyle::Preferences => CapySlider::Preference, FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => CapySlider::Dialog, FormStyle::Panel | FormStyle::BrushColumn => CapySlider::BrushSettings }, ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: is_panel, brush_column, inline_menu: false, panel_check: m.histogram_checkbox_size, picker: style == FormStyle::Picker, f: if style == FormStyle::Picker { FormMetrics { field_height: m.form.readout_height[0], spin_pad: m.picker.spin_pad, ..m.form } } else { m.form }, list: m.boxed_list }
+            slider: match style { FormStyle::Preferences => CapySlider::Preference, FormStyle::Sheet | FormStyle::Compact | FormStyle::Picker => CapySlider::Dialog, FormStyle::Panel | FormStyle::BrushColumn => CapySlider::BrushSettings }, ink: c.text, muted: c.secondary_text, fg, dim, affix: fg.with_alpha(fg.0[3] * m.form.affix_opacity), off: fg.with_alpha(fg.0[3] * m.form.disabled_opacity), boxed: !compact, panel: is_panel, brush_column, panel_check: m.histogram_checkbox_size, picker: style == FormStyle::Picker, f: if style == FormStyle::Picker { FormMetrics { field_height: m.form.readout_height[0], spin_pad: m.picker.spin_pad, ..m.form } } else { m.form }, list: m.boxed_list }
     }
     fn indent(&self) -> f32 { if self.brush_column { self.f.eye_width + BRUSH_EYE_GAP } else { 0.0 } }
     fn grid(&self, columns: usize, count: usize) -> [f32; 2] {
@@ -416,7 +501,6 @@ impl Metrics {
     }
     fn spin(&self) -> bool { !self.boxed && !self.panel }
     fn flat(&self) -> Self { Self { boxed: false, ..*self } }
-    fn quiet(&self) -> Self { Self { label: TypeStyle { size: self.f.quiet_label_size, ..self.label }, fg: self.dim, inline_menu: self.panel, ..*self } }
     fn stacked<I>(&self, control: &FormControl<'_, I>) -> bool {
         (self.brush_column && matches!(control, FormControl::Options(opts) if opts.iter().any(|o| o.face.labeled())))
             || (!self.boxed && !self.panel && matches!(control, FormControl::Slider { .. }))
@@ -657,7 +741,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         } else {
             m.label.line_height
         };
-        let subtitle = if m.brush_column || m.inline_menu { "" } else { row.subtitle() };
+        let subtitle = if m.brush_column { "" } else { row.subtitle() };
         let text = label_height + if subtitle.is_empty() { 0.0 } else {
             m.f.subtitle_gap + ctx.measure_text(subtitle, m.subtitle, Some(label)).height
         };
@@ -666,9 +750,6 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             return if m.stacked(&row.control) { m.label.line_height + BRUSH_SEGMENT_GAP + m.control } else { NUMBER_ROW_HEIGHT };
         }
         if m.panel {
-            if m.inline_menu && matches!(row.control, FormControl::Menu(_)) {
-                return m.control + m.gap;
-            }
             if row.label.is_empty() && matches!(row.control, FormControl::Field { .. }) {
                 return m.control_height(&row.control) + m.gap;
             }
@@ -772,7 +853,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Row(_) if boxed && self.titles_content(index) => m.f.image_row_top * 2.0 + m.label.line_height,
                 FormBlock::Row(row) => self.row_height(ctx, theme, &m, row, w),
                 FormBlock::Flat(row) => self.row_height(ctx, theme, &m.flat(), row, w),
-                FormBlock::Quiet { row, .. } => self.row_height(ctx, theme, &m.quiet(), row, w),
+                FormBlock::TypeFooter(_) => brush_type_footer_height(theme),
                 FormBlock::Break => 0.0,
                 FormBlock::Setting(setting) => self.row_height(ctx, theme, &m, &setting.row, w - m.trailing(setting)),
                 FormBlock::Number(_) | FormBlock::More { .. } => NUMBER_ROW_HEIGHT,
@@ -947,10 +1028,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let card = layout.cards[slot.card.unwrap_or_default()];
                 ctx.declare(Rect::new(rect.x + card.x, area.y - 1.0, card.width, 1.0)).fill(c.card_shade).finish();
             }
-            match block {
+            let fade_outer = binding.top_fade && !matches!(block, FormBlock::List { .. } | FormBlock::Well { .. });
+            let fade_alpha = if fade_outer { scroll_top_fade_opacity(area.translate(0.0, shift), binding.clip, ctx.scroll_y()) } else { 1.0 };
+            let mut paint_block = |ctx: &mut PaintCtx<'_, LocalHit, O>| match block {
                 FormBlock::Heading("") | FormBlock::Break => {}
                 FormBlock::Flat(row) => self.paint_row(ctx, theme, &m.flat(), row, None, area, Radii::ZERO, binding, false),
-                FormBlock::Quiet { row, reset } => self.paint_row(ctx, theme, &m.quiet(), row, *reset, area, Radii::ZERO, binding, false),
+                FormBlock::TypeFooter(footer) => paint_brush_type_footer(ctx, theme, area, footer, binding, false),
                 FormBlock::Title(text) => {
                     let title = theme.metrics.display.title2;
                     ctx.declare(Rect::new(area.x, area.y, area.width, title.line_height)).text(*text, title, m.ink, TextAlign::Start).max_lines(Some(1)).finish();
@@ -1062,13 +1145,18 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 FormBlock::List { id, entries } => {
                     let mut top = area.y;
+                    let scroll_y = ctx.scroll_y();
                     for (index, entry) in entries.iter().enumerate() {
                         let h = m.nav_entry_height(ctx, theme, entry, area.width);
                         let cell = Rect::new(area.x, top, area.width, h);
                         top += h + m.f.nav_row_gap;
                         let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, entry.enabled,
                             MountedFocus::Button, |r| choice_node(Role::Tab, entry, r));
-                        paint_nav_entry(ctx, theme, &m, entry, cell, state);
+                        if binding.top_fade {
+                            with_scroll_top_fade(ctx, cell, binding.clip, scroll_y, |ctx| paint_nav_entry(ctx, theme, &m, entry, cell, state));
+                        } else {
+                            paint_nav_entry(ctx, theme, &m, entry, cell, state);
+                        }
                     }
                 }
                 FormBlock::Setting(setting) => {
@@ -1214,27 +1302,34 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                                 }
                             });
                         if !cell_visible { continue; }
-                        let ring = if !is_action && (entry.selected || state.is_focus_visible()) { Border::new(c.accent, m.f.tile_ring) } else { Border::NONE };
-                        let fill = ctk::ButtonCatalog::button_style(theme, CapyButton::Standard, ctx.tone, state).fill;
-                        ctx.declare(cell).radii(Radii::uniform(m.f.well_radius)).fill(fill).border(ring).finish();
-                        if let Some(icon) = entry.icon.filter(|_| is_action) {
-                            let size = theme.metrics.icon.md;
-                            let r = Rect::new(cell.x + ((cell.width - size) * 0.5).round(), cell.y + ((cell.height - size) * 0.5).round(), size, size);
-                            ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), m.ink, Some(size)).finish();
-                        } else if let Some(texture) = entry.image {
-                            let image = cell.inset(ctk_scene::Edges::all(m.f.well_tile[2]));
-                            let ink = if entry.mask { c.brush_ink } else { Color::WHITE };
-                            ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], ink).finish();
-                        }
-                        if let Some(order) = orders.get(index).copied().flatten() {
-                            let label = (order + 1).to_string();
-                            let [my, mx] = m.f.tip_order_margin;
-                            let tw = ctx.measure_text(&label, badge_style, None).width.ceil();
-                            let bw = (tw + 6.0).max(16.0);
-                            let bh = badge_style.line_height.max(14.0);
-                            let badge = Rect::new(cell.max_x() - bw - mx, cell.y + my, bw, bh);
-                            ctx.declare(badge).radii(Radii::uniform(bh * 0.5)).fill(c.accent).finish();
-                            ctx.declare(badge).text(label.as_str(), badge_style, Color::WHITE, TextAlign::Center).max_lines(Some(1)).finish();
+                        let paint_tile_cell = |ctx: &mut PaintCtx<'_, LocalHit, O>| {
+                            let ring = if !is_action && (entry.selected || state.is_focus_visible()) { Border::new(c.accent, m.f.tile_ring) } else { Border::NONE };
+                            let fill = ctk::ButtonCatalog::button_style(theme, CapyButton::Standard, ctx.tone, state).fill;
+                            ctx.declare(cell).radii(Radii::uniform(m.f.well_radius)).fill(fill).border(ring).finish();
+                            if let Some(icon) = entry.icon.filter(|_| is_action) {
+                                let size = theme.metrics.icon.md;
+                                let r = Rect::new(cell.x + ((cell.width - size) * 0.5).round(), cell.y + ((cell.height - size) * 0.5).round(), size, size);
+                                ctx.declare(r).icon_id(ctk_scene::IconId::intern(icon), m.ink, Some(size)).finish();
+                            } else if let Some(texture) = entry.image {
+                                let image = cell.inset(ctk_scene::Edges::all(m.f.well_tile[2]));
+                                let ink = if entry.mask { c.brush_ink } else { Color::WHITE };
+                                ctx.declare(image).radii(Radii::uniform(theme.metrics.radius.xs)).image(texture, [0.0, 0.0, 1.0, 1.0], ink).finish();
+                            }
+                            if let Some(order) = orders.get(index).copied().flatten() {
+                                let label = (order + 1).to_string();
+                                let [my, mx] = m.f.tip_order_margin;
+                                let tw = ctx.measure_text(&label, badge_style, None).width.ceil();
+                                let bw = (tw + 6.0).max(16.0);
+                                let bh = badge_style.line_height.max(14.0);
+                                let badge = Rect::new(cell.max_x() - bw - mx, cell.y + my, bw, bh);
+                                ctx.declare(badge).radii(Radii::uniform(bh * 0.5)).fill(c.accent).finish();
+                                ctx.declare(badge).text(label.as_str(), badge_style, Color::WHITE, TextAlign::Center).max_lines(Some(1)).finish();
+                            }
+                        };
+                        if binding.top_fade {
+                            with_scroll_top_fade(ctx, cell, binding.clip, ctx.scroll_y(), paint_tile_cell);
+                        } else {
+                            paint_tile_cell(ctx);
                         }
                     }
                 }
@@ -1374,7 +1469,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         |r| labeled_node(Role::ColorWell, "", stage.label, Some(r)));
                 }
                 FormBlock::Image { texture, aspect } => paint_stage(ctx, theme, area, *texture, *aspect),
-            }
+            };
+            if fade_alpha < 0.999 { ctx.with_opacity(fade_alpha, paint_block); } else { paint_block(ctx); }
             if let Some(row) = row { row.end(ctx); }
         }
     }
@@ -1419,20 +1515,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let inner = Rect::new(area.x + pad, area.y, area.width - pad * 2.0, area.height);
         let stacked_actions = self.actions_stack(ctx, theme, m, row, inner.width);
         let stacked = m.stacked(&row.control) || stacked_actions;
-        let inline_menu = m.inline_menu && matches!(row.control, FormControl::Menu(_));
         let label_natural = ctx.measure_text(row.label, m.label, None).width.ceil();
-        let control_width = if stacked { inner.width }
-            else if inline_menu {
-                let reset_reserve = if reset.is_some() { m.f.change_button + bsh::TYPE_GAP } else { 0.0 };
-                let avail = (inner.width - label_natural - bsh::TYPE_GAP - reset_reserve).max(0.0);
-                bsh::TYPE_MENU_WIDTH.min(avail)
-            } else { self.control_width(ctx, theme, m, row, inner.width) };
+        let control_width = if stacked { inner.width } else { self.control_width(ctx, theme, m, row, inner.width) };
         let spacing = if control_width > 0.0 { m.f.row_spacing } else { 0.0 };
         let warning_badge = matches!(row.control, FormControl::ExpanderDetail { warning: true, .. });
         let warning_prefix = if warning_badge { 14.0 + theme.metrics.spacing.xs + 2.0 } else { 0.0 };
-        let label_width = if stacked { inner.width }
-            else if inline_menu { label_natural.min(inner.width) }
-            else { (inner.width - control_width - spacing - warning_prefix).max(0.0) };
+        let label_width = if stacked { inner.width } else { (inner.width - control_width - spacing - warning_prefix).max(0.0) };
         let wraps = Self::wraps_label(&row.control) && !row.label.is_empty();
         let label_height = if wraps {
             ctx.measure_text(row.label, m.label, Some(label_width)).height.max(m.label.line_height)
@@ -1440,7 +1528,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             m.label.line_height
         };
         let text_ink = if !row.enabled { m.off } else if matches!(row.control, FormControl::Status { problem: true, .. }) { theme.palette.destructive } else { m.fg };
-        let subtitle = if m.brush_column || inline_menu { "" } else { row.subtitle() };
+        let subtitle = if m.brush_column { "" } else { row.subtitle() };
         let description = (!subtitle.is_empty()).then(|| ctx.measure_text(subtitle, m.subtitle, Some(label_width)).height);
         let text_height = label_height + description.map_or(0.0, |h| m.f.subtitle_gap + h);
         let number = matches!(row.control, FormControl::Number { .. });
@@ -1449,8 +1537,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             if stacked { area.y } else { area.y + ((area.height - text_height) * 0.5).round() }
         } else if stacked_actions {
             area.y + if m.boxed { m.f.row_pad[1] } else { 0.0 }
-        } else if inline_menu { area.y + ((area.height - text_height) * 0.5).round() }
-            else if m.panel { area.y + m.gap } else if stacked { area.y } else if number { header + ((text_height.max(m.f.field_height) - text_height) * 0.5).round() }
+        } else if m.panel { area.y + m.gap } else if stacked { area.y } else if number { header + ((text_height.max(m.f.field_height) - text_height) * 0.5).round() }
             else if beside_suffix { area.y + m.f.image_row_top } else { area.y + ((area.height - text_height) * 0.5).round() };
         let label = Rect::new(inner.x + warning_prefix, top, label_width, label_height);
         if warning_badge {
@@ -1461,15 +1548,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             ctx.declare(badge).fill(c.warning).circle().finish();
             ctx.declare(badge).text("!", TypeStyle { size: 10.0, line_height: 10.0, weight: 700.0 }, badge_ink, TextAlign::Center).finish();
         }
-        let label_ink = if inline_menu && row.enabled { m.dim } else { text_ink };
         if wraps {
-            ctx.declare(label).text(row.label, m.label, label_ink, TextAlign::Start).max_lines(None).finish();
+            ctx.declare(label).text(row.label, m.label, text_ink, TextAlign::Start).max_lines(None).finish();
         } else {
-            ctx.declare(label).text(row.label, m.label, label_ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+            ctx.declare(label).text(row.label, m.label, text_ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
         }
-        if inline_menu && row.enabled {
-            ctx.hit(label, (binding.bind)(FormPart { item: row.id, target: FormTarget::Row }, row.description).0);
-        } else if reset.is_some() && row.enabled {
+        if reset.is_some() && row.enabled {
             let text = label_natural.min(label_width);
             ctx.hit(Rect::new(label.x, label.y, text, label.height), (binding.bind)(FormPart { item: row.id, target: FormTarget::Label }, "").0);
         }
@@ -1486,10 +1570,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         } else if number {
             Rect::new(inner.max_x() - control_width, header + ((text_height.max(m.f.field_height) - m.f.field_height) * 0.5).round(), control_width, m.f.field_height)
         } else {
-            let control_height = if (m.brush_column || inline_menu) && matches!(row.control, FormControl::Menu(_) | FormControl::Action(_) | FormControl::Color(_)) { m.control } else { m.control_height(&row.control) };
-            let x = if inline_menu {
-                label.max_x() + bsh::TYPE_GAP
-            } else if m.brush_column && row.label.is_empty() && matches!(row.control, FormControl::Menu(_) | FormControl::Action(_)) {
+            let control_height = if m.brush_column && matches!(row.control, FormControl::Menu(_) | FormControl::Action(_) | FormControl::Color(_)) { m.control } else { m.control_height(&row.control) };
+            let x = if m.brush_column && row.label.is_empty() && matches!(row.control, FormControl::Menu(_) | FormControl::Action(_)) {
                 inner.x
             } else {
                 inner.max_x() - control_width
@@ -1504,11 +1586,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         self.paint_control(ctx, theme, m, row, control, area, radii, binding);
         if let Some(tooltip) = reset {
             let side = m.f.change_button;
-            let (x, y) = if inline_menu {
-                (control.max_x() + bsh::TYPE_GAP, area.y + (area.height - side) * 0.5)
-            } else {
-                ((label.x + label_natural + m.gap).min(label.max_x() - side), label.y + (label.height - side) * 0.5)
-            };
+            let (x, y) = ((label.x + label_natural + m.gap).min(label.max_x() - side), label.y + (label.height - side) * 0.5);
             let target = Rect::new(x, y, side, side);
             let state = bind_tipped_control(ctx, binding, FormPart { item: row.id, target: FormTarget::Reset }, target, row.enabled, MountedFocus::Button, tooltip,
                 |r| labeled_node(Role::Button, "", tooltip, Some(r)));
@@ -1602,7 +1680,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     node.set_has_popup(accesskit::HasPopup::Menu);
                     node
                 });
-                let height = if m.brush_column || m.inline_menu { m.control } else { m.f.field_height };
+                let height = if m.brush_column { m.control } else { m.f.field_height };
                 let button = Rect::new(control.x, control.y + ((control.height - height) * 0.5).round(), control.width, height);
                 MenuButton { class: m.menu(), rect: button, icon: None, label: value, state }.paint(ctx, theme);
             }
@@ -3371,6 +3449,7 @@ mod tests {
                     strip: None,
                     loc: &self.loc,
                     missing_images: None,
+                    top_fade: false,
                 });
             }
         }

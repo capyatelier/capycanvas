@@ -1,6 +1,6 @@
 use ctk::layout::place;
-use ctk::{Button, DialogStyle, Interaction, PaintCtx};
-use ctk_scene::{Radii, Rect, TextAlign, TextTruncate};
+use ctk::{Button, Interaction, PaintCtx};
+use ctk_scene::{Rect, TextAlign, TextTruncate};
 
 use crate::components::layer_row::paint_layer_drag_ghost;
 use crate::metrics::brush_library as bl;
@@ -16,7 +16,6 @@ pub fn default_set_width() -> f32 {
 
 pub struct LibraryDesktopLayout {
     pub sidebar: Rect,
-    pub sidebar_border: Rect,
     pub sets_viewport: Rect,
     pub main: Rect,
 }
@@ -25,26 +24,13 @@ impl LibraryDesktopLayout {
     pub fn compute(rect: Rect, theme: &CapyTheme) -> Self {
         let side_w = theme.metrics.drawer.sidebar_width.min((rect.width * 0.42).max(120.0));
         let sidebar = Rect::new(rect.x, rect.y, side_w, rect.height);
-        let sidebar_border = Rect::new(sidebar.max_x() - 1.0, sidebar.y, 1.0, sidebar.height);
         let main = Rect::new(sidebar.max_x(), rect.y, (rect.width - side_w).max(0.0), rect.height);
-        let sets_viewport = Rect::new(sidebar.x, sidebar.y, (sidebar.width - 1.0).max(0.0), sidebar.height);
-        Self { sidebar, sidebar_border, sets_viewport, main }
-    }
-
-    pub fn paint_chrome<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, style: &DialogStyle, embedded: bool) {
-        let sidebar_bg = if embedded { theme.drawer_sidebar(out, "rail") } else { theme.backdrop_sidebar(out, "rail") };
-        out.declare(self.sidebar)
-            .shape(style.shape)
-            .radii(Radii::new(0.0, 0.0, 0.0, style.radius))
-            .fill(sidebar_bg)
-            .finish();
-        out.declare(self.sidebar_border).fill(theme.palette.sidebar_border).finish();
+        Self { sidebar, sets_viewport: sidebar, main }
     }
 }
 
 pub struct LibraryNarrowLayout {
     pub strip_viewport: Rect,
-    pub divider: Rect,
     pub main: Rect,
 }
 
@@ -57,14 +43,9 @@ impl LibraryNarrowLayout {
             (rect.width - pad * 2.0).max(0.0),
             theme.metrics.drawer.chip_strip_height,
         );
-        let rule_y = strip_viewport.max_y() + theme.metrics.spacing.sm;
-        let divider = Rect::new(rect.x, rule_y, rect.width, 1.0);
-        let main = Rect::new(rect.x, rule_y + 1.0, rect.width, (rect.max_y() - rule_y - 1.0).max(0.0));
-        Self { strip_viewport, divider, main }
-    }
-
-    pub fn paint_chrome<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) {
-        out.declare(self.divider).fill(theme.palette.sidebar_border).finish();
+        let main_y = strip_viewport.max_y() + theme.metrics.spacing.sm;
+        let main = Rect::new(rect.x, main_y, rect.width, (rect.max_y() - main_y).max(0.0));
+        Self { strip_viewport, main }
     }
 }
 

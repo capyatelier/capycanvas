@@ -2979,3 +2979,41 @@ fn saved_values_for_settings_a_preset_no_longer_has_are_kept_and_skipped() {
     tools.drop_unreadable();
     assert_eq!(tools.overrides.get(&id), Some(&settings));
 }
+
+#[test]
+fn brush_type_tooltips_match_approved_english_and_exist_in_every_language() {
+    use crate::{BrushSettingsAction, BrushType, UiLanguage};
+    let expected = [
+        (BrushType::Stamp, "A stamp image is placed over and over along the stroke, at a set distance apart. Close together, the stamps overlap into a solid line. Pen pressure, tilt and speed can change the size, rotation and opacity of each stamp, and jitter adds random variation."),
+        (BrushType::DryMedia, "Graphite simulation, also used for charcoal, chalk and crayon. A pressure map is calculated from a 3D pen tip and a height map of the paper, so light strokes only color the raised grain. A non-linear contact equation simulates the hardness of the material: hard pencils need more pressure to make a dark mark."),
+        (BrushType::Ink, "A nib shape is swept along the stroke to draw one continuous line, instead of a row of stamps. Pressure changes the size of the nib, which sets the width of the line. A flat, angled nib draws thick lines in one direction and thin lines in the other, like a calligraphy pen."),
+        (BrushType::Bristle, "Simulation of a flat brush made of separate hairs, where each hair paints its own streak. Pressing harder spreads the brush and puts more hairs on the paper. Each hair runs out of paint along the stroke, which leaves dry gaps."),
+        (BrushType::WetPaint, "Simulation of the paint carried on a brush. The brush is loaded with your color when the stroke starts. As it moves, it picks up color from the layer and mixes it in. Pigment mixing uses the Kubelka-Munk model of real paint, so blue and yellow make green."),
+        (BrushType::Watercolor, "Live fluid simulation, 60 steps a second. A lattice Boltzmann solver moves water through the paper in cells 4-8 pixels wide. A second, coarser solver in the Stable Fluids family pushes open puddles around."),
+        (BrushType::Blender, "Smears the color already on the layer, without adding any of its own. Each point under the brush takes color from where the brush just came from, so colors stretch along the stroke and mix with what is there."),
+        (BrushType::Liquify, "Warps the image instead of painting on it. Each stroke changes a displacement map, which stores how far every point has moved. The image is always redrawn from the original using that map, so going over the same area many times doesn't blur it."),
+    ];
+    let english = Localizer::shared(UiLanguage::English);
+    for (kind, text) in expected {
+        assert_eq!(english.text(kind.about()).as_ref(), text, "{kind:?}");
+    }
+    for lang in UiLanguage::ALL {
+        let loc = Localizer::shared(lang);
+        for kind in BrushType::ALL {
+            let text = loc.text(kind.about());
+            assert!(!text.is_empty(), "{lang:?} {kind:?}");
+            if lang != UiLanguage::English {
+                assert_ne!(text.as_ref(), english.text(kind.about()).as_ref(), "untranslated {lang:?} {kind:?}");
+            }
+        }
+    }
+    let mut s = session(Platform::Gtk);
+    s.select_brush(DefaultBrushPreset::Paintbrush as u32).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let kind = s.state.brush_settings.as_ref().unwrap().brush_type.as_ref().unwrap();
+    assert_eq!(kind.description.as_ref(), english.text(kind.current.about()).as_ref());
+    assert_eq!(kind.options.len(), BrushType::ALL.len());
+    for option in &kind.options {
+        assert_eq!(option.description.as_ref(), english.text(option.kind.about()).as_ref());
+    }
+}

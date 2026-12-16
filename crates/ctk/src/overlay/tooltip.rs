@@ -11,6 +11,7 @@ const PLAIN_MAX_LINES: u32 = 4;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TooltipContent {
+    pub title: Option<Arc<str>>,
     pub text: Arc<str>,
     pub rows: Vec<TooltipRow>,
     pub figures: bool,
@@ -23,10 +24,17 @@ pub struct TooltipRow {
 }
 
 impl TooltipContent {
-    pub fn is_empty(&self) -> bool { self.text.is_empty() && self.rows.is_empty() }
+    pub fn titled(title: impl Into<Arc<str>>, text: impl Into<Arc<str>>) -> Self {
+        Self { title: Some(title.into()), text: text.into(), ..Self::default() }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.title.as_deref().is_none_or(str::is_empty) && self.text.is_empty() && self.rows.is_empty()
+    }
 
     pub fn plain(&self) -> String {
-        std::iter::once(self.text.to_string()).filter(|text| !text.is_empty())
+        self.title.as_deref().filter(|title| !title.is_empty()).map(str::to_owned).into_iter()
+            .chain(std::iter::once(self.text.to_string()).filter(|text| !text.is_empty()))
             .chain(self.rows.iter().map(|row| format!("{}: {}", row.label, row.value)))
             .collect::<Vec<_>>().join("\n")
     }
@@ -47,6 +55,7 @@ impl From<&str> for TooltipContent {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TooltipLayout {
     pub(crate) size: [u32; 2],
+    title: Option<Rect>,
     text: Option<Rect>,
     rows: Vec<[Rect; 2]>,
     max_lines: Option<u32>,
@@ -60,11 +69,18 @@ fn measure(text: &str, style: TypeStyle, tabular: bool, width: f32, max_lines: O
     ))
 }
 
+fn title_style(style: &TooltipStyle) -> TypeStyle {
+    TypeStyle { weight: 600.0, ..style.text }
+}
+
 impl TooltipLayout {
     pub(crate) fn new(content: &TooltipContent, style: &TooltipStyle) -> Self {
         let inner = (style.max_width - style.pad_x * 2.0).max(40.0);
-        let max_lines = content.rows.is_empty().then_some(PLAIN_MAX_LINES);
+        let heading = title_style(style);
+        let title_text = content.title.as_deref().filter(|t| !t.is_empty());
+        let max_lines = (content.rows.is_empty() && title_text.is_none()).then_some(PLAIN_MAX_LINES);
         let value_style = if content.figures { style.figure } else { style.text };
+        let title = title_text.map(|t| measure(t, heading, false, inner, None));
         let text = (!content.text.is_empty()).then(|| measure(&content.text, style.text, false, inner, max_lines));
         let keys: Vec<Size> = content.rows.iter().map(|row| measure(&row.label, style.text, false, inner, None)).collect();
         let key_width = keys.iter().fold(0f32, |w, size| w.max(size.width));
@@ -73,16 +89,22 @@ impl TooltipLayout {
             .map(|row| measure(&row.value, value_style, content.figures, value_room, None)).collect();
         let value_width = values.iter().fold(0f32, |w, size| w.max(size.width));
         let grid_width = if keys.is_empty() { 0.0 } else { key_width + style.column_gap + value_width };
-        let content_width = text.map_or(0.0, |size| size.width).max(grid_width);
+        let content_width = title.map_or(0.0, |size| size.width).max(text.map_or(0.0, |size| size.width)).max(grid_width);
         let width = (content_width + style.pad_x * 2.0).clamp(44.0, style.max_width).ceil();
         let inner = width - style.pad_x * 2.0;
         let mut y = style.pad_y;
+        let title = title.map(|size| {
+            let rect = Rect::new(style.pad_x, y, inner, size.height.max(heading.line_height));
+            y += rect.height;
+            rect
+        });
+        if title.is_some() && text.is_some() { y += style.row_gap; }
         let text = text.map(|size| {
             let rect = Rect::new(style.pad_x, y, inner, size.height.max(style.text.line_height));
             y += rect.height;
             rect
         });
-        if text.is_some() && !keys.is_empty() { y += style.section_gap; }
+        if (title.is_some() || text.is_some()) && !keys.is_empty() { y += style.section_gap; }
         let value_x = style.pad_x + key_width + style.column_gap;
         let rows = keys.iter().zip(&values).enumerate().map(|(index, (key, value))| {
             if index > 0 { y += style.row_gap; }
@@ -92,7 +114,7 @@ impl TooltipLayout {
             row
         }).collect();
         let height = (y + style.pad_y).max(style.text.line_height + style.pad_y * 2.0).ceil();
-        Self { size: [width as u32, height as u32], text, rows, max_lines }
+        Self { size: [width as u32, height as u32], title, text, rows, max_lines }
     }
 }
 
@@ -113,6 +135,11 @@ impl<C: Copy, M, A> TooltipPopup<'_, C, M, A> {
             .finish();
         let PopupKind::Tooltip(content) = &self.popup.kind else { return };
         let layout = TooltipLayout::new(content, &style);
+        if let (Some(title), Some(rect)) = (content.title.as_ref(), layout.title) {
+            ctx.declare(rect)
+                .text(title.clone(), title_style(&style), style.text_color, TextAlign::Start)
+                .finish();
+        }
         if let Some(rect) = layout.text {
             ctx.declare(rect)
                 .text(content.text.clone(), style.text, style.text_color, TextAlign::Start)
@@ -169,7 +196,7 @@ mod tests {
         let style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
         let rows = ["Typical", "Slowest 5%", "Slowest 1%"].map(|label| TooltipRow { label: label.into(), value: "16.67 ms".into() });
         let text = (0..8).map(|i| format!("Line {i} of a long explanation")).collect::<Vec<_>>().join(" ");
-        let content = TooltipContent { text: text.into(), rows: rows.to_vec(), figures: true };
+        let content = TooltipContent { title: None, text: text.into(), rows: rows.to_vec(), figures: true };
         let plain: PopupModel<&str, ()> = PopupModel::tooltip(1, content.text.clone().into(), Rect::ZERO, &style, 0);
         let rich: PopupModel<&str, ()> = PopupModel::tooltip(2, content, Rect::ZERO, &style, 0);
         assert!(rich.logical_size[1] as f32 > plain.logical_size[1] as f32 + 3.0 * style.text.line_height);
@@ -187,5 +214,26 @@ mod tests {
             assert!(value.rect.max_x() <= rich.logical_size[0] as f32 - style.pad_x + 0.5);
         }
         assert!(runs[3].rect.y > runs[1].rect.max_y());
+    }
+
+    #[test]
+    fn titled_tooltip_paints_bold_heading_above_untruncated_body() {
+        let theme = DefaultTheme::dark();
+        let style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
+        let body = "Graphite simulation, also used for charcoal, chalk and crayon. A pressure map is calculated from a 3D pen tip and a height map of the paper, so light strokes only color the raised grain. A non-linear contact equation simulates the hardness of the material: hard pencils need more pressure to make a dark mark.";
+        let content = TooltipContent::titled("Dry media", body);
+        assert_eq!(content.plain(), format!("Dry media\n{body}"));
+        let plain: PopupModel<&str, ()> = PopupModel::tooltip(1, body.into(), Rect::ZERO, &style, 0);
+        let titled: PopupModel<&str, ()> = PopupModel::tooltip(2, content, Rect::ZERO, &style, 0);
+        assert!(titled.logical_size[1] > plain.logical_size[1]);
+        assert!(titled.logical_size[0] as f32 <= style.max_width);
+        let scene = TooltipPopup { class: DefaultClass, popup: &titled, scale: 1.0 }.scene(&theme);
+        let runs: Vec<&TextRun> = scene.display_list.commands.iter().filter_map(|cmd| match cmd { DrawCmd::TextRun(run) => Some(run), _ => None }).collect();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text.as_ref(), "Dry media");
+        assert_eq!(runs[0].font_weight, 600.0);
+        assert_eq!(runs[1].text.as_ref(), body);
+        assert_eq!(runs[1].max_lines, None);
+        assert!(runs[1].rect.y >= runs[0].rect.max_y() + style.row_gap - 0.1);
     }
 }

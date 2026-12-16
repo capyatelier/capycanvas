@@ -464,12 +464,12 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
         menu || tip
     }
 
-    pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool
+    pub fn popup_pointer_motion(&mut self, pos: [f32; 2], tooltip_style: &TooltipStyle, now_ns: u64) -> bool
     where PK: Clone, PM: Clone,
     {
         if self.popups.top_menu().is_none() { return false; }
         self.hover_sample = None;
-        let changed = self.popups.pointer_moved(pos);
+        let changed = self.popups.pointer_moved_at(pos, tooltip_style, now_ns);
         self.set_hovered_cursor(Some(CursorIcon::Default)) || changed
     }
 
@@ -592,7 +592,9 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
         }
         self.invalidate_pointer_paint(components, &before, &mut out);
         out.cursor_changed = self.cursor_decision() != prev_cursor;
-        let changed = if menu_open || pt.is_none() {
+        let changed = if menu_open {
+            if pt.is_some() || !self.popups.has_menu_tooltip() { self.close_tooltip() } else { false }
+        } else if pt.is_none() {
             self.close_tooltip()
         } else if let Some((hit, rect, _)) = next {
             let target = &hit.target;

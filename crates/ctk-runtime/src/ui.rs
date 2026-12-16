@@ -117,6 +117,7 @@ pub enum AppInput {
         slot: PopupSlot,
         generation: u64,
         pos: [f32; 2],
+        now_ns: u64,
     },
     PopupClick {
         slot: PopupSlot,
@@ -746,8 +747,9 @@ impl<App: CtkApp> UiLoop<App> {
             presented.menu.clone()
         };
         let tooltip = self.resolve_popup_scene(PopupSlot::Tooltip, desired.tooltip_popup, sc, Some(&presented));
+        let tooltip_changed = desired.tooltip_popup != presented.desired.tooltip_popup;
         let popup_a11y = if desired.menu_popup.is_some() {
-            if menu_live && presented.accessible {
+            if (menu_live || tooltip_changed) && presented.accessible {
                 self.app.native_popup_a11y().map(Arc::new)
             } else {
                 presented.popup_a11y.clone()
@@ -916,7 +918,7 @@ impl<App: CtkApp> UiLoop<App> {
                 if !self.popup_generation_live(slot, generation) {
                     return;
                 }
-                DispatchedMsg::input(AppInput::PopupMotion { slot, generation, pos }, 0)
+                DispatchedMsg::input(AppInput::PopupMotion { slot, generation, pos, now_ns: now }, 0)
             }
             UiMsg::PopupPointerClick {
                 slot,

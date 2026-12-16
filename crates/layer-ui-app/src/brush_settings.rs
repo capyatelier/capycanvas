@@ -11,10 +11,10 @@ use layer_ui::{
     BrushTipWellView, CurveEditorAction, LibraryPage, PenInput, TipTarget, ToolOption, ToolbarContext, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
-    Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, ToggleInk,
+    BrushTypeFooter, Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, ToggleInk,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, mount_panel, mount_panel_with_body}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, mount_panel, mount_panel_with_body}};
 use layer_ui_kit::components::number_row::{MountedNumericControl, NumericControlPolicy};
 use layer_ui_kit::CapyButton;
 
@@ -271,32 +271,25 @@ fn push_choice<'a>(choice: &'a BrushSettingsChoice, blocks: &mut Vec<FormBlock<'
     }
 }
 
-fn header_kind(view: &BrushSettingsView) -> Option<FloatingKind<'_, DialogItem>> {
-    let kind = view.brush_type.as_ref().filter(|_| !(view.narrow || view.phone))?;
-    Some(FloatingKind {
-        label: &kind.label, value: kind.options.iter().find(|option| option.selected).map_or("", |option| &option.label),
+fn type_footer(view: &BrushSettingsView) -> Option<BrushTypeFooter<'_, DialogItem>> {
+    let kind = view.brush_type.as_ref()?;
+    Some(BrushTypeFooter {
+        item: item(BrushItem::Type),
+        label: &kind.label,
+        value: kind.options.iter().find(|option| option.selected).map_or("", |option| &option.label),
         description: &kind.description,
-        menu: part(BrushItem::Type, FormTarget::Activate), reset: kind.changed.then(|| (part(BrushItem::Type, FormTarget::Reset), &*kind.default_tooltip)),
+        reset: kind.changed.then_some(&*kind.default_tooltip),
     })
 }
 
 fn rail<'a>(view: &'a BrushSettingsView) -> Form<'a, DialogItem> {
-    let mut blocks = Vec::new();
     let compact = view.narrow || view.phone;
-    if let Some(kind) = view.brush_type.as_ref().filter(|_| compact) {
-        let current = kind.options.iter().find(|option| option.selected).map_or("", |option| &option.label);
-        blocks.push(FormBlock::Quiet {
-            row: FormRow { id: item(BrushItem::Type), label: &kind.label, description: &kind.description, control: FormControl::Menu(current), enabled: true },
-            reset: kind.changed.then_some(&*kind.default_tooltip),
-        });
-    }
     let entries = view.sections.iter().map(|group| FormEntry {
         icon: (!compact).then_some(group.icon),
         selected: view.query.is_empty() && group.section == view.section, marked: group.changed, ..entry(&group.label)
     }).collect();
     let id = item(BrushItem::Sections);
-    blocks.push(if compact { FormBlock::Strip { id, entries } } else { FormBlock::List { id, entries } });
-    Form { blocks }
+    Form { blocks: vec![if compact { FormBlock::Strip { id, entries } } else { FormBlock::List { id, entries } }] }
 }
 
 fn tip_well_blocks<'a>(host: &'a BrushSettingsHost, tip: &'a BrushTipWellView, target: TipTarget, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
@@ -421,6 +414,9 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                         enabled: true,
                     }));
                 }
+            }
+            if (view.narrow || view.phone) && let Some(footer) = type_footer(view) {
+                blocks.push(FormBlock::TypeFooter(footer));
             }
         }
         if group.section == BrushSettingsSection::Pen && group.show_well {
@@ -562,16 +558,21 @@ fn paint_panel(
         let add_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_ADD_MENU);
         let lib_search = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_SEARCH);
         let search_open = state.brush_settings.library.search_open;
-        let search_btn = tool(
+        let start = (!search_open).then(|| PageButton {
+            item: part(BrushItem::SearchToggle, FormTarget::Activate),
+            label: lib_search.as_ref(),
+            icon: Some("system-search-symbolic"),
+            kind: PageButtonKind::Search { active: false },
+            class: CapyButton::Standard,
+            enabled: true,
+        });
+        let search_clear = search_open.then(|| tool(
             BrushItem::SearchToggle,
-            if search_open { view.close_tooltip.as_ref() } else { lib_search.as_ref() },
-            if search_open { "layer-window-close-symbolic" } else { "system-search-symbolic" },
+            view.close_tooltip.as_ref(),
+            "layer-window-close-symbolic",
             true,
-        );
-        let mut tools = vec![
-            search_btn,
-            tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true),
-        ];
+        ));
+        let mut tools = vec![tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true)];
         if view.tile_scale.is_none() {
             tools.push(close);
         }
@@ -579,9 +580,10 @@ fn paint_panel(
             bounds,
             narrow: compact,
             modal: view.dialog.modal,
-            start: None,
+            start,
             eyebrow: "",
-            title: lib.eyebrow.as_ref(),
+            title: "",
+            dialog_label: lib.eyebrow.as_ref(),
             title_tooltip: "",
             title_part: None,
             name: None,
@@ -592,10 +594,10 @@ fn paint_panel(
                 state.brush_settings.library.search_field(),
                 lib_search.as_ref(),
             )),
+            search_clear,
             grip: part(BrushItem::Grip, FormTarget::Activate),
             tools,
             tool_rule_before: None,
-            kind: None,
             side: None,
             form: Form { blocks: Vec::new() },
             form_style: FormStyle::BrushColumn,
@@ -621,8 +623,8 @@ fn paint_panel(
             theme,
             &panel,
             host,
-            |out, body_mount, content, style| {
-                state.brush_settings.library.paint(ctx, out, body_mount, bounds, content, view, loc, theme, style);
+            |out, body_mount, content, _| {
+                state.brush_settings.library.paint(ctx, out, body_mount, bounds, content, view, loc, theme);
             },
         );
         return Some((parts, Vec::new()));
@@ -665,6 +667,7 @@ fn paint_panel(
         bounds, narrow: view.narrow || view.phone, modal: view.dialog.modal,
         start,
         eyebrow: &eyebrow, title: &view.title,
+        dialog_label: "",
         title_tooltip: &view.name_tooltip,
         title_part: view.available.then(|| part(BrushItem::Grip, FormTarget::Label)),
         name: name_field.map(|field| (part(BrushItem::Name, FormTarget::Field), field)),
@@ -673,10 +676,14 @@ fn paint_panel(
         search: search_open
             .then(|| form.field(item(BrushItem::Search)).map(|field| (part(BrushItem::Search, FormTarget::Field), field, search.as_ref())))
             .flatten(),
+        search_clear: None,
         grip: part(BrushItem::Grip, FormTarget::Activate), tools,
         tool_rule_before: view.available.then_some(2),
-        kind: view.available.then(|| header_kind(view)).flatten(),
-        side: view.available.then(|| PanelRail { width: theme.metrics.drawer.sidebar_width, form: rail(view) }),
+        side: view.available.then(|| PanelRail {
+            width: theme.metrics.drawer.sidebar_width,
+            form: rail(view),
+            footer: (!(view.narrow || view.phone)).then(|| type_footer(view)).flatten(),
+        }),
         form: if view.available { body(view, &state.brush_settings) } else { Form { blocks: Vec::new() } },
         form_style: FormStyle::BrushColumn,
         scroll: form.scroll(),
@@ -785,8 +792,15 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Type, T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: "brush_type".into() }),
         (B::Type, _) => {
             let kind = view.brush_type.as_ref()?;
-            Some(menu(&kind.label, kind.options.iter().map(|option| (option.label.to_string(), option.selected, true,
-                UiAction::ToolbarEdit { context: context(snap), action: Box::new(option.action.clone()) }))))
+            let items = kind.options.iter().map(|option| {
+                ContextMenuItem::command(
+                    option.label.to_string(),
+                    UiAction::ToolbarEdit { context: context(snap), action: Box::new(option.action.clone()) },
+                )
+                .radio(option.selected)
+                .with_tooltip(option.description.clone())
+            }).collect();
+            Some(Activation::Menu(ContextMenu { title: kind.label.to_string(), sections: vec![items] }))
         }
         (B::Sections, T::Option(index)) => action(BrushSettingsAction::Section { section: view.sections.get(index)?.section }),
         (B::More, _) => view.more.as_ref().and_then(|more| action(more.action.clone())),
@@ -844,6 +858,15 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Curve(pen), T::Activate) => edit(&UiAction::CurveEditor { target: pen_input(view, pen)?.curve_target.clone(), action: CurveEditorAction::Reset }),
         _ => None,
     }
+}
+
+pub(crate) fn tooltip_content(view: &BrushSettingsView, part: FormPart<DialogItem>, loc: &layer_ui::Localizer) -> Option<ctk::TooltipContent> {
+    if let DialogItem::Brush(BrushItem::Type) = part.item && part.target != FormTarget::Reset {
+        let kind = view.brush_type.as_ref()?;
+        let current = kind.options.iter().find(|option| option.selected).map_or("", |option| option.label.as_ref());
+        return (!kind.description.is_empty()).then(|| ctk::TooltipContent::titled(current, kind.description.as_ref()));
+    }
+    tooltip(view, part, loc).map(Into::into)
 }
 
 pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc: &layer_ui::Localizer) -> Option<String> {

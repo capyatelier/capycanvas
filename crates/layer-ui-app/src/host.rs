@@ -1282,8 +1282,9 @@ impl WorkspaceHost {
         let theme = self.state.frame_theme(dark);
         self.state.popups.surface_scene(slot, self.state.popups.open_menu_key().map(AppPopupKey::menu_class).unwrap_or_default(), scale, &theme)
     }
-    pub fn popup_pointer_motion(&mut self, pos: [f32; 2]) -> bool {
-        self.state.shell.popup_pointer_motion(pos)
+    pub fn popup_pointer_motion(&mut self, pos: [f32; 2], now_ns: u64) -> bool {
+        let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
+        self.state.shell.popup_pointer_motion(pos, &style, now_ns)
     }
     fn record_popup_rename_invoker(&mut self, opener_mount: Option<MountId>, win: &WindowOutcome<AppIntent>) {
         if let Some(mount) = opener_mount && win.ops.iter().any(|op| matches!(

@@ -1487,6 +1487,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
                 label: "Copy".into(),
                 icon: None,
                 shortcut: Some("Ctrl+C".into()),
+                tooltip: None,
                 enabled: true,
                 selected: Some(crate::ChoiceIndicator::Check(true)),
                 heading: false,
@@ -1500,6 +1501,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
                     label: "Transform".into(),
                     icon: None,
                     shortcut: None,
+                    tooltip: None,
                     enabled: false,
                     selected: None,
                     heading: false,
@@ -1512,6 +1514,7 @@ fn window_controls_and_popup_scene_props_paint_scenes() {
                     label: "Paste".into(),
                     icon: None,
                     shortcut: None,
+                    tooltip: None,
                     enabled: true,
                     selected: None,
                     heading: false,
@@ -3020,12 +3023,30 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
         crate::KeyModifiers::default(), &[], 1, due + 4, &style, |_| None);
     assert_eq!(shell.desired_cursor(), CursorIcon::Hidden, "the frame after the menu closes resolves the canvas cursor under the still pointer");
     shell.popups.open_menu("Menu", "Menu".into(), vec![], rect, &menu_style, due + 4);
-    shell.popup_pointer_motion([5.0, 5.0]);
+    shell.popup_pointer_motion([5.0, 5.0], &style, due + 4);
     shell.popups.close_menu();
     assert!(shell.retained_hover().is_none(), "popup-local motion is never main-window hover");
     shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &next, false, sample,
         Some(PointerSource::Touch { id: 1 }), crate::KeyModifiers::default(), &[], 1, due + 5, &style, |_| None);
     assert!(shell.retained_hover().is_none(), "touch does not produce a hover sample");
+
+    let mut item = crate::PopupItemSpec::command("Dry media", Some(1u32));
+    item.tooltip = Some(crate::TooltipContent::titled("Dry media", "Graphite simulation."));
+    shell.popups.set_viewport(Rect::new(0.0, 0.0, 800.0, 600.0));
+    shell.popups.open_menu("Type", "Type".into(), vec![vec![item]], rect, &menu_style, due + 10);
+    let pane = shell.popups.root_menu().unwrap().placed_rect(Rect::new(0.0, 0.0, 800.0, 600.0));
+    let bounds = shell.popups.menu_bounds().unwrap();
+    let row = shell.popups.root_menu().unwrap().items[0].rect;
+    let pt = [pane.x - bounds.x + row.x + row.width * 0.5, pane.y - bounds.y + row.y + row.height * 0.5];
+    shell.popup_pointer_motion(pt, &style, due + 20);
+    assert!(shell.popups.tick_tooltip(due + 20 + crate::TOOLTIP_DELAY_NS, &style));
+    assert!(shell.popups.tooltip().is_some());
+    shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &next, false, None, None,
+        crate::KeyModifiers::default(), &[], 1, due + 20 + crate::TOOLTIP_DELAY_NS + 1, &style, |_| None);
+    assert!(shell.popups.tooltip().is_some(), "presented hover without a main-window pointer keeps the menu tooltip");
+    shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &next, false, Some([300.0, 300.0]), Some(mouse),
+        crate::KeyModifiers::default(), &[], 1, due + 20 + crate::TOOLTIP_DELAY_NS + 2, &style, |_| None);
+    assert!(shell.popups.tooltip().is_none(), "moving onto the main window clears the menu tooltip");
 }
 
 #[test]

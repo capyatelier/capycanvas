@@ -45,7 +45,7 @@ impl LayerAttachmentControl {
             page: None,
             icon: Some(self.icon.into()), label: self.label, selected: Some(self.checked), exclusive: false,
             enabled: self.action.is_some(), action: self.action.map(|action| UiAction::Layer { action }),
-            hint: self.description, bindings: Vec::new(), sections: Vec::new(),
+            hint: self.description, tooltip: None, bindings: Vec::new(), sections: Vec::new(),
         }
     }
 }
@@ -79,7 +79,7 @@ pub(super) fn group_mode_menu(doc: &Document, id: OccurrenceHandle, l: &Localize
         label: l.text(MessageId::RESOURCES_BLEND_PASS_THROUGH).to_string(),
         selected: Some(row.passes_through()), exclusive: false, enabled: action.is_some(),
         action: action.map(|action| UiAction::Layer { action }),
-        hint: String::new(), bindings: Vec::new(), sections: Vec::new(),
+        hint: String::new(), tooltip: None, bindings: Vec::new(), sections: Vec::new(),
     })
 }
 

@@ -446,7 +446,7 @@ impl WorkspaceView {
         let submenu = ContextMenuItem {
             page: None,
             label: visibility_label, icon: None, selected: None, exclusive: false, action: None, enabled: true,
-            hint: String::new(), bindings: Vec::new(), sections: vec![choices],
+            hint: String::new(), tooltip: None, bindings: Vec::new(), sections: vec![choices],
         };
         self.switcher_menu = ContextMenu {
             title: localization.text(MessageId::WORKSPACE_WORKSPACES).to_string(),

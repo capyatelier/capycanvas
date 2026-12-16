@@ -41,6 +41,7 @@ pub struct PopupItemSpec<A> {
     pub label: String,
     pub icon: Option<IconId>,
     pub shortcut: Option<String>,
+    pub tooltip: Option<TooltipContent>,
     pub enabled: bool,
     pub selected: Option<ChoiceIndicator>,
     pub heading: bool,
@@ -58,6 +59,7 @@ impl<A> PopupItemSpec<A> {
             label: label.into(),
             icon: None,
             shortcut: None,
+            tooltip: None,
             enabled: true,
             selected: None,
             heading: false,
@@ -73,6 +75,7 @@ impl<A> PopupItemSpec<A> {
             label: label.into(),
             icon: None,
             shortcut: None,
+            tooltip: None,
             enabled: false,
             selected: None,
             heading: true,
@@ -361,15 +364,27 @@ impl<M, A> PopupModel<M, A> {
         style: &TooltipStyle,
         opened_input_ns: u64,
     ) -> Self {
+        Self::tooltip_at(id, content, anchor_rect, PlacementSide::Bottom, PlacementAlign::Center, style, opened_input_ns)
+    }
+
+    fn tooltip_at(
+        id: u64,
+        content: TooltipContent,
+        anchor_rect: Rect,
+        placement_side: PlacementSide,
+        placement_align: PlacementAlign,
+        style: &TooltipStyle,
+        opened_input_ns: u64,
+    ) -> Self {
         let size = TooltipLayout::new(&content, style).size;
         Self {
             id,
             rows_id: id,
             kind: PopupKind::Tooltip(content),
             anchor_rect: normalize_anchor(anchor_rect),
-            placement_side: PlacementSide::Bottom,
+            placement_side,
             placement_gap: TOOLTIP_ANCHOR_GAP,
-            placement_align: PlacementAlign::Center,
+            placement_align,
             logical_size: size,
             natural_size: size,
             scroll_y: 0.0,
@@ -473,9 +488,16 @@ impl<M, A> PopupModel<M, A> {
 #[derive(Clone, Debug)]
 pub enum TooltipPhase<M, A> {
     Idle,
-    Armed { content: TooltipContent, anchor_rect: Rect, due_ns: u64 },
+    Armed { content: TooltipContent, anchor_rect: Rect, side: PlacementSide, align: PlacementAlign, due_ns: u64 },
     Browsing { until_ns: u64 },
     Visible(PopupModel<M, A>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MenuTooltipKey {
+    pane: u64,
+    rows_id: u64,
+    row: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -501,6 +523,7 @@ struct MenuTouchTarget {
     rows_id: u64,
     row: Option<usize>,
     start_scroll: f32,
+    has_tooltip: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -551,6 +574,8 @@ pub struct PopupStack<M, A> {
     hint: Option<PopupFade>,
     reduced_motion: bool,
     tooltip: TooltipPhase<M, A>,
+    menu_tooltip: Option<MenuTooltipKey>,
+    tooltip_from_menu: bool,
     last_style: Option<MenuStyle>,
     last_viewport: Option<Rect>,
     next_id: u64,
@@ -574,6 +599,8 @@ impl<M, A> Default for PopupStack<M, A> {
             hint: None,
             reduced_motion: false,
             tooltip: TooltipPhase::Idle,
+            menu_tooltip: None,
+            tooltip_from_menu: false,
             last_style: None,
             last_viewport: None,
             next_id: 1,
@@ -700,11 +727,22 @@ impl<M, A> PopupStack<M, A> {
         }
     }
 
+    pub fn has_menu_tooltip(&self) -> bool {
+        self.tooltip_from_menu
+    }
+
     pub fn next_timer_ns(&self) -> Option<u64> {
-        match &self.tooltip {
+        let tip = match &self.tooltip {
             TooltipPhase::Armed { due_ns, .. } => Some(*due_ns),
             TooltipPhase::Browsing { until_ns } => Some(*until_ns),
             TooltipPhase::Idle | TooltipPhase::Visible(_) => None,
+        };
+        let hold = self.touch.as_ref()
+            .filter(|touch| touch.target.is_some_and(|target| target.has_tooltip))
+            .and_then(|touch| touch.contacts.repeat_deadline());
+        match (tip, hold) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -747,6 +785,8 @@ impl<M, A> PopupStack<M, A> {
         self.morph = None;
         let id = if switched.is_some() { self.menu_surface_id } else { self.reserve_menu_surface() };
         self.tooltip = TooltipPhase::Idle;
+        self.menu_tooltip = None;
+        self.tooltip_from_menu = false;
         self.last_style = Some(*style);
         let mut model = PopupModel::from_sections(id, menu, title, sections, anchor_rect, style, input_ns);
         if switched.is_some() { model.rows_id = self.alloc_id(); }
@@ -873,6 +913,9 @@ impl<M, A> PopupStack<M, A> {
         } else {
             child.placement_side = placement.side;
         }
+        if self.tooltip_from_menu {
+            self.close_tooltip();
+        }
         self.next_id += 1;
         child.highlight = if keyboard { MenuHighlight::Keyboard(child.first_interactive()) } else { MenuHighlight::None };
         let parent = self.menus.last_mut().unwrap();
@@ -904,6 +947,15 @@ impl<M, A> PopupStack<M, A> {
             if row.is_empty() { self.menus.truncate(child); break; }
             self.menus[child].anchor_rect = Rect::new(placed.x, row.y, placed.width, row.height);
         }
+        if let Some(key) = self.menu_tooltip
+            && self.menus[level].id == key.pane
+            && self.menus[level].rows_id == key.rows_id
+        {
+            match self.menu_item_row_rect(level, key.row) {
+                Some(row) => { self.reanchor_tooltip(row); }
+                None => { self.close_tooltip(); }
+            }
+        }
         self.bump_content_rev();
         true
     }
@@ -923,6 +975,84 @@ impl<M, A> PopupStack<M, A> {
         self.hover_menu_item(self.hit_pane(pos))
     }
 
+    pub fn pointer_moved_at(&mut self, pos: [f32; 2], tooltip_style: &TooltipStyle, now_ns: u64) -> bool
+    where M: Clone, A: Clone,
+    {
+        self.pointer = self.menu_bounds().map(|bounds| [pos[0] + bounds.x, pos[1] + bounds.y]);
+        let hit = self.hit_pane(pos);
+        let hovered = self.hover_menu_item(hit);
+        let tip = self.derive_menu_tooltip(hit, tooltip_style, now_ns);
+        hovered | tip
+    }
+
+    fn menu_item_row_rect(&self, level: usize, idx: usize) -> Option<Rect> {
+        let pane = self.menus.get(level)?;
+        let item = pane.items.get(idx).filter(|item| item.is_interactive())?;
+        let placed = pane.placed_rect(self.viewport());
+        let row = Rect::new(placed.x, placed.y + item.rect.y - pane.scroll_y, placed.width, item.rect.height)
+            .intersect(pane.row_viewport().translate(placed.x, placed.y));
+        (!row.is_empty()).then_some(row)
+    }
+
+    fn menu_item_tooltip(&self, level: usize, idx: usize, style: &TooltipStyle) -> Option<(MenuTooltipKey, TooltipContent, Rect, PlacementSide, PlacementAlign)> {
+        let pane = self.menus.get(level)?;
+        let item = pane.items.get(idx).filter(|item| item.is_interactive())?;
+        let content = item.tooltip.as_ref().filter(|tip| !tip.is_empty())?.clone();
+        let row = self.menu_item_row_rect(level, idx)?;
+        let viewport = self.viewport();
+        let placed = pane.placed_rect(viewport);
+        let tip_w = TooltipLayout::new(&content, style).size[0] as f32;
+        let preferred = if pane.placement_side == PlacementSide::Left { PlacementSide::Left } else { PlacementSide::Right };
+        let fits_right = placed.max_x() + TOOLTIP_ANCHOR_GAP + tip_w <= viewport.max_x();
+        let fits_left = placed.x - TOOLTIP_ANCHOR_GAP - tip_w >= viewport.x;
+        let (anchor, side, align) = if fits_right || fits_left {
+            (row, preferred, PlacementAlign::Start)
+        } else {
+            (placed, PlacementSide::Top, PlacementAlign::Center)
+        };
+        let key = MenuTooltipKey { pane: pane.id, rows_id: pane.rows_id, row: idx };
+        Some((key, content, anchor, side, align))
+    }
+
+    fn derive_menu_tooltip(&mut self, hit: Option<(usize, Option<usize>)>, style: &TooltipStyle, now_ns: u64) -> bool {
+        let target = hit.and_then(|(level, idx)| self.menu_item_tooltip(level, idx?, style));
+        let Some((key, content, anchor_rect, side, align)) = target else {
+            self.menu_tooltip = None;
+            if !self.tooltip_from_menu { return false; }
+            if matches!(self.tooltip, TooltipPhase::Visible(_)) {
+                self.tooltip = TooltipPhase::Browsing { until_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS) };
+                self.bump_content_rev();
+                return true;
+            }
+            if !matches!(self.tooltip, TooltipPhase::Browsing { until_ns } if now_ns < until_ns) {
+                self.tooltip = TooltipPhase::Idle;
+                self.tooltip_from_menu = false;
+            }
+            return false;
+        };
+        let same_target = self.menu_tooltip == Some(key);
+        self.menu_tooltip = Some(key);
+        self.tooltip_from_menu = true;
+        match &mut self.tooltip {
+            TooltipPhase::Visible(_) => self.show_tooltip_at(content, anchor_rect, (side, align), style, now_ns, same_target),
+            TooltipPhase::Browsing { until_ns } if now_ns < *until_ns =>
+                self.show_tooltip_at(content, anchor_rect, (side, align), style, now_ns, false),
+            TooltipPhase::Armed { content: armed, anchor_rect: anchor, side: armed_side, align: armed_align, .. } if same_target => {
+                *armed = content;
+                *anchor = anchor_rect;
+                *armed_side = side;
+                *armed_align = align;
+                false
+            }
+            _ => {
+                self.tooltip = TooltipPhase::Armed {
+                    content, anchor_rect, side, align, due_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS),
+                };
+                false
+            }
+        }
+    }
+
     fn follow_pointer(&mut self) -> bool
     where M: Clone, A: Clone,
     {
@@ -937,13 +1067,21 @@ impl<M, A> PopupStack<M, A> {
         let bounds = self.menu_bounds()?;
         let world = [pos[0] + bounds.x, pos[1] + bounds.y];
         if phase == PointerPhase::Down {
+            if self.tooltip_from_menu {
+                self.close_tooltip();
+            }
             if self.touch.is_none() {
                 let target = self.hit_pane(pos).map(|(level, row)| {
                     let pane = &self.menus[level];
-                    MenuTouchTarget { pane: pane.id, rows_id: pane.rows_id, row, start_scroll: pane.scroll_y }
+                    let has_tooltip = row.and_then(|idx| pane.items.get(idx))
+                        .is_some_and(|item| item.is_interactive() && item.tooltip.as_ref().is_some_and(|tip| !tip.is_empty()));
+                    MenuTouchTarget { pane: pane.id, rows_id: pane.rows_id, row, start_scroll: pane.scroll_y, has_tooltip }
                 });
                 let mut contacts = Contacts::default();
                 contacts.contact(contact, Phase::Down, Some(world), device_ns, policy, true);
+                if !target.is_some_and(|target| target.has_tooltip) {
+                    contacts.decline_hold();
+                }
                 self.touch = Some(MenuTouch { origin_y: world[1], target, contacts });
             }
             return None;
@@ -965,7 +1103,7 @@ impl<M, A> PopupStack<M, A> {
         }
         if phase == Phase::Move {
             self.touch = Some(touch);
-        } else if touch.contacts.stationary() {
+        } else if touch.contacts.stationary() && touch.contacts.decided() != Some(Intent::Hold) {
             let initial_hit = pane.map(|(level, target)| (level, target.row));
             if self.hit_pane(pos) == initial_hit { return Some(pos); }
         }
@@ -1006,6 +1144,9 @@ impl<M, A> PopupStack<M, A> {
         let depth = depth.max(1);
         if self.depth() <= depth { return false; }
         self.menus.truncate(depth);
+        if self.tooltip_from_menu {
+            self.close_tooltip();
+        }
         self.bump_content_rev();
         true
     }
@@ -1025,7 +1166,11 @@ impl<M, A> PopupStack<M, A> {
     pub fn derive_tooltip(
         &mut self, target: Option<(TooltipContent, Rect)>, same_target: bool, style: &TooltipStyle, now_ns: u64,
     ) -> bool {
-        if !self.menus.is_empty() { return self.close_tooltip(); }
+        if !self.menus.is_empty() {
+            return if self.tooltip_from_menu { false } else { self.close_tooltip() };
+        }
+        self.menu_tooltip = None;
+        self.tooltip_from_menu = false;
         let Some((content, anchor_rect)) = target else {
             if matches!(self.tooltip, TooltipPhase::Visible(_)) {
                 self.tooltip = TooltipPhase::Browsing { until_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS) };
@@ -1038,9 +1183,9 @@ impl<M, A> PopupStack<M, A> {
             return false;
         };
         match &mut self.tooltip {
-            TooltipPhase::Visible(_) => self.show_tooltip(content, anchor_rect, style, now_ns, same_target),
+            TooltipPhase::Visible(_) => self.show_tooltip_at(content, anchor_rect, (PlacementSide::Bottom, PlacementAlign::Center), style, now_ns, same_target),
             TooltipPhase::Browsing { until_ns } if now_ns < *until_ns =>
-                self.show_tooltip(content, anchor_rect, style, now_ns, false),
+                self.show_tooltip_at(content, anchor_rect, (PlacementSide::Bottom, PlacementAlign::Center), style, now_ns, false),
             TooltipPhase::Armed { content: armed, anchor_rect: anchor, .. } if same_target => {
                 *armed = content;
                 *anchor = anchor_rect;
@@ -1048,7 +1193,8 @@ impl<M, A> PopupStack<M, A> {
             }
             _ => {
                 self.tooltip = TooltipPhase::Armed {
-                    content, anchor_rect, due_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS),
+                    content, anchor_rect, side: PlacementSide::Bottom, align: PlacementAlign::Center,
+                    due_ns: now_ns.saturating_add(TOOLTIP_DELAY_NS),
                 };
                 false
             }
@@ -1056,46 +1202,73 @@ impl<M, A> PopupStack<M, A> {
     }
 
     pub fn tick_tooltip(&mut self, now_ns: u64, style: &TooltipStyle) -> bool {
-        if !self.menus.is_empty() { return self.close_tooltip(); }
+        let held_tip = self.touch.as_mut()
+            .filter(|touch| touch.target.is_some_and(|target| target.has_tooltip)
+                && touch.contacts.repeat_deadline().is_some_and(|due| now_ns >= due))
+            .and_then(|touch| (touch.contacts.advance(now_ns) == Some(Intent::Hold)).then_some(touch.target?))
+            .and_then(|target| {
+                let level = self.visible_menus().find(|(_, pane)| pane.id == target.pane && pane.rows_id == target.rows_id).map(|(level, _)| level)?;
+                let row = target.row?;
+                let tip = self.menu_item_tooltip(level, row, style)?;
+                Some((row, tip))
+            });
+        if let Some((row, (key, content, anchor_rect, side, align))) = held_tip {
+            let _ = self.set_highlighted_with_mode(Some(row), false);
+            self.menu_tooltip = Some(key);
+            self.tooltip_from_menu = true;
+            self.hint = PopupFade::hint(style.motion, self.reduced_motion, now_ns);
+            return self.show_tooltip_at(content, anchor_rect, (side, align), style, now_ns, false);
+        }
+        if !self.menus.is_empty() && !self.tooltip_from_menu { return self.close_tooltip(); }
         if matches!(&self.tooltip, TooltipPhase::Browsing { until_ns } if now_ns >= *until_ns) {
             self.tooltip = TooltipPhase::Idle;
+            self.menu_tooltip = None;
+            self.tooltip_from_menu = false;
             return false;
         }
         if !matches!(&self.tooltip, TooltipPhase::Armed { due_ns, .. } if now_ns >= *due_ns) {
             return false;
         }
-        let TooltipPhase::Armed { content, anchor_rect, .. } =
+        let TooltipPhase::Armed { content, anchor_rect, side, align, .. } =
             std::mem::replace(&mut self.tooltip, TooltipPhase::Idle) else { return false };
         self.hint = PopupFade::hint(style.motion, self.reduced_motion, now_ns);
-        self.show_tooltip(content, anchor_rect, style, now_ns, false)
+        self.show_tooltip_at(content, anchor_rect, (side, align), style, now_ns, false)
     }
 
-    fn show_tooltip(
-        &mut self, content: TooltipContent, anchor_rect: Rect, style: &TooltipStyle, input_ns: u64, same_target: bool,
+    fn show_tooltip_at(
+        &mut self, content: TooltipContent, anchor_rect: Rect, (side, align): (PlacementSide, PlacementAlign),
+        style: &TooltipStyle, input_ns: u64, same_target: bool,
     ) -> bool {
         let anchor_rect = normalize_anchor(anchor_rect);
         let (id, opened_ns) = if let TooltipPhase::Visible(tip) = &mut self.tooltip {
             if matches!(&tip.kind, PopupKind::Tooltip(shown) if *shown == content) {
-                if tip.anchor_rect == anchor_rect { return false; }
+                if tip.anchor_rect == anchor_rect && tip.placement_side == side && tip.placement_align == align { return false; }
                 tip.anchor_rect = anchor_rect;
+                tip.placement_side = side;
+                tip.placement_align = align;
                 if !same_target { tip.opened_input_ns = input_ns; }
                 self.bump_content_rev();
                 return true;
             }
             (tip.id, if same_target { tip.opened_input_ns } else { input_ns })
         } else { (self.alloc_id(), input_ns) };
-        self.tooltip = TooltipPhase::Visible(PopupModel::tooltip(id, content, anchor_rect, style, opened_ns));
+        self.tooltip = TooltipPhase::Visible(PopupModel::tooltip_at(id, content, anchor_rect, side, align, style, opened_ns));
         self.bump_content_rev();
         true
     }
 
     pub fn open_tooltip(&mut self, content: TooltipContent, anchor_rect: Rect, style: &TooltipStyle, input_ns: u64) -> bool {
         if !self.menus.is_empty() { return false; }
-        self.show_tooltip(content, anchor_rect, style, input_ns, true)
+        self.menu_tooltip = None;
+        self.tooltip_from_menu = false;
+        self.show_tooltip_at(content, anchor_rect, (PlacementSide::Bottom, PlacementAlign::Center), style, input_ns, true)
     }
 
     pub fn close_menu(&mut self) -> bool {
         if self.menus.is_empty() { return false; }
+        if self.tooltip_from_menu {
+            self.close_tooltip();
+        }
         let menus = std::mem::take(&mut self.menus);
         let dismissed = menus.first().is_some_and(|root| Some(root.id) == self.dismissed_surface);
         self.exit = self.last_style.filter(|_| !dismissed).and_then(|style| PopupFade::exit(style.motion, self.reduced_motion, self.entrance))
@@ -1151,6 +1324,8 @@ impl<M, A> PopupStack<M, A> {
     pub fn close_tooltip(&mut self) -> bool {
         let was_visible = matches!(self.tooltip, TooltipPhase::Visible(_));
         self.tooltip = TooltipPhase::Idle;
+        self.menu_tooltip = None;
+        self.tooltip_from_menu = false;
         self.hint = None;
         if was_visible {
             self.bump_content_rev();
@@ -1186,6 +1361,9 @@ impl<M, A> PopupStack<M, A> {
     {
         self.last_style = Some(*style);
         self.last_viewport = Some(viewport);
+        if self.tooltip_from_menu && !matches!(key.keysym, KEYSYM_RETURN | KEYSYM_KP_ENTER | KEYSYM_SPACE) {
+            self.close_tooltip();
+        }
         let Some(top) = self.menus.last() else {
             return MenuKeyOutcome::Ignored;
         };
@@ -2271,5 +2449,57 @@ mod tests {
         let upd = stack.activate_menu_item(0, |a| a);
         assert_eq!(upd.intents_iter().copied().collect::<Vec<_>>(), vec![20]);
         assert!(stack.top_menu().is_none());
+    }
+
+    #[test]
+    fn menu_item_hover_and_touch_hold_show_tooltip_beside_menu_without_choosing() {
+        let theme = DefaultTheme::dark();
+        let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
+        let viewport = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut stamp = PopupItemSpec::command("Stamp", Some(1u32));
+        stamp.tooltip = Some(TooltipContent::titled("Stamp", "A stamp image is placed along the stroke."));
+        let mut dry = PopupItemSpec::command("Dry media", Some(2u32));
+        dry.tooltip = Some(TooltipContent::titled("Dry media", "Graphite simulation."));
+        let plain = PopupItemSpec::command("Plain", Some(3u32));
+        let mut stack = PopupStack::new();
+        stack.set_viewport(viewport);
+        stack.open_menu("type", "Type".into(), vec![vec![stamp, dry, plain]], Rect::new(40.0, 120.0, 36.0, 36.0), &menu_style, 10);
+
+        let pane = stack.root_menu().unwrap();
+        let placed = pane.placed_rect(viewport);
+        let surface = stack.menu_bounds().unwrap();
+        let row_pt = |idx: usize| {
+            let r = pane.items[idx].rect;
+            [placed.x - surface.x + r.x + r.width * 0.5, placed.y - surface.y + r.y + r.height * 0.5]
+        };
+        let (p0, p1, p2) = (row_pt(0), row_pt(1), row_pt(2));
+
+        assert!(stack.pointer_moved_at(p0, &tip_style, 100));
+        assert!(stack.tooltip().is_none());
+        assert_eq!(stack.next_timer_ns(), Some(100 + TOOLTIP_DELAY_NS));
+        assert!(stack.tick_tooltip(100 + TOOLTIP_DELAY_NS, &tip_style));
+        let tip = stack.tooltip().unwrap();
+        let tip_rect = tip.placed_rect(viewport);
+        assert!(tip_rect.x >= placed.max_x() + TOOLTIP_ANCHOR_GAP - 0.1, "tooltip sits beside the menu: {tip_rect:?} vs {placed:?}");
+        assert!(matches!(&tip.kind, PopupKind::Tooltip(c) if c.title.as_deref() == Some("Stamp")));
+
+        assert!(stack.pointer_moved_at(p1, &tip_style, 100 + TOOLTIP_DELAY_NS + 10));
+        assert!(matches!(&stack.tooltip().unwrap().kind, PopupKind::Tooltip(c) if c.title.as_deref() == Some("Dry media")));
+
+        assert!(stack.pointer_moved_at(p2, &tip_style, 100 + TOOLTIP_DELAY_NS + 20));
+        assert!(stack.tooltip().is_none());
+
+        let policy = Policy::logical(1.0);
+        assert_eq!(stack.touch_menu(5, PointerPhase::Down, p0, 2_000_000_000, policy), None);
+        assert_eq!(stack.next_timer_ns(), Some(2_000_000_000 + policy.tap_ns()));
+        assert!(stack.tick_tooltip(2_000_000_000 + policy.tap_ns(), &tip_style));
+        assert!(matches!(&stack.tooltip().unwrap().kind, PopupKind::Tooltip(c) if c.title.as_deref() == Some("Stamp")));
+        assert_eq!(stack.touch_menu(5, PointerPhase::Up, p0, 2_000_000_000 + policy.tap_ns() + 50_000_000, policy), None);
+        assert!(stack.tooltip().is_some());
+        assert!(stack.top_menu().is_some());
+
+        assert!(stack.close_menu());
+        assert!(stack.tooltip().is_none());
     }
 }

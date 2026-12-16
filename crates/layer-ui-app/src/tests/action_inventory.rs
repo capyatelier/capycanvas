@@ -646,8 +646,13 @@ fn bs_hdr_the_brush_settings_header_keeps_every_slot_fixed_across_brush_type_and
         };
         let first = slots(&rig);
         let panel = rig.session.state().brush_settings.as_ref().unwrap().bounds;
-        let header = layer_ui_kit::metrics::brush_settings_header::TITLES_WIDTH + layer_ui_kit::metrics::brush_settings_header::GAP;
-        assert!(first.3[0].x0 as f32 - panel.x > header, "Type sits after the fixed title block: {:?} in {panel:?}", first.3[0]);
+        assert!(
+            first.3[0].x1 as f32 <= panel.x + layer_ui::BRUSH_SETTINGS_SIDEBAR_WIDTH + 1.0
+                && first.3[0].y0 as f32 > panel.y + 55.0
+                && first.3[0].y1 as f32 <= panel.y + panel.height + 1.0,
+            "Type sits at the bottom of the editor sidebar: {:?} in {panel:?}",
+            first.3[0],
+        );
         let kind = rig.session.state().brush_settings.as_ref().unwrap().brush_type.as_ref().unwrap().options.iter().find(|o| !o.selected).unwrap().action.clone();
         let _ = rig.session.dispatch(kind);
         rig.publish();

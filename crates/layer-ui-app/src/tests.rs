@@ -3196,13 +3196,13 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     assert!(!popup_scene.display_list.commands.is_empty());
     let enabled_item = popup.items.iter().find(|i| i.enabled).expect("enabled menu item");
     let item_center = host.menu_row_center(enabled_item.rect);
-    assert!(host.popup_pointer_motion(item_center));
+    assert!(host.popup_pointer_motion(item_center, 0));
     let hovered_tree = host.native_popup_a11y().expect("native menu");
     let hovered = hovered_tree.nodes.iter().find(|(id, _)| *id == hovered_tree.focus).unwrap();
     assert_eq!((hovered.1.role(), hovered.1.label()), (accesskit::Role::MenuItem, Some(enabled_item.label.as_str())));
     let hovered_popup_scene = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.0).unwrap();
     assert!(hovered_popup_scene.display_list.commands.len() > popup_scene.display_list.commands.len());
-    assert!(!host.popup_pointer_motion(item_center));
+    assert!(!host.popup_pointer_motion(item_center, 1));
 
     let esc = host.key_event(
         &KeyPress {
@@ -7776,7 +7776,7 @@ fn cursor_resolution_tracks_buttons_sliders_dividers_grips_and_hidden_canvas() {
     assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, grip, 6_000_000));
     assert_eq!(host.desired_cursor(), CursorIcon::Grab, "opening a menu leaves the pointer on its opener");
     let row = host.active_menu_popup().unwrap().items.iter().find(|i| i.is_interactive()).unwrap().rect;
-    host.popup_pointer_motion(host.menu_row_center(row));
+    host.popup_pointer_motion(host.menu_row_center(row), 6_500_000);
     assert_eq!(host.desired_cursor(), CursorIcon::Default);
     host.pointer_hover(Some([edge.x + edge.width * 0.5, edge.y + edge.height * 0.5]), 7_000_000);
     assert_eq!(host.desired_cursor(), CursorIcon::Default, "a grabbing menu keeps the arrow on the main surface, as GTK does");
@@ -8342,7 +8342,7 @@ fn menu_bar_pointer_follows_each_opener_without_shifting_menu_rows() {
         assert!(scene.hit_regions.opaque_at(point));
         let neighboring_opener = [point[0] + 35., point[1]];
         assert!(!scene.hit_regions.opaque_at(neighboring_opener), "the shadow must pass input to the neighboring opener");
-        h.host.popup_pointer_motion(point);
+        h.host.popup_pointer_motion(point, 0);
         let result = h.host.popup_pointer_click([body.x - sx + row.x + 4., body.y - sy + row.max_y() - 1.]);
         assert!(result.ui_actions().any(|a| *a == action));
         assert!(h.host.active_menu_popup().is_none());
@@ -8430,7 +8430,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     let label = opener.label.clone();
     let opener_rect = opener.rect.translate(root_bounds.x, root_bounds.y);
     let center = |r: Rect| [r.x + r.width / 2.0, r.y + r.height / 2.0];
-    assert!(h.host.popup_pointer_motion(h.host.menu_row_center(opener.rect)));
+    assert!(h.host.popup_pointer_motion(h.host.menu_row_center(opener.rect), 1));
     let (_, wide) = h.host.menu_placement().unwrap();
     assert!(wide.x < root_surface.x && wide.max_x() == root_surface.max_x());
     let child = h.host.active_menu_popup().unwrap();
@@ -8456,7 +8456,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     assert_eq!(row(&h.host.build_accessibility_tree(), &first).unwrap().0, old_leaf);
     assert_eq!(bounds, ctk::a11y::ak_rect(opener_rect));
     let at = center(opener_rect.translate(-wide.x, -wide.y));
-    assert!(!h.host.popup_pointer_motion(at));
+    assert!(!h.host.popup_pointer_motion(at, 3));
     assert_eq!(h.host.active_menu_popup().unwrap().id, child_id);
     assert!(h.a11y(accesskit::Action::Collapse, opener_id, None).popup_changed);
     assert_eq!(h.host.menu_placement().unwrap().0, generation);
@@ -8482,7 +8482,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     let root = h.host.active_menu_popup().unwrap();
     assert_eq!(root.id, generation);
     let pt = h.host.menu_row_center(root.items[index].rect);
-    h.host.popup_pointer_motion(pt);
+    h.host.popup_pointer_motion(pt, 10);
     assert_eq!(h.host.active_menu_popup().unwrap().id, generation);
     assert!(h.host.popup_pointer_click(pt).popup_changed);
     let escape = KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
@@ -8518,12 +8518,12 @@ fn steady_popup_hover_keeps_constant_part_table_and_zero_redraws_after_transitio
 
     let item = menu.items.iter().rev().find(|it| it.is_interactive()).expect("another interactive menu item");
     let pt = host.menu_row_center(item.rect);
-    let first = host.popup_pointer_motion(pt);
+    let first = host.popup_pointer_motion(pt, 12_000_000);
     assert!(first);
     let mut changes = 0usize;
     for i in 0..10_000usize {
         let jitter = [pt[0] + (i % 3) as f32 * 0.5, pt[1]];
-        if host.popup_pointer_motion(jitter) {
+        if host.popup_pointer_motion(jitter, 12_000_000 + i as u64) {
             changes += 1;
         }
     }
@@ -19461,7 +19461,11 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
     };
 
     assert!(!has_node(&mut host, lib_search_node), "Brushes page starts without sidebar search field");
+    let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
     let lib_toggle_rect = node_bounds(&host, toggle_node);
+    let add_rect = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
+    assert!(lib_toggle_rect.x < drawer_rect.x + drawer_rect.width * 0.25, "Brushes search sits on the left: {lib_toggle_rect:?}");
+    assert!(add_rect.x > drawer_rect.x + drawer_rect.width * 0.75, "+ sits on the right: {add_rect:?}");
     let lib_toggle_pt = [lib_toggle_rect.x + lib_toggle_rect.width * 0.5, lib_toggle_rect.y + lib_toggle_rect.height * 0.5];
 
     for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
@@ -19469,6 +19473,11 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
         let _ = host.build_scene(viewport, 1.0, Some(true), now);
         assert!(has_node(&mut host, lib_search_node), "{name} tap on magnifier expands Brushes header search");
         assert_eq!(host.focused_a11y_node(), Some(lib_search_node));
+        let open_add_rect = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
+        assert_eq!(open_add_rect, add_rect, "+ stays in place while Brushes search is open");
+        let open_field_rect = node_bounds(&host, lib_search_node);
+        let open_close_rect = node_bounds(&host, toggle_node);
+        assert!(open_close_rect.x >= open_field_rect.x && (open_close_rect.max_x() - open_field_rect.max_x()).abs() < 0.5, "X sits inside the right end of Brushes search field: field={open_field_rect:?} close={open_close_rect:?}");
 
         let typed = host.key_event(&ctk::KeyPress { keysym: 0x6f, utf8: "o".into(), modifiers: KeyModifiers::default() }, now);
         for a in typed.into_ui_actions() { session.dispatch(a).unwrap(); }
@@ -19478,7 +19487,8 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
         let _ = host.build_scene(viewport, 1.0, Some(true), now);
         assert_eq!(snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().search_query, "o");
 
-        let close_actions = tap_with_device(&mut host, device, 110 + u64::from(device), lib_toggle_pt, viewport, &mut now);
+        let close_pt = [open_close_rect.x + open_close_rect.width * 0.5, open_close_rect.y + open_close_rect.height * 0.5];
+        let close_actions = tap_with_device(&mut host, device, 110 + u64::from(device), close_pt, viewport, &mut now);
         for a in close_actions { session.dispatch(a).unwrap(); }
         snap = snap_from(&mut session, Some(&snap), 11 + u64::from(device) * 2);
         host.update_snapshot(snap.clone(), now);
@@ -19604,7 +19614,9 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
                 .into_ui_actions()
                 .collect::<Vec<_>>()
         } else {
-            tap_with_device(&mut host, 0, 122, lib_toggle_pt, viewport, &mut now)
+            let open_close_rect = node_bounds(&host, toggle_node);
+            let close_pt = [open_close_rect.x + open_close_rect.width * 0.5, open_close_rect.y + open_close_rect.height * 0.5];
+            tap_with_device(&mut host, 0, 122, close_pt, viewport, &mut now)
         };
         for a in close_actions { session.dispatch(a).unwrap(); }
         snap = snap_from(&mut session, Some(&snap), if use_escape { 41 } else { 42 });
@@ -19638,11 +19650,11 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
 
     let settings_toggle_rect = node_bounds(&host, toggle_node);
     assert!(
-        (settings_toggle_rect.x - lib_toggle_rect.x).abs() < 1.0 && (settings_toggle_rect.width - lib_toggle_rect.width).abs() < 1.0,
-        "search magnifier must stay in the exact same header slot across pages: lib={lib_toggle_rect:?}, settings={settings_toggle_rect:?}"
+        settings_toggle_rect.x > drawer_rect.x + drawer_rect.width * 0.5,
+        "editor page keeps search in its right-side header slot: {settings_toggle_rect:?}"
     );
     assert!(!has_node(&mut host, settings_search_node), "Brush Settings starts without rail search field");
-    assert!(has_node(&mut host, type_node), "Type dropdown visible when search is closed");
+    assert!(has_node(&mut host, type_node), "Type sits at bottom of editor sidebar");
 
     let settings_toggle_pt = [settings_toggle_rect.x + settings_toggle_rect.width * 0.5, settings_toggle_rect.y + settings_toggle_rect.height * 0.5];
     for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
@@ -19650,7 +19662,7 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
         let _ = host.build_scene(viewport, 1.0, Some(true), now);
         assert!(has_node(&mut host, settings_search_node), "{name} tap expands Brush Settings header search");
         assert!(has_node(&mut host, back_node), "Back stays visible while Brush Settings search is open");
-        assert!(!has_node(&mut host, type_node), "Brush Settings search covers Type until closed");
+        assert!(has_node(&mut host, type_node), "sidebar Type stays visible while Brush Settings search is open");
         assert_eq!(host.focused_a11y_node(), Some(settings_search_node));
 
         let typed = host.key_event(&ctk::KeyPress { keysym: 0x73, utf8: "s".into(), modifiers: KeyModifiers::default() }, now);
@@ -20788,8 +20800,10 @@ fn layers_drawer_reveal_compact_scale_deep_name_properties_targets_and_gestures(
         };
         let field_r = node_r(B::Library(LibraryItem::Search), T::Field);
         let toggle_r = node_r(B::SearchToggle, T::Activate);
+        let add_r = node_r(B::Add, T::Activate);
         let sketch_pad = DrawerScale::from_tile_height(HeaderSize::Medium.tile()).padding();
-        assert!((toggle_r.x - field_r.max_x() - sketch_pad).abs() < 0.01, "Sketch Brushes header search gap must be {sketch_pad}, got {}", toggle_r.x - field_r.max_x());
+        assert!((toggle_r.max_x() - field_r.max_x()).abs() < 0.01, "X sits inside the right end of Brushes search field: field={field_r:?} toggle={toggle_r:?}");
+        assert!((add_r.x - field_r.max_x() - sketch_pad).abs() < 0.01, "Sketch Brushes header search-to-add gap must be {sketch_pad}, got {}", add_r.x - field_r.max_x());
     }
 
     {
@@ -21419,4 +21433,227 @@ fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
     let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 800_000_000);
     assert_eq!(author_bounds(&phone_host, "palette-chooser").height, 26.0);
     assert!(palette_add_rect(&phone_host).height <= 38.0);
+}
+
+#[test]
+fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::LibraryPage;
+    use layer_ui_kit::components::form::FormTarget as T;
+
+    let viewport = [1400.0, 900.0];
+    let (mut session, mut host, mut snap, mut now) = open_sketch_brush_drawer(viewport);
+    let built = host.build_scene(viewport, 1.0, Some(true), now);
+    let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
+    let dark_theme = layer_ui_kit::CapyTheme::dark_default();
+
+    assert!(
+        !built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Brushes")),
+        "Brushes drawer header must not paint a title"
+    );
+    let search_icon_cx = |built: &crate::BuiltScene| {
+        let icon = built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "system-search-symbolic" => {
+                Some(world_rect_of_cmd(&built.scene, *rect, *transform))
+            }
+            _ => None,
+        }).expect("header search icon");
+        icon.x + icon.width * 0.5
+    };
+    let search_cx = search_icon_cx(&built);
+    let recent_icon = built.scene.display_list.commands.iter().find_map(|c| match c {
+        DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-star-symbolic" => {
+            Some(world_rect_of_cmd(&built.scene, *rect, *transform))
+        }
+        _ => None,
+    }).expect("sidebar Recent icon");
+    let sidebar_cx = recent_icon.x + recent_icon.width * 0.5;
+    assert!((search_cx - sidebar_cx).abs() < 1.0, "search icon center ({search_cx}) must line up with sidebar icons ({sidebar_cx})");
+    let sketch_toggle_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+    let _ = host.pointer_click(sketch_toggle_pt, viewport, now + 5_000_000);
+    let built_sketch_open = host.build_scene(viewport, 1.0, Some(true), now + 10_000_000);
+    let sketch_open_cx = search_icon_cx(&built_sketch_open);
+    assert!(
+        (sketch_open_cx - search_cx).abs() < 0.5,
+        "Sketch drawer search magnifier must stay fixed when search opens: closed={search_cx} open={sketch_open_cx}"
+    );
+    let sketch_clear_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+    let _ = host.pointer_click(sketch_clear_pt, viewport, now + 15_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), now + 20_000_000);
+    assert!(
+        !built.scene.display_list.commands.iter().any(|c| match c {
+            DrawCmd::QuadSdf { rect, fill, transform, .. } if *fill == dark_theme.palette.sidebar_border.0 => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                drawer_rect.contains([wr.x + wr.width * 0.5, wr.y + wr.height * 0.5])
+            }
+            _ => false,
+        }),
+        "Brushes drawer must have no vertical or header divider lines"
+    );
+
+    let sculpt_tool = host.target_rect(TargetQuery::HeaderTool(layer_ui::ToolbarControl::Command { command: CommandId::Sculpt })).unwrap();
+    let sculpt_pt = [sculpt_tool.x + sculpt_tool.width * 0.5, sculpt_tool.y + sculpt_tool.height * 0.5];
+    for a in host.pointer_click(sculpt_pt, viewport, now + 10_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+    if session.state().customization.drawer.is_none() || session.state().brush_settings.is_none() {
+        for a in host.pointer_click(sculpt_pt, viewport, now + 40_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+    }
+    snap = snap_from(&mut session, Some(&snap), 10);
+    host.update_snapshot(snap.clone(), now + 50_000_000);
+    now += 600_000_000;
+    let built_sculpt = host.build_scene(viewport, 1.0, Some(true), now);
+    assert!(
+        !built_sculpt.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Sculpt")),
+        "Sculpt drawer header must not paint a title"
+    );
+
+    let active_brush = snap.brush_settings.as_ref().unwrap().preset;
+    let active_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(active_brush))), T::Activate));
+    for a in host.pointer_click(active_pt, viewport, now + 10_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+    snap = snap_from(&mut session, Some(&snap), 11);
+    host.update_snapshot(snap.clone(), now + 20_000_000);
+    now += 600_000_000;
+    let built_ed = host.build_scene(viewport, 1.0, Some(true), now);
+    assert_eq!(snap.brush_settings.as_ref().unwrap().page, LibraryPage::Brush);
+    let ed_drawer = host.target_rect(TargetQuery::Drawer).unwrap();
+    assert!(
+        !built_ed.scene.display_list.commands.iter().any(|c| match c {
+            DrawCmd::QuadSdf { rect, fill, transform, .. } if *fill == dark_theme.palette.sidebar_border.0 => {
+                let wr = world_rect_of_cmd(&built_ed.scene, *rect, *transform);
+                ed_drawer.contains([wr.x + wr.width * 0.5, wr.y + wr.height * 0.5])
+            }
+            _ => false,
+        }),
+        "Editor drawer must have no vertical or header divider lines"
+    );
+
+    let type_row_rect = host.latest_layout().hits.iter().find_map(|(r, h)| {
+        host.latest_layout().parts.with_overlay(*h, |p| {
+            (*p == crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
+                item: DialogItem::Brush(B::Type),
+                target: T::Row,
+            })).then_some(*r)
+        }).flatten()
+    }).expect("Type footer label hit rect");
+    let type_edit_rect = node_bounds(&host, dialog_node(DialogItem::Brush(B::Type), T::Activate));
+    assert!(type_row_rect.y > ed_drawer.y + 120.0 && type_edit_rect.max_y() <= ed_drawer.max_y() + 1.0, "Type sits at bottom of sidebar");
+    let kind_view = snap.brush_settings.as_ref().unwrap().brush_type.as_ref().unwrap();
+    let current_label = kind_view.options.iter().find(|o| o.selected).unwrap().label.clone();
+    let label_pt = [type_row_rect.x + 12.0, type_row_rect.y + type_row_rect.height * 0.5];
+    let _ = host.pointer_hover(Some(label_pt), now + 10_000_000);
+    let due = host.next_timer_ns().expect("Type tooltip timer armed");
+    let _ = host.tick_timers(due);
+    let tip = host.active_tooltip_popup().expect("Type tooltip visible");
+    let ctk::PopupKind::Tooltip(content) = &tip.kind else { panic!("expected tooltip") };
+    assert_eq!(content.title.as_deref(), Some(current_label.as_ref()));
+    assert_eq!(content.text.as_ref(), kind_view.description.as_ref());
+
+    let edit_pt = [type_edit_rect.x + type_edit_rect.width * 0.5, type_edit_rect.y + type_edit_rect.height * 0.5];
+    assert!(host.pointer_click(edit_pt, viewport, due + 10_000_000).popup_changed);
+    let menu = host.active_menu_popup().expect("Types menu open").clone();
+    assert_eq!(menu.items.len(), layer_ui::BrushType::ALL.len());
+    let wc = menu.items.iter().find(|item| item.label == "Watercolor").expect("Watercolor type item");
+    let wc_pt = host.menu_row_center(wc.rect);
+    let hover_t = due + 20_000_000;
+    assert!(host.popup_pointer_motion(wc_pt, hover_t));
+    let menu_tip_due = host.next_timer_ns().expect("menu tooltip timer armed");
+    let _ = host.tick_timers(menu_tip_due);
+    let menu_tip = host.active_tooltip_popup().expect("Watercolor menu tooltip visible");
+    let ctk::PopupKind::Tooltip(wc_content) = &menu_tip.kind else { panic!("expected tooltip") };
+    assert_eq!(wc_content.title.as_deref(), Some("Watercolor"));
+    assert!(wc_content.text.contains("lattice Boltzmann"));
+
+    let dry = menu.items.iter().find(|item| item.label == "Dry media").expect("Dry media type item");
+    let dry_pt = host.menu_row_center(dry.rect);
+    let touch_t = menu_tip_due + 100_000_000;
+    let _ = host.popup_touch(77, ctk::PointerPhase::Down, dry_pt, touch_t);
+    let hold_due = host.next_timer_ns().expect("menu touch-hold timer armed");
+    let _ = host.tick_timers(hold_due);
+    let hold_tip = host.active_tooltip_popup().expect("touch-hold shows Dry media tooltip");
+    let ctk::PopupKind::Tooltip(dry_content) = &hold_tip.kind else { panic!("expected tooltip") };
+    assert_eq!(dry_content.title.as_deref(), Some("Dry media"));
+    let release = host.popup_touch(77, ctk::PointerPhase::Up, dry_pt, hold_due + 20_000_000);
+    assert!(release.ops.is_empty(), "releasing touch hold on menu item must not choose the item");
+    assert!(host.active_menu_popup().is_some(), "menu stays open after touch-hold tooltip");
+    assert!(host.close_menu_popup());
+
+    let mut float_session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Painter);
+    float_session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
+    let float_snap = apply_host_measurements(&mut float_session, viewport, 1.0, 1);
+    let mut float_host = WorkspaceHost::with_platform(Platform::Gtk);
+    float_host.set_accessibility_active(true);
+    float_host.update_snapshot(float_snap.clone(), 0);
+    let _ = float_host.build_scene(viewport, 1.0, Some(true), 0);
+    let built_float = float_host.build_scene(viewport, 1.0, Some(true), 500_000_000);
+    let float_closed_cx = search_icon_cx(&built_float);
+    let float_toggle_pt = node_center(&mut float_host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+    let _ = float_host.pointer_click(float_toggle_pt, viewport, 510_000_000);
+    let built_float_open = float_host.build_scene(viewport, 1.0, Some(true), 520_000_000);
+    let float_open_cx = search_icon_cx(&built_float_open);
+    assert!(
+        (float_open_cx - float_closed_cx).abs() < 0.5,
+        "floating window search magnifier must stay fixed when search opens: closed={float_closed_cx} open={float_open_cx}"
+    );
+    let float_clear_pt = node_center(&mut float_host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+    let _ = float_host.pointer_click(float_clear_pt, viewport, 530_000_000);
+    let built_float = float_host.build_scene(viewport, 1.0, Some(true), 540_000_000);
+    let float_bounds = layer_ui_kit::bounds_to_rect(float_snap.brush_settings.as_ref().unwrap().bounds);
+    assert!(
+        built_float.scene.display_list.commands.iter().any(|c| match c {
+            DrawCmd::QuadSdf { rect, radii, transform, .. } => {
+                let wr = world_rect_of_cmd(&built_float.scene, *rect, *transform);
+                (wr.width - float_bounds.width).abs() < 1.0
+                    && (wr.height - float_bounds.height).abs() < 1.0
+                    && (radii.0[0] - layer_ui::SURFACE_RADIUS).abs() < 0.01
+            }
+            _ => false,
+        }),
+        "floating Brushes window must use SURFACE_RADIUS (18)"
+    );
+    let empty_hdr = [float_bounds.x + float_bounds.width * 0.5, float_bounds.y + 24.0];
+    let _ = float_host.pointer_event(ContactPhase::Down, PointerButton::Primary, empty_hdr, viewport, 600_000_000);
+    let _ = float_host.pointer_event(ContactPhase::Move, PointerButton::Primary, [empty_hdr[0] + 60.0, empty_hdr[1] + 40.0], viewport, 620_000_000);
+    let up = float_host.pointer_event(ContactPhase::Up, PointerButton::Primary, [empty_hdr[0] + 60.0, empty_hdr[1] + 40.0], viewport, 640_000_000);
+    assert!(
+        up.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Drag { .. } })),
+        "dragging empty middle of floating Brushes header must move window"
+    );
+
+    let narrow_vp = [400.0, 900.0];
+    let mut narrow_lib_session = test_session_with_preset(Platform::Gtk, [400, 900], WorkspacePreset::Painter);
+    narrow_lib_session.set_viewport(narrow_vp, [400, 900]).unwrap();
+    narrow_lib_session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
+    let narrow_lib_snap = apply_host_measurements(&mut narrow_lib_session, narrow_vp, 1.0, 1);
+    let mut narrow_lib_host = WorkspaceHost::with_platform(Platform::Gtk);
+    narrow_lib_host.set_accessibility_active(true);
+    narrow_lib_host.update_snapshot(narrow_lib_snap, 0);
+    let _ = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 0);
+    let built_narrow_closed = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 500_000_000);
+    let narrow_closed_cx = search_icon_cx(&built_narrow_closed);
+    let narrow_toggle_pt = node_center(&mut narrow_lib_host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+    let _ = narrow_lib_host.pointer_click(narrow_toggle_pt, narrow_vp, 510_000_000);
+    let built_narrow_open = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 520_000_000);
+    let narrow_open_cx = search_icon_cx(&built_narrow_open);
+    assert!(
+        (narrow_open_cx - narrow_closed_cx).abs() < 0.5,
+        "narrow search magnifier must stay fixed when search opens: closed={narrow_closed_cx} open={narrow_open_cx}"
+    );
+
+    let mut narrow_session = test_session_with_preset(Platform::Gtk, [400, 900], WorkspacePreset::Painter);
+    narrow_session.set_viewport(narrow_vp, [400, 900]).unwrap();
+    narrow_session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let narrow_snap = apply_host_measurements(&mut narrow_session, narrow_vp, 1.0, 1);
+    let narrow_view = narrow_snap.brush_settings.as_ref().unwrap();
+    assert!(narrow_view.narrow || narrow_view.phone);
+    let nb = layer_ui_kit::bounds_to_rect(narrow_view.bounds);
+    let mut narrow_host = WorkspaceHost::with_platform(Platform::Gtk);
+    narrow_host.set_accessibility_active(true);
+    narrow_host.update_snapshot(narrow_snap, 0);
+    let _ = narrow_host.build_scene(narrow_vp, 1.0, Some(true), 500_000_000);
+    let _ = narrow_host.scroll_event([nb.x + nb.width * 0.5, nb.y + nb.height * 0.7], [0.0, 400.0], 550_000_000);
+    let _ = narrow_host.build_scene(narrow_vp, 1.0, Some(true), 560_000_000);
+    let reset_r = node_bounds(&narrow_host, dialog_node(DialogItem::Brush(B::ResetAll), T::Activate));
+    let narrow_type_r = node_bounds(&narrow_host, dialog_node(DialogItem::Brush(B::Type), T::Activate));
+    assert!(narrow_type_r.y >= reset_r.max_y() - 1.0, "narrow editor places Type at the end of Main after Reset All: reset={reset_r:?} type={narrow_type_r:?}");
 }

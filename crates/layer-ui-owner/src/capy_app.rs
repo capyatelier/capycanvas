@@ -1161,19 +1161,19 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.paste_text(node, text, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PopupGesture { surface, gesture, input_ns, now_ns } if surface.slot == PopupSlot::Menu => {
+            AppInput::PopupGesture { surface, gesture, input_ns: _, now_ns } if surface.slot == PopupSlot::Menu => {
                 match gesture {
                     ctk_runtime::state::PopupGesture::Scroll { pos, delta_y } =>
                         AppDirty { a11y: self.host.popup_scroll(pos, delta_y), ..Default::default() }.into(),
                     ctk_runtime::state::PopupGesture::Touch { id, phase, pos } => {
-                        let out = self.host.popup_touch(id, phase, pos, input_ns);
+                        let out = self.host.popup_touch(id, phase, pos, now_ns);
                         self.convert_outcome(out, now_ns)
                     }
                 }
             }
             AppInput::PopupGesture { .. } => InputOutcome::default(),
-            AppInput::PopupMotion { slot, pos, .. } => {
-                let a11y = slot == PopupSlot::Menu && self.host.popup_pointer_motion(pos);
+            AppInput::PopupMotion { slot, pos, now_ns, .. } => {
+                let a11y = slot == PopupSlot::Menu && self.host.popup_pointer_motion(pos, now_ns);
                 AppDirty { a11y, ..Default::default() }.into()
             }
             AppInput::PopupClick { slot, pos, now_ns, .. } => {

@@ -27,6 +27,7 @@ use layer_ui_kit::components::brush_library::{
 };
 use layer_ui_kit::components::controls::{
     BrushLibraryRowSpec, BrushPreviewRowSpec, brush_library_row_height, paint_brush_preview_row,
+    with_scroll_top_fade,
 };
 use layer_ui_kit::components::form::{FormPart, FormTarget};
 use layer_ui_kit::components::header::ids::FloatingPanelId;
@@ -319,7 +320,7 @@ impl BrushLibraryHost {
     pub(crate) fn paint(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        panel_bounds: Rect, rect: Rect, view: &BrushSettingsView, loc: &Localizer, theme: &CapyTheme, style: &ctk::DialogStyle,
+        panel_bounds: Rect, rect: Rect, view: &BrushSettingsView, loc: &Localizer, theme: &CapyTheme,
     ) {
         let Some(lib) = view.library.as_deref() else { return };
         self.mount.set(out.mount_id(&mount.owner()));
@@ -331,11 +332,9 @@ impl BrushLibraryHost {
         if view.narrow || view.phone {
             let layout = LibraryNarrowLayout::compute(rect, theme);
             self.paint_narrow_chips(frame_ctx, out, mount, layout.strip_viewport, lib, loc, theme);
-            layout.paint_chrome(out, theme);
             self.paint_main_pane(frame_ctx, out, mount, layout.main, lib, loc, theme, true);
         } else {
             let layout = LibraryDesktopLayout::compute(rect, theme);
-            layout.paint_chrome(out, theme, style, view.anchored);
             self.paint_desktop_sets(frame_ctx, out, mount, layout.sets_viewport, lib, loc, theme);
             self.paint_main_pane(frame_ctx, out, mount, layout.main, lib, loc, theme, false);
         }
@@ -385,7 +384,9 @@ impl BrushLibraryHost {
             let recent_r = Rect::new(vp.x + pad_x, vp.y + top_pad, row_w, row_h);
             let recent_selected = matches!(lib.source, LibrarySource::Recent);
             if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::Recent, &recent_label, recent_r, vp, in_scroll_hit_range(recent_r.translate(0.0, -offset_y), vp), recent_selected, || recent_a11y(&recent_label, recent_r, recent_selected)) {
-                paint_library_set_row(out, theme, recent_r, "layer-star-symbolic", &recent_label, None, st, false, false, false);
+                with_scroll_top_fade(out, recent_r, vp, offset_y, |out| {
+                    paint_library_set_row(out, theme, recent_r, "layer-star-symbolic", &recent_label, None, st, false, false, false);
+                });
             }
 
             let visible = sets_list.rows(sets_rel_y - offset_y, vp.height);
@@ -395,9 +396,11 @@ impl BrushLibraryHost {
                 if let Some((world, _)) = out.resolve_hit_rect(row_r) { self.set_rects.borrow_mut().push((idx, set.key, world)); }
                 if lib.renaming_set == Some(set.key) && self.rename.is_open() {
                     let st = Interaction::NONE.with(Interaction::SELECTED, set.selected);
-                    paint_library_set_row(out, theme, row_r, set.icon, "", None, st, false, false, false);
-                    let field_r = library_set_rename_field_rect(theme, row_r);
-                    self.paint_rename_field(out, mount, field_r, vp, lib, loc, theme);
+                    with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
+                        paint_library_set_row(out, theme, row_r, set.icon, "", None, st, false, false, false);
+                        let field_r = library_set_rename_field_rect(theme, row_r);
+                        self.paint_rename_field(out, mount, field_r, vp, lib, loc, theme);
+                    });
                     continue;
                 }
                 let presented = self.set_swipe.presented(out, &set.key, ctk::settle::CAROUSEL_SPRING);
@@ -411,10 +414,12 @@ impl BrushLibraryHost {
                 let (hit, node) = mount.form_hit(form_part(LibraryItem::Set(set.key), FormTarget::Activate), &set.label);
                 let st = bind_interactive_row(out, owner, dialog, hit, node, shifted, vp, row_cursor, || set_row_a11y(set, idx, lib.sets.len(), shifted, loc))
                     .with(Interaction::SELECTED, set.selected);
-                let paint_inner = |out: &mut CapyPaintCtx<'_>| {
-                    paint_library_set_row(out, theme, shifted, set.icon, &set.label, Some(set.count), st, lifted, set.highlighted || drop_into, drop_into);
-                };
-                if swipe_off > 0.0 { out.with_clip(row_r, Radii::ZERO, paint_inner); } else { paint_inner(out); }
+                with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
+                    let paint_inner = |out: &mut CapyPaintCtx<'_>| {
+                        paint_library_set_row(out, theme, shifted, set.icon, &set.label, Some(set.count), st, lifted, set.highlighted || drop_into, drop_into);
+                    };
+                    if swipe_off > 0.0 { out.with_clip(row_r, Radii::ZERO, paint_inner); } else { paint_inner(out); }
+                });
                 if let Some(LibraryDrag::SetReorder { drop: Some(LibraryDrop::SetSlot { target, slot }), .. }) = &self.drag && *target == set.key {
                     paint_layer_drop_hint(out, theme, row_r, row_r, drop_position(slot.after));
                 }
@@ -427,7 +432,9 @@ impl BrushLibraryHost {
 
             let new_r = Rect::new(vp.x + pad_x, vp.y + new_rel_y, row_w, row_h);
             if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::NewSet, &new_set_label, new_r, vp, in_scroll_hit_range(new_r.translate(0.0, -offset_y), vp), false, || ctk::a11y::action_button(new_set_label.as_ref(), new_r)) {
-                paint_library_set_row(out, theme, new_r, "layer-plus-symbolic", &new_set_label, None, st, false, false, false);
+                with_scroll_top_fade(out, new_r, vp, offset_y, |out| {
+                    paint_library_set_row(out, theme, new_r, "layer-plus-symbolic", &new_set_label, None, st, false, false, false);
+                });
             }
         });
     }
@@ -638,15 +645,17 @@ impl BrushLibraryHost {
                 let (chev_hit, chev_node) = mount.form_hit(form_part(LibraryItem::BrushChevron(row.id), FormTarget::Activate), &edit_tip);
                 let chev_st = out.interaction_for_owned(&owner, &chev_hit, Some(chev_node));
                 let lifted = matches!(&self.drag, Some(LibraryDrag::BrushReorder { reorder, .. }) if *reorder.source() == row.id);
-                let layout = paint_brush_preview_row(out, theme, BrushPreviewRowSpec {
-                    key: hash_key(("brush-library-row", row.id)), rect: row_r, icon: row.icon, label: &row.label,
-                    swatch: state.panels.shared.brush_swatch(row.id), changed: row.changed, unavailable: false, state: row_st,
-                    library: Some(BrushLibraryRowSpec {
-                        subtitle: row.location.as_deref().unwrap_or(""), own: row.own, pinned: row.pinned,
-                        accent_ring: row.highlighted,
-                        chevron: (row.active && swipe_off == 0.0).then_some(chev_st),
-                        swipe_offset: swipe_off, lifted,
-                    }),
+                let layout = with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
+                    paint_brush_preview_row(out, theme, BrushPreviewRowSpec {
+                        key: hash_key(("brush-library-row", row.id)), rect: row_r, icon: row.icon, label: &row.label,
+                        swatch: state.panels.shared.brush_swatch(row.id), changed: row.changed, unavailable: false, state: row_st,
+                        library: Some(BrushLibraryRowSpec {
+                            subtitle: row.location.as_deref().unwrap_or(""), own: row.own, pinned: row.pinned,
+                            accent_ring: row.highlighted,
+                            chevron: (row.active && swipe_off == 0.0).then_some(chev_st),
+                            swipe_offset: swipe_off, lifted,
+                        }),
+                    })
                 });
                 let body_hit_r = row_r.translate(-swipe_off, 0.0).intersect(row_r);
                 let _ = bind_interactive_row(out, owner, list_node, row_hit, row_node, body_hit_r, vp, row_cursor, || brush_row_a11y(row, idx, lib.brushes.len(), can_reorder, body_hit_r, edit_tip.as_ref(), loc));

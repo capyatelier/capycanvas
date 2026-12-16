@@ -114,7 +114,7 @@ fn page_rows(view: &PhoneMenuView, page: &PhoneMenuPageView) -> (Vec<Vec<PopupIt
             let detail = if row.count.is_empty() { row.hint.clone() } else { row.count.clone() };
             rows.push(PopupItemSpec {
                 label: row.label.clone(), icon: row.icon.as_deref().filter(|icon| !icon.is_empty()).map(IconId::intern),
-                shortcut: (!detail.is_empty()).then_some(detail), enabled: row.enabled, selected: row.selected.map(ChoiceIndicator::Check),
+                shortcut: (!detail.is_empty()).then_some(detail), tooltip: None, enabled: row.enabled, selected: row.selected.map(ChoiceIndicator::Check),
                 heading: row.is_heading, keep_open: false, has_submenu: row.target.is_some(), submenu: Vec::new(), action: None,
             });
             parts.push(PhoneMenuPart::Row([s, i]));

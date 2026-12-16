@@ -211,6 +211,10 @@ impl ScenePartTables {
                         }
                         | HeaderPart::DrawingTabClose { .. }
                 ))
+                | Some(Part::Overlay(OverlayPart::Form(FormPart {
+                    item: DialogItem::Brush(crate::brush_settings::BrushItem::Type),
+                    target: FormTarget::Row | FormTarget::Label,
+                })))
             ),
         }
     }
@@ -334,6 +338,13 @@ pub(crate) fn tooltip_for(
                 snap.settings.settings.action_tooltip_localized(&tip.text, action, snap.settings.platform, loc).into(),
             _ => tip.clone(),
         });
+    }
+    if let Part::Overlay(OverlayPart::Form(form)) = part
+        && let Some(tip) = snap
+            .and_then(|s| s.brush_settings.as_deref())
+            .and_then(|view| crate::brush_settings::tooltip_content(view, *form, loc))
+    {
+        return Some(tip);
     }
     if let Some(tip) = parts.overlay_tip(hit) {
         return Some(tip.clone());

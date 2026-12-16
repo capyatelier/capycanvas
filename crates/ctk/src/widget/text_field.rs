@@ -278,6 +278,10 @@ pub struct TextFieldView<'a, C> {
 
 impl<C: Copy> TextFieldView<'_, C> {
     pub fn paint<T, O, Th: TextInputCatalog<Class = C>>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th) {
+        self.paint_with_trailing(ctx, theme, 0.0);
+    }
+
+    pub fn paint_with_trailing<T, O, Th: TextInputCatalog<Class = C>>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, trailing_inset: f32) {
         let style = theme.text_input_style(self.class, self.field.kind, ctx.tone, self.state);
         let r = self.rect;
         ctx.declare(r)
@@ -292,7 +296,12 @@ impl<C: Copy> TextFieldView<'_, C> {
                 .finish();
         }
         let mut line = editor_line_rect(r, style);
-        let clear = self.field.clear_rect(r, &style);
+        let clear = if trailing_inset > 0.0 {
+            line.width = (line.width - trailing_inset).max(8.0);
+            None
+        } else {
+            self.field.clear_rect(r, &style)
+        };
         if let (Some(clear), Some((icon, size))) = (clear, style.clear) {
             line.width = (clear.x - style.pad_x - line.x).max(8.0);
             ctx.declare(clear).icon(icon, style.placeholder_color, Some(size)).finish();

@@ -119,7 +119,7 @@ pub(crate) enum OpenDialog<'a> {
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
     let items = choices.into_iter().map(|(value, label, enabled)| ContextMenuItem {
         page: None, icon: None, label, selected: Some(value == current), exclusive: true, action: Some(action(value)),
-        enabled, hint: String::new(), bindings: Vec::new(), sections: Vec::new(),
+        enabled, hint: String::new(), tooltip: None, bindings: Vec::new(), sections: Vec::new(),
     }).collect();
     Activation::Menu(ContextMenu { title: title.to_owned(), sections: vec![items] })
 }
@@ -1110,7 +1110,7 @@ fn profile_manager_activation(view: &ProfileManagerView, item: DialogItem, targe
             .map(|row| Activation::Action(saved_profile(SavedProfileAction::Show { id: row.id.clone(), visible: !row.visible }))),
         (DialogItem::ProfileRows, FormTarget::Option(index)) => view.rows.get(index).map(|row| {
             let item = |label: &str, selected, action| ContextMenuItem { page: None, icon: None, label: label.to_owned(), selected, exclusive: false,
-                action: Some(saved_profile(action)), enabled: !view.busy, hint: String::new(), bindings: Vec::new(), sections: Vec::new() };
+                action: Some(saved_profile(action)), enabled: !view.busy, hint: String::new(), tooltip: None, bindings: Vec::new(), sections: Vec::new() };
             Activation::Menu(ContextMenu { title: row.name.clone(), sections: vec![
                 vec![item(&view.show, Some(row.visible), SavedProfileAction::Show { id: row.id.clone(), visible: !row.visible })],
                 vec![item(&view.remove, None, SavedProfileAction::Remove { id: row.id.clone() })],
