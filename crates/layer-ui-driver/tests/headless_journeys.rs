@@ -2664,7 +2664,11 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
     .expect("launch headless app");
     headless.wait_ready(Duration::from_secs(30)).expect("headless manual app ready");
     let app = headless.app();
-    let present = || headless.present_latest_frame(Duration::from_secs(5)).unwrap();
+    let present = || {
+        let vblanks = headless.presentation().vblank_epoch();
+        headless.present_latest_frame(Duration::from_secs(5)).unwrap();
+        assert_eq!(headless.presentation().vblank_epoch(), vblanks + 1, "one vblank must present everything the switch changes");
+    };
     let header_rect = app.target_rect(TargetQuery::MainMenu).expect("MainMenu rect");
     let left_panel_rect = app.target_rect(TargetQuery::SizeSlider).expect("SizeSlider rect");
     let panel_rect = app.target_rect(TargetQuery::LayersList).expect("LayersList rect");

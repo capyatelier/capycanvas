@@ -1001,6 +1001,9 @@ impl HeadlessApp {
     pub fn present_latest_frame(&self, timeout: Duration) -> Result<(), String> {
         let deadline = Instant::now() + timeout;
         loop {
+            self.controller.sync_shell();
+            crate::protocol::wait_owner_idle_stepping(&self.app, deadline.saturating_duration_since(Instant::now()), |_| true,
+                "Timed out waiting for the app to finish reacting before the next vblank", &|| { self.advance_frame(); })?;
             let latest = self.app.shared.composed_chrome.latest();
             let committed = latest.as_ref().is_some_and(|frame| {
                 frame.feedback != 0
