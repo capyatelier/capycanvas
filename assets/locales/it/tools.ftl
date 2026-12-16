@@ -314,7 +314,7 @@ tool-control-edge-offset = Distanza
 tool-action-group-fill-areas = Aree da riempire
 
 brush-settings-section-color = Colore
-brush-settings-section-pen = Penna
+brush-settings-section-pen = Dinamica
 brush-settings-input-stroke-random = Casuale per tratto
 brush-settings-roundness = Rotondità
 brush-settings-squash-direction = Direzione schiacciamento
@@ -349,6 +349,7 @@ brush-settings-color-default = Colore predefinito. Fai clic per ripristinare.
 brush-settings-pen-note = Questa curva agisce dopo la curva di pressione dell'app e la levigatura. La rastrematura modella le estremità per ultima.
 brush-settings-pen-add-setting = Aggiungi impostazione
 brush-settings-pen-more-inputs = Altre sorgenti
+brush-settings-pen-not-used = Non usato
 brush-settings-tip-shape = Forma
 brush-settings-tip-shape-round = Rotonda
 brush-settings-tip-shape-image = Immagine

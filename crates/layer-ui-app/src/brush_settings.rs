@@ -11,7 +11,7 @@ use layer_ui::{
     BrushTipWellView, CurveEditorAction, LibraryPage, PenInput, TipTarget, ToolOption, ToolbarContext, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
-    BrushTypeFooter, Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, ToggleInk,
+    BrushTypeFooter, Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, SectionCollapse, ToggleInk,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
 use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPad, FloatingPanel, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, mount_panel, mount_panel_with_body}};
@@ -257,6 +257,11 @@ fn choice_row(choice: &BrushSettingsChoice) -> Option<FormBlock<'_, DialogItem>>
     };
     Some(FormBlock::Setting(FormSetting {
         row: FormRow { id: item(BrushItem::Choice(id)), label: choice.name().unwrap_or(""), description: &choice.description, control, enabled: true },
+        eye: choice.in_tool_panel.map(|shown| FormNumberEye {
+            shown,
+            enabled: true,
+            label: &choice.panel_tooltip,
+        }),
         reset: choice.changed.then_some(&*choice.default_tooltip),
         toggles: Vec::new(),
     }))
@@ -296,7 +301,7 @@ fn tip_well_blocks<'a>(host: &'a BrushSettingsHost, tip: &'a BrushTipWellView, t
     let shapes = tip.shape_options.iter().map(|option| FormOption { label: &option.label, face: OptionFace::Label, selected: option.selected, enabled: option.enabled }).collect();
     blocks.push(FormBlock::Setting(FormSetting {
         row: FormRow { id: item(BrushItem::TipShape(target)), label: &tip.shape_label, description: &tip.shape_description, control: FormControl::Options(shapes), enabled: true },
-        reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
+        eye: None, reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
     }));
     if tip.shape != layer_ui::BrushTipShape::Round {
         let mut entries: Vec<_> = tip.tiles.iter().map(|tile| {
@@ -338,6 +343,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
             text: &group.label,
             tooltip: &group.description,
             reset: heading_reset,
+            collapse: None,
         });
         let (head, tail) = group.rows.split_at((group.leading_rows as usize).min(group.rows.len()));
         blocks.extend(head.iter().map(|row| setting_row(host, row)));
@@ -364,6 +370,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
         blocks.extend(group.colors.iter().map(|color| FormBlock::Setting(FormSetting {
             row: FormRow { id: item(BrushItem::Color(color.id)), label: &color.label, description: &color.description, enabled: true,
                 control: FormControl::Color(FormSwatch::rgb(color.color, None)) },
+            eye: None,
             reset: color.changed.then_some(&*color.default_tooltip),
             toggles: Vec::new(),
         })));
@@ -372,8 +379,13 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
         let (second_rows, tail): (Vec<_>, Vec<_>) = tail.iter().partition(|row| second(Some(row.setting.id)));
         let toggle = |choice: &&BrushSettingsChoice| matches!(choice.option, ToolOption::Checklist { .. });
         let (toggles, choices): (Vec<_>, Vec<_>) = choices.into_iter().partition(toggle);
-        for choice in choices { push_choice(choice, &mut blocks); }
-        blocks.extend(tail.into_iter().map(|row| setting_row(host, row)));
+        if group.section == BrushSettingsSection::Main {
+            blocks.extend(tail.into_iter().map(|row| setting_row(host, row)));
+            for choice in choices { push_choice(choice, &mut blocks); }
+        } else {
+            for choice in choices { push_choice(choice, &mut blocks); }
+            blocks.extend(tail.into_iter().map(|row| setting_row(host, row)));
+        }
         let (second_toggles, second_choices): (Vec<_>, Vec<_>) = second_choices.into_iter().partition(toggle);
         for choice in second_choices { push_choice(choice, &mut blocks); }
         if group.section == BrushSettingsSection::Tip && group.show_well && let Some(tip) = &view.second_tip_well {
@@ -420,7 +432,9 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
             }
         }
         if group.section == BrushSettingsSection::Pen && group.show_well {
-            blocks.push(FormBlock::Note(&view.pen.note));
+            if view.query.is_empty() {
+                blocks.push(FormBlock::Note(&view.pen.note));
+            }
             for input in &view.pen.active {
                 blocks.push(FormBlock::SectionHeading {
                     id: item(BrushItem::PenHeading(input.input)),
@@ -428,7 +442,11 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                     text: &input.label,
                     tooltip: &input.description,
                     reset: None,
+                    collapse: Some(SectionCollapse { open: input.expanded, summary: &input.summary }),
                 });
+                if !input.expanded {
+                    continue;
+                }
                 if let Some(curves) = &input.curve_menu {
                     blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::PenCurve(input.input)), label: &curves.label, description: "",
                         control: FormControl::Menu(&curves.selected), enabled: true }));
@@ -808,6 +826,8 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::ToolAction(command), _) => edit(&UiAction::Invoke { command }),
         (B::Setting(id), T::Eye) => view.row(id).filter(|row| row.in_tool_panel.is_some())
             .and_then(|_| scoped(BrushSettingsAction::ShowInToolPanel { setting: id.into() })),
+        (B::Choice(id), T::Eye) => view.choice_or_order(id).filter(|choice| choice.in_tool_panel.is_some())
+            .and_then(|_| scoped(BrushSettingsAction::ShowInToolPanel { setting: id.into() })),
         (B::Choice(id), T::Reset) => edit(&UiAction::ResetToolSetting { id: id.into() }),
         (B::Choice(id), T::Option(index)) => {
             let choice = view.choice_or_order(id)?;
@@ -842,6 +862,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
                 edit(&texture.tiles.get(index)?.action)
             }
         }
+        (B::PenHeading(pen), T::Activate) => action(BrushSettingsAction::TogglePenInput { input: pen }),
         (B::PenAmount(id), T::Toggle(_)) => edit(&view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)?.remove),
         (B::PenAdd(pen), _) => {
             let input = pen_input(view, pen)?;
@@ -904,6 +925,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
                 .find(|action| action.command == command)?;
             if action.description.is_empty() { &action.label } else { &action.description }
         }
+        (B::Choice(id), T::Eye) => &view.choice_or_order(id)?.panel_tooltip,
         (B::Choice(id), T::Reset) => &view.choice_or_order(id)?.default_tooltip,
         (B::Choice(id), T::Option(index)) => &choice_items(&view.choice_or_order(id)?.option).get(index)?.label,
         (B::Color(id), T::Reset) => &view.color(id)?.default_tooltip,

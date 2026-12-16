@@ -314,7 +314,7 @@ tool-control-edge-offset = Abstand
 tool-action-group-fill-areas = Bereiche füllen
 
 brush-settings-section-color = Farbe
-brush-settings-section-pen = Stift
+brush-settings-section-pen = Dynamik
 brush-settings-input-stroke-random = Zufällig pro Strich
 brush-settings-roundness = Rundheit
 brush-settings-squash-direction = Stauchrichtung
@@ -349,6 +349,7 @@ brush-settings-color-default = Standardfarbe. Zum Zurücksetzen klicken.
 brush-settings-pen-note = Diese Kurve wirkt nach der Druckkurve der App und der Glättung. Die Verjüngung formt zuletzt die Enden.
 brush-settings-pen-add-setting = Einstellung hinzufügen
 brush-settings-pen-more-inputs = Weitere Eingaben
+brush-settings-pen-not-used = Nicht verwendet
 brush-settings-tip-shape = Form
 brush-settings-tip-shape-round = Rund
 brush-settings-tip-shape-image = Bild

@@ -292,7 +292,7 @@ pub(crate) fn paint_tool_controls<'a>(
         ToolControlItem { key, choice, transition_key: hash_key((ctx.panel_mount, key)), state: ctx.action_state(key, choice.enabled()) }
     }).collect();
     let painted = ctx.with_inventory(|paint, theme, record| paint_tool_controls(paint, theme, rect, style, &items, record));
-    for (item, rect) in items.iter().zip(painted) {
+    for (item, (rect, hit_shape)) in items.iter().zip(painted) {
         let choice = item.choice;
         let indicator = style.indicator(choice);
         let role = match indicator {
@@ -302,6 +302,7 @@ pub(crate) fn paint_tool_controls<'a>(
         };
         bind_panel_button(ctx, rect, item.key, tool_settings::choice_action(choice), choice.label(), PanelButtonOptions {
             enabled: choice.enabled(), role, toggled: indicator.map(ctk::ChoiceIndicator::active),
+            hit_shape,
             icon_only: matches!(style, layer_ui_kit::components::controls::ToolControlStyle::Segmented { .. }) && choice.icon().is_some(),
             ..Default::default()
         });

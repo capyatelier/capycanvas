@@ -313,7 +313,7 @@ tool-control-edge-offset = ระยะ
 tool-action-group-fill-areas = พื้นที่ที่จะเติมสี
 
 brush-settings-section-color = สี
-brush-settings-section-pen = ปากกา
+brush-settings-section-pen = ไดนามิก
 brush-settings-input-stroke-random = สุ่มต่อเส้น
 brush-settings-roundness = ความกลม
 brush-settings-squash-direction = ทิศทางการบีบ
@@ -348,6 +348,7 @@ brush-settings-color-default = สีเริ่มต้น คลิกเพ
 brush-settings-pen-note = เส้นโค้งนี้ทำงานหลังเส้นโค้งแรงกดของแอปและการทำให้เรียบ จากนั้นการเรียวจะปรับปลายเส้นเป็นลำดับสุดท้าย
 brush-settings-pen-add-setting = เพิ่มการตั้งค่า
 brush-settings-pen-more-inputs = อินพุตเพิ่มเติม
+brush-settings-pen-not-used = ไม่ได้ใช้
 brush-settings-tip-shape = รูปทรง
 brush-settings-tip-shape-round = กลม
 brush-settings-tip-shape-image = รูปภาพ

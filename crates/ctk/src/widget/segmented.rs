@@ -24,7 +24,7 @@ pub struct SegmentedControl<'a, C> {
     pub items: &'a [SegmentedItem<'a>],
 }
 
-fn segment_radii(idx: usize, count: usize, radius: f32, options: SegmentedOptions) -> Radii {
+pub fn segment_radii(idx: usize, count: usize, radius: f32, options: SegmentedOptions) -> Radii {
     if !options.linked || count <= 1 {
         return Radii::uniform(radius);
     }

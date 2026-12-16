@@ -315,7 +315,7 @@ tool-control-edge-offset = Distance
 tool-action-group-fill-areas = Fill areas
 
 brush-settings-section-color = Color
-brush-settings-section-pen = Pen
+brush-settings-section-pen = Dynamics
 brush-settings-input-stroke-random = Stroke random
 brush-settings-roundness = Roundness
 brush-settings-squash-direction = Squash direction
@@ -350,6 +350,7 @@ brush-settings-color-default = Default color. Click to reset.
 brush-settings-pen-note = This curve runs after the app's pressure curve and smoothing. Taper shapes the ends last.
 brush-settings-pen-add-setting = Add a setting
 brush-settings-pen-more-inputs = More inputs
+brush-settings-pen-not-used = Not used
 brush-settings-tip-shape = Shape
 brush-settings-tip-shape-round = Round
 brush-settings-tip-shape-image = Image

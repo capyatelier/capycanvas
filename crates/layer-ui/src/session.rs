@@ -7186,6 +7186,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.naming = false;
                 session.more.clear();
                 session.open_inputs.clear();
+                session.expanded_inputs.clear();
                 session.curve_selected.clear();
                 session.curve_choice.clear();
                 session.curve_drag = None;
@@ -7218,6 +7219,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.naming = false;
                 session.more.clear();
                 session.open_inputs.clear();
+                session.expanded_inputs.clear();
                 session.curve_selected.clear();
                 session.curve_choice.clear();
                 session.curve_drag = None;

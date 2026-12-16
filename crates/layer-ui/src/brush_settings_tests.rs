@@ -393,11 +393,13 @@ fn the_tool_panel_shows_key_settings_and_brush_settings_turns_others_on_for_that
     let mut s = session(Platform::Gtk);
     let spray = DefaultBrushPreset::Spray as u32;
     s.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
+    let defaults = tool_settings::panel_defaults(spray, s.engine.configured_brush(), &s.state.tool_settings);
     let ring = tool_settings::ring_defaults(spray, s.engine.configured_brush(), &s.state.tool_settings);
     let key = s.state.tool_settings.iter().map(|setting| setting.id)
-        .filter(|id| ["size", "flow", "strength", "watercolor_strength", "smoothing_strength"].contains(id) || ring.contains(id)).collect::<Vec<_>>();
+        .filter(|id| ["size", "flow", "strength", "watercolor_strength", "smoothing_strength"].contains(id) || defaults.contains(id)).collect::<Vec<_>>();
     assert!(key.contains(&"size") && key.len() < s.state.tool_settings.len());
     assert_eq!(panel(&s), key);
+    assert!(!ring.contains(&"count") && !ring.contains(&"scatter_across"), "ring_defaults must stay unchanged for the bubble ring");
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     assert!(s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "size".into() } }).is_err(), "size always shows");
@@ -3016,4 +3018,162 @@ fn brush_type_tooltips_match_approved_english_and_exist_in_every_language() {
     for option in &kind.options {
         assert_eq!(option.description.as_ref(), english.text(option.kind.about()).as_ref());
     }
+}
+
+#[test]
+fn dynamics_section_uses_pressure_icon_dynamics_label_and_folds_inputs_with_search_override() {
+    use crate::{BrushCurveKey, BrushSettingsAction, BrushSettingsSection, PenInput, UiLanguage};
+
+    assert_eq!(BrushSettingsSection::Pen.icon(), "layer-pen-pressure-symbolic");
+    assert_eq!(serde_json::to_string(&BrushSettingsSection::Pen).unwrap(), "\"pen\"");
+    assert_eq!(serde_json::from_str::<BrushSettingsSection>("\"pen\"").unwrap(), BrushSettingsSection::Pen);
+    let english = Localizer::shared(UiLanguage::English);
+    assert_eq!(english.text(MessageId::BRUSH_SETTINGS_SECTION_PEN).as_ref(), "Dynamics");
+    assert_eq!(english.text(MessageId::BRUSH_SETTINGS_PEN_NOT_USED).as_ref(), "Not used");
+    for lang in UiLanguage::ALL {
+        let loc = Localizer::shared(lang);
+        assert!(!loc.text(MessageId::BRUSH_SETTINGS_SECTION_PEN).is_empty(), "{lang:?}");
+        assert!(!loc.text(MessageId::BRUSH_SETTINGS_PEN_NOT_USED).is_empty(), "{lang:?}");
+    }
+
+    let mut s = session(Platform::Gtk);
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } }).unwrap();
+
+    let view = s.state.brush_settings.as_ref().unwrap();
+    let group = view.sections.iter().find(|g| g.section == BrushSettingsSection::Pen).unwrap();
+    assert_eq!(group.label.as_ref(), "Dynamics");
+    assert_eq!(group.icon, "layer-pen-pressure-symbolic");
+    let pressure = view.pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
+    assert!(!pressure.expanded, "inputs in use start folded");
+    assert!(pressure.summary.contains("Brush size") && pressure.summary.contains('%'), "folded summary: {}", pressure.summary);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input: PenInput::Pressure } }).unwrap();
+    let pressure = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
+    assert!(pressure.expanded);
+    assert!(pressure.summary.is_empty(), "open input with bindings clears summary");
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input: PenInput::Pressure } }).unwrap();
+    let pressure = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
+    assert!(!pressure.expanded);
+    assert!(pressure.summary.contains("Brush size"));
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::OpenPenInput { input: PenInput::Tilt } }).unwrap();
+    let tilt = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Tilt).unwrap();
+    assert!(tilt.expanded);
+    assert_eq!(tilt.summary.as_ref(), "Not used");
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input: PenInput::Tilt } }).unwrap();
+    let pen = &s.state.brush_settings.as_ref().unwrap().pen;
+    assert!(!pen.active.iter().any(|i| i.input == PenInput::Tilt), "folding empty unchanged input returns it to More inputs");
+    assert!(pen.unused.iter().any(|i| i.input == PenInput::Tilt));
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::OpenPenInput { input: PenInput::Tilt } }).unwrap();
+    s.dispatch(UiAction::BrushSettings {
+        action: BrushSettingsAction::SetPenCurve {
+            key: BrushCurveKey::Input(PenInput::Tilt),
+            points: vec![[0.0, 0.0], [0.5, 0.75], [1.0, 1.0]],
+        },
+    }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::TogglePenInput { input: PenInput::Tilt } }).unwrap();
+    let tilt = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Tilt).unwrap();
+    assert!(!tilt.expanded);
+    assert_eq!(tilt.summary.as_ref(), "Curve");
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "Brush size".into() } }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.shown.iter().any(|g| g.section == BrushSettingsSection::Pen));
+    let pressure = view.pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
+    assert!(pressure.expanded, "active search unfolds matching folded inputs");
+    assert!(pressure.summary.is_empty());
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } }).unwrap();
+    let pressure = s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap();
+    assert!(!pressure.expanded, "clearing search restores prior fold state");
+    assert!(pressure.summary.contains("Brush size"));
+
+    for query in ["dynamics", "pen"] {
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: query.into() } }).unwrap();
+        assert!(s.state.brush_settings.as_ref().unwrap().shown.iter().any(|g| g.section == BrushSettingsSection::Pen), "{query}");
+    }
+}
+
+#[test]
+fn taper_eye_and_panel_defaults_preserve_ring_defaults_and_saved_panel_lists() {
+    use crate::{BrushSettingsAction, BrushSettingsSection, ToolGroup, ToolPanelRow};
+
+    let mut s = session(Platform::Gtk);
+    for group in [ToolGroup::Pen, ToolGroup::Pencil] {
+        for preset in crate::tools::group_presets(group) {
+            s.select_brush(preset).unwrap();
+            let brush = s.engine.configured_brush();
+            let defaults = tool_settings::panel_defaults(preset, brush, &s.state.tool_settings);
+            let ring = tool_settings::ring_defaults(preset, brush, &s.state.tool_settings);
+            assert!(defaults.contains(&tool_settings::TAPER), "preset {preset} in {group:?} should default Taper on Main");
+            assert!(!ring.contains(&tool_settings::TAPER), "ring_defaults must not include Taper");
+            assert!(s.state.key_settings.as_ref().unwrap().contains(&tool_settings::TAPER));
+        }
+    }
+    for (preset, expected) in [
+        (DefaultBrushPreset::CalligraphyPen, &["taper", "roundness", "angle"][..]),
+        (DefaultBrushPreset::Marker, &["taper", "roundness", "angle"][..]),
+        (DefaultBrushPreset::Paintbrush, &["grain_depth"][..]),
+        (DefaultBrushPreset::DualTexture, &["grain_depth"][..]),
+        (DefaultBrushPreset::OpaqueGouache, &["grain_depth"][..]),
+        (DefaultBrushPreset::Spray, &["count", "scatter_across"][..]),
+    ] {
+        let id = preset as u32;
+        s.select_brush(id).unwrap();
+        let defaults = tool_settings::panel_defaults(id, s.engine.configured_brush(), &s.state.tool_settings);
+        let ring = tool_settings::ring_defaults(id, s.engine.configured_brush(), &s.state.tool_settings);
+        for &setting in expected {
+            assert!(defaults.contains(&setting), "{preset:?} panel_defaults missing {setting}: {defaults:?}");
+            assert!(s.state.key_settings.as_ref().unwrap().contains(&setting), "{preset:?} key_settings missing {setting}");
+        }
+        assert!(!ring.contains(&"taper") && !ring.contains(&"count") && !ring.contains(&"scatter_across"), "{preset:?} ring_defaults changed: {ring:?}");
+    }
+
+    let gpen = DefaultBrushPreset::GPen as u32;
+    s.select_brush(gpen).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    let main = view.group(BrushSettingsSection::Main).unwrap();
+    let main_taper = main.choices.iter().find(|c| c.id() == Some(tool_settings::TAPER)).expect("Taper mirrored on Main");
+    assert_eq!(main_taper.in_tool_panel, Some(true));
+    assert!(!main_taper.panel_tooltip.is_empty());
+    let has_panel_taper = |s: &UiSession<Recorder>| {
+        s.state.tool_settings_panel().rows.iter().any(|row| {
+            matches!(row, ToolPanelRow::Option(crate::ToolOption::Choice { id: "taper", .. }, _))
+        })
+    };
+    assert!(has_panel_taper(&s));
+
+    s.dispatch(UiAction::Invoke { command: CommandId::TaperOff }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert_eq!(view.changes, 1, "mirrored Taper on Main must not double-count changes");
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "taper".into() } }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    let taper_matches: usize = view.shown.iter().map(|g| g.choices.iter().filter(|c| c.id() == Some(tool_settings::TAPER)).count()).sum();
+    assert_eq!(taper_matches, 1, "search deduplicates mirrored Taper between Main and Smoothing");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } }).unwrap();
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: tool_settings::TAPER.into() } }).unwrap();
+    assert!(!has_panel_taper(&s), "turning off Taper eye hides it from Tool panel");
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(!view.group(BrushSettingsSection::Main).unwrap().choices.iter().any(|c| c.id() == Some(tool_settings::TAPER)));
+    let smoothing_taper = view.group(BrushSettingsSection::Smoothing).unwrap().choices.iter().find(|c| c.id() == Some(tool_settings::TAPER)).unwrap();
+    assert_eq!(smoothing_taper.in_tool_panel, Some(false));
+
+    let mut saved = s.editing_state();
+    saved.tools.panel.insert(gpen, vec!["hardness".into(), "unknown_future_id".into()]);
+    let before_panel = saved.tools.panel.clone();
+    let mut restored = session(Platform::Gtk);
+    restored.restore_editing(saved).unwrap();
+    restored.select_brush(gpen).unwrap();
+    let keys = restored.state.key_settings.as_ref().unwrap();
+    assert!(keys.contains(&"hardness"));
+    assert!(!keys.contains(&tool_settings::TAPER), "explicit saved panel list is preserved without re-injecting defaults");
+    assert_eq!(restored.tools.panel, before_panel, "reading saved panel list never rewrites it");
 }

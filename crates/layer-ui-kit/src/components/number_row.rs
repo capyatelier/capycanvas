@@ -292,8 +292,12 @@ pub fn paint_numeric_readout<T, O>(
     }.paint(ctx, theme);
 }
 
+pub const EDITOR_PEN_HEIGHT: f32 = 24.0;
+pub const EDITOR_PEN_PAD_X: f32 = 9.0;
+
 pub struct PenDynamicsButton<'a> {
     pub rect: Rect,
+    pad_x: f32,
     inputs: &'a [layer_ui::PenInput],
     more: Option<String>,
 }
@@ -306,7 +310,25 @@ impl<'a> PenDynamicsButton<'a> {
     pub fn place_with_room<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, caption: &mut Rect, label: &str,
         details: &'a layer_ui::ToolSettingDetails, room: usize) -> Option<Self> {
         if details.dynamics.is_empty() { return None; }
-        let inputs = &details.inputs;
+        let gap = PANEL_CONTROL_METRICS.compound_spacing;
+        Self::place_inputs(ctx, theme, caption, label, &details.inputs, room, (gap, gap, 14.))
+    }
+
+    pub fn place_editor<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, caption: &mut Rect, label: &str,
+        details: &'a layer_ui::ToolSettingDetails) -> Option<Self> {
+        if details.dynamics.is_empty() { return None; }
+        Self::place_inputs(ctx, theme, caption, label, &details.inputs, 3, (EDITOR_PEN_PAD_X, 1.0, EDITOR_PEN_HEIGHT))
+    }
+
+    fn place_inputs<T, O>(
+        ctx: &PaintCtx<'_, T, O>,
+        theme: &CapyTheme,
+        caption: &mut Rect,
+        label: &str,
+        inputs: &'a [layer_ui::PenInput],
+        room: usize,
+        (pad_x, lead_gap, height): (f32, f32, f32),
+    ) -> Option<Self> {
         let shown = inputs.len().min(room);
         let more = (shown < inputs.len()).then(|| format!("+{}", inputs.len() - shown));
         let gap = PANEL_CONTROL_METRICS.compound_spacing;
@@ -317,12 +339,17 @@ impl<'a> PenDynamicsButton<'a> {
             icon_count * 14. + (icon_count - 1.) * gap
                 + more.as_ref().map_or(0., |n| ctx.measure_text(n, theme.metrics.typography.caption, None).width.ceil() + gap)
         };
-        let width = 2. * gap + content_width.max(theme.metrics.icon.md);
+        let width = 2. * pad_x + content_width.max(theme.metrics.icon.md);
         let natural = ctx.measure_text(label, theme.metrics.typography.body, None).width.ceil();
-        if caption.width < width + gap { return None; }
-        caption.width = natural.min(caption.width - width - gap);
-        let rect = Rect::new(caption.max_x() + gap, caption.y + (caption.height - 14.) / 2., width, 14.);
-        Some(Self { rect, inputs: &inputs[..shown], more })
+        if caption.width < width + lead_gap { return None; }
+        caption.width = natural.min(caption.width - width - lead_gap);
+        let rect = Rect::new(
+            caption.max_x() + lead_gap,
+            caption.y + ((caption.height - height) * 0.5).round(),
+            width,
+            height,
+        );
+        Some(Self { rect, pad_x, inputs: &inputs[..shown], more })
     }
 
     pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, state: Interaction,
@@ -337,26 +364,29 @@ impl<'a> PenDynamicsButton<'a> {
             ctx.declare(self.rect).radius(theme.metrics.radius.control).fill(fill).focus_ring(ring).finish();
         }
         let gap = PANEL_CONTROL_METRICS.compound_spacing;
-        let mut x = self.rect.x + gap;
+        let icon_y = self.rect.y + ((self.rect.height - 14.) * 0.5).round();
+        let text_h = theme.metrics.typography.caption.line_height.min(self.rect.height);
+        let text_y = self.rect.y + ((self.rect.height - text_h) * 0.5).round();
+        let mut x = self.rect.x + self.pad_x;
         if self.inputs.is_empty() {
-            let r = Rect::new(x, self.rect.y, 14., 14.);
+            let r = Rect::new(x, icon_y, 14., 14.);
             ctx.declare(r).icon("layer-pen-symbolic", ink, None).finish();
             record(ElementKind::Icon, r, Some("layer-pen-symbolic"));
             let plus_x = r.max_x() + PEN_PLUS_GAP;
-            let plus_r = Rect::new(plus_x, self.rect.y, (self.rect.max_x() - plus_x - gap).max(0.), self.rect.height);
+            let plus_r = Rect::new(plus_x, text_y, (self.rect.max_x() - plus_x - self.pad_x).max(0.), text_h);
             super::controls::paint_text_styled(ctx, plus_r, "+", theme.metrics.typography.caption, ink, TextAlign::Start, Some(1));
             record(ElementKind::TextRun, plus_r, Some("+"));
             return;
         }
         for input in self.inputs {
             let icon = input.icon();
-            let r = Rect::new(x, self.rect.y, 14., 14.);
+            let r = Rect::new(x, icon_y, 14., 14.);
             ctx.declare(r).icon(icon, ink, None).finish();
             record(ElementKind::Icon, r, Some(icon));
             x = r.max_x() + gap;
         }
         if let Some(more) = &self.more {
-            let r = Rect::new(x, self.rect.y, (self.rect.max_x() - x - gap).max(0.), self.rect.height);
+            let r = Rect::new(x, text_y, (self.rect.max_x() - x - self.pad_x).max(0.), text_h);
             super::controls::paint_text_styled(ctx, r, more, theme.metrics.typography.caption, ink, TextAlign::Start, Some(1));
             record(ElementKind::TextRun, r, Some(more));
         }
@@ -445,7 +475,7 @@ impl NumberRowLayout {
             ctx.measure_styled_text(TextMeasureRequest::new(text, style)).width + 2.0 * READOUT_PAD_X
         });
         let readout_w = width.ceil().min((rect.width - READOUT_GAP).max(0.0));
-        let layout = ctk::LabeledSliderLayout::row_with_inset(rect, m.typography.body.line_height, 4.0, 0.0, Some(readout_w));
+        let layout = ctk::LabeledSliderLayout::row(rect, m.typography.body.line_height, 4.0, Some(readout_w));
         let tr = layout.track_rect;
         let label_rect = Rect { width: (layout.readout_rect.x - rect.x).max(0.), ..layout.label_rect };
         Self { label_rect, readout_rect: layout.readout_rect, track_rect: Some(tr), dial_rect: None,
@@ -1014,5 +1044,28 @@ mod tests {
         assert!(r_start.requests_capture());
         let r_cancel = ctrls.cancel();
         assert_eq!(r_cancel.intents_iter().count(), 1);
+    }
+
+    #[test]
+    fn brush_setting_slider_shares_36px_inset_and_editor_pen_button_uses_24px_hover_box() {
+        let theme = CapyTheme::dark_default();
+        let row = Rect::new(40.0, 20.0, 320.0, NUMBER_ROW_HEIGHT);
+        let inputs = [layer_ui::PenInput::Pressure];
+        let gap = PANEL_CONTROL_METRICS.compound_spacing;
+        let ((brush_layout, panel_layout, editor_pen, tool_pen), _) = capture([400.0, 200.0], |ctx| {
+            let bl = NumberRowLayout::brush_setting(ctx, row, &theme, Some("18 px"));
+            let pl = NumberRowLayout::panel(row, &theme, NumericKind::Slider, 48.0);
+            let mut ec = bl.label_rect;
+            let ep = PenDynamicsButton::place_inputs(ctx, &theme, &mut ec, "Brush size", &inputs, 3, (EDITOR_PEN_PAD_X, 1.0, EDITOR_PEN_HEIGHT)).unwrap();
+            let mut tc = pl.label_rect;
+            let tp = PenDynamicsButton::place_inputs(ctx, &theme, &mut tc, "Brush size", &inputs, 2, (gap, gap, 14.0)).unwrap();
+            (bl, pl, ep.rect, tp.rect)
+        });
+        assert_eq!(brush_layout.track_rect.unwrap().x - row.x, 36.0);
+        assert_eq!(brush_layout.track_rect.unwrap().x, panel_layout.track_rect.unwrap().x);
+        assert_eq!(editor_pen.height, EDITOR_PEN_HEIGHT);
+        assert_eq!(tool_pen.height, 14.0);
+        assert!(editor_pen.width > tool_pen.width + 10.0, "editor pen button has wider side padding: editor={editor_pen:?} tool={tool_pen:?}");
+        assert!(editor_pen.max_y() <= brush_layout.track_rect.unwrap().y, "editor pen hover box stays above track");
     }
 }

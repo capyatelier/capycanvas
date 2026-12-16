@@ -315,7 +315,7 @@ tool-control-edge-offset = Distância
 tool-action-group-fill-areas = Áreas a preencher
 
 brush-settings-section-color = Cor
-brush-settings-section-pen = Caneta
+brush-settings-section-pen = Dinâmica
 brush-settings-input-stroke-random = Aleatório por traço
 brush-settings-roundness = Arredondamento
 brush-settings-squash-direction = Direção do achatamento
@@ -350,6 +350,7 @@ brush-settings-color-default = Cor padrão. Clique para redefinir.
 brush-settings-pen-note = Esta curva atua após a curva de pressão do aplicativo e a suavização. O afinamento molda as pontas por último.
 brush-settings-pen-add-setting = Adicionar configuração
 brush-settings-pen-more-inputs = Mais entradas
+brush-settings-pen-not-used = Não usado
 brush-settings-tip-shape = Forma
 brush-settings-tip-shape-round = Redonda
 brush-settings-tip-shape-image = Imagem

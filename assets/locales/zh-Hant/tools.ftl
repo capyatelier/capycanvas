@@ -314,7 +314,7 @@ tool-control-edge-offset = 距離
 tool-action-group-fill-areas = 填滿區域
 
 brush-settings-section-color = 顏色
-brush-settings-section-pen = 筆
+brush-settings-section-pen = 動態
 brush-settings-input-stroke-random = 每筆隨機
 brush-settings-roundness = 圓度
 brush-settings-squash-direction = 壓扁方向
@@ -349,6 +349,7 @@ brush-settings-color-default = 預設顏色。點擊重設。
 brush-settings-pen-note = 此曲線在應用程式的壓感曲線與平滑之後生效，尖端收細最後塑形兩端。
 brush-settings-pen-add-setting = 新增設定
 brush-settings-pen-more-inputs = 更多輸入
+brush-settings-pen-not-used = 未使用
 brush-settings-tip-shape = 形狀
 brush-settings-tip-shape-round = 圓形
 brush-settings-tip-shape-image = 圖像

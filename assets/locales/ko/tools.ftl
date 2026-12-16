@@ -314,7 +314,7 @@ tool-control-edge-offset = 거리
 tool-action-group-fill-areas = 채울 영역
 
 brush-settings-section-color = 색상
-brush-settings-section-pen = 펜
+brush-settings-section-pen = 다이내믹
 brush-settings-input-stroke-random = 획마다 무작위
 brush-settings-roundness = 원형도
 brush-settings-squash-direction = 납작 방향
@@ -349,6 +349,7 @@ brush-settings-color-default = 기본 색상. 클릭하여 재설정.
 brush-settings-pen-note = 이 곡선은 앱의 필압 곡선과 보정 뒤에 적용되며, 테이퍼가 마지막으로 끝을 다듬습니다.
 brush-settings-pen-add-setting = 설정 추가
 brush-settings-pen-more-inputs = 더 많은 입력
+brush-settings-pen-not-used = 사용 안 함
 brush-settings-tip-shape = 모양
 brush-settings-tip-shape-round = 원형
 brush-settings-tip-shape-image = 이미지

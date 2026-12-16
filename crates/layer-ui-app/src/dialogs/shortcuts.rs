@@ -236,6 +236,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
         blocks.push(FormBlock::Setting(FormSetting {
             row: FormRow { id: D::ShortcutKeymap, label: &copy.preset, description: if view.keymap.outdated { &copy.updated } else { "" },
                 control: FormControl::Menu(preset), enabled: true },
+            eye: None,
             reset: None,
             toggles: vec![FormToggle { icon: "layer-more-symbolic", label: &copy.keymap_options, on: None, enabled: true, ink: ToggleInk::Plain }],
         }));
@@ -268,6 +269,7 @@ fn page_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<D>) -> Form<'a,
                     id: D::Shortcut(index as u16, row as u16), label: &spec.label, description: &spec.subtitle,
                     control: FormControl::Detail { value: label(view, spec), next: false }, enabled: true,
                 },
+                eye: None,
                 reset: spec.modified.then_some(&*copy.reset_default),
                 toggles: Vec::new(),
             })));

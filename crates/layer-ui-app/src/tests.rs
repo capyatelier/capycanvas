@@ -15248,6 +15248,7 @@ fn bs1_brush_settings_pen_section_edits_and_resets_each_input_curve() {
     let pen = view.sections.iter().position(|group| group.section == BrushSettingsSection::Pen).expect("a Pen section");
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(pen)), &mut snap, 2_000_000);
     let input = session.state().brush_settings.as_ref().unwrap().pen.active.first().expect("an active pen input").clone();
+    click_dialog(&mut host, &mut session, node(B::PenHeading(input.input), T::Activate), &mut snap, 2_500_000);
     let pen_curve = |session: &UiSession<DummyRenderer>| session.state().brush_settings.as_ref().unwrap().pen.active.iter()
         .find(|active| active.input == input.input).unwrap().curve.points.clone();
     let at = node_center(&mut host, node(B::Curve(input.input), T::Surface));
@@ -16832,6 +16833,7 @@ fn brush_settings_p6_pen_curve_escape_right_click_focus_and_scroll_preservation(
     let pen_idx = session.state().brush_settings.as_ref().unwrap().sections.iter().position(|g| g.section == BrushSettingsSection::Pen).unwrap();
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(pen_idx)), &mut snap, 2_000_000);
     let input = session.state().brush_settings.as_ref().unwrap().pen.active[0].clone();
+    click_dialog(&mut host, &mut session, node(B::PenHeading(input.input), T::Activate), &mut snap, 2_500_000);
     let baseline = input.curve.points.clone();
     let curve_node = node(B::Curve(input.input), T::Surface);
     let at = node_center(&mut host, curve_node);
@@ -21656,4 +21658,128 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let reset_r = node_bounds(&narrow_host, dialog_node(DialogItem::Brush(B::ResetAll), T::Activate));
     let narrow_type_r = node_bounds(&narrow_host, dialog_node(DialogItem::Brush(B::Type), T::Activate));
     assert!(narrow_type_r.y >= reset_r.max_y() - 1.0, "narrow editor places Type at the end of Main after Reset All: reset={reset_r:?} type={narrow_type_r:?}");
+}
+
+#[test]
+fn brush_editor_dynamics_folding_taper_eye_36px_tracks_and_24px_pen_button_touch_area() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, PenInput};
+    use layer_ui_kit::components::form::{FormPart, FormTarget as T};
+
+    let viewport = [1400.0, 900.0];
+    let mut session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Painter);
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 500_000_000);
+
+    let size_eye = node_bounds(&host, dialog_node(DialogItem::Brush(B::Setting("size")), T::Eye));
+    let taper_eye = node_bounds(&host, dialog_node(DialogItem::Brush(B::Choice("taper")), T::Eye));
+    assert!((size_eye.x - taper_eye.x).abs() < 0.5, "Taper eye aligns horizontally with slider eyes: size={size_eye:?} taper={taper_eye:?}");
+    assert_eq!(taper_eye.width, size_eye.width);
+
+    let size_label_x = built.scene.display_list.commands.iter().find_map(|c| match c {
+        DrawCmd::TextRun(run) if run.text.as_ref() == "Brush size" => {
+            Some(world_rect_of_cmd(&built.scene, run.rect, run.transform).x)
+        }
+        _ => None,
+    }).expect("Brush size label");
+    let size_slider_rect = host.latest_layout().hits.iter().find_map(|(r, h)| {
+        host.latest_layout().parts.with_overlay(*h, |p| {
+            (*p == crate::overlays::OverlayPart::Form(FormPart {
+                item: DialogItem::Brush(B::Setting("size")),
+                target: T::Slider,
+            })).then_some(*r)
+        }).flatten()
+    }).expect("Brush size slider hit rect");
+    assert!(
+        ((size_slider_rect.x - size_label_x) - 36.0).abs() < 0.5,
+        "editor slider track must start 36 px in from label: label_x={size_label_x} slider_x={}",
+        size_slider_rect.x
+    );
+
+    let size_pen_rect = node_bounds(&host, dialog_node(DialogItem::Brush(B::Setting("size")), T::Pen));
+    assert!(
+        (size_pen_rect.height - layer_ui_kit::components::number_row::EDITOR_PEN_HEIGHT).abs() < 0.5,
+        "editor pen dynamics hover box must be 24 px tall: {size_pen_rect:?}"
+    );
+    let overlap_x = (size_pen_rect.x + size_pen_rect.width * 0.5).clamp(size_slider_rect.x + 2.0, size_slider_rect.max_x() - 2.0);
+    let overlap_pt = [overlap_x, size_slider_rect.y + 2.0];
+    let hit = host.latest_layout().hits.hit_test_owned_scrolled(overlap_pt, &[]).expect("slider hit");
+    let part = host.latest_layout().parts.form_part(*hit.2).expect("form part");
+    assert_eq!(
+        part,
+        FormPart { item: DialogItem::Brush(B::Setting("size")), target: T::Slider },
+        "slider must keep its full touch area even where the 24 px pen hover box sits above it"
+    );
+
+    let taper_eye_pt = [taper_eye.x + taper_eye.width * 0.5, taper_eye.y + taper_eye.height * 0.5];
+    let eye_actions: Vec<_> = host.pointer_click(taper_eye_pt, viewport, 520_000_000).into_ui_actions().collect();
+    assert!(
+        eye_actions.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. }
+            if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting } } if setting == "taper"))),
+        "clicking Taper eye dispatches ShowInToolPanel(taper): {eye_actions:?}"
+    );
+
+    let has_curve = |host: &WorkspaceHost| {
+        let target = dialog_node(DialogItem::Brush(B::Curve(PenInput::Pressure)), T::Surface);
+        host.build_accessibility_tree().nodes.iter().any(|(id, _)| *id == target)
+    };
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } }).unwrap();
+    snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+    host.update_snapshot(snap.clone(), 550_000_000);
+    let built_dyn = host.build_scene(viewport, 1.0, Some(true), 600_000_000);
+    assert!(built_dyn.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Dynamics")));
+    assert!(built_dyn.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-pen-pressure-symbolic")));
+    assert!(built_dyn.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.contains("Brush size") && run.text.contains('%'))));
+    assert!(!has_curve(&host), "folded Pressure hides its curve");
+
+    let pressure_hdr_rect = node_bounds(&host, dialog_node(DialogItem::Brush(B::PenHeading(PenInput::Pressure)), T::Activate));
+    let heading_icon_x = built_dyn.scene.display_list.commands.iter().find_map(|c| match c {
+        DrawCmd::Icon { rect, icon, transform, .. } if icon.as_str() == "layer-pen-pressure-symbolic" => {
+            let world = world_rect_of_cmd(&built_dyn.scene, *rect, *transform);
+            pressure_hdr_rect.contains([world.x + world.width * 0.5, world.y + world.height * 0.5]).then_some(world.x)
+        }
+        _ => None,
+    }).expect("Pressure heading icon");
+    let more_inputs_x = built_dyn.scene.display_list.commands.iter().find_map(|c| match c {
+        DrawCmd::TextRun(run) if run.text.as_ref() == "More inputs" => {
+            Some(world_rect_of_cmd(&built_dyn.scene, run.rect, run.transform).x)
+        }
+        _ => None,
+    }).expect("More inputs label");
+    assert!(
+        (heading_icon_x - more_inputs_x).abs() < 0.5,
+        "Dynamics heading icon left edge must match More inputs label left edge: icon_x={heading_icon_x} more_inputs_x={more_inputs_x}"
+    );
+
+    let pressure_hdr = [pressure_hdr_rect.x + pressure_hdr_rect.width * 0.5, pressure_hdr_rect.y + pressure_hdr_rect.height * 0.5];
+    for a in host.pointer_click(pressure_hdr, viewport, 620_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+    snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+    host.update_snapshot(snap.clone(), 640_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 660_000_000);
+    assert!(has_curve(&host), "unfolded Pressure reveals its curve");
+
+    for a in host.pointer_click(pressure_hdr, viewport, 680_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+    snap = apply_host_measurements(&mut session, viewport, 1.0, 4);
+    host.update_snapshot(snap.clone(), 700_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 720_000_000);
+    assert!(!has_curve(&host), "re-folding Pressure hides its curve");
+
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "Brush size".into() } }).unwrap();
+    snap = apply_host_measurements(&mut session, viewport, 1.0, 5);
+    host.update_snapshot(snap.clone(), 740_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 760_000_000);
+    assert!(has_curve(&host), "active search unfolds folded Pressure");
+
+    session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } }).unwrap();
+    snap = apply_host_measurements(&mut session, viewport, 1.0, 6);
+    host.update_snapshot(snap, 780_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+    assert!(!has_curve(&host), "clearing search restores Pressure folded");
 }

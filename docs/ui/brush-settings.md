@@ -81,36 +81,45 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   away saves, and the name rules (`UiSession::check_brush_name`) show under the
   field. Built-in names stay fixed; their tooltip says to duplicate the brush.
 - **Sections.** Main, Tip, Stroke, Texture, Material, Bristles, Watercolor,
-  Liquify, Color, Blending, Blender, Mixing, Smoothing, and Pen, in that order.
+  Liquify, Color, Blending, Blender, Mixing, Smoothing, and Dynamics
+  (`BrushSettingsSection::Pen`, pressure icon), in that order.
   Each sidebar row shows a section icon (`BrushSettingsSection::icon`) to the
   left of its label. Only sections the brush uses appear. **Main** is the
   opening section and holds Size, Strength (which do not count as brush changes),
-  every eye-marked (`ToolMemory::panel`) setting with no More fold, a Reset
+  every eye-marked (`ToolMemory::panel`, seeded from `panel_defaults`) setting
+  and choice (including Taper) with no More fold, a Reset
   action, and quiet source metadata (`OwnBrush::meta`) when present. Choosing a
   section shows its page (`BrushSettingsView::shown`). Change
   counts and search results are deduplicated so settings mirrored on Main are
   counted and listed once; searching for taper still finds the taper controls on
   the Smoothing page.
-- **Tip, Texture, Color and Pen.** Tip starts with Shape
+- **Tip, Texture, Color and Dynamics.** Tip starts with Shape
   (Round, Image, Several images), the image well (`tip_well`) whose + imports an
   image, and the order for several images. Texture, where the brush reads one,
   starts with the same kind of well (`texture_well`): Canvas paper, the built-in
   papers and imported images. Color rows include a colour button for the second
   colour.
-  The Pen page (`pen`) has a heading per input in use with a Curve menu that
-  picks the shared curve or one setting's own curve (`curve_menu`), its
-  200 × 200 curve, Use shared curve under a setting's own curve, an amount per
-  setting it drives with its remove button centred at the right edge on the
-  slider line, Add a setting, and a More inputs line. A setting with its own
-  curve reads "(own curve)" after its name, and resetting its amount resets its
-  curve.
+  The Dynamics page (`pen`) lists each input in use as a collapsible heading
+  (`BrushSettingsAction::TogglePenInput`): inputs in use start folded with a
+  muted summary of what they drive (such as "Brush size 99 %") and a chevron at
+  the far right. Opening an input reveals its Curve menu (shared curve or one
+  setting's own curve, `curve_menu`), its 200 × 200 curve, Use shared curve
+  under a setting's own curve, an amount per setting it drives with its remove
+  button centred at the right edge on the slider line, and Add a setting. An
+  open input with no bindings or curve edits shows "Not used" in its heading,
+  and folding it returns it to More inputs. Active search unfolds matching
+  inputs without altering the user's fold state, which returns when search
+  clears. A setting with its own curve reads "(own curve)" after its name, and
+  resetting its amount resets its curve.
 - **More.** Each page lists its basic rows and every row in use; a quiet "More
   settings (n)" row with a chevron at its end, starting at the label column,
   opens the rest in place on that page until the editor closes, and then reads
   "Fewer settings" (`BrushSettingsView::more`, toggled by
   `BrushSettingsAction::More`). Its tooltip names the hidden settings.
 - **Form grid.** Each row starts with the eye column aligned with the label
-  line, then labels, tracks and dropdowns share one left edge, values and
+  line (vertically centred on Taper's segmented control), then labels and
+  dropdowns share one left edge, slider tracks start 36 px in from the label
+  (sharing `GTK_TRACK_LEFT_INSET` with the Tool panel), values and
   dropdowns end at the form's right edge, and switches follow a section's
   sliders. Sliders, dropdowns, switches, colours and the More row share one
   height and sit 12 px apart, so a page has one row pitch; headings have 24 px
@@ -161,13 +170,20 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   has changes (`UiState::brush_changed`), and, once it has changes, Reset
   (`tool_action_label`; command search keeps Reset Brush), which works with the
   editor closed (`ToolActionRow::Brush` hides its disabled
-  commands). The eye on each other row shows that setting in the Tool panel
-  too, per brush, saved as `ToolMemory::panel`; rows always in the Tool panel
-  show a dimmed eye. The bubble's ring keeps its own list, edited from the bubble.
+  commands). The eye on each other row and on Taper shows that control in Main
+  and the Tool panel too, per brush, saved as `ToolMemory::panel` (with
+  `panel_defaults` adding Taper for Pen and Pencil brushes, Roundness and Tip
+  angle for Calligraphy Pen and Marker, Texture strength for Paintbrush, Dual
+  Texture and Opaque Gouache, and Count and Scatter across for Spray); rows
+  always in the Tool panel show a dimmed eye. The bubble's ring keeps its own
+  `ring_defaults` list, edited from the bubble.
 - **Pen dynamics.** After a setting's label, glyphs name the pen inputs that
   drive it (pressure, tilt, twist, speed, direction, random, fade), up to three
   and then "+n", and a lighter band on the slider's track shows the range the
-  pen sweeps. The glyphs, or a faint pen where there are none, open a pop-up with
+  pen sweeps. In the editor the button has a 24 px tall hover box with wider
+  side padding (`EDITOR_PEN_HEIGHT`, `EDITOR_PEN_PAD_X`) while keeping the
+  14 px glyphs, row height and slider touch area unchanged. The glyphs, or a
+  faint pen where there are none, open a pop-up with
   an amount for Pressure, Tilt, Speed and Random. Each amount is stored like
   any other setting, as `<setting>@<input>`, so changes are marked, reset with
   their setting and saved with the brush. Loading drops setting names this

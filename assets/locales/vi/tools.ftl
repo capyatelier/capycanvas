@@ -314,7 +314,7 @@ tool-control-edge-offset = Khoảng cách
 tool-action-group-fill-areas = Vùng cần tô
 
 brush-settings-section-color = Màu sắc
-brush-settings-section-pen = Bút
+brush-settings-section-pen = Động lực
 brush-settings-input-stroke-random = Ngẫu nhiên theo nét
 brush-settings-roundness = Độ tròn
 brush-settings-squash-direction = Hướng nén
@@ -349,6 +349,7 @@ brush-settings-color-default = Màu mặc định. Nhấp để đặt lại.
 brush-settings-pen-note = Đường cong này áp dụng sau đường cong lực nhấn và làm mượt của ứng dụng. Thuôn nhọn tạo dáng hai đầu sau cùng.
 brush-settings-pen-add-setting = Thêm thiết lập
 brush-settings-pen-more-inputs = Đầu vào khác
+brush-settings-pen-not-used = Không dùng
 brush-settings-tip-shape = Hình dạng
 brush-settings-tip-shape-round = Tròn
 brush-settings-tip-shape-image = Hình ảnh

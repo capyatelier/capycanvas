@@ -46,7 +46,7 @@ impl BrushSettingsSection {
             Self::Liquify => "layer-liquify-symbolic",
             Self::Blending => "layer-blending-symbolic",
             Self::Smoothing => "layer-edge-smooth-symbolic",
-            Self::Pen => "layer-pen-symbolic",
+            Self::Pen => "layer-pen-pressure-symbolic",
         }
     }
 
@@ -165,6 +165,7 @@ pub enum BrushSettingsAction {
     AddPenBinding { setting: String, input: PenInput },
     RemovePenBinding { setting: String, input: PenInput },
     OpenPenInput { input: PenInput },
+    TogglePenInput { input: PenInput },
     OpenPenDynamics { setting: String },
     SetTipShape {
         #[serde(default)]
@@ -236,6 +237,7 @@ pub(crate) struct BrushSettingsSession {
     pub more: Vec<BrushSettingsSection>,
     pub naming: bool,
     pub open_inputs: std::collections::BTreeSet<PenInput>,
+    pub expanded_inputs: std::collections::BTreeSet<PenInput>,
     pub curve_epoch: u64,
     pub curve_selected: std::collections::BTreeMap<BrushCurveKey, usize>,
     pub curve_choice: std::collections::BTreeMap<PenInput, BrushCurveKey>,
@@ -992,6 +994,9 @@ pub struct BrushPenInputView {
     pub description: Arc<str>,
     pub add_tooltip: Arc<str>,
     pub icon: &'static str,
+    pub expanded: bool,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub summary: Arc<str>,
     pub curve_target: crate::CurveEditorTarget,
     pub curve: crate::CurveEditorView,
     pub curve_changed: bool,
@@ -1251,6 +1256,10 @@ pub struct BrushSettingsChoice {
     pub changed: bool,
     pub basic: bool,
     pub in_use: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub in_tool_panel: Option<bool>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub panel_tooltip: Arc<str>,
     pub default_tooltip: Arc<str>,
     pub menu: Vec<BrushRowMenuItem>,
 }
@@ -1547,6 +1556,45 @@ impl CurveSources<'_> {
     }
 }
 
+pub(crate) fn shared_curve_changed(
+    base: u32,
+    live: &CurveOverrides,
+    saved: &CurveOverrides,
+    defaults: &BrushSnapshot,
+    input: PenInput,
+) -> bool {
+    let sources = CurveSources { base, live, saved, defaults };
+    let key = BrushCurveKey::Input(input);
+    !same_curve_points(&sources.points(key), &sources.default_points(key))
+}
+
+fn pen_input_summary(
+    expanded: bool,
+    bindings: &[BrushPenBindingView],
+    has_curve_edits: bool,
+    localizer: &Localizer,
+) -> Arc<str> {
+    if !bindings.is_empty() {
+        if expanded {
+            return Arc::from("");
+        }
+        bindings
+            .iter()
+            .map(|binding| format!("{} {}", binding.amount.label, binding.amount.numeric.compact_text(f64::from(binding.amount.value))))
+            .collect::<Vec<_>>()
+            .join(", ")
+            .into()
+    } else if has_curve_edits {
+        if expanded {
+            Arc::from("")
+        } else {
+            localizer.text(MessageId::BRUSH_SETTINGS_PEN_CURVE)
+        }
+    } else {
+        localizer.text(MessageId::BRUSH_SETTINGS_PEN_NOT_USED)
+    }
+}
+
 fn brush_curve_view(
     points: Vec<[f32; 2]>,
     modified: bool,
@@ -1814,6 +1862,8 @@ fn tip_well_view(
             changed: order_changed,
             basic: true,
             in_use: order_changed,
+            in_tool_panel: None,
+            panel_tooltip: Arc::from(""),
             default_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into(),
             menu,
         })
@@ -1857,6 +1907,7 @@ pub(crate) fn view(
     let mut sections: Vec<BrushSettingsGroup> = Vec::new();
     let mut working_rows = Vec::new();
     let mut main_eye_rows = Vec::new();
+    let mut main_eye_choices = Vec::new();
     fn group<'a>(sections: &'a mut Vec<BrushSettingsGroup>, section: BrushSettingsSection, localizer: &Localizer) -> &'a mut BrushSettingsGroup {
         let index = sections.iter().position(|group| group.section == section).unwrap_or_else(|| {
             sections.push(BrushSettingsGroup { section, icon: section.icon(), label: localizer.text(section.label()), description: localizer.text(section.about()), changed: false, show_well: true, choices: Vec::new(), leading_rows: 0, rows: Vec::new(), colors: Vec::new(), actions: Vec::new() });
@@ -1868,7 +1919,14 @@ pub(crate) fn view(
         let Some((id, changed, default_tooltip)) = choice_default(option, input.brush, input.defaults, input.overrides, localizer) else { continue };
         let target = group(&mut sections, BrushSettingsSection::of_setting(id, ""), localizer);
         target.changed |= changed;
-        let menu = changed.then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::ResetToolSetting { id: id.into() })).into_iter().collect();
+        let in_tool_panel = (id == tool_settings::TAPER).then(|| input.panel.contains(&tool_settings::TAPER));
+        let panel_label = in_tool_panel.map(|shown| {
+            if shown { MessageId::BRUSH_SETTINGS_HIDE_FROM_TOOL_PANEL } else { MessageId::BRUSH_SETTINGS_SHOW_IN_TOOL_PANEL }
+        });
+        let menu = [
+            changed.then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::ResetToolSetting { id: id.into() })),
+            panel_label.map(|label| command(label, crate::UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: id.into() } })),
+        ].into_iter().flatten().collect();
         let basic = tool_settings::choice_basic(id);
         let in_use = tool_settings::choice_in_use(id, input.brush);
         let description = if id == "second_mode" && tool_settings::shown_second_tip_mode(input.base_preset, input.brush, input.stroke).paints_wet() {
@@ -1881,7 +1939,24 @@ pub(crate) fn view(
         } else {
             Arc::from("")
         };
-        target.choices.push(BrushSettingsChoice { option: option.clone(), description, note, changed, basic, in_use, default_tooltip, menu });
+        let choice = BrushSettingsChoice {
+            option: option.clone(),
+            description,
+            note,
+            changed,
+            basic,
+            in_use,
+            in_tool_panel,
+            panel_tooltip: panel_label.map_or_else(|| Arc::from(""), |label| localizer.text(label)),
+            default_tooltip,
+            menu,
+        };
+        if in_tool_panel == Some(true) {
+            let mut mirrored = choice.clone();
+            mirrored.basic = true;
+            main_eye_choices.push(mirrored);
+        }
+        target.choices.push(choice);
     }
     for setting in input.controls {
         let default = special_setting_default(setting.id)
@@ -1961,6 +2036,7 @@ pub(crate) fn view(
         });
     }
     let mut pen_active = Vec::new();
+    let mut pen_active_curve_edits = Vec::new();
     let mut pen_unused = Vec::new();
     let mut pen_section_changed = false;
     let mut curve_changes = 0;
@@ -2065,12 +2141,18 @@ pub(crate) fn view(
             });
             let mut args = FluentArgs::new();
             args.set("input", localizer.text(pen_input.label()).to_string());
+            let has_curve_edits = shared_changed || setting_edits > 0;
+            let expanded = session.expanded_inputs.contains(&pen_input);
+            let summary = pen_input_summary(expanded, &bindings, has_curve_edits, localizer);
+            pen_active_curve_edits.push(has_curve_edits);
             pen_active.push(BrushPenInputView {
                 input: pen_input,
                 label: localizer.text(pen_input.label()),
                 description: localizer.text(pen_input.about()),
                 add_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_PEN_ADD_TOOLTIP, &args).into(),
                 icon: pen_input.icon(),
+                expanded,
+                summary,
                 curve_target: crate::CurveEditorTarget::BrushInput { key: selected },
                 curve: brush_curve_view(
                     current_pts,
@@ -2097,7 +2179,7 @@ pub(crate) fn view(
             });
         }
     }
-    let pen = BrushPenSectionView {
+    let mut pen = BrushPenSectionView {
         note: localizer.text(MessageId::BRUSH_SETTINGS_PEN_NOTE),
         add_setting_label: localizer.text(MessageId::BRUSH_SETTINGS_PEN_ADD_SETTING),
         more_inputs_label: localizer.text(MessageId::BRUSH_SETTINGS_PEN_MORE_INPUTS),
@@ -2245,11 +2327,13 @@ pub(crate) fn view(
     });
     let pen_group = group(&mut sections, BrushSettingsSection::Pen, localizer);
     pen_group.changed = pen_section_changed;
-    if !working_rows.is_empty() || !main_eye_rows.is_empty() || !input.actions.is_empty() {
+    if !working_rows.is_empty() || !main_eye_rows.is_empty() || !main_eye_choices.is_empty() || !input.actions.is_empty() {
         working_rows.sort_by_key(|row| tool_settings::WORKING_SETTINGS.iter().position(|id| *id == row.setting.id).unwrap_or(tool_settings::WORKING_SETTINGS.len()));
         working_rows.extend(main_eye_rows);
         let main_group = group(&mut sections, BrushSettingsSection::Main, localizer);
-        main_group.changed |= working_rows.iter().any(|row| row.changed && !matches!(row.setting.id, "drying_time" | "liquify_amount"));
+        main_group.changed |= working_rows.iter().any(|row| row.changed && !matches!(row.setting.id, "drying_time" | "liquify_amount"))
+            || main_eye_choices.iter().any(|choice| choice.changed);
+        main_group.choices = main_eye_choices;
         main_group.rows = working_rows;
         main_group.actions = input.actions;
     }
@@ -2264,7 +2348,7 @@ pub(crate) fn view(
     let changes = hidden_second + sections.iter().map(|group| group.rows.iter().filter(|row| {
         row.changed && (group.section != BrushSettingsSection::Main || tool_settings::is_working_setting(row.setting.id))
     }).count()
-        + group.choices.iter().filter(|choice| choice.changed).count()
+        + group.choices.iter().filter(|choice| choice.changed && group.section != BrushSettingsSection::Main).count()
         + group.colors.iter().filter(|color| color.changed).count()).sum::<usize>()
         + curve_changes
         + [&tip_well, &second_tip_well].into_iter().flatten().filter(|well| well.changed).count()
@@ -2318,18 +2402,39 @@ pub(crate) fn view(
         let mut matched: Vec<BrushSettingsGroup> = sections.iter().filter_map(|group| {
             if group.section == BrushSettingsSection::Pen {
                 let group_en = english.text(group.section.label());
-                let active_en: Vec<_> = pen.active.iter().map(|i| english.text(i.input.label())).collect();
-                let unused_en: Vec<_> = pen.unused.iter().map(|u| english.text(u.input.label())).collect();
-                let active_labels = pen.active.iter().map(|i| &*i.label);
-                let binding_labels = pen.active.iter().flat_map(|i| i.bindings.iter().map(|b| &*b.label));
-                let unused_labels = pen.unused.iter().flat_map(|u| [&*u.label, &*u.description]);
-                found(&words, [&*group.label, &*group_en, "curve", "dynamics", "pen"]
-                    .into_iter()
-                    .chain(active_labels)
-                    .chain(active_en.iter().map(|t| &**t))
-                    .chain(binding_labels)
-                    .chain(unused_labels)
-                    .chain(unused_en.iter().map(|t| &**t)))
+                let section_matches = found(&words, [&*group.label, &*group_en, "curve", "dynamics", "pen"]);
+                if !section_matches {
+                    let mut kept_active = Vec::new();
+                    let mut kept_edits = Vec::new();
+                    for (entry, has_edits) in pen.active.drain(..).zip(pen_active_curve_edits.drain(..)) {
+                        let input_en = english.text(entry.input.label());
+                        let about_en = english.text(entry.input.about());
+                        let binding_en: Vec<_> = entry.bindings.iter().map(|b| english.text(b.amount.label_id)).collect();
+                        let matches_input = found(&words, [
+                            &*entry.label, &*input_en, &*entry.description, &*about_en,
+                        ]
+                            .into_iter()
+                            .chain(entry.bindings.iter().flat_map(|b| [&*b.label, &*b.amount.label]))
+                            .chain(binding_en.iter().map(|t| &**t))
+                            .chain(entry.bindings.iter().flat_map(|b| aliases(b.setting_id).iter().copied())));
+                        if matches_input {
+                            kept_active.push(entry);
+                            kept_edits.push(has_edits);
+                        }
+                    }
+                    pen.active = kept_active;
+                    pen_active_curve_edits = kept_edits;
+                    pen.unused.retain(|u| {
+                        let input_en = english.text(u.input.label());
+                        let about_en = english.text(u.input.about());
+                        found(&words, [&*u.label, &*input_en, &*u.description, &*about_en])
+                    });
+                }
+                for (entry, &has_edits) in pen.active.iter_mut().zip(&pen_active_curve_edits) {
+                    entry.expanded = true;
+                    entry.summary = pen_input_summary(true, &entry.bindings, has_edits, localizer);
+                }
+                (section_matches || !pen.active.is_empty() || !pen.unused.is_empty())
                     .then(|| BrushSettingsGroup { show_well: true, ..group.clone() })
             } else {
                 let well = match group.section {
@@ -2351,11 +2456,15 @@ pub(crate) fn view(
         }).collect();
         let matched_other: std::collections::HashSet<&'static str> = matched.iter()
             .filter(|group| group.section != BrushSettingsSection::Main)
-            .flat_map(|group| group.rows.iter().map(|row| row.setting.id))
+            .flat_map(|group| {
+                group.rows.iter().map(|row| row.setting.id)
+                    .chain(group.choices.iter().filter_map(BrushSettingsChoice::id))
+            })
             .collect();
         matched.retain_mut(|group| {
             if group.section == BrushSettingsSection::Main {
                 group.rows.retain(|row| !matched_other.contains(&row.setting.id));
+                group.choices.retain(|choice| choice.id().is_none_or(|id| !matched_other.contains(id)));
                 return !group.rows.is_empty() || !group.choices.is_empty() || !group.colors.is_empty() || !group.actions.is_empty();
             }
             true

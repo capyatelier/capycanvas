@@ -86,8 +86,15 @@ pub enum FormControl<'a, I> {
 
 pub struct FormSetting<'a, I> {
     pub row: FormRow<'a, I>,
+    pub eye: Option<FormNumberEye<'a>>,
     pub reset: Option<&'a str>,
     pub toggles: Vec<FormToggle<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct SectionCollapse<'a> {
+    pub open: bool,
+    pub summary: &'a str,
 }
 
 pub struct FormNumberEye<'a> {
@@ -308,7 +315,7 @@ pub fn paint_brush_type_footer<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
 pub enum FormBlock<'a, I> {
     Heading(&'a str),
     GroupHeader { warning: bool, heading: &'a str, hint: &'a str },
-    SectionHeading { id: I, icon: Option<&'static str>, text: &'a str, tooltip: &'a str, reset: Option<&'a str> },
+    SectionHeading { id: I, icon: Option<&'static str>, text: &'a str, tooltip: &'a str, reset: Option<&'a str>, collapse: Option<SectionCollapse<'a>> },
     Title(&'a str),
     Lead(&'a str),
     Note(&'a str),
@@ -840,6 +847,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             };
             let height = match block {
                 FormBlock::Title(_) => theme.metrics.display.title2.line_height + m.f.group_header_gap,
+                FormBlock::SectionHeading { collapse: Some(_), .. } if m.brush_column => {
+                    (m.heading.line_height + 16.0).max(if theme.metrics.drawer.tile_scale.is_some() { 44.0 } else { NUMBER_ROW_HEIGHT })
+                }
                 FormBlock::Heading(_) | FormBlock::GroupHeader { .. } | FormBlock::SectionHeading { .. } if m.brush_column => m.heading.line_height,
                 FormBlock::Heading(_) | FormBlock::GroupHeader { .. } | FormBlock::SectionHeading { .. } if m.panel => m.heading.line_height + m.pad,
                 FormBlock::Heading("") => 0.0,
@@ -1068,31 +1078,84 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         ctx.declare(hint_rect).text(*hint, m.subtitle, m.dim, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
                     }
                 }
-                FormBlock::SectionHeading { id, icon, text, tooltip, reset } => {
-                    let top = if m.brush_column { area.y }
-                        else if m.panel { area.max_y() - m.heading.line_height - m.gap } else if !m.boxed { area.y }
-                        else { area.y + ((m.f.group_header - m.heading.line_height) * 0.5).round() };
-                    let mut x = area.x;
-                    if let Some(icon) = icon {
-                        let size = theme.metrics.icon.sm;
-                        let ir = Rect::new(x, top + ((m.heading.line_height - size) * 0.5).round(), size, size);
-                        ctx.declare(ir).icon_id(ctk_scene::IconId::intern(icon), m.muted, Some(size)).finish();
-                        x += size + m.gap;
-                    }
-                    let tw = ctx.measure_text(text, m.heading, None).width.ceil().min((area.max_x() - x).max(0.0));
-                    let line = Rect::new(x, top, (area.max_x() - x).max(0.0), m.heading.line_height);
-                    if !tooltip.is_empty() {
-                        let hit = (binding.bind)(FormPart { item: *id, target: FormTarget::Row }, tooltip).0;
-                        ctx.hit(Rect::new(area.x, top, (x - area.x + tw).min(area.width), m.heading.line_height), hit);
-                    }
-                    ctx.declare(line).text(*text, m.heading, m.ink, TextAlign::Start).max_lines(Some(1)).finish();
-                    if let Some(reset_tip) = reset {
-                        let side = m.f.change_button;
-                        let dx = (x + tw + m.gap).min(area.max_x() - side);
-                        let target = Rect::new(dx, top + (m.heading.line_height - side) * 0.5, side, side);
-                        let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Reset }, target, true, MountedFocus::Button, reset_tip,
-                            |r| labeled_node(Role::Button, "", *reset_tip, Some(r)));
-                        super::controls::paint_reset_dot(ctx, theme, target, state);
+                FormBlock::SectionHeading { id, icon, text, tooltip, reset, collapse } => {
+                    if let Some(collapse) = collapse {
+                        let pad_x = 4.0_f32;
+                        let left_pad = pad_x.min((area.x - rect.x).max(0.0));
+                        let box_rect = Rect::new(area.x - left_pad, area.y, area.width + left_pad, area.height);
+                        let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, box_rect, true, MountedFocus::Button, tooltip, |r| {
+                            let mut node = labeled_node(Role::Button, "", *text, Some(r));
+                            node.set_expanded(collapse.open);
+                            if !collapse.summary.is_empty() {
+                                node.set_description(collapse.summary);
+                            }
+                            node
+                        });
+                        let fill = theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
+                        if fill.0[3] > 0.0 || state.is_focus_visible() {
+                            let border = if state.is_focus_visible() { Border::new(theme.palette.accent, theme.metrics.border.selected) } else { Border::NONE };
+                            ctx.declare(box_rect).radii(Radii::uniform(theme.metrics.radius.control)).fill(fill).border(border).finish();
+                        }
+                        let mut x = area.x;
+                        let chevron_size = theme.metrics.icon.sm;
+                        let chevron_r = Rect::new(
+                            area.max_x() - pad_x - chevron_size,
+                            area.y + ((area.height - chevron_size) * 0.5).round(),
+                            chevron_size,
+                            chevron_size,
+                        );
+                        ctx.declare(chevron_r)
+                            .icon_id(ctk_scene::IconId::intern("layer-chevron-down-symbolic"), m.muted, Some(chevron_size))
+                            .atlas_rotation(if collapse.open { 0.0 } else { -90.0 })
+                            .finish();
+                        if let Some(icon) = icon {
+                            let size = theme.metrics.icon.sm.max(16.0);
+                            let ir = Rect::new(x, area.y + ((area.height - size) * 0.5).round(), size, size);
+                            ctx.declare(ir).icon_id(ctk_scene::IconId::intern(icon), m.muted, Some(size)).finish();
+                            x += size + m.gap;
+                        }
+                        let right_limit = (chevron_r.x - m.gap).max(x);
+                        let text_w = ctx.measure_text(text, m.heading, None).width.ceil().min((right_limit - x).max(0.0));
+                        let title_r = Rect::new(x, area.y + ((area.height - m.heading.line_height) * 0.5).round(), text_w, m.heading.line_height);
+                        ctx.declare(title_r).text(*text, m.heading, m.ink, TextAlign::Start).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+                        if !collapse.summary.is_empty() {
+                            let sum_x = title_r.max_x() + m.gap;
+                            let sum_w = (right_limit - sum_x).max(0.0);
+                            if sum_w > 8.0 {
+                                let sum_r = Rect::new(sum_x, area.y + ((area.height - m.detail.line_height) * 0.5).round(), sum_w, m.detail.line_height);
+                                ctx.declare(sum_r)
+                                    .text(collapse.summary, m.detail, m.muted, TextAlign::End)
+                                    .text_truncate(TextTruncate::Ellipsis)
+                                    .max_lines(Some(1))
+                                    .finish();
+                            }
+                        }
+                    } else {
+                        let top = if m.brush_column { area.y }
+                            else if m.panel { area.max_y() - m.heading.line_height - m.gap } else if !m.boxed { area.y }
+                            else { area.y + ((m.f.group_header - m.heading.line_height) * 0.5).round() };
+                        let mut x = area.x;
+                        if let Some(icon) = icon {
+                            let size = theme.metrics.icon.sm;
+                            let ir = Rect::new(x, top + ((m.heading.line_height - size) * 0.5).round(), size, size);
+                            ctx.declare(ir).icon_id(ctk_scene::IconId::intern(icon), m.muted, Some(size)).finish();
+                            x += size + m.gap;
+                        }
+                        let tw = ctx.measure_text(text, m.heading, None).width.ceil().min((area.max_x() - x).max(0.0));
+                        let line = Rect::new(x, top, (area.max_x() - x).max(0.0), m.heading.line_height);
+                        if !tooltip.is_empty() {
+                            let hit = (binding.bind)(FormPart { item: *id, target: FormTarget::Row }, tooltip).0;
+                            ctx.hit(Rect::new(area.x, top, (x - area.x + tw).min(area.width), m.heading.line_height), hit);
+                        }
+                        ctx.declare(line).text(*text, m.heading, m.ink, TextAlign::Start).max_lines(Some(1)).finish();
+                        if let Some(reset_tip) = reset {
+                            let side = m.f.change_button;
+                            let dx = (x + tw + m.gap).min(area.max_x() - side);
+                            let target = Rect::new(dx, top + (m.heading.line_height - side) * 0.5, side, side);
+                            let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Reset }, target, true, MountedFocus::Button, reset_tip,
+                                |r| labeled_node(Role::Button, "", *reset_tip, Some(r)));
+                            super::controls::paint_reset_dot(ctx, theme, target, state);
+                        }
                     }
                 }
                 FormBlock::Lead(text) => {
@@ -1169,6 +1232,11 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let pad = if m.boxed && !setting.toggles.is_empty() { m.f.row_pad[0] } else { 0.0 };
                     let row = Rect::new(area.x, area.y, area.width - m.trailing(setting) - pad, area.height);
                     self.paint_row(ctx, theme, &m, &setting.row, setting.reset, row, radii, binding, false);
+                    if let Some(eye) = &setting.eye {
+                        let eye_h = m.control;
+                        let eye_r = Rect::new(rect.x, area.y + ((area.height - eye_h) * 0.5).round(), m.f.eye_width, eye_h);
+                        paint_eye_button(ctx, theme, &m, binding, setting.row.id, eye, eye_r, setting.row.enabled);
+                    }
                     let mut x = row.max_x();
                     for (index, toggle) in setting.toggles.iter().enumerate() {
                         let [width, height] = m.toggle_size(toggle.ink);
@@ -2275,7 +2343,7 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     let dot_reserve = if num.reset.is_some() { m.f.change_button + 2.0 } else { 0.0 };
     let mut pen_caption = Rect { width: (layout.label_rect.width - dot_reserve).max(0.0), ..layout.label_rect };
     let pen = num.dynamics.and_then(|details| {
-        let button = PenDynamicsButton::place_with_room(ctx, theme, &mut pen_caption, num.label, details, 3)?;
+        let button = PenDynamicsButton::place_editor(ctx, theme, &mut pen_caption, num.label, details)?;
         Some((button, details))
     });
     if pen.is_some() {
@@ -2297,6 +2365,18 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         let label_hit_rect = Rect::new(layout.label_rect.x, layout.label_rect.y, natural_label, layout.label_rect.height);
         ctx.hit(label_hit_rect, (binding.bind)(part(FormTarget::Label), num.description).0);
     }
+    let after_label = if let Some((button, details)) = pen {
+        let state = bind_tipped_control(ctx, binding, part(FormTarget::Pen), button.rect, num.enabled, MountedFocus::Button, &details.pen_tooltip, |r| {
+            let mut node = labeled_node(Role::Button, "", &*details.pen_tooltip, Some(r));
+            node.set_has_popup(accesskit::HasPopup::Dialog);
+            node.set_expanded(num.pen_expanded);
+            node
+        });
+        button.paint(ctx, theme, state, |_, _, _| {});
+        button.rect.max_x()
+    } else {
+        layout.label_rect.x + ctx.measure_text(num.label, m.label, None).width.ceil().min(layout.label_rect.width) + m.gap
+    };
     MountedNumericControl {
         slider: Some((slider_hit, slider_node, track, true)),
         readout: Some((readout_hit, readout_node)),
@@ -2311,18 +2391,6 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         enabled: num.enabled,
         loc: binding.loc,
     }.mount(ctx, binding.owner, binding.clip, |_, _, _| {});
-    let after_label = if let Some((button, details)) = pen {
-        let state = bind_tipped_control(ctx, binding, part(FormTarget::Pen), button.rect, num.enabled, MountedFocus::Button, &details.pen_tooltip, |r| {
-            let mut node = labeled_node(Role::Button, "", &*details.pen_tooltip, Some(r));
-            node.set_has_popup(accesskit::HasPopup::Dialog);
-            node.set_expanded(num.pen_expanded);
-            node
-        });
-        button.paint(ctx, theme, state, |_, _, _| {});
-        button.rect.max_x()
-    } else {
-        layout.label_rect.x + ctx.measure_text(num.label, m.label, None).width.ceil().min(layout.label_rect.width) + m.gap
-    };
     if let Some(tooltip) = num.reset {
         let side = m.f.change_button;
         let x = after_label.min(layout.readout_rect.x - side);
@@ -2334,26 +2402,7 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     if let Some(eye) = &num.eye {
         let eye_h = m.control;
         let eye_r = Rect::new(area.x, layout.label_rect.y + (layout.label_rect.height - eye_h) * 0.5, m.f.eye_width, eye_h);
-        let state = bind_tipped_control(ctx, binding, part(FormTarget::Eye), eye_r, num.enabled && eye.enabled, MountedFocus::Button, eye.label, |r| {
-            let mut node = labeled_node(Role::Button, "", eye.label, Some(r));
-            node.set_toggled(toggled(eye.shown));
-            node
-        });
-        if num.enabled && !eye.enabled {
-            let (eye_hit, _) = (binding.bind)(part(FormTarget::Eye), eye.label);
-            ctx.hit(eye_r, eye_hit);
-        }
-        let icon = if eye.shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" };
-        let text = theme.palette.text;
-        let ink = if !eye.shown || !eye.enabled {
-            text.with_alpha(text.0[3] * m.f.toggle_fade[usize::from(state.is_hovered() && eye.enabled)])
-        } else {
-            text
-        };
-        ctx.declare(eye_r).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).finish();
-        let size = theme.metrics.icon.md;
-        ctx.declare(Rect::new(eye_r.x + (eye_r.width - size) * 0.5, eye_r.y + (eye_r.height - size) * 0.5, size, size))
-            .icon(icon, ink, Some(size)).finish();
+        paint_eye_button(ctx, theme, m, binding, num.id, eye, eye_r, num.enabled);
     }
     if let Some(toggle) = &num.trailing {
         let [w, h] = m.toggle_size(toggle.ink);
@@ -2361,6 +2410,40 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         let r = Rect::new(area.max_x() - w, (cy - h * 0.5).round(), w, h);
         paint_toggle(ctx, theme, binding, part(FormTarget::Toggle(0)), toggle, r);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_eye_button<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    theme: &CapyTheme,
+    m: &Metrics,
+    binding: &mut FormBinding<'_, O, I>,
+    id: I,
+    eye: &FormNumberEye<'_>,
+    eye_r: Rect,
+    row_enabled: bool,
+) {
+    let part = FormPart { item: id, target: FormTarget::Eye };
+    let state = bind_tipped_control(ctx, binding, part, eye_r, row_enabled && eye.enabled, MountedFocus::Button, eye.label, |r| {
+        let mut node = labeled_node(Role::Button, "", eye.label, Some(r));
+        node.set_toggled(toggled(eye.shown));
+        node
+    });
+    if row_enabled && !eye.enabled {
+        let (eye_hit, _) = (binding.bind)(part, eye.label);
+        ctx.hit(eye_r, eye_hit);
+    }
+    let icon = if eye.shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" };
+    let text = theme.palette.text;
+    let ink = if !eye.shown || !eye.enabled {
+        text.with_alpha(text.0[3] * m.f.toggle_fade[usize::from(state.is_hovered() && eye.enabled)])
+    } else {
+        text
+    };
+    ctx.declare(eye_r).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).finish();
+    let size = theme.metrics.icon.md;
+    ctx.declare(Rect::new(eye_r.x + (eye_r.width - size) * 0.5, eye_r.y + (eye_r.height - size) * 0.5, size, size))
+        .icon(icon, ink, Some(size)).finish();
 }
 
 struct MoreRow<'a, I> {

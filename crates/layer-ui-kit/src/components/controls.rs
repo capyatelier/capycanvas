@@ -1714,7 +1714,7 @@ impl ToolControlStyle {
 pub fn paint_tool_controls<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
     style: ToolControlStyle, items: &[ToolControlItem<'_>], mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
-) -> Vec<Rect> {
+) -> Vec<(Rect, Option<ctk::paint::MountedHitShape>)> {
     use super::ElementKind;
     if matches!(style, ToolControlStyle::Segmented { .. }) { record(ElementKind::Segmented, rect, None); }
     let mut record_choice = |choice: ToolChoiceItem, rect, icon_rect, text_rect| {
@@ -1725,15 +1725,24 @@ pub fn paint_tool_controls<T, O>(
     };
     if let ToolControlStyle::Segmented { vertical } = style {
         ctx.declare(rect).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.palette.native_control_fill).finish();
+        let seg_options = ctk::SegmentedOptions { linked: true, vertical };
         let segments: Vec<_> = items.iter().map(|i| SegmentedItem {
             label: i.choice.icon().is_none().then_some(i.choice.label()), icon: i.choice.icon(),
             selected: i.choice.selected(), state: i.state,
         }).collect();
         let mut painted = Vec::with_capacity(items.len());
-        SegmentedControl { class: crate::CapySegmented::Linked, rect, items: &segments }.paint_linked(ctx, theme, vertical, |index, rect, _| {
+        SegmentedControl { class: crate::CapySegmented::Linked, rect, items: &segments }.paint_linked(ctx, theme, vertical, |index, rect, ctx| {
             let has_icon = items[index].choice.icon().is_some();
             record_choice(items[index].choice, rect, has_icon.then_some(rect), (!has_icon).then_some(rect));
-            painted.push(rect);
+            let state = segments[index].state.with(Interaction::SELECTED, segments[index].selected);
+            let seg_style = ctk::SegmentedCatalog::segmented_style(theme, crate::CapySegmented::Linked, ctx.tone, state);
+            let radii = ctk::widget::segmented::segment_radii(index, items.len(), seg_style.item_radius, seg_options);
+            let shape = if radii == Radii::ZERO {
+                ctk::paint::MountedHitShape::Rect
+            } else {
+                ctk::paint::MountedHitShape::Shaped(ctk_scene::ShapeKind::Squircle, radii)
+            };
+            painted.push((rect, Some(shape)));
         });
         return painted;
     }
@@ -1787,7 +1796,7 @@ pub fn paint_tool_controls<T, O>(
             ToolControlStyle::Segmented { .. } => unreachable!(),
         };
         record_choice(choice, r, icon_rect, text_rect);
-        r
+        (r, None)
     }).collect()
 }
 

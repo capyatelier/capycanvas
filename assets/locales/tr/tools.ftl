@@ -314,7 +314,7 @@ tool-control-edge-offset = Uzaklık
 tool-action-group-fill-areas = Doldurulacak alanlar
 
 brush-settings-section-color = Renk
-brush-settings-section-pen = Kalem
+brush-settings-section-pen = Dinamikler
 brush-settings-input-stroke-random = Vuruş başına rastgele
 brush-settings-roundness = Yuvarlaklık
 brush-settings-squash-direction = Basıklık yönü
@@ -349,6 +349,7 @@ brush-settings-color-default = Varsayılan renk. Sıfırlamak için tıklayın.
 brush-settings-pen-note = Bu eğri uygulamanın basınç eğrisi ve yumuşatmadan sonra çalışır. İnceltme uçları en son şekillendirir.
 brush-settings-pen-add-setting = Ayar ekle
 brush-settings-pen-more-inputs = Diğer girdiler
+brush-settings-pen-not-used = Kullanılmıyor
 brush-settings-tip-shape = Şekil
 brush-settings-tip-shape-round = Yuvarlak
 brush-settings-tip-shape-image = Görsel

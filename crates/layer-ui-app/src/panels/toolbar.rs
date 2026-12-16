@@ -1096,15 +1096,22 @@ mod tests {
 
             let layout = host.latest_layout().clone();
             let icon_centers: Vec<([f32; 2], String)> = rest.display_list.commands.iter().filter_map(|cmd| {
-                let DrawCmd::Icon { rect, icon, transform, .. } = cmd else { return None };
+                let DrawCmd::Icon { rect, icon, transform, clip, .. } = cmd else { return None };
                 let world = rest.transforms.transform_rect(*transform, *rect);
                 if world.is_empty() { return None; }
-                Some(([world.x + world.width * 0.5, world.y + world.height * 0.5], icon.as_str().to_owned()))
+                let center = [world.x + world.width * 0.5, world.y + world.height * 0.5];
+                if let Some(cid) = *clip
+                    && let Some((clip_rect, _)) = rest.clips.resolved(cid, &rest.transforms)
+                    && !clip_rect.contains(center)
+                {
+                    return None;
+                }
+                Some((center, icon.as_str().to_owned()))
             }).collect();
 
             let mut seen = Vec::new();
             for (center, icon_name) in icon_centers {
-                let Some((_, target, hit_rect)) = layout.hits.hit_test(center) else { continue };
+                let Some((_, target, hit_rect)) = layout.hits.hit_test_scrolled(center, &[]) else { continue };
                 if seen.iter().any(|r| approx(*r, hit_rect)) { continue; }
                 let is_bookmark = matches!(layout.parts.panel(*target), Some((_, PanelPart::Action { action: UiAction::ToggleSliderBookmark { .. }, .. })));
                 let is_icon_button = layout.parts.with_panel(*target, |_, part| {

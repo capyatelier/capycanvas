@@ -7,8 +7,8 @@ const PAD_SHAPE_COLOR: [f32; 4] = [0.36, 0.36, 0.38, 1.];
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn brush_settings_action(&mut self, action: BrushSettingsAction) -> GateResult<UiChange> {
-        use BrushSettingsAction::{BeginRename, CancelRename, Close, More, Open, OpenPenInput, Search, Section};
-        let refresh = matches!(action, Open | Close | Section { .. } | More { .. } | Search { .. } | BeginRename | CancelRename | OpenPenInput { .. }
+        use BrushSettingsAction::{BeginRename, CancelRename, Close, More, Open, OpenPenInput, Search, Section, TogglePenInput};
+        let refresh = matches!(action, Open | Close | Section { .. } | More { .. } | Search { .. } | BeginRename | CancelRename | OpenPenInput { .. } | TogglePenInput { .. }
             | BrushSettingsAction::Duplicate | BrushSettingsAction::SaveAsNew);
         let touches_panel = !matches!(
             action,
@@ -249,8 +249,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             BrushSettingsAction::ShowInToolPanel { setting } => {
                 let preset = self.state.brush.preset;
                 let panel = self.state.key_settings.as_ref().ok_or_else(|| self.localization().text(MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH).to_string())?;
-                let id = tool_settings::shown(&self.state.tool_settings, &setting).map(|setting| setting.id)
-                    .filter(|id| !tool_settings::always_in_panel(id)).ok_or("This setting is not used by the brush")?;
+                let id = if setting == tool_settings::TAPER {
+                    layer_engine::can_taper(self.engine.configured_brush()).then_some(tool_settings::TAPER)
+                } else {
+                    tool_settings::shown(&self.state.tool_settings, &setting).map(|setting| setting.id)
+                        .filter(|id| !tool_settings::always_in_panel(id))
+                }.ok_or("This setting is not used by the brush")?;
                 let mut chosen = panel.iter().filter(|shown| !tool_settings::always_in_panel(shown)).map(|shown| shown.to_string()).collect::<Vec<_>>();
                 match chosen.iter().position(|shown| shown == id) {
                     Some(index) => { chosen.remove(index); }
@@ -347,6 +351,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.observe_brush_values(preset);
                 if let Some(session) = self.brush_settings.as_mut() {
                     session.open_inputs.insert(input);
+                    session.expanded_inputs.insert(input);
                     session.curve_epoch = session.curve_epoch.wrapping_add(1);
                 }
                 self.select_brush(preset)?;
@@ -361,6 +366,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if amount > 0.0 && let Some(session) = self.brush_settings.as_mut() {
                     session.open_inputs.insert(input);
+                    session.expanded_inputs.insert(input);
                 }
                 self.edit_brush([(id, amount)])?;
             }
@@ -373,6 +379,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if let Some(session) = self.brush_settings.as_mut() {
                     session.open_inputs.insert(input);
+                    session.expanded_inputs.insert(input);
                 }
                 let mut edits: Vec<(&str, f32)> = Vec::new();
                 if input == crate::PenInput::Fade && self.engine.configured_brush().path.fade_steps == 0 {
@@ -395,12 +402,30 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 if let Some(session) = self.brush_settings.as_mut() {
                     session.open_inputs.insert(input);
+                    session.expanded_inputs.insert(input);
                 }
                 self.edit_brush([(id, 0.0)])?;
             }
             BrushSettingsAction::OpenPenInput { input } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
                 session.open_inputs.insert(input);
+                session.expanded_inputs.insert(input);
+            }
+            BrushSettingsAction::TogglePenInput { input } => {
+                let preset = self.state.brush.preset;
+                let expanded = self.brush_settings.as_ref().ok_or("Brush Settings is closed")?.expanded_inputs.contains(&input);
+                if expanded {
+                    let active = self.pen_input_in_use(preset, input);
+                    let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
+                    session.expanded_inputs.remove(&input);
+                    if !active {
+                        session.open_inputs.remove(&input);
+                    }
+                } else {
+                    let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
+                    session.open_inputs.insert(input);
+                    session.expanded_inputs.insert(input);
+                }
             }
             BrushSettingsAction::ChooseCurve { input, key } => {
                 if key.input() != input {
@@ -1003,6 +1028,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.focused = true;
         session.undo_focus = true;
         session.open_inputs.insert(key.input());
+        session.expanded_inputs.insert(key.input());
         let stored_points = self.tools.curve_points(preset, key)?;
         let active_drag = session.curve_drag.as_ref().is_some_and(|d| d.preset == preset && d.key == key);
         let mut points = if active_drag {
@@ -1645,6 +1671,30 @@ impl<R: CanvasRenderer> UiSession<R> {
             view.edit_last_stroke = Some(self.edit_last_stroke_bar(Some(bounds)));
         }
         self.state.brush_settings = Some(view);
+    }
+
+    fn pen_input_in_use(&self, preset: u32, pen_input: crate::PenInput) -> bool {
+        let brush = self.engine.configured_brush();
+        let has_binding = self.state.tool_settings.iter().any(|setting| {
+            tool_settings::supports_dynamic(brush, setting.id)
+                && tool_settings::dynamic_id_for(setting.id, pen_input)
+                    .and_then(|id| tool_settings::value(brush, id))
+                    .is_some_and(|value| value > 0.0)
+        });
+        if has_binding {
+            return true;
+        }
+        let empty = std::collections::BTreeMap::new();
+        let live = self.tools.curves.get(&preset).unwrap_or(&empty);
+        if live.keys().any(|key| key.is_setting() && key.input() == pen_input) {
+            return true;
+        }
+        let saved = self.tools.brushes.get(&preset).map_or(&empty, |own| &own.curves);
+        let space = self.engine.document().composition().color.space;
+        let Ok(defaults) = self.tools.type_defaults_in(preset, space) else {
+            return false;
+        };
+        brush_settings::shared_curve_changed(self.state.brush.base, live, saved, &defaults, pen_input)
     }
 }
 

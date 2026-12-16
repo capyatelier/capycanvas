@@ -495,6 +495,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 if let Some(prev) = prev {
                     session.open_inputs = prev.open_inputs;
+                    session.expanded_inputs = prev.expanded_inputs;
                     session.curve_choice = prev.curve_choice;
                     session.curve_epoch = prev.curve_epoch;
                 }

@@ -4594,6 +4594,11 @@ fn brush_settings_curve_menu_gives_flow_its_own_pressure_curve_journey() {
         wait("the Pen page shows a Curve menu", &|| pressure().is_some_and(|p| p.curve_menu.as_ref().is_some_and(|m| m.choices.len() == 3)));
         headless.wait_settled(Duration::from_secs(10)).unwrap();
 
+        headless.pointer_click(target("PenHeading(Pressure)", "Activate"));
+        headless.sync_shell();
+        wait("Pressure unfolds", &|| pressure().is_some_and(|p| p.expanded));
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
+
         headless.pointer_click(target("PenCurve(Pressure)", "Activate"));
         headless.sync_shell();
         wait("the Curve menu opens", &|| app.menu_popup_mapped());

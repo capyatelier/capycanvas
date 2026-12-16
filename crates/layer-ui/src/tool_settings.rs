@@ -1469,13 +1469,55 @@ pub(crate) fn always_in_panel(id: &str) -> bool {
     ALWAYS_IN_PANEL.contains(&id)
 }
 
+pub(crate) fn panel_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
+    use layer_core::DefaultBrushPreset::*;
+    let mut ids = ring_defaults(preset, brush, controls);
+    let mut add = |id: &'static str| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    if let Ok(kind) = crate::tools::preset(preset) {
+        if matches!(crate::tools::group(preset), crate::ToolGroup::Pen | crate::ToolGroup::Pencil) && can_taper(brush) {
+            add(TAPER);
+        }
+        let extra: &[&str] = match kind {
+            CalligraphyPen | Marker => &["roundness", "angle"],
+            Paintbrush | DualTexture | OpaqueGouache => &["grain_depth"],
+            Spray => &["count", "scatter_across"],
+            _ => &[],
+        };
+        for &id in extra {
+            if let Some(setting) = shown(controls, id) {
+                add(setting.id);
+            }
+        }
+    }
+    ids
+}
+
 pub(crate) fn chosen(saved: Option<&[String]>, preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
-    saved.map_or_else(|| ring_defaults(preset, brush, controls), |saved| saved.iter().filter_map(|id| shown(controls, id)).map(|setting| setting.id).collect())
+    saved.map_or_else(
+        || panel_defaults(preset, brush, controls),
+        |saved| {
+            saved.iter().filter_map(|id| {
+                if id == TAPER {
+                    can_taper(brush).then_some(TAPER)
+                } else {
+                    shown(controls, id).map(|setting| setting.id)
+                }
+            }).collect()
+        },
+    )
 }
 
 pub(crate) fn panel_ids(saved: Option<&[String]>, preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
     let chosen = chosen(saved, preset, brush, controls);
-    controls.iter().map(|setting| setting.id).filter(|id| always_in_panel(id) || chosen.contains(id)).collect()
+    let mut ids: Vec<&'static str> = controls.iter().map(|setting| setting.id).filter(|id| always_in_panel(id) || chosen.contains(id)).collect();
+    if can_taper(brush) && chosen.contains(&TAPER) {
+        ids.push(TAPER);
+    }
+    ids
 }
 
 pub(crate) fn shown<'a>(settings: &'a [ToolSetting], id: &str) -> Option<&'a ToolSetting> {

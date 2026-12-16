@@ -317,7 +317,7 @@ tool-control-edge-offset = Расстояние
 tool-action-group-fill-areas = Области заливки
 
 brush-settings-section-color = Цвет
-brush-settings-section-pen = Перо
+brush-settings-section-pen = Динамика
 brush-settings-input-stroke-random = Случайно на штрих
 brush-settings-roundness = Округлость
 brush-settings-squash-direction = Направление сжатия
@@ -352,6 +352,7 @@ brush-settings-color-default = Цвет по умолчанию. Нажмите 
 brush-settings-pen-note = Эта кривая применяется после кривой нажима приложения и сглаживания. Сужение формирует концы в последнюю очередь.
 brush-settings-pen-add-setting = Добавить параметр
 brush-settings-pen-more-inputs = Другие входы
+brush-settings-pen-not-used = Не используется
 brush-settings-tip-shape = Форма
 brush-settings-tip-shape-round = Круглая
 brush-settings-tip-shape-image = Изображение

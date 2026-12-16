@@ -314,7 +314,7 @@ tool-control-edge-offset = 距離
 tool-action-group-fill-areas = 塗る領域
 
 brush-settings-section-color = カラー
-brush-settings-section-pen = ペン
+brush-settings-section-pen = ダイナミクス
 brush-settings-input-stroke-random = ストロークごとにランダム
 brush-settings-roundness = 真円度
 brush-settings-squash-direction = 圧縮方向
@@ -349,6 +349,7 @@ brush-settings-color-default = 既定の色です。クリックでリセット�
 brush-settings-pen-note = このカーブはアプリの筆圧カーブと手ぶれ補正の後に適用され、入り抜きが最後に先端を整えます。
 brush-settings-pen-add-setting = 設定を追加
 brush-settings-pen-more-inputs = その他の入力
+brush-settings-pen-not-used = 未使用
 brush-settings-tip-shape = 形状
 brush-settings-tip-shape-round = 円形
 brush-settings-tip-shape-image = 画像

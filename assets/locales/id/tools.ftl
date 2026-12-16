@@ -476,7 +476,7 @@ tool-control-edge-offset = Jarak
 tool-action-group-fill-areas = Area yang diisi
 
 brush-settings-section-color = Warna
-brush-settings-section-pen = Pena
+brush-settings-section-pen = Dinamika
 brush-settings-input-stroke-random = Acak per goresan
 brush-settings-roundness = Kebulatan
 brush-settings-squash-direction = Arah pemipihan
@@ -511,6 +511,7 @@ brush-settings-color-default = Warna bawaan. Klik untuk mereset.
 brush-settings-pen-note = Kurva ini bekerja setelah kurva tekanan aplikasi dan penghalusan. Penirusan membentuk ujungnya terakhir.
 brush-settings-pen-add-setting = Tambah pengaturan
 brush-settings-pen-more-inputs = Masukan lainnya
+brush-settings-pen-not-used = Tidak digunakan
 brush-settings-tip-shape = Bentuk
 brush-settings-tip-shape-round = Bulat
 brush-settings-tip-shape-image = Gambar

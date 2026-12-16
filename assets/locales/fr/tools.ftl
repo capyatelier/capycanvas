@@ -314,7 +314,7 @@ tool-control-edge-offset = Distance
 tool-action-group-fill-areas = Zones à remplir
 
 brush-settings-section-color = Couleur
-brush-settings-section-pen = Stylet
+brush-settings-section-pen = Dynamique
 brush-settings-input-stroke-random = Aléatoire par trait
 brush-settings-roundness = Rondeur
 brush-settings-squash-direction = Sens d'aplatissement
@@ -349,6 +349,7 @@ brush-settings-color-default = Couleur par défaut. Cliquer pour réinitialiser.
 brush-settings-pen-note = Cette courbe s'applique après la courbe de pression de l'application et le lissage. L'effilage façonne les extrémités en dernier.
 brush-settings-pen-add-setting = Ajouter un réglage
 brush-settings-pen-more-inputs = Autres entrées
+brush-settings-pen-not-used = Non utilisé
 brush-settings-tip-shape = Forme
 brush-settings-tip-shape-round = Ronde
 brush-settings-tip-shape-image = Image

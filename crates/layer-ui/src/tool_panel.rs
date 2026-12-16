@@ -175,6 +175,12 @@ impl UiState {
             }),
         };
         let controls: Vec<_> = self.tool_panel_settings().collect();
+        let taper_shown = self.key_settings.as_ref().is_none_or(|keys| keys.contains(&crate::tool_settings::TAPER));
+        let taper_option = taper_shown.then(|| {
+            self.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: crate::tool_settings::TAPER, .. }))
+        }).flatten();
+        let taper_order = crate::tool_settings::group_order(MessageId::TOOL_SETTING_GROUP_TAPER.key());
+        let mut taper_emitted = taper_option.is_none();
         let mut group = "";
         let mut grid = None;
         for control in &controls {
@@ -189,14 +195,29 @@ impl UiState {
             if group.is_empty() || group != control.group_id {
                 group = control.group_id;
                 grid = None;
+                if !taper_emitted && crate::tool_settings::group_order(control.group_id) >= taper_order
+                    && let Some(taper_opt) = taper_option
+                    && control.group_id != MessageId::TOOL_SETTING_GROUP_TAPER.key()
+                {
+                    rows.push(ToolPanelRow::Heading { id: crate::tool_settings::TAPER, text: l.text(MessageId::TOOL_SETTING_GROUP_TAPER) });
+                    rows.push(option(taper_opt));
+                    taper_emitted = true;
+                }
                 let opening = |own: bool| self.tool_extra.iter().filter(move |o| matches!(o,
-                    ToolOption::Choice { before: Some(id), heading, .. } if *id == control.id && heading.is_some() == own));
+                    ToolOption::Choice { id: opt_id, before: Some(id), heading, .. }
+                        if *id == control.id && heading.is_some() == own && *opt_id != crate::tool_settings::TAPER));
                 for choice in opening(true) {
                     if let ToolOption::Choice { id, heading: Some(text), .. } = choice { rows.push(ToolPanelRow::Heading { id, text: text.clone() }); }
                     rows.push(option(choice));
                 }
                 let beside = self.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { beside: Some(id), .. } if *id == control.id));
                 if !group.is_empty() { rows.push(ToolPanelRow::Heading { id: control.id, text: control.group.clone() }); }
+                if !taper_emitted && control.group_id == MessageId::TOOL_SETTING_GROUP_TAPER.key()
+                    && let Some(taper_opt) = taper_option
+                {
+                    rows.push(option(taper_opt));
+                    taper_emitted = true;
+                }
                 rows.extend(opening(false).map(option));
                 match beside.map(option) {
                     Some(ToolPanelRow::Option(choice @ ToolOption::Choice { columns: Some(_), .. }, _)) => {
@@ -210,6 +231,9 @@ impl UiState {
                 Some(ToolPanelRow::Grid { numbers, .. }) => numbers.push(number(control, ToolPanelEntry::Spin)),
                 _ => rows.push(ToolPanelRow::Number(number(control, if compact { ToolPanelEntry::Inline } else { ToolPanelEntry::Slider }))),
             }
+        }
+        if !taper_emitted && let Some(taper_opt) = taper_option {
+            rows.push(option(taper_opt));
         }
         let mut dropdowns = Vec::new();
         let mut open_row = None;
