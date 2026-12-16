@@ -117,6 +117,14 @@ struct ChromeSlots {
 }
 
 impl ChromeSlots {
+    fn replace(&mut self, textures: Vec<wgpu::Texture>) {
+        self.generation += 1;
+        self.textures = textures;
+        self.rendered = [0; CHROME_SLOTS];
+        self.leased = [0; CHROME_SLOTS];
+        self.newest = None;
+    }
+
     fn release(&mut self, generation: u64, slot: usize) -> Option<Present> {
         if generation != self.generation { return None; }
         self.leased[slot] -= 1;
@@ -223,13 +231,10 @@ impl ComposedChrome {
         self.composing.store(true, Ordering::Release);
     }
 
-    pub fn set_textures(&self, textures: [wgpu::Texture; CHROME_SLOTS]) {
-        let mut slots = self.slots.lock().unwrap();
-        slots.generation += 1;
-        slots.textures = textures.into();
-        slots.rendered = [0; CHROME_SLOTS];
-        slots.leased = [0; CHROME_SLOTS];
-        slots.newest = None;
+    pub fn set_textures(&self, device: &wgpu::Device, textures: [wgpu::Texture; CHROME_SLOTS]) {
+        let opening = self.canvas_gpu.lock().unwrap();
+        if matches!(&*opening, CanvasGpuOpening::Opened(gpu) if gpu.device != *device) { return; }
+        self.slots.lock().unwrap().replace(textures.into());
     }
 
     pub fn acquire(&self) -> Option<(wgpu::Texture, u32)> {
@@ -284,17 +289,28 @@ impl ComposedChrome {
     }
 
     pub fn open_canvas_gpu(&self, opened: Result<CanvasGpu, String>) {
-        let waiting = {
+        let wakes = {
             let mut opening = self.canvas_gpu.lock().unwrap();
-            let CanvasGpuOpening::Waiting(waiting) = &mut *opening else { return };
-            let waiting = std::mem::take(waiting);
-            *opening = match opened {
-                Ok(gpu) => CanvasGpuOpening::Opened(gpu),
-                Err(error) => CanvasGpuOpening::Failed(error),
-            };
-            waiting
+            match (&mut *opening, opened) {
+                (CanvasGpuOpening::Waiting(waiting), opened) => {
+                    let waiting = std::mem::take(waiting);
+                    *opening = match opened {
+                        Ok(gpu) => CanvasGpuOpening::Opened(gpu),
+                        Err(error) => CanvasGpuOpening::Failed(error),
+                    };
+                    waiting
+                }
+                (CanvasGpuOpening::Opened(current), Ok(gpu)) if current.device != gpu.device => {
+                    *current = gpu;
+                    let mut slots = self.slots.lock().unwrap();
+                    slots.replace(Vec::new());
+                    slots.frame = None;
+                    slots.ui_wake.clone().into_iter().collect()
+                }
+                _ => return,
+            }
         };
-        for wake in waiting {
+        for wake in wakes {
             wake();
         }
     }
@@ -352,6 +368,7 @@ impl ComposedChrome {
         {
             if let Some(next) = configure { self.queue_configure(next); }
             let mut slots = self.slots.lock().unwrap();
+            let Some(newest) = slots.textures.iter().position(|slot| slot == texture) else { return };
             let generation = slots.generation;
             let resized = slots.frame.as_ref().is_none_or(|(shown, frame)| *shown != generation || frame.physical != physical);
             let revision = slots.frame.as_ref().map_or(1, |(_, frame)| frame.revision + 1);
@@ -374,7 +391,7 @@ impl ComposedChrome {
                     lease: None,
                 },
             ));
-            slots.newest = slots.textures.iter().position(|slot| slot == texture);
+            slots.newest = Some(newest);
             let full = PixelRect { x: 0, y: 0, width: texture.width(), height: texture.height() };
             if slots.damage.len() == DAMAGE_HISTORY { slots.damage.pop_front(); }
             slots.damage.push_back((revision, if resized { vec![full] } else { damage.to_vec() }));

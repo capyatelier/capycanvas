@@ -4908,7 +4908,7 @@ mod tests {
 
         let composed = Arc::new(ctk_render::ComposedChrome::default());
         composed.compose(Arc::new(|| {}));
-        composed.set_textures([tex0.clone(), tex1.clone()]);
+        composed.set_textures(gpu.factory.device(), [tex0.clone(), tex1.clone()]);
         let adapter = ComposedUi::new(Arc::clone(&composed));
         let fallbacks = vec![
             ctk_render::GlassFallback {

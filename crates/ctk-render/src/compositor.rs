@@ -3831,6 +3831,13 @@ impl CompositorDriver {
         }
     }
 
+    pub fn reopen(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, renderer: UiRenderer) {
+        self.timestamps = TimestampRing::new(device, queue);
+        self.renderer = renderer;
+        self.damage.clear();
+        self.composition.reopen();
+    }
+
     pub fn take_gpu_timings(&mut self, device: &wgpu::Device) -> Vec<u64> {
         self.timestamps.harvest(device);
         self.timestamps.drain_completed()

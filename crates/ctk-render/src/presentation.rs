@@ -67,6 +67,12 @@ impl SurfaceComposition {
 
     pub fn quarter_turns(&self) -> u32 { self.quarter_turns }
 
+    pub fn reopen(&mut self) {
+        self.resolve = None;
+        self.cross_fade = None;
+        self.changed = true;
+    }
+
     fn working_format(&self) -> wgpu::TextureFormat {
         if self.space == ChromeWorkingSpace::Rec2100Pq { wgpu::TextureFormat::Rgba16Float } else { self.renderer_format }
     }

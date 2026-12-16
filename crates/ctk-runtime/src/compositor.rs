@@ -377,6 +377,11 @@ impl PopupSlotTracker {
         })
     }
 
+    pub fn reopen(&mut self) {
+        self.current_extent = None;
+        self.dirty = true;
+    }
+
     pub fn finish_render(&mut self, prepared: &PreparedPopupRender) {
         self.current_extent = Some(prepared.extent);
         self.shown_gen = Some(prepared.generation);
@@ -827,6 +832,7 @@ struct CompositorLoop<App: CtkApp> {
     menu_popup: PooledPopupState,
     tooltip_popup: PooledPopupState,
     driver: CompositorDriver,
+    pipelines: PipelineHost,
     prewarm: Option<JobLane>,
     awaiting_pipelines: bool,
     content_yield: ContentYield,
@@ -947,6 +953,31 @@ impl<App: CtkApp> LoopBody for AwaitingCanvasGpu<App> {
     }
 }
 
+fn open_ui_renderer<App: CtkApp>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pipelines: PipelineHost,
+    prewarm: Option<&JobLane>,
+    ui_tx: &UiSender<App::Snapshot, App::Query>,
+) -> (UiRenderer, Vec<wgpu::Texture>, u64) {
+    let mut renderer = UiRenderer::with_pipeline_host(device, queue, ctk_render::CHROME_FORMAT, SurfaceColorSpace::Srgb, None, pipelines);
+    renderer.set_clips_window(false);
+    let mut font_epoch = 0;
+    let resident_fonts = ctk::style::text_measure::shared_resident_fonts();
+    if resident_fonts.is_ready() {
+        let (font_cx, epoch, _) = resident_fonts.snapshot_font_context();
+        renderer.set_font_context(font_cx);
+        renderer.set_text_locale(resident_fonts.locale());
+        font_epoch = epoch;
+    }
+    let app_textures = App::register_render_nodes(device, queue, &mut renderer, ui_tx);
+    let compiles = renderer.prewarm_pipelines(device);
+    if let Some(lane) = prewarm {
+        compiles.submit(lane);
+    }
+    (renderer, app_textures, font_epoch)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_compositor_loop<App: CtkApp>(
     slot: LoopSlot,
@@ -990,28 +1021,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         let queue = gpu.queue;
         let adapter = gpu.adapter;
 
-        let mut ui_renderer = UiRenderer::with_pipeline_host(
-            &device,
-            &queue,
-            ctk_render::CHROME_FORMAT,
-            SurfaceColorSpace::Srgb,
-            None,
-            pipelines,
-        );
-        ui_renderer.set_clips_window(false);
-        let mut font_epoch = 0u64;
-        let resident_fonts = ctk::style::text_measure::shared_resident_fonts();
-        if resident_fonts.is_ready() {
-            let (font_cx, ep, _) = resident_fonts.snapshot_font_context();
-            ui_renderer.set_font_context(font_cx);
-            ui_renderer.set_text_locale(resident_fonts.locale());
-            font_epoch = ep;
-        }
-        let app_textures = App::register_render_nodes(&device, &queue, &mut ui_renderer, &ui_tx);
-        let pipelines = ui_renderer.prewarm_pipelines(&device);
-        if let Some(lane) = &prewarm {
-            pipelines.submit(lane);
-        }
+        let (ui_renderer, app_textures, font_epoch) = open_ui_renderer::<App>(&device, &queue, pipelines.clone(), prewarm.as_ref(), &ui_tx);
         let driver = CompositorDriver::new(&device, &queue, ui_renderer);
 
         let menu_popup =
@@ -1027,6 +1037,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             menu_popup,
             tooltip_popup,
             driver,
+            pipelines,
             prewarm,
             awaiting_pipelines: false,
             content_yield: ContentYield::default(),
@@ -1054,7 +1065,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             pending_damage: PendingSceneDamage::default(),
             current_extent: None,
             font_epoch,
-            resident_fonts,
+            resident_fonts: ctk::style::text_measure::shared_resident_fonts(),
             current_scene_seq: 0,
             last_presented_scene_seq: 0,
             was_animating: false,
@@ -1080,6 +1091,27 @@ impl<App: CtkApp> CompositorLoop<App> {
             _instance: instance,
             platform,
         })
+    }
+
+    fn reopen(&mut self, gpu: ctk_render::CanvasGpu) {
+        let (renderer, app_textures, font_epoch) = open_ui_renderer::<App>(&gpu.device, &gpu.queue, self.pipelines.clone(), self.prewarm.as_ref(), &self.ui_tx);
+        self.driver.reopen(&gpu.device, &gpu.queue, renderer);
+        (self._app_textures, self.font_epoch) = (app_textures, font_epoch);
+        for texture_id in std::mem::take(&mut self.texture_pools).direct.into_keys() {
+            let _ = self.ui_tx.send(UiMsg::TextureReleased { texture_id });
+        }
+        for popup in [&mut self.menu_popup, &mut self.tooltip_popup] {
+            popup.composition.reopen();
+            popup.tracker.reopen();
+        }
+        (self.device, self.queue, self._adapter) = (gpu.device, gpu.queue, gpu.adapter);
+        self.awaiting_pipelines = false;
+        self.frame_callback_inflight = false;
+        self.current_extent = None;
+        self.backdrop_source_gen += 1;
+        self.last_backdrop_texture = None;
+        self.pending_damage.mark_full();
+        self.dirty = true;
     }
 
     fn sync_host_textures(&mut self) {
@@ -1293,6 +1325,10 @@ impl<App: CtkApp> CompositorLoop<App> {
 impl<App: CtkApp> LoopBody for CompositorLoop<App> {
     fn handle(&mut self) -> Handled {
         let mut handled = Handled::Idle;
+        if let Some(gpu) = self.shared.composed_chrome.gpu().filter(|gpu| gpu.device != self.device) {
+            self.reopen(gpu);
+            handled = Handled::Changed;
+        }
         if self.awaiting_pipelines && !self.driver.renderer.pipelines_pending() {
             self.awaiting_pipelines = false;
             handled = Handled::Changed;
@@ -1478,7 +1514,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         let corner_radius = shell_layout.outer_corner_radius();
         let needs_reconfig = extent.needs_reconfigure(self.current_extent);
         if needs_reconfig {
-            self.shared.composed_chrome.set_textures([(); 2].map(|_| {
+            self.shared.composed_chrome.set_textures(&self.device, [(); 2].map(|_| {
                 retained_target(
                     &self.device,
                     extent.swapchain,

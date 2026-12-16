@@ -4012,6 +4012,7 @@ fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
     let chrome = Arc::new(crate::ComposedChrome::default());
     let presents = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     chrome.present_with({ let presents = presents.clone(); Arc::new(move || { presents.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }) });
+    chrome.set_textures(&device, [chrome_texture.clone(), chrome_texture.clone()]);
     assert!(chrome.latest().is_none());
     let hover = ctk_scene::PixelRect { x: 20, y: 4, width: 8, height: 8 };
     chrome.publish(&chrome_texture, 1, [48, 32], 1.0, 0.0, None, &[], Vec::new(), Vec::new(), None, Vec::new(), [0; 16]);
@@ -4072,7 +4073,7 @@ fn the_ui_renders_beside_the_frame_the_canvas_holds_and_waits_while_both_are_tak
     let chrome = crate::ComposedChrome::default();
     let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     chrome.compose({ let wakes = wakes.clone(); Arc::new(move || { wakes.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }) });
-    chrome.set_textures([image("first UI image"), image("second UI image")]);
+    chrome.set_textures(&device, [image("first UI image"), image("second UI image")]);
     let canvas_screen = vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 16 }];
     let flight = vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }];
 
@@ -4653,7 +4654,7 @@ fn composed_chrome_carries_strong_backdrop_and_demand_across_many_publishes() {
         let presents = Arc::clone(&presents);
         move || { presents.fetch_add(1, Ordering::AcqRel); }
     }));
-    chrome.set_textures([tex0.clone(), tex1.clone()]);
+    chrome.set_textures(&device, [tex0.clone(), tex1.clone()]);
     let demand = vec![ctk_scene::PixelRect { x: 4, y: 4, width: 16, height: 16 }];
     let backdrop1 = Arc::new(crate::ChromeBackdrop {
         revision: 17, document: [1; 16], surround: [0.2, 0.2, 0.2, 1.0],
