@@ -288,13 +288,27 @@ impl<'a, I> Form<'a, I> {
     }
 }
 
+pub struct FormRows<'b, O> {
+    pub list: u64,
+    pub motion: ListMotion,
+    pub transform: &'b RowTransform<'b, O>,
+}
+
+impl<O> Clone for FormRows<'_, O> {
+    fn clone(&self) -> Self { *self }
+}
+
+impl<O> Copy for FormRows<'_, O> {}
+
+pub type RowTransform<'b, O> = dyn Fn(&mut PaintCtx<'_, LocalHit, O>, u64, f32) -> TransformId + 'b;
+
 pub struct FormBinding<'b, O, I> {
     pub owner: O,
     pub parent: NodeId,
     pub clip: Rect,
     pub bind: &'b mut FormBind<'b, I>,
     pub thumb: &'b mut SliderThumb<'b, O, I>,
-    pub rows: Option<(u64, ListMotion)>,
+    pub rows: Option<FormRows<'b, O>>,
     pub strip: Option<&'b mut StripScroll<'b, O>>,
     pub loc: &'b layer_ui::Localizer,
     pub missing_images: Option<&'b mut Vec<u64>>,
@@ -909,17 +923,30 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             if card.intersect(visible.expand(radius)).is_empty() { continue; }
             paint_card(ctx, theme, card, radius);
         }
-        let rows = binding.rows.map(|(list, motion)| {
-            ListRows::animate(ctx, list, self.blocks.iter().enumerate().map(|(index, block)| block.key(index)), 0..self.blocks.len(), motion, 0.0)
+        let row_motion = binding.rows;
+        let rows = row_motion.map(|motion| {
+            ListRows::animate(
+                ctx,
+                motion.list,
+                self.blocks.iter().zip(&layout.slots).enumerate().map(|(index, (block, slot))| (block.key(index), slot.area.y)),
+                0..self.blocks.len(),
+                motion.motion,
+            )
         });
         for (index, (block, slot)) in self.blocks.iter().zip(&layout.slots).enumerate() {
+            let shift = rows.as_ref().map_or(0.0, |rows| rows.offset(index));
             let area = slot.area.translate(rect.x, rect.y);
-            if area.intersect(visible).is_empty() { continue; }
-            if slot.separator {
+            if area.intersect(visible).is_empty() && area.translate(0.0, shift).intersect(visible).is_empty() { continue; }
+            let list_row = rows.as_ref().map(|rows| rows.row(index, area));
+            let row = list_row.map(|row| {
+                let motion = row_motion.expect("row motion matches animated rows");
+                let key = hash_key((motion.list, block.key(index)));
+                row.begin_with(ctx, |ctx, offset| (motion.transform)(ctx, key, offset))
+            });
+            if slot.separator && !list_row.is_some_and(|row| row.is_hidden()) {
                 let card = layout.cards[slot.card.unwrap_or_default()];
                 ctx.declare(Rect::new(rect.x + card.x, area.y - 1.0, card.width, 1.0)).fill(c.card_shade).finish();
             }
-            let row = rows.as_ref().map(|rows| rows.row(index, area).reveal(ctx));
             match block {
                 FormBlock::Heading("") | FormBlock::Break => {}
                 FormBlock::Flat(row) => self.paint_row(ctx, theme, &m.flat(), row, None, area, Radii::ZERO, binding, false),
@@ -3287,5 +3314,141 @@ mod tests {
         assert_eq!(press(MouseButton::Primary, 10_000_000), Some((false, false)));
         assert_eq!(press(MouseButton::Primary, 20_000_000), Some((false, true)));
         assert_eq!(press(MouseButton::Secondary, 900_000_000), Some((true, false)));
+    }
+
+    #[test]
+    fn form_more_and_fewer_settings_move_rows_without_overlapping_entering_or_leaving_controls() {
+        use ctk::motion::CompositorMotionState;
+        use ctk::retained::SceneAssembly;
+        use ctk::tree::PodDamageTracker;
+        use ctk::{BuildInputs, Component, Components, LocalHit, PaintCtx};
+        use ctk_scene::{DrawCmd, TransformTree};
+
+        const MS: u64 = 1_000_000;
+        let rect = Rect::new(0.0, 0.0, 320.0, 400.0);
+
+        struct TestForm {
+            theme: CapyTheme,
+            loc: std::sync::Arc<layer_ui::Localizer>,
+            pool: ctk::StableTransformPool<u64>,
+        }
+
+        impl Component for TestForm {
+            type Key = u8;
+            type Target = LocalHit;
+            type Msg = ();
+            type BuildCtx<'a> = bool;
+            type EventCtx<'a> = ();
+
+            fn key(&self) -> u8 { 1 }
+
+            fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+                let open = *inputs.current_frame();
+                let mut blocks = vec![
+                    FormBlock::Heading("Basic"),
+                    FormBlock::Row(FormRow { id: 1u8, label: "Primary", description: "", control: FormControl::Switch(true), enabled: true }),
+                ];
+                if open {
+                    blocks.push(FormBlock::Row(FormRow { id: 2u8, label: "Extra One", description: "", control: FormControl::Switch(false), enabled: true }));
+                    blocks.push(FormBlock::Row(FormRow { id: 3u8, label: "Extra Two", description: "", control: FormControl::Switch(false), enabled: true }));
+                }
+                blocks.push(FormBlock::More { id: 9u8, label: if open { "Fewer settings" } else { "More settings" }, open, tooltip: "" });
+                let form = Form { blocks };
+                let rect = Rect::new(0.0, 0.0, 320.0, 400.0);
+                let mount = out.mount_id(&1).unwrap();
+                let mut bind = |part: FormPart<u8>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
+                let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u8>, _: Rect, _: f32| TransformId::ROOT;
+                let row_tx = |ctx: &mut PaintCtx<'_, LocalHit, u8>, key: u64, offset: f32| {
+                    ctx.alloc_transform(&self.pool, key, [0.0, offset], [1.0, 1.0])
+                };
+                form.paint(out, &self.theme, rect, FormStyle::BrushColumn, &mut FormBinding {
+                    owner: 1u8,
+                    parent: NodeId(1),
+                    clip: rect,
+                    bind: &mut bind,
+                    thumb: &mut thumb,
+                    rows: Some(FormRows { list: hash_key("form-test"), motion: self.theme.metrics.motion.list(), transform: &row_tx }),
+                    strip: None,
+                    loc: &self.loc,
+                    missing_images: None,
+                });
+            }
+        }
+
+        let mut comps = Components::new();
+        comps.push(TestForm { theme: CapyTheme::default(), loc: layer_ui::Localizer::shared(layer_ui::UiLanguage::English), pool: ctk::StableTransformPool::default() });
+        let mut damage = PodDamageTracker::new();
+        let motion = CompositorMotionState::new();
+
+        let mut paint_form = |open: bool, now_ns: u64| {
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [rect.width, rect.height], 1.0, 0.0);
+            comps.build_selected(&open, ([rect.width, rect.height], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+            assembly.finalize([rect.width, rect.height], 1, false, now_ns, &mut damage, &motion).0
+        };
+
+        let text_bounds = |scene: &ctk_scene::SceneTransaction, label: &str| -> Option<Rect> {
+            let mut bounds: Option<Rect> = None;
+            for cmd in &scene.display_list.commands {
+                if let DrawCmd::TextRun(run) = cmd && run.text.as_ref() == label {
+                    let opacity = run.color[3] * scene.effects.effective_opacity(run.effect);
+                    if opacity <= 0.0 { continue; }
+                    let mut r = cmd.world_bounds(&scene.transforms);
+                    if let Some(cid) = run.clip && let Some((clip_r, _)) = scene.clips.resolved(cid, &scene.transforms) {
+                        r = r.intersect(clip_r);
+                    }
+                    if !r.is_empty() {
+                        bounds = Some(bounds.map_or(r, |b| b.union(r)));
+                    }
+                }
+            }
+            bounds
+        };
+
+        let closed = paint_form(false, 0);
+        let more_closed = text_bounds(&closed, "More settings").expect("More settings button visible");
+        assert!(text_bounds(&closed, "Extra One").is_none());
+
+        let expand_0 = paint_form(true, 1000 * MS);
+        let expand_20 = paint_form(true, 1020 * MS);
+        let expand_60 = paint_form(true, 1060 * MS);
+        let expand_200 = paint_form(true, 1200 * MS);
+
+        let y_0 = text_bounds(&expand_0, "Fewer settings").expect("Fewer settings at t=0").y;
+        let y_20 = text_bounds(&expand_20, "Fewer settings").expect("Fewer settings at t=20ms").y;
+        let y_60 = text_bounds(&expand_60, "Fewer settings").expect("Fewer settings at t=60ms").y;
+        let y_200 = text_bounds(&expand_200, "Fewer settings").expect("Fewer settings settled").y;
+        assert!((y_0 - more_closed.y).abs() < 1.0, "More/Fewer must start from its previous y: {y_0} vs {}", more_closed.y);
+        assert!(y_0 < y_20 && y_20 < y_60 && y_60 < y_200, "More/Fewer must move down smoothly: 0={y_0}, 20={y_20}, 60={y_60}, 200={y_200}");
+
+        assert!(text_bounds(&expand_0, "Extra One").is_none(), "Extra One must stay hidden on frame 0 before space opens");
+        assert!(text_bounds(&expand_0, "Extra Two").is_none(), "Extra Two must stay hidden on frame 0 before space opens");
+        for (label_t, scene, moving_y) in [("0ms", &expand_0, y_0), ("20ms", &expand_20, y_20), ("60ms", &expand_60, y_60)] {
+            for extra in ["Extra One", "Extra Two"] {
+                if let Some(extra_r) = text_bounds(scene, extra) {
+                    assert!(extra_r.max_y() <= moving_y + 0.5,
+                        "entering {extra} ({extra_r:?}) must stay clear of moving row (y={moving_y}) at {label_t}");
+                }
+            }
+        }
+        assert!(text_bounds(&expand_60, "Extra One").is_some(), "Extra One should reveal once space above Fewer settings opens");
+        assert!(text_bounds(&expand_200, "Extra One").is_some());
+        assert!(text_bounds(&expand_200, "Extra Two").is_some());
+
+        let collapse_0 = paint_form(false, 2000 * MS);
+        let collapse_20 = paint_form(false, 2020 * MS);
+        let collapse_60 = paint_form(false, 2060 * MS);
+        let collapse_200 = paint_form(false, 2200 * MS);
+
+        for (label_t, scene) in [("0ms", &collapse_0), ("20ms", &collapse_20), ("60ms", &collapse_60)] {
+            assert!(text_bounds(scene, "Extra One").is_none(), "Extra One must leave at once on Fewer settings ({label_t})");
+            assert!(text_bounds(scene, "Extra Two").is_none(), "Extra Two must leave at once on Fewer settings ({label_t})");
+        }
+        let cy_0 = text_bounds(&collapse_0, "More settings").expect("More settings at collapse t=0").y;
+        let cy_20 = text_bounds(&collapse_20, "More settings").expect("More settings at collapse t=20ms").y;
+        let cy_60 = text_bounds(&collapse_60, "More settings").expect("More settings at collapse t=60ms").y;
+        let cy_200 = text_bounds(&collapse_200, "More settings").expect("More settings settled").y;
+        assert!((cy_0 - y_200).abs() < 1.0, "More/Fewer must start closing up from expanded y: {cy_0} vs {y_200}");
+        assert!(cy_0 > cy_20 && cy_20 > cy_60 && cy_60 > cy_200, "More/Fewer must close up smoothly: 0={cy_0}, 20={cy_20}, 60={cy_60}, 200={cy_200}");
+        assert!((cy_200 - more_closed.y).abs() < 1.0);
     }
 }

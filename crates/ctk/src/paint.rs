@@ -482,16 +482,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         for cmd in &mut self.out.list.commands[start..] { cmd.multiply_alpha(factor); }
     }
 
-    pub(crate) fn sync_list(&mut self, list: u64, keys: &[u64], fade: Transition) -> Option<Vec<u64>> {
+    pub(crate) fn sync_list(&mut self, list: u64, entries: &[(u64, f32)]) -> Option<Vec<(u64, f32)>> {
         let transitions = self.transitions?;
         self.out.mark_used_interaction();
-        transitions.sync_list(list, keys, fade, self.now_ns)
-    }
-
-    pub(crate) fn record_list_row(&mut self, list: u64, row: u64, start: usize) {
-        if let Some(transitions) = self.transitions {
-            transitions.record_list_row(list, row, Arc::from(&self.out.list.commands[start..]));
-        }
+        transitions.sync_list(list, entries)
     }
 
     pub(crate) fn page_stack(&mut self, stack: u64, page: u64, direction: std::cmp::Ordering) -> crate::style::motion::PageMemory {
@@ -531,19 +525,6 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             let (t, c, e) = cmd.properties_mut();
             (*t, *c, *e) = (transform(*t), c.and_then(|id| clips.get(id.index()).copied()).or(self.clip), effect(*e));
             self.out.list.push(cmd);
-        }
-    }
-
-    pub(crate) fn paint_list_exits(&mut self, list: u64) {
-        let Some(transitions) = self.transitions else { return };
-        for (commands, opacity) in transitions.list_exits(list, self.now_ns) {
-            for cmd in commands.iter() {
-                let mut cmd = cmd.clone();
-                let (transform, clip, effect) = cmd.properties_mut();
-                (*transform, *clip, *effect) = (self.transform, self.clip, self.effect);
-                cmd.multiply_alpha(opacity);
-                self.out.list.push(cmd);
-            }
         }
     }
 

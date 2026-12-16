@@ -1445,4 +1445,83 @@ mod tests {
         let below_cmds: Vec<_> = slide_out.list.commands.iter().filter(|c| c.transform() == below_tx).collect();
         assert!(!below_cmds.is_empty() && below_cmds.iter().all(|c| c.clip().is_some()), "Slide outgoing page must be clipped to pane");
     }
+
+    #[test]
+    fn dialog_page_switch_clears_old_controls_on_first_frame_before_new_page_fades_in() {
+        use ctk_scene::{Color, DrawCmd, TransformTree};
+        use crate::motion::CompositorMotionState;
+        use crate::retained::SceneAssembly;
+        use crate::tree::PodDamageTracker;
+        use crate::{BuildInputs, Component, Components, DefaultDialogClass, DefaultTheme, StableTransformPool};
+
+        const MS: u64 = 1_000_000;
+        const OLD_COLOR: Color = Color([0.9, 0.1, 0.1, 1.0]);
+        const NEW_COLOR: Color = Color([0.1, 0.2, 0.9, 1.0]);
+
+        struct PageHost {
+            pool: StableTransformPool<u8>,
+        }
+
+        impl Component for PageHost {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = u64;
+            type EventCtx<'a> = ();
+
+            fn key(&self) -> u8 { 1 }
+
+            fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+                let page = *inputs.current_frame();
+                let theme = DefaultTheme::dark();
+                let style = theme.dialog_style(DefaultDialogClass::Modal, crate::SurfaceTone::Opaque, Interaction::NONE);
+                let pane = Rect::new(0.0, 0.0, 320.0, 240.0);
+                let color = if page == 1 { OLD_COLOR } else { NEW_COLOR };
+                let tx = self.pool.id_for(1);
+                DialogPage { key: page, direction: std::cmp::Ordering::Equal, transform: tx }.paint(out, &style, pane, |ctx| {
+                    ctx.declare(Rect::new(16.0, 16.0, 120.0, 32.0)).fill(color).finish();
+                });
+            }
+        }
+
+        let mut comps = Components::new();
+        comps.push(PageHost { pool: StableTransformPool::default() });
+        let mut damage = PodDamageTracker::new();
+        let motion = CompositorMotionState::new();
+        let mut frame = |comps: &mut Components<PageHost>, page: u64, now_ns: u64| {
+            let mut assembly = SceneAssembly::new(TransformTree::new(), [320.0, 240.0], 1.0, 0.0);
+            comps.build_selected(&page, ([320.0, 240.0], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+            let (scene, _) = assembly.finalize([320.0, 240.0], 1, false, now_ns, &mut damage, &motion);
+            let mut old_count = 0usize;
+            let mut new_opacity = None;
+            for cmd in &scene.display_list.commands {
+                if let DrawCmd::QuadSdf { fill, effect, .. } = cmd {
+                    let opacity = scene.effects.effective_opacity(*effect);
+                    if (fill[0] - OLD_COLOR.0[0]).abs() < 1e-3 && (fill[2] - OLD_COLOR.0[2]).abs() < 1e-3 {
+                        old_count += 1;
+                    }
+                    if (fill[0] - NEW_COLOR.0[0]).abs() < 1e-3 && (fill[2] - NEW_COLOR.0[2]).abs() < 1e-3 {
+                        new_opacity = Some(opacity);
+                    }
+                }
+            }
+            (old_count, new_opacity)
+        };
+
+        assert_eq!(frame(&mut comps, 1, 0), (1, None));
+
+        let (old_0, new_0) = frame(&mut comps, 2, 1000 * MS);
+        assert_eq!(old_0, 0, "old page controls must be gone on the first frame of a page change");
+        assert!(new_0.is_some_and(|op| op < 0.01), "new page should start faded out on frame 0, got {new_0:?}");
+
+        let (old_20, new_20) = frame(&mut comps, 2, 1020 * MS);
+        let (old_80, new_80) = frame(&mut comps, 2, 1080 * MS);
+        let (old_250, new_250) = frame(&mut comps, 2, 1250 * MS);
+        assert_eq!(old_20, 0);
+        assert_eq!(old_80, 0);
+        assert_eq!(old_250, 0);
+        let (op_20, op_80, op_250) = (new_20.unwrap(), new_80.unwrap(), new_250.unwrap());
+        assert!(op_20 > 0.0 && op_20 < op_80 && op_80 < op_250 && (op_250 - 1.0).abs() < 1e-3,
+            "new page must fade in smoothly: 20ms={op_20}, 80ms={op_80}, 250ms={op_250}");
+    }
 }

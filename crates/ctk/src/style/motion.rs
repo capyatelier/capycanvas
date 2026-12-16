@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 
-use ctk_scene::{Color, DrawCmd, Radii, Rect, ShapeKind};
+use ctk_scene::{Color, Radii, Rect, ShapeKind};
 
 use crate::anim::Transition;
 use crate::style::{Border, FocusRing, Shadow, SurfaceMotion};
@@ -191,9 +191,7 @@ pub(crate) trait TransitionResolver {
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame;
     fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>);
     fn remember_ring(&self, key: u64, ring: RingShape);
-    fn sync_list(&self, list: u64, keys: &[u64], fade: Transition, now_ns: u64) -> Option<Vec<u64>>;
-    fn record_list_row(&self, list: u64, row: u64, commands: Arc<[DrawCmd]>);
-    fn list_exits(&self, list: u64, now_ns: u64) -> Vec<(Arc<[DrawCmd]>, f32)>;
+    fn sync_list(&self, list: u64, entries: &[(u64, f32)]) -> Option<Vec<(u64, f32)>>;
     fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering) -> PageMemory;
     fn reduced_motion(&self) -> bool;
     fn record_page(&self, stack: u64, page: u64, region: Arc<crate::paint::PaintedRegion>);
@@ -242,7 +240,7 @@ impl RingShape {
 }
 
 #[derive(Clone, Debug, Default)]
-struct ListMemory { keys: Vec<u64>, painted: HashMap<u64, Arc<[DrawCmd]>>, exits: Vec<(Arc<[DrawCmd]>, TweenEntry<f32>)> }
+struct ListMemory { entries: Vec<(u64, f32)> }
 
 #[derive(Clone, Debug)]
 pub struct ControlTransitions<O> {
@@ -292,7 +290,7 @@ impl<O> Default for ControlTransitions<O> {
 impl<O: Clone> ControlTransitions<O> {
     pub fn new() -> Self { Self::default() }
     pub fn has_active(&self) -> bool {
-        !self.tweens.is_empty() || !self.values.is_empty() || !self.surfaces.is_empty() || self.lists.values().any(|list| !list.exits.is_empty())
+        !self.tweens.is_empty() || !self.values.is_empty() || !self.surfaces.is_empty()
             || self.settles.values().any(crate::DragSettle::is_moving)
     }
     pub fn active_count(&self) -> usize { self.tweens.len() + self.values.len() + self.surfaces.len() }
@@ -306,7 +304,6 @@ impl<O: Clone> ControlTransitions<O> {
             self.settles.clear();
             self.surfaces.clear();
             self.active_owners.clear();
-            self.lists.values_mut().for_each(|list| list.exits.clear());
         }
     }
 
@@ -377,20 +374,13 @@ impl<O: Clone> ControlTransitions<O> {
         for owner in self.active_owners.values() {
             bump_owner(owner);
         }
-        let mut exiting = false;
-        for list in self.lists.values_mut() {
-            list.exits.retain(|(_, tween)| !tween.done(now_ns));
-            exiting |= !list.exits.is_empty();
-        }
         self.values.retain(|_, motion| motion.state(now_ns).is_some());
         self.settles.values_mut().for_each(|settle| { settle.finish(now_ns); });
         self.settles.retain(|_, settle| settle.is_moving() || settle.is_held());
         let settling = self.settles.values().any(crate::DragSettle::is_moving);
-        let active = self.tweens.step(now_ns) | !self.values.is_empty() | self.surfaces.step(now_ns) | exiting | settling;
-        let lists = &self.lists;
+        let active = self.tweens.step(now_ns) | !self.values.is_empty() | self.surfaces.step(now_ns) | settling;
         let settles = &self.settles;
         self.active_owners.retain(|key, _| self.tweens.contains_key(key) || self.values.contains_key(key) || self.surfaces.contains_key(key)
-            || lists.get(key).is_some_and(|list| !list.exits.is_empty())
             || settles.get(key).is_some_and(crate::DragSettle::is_moving));
         active
     }
@@ -443,25 +433,25 @@ impl<O: Clone> ControlTransitions<O> {
         value
     }
 
-    pub(crate) fn sync_list_for(&mut self, owner: &O, list: u64, keys: &[u64], fade: Transition, now_ns: u64) -> Option<Vec<u64>> {
+    pub(crate) fn sync_list_for(&mut self, owner: &O, list: u64, entries: &[(u64, f32)]) -> Option<Vec<(u64, f32)>> {
         self.key_owners.insert(list, owner.clone());
-        let memory = match self.lists.entry(list) {
+        match self.lists.entry(list) {
             std::collections::hash_map::Entry::Vacant(slot) => {
-                slot.insert(ListMemory { keys: keys.to_vec(), ..ListMemory::default() });
-                return None;
+                slot.insert(ListMemory { entries: entries.to_vec() });
+                None
             }
-            std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
-        };
-        let painted = std::mem::take(&mut memory.painted);
-        if memory.keys == keys { return None; }
-        let previous = std::mem::replace(&mut memory.keys, keys.to_vec());
-        if !self.reduced_motion {
-            let kept: HashSet<u64> = keys.iter().copied().collect();
-            memory.exits.extend(painted.into_iter().filter(|(row, _)| !kept.contains(row))
-                .map(|(_, commands)| (commands, TweenEntry { from: 1.0, to: 0.0, transition: fade, start_ns: now_ns })));
-            if !memory.exits.is_empty() { self.active_owners.insert(list, owner.clone()); }
+            std::collections::hash_map::Entry::Occupied(mut slot) => {
+                let memory = slot.get_mut();
+                let same_order = memory.entries.len() == entries.len()
+                    && memory.entries.iter().zip(entries).all(|((old, _), (new, _))| old == new);
+                if same_order {
+                    memory.entries.clear();
+                    memory.entries.extend_from_slice(entries);
+                    return None;
+                }
+                Some(std::mem::replace(&mut memory.entries, entries.to_vec()))
+            }
         }
-        Some(previous)
     }
 
     pub fn resolve_for(
@@ -573,24 +563,10 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         this.rings.insert(key, ring);
     }
 
-    fn sync_list(&self, list: u64, keys: &[u64], fade: Transition, now_ns: u64) -> Option<Vec<u64>> {
+    fn sync_list(&self, list: u64, entries: &[(u64, f32)]) -> Option<Vec<(u64, f32)>> {
         let mut this = self.borrow_mut();
         let owner = this.current_owner.clone()?;
-        this.sync_list_for(&owner, crate::tree::hash_key((&owner, list)), keys, fade, now_ns)
-    }
-
-    fn record_list_row(&self, list: u64, row: u64, commands: Arc<[DrawCmd]>) {
-        let mut this = self.borrow_mut();
-        let Some(owner) = this.current_owner.clone() else { return };
-        if this.reduced_motion { return; }
-        if let Some(memory) = this.lists.get_mut(&crate::tree::hash_key((&owner, list))) { memory.painted.insert(row, commands); }
-    }
-
-    fn list_exits(&self, list: u64, now_ns: u64) -> Vec<(Arc<[DrawCmd]>, f32)> {
-        let this = self.borrow();
-        let Some(owner) = this.current_owner.as_ref() else { return Vec::new() };
-        this.lists.get(&crate::tree::hash_key((owner, list))).map_or_else(Vec::new, |memory| memory.exits.iter()
-            .filter(|(_, tween)| !tween.done(now_ns)).map(|(commands, tween)| (commands.clone(), tween.sample(now_ns).0)).collect())
+        this.sync_list_for(&owner, crate::tree::hash_key((&owner, list)), entries)
     }
 
     fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering) -> PageMemory {

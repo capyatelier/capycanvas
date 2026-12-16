@@ -256,7 +256,11 @@ impl MotionTokens {
         let slide = Transition::new(AnimProp::Translation, self.ease_out, self.emphasized);
         SurfaceMotion { from: away, enter: slide, to: away, exit: slide }
     }
-    pub fn page(self, direction: std::cmp::Ordering) -> SurfaceMotion { self.surface(1.0, [direction as i8 as f32, 0.0], self.emphasized, false) }
+    pub fn page(self, direction: std::cmp::Ordering) -> SurfaceMotion {
+        let mut motion = self.surface(1.0, [direction as i8 as f32, 0.0], self.emphasized, false);
+        motion.exit = Transition::new(AnimProp::Opacity, self.ease_out, Duration::ZERO);
+        motion
+    }
     pub fn toast(self, edge: [f32; 2]) -> SurfaceMotion { self.surface(1.0, edge, self.standard, false) }
 
     pub const fn cross_fade(self) -> Transition {

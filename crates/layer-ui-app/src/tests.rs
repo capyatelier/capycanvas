@@ -11670,7 +11670,7 @@ fn mounted_layer_insert_shifts_rows_and_reveals_the_new_row_while_hits_stay_put(
 }
 
 #[test]
-fn mounted_layer_delete_fades_the_row_out_while_the_rows_below_close_the_gap() {
+fn mounted_layer_delete_clears_the_row_at_once_while_the_rows_below_close_the_gap() {
     let add = UiAction::Invoke { command: CommandId::AddLayer };
     for reduced in [false, true] {
         let mut ids = Vec::new();
@@ -11682,12 +11682,11 @@ fn mounted_layer_delete_fades_the_row_out_while_the_rows_below_close_the_gap() {
         run.hits_are_final_from_the_first_frame();
         assert_eq!(run.start_hits[&removed], None, "a removed row never takes input");
         assert!(run.label(END, removed).is_none() && run.y(END, below) < run.y(BEFORE, below));
+        assert!(run.label(START, removed).is_none(), "the removed row clears at once");
+        assert!(run.label(MID, removed).is_none(), "the removed row stays gone while rows below close the gap");
         if reduced {
-            assert!(run.label(START, removed).is_none() && run.y(START, below) == run.y(END, below));
+            assert_eq!(run.y(START, below), run.y(END, below));
         } else {
-            let (shown, fading) = (run.label(START, removed).unwrap(), run.label(MID, removed).unwrap());
-            assert_eq!(shown, run.label(BEFORE, removed).unwrap(), "the removed row keeps its last frame");
-            assert!(fading.0 == shown.0 && fading.1 > 0. && fading.1 < shown.1, "it fades out in place on the fast token: {fading:?}");
             let closing = run.y(MID, below);
             assert!(run.y(START, below) == run.y(BEFORE, below) && closing < run.y(BEFORE, below) && closing > run.y(END, below));
         }

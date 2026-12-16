@@ -1042,7 +1042,13 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let (pool, slider_key) = (page.pool, page.slider_key);
     let mut thumb = |ctx: &mut PaintCtx<'_, LocalHit, O>, part: FormPart<I>, track: Rect, fill: f32|
         ctx.slider_thumb(pool, slider_key(hash_key(part)), track, false, fill);
-    let rows = |form: &str| page.rows.map(|motion| (hash_key((page.parent, form, page.page.map(|page| page.key))), motion));
+    let row_tx = |ctx: &mut PaintCtx<'_, LocalHit, O>, key: u64, offset: f32|
+        ctx.alloc_transform(pool, slider_key(hash_key(("form-row", key))), [0.0, offset], [1.0, 1.0]);
+    let rows = |form: &str| page.rows.map(|motion| crate::components::form::FormRows {
+        list: hash_key((page.parent, form, page.page.map(|page| page.key))),
+        motion,
+        transform: &row_tx,
+    });
     if let (Some(side), Some(pane)) = (page.side, pane) {
         if brush_panel {
             let sidebar = if page.embedded { theme.drawer_sidebar(ctx, "rail") } else { theme.backdrop_sidebar(ctx, "rail") };
