@@ -3,7 +3,6 @@ use std::sync::Arc;
 use super::*;
 use crate::brush_settings::{self, BrushSettingsAction, BrushSettingsInput, BrushSettingsSession};
 
-const PAD_SHAPE_COLOR: [f32; 4] = [0.36, 0.36, 0.38, 1.];
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn brush_settings_action(&mut self, action: BrushSettingsAction) -> GateResult<UiChange> {
@@ -1649,13 +1648,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             tip_library,
             paper_library,
             document_paper_key,
-            pad_color: if crate::toolbar_preview::shape_only(self.state.brush.tool, brush) {
-                PAD_SHAPE_COLOR
-            } else if self.shown_brush().previews_in_color() {
-                [1.0, 1.0, 1.0, 1.0]
-            } else {
-                self.state.brush.color
-            },
+            pad_in_color: !crate::toolbar_preview::shape_only(self.state.brush.tool, brush) && self.shown_brush().previews_in_color(),
             meta: self.tools.brushes.get(&preset).and_then(|own| own.meta.as_ref()),
             bounds,
         };

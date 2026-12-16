@@ -758,14 +758,14 @@ fn the_brush_preview_on_a_layer_mask_leaves_out_the_second_tip() {
         tools.set_override(id, "second_mode", f32::from(layer_core::SecondTipMode::Lightness as u8), &english()).unwrap();
     });
     let second = |s: &UiSession<Recorder>| s.stamp_request().unwrap().0.style.second_tip.map(|second| second.mode);
-    let pad_color = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().pad_color;
+    let in_color = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().pad_in_color;
     assert_eq!(second(&s), Some(layer_core::SecondTipMode::Lightness));
-    assert_eq!(pad_color(&s), [1.0; 4], "Tone previews on a white pad");
+    assert!(in_color(&s), "Tone previews in its own colours");
     let paint_key = s.preview_key();
     layer(&mut s, crate::LayerAction::AddMask { id: 1, replace: false });
     layer(&mut s, crate::LayerAction::Select { id: 1, mask: true });
     assert_eq!(second(&s), None);
-    assert!(!s.preview_key().1.previews_in_color() && pad_color(&s) == s.state.brush.color, "the mask previews in the brush color");
+    assert!(!s.preview_key().1.previews_in_color() && !in_color(&s), "the mask previews in the theme's ink");
     assert!(s.preview_key() != paint_key, "the preview is drawn again for the mask");
 }
 

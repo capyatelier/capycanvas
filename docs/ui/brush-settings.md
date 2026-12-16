@@ -52,12 +52,12 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   hold opens the row menu). An 84 px preview strip spans the panel under the
   header on the Settings page, with the quiet **Draw on the canvas to try** hint
   at the top left and the compact **Update last stroke** checkbox (or its status)
-  at the bottom right of the paper (absent on the Brushes page);
-  the section list sits below it on the left with the brush **Type** (`brush_type`)
+  at the bottom right of the strip (absent on the Brushes page);
+  the section list sits below it on the left with the brush **Engine** (`brush_type`)
   label and quiet edit button pinned at the bottom of the sidebar, and the page
-  sits on the right. Hovering (or touch-holding when unchanged) the Type label
+  sits on the right. Hovering (or touch-holding when unchanged) the Engine label
   shows a titled tooltip describing the current engine (`BrushType::about`), and
-  the Types menu shows each engine's titled tooltip beside the menu on hover or
+  its menu shows each engine's titled tooltip beside the menu on hover or
   touch-hold without choosing it.
 - **Placement, dismissal and painting.** In an anchored drawer, the Library page
   uses `DrawerDismissal::OutsideContact` (the first canvas touch dismisses the
@@ -223,14 +223,16 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   undoes brush edits and Esc closes the panel; after painting on the canvas,
   Ctrl+Z undoes the document stroke and canvas shortcuts work normally.
 - **Narrow windows and phones.** Below 560 px of free width, the sidebar becomes
-  a sideways-scrolling chip row inside the panel and Type moves to the end of
+  a sideways-scrolling chip row inside the panel and Engine moves to the end of
   Main on Settings, while search expands in the header on both pages.
   Phones present a narrow sheet (about 45% height in portrait, narrow side sheet
   in landscape) so the canvas stays drawable beside or above it, and switching
   between Library and Settings keeps the same drawer open.
-- **Preview strip.** The 84 px card under the title bar renders the brush rows'
-  sample stroke (`swatch_stroke`) at the brush's preview size through the brush
-  preview renderer (`brush_pad_stamp` / `request_brush_stamp`), on a canvas as
+- **Preview strip.** The 84 px strip under the title bar has a soft tint of the
+  panel and no border. It renders the brush rows' sample stroke
+  (`swatch_stroke`) in the rows' ink, or in its own colors for a brush that
+  previews in color, at the brush's preview size through the brush preview
+  renderer (`brush_pad_stamp` / `request_brush_stamp`), on a canvas as
   tall as the rows' and shaped like the strip area reported with `PadSize`, so
   the stroke spans that area, redrawing whenever a
   setting changes, and hosts the **Draw on the canvas to try** hint at top left

@@ -202,8 +202,7 @@ pub fn srgb_from_rgb_color(c: layer_core::color::RgbColor) -> [f32; 4] {
     [enc[0].clamp(0.0, 1.0), enc[1].clamp(0.0, 1.0), enc[2].clamp(0.0, 1.0), 1.0]
 }
 
-const BRUSH_PAD_PAPER: Color = Color::rgba(250.0 / 255.0, 249.0 / 255.0, 246.0 / 255.0, 1.0);
-const BRUSH_PAD_BORDER: Color = Color::rgba(0.0, 0.0, 0.0, 0.10);
+const BRUSH_PAD_TINT: [Color; 2] = [Color::rgba(1.0, 1.0, 1.0, 0.45), Color::rgba(1.0, 1.0, 1.0, 0.07)];
 const MANAGER_SCRIM: Color = Color::rgba(0.0, 0.0, 0.0, 0.12);
 const PICKUP_ACCENT: Color = Color::rgba(0.35, 0.65, 1.0, 1.0);
 const PICKUP_REMOVAL: Color = Color::rgba(0.95, 0.38, 0.36, 1.0);
@@ -371,7 +370,6 @@ pub struct CapyPalette {
     pub paper_tile_fill: Color,
     pub brush_pad_fill: Color,
     pub brush_ink: Color,
-    pub brush_pad_border: Color,
     pub pickup_accent: Color,
     pub pickup_removal: Color,
     pub calibration_curve: Color,
@@ -477,9 +475,8 @@ impl CapyPalette {
             thumbnail_ring: Color::rgba(0.5, 0.5, 0.5, 0.28),
             layer_mask_backdrop: view,
             paper_tile_fill: card,
-            brush_pad_fill: BRUSH_PAD_PAPER,
+            brush_pad_fill: BRUSH_PAD_TINT[dark as usize],
             brush_ink: BRUSH_INK[dark as usize],
-            brush_pad_border: BRUSH_PAD_BORDER,
             pickup_accent: PICKUP_ACCENT,
             pickup_removal: PICKUP_REMOVAL,
             calibration_curve: CALIBRATION_CURVE,
@@ -567,9 +564,8 @@ impl CapyPalette {
             thumbnail_ring: Color::rgba(0.5, 0.5, 0.5, 0.28),
             layer_mask_backdrop: c.surface_strip,
             paper_tile_fill: c.surface,
-            brush_pad_fill: BRUSH_PAD_PAPER,
+            brush_pad_fill: BRUSH_PAD_TINT[c.dark as usize],
             brush_ink: BRUSH_INK[c.dark as usize],
-            brush_pad_border: BRUSH_PAD_BORDER,
             pickup_accent: PICKUP_ACCENT,
             pickup_removal: PICKUP_REMOVAL,
             calibration_curve: CALIBRATION_CURVE,
@@ -636,7 +632,7 @@ impl CapyPalette {
             self.checker_light, self.checker_dark, self.swipe_destructive_fill,
             self.settings, self.sidebar, self.sidebar_backdrop, self.sidebar_border, self.card_shade, self.card_ring,
             self.card_shadow, self.card_far_shadow, self.dialog_highlight,
-            self.brush_ink, self.brush_pad_border, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
+            self.brush_ink, self.brush_pad_fill, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
             self.proof_arcs[0], self.proof_arcs[1],
         ];
         hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits)), self.header_glass.map(|glass| glass.key())))
@@ -834,7 +830,7 @@ impl FormMetrics {
         spin_pad: 10.0,
         entry_pad: 9.0,
         alert_entry_pad: 10.0,
-        check_box: [20.0, 6.0, 14.0],
+        check_box: [20.0, squircle_radius(6.0), 14.0],
         check_gap: 4.0,
         check_pad: 3.0,
         spin_button: 32.0,
@@ -1618,20 +1614,6 @@ impl CapyTheme {
         }
     }
 
-    pub fn on_light_paper(&self) -> Self {
-        if !self.palette.dark {
-            return *self;
-        }
-        let mut palette = Self::light_default().palette;
-        palette.accent = self.palette.accent;
-        palette.accent_fg = self.palette.accent_fg;
-        Self {
-            tokens: Self::build_tokens(palette, self.metrics),
-            palette,
-            ..*self
-        }
-    }
-
     pub fn fit_layer_row_width(&self, row_width: f32) -> Self {
         let metrics = self.metrics.fit_layer_row_width(row_width);
         if metrics == self.metrics {
@@ -2145,7 +2127,7 @@ impl CheckboxCatalog for CapyTheme {
         let mut s = self.ctk_base().checkbox_style(DefaultClass, tone, state);
         let m = &self.metrics;
         s.box_size = 16.0;
-        s.box_radius = 4.0;
+        s.box_radius = squircle_radius(4.0);
         s.check_size = m.icon.md;
         if state.is_selected() {
             s.box_border = Border::NONE;

@@ -575,7 +575,7 @@ pub struct PanelFooter<'a, I> {
 
 pub struct FloatingPad<'a> {
     pub texture: Option<u64>,
-    pub ink: [f32; 4],
+    pub in_color: bool,
     pub hint: &'a str,
 }
 
@@ -1311,20 +1311,17 @@ fn pad_toggle_rect(theme: &CapyTheme, area: Rect, text_w: f32) -> Rect {
 fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, area: Rect, pad: &FloatingPad<'_>) {
     let m = &theme.metrics;
     let radii = ctk_scene::Radii::uniform(m.form.pad_radius);
-    ctx.declare(area).radii(radii).fill(theme.palette.brush_pad_fill)
-        .border(ctk::Border::new(theme.palette.brush_pad_border, m.border.thin)).finish();
+    ctx.declare(area).radii(radii).fill(theme.palette.brush_pad_fill).finish();
     if let Some(texture) = pad.texture && area.width > 0.0 && area.height > 0.0 {
-        let [r, g, b, a] = pad.ink;
-        ctx.declare(area).radii(radii)
-            .image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::rgba(r, g, b, a)).finish();
+        let ink = if pad.in_color { ctk_scene::Color::WHITE } else { theme.palette.brush_ink };
+        ctx.declare(area).radii(radii).image(texture, [0.0, 0.0, 1.0, 1.0], ink).finish();
     }
     if !pad.hint.is_empty() {
-        let paper = theme.on_light_paper();
         let style = m.typography.caption;
         let hint_rect = pad_hint_rect(theme, area, f32::INFINITY);
         if hint_rect.width > 4.0 {
             ctx.declare(hint_rect)
-                .text(pad.hint, style, paper.palette.secondary_text, ctk_scene::TextAlign::Start)
+                .text(pad.hint, style, theme.palette.secondary_text, ctk_scene::TextAlign::Start)
                 .text_truncate(ctk_scene::TextTruncate::Ellipsis)
                 .max_lines(Some(1))
                 .finish();
@@ -1341,7 +1338,6 @@ fn paint_floating_pad_toggle<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + H
     bar: &FloatingToggleBar<'_, I>,
 ) {
     let m = &theme.metrics;
-    let paper = theme.on_light_paper();
     let owner = controls.owner;
     let label_style = m.typography.caption;
     let box_sz = m.histogram_checkbox_size;
@@ -1372,7 +1368,7 @@ fn paint_floating_pad_toggle<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + H
         box_sz,
     );
     ctk::Checkbox { class: crate::CapyCheckbox::Strip, rect: box_rect, checked: bar.active, label: None, state }
-        .paint(ctx, &paper);
+        .paint(ctx, theme);
     let text_x = box_rect.max_x() + PAD_OVERLAY_GAP;
     let avail_w = (content_rect.max_x() - text_x).max(0.0);
     if avail_w > 4.0 {
@@ -1382,7 +1378,7 @@ fn paint_floating_pad_toggle<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + H
             avail_w,
             label_style.line_height,
         );
-        let ink = if bar.active && bar.status.is_none() { paper.palette.text } else { paper.palette.secondary_text };
+        let ink = if bar.active && bar.status.is_none() { theme.palette.text } else { theme.palette.secondary_text };
         ctx.declare(text_rect)
             .text(text, label_style, ink, ctk_scene::TextAlign::Start)
             .text_truncate(ctk_scene::TextTruncate::Ellipsis)

@@ -701,8 +701,7 @@ fn the_preview_strip_asks_for_colour_when_a_second_tip_shades_dry_paint() {
     for (mode, colored) in [(Multiply, false), (LinearHeight, false), (Lightness, true), (Height, true), (Gloss, true), (Off, false)] {
         s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(mode as u8) }).unwrap();
         assert_eq!(pad_request(&mut s).colored_ground, colored, "{mode:?}");
-        let tint = if colored { [1.0; 4] } else { s.state.brush.color };
-        assert_eq!(s.state.brush_settings.as_ref().unwrap().pad_color, tint, "{mode:?}: a colour pad shows its own colours");
+        assert_eq!(s.state.brush_settings.as_ref().unwrap().pad_in_color, colored, "{mode:?}: only a colour pad shows its own colours");
     }
 }
 

@@ -19763,10 +19763,13 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
         assert!(switch_r.max_y() >= pad_r.max_y() - 0.5, "checkbox hit reaches bottom edge of preview strip");
         assert!(switch_r.width >= 44.0 && switch_r.height >= 44.0, "checkbox hit >= 44: {switch_r:?}");
 
-        let stroke_off = built_off.scene.display_list.commands.iter().find_map(|c| match c {
-            DrawCmd::Image { texture_id: 776, rect, transform, .. } => Some(world_rect_of_cmd(&built_off.scene, *rect, *transform)),
+        let (stroke_off, stroke_ink) = built_off.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::Image { texture_id: 776, rect, tint, transform, .. } => Some((world_rect_of_cmd(&built_off.scene, *rect, *transform), *tint)),
             _ => None,
         }).expect("preview stroke image");
+        assert_eq!(stroke_ink, drawer_theme.palette.brush_ink.0, "the stroke has the brush rows' ink, whatever the paint color");
+        assert!(built_off.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, border_width: 0.0, .. }
+            if *fill == drawer_theme.palette.brush_pad_fill.0)), "the strip is a borderless tint of the panel");
         assert!((stroke_off.width - pad_r.width).abs() < 0.5, "stroke ({stroke_off:?}) spans full pad ({pad_r:?})");
 
         let hint_off = built_off.scene.display_list.commands.iter().find_map(|c| match c {
@@ -19778,7 +19781,7 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
             _ => None,
         }).expect("caption shown when off");
         assert!(hint_off.0.max_y() < label_off.0.y, "hint ({:?}) sits strictly above caption ({:?})", hint_off.0, label_off.0);
-        assert!(hint_off.1[0] < 0.6 && label_off.1[0] < 0.6, "strip text stays dark-ink on paper in dark={dark}");
+        assert_eq!([hint_off.1, label_off.1], [drawer_theme.palette.secondary_text.0; 2], "the strip's text follows the theme in dark={dark}");
 
         let quads_in_pad: Vec<_> = built_off.scene.display_list.commands.iter().filter_map(|c| match c {
             DrawCmd::QuadSdf { rect, transform, border_color, border_width, .. } => {
@@ -19793,8 +19796,8 @@ fn brush_drawer_chrome_edit_last_stroke_corner_switch_and_undo_controls_in_light
         assert_eq!(quads_in_pad.len(), 1, "only the 16px checkbox box sits inside the pad, no pill: {quads_in_pad:?}");
         assert!((quads_in_pad[0].0.width - 16.0).abs() < 0.5 && quads_in_pad[0].2 >= 1.5);
         assert!(
-            quads_in_pad[0].1[0] < 0.35 && quads_in_pad[0].1[3] >= 0.30,
-            "unchecked strip box border must use darker ~32% dark ink on paper in dark={dark}: {:?}",
+            quads_in_pad[0].1[0] == drawer_theme.palette.text.0[0] && quads_in_pad[0].1[3] >= 0.30,
+            "the unchecked box keeps a clear ~32% ring of the theme's text color in dark={dark}: {:?}",
             quads_in_pad[0].1
         );
 

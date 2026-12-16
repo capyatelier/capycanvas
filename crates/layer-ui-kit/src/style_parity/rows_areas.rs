@@ -158,7 +158,7 @@ fn dialog_areas() -> Vec<Row> {
         row!("brushsettings.panel.radius", ".brush-settings-panel uses SURFACE_RADIUS (18px)", |_d| n(layer_ui::SURFACE_RADIUS), |d| n(d.theme.dialog_style(crate::theme::CapyDialog::Floating, SurfaceTone::Glass, Interaction::NONE).radius)),
         row!("brushsettings.dot.size", ".brush-setting-dot min 6px", |_d| n(6.0), |_d| n(crate::components::controls::BRUSH_SETTING_DOT_SIZE)),
         row!("brushsettings.dot.color", ".brush-setting-dot background var(--accent-color)", |d| c(d.theme.palette.standalone_accent), |d| c(d.theme.palette.standalone_accent)),
-        row!("brushsettings.pad.fill", ".brush-settings-pad background-color #faf9f6", |_d| c(Color::rgba(250.0 / 255.0, 249.0 / 255.0, 246.0 / 255.0, 1.0)), |d| c(d.theme.palette.brush_pad_fill)),
+        excluded!("brushsettings.pad.fill", ".brush-settings-pad background-color #faf9f6", |_d| c(Color::rgba(250.0 / 255.0, 249.0 / 255.0, 246.0 / 255.0, 1.0)), "owner brush editor redesign: the preview blends into the panel with a soft tint"),
         excluded!("brushsettings.rail.fill", ".brush-settings-rail.pane background-color var(--sidebar-bg-color)", |d| c(d.hex(d.pal.sidebar)), "owner brush editor redesign: Brushes drawer and editor use one surface with no sidebar fill"),
         row!("backdrop.sidebar.fill", ".sidebar-pane:backdrop background-color var(--sidebar-backdrop-color) (libadwaita _sidebars.scss:7)", |d| c(d.hex(d.pal.sidebar_backdrop)), |d| c(d.theme.palette.sidebar_backdrop)),
         src!("backdrop.header.content", "headerbar:backdrop windowhandle filter opacity(0.5) (libadwaita _header-bar.scss:46)", |_d| n(0.5), "theme.rs", "const BACKDROP_CONTENT_OPACITY: f32 = 0.5;", |_d| n(crate::theme::BACKDROP_CONTENT_OPACITY)),
