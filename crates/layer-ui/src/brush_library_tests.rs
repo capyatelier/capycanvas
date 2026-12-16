@@ -1330,7 +1330,7 @@ fn own_brush_preview_settings_survive_loading_and_set_its_preview() {
     });
     memory.drop_unreadable();
     assert_eq!(memory.brushes.get(&id).map(|own| &own.settings), Some(&settings));
-    assert_eq!(memory.preview_of(id), Ok(crate::BrushPreview { size: 42.0, pressure_min: 0.25, pressure_scale: 1.0, tilt_angle: Some(0.5) }));
+    assert_eq!(memory.preview_of(id), Ok(crate::BrushPreview { size: 42.0, pressure_min: 0.25, pressure_scale: 1.0, tilt_angle: Some(0.5), wet_mix: true }));
     let built_in = memory.preview_of(DefaultBrushPreset::Paintbrush as u32).unwrap();
     assert_eq!(built_in, crate::BrushPreview::for_diameter(tools::defaults(DefaultBrushPreset::Paintbrush).diameter));
 }
@@ -1382,13 +1382,55 @@ fn imported_brush_swatch_draws_its_saved_preview_on_the_preview_canvas() {
     assert!(s.brush_swatch(swatch_id, None).unwrap().is_none());
     let (_, req) = s.renderer_mut().requests.last().cloned().expect("swatch request");
     assert_eq!(req.size, crate::SWATCH_FRAME);
-    assert_eq!(req.bounds, layer_core::Rect { min: layer_core::Point { x: 0.0, y: 0.0 }, max: layer_core::Point { x: 1600.0, y: 320.0 } });
+    assert_eq!(
+        req.bounds,
+        layer_core::Rect {
+            min: layer_core::Point { x: 0.0, y: 0.0 },
+            max: layer_core::Point { x: crate::PREVIEW_CANVAS[0] as f32, y: crate::PREVIEW_CANVAS[1] as f32 },
+        }
+    );
     assert!(!req.dabs.is_empty() && req.dabs.len() <= layer_render::MAX_BRUSH_PAD_DABS);
     let widest = req.dabs.iter().fold(0.0f32, |widest, dab| widest.max(dab.radii[0] * 2.0));
     assert!((widest - 120.0).abs() < 0.5, "the brush draws at its preview size: {widest}");
     let flows: Vec<f32> = req.dabs.iter().map(|dab| dab.flow).collect();
     let (least, most) = flows.iter().fold((f32::MAX, 0.0f32), |(least, most), &flow| (least.min(flow), most.max(flow)));
     assert!(least > 0.55 && most > 0.95, "pressure swells from the preview's least pressure: {least}..{most}");
+
+    let dry_preview_pack = BrushArchiveManifest {
+        kind: BrushArchiveKind::Pack,
+        brushes: vec![PackBrush {
+            uid: PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name: "Dry Preview Wet Brush".into(),
+            set: None,
+            settings: std::collections::BTreeMap::from([
+                ("size".into(), 60.0),
+                ("dilution".into(), 0.7),
+                ("pull".into(), 0.5),
+                (crate::PREVIEW_WET_MIX.into(), 0.0),
+            ]),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: Some(crate::SavedBrushTip::Round),
+            second_tip: None,
+            texture: None,
+            brush_type: None,
+            meta: None,
+        }],
+        ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
+    };
+    s.dispatch(UiAction::BrushLibrary {
+        action: BrushLibraryAction::CommitImportPack {
+            files: vec![ImportPackFilePlan { source_name: "wet.brush".into(), manifest: dry_preview_pack, notes: Vec::new() }],
+            skipped: Vec::new(),
+        },
+    }).unwrap();
+    let dry_set = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap().active_set().unwrap();
+    let dry_id = ResolvedLibrary::of(&s.tools).brushes_of(dry_set)[0];
+    assert!(s.tools.brush(dry_id).unwrap().wet_mix.dilution > 0.5);
+    assert!(s.brush_swatch(dry_id, None).unwrap().is_none());
+    let (_, dry_req) = s.renderer_mut().requests.last().cloned().expect("dry preview swatch request");
+    assert_eq!(dry_req.style.wet_mix.dilution, 0.0, "preview_wet_mix=0 suppresses wet mix in swatches only");
 }
 
 #[test]

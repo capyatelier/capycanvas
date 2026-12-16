@@ -23,12 +23,13 @@ pub fn bundled_brush_preview(id: u32, theme: crate::Theme) -> Option<&'static [u
     }
 }
 
-pub const PREVIEW_CANVAS: [u32; 2] = [1600, 320];
+pub const PREVIEW_CANVAS: [u32; 2] = [1060, 324];
 pub const PREVIEW_SIZE: &str = "preview_size";
 pub const PREVIEW_PRESSURE_MIN: &str = "preview_pressure_min";
 pub const PREVIEW_PRESSURE_SCALE: &str = "preview_pressure_scale";
 pub const PREVIEW_TILT_ANGLE: &str = "preview_tilt_angle";
-pub(crate) const PREVIEW_SETTINGS: [&str; 4] = [PREVIEW_SIZE, PREVIEW_PRESSURE_MIN, PREVIEW_PRESSURE_SCALE, PREVIEW_TILT_ANGLE];
+pub const PREVIEW_WET_MIX: &str = "preview_wet_mix";
+pub(crate) const PREVIEW_SETTINGS: [&str; 5] = [PREVIEW_SIZE, PREVIEW_PRESSURE_MIN, PREVIEW_PRESSURE_SCALE, PREVIEW_TILT_ANGLE, PREVIEW_WET_MIX];
 
 pub const PROCREATE_PREVIEW_CANVAS: [f32; 2] = [1060.0, 324.0];
 const PATH_START: [f32; 2] = [122.07, 133.71];
@@ -39,11 +40,12 @@ const SWING_PHASE: f32 = FRAC_PI_3;
 const SWING_TURN: f32 = 3.759;
 const SWELL_WIDTH: f32 = 1.0 / 3.0;
 const PRESSURE_GAIN: f32 = 1.02;
-const SAMPLES: u32 = 120;
-const STROKE_MICROS: u64 = 1_000_000;
+const SAMPLES: u32 = 35;
+const SAMPLE_RATE_HZ: u64 = 240;
 const DEFAULT_SIZES: [f32; 2] = [16.0, 100.0];
 const TURNED_PEN_LEAN: f32 = 0.05;
 const SIZE_LIMIT: [f32; 2] = [0.5, 2048.0];
+const TILT_ANGLE_LIMIT: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushPreview {
@@ -51,6 +53,7 @@ pub struct BrushPreview {
     pub pressure_min: f32,
     pub pressure_scale: f32,
     pub tilt_angle: Option<f32>,
+    pub wet_mix: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,7 +66,7 @@ pub struct PreviewSample {
 
 impl BrushPreview {
     pub fn at_size(size: f32) -> Self {
-        Self { size, pressure_min: 0.0, pressure_scale: 1.0, tilt_angle: None }.clamped()
+        Self { size, pressure_min: 0.0, pressure_scale: 1.0, tilt_angle: None, wet_mix: true }.clamped()
     }
 
     pub fn for_diameter(diameter: f32) -> Self {
@@ -76,7 +79,8 @@ impl BrushPreview {
             size: finite(self.size, DEFAULT_SIZES[0]).clamp(SIZE_LIMIT[0], SIZE_LIMIT[1]),
             pressure_min: finite(self.pressure_min, 0.0).clamp(0.0, 1.0),
             pressure_scale: finite(self.pressure_scale, 1.0).clamp(0.0, 2.0),
-            tilt_angle: self.tilt_angle.filter(|angle| angle.is_finite()).map(|angle| angle.clamp(0.0, 1.0)),
+            tilt_angle: self.tilt_angle.filter(|angle| angle.is_finite()).map(|angle| angle.clamp(-TILT_ANGLE_LIMIT, TILT_ANGLE_LIMIT)),
+            wet_mix: self.wet_mix,
         }
     }
 
@@ -87,6 +91,7 @@ impl BrushPreview {
             pressure_min: value(PREVIEW_PRESSURE_MIN).unwrap_or(fallback.pressure_min),
             pressure_scale: value(PREVIEW_PRESSURE_SCALE).unwrap_or(fallback.pressure_scale),
             tilt_angle: value(PREVIEW_TILT_ANGLE).or(fallback.tilt_angle),
+            wet_mix: value(PREVIEW_WET_MIX).map_or(fallback.wet_mix, |v| v >= 0.5),
         }
         .clamped()
     }
@@ -95,6 +100,7 @@ impl BrushPreview {
         [(PREVIEW_SIZE, self.size), (PREVIEW_PRESSURE_MIN, self.pressure_min), (PREVIEW_PRESSURE_SCALE, self.pressure_scale)]
             .into_iter()
             .chain(self.tilt_angle.map(|angle| (PREVIEW_TILT_ANGLE, angle)))
+            .chain((!self.wet_mix).then_some((PREVIEW_WET_MIX, 0.0)))
     }
 
     pub fn pressure(&self, along: f32) -> f32 {
@@ -109,7 +115,12 @@ impl BrushPreview {
         });
         (0..=SAMPLES).map(move |i| {
             let along = i as f32 / SAMPLES as f32;
-            PreviewSample { position: path(along), pressure: self.pressure(along), micros: STROKE_MICROS * u64::from(i) / u64::from(SAMPLES), tilt }
+            PreviewSample {
+                position: path(along),
+                pressure: self.pressure(along),
+                micros: (u64::from(i) * 1_000_000 + SAMPLE_RATE_HZ / 2) / SAMPLE_RATE_HZ,
+                tilt,
+            }
         })
     }
 }
@@ -139,10 +150,10 @@ mod tests {
     }
 
     #[test]
-    fn the_sample_stroke_crosses_the_preview_canvas_in_a_second_on_procreates_wave() {
+    fn the_sample_stroke_crosses_the_preview_canvas_at_240_hz_on_procreates_wave() {
         let samples: Vec<_> = BrushPreview::at_size(40.0).samples().collect();
         let [width, height] = PREVIEW_CANVAS.map(|side| side as f32);
-        assert_eq!((samples.len(), samples[0].micros, samples[samples.len() - 1].micros), (121, 0, 1_000_000));
+        assert_eq!((samples.len(), samples[0].micros, samples[samples.len() - 1].micros), (36, 0, 145_833));
         assert!(samples.iter().all(|s| (0.0..width).contains(&s.position[0]) && (0.0..height).contains(&s.position[1]) && s.tilt.is_none()));
         let (sin, cos, swing) = (6f32.to_radians().sin(), 6f32.to_radians().cos(), 60.0 * FRAC_PI_3.sin());
         let start = [(122.07 - sin * swing) * width / PROCREATE_PREVIEW_CANVAS[0], (133.71 + cos * swing) * height / PROCREATE_PREVIEW_CANVAS[1]];
@@ -155,15 +166,26 @@ mod tests {
         let turned = |angle: f32| BrushPreview { tilt_angle: Some(angle), ..BrushPreview::at_size(40.0) }.samples().next().unwrap().tilt.unwrap();
         let direction = |[x, y]: [f32; 2]| (y.atan2(x) / FRAC_PI_2 * 1000.0).round() / 1000.0;
         assert_eq!([direction(turned(1.0)), direction(turned(0.5)), direction(turned(0.0))], [0.0, -0.5, -1.0]);
+        assert_eq!([direction(turned(2.0)), direction(turned(-0.5))], [1.0, -1.5]);
     }
 
     #[test]
     fn saved_preview_settings_read_back_clamped_and_missing_ones_keep_the_fallback() {
         let fallback = BrushPreview::for_diameter(3.0);
-        assert_eq!(fallback, BrushPreview { size: 16.0, pressure_min: 0.0, pressure_scale: 1.0, tilt_angle: None });
+        assert_eq!(fallback, BrushPreview { size: 16.0, pressure_min: 0.0, pressure_scale: 1.0, tilt_angle: None, wet_mix: true });
         assert_eq!(BrushPreview::read(&BTreeMap::new(), fallback), fallback);
-        let saved: BTreeMap<String, f32> = [(PREVIEW_SIZE, 9000.0), (PREVIEW_PRESSURE_MIN, -1.0), (PREVIEW_TILT_ANGLE, 0.4)].map(|(k, v)| (k.to_owned(), v)).into();
-        assert_eq!(BrushPreview::read(&saved, fallback), BrushPreview { size: 2048.0, pressure_min: 0.0, pressure_scale: 1.0, tilt_angle: Some(0.4) });
+        let saved: BTreeMap<String, f32> = [
+            (PREVIEW_SIZE, 9000.0),
+            (PREVIEW_PRESSURE_MIN, -1.0),
+            (PREVIEW_TILT_ANGLE, 2.2),
+            (PREVIEW_WET_MIX, 0.0),
+        ]
+        .map(|(k, v)| (k.to_owned(), v))
+        .into();
+        assert_eq!(
+            BrushPreview::read(&saved, fallback),
+            BrushPreview { size: 2048.0, pressure_min: 0.0, pressure_scale: 1.0, tilt_angle: Some(2.2), wet_mix: false }
+        );
         let written: BTreeMap<String, f32> = BrushPreview::read(&saved, fallback).settings().map(|(k, v)| (k.to_owned(), v)).collect();
         assert_eq!(BrushPreview::read(&written, BrushPreview::for_diameter(100.0)), BrushPreview::read(&saved, fallback));
     }

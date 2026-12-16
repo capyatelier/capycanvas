@@ -2480,12 +2480,11 @@ fn paint_left_stack_fits_actual_palette_and_color_body_at_native_capture_size() 
 #[test]
 fn paint_brush_captions_use_the_native_label_allocation() {
     let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Illustrator);
-    let style = layer_ui_kit::CapyTheme::light_default().metrics.typography.header;
     for dark in [false, true] {
         let (frame, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
-        for (label, row_y) in [("G-Pen", 92.), ("Monoline", 148.), ("Rough G-Pen", 204.), ("Blotty Ink", 260.)] {
-            let width = natural_text_width(label, style.size, style.weight, false);
-            let expected = [308. - width, row_y + 32., width, 18.];
+        for (label, row_y, lines) in [("G-Pen", 92., 1.), ("Monoline", 148., 1.), ("Rough G-Pen", 204., 2.), ("Blotty Ink", 260., 1.)] {
+            let h = 18. * lines;
+            let expected = [224., row_y + (54. - h) * 0.5, 90., h];
             let caption = inv.panels["Brushes"].elements.iter().find(|e| e.kind == ElementKind::TextRun && e.text.as_deref() == Some(label)).unwrap();
             assert_eq!(caption.rect, expected, "{label}");
             assert!(frame.scene.display_list.commands.iter().any(|cmd| matches!(cmd,

@@ -270,7 +270,10 @@ pub(crate) type PreviewKey = (StampPurpose, BrushSnapshot, Option<std::sync::Arc
 const PAD_TIP_HEIGHT: f32 = 0.55;
 const PAD_FIT_ATTEMPTS: u32 = 4;
 const PAD_SYNTHETIC_STEP_MICROS: u32 = 5_000;
-pub const SWATCH_FRAME: [u32; 2] = [400, 80];
+pub const SWATCH_FRAME: [u32; 2] = [
+    ((crate::PREVIEW_CANVAS[0] + 8) / 16) * 4,
+    (crate::PREVIEW_CANVAS[1] + 2) / 4,
+];
 const SWATCH_FIT_ATTEMPTS: u32 = 4;
 
 pub(crate) fn sample_pad_events([width, height]: [f32; 2], surface_scale: f32) -> Vec<layer_engine::PenEvent> {
@@ -418,6 +421,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let Some(StampGeometry::Swatch(preview)) = geometry else { return Err("The swatch has no preview".into()) };
                 let events = swatch_events(&preview, swatch_lean(&brush));
                 brush.diameter = preview.size;
+                if !preview.wet_mix {
+                    brush.wet_mix.dilution = 0.0;
+                }
                 brush.bounds.minimum_size = brush.bounds.minimum_size.min(brush.diameter).max(0.01);
                 brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.diameter);
                 brush.stabilization.strength = 0.;

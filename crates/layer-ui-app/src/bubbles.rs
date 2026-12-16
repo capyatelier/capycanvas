@@ -458,9 +458,10 @@ mod tests {
         for (i, dark) in [true, false, true].into_iter().enumerate() {
             let built = host.build_scene(vp, 1., Some(dark), i as u64 + 1);
             assert!(!built.panels.requested_brush_swatches.contains(&brush));
+            let expected_w = 22. * layer_ui::PREVIEW_CANVAS[0] as f32 / layer_ui::PREVIEW_CANVAS[1] as f32;
             assert!(built.scene.display_list.commands.iter().any(|c| matches!(*c,
                 DrawCmd::Image { texture_id: 0x1234, rect, uv, tint, .. } if (uv[1] > 0.5) == dark
-                    && tint[..3] == [1.; 3] && (rect.width - layer_ui::BRUSH_PILL[0] * 0.68).abs() < 0.01 && rect.height == 14.)));
+                    && tint[..3] == [1.; 3] && (rect.width - expected_w).abs() < 0.05 && rect.height == 22.)));
         }
         for phase in [ContactPhase::Down, ContactPhase::Up] {
             let update = host.pointer_event(phase, PointerButton::Primary, point, vp, 2_000_000);
@@ -953,28 +954,25 @@ mod tests {
         let tex = 0x1234_u64;
         assert!(built.panels.requested_brush_swatches.contains(&1));
         assert!(host.set_brush_swatch(1, 1, tex, 32, 8));
-        let preview = host.build_scene(vp, 1.0, Some(true), 100);
-        assert!(preview.scene.display_list.commands.iter().any(|c| matches!(*c,
+        let expected_w = 8. * layer_ui::PREVIEW_CANVAS[0] as f32 / layer_ui::PREVIEW_CANVAS[1] as f32;
+        let matches_face_swatch = |c: &DrawCmd| matches!(*c,
             DrawCmd::Image { texture_id, rect, .. }
-            if texture_id == tex && rect.to_array() == [-16., 7., 32., 8.]
-        )), "idle brush bubble must use a real swatch texture receipt");
+            if texture_id == tex && (rect.x + expected_w * 0.5).abs() < 0.05 && rect.y == 7.
+                && (rect.width - expected_w).abs() < 0.05 && rect.height == 8.
+        );
+        let preview = host.build_scene(vp, 1.0, Some(true), 100);
+        assert!(preview.scene.display_list.commands.iter().any(matches_face_swatch), "idle brush bubble must use a real swatch texture receipt");
         assert!(host.set_brush_swatch(2, 2, tex, 32, 8));
         assert_eq!(host.resident_brush_swatch_rev(1), None);
         let evicted = host.build_scene(vp, 1.0, Some(true), 200);
         assert!(evicted.panels.requested_brush_swatches.contains(&1));
-        assert!(!evicted.scene.display_list.commands.iter().any(|c| matches!(*c,
-            DrawCmd::Image { texture_id, rect, .. }
-            if texture_id == tex && rect.to_array() == [-16., 7., 32., 8.]
-        )));
+        assert!(!evicted.scene.display_list.commands.iter().any(matches_face_swatch));
         assert!(host.set_brush_swatch(1, 3, tex, 32, 8));
         assert_eq!(host.resident_brush_swatch_rev(1), Some(3));
         assert!(!host.set_brush_swatch(1, 3, tex, 32, 8));
         let restored = host.build_scene(vp, 1.0, Some(true), 300);
         assert!(!restored.panels.requested_brush_swatches.contains(&1));
-        assert!(restored.scene.display_list.commands.iter().any(|c| matches!(*c,
-            DrawCmd::Image { texture_id, rect, .. }
-            if texture_id == tex && rect.to_array() == [-16., 7., 32., 8.]
-        )));
+        assert!(restored.scene.display_list.commands.iter().any(matches_face_swatch));
 
         let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 1_000_000);
         assert!(host.has_pointer_capture());

@@ -6034,6 +6034,246 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
 }
 
 #[test]
+fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark() {
+    use layer_ui::{
+        BrushLibraryAction, BrushSettingsAction, BubbleAction, BubbleGrab, DrawerScale,
+        HeaderSize, LibraryPage, NoticeActionId, TileStyle, ToolGroup, ToolVariant, ToolbarControl,
+        WorkspacePreset, WorkspaceState,
+    };
+
+    let shots = std::env::var_os("LAYER_TEST_ARTIFACTS")
+        .map(|dir| std::path::PathBuf::from(dir).join("m1-drawers"));
+    if let Some(dir) = &shots {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let timeout = Duration::from_secs(15);
+
+    let region_has_contrast = |h: &HeadlessApp, rect: [f32; 4]| -> bool {
+        let Some(([w, h_px], bgra)) = h.readback_composed_bgra8() else { return false };
+        let x0 = (rect[0].max(0.0) as u32).min(w);
+        let y0 = (rect[1].max(0.0) as u32).min(h_px);
+        let x1 = ((rect[0] + rect[2]).max(0.0) as u32).min(w);
+        let y1 = ((rect[1] + rect[3]).max(0.0) as u32).min(h_px);
+        let (mut lo, mut hi) = (255u8, 0u8);
+        for y in (y0..y1).step_by(2) {
+            for x in (x0..x1).step_by(2) {
+                let i = ((y * w + x) * 4) as usize;
+                let luma = ((u16::from(bgra[i]) + u16::from(bgra[i + 1]) + u16::from(bgra[i + 2])) / 3) as u8;
+                lo = lo.min(luma);
+                hi = hi.max(luma);
+            }
+        }
+        hi.saturating_sub(lo) >= 24
+    };
+
+    let settle_swatches = |h: &HeadlessApp, wait_ms: u64| {
+        let end = std::time::Instant::now() + Duration::from_millis(wait_ms);
+        while std::time::Instant::now() < end {
+            h.advance_ms(20);
+            h.sync_shell();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        h.wait_settled(timeout).unwrap();
+    };
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let tag = match theme { Theme::Light => "light", Theme::Dark => "dark" };
+        let dir = unique_workspaces_dir(&format!("m1-drawer-layout-{tag}"));
+        let roots = layer_ui_owner::StorageRoots::within(&dir);
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_workspaces_dir(roots.workspaces())
+                .with_storage_roots(roots.clone()),
+        )
+        .expect("launch headless app");
+        headless.open_new_drawing_from_gallery(Duration::from_secs(30)).expect("ready");
+        let app = headless.app();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)
+        }));
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            snap().settings.theme == theme
+        }));
+
+        let brushset_path = dir.join("studio-procreate.brushset");
+        write_test_procreate_brushset(&brushset_path);
+        drop_files_on_canvas(&headless, vec![brushset_path]);
+        let mut notice_id = None;
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            headless.sync_shell();
+            let s = snap();
+            if app.query_owner().is_ok_and(|q| q.workspace_busy) { return false; }
+            notice_id = s.host.notice.as_ref()
+                .filter(|n| n.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes))
+                .map(|n| n.id);
+            notice_id.is_some()
+        }), "{tag}: Procreate brushset import notice missing");
+        app.dispatch(UiAction::Notice { id: notice_id.unwrap(), accept: true, action: Some(NoticeActionId::ShowBrushes) }).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            headless.sync_shell();
+            snap().brush_settings.as_deref().and_then(|v| v.library.as_ref()).is_some_and(|l| {
+                l.brushes.iter().any(|b| b.label.as_ref() == "Oil Wash")
+                    && l.brushes.iter().any(|b| b.label.as_ref() == "Bristle Dry")
+            })
+        }), "{tag}: imported Procreate set rows did not open");
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            headless.sync_shell();
+            let Some(panel) = snap().brush_settings.as_deref().map(|v| v.bounds) else { return false };
+            let row1 = [panel.x + 190.0, panel.y + 64.0, 200.0, 66.0];
+            let row2 = [panel.x + 190.0, panel.y + 150.0, 200.0, 66.0];
+            region_has_contrast(&headless, row1) && region_has_contrast(&headless, row2)
+        }), "{tag}: both imported Procreate brush swatches did not render");
+        settle_swatches(&headless, 150);
+        if let Some(dir) = &shots {
+            write_window_png(&headless, &dir.join(format!("procreate-set-{tag}.png")));
+        }
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+        app.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 }).unwrap();
+        headless.wait_settled(timeout).unwrap();
+
+        {
+            let mut layout = WorkspacePreset::Painter.layout(snap().settings.platform);
+            layout.header.size = HeaderSize::Small;
+            app.dispatch(UiAction::RestoreWorkspace {
+                workspace: Box::new(WorkspaceState { layout, ..Default::default() }),
+            })
+            .unwrap();
+            headless.wait_settled(timeout).unwrap();
+            let brush_pt = rect_center(
+                app.target_rect(TargetQuery::HeaderTool(ToolbarControl::Command { command: CommandId::DrawingBrush }))
+                    .expect("Painter header DrawingBrush button"),
+            );
+            headless.pointer_click(brush_pt);
+            headless.wait_settled(timeout).unwrap();
+            if app.target_rect(TargetQuery::Drawer).is_none() {
+                headless.pointer_click(brush_pt);
+            }
+            let expected_width = DrawerScale::from_tile_height(36.0).brush_drawer_width();
+            assert!(headless.wait_until(timeout, || {
+                headless.advance_frame();
+                headless.sync_shell();
+                app.target_rect(TargetQuery::Drawer).is_some_and(|r| (r[2] - expected_width).abs() < 2.0)
+                    && snap().brush_settings.as_deref().is_some_and(|v| v.page == LibraryPage::Library && v.library.is_some())
+            }), "{tag}/Small: anchored brush drawer width did not reach {expected_width}");
+            settle_swatches(&headless, 250);
+            if let Some(dir) = &shots {
+                write_window_png(&headless, &dir.join(format!("drawer-small-k1-{tag}.png")));
+            }
+            headless.pointer_click(brush_pt);
+            headless.wait_settled(timeout).unwrap();
+        }
+
+        {
+            let mut layout = WorkspacePreset::Painter.layout(snap().settings.platform);
+            let panel_id = layout
+                .add_toolbar(None, "Brush", &[ToolbarControl::Command { command: CommandId::DrawingBrush }])
+                .unwrap();
+            layout.set_tile_style(panel_id, TileStyle::Large, [1400., 900.]).unwrap();
+            app.dispatch(UiAction::RestoreWorkspace {
+                workspace: Box::new(WorkspaceState { layout, ..Default::default() }),
+            })
+            .unwrap();
+            headless.wait_settled(timeout).unwrap();
+            let mut tile_rect = None;
+            assert!(headless.wait_until(timeout, || {
+                headless.advance_frame();
+                headless.sync_shell();
+                tile_rect = headless.accessibility().latest_tree().and_then(|tree| {
+                    tree.nodes.iter().find_map(|(_, n)| {
+                        let b = n.bounds()?;
+                        let (w, h) = ((b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32);
+                        (n.role() == Role::Button && (w - 72.0).abs() < 4.0 && (h - 72.0).abs() < 4.0)
+                            .then_some([b.x0 as f32, b.y0 as f32, w, h])
+                    })
+                });
+                tile_rect.is_some()
+            }), "{tag}/Large: 72 px toolbar brush button not found");
+            let click_pt = rect_center(tile_rect.unwrap());
+            headless.pointer_click(click_pt);
+            headless.wait_settled(timeout).unwrap();
+            if app.target_rect(TargetQuery::Drawer).is_none() {
+                headless.pointer_click(click_pt);
+            }
+            let expected_width = DrawerScale::from_tile_height(72.0).brush_drawer_width();
+            assert!(headless.wait_until(timeout, || {
+                headless.advance_frame();
+                headless.sync_shell();
+                app.target_rect(TargetQuery::Drawer).is_some_and(|r| (r[2] - expected_width).abs() < 2.0)
+                    && snap().brush_settings.as_deref().is_some_and(|v| v.page == LibraryPage::Library && v.library.is_some())
+            }), "{tag}/Large: anchored brush drawer width did not reach {expected_width}");
+            settle_swatches(&headless, 250);
+            if let Some(dir) = &shots {
+                write_window_png(&headless, &dir.join(format!("drawer-large-k2-{tag}.png")));
+            }
+            headless.pointer_click(click_pt);
+            headless.wait_settled(timeout).unwrap();
+        }
+
+        let layout = WorkspacePreset::Painter.layout(snap().settings.platform);
+        app.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..Default::default() }),
+        })
+        .unwrap();
+        headless.wait_settled(timeout).unwrap();
+        let spot = [700.0f32, 450.0f32];
+        let grab = BubbleGrab::Variant { variant: ToolVariant::BrushGroup { group: ToolGroup::Pastel } };
+        for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
+            app.dispatch(UiAction::Bubble {
+                action: BubbleAction::Drag { grab, phase, position: spot, viewport: [1400., 900.], velocity: None },
+            })
+            .unwrap();
+        }
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            headless.sync_shell();
+            !snap().bubbles.is_empty()
+        }), "{tag}: medium brush bubble did not appear");
+        let bubble_id = snap().bubbles[0].view.id;
+        app.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: bubble_id, position: [0.; 2] } }).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            headless.sync_shell();
+            snap().bubbles.iter().any(|b| b.view.id == bubble_id && !b.view.chooser.is_empty())
+        }), "{tag}: brush chooser bubble did not open");
+        settle_swatches(&headless, 350);
+        if let Some(dir) = &shots {
+            write_window_png(&headless, &dir.join(format!("bubble-chooser-{tag}.png")));
+        }
+
+        let layout = WorkspacePreset::Painter.layout(snap().settings.platform);
+        app.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..Default::default() }),
+        })
+        .unwrap();
+        headless.resize([320, 760], 1.0, true);
+        headless.wait_settled(timeout).unwrap();
+        app.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::GPen as u32 }).unwrap();
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenLibrary }).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            headless.sync_shell();
+            snap().brush_settings.as_deref().is_some_and(|v| {
+                v.page == LibraryPage::Library && v.narrow && v.bounds.width <= 324.0 && v.library.is_some()
+            })
+        }), "{tag}: narrow single-pane 320 px brush library did not open: {:?}", snap().brush_settings.as_deref().map(|v| (v.page, v.narrow, v.bounds)));
+        settle_swatches(&headless, 200);
+        if let Some(dir) = &shots {
+            write_window_png(&headless, &dir.join(format!("drawer-narrow-320-{tag}.png")));
+        }
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn sketch_mouse_pullout_bubble_follows_every_frame_and_glides_on_release() {
     use ctk_headless::InputPhase;
     use layer_ui::{CommandId as C, ToolbarControl as T};

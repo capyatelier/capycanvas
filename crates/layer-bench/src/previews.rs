@@ -54,11 +54,20 @@ impl Tones {
     }
 }
 
+fn sx(x: f32) -> f32 {
+    x * layer_ui::SWATCH_FRAME[0] as f32 / 400.0
+}
+
+fn cy() -> f32 {
+    layer_ui::SWATCH_FRAME[1] as f32 * 0.5
+}
+
 fn wave(phase: f32, offset: f32, amplitude: f32, from: f32, to: f32) -> Vec<(f32, f32)> {
+    let (from, to) = (sx(from), sx(to));
     (0..=120).map(|i| {
         let t = i as f32 / 120.0;
         let x = from + t * (to - from);
-        (x, 40.0 + offset + amplitude * ((x - 22.0) / 356.0 * TAU + phase).sin())
+        (x, cy() + offset + amplitude * ((x - sx(22.0)) / sx(356.0) * TAU + phase).sin())
     }).collect()
 }
 
@@ -92,14 +101,15 @@ fn paint(canvas: &mut Canvas, preset: Preset, color: [f32; 4], diameter: f32, po
 }
 
 fn centre(x: f32) -> f32 {
-    40.0 + 6.0 * ((x - 20.0) / 360.0 * TAU).sin()
+    cy() + 6.0 * ((x - sx(20.0)) / sx(360.0) * TAU).sin()
 }
 
 fn swell(x: f32) -> f32 {
-    ((x - 14.0) / 372.0 * PI).sin().clamp(0.0, 1.0).powf(0.35)
+    ((x - sx(14.0)) / sx(372.0) * PI).sin().clamp(0.0, 1.0).powf(0.35)
 }
 
 fn lens(canvas: &mut Canvas, preset: Preset, color: [f32; 4], diameter: f32, rise: f32, from: f32, to: f32) -> Result<(), String> {
+    let (from, to) = (sx(from), sx(to));
     let points: Vec<_> = (0..=150).map(|i| {
         let x = from + (to - from) * i as f32 / 150.0;
         (x, centre(x) - rise * swell(x), swell(x).max(0.05))
@@ -131,7 +141,7 @@ fn tube(canvas: &mut Canvas, shades: &Shades, from: f32, to: f32) -> Result<(), 
 
 fn tube_scrub(from: f32, to: f32, step: f32, reach: f32) -> Vec<(f32, f32, f32)> {
     let mut points: Vec<(f32, f32, f32)> = vec![];
-    let mut x = from;
+    let (mut x, to, step) = (sx(from), sx(to), sx(step).max(2.0));
     let mut down = true;
     while x <= to {
         let y = centre(x) + if down { reach } else { -reach } * swell(x);
@@ -157,12 +167,17 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
         Preset::BlendingKnife => {
             let blocks = if tones.strong[0] > 0.5 { [0x9a9a9a, 0xe4e4e4, 0x6a6a6a, 0xbdbdbd] } else { [0xb0b0b0, 0x353535, 0x7a7a7a, 0x505050] };
             for (k, color) in blocks.map(srgb).into_iter().enumerate() {
-                let from = 14.0 + k as f32 * 93.0;
-                let points: Vec<_> = (0..=40).map(|i| { let x = from + 93.0 * i as f32 / 40.0; (x, centre(x), swell(x).max(0.05)) }).collect();
+                let from = sx(14.0 + k as f32 * 93.0);
+                let span = sx(93.0);
+                let points: Vec<_> = (0..=40).map(|i| { let x = from + span * i as f32 / 40.0; (x, centre(x), swell(x).max(0.05)) }).collect();
                 paint(canvas, Preset::GPen, color, 64.0, &points)?;
             }
             let mut points = vec![];
-            for k in 0..4 { let x = 120.0 + k as f32 * 66.0; points.extend([(x, centre(x) - 24.0 + k as f32 * 3.0), (x + 56.0, centre(x + 56.0) + 24.0 - k as f32 * 3.0)]); }
+            for k in 0..4 {
+                let x = sx(120.0 + k as f32 * 66.0);
+                let x2 = sx(120.0 + k as f32 * 66.0 + 56.0);
+                points.extend([(x, centre(x) - 24.0 + k as f32 * 3.0), (x2, centre(x2) + 24.0 - k as f32 * 3.0)]);
+            }
             path = blend_study::pressured(blend_study::polyline(&points, 2.0), 0.9);
         }
         Preset::CombBlender => {
@@ -170,8 +185,8 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
                 let rise = (k as f32 - 5.0) / 5.0 * 26.0;
                 let color = [shades.dark, shades.mid, shades.dark, shades.light][k % 4];
                 let strand: Vec<_> = (0..=150).map(|i| {
-                    let x = 14.0 + 372.0 * i as f32 / 150.0;
-                    (x, centre(x) + rise * swell(x) + 2.5 * ((x - 14.0) / 46.0 + k as f32 * 0.9).sin(), swell(x).max(0.05))
+                    let x = sx(14.0 + 372.0 * i as f32 / 150.0);
+                    (x, centre(x) + rise * swell(x) + 2.5 * ((x - sx(14.0)) / sx(46.0) + k as f32 * 0.9).sin(), swell(x).max(0.05))
                 }).collect();
                 paint(canvas, Preset::Chalk, color, 8.0, &strand)?;
             }
@@ -179,13 +194,14 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
         Preset::Sharpen => {
             lens(canvas, Preset::GPen, shades.light, 62.0, 0.0, 14.0, 386.0)?;
             for (x, color) in [(60.0, shades.dark), (125.0, shades.mid), (190.0, shades.dark), (255.0, shades.mid), (320.0, shades.dark)] {
+                let x = sx(x);
                 let y = centre(x);
                 paint(canvas, Preset::GPen, color, 40.0, &[(x, y, 1.0), (x + 0.01, y, 1.0)])?;
             }
             let mut blur = default_brush(Preset::Blur);
             blur.diameter = 70.0;
             blur.stabilization = BrushStabilization { strength: 0.0, pressure_smoothing: 0.0, ..blur.stabilization };
-            Painter { canvas, origin: [0.0; 2] }.blend(&blur, &even(&(0..=190).map(|i| { let x = 10.0 + i as f32 * 2.0; (x, centre(x)) }).collect::<Vec<_>>(), 1.0));
+            Painter { canvas, origin: [0.0; 2] }.blend(&blur, &even(&(0..=190).map(|i| { let x = sx(10.0 + i as f32 * 2.0); (x, centre(x)) }).collect::<Vec<_>>(), 1.0));
             path = tube_scrub(150.0, 380.0, 8.0, 18.0);
         }
         Preset::HueBlender => {
@@ -220,8 +236,9 @@ fn hold(at: (f32, f32), turns: f32) -> Vec<(f32, f32, f32)> {
 
 fn halftone(canvas: &mut Canvas, tones: &Tones) -> Result<(), String> {
     let shades = Shades::of(tones);
-    for column in 0..46 {
-        let x = 16.0 + column as f32 * 8.2;
+    let columns = ((layer_ui::SWATCH_FRAME[0] as f32 - 24.0) / 8.2).floor().max(1.0) as i32;
+    for column in 0..=columns {
+        let x = 12.0 + column as f32 * 8.2;
         for row in -4..=4 {
             let offset = row as f32 * 7.6;
             if offset.abs() > 31.0 * swell(x) - 2.0 { continue; }
@@ -235,11 +252,14 @@ fn halftone(canvas: &mut Canvas, tones: &Tones) -> Result<(), String> {
 
 fn liquify(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), String> {
     halftone(canvas, tones)?;
-    let along = |from: f32, to: f32| even(&(0..=100).map(|i| { let x = from + (to - from) * i as f32 / 100.0; (x, centre(x)) }).collect::<Vec<_>>(), 1.0);
+    let along = |from: f32, to: f32| {
+        let (from, to) = (sx(from), sx(to));
+        even(&(0..=100).map(|i| { let x = from + (to - from) * i as f32 / 100.0; (x, centre(x)) }).collect::<Vec<_>>(), 1.0)
+    };
     let paths = match preset {
         Preset::LiquifyPush => vec![tube_scrub(150.0, 370.0, 30.0, 20.0)],
         Preset::LiquifyTwirlClockwise | Preset::LiquifyTwirl | Preset::LiquifyPinch | Preset::LiquifyExpand =>
-            vec![hold((200.0, centre(200.0)), 6.0), hold((310.0, centre(310.0)), 6.0)],
+            vec![hold((sx(200.0), centre(sx(200.0))), 6.0), hold((sx(310.0), centre(sx(310.0))), 6.0)],
         Preset::LiquifyReconstruct => vec![],
         Preset::LiquifyEdge => vec![along(150.0, 370.0), along(150.0, 370.0)],
         _ => vec![along(150.0, 370.0)],
@@ -281,8 +301,9 @@ fn graded(canvas: &mut Canvas, tones: &Tones) -> Result<(), String> {
         srgb(channel(16) << 16 | channel(8) << 8 | channel(0))
     };
     for k in 0..48 {
-        let from = 14.0 + k as f32 * 7.75;
-        let points: Vec<_> = (0..=8).map(|i| { let x = from + 10.0 * i as f32 / 8.0; (x, centre(x), swell(x).max(0.05)) }).collect();
+        let from = sx(14.0 + k as f32 * 7.75);
+        let span = sx(10.0);
+        let points: Vec<_> = (0..=8).map(|i| { let x = from + span * i as f32 / 8.0; (x, centre(x), swell(x).max(0.05)) }).collect();
         paint(canvas, Preset::GPen, mix(k as f32 / 47.0), 64.0, &points)?;
     }
     canvas.wait_idle()
@@ -294,38 +315,42 @@ fn retouch(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
         Preset::CloneStamp => {
             let leaf: Vec<_> = (0..=60).map(|i| {
                 let t = i as f32 / 60.0;
-                (26.0 + 110.0 * t, 66.0 - 46.0 * (t * PI * 0.85).sin() + 8.0 * t, (t * PI).sin().max(0.08).powf(0.55))
+                (sx(26.0 + 110.0 * t), 66.0 - 46.0 * (t * PI * 0.85).sin() + 8.0 * t, (t * PI).sin().max(0.08).powf(0.55))
             }).collect();
             let shades = Shades::of(tones);
             paint(canvas, Preset::GPen, shades.dark, 44.0, &leaf)?;
             paint(canvas, Preset::GPen, shades.light, 4.0, &leaf[10..52].iter().map(|&(x, y, _)| (x, y + 2.0, 1.0)).collect::<Vec<_>>())?;
-            let shift = 226.0;
-            let copy = scrub(250.0, 316.0, 10.0, 70.0, 6.0);
+            let shift = sx(226.0);
+            let copy = scrub(sx(250.0), sx(316.0), 10.0, 70.0, 6.0);
             canvas.engine.set_retouch(Some(layer_core::RetouchSource::Editing));
             canvas.engine.set_clone_source(layer_core::CloneSource { point: Some(Point { x: copy[0].0 - shift, y: copy[0].1 }), offset: Some([-shift, 0.0]), aligned: true, flip: [false; 2] });
             canvas.set_brush(brush(preset, 30.0, 1.0, tones.strong))?;
             trace(canvas, &copy)?;
             canvas.engine.set_retouch(None);
-            ring(canvas, tones, (324.0 - shift, 40.0), 19.0, true)?;
-            ring(canvas, tones, (324.0, 40.0), 19.0, false)?;
-            arrow(canvas, tones, (324.0 - shift + 25.0, 40.0), 300.0)
+            let dst_x = sx(324.0);
+            let src_x = dst_x - shift;
+            ring(canvas, tones, (src_x, cy()), 17.0, true)?;
+            ring(canvas, tones, (dst_x, cy()), 17.0, false)?;
+            arrow(canvas, tones, (src_x + 23.0, cy()), dst_x - 23.0)
         }
         Preset::HealingBrush => {
             graded(canvas, tones)?;
-            let scratch: Vec<_> = (0..=40).map(|i| { let x = 262.0 + 76.0 * i as f32 / 40.0; (x, centre(x) + 6.0 * ((x - 262.0) / 18.0).sin(), 1.0) }).collect();
+            let scratch: Vec<_> = (0..=40).map(|i| { let x = sx(262.0 + 76.0 * i as f32 / 40.0); (x, centre(x) + 6.0 * ((x - sx(262.0)) / sx(18.0)).sin(), 1.0) }).collect();
             paint(canvas, Preset::GPen, flaw, 6.0, &scratch)?;
+            let shift = sx(150.0);
             canvas.engine.set_retouch(Some(layer_core::RetouchSource::Editing));
-            canvas.engine.set_clone_source(layer_core::CloneSource { point: Some(Point { x: 150.0, y: 40.0 }), offset: Some([-150.0, 0.0]), aligned: true, flip: [false; 2] });
+            canvas.engine.set_clone_source(layer_core::CloneSource { point: Some(Point { x: shift, y: cy() }), offset: Some([-shift, 0.0]), aligned: true, flip: [false; 2] });
             canvas.set_brush(brush(preset, 34.0, 1.0, tones.strong))?;
-            trace(canvas, &even(&(0..=40).map(|i| { let x = 256.0 + 50.0 * i as f32 / 40.0; (x, centre(x)) }).collect::<Vec<_>>(), 1.0))?;
+            trace(canvas, &even(&(0..=40).map(|i| { let x = sx(256.0 + 50.0 * i as f32 / 40.0); (x, centre(x)) }).collect::<Vec<_>>(), 1.0))?;
             canvas.engine.set_retouch(None);
-            ring(canvas, tones, (160.0, centre(160.0)), 18.0, true)?;
-            ring(canvas, tones, (310.0, centre(310.0)), 18.0, false)?;
-            arrow(canvas, tones, (184.0, 40.0), 286.0)
+            let (src_x, dst_x) = (sx(160.0), sx(310.0));
+            ring(canvas, tones, (src_x, centre(src_x)), 16.0, true)?;
+            ring(canvas, tones, (dst_x, centre(dst_x)), 16.0, false)?;
+            arrow(canvas, tones, (src_x + 22.0, cy()), dst_x - 22.0)
         }
         _ => {
             graded(canvas, tones)?;
-            let spots = [(128.0, -4.0, 13.0), (212.0, 6.0, 12.0), (288.0, -8.0, 10.0), (346.0, 7.0, 13.0)];
+            let spots = [(sx(128.0), -4.0, 13.0), (sx(212.0), 6.0, 12.0), (sx(288.0), -8.0, 10.0), (sx(346.0), 7.0, 13.0)];
             for (x, dy, size) in spots {
                 let y = centre(x) + dy;
                 paint(canvas, Preset::GPen, flaw, size, &[(x, y, 1.0), (x + 0.01, y, 1.0)])?;
@@ -370,22 +395,33 @@ fn sample_stroke(preset: Preset, tones: &Tones) -> Result<([u32; 2], Vec<u8>), B
 }
 
 fn shrink([width, height]: [u32; 2], rgba: &[u8], [to_width, to_height]: [u32; 2]) -> Vec<u8> {
-    let (step_x, step_y) = ((width / to_width) as usize, (height / to_height) as usize);
-    let mut out = Vec::with_capacity(to_width as usize * to_height as usize * 4);
-    for y in 0..to_height as usize {
-        for x in 0..to_width as usize {
+    let (sw, sh) = (width as usize, height as usize);
+    let (dw, dh) = (to_width as usize, to_height as usize);
+    let (scale_x, scale_y) = (width as f32 / to_width as f32, height as f32 / to_height as f32);
+    let mut out = Vec::with_capacity(dw * dh * 4);
+    for y in 0..dh {
+        let (y0, y1) = (y as f32 * scale_y, (y + 1) as f32 * scale_y);
+        let (sy0, sy1) = (y0.floor() as usize, (y1.ceil() as usize).min(sh));
+        for x in 0..dw {
+            let (x0, x1) = (x as f32 * scale_x, (x + 1) as f32 * scale_x);
+            let (sx0, sx1) = (x0.floor() as usize, (x1.ceil() as usize).min(sw));
             let mut sum = [0.0f32; 4];
-            for dy in 0..step_y {
-                for dx in 0..step_x {
-                    let at = ((y * step_y + dy) * width as usize + x * step_x + dx) * 4;
+            let mut weight_sum = 0.0f32;
+            for sy in sy0..sy1 {
+                let wy = ((sy as f32 + 1.0).min(y1) - (sy as f32).max(y0)).max(0.0);
+                for sx in sx0..sx1 {
+                    let wx = ((sx as f32 + 1.0).min(x1) - (sx as f32).max(x0)).max(0.0);
+                    let w = wx * wy;
+                    let at = (sy * sw + sx) * 4;
                     let alpha = f32::from(rgba[at + 3]) / 255.0;
                     for channel in 0..3 {
-                        sum[channel] += layer_core::color::srgb_decode(f32::from(rgba[at + channel]) / 255.0) * alpha;
+                        sum[channel] += layer_core::color::srgb_decode(f32::from(rgba[at + channel]) / 255.0) * alpha * w;
                     }
-                    sum[3] += alpha;
+                    sum[3] += alpha * w;
+                    weight_sum += w;
                 }
             }
-            let alpha = sum[3] / (step_x * step_y) as f32;
+            let alpha = if weight_sum > 0.0 { sum[3] / weight_sum } else { 0.0 };
             for channel in 0..3 {
                 let linear = if sum[3] > 0.0 { sum[channel] / sum[3] } else { 0.0 };
                 out.push((layer_core::color::srgb_encode(linear) * 255.0).round() as u8);
