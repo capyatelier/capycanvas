@@ -6,7 +6,7 @@ pub(super) struct BrushStamps {
     layout: wgpu::BindGroupLayout,
     pipeline_layout: wgpu::PipelineLayout,
     pipelines: Vec<(u32, Deferred<wgpu::ComputePipeline>)>,
-    pending: Option<(wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>)>,
+    pending: Option<stamp::StampPreview>,
 }
 
 fn shader_source(flags:u32) -> Cow<'static,str> {
@@ -87,7 +87,7 @@ impl BrushStamps {
         entries.push(wgpu::BindGroupEntry {binding:3,resource:output.as_entire_binding()});
         let binding=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("brush stamp"),layout:&self.layout,entries:&entries});
         let group1 = r.texture_sets.iter().find(|set|set.key==key).unwrap().bind_group.clone();
-        self.pending = Some(r.dispatch_stamp_readback(id, [width, height, 1], "brush stamp", &[(&*pipeline, &binding, &group1)], &output));
+        self.pending = Some(stamp::StampPreview::Reading(r.dispatch_stamp_readback(id, [width, height, 1], "brush stamp", &[(&*pipeline, &binding, &group1)], &output)));
         Ok(true)
     }
 }
@@ -109,7 +109,7 @@ impl WgpuRasterizer {
         label: &str,
         passes: &[(&wgpu::ComputePipeline, &wgpu::BindGroup, &wgpu::BindGroup)],
         output: &wgpu::Buffer,
-    ) -> (wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>) {
+    ) -> crate::frame_demand::Delivery<ReadbackImage> {
         let size = u64::from(width * height * channels);
         let readback_label = format!("{label} readback");
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -155,17 +155,19 @@ impl WgpuRasterizer {
                 let _ = tx.send(result);
             },
         );
-        (readback, delivery)
+        delivery
     }
     pub(super) fn start_brush_stamp(&mut self,id:u64,request:&BrushStampRequest)->Result<bool,GpuRasterError> {
         let mut stamps=self.brush_stamps.take().unwrap_or_else(||BrushStamps::new(self));
         let result=stamps.request(self,id,request);self.brush_stamps=Some(stamps);result
     }
     pub(super) fn brush_stamp_pending(&self)->bool {self.brush_stamps.as_ref().is_some_and(|stamps|stamps.pending.is_some())}
-    pub(super) fn brush_stamp_ready(&self)->bool {self.brush_stamps.as_ref().is_some_and(|stamps|stamps.pending.as_ref().is_some_and(|(_,delivery)|delivery.arrived()))}
+    pub(super) fn brush_stamp_ready(&self)->bool {self.brush_stamps.as_ref().is_some_and(|stamps|stamps.pending.as_ref().is_some_and(stamp::StampPreview::ready))}
     pub(super) fn poll_brush_stamp(&mut self)->Option<Result<ReadbackImage,GpuRasterError>> {
-        let stamps=self.brush_stamps.as_mut()?;
-        let result=stamps.pending.as_ref()?.1.take()?;stamps.pending=None;Some(result)
+        let preview=self.brush_stamps.as_mut()?.pending.take()?;
+        let preview=self.step_stamp_preview(preview);
+        if let stamp::StampPreview::Reading(delivery)=&preview && let Some(result)=delivery.take() {return Some(result);}
+        self.brush_stamps.as_mut()?.pending=Some(preview);None
     }
 }
 

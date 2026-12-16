@@ -114,6 +114,14 @@ pub(crate) fn compositions<T>(run:impl FnOnce()->T)->(T,Vec<Composed>) {
     let value=run();
     (value,COMPOSITIONS.with(|written|written.borrow_mut().take().unwrap_or_default()))
 }
+std::thread_local! {static WET_SUBMISSIONS:std::cell::RefCell<Vec<(crate::submission::Submission,usize)>>=const {std::cell::RefCell::new(Vec::new())};}
+pub(crate) fn record_wet_microbatches(submission:crate::submission::Submission,count:usize) {
+    WET_SUBMISSIONS.with(|recorded|{
+        let mut recorded=recorded.borrow_mut();
+        match recorded.iter_mut().find(|(seen,_)|seen.same(&submission)) {Some((_,total))=>*total+=count,None=>recorded.push((submission,count))}
+    });
+}
+pub(crate) fn wet_microbatches_per_submission()->Vec<usize> {WET_SUBMISSIONS.with(|recorded|recorded.borrow().iter().map(|(_,count)|*count).collect())}
 std::thread_local! {static SOURCE_ARRAYS:std::cell::Cell<u64>=const {std::cell::Cell::new(0)};}
 pub(crate) fn record_source_array() {SOURCE_ARRAYS.with(|created|created.set(created.get()+1));}
 pub(crate) fn source_arrays()->u64 {SOURCE_ARRAYS.with(std::cell::Cell::get)}

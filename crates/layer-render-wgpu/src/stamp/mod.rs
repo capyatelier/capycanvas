@@ -37,7 +37,7 @@ use layer_render::{
 use pipelines::StampPipelines;
 use pool::{SLOT_SIDE, SlotPool, StorageMode};
 use qualify::{ReducedCert, TipSource};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 
@@ -706,6 +706,40 @@ struct PreparedWetMicrobatch {
     tile_size: u32,
     accum_flags: u32,
     deposit_dabs: WetDepositDabs,
+}
+
+type DecodeStamp = Box<dyn FnOnce(&[u8]) -> Result<ReadbackImage, GpuRasterError> + Send>;
+
+pub(crate) enum StampPreview {
+    Stepping(Box<WetStampPreview>),
+    Reading(crate::frame_demand::Delivery<ReadbackImage>),
+}
+
+impl StampPreview {
+    pub(crate) fn ready(&self) -> bool {
+        match self {
+            Self::Stepping(wet) => wet.step_done(),
+            Self::Reading(delivery) => delivery.arrived(),
+        }
+    }
+}
+
+pub(crate) struct WetStampPreview {
+    style: DabStyle,
+    extent: [u32; 2],
+    grain: (wgpu::TextureView, [f32; 4], [f32; 4], f32, f32),
+    tip: wgpu::TextureView,
+    second: Option<(wgpu::TextureView, f32)>,
+    buffers: [wgpu::Buffer; 3],
+    chunks: VecDeque<PreparedWetMicrobatch>,
+    step: Option<submission::Submission>,
+    decode: DecodeStamp,
+}
+
+impl WetStampPreview {
+    fn step_done(&self) -> bool {
+        self.step.as_ref().is_none_or(submission::Submission::complete)
+    }
 }
 
 struct StampWetMixState {
@@ -4492,6 +4526,7 @@ impl WgpuRasterizer {
         if chunks.is_empty() {
             return;
         }
+        #[cfg(test)] crate::test_support::record_wet_microbatches(encoder.submission(), chunks.len());
         let wet_idx = wet_variant(is_f32, style);
         let (second_view, second_lod) = second.map_or((tip_view, 0.0), |(view, lod)| (view, *lod));
         let blur = style.wet_mix.blur.clamp(0.0, 1.0);
@@ -5741,7 +5776,7 @@ impl WgpuRasterizer {
         &mut self,
         id: u64,
         request: &BrushStampRequest,
-    ) -> Result<Option<(wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>)>, GpuRasterError> {
+    ) -> Result<Option<StampPreview>, GpuRasterError> {
         let needs_blur = request.style.wet_mix.blur > 0.0;
         let ready = self
             .pipelines
@@ -5837,7 +5872,6 @@ impl WgpuRasterizer {
             .collect();
         let space = self.device.working_space();
         let microbatch_k = request.style.wet_microbatch_k();
-        let mut encoder = submission::CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("stamp wet preview") });
         let mut initialized = false;
         let mut cursor = WetCursor::default();
         let mut prepared_chunks = Vec::new();
@@ -5860,26 +5894,17 @@ impl WgpuRasterizer {
             });
             initialized = true;
         }
-        self.dispatch_wet_microbatches(
-            &mut encoder, &request.style, [width, height], false, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, &tip.view,
-            second_view.as_ref(), &self.target_bind_group, &work_buf, &amount_buf, &reservoir_buf, &prepared_chunks,
-        );
-        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stamp wet preview readback"),
-            size: work_bytes,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        encoder.copy_buffer_to_buffer(&work_buf, 0, &readback, 0, work_bytes);
-        self.last_submission = encoder.submit(&self.queue);
         let opacity = request.style.opacity.clamp(0.0, 1.0);
-        let (tx, delivery) = crate::frame_demand::Delivery::channel(self.device.loss());
-        crate::raster::map_then(
-            &self.device,
-            None,
-            &readback,
-            work_bytes,
-            move |data| {
+        let preview = WetStampPreview {
+            style: request.style.clone(),
+            extent: [width, height],
+            grain: (grain_view, grain_tile, grain_axes, grain_depth, grain_lod),
+            tip: tip.view,
+            second: second_view,
+            buffers: [work_buf, amount_buf, reservoir_buf],
+            chunks: prepared_chunks.into(),
+            step: None,
+            decode: Box::new(move |data: &[u8]| {
                 if colored_ground {
                     let mut bytes = vec![0u8; (width * height * 4) as usize];
                     for y in 0..height {
@@ -5929,17 +5954,48 @@ impl WgpuRasterizer {
                     }
                     Ok(ReadbackImage { request_id: id, width, height, stride: width, bytes })
                 }
-            },
-            move |result| { let _ = tx.send(result); },
+            }),
+        };
+        Ok(Some(self.step_stamp_preview(StampPreview::Stepping(Box::new(preview)))))
+    }
+
+    pub(crate) fn step_stamp_preview(&mut self, preview: StampPreview) -> StampPreview {
+        let StampPreview::Stepping(mut wet) = preview else { return preview };
+        if !wet.step_done() {
+            return StampPreview::Stepping(wet);
+        }
+        let mut encoder = submission::CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("stamp wet preview") });
+        wet.step = Some(encoder.submission());
+        let group: Vec<_> = wet.chunks.drain(..wet.chunks.len().min(MAX_WET_MICROBATCHES_PER_FRAME)).collect();
+        let (grain_view, grain_tile, grain_axes, grain_depth, grain_lod) = &wet.grain;
+        let [work, amount, reservoir] = &wet.buffers;
+        self.dispatch_wet_microbatches(
+            &mut encoder, &wet.style, wet.extent, false, *grain_tile, *grain_axes, *grain_depth, *grain_lod, grain_view, &wet.tip,
+            wet.second.as_ref(), &self.target_bind_group, work, amount, reservoir, &group,
         );
-        Ok(Some((readback, delivery)))
+        if !wet.chunks.is_empty() {
+            self.last_submission = encoder.submit(&self.queue);
+            return StampPreview::Stepping(wet);
+        }
+        let size = work.size();
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("stamp wet preview readback"),
+            size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_buffer_to_buffer(work, 0, &readback, 0, size);
+        self.last_submission = encoder.submit(&self.queue);
+        let (tx, delivery) = crate::frame_demand::Delivery::channel(self.device.loss());
+        crate::raster::map_then(&self.device, None, &readback, size, wet.decode, move |result| { let _ = tx.send(result); });
+        StampPreview::Reading(delivery)
     }
 
     pub(crate) fn request_stamp_preview(
         &mut self,
         id: u64,
         request: &BrushStampRequest,
-    ) -> Result<Option<(wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>)>, GpuRasterError> {
+    ) -> Result<Option<StampPreview>, GpuRasterError> {
         if request.style.stamp_wet_mix() && request.shape_strength.is_none() {
             return self.request_wet_stamp_preview(id, request);
         }
@@ -6139,7 +6195,7 @@ impl WgpuRasterizer {
             (None, None) => vec![(&*pipeline, &data_group, &tex_group)],
         };
         let (target, channels) = lit_pass.as_ref().map_or((&output, 1), |pass| (&pass.3, 4));
-        Ok(Some(self.dispatch_stamp_readback(id, [width, height, channels], "stamp preview", &passes, target)))
+        Ok(Some(StampPreview::Reading(self.dispatch_stamp_readback(id, [width, height, channels], "stamp preview", &passes, target))))
     }
 
     fn stamp_preview_data(

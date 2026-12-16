@@ -12611,7 +12611,7 @@ fn ordinary_predicted_flow_stamp_on_layer_mask_matches_settled_display() {
 }
 
 #[test]
-fn wet_stamp_tight_spacing_and_oversized_batch_bound_passes_and_match_split() {
+fn wet_stamp_tight_spacing_bounds_wet_work_per_submission_in_strokes_previews_and_undo() {
     use crate::test_support::PassCounts;
     use layer_core::{BrushSnapshot, BrushWetMix, ColorMixSpace};
     use layer_engine::{CanvasEngine, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
@@ -12696,6 +12696,33 @@ fn wet_stamp_tight_spacing_and_oversized_batch_bound_passes_and_match_split() {
     assert!(max_passes <= 16, "per-turn pass count exceeded bound: {max_passes}");
     assert!(max_encoders_per_submit <= 1, "submission rotated command encoders: {max_encoders_per_submit}");
     let big_pixels = canonical_pixels(&mut r_big);
+    let before_preview = crate::test_support::wet_microbatches_per_submission().len();
+    let preview = BrushStampRequest {
+        style: style.clone(),
+        dabs: dabs.clone(),
+        bounds: layer_core::Rect::around([Point { x: 0.0, y: 0.0 }, Point { x: extent[0] as f32, y: extent[1] as f32 }]),
+        shape_strength: None,
+        size: extent,
+        colored_ground: false,
+    };
+    while !r_big.request_brush_stamp(1, &preview).unwrap() {
+        assert!(Instant::now() < deadline, "dense wet preview was not accepted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let preview_image = loop {
+        if let Some(image) = r_big.take_brush_stamp() {
+            break image.unwrap();
+        }
+        assert!(Instant::now() < deadline, "dense wet preview timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert!(preview_image.bytes.iter().any(|&alpha| alpha > 50), "the dense wet preview must draw ink");
+    let preview_work = crate::test_support::wet_microbatches_per_submission().split_off(before_preview);
+    assert!(preview_work.iter().sum::<usize>() > MAX_WET_MICROBATCHES_PER_FRAME, "the preview must need several submissions: {preview_work:?}");
+    assert!(
+        preview_work.iter().all(|&count| count <= MAX_WET_MICROBATCHES_PER_FRAME),
+        "the dense wet preview encoded {preview_work:?} wet microbatches per submission"
+    );
 
     let mut r_split = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let chunk_size = 15usize;
@@ -12825,6 +12852,8 @@ fn wet_stamp_tight_spacing_and_oversized_batch_bound_passes_and_match_split() {
     let undone = canonical_pixels(engine.backend_mut());
     let max_alpha = undone.iter().map(|p| p[3]).fold(0.0f32, f32::max);
     assert!(max_alpha <= 1e-4, "undo must clear the wet stroke, max_alpha={max_alpha}");
+    let most = crate::test_support::wet_microbatches_per_submission().into_iter().max().unwrap_or(0);
+    assert!(most <= MAX_WET_MICROBATCHES_PER_FRAME, "one submission encoded {most} wet microbatches");
 }
 
 #[test]
