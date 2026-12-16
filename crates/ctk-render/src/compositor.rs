@@ -18,17 +18,14 @@ use crate::icons::{IconAtlas, IconSet};
 use crate::layer_cache::{LayerCache, LayerHandle, bucket_size};
 use crate::pipeline_host::PipelineHost;
 use crate::shaders::{
-    CapsuleInstance, ConcaveInstance, FillInstance, GlassInstance, GlobalsUniform, GlyphInstance,
+    CapsuleInstance, ConcaveInstance, FillInstance, GlobalsUniform, GlyphInstance,
     ImageInstance, LazyKind, PipelineKind, QuadInstance, ShadowInstance, StrokeInstance,
     SurfaceColorSpace, UiPipelines, slice_as_bytes,
 };
 use crate::text::GlyphAtlas;
 
 mod retained_layers;
-mod ui_backdrop;
 use retained_layers::{LayerBlit, RetainedLayerState, blit_covers};
-pub(crate) use ui_backdrop::{blur_owners, collect_elevated_ui_beneath};
-use ui_backdrop::{UiBackdropCache, plane_id_in};
 
 const INITIAL_INSTANCE_BYTES: u64 = 16 * 1024;
 const SHADOW_ATLAS_SIZE: u32 = 512;
@@ -82,89 +79,8 @@ pub struct PassTarget<'a> {
     pub is_full: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum BackdropSampleSpace {
-    Srgb = 0,
-    LinearSrgb = 1,
-    DisplayP3 = 2,
-    LinearDisplayP3 = 3,
-    WindowsScrgb = 4,
-    Bt2100Pq = 5,
-    ExtendedSrgb = 6,
-}
-
-impl BackdropSampleSpace {
-    pub fn for_view(color: SurfaceColorSpace, format: wgpu::TextureFormat) -> Self {
-        match color {
-            SurfaceColorSpace::Srgb if format.is_srgb() => Self::LinearSrgb,
-            SurfaceColorSpace::Srgb => Self::Srgb,
-            SurfaceColorSpace::DisplayP3 if format.is_srgb() => Self::LinearDisplayP3,
-            SurfaceColorSpace::DisplayP3 => Self::DisplayP3,
-            SurfaceColorSpace::ExtendedLinearSrgb => Self::LinearSrgb,
-            SurfaceColorSpace::WindowsScrgb => Self::WindowsScrgb,
-            SurfaceColorSpace::Bt2100Pq => Self::Bt2100Pq,
-            SurfaceColorSpace::ExtendedSrgb => Self::ExtendedSrgb,
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum EmitPass { Main, Retained, UiBackdropBase }
-
-#[derive(Clone, Copy)]
-pub struct BackdropBinding<'a> {
-    view: &'a wgpu::TextureView,
-    pub color_space: BackdropSampleSpace,
-    blur_size: [u32; 2],
-    reprojection: [f32; 6],
-    pub(crate) revision: u64,
-    valid: Option<(&'a [PixelRect], [u32; 2])>,
-}
-
-impl<'a> BackdropBinding<'a> {
-    pub const IDENTITY_REPROJECTION: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-
-    pub fn new(view: &'a wgpu::TextureView, blur_size: [u32; 2], reprojection: [f32; 6], color_space: BackdropSampleSpace) -> Self {
-        Self { view, blur_size, reprojection, color_space, revision: 0, valid: None }
-    }
-
-    pub fn with_revision(mut self, revision: u64) -> Self {
-        self.revision = revision;
-        self
-    }
-
-    pub fn with_valid(mut self, valid: &'a [PixelRect], cache_extent: [u32; 2]) -> Self { self.valid = Some((valid, cache_extent)); self }
-
-    pub fn covers(&self, rect: PixelRect) -> bool {
-        self.valid.is_none_or(|(valid, ext)| backdrop_covers(self.reprojection, valid, ext, rect))
-    }
-}
-
-pub fn backdrop_covers([a, b, c, d, tx, ty]: [f32; 6], valid: &[PixelRect], [w, h]: [u32; 2], rect: PixelRect) -> bool {
-    if rect.is_empty() { return true; }
-    let corners = [(rect.x, rect.y), (rect.max_x(), rect.y), (rect.x, rect.max_y()), (rect.max_x(), rect.max_y())]
-        .map(|(x, y)| (a * x as f32 + c * y as f32 + tx, b * x as f32 + d * y as f32 + ty));
-    let (x0, x1) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &(x, _)| (lo.min(x), hi.max(x)));
-    let (y0, y1) = corners.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &(_, y)| (lo.min(y), hi.max(y)));
-    let (low, high) = (|e: u32| if e == 0 { -48.0 } else { e as f32 }, |e: u32, end: u32| if e == end { end as f32 + 48.0 } else { e as f32 });
-    let mut rem = vec![[x0, y0, x1, y1]];
-    for v in valid {
-        let [vx0, vy0, vx1, vy1] = [low(v.x), low(v.y), high(v.max_x(), w), high(v.max_y(), h)];
-        let mut next = Vec::with_capacity(rem.len());
-        for [rx0, ry0, rx1, ry1] in rem {
-            if vx1 <= rx0 || vx0 >= rx1 || vy1 <= ry0 || vy0 >= ry1 { next.push([rx0, ry0, rx1, ry1]); continue; }
-            if ry0 < vy0 { next.push([rx0, ry0, rx1, vy0]); }
-            if vy1 < ry1 { next.push([rx0, vy1, rx1, ry1]); }
-            let (my0, my1) = (ry0.max(vy0), ry1.min(vy1));
-            if rx0 < vx0 { next.push([rx0, my0, vx0, my1]); }
-            if vx1 < rx1 { next.push([vx1, my0, rx1, my1]); }
-        }
-        rem = next;
-        if rem.is_empty() { return true; }
-    }
-    false
-}
+pub(super) enum EmitPass { Main, Retained }
 
 #[derive(Clone, Debug, Default)]
 pub struct FrameProfile {
@@ -609,7 +525,6 @@ pub struct UiRenderer {
     bake_globals_buffer: wgpu::Buffer,
     bake_globals_bind_group: wgpu::BindGroup,
     linear_sampler: wgpu::Sampler,
-    fallback_backdrop_bind_group: wgpu::BindGroup,
     icon_bind_group: wgpu::BindGroup,
     glyph_bind_group: wgpu::BindGroup,
     shadow_atlas_handle: LayerHandle,
@@ -630,7 +545,6 @@ pub struct UiRenderer {
     external_textures: HashMap<u64, wgpu::BindGroup>,
     quads: InstanceBatch<QuadInstance>,
     shadows: InstanceBatch<ShadowInstance>,
-    glasses: InstanceBatch<GlassInstance>,
     path_masks: crate::path_mask::PathMasks,
     glass_classification: crate::GlassClassification,
     fills: InstanceBatch<FillInstance>,
@@ -649,9 +563,7 @@ pub struct UiRenderer {
     pub(crate) layer_cache: LayerCache,
     retained_layers: HashMap<u64, RetainedLayerState>,
     layer_blits: Vec<LayerBlit>,
-    ui_backdrops: UiBackdropCache,
     frame_begun: bool,
-    ui_backdrops_prepared: bool,
     glass_classified: bool,
     texture_generation: u64,
     window_clip_px: [f32; 3],
@@ -729,7 +641,6 @@ impl UiRenderer {
             );
             texture.create_view(&wgpu::TextureViewDescriptor::default())
         };
-        let fallback_view = one_texel("ui fallback backdrop", [32, 32, 36, 255]);
         let make_tex_bg = |label: &str, view: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
@@ -757,7 +668,6 @@ impl UiRenderer {
         let mut layer_cache = LayerCache::default();
         let shadow_atlas_handle = layer_cache.acquire(device, SHADOW_ATLAS_SIZE, SHADOW_ATLAS_SIZE, wgpu::TextureFormat::R8Unorm);
 
-        let fallback_backdrop_bind_group = make_tex_bg("ui fallback backdrop group", &fallback_view);
         let icon_bind_group = make_tex_bg("ui icon atlas group", icon_atlas.view());
         let white_bind_group = make_tex_bg("ui white texture group", &one_texel("ui white texture", [255; 4]));
         let glyph_bind_group = make_atlas_bg("ui glyph atlas group", glyph_atlas.alpha_view(), glyph_atlas.color_view());
@@ -770,7 +680,6 @@ impl UiRenderer {
         let sl = &pipelines.storage_layout;
         let quads = InstanceBatch::new(device, sl, "ui quad instances", INITIAL_INSTANCE_BYTES * 2, 512);
         let shadows = InstanceBatch::new(device, sl, "ui shadow instances", INITIAL_INSTANCE_BYTES, 64);
-        let glasses = InstanceBatch::new(device, sl, "ui glass instances", INITIAL_INSTANCE_BYTES, 64);
         let fills = InstanceBatch::new(device, &pipelines.vertex_frag_storage_layout, "ui fill instances", 256, 32);
         let strokes = InstanceBatch::new(device, sl, "ui stroke instances", 256, 64);
         let concaves = InstanceBatch::new(device, sl, "ui concave instances", 256, 32);
@@ -789,7 +698,6 @@ impl UiRenderer {
             bake_globals_buffer,
             bake_globals_bind_group,
             linear_sampler,
-            fallback_backdrop_bind_group,
             icon_bind_group,
             glyph_bind_group,
             shadow_atlas_handle,
@@ -810,7 +718,6 @@ impl UiRenderer {
             external_textures: HashMap::from([(ctk_scene::WHITE_TEXTURE, white_bind_group)]),
             quads,
             shadows,
-            glasses,
             path_masks: Default::default(),
             glass_classification: crate::GlassClassification::default(),
             fills,
@@ -829,9 +736,7 @@ impl UiRenderer {
             layer_cache,
             retained_layers: HashMap::new(),
             layer_blits: Vec::new(),
-            ui_backdrops: UiBackdropCache::default(),
             frame_begun: false,
-            ui_backdrops_prepared: false,
             glass_classified: false,
             texture_generation: 0,
             window_clip_px: [0.0; 3],
@@ -862,10 +767,8 @@ impl UiRenderer {
         self.glyph_atlas.estimated_bytes()
             + self.icon_atlas.estimated_bytes()
             + self.layer_cache.total_bytes()
-            + self.ui_backdrops.estimated_bytes()
             + self.quads.capacity()
             + self.shadows.capacity()
-            + self.glasses.capacity()
             + self.fills.capacity()
             + self.strokes.capacity()
             + self.concaves.capacity()
@@ -946,11 +849,6 @@ impl UiRenderer {
     }
 
     #[cfg(test)]
-    pub(crate) fn prepared_glasses(&self) -> &[GlassInstance] {
-        &self.glasses.raw
-    }
-
-    #[cfg(test)]
     pub(crate) fn prepared_glyphs(&self) -> &[GlyphInstance] {
         &self.glyphs.raw
     }
@@ -963,16 +861,6 @@ impl UiRenderer {
     #[cfg(test)]
     pub(crate) fn icon_raster_count(&self) -> u64 {
         self.icon_atlas.raster_count()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ui_backdrop_rebuild_count(&self) -> u64 {
-        self.ui_backdrops.rebuild_count
-    }
-
-    #[cfg(test)]
-    pub(crate) fn ui_backdrop_combine_count(&self) -> u64 {
-        self.ui_backdrops.combine_count
     }
 
     pub fn register_texture(&mut self, device: &wgpu::Device, id: u64, view: &wgpu::TextureView) {
@@ -1961,8 +1849,57 @@ impl UiRenderer {
 
     fn finish_skipped_frame(&mut self) {
         self.frame_begun = false;
-        self.ui_backdrops_prepared = false;
         self.glass_classified = false;
+    }
+
+    fn begin_layered_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tx: &SceneTransaction,
+        target_extent: [u32; 2],
+        frame_allocs: &mut u64,
+    ) {
+        self.ensure_frame_begun();
+        if !self.glass_classified {
+            self.classify_frame_glass(tx, target_extent);
+        }
+        self.plan_retained_layers(device, queue, tx, frame_allocs);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_range(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tx: &SceneTransaction,
+        target_extent: [u32; 2],
+        cmd_range: std::ops::Range<usize>,
+        damage_cull: Option<PixelRect>,
+        frame_allocs: &mut u64,
+    ) {
+        let blits = std::mem::take(&mut self.layer_blits);
+        self.emit_scene_range(
+            device,
+            queue,
+            tx,
+            target_extent,
+            target_extent,
+            cmd_range,
+            damage_cull,
+            &blits,
+            EmitPass::Main,
+            frame_allocs,
+        );
+        self.layer_blits = blits;
+        self.upload_scene(device, queue, frame_allocs);
+    }
+
+    fn finish_layered_frame(&mut self, frame_allocs: u64) {
+        self.glass_classified = false;
+        self.frame_begun = false;
+        self.release_stale_custom_cache();
+        self.total_allocs = self.total_allocs.saturating_add(frame_allocs);
     }
 
     pub fn prepare_scene(
@@ -1971,47 +1908,20 @@ impl UiRenderer {
         queue: &wgpu::Queue,
         tx: &SceneTransaction,
         target_extent: [u32; 2],
-        backdrop: Option<BackdropBinding<'_>>,
         damage_cull: Option<PixelRect>,
     ) -> u64 {
         let mut frame_allocs = 0u64;
-        self.ensure_frame_begun();
-        if !self.ui_backdrops_prepared {
-            let mut unused_damage = Vec::new();
-            self.prepare_ui_backdrops(
-                device,
-                queue,
-                tx,
-                target_extent,
-                backdrop,
-                &mut unused_damage,
-                &mut frame_allocs,
-            );
-        }
-        if !self.glass_classified {
-            self.classify_frame_glass(tx, target_extent);
-        }
-        self.ui_backdrops_prepared = false;
-        self.glass_classified = false;
-        self.frame_begun = false;
-        self.plan_retained_layers(device, queue, tx, &mut frame_allocs);
-        let blits = std::mem::take(&mut self.layer_blits);
-        self.emit_scene_range(
+        self.begin_layered_frame(device, queue, tx, target_extent, &mut frame_allocs);
+        self.prepare_range(
             device,
             queue,
             tx,
             target_extent,
-            target_extent,
             0..tx.display_list.commands.len(),
-            (backdrop, damage_cull),
-            &blits,
-            EmitPass::Main,
+            damage_cull,
             &mut frame_allocs,
         );
-        self.layer_blits = blits;
-        self.release_stale_custom_cache();
-        self.upload_scene(device, queue, &mut frame_allocs);
-        self.total_allocs = self.total_allocs.saturating_add(frame_allocs);
+        self.finish_layered_frame(frame_allocs);
         frame_allocs
     }
 
@@ -2022,7 +1932,7 @@ impl UiRenderer {
         queue: &wgpu::Queue,
         tx: &SceneTransaction,
         target_extent: [u32; 2],
-        (backdrop, damage_cull): (Option<BackdropBinding<'_>>, Option<PixelRect>),
+        damage_cull: Option<PixelRect>,
         blits: &[LayerBlit],
         frame_allocs: &mut u64,
     ) {
@@ -2033,7 +1943,7 @@ impl UiRenderer {
             target_extent,
             target_extent,
             0..tx.display_list.commands.len(),
-            (backdrop, damage_cull),
+            damage_cull,
             blits,
             EmitPass::Retained,
             frame_allocs,
@@ -2049,15 +1959,14 @@ impl UiRenderer {
         target_extent: [u32; 2],
         coord_extent: [u32; 2],
         cmd_range: std::ops::Range<usize>,
-        (backdrop, damage_cull): (Option<BackdropBinding<'_>>, Option<PixelRect>),
+        damage_cull: Option<PixelRect>,
         blits: &[LayerBlit],
         pass: EmitPass,
         frame_allocs: &mut u64,
     ) {
-        let allow_ui_backdrops = pass == EmitPass::Main;
+        let main_pass = pass == EmitPass::Main;
         self.quads.clear();
         self.shadows.clear();
-        self.glasses.clear();
         self.fills.clear();
         self.strokes.clear();
         self.concaves.clear();
@@ -2077,35 +1986,21 @@ impl UiRenderer {
 
         let scale = tx.display_list.scale.max(0.1);
         resolve_scene_clips(tx, scale, &mut self.resolved_clips);
-        let (blur_uv_scale, reproj_linear, reproj_offset) = match backdrop {
-            Some(b) => {
-                let [a, b_c, c, d, tx_x, ty_y] = b.reprojection;
-                (
-                    [
-                        0.25 / b.blur_size[0].max(1) as f32,
-                        0.25 / b.blur_size[1].max(1) as f32,
-                    ],
-                    [a, b_c, c, d],
-                    [tx_x, ty_y, 1.0, b.color_space as u8 as f32],
-                )
-            }
-            None => ([0.0, 0.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]),
-        };
 
         let win_w = tx.display_list.viewport.width * scale;
         let win_h = tx.display_list.viewport.height * scale;
-        let win_r = if allow_ui_backdrops && self.clips_window { tx.display_list.corner_radius.max(0.0) * scale } else { 0.0 };
+        let win_r = if main_pass && self.clips_window { tx.display_list.corner_radius.max(0.0) * scale } else { 0.0 };
         self.window_clip_px = [win_w, win_h, win_r];
 
         let globals = GlobalsUniform {
             viewport_and_blur: [
                 1.0 / coord_extent[0].max(1) as f32,
                 1.0 / coord_extent[1].max(1) as f32,
-                blur_uv_scale[0],
-                blur_uv_scale[1],
+                0.0,
+                0.0,
             ],
-            reproj_linear,
-            reproj_offset,
+            reproj_linear: [1.0, 0.0, 0.0, 1.0],
+            reproj_offset: [0.0; 4],
             window_clip: [win_w, win_h, win_r, 0.0],
         };
         queue.write_buffer(&self.globals_buffer, 0, slice_as_bytes(&[globals]));
@@ -2159,8 +2054,7 @@ impl UiRenderer {
 
         let cutoff = shadow_cutoff(self.pipelines.format);
 
-        let mut pending_blits = blits.iter().peekable();
-        let cmd_planes = if allow_ui_backdrops { std::mem::take(&mut self.ui_backdrops.cmd_planes) } else { Vec::new() };
+        let mut pending_blits = blits.iter().filter(|b| b.start >= slice_start && b.end <= slice_end).peekable();
         for (offset_idx, cmd) in tx.display_list.commands[slice_start..slice_end].iter().enumerate() {
             let cmd_idx = slice_start + offset_idx;
             while let Some(blit) = pending_blits.next_if(|blit| blit.end <= cmd_idx) {
@@ -2169,8 +2063,6 @@ impl UiRenderer {
             if blit_covers(blits, cmd_idx) {
                 continue;
             }
-            let ui_plane_id = if allow_ui_backdrops { plane_id_in(&cmd_planes, cmd_idx) } else { 0 };
-            let sample_glass_backdrop = ui_plane_id != 0;
             match cmd {
                 DrawCmd::QuadSdf {
                     rect,
@@ -2409,14 +2301,14 @@ impl UiRenderer {
 
                 DrawCmd::GlassPath { rect, origin, path, tint, contrast, transform, clip, effect, .. } => {
                     let opacity = tx.effects.effective_opacity(*effect);
-                    let delegated = contrast.is_some() && !sample_glass_backdrop;
+                    let delegated = contrast.is_some();
                     let weight = tx.display_list.glass_fallback_weight;
                     let replace = delegated && weight > 0.0 && weight < 1.0 && tint[3] >= 0.999;
-                    let punch_overlap = (allow_ui_backdrops && !sample_glass_backdrop && !replace && (!delegated || weight < 1.0))
+                    let punch_overlap = (main_pass && !replace && (!delegated || weight < 1.0))
                         .then(|| self.punch_overlap(cmd_idx)).flatten();
                     let punch_strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
                     let tint = if replace { *tint } else if delegated { scale_alpha(*tint, weight) } else { *tint };
-                    if opacity <= 0.0 || (!sample_glass_backdrop && tint[3] <= 0.0 && (punch_overlap.is_none() || punch_strength <= 0.0)) { continue; }
+                    if opacity <= 0.0 || (tint[3] <= 0.0 && (punch_overlap.is_none() || punch_strength <= 0.0)) { continue; }
                     let world = device_rect(&tx.transforms, *transform, *rect, scale).scale(scale);
                     let Some((clip_rect, clip_radii, visible)) = self.prepare_item_clip(
                         cmd_idx, *clip, world, world.expand(1.), target_extent, damage_cull) else { continue };
@@ -2427,21 +2319,8 @@ impl UiRenderer {
                         self.emit_path_quad_spans(device, path, punch_vis, [origin.x, origin.y], factors, [0.0; 3], punch_strength, clip_rect, clip_radii, QuadBlend::Punch);
                         if tint[3] <= 0.0 { continue; }
                     }
-                    if !sample_glass_backdrop {
-                        let (alpha, blend) = if replace { (opacity, QuadBlend::Dissolve) } else { (tint[3] * opacity, QuadBlend::Normal) };
-                        self.emit_path_quad_spans(device, path, visible, [origin.x, origin.y], factors, [tint[0], tint[1], tint[2]], alpha, clip_rect, clip_radii, blend);
-                        continue;
-                    }
-                    let crop = Rect::new(visible.x as f32, visible.y as f32, visible.width as f32, visible.height as f32);
-                    let spans = self.path_masks.spans(path, crop, [origin.x, origin.y], factors);
-                    let start = self.glasses.len() as u32;
-                    for &(bounds, coverage) in spans.iter() {
-                        self.glasses.push(GlassInstance {
-                            bounds: bounds.translate(crop.x, crop.y).to_array(), radii: [0.; 4], tint,
-                            border_color: [0.; 4], clip_rect, clip_radii, params: [0., 1.0, opacity * coverage, 0.],
-                        });
-                    }
-                    if !spans.is_empty() { self.push_batch(PipelineKind::Glass, ui_plane_id, start, spans.len() as u32, visible); }
+                    let (alpha, blend) = if replace { (opacity, QuadBlend::Dissolve) } else { (tint[3] * opacity, QuadBlend::Normal) };
+                    self.emit_path_quad_spans(device, path, visible, [origin.x, origin.y], factors, [tint[0], tint[1], tint[2]], alpha, clip_rect, clip_radii, blend);
                 }
                 DrawCmd::GlassPanel { rect, radii, shape, tint, border_color, border_width, contrast, transform, clip, effect, .. } => {
                     let opacity = tx.effects.effective_opacity(*effect);
@@ -2453,12 +2332,10 @@ impl UiRenderer {
                     let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
                     let is_circle = *shape == ShapeKind::Circle;
                     let has_neg = radii.has_negative();
-                    let sample_backdrop = sample_glass_backdrop;
-                    let blur_mode = f32::from(sample_backdrop);
-                    let delegated = contrast.is_some() && !sample_backdrop;
+                    let delegated = contrast.is_some();
                     let weight = tx.display_list.glass_fallback_weight;
                     let replace = delegated && weight > 0.0 && weight < 1.0 && tint[3] >= 0.999 && (bw_px <= 0.0 || border_color[3] <= 0.0);
-                    let punch_overlap = (allow_ui_backdrops && !sample_backdrop && !replace && (!delegated || weight < 1.0))
+                    let punch_overlap = (main_pass && !replace && (!delegated || weight < 1.0))
                         .then(|| self.punch_overlap(cmd_idx)).flatten();
                     let punch_strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
                     if let Some(overlap) = punch_overlap.filter(|_| punch_strength > 0.0 && !px_bounds.is_empty()) {
@@ -2479,53 +2356,17 @@ impl UiRenderer {
                     let border_rgba = scale_alpha(*border_color, opacity);
                     let has_fill = fill_rgba[3] > 0.0;
                     let has_border = bw_px > 0.0 && border_rgba[3] > 0.0;
-                    if !sample_backdrop {
-                        if !replace && !has_fill && !has_border { continue; }
-                        if opacity >= 0.999 || !has_fill || !has_border {
-                            let blend = if replace { QuadBlend::Dissolve } else { QuadBlend::Normal };
-                            if has_neg {
-                                if !px_bounds.is_empty() {
-                                    self.emit_signed_concave(device, cmd_idx, *clip, px_bounds, px_bounds.expand(1.5),
-                                        r_px, bw_px.max(0.0), is_circle, fill_rgba, border_rgba, target_extent, damage_cull, blend);
-                                }
-                            } else {
-                                if replace { let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace); }
-                                self.emit_quad_cmd(cmd_idx, px_bounds, r_px, bw_px, *shape, fill_rgba, border_rgba,
-                                    resolved_clip, target_extent, damage_cull, blend, None);
-                            }
-                            continue;
-                        }
-                    }
-                    let px_rect = px_bounds.expand(1.5).to_pixel_rect(1.0, target_extent);
-                    if px_rect.is_empty() || damage_cull.is_some_and(|cull| px_rect.intersect(cull).is_empty()) { continue; }
-                    let Some((mut clip_rect, mut clip_radii)) = resolved_clip.to_shader_clip() else { continue };
-                    let hollow = (!has_neg && clip_rect[2] < 0.0)
-                        .then(|| hollow_interior_rect(px_bounds, r_px, bw_px, is_circle, 12.0, 512.0))
-                        .flatten();
-                    if let Some(inner) = hollow {
-                        clip_rect = [0.0, 0.0, -2.0, -2.0];
-                        clip_radii = inner;
-                    }
-                    let params = [bw_px, blur_mode, opacity, f32::from(is_circle)];
-                    let start = self.glasses.push_one(GlassInstance {
-                        bounds: px_bounds.to_array(), radii: r_px, tint: *tint, border_color: *border_color, clip_rect, clip_radii, params,
-                    });
-                    if let Some(inner) = hollow {
-                        self.push_batch(PipelineKind::GlassHollow, ui_plane_id, start, 1, px_rect);
-                        let (pieces, count) = subtract_occluders(inner, cmd_idx, &self.occluders);
-                        for piece in pieces.iter().take(count) {
-                            let inner_px = Rect::new(piece[0], piece[1], piece[2] - piece[0], piece[3] - piece[1]).to_pixel_rect(1.0, target_extent);
-                            if inner_px.is_empty() || damage_cull.is_some_and(|cull| inner_px.intersect(cull).is_empty()) { continue; }
-                            let piece_start = if *piece == inner { start } else {
-                                self.glasses.push_one(GlassInstance {
-                                    bounds: px_bounds.to_array(), radii: r_px, tint: *tint, border_color: *border_color,
-                                    clip_rect: [0.0, 0.0, -2.0, -2.0], clip_radii: *piece, params,
-                                })
-                            };
-                            self.push_batch(PipelineKind::GlassInterior, ui_plane_id, piece_start, 1, inner_px);
+                    if !replace && !has_fill && !has_border { continue; }
+                    let blend = if replace { QuadBlend::Dissolve } else { QuadBlend::Normal };
+                    if has_neg {
+                        if !px_bounds.is_empty() {
+                            self.emit_signed_concave(device, cmd_idx, *clip, px_bounds, px_bounds.expand(1.5),
+                                r_px, bw_px.max(0.0), is_circle, fill_rgba, border_rgba, target_extent, damage_cull, blend);
                         }
                     } else {
-                        self.push_batch(PipelineKind::Glass, ui_plane_id, start, 1, px_rect);
+                        if replace { let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace); }
+                        self.emit_quad_cmd(cmd_idx, px_bounds, r_px, bw_px, *shape, fill_rgba, border_rgba,
+                            resolved_clip, target_extent, damage_cull, blend, None);
                     }
                 }
 
@@ -2636,17 +2477,12 @@ impl UiRenderer {
                     ..
                 } => {
                     let is_glass_arc = matches!(cmd, DrawCmd::GlassArc { .. });
-                    let sample_backdrop = sample_glass_backdrop;
                     let opacity = tx.effects.effective_opacity(*effect);
-                    let punch_overlap = (allow_ui_backdrops && is_glass_arc && !sample_backdrop)
+                    let punch_overlap = (main_pass && is_glass_arc)
                         .then(|| self.punch_overlap(cmd_idx)).flatten();
-                    let color_rgba = if sample_backdrop {
-                        *color
-                    } else {
-                        scale_alpha(*color, opacity)
-                    };
+                    let color_rgba = scale_alpha(*color, opacity);
                     if opacity <= 0.0
-                        || (!sample_backdrop && color[3] * opacity <= 0.0 && punch_overlap.is_none())
+                        || (color_rgba[3] <= 0.0 && punch_overlap.is_none())
                         || *thickness <= 0.0
                         || sweep_angle.abs() <= 1e-6
                     {
@@ -2700,21 +2536,16 @@ impl UiRenderer {
                         self.push_batch(PipelineKind::StrokeReplace, QuadBlend::Punch.texture_id(), start, 1, px_rect);
                         if color_rgba[3] <= 0.0 { continue; }
                     }
-                    let (lazy_kind, pipe_kind, param_z) = if sample_backdrop {
-                        (LazyKind::GlassArc, PipelineKind::GlassArc, opacity)
-                    } else {
-                        (LazyKind::Stroke, PipelineKind::Stroke, 0.0)
-                    };
-                    let _ = self.pipelines.ensure_lazy(device, lazy_kind);
+                    let _ = self.pipelines.ensure_lazy(device, LazyKind::Stroke);
                     let start = self.strokes.push_one(StrokeInstance {
                         bounds: arc_bounds,
                         radii: arc_radii,
                         color: color_rgba,
                         clip_rect,
                         clip_radii,
-                        params: [full_circle, f32::from(*round_caps), param_z, 1.0],
+                        params: [full_circle, f32::from(*round_caps), 0.0, 1.0],
                     });
-                    self.push_batch(pipe_kind, ui_plane_id, start, 1, px_rect);
+                    self.push_batch(PipelineKind::Stroke, 0, start, 1, px_rect);
                 }
 
                 DrawCmd::ConcaveFillet { rect, radii, shape, fill, border_color, border_width, transform, clip, effect } => {
@@ -3132,9 +2963,6 @@ impl UiRenderer {
         for blit in pending_blits {
             self.emit_layer_blit(blit, tx, target_extent, damage_cull);
         }
-        if allow_ui_backdrops {
-            self.ui_backdrops.cmd_planes = cmd_planes;
-        }
     }
 
     fn upload_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame_allocs: &mut u64) {
@@ -3142,7 +2970,6 @@ impl UiRenderer {
 
         self.quads.clear_sorted();
         self.shadows.clear_sorted();
-        self.glasses.clear_sorted();
         self.fills.clear_sorted();
         self.strokes.clear_sorted();
         self.concaves.clear_sorted();
@@ -3162,9 +2989,8 @@ impl UiRenderer {
                     self.quads.compact(&batch.slices)
                 }
                 PipelineKind::ShadowSdf => self.shadows.compact(&batch.slices),
-                PipelineKind::Glass | PipelineKind::GlassHollow | PipelineKind::GlassInterior => self.glasses.compact(&batch.slices),
                 PipelineKind::Fill => self.fills.compact(&batch.slices),
-                PipelineKind::Stroke | PipelineKind::StrokeReplace | PipelineKind::GlassArc => self.strokes.compact(&batch.slices),
+                PipelineKind::Stroke | PipelineKind::StrokeReplace => self.strokes.compact(&batch.slices),
                 PipelineKind::Concave | PipelineKind::ConcaveReplace => self.concaves.compact(&batch.slices),
                 PipelineKind::Polyline => self.capsules.compact(&batch.slices),
                 PipelineKind::Glyph | PipelineKind::ShadowBlit => self.glyphs.compact(&batch.slices),
@@ -3183,7 +3009,6 @@ impl UiRenderer {
         let sl = &self.pipelines.storage_layout;
         self.quads.upload(device, queue, sl, frame_allocs);
         self.shadows.upload(device, queue, sl, frame_allocs);
-        self.glasses.upload(device, queue, sl, frame_allocs);
         self.fills.upload(device, queue, &self.pipelines.vertex_frag_storage_layout, frame_allocs);
         self.strokes.upload(device, queue, sl, frame_allocs);
         self.concaves.upload(device, queue, sl, frame_allocs);
@@ -3302,31 +3127,17 @@ impl UiRenderer {
                     PipelineKind::QuadSolidOpaque => 2,
                     PipelineKind::ShadowSdf => 3,
                     PipelineKind::ShadowBlit => 4,
-                    PipelineKind::Glass | PipelineKind::GlassHollow => 5,
-                    PipelineKind::GlassInterior => 6,
                     PipelineKind::Glyph => 7,
                     PipelineKind::Image | PipelineKind::CachedLayer => 8,
                     PipelineKind::Fill => 10,
                     PipelineKind::Stroke => 11,
                     PipelineKind::Concave => 12,
                     PipelineKind::Polyline => 13,
-                    PipelineKind::GlassArc => 14,
                     PipelineKind::QuadSdfReplace | PipelineKind::QuadHollowReplace => 15,
                     PipelineKind::ConcaveReplace => 16,
                     PipelineKind::StrokeReplace => 17,
                     PipelineKind::CustomDirect(_) => unreachable!(),
                 };
-                let is_glass = matches!(
-                    batch.pipeline,
-                    PipelineKind::Glass
-                        | PipelineKind::GlassHollow
-                        | PipelineKind::GlassInterior
-                        | PipelineKind::GlassArc
-                );
-                let glass_plane = (is_glass && batch.texture_id > 0)
-                    .then(|| self.ui_backdrops.plane_for_id(batch.texture_id))
-                    .flatten();
-                let desired_globals = if glass_plane.is_some() { batch.texture_id } else { 0 };
                 if active_pipeline != Some(pipe_id) {
                     let Some((pipeline, inst_bg, extra_bg)) = (match pipe_id {
                         0 => Some((&eager.quad_sdf, self.quads.bind_group(), None)),
@@ -3334,23 +3145,15 @@ impl UiRenderer {
                         2 => Some((&eager.quad_solid_opaque, self.quads.bind_group(), None)),
                         3 => self.pipelines.lazy(LazyKind::ShadowSdf).map(|p| (p, self.shadows.bind_group(), None)),
                         4 => Some((&eager.glyph, self.glyphs.bind_group(), Some(&self.shadow_atlas_bind_group))),
-                        5 => Some((&eager.glass, self.glasses.bind_group(), None)),
-                        6 => Some((&eager.glass_interior, self.glasses.bind_group(), None)),
                         7 => Some((&eager.glyph, self.glyphs.bind_group(), Some(&self.glyph_bind_group))),
                         8 => Some((&eager.image, self.images.bind_group(), None)),
                         10 => self.pipelines.lazy(LazyKind::Fill).map(|p| (p, self.fills.bind_group(), None)),
                         11 => self.pipelines.lazy(LazyKind::Stroke).map(|p| (p, self.strokes.bind_group(), None)),
                         12 => self.pipelines.lazy(LazyKind::Concave).map(|p| (p, self.concaves.bind_group(), None)),
-                        13 => self
-                            .pipelines
-                            .lazy(LazyKind::Polyline)
-                            .map(|p| (p, self.capsules.bind_group(), None)),
+                        13 => self.pipelines.lazy(LazyKind::Polyline).map(|p| (p, self.capsules.bind_group(), None)),
                         15 => self.pipelines.lazy(LazyKind::QuadSdfReplace).map(|p| (p, self.quads.bind_group(), None)),
                         16 => self.pipelines.lazy(LazyKind::ConcaveReplace).map(|p| (p, self.concaves.bind_group(), None)),
-                        17 => self.pipelines.lazy(LazyKind::StrokeReplace).map(|p| (p, self.strokes.bind_group(), None)),
-                        _ => self.pipelines.lazy(LazyKind::GlassArc).map(|p| {
-                            (p, self.strokes.bind_group(), None)
-                        }),
+                        _ => self.pipelines.lazy(LazyKind::StrokeReplace).map(|p| (p, self.strokes.bind_group(), None)),
                     }) else {
                         continue;
                     };
@@ -3368,20 +3171,12 @@ impl UiRenderer {
                     pass.set_blend_constant(wgpu::Color { r: w, g: w, b: w, a: w });
                     active_blend_const = Some(batch.texture_id);
                 }
-                if active_globals != desired_globals {
-                    let globals_bg = glass_plane.map_or(&self.globals_bind_group, |p| &p.globals_bg);
-                    pass.set_bind_group(0, globals_bg, &[]);
-                    active_globals = desired_globals;
+                if active_globals != 0 {
+                    pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                    active_globals = 0;
                 }
 
-                if is_glass {
-                    let tex_key = (2u8, desired_globals);
-                    if active_texture != Some(tex_key) {
-                        let bg2 = glass_plane.map_or(&self.fallback_backdrop_bind_group, |p| p.combined_bind_group());
-                        pass.set_bind_group(2, bg2, &[]);
-                        active_texture = Some(tex_key);
-                    }
-                } else if matches!(batch.pipeline, PipelineKind::Image | PipelineKind::CachedLayer) {
+                if matches!(batch.pipeline, PipelineKind::Image | PipelineKind::CachedLayer) {
                     let is_cached = batch.pipeline == PipelineKind::CachedLayer;
                     let tex_key = (u8::from(is_cached), batch.texture_id);
                     if active_texture != Some(tex_key) {
@@ -3404,8 +3199,7 @@ impl UiRenderer {
                 let verts = match batch.pipeline {
                     PipelineKind::ShadowSdf
                     | PipelineKind::QuadHollow
-                    | PipelineKind::QuadHollowReplace
-                    | PipelineKind::GlassHollow => 0..24,
+                    | PipelineKind::QuadHollowReplace => 0..24,
                     _ => 0..6,
                 };
                 pass.draw(verts, batch.start..batch.start + batch.count);
@@ -3809,6 +3603,127 @@ fn subtract_occluders(
     (out, count)
 }
 
+pub struct LayerRenderOutput {
+    pub profile: FrameProfile,
+    pub base_damage: Vec<PixelRect>,
+    pub elevated_damage: Vec<Vec<PixelRect>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayerCmdPlacement {
+    offset: [u32; 2],
+    scale: [u32; 2],
+    opacity: u32,
+    clip: Option<([u32; 4], [u32; 4])>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LayerSnapshotHeader {
+    extent: [u32; 2],
+    scale: u32,
+    working_space: crate::ChromeWorkingSpace,
+    texture_generation: u64,
+    fallback_weight: u32,
+    corner_radius: u32,
+    clips_window: bool,
+}
+
+struct LayerSnapshot {
+    header: LayerSnapshotHeader,
+    punches: Vec<(usize, [u32; 4], u32)>,
+    commands: Vec<(DrawCmd, LayerCmdPlacement)>,
+}
+
+fn layer_commands(
+    tx: &SceneTransaction,
+    range: std::ops::Range<usize>,
+    scale: f32,
+) -> impl Iterator<Item = (&DrawCmd, LayerCmdPlacement)> {
+    let end = range.end.min(tx.display_list.commands.len());
+    let start = range.start.min(end);
+    tx.display_list.commands[start..end].iter().filter_map(move |cmd| {
+        let opacity = tx.effects.effective_opacity(cmd.effect());
+        (opacity > 0.0).then(|| {
+            let transform = cmd.transform();
+            let placement = LayerCmdPlacement {
+                offset: device_offset(&tx.transforms, transform, scale).map(f32_key),
+                scale: tx.transforms.world_scale(transform).map(f32_key),
+                opacity: f32_key(opacity),
+                clip: cmd.clip().and_then(|id| tx.clips.resolved(id, &tx.transforms))
+                    .map(|(r, rad)| (r.to_array().map(f32_key), rad.0.map(f32_key))),
+            };
+            (cmd, placement)
+        })
+    })
+}
+
+fn strip_tree_ids(cmd: &DrawCmd) -> DrawCmd {
+    let mut copy = cmd.clone();
+    let (tx, clip, eff) = copy.properties_mut();
+    *tx = ctk_scene::TransformId::ROOT;
+    *clip = None;
+    *eff = ctk_scene::EffectId::ROOT;
+    copy
+}
+
+fn cmd_matches_stripped(stored: &DrawCmd, live: &DrawCmd) -> bool {
+    if live.transform() == ctk_scene::TransformId::ROOT && live.clip().is_none() && live.effect() == ctk_scene::EffectId::ROOT {
+        stored == live
+    } else {
+        *stored == strip_tree_ids(live)
+    }
+}
+
+fn layer_punches<'a>(
+    punches: &'a [crate::GlassPunch],
+    range: std::ops::Range<usize>,
+) -> impl Iterator<Item = (usize, [u32; 4], u32)> + 'a {
+    let start = range.start;
+    punches.iter().filter(move |p| range.contains(&p.cmd_idx))
+        .map(move |p| (p.cmd_idx - start, p.overlap.to_array().map(f32_key), f32_key(p.strength)))
+}
+
+impl LayerSnapshot {
+    fn header(renderer: &UiRenderer, tx: &SceneTransaction, extent: [u32; 2]) -> LayerSnapshotHeader {
+        LayerSnapshotHeader {
+            extent,
+            scale: f32_key(tx.display_list.scale.max(0.1)),
+            working_space: renderer.working_space,
+            texture_generation: renderer.texture_generation,
+            fallback_weight: f32_key(tx.display_list.glass_fallback_weight),
+            corner_radius: f32_key(tx.display_list.corner_radius.max(0.0)),
+            clips_window: renderer.clips_window,
+        }
+    }
+
+    fn capture(renderer: &UiRenderer, tx: &SceneTransaction, range: std::ops::Range<usize>, extent: [u32; 2]) -> Self {
+        let scale = tx.display_list.scale.max(0.1);
+        Self {
+            header: Self::header(renderer, tx, extent),
+            punches: layer_punches(&renderer.glass_classification.punches, range.clone()).collect(),
+            commands: layer_commands(tx, range, scale).map(|(c, p)| (strip_tree_ids(c), p)).collect(),
+        }
+    }
+
+    fn matches(&self, renderer: &UiRenderer, tx: &SceneTransaction, range: std::ops::Range<usize>, extent: [u32; 2]) -> bool {
+        if self.header != Self::header(renderer, tx, extent) {
+            return false;
+        }
+        if !self.punches.iter().copied().eq(layer_punches(&renderer.glass_classification.punches, range.clone())) {
+            return false;
+        }
+        let scale = tx.display_list.scale.max(0.1);
+        let mut stored = self.commands.iter();
+        layer_commands(tx, range, scale).all(|(cmd, placement)| {
+            stored.next().is_some_and(|(c, p)| *p == placement && cmd_matches_stripped(c, cmd))
+        }) && stored.next().is_none()
+    }
+}
+
+fn union_rects(rects: &[PixelRect]) -> PixelRect {
+    rects.iter().fold(PixelRect::EMPTY, |acc, &r| acc.union(r))
+}
+
 pub struct CompositorDriver {
     pub renderer: UiRenderer,
     pub damage: DamageTracker,
@@ -3816,6 +3731,13 @@ pub struct CompositorDriver {
     timestamps: TimestampRing,
     prev_punches: Vec<(PixelRect, u32)>,
     prev_punch_weight: u32,
+    prev_elevated_count: usize,
+    last_layer_extent: [u32; 2],
+    prev_layer_snapshots: Vec<Option<LayerSnapshot>>,
+    layer_versions: Vec<u64>,
+    slot_layer_versions: [Vec<u64>; 2],
+    slot_elevated_bounds: [Vec<PixelRect>; 2],
+    prev_elevated_bounds: Vec<PixelRect>,
 }
 
 impl CompositorDriver {
@@ -3828,6 +3750,13 @@ impl CompositorDriver {
             timestamps,
             prev_punches: Vec::new(),
             prev_punch_weight: 0,
+            prev_elevated_count: 0,
+            last_layer_extent: [0; 2],
+            prev_layer_snapshots: Vec::new(),
+            layer_versions: Vec::new(),
+            slot_layer_versions: [Vec::new(), Vec::new()],
+            slot_elevated_bounds: [Vec::new(), Vec::new()],
+            prev_elevated_bounds: Vec::new(),
         }
     }
 
@@ -3836,6 +3765,19 @@ impl CompositorDriver {
         self.renderer = renderer;
         self.damage.clear();
         self.composition.reopen();
+        self.prev_punches.clear();
+        self.prev_punch_weight = 0;
+        self.clear_layer_state();
+    }
+
+    fn clear_layer_state(&mut self) {
+        self.prev_elevated_count = 0;
+        self.last_layer_extent = [0; 2];
+        self.prev_layer_snapshots.clear();
+        self.layer_versions.clear();
+        self.slot_layer_versions = [Vec::new(), Vec::new()];
+        self.slot_elevated_bounds = [Vec::new(), Vec::new()];
+        self.prev_elevated_bounds.clear();
     }
 
     pub fn take_gpu_timings(&mut self, device: &wgpu::Device) -> Vec<u64> {
@@ -3849,11 +3791,10 @@ impl CompositorDriver {
         queue: &wgpu::Queue,
         scene: &SceneTransaction,
         target_extent: [u32; 2],
-        backdrop: Option<BackdropBinding<'_>>,
     ) {
         self.composition.select(&mut self.renderer, device);
         self.renderer.classify_frame_glass(scene, target_extent);
-        self.renderer.prepare_scene(device, queue, scene, target_extent, backdrop, None);
+        self.renderer.prepare_scene(device, queue, scene, target_extent, None);
         let view = self.composition.outgoing_target(device, self.renderer.pipeline_host(), target_extent);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui outgoing frame encoder") });
         let full = [PixelRect::full(target_extent)];
@@ -3869,15 +3810,34 @@ impl CompositorDriver {
         target_view: &wgpu::TextureView,
         target_extent: [u32; 2],
         buffer_age: u32,
-        backdrop: Option<BackdropBinding<'_>>,
         tx: Option<&SceneTransaction>,
     ) -> FrameProfile {
+        self.render_layers(device, queue, 0, target_view, &[], target_extent, buffer_age, tx).profile
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_layers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        slot_idx: usize,
+        target_view: &wgpu::TextureView,
+        elevated_views: &[wgpu::TextureView],
+        target_extent: [u32; 2],
+        buffer_age: u32,
+        tx: Option<&SceneTransaction>,
+    ) -> LayerRenderOutput {
         self.composition.select(&mut self.renderer, device);
         let gpu_pass_ns = self.timestamps.harvest(device);
         let prep_clock = Clock::start();
 
         let mut alloc_count = 0u64;
-        let (scene, explicit_full, mut present_damage) = match tx {
+        let leaving_layers = elevated_views.is_empty() && self.prev_elevated_count > 0;
+        if leaving_layers {
+            self.clear_layer_state();
+            self.damage.clear();
+        }
+        let (scene, mut explicit_full, mut present_damage) = match tx {
             Some(scene) => {
                 let scale = scene.display_list.scale.max(0.1);
                 let mut present = Vec::with_capacity(scene.dirty_rects.len());
@@ -3887,7 +3847,7 @@ impl CompositorDriver {
                         present.push(px);
                     }
                 }
-                let full = scene.full_redraw || self.composition.needs_full_redraw(target_extent);
+                let full = scene.full_redraw || leaving_layers || self.composition.needs_full_redraw(target_extent);
                 if full {
                     self.damage.sync_clips(&scene.clips, &scene.transforms);
                 } else {
@@ -3899,16 +3859,6 @@ impl CompositorDriver {
         };
 
         if let Some(active_scene) = scene {
-            self.renderer.prepare_ui_backdrops(
-                device,
-                queue,
-                active_scene,
-                target_extent,
-                backdrop,
-                &mut present_damage,
-                &mut alloc_count,
-            );
-            self.renderer.ui_backdrops_prepared = true;
             self.renderer.classify_frame_glass(active_scene, target_extent);
             let next_punches: Vec<_> = self.renderer.glass_classification.punches.iter()
                 .filter_map(|p| {
@@ -3924,6 +3874,151 @@ impl CompositorDriver {
             }
             self.prev_punches = next_punches;
             self.prev_punch_weight = weight_key;
+        }
+
+        if let Some(active_scene) = scene.filter(|_| !elevated_views.is_empty()) {
+            let splits: Vec<usize> = self.renderer.glass_classification.elevated.iter()
+                .take(elevated_views.len())
+                .map(|e| e.split_idx)
+                .collect();
+            if !splits.is_empty() {
+                let elev_count = splits.len();
+                let layer_config_changed = self.prev_elevated_count != elev_count || self.last_layer_extent != target_extent;
+                if layer_config_changed {
+                    self.clear_layer_state();
+                    self.damage.clear();
+                    self.prev_elevated_count = elev_count;
+                    self.last_layer_extent = target_extent;
+                    explicit_full = true;
+                }
+                let slot = slot_idx % 2;
+                let total_cmds = active_scene.display_list.commands.len();
+                let mut ranges = Vec::with_capacity(elev_count + 1);
+                let mut start = 0;
+                for &s in &splits {
+                    ranges.push(start..s);
+                    start = s;
+                }
+                ranges.push(start..total_cmds);
+                let num_layers = ranges.len();
+                if buffer_age == 0 {
+                    self.slot_layer_versions[slot].clear();
+                    self.slot_elevated_bounds[slot].clear();
+                }
+                self.prev_layer_snapshots.resize_with(num_layers, || None);
+                self.layer_versions.resize(num_layers, 0);
+                self.slot_layer_versions[slot].resize(num_layers, 0);
+                self.slot_elevated_bounds[slot].resize(elev_count, PixelRect::EMPTY);
+                self.prev_elevated_bounds.resize(elev_count, PixelRect::EMPTY);
+
+                self.renderer.begin_layered_frame(device, queue, active_scene, target_extent, &mut alloc_count);
+                let mut base_damage = Vec::new();
+                let mut elevated_damage = vec![Vec::new(); elev_count];
+                let mut draw_calls = 0u32;
+                let mut damage_px = 0u64;
+                let mut base_full = false;
+                let mut cpu_encode_ns = 0u64;
+                let mut cpu_submit_ns = 0u64;
+                let full_rect = PixelRect::full(target_extent);
+                let fading = self.composition.needs_full_redraw(target_extent);
+
+                for (i, range) in ranges.into_iter().enumerate() {
+                    let matches = self.prev_layer_snapshots[i].as_ref()
+                        .is_some_and(|snap| snap.matches(&self.renderer, active_scene, range.clone(), target_extent));
+                    let changed = !matches || (i == 0 && (layer_config_changed || fading));
+                    if changed {
+                        self.prev_layer_snapshots[i] = Some(LayerSnapshot::capture(&self.renderer, active_scene, range.clone(), target_extent));
+                        self.layer_versions[i] += 1;
+                    }
+                    let version = self.layer_versions[i];
+                    let slot_stale = self.slot_layer_versions[slot][i] != version;
+                    let (view, redraw_rects, is_full, damage_cull) = if i == 0 {
+                        if changed {
+                            base_damage = if explicit_full || fading || present_damage.is_empty() {
+                                vec![full_rect]
+                            } else {
+                                present_damage.clone()
+                            };
+                        }
+                        if !(changed || slot_stale) {
+                            self.damage.push_frame(&base_damage, 1, target_extent);
+                            continue;
+                        }
+                        let fresh_base = self.slot_layer_versions[slot][0] == 0;
+                        let (mut rects, mut is_full) = if explicit_full || fading || fresh_base {
+                            (vec![full_rect], true)
+                        } else {
+                            self.damage.redraw_damage(&base_damage, buffer_age, target_extent)
+                        };
+                        if rects.is_empty() {
+                            rects.push(full_rect);
+                            is_full = true;
+                        }
+                        self.damage.push_frame(&base_damage, 1, target_extent);
+                        self.slot_layer_versions[slot][0] = version;
+                        base_full = is_full;
+                        let cull = if is_full {
+                            None
+                        } else {
+                            let u = union_rects(&rects);
+                            (!u.is_empty()).then_some(u)
+                        };
+                        (target_view, rects, is_full, cull)
+                    } else {
+                        let k = i - 1;
+                        let cur_bounds = union_rects(&crate::chrome_coverage_range(active_scene, range.clone(), target_extent));
+                        if changed {
+                            let union = self.prev_elevated_bounds[k].union(cur_bounds);
+                            self.prev_elevated_bounds[k] = cur_bounds;
+                            if !union.is_empty() {
+                                elevated_damage[k].push(union);
+                            }
+                        }
+                        if !(changed || slot_stale) { continue; }
+                        let fresh_slot = self.slot_layer_versions[slot][i] == 0;
+                        let prev_slot_bounds = self.slot_elevated_bounds[slot][k];
+                        self.slot_elevated_bounds[slot][k] = cur_bounds;
+                        self.slot_layer_versions[slot][i] = version;
+                        if fresh_slot {
+                            (&elevated_views[k], vec![full_rect], true, None)
+                        } else {
+                            let area = prev_slot_bounds.union(cur_bounds);
+                            if area.is_empty() { continue; }
+                            (&elevated_views[k], vec![area], false, Some(area))
+                        }
+                    };
+                    self.renderer.prepare_range(device, queue, active_scene, target_extent, range, damage_cull, &mut alloc_count);
+                    let enc_clock = Clock::start();
+                    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui layer encoder") });
+                    draw_calls += self.composition.encode_layer(
+                        &self.renderer, device, &mut encoder,
+                        PassTarget { view, redraw_rects: &redraw_rects, is_full }, None, i == 0,
+                    );
+                    let cmd = encoder.finish();
+                    cpu_encode_ns += enc_clock.elapsed_ns();
+                    let sub_clock = Clock::start();
+                    queue.submit(Some(cmd));
+                    cpu_submit_ns += sub_clock.elapsed_ns();
+                    damage_px += redraw_rects.iter().map(|r| r.area()).sum::<u64>();
+                }
+                self.renderer.finish_layered_frame(alloc_count);
+                let cpu_prepare_ns = prep_clock.elapsed_ns().saturating_sub(cpu_encode_ns + cpu_submit_ns);
+                return LayerRenderOutput {
+                    profile: FrameProfile {
+                        cpu_prepare_ns,
+                        cpu_encode_ns,
+                        cpu_submit_ns,
+                        gpu_pass_ns,
+                        alloc_count,
+                        damage_px,
+                        full_redraw: base_full,
+                        draw_calls,
+                        present_damage: base_damage.clone(),
+                    },
+                    base_damage,
+                    elevated_damage,
+                };
+            }
         }
 
         let (redraw_rects, is_full) = if explicit_full {
@@ -3950,7 +4045,6 @@ impl CompositorDriver {
                     queue,
                     active_scene,
                     target_extent,
-                    backdrop,
                     damage_cull,
                 ));
             } else {
@@ -3981,7 +4075,6 @@ impl CompositorDriver {
                     redraw_rects: &redraw_rects,
                     is_full,
                 },
-                backdrop,
                 pass_ts,
             );
             if let Some(slot_idx) = ts_slot {
@@ -4009,16 +4102,21 @@ impl CompositorDriver {
         self.damage.push_frame(&recorded_present, buffer_age, target_extent);
 
         let damage_px: u64 = redraw_rects.iter().map(|r| r.area()).sum();
-        FrameProfile {
-            cpu_prepare_ns,
-            cpu_encode_ns,
-            cpu_submit_ns,
-            gpu_pass_ns,
-            alloc_count,
-            damage_px,
-            full_redraw: is_full,
-            draw_calls,
-            present_damage: recorded_present,
+        let base_damage = if is_full { vec![PixelRect::full(target_extent)] } else { recorded_present.clone() };
+        LayerRenderOutput {
+            profile: FrameProfile {
+                cpu_prepare_ns,
+                cpu_encode_ns,
+                cpu_submit_ns,
+                gpu_pass_ns,
+                alloc_count,
+                damage_px,
+                full_redraw: is_full,
+                draw_calls,
+                present_damage: recorded_present,
+            },
+            base_damage,
+            elevated_damage: Vec::new(),
         }
     }
 }

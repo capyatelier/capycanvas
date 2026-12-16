@@ -303,7 +303,7 @@ fn unused_picker_is_prepared_after_construction_when_idle() {
 #[test]
 fn hidden_overview_and_picker_stay_optional() {
     let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let _batch = r.compilation.batch();
+    let batch = r.compilation.batch();
     let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
     presenter.prepare_overviews(&r);
     presenter.set_color_picker(Some(picker()));
@@ -316,6 +316,19 @@ fn hidden_overview_and_picker_stay_optional() {
     for _ in 0..20 { assert!(presenter.pipelines_ready(&r)); }
     assert_eq!(crate::compile::tests::queued_recipes(&r.compilation), queued);
     assert!(!presenter.picker.pipeline.ready());
+    presenter.set_backdrop(&r, &[crate::BackdropRegion::rounded([0., 0., 32., 32.], [4.; 4], crate::BackdropRegion::SQUIRCLE)], Default::default(), false);
+    let backdrop = presenter.backdrop.as_ref().unwrap();
+    pollster::block_on(r.compilation.prepare_all(backdrop.pipelines())).unwrap();
+    let quarter = backdrop.quarter_pipelines().map(Clone::clone);
+    assert!(quarter.iter().all(|p| !p.ready()));
+    assert!(presenter.pipelines_ready(&r), "quarter glass variants must not hold ordinary glass readiness");
+    r.shader_idle(true, true);
+    drop(batch);
+    crate::test_support::wait_until("quarter glass variants warm in the background with nothing elevated", || {
+        if quarter.iter().all(crate::Deferred::ready) { return Ok(()); }
+        r.compilation.check().unwrap();
+        Err(())
+    });
 }
 
 #[test]

@@ -1331,7 +1331,7 @@ pub(crate) mod gpu_tests {
         if let Some(output) = output {
             driver.composition.set_color_policy(ctk_render::ChromeWorkingSpace::Rec2100Pq, output);
         }
-        driver.render(&device, &queue, &view, extent, 0, None, Some(tx));
+        driver.render(&device, &queue, &view, extent, 0, Some(tx));
         readback_bytes(&device, &queue, &tex, extent, 4)
     }
 
@@ -1375,7 +1375,7 @@ pub(crate) mod gpu_tests {
                 dirty_rects: Vec::new(),
                 full_redraw: true,
             };
-            sdr_driver.render(&device, &queue, &sdr_view, extent, 0, None, Some(&tx));
+            sdr_driver.render(&device, &queue, &sdr_view, extent, 0, Some(&tx));
             let px = readback_bytes(&device, &queue, &sdr_tex, extent, 4);
             let center_idx = (128 * 256 + 128) * 4;
             assert_eq!(px[center_idx + 3], 255);
@@ -1439,7 +1439,7 @@ pub(crate) mod gpu_tests {
             dirty_rects: Vec::new(),
             full_redraw: true,
         };
-        hdr_driver.render(&device, &queue, &hdr_view, extent, 0, None, Some(&hdr_tx));
+        hdr_driver.render(&device, &queue, &hdr_view, extent, 0, Some(&hdr_tx));
         let f16_px = readback_rgba16f(&device, &queue, &hdr_tex, extent);
         let mut wheel_peak = 0.0_f32;
         for y in 64..192usize {
@@ -1480,7 +1480,7 @@ pub(crate) mod gpu_tests {
             dirty_rects: Vec::new(),
             full_redraw: true,
         };
-        hdr_driver.render(&device, &queue, &hdr_view, extent, 0, None, Some(&sw_tx));
+        hdr_driver.render(&device, &queue, &hdr_view, extent, 0, Some(&sw_tx));
         let sw_px = readback_rgba16f(&device, &queue, &hdr_tex, extent);
         let sample_a = sw_px[60 * 256 + 60][0];
         let expected_shoulder = 4.0 - 1.0 / 6.0;
@@ -1521,7 +1521,7 @@ pub(crate) mod gpu_tests {
             dirty_rects: Vec::new(),
             full_redraw: true,
         };
-        pq_driver.render(&device, &queue, &pq_view, [256, 64], 0, None, Some(&pq_tx));
+        pq_driver.render(&device, &queue, &pq_view, [256, 64], 0, Some(&pq_tx));
         let pq_px = readback_rgb10a2(&device, &queue, &pq_tex, [256, 64]);
         let pq_left = pq_px[32 * 256 + 24][0];
         let pq_right = pq_px[32 * 256 + 232][0];
@@ -1583,8 +1583,8 @@ pub(crate) mod gpu_tests {
             dirty_rects: Vec::new(),
             full_redraw: true,
         };
-        let p0 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
-        let p1 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        let p0 = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        let p1 = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
         assert_eq!(
             p1.alloc_count, 0,
             "steady-state gradient redraw allocated GPU buffers (p0={})",
@@ -1651,22 +1651,22 @@ pub(crate) mod gpu_tests {
         };
 
         let tx0 = make_wheel(0.0);
-        let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx0));
+        let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx0));
         let px0 = readback_bytes(&device, &queue, &tex, extent, 4);
-        let p_hit = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx0));
+        let p_hit = driver.render(&device, &queue, &view, extent, 0, Some(&tx0));
         assert_eq!(p_hit.alloc_count, 0);
         let px_hit = readback_bytes(&device, &queue, &tex, extent, 4);
         assert_eq!(px0, px_hit);
 
         let tx1 = make_wheel(180.0);
-        let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx1));
+        let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx1));
         let px1 = readback_bytes(&device, &queue, &tex, extent, 4);
         assert_ne!(px0, px1);
 
         let bytes_after_two = driver.renderer.estimated_gpu_bytes();
         for step in 2..14u32 {
             let tx = make_wheel((step as f32) * 25.0);
-            let prof = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+            let prof = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
             assert_eq!(
                 prof.alloc_count, 0,
                 "continuous hue drag step {step} allocated GPU memory"
@@ -1787,12 +1787,12 @@ pub(crate) mod gpu_tests {
         };
 
         let cached_tx = make_scene(true);
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&cached_tx));
+        driver.render(&device, &queue, &view, extent, 0, Some(&cached_tx));
         assert_eq!(driver.renderer.custom_cache_len(), 2);
         let cached_px = readback_rgb10a2(&device, &queue, &tex, extent);
 
         let direct_tx = make_scene(false);
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&direct_tx));
+        driver.render(&device, &queue, &view, extent, 0, Some(&direct_tx));
         let direct_px = readback_rgb10a2(&device, &queue, &tex, extent);
 
         let bg = direct_px[4 * 256 + 4];

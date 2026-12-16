@@ -3616,6 +3616,29 @@ Candidate figures are the mean of its two block medians. Timing is level.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/contrast/tcl/`.
 
+Growing the opening picture beneath the panels to its full visible window
+extent and weighting the workspace switcher's step by the surround, measured
+2026-12-15 on TCL TAB 11 Gen 2: control `970c380cb8` → candidate: these two
+changes, dev-perf APKs, blocks A B B A, light theme, Medium transparency,
+eight gallery opens and closes into Sketch at Fit and eight with the drawing
+zoomed in three steps per block, eight Layers column opens and closes in
+Paint, three rapid pinches in Paint. Opening a drawing presents more frames;
+the other rows are level or slightly better. Pinch runs last here. Run right
+after launch, the candidate reads 52.98 presents/s, so compare pinch only
+between blocks with the same order.
+
+| Motion | Presents/s, median | New interface frames | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- | --- |
+| Gallery open, Fit | 35.15 → 41.93 | 40.5 → 49.5 | 116.62 → 116.62 | 116.77 → 116.67 | 1279 → 1295 |
+| Gallery close, Fit | 42.87 → 44.59 | 26 → 27 | 33.58 → 33.50 | 50.01 → 33.62 | 673 → 669 |
+| Gallery open, zoomed | 30.82 → 39.47 | 37.5 → 47 | 116.62 → 116.59 | 116.63 → 116.68 | 1352 → 1310 |
+| Gallery close, zoomed | 40.28 → 44.14 | 25 → 27 | 50.02 → 33.49 | 233.24 → 33.52 | 694 → 668 |
+| Layers column open | 51.28 → 52.50 | 15 → 15 | 33.51 → 33.37 | 50.04 → 33.50 | |
+| Layers column close | 59.96 → 60.00 | 19 → 18 | 33.32 → 33.32 | 33.33 → 33.41 | |
+| Rapid pinch | 48.99 → 49.08 | | 99.94 → 99.96 | 116.63 → 116.70 | |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/seam-switcher/tcl/`.
+
 Drawing ordinary glass bodies in the canvas presenter, measured 2026-12-15 on
 TCL TAB 11 Gen 2: control: the opening-picture and switcher changes on `970c380cb8` →
 candidate: this change on top, dev-perf APKs, blocks A B B A, light theme,
@@ -3637,6 +3660,43 @@ presents/s over 16 trials each, with a spread of about 3 between trials
 | Rapid pinch | 49.59 → 48.48 | | 99.96 → 99.96 | 133.57 → 116.67 | |
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing-a/tcl/`.
+
+Drawing the glass of floating panels and drawers in the canvas presenter, with
+the blur's interior clipping fixed, measured 2026-12-16 on TCL TAB 11 Gen 2:
+control: ordinary glass in the presenter (the rows above) → candidate: both
+changes, dev-perf APKs, light theme, Medium transparency, `Tier-24MP.capy`.
+Overlap floats Navigator half over the docked Layers panel, over canvas floats
+it clear of every panel, and no float keeps it docked. The over canvas and no
+float rows are blocks A B B A of an earlier candidate without the clipping fix.
+The others are three control blocks around two candidate blocks: three rapid
+pinches and three two-finger pans, 4 or 12 drags of the floating panel with the
+painting still, eight Layers column opens and closes in Paint, and eight
+gallery opens and closes into Sketch at Fit. All rows are level. Gallery rates
+step by about 1 presents/s when one frame moves across a refresh, and the
+control's own blocks range from 41.68 to 42.51.
+
+| Motion | Presents/s, median | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- |
+| Pinch, overlap | 55.18 → 55.38 | 33.40 → 33.39 | 66.63 → 49.99 | |
+| Pan, overlap | 58.99 → 58.99 | 16.85 → 16.85 | 49.98 → 49.97 | |
+| Pinch, over canvas | 58.18 → 58.48 | 33.31 → 33.31 | 66.69 → 66.64 | |
+| Pan, over canvas | 59.08 → 59.18 | 16.77 → 16.85 | 49.98 → 50.07 | |
+| Pinch, no float | 58.48 → 58.58 | 16.96 → 16.94 | 66.85 → 66.65 | |
+| Pan, no float | 59.18 → 59.09 | 16.83 → 16.83 | 33.34 → 33.33 | |
+| Drag the floating panel | 55.72 → 55.77 | 16.86 → 16.89 | 33.52 → 33.38 | |
+| Layers column open | 40.64 → 39.43 | 49.99 → 50.02 | 50.03 → 50.03 | 351 → 369 |
+| Layers column close | 60.00 → 60.01 | 33.33 → 33.34 | 33.50 → 49.98 | 333 → 334 |
+| Gallery open, Fit | 42.01 → 42.14 | 116.62 → 116.62 | 116.70 → 116.77 | 1281 → 1281 |
+| Gallery close, Fit | 44.36 → 44.13 | 33.51 → 33.52 | 49.98 → 49.97 | 669 → 668 |
+
+Column opens run after the drags here and read lower in both builds than in the
+rows above. Frames whose setup on the canvas thread took over 10 ms fell from
+57 in 28 drags to none in 8, and from 59 in 24 column opens to none in 16. App
+GPU memory, control → candidate: 268.0 → 267.9 MiB at rest, 268.0 → 287.2 MiB
+overlapped, and 268.0 → 267.9 MiB two seconds after the overlap ended.
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing-b1/tcl/`,
+`landing-b1-fixed/tcl/` and `landing-b1-split/tcl/` beside it.
 
 ## Drawer open and close
 

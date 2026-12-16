@@ -1055,14 +1055,27 @@ impl HeadlessApp {
         let gpu = self.app.shared.composed_chrome.gpu()?;
         let frame = self.app.shared.composed_chrome.latest()?;
         let extent = frame.physical;
-        let snapshot = ctk_headless::OffscreenFrameSnapshot::new(
-            gpu.device,
-            gpu.queue,
-            frame.texture.clone(),
-            extent,
-            Vec::new(),
-        );
-        let pixels = snapshot.readback_bgra8();
+        let read = |tex: wgpu::Texture| {
+            ctk_headless::OffscreenFrameSnapshot::new(
+                gpu.device.clone(),
+                gpu.queue.clone(),
+                tex,
+                extent,
+                Vec::new(),
+            ).readback_bgra8()
+        };
+        let mut pixels = read(frame.texture.clone());
+        for layer in &frame.elevated {
+            let over = read(layer.texture.clone());
+            for (dst, src) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(over.as_chunks::<4>().0) {
+                let sa = src[3] as u16;
+                if sa == 0 { continue; }
+                let inv = 255 - sa;
+                for c in 0..4 {
+                    dst[c] = (src[c] as u16 + (dst[c] as u16 * inv + 127) / 255).min(255) as u8;
+                }
+            }
+        }
         drop(frame);
         Some((extent, pixels))
     }

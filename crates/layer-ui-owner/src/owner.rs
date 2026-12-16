@@ -15,7 +15,7 @@ use requests::HostRequests;
 
 use crate::capy_app::{
     CapyChrome, CapySharedState as SharedState, ComposedUi, CapyUiEvent, CapyUiMsg as UiMsg, CapyUiSender, HostServices,
-    LaunchProbeInfo, PublishedBackdropSource, SharedHostTextures, command_modifiers, key_press_to_ui_input, layer_thumb_key,
+    LaunchProbeInfo, SharedHostTextures, command_modifiers, key_press_to_ui_input, layer_thumb_key,
     layer_thumb_pool, undo_redo_shortcut,
 };
 #[cfg(test)]
@@ -1295,11 +1295,6 @@ impl WorkerSpawnEnv<'_> {
         )?;
         renderer.clock.set_dedicated_owner(true);
         renderer.set_latency_trace(self.latency_trace.clone());
-        let _ = self
-            .comp_tx
-            .send(CompMsg::SetBackdropSource(Arc::new(
-                PublishedBackdropSource(renderer.backdrop_handle()),
-            )));
         self.host_textures.set_navigator(renderer.navigator_handle());
         let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
         #[cfg(any(test, feature = "test-support"))]
@@ -3382,9 +3377,6 @@ impl OwnerRuntime {
             .then(|| Arc::new(LatencyTrace::new()));
         renderer.clock.set_dedicated_owner(true);
         renderer.set_latency_trace(latency_trace.clone());
-        let _ = comp_tx.send(CompMsg::SetBackdropSource(Arc::new(
-            PublishedBackdropSource(renderer.backdrop_handle()),
-        )));
         let host_textures = Arc::new(SharedHostTextures::new(renderer.navigator_handle()));
         let _ = comp_tx.send(CompMsg::SetHostTextures(host_textures.clone()));
         #[cfg(any(test, feature = "test-support"))]

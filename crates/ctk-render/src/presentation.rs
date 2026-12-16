@@ -1,5 +1,5 @@
 use crate::pipeline_host::{PipelineHost, PipelineSlot};
-use crate::{BackdropBinding, PassTarget, UiRenderer};
+use crate::{PassTarget, UiRenderer};
 use ctk_scene::PixelRect;
 use std::sync::Arc;
 
@@ -134,12 +134,18 @@ impl SurfaceComposition {
     }
 
     pub fn encode(&mut self, renderer: &UiRenderer, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
-        target: PassTarget<'_>, _backdrop: Option<BackdropBinding<'_>>, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        target: PassTarget<'_>, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> u32 {
+        self.encode_layer(renderer, device, encoder, target, timestamps, true)
+    }
+
+    pub(crate) fn encode_layer(&mut self, renderer: &UiRenderer, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
+        target: PassTarget<'_>, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>, apply_fade: bool,
     ) -> u32 {
         self.changed = false;
         if !self.resolves() {
             let draws = renderer.encode_pass(encoder, target, timestamps);
-            return draws + self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, target.view));
+            return draws + if apply_fade { self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, target.view)) } else { 0 };
         }
         let (working_format, quarter_turns) = (self.working_format(), self.quarter_turns);
         let Some(resolve) = self.resolve.as_mut() else { return 0 };
@@ -153,7 +159,7 @@ impl SurfaceComposition {
         let logical = [extent.width, extent.height];
         let (Some((view, group)), Some(pipeline)) = (resolve.working.as_ref(), resolve.pipeline.get()) else { return 0 };
         let draws = renderer.encode_pass(encoder, PassTarget { view, ..target }, timestamps)
-            + self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, view));
+            + if apply_fade { self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, view)) } else { 0 };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("UI color resolve"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

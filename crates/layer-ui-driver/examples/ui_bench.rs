@@ -10,7 +10,7 @@ use layer_ui_app::{
 };
 use layer_ui_kit::color_shaders::register_capy_render_nodes;
 use layer_ui_driver::bench_scenes::{g0_benchmark_scene, l1_benchmark_scene};
-use ctk_render::{BackdropBinding, CompositorDriver, SurfaceColorSpace, UiRenderer};
+use ctk_render::{CompositorDriver, SurfaceColorSpace, UiRenderer};
 use ctk_scene::{Rect, SceneTransaction};
 use layer_ui_app::SliderId;
 
@@ -336,52 +336,6 @@ fn main() {
     });
     let canvas_view = canvas_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
-    let blur_size = [extent[0].div_ceil(4).max(1), extent[1].div_ceil(4).max(1)];
-    let backdrop_tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("bench quarter-res blurred backdrop"),
-        size: wgpu::Extent3d {
-            width: blur_size[0],
-            height: blur_size[1],
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let mut blur_pixels = vec![0u8; (blur_size[0] * blur_size[1] * 4) as usize];
-    for y in 0..blur_size[1] {
-        for x in 0..blur_size[0] {
-            let i = ((y * blur_size[0] + x) * 4) as usize;
-            blur_pixels[i] = ((x * 220) / blur_size[0].max(1) + 20) as u8;
-            blur_pixels[i + 1] = ((y * 200) / blur_size[1].max(1) + 30) as u8;
-            blur_pixels[i + 2] = 165;
-            blur_pixels[i + 3] = 255;
-        }
-    }
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &backdrop_tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &blur_pixels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(blur_size[0] * 4),
-            rows_per_image: Some(blur_size[1]),
-        },
-        wgpu::Extent3d {
-            width: blur_size[0],
-            height: blur_size[1],
-            depth_or_array_layers: 1,
-        },
-    );
-    let backdrop_view = backdrop_tex.create_view(&wgpu::TextureViewDescriptor::default());
-
     let ui_target = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("bench ui target"),
         size: wgpu::Extent3d {
@@ -437,12 +391,6 @@ fn main() {
     let prewarm = renderer.prewarm_pipelines(&device);
     std::thread::spawn(move || prewarm.run());
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    let backdrop = BackdropBinding::new(
-        &backdrop_view,
-        blur_size,
-        BackdropBinding::IDENTITY_REPROJECTION,
-        ctk_render::BackdropSampleSpace::Srgb,
-    );
 
     let mut l1e_state = (args.scene == "l1e").then(|| L1eBenchState::new(logical_vp, args.scale));
     let l1e_active_band = l1e_state
@@ -471,7 +419,6 @@ fn main() {
             &ui_view,
             extent,
             0,
-            Some(backdrop),
             Some(&warmup_scene),
         );
         warm_frames += 1;
@@ -507,7 +454,6 @@ fn main() {
             &ui_view,
             extent,
             0,
-            Some(backdrop),
             Some(&scene),
         );
         let c1 = thread_cpu_ns();
@@ -574,7 +520,6 @@ fn main() {
             &ui_view,
             extent,
             2,
-            Some(backdrop),
             Some(&scene),
         );
         let c1 = thread_cpu_ns();
@@ -610,10 +555,8 @@ fn main() {
     let (full_wall_mean, _, _) = stats_ms(&full_wall_ns);
 
     let target_bytes = u64::from(extent[0]) * u64::from(extent[1]) * 4;
-    let backdrop_bytes = u64::from(blur_size[0]) * u64::from(blur_size[1]) * 4;
     let ui_gpu_mib =
-        (driver.renderer.estimated_gpu_bytes() + target_bytes + backdrop_bytes) as f64
-            / (1024.0 * 1024.0);
+        (driver.renderer.estimated_gpu_bytes() + target_bytes) as f64 / (1024.0 * 1024.0);
     let canvas_gpu_mib = (u64::from(canvas_w) * u64::from(canvas_h) * 4) as f64 / (1024.0 * 1024.0);
 
     let summary = serde_json::json!({

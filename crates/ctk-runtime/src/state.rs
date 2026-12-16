@@ -1,7 +1,7 @@
 pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, RefreshEstimate, UiLatchPacer};
 use crate::lifecycle::{BackgroundFlush, Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
-use crate::platform::{BackdropSource, LoopWaker, MaybeSend, MaybeSync, PopupAck, RuntimeClock, StdMonotonicClock};
+use crate::platform::{LoopWaker, MaybeSend, MaybeSync, PopupAck, RuntimeClock, StdMonotonicClock};
 use crate::router::BackGesturePhase;
 use crate::services::DropInput;
 pub use ctk_loop::{ChannelSender, channel};
@@ -935,7 +935,6 @@ pub enum CompMsg {
     CancelScrollFling(ScrollAreaKey),
     FrameCallbackDone,
     Lifecycle(Lifecycle),
-    SetBackdropSource(Arc<dyn BackdropSource>),
     SetHostTextures(Arc<dyn crate::platform::HostTextureSource>),
     HostTexturesChanged,
     PopupScene {

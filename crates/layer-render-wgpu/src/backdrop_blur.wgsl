@@ -9,6 +9,8 @@ struct Pass {
     bodies: array<vec4<f32>, 6>,
     paper_x: vec4<f32>,
     paper_y: vec4<f32>,
+    sample_map: vec4<f32>,
+    mirror: vec4<f32>,
 };
 
 @group(0) @binding(0) var source: texture_2d<f32>;
@@ -200,7 +202,7 @@ fn region_pixel(index: u32, area: vec4<f32>) -> vec2<f32> {
 }
 
 fn region_position(index: u32, area: vec4<f32>) -> vec4<f32> {
-    let pixel = region_pixel(index, area);
+    let pixel = region_pixel(index, area) * pass_data.mirror.xy + pass_data.mirror.zw + vec2<f32>(pass_data.sample_map.y);
     return vec4<f32>(pixel * pass_data.inverse_target * vec2<f32>(2., -2.) + vec2<f32>(-1., 1.), 0., 1.);
 }
 
@@ -452,4 +454,77 @@ fn fallback_fragment(in: Fallback) -> @location(0) vec4<f32> {
     let p = in.position.xy;
     let coverage = region_coverage(p, in.bounds, in.radii, in.shape) * clip_coverage(p, in.clip_rect, in.clip_radii) * in.shape.y;
     return vec4<f32>(backdrop_from_linear_srgb(sdr_decode(in.color.rgb, 0u)), 1.) * in.color.a * coverage;
+}
+
+fn target_pixel(pos: vec2<f32>) -> vec2<f32> {
+    let p = pos * pass_data.sample_map.x - vec2<f32>(pass_data.sample_map.y);
+    let extent = pass_data.sample_map.zw;
+    return clamp(extent - abs(extent - abs(p)), vec2<f32>(0.), extent);
+}
+
+fn logical_chrome_uv(phys: vec2<f32>, tex_size: vec2<f32>) -> vec2<f32> {
+    let extent = pass_data.sample_map.zw;
+    let m = clamp(extent - abs(extent - abs(phys)), vec2<f32>(0.), extent);
+    var log_p: vec2<f32>;
+    var log_extent: vec2<f32>;
+    switch u32(pass_data.turns) % 4u {
+        case 1u: { log_p = vec2<f32>(m.y, extent.x - m.x); log_extent = extent.yx; }
+        case 2u: { log_p = extent - m; log_extent = extent; }
+        case 3u: { log_p = vec2<f32>(extent.y - m.y, m.x); log_extent = extent.yx; }
+        default: { log_p = m; log_extent = extent; }
+    }
+    return clamp(log_p, vec2<f32>(0.5), max(log_extent - vec2<f32>(0.5), vec2<f32>(0.5))) / tex_size;
+}
+
+@fragment
+fn chrome_quarter(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let phys = position.xy * pass_data.sample_map.x - vec2<f32>(pass_data.sample_map.y);
+    let tex_size = vec2<f32>(textureDimensions(chrome_tex));
+    var sum = textureSampleLevel(chrome_tex, linear, logical_chrome_uv(phys + vec2<f32>(-1., -1.), tex_size), 0.);
+    sum += textureSampleLevel(chrome_tex, linear, logical_chrome_uv(phys + vec2<f32>(1., -1.), tex_size), 0.);
+    sum += textureSampleLevel(chrome_tex, linear, logical_chrome_uv(phys + vec2<f32>(-1., 1.), tex_size), 0.);
+    sum += textureSampleLevel(chrome_tex, linear, logical_chrome_uv(phys + vec2<f32>(1., 1.), tex_size), 0.);
+    let sample = sum * 0.25;
+    if sample.a <= 1e-5 { return vec4<f32>(0.); }
+    let rgb = sample.rgb / sample.a;
+    let encoded = select(
+        backdrop_from_linear_srgb(sdr_decode(rgb, 0u)),
+        rgb,
+        !OUTPUT_SRGB && !OUTPUT_P3 && !OUTPUT_LINEAR && !OUTPUT_PQ,
+    );
+    return vec4<f32>(encoded * sample.a, sample.a);
+}
+
+@fragment
+fn fill_quarter(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let blurred = tap(backdrop_uv(target_pixel(position.xy)));
+    return vec4<f32>(blurred.rgb / max(blurred.a, 1e-4), 1.);
+}
+
+@fragment
+fn region_fragment_quarter(in: Region) -> @location(0) vec4<f32> {
+    let p = target_pixel(in.position.xy);
+    let coverage = region_coverage(p, in.bounds, in.radii, in.shape) * clip_coverage(p, in.clip_rect, in.clip_radii);
+    let blurred = tap(backdrop_uv(p));
+    return vec4<f32>(blurred.rgb / max(blurred.a, 1e-4), 1.) * coverage * in.shape.y;
+}
+
+@fragment
+fn region_contrast_fragment_quarter(in: ContrastRegion) -> @location(0) vec4<f32> {
+    let p = target_pixel(in.position.xy);
+    let coverage = region_coverage(p, in.bounds, in.radii, in.shape) * clip_coverage(p, in.clip_rect, in.clip_radii);
+    let uv = backdrop_uv(p);
+    var rgb: vec3<f32>;
+    if in.contrast_options.y > 3.5 {
+        let body = textureSampleLevel(contrast_body, linear, uv, i32(round(in.contrast_options.y - 4.)), 0.);
+        rgb = body.rgb / max(body.a, 1e-4);
+    } else {
+        var step_weight = 1.0;
+        if in.contrast_options.y > 2.5 {
+            let pt = glass_contrast_paper_t(pass_data.reprojection * vec3<f32>(p, 1.0), pass_data.paper_x, pass_data.paper_y);
+            step_weight = glass_contrast_surround_weight_t(pt, vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w));
+        }
+        rgb = contrast_output(tap(uv), in.contrast, in.contrast_options, in.direction, step_weight);
+    }
+    return vec4<f32>(rgb, 1.) * coverage * in.shape.y;
 }

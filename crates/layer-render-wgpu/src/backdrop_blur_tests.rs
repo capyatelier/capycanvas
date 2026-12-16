@@ -138,9 +138,7 @@ fn cached_blur_carries_its_presenter_encoding_across_equal_format_outputs() {
         pollster::block_on(presenter.prepare(&raster)).unwrap();
         let surround = [0.2, 0.4, 0.7, 1.];
         presenter.present(&raster, &view_target, view(size, 256.), surround).unwrap();
-        let (cached, _, published_color) = presenter.cached_backdrop().expect("rendered blur cache");
-        assert_eq!((cached.format(), published_color), (target.format(), color));
-        let expected = published_color.clear_color(cached.format(), surround).unwrap();
+        let expected = color.clear_color(format, surround).unwrap();
         let glass = crate::test_support::float_pixels(&raster, &target)[32 * 64 + 32];
         for (value, reference) in glass.into_iter().zip([expected.r, expected.g, expected.b, expected.a]) {
             assert!((f64::from(value) - reference).abs() < 0.002, "{color:?}: sampled glass {glass:?}, expected {expected:?}");
@@ -225,7 +223,7 @@ fn region_list_changes_repaint_only_added_and_removed_glass() {
         let mut encoder = r.device().create_command_encoder(&Default::default());
         let mut repaint = Vec::new();
         let mut uploads = crate::Uploads::new(&r.device, 4096);
-        blur.encode(&r, &mut encoder, &mut uploads, [512, 256], 0, layer_core::Affine::IDENTITY, [0, 0], false, Some(&[]), |_| {}, None, &mut repaint).unwrap();
+        blur.encode(&r, &mut encoder, &mut uploads, [512, 256], 0, layer_core::Affine::IDENTITY, [0, 0], false, Some(&[]), |_, _, _| {}, None, &mut repaint).unwrap();
         uploads.finish_raw(&encoder);
         r.queue().submit([encoder.finish()]);
         repaint
@@ -257,7 +255,7 @@ fn zero_strength_regions_keep_blur_demand_without_composite_draws() {
     let mut encoder=r.device().create_command_encoder(&Default::default());
     let mut uploads=crate::Uploads::new(&r.device,4096);
     let mut repaint=Vec::new();
-    blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,[0,0],false,None,|_|{},None,&mut repaint).unwrap();
+    blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,[0,0],false,None,|_, _, _|{},None,&mut repaint).unwrap();
     uploads.finish_raw(&encoder);
     r.queue().submit([encoder.finish()]);
     assert!(blur.cached().is_some() && blur.frames()[0]==1,"panel consumers retain a prepared backdrop");
@@ -275,7 +273,7 @@ fn opaque_contrast_pills_skip_the_artwork_under_their_straight_band() {
     blur.set_regions(&[pill,region([200.,8.,48.,48.],[24.;4]).with_contrast(LIGHT, PROBED),pill.with_strength(0.5)]);
     let mut encoder=r.device().create_command_encoder(&Default::default());
     let mut uploads=crate::Uploads::new(&r.device,4096);
-    blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,[0,0],false,None,|_|{},None,&mut Vec::new()).unwrap();
+    blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,[0,0],false,None,|_, _, _|{},None,&mut Vec::new()).unwrap();
     uploads.finish_raw(&encoder);
     r.queue().submit([encoder.finish()]);
     assert_eq!(blur.solid(),[PixelRect::new(41,10,151,54)],"only the opaque pill's straight band hides the artwork; the circle and the fading pill do not");
@@ -544,7 +542,7 @@ fn round_glass_draws_its_straight_band_as_an_interior() {
         blur.set_regions(&[pill]);
         let mut encoder = r.device().create_command_encoder(&Default::default());
         let mut uploads = crate::Uploads::new(&r.device, 4096);
-        blur.encode(&r, &mut encoder, &mut uploads, [256, 128], 0, layer_core::Affine::IDENTITY, [0, 0], false, None, |_| {}, None, &mut Vec::new()).unwrap();
+        blur.encode(&r, &mut encoder, &mut uploads, [256, 128], 0, layer_core::Affine::IDENTITY, [0, 0], false, None, |_, _, _| {}, None, &mut Vec::new()).unwrap();
         uploads.finish_raw(&encoder);
         r.queue().submit([encoder.finish()]);
         assert_eq!(blur.interiors().iter().map(|(area, _)| *area).collect::<Vec<_>>(), [PixelRect::new(41, 10, 151, 54)], "{:?}", pill.contrast);
@@ -578,11 +576,9 @@ fn glass_that_changes_rule_while_held_never_shows_the_old_body() {
     let glass = |rule: [f32; 4]| [region([40., 16., 160., 64.], [12.; 4]).with_contrast(rule, [0.6, 1., 0., 0.])];
     let row = |bytes: Vec<u8>| (60..180).map(|x| bytes[((48 * size[0] + x) * 4) as usize]).collect::<Vec<_>>();
     let mut fresh = ViewportPresenter::for_renderer(&r, FORMAT);
-    fresh.set_backdrop_full_cache(&r, true);
     fresh.set_backdrop(&r, &glass(DARK), Default::default(), false);
     let expected = row(present(&r, &mut fresh, &surface, 4.));
     let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
-    presenter.set_backdrop_full_cache(&r, true);
     presenter.set_backdrop(&r, &glass(LIGHT), Default::default(), false);
     let light = row(present(&r, &mut presenter, &surface, 0.));
     present(&r, &mut presenter, &surface, 4.);
@@ -631,10 +627,10 @@ fn precomputed_bodies_follow_new_glass_and_camera_moves_over_a_reused_blur() {
     let larger: Vec<_> = (0..BODY_LAYERS).map(|i| region([600., 0., 400., 400.], [8.; 4]).with_contrast(LIGHT, [0.7 + 0.01 * i as f32, 1., 0., 0.])).collect();
     let rows = |evicted: bool| {
         let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
-        presenter.set_backdrop_full_cache(&r, true);
+        let cover = region([0., 0., size[0] as f32, size[1] as f32], [0.; 4]).with_strength(0.);
         let mut rows = Vec::new();
         for (count, zoom) in [(1, 1.), (2, 1.), (2, 1.25)] {
-            let regions: Vec<_> = glass[..count].iter().chain(larger.iter().filter(|_| evicted)).copied().collect();
+            let regions: Vec<_> = std::iter::once(cover).chain(glass[..count].iter().copied()).chain(larger.iter().filter(|_| evicted).copied()).collect();
             presenter.set_backdrop(&r, &regions, Default::default(), false);
             pollster::block_on(presenter.prepare(&r)).unwrap();
             let camera = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [zoom, 0., 0., zoom, 0., 0.] };
@@ -709,7 +705,7 @@ fn contrast_glass_and_its_fallback_keep_their_color_on_every_float_output() {
         let glass = crate::test_support::float_pixels(&raster, &target)[16 * 64 + 32];
         assert!(glass[..3].iter().all(|v| (v - body).abs() < 0.003), "{color:?}: glass {glass:?}, want {body}");
         let mut encoder = raster.device().create_command_encoder(&Default::default());
-        presenter.encode_ui(&raster, &mut encoder, &view_target, view(size, 0.), false, None,
+        presenter.encode_ui(&raster, &mut encoder, &view_target, view(size, 0.), false, None, &[],
             &[(region([8., 4., 48., 24.], [8.; 4]), [0.5, 0.5, 0.5, 1.])]).unwrap();
         raster.queue().submit([encoder.finish()]);
         let held = crate::test_support::float_pixels(&raster, &target)[16 * 64 + 32];
@@ -778,7 +774,7 @@ fn ui_alone_frames_draw_still_glass_fallbacks_on_rotated_surfaces() {
         let surface = texture(&r, buffer);
         presenter.set_surface_rotation(turns);
         let mut encoder = r.device().create_command_encoder(&Default::default());
-        presenter.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, None, &fallback).unwrap();
+        presenter.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, None, &[], &fallback).unwrap();
         r.queue().submit([encoder.finish()]);
         let bytes = crate::layer_tests::page_bytes(&r, &surface);
         let at = |[x, y]: [f32; 2]| {
@@ -812,53 +808,6 @@ fn held_artwork_damage_refreshes_the_glass_on_release() {
     let released = present(&r, &mut presenter, &surface, 0.);
     assert_eq!(presenter.backdrop_frames(), [2, 1]);
     assert!(at(&released) < at(&held));
-}
-
-#[test]
-fn published_blur_maps_unrotated_chrome_pixels_on_rotated_surfaces() {
-    let size = [128, 64];
-    let r = document(size);
-    let logical = region([8., 8., 24., 16.], [4.; 4]);
-    let centre = Point { x: 20., y: 16. };
-    for turns in 0..4 {
-        let buffer = if turns % 2 == 1 { [size[1], size[0]] } else { size };
-        let surface = texture(&r, buffer);
-        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
-        presenter.set_surface_rotation(turns);
-        presenter.set_backdrop(&r, std::slice::from_ref(&logical), Default::default(), false);
-        pollster::block_on(presenter.prepare(&r)).unwrap();
-        presenter.present(&r, &surface.create_view(&Default::default()), view(size, 0.), [0., 0., 0., 1.]).unwrap();
-        let (_, published, _) = presenter.cached_backdrop().expect("rendered blur cache");
-        let [x, y, w, h] = logical.rotated(turns, size.map(|v| v as f32)).bounds;
-        let p = published.map(centre);
-        assert!(p.x > x && p.x < x + w && p.y > y && p.y < y + h,
-            "turn {turns}: the chrome pixel {centre:?} samples the cache at {p:?}, outside the region's blur at {:?}", [x, y, w, h]);
-    }
-}
-
-#[test]
-fn published_blur_changes_use_unrotated_chrome_pixels() {
-    let size = [512, 256];
-    let r = document(size);
-    let logical = region([16., 16., 48., 32.], [4.; 4]);
-    for turns in 0..4 {
-        let buffer = if turns % 2 == 1 { [size[1], size[0]] } else { size };
-        let surface = texture(&r, buffer);
-        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
-        presenter.set_surface_rotation(turns);
-        presenter.set_backdrop(&r, std::slice::from_ref(&logical), Default::default(), false);
-        pollster::block_on(presenter.prepare(&r)).unwrap();
-        presenter.present(&r, &surface.create_view(&Default::default()), view(size, 0.), [0., 0., 0., 1.]).unwrap();
-        let changes = presenter.take_backdrop_changes();
-        assert!(!changes.is_empty(), "turn {turns}: the first blur publishes its work");
-        let [x, y, w, h] = logical.bounds;
-        for [cx, cy, cw, ch] in &changes {
-            assert!(cx + cw <= size[0] && cy + ch <= size[1], "turn {turns}: change {:?} leaves the unrotated chrome", [cx, cy, cw, ch]);
-        }
-        assert!(changes.iter().any(|&[cx, cy, cw, ch]| {
-            (cx as f32) < x + w && x < (cx + cw) as f32 && (cy as f32) < y + h && y < (cy + ch) as f32
-        }), "turn {turns}: no change {changes:?} reaches the glass at {:?}", logical.bounds);
-    }
 }
 
 #[test]
@@ -1307,7 +1256,7 @@ fn contrast_triangle_region_matches_contrast_rounded_region() {
         let tint = [0.8, 0.4, 0.2, 1.];
         let tri = BackdropRegion::triangle([72., 8., 120., 8., 120., 56.], 7);
         let mut encoder = r.device().create_command_encoder(&Default::default());
-        held.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, None, &[(tri, tint)]).unwrap();
+        held.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, None, &[], &[(tri, tint)]).unwrap();
         r.queue().submit([encoder.finish()]);
         let held_bytes = crate::layer_tests::page_bytes(&r, &surface);
         assert_eq!(at(&held_bytes, [108., 20.]), vec![204, 102, 51], "turn={turns}: held fallback triangle interior must be tinted");
@@ -1831,4 +1780,38 @@ fn prepare_on_separate_regions_allocates_in_proportion_to_regions() {
     let _ = r.device().poll(wgpu::PollType::wait_indefinitely());
     assert!(blur.interiors.len() >= 64);
     assert!(allocs <= 64 * 4, "prepare on 64 separate regions must allocate O(N), got {allocs}");
+}
+
+#[test]
+fn moving_picture_with_ordinary_glass_issues_one_uniform_copy_per_change() {
+    let size = [256, 128];
+    let r = document(size);
+    let mut blur = BackdropBlur::new(&r.device, FORMAT);
+    pollster::block_on(r.compilation.prepare_all(blur.pipelines())).unwrap();
+    blur.set_regions(&[region([32., 16., 128., 64.], [12.; 4])]);
+    let mut uploads = crate::Uploads::new(&r.device, 64 * 1024);
+    let mut run = |tx: f32, moved: bool, damage: Option<&[PixelRect]>| -> (u64, [u64; 2]) {
+        let before = crate::test_support::PassCounts::snapshot();
+        let mut enc = r.device().create_command_encoder(&Default::default());
+        blur.encode(
+            &r, &mut enc, &mut uploads, size, 0,
+            layer_core::Affine([1., 0., 0., 1., tx, 0.]), size, moved, damage,
+            |_, _, _| {}, None, &mut Vec::new(),
+        ).unwrap();
+        let writes = crate::test_support::PassCounts::snapshot().delta(before).buffer_writes;
+        uploads.finish_raw(&enc);
+        r.queue().submit([enc.finish()]);
+        let _ = r.device().poll(wgpu::PollType::wait_indefinitely());
+        (writes, blur.frames())
+    };
+    let (_, frames) = run(0., false, None);
+    assert_eq!(frames, [1, 0]);
+    let (reproj_writes, frames) = run(4., true, None);
+    assert_eq!(frames, [1, 1], "a short move reprojects the cached blur");
+    assert_eq!(reproj_writes, 1, "reprojection must issue one uniform copy");
+    let (settle_writes, frames) = run(8., false, Some(&[]));
+    assert_eq!(frames, [2, 1], "settling refreshes the blur and resets reprojection");
+    assert_eq!(settle_writes, 1, "updating paper axes and resetting reprojection together must issue one uniform copy");
+    let (axes_writes, _) = run(12., false, None);
+    assert_eq!(axes_writes, 1, "updating paper axes must issue one uniform copy");
 }

@@ -3249,7 +3249,7 @@ fn a_dragged_panel_shows_the_panel_beneath_it_as_it_does_at_rest() {
     let start = rect_center(app.target_rect(TargetQuery::GroupGrip(Panel::Sizes)).unwrap());
     let end = [wheel[0] + wheel[2] * 0.55 + 252.0, wheel[1] - 60.0];
     let wheel_colors = || {
-        let (extent, bgra) = headless.readback_main_bgra8().unwrap();
+        let (extent, bgra) = headless.readback_composed_bgra8().unwrap();
         let [x0, y0] = [wheel[0] + wheel[2] * 0.55, wheel[1] + wheel[3] * 0.3].map(|v| v as usize);
         (y0..y0 + (wheel[3] * 0.4) as usize).step_by(3).flat_map(|y| (x0..x0 + (wheel[2] * 0.4) as usize).step_by(3).map(move |x| (x, y)))
             .map(|(x, y)| { let px = &bgra[(y * extent[0] as usize + x) * 4..][..3]; px.iter().max().unwrap() - px.iter().min().unwrap() })

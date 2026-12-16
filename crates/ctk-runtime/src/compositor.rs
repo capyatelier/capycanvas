@@ -1,7 +1,7 @@
 use crate::bucket::BucketedExtent;
 use crate::pacing::LatchSlot;
 use crate::platform::{
-    BackdropSource, CompositorPlatform, GpuBackendFactory, GpuContext, Handled, JobLane, LoopBody, LoopSlot, MaybeSend, MaybeSync, PipelineCompiler,
+    CompositorPlatform, GpuBackendFactory, GpuContext, Handled, JobLane, LoopBody, LoopSlot, MaybeSend, MaybeSync, PipelineCompiler,
     PopupAck, ShellJoin,
 };
 use ctk_loop::RUN_AGAIN;
@@ -11,7 +11,7 @@ use crate::state::{
 };
 use crate::ui::CtkApp;
 use ctk::CompositorMotionState;
-use ctk_render::{BackdropBinding, CompositorDriver, PassTarget, PipelineHost, SurfaceColorSpace, SurfaceComposition, UiRenderer};
+use ctk_render::{CompositorDriver, PassTarget, PipelineHost, SurfaceColorSpace, SurfaceComposition, UiRenderer};
 use ctk_scene::{DamageTracker, PixelRect, Rect, SceneTransaction};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
@@ -34,12 +34,6 @@ impl PendingSceneDamage {
             self.mark_full();
         } else if !self.full_redraw {
             self.dirty_rects.extend_from_slice(&scene.dirty_rects);
-        }
-    }
-
-    fn merge_rects(&mut self, rects: Vec<Rect>) {
-        if !self.full_redraw {
-            self.dirty_rects.extend(rects);
         }
     }
 
@@ -569,7 +563,7 @@ impl PooledPopupState {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let redraw = [PixelRect::full(extent.swapchain)];
         self.composition.select(renderer, device);
-        let _ = renderer.prepare_scene(device, queue, &prepared.scene, extent.swapchain, None, None);
+        let _ = renderer.prepare_scene(device, queue, &prepared.scene, extent.swapchain, None);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ui popup encoder"),
         });
@@ -581,7 +575,6 @@ impl PooledPopupState {
                 redraw_rects: &redraw,
                 is_full: true,
             },
-            None,
             None,
         );
         queue.submit(std::iter::once(encoder.finish()));
@@ -843,16 +836,10 @@ struct CompositorLoop<App: CtkApp> {
     outgoing_masks: Vec<ctk_render::BackdropMask>,
     glass_classification: ctk_render::GlassClassification,
     latest_frame: Option<Arc<crate::state::Frame>>,
-    backdrop_source: Option<Arc<dyn BackdropSource>>,
-    backdrop_source_gen: u64,
-    backdrop_revision: u64,
-    seen_backdrop: (u64, u64),
-    last_backdrop_doc: [u8; 16],
-    last_backdrop_compatible: bool,
     last_published_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
     last_presented_glass_weight: u32,
-    uncovered_glass: Vec<ctk_scene::Rect>,
-    last_backdrop_texture: Option<wgpu::Texture>,
+    active_elevated: usize,
+    elevated_idle_deadline_ns: Option<u64>,
     host_texture_revisions: HashMap<u64, (u64, wgpu::Texture)>,
     motion: CompositorMotionState,
     scroll_order: ScrollInputOrder,
@@ -1048,16 +1035,10 @@ impl<App: CtkApp> CompositorLoop<App> {
             outgoing_masks: Vec::new(),
             glass_classification: ctk_render::GlassClassification::default(),
             latest_frame: None,
-            backdrop_source: None,
-            backdrop_source_gen: 0,
-            backdrop_revision: 1,
-            seen_backdrop: (0, 0),
-            last_backdrop_doc: [0; 16],
-            last_backdrop_compatible: false,
             last_published_backdrop: None,
             last_presented_glass_weight: 0,
-            uncovered_glass: Vec::new(),
-            last_backdrop_texture: None,
+            active_elevated: 0,
+            elevated_idle_deadline_ns: None,
             host_texture_revisions: HashMap::new(),
             motion: CompositorMotionState::new(),
             scroll_order: ScrollInputOrder::default(),
@@ -1108,8 +1089,10 @@ impl<App: CtkApp> CompositorLoop<App> {
         self.awaiting_pipelines = false;
         self.frame_callback_inflight = false;
         self.current_extent = None;
-        self.backdrop_source_gen += 1;
-        self.last_backdrop_texture = None;
+        self.last_published_backdrop = None;
+        self.last_presented_glass_weight = 0;
+        self.active_elevated = 0;
+        self.elevated_idle_deadline_ns = None;
         self.pending_damage.mark_full();
         self.dirty = true;
     }
@@ -1252,12 +1235,6 @@ impl<App: CtkApp> CompositorLoop<App> {
                     let _ = self.ui_tx.send(UiMsg::AnimationTick);
                 }
             }
-            CompMsg::SetBackdropSource(source) => {
-                self.backdrop_source = Some(source);
-                self.backdrop_source_gen += 1;
-                self.last_backdrop_texture = None;
-                self.backdrop_revision += 1;
-            }
             CompMsg::SetHostTextures(source) => {
                 *self.shared.telemetry.host_textures.lock().unwrap() = Some(source);
                 self.sync_host_textures();
@@ -1333,9 +1310,6 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
             self.awaiting_pipelines = false;
             handled = Handled::Changed;
         }
-        if self.backdrop_source.as_ref().is_some_and(|src| (self.backdrop_source_gen, src.revision()) != self.seen_backdrop) {
-            handled = Handled::Changed;
-        }
         if self.shared.canvas_geometry.take_content_ready() {
             handled = Handled::Changed;
         }
@@ -1361,10 +1335,28 @@ impl<App: CtkApp> LoopBody for CompositorLoop<App> {
     }
 
     fn render(&mut self) -> Option<u64> {
+        const ELEVATED_IDLE_NS: u64 = 150_000_000;
         let next = self.render_frame();
         let settled = self.latest_scene_presented && !self.dirty && !self.animating && !self.motion.is_active();
         self.shared.telemetry.settled_scene_seq.store(if settled { self.current_scene_seq } else { 0 }, Ordering::Release);
-        next
+        let evict = if settled && self.shared.composed_chrome.has_idle_elevated(self.active_elevated) {
+            let now = self.shared.now_ns();
+            let deadline = *self.elevated_idle_deadline_ns.get_or_insert(now.saturating_add(ELEVATED_IDLE_NS));
+            if now >= deadline {
+                self.shared.composed_chrome.evict_elevated(self.active_elevated);
+                self.elevated_idle_deadline_ns = None;
+                None
+            } else {
+                Some(deadline)
+            }
+        } else {
+            self.elevated_idle_deadline_ns = None;
+            None
+        };
+        match (next, evict) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 }
 
@@ -1401,34 +1393,6 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.driver.damage.clear();
             self.pending_damage.mark_full();
             self.dirty = true;
-        }
-
-        let backdrop_opt = self.backdrop_source.as_ref().and_then(|src| src.latest());
-        let current_backdrop = (self.backdrop_source_gen, backdrop_opt.as_ref().map_or(0, |b| b.revision));
-        let (source_replaced, backdrop_rev_changed) = (current_backdrop.0 != self.seen_backdrop.0, current_backdrop != self.seen_backdrop);
-        self.seen_backdrop = current_backdrop;
-        let backdrop_texture = backdrop_opt.as_ref().map(|b| &b.texture);
-        if source_replaced || self.last_backdrop_texture.as_ref() != backdrop_texture || backdrop_opt.as_ref().is_some_and(|b| !b.damage.is_empty()) || backdrop_rev_changed {
-            self.backdrop_revision += 1;
-            self.last_backdrop_texture = backdrop_texture.cloned();
-        }
-        if let Some(frame) = self.latest_frame.as_ref() {
-            let mut glass = backdrop_opt.as_ref().map_or_else(Vec::new, |b| ctk_render::glass_damage(&frame.scene, &b.damage));
-            let scale = frame.scene.display_list.scale.max(f32::EPSILON);
-            let frame_doc = frame.chrome_backdrop.as_ref().map_or([0; 16], |c| c.document);
-            if source_replaced || frame_doc != self.last_backdrop_doc {
-                self.last_backdrop_doc = frame_doc;
-                let inv = 1.0 / scale;
-                let vp = frame.scene.display_list.viewport;
-                let extent = [(vp.width * scale).round().max(1.0) as u32, (vp.height * scale).round().max(1.0) as u32];
-                ctk_render::classify_glass_into(&frame.scene, extent, &mut self.glass_classification);
-                glass.extend(self.glass_classification.sample_rects.iter().map(|px| {
-                    ctk_scene::Rect::new(px.x as f32 * inv, px.y as f32 * inv, px.width as f32 * inv, px.height as f32 * inv).expand(1.0)
-                }));
-            } else if backdrop_rev_changed && let Some(backdrop) = backdrop_opt.as_ref() {
-                glass.extend(self.uncovered_glass.iter().filter(|r| backdrop.covers(r.to_pixel_rect(scale, backdrop.logical_extent))).map(|r| r.expand(1.0)));
-            }
-            if !glass.is_empty() { self.pending_damage.merge_rects(glass); self.dirty = true; }
         }
 
         let cur_font_epoch = self.resident_fonts.epoch();
@@ -1590,7 +1554,11 @@ impl<App: CtkApp> CompositorLoop<App> {
         let chrome_backdrop_style = render_frame.and_then(|f| f.chrome_backdrop.as_ref());
         let backdrop_changed = match (chrome_backdrop_style, self.last_published_backdrop.as_deref()) {
             (None, None) => false,
-            (Some(s), Some(p)) => p.revision != s.revision || p.regions != self.glass_classification.masks || !self.outgoing_masks.is_empty(),
+            (Some(s), Some(p)) => p.revision != s.revision
+                || p.regions != self.glass_classification.masks
+                || p.elevated.len() != self.glass_classification.elevated.len()
+                || p.elevated.iter().zip(&self.glass_classification.elevated).any(|(a, b)| a != &b.masks)
+                || !self.outgoing_masks.is_empty(),
             _ => true,
         };
         let glass_weight_key = ctk_scene::f32_key(active_scene.display_list.glass_fallback_weight);
@@ -1619,7 +1587,9 @@ impl<App: CtkApp> CompositorLoop<App> {
         }
 
         if cfg.generation != self.shared.shell.layout.load().geometry_epoch { return RUN_AGAIN; }
-        let (target_texture, acquired_age) = self.shared.composed_chrome.acquire()?;
+        let elevated_count = self.glass_classification.elevated.len();
+        let (slot_idx, target_texture, elevated_textures, acquired_age) =
+            self.shared.composed_chrome.acquire_layers(&self.device, elevated_count)?;
 
         let buffer_age = if needs_reconfig || self.pending_damage.full_redraw {
             0
@@ -1627,32 +1597,20 @@ impl<App: CtkApp> CompositorLoop<App> {
             acquired_age
         };
         let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let elevated_views: Vec<wgpu::TextureView> = elevated_textures.iter()
+            .map(|tex| tex.create_view(&wgpu::TextureViewDescriptor::default()))
+            .collect();
 
-        let expected_doc = render_frame.and_then(|f| f.chrome_backdrop.as_ref()).map_or([0; 16], |c| c.document);
-        let compatible_backdrop = backdrop_opt.as_ref().filter(|b| b.compatible(
-            expected_doc, extent.physical, cfg.generation, active_scene.display_list.blur_levels, active_scene.display_list.blur_offset));
-        if self.last_backdrop_compatible != compatible_backdrop.is_some() {
-            self.last_backdrop_compatible = compatible_backdrop.is_some();
-            self.backdrop_revision += 1;
-        }
-        let backdrop_view = compatible_backdrop.map(|b| b.texture.create_view(&wgpu::TextureViewDescriptor::default()));
-        let backdrop_binding = compatible_backdrop.zip(backdrop_view.as_ref()).map(|(b, v)| {
-            BackdropBinding::new(v, b.extent, b.reprojection, ctk_render::BackdropSampleSpace::for_view(b.color_space, b.texture.format()))
-                .with_revision(self.backdrop_revision).with_valid(&b.valid, b.cache_extent)
-        });
-        let sample_rects = self.glass_classification.sample_rects.clone();
-        let inv_scale = 1.0 / active_scene.display_list.scale.max(f32::EPSILON);
-        self.uncovered_glass = sample_rects.iter().filter(|&&px| backdrop_binding.is_none_or(|b| !b.covers(px)))
-            .map(|px| ctk_scene::Rect::new(px.x as f32 * inv_scale, px.y as f32 * inv_scale, px.width as f32 * inv_scale, px.height as f32 * inv_scale)).collect();
-        let sampled_document = compatible_backdrop.filter(|_| !sample_rects.is_empty()).map_or([0; 16], |b| b.document);
         if let Some(outgoing) = self.outgoing_scene.take()
             && outgoing.display_list.viewport == base_scene.display_list.viewport
             && outgoing.display_list.scale == base_scene.display_list.scale
         {
-            self.outgoing_masks = ctk_render::classify_glass(&outgoing, extent.physical).masks.into_iter()
+            let out_cls = ctk_render::classify_glass(&outgoing, extent.physical);
+            self.outgoing_masks = out_cls.masks.into_iter()
+                .chain(out_cls.elevated.into_iter().flat_map(|e| e.masks))
                 .map(|m| ctk_render::BackdropMask { mesh_id: if m.mesh_id != 0 { m.mesh_id | (1 << 63) } else { 0 }, ..m })
                 .collect();
-            self.driver.capture_outgoing(&self.device, &self.queue, &outgoing, extent.swapchain, backdrop_binding);
+            self.driver.capture_outgoing(&self.device, &self.queue, &outgoing, extent.swapchain);
             self.motion.begin_cross_fade(frame_start_ns);
         }
         let cross_fade = self.motion.cross_fade_opacity(frame_start_ns);
@@ -1660,21 +1618,34 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.outgoing_masks.clear();
         }
         self.driver.composition.fade_outgoing(cross_fade);
-        let profile = self.driver.render(
+        let rendered = self.driver.render_layers(
             &self.device,
             &self.queue,
+            slot_idx,
             &target_view,
+            &elevated_views,
             extent.swapchain,
             buffer_age,
-            backdrop_binding,
             Some(active_scene),
         );
+        let profile = rendered.profile;
 
+        let total_cmds = active_scene.display_list.commands.len();
+        let splits: Vec<usize> = self.glass_classification.elevated.iter().map(|e| e.split_idx).collect();
+        let base_end = splits.first().copied().unwrap_or(total_cmds);
         let coverage = if cross_fade.is_some() {
             vec![PixelRect::full(extent.swapchain)]
         } else {
-            ctk_render::chrome_coverage(active_scene, extent.swapchain)
+            ctk_render::chrome_coverage_range(active_scene, 0..base_end, extent.swapchain)
         };
+        let elevated_layers: Vec<ctk_render::ElevatedChromeLayer> = elevated_textures.into_iter().enumerate()
+            .map(|(k, texture)| {
+                let start = splits[k];
+                let end = splits.get(k + 1).copied().unwrap_or(total_cmds);
+                let layer_cov = ctk_render::chrome_coverage_range(active_scene, start..end, extent.swapchain);
+                ctk_render::ElevatedChromeLayer { texture, coverage: layer_cov }
+            })
+            .collect();
         let fallbacks = self.glass_classification.fallbacks.clone();
         let published_backdrop = chrome_backdrop_style.map(|style| {
             let regions: Vec<_> = match cross_fade {
@@ -1683,9 +1654,10 @@ impl<App: CtkApp> CompositorLoop<App> {
                     .chain(self.glass_classification.masks.iter().copied()).collect(),
                 _ => self.glass_classification.masks.clone(),
             };
+            let elevated = self.glass_classification.elevated.iter().map(|e| e.masks.clone()).collect();
             let next = ctk_render::ChromeBackdrop {
                 revision: style.revision, document: style.document, surround: style.surround,
-                blur_levels: style.blur_levels, blur_offset: style.blur_offset, regions,
+                blur_levels: style.blur_levels, blur_offset: style.blur_offset, regions, elevated,
             };
             match self.last_published_backdrop.as_ref() {
                 Some(prev) if **prev == next => Arc::clone(prev),
@@ -1697,7 +1669,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             }
         });
         if published_backdrop.is_none() { self.last_published_backdrop = None; }
-        let ui_damage = if profile.full_redraw { vec![PixelRect::full(extent.swapchain)] } else { profile.present_damage.clone() };
+        let ui_damage = rendered.base_damage;
+        let elevated_damage = rendered.elevated_damage;
         let composed_configure = configure_serial.map(|serial| ctk_render::ChromeConfigure {
             generation: cfg.generation,
             serial,
@@ -1738,20 +1711,22 @@ impl<App: CtkApp> CompositorLoop<App> {
         self.output.describe();
         self.platform.flush_before_main_present();
 
+        drop(elevated_views);
         drop(target_view);
+        self.active_elevated = elevated_layers.len();
         self.shared.composed_chrome.publish(
             &target_texture,
+            elevated_layers,
             cfg.generation,
             extent.physical,
             scale,
             corner_radius,
             composed_configure,
             &ui_damage,
+            &elevated_damage,
             coverage,
             fallbacks,
             published_backdrop,
-            sample_rects,
-            sampled_document,
         );
         self.platform.flush_main_commit();
 

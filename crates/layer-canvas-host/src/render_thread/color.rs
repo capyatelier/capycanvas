@@ -283,7 +283,6 @@ impl Worker {
         self.renderer.set_watercolor_evaporation(evaporation);
         self.overlays = None;
         self.presenter = candidate.presenter;
-        if let Ok(mut slot) = self.backdrop.lock() { *slot = None; }
         self.renderer.set_telemetry_enabled(telemetry);
         self.sync_navigator_visibility();
         self.last_view = None;

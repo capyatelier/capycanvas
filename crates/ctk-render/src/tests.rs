@@ -11,7 +11,7 @@ use ctk_scene::{
 
 use crate::layer_cache::{LayerCache, bucket_size};
 use crate::{
-    BackdropBinding, CompositorDriver, CustomDrawSpec, CustomPipelineSlot, CustomRenderInfo,
+    CompositorDriver, CustomDrawSpec, CustomPipelineSlot, CustomRenderInfo,
     CustomRenderNode, CustomStorageBuffer, PipelineHost, PrewarmQueue, SurfaceColorSpace, UiRenderer,
 };
 use crate::test_support::HeldPipelines;
@@ -172,60 +172,6 @@ fn create_target(device: &wgpu::Device, extent: [u32; 2]) -> (wgpu::Texture, wgp
     (tex, view)
 }
 
-fn create_backdrop(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    extent: [u32; 2],
-) -> (wgpu::Texture, wgpu::TextureView, [u32; 2]) {
-    let bw = extent[0].div_ceil(4).max(1);
-    let bh = extent[1].div_ceil(4).max(1);
-    let tex = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("ui test backdrop"),
-        size: wgpu::Extent3d {
-            width: bw,
-            height: bh,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let mut pixels = vec![0u8; (bw * bh * 4) as usize];
-    for y in 0..bh {
-        for x in 0..bw {
-            let i = ((y * bw + x) * 4) as usize;
-            pixels[i] = ((x * 255) / bw.max(1)) as u8;
-            pixels[i + 1] = ((y * 255) / bh.max(1)) as u8;
-            pixels[i + 2] = 140;
-            pixels[i + 3] = 255;
-        }
-    }
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: &tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        &pixels,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(bw * 4),
-            rows_per_image: Some(bh),
-        },
-        wgpu::Extent3d {
-            width: bw,
-            height: bh,
-            depth_or_array_layers: 1,
-        },
-    );
-    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-    (tex, view, [bw, bh])
-}
-
 fn readback_rgba8(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -319,29 +265,11 @@ fn squircle_sdf_cpu(p: [f32; 2], bounds: [f32; 4], radii: [f32; 4]) -> f32 {
 }
 
 #[test]
-fn sampled_backdrop_preserves_primaries_and_decodes_the_transfer_once() {
-    use crate::BackdropSampleSpace as Sample;
-    use SurfaceColorSpace as Color;
-    use wgpu::TextureFormat::{Bgra8Unorm, Bgra8UnormSrgb, Rgba16Float};
-    for (format, color, expected) in [
-        (Bgra8Unorm, Color::Srgb, Sample::Srgb), (Bgra8UnormSrgb, Color::Srgb, Sample::LinearSrgb),
-        (Bgra8Unorm, Color::DisplayP3, Sample::DisplayP3), (Bgra8UnormSrgb, Color::DisplayP3, Sample::LinearDisplayP3),
-        (Rgba16Float, Color::ExtendedLinearSrgb, Sample::LinearSrgb), (Rgba16Float, Color::ExtendedSrgb, Sample::ExtendedSrgb),
-        (Rgba16Float, Color::WindowsScrgb, Sample::WindowsScrgb), (Rgba16Float, Color::Bt2100Pq, Sample::Bt2100Pq),
-    ] {
-        assert_eq!(Sample::for_view(color, format), expected, "{color:?} in {format:?}");
-    }
-}
-
-#[test]
 fn incremental_damage_matches_full_redraw() {
     let (device, queue) = headless_device();
     let extent = [960, 640];
     let viewport = [extent[0] as f32, extent[1] as f32];
     let scale = 1.0;
-
-    let (_backdrop_tex, backdrop_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&backdrop_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
 
     let (inc_tex, inc_view) = create_target(&device, extent);
     let (full_tex, full_view) = create_target(&device, extent);
@@ -363,7 +291,6 @@ fn incremental_damage_matches_full_redraw() {
         &inc_view,
         extent,
         0,
-        Some(backdrop),
         Some(&scene1),
     );
     assert!(p1.full_redraw);
@@ -379,7 +306,6 @@ fn incremental_damage_matches_full_redraw() {
         &inc_view,
         extent,
         1,
-        Some(backdrop),
         Some(&scene2),
     );
     assert!(!p2.full_redraw);
@@ -402,7 +328,6 @@ fn incremental_damage_matches_full_redraw() {
         &full_view,
         extent,
         0,
-        Some(backdrop),
         Some(&scene2_full),
     );
     assert!(p_full.full_redraw);
@@ -434,7 +359,6 @@ fn incremental_damage_matches_full_redraw() {
         &inc_view,
         extent,
         2,
-        Some(backdrop),
         Some(&scene3),
     );
     assert!(
@@ -462,7 +386,7 @@ fn glass_path_preserves_a_receiver_gap_and_draws_the_join_once() {
             tint: [1.,0.,0.,0.5], contrast: None, mode: GlassMode::CanvasBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT });
         let scene = SceneTransaction { display_list: Arc::new(list), transforms: TransformTree::new(), clips: Default::default(),
             effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(), dirty_rects: Vec::new(), full_redraw: true };
-        driver.render(&device,&queue,&view,extent,0,None,Some(&scene));
+        driver.render(&device,&queue,&view,extent,0,Some(&scene));
         let pixels = readback_rgba8(&device,&queue,&texture,extent);
         let alpha = |x,y| pixels[4 * ((y*scale*extent[0]+x*scale) as usize) + 3];
         for (x,y) in [(5,14),(14,8),(14,20)] { assert!((126..=129).contains(&alpha(x,y)), "{x},{y} at {scale}x: {}", alpha(x,y)); }
@@ -489,7 +413,7 @@ fn histogram_pixels_have_a_continuous_translucent_plateau_and_a_fractional_peak(
         effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(),
         dirty_rects: Vec::new(), full_redraw: true,
     };
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+    driver.render(&device, &queue, &view, extent, 0, Some(&scene));
     let bytes = readback_rgba8(&device, &queue, &texture, extent);
     for x in 0..extent[0] {
         for (y, interval) in [(13, (1.25_f32, 232.25_f32)), (4, (116.75, 116.75 + 231. / 256.))] {
@@ -547,7 +471,7 @@ fn squircle_corners_match_superellipse_and_corner_fit() {
                 full_redraw: true,
             };
 
-            driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+            driver.render(&device, &queue, &view, extent, 0, Some(&tx));
             let bytes = readback_rgba8(&device, &queue, &tex, extent);
 
             let px_bounds = [
@@ -625,7 +549,7 @@ fn uc4_control_baselines_center_cap_ink_in_their_box_without_recentering_descend
             let (texture, view) = create_target(&device, extent);
             let mut renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
             renderer.set_font_context(parley::FontContext::new());
-            CompositorDriver::new(&device, &queue, renderer).render(&device, &queue, &view, extent, 0, None, Some(&scene));
+            CompositorDriver::new(&device, &queue, renderer).render(&device, &queue, &view, extent, 0, Some(&scene));
             let pixels = readback_rgba8(&device, &queue, &texture, extent);
             let bands = |index: usize, x_end: usize| {
                 let stride = extent[0] as usize;
@@ -705,7 +629,7 @@ fn shaped_and_positioned_glyphs_share_four_nearest_pixel_phases_at_both_scales()
             effects: EffectTree::new(), scrolls: ScrollTree::new(), hit_regions: HitTestRegions::default(),
             dirty_rects: Vec::new(), full_redraw: true,
         };
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+        driver.render(&device, &queue, &view, extent, 0, Some(&scene));
         let pixels = readback_rgba8(&device, &queue, &texture, extent);
         let row_bytes = (extent[0] * row * 4) as usize;
         let mut masks = Vec::new();
@@ -732,7 +656,7 @@ fn shaped_and_positioned_glyphs_share_four_nearest_pixel_phases_at_both_scales()
         }
         assert_eq!(driver.renderer.glyph_atlas.raster_count(), 4);
         assert_eq!(driver.renderer.glyph_atlas.shape_count(), 1);
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+        driver.render(&device, &queue, &view, extent, 0, Some(&scene));
         assert_eq!(driver.renderer.glyph_atlas.raster_count(), 4);
         assert_eq!(driver.renderer.glyph_atlas.shape_count(), 1);
     }
@@ -761,7 +685,7 @@ fn rotated_glyphs_land_on_their_rotated_pen_and_keep_their_ink() {
                 list.push(DrawCmd::TextRun(run));
             }
         }
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&empty_tx(list, ClipTree::new())));
+        driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx(list, ClipTree::new())));
         let pixels = readback_rgba8(&device, &queue, &texture, extent);
         let ink = |row: u32, k: u32| {
             let (mut mass, mut cx, mut cy) = (0f64, 0f64, 0f64);
@@ -871,7 +795,7 @@ fn text_shapes_and_rasterizes_15_languages_and_emoji() {
     };
 
     let shapes_after_prewarm = driver.renderer.glyph_atlas.shape_count();
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
 
     assert_eq!(
         driver.renderer.glyph_atlas.shape_count(),
@@ -880,7 +804,7 @@ fn text_shapes_and_rasterizes_15_languages_and_emoji() {
 
     let shapes_steady = driver.renderer.glyph_atlas.shape_count();
     let rasters_steady = driver.renderer.glyph_atlas.raster_count();
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     assert_eq!(driver.renderer.glyph_atlas.shape_count(), shapes_steady);
     assert_eq!(driver.renderer.glyph_atlas.raster_count(), rasters_steady);
 
@@ -1010,7 +934,7 @@ fn shadow_sdf_is_finite_across_extreme_blur_ratios_and_surface_color_spaces() {
         dirty_rects: Vec::new(),
         full_redraw: true,
     };
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
 
     let pixels = readback_rgba16f(&device, &queue, &tex, extent);
     for bits in pixels.iter().flatten() {
@@ -1089,7 +1013,7 @@ fn damage_render_area_does_not_stick_to_reused_view() {
     };
 
     let init = make_quad_scene(Rect::new(0.0, 0.0, 256.0, 256.0), [0.1, 0.1, 0.8, 1.0], true, vec![]);
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&init));
+    driver.render(&device, &queue, &view, extent, 0, Some(&init));
 
     let partial = make_quad_scene(
         Rect::new(0.0, 0.0, 64.0, 64.0),
@@ -1097,7 +1021,7 @@ fn damage_render_area_does_not_stick_to_reused_view() {
         false,
         vec![Rect::new(0.0, 0.0, 64.0, 64.0)],
     );
-    let p_part = driver.render(&device, &queue, &view, extent, 1, None, Some(&partial));
+    let p_part = driver.render(&device, &queue, &view, extent, 1, Some(&partial));
     assert!(!p_part.full_redraw);
 
     let after_partial = readback_rgba8(&device, &queue, &tex, extent);
@@ -1114,7 +1038,7 @@ fn damage_render_area_does_not_stick_to_reused_view() {
         true,
         vec![],
     );
-    let p_full = driver.render(&device, &queue, &view, extent, 0, None, Some(&full_green));
+    let p_full = driver.render(&device, &queue, &view, extent, 0, Some(&full_green));
     assert!(p_full.full_redraw);
 
     let bytes = readback_rgba8(&device, &queue, &tex, extent);
@@ -1133,7 +1057,7 @@ fn damage_render_area_does_not_stick_to_reused_view() {
         false,
         vec![Rect::new(0.0, 0.0, 64.0, 64.0)],
     );
-    let p_part2 = driver.render(&device, &queue, &view, extent, 1, None, Some(&partial2));
+    let p_part2 = driver.render(&device, &queue, &view, extent, 1, Some(&partial2));
     assert!(!p_part2.full_redraw);
 
     let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
@@ -1169,150 +1093,6 @@ fn damage_render_area_does_not_stick_to_reused_view() {
             "pixel ({x},{y}) on reused view after partial pass must not stay clipped: {:?}",
             &cleared[i..i + 4]
         );
-    }
-}
-
-#[test]
-fn option_a_moving_glass_matches_still_glass_with_zero_trailing_or_seams() {
-    let (device, queue) = headless_device();
-    let extent = [640u32, 480u32];
-    let viewport = [extent[0] as f32, extent[1] as f32];
-    let (_backdrop_tex, backdrop_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&backdrop_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
-
-    let (moving_tex, moving_view) = create_target(&device, extent);
-    let (still_tex, still_view) = create_target(&device, extent);
-    let (full_tex, full_view) = create_target(&device, extent);
-
-    let tint = [0.22_f32, 0.24, 0.28, 0.78];
-    let border = [1.0_f32, 1.0, 1.0, 0.12];
-    let panel_rect = Rect::new(80.0, 60.0, 200.0, 220.0);
-
-    let build_panel_scene = |offset: [f32; 2], mode: ctk_scene::GlassMode, dirty: Vec<Rect>, full: bool| {
-        let mut transforms = TransformTree::new();
-        let tx = transforms.push(Some(TransformId::ROOT), offset, [1.0, 1.0]);
-        transforms.resolve();
-        let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), 1.0);
-        if mode == ctk_scene::GlassMode::ElevatedBlur {
-            list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(278.0, 278.0, 1.0, 1.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
-                fill: [0.0, 0.0, 0.0, 0.002], border_color: [0.0; 4], border_width: 0.0,
-                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-            });
-        }
-        list.push(DrawCmd::GlassPanel {
-            rect: panel_rect,
-            radii: Radii::uniform(TEST_SURFACE_RADIUS),
-            shape: ShapeKind::Squircle,
-            tint,
-            border_color: border,
-            border_width: 1.0,
-            mode,
-            transform: tx,
-            clip: None,
-            effect: EffectId::ROOT,
-            contrast: None,
-        });
-        SceneTransaction {
-            display_list: Arc::new(list),
-            transforms,
-            clips: Default::default(),
-            effects: EffectTree::new(),
-            scrolls: ScrollTree::new(),
-            hit_regions: HitTestRegions::default(),
-            dirty_rects: dirty,
-            full_redraw: full,
-        }
-    };
-
-    let renderer_m = UiRenderer::new(
-        &device,
-        &queue,
-        wgpu::TextureFormat::Rgba8Unorm,
-        SurfaceColorSpace::Srgb,
-        None,
-    );
-    let mut driver_m = CompositorDriver::new(&device, &queue, renderer_m);
-
-    let s0 = build_panel_scene([0.0, 0.0], ctk_scene::GlassMode::ElevatedBlur, vec![], true);
-    driver_m.render(&device, &queue, &moving_view, extent, 0, Some(backdrop), Some(&s0));
-
-    let renderer_s = UiRenderer::new(
-        &device,
-        &queue,
-        wgpu::TextureFormat::Rgba8Unorm,
-        SurfaceColorSpace::Srgb,
-        None,
-    );
-    let mut driver_s = CompositorDriver::new(&device, &queue, renderer_s);
-    let s_still = build_panel_scene([0.0, 0.0], ctk_scene::GlassMode::CanvasBlur, vec![], true);
-    driver_s.render(&device, &queue, &still_view, extent, 0, Some(backdrop), Some(&s_still));
-
-    let moving_px = readback_rgba8(&device, &queue, &moving_tex, extent);
-    let still_px = readback_rgba8(&device, &queue, &still_tex, extent);
-
-    for y in 90..250usize {
-        for x in 110..250usize {
-            let i = (y * extent[0] as usize + x) * 4;
-            let m = &moving_px[i..i + 4];
-            let s = &still_px[i..i + 4];
-            assert_eq!(m[3], 255, "ElevatedBlur interior ({x},{y}) must be opaque");
-            let u = (x as f32 + 0.5) / extent[0] as f32;
-            let v = (y as f32 + 0.5) / extent[1] as f32;
-            let bx = (u * blur_size[0] as f32).clamp(0.0, (blur_size[0] - 1) as f32);
-            let by = (v * blur_size[1] as f32).clamp(0.0, (blur_size[1] - 1) as f32);
-            let blur_r = (bx / blur_size[0] as f32) * 255.0;
-            let blur_g = (by / blur_size[1] as f32) * 255.0;
-            let blur_b = 140.0_f32;
-            let a = s[3] as f32 / 255.0;
-            let comp_r = (s[0] as f32 + blur_r * (1.0 - a)).round().clamp(0.0, 255.0);
-            let comp_g = (s[1] as f32 + blur_g * (1.0 - a)).round().clamp(0.0, 255.0);
-            let comp_b = (s[2] as f32 + blur_b * (1.0 - a)).round().clamp(0.0, 255.0);
-            assert!(
-                (m[0] as f32 - comp_r).abs() <= 4.0
-                    && (m[1] as f32 - comp_g).abs() <= 4.0
-                    && (m[2] as f32 - comp_b).abs() <= 4.0,
-                "glass mismatch at ({x},{y}): moving={m:?} expected=({comp_r:.0},{comp_g:.0},{comp_b:.0})"
-            );
-        }
-    }
-
-    let offset1 = [180.0_f32, 110.0_f32];
-    let dirty_union = panel_rect.expand(4.0).union(panel_rect.translate(offset1[0], offset1[1]).expand(4.0));
-    let s1 = build_panel_scene(
-        offset1,
-        ctk_scene::GlassMode::ElevatedBlur,
-        vec![dirty_union],
-        false,
-    );
-    let p1 = driver_m.render(&device, &queue, &moving_view, extent, 1, Some(backdrop), Some(&s1));
-    assert!(!p1.full_redraw);
-
-    let renderer_f = UiRenderer::new(
-        &device,
-        &queue,
-        wgpu::TextureFormat::Rgba8Unorm,
-        SurfaceColorSpace::Srgb,
-        None,
-    );
-    let mut driver_f = CompositorDriver::new(&device, &queue, renderer_f);
-    let s1_full = build_panel_scene(offset1, ctk_scene::GlassMode::ElevatedBlur, vec![], true);
-    driver_f.render(&device, &queue, &full_view, extent, 0, Some(backdrop), Some(&s1_full));
-
-    let moved_px = readback_rgba8(&device, &queue, &moving_tex, extent);
-    let full_px = readback_rgba8(&device, &queue, &full_tex, extent);
-    assert_eq!(moved_px, full_px, "incremental ElevatedBlur diverged from full redraw");
-
-    for y in 70..150usize {
-        for x in 90..220usize {
-            let i = (y * extent[0] as usize + x) * 4;
-            assert_eq!(
-                &moved_px[i..i + 4],
-                &[0, 0, 0, 0],
-                "vacated region ({x},{y}) kept trailing glass pixel: {:?}",
-                &moved_px[i..i + 4]
-            );
-        }
     }
 }
 
@@ -1406,7 +1186,7 @@ fn surface_edges_meet_on_device_pixels_at_rest_and_in_motion() {
         list.push(quad(Rect::new(40.0 + 9.0 * k as f32, 35.0 + offset, 6.0, 1.0), [1.0; 4], 0.0));
     }
     let tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     let px = readback_rgba8(&device, &queue, &tex, extent);
     let column = |x: u32| (0..extent[1]).map(|y| px_at(&px, extent[0], x, y)[3]).collect::<Vec<_>>();
     let rest = column(12);
@@ -1479,8 +1259,8 @@ fn cached_shadow_matches_analytical_across_panels_pills_and_rails() {
             dirty_rects: Vec::new(),
             full_redraw: true,
         };
-        let _ = driver.render(&device, &queue, &view, phys_extent, 0, None, Some(&tx));
-        let p1 = driver.render(&device, &queue, &view, phys_extent, 0, None, Some(&tx));
+        let _ = driver.render(&device, &queue, &view, phys_extent, 0, Some(&tx));
+        let p1 = driver.render(&device, &queue, &view, phys_extent, 0, Some(&tx));
         assert_eq!(p1.alloc_count, 0);
 
         let px = readback_rgba8(&device, &queue, &tex, phys_extent);
@@ -1788,7 +1568,7 @@ fn moving_a_retained_layer_composites_its_raster_without_reemitting_content() {
     };
     let mut frame = |offset: [f32; 2]| {
         let before = content_renders.load(Ordering::Relaxed);
-        let draws = driver.render(&device, &queue, &view, extent, 0, None, Some(&panel_at(offset))).draw_calls;
+        let draws = driver.render(&device, &queue, &view, extent, 0, Some(&panel_at(offset))).draw_calls;
         (content_renders.load(Ordering::Relaxed) - before, draws)
     };
     let direct = frame([40.0, 30.0]);
@@ -1854,19 +1634,19 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
     };
 
     let tx0 = make_scene(1, [0.9, 0.2, 0.1], [0.1, 0.8, 0.2]);
-    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx0));
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx0));
     let px0 = readback_rgba8(&device, &queue, &tex, extent);
     let cached_px0 = &px0[(96 * 256 + 96) * 4..][..4];
     let direct_px0 = &px0[(216 * 256 + 216) * 4..][..4];
     assert!(cached_px0[0] > 210 && cached_px0[1] < 70 && cached_px0[3] == 255);
     assert!(direct_px0[1] > 180 && direct_px0[0] < 60 && direct_px0[3] == 255);
 
-    let p_hit = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx0));
+    let p_hit = driver.render(&device, &queue, &view, extent, 0, Some(&tx0));
     assert_eq!(p_hit.alloc_count, 0);
     assert_eq!(px0, readback_rgba8(&device, &queue, &tex, extent));
 
     let tx1 = make_scene(2, [0.1, 0.3, 0.95], [0.9, 0.8, 0.1]);
-    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx1));
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx1));
     let px1 = readback_rgba8(&device, &queue, &tex, extent);
     let cached_px1 = &px1[(96 * 256 + 96) * 4..][..4];
     assert!(cached_px1[2] > 220 && cached_px1[0] < 60);
@@ -1875,7 +1655,7 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
     for step in 3..15u64 {
         let t = (step as f32) / 15.0;
         let tx = make_scene(step, [t, 1.0 - t, 0.5], [0.2, t, 0.8]);
-        let prof = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        let prof = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
         assert_eq!(prof.alloc_count, 0, "custom cache allocated on step {step}");
     }
     assert_eq!(driver.renderer.estimated_gpu_bytes(), bytes_after_two);
@@ -1883,7 +1663,7 @@ fn custom_render_node_caches_layer_and_supports_direct_draw() {
     for space in [crate::ChromeWorkingSpace::Rec2100Pq, crate::ChromeWorkingSpace::Srgb] {
         driver.composition.set_color_policy(space, Default::default());
         let tx = make_scene(14, [0.25, 0.50, 0.75], [0.25, 0.50, 0.75]);
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
         let pixels = readback_rgba8(&device, &queue, &tex, extent);
         for (x, y) in [(96, 96), (216, 216)] {
             let got = px_at(&pixels, extent[0], x, y);
@@ -1953,7 +1733,7 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
         true,
         Vec::new(),
     );
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&open_tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&open_tx));
     assert_eq!(driver.renderer.custom_cache_len(), 1);
     assert!(driver.renderer.layer_cache.in_use_bytes() > baseline_in_use);
     assert_eq!(bake_calls.load(Ordering::Relaxed), 1);
@@ -1977,19 +1757,19 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
         vec![Rect::new(200.0, 200.0, 40.0, 40.0)],
     );
     for _ in 0..8 {
-        let p = driver.render(&device, &queue, &view, extent, 1, None, Some(&inc_tx));
+        let p = driver.render(&device, &queue, &view, extent, 1, Some(&inc_tx));
         assert!(!p.full_redraw);
         assert_eq!(driver.renderer.custom_cache_len(), 1);
     }
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&open_tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&open_tx));
     assert_eq!(bake_calls.load(Ordering::Relaxed), 1);
 
     let empty_tx = make_tx(Vec::new(), true, Vec::new());
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&empty_tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx));
     assert_eq!(driver.renderer.custom_cache_len(), 0);
     assert_eq!(driver.renderer.layer_cache.in_use_bytes(), baseline_in_use);
     for _ in 0..6 {
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&empty_tx));
+        driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx));
     }
     assert_eq!(driver.renderer.layer_cache.total_bytes(), baseline_total);
 
@@ -2009,7 +1789,7 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
         ));
     }
     let twelve_tx = make_tx(twelve_cmds, true, Vec::new());
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&twelve_tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&twelve_tx));
     assert!(driver.renderer.custom_cache_len() <= 8);
     assert!(
         driver.renderer.layer_cache.total_bytes() <= driver.renderer.layer_cache.budget_bytes()
@@ -2057,7 +1837,7 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
         .map(|i| custom_cmd(Rect::new(0.0, 0.0, 1022.0, 1022.0), 500 + i, [0.5, 0.4, 0.3]))
         .collect();
     let huge_tx = make_tx(huge_cmds, true, Vec::new());
-    pq_driver.render(&device, &queue, &pq_view, extent, 0, None, Some(&huge_tx));
+    pq_driver.render(&device, &queue, &pq_view, extent, 0, Some(&huge_tx));
     assert!(
         pq_driver.renderer.layer_cache.total_bytes()
             <= pq_driver.renderer.layer_cache.budget_bytes(),
@@ -2066,7 +1846,7 @@ fn custom_cache_releases_undrawn_entries_and_respects_budget_and_cap() {
         pq_driver.renderer.layer_cache.budget_bytes()
     );
     for _ in 0..6 {
-        pq_driver.render(&device, &queue, &pq_view, extent, 0, None, Some(&empty_tx));
+        pq_driver.render(&device, &queue, &pq_view, extent, 0, Some(&empty_tx));
     }
     assert_eq!(pq_driver.renderer.custom_cache_len(), 0);
     assert_eq!(pq_driver.renderer.layer_cache.total_bytes(), pq_baseline);
@@ -2150,7 +1930,7 @@ fn aabb_clipped_quads_and_occluded_interiors_match_reference() {
         dirty_rects: Vec::new(),
         full_redraw: true,
     };
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     let px = readback_rgba8(&device, &queue, &tex, extent);
 
     let at = |x: usize, y: usize| -> [u8; 4] {
@@ -2294,7 +2074,7 @@ fn window_corner_mask_clips_floating_corners_and_preserves_square_windows() {
     };
 
     let tx_round = make_scene(12.0, true, Vec::new());
-    let round_prof = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx_round));
+    let round_prof = driver.render(&device, &queue, &view, extent, 0, Some(&tx_round));
     let round_px = readback_rgba8(&device, &queue, &tex, extent);
     for (x, y) in [(0, 0), (127, 0), (0, 127), (127, 127)] {
         assert_eq!(at(&round_px, x, y), [0, 0, 0, 0], "corner ({x},{y}) not transparent");
@@ -2307,12 +2087,12 @@ fn window_corner_mask_clips_floating_corners_and_preserves_square_windows() {
     assert!((arc_before[0] as i32 - arc_before[3] as i32).abs() <= 1);
 
     let tx_mid_damage = make_scene(12.0, false, vec![Rect::new(40.0, 40.0, 48.0, 48.0)]);
-    let mid_prof = driver.render(&device, &queue, &view, extent, 1, None, Some(&tx_mid_damage));
+    let mid_prof = driver.render(&device, &queue, &view, extent, 1, Some(&tx_mid_damage));
     let mid_px = readback_rgba8(&device, &queue, &tex, extent);
     assert_eq!(at(&mid_px, 3, 3), arc_before, "unrelated partial damage darkened corner arc");
 
     let tx_corner_damage = make_scene(12.0, false, vec![Rect::new(104.0, 0.0, 24.0, 24.0)]);
-    let corner_prof = driver.render(&device, &queue, &view, extent, 1, None, Some(&tx_corner_damage));
+    let corner_prof = driver.render(&device, &queue, &view, extent, 1, Some(&tx_corner_damage));
     let corner_px = readback_rgba8(&device, &queue, &tex, extent);
     assert_eq!(at(&corner_px, 127, 0), [0, 0, 0, 0]);
     let tr_arc = at(&corner_px, 124, 3);
@@ -2324,7 +2104,7 @@ fn window_corner_mask_clips_floating_corners_and_preserves_square_windows() {
     );
 
     let tx_square = make_scene(0.0, true, Vec::new());
-    let sq_prof = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx_square));
+    let sq_prof = driver.render(&device, &queue, &view, extent, 0, Some(&tx_square));
     let sq_px = readback_rgba8(&device, &queue, &tex, extent);
     for (x, y) in [(0, 0), (127, 0), (0, 127), (127, 127)] {
         assert_eq!(at(&sq_px, x, y), [255, 0, 0, 255], "square corner ({x},{y}) clipped");
@@ -2336,7 +2116,7 @@ fn window_corner_mask_clips_floating_corners_and_preserves_square_windows() {
     );
 
     driver.renderer.set_clips_window(false);
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx_round));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx_round));
     let composed_px = readback_rgba8(&device, &queue, &tex, extent);
     for (x, y) in [(0, 0), (3, 3), (124, 3), (127, 127)] {
         assert_eq!(at(&composed_px, x, y), [255, 0, 0, 255], "the canvas clips a composed UI once, so the UI keeps corner ({x},{y})");
@@ -2388,7 +2168,7 @@ fn monitor_blending_changes_one_full_frame_then_preserves_damage_and_popup_alpha
     };
     let mut check = |space, output, tx: &SceneTransaction, age, full, expected: [[u8; 4]; 3]| {
         driver.composition.set_color_policy(space, output);
-        let profile = driver.render(&device, &queue, &view, extent, age, None, Some(tx));
+        let profile = driver.render(&device, &queue, &view, extent, age, Some(tx));
         assert_eq!(profile.full_redraw, full);
         let pixels = readback_rgba8(&device, &queue, &tex, extent);
         for (x, want) in [8, 48, 80].into_iter().zip(expected) {
@@ -2436,10 +2216,10 @@ fn a_menu_and_a_tooltip_draw_on_every_surface_format_whichever_format_the_ui_pip
                 let mut composition = crate::SurfaceComposition::new(surface_format);
                 let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
                 composition.select(&mut renderer, &device);
-                renderer.prepare_scene(&device, &queue, scene, extent, None, None);
+                renderer.prepare_scene(&device, &queue, scene, extent, None);
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
                 let redraw = [ctk_scene::PixelRect::full(extent)];
-                composition.encode(&renderer, &device, &mut encoder, crate::PassTarget { view: &view, redraw_rects: &redraw, is_full: true }, None, None);
+                composition.encode(&renderer, &device, &mut encoder, crate::PassTarget { view: &view, redraw_rects: &redraw, is_full: true }, None);
                 queue.submit([encoder.finish()]);
                 let invalid = pollster::block_on(validation.pop());
                 assert!(invalid.is_none(), "{context}: {invalid:?}");
@@ -2469,46 +2249,17 @@ fn a_rotated_surface_receives_the_logical_scene_and_its_damage_turned_into_buffe
         tx.dirty_rects.push(Rect::new(0., 0., 16., 16.));
         tx
     };
-    assert!(driver.render(&device, &queue, &view, logical, 0, None, Some(&strip([1., 0., 0., 1.], true))).full_redraw);
+    assert!(driver.render(&device, &queue, &view, logical, 0, Some(&strip([1., 0., 0., 1.], true))).full_redraw);
     let pixels = readback_rgba8(&device, &queue, &tex, buffer);
     assert_eq!(px_at(&pixels, buffer[0], 15, 8), [255, 0, 0, 255]);
     assert_eq!(px_at(&pixels, buffer[0], 15, 80)[3], 0);
-    let profile = driver.render(&device, &queue, &view, logical, 1, None, Some(&strip([0., 0., 1., 1.], false)));
+    let profile = driver.render(&device, &queue, &view, logical, 1, Some(&strip([0., 0., 1., 1.], false)));
     assert!(!profile.full_redraw);
     let pixels = readback_rgba8(&device, &queue, &tex, buffer);
     assert_eq!(px_at(&pixels, buffer[0], 24, 8), [0, 0, 255, 255]);
     assert_eq!(px_at(&pixels, buffer[0], 7, 8), [255, 0, 0, 255]);
     assert_eq!(crate::rotate_to_buffer(ctk_scene::PixelRect::new(0, 0, 16, 16), logical, 1), ctk_scene::PixelRect::new(16, 0, 16, 16));
 }
-
-#[test]
-fn glass_composes_real_p3_samples_in_each_surface_working_space() {
-    let (device, queue) = headless_device();
-    let extent = [64, 64];
-    let (texture, view) = create_target(&device, extent);
-    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
-    queue.write_texture(blur.as_image_copy(), &[200, 150, 50, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
-    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::DisplayP3);
-    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
-    let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    let mut list = DisplayList::new(Size::new(64., 64.), 1.);
-    list.push(DrawCmd::QuadSdf {
-        rect: Rect::new(0., 0., 1., 1.), radii: Radii::ZERO, shape: ShapeKind::Squircle,
-        fill: [0., 0., 0., 0.002], border_color: [0.; 4], border_width: 0.,
-        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-    });
-    list.push(DrawCmd::GlassPanel { rect: Rect::new(0., 0., 64., 64.), radii: Radii::uniform(8.),
-        shape: ShapeKind::Squircle, tint: [0.; 4], border_color: [0.; 4], border_width: 0.,
-        mode: GlassMode::ElevatedBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, contrast: None });
-    let tx = empty_tx(list, ClipTree::new());
-    for space in [crate::ChromeWorkingSpace::Srgb, crate::ChromeWorkingSpace::Rec2100Pq] {
-        driver.composition.set_color_policy(space, Default::default());
-        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
-        let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
-        assert!(got.iter().zip([209, 147, 0, 255]).all(|(v, w)| v.abs_diff(w) <= 2), "{space:?}: {got:?}");
-    }
-}
-
 
 fn contrast(ink: f32, side: ctk_scene::ContrastSide, step: Option<(f32, ctk_scene::StepDirection)>) -> ctk_scene::GlassContrast {
     ctk_scene::GlassContrast { ink, side, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6, chroma_cut: 0.0,
@@ -2536,31 +2287,27 @@ fn still_contrast_glass_leaves_its_body_to_the_canvas_and_falls_back_to_its_tint
     let (device, queue) = headless_device();
     let extent = [64, 64];
     let (texture, view) = create_target(&device, extent);
-    let (_blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
-    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
     let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
-    for (weight, binding, want) in [
-        (0.0, Some(backdrop), [0, 0, 0, 0]),
-        (1.0, None, [128, 64, 32, 255]),
+    for (weight, want) in [
+        (0.0, [0, 0, 0, 0]),
+        (1.0, [128, 64, 32, 255]),
     ] {
         let mut list = DisplayList::new(Size::new(64., 64.), 1.);
         list.glass_fallback_weight = weight;
         list.push(contrast_panel(Rect::new(0., 0., 64., 64.), GlassMode::CanvasBlur, [128. / 255., 64. / 255., 32. / 255., 1.], rule));
-        driver.render(&device, &queue, &view, extent, 0, binding, Some(&empty_tx(list, ClipTree::new())));
+        driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx(list, ClipTree::new())));
         let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
         assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 1), "weight={weight}: {got:?}, want {want:?}");
     }
 }
 
 #[test]
-fn still_contrast_glass_fallback_weight_cross_fades_and_rebuilds_ui_backdrop() {
+fn still_contrast_glass_fallback_weight_cross_fades_and_dissolves_stacks() {
     let (device, queue) = headless_device();
     let extent = [96, 96];
     let (texture, view) = create_target(&device, extent);
-    let (_blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
-    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
     let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
@@ -2591,8 +2338,8 @@ fn still_contrast_glass_fallback_weight_cross_fades_and_rebuilds_ui_backdrop() {
         SceneTransaction { effects, ..empty_tx(list, ClipTree::new()) }
     };
 
-    for (border_width, binding) in [(0., None), (1., Some(backdrop))] {
-        driver.render(&device, &queue, &view, extent, 0, binding, Some(&make_scene(true, 1.0, 0.5, border_width)));
+    for border_width in [0., 1.] {
+        driver.render(&device, &queue, &view, extent, 0, Some(&make_scene(true, 1.0, 0.5, border_width)));
         let px = readback_rgba8(&device, &queue, &texture, extent);
         let inside = px_at(&px, extent[0], 40, 40);
         let outside = px_at(&px, extent[0], 4, 4);
@@ -2601,7 +2348,7 @@ fn still_contrast_glass_fallback_weight_cross_fades_and_rebuilds_ui_backdrop() {
     }
 
     for (weight, want) in [(1.0, [200, 160, 120, 255]), (0.5, [100, 80, 60, 128]), (0.0, [0, 0, 0, 0])] {
-        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&make_scene(false, weight, 1.0, 0.)));
+        driver.render(&device, &queue, &view, extent, 0, Some(&make_scene(false, weight, 1.0, 0.)));
         let px = readback_rgba8(&device, &queue, &texture, extent);
         for (label, got) in [("body", px_at(&px, extent[0], 40, 40)), ("foot", px_at(&px, extent[0], 64, 63))] {
             assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2), "weight {weight} {label}: {got:?}, want {want:?}");
@@ -2610,26 +2357,6 @@ fn still_contrast_glass_fallback_weight_cross_fades_and_rebuilds_ui_backdrop() {
     }
     assert!(crate::classify_glass(&make_scene(false, 1.0, 1.0, 0.), extent).fallbacks.is_empty());
     assert!(!crate::classify_glass(&make_scene(false, 0.5, 1.0, 0.), extent).fallbacks.is_empty());
-
-    let elevated = |weight: f32| {
-        let mut list = DisplayList::new(Size::new(96., 96.), 1.);
-        list.glass_fallback_weight = weight;
-        list.push(contrast_panel(Rect::new(8., 8., 80., 80.), GlassMode::CanvasBlur, fallback, rule));
-        list.push(DrawCmd::GlassPanel {
-            rect: Rect::new(24., 24., 48., 48.), radii: Radii::uniform(8.), shape: ShapeKind::Squircle,
-            tint: [0.2, 0.2, 0.2, 0.4], border_color: [0.; 4], border_width: 0.,
-            mode: GlassMode::ElevatedBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, contrast: None,
-        });
-        empty_tx(list, ClipTree::new())
-    };
-    driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&elevated(1.0)));
-    let r1 = driver.renderer.ui_backdrop_rebuild_count();
-    driver.render(&device, &queue, &view, extent, 1, Some(backdrop), Some(&elevated(1.0)));
-    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), r1);
-    driver.render(&device, &queue, &view, extent, 1, Some(backdrop), Some(&elevated(0.5)));
-    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), r1 + 1);
-    driver.render(&device, &queue, &view, extent, 1, Some(backdrop), Some(&elevated(0.0)));
-    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), r1 + 2);
 
     let stack_scene = |panel: [f32; 4], strip: [f32; 4]| {
         let mut list = DisplayList::new(Size::new(96., 96.), 1.);
@@ -2657,7 +2384,7 @@ fn still_contrast_glass_fallback_weight_cross_fades_and_rebuilds_ui_backdrop() {
         ("light-dark-canvas", [237, 237, 237], [210, 210, 210], [40, 80, 140]),
         ("dark", [42, 42, 45], [56, 56, 60], [220, 210, 200]),
     ] {
-        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&stack_scene(rgb_f(panel), rgb_f(strip))));
+        driver.render(&device, &queue, &view, extent, 0, Some(&stack_scene(rgb_f(panel), rgb_f(strip))));
         let px = readback_rgba8(&device, &queue, &texture, extent);
         for (label, (x, y), top) in [
             ("body", (40, 66), panel),
@@ -2691,7 +2418,7 @@ fn still_contrast_glass_fallback_weight_cross_fades_and_rebuilds_ui_backdrop() {
     let srgb_view = srgb_tex.create_view(&wgpu::TextureViewDescriptor::default());
     let srgb_renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, SurfaceColorSpace::Srgb, None);
     let mut srgb_driver = CompositorDriver::new(&device, &queue, srgb_renderer);
-    srgb_driver.render(&device, &queue, &srgb_view, extent, 0, Some(backdrop), Some(&stack_scene(rgb_f([237, 237, 237]), rgb_f([210, 210, 210]))));
+    srgb_driver.render(&device, &queue, &srgb_view, extent, 0, Some(&stack_scene(rgb_f([237, 237, 237]), rgb_f([210, 210, 210]))));
     let srgb_px = readback_rgba8(&device, &queue, &srgb_tex, extent);
     for (label, (x, y)) in [("tab-only", (14, 30)), ("tab-over-strip", (36, 30)), ("foot-over-strip", (52, 44))] {
         let got = px_at(&srgb_px, extent[0], x, y);
@@ -2700,11 +2427,9 @@ fn still_contrast_glass_fallback_weight_cross_fades_and_rebuilds_ui_backdrop() {
 }
 
 #[test]
-fn glass_shape_circle_differs_from_squircle_with_backdrop() {
+fn glass_shape_circle_differs_from_squircle() {
     let (device, queue) = headless_device();
     let extent = [128u32, 128];
-    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
 
     let render_shape = |shape: ShapeKind, mode: GlassMode| -> Vec<u8> {
         let (tex, view) = create_target(&device, extent);
@@ -2717,13 +2442,6 @@ fn glass_shape_circle_differs_from_squircle_with_backdrop() {
         );
         let mut driver = CompositorDriver::new(&device, &queue, renderer);
         let mut list = DisplayList::new(Size::new(128.0, 128.0), 1.0);
-        if mode == GlassMode::ElevatedBlur {
-            list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(124.0, 124.0, 1.0, 1.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
-                fill: [0.0, 0.0, 0.0, 0.002], border_color: [0.0; 4], border_width: 0.0,
-                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-            });
-        }
         list.push(DrawCmd::GlassPanel {
             rect: Rect::new(14.0, 14.0, 100.0, 100.0),
             radii: Radii::uniform(50.0),
@@ -2738,7 +2456,7 @@ fn glass_shape_circle_differs_from_squircle_with_backdrop() {
             contrast: None,
         });
         let tx = empty_tx(list, ClipTree::new());
-        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
         readback_rgba8(&device, &queue, &tex, extent)
     };
 
@@ -2815,8 +2533,8 @@ fn fill_quad_renders_linear_radial_and_checker_with_zero_steady_allocs() {
     })));
 
     let tx = empty_tx(list, ClipTree::new());
-    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
-    let prof2 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+    let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     assert_eq!(prof2.alloc_count, 0);
 
     let px = readback_rgba8(&device, &queue, &tex, extent);
@@ -2925,8 +2643,8 @@ fn strokes_render_ring_arc_caps_and_offset_alignments() {
     });
 
     let tx = empty_tx(list, ClipTree::new());
-    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
-    let prof2 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+    let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     assert_eq!(prof2.alloc_count, 0);
 
     let px = readback_rgba8(&device, &queue, &tex, extent);
@@ -2991,8 +2709,8 @@ fn concave_fillet_renders_tab_feet_and_arc_border() {
     });
 
     let tx = empty_tx(list, ClipTree::new());
-    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
-    let prof2 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+    let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     assert_eq!(prof2.alloc_count, 0);
 
     let px = readback_rgba8(&device, &queue, &tex, extent);
@@ -3047,8 +2765,8 @@ fn polyline_uneven_capsule_renders_tapered_wedge_and_gradient() {
     });
 
     let tx = empty_tx(list, ClipTree::new());
-    let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
-    let prof2 = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+    let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     assert_eq!(prof2.alloc_count, 0);
 
     let px = readback_rgba8(&device, &queue, &tex, extent);
@@ -3101,7 +2819,7 @@ fn shadow_spread_expands_and_cutout_masks_joined_surface() {
             effect: EffectId::ROOT,
         });
         let tx = empty_tx(list, ClipTree::new());
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
         readback_rgba8(&device, &queue, &tex, extent)
     };
 
@@ -3169,7 +2887,7 @@ fn animated_rounded_clip_updates_damage_and_pixels_without_rebuilding_display_li
     let mut tx = empty_tx(list, clips);
     let shared_list = tx.display_list.clone();
 
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     let px0 = readback_rgba8(&device, &queue, &tex, extent);
     assert_eq!(px_at(&px0, extent[0], 64, 64)[3], 255);
     assert_eq!(px_at(&px0, extent[0], 18, 18)[3], 255);
@@ -3181,14 +2899,14 @@ fn animated_rounded_clip_updates_damage_and_pixels_without_rebuilding_display_li
         .set_bounds(clip_id, Rect::new(16.0, 16.0, 192.0, 96.0), Radii::uniform(28.0));
     assert!(Arc::ptr_eq(&tx.display_list, &shared_list));
 
-    let p1 = driver.render(&device, &queue, &view, extent, 1, None, Some(&tx));
+    let p1 = driver.render(&device, &queue, &view, extent, 1, Some(&tx));
     assert!(!p1.full_redraw);
     assert!(p1.damage_px > 0);
     let px1 = readback_rgba8(&device, &queue, &tex, extent);
     assert_eq!(px_at(&px1, extent[0], 160, 64)[3], 255, "expanded clip did not reveal pixels");
     assert_eq!(px_at(&px1, extent[0], 18, 18)[3], 0, "updated rounded clip radii did not clip corner");
 
-    let p2 = driver.render(&device, &queue, &view, extent, 1, None, Some(&tx));
+    let p2 = driver.render(&device, &queue, &view, extent, 1, Some(&tx));
     assert_eq!(p2.damage_px, 0);
     assert_eq!(p2.draw_calls, 0);
 }
@@ -3307,7 +3025,7 @@ fn rich_text_style_family_tnum_line_height_ellipsis_and_measure_cache() {
     list.push(DrawCmd::TextRun(mono_run));
     list.push(DrawCmd::TextRun(spaced_run));
     let tx = empty_tx(list, ClipTree::new());
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     let px = readback_rgba8(&device, &queue, &tex, extent);
     let lit = px.as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
     assert!(lit > 300, "rich text runs produced too few lit pixels: {lit}");
@@ -3342,7 +3060,7 @@ fn atlas_rotation_preserves_asymmetric_glyph_symbol_and_rounded_image_ink_and_da
         list.push(DrawCmd::Image { rect: boxes[2], rotation, uv: [0., 0., 1., 1.], texture_id: ctk_scene::WHITE_TEXTURE,
             tint: [1.; 4], radii: Radii([18., 0., 0., 0.]), transform, clip: None, effect: EffectId::ROOT });
         let bounds: Vec<_> = list.commands.iter().map(|cmd| cmd.world_bounds(&scene.transforms)).collect();
-        driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+        driver.render(&device, &queue, &view, extent, 0, Some(&scene));
         (readback_rgba8(&device, &queue, &texture, extent), bounds)
     };
     let (upright, original_bounds) = render(0.);
@@ -3428,7 +3146,7 @@ fn interned_dynamic_icon_id_rasterizes_and_renders() {
         effect: EffectId::ROOT,
     });
     let tx = empty_tx(list, ClipTree::new());
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     let px = readback_rgba8(&device, &queue, &tex, extent);
 
     let center = px_at(&px, extent[0], 32, 32);
@@ -3441,10 +3159,8 @@ fn interned_dynamic_icon_id_rasterizes_and_renders() {
 fn glass_panel_negative_radii_renders_concave_corners() {
     let (device, queue) = headless_device();
     let extent = [160u32, 128];
-    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
 
-    let render_panel = |mode: GlassMode, with_underlay: bool| -> Vec<u8> {
+    let render_panel = |with_underlay: bool| -> Vec<u8> {
         let (tex, view) = create_target(&device, extent);
         let renderer = UiRenderer::new(
             &device,
@@ -3467,12 +3183,6 @@ fn glass_panel_negative_radii_renders_concave_corners() {
                 clip: None,
                 effect: EffectId::ROOT,
             });
-        } else if mode == GlassMode::ElevatedBlur {
-            list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(150.0, 120.0, 1.0, 1.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
-                fill: [0.0, 0.0, 0.0, 0.002], border_color: [0.0; 4], border_width: 0.0,
-                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-            });
         }
         list.push(DrawCmd::GlassPanel {
             rect: Rect::new(20.0, 20.0, 96.0, 80.0),
@@ -3481,59 +3191,34 @@ fn glass_panel_negative_radii_renders_concave_corners() {
             tint: [0.15, 0.25, 0.85, 0.55],
             border_color: [1.0, 1.0, 1.0, 0.4],
             border_width: 1.0,
-            mode,
+            mode: GlassMode::CanvasBlur,
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,
             contrast: None,
         });
         let tx = empty_tx(list, ClipTree::new());
-        let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
-        let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
+        let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
         assert_eq!(prof2.alloc_count, 0);
         readback_rgba8(&device, &queue, &tex, extent)
     };
 
-    let still_px = render_panel(GlassMode::CanvasBlur, false);
-    let moving_px = render_panel(GlassMode::ElevatedBlur, false);
-
-    for (label, px, expect_opaque) in [
-        ("canvas", &still_px, false),
-        ("elevated", &moving_px, true),
+    let still_px = render_panel(false);
+    assert_eq!(px_at(&still_px, extent[0], 24, 24)[3], 0, "TL concave cutout should be empty");
+    assert_eq!(px_at(&still_px, extent[0], 24, 95)[3], 0, "BL concave cutout should be empty");
+    assert_eq!(px_at(&still_px, extent[0], 114, 21)[3], 0, "TR convex cutout should be empty");
+    assert_eq!(px_at(&still_px, extent[0], 114, 98)[3], 0, "BR convex cutout should be empty");
+    for (name, sample) in [
+        ("near_tl", px_at(&still_px, extent[0], 36, 36)),
+        ("near_bl", px_at(&still_px, extent[0], 36, 83)),
+        ("top_edge", px_at(&still_px, extent[0], 40, 23)),
+        ("interior", px_at(&still_px, extent[0], 68, 60)),
     ] {
-        assert_eq!(px_at(px, extent[0], 24, 24)[3], 0, "{label}: TL concave cutout should be empty");
-        assert_eq!(px_at(px, extent[0], 24, 95)[3], 0, "{label}: BL concave cutout should be empty");
-        assert_eq!(px_at(px, extent[0], 114, 21)[3], 0, "{label}: TR convex cutout should be empty");
-        assert_eq!(px_at(px, extent[0], 114, 98)[3], 0, "{label}: BR convex cutout should be empty");
-
-        let near_tl = px_at(px, extent[0], 36, 36);
-        let near_bl = px_at(px, extent[0], 36, 83);
-        let top_edge = px_at(px, extent[0], 40, 23);
-        let interior = px_at(px, extent[0], 68, 60);
-        for (name, sample) in [
-            ("near_tl", near_tl),
-            ("near_bl", near_bl),
-            ("top_edge", top_edge),
-            ("interior", interior),
-        ] {
-            if expect_opaque {
-                assert_eq!(sample[3], 255, "{label} {name} should be opaque: {sample:?}");
-            } else {
-                assert!(
-                    sample[3] > 110 && sample[3] < 170,
-                    "{label} {name} alpha mismatch: {sample:?}"
-                );
-            }
-        }
+        assert!(sample[3] > 110 && sample[3] < 170, "{name} alpha mismatch: {sample:?}");
     }
 
-    assert_ne!(
-        px_at(&still_px, extent[0], 68, 60),
-        px_at(&moving_px, extent[0], 68, 60),
-        "elevated concave glass should sample backdrop"
-    );
-
-    let underlay_px = render_panel(GlassMode::ElevatedBlur, true);
+    let underlay_px = render_panel(true);
     let exposed = px_at(&underlay_px, extent[0], 24, 24);
     assert!(
         exposed[1] > 220 && exposed[0] < 20 && exposed[2] < 20 && exposed[3] == 255,
@@ -3542,181 +3227,11 @@ fn glass_panel_negative_radii_renders_concave_corners() {
 }
 
 #[test]
-fn moving_glass_shows_the_chrome_beneath_it_over_the_blurred_canvas() {
-    let (device, queue) = headless_device();
-    let extent = [160u32, 128];
-    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
-    let render = |chrome_beneath: bool, mode: GlassMode| {
-        let (tex, view) = create_target(&device, extent);
-        let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
-        let mut driver = CompositorDriver::new(&device, &queue, renderer);
-        let mut transforms = TransformTree::new();
-        let panel = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
-        transforms.set_moving(panel, true);
-        transforms.resolve();
-        let mut list = DisplayList::new(Size::new(160.0, 128.0), 1.0);
-        if chrome_beneath {
-            list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(40.0, 40.0, 24.0, 24.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
-                fill: [0.0, 1.0, 0.0, 1.0], border_color: [0.0; 4], border_width: 0.0,
-                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-            });
-        }
-        list.push(DrawCmd::GlassPanel {
-            rect: Rect::new(20.0, 20.0, 120.0, 88.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
-            tint: [0.15, 0.25, 0.85, 0.55], border_color: [0.0; 4], border_width: 0.0, mode,
-            transform: panel, clip: None, effect: EffectId::ROOT,
-            contrast: None,
-        });
-        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) }));
-        readback_rgba8(&device, &queue, &tex, extent)
-    };
-    let (over_canvas, over_chrome) = (render(false, GlassMode::CanvasBlur), render(true, GlassMode::ElevatedBlur));
-    let (canvas_px, chrome_px) = (px_at(&over_canvas, extent[0], 52, 52), px_at(&over_chrome, extent[0], 52, 52));
-    assert!(canvas_px[3] > 120 && canvas_px[3] < 160, "CanvasBlur leaves backdrop to presenter: {canvas_px:?}");
-    assert_eq!(chrome_px[3], 255, "ElevatedBlur over chrome composes blurred UI over canvas: {chrome_px:?}");
-    assert!(chrome_px[1] > canvas_px[1] + 40, "chrome beneath elevated glass must show through its tint: {chrome_px:?} vs {canvas_px:?}");
-    let elevated_bare = render(false, GlassMode::ElevatedBlur);
-    assert_eq!(elevated_bare, over_canvas, "ElevatedBlur over bare canvas delegates to presenter like CanvasBlur");
-}
-
-#[test]
-fn floating_ui_backdrop_caches_during_drag_and_updates_on_base_or_canvas_change() {
-    let (device, queue) = headless_device();
-    let extent = [256u32, 192];
-    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop_v1 = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb).with_revision(1);
-    let backdrop_v2 = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb).with_revision(2);
-    let (tex, view) = create_target(&device, extent);
-    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
-    let mut driver = CompositorDriver::new(&device, &queue, renderer);
-
-    let build_scene = |underlay_fill: [f32; 4], far_fill: [f32; 4], panel_offset: [f32; 2], mode: GlassMode, moving: bool, full: bool| {
-        let mut transforms = TransformTree::new();
-        let panel_tx = transforms.push(Some(TransformId::ROOT), panel_offset, [1.0, 1.0]);
-        transforms.set_moving(panel_tx, moving);
-        transforms.resolve();
-        let mut list = DisplayList::new(Size::new(256.0, 192.0), 1.0);
-        for (rect, fill) in [(Rect::new(24.0, 24.0, 80.0, 80.0), underlay_fill), (Rect::new(220.0, 4.0, 30.0, 10.0), far_fill)] {
-            list.push(DrawCmd::QuadSdf {
-                rect,
-                radii: Radii::ZERO,
-                shape: ShapeKind::Squircle,
-                fill,
-                border_color: [0.0; 4],
-                border_width: 0.0,
-                transform: TransformId::ROOT,
-                clip: None,
-                effect: EffectId::ROOT,
-            });
-        }
-        list.push(DrawCmd::ShadowSdf {
-            rect: Rect::new(0.0, 0.0, 110.0, 90.0),
-            radii: Radii::uniform(12.0),
-            shape: ShapeKind::Squircle,
-            color: [0.0, 0.0, 0.0, 0.25],
-            offset: [0.0, 4.0],
-            blur_radius: 8.0,
-            spread: 0.0,
-            cutout: None,
-            transform: panel_tx,
-            clip: None,
-            effect: EffectId::ROOT,
-        });
-        list.push(DrawCmd::GlassPanel {
-            rect: Rect::new(0.0, 24.0, 110.0, 66.0),
-            radii: Radii::new(0.0, 0.0, 12.0, 12.0),
-            shape: ShapeKind::Squircle,
-            tint: [0.15, 0.20, 0.30, 0.45],
-            border_color: [0.0; 4],
-            border_width: 0.0,
-            mode,
-            transform: panel_tx,
-            clip: None,
-            effect: EffectId::ROOT,
-            contrast: None,
-        });
-        list.push(DrawCmd::GlassPanel {
-            rect: Rect::new(0.0, 0.0, 110.0, 24.0),
-            radii: Radii::new(12.0, 12.0, 0.0, 0.0),
-            shape: ShapeKind::Squircle,
-            tint: [0.18, 0.22, 0.32, 0.50],
-            border_color: [0.0; 4],
-            border_width: 0.0,
-            mode,
-            transform: panel_tx,
-            clip: None,
-            effect: EffectId::ROOT,
-            contrast: None,
-        });
-        let mut tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
-        tx.full_redraw = full;
-        tx
-    };
-
-    let green = [0.0, 1.0, 0.0, 1.0];
-    let red = [1.0, 0.0, 0.0, 1.0];
-    let blue = [0.0, 0.0, 1.0, 1.0];
-    let docked = build_scene(green, blue, [30.0, 20.0], GlassMode::CanvasBlur, true, true);
-    let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop_v1), Some(&docked));
-    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), 0, "moving glass that is not elevated keeps the canvas-only blur");
-
-    let s0 = build_scene(green, blue, [30.0, 20.0], GlassMode::ElevatedBlur, true, true);
-    let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop_v1), Some(&s0));
-    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), 1);
-    assert_eq!(driver.renderer.ui_backdrop_combine_count(), 1);
-
-    for step in 1..=5 {
-        let mut s = build_scene(green, blue, [30.0 + step as f32 * 4.0, 20.0 + step as f32 * 2.0], GlassMode::ElevatedBlur, true, false);
-        s.dirty_rects = vec![Rect::new(0.0, 0.0, 200.0, 160.0)];
-        let prof = driver.render(&device, &queue, &view, extent, 1, Some(backdrop_v1), Some(&s));
-        assert_eq!(prof.alloc_count, 0, "drag frame {step} must allocate nothing");
-        assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), 1, "drag frame {step} must reuse cached UI blur");
-        assert_eq!(driver.renderer.ui_backdrop_combine_count(), 1, "drag frame {step} must reuse cached combined backdrop");
-    }
-
-    let mut s_canvas = build_scene(green, blue, [50.0, 30.0], GlassMode::ElevatedBlur, true, false);
-    s_canvas.dirty_rects = vec![Rect::new(40.0, 20.0, 130.0, 110.0)];
-    let prof_canvas = driver.render(&device, &queue, &view, extent, 1, Some(backdrop_v2), Some(&s_canvas));
-    assert_eq!(prof_canvas.alloc_count, 0);
-    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), 1);
-    assert_eq!(driver.renderer.ui_backdrop_combine_count(), 2);
-
-    let s_rest_green = build_scene(green, blue, [30.0, 20.0], GlassMode::ElevatedBlur, false, true);
-    let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop_v2), Some(&s_rest_green));
-    let px_green = readback_rgba8(&device, &queue, &tex, extent);
-    let g_sample = px_at(&px_green, extent[0], 64, 64);
-
-    let s_rest_red = build_scene(red, blue, [30.0, 20.0], GlassMode::ElevatedBlur, false, false);
-    let prof_red = driver.render(&device, &queue, &view, extent, 1, Some(backdrop_v2), Some(&s_rest_red));
-    assert_eq!(prof_red.alloc_count, 0);
-    let rebuilds_at_rest = driver.renderer.ui_backdrop_rebuild_count();
-    let px_red = readback_rgba8(&device, &queue, &tex, extent);
-    let r_sample = px_at(&px_red, extent[0], 64, 64);
-    assert!(g_sample[1] > g_sample[0] + 30 && g_sample[3] == 255, "resting ElevatedBlur must show green underlay: {g_sample:?}");
-    assert!(r_sample[0] > r_sample[1] + 30 && r_sample[3] == 255, "resting ElevatedBlur must repaint when underlay changes: {r_sample:?}");
-
-    let s_far_change = build_scene(red, green, [30.0, 20.0], GlassMode::ElevatedBlur, false, false);
-    let _ = driver.render(&device, &queue, &view, extent, 1, Some(backdrop_v2), Some(&s_far_change));
-    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), rebuilds_at_rest, "UI beyond a resting panel's blur reach must not rebuild its backdrop");
-
-    let s_bare_canvas = build_scene(red, green, [180.0, 120.0], GlassMode::ElevatedBlur, false, true);
-    let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop_v2), Some(&s_bare_canvas));
-    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), rebuilds_at_rest);
-    let px_bare = readback_rgba8(&device, &queue, &tex, extent);
-    let bare_sample = px_at(&px_bare, extent[0], 210, 160);
-    assert!(bare_sample[3] > 80 && bare_sample[3] < 160, "ElevatedBlur over bare canvas stays translucent: {bare_sample:?}");
-}
-
-#[test]
-fn glass_arc_renders_backdrop_in_sweep_and_fallback_stroke() {
+fn glass_arc_renders_tint_stroke_in_sweep_with_round_caps() {
     let (device, queue) = headless_device();
     let extent = [192u32, 128];
-    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
-    let backdrop = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
 
-    let render_arc = |mode: GlassMode, tint: [f32; 4]| -> Vec<u8> {
+    let render_arc = |tint: [f32; 4]| -> Vec<u8> {
         let (tex, view) = create_target(&device, extent);
         let renderer = UiRenderer::new(
             &device,
@@ -3727,13 +3242,6 @@ fn glass_arc_renders_backdrop_in_sweep_and_fallback_stroke() {
         );
         let mut driver = CompositorDriver::new(&device, &queue, renderer);
         let mut list = DisplayList::new(Size::new(192.0, 128.0), 1.0);
-        if mode == GlassMode::ElevatedBlur {
-            list.push(DrawCmd::QuadSdf {
-                rect: Rect::new(150.0, 110.0, 1.0, 1.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
-                fill: [0.0, 0.0, 0.0, 0.002], border_color: [0.0; 4], border_width: 0.0,
-                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-            });
-        }
         list.push(DrawCmd::GlassArc {
             center: [96.0, 64.0],
             radius: 30.0,
@@ -3743,43 +3251,27 @@ fn glass_arc_renders_backdrop_in_sweep_and_fallback_stroke() {
             round_caps: true,
             align: StrokeAlign::Center,
             tint,
-            mode,
+            mode: GlassMode::CanvasBlur,
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,
         });
         let tx = empty_tx(list, ClipTree::new());
-        let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
-        let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&tx));
+        let _ = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        let prof2 = driver.render(&device, &queue, &view, extent, 0, Some(&tx));
         assert_eq!(prof2.alloc_count, 0);
         readback_rgba8(&device, &queue, &tex, extent)
     };
 
-    let tint = [0.1, 0.2, 0.9, 0.4];
-    let moving_px = render_arc(GlassMode::ElevatedBlur, tint);
-    let still_px = render_arc(GlassMode::CanvasBlur, tint);
-    let clear_px = render_arc(GlassMode::ElevatedBlur, [0.0, 0.0, 0.0, 0.0]);
+    let still_px = render_arc([0.1, 0.2, 0.9, 0.4]);
+    assert_eq!(px_at(&still_px, extent[0], 96, 64)[3], 0, "inner hole must be empty");
+    assert_eq!(px_at(&still_px, extent[0], 96, 34)[3], 0, "outside sweep top must be empty");
+    assert_eq!(px_at(&still_px, extent[0], 66, 64)[3], 0, "outside sweep left must be empty");
+    assert_eq!(px_at(&still_px, extent[0], 136, 104)[3], 0, "beyond outer radius must be empty");
 
-    for (label, px) in [("moving", &moving_px), ("still", &still_px), ("clear", &clear_px)] {
-        assert_eq!(px_at(px, extent[0], 96, 64)[3], 0, "{label}: inner hole must be empty");
-        assert_eq!(px_at(px, extent[0], 96, 34)[3], 0, "{label}: outside sweep top must be empty");
-        assert_eq!(px_at(px, extent[0], 66, 64)[3], 0, "{label}: outside sweep left must be empty");
-        assert_eq!(px_at(px, extent[0], 136, 104)[3], 0, "{label}: beyond outer radius must be empty");
-    }
-
-    let moving_mid = px_at(&moving_px, extent[0], 117, 85);
     let still_mid = px_at(&still_px, extent[0], 117, 85);
-    let clear_mid = px_at(&clear_px, extent[0], 117, 85);
-
-    assert_eq!(moving_mid[3], 255, "moving glass arc should be opaque: {moving_mid:?}");
-    assert!(moving_mid[0] > 50 && moving_mid[1] > 50, "moving arc missing backdrop: {moving_mid:?}");
     assert!(still_mid[3] > 80 && still_mid[3] < 130, "still arc alpha mismatch: {still_mid:?}");
     assert!(still_mid[2] > still_mid[0] && still_mid[2] > still_mid[1], "still arc tint: {still_mid:?}");
-    assert_ne!(moving_mid, still_mid, "moving arc should differ from still tint-only arc");
-    assert_eq!(clear_mid[3], 255, "clear glass arc should still render backdrop: {clear_mid:?}");
-    assert!(clear_mid[0] > 80 && clear_mid[1] > 80, "clear arc missing backdrop: {clear_mid:?}");
-
-    assert!(px_at(&moving_px, extent[0], 126, 61)[3] > 200, "moving round cap missing");
     assert!(px_at(&still_px, extent[0], 126, 61)[3] > 80, "still round cap missing");
 }
 
@@ -3823,18 +3315,18 @@ fn web2_a_renderer_draws_nothing_while_its_pipelines_compile_and_wakes_its_loop_
     let scene = test_damage_scene([256.0, 256.0], 1.0, [0.0, 0.0]);
 
     assert!(driver.renderer.pipelines_pending());
-    assert_eq!(driver.render(&device, &queue, &view, extent, 0, None, Some(&scene)).draw_calls, 0);
+    assert_eq!(driver.render(&device, &queue, &view, extent, 0, Some(&scene)).draw_calls, 0);
     assert_eq!(waker.0.load(std::sync::atomic::Ordering::Acquire), 0);
 
     held.release();
     wait_for_pipelines(&driver);
     assert!(waker.0.load(std::sync::atomic::Ordering::Acquire) > 0);
-    assert!(driver.render(&device, &queue, &view, extent, 0, None, Some(&scene)).draw_calls > 0);
+    assert!(driver.render(&device, &queue, &view, extent, 0, Some(&scene)).draw_calls > 0);
 
     let compiled = held.requested();
     driver.composition.set_rotation(1);
-    assert!(driver.render(&device, &queue, &view, extent, 0, None, Some(&scene)).draw_calls > 0);
-    driver.capture_outgoing(&device, &queue, &scene, extent, None);
+    assert!(driver.render(&device, &queue, &view, extent, 0, Some(&scene)).draw_calls > 0);
+    driver.capture_outgoing(&device, &queue, &scene, extent);
     assert_eq!(held.requested(), compiled + 2, "the rotation resolve and the cross-fade pipelines are created through the host");
 }
 
@@ -3848,7 +3340,7 @@ fn web2_a_pipeline_that_fails_to_compile_leaves_its_slot_empty_instead_of_stoppi
     held.refuse();
     wait_for_pipelines(&driver);
     assert!(!driver.renderer.pipelines_ready());
-    assert_eq!(driver.render(&device, &queue, &view, extent, 0, None, Some(&scene)).draw_calls, 0);
+    assert_eq!(driver.render(&device, &queue, &view, extent, 0, Some(&scene)).draw_calls, 0);
 }
 
 #[test]
@@ -3921,18 +3413,7 @@ fn glass_scene(scale: f32) -> SceneTransaction {
 }
 
 #[test]
-fn a_canvas_change_redraws_only_the_moving_glass_it_reaches() {
-    let scene = glass_scene(2.0);
-    let px = |x, y, width, height| ctk_scene::PixelRect { x, y, width, height };
-    assert!(crate::glass_damage(&scene, &[]).is_empty());
-    assert!(crate::glass_damage(&scene, &[px(1000, 700, 40, 40)]).is_empty(), "a stroke outside every glass panel redraws no UI");
-    assert!(crate::glass_damage(&scene, &[px(820, 140, 100, 100)]).is_empty(), "CanvasBlur glass is blurred by the canvas frame, not the UI");
-    assert_eq!(crate::glass_damage(&scene, &[px(100, 100, 200, 200)]), vec![Rect::new(80.0, 60.0, 70.0, 90.0)],
-        "a stroke under elevated UI-sampled glass redraws only its intersection with that panel");
-}
-
-#[test]
-fn a_canvas_change_redraws_stepped_glass_whole_and_lists_still_contrast_fallbacks() {
+fn classify_glass_splits_elevated_layers_and_lists_contrast_fallbacks() {
     let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
     let stepped = ctk_scene::GlassContrast { step: Some(ctk_scene::ContrastStep { magnitude: 0.0438, prefer: ctk_scene::StepDirection::TowardInk, mode: ctk_scene::StepMode::Probed }), ..rule };
     let mut list = DisplayList::new(Size::new(600.0, 400.0), 2.0);
@@ -3941,21 +3422,23 @@ fn a_canvas_change_redraws_stepped_glass_whole_and_lists_still_contrast_fallback
         fill: [0.3, 0.3, 0.3, 1.0], border_color: [0.0; 4], border_width: 0.0,
         transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
     });
-    list.push(contrast_panel(Rect::new(80.0, 60.0, 200.0, 220.0), GlassMode::ElevatedBlur, [0.2, 0.2, 0.2, 0.5], stepped));
     list.push(contrast_panel(Rect::new(400.0, 60.0, 150.0, 150.0), GlassMode::CanvasBlur, [0.9, 0.9, 0.9, 1.0], rule));
     list.push(DrawCmd::GlassPanel { rect: Rect::new(400.0, 260.0, 100.0, 100.0), radii: Radii::uniform(12.), shape: ShapeKind::Circle,
         tint: [0.1; 4], border_color: [0.; 4], border_width: 0., mode: GlassMode::CanvasBlur, transform: TransformId::ROOT,
         clip: None, effect: EffectId::ROOT, contrast: None });
+    list.push(contrast_panel(Rect::new(80.0, 60.0, 200.0, 220.0), GlassMode::ElevatedBlur, [0.2, 0.2, 0.2, 0.5], stepped));
     let mut transforms = TransformTree::new();
     transforms.resolve();
     let scene = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
-    let px = |x, y, width, height| ctk_scene::PixelRect { x, y, width, height };
-    assert_eq!(crate::glass_damage(&scene, &[px(200, 200, 20, 20)]), vec![Rect::new(80.0, 60.0, 200.0, 220.0).expand(1.0)],
-        "a step chosen over the whole glass changes everywhere when any of its backdrop changes");
-    assert_eq!(crate::classify_glass(&scene, [1200, 800]).fallbacks, vec![crate::GlassFallback {
+    let classified = crate::classify_glass(&scene, [1200, 800]);
+    assert_eq!(classified.masks.len(), 2, "base layer holds the two CanvasBlur masks");
+    assert_eq!(classified.elevated.len(), 1, "ElevatedBlur over base UI splits into one elevated layer");
+    assert_eq!(classified.elevated[0].masks.len(), 1);
+    assert_eq!(classified.fallbacks.len(), 2, "both contrast panels record fallbacks while canvas is held");
+    assert_eq!(classified.fallbacks[0], crate::GlassFallback {
         shape: crate::BackdropMaskShape::Rounded { bounds: [800.0, 120.0, 300.0, 300.0], radii: [24.0; 4], circle: false },
-        color: [0.9, 0.9, 0.9, 1.0] }],
-        "only presenter-owned contrast glass needs a fallback body while the canvas is held");
+        color: [0.9, 0.9, 0.9, 1.0]
+    });
 }
 
 fn filled_texture(device: &wgpu::Device, queue: &wgpu::Queue, extent: [u32; 2], format: wgpu::TextureFormat, usage: wgpu::TextureUsages, texel: impl Fn(u32, u32) -> [u8; 4]) -> wgpu::Texture {
@@ -4015,11 +3498,11 @@ fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
     chrome.set_textures(&device, [chrome_texture.clone(), chrome_texture.clone()]);
     assert!(chrome.latest().is_none());
     let hover = ctk_scene::PixelRect { x: 20, y: 4, width: 8, height: 8 };
-    chrome.publish(&chrome_texture, 1, [48, 32], 1.0, 0.0, None, &[], Vec::new(), Vec::new(), None, Vec::new(), [0; 16]);
-    assert_eq!(chrome.damage_since(0, 1, [48, 32]), vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }], "a new UI texture damages all of it");
-    chrome.publish(&chrome_texture, 2, [48, 32], 1.0, 0.0, None, &[hover], Vec::new(), Vec::new(), None, Vec::new(), [0; 16]);
-    assert_eq!(chrome.damage_since(1, 2, [48, 32]), vec![hover], "later UI frames damage only what they redrew");
-    assert!(chrome.damage_since(2, 2, [48, 32]).is_empty());
+    chrome.publish(&chrome_texture, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None);
+    assert_eq!(chrome.damage_since(0, 1, [48, 32], 0).base, vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }], "a new UI texture damages all of it");
+    chrome.publish(&chrome_texture, Vec::new(), 2, [48, 32], 1.0, 0.0, None, &[hover], &[], Vec::new(), Vec::new(), None);
+    assert_eq!(chrome.damage_since(1, 2, [48, 32], 0).base, vec![hover], "later UI frames damage only what they redrew");
+    assert!(chrome.damage_since(2, 2, [48, 32], 0).base.is_empty());
     let frame = chrome.latest().unwrap();
     assert_eq!((frame.geometry, frame.revision, presents.load(std::sync::atomic::Ordering::Acquire)), (2, 2, 2), "each UI frame asks the canvas to present");
 
@@ -4079,14 +3562,14 @@ fn the_ui_renders_beside_the_frame_the_canvas_holds_and_waits_while_both_are_tak
 
     let (first, age) = chrome.acquire().unwrap();
     assert_eq!(age, 0);
-    chrome.publish(&first, 1, [48, 32], 1.0, 0.0, None, &[], canvas_screen.clone(), Vec::new(), None, Vec::new(), [0; 16]);
+    chrome.publish(&first, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], canvas_screen.clone(), Vec::new(), None);
     let held = chrome.latest().unwrap();
     let (second, age) = chrome.acquire().unwrap();
     assert!(second != held.texture, "the UI renders its next frame beside the one the canvas is compositing");
     assert_eq!(age, 0);
-    chrome.publish(&second, 1, [48, 32], 1.0, 0.0, None, &flight, flight.clone(), Vec::new(), None, Vec::new(), [0; 16]);
+    chrome.publish(&second, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &flight, &[], flight.clone(), Vec::new(), None);
     assert!(held.texture == first && held.coverage == canvas_screen, "the held frame keeps its own image and coverage");
-    assert_eq!(chrome.damage_since(held.revision, held.revision + 1, [48, 32]), flight);
+    assert_eq!(chrome.damage_since(held.revision, held.revision + 1, [48, 32], 0).base, flight);
 
     assert!(chrome.acquire().is_none(), "with the newest frame untaken and the other held, the UI waits instead of drawing into either");
     assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 0);
@@ -4307,7 +3790,7 @@ fn scaled_dialog_surface_transforms_text_glyphs_icons_and_quads_rigidly_with_fra
             scene
         };
         let rest_tx = with_glyph_run(rest_tx);
-        renderer.prepare_scene(&device, &queue, &rest_tx, extent, None, None);
+        renderer.prepare_scene(&device, &queue, &rest_tx, extent, None);
         let rest_named = named_quads(&renderer);
         let rest_card = rest_named[0].0;
         let rest_quads: Vec<_> = rest_named
@@ -4332,7 +3815,7 @@ fn scaled_dialog_surface_transforms_text_glyphs_icons_and_quads_rigidly_with_fra
         let icon_rasters_at_rest = renderer.icon_raster_count();
         for zoom in [0.80f32, 0.88, 0.96, 1.02] {
             let scaled_tx = with_glyph_run(build_scene(scale, zoom));
-            renderer.prepare_scene(&device, &queue, &scaled_tx, extent, None, None);
+            renderer.prepare_scene(&device, &queue, &scaled_tx, extent, None);
             let named = named_quads(&renderer);
             let card_bounds = named[0].0;
             let expected_card = [
@@ -4418,7 +3901,7 @@ fn scaled_dialog_surface_transforms_text_glyphs_icons_and_quads_rigidly_with_fra
     });
     let view = target.create_view(&Default::default());
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
+    driver.render(&device, &queue, &view, extent, 0, Some(&scene));
     let pixels = readback_rgba8(&device, &queue, &target, extent);
     let card_x0 = (card.x * zoom + pivot[0] * (1.0 - zoom)).round() as u32;
     let card_y0 = (card.y * zoom + pivot[1] * (1.0 - zoom)).round() as u32;
@@ -4475,118 +3958,12 @@ fn composed_chrome_configure_commits_only_for_matching_generation_and_physical_s
 }
 
 #[test]
-fn moving_glass_dithering_breaks_up_posterization_bands() {
-    let (device, queue) = headless_device();
-    let extent = [512u32, 64];
-    let max_run = |pixels: &[u8], x0: u32, x1: u32, y0: u32, y1: u32| -> u32 {
-        let mut best = 0u32;
-        for y in y0..y1 {
-            let mut run = 1u32;
-            let mut prev = px_at(pixels, extent[0], x0, y)[0];
-            for x in (x0 + 1)..x1 {
-                let cur = px_at(pixels, extent[0], x, y)[0];
-                if cur == prev {
-                    run += 1;
-                } else {
-                    best = best.max(run);
-                    prev = cur;
-                    run = 1;
-                }
-            }
-            best = best.max(run);
-        }
-        best
-    };
-
-    let blur_size = [extent[0] / 4, extent[1] / 4];
-    let blur_tex = filled_texture(
-        &device,
-        &queue,
-        blur_size,
-        wgpu::TextureFormat::Rgba8Unorm,
-        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        |x, _| {
-            let v = (40 + (x * 80) / blur_size[0]) as u8;
-            [v, v, v, 255]
-        },
-    );
-    let blur_view = blur_tex.create_view(&Default::default());
-    let backdrop = BackdropBinding::new(
-        &blur_view,
-        blur_size,
-        BackdropBinding::IDENTITY_REPROJECTION,
-        crate::BackdropSampleSpace::Srgb,
-    );
-    let (moving_tex, moving_view) = create_target(&device, extent);
-    let renderer = UiRenderer::new(&device, &queue, crate::CHROME_FORMAT, SurfaceColorSpace::Srgb, None);
-    let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
-    let alpha = 215.0 / 255.0;
-    let rgb = (34.0 / 255.0) / alpha;
-    let panel = Rect::new(8.0, 4.0, extent[0] as f32 - 16.0, extent[1] as f32 - 8.0);
-    let radii = Radii::uniform(8.0);
-    list.push(DrawCmd::QuadSdf {
-        rect: Rect::new(0.0, 0.0, 1.0, 1.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
-        fill: [0.0, 0.0, 0.0, 0.002], border_color: [0.0; 4], border_width: 0.0,
-        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-    });
-    list.push(DrawCmd::ShadowSdf {
-        rect: panel,
-        radii,
-        shape: ShapeKind::Squircle,
-        color: [0.0, 0.0, 0.0, 0.24],
-        offset: [0.0, 2.0],
-        blur_radius: 8.0,
-        spread: 0.0,
-        cutout: None,
-        transform: TransformId::ROOT,
-        clip: None,
-        effect: EffectId::ROOT,
-    });
-    list.push(DrawCmd::GlassPanel {
-        rect: panel,
-        radii,
-        shape: ShapeKind::Squircle,
-        tint: [rgb, rgb, rgb, alpha],
-        border_color: [0.0; 4],
-        border_width: 0.0,
-        mode: GlassMode::ElevatedBlur,
-        transform: TransformId::ROOT,
-        clip: None,
-        effect: EffectId::ROOT,
-        contrast: None,
-    });
-    let tx = empty_tx(list, ClipTree::new());
-    driver.render(&device, &queue, &moving_view, extent, 0, Some(backdrop), Some(&tx));
-    let moving_px = readback_rgba8(&device, &queue, &moving_tex, extent);
-    let moving_run = max_run(&moving_px, 16, extent[0] - 16, 8, extent[1] - 8);
-    let moving_ref = &moving_px;
-    let moving_mean: f64 = (8..extent[1] - 8)
-        .flat_map(|y| (16..extent[0] - 16).map(move |x| f64::from(px_at(moving_ref, extent[0], x, y)[0])))
-        .sum::<f64>()
-        / f64::from((extent[0] - 32) * (extent[1] - 16));
-    let expected_mean = 34.0 + 79.5 * (1.0 - f64::from(alpha));
-    assert!(
-        moving_run < 16,
-        "moving glass panel still shows wide posterization bands: max_run={moving_run}"
-    );
-    assert!(
-        (moving_mean - expected_mean).abs() < 0.75,
-        "moving glass dither biased mean: got {moving_mean:.3} expected {expected_mean:.3}"
-    );
-}
-
-#[test]
-fn contrast_glass_path_matches_contrast_glass_panel_moving_and_delegates_still() {
+fn contrast_glass_path_delegates_and_falls_back_in_light_and_dark() {
     use ctk_scene::display::{PathMask, PathSegment::*};
     use ctk_scene::{ContrastSide::*, ContrastStep, GlassContrast, StepDirection::*, StepMode};
     let (device, queue) = headless_device();
     let extent = [64, 64];
     let (texture, view) = create_target(&device, extent);
-    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
-    let orange = [235u8, 140, 26, 255];
-    queue.write_texture(blur.as_image_copy(), &orange, wgpu::TexelCopyBufferLayout::default(), blur.size());
-    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
     let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let path = Arc::new(PathMask {
@@ -4623,8 +4000,7 @@ fn contrast_glass_path_matches_contrast_glass_panel_moving_and_delegates_still()
                 clip: None,
                 effect: EffectId::ROOT,
             });
-            driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(still_list, ClipTree::new())));
-            assert!(driver.renderer.prepared_glasses().is_empty(), "{name}: CanvasBlur GlassPath must emit 0 UI GLASS_WGSL draws");
+            driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx(still_list, ClipTree::new())));
             let still_px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
             assert_eq!(still_px[3], expect_alpha, "{name} weight={weight}: GlassPath got {still_px:?}");
             if expect_alpha == 0 {
@@ -4638,7 +4014,7 @@ fn contrast_glass_path_matches_contrast_glass_panel_moving_and_delegates_still()
 }
 
 #[test]
-fn composed_chrome_carries_strong_backdrop_and_demand_across_many_publishes() {
+fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let (device, _) = headless_device();
     let (tex0, _) = create_target(&device, [32, 32]);
@@ -4655,7 +4031,6 @@ fn composed_chrome_carries_strong_backdrop_and_demand_across_many_publishes() {
         move || { presents.fetch_add(1, Ordering::AcqRel); }
     }));
     chrome.set_textures(&device, [tex0.clone(), tex1.clone()]);
-    let demand = vec![ctk_scene::PixelRect { x: 4, y: 4, width: 16, height: 16 }];
     let backdrop1 = Arc::new(crate::ChromeBackdrop {
         revision: 17, document: [1; 16], surround: [0.2, 0.2, 0.2, 1.0],
         blur_levels: 3, blur_offset: 2.9,
@@ -4663,26 +4038,25 @@ fn composed_chrome_carries_strong_backdrop_and_demand_across_many_publishes() {
             shape: crate::BackdropMaskShape::Rounded { bounds: [0., 0., 16., 16.], radii: [4.; 4], circle: false },
             strength: 1.0, contrast: None, probe: [0., 0., 16., 16.], clip_rect: [0., 0., -1., -1.], clip_radii: [0.; 4], mesh_id: 0,
         }],
+        elevated: Vec::new(),
     });
-    chrome.publish(&tex0, 3, [32, 32], 1.0, 0.0, None, &[], Vec::new(), Vec::new(), Some(Arc::clone(&backdrop1)), demand.clone(), [1; 16]);
+    chrome.publish(&tex0, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(Arc::clone(&backdrop1)));
     let held = chrome.latest().expect("published chrome frame");
     assert_eq!(held.geometry, 3);
     assert_eq!(held.backdrop.as_ref().map(|b| b.revision), Some(17));
-    assert_eq!(held.backdrop_demand, demand);
     assert_eq!(presents.load(Ordering::Acquire), 1);
 
     for rev in 18..55u64 {
         let next = Arc::new(crate::ChromeBackdrop {
             revision: rev, document: [2; 16], surround: [0.8, 0.8, 0.8, 1.0],
-            blur_levels: 3, blur_offset: 2.9, regions: Vec::new(),
+            blur_levels: 3, blur_offset: 2.9, regions: Vec::new(), elevated: Vec::new(),
         });
-        chrome.publish(&tex1, 3, [32, 32], 1.0, 0.0, None, &[], Vec::new(), Vec::new(), Some(next), Vec::new(), [2; 16]);
+        chrome.publish(&tex1, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(next));
     }
     assert_eq!(held.backdrop.as_ref().map(|b| b.revision), Some(17), "held frame must retain its own strong backdrop after 35+ newer publishes");
     assert_eq!(held.backdrop.as_ref().unwrap().regions.len(), 1);
     let latest = chrome.latest().unwrap();
     assert_eq!(latest.backdrop.as_ref().map(|b| b.revision), Some(54));
-    assert!(latest.backdrop_demand.is_empty());
 
     let before = ui_wakes.load(Ordering::Acquire);
     chrome.wake_ui();
@@ -4728,9 +4102,6 @@ fn contrast_glass_path_dissolves_without_double_bleed_over_overlapping_panel() {
     let (device, queue) = headless_device();
     let extent = [64, 64];
     let (texture, view) = create_target(&device, extent);
-    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
-    queue.write_texture(blur.as_image_copy(), &[235u8, 140, 26, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
-    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
     let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
@@ -4754,133 +4125,11 @@ fn contrast_glass_path_dissolves_without_double_bleed_over_overlapping_panel() {
         clip: None,
         effect: EffectId::ROOT,
     });
-    driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(list, ClipTree::new())));
+    driver.render(&device, &queue, &view, extent, 0, Some(&empty_tx(list, ClipTree::new())));
     let px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
     assert!(
         px[3].abs_diff(128) <= 2,
         "overlapping panel + path at weight=0.5 must stay single-weight alpha ~128 without double-bleed, got {px:?}"
-    );
-}
-
-#[test]
-fn backdrop_binding_with_valid_filters_uncovered_masks_and_handles_reprojection() {
-    let (device, queue) = headless_device();
-    let extent = [128, 64];
-    let (texture, view) = create_target(&device, extent);
-    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
-    queue.write_texture(blur.as_image_copy(), &[235u8, 140, 26, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
-    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
-    let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    let mut transforms = TransformTree::new();
-    let left_tx = transforms.push(Some(TransformId::ROOT), [0., 0.], [1., 1.]);
-    let right_tx = transforms.push(Some(TransformId::ROOT), [0., 0.], [1., 1.]);
-    transforms.resolve();
-    let mut list = DisplayList::new(Size::new(128., 64.), 1.);
-    for x in [4., 72.] {
-        list.push(DrawCmd::QuadSdf {
-            rect: Rect::new(x, 4., 1., 1.), radii: Radii::ZERO, shape: ShapeKind::Squircle,
-            fill: [0., 0., 0., 0.002], border_color: [0.; 4], border_width: 0.,
-            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-        });
-    }
-    for (x, tx) in [(4., left_tx), (72., right_tx)] {
-        list.push(DrawCmd::GlassPanel {
-            rect: Rect::new(x, 4., 48., 48.), radii: Radii::uniform(8.), shape: ShapeKind::Squircle,
-            tint: [0.2, 0.2, 0.8, 0.3], border_color: [0.; 4], border_width: 0.,
-            mode: GlassMode::ElevatedBlur, contrast: None, transform: tx, clip: None, effect: EffectId::ROOT,
-        });
-    }
-    let scene = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
-
-    let valid_id = [ctk_scene::PixelRect { x: 0, y: 0, width: 64, height: 64 }];
-    let id_binding = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb)
-        .with_valid(&valid_id, extent);
-    driver.render(&device, &queue, &view, extent, 0, Some(id_binding), Some(&scene));
-    let px = readback_rgba8(&device, &queue, &texture, extent);
-    let covered = px_at(&px, extent[0], 28, 28);
-    let uncovered = px_at(&px, extent[0], 96, 28);
-    assert!(covered[0] > covered[2] + 20, "covered mask must sample orange backdrop blur, got {covered:?}");
-    assert!(uncovered[2] > uncovered[0] + 20, "uncovered mask must fall back to panel tint instead of sampling invalid cache, got {uncovered:?}");
-
-    let rot90 = [0.0, 1.0, -1.0, 0.0, 64.0, 0.0];
-    let cache_rot = [64, 128];
-    let valid_rot = [ctk_scene::PixelRect { x: 0, y: 0, width: 64, height: 64 }];
-    assert!(crate::backdrop_covers(rot90, &valid_rot, cache_rot, ctk_scene::PixelRect { x: 4, y: 4, width: 48, height: 48 }));
-    assert!(!crate::backdrop_covers(rot90, &valid_rot, cache_rot, ctk_scene::PixelRect { x: 72, y: 4, width: 48, height: 48 }));
-
-    let split_valid = [
-        ctk_scene::PixelRect { x: 0, y: 0, width: 1200, height: 181 },
-        ctk_scene::PixelRect { x: 911, y: 0, width: 489, height: 900 },
-    ];
-    assert!(
-        crate::backdrop_covers(BackdropBinding::IDENTITY_REPROJECTION, &split_valid, [1400, 900], ctk_scene::PixelRect { x: 334, y: 48, width: 1004, height: 36 }),
-        "toolbar spanned across two overlapping valid cache rects must count as covered"
-    );
-    assert!(
-        !crate::backdrop_covers(BackdropBinding::IDENTITY_REPROJECTION, &split_valid, [1400, 900], ctk_scene::PixelRect { x: 334, y: 200, width: 1004, height: 36 }),
-        "rect extending into the uncovered gap below y=181 must remain uncovered"
-    );
-}
-
-#[test]
-fn bridge_under_floating_panel_keeps_same_colour_resting_and_moving() {
-    use ctk_scene::display::{PathMask, PathSegment::*};
-    let (device, queue) = headless_device();
-    let extent = [128, 96];
-    let (texture, view) = create_target(&device, extent);
-    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
-    queue.write_texture(blur.as_image_copy(), &[235u8, 140, 26, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
-    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
-    let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
-    let fallback = [0.93, 0.93, 0.93, 1.0];
-    let path = Arc::new(PathMask {
-        fill: vec![Move([0., 0.]), Line([112., 0.]), Line([112., 80.]), Line([0., 80.]), Close],
-        subtract: Vec::new(),
-    });
-    let make_scene = |moving: bool| {
-        let mut transforms = TransformTree::new();
-        let bridge_tx = transforms.push(Some(TransformId::ROOT), [0., 0.], [1., 1.]);
-        transforms.set_moving(bridge_tx, moving);
-        transforms.resolve();
-        let mut list = DisplayList::new(Size::new(128., 96.), 1.);
-        list.glass_fallback_weight = 0.0;
-        list.push(DrawCmd::GlassPath {
-            rect: Rect::new(8., 8., 112., 80.),
-            origin: [8., 8.],
-            path: Arc::clone(&path),
-            backdrop: None,
-            tint: fallback,
-            mode: GlassMode::CanvasBlur,
-            contrast: Some(rule),
-            transform: bridge_tx,
-            clip: None,
-            effect: EffectId::ROOT,
-        });
-        list.push(DrawCmd::GlassPanel {
-            rect: Rect::new(28., 20., 72., 56.),
-            radii: Radii::uniform(10.),
-            shape: ShapeKind::Squircle,
-            tint: [0.15, 0.15, 0.15, 0.45],
-            border_color: [0.; 4],
-            border_width: 0.,
-            mode: GlassMode::ElevatedBlur,
-            transform: TransformId::ROOT,
-            clip: None,
-            effect: EffectId::ROOT,
-            contrast: None,
-        });
-        SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) }
-    };
-    let binding = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb)
-        .with_revision(1);
-    driver.render(&device, &queue, &view, extent, 0, Some(binding), Some(&make_scene(false)));
-    let resting = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 64, 48);
-    driver.render(&device, &queue, &view, extent, 0, Some(binding), Some(&make_scene(true)));
-    let moving = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 64, 48);
-    assert!(
-        resting.iter().zip(moving).all(|(a, b)| a.abs_diff(b) <= 1),
-        "floating panel over bridge must not swap to flat fallback tint when bridge moves: resting={resting:?} moving={moving:?}"
     );
 }
 
@@ -4936,7 +4185,7 @@ fn delegated_glass_replace_preserves_backdrop_when_fading_opacity_below_one() {
         dirty_rects: Vec::new(),
         full_redraw: true,
     };
-    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+    driver.render(&device, &queue, &view, extent, 0, Some(&tx));
     let px = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
     let expected = [
         ((opacity * weight * tint[0] + (1.0 - opacity) * bg[0]) * 255.0).round() as u8,
@@ -4948,118 +4197,4 @@ fn delegated_glass_replace_preserves_backdrop_when_fading_opacity_below_one() {
         px.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2),
         "fading replace must keep (1-opacity)*bg + opacity*w*tint with alpha=1-opacity*(1-w): got={px:?} expected={expected:?}"
     );
-}
-
-#[test]
-fn ui_backdrop_blur_stays_continuous_when_content_crosses_window_edges() {
-    let (device, queue) = headless_device();
-    let extent = [256u32, 256];
-    let (tex, view) = create_target(&device, extent);
-    let renderer = UiRenderer::new(
-        &device,
-        &queue,
-        wgpu::TextureFormat::Rgba8Unorm,
-        SurfaceColorSpace::Srgb,
-        None,
-    );
-    let mut driver = CompositorDriver::new(&device, &queue, renderer);
-
-    let render_at = |driver: &mut CompositorDriver, panel: Rect, card: Rect| -> Vec<u8> {
-        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
-        list.push(DrawCmd::QuadSdf {
-            rect: Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32),
-            radii: Radii::ZERO,
-            shape: ShapeKind::Squircle,
-            fill: [0.15, 0.15, 0.15, 1.0],
-            border_color: [0.0; 4],
-            border_width: 0.0,
-            transform: TransformId::ROOT,
-            clip: None,
-            effect: EffectId::ROOT,
-        });
-        list.push(DrawCmd::QuadSdf {
-            rect: card,
-            radii: Radii::ZERO,
-            shape: ShapeKind::Squircle,
-            fill: [1.0, 1.0, 1.0, 1.0],
-            border_color: [0.0; 4],
-            border_width: 0.0,
-            transform: TransformId::ROOT,
-            clip: None,
-            effect: EffectId::ROOT,
-        });
-        list.push(DrawCmd::GlassPanel {
-            rect: panel,
-            radii: Radii::uniform(10.0),
-            shape: ShapeKind::Squircle,
-            tint: [0.15, 0.15, 0.15, 0.15],
-            border_color: [0.0; 4],
-            border_width: 0.0,
-            mode: GlassMode::ElevatedBlur,
-            transform: TransformId::ROOT,
-            clip: None,
-            effect: EffectId::ROOT,
-            contrast: None,
-        });
-        let tx = empty_tx(list, ClipTree::new());
-        let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
-        readback_rgba8(&device, &queue, &tex, extent)
-    };
-    let sample_box = |bytes: &[u8], [x0, y0, w, h]: [u32; 4]| -> f32 {
-        let mut sum = 0.0f32;
-        for y in y0..y0 + h {
-            for x in x0..x0 + w {
-                sum += px_at(bytes, extent[0], x, y)[0] as f32;
-            }
-        }
-        sum / (w * h) as f32
-    };
-
-    for (axis, panel, sample_rect) in [
-        ("top", Rect::new(48.0, 4.0, 160.0, 32.0), [64, 6, 128, 4]),
-        ("left", Rect::new(4.0, 48.0, 32.0, 160.0), [6, 64, 4, 128]),
-    ] {
-        let mut prev: Option<(i32, f32)> = None;
-        let mut worst_edge = (0.0f32, 0i32, 0i32);
-        let mut worst_in = (0.0f32, 0i32, 0i32);
-        let mut first_val = 0.0f32;
-        let mut last_val = 0.0f32;
-        for step in -4i32..=36 {
-            let card = if axis == "top" {
-                Rect::new(0.0, step as f32, extent[0] as f32, extent[1] as f32)
-            } else {
-                Rect::new(step as f32, 0.0, extent[0] as f32, extent[1] as f32)
-            };
-            let px = render_at(&mut driver, panel, card);
-            let val = sample_box(&px, sample_rect);
-            if step == -4 {
-                first_val = val;
-            }
-            last_val = val;
-            if let Some((ps, pv)) = prev {
-                let d = (val - pv).abs();
-                if ps <= 2 && d > worst_edge.0 {
-                    worst_edge = (d, ps, step);
-                }
-                if ps >= 4 && d > worst_in.0 {
-                    worst_in = (d, ps, step);
-                }
-            }
-            prev = Some((step, val));
-        }
-        assert!(
-            (first_val - last_val).abs() > 80.0,
-            "{axis}: test card must traverse glass: first={first_val:.1} last={last_val:.1}"
-        );
-        assert!(
-            worst_edge.0 <= worst_in.0 * 1.25 && worst_edge.0 <= 20.0,
-            "{axis}: UI backdrop blur spiked at window edge: edge={:.1}({}->{}) vs in-window={:.1}({}->{})",
-            worst_edge.0,
-            worst_edge.1,
-            worst_edge.2,
-            worst_in.0,
-            worst_in.1,
-            worst_in.2,
-        );
-    }
 }

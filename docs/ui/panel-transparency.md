@@ -33,13 +33,16 @@ artwork beneath them:
 - ctk: a surface drawn with `glass` records its body in the scene.
   `classify_glass_into` in `ctk-render` turns each body into a mask for the
   presenter, with squircle, circular, path or arc shapes, whether the surface
-  is still or moving. A body drawn under opacity blurs only as strongly as it
-  is drawn, so fading glass fades its blur too. Where a body covers interface
-  drawn before it, the ctk compositor erases that interface beneath the body.
-  A floating or dragged panel and a drawer (`GlassMode::ElevatedBlur`) also
-  blur the panels beneath them: while there is interface below the surface, the
-  ctk compositor draws it at half resolution, blurs it to quarter resolution
-  and lays it over the blurred canvas.
+  is still, moving or elevated. A body drawn under opacity blurs only as
+  strongly as it is drawn, so fading glass fades its blur too. Where a body
+  covers interface drawn before it, the ctk compositor erases that interface
+  beneath the body. When a floating or dragged panel or a drawer
+  (`GlassMode::ElevatedBlur`) has earlier interface within blur reach,
+  `ctk-render` splits the interface into a base chrome texture and up to three
+  elevated chrome textures; the presenter blurs the ordered lower stack
+  (artwork, lower glass, base chrome and any earlier elevated layers) at padded
+  quarter resolution with mirrored edges and draws each elevated overlay over
+  its own coverage.
 - Drawer and column connectors add their rectangle and concave feet from the
   shared `DrawerConnection::glass` geometry.
 
@@ -175,10 +178,13 @@ place; the first frame after release refreshes the glass it reached. A stroke th
 begins just after a gesture keeps the moved blur until it ends. Idle views
 present nothing.
 
-A floating panel or drawer over other panels keeps its blurred interface in a
-cache. At rest it redraws it only when something within its blur reach changes;
-while moving it reuses it until anything beneath it changes. A canvas change
-only recombines the cached interface with the new canvas blur.
+A floating panel or drawer over other panels allocates its elevated chrome
+textures and presenter `BackdropBlur` lazily and evicts both after 8 idle frames
+or 150 ms at rest with no split. At rest it re-blurs only when artwork, lower
+glass, or lower chrome within its blur reach changes; dragging an elevated panel
+over stationary base chrome produces no base damage and reuses the cached
+lower-stack blur. While a split is active, edits to docked chrome still redraw
+the base layer incrementally by buffer-age damage.
 
 Cached and moved glass cost no more than the plain viewport, because their
 interiors replace viewport pixels. Stopping the blur at quarter resolution and

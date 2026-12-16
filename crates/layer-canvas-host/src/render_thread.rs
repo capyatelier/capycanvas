@@ -46,18 +46,6 @@ pub trait WakeHost: Send + Sync + 'static {
     fn canvas_frames_submitted(&self, _frames: usize) {}
 }
 
-#[derive(Clone)]
-pub struct PublishedBackdrop {
-    pub texture: wgpu::Texture,
-    pub color_space: layer_render_wgpu::SdrSurfaceColor,
-    pub reprojection: layer_core::Affine,
-    pub extent: [u32; 2], pub logical_extent: [u32; 2], pub cache_extent: [u32; 2],
-    pub document: [u8; 16], pub geometry_epoch: u64,
-    pub style: layer_render_wgpu::BackdropBlurStyle, pub valid: Vec<[u32; 4]>,
-    pub revision: u64,
-    pub damage: Vec<[u32; 4]>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NavigatorTarget {
     pub extent: [u32; 2],
@@ -70,7 +58,6 @@ pub struct PublishedNavigator {
     pub revision: u64,
 }
 
-pub type BackdropSlot = Arc<std::sync::Mutex<Option<PublishedBackdrop>>>;
 pub type NavigatorSlot = Arc<std::sync::Mutex<Option<PublishedNavigator>>>;
 
 struct NavigatorSurface {
@@ -92,20 +79,11 @@ pub struct SurfaceProbeInfo {
     pub swap_chain_addresses: Vec<String>,
 }
 
-const UNTAKEN_BACKDROP_RECTS: usize = 8;
-
-type ComposedDraw = (wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Texture, Vec<[u32; 4]>, Vec<[u32; 4]>);
-
-fn with_untaken_damage(mut damage: Vec<[u32; 4]>, untaken: &mut Vec<[u32; 4]>) -> Vec<[u32; 4]> {
-    damage.append(untaken);
-    if damage.len() > UNTAKEN_BACKDROP_RECTS { vec![bounding_rect(&damage)] } else { damage }
-}
-
-fn bounding_rect(rects: &[[u32; 4]]) -> [u32; 4] {
-    let [x0, y0, x1, y1] = rects.iter().fold([u32::MAX, u32::MAX, 0, 0], |[x0, y0, x1, y1], &[x, y, w, h]| {
-        [x0.min(x), y0.min(y), x1.max(x + w), y1.max(y + h)]
-    });
-    [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
+struct ComposedDraw {
+    base: (wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Texture, Vec<[u32; 4]>),
+    base_damage: Vec<[u32; 4]>,
+    elevated: Vec<(wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Texture, Vec<[u32; 4]>)>,
+    elevated_damage: Vec<Vec<[u32; 4]>>,
 }
 
 fn released(report: &FrameReport, wake: &Arc<dyn WakeHost>, status: &Arc<ChromeStatus>) {
@@ -282,7 +260,6 @@ struct ChromePresentation {
     panels: Vec<layer_render_wgpu::PanelSurface>,
     style: layer_render_wgpu::BackdropBlurStyle,
     backdrop_hold: bool,
-    backdrop_full_cache: bool,
     overviews: Vec<layer_render_wgpu::OverviewPlacement>,
 }
 enum ChromeUpdate {
@@ -1198,7 +1175,6 @@ type PresentedSlot = Arc<std::sync::Mutex<Option<PresentedCanvas>>>;
 
 #[derive(Default)]
 struct WorkerSlots {
-    backdrop: BackdropSlot,
     presented: PresentedSlot,
     navigator: NavigatorSlot,
 }
@@ -1209,7 +1185,6 @@ pub struct RenderWorker {
     platform: CanvasPlatform,
     parent: Option<Box<dyn std::any::Any>>,
     wake: Arc<dyn WakeHost>,
-    backdrop: BackdropSlot,
     presented: PresentedSlot,
     navigator: NavigatorSlot,
     navigator_sent: Option<NavigatorTarget>,
@@ -1306,7 +1281,6 @@ pub struct RenderWorker {
     pub panel_surfaces: Vec<layer_render_wgpu::PanelSurface>,
     pub backdrop_style: layer_render_wgpu::BackdropBlurStyle,
     pub backdrop_hold: bool,
-    pub backdrop_full_cache: bool,
     pub chrome: u64,
     presented_chrome: Arc<ChromeStatus>,
     aim: FrameAim,
@@ -1314,7 +1288,6 @@ pub struct RenderWorker {
     pub stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
 }
 impl RenderWorker {
-    pub fn latest_backdrop(&self) -> Option<PublishedBackdrop> { self.backdrop.lock().ok()?.clone() }
     pub fn copy_presented_paper(
         &self,
         expected_document: layer_core::PortableId,
@@ -1325,7 +1298,6 @@ impl RenderWorker {
         })?;
         layer_render_wgpu::copy_presented_paper(&presented.0, &presented.1, &presented.2)
     }
-    pub fn backdrop_handle(&self) -> Arc<std::sync::Mutex<Option<PublishedBackdrop>>> { self.backdrop.clone() }
     pub fn navigator_handle(&self) -> NavigatorSlot { self.navigator.clone() }
     pub fn navigator_target(&self) -> Option<NavigatorTarget> { self.navigator_sent }
     pub fn set_navigator(&mut self, target: Option<NavigatorTarget>) -> Result<(), BackendError> {
@@ -1343,7 +1315,7 @@ impl RenderWorker {
     fn chrome_presentation(&self) -> ChromePresentation {
         ChromePresentation {revision:self.chrome,surround:self.surround,
             backdrops:self.backdrops.clone(),panels:self.panel_surfaces.clone(),
-            style:self.backdrop_style,backdrop_hold:self.backdrop_hold,backdrop_full_cache:self.backdrop_full_cache,overviews:self.overviews.clone()}
+            style:self.backdrop_style,backdrop_hold:self.backdrop_hold,overviews:self.overviews.clone()}
     }
     pub fn launch_request_due(&self, frame: Option<u64>) -> bool {
         self.launch_requested.as_ref().map(|request| request.frame) != frame
@@ -1464,7 +1436,6 @@ impl RenderWorker {
         let failure_wake = wake.clone();
         let worker_chrome = renderer.presented_chrome.clone();
         let finished_chrome = renderer.presented_chrome.clone();
-        let worker_backdrop = renderer.backdrop.clone();
         let worker_presented = renderer.presented.clone();
         let worker_navigator = renderer.navigator.clone();
         let worker_probe_info = renderer.probe_info.clone();
@@ -1491,7 +1462,6 @@ impl RenderWorker {
                     }
                 }
                 let slots = WorkerSlots {
-                    backdrop: worker_backdrop,
                     presented: worker_presented,
                     navigator: worker_navigator,
                 };
@@ -1557,7 +1527,6 @@ impl RenderWorker {
             platform,
             parent: None,
             wake,
-            backdrop: Arc::default(),
             presented: Arc::default(),
             navigator: Arc::default(),
             navigator_sent: None,
@@ -1655,7 +1624,6 @@ impl RenderWorker {
             panel_surfaces: Vec::new(),
             backdrop_style: Default::default(),
             backdrop_hold: false,
-            backdrop_full_cache: false,
             chrome: 0,
             presented_chrome,
             #[cfg(any(test, feature = "test-support"))]
@@ -1888,9 +1856,8 @@ impl RenderWorker {
         self.commands = ChannelSender::new(mpsc::channel().0, self.commands.waker().clone());
         self.chrome_updates = mpsc::channel().0;
         let replies = std::mem::replace(&mut self.replies, mpsc::channel().1);
-        let backdrop = self.backdrop.lock().ok().and_then(|mut slot| slot.take());
         let presented = self.presented.lock().ok().and_then(|mut slot| slot.take());
-        let resources = (replies, backdrop, presented, self.snapshot_gpu.take(), self.snapshot_job.take(), self.analysis_job.take(),
+        let resources = (replies, presented, self.snapshot_gpu.take(), self.snapshot_job.take(), self.analysis_job.take(),
             self.analysis_candidate.take(), self.shader_activity.take(), std::mem::take(&mut self.brush_sources),
             std::mem::take(&mut self.thumbnails), std::mem::take(&mut self.brush_stamps),
             self.color_sample.take(), self.region.take(),
@@ -2621,15 +2588,14 @@ struct Worker {
     geometry: Option<Geometry>,
     geometry_changed: bool,
     wake: Arc<dyn WakeHost>,
-    backdrop: BackdropSlot,
     presented: PresentedSlot,
     chrome_layer: Option<Arc<dyn ComposedLayer>>,
     chrome_overlay: Option<Box<dyn ComposedOverlay>>,
     shown_chrome: u64,
+    elevated_idle_deadline_ns: Option<u64>,
     navigator: NavigatorSurface,
     probe_info: Arc<std::sync::Mutex<Option<SurfaceProbeInfo>>>,
     latency_trace: Arc<crate::latency_trace::LatencyTraceSlot>,
-    backdrop_revision: u64,
     picker: Option<layer_render::ColorPickerOverlay>,
     cursor: Vec<CursorSegment>,
     overviews: Vec<layer_render_wgpu::OverviewPlacement>,
@@ -2823,6 +2789,7 @@ impl Worker {
                     self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
                     self.sync_presented_drawing(report);
                 }
+                self.update_elevated_idle();
             }
             let sample_due = std::mem::take(&mut unsampled_frame) || queued.is_none();
             if telemetry_enabled && sample_due {
@@ -3249,7 +3216,7 @@ impl Worker {
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
-        WorkerSlots { backdrop, presented, navigator }: WorkerSlots,
+        WorkerSlots { presented, navigator }: WorkerSlots,
         color: layer_core::color::DocumentColor,
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
@@ -3391,13 +3358,12 @@ impl Worker {
             chrome_layer: chrome,
             chrome_overlay: None,
             shown_chrome: 0,
+            elevated_idle_deadline_ns: None,
             wake,
-            backdrop,
             presented,
             navigator: NavigatorSurface { target: None, presenter: None, texture: None, slot: navigator, revision: 0 },
             probe_info: Arc::default(),
             latency_trace: Arc::default(),
-            backdrop_revision: 0,
             picker: None,
             cursor: Vec::new(),
             overviews: Vec::new(),
@@ -3447,6 +3413,7 @@ impl Worker {
             else if self.child.watching_display() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
             else { None };
         screen.into_iter().chain(self.color_deadline()).chain(self.chrome_quiet_deadline(stamp))
+            .chain(self.elevated_idle_deadline_ns)
             .chain(self.ink_settle_deadline().into_iter().chain(self.glass_settle_deadline()).map(|due| stamp.ns(due))).min()
     }
     fn publish_presented(&mut self, report: &FrameReport) -> bool {
@@ -3727,7 +3694,6 @@ impl Worker {
         if owned { self.presenter.set_backdrop_hold(chrome.backdrop_hold); } else {
             self.surround = chrome.surround;
             self.presenter.set_backdrop(&self.renderer, &chrome.backdrops, chrome.style, chrome.backdrop_hold);
-            self.presenter.set_backdrop_full_cache(&self.renderer, chrome.backdrop_full_cache);
         }
         self.presenter.set_panel_surfaces(&self.renderer, &chrome.panels);
         self.overviews.clone_from(&chrome.overviews);
@@ -3898,10 +3864,9 @@ impl Worker {
     fn chrome_unshown(&self) -> bool {
         let Some(chrome) = self.composed_chrome() else { return false; };
         let Some(frame) = chrome.latest() else { return false; };
-        let doc = self.last_document.map_or([0; 16], |(_, id)| id.bytes());
         frame.revision != self.shown_chrome
             && (!self.canvas_ready_for_composed(chrome.as_ref())
-                || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px]), doc))
+                || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px])))
     }
 
     fn canvas_shown(&self) -> bool {
@@ -3917,7 +3882,22 @@ impl Worker {
         self.presenter.backdrop_settling().then_some(self.presented_at?).map(|presented| presented + self.canvas_quiet_after())
     }
 
+    fn update_elevated_idle(&mut self) {
+        const ELEVATED_IDLE_NS: u64 = 150_000_000;
+        if self.presenter.has_idle_elevated_backdrops() {
+            let now = self.runtime.now_ns();
+            let deadline = *self.elevated_idle_deadline_ns.get_or_insert(now.saturating_add(ELEVATED_IDLE_NS));
+            if now >= deadline {
+                self.presenter.evict_idle_elevated_backdrops();
+                self.elevated_idle_deadline_ns = None;
+            }
+        } else {
+            self.elevated_idle_deadline_ns = None;
+        }
+    }
+
     fn settle(&mut self, frames_pending: bool) {
+        self.update_elevated_idle();
         if frames_pending || self.pending_present {
             return;
         }
@@ -3946,10 +3926,25 @@ impl Worker {
             _ => chrome.overlay(self.renderer.device(), format, color, turns),
         };
         let overlay = self.chrome_overlay.insert(overlay);
-        let to_buffer = |rects: Vec<[u32; 4]>| rects.into_iter().map(|rect| overlay.to_buffer(rect, &frame.texture)).collect::<Vec<_>>();
-        let (damage, coverage) = (to_buffer(damage), to_buffer(frame.coverage.clone()));
+        overlay.retain_elevated(frame.elevated.len());
+        let base_damage = damage.base.iter().map(|&rect| overlay.to_buffer(rect, &frame.texture)).collect::<Vec<_>>();
+        let coverage = frame.coverage.iter().map(|&rect| overlay.to_buffer(rect, &frame.texture)).collect::<Vec<_>>();
         let (pipeline, group) = overlay.bind(self.renderer.device(), &frame.texture)?;
-        Some((pipeline, group, frame.texture.clone(), coverage, damage))
+        let mut elevated = Vec::with_capacity(frame.elevated.len());
+        let mut elevated_damage = Vec::with_capacity(frame.elevated.len());
+        for (k, layer) in frame.elevated.iter().enumerate() {
+            let cov = layer.coverage.iter().map(|&rect| overlay.to_buffer(rect, &layer.texture)).collect::<Vec<_>>();
+            let dmg = damage.elevated.get(k).map_or_else(Vec::new, |d| d.iter().map(|&rect| overlay.to_buffer(rect, &layer.texture)).collect());
+            let Some((ep, eg)) = overlay.bind_elevated(self.renderer.device(), k, &layer.texture) else { continue };
+            elevated.push((ep, eg, layer.texture.clone(), cov));
+            elevated_damage.push(dmg);
+        }
+        Some(ComposedDraw {
+            base: (pipeline, group, frame.texture.clone(), coverage),
+            base_damage,
+            elevated,
+            elevated_damage,
+        })
     }
 
     fn configure_surface(&mut self) {
@@ -4033,9 +4028,8 @@ impl Worker {
                 self.pending_present = false;
                 return Ok(());
             };
-            let doc = self.last_document.map_or([0; 16], |(_, id)| id.bytes());
             match self.last_view.filter(|_| self.canvas_ready_for_composed(chrome.as_ref())) {
-                Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), [view.width_px, view.height_px], doc) => {
+                Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), [view.width_px, view.height_px]) => {
                     self.present_to_surface(view, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                 }
                 Some(_) => self.pending_present = false,
@@ -4059,10 +4053,15 @@ impl Worker {
         let target_view = target.texture().create_view(&Default::default());
         let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
         let overlay = self.chrome_overlay(chrome, frame);
+        self.presenter.elevated_overlays(Vec::new(), Vec::new());
+        self.presenter.set_elevated_backdrop(&self.renderer, &[], Default::default(), false);
         let scale = OutputScale::new(frame.scale);
         self.presenter.set_corner_radius(frame.corner_radius * scale.factor());
+        let elevated_refs: Vec<_> = overlay.as_ref().map_or_else(Vec::new, |draw| {
+            draw.elevated.iter().map(|(p, g, _, cov)| (p, g, cov.as_slice())).collect()
+        });
         self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, !chrome.canvas_idle(),
-            overlay.as_ref().map(|(pipeline, group, _, _, _)| (pipeline, group)), &frame.glass_fallbacks).map_err(error)?;
+            overlay.as_ref().map(|draw| (&draw.base.0, &draw.base.1)), &elevated_refs, &frame.glass_fallbacks).map_err(error)?;
         self.renderer.submit_commands([encoder.finish()]);
         drop(target_view);
         self.child.geometry(Geometry { epoch: frame.geometry, position: [0, 0], scale, corner_radius: frame.corner_radius });
@@ -4190,11 +4189,10 @@ impl Worker {
     ) -> Result<(), String> {
         let _presentation = self.renderer.prioritize_raster_presentation();
         let chrome_state = composed.as_ref().and_then(|(_, frame)| frame.chrome.clone());
-        let mut full_cache_started = false;
         if let Some(state) = &chrome_state {
             self.surround = state.surround;
             self.presenter.set_backdrop(&self.renderer, &state.backdrops, state.style, self.backdrop_hold);
-            full_cache_started = self.presenter.set_backdrop_full_cache(&self.renderer, state.full_cache) && state.full_cache;
+            self.presenter.set_elevated_backdrop(&self.renderer, &state.elevated_backdrops, state.style, self.backdrop_hold);
         }
         let camera = self.last_view.expect("rendered document");
         let surround = self.surround;
@@ -4209,8 +4207,14 @@ impl Worker {
             .device()
             .create_command_encoder(&Default::default());
         match composed.as_ref().and_then(|(chrome, frame)| self.chrome_overlay(chrome, frame)) {
-            Some((pipeline, group, texture, coverage, damage)) => self.presenter.overlay(Some((pipeline, group, texture, coverage)), damage),
-            None => self.presenter.overlay(None, []),
+            Some(draw) => {
+                self.presenter.overlay(Some(draw.base), draw.base_damage);
+                self.presenter.elevated_overlays(draw.elevated, draw.elevated_damage);
+            }
+            None => {
+                self.presenter.overlay(None, []);
+                self.presenter.elevated_overlays(Vec::new(), Vec::new());
+            }
         }
         self.presenter
             .encode(&self.renderer, &mut encoder, &view, camera, surround)
@@ -4244,56 +4248,6 @@ impl Worker {
                 frame,
             });
         }
-        let mut damage = self.presenter.take_backdrop_changes();
-        let next = self.presenter.cached_backdrop().zip(self.presenter.backdrop_metadata()).map(|((texture, reprojection, color_space), (valid, cache_extent, style))| {
-            let size = texture.size();
-            PublishedBackdrop {
-                texture: texture.clone(),
-                color_space,
-                reprojection,
-                extent: [size.width, size.height],
-                logical_extent: [camera.width_px, camera.height_px],
-                cache_extent,
-                document: self.last_document.map_or([0; 16], |(_, id)| id.bytes()),
-                geometry_epoch: self.geometry.map_or(0, |g| g.epoch),
-                style,
-                valid,
-                revision: self.backdrop_revision,
-                damage: Vec::new(),
-            }
-        });
-        let mut wake_for_backdrop = !damage.is_empty();
-        if let Ok(mut slot) = self.backdrop.lock() {
-            let changed = match (slot.as_ref(), next.as_ref()) {
-                (Some(p), Some(n)) => p.texture != n.texture
-                    || p.color_space != n.color_space
-                    || p.reprojection != n.reprojection
-                    || p.extent != n.extent
-                    || p.logical_extent != n.logical_extent
-                    || p.cache_extent != n.cache_extent
-                    || p.document != n.document
-                    || p.geometry_epoch != n.geometry_epoch
-                    || p.style != n.style
-                    || p.valid != n.valid,
-                (None, None) => false,
-                _ => true,
-            };
-            wake_for_backdrop |= changed;
-            if wake_for_backdrop {
-                if let Some(p) = slot.as_mut() {
-                    damage = with_untaken_damage(damage, &mut p.damage);
-                }
-                *slot = next.map(|mut n| {
-                    self.backdrop_revision += 1;
-                    n.revision = self.backdrop_revision;
-                    n.damage = damage;
-                    n
-                });
-            }
-        }
-        if (wake_for_backdrop || full_cache_started)
-            && composed.as_ref().and_then(|(_, f)| f.chrome.as_ref()).is_some_and(|s| s.full_cache)
-            && let Some((chrome, _)) = &composed { chrome.wake_ui(); }
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {
             timing.mark(2);

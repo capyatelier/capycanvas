@@ -11,11 +11,12 @@ pub mod text;
 
 pub use composed::{
     BackdropMask, BackdropMaskShape, CHROME_FORMAT, CHROME_USAGE, CanvasGpu, ChromeBackdrop,
-    ChromeConfigure, ChromeFrame, ChromeOverlay, CommitConfigure, ComposedChrome, GlassClassification,
-    GlassFallback, GlassPunch, PresentChrome, RequestFeedback, chrome_coverage, classify_glass,
-    classify_glass_into, glass_damage, glass_path_triangles,
+    ChromeConfigure, ChromeDamage, ChromeFrame, ChromeOverlay, CommitConfigure, ComposedChrome,
+    ElevatedChromeLayer, ElevatedLayerMasks, GlassClassification, GlassFallback, GlassPunch,
+    MAX_ELEVATED_LAYERS, PresentChrome, RequestFeedback, chrome_coverage, chrome_coverage_range,
+    classify_glass, classify_glass_into, glass_path_triangles,
 };
-pub use compositor::{BackdropBinding, BackdropSampleSpace, CompositorDriver, PassTarget, UiRenderer, backdrop_covers};
+pub use compositor::{CompositorDriver, LayerRenderOutput, PassTarget, UiRenderer};
 pub use icons::IconSet;
 pub use pipeline_host::{CompiledPipeline, DevicePipelineCompiler, PendingPipeline, PipelineCompiler, PipelineHost};
 pub use custom::{

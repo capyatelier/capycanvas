@@ -1,11 +1,11 @@
 use crate::compositor::{
-    CachedClip, avg_world_scale, blur_owners, collect_elevated_ui_beneath, device_offset,
-    device_rect, resolve_cached_clip, resolve_scene_clips, scaled_thickness, surface_pixels,
+    CachedClip, avg_world_scale, device_offset, device_rect, resolve_cached_clip,
+    resolve_scene_clips, scaled_thickness, surface_pixels,
 };
 use crate::pipeline_host::{CompiledPipeline, PipelineCompiler, PipelineHost};
 use crate::presentation::TexelPipeline;
 use crate::SurfaceColorSpace;
-use ctk_scene::{DrawCmd, PixelRect, Rect, SceneTransaction, ShapeKind, StrokeAlign};
+use ctk_scene::{DrawCmd, GlassMode, PixelRect, Rect, SceneTransaction, ShapeKind, StrokeAlign, TransformId, TransformTree};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,8 @@ pub const CHROME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 pub const CHROME_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
     .union(wgpu::TextureUsages::COPY_SRC)
     .union(wgpu::TextureUsages::TEXTURE_BINDING);
+pub const MAX_ELEVATED_LAYERS: usize = 3;
+const ELEVATED_IDLE_FRAMES: u64 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChromeConfigure {
@@ -48,13 +50,18 @@ pub struct GlassPunch {
     pub strength: f32,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ElevatedLayerMasks {
+    pub split_idx: usize,
+    pub masks: Vec<BackdropMask>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GlassClassification {
     pub masks: Vec<BackdropMask>,
+    pub elevated: Vec<ElevatedLayerMasks>,
     pub punches: Vec<GlassPunch>,
-    pub sample_rects: Vec<PixelRect>,
     pub fallbacks: Vec<GlassFallback>,
-    pub elevated_cmds: Vec<usize>,
     clips: Vec<Option<CachedClip>>,
     ink: Vec<Rect>,
 }
@@ -67,11 +74,25 @@ pub struct ChromeBackdrop {
     pub blur_levels: u32,
     pub blur_offset: f32,
     pub regions: Vec<BackdropMask>,
+    pub elevated: Vec<Vec<BackdropMask>>,
+}
+
+#[derive(Clone)]
+pub struct ElevatedChromeLayer {
+    pub texture: wgpu::Texture,
+    pub coverage: Vec<PixelRect>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ChromeDamage {
+    pub base: Vec<PixelRect>,
+    pub elevated: Vec<Vec<PixelRect>>,
 }
 
 #[derive(Clone)]
 pub struct ChromeFrame {
     pub texture: wgpu::Texture,
+    pub elevated: Vec<ElevatedChromeLayer>,
     pub geometry: u64,
     pub physical: [u32; 2],
     pub scale: f64,
@@ -80,8 +101,6 @@ pub struct ChromeFrame {
     pub coverage: Vec<PixelRect>,
     pub glass_fallbacks: Vec<GlassFallback>,
     pub backdrop: Option<Arc<ChromeBackdrop>>,
-    pub backdrop_demand: Vec<PixelRect>,
-    pub sampled_document: [u8; 16],
     pub feedback: u64,
     lease: Option<Arc<ChromeLease>>,
 }
@@ -105,13 +124,15 @@ const DAMAGE_HISTORY: usize = 8;
 #[derive(Default)]
 struct ChromeSlots {
     textures: Vec<wgpu::Texture>,
+    elevated: [Vec<wgpu::Texture>; CHROME_SLOTS],
+    elevated_idle: Vec<u64>,
     generation: u64,
     rendered: [u64; CHROME_SLOTS],
     renders: u64,
     leased: [usize; CHROME_SLOTS],
     newest: Option<usize>,
     frame: Option<(u64, ChromeFrame)>,
-    damage: VecDeque<(u64, Vec<PixelRect>)>,
+    damage: VecDeque<(u64, ChromeDamage)>,
     ui_waits: bool,
     ui_wake: Option<Present>,
 }
@@ -120,6 +141,8 @@ impl ChromeSlots {
     fn replace(&mut self, textures: Vec<wgpu::Texture>) {
         self.generation += 1;
         self.textures = textures;
+        self.elevated = [Vec::new(), Vec::new()];
+        self.elevated_idle.clear();
         self.rendered = [0; CHROME_SLOTS];
         self.leased = [0; CHROME_SLOTS];
         self.newest = None;
@@ -136,10 +159,16 @@ const SHADOW_REACH: f32 = 32.0;
 const COVERAGE_TILE: u32 = 64;
 
 pub fn chrome_coverage(scene: &SceneTransaction, extent: [u32; 2]) -> Vec<PixelRect> {
+    chrome_coverage_range(scene, 0..scene.display_list.commands.len(), extent)
+}
+
+pub fn chrome_coverage_range(scene: &SceneTransaction, range: std::ops::Range<usize>, extent: [u32; 2]) -> Vec<PixelRect> {
     let scale = scene.display_list.scale;
     let [columns, rows] = extent.map(|side| side.div_ceil(COVERAGE_TILE) as usize);
     let mut covered = vec![false; columns * rows];
-    for cmd in &scene.display_list.commands {
+    let end = range.end.min(scene.display_list.commands.len());
+    let start = range.start.min(end);
+    for cmd in &scene.display_list.commands[start..end] {
         let r = cmd.world_bounds(&scene.transforms).expand(SHADOW_REACH).to_pixel_rect(scale, extent);
         if r.is_empty() { continue; }
         let tiles = |from: u32, len: u32| (from / COVERAGE_TILE) as usize..(from + len).div_ceil(COVERAGE_TILE) as usize;
@@ -238,6 +267,22 @@ impl ComposedChrome {
     }
 
     pub fn acquire(&self) -> Option<(wgpu::Texture, u32)> {
+        self.acquire_slot(None, 0).map(|(_, base, _, age)| (base, age))
+    }
+
+    pub fn acquire_layers(
+        &self,
+        device: &wgpu::Device,
+        elevated_count: usize,
+    ) -> Option<(usize, wgpu::Texture, Vec<wgpu::Texture>, u32)> {
+        self.acquire_slot(Some(device), elevated_count.min(MAX_ELEVATED_LAYERS))
+    }
+
+    fn acquire_slot(
+        &self,
+        device: Option<&wgpu::Device>,
+        needed: usize,
+    ) -> Option<(usize, wgpu::Texture, Vec<wgpu::Texture>, u32)> {
         let mut slots = self.slots.lock().unwrap();
         let Some(slot) = (0..slots.textures.len()).find(|&slot| slots.newest != Some(slot) && slots.leased[slot] == 0) else {
             slots.ui_waits = true;
@@ -246,7 +291,71 @@ impl ComposedChrome {
         slots.renders += 1;
         let age = match slots.rendered[slot] { 0 => 0, rendered => (slots.renders - rendered) as u32 };
         slots.rendered[slot] = slots.renders;
-        Some((slots.textures[slot].clone(), age))
+        for k in 0..needed {
+            if k < slots.elevated_idle.len() {
+                slots.elevated_idle[k] = 0;
+            } else {
+                slots.elevated_idle.push(0);
+            }
+        }
+        for idle in slots.elevated_idle.iter_mut().skip(needed) {
+            *idle = idle.saturating_add(1);
+        }
+        while slots.elevated_idle.last().is_some_and(|&idle| idle >= ELEVATED_IDLE_FRAMES) {
+            slots.elevated_idle.pop();
+            let keep = slots.elevated_idle.len();
+            for bank in &mut slots.elevated {
+                if bank.len() > keep {
+                    bank.truncate(keep);
+                }
+            }
+        }
+        let base = slots.textures[slot].clone();
+        let elevated = if let Some(device) = device && needed > 0 {
+            let size = base.size();
+            while slots.elevated[slot].len() < needed {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("ui elevated chrome"),
+                    size,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: CHROME_FORMAT,
+                    usage: CHROME_USAGE,
+                    view_formats: &[],
+                });
+                slots.elevated[slot].push(tex);
+            }
+            slots.elevated[slot][..needed].to_vec()
+        } else {
+            Vec::new()
+        };
+        Some((slot, base, elevated, age))
+    }
+
+    pub fn elevated_bytes(&self) -> u64 {
+        let slots = self.slots.lock().unwrap();
+        slots.elevated.iter().flatten().map(|tex| {
+            let s = tex.size();
+            u64::from(s.width) * u64::from(s.height) * 4
+        }).sum()
+    }
+
+    pub fn has_idle_elevated(&self, keep: usize) -> bool {
+        let slots = self.slots.lock().unwrap();
+        slots.elevated.iter().any(|bank| bank.len() > keep)
+    }
+
+    pub fn evict_elevated(&self, keep: usize) {
+        let mut slots = self.slots.lock().unwrap();
+        if slots.elevated_idle.len() > keep {
+            slots.elevated_idle.truncate(keep);
+        }
+        for bank in &mut slots.elevated {
+            if bank.len() > keep {
+                bank.truncate(keep);
+            }
+        }
     }
 
     pub fn composes(&self) -> bool {
@@ -305,6 +414,7 @@ impl ComposedChrome {
                     let mut slots = self.slots.lock().unwrap();
                     slots.replace(Vec::new());
                     slots.frame = None;
+                    slots.damage.clear();
                     slots.ui_wake.clone().into_iter().collect()
                 }
                 _ => return,
@@ -353,17 +463,17 @@ impl ComposedChrome {
     pub fn publish(
         &self,
         texture: &wgpu::Texture,
+        elevated: Vec<ElevatedChromeLayer>,
         geometry: u64,
         physical: [u32; 2],
         scale: f64,
         corner_radius: f32,
         configure: Option<ChromeConfigure>,
         damage: &[PixelRect],
+        elevated_damage: &[Vec<PixelRect>],
         coverage: Vec<PixelRect>,
         glass_fallbacks: Vec<GlassFallback>,
         backdrop: Option<Arc<ChromeBackdrop>>,
-        backdrop_demand: Vec<PixelRect>,
-        sampled_document: [u8; 16],
     ) {
         {
             if let Some(next) = configure { self.queue_configure(next); }
@@ -373,10 +483,12 @@ impl ComposedChrome {
             let resized = slots.frame.as_ref().is_none_or(|(shown, frame)| *shown != generation || frame.physical != physical);
             let revision = slots.frame.as_ref().map_or(1, |(_, frame)| frame.revision + 1);
             let feedback = self.next_feedback.swap(0, Ordering::AcqRel);
+            let elevated_count = elevated.len();
             slots.frame = Some((
                 generation,
                 ChromeFrame {
                     texture: texture.clone(),
+                    elevated,
                     geometry,
                     physical,
                     scale,
@@ -385,8 +497,6 @@ impl ComposedChrome {
                     coverage,
                     glass_fallbacks,
                     backdrop,
-                    backdrop_demand,
-                    sampled_document,
                     feedback,
                     lease: None,
                 },
@@ -394,7 +504,12 @@ impl ComposedChrome {
             slots.newest = Some(newest);
             let full = PixelRect { x: 0, y: 0, width: texture.width(), height: texture.height() };
             if slots.damage.len() == DAMAGE_HISTORY { slots.damage.pop_front(); }
-            slots.damage.push_back((revision, if resized { vec![full] } else { damage.to_vec() }));
+            let recorded = if resized {
+                ChromeDamage { base: vec![full], elevated: vec![vec![full]; elevated_count] }
+            } else {
+                ChromeDamage { base: damage.to_vec(), elevated: elevated_damage.to_vec() }
+            };
+            slots.damage.push_back((revision, recorded));
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
@@ -410,12 +525,22 @@ impl ComposedChrome {
         Some(frame)
     }
 
-    pub fn damage_since(&self, shown: u64, revision: u64, [width, height]: [u32; 2]) -> Vec<PixelRect> {
+    pub fn damage_since(&self, shown: u64, revision: u64, [width, height]: [u32; 2], elevated_count: usize) -> ChromeDamage {
         let slots = self.slots.lock().unwrap();
+        let full = PixelRect { x: 0, y: 0, width, height };
         if slots.damage.front().is_none_or(|(oldest, _)| *oldest > shown + 1) {
-            return vec![PixelRect { x: 0, y: 0, width, height }];
+            return ChromeDamage { base: vec![full], elevated: vec![vec![full]; elevated_count] };
         }
-        slots.damage.iter().filter(|(published, _)| (shown + 1..=revision).contains(published)).flat_map(|(_, rects)| rects.iter().copied()).collect()
+        let mut base = Vec::new();
+        let mut elevated = vec![Vec::new(); elevated_count];
+        for (published, dmg) in &slots.damage {
+            if !(shown + 1..=revision).contains(published) { continue; }
+            base.extend_from_slice(&dmg.base);
+            for (dst, src) in elevated.iter_mut().zip(&dmg.elevated) {
+                dst.extend_from_slice(src);
+            }
+        }
+        ChromeDamage { base, elevated }
     }
 
     pub fn present_with(&self, present: Present) {
@@ -433,7 +558,8 @@ impl PipelineCompiler for CompiledAtOnce {
 
 pub struct ChromeOverlay {
     pipeline: TexelPipeline,
-    bound: VecDeque<(wgpu::Texture, wgpu::BindGroup)>,
+    base: VecDeque<(wgpu::Texture, wgpu::BindGroup)>,
+    elevated: Vec<VecDeque<(wgpu::Texture, wgpu::BindGroup)>>,
     format: wgpu::TextureFormat,
     space: SurfaceColorSpace,
     quarter_turns: u32,
@@ -444,21 +570,49 @@ impl ChromeOverlay {
         let host = PipelineHost::new(Arc::new(CompiledAtOnce), None, None);
         let source = crate::shaders::overlay_shader(format, space, quarter_turns);
         let pipeline = TexelPipeline::new(device, &host, "UI over canvas", source, format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
-        Self { pipeline, bound: VecDeque::new(), format, space, quarter_turns }
+        Self { pipeline, base: VecDeque::new(), elevated: Vec::new(), format, space, quarter_turns }
     }
 
     pub fn targets(&self, format: wgpu::TextureFormat, space: SurfaceColorSpace, quarter_turns: u32) -> bool {
         self.format == format && self.space == space && self.quarter_turns == quarter_turns % 4
     }
 
-    pub fn bind(&mut self, device: &wgpu::Device, chrome: &wgpu::Texture) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
-        if !self.bound.iter().any(|(texture, _)| texture == chrome) {
-            let group = self.pipeline.bind(device, "UI over canvas", &chrome.create_view(&Default::default()));
-            if self.bound.len() == CHROME_SLOTS { self.bound.pop_front(); }
-            self.bound.push_back((chrome.clone(), group));
+    fn bind_in(
+        pipeline: &TexelPipeline,
+        cache: &mut VecDeque<(wgpu::Texture, wgpu::BindGroup)>,
+        device: &wgpu::Device,
+        chrome: &wgpu::Texture,
+    ) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
+        if cache.front().is_some_and(|(texture, _)| texture.size() != chrome.size()) {
+            cache.clear();
         }
-        let group = self.bound.iter().find(|(texture, _)| texture == chrome)?.1.clone();
-        Some((self.pipeline.get()?.clone(), group))
+        if !cache.iter().any(|(texture, _)| texture == chrome) {
+            let group = pipeline.bind(device, "UI over canvas", &chrome.create_view(&Default::default()));
+            if cache.len() == CHROME_SLOTS { cache.pop_front(); }
+            cache.push_back((chrome.clone(), group));
+        }
+        let group = cache.iter().find(|(texture, _)| texture == chrome)?.1.clone();
+        Some((pipeline.get()?.clone(), group))
+    }
+
+    pub fn bind(&mut self, device: &wgpu::Device, chrome: &wgpu::Texture) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
+        Self::bind_in(&self.pipeline, &mut self.base, device, chrome)
+    }
+
+    pub fn bind_elevated(
+        &mut self,
+        device: &wgpu::Device,
+        layer: usize,
+        chrome: &wgpu::Texture,
+    ) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
+        if self.elevated.len() <= layer {
+            self.elevated.resize_with(layer + 1, VecDeque::new);
+        }
+        Self::bind_in(&self.pipeline, &mut self.elevated[layer], device, chrome)
+    }
+
+    pub fn retain_elevated(&mut self, count: usize) {
+        self.elevated.truncate(count);
     }
 
     pub fn to_buffer(&self, rect: PixelRect, chrome: &wgpu::Texture) -> PixelRect {
@@ -466,23 +620,112 @@ impl ChromeOverlay {
     }
 }
 
-pub fn glass_damage(scene: &SceneTransaction, backdrop_damage: &[PixelRect]) -> Vec<Rect> {
-    if backdrop_damage.is_empty() { return Vec::new(); }
-    let scale = scene.display_list.scale.max(f32::EPSILON);
-    let damage: Vec<Rect> = backdrop_damage.iter()
-        .map(|r| Rect::new(r.x as f32 / scale, r.y as f32 / scale, r.width as f32 / scale, r.height as f32 / scale))
-        .collect();
-    blur_owners(scene)
-        .flat_map(|cmd| {
-            let bounds = cmd.world_bounds(&scene.transforms);
-            let whole = matches!(cmd, DrawCmd::GlassPanel { contrast: Some(contrast), .. } | DrawCmd::GlassPath { contrast: Some(contrast), .. } if contrast.probes());
-            damage.iter().map(move |d| match d.intersect(bounds) {
-                hit if whole && !hit.is_empty() => bounds.expand(1.0),
-                hit => hit,
-            })
-        })
-        .filter(|r| !r.is_empty())
-        .collect()
+fn surface_root_transform(transforms: &TransformTree, mut id: TransformId) -> TransformId {
+    if id == TransformId::ROOT {
+        return TransformId::ROOT;
+    }
+    for _ in 0..transforms.len() {
+        match transforms.get(id).and_then(|node| node.parent) {
+            Some(parent) if parent != TransformId::ROOT && parent != id => id = parent,
+            _ => break,
+        }
+    }
+    id
+}
+
+fn own_shadow(prev: &DrawCmd, cmd: &DrawCmd) -> bool {
+    matches!(
+        (prev, cmd),
+        (
+            DrawCmd::ShadowSdf { rect: sr, radii: srad, shape: ss, transform: st, .. },
+            DrawCmd::GlassPanel { rect: gr, radii: grad, shape: gs, transform: gt, .. },
+        ) if sr == gr && srad == grad && ss == gs && st == gt && !srad.has_negative()
+    )
+}
+
+fn surface_split_index(tx: &SceneTransaction, cmd_idx: usize) -> usize {
+    let commands = &tx.display_list.commands;
+    let cmd = &commands[cmd_idx];
+    let root_tx = surface_root_transform(&tx.transforms, cmd.transform());
+    let mut split = cmd_idx;
+    if root_tx != TransformId::ROOT {
+        while split > 0 && surface_root_transform(&tx.transforms, commands[split - 1].transform()) == root_tx {
+            split -= 1;
+        }
+    } else {
+        while split > 0 && own_shadow(&commands[split - 1], cmd) {
+            split -= 1;
+        }
+    }
+    split
+}
+
+fn blur_reach_logical(tx: &SceneTransaction) -> f32 {
+    let levels = tx.display_list.blur_levels.clamp(3, 6) as f32;
+    let offset = tx.display_list.blur_offset.max(0.0);
+    let down = (0.5 * offset + 1.0) * (levels.exp2() - 4.0);
+    let up = (offset + 1.0) * ((levels + 1.0).exp2() - 8.0);
+    (12.0 + down + up).ceil() / tx.display_list.scale.max(0.1)
+}
+
+fn visible_cmd_bounds(tx: &SceneTransaction, cmd: &DrawCmd) -> Rect {
+    if tx.effects.effective_opacity(cmd.effect()) <= 0.0 {
+        return Rect::ZERO;
+    }
+    let world = cmd.world_bounds(&tx.transforms);
+    if world.is_empty() {
+        return Rect::ZERO;
+    }
+    match cmd.clip().and_then(|id| tx.clips.resolved(id, &tx.transforms)) {
+        Some((clip, _)) => world.intersect(clip),
+        None => world,
+    }
+}
+
+fn glass_mode(cmd: &DrawCmd) -> Option<GlassMode> {
+    match cmd {
+        DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } => Some(*mode),
+        _ => None,
+    }
+}
+
+fn collect_elevated_splits(tx: &SceneTransaction) -> Vec<usize> {
+    let mut groups: Vec<(usize, Rect)> = Vec::new();
+    for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
+        if glass_mode(cmd) != Some(GlassMode::ElevatedBlur) {
+            continue;
+        }
+        let bounds = visible_cmd_bounds(tx, cmd);
+        if bounds.is_empty() {
+            continue;
+        }
+        let split_idx = surface_split_index(tx, cmd_idx);
+        match groups.iter_mut().find(|(idx, _)| *idx == split_idx) {
+            Some((_, union)) => *union = union.union(bounds),
+            None => groups.push((split_idx, bounds)),
+        }
+    }
+    groups.sort_by_key(|(idx, _)| *idx);
+    let reach = blur_reach_logical(tx);
+    let mut splits = Vec::new();
+    let mut layer_start = 0;
+    for (split_idx, bounds) in groups {
+        if splits.len() >= MAX_ELEVATED_LAYERS {
+            break;
+        }
+        if split_idx <= layer_start {
+            continue;
+        }
+        let area = bounds.expand(reach);
+        if tx.display_list.commands[layer_start..split_idx]
+            .iter()
+            .any(|prev| !visible_cmd_bounds(tx, prev).intersect(area).is_empty())
+        {
+            splits.push(split_idx);
+            layer_start = split_idx;
+        }
+    }
+    splits
 }
 
 pub fn glass_path_triangles<'a>(scene: &'a SceneTransaction, scale: f32, origin: [f32; 2], transform: ctk_scene::TransformId, mesh: &'a [ctk_scene::display::MaskTriangle]) -> impl Iterator<Item = BackdropMaskShape> + 'a {
@@ -533,10 +776,12 @@ fn record_punch(ink: &[Rect], punches: &mut Vec<GlassPunch>, cmd_idx: usize, str
     }
 }
 
-fn record_elevated(out: &mut GlassClassification, cmd: &DrawCmd, scene: &SceneTransaction, scale: f32, extent: [u32; 2], vis: Rect) {
-    let sr = cmd.world_bounds(&scene.transforms).to_pixel_rect(scale, extent);
-    if !sr.is_empty() { out.sample_rects.push(sr); }
-    out.ink.push(vis);
+fn push_layer_mask(out: &mut GlassClassification, layer: usize, mask: BackdropMask) {
+    if layer == 0 {
+        out.masks.push(mask);
+    } else {
+        out.elevated[layer - 1].masks.push(mask);
+    }
 }
 
 pub fn classify_glass(scene: &SceneTransaction, extent: [u32; 2]) -> GlassClassification {
@@ -547,19 +792,24 @@ pub fn classify_glass(scene: &SceneTransaction, extent: [u32; 2]) -> GlassClassi
 
 pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut GlassClassification) {
     out.masks.clear();
+    out.elevated.clear();
     out.punches.clear();
-    out.sample_rects.clear();
     out.fallbacks.clear();
-    out.elevated_cmds.clear();
     out.ink.clear();
     if extent[0] == 0 || extent[1] == 0 { return; }
-    collect_elevated_ui_beneath(scene, &mut out.elevated_cmds);
+    let splits = collect_elevated_splits(scene);
+    out.elevated.extend(splits.into_iter().map(|split_idx| ElevatedLayerMasks { split_idx, masks: Vec::new() }));
     let scale = scene.display_list.scale.max(0.1);
     let viewport = Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32);
     resolve_scene_clips(scene, scale, &mut out.clips);
     let weight = scene.display_list.glass_fallback_weight;
+    let mut layer = 0usize;
 
     for (cmd_idx, cmd) in scene.display_list.commands.iter().enumerate() {
+        while layer < out.elevated.len() && cmd_idx >= out.elevated[layer].split_idx {
+            layer += 1;
+            out.ink.clear();
+        }
         let opacity = scene.effects.effective_opacity(cmd.effect());
         if opacity <= 0.0 { continue; }
         match cmd {
@@ -598,16 +848,12 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
             DrawCmd::GlassPanel { rect, radii, shape, tint, border_color, border_width, contrast, transform, clip, .. } => {
                 let px = surface_pixels(&scene.transforms, *transform, *rect, scale);
                 let Some((clip_rect, clip_radii, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) else { continue };
-                if out.elevated_cmds.binary_search(&cmd_idx).is_ok() {
-                    record_elevated(out, cmd, scene, scale, extent, vis);
-                    continue;
-                }
                 let strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
                 if strength > 0.0 {
                     let r_px = radii.scale(avg_world_scale(&scene.transforms, *transform, scale)).0;
                     let mask_shape = BackdropMaskShape::Rounded { bounds: px.to_array(), radii: r_px, circle: *shape == ShapeKind::Circle };
                     let probe = scene.transforms.transform_rect(*transform, *rect).scale(scale).to_array();
-                    out.masks.push(BackdropMask { shape: mask_shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: 0 });
+                    push_layer_mask(out, layer, BackdropMask { shape: mask_shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: 0 });
                     if contrast.is_some() && weight < 1.0 && tint[3] > 0.0 {
                         out.fallbacks.push(GlassFallback { shape: mask_shape, color: [tint[0], tint[1], tint[2], strength] });
                     }
@@ -619,16 +865,12 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
             DrawCmd::GlassPath { rect, origin, backdrop, tint, contrast, transform, clip, .. } => {
                 let px = device_rect(&scene.transforms, *transform, *rect, scale).scale(scale);
                 let Some((clip_rect, clip_radii, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) else { continue };
-                if out.elevated_cmds.binary_search(&cmd_idx).is_ok() {
-                    record_elevated(out, cmd, scene, scale, extent, vis);
-                    continue;
-                }
                 let strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
                 if strength > 0.0 {
                     let probe = scene.transforms.transform_rect(*transform, *rect).scale(scale).to_array();
                     if let Some(mesh) = backdrop {
                         for shape in glass_path_triangles(scene, scale, *origin, *transform, mesh) {
-                            out.masks.push(BackdropMask { shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: (cmd_idx as u64) + 1 });
+                            push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: (cmd_idx as u64) + 1 });
                             if contrast.is_some() && weight < 1.0 && tint[3] > 0.0 {
                                 out.fallbacks.push(GlassFallback { shape, color: [tint[0], tint[1], tint[2], strength] });
                             }
@@ -653,15 +895,11 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 let span = r_outer + 1.5;
                 let outer = Rect::new(cx - span, cy - span, span * 2.0, span * 2.0);
                 let Some((clip_rect, clip_radii, vis)) = resolve_clipped_px(&out.clips, *clip, outer, viewport) else { continue };
-                if out.elevated_cmds.binary_search(&cmd_idx).is_ok() {
-                    record_elevated(out, cmd, scene, scale, extent, vis);
-                    continue;
-                }
                 let shape = BackdropMaskShape::Arc {
                     center: [cx, cy], radius: (r_inner + r_outer) * 0.5, band: r_outer - r_inner,
                     start: *start_angle, sweep: *sweep_angle, round_caps: *round_caps,
                 };
-                out.masks.push(BackdropMask { shape, strength: opacity, contrast: None, probe: outer.to_array(), clip_rect, clip_radii, mesh_id: 0 });
+                push_layer_mask(out, layer, BackdropMask { shape, strength: opacity, contrast: None, probe: outer.to_array(), clip_rect, clip_radii, mesh_id: 0 });
                 record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis);
                 if tint[3] * opacity > 0.0 { out.ink.push(vis); }
             }

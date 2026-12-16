@@ -144,7 +144,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
     host.update_snapshot(s0.clone(), 0);
     let rest = host.build_scene(vp, 1.0, Some(true), 0);
     let rest_cls = classify_glass(&rest.scene, extent);
-    assert!(rest_cls.elevated_cmds.is_empty() && rest_cls.sample_rects.is_empty(), "resting Illustrator has 0 UI-sampled glass");
+    assert!(rest_cls.elevated.is_empty(), "resting Illustrator has 0 elevated layers");
     assert!(rest_cls.masks.iter().any(|m| matches!(m.shape, BackdropMaskShape::Triangle { .. })), "bridge emits presenter triangle masks");
     assert!(rest_cls.masks.iter().any(|m| matches!(m.shape, BackdropMaskShape::Arc { .. })), "bubble emits presenter arc masks");
 
@@ -154,7 +154,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
     let _ = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Move, [start[0] - 48.0, start[1]], vp, 26_000_000));
     let moving_col = host.build_scene(vp, 1.0, Some(true), 26_000_000);
     let moving_cls = classify_glass(&moving_col.scene, extent);
-    assert!(moving_cls.elevated_cmds.is_empty() && moving_cls.sample_rects.is_empty(), "moving column + bridge emit 0 UI backdrop demand");
+    assert!(moving_cls.elevated.is_empty(), "moving column + bridge emit 0 elevated layers");
     assert!(moving_cls.masks.iter().any(|m| matches!(m.shape, BackdropMaskShape::Triangle { .. })), "moving bridge stays presenter-owned");
     let _ = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, [start[0] - 48.0, start[1]], vp, 42_000_000));
     let _ = host.build_scene(vp, 1.0, Some(true), 42_000_000);
@@ -163,7 +163,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
     let _ = host.pointer_hover_with(Some([close.x + close.width * 0.5, close.y + close.height * 0.5]), None, Default::default(), 60_000_000);
     let hovered = host.build_scene(vp, 1.0, Some(true), 60_000_000);
     let hover_cls = classify_glass(&hovered.scene, extent);
-    assert!(hover_cls.elevated_cmds.is_empty() && hover_cls.sample_rects.is_empty(), "header hover stays presenter-owned");
+    assert!(hover_cls.elevated.is_empty(), "header hover stays in base layer");
     assert!(
         hover_cls.masks.iter().any(|m| m.contrast.is_some_and(|c| c.step.is_some()) && m.strength > 0.0),
         "header hover emits stepped contrast presenter mask"
@@ -239,7 +239,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
         UiRenderer::new(rasterizer.device(), rasterizer.queue(), wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
     );
     let (chrome_tex, chrome_view) = make_tex(rasterizer.device(), small, "zero_glass_chrome");
-    driver.render(rasterizer.device(), rasterizer.queue(), &chrome_view, small, 0, None, Some(&strength_tx));
+    driver.render(rasterizer.device(), rasterizer.queue(), &chrome_view, small, 0, Some(&strength_tx));
     let chrome_px = readback_rgba8(rasterizer.device(), rasterizer.queue(), &chrome_tex, small);
     let contrast_center = &chrome_px[((32 * small[0] + 88) * 4) as usize..][..4];
     assert_eq!(contrast_center, [0, 0, 0, 0], "presenter-owned contrast hover leaves chrome transparent (0 UI GLASS_WGSL draws)");
@@ -362,7 +362,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
                 motion,
                 animating: false,
                 chrome_backdrop: Some(Arc::new(ctk_render::ChromeBackdrop {
-                    revision: 1, document: [1; 16], surround: [0.; 4], blur_levels: 3, blur_offset: 2.9, regions: Vec::new(),
+                    revision: 1, document: [1; 16], surround: [0.; 4], blur_levels: 3, blur_offset: 2.9, regions: Vec::new(), elevated: Vec::new(),
                 })),
                 hides_content: false,
                 effects: Vec::new(),
@@ -534,14 +534,14 @@ fn selective_punch_measures_edge_error_on_fractional_tab_concave_foot_and_hover_
         let pres_px = readback_rgba8(device, queue, &pres_tex, extent);
 
         let (chrome_tex, chrome_view) = make_tex(device, extent, "chrome");
-        driver.render(device, queue, &chrome_view, extent, 0, None, Some(&tx));
+        driver.render(device, queue, &chrome_view, extent, 0, Some(&tx));
         let chrome_px = readback_rgba8(device, queue, &chrome_tex, extent);
 
         let mut ink_list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
         ink_list.push(tx.display_list.commands[0].clone());
         let ink_tx = SceneTransaction { display_list: Arc::new(ink_list), ..tx.clone() };
         let (ink_tex, ink_view) = make_tex(device, extent, "ink");
-        driver.render(device, queue, &ink_view, extent, 0, None, Some(&ink_tx));
+        driver.render(device, queue, &ink_view, extent, 0, Some(&ink_tx));
         let ink_px = readback_rgba8(device, queue, &ink_tex, extent);
 
         let g_ref = (pres_px[((24 * extent[0] + 70) * 4) as usize] as f32 / 255.0) / tab_alpha;
@@ -598,7 +598,7 @@ fn selective_punch_measures_edge_error_on_fractional_tab_concave_foot_and_hover_
     };
     assert!(classify_glass(&shadow_tx, extent).punches.is_empty(), "own ShadowSdf must not trigger a punch");
     let (sh_tex, sh_view) = make_tex(device, extent, "shadow_preserve");
-    driver.render(device, queue, &sh_view, extent, 0, None, Some(&shadow_tx));
+    driver.render(device, queue, &sh_view, extent, 0, Some(&shadow_tx));
     let sh_px = readback_rgba8(device, queue, &sh_tex, extent);
     assert!(sh_px[((52 * extent[0] + 64) * 4 + 3) as usize] > 15, "1-outer shadow below glass preserved");
     assert_eq!(sh_px[((32 * extent[0] + 64) * 4 + 3) as usize], 0, "interior of shadow-only contrast glass stays transparent");
@@ -631,10 +631,10 @@ fn selective_punch_measures_edge_error_on_fractional_tab_concave_foot_and_hover_
     let mut full_driver = CompositorDriver::new(
         device, queue, UiRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
     );
-    inc_driver.render(device, queue, &inc_view, inc_extent, 0, None, Some(&build_move(32.0, true)));
-    let prof = inc_driver.render(device, queue, &inc_view, inc_extent, 1, None, Some(&build_move(160.0, false)));
+    inc_driver.render(device, queue, &inc_view, inc_extent, 0, Some(&build_move(32.0, true)));
+    let prof = inc_driver.render(device, queue, &inc_view, inc_extent, 1, Some(&build_move(160.0, false)));
     assert!(!prof.full_redraw, "punch move uses incremental damage");
-    full_driver.render(device, queue, &full_view, inc_extent, 0, None, Some(&build_move(160.0, true)));
+    full_driver.render(device, queue, &full_view, inc_extent, 0, Some(&build_move(160.0, true)));
     assert_eq!(
         readback_rgba8(device, queue, &inc_tex, inc_extent),
         readback_rgba8(device, queue, &full_tex, inc_extent),
@@ -741,11 +741,11 @@ fn plain_bubble_face_and_arc_punch_earlier_panel_ink_in_light_and_dark() {
             device, queue, UiRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
         );
         let (ch_with_tex, ch_with_view) = make_tex(device, extent, "plain_ch_with");
-        driver.render(device, queue, &ch_with_view, extent, 0, None, Some(&tx_with));
+        driver.render(device, queue, &ch_with_view, extent, 0, Some(&tx_with));
         let ch_with = readback_rgba8(device, queue, &ch_with_tex, extent);
 
         let (ch_ref_tex, ch_ref_view) = make_tex(device, extent, "plain_ch_ref");
-        driver.render(device, queue, &ch_ref_view, extent, 0, None, Some(&tx_without));
+        driver.render(device, queue, &ch_ref_view, extent, 0, Some(&tx_without));
         let ch_ref = readback_rgba8(device, queue, &ch_ref_tex, extent);
 
         let compose_px = |ch: &[u8], i: usize| -> [u8; 3] {
@@ -850,10 +850,10 @@ fn plain_bubble_face_and_arc_punch_earlier_panel_ink_in_light_and_dark() {
         let mut full_driver = CompositorDriver::new(
             device, queue, UiRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
         );
-        inc_driver.render(device, queue, &inc_view, inc_extent, 0, None, Some(&build_inc(0.0, true)));
-        let prof = inc_driver.render(device, queue, &inc_view, inc_extent, 1, None, Some(&build_inc(96.0, false)));
+        inc_driver.render(device, queue, &inc_view, inc_extent, 0, Some(&build_inc(0.0, true)));
+        let prof = inc_driver.render(device, queue, &inc_view, inc_extent, 1, Some(&build_inc(96.0, false)));
         assert!(!prof.full_redraw, "{name}: moving plain bubble face + arc must use incremental damage");
-        full_driver.render(device, queue, &full_view, inc_extent, 0, None, Some(&build_inc(96.0, true)));
+        full_driver.render(device, queue, &full_view, inc_extent, 0, Some(&build_inc(96.0, true)));
         assert_eq!(
             readback_rgba8(device, queue, &inc_tex, inc_extent),
             readback_rgba8(device, queue, &full_tex, inc_extent),

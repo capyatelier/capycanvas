@@ -2631,6 +2631,46 @@ All rows are level. One candidate gallery close had a 66.67 ms gap.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing-a/tcl_9491g/`.
 
+Drawing the glass of floating panels and drawers in the canvas presenter, with
+the blur's interior clipping fixed, measured 2026-12-16 on TCL 9491G: control:
+ordinary glass in the presenter (the rows above) → candidate: both changes,
+dev-perf APKs, light theme, Medium transparency, `Tier-24MP.capy`. Overlap
+floats Navigator half over the docked Layers panel, over canvas floats it clear
+of every panel, and no float keeps it docked. The over canvas and no float rows
+are blocks A B B A of an earlier candidate without the clipping fix. The others
+are three control blocks around two candidate blocks: three rapid pinches and
+three two-finger pans, 4 or 12 drags of the floating panel with the painting
+still, eight Layers column opens and closes in Paint, and eight gallery opens
+and closes into Sketch at Fit. All rows are level. Gallery opens take 20.3 ms
+of GPU time per frame in every block of both builds.
+
+| Motion | Presents/s, median | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- |
+| Pinch, overlap | 58.99 → 58.88 | 16.85 → 16.78 | 66.68 → 66.69 | |
+| Pan, overlap | 58.99 → 59.19 | 16.80 → 16.80 | 466.67 → 33.34 | |
+| Pinch, over canvas | 58.99 → 58.99 | 16.93 → 16.83 | 66.66 → 66.67 | |
+| Pan, over canvas | 59.29 → 59.38 | 16.81 → 16.78 | 33.38 → 33.29 | |
+| Pinch, no float | 58.89 → 58.99 | 16.86 → 16.82 | 66.68 → 66.67 | |
+| Pan, no float | 59.29 → 59.19 | 16.76 → 16.86 | 33.41 → 33.39 | |
+| Drag the floating panel | 55.78 → 55.57 | 33.32 → 33.33 | 33.42 → 33.42 | |
+| Layers column open | 52.50 → 52.50 | 33.41 → 33.38 | 33.52 → 33.42 | 350 → 350 |
+| Layers column close | 55.71 → 55.71 | 33.35 → 33.35 | 33.38 → 33.46 | 315 → 312 |
+| Gallery open, Fit | 42.85 → 42.68 | 100.00 → 100.00 | 116.68 → 116.67 | 1261 → 1263 |
+| Gallery close, Fit | 47.27 → 46.78 | 33.42 → 49.98 | 50.00 → 50.02 | 632 → 630 |
+
+Frames whose setup on the canvas thread took over 10 ms fell from 18 in 28
+drags to none in 8. Both builds have a few gestures with four to six missed
+refreshes (5 of 62 pinches and pans in the control, 4 of 72 in the candidates).
+Most come from SurfaceFlinger waking about 1 ms before the last present fence
+signals and skipping a refresh. The interface compositor's Vulkan submits
+during an overlapped gesture fell from 588 to 169 in a pinch and from 589 to
+153 in a pan. App GPU memory, control → candidate: 463.7 → 463.7 MiB at rest,
+463.7 → 495.4 MiB overlapped, and 463.7 → 463.7 MiB two seconds after the
+overlap ended.
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing-b1/tcl_9491g/`,
+`landing-b1-fixed/tcl_9491g/` and `landing-b1-split/tcl_9491g/` beside it.
+
 ## Drawer open and close
 
 The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same
