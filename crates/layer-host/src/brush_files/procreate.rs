@@ -9,7 +9,7 @@ use layer_core::authored::PortableId;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::package::archive::LooseZip;
-use layer_core::paper::paper_asset_id;
+use layer_core::paper::{DEFAULT_PAPER, paper_asset_id};
 use layer_core::{
     BRISTLE_LINES_TIP_ASSET, BrushAccumulation, BrushBlendMode, BrushTaper, DefaultBrushPreset,
     GrainBlendMode, GrainPlacement, LEAF_TIP_ASSET, MAX_BRUSH_SCATTER_DIAMETERS,
@@ -36,35 +36,35 @@ const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BRUSHES_PER_FILE: usize = 256;
 const MAX_CURVE_POINTS: usize = 64;
 const MAX_BRUSH_NAME_LEN: usize = 120;
-const PIXELS_PER_SIZE: f32 = 256.0;
-const ROUND_TIP_SHARE: f32 = 0.8157;
+const PROCREATE_SIZE_UNIT_PX: f32 = 256.0;
+const ROUND_STAND_IN_SCALE: f32 = 0.8157;
+const TILT_FULL_LEAN_ALTITUDE: f32 = 0.19099;
 const TILT_LOWEST_ALTITUDE: f32 = 0.28648;
-const TILT_SPAN: [f32; 2] = [0.19099, 0.80901];
-const FAST_SPEED: f32 = 1500.0;
-const FASTEST_SPAN: f32 = 6000.0;
+const TILT_REACH_END_ALTITUDES: [f32; 2] = [0.38198, 1.0];
+const SPEED_RAMP: [f32; 2] = [1500.0, 7500.0];
 const RESPONSE_STEPS: usize = 6;
 const SMALL_PREVIEW_UNITS: f32 = 4.0;
 const DILUTION_POWER: f32 = 2.4;
-const FLOW_POWER: f32 = 2.5;
+const OPACITY_FLOW_EXPONENT: f32 = 2.5;
 const PROCREATE_SPACING_FLOOR: f64 = 0.0083;
 const PROCREATE_SPACING_OFFSET_PX: f32 = 0.5;
-const PROCREATE_MOST_SIZE: f32 = 16.0;
-const PROCREATE_ROOMY_SPACING: f32 = 0.02;
 const PROCREATE_JITTER_SCALE: f32 = 0.5;
 const PROCREATE_JITTER_BIAS: f32 = 0.5;
 const COMPOSED_CURVE_STEPS: usize = 15;
-const BEHIND_NUMBER: i64 = 18;
-const OLD_DARKEN: i64 = 19;
-const DARKEN: i64 = 34;
-const OLD_GRAIN_HEIGHT: i64 = 27;
-const OLD_GRAIN_LINEAR_HEIGHT: i64 = 28;
-const GRAIN_HEIGHT: i64 = 30;
-const GRAIN_LINEAR_HEIGHT: i64 = 31;
+
+fn ramp(at: f32, [start, end]: [f32; 2]) -> f32 {
+    let share = (at - start) / (end - start);
+    share.clamp(0.0, 1.0)
+}
+
+fn tilt_reach_end(angle: f32) -> f32 {
+    let [steep, upright] = TILT_REACH_END_ALTITUDES;
+    steep + (upright - steep) * angle.clamp(0.0, 1.0)
+}
 
 fn procreate_tilt_reach(lean: f32, angle: f32) -> f32 {
-    let altitude = (1.0 - lean / FRAC_PI_2).clamp(0.0, 1.0);
-    let span = TILT_SPAN[0] + (TILT_SPAN[1] - TILT_SPAN[0]) * angle.clamp(0.0, 1.0);
-    (1.0 - (altitude.max(TILT_LOWEST_ALTITUDE) - TILT_SPAN[0]) / span).clamp(0.0, 1.0)
+    let altitude = (1.0 - lean / FRAC_PI_2).clamp(TILT_LOWEST_ALTITUDE, 1.0);
+    1.0 - ramp(altitude, [TILT_FULL_LEAN_ALTITUDE, tilt_reach_end(angle)])
 }
 
 fn response_from(start: f32, shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
@@ -78,22 +78,12 @@ fn response_from(start: f32, shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
 }
 
 fn procreate_tilt_curve(angle: f32, shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
-    let first_altitude = 2.0 * TILT_SPAN[0] + (TILT_SPAN[1] - TILT_SPAN[0]) * angle.clamp(0.0, 1.0);
-    response_from((1.0 - first_altitude) * FRAC_PI_2, |lean| shape(procreate_tilt_reach(lean, angle)))
+    response_from((1.0 - tilt_reach_end(angle)) * FRAC_PI_2, |lean| shape(procreate_tilt_reach(lean, angle)))
 }
 
 fn procreate_speed_curve(shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
     let fastest = layer_core::BrushSensor::Speed.natural_range().1;
-    response_from(FAST_SPEED / fastest, |x| shape(((x * fastest - FAST_SPEED) / FASTEST_SPAN).clamp(0.0, 1.0).sqrt()))
-}
-
-fn most_size_for_spacing(plot_spacing: f32) -> f32 {
-    let spacing = plot_spacing.max(0.0);
-    if spacing <= 0.0 {
-        1.0
-    } else {
-        1.0 + (PROCREATE_MOST_SIZE - 1.0) * (spacing / PROCREATE_ROOMY_SPACING).min(1.0)
-    }
+    response_from(SPEED_RAMP[0] / fastest, |x| shape(ramp(x * fastest, SPEED_RAMP).sqrt()))
 }
 
 fn compose_curves(outer: Option<&[[f32; 2]]>, inner: Option<&[[f32; 2]]>) -> Option<Vec<[f32; 2]>> {
@@ -270,70 +260,116 @@ fn valid_folder_name(name: &str) -> bool {
         && name != ".."
 }
 
-struct Fields<'a>(KeyedObject<'a>);
-
-impl Fields<'_> {
-    fn num(&self, key: &str) -> Option<f64> {
-        self.0
-            .real(key)
-            .or_else(|| self.0.bool(key).map(|b| if b { 1.0 } else { 0.0 }))
-            .filter(|v| v.is_finite())
-    }
-
-    fn flag(&self, key: &str) -> bool {
-        self.num(key).is_some_and(|v| v >= 0.5)
-    }
-
-    fn text(&self, key: &str) -> Option<String> {
-        self.0.string(key).filter(|s| s != "$null" && !s.is_empty())
-    }
-
-    fn curve(&self, key: &str) -> Option<Vec<(f32, f32)>> {
-        let obj = self.0.object(key)?;
-        let points: Vec<(f32, f32)> = obj
-            .values("points")
-            .into_iter()
-            .take(MAX_CURVE_POINTS)
-            .filter_map(|v| {
-                let s = v.as_str()?;
-                let (x, y) = s.trim_matches(|c| c == '{' || c == '}').split_once(',')?;
-                let (x, y): (f32, f32) = (x.trim().parse().ok()?, y.trim().parse().ok()?);
-                (x.is_finite() && y.is_finite()).then_some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
-            })
-            .collect();
-        (points.len() >= 2).then_some(points)
+fn archive_number(value: &Value) -> Option<f64> {
+    match *value {
+        Value::Real(real) if real.is_finite() => Some(real),
+        Value::Int(whole) => Some(whole as f64),
+        Value::Bool(on) => Some(f64::from(u8::from(on))),
+        _ => None,
     }
 }
 
-fn procreate_blend_mode(n: i64) -> Option<BrushBlendMode> {
-    Some(match n {
-        0 => BrushBlendMode::Normal,
-        1 => BrushBlendMode::Multiply,
-        2 => BrushBlendMode::Screen,
-        3 => BrushBlendMode::Add,
-        4 => BrushBlendMode::Lighten,
-        5 => BrushBlendMode::Exclusion,
-        6 => BrushBlendMode::Difference,
-        7 => BrushBlendMode::Subtract,
-        8 => BrushBlendMode::LinearBurn,
-        9 => BrushBlendMode::ColorDodge,
-        10 => BrushBlendMode::ColorBurn,
-        11 => BrushBlendMode::Overlay,
-        12 => BrushBlendMode::HardLight,
-        13 => BrushBlendMode::Color,
-        14 => BrushBlendMode::Luminosity,
-        15 => BrushBlendMode::Hue,
-        16 => BrushBlendMode::Saturation,
-        17 => BrushBlendMode::SoftLight,
-        BEHIND_NUMBER => BrushBlendMode::Behind,
-        OLD_DARKEN | DARKEN => BrushBlendMode::Darken,
-        20 => BrushBlendMode::HardMix,
-        21 => BrushBlendMode::VividLight,
-        22 => BrushBlendMode::LinearLight,
-        23 => BrushBlendMode::PinLight,
-        26 => BrushBlendMode::Divide,
-        _ => return None,
-    })
+fn archive_text(record: KeyedObject<'_>, key: &str) -> Option<String> {
+    record.string(key).filter(|text| !matches!(text.as_str(), "" | "$null"))
+}
+
+fn graph_point(text: &str) -> Option<(f32, f32)> {
+    let coordinates: Vec<f32> = text
+        .split(['{', ',', '}'])
+        .filter(|piece| !piece.trim().is_empty())
+        .map(|piece| piece.trim().parse().ok().filter(|coordinate: &f32| coordinate.is_finite()).map(|coordinate| coordinate.clamp(0.0, 1.0)))
+        .collect::<Option<_>>()?;
+    let [x, y] = coordinates[..] else { return None };
+    Some((x, y))
+}
+
+fn archive_graph(record: KeyedObject<'_>, key: &str) -> Option<Vec<(f32, f32)>> {
+    let stored = record.object(key)?.values("points");
+    let points: Vec<(f32, f32)> = stored.iter().take(MAX_CURVE_POINTS).filter_map(|value| graph_point(value.as_str()?)).collect();
+    match points.len() {
+        0 | 1 => None,
+        _ => Some(points),
+    }
+}
+
+const PROCREATE_BRUSH_BLENDS: [(i64, BrushBlendMode); 26] = [
+    (0, BrushBlendMode::Normal),
+    (1, BrushBlendMode::Multiply),
+    (2, BrushBlendMode::Screen),
+    (3, BrushBlendMode::Add),
+    (4, BrushBlendMode::Lighten),
+    (5, BrushBlendMode::Exclusion),
+    (6, BrushBlendMode::Difference),
+    (7, BrushBlendMode::Subtract),
+    (8, BrushBlendMode::LinearBurn),
+    (9, BrushBlendMode::ColorDodge),
+    (10, BrushBlendMode::ColorBurn),
+    (11, BrushBlendMode::Overlay),
+    (12, BrushBlendMode::HardLight),
+    (13, BrushBlendMode::Color),
+    (14, BrushBlendMode::Luminosity),
+    (15, BrushBlendMode::Hue),
+    (16, BrushBlendMode::Saturation),
+    (17, BrushBlendMode::SoftLight),
+    (18, BrushBlendMode::Behind),
+    (19, BrushBlendMode::Darken),
+    (20, BrushBlendMode::HardMix),
+    (21, BrushBlendMode::VividLight),
+    (22, BrushBlendMode::LinearLight),
+    (23, BrushBlendMode::PinLight),
+    (26, BrushBlendMode::Divide),
+    (34, BrushBlendMode::Darken),
+];
+
+const PROCREATE_GRAIN_BLENDS: [(i64, GrainBlendMode); 13] = [
+    (1, GrainBlendMode::Multiply),
+    (7, GrainBlendMode::Subtract),
+    (8, GrainBlendMode::Burn),
+    (9, GrainBlendMode::Dodge),
+    (10, GrainBlendMode::Burn),
+    (11, GrainBlendMode::Overlay),
+    (19, GrainBlendMode::Darken),
+    (20, GrainBlendMode::HardMix),
+    (27, GrainBlendMode::Height),
+    (28, GrainBlendMode::LinearHeight),
+    (30, GrainBlendMode::Height),
+    (31, GrainBlendMode::LinearHeight),
+    (34, GrainBlendMode::Darken),
+];
+
+const SHAPE_ORIENTATION_TURNS: [f32; 4] = [0.0, PI, FRAC_PI_2, -FRAC_PI_2];
+
+#[derive(Clone, Copy)]
+struct GrainOrientation {
+    turns: [f32; 4],
+    honours_inversion: bool,
+}
+
+const GRAIN_ORIENTATION: GrainOrientation = GrainOrientation { turns: [0.0, PI, -FRAC_PI_2, FRAC_PI_2], honours_inversion: true };
+const TEXTURIZED_BEFORE_GRAIN_ORIENTATION: GrainOrientation =
+    GrainOrientation { turns: [-FRAC_PI_2, FRAC_PI_2, PI, 0.0], honours_inversion: false };
+
+fn orientation_turn(turns: [f32; 4], saved: Option<f64>) -> f32 {
+    saved
+        .and_then(|orientation| usize::try_from((orientation.round() as i64).checked_sub(1)?).ok())
+        .and_then(|slot| turns.get(slot).copied())
+        .unwrap_or(0.0)
+}
+
+#[derive(Clone, Copy)]
+struct RenderKind {
+    overlap: BrushAccumulation,
+    wet_mixing: bool,
+}
+
+const GLAZED: RenderKind = RenderKind { overlap: BrushAccumulation::Flow, wet_mixing: false };
+const GLAZED_TO_PEAK: RenderKind = RenderKind { overlap: BrushAccumulation::Max, wet_mixing: false };
+const BLENDED: RenderKind = RenderKind { overlap: BrushAccumulation::Flow, wet_mixing: true };
+const NUMBERED_RENDER_KINDS: [RenderKind; 4] = [GLAZED, GLAZED, GLAZED_TO_PEAK, BLENDED];
+
+fn procreate_blend<T: Copy>(table: &[(i64, T)], saved: f64) -> Option<T> {
+    let id = saved.round() as i64;
+    table.iter().find_map(|&(known, mode)| (known == id).then_some(mode))
 }
 
 const PROCREATE_FALL_OFF_LENGTH: f64 = 33.0;
@@ -349,109 +385,56 @@ fn procreate_fall_off(falloff: f64, gap: f64) -> (f32, Vec<[f32; 2]>) {
     (steps as f32, points.collect())
 }
 
-fn procreate_grain_mode(n: i64) -> GrainBlendMode {
-    match n {
-        1 => GrainBlendMode::Multiply,
-        7 => GrainBlendMode::Subtract,
-        8 | 10 => GrainBlendMode::Burn,
-        9 => GrainBlendMode::Dodge,
-        11 => GrainBlendMode::Overlay,
-        OLD_DARKEN | DARKEN => GrainBlendMode::Darken,
-        20 => GrainBlendMode::HardMix,
-        OLD_GRAIN_HEIGHT | GRAIN_HEIGHT => GrainBlendMode::Height,
-        OLD_GRAIN_LINEAR_HEIGHT | GRAIN_LINEAR_HEIGHT => GrainBlendMode::LinearHeight,
-        _ => GrainBlendMode::Multiply,
-    }
+#[derive(Clone, Copy)]
+enum TipStandIn {
+    Round { hardness: f32 },
+    Image(&'static str),
 }
 
-fn names_word(n: &str, word: &str) -> bool {
-    if !word.chars().all(|c| c.is_ascii_alphabetic()) {
-        return n.contains(word);
-    }
-    n.split(|c: char| !c.is_alphanumeric())
-        .any(|t| t.starts_with(word) || (word.len() >= 5 && t.ends_with(word)))
-}
+const TIP_STAND_INS: &[(TipStandIn, &[&str])] = &[
+    (TipStandIn::Round { hardness: 1.0 }, &["blank"]),
+    (TipStandIn::Round { hardness: 0.95 }, &["hard"]),
+    (TipStandIn::Round { hardness: 0.5 }, &["medium"]),
+    (TipStandIn::Round { hardness: 0.75 }, &["medium", "hard", "mediumhard"]),
+    (TipStandIn::Round { hardness: 0.15 }, &["soft", "shade", "airbrush"]),
+    (TipStandIn::Round { hardness: 0.0 }, &["ultra", "soft", "ultrasoft"]),
+    (TipStandIn::Image(SPLATTER_TIP_ASSET), &["splatter", "burst", "spray"]),
+    (TipStandIn::Image(SCATTERED_DOTS_TIP_ASSET), &["scattered", "dots", "halftone"]),
+    (TipStandIn::Image(WATERCOLOR_TIP_TEXTURE_ASSET), &["watercolor", "water", "bleed"]),
+    (TipStandIn::Image(BRISTLE_LINES_TIP_ASSET), &["bristle", "bristles", "lines"]),
+    (TipStandIn::Image(NARROW_ELLIPSE_TIP_ASSET), &["narrow", "ellipse", "chisel"]),
+    (TipStandIn::Image(LEAF_TIP_ASSET), &["leaf", "leaves"]),
+];
 
-enum ShapeStandIn {
-    Round(f32),
-    Builtin(&'static str),
-}
+const GRAIN_STAND_INS: &[(Option<&str>, &[&str])] = &[
+    (None, &["blank"]),
+    (Some("cold_press"), &["wet", "wash", "watercolor"]),
+    (Some("sanded_pastel"), &["charcoal", "willow", "bonobo"]),
+    (Some("coarse_sanded"), &["coarse", "pastel"]),
+    (Some("canvas"), &["canvas"]),
+    (Some("linen"), &["linen", "thread"]),
+    (Some("rough"), &["rough", "raggedy", "gouache"]),
+    (Some("sand"), &["noise", "splatters", "worn"]),
+    (Some("pastel_paper"), &["square", "dots"]),
+    (Some("handmade_paper"), &["textured", "ink"]),
+    (Some("concrete"), &["grunge", "stone", "wall"]),
+    (Some("weathered_wood"), &["bark", "wood"]),
+];
 
-fn shape_stand_in(name: &str) -> ShapeStandIn {
-    let n = name.to_lowercase();
-    let has = |words: &[&str]| words.iter().any(|w| names_word(&n, w));
-    let words: Vec<&str> = n.split(|c: char| !c.is_alphanumeric()).collect();
-    let says = |these: &[&str]| these.iter().any(|w| words.contains(w));
-    if has(&["blank"]) {
-        return ShapeStandIn::Round(1.0);
+fn best_stand_in<T: Copy>(stock_path: &str, table: &[(T, &[&str])]) -> Option<T> {
+    let words: HashSet<String> = stock_path
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let mut best = (0, None);
+    for &(choice, cues) in table {
+        let score = cues.iter().filter(|cue| words.contains(**cue)).count();
+        if score > best.0 {
+            best = (score, Some(choice));
+        }
     }
-    if has(&["medium-hard", "medium hard", "mediumhard"]) {
-        return ShapeStandIn::Round(0.75);
-    }
-    if says(&["hard", "pen", "solid", "round"]) && !has(&["soft", "ink", "rect", "glow", "dots"]) {
-        return ShapeStandIn::Round(0.95);
-    }
-    if has(&["medium"]) && !has(&["dots", "oval"]) {
-        return ShapeStandIn::Round(0.5);
-    }
-    if has(&["ultra-soft", "ultra soft", "ultrasoft"]) {
-        return ShapeStandIn::Round(0.0);
-    }
-    if has(&["soft", "air", "blur", "glow"]) || says(&["point"]) {
-        return ShapeStandIn::Round(0.15);
-    }
-    if has(&["oval", "flat", "chisel", "square brush"]) {
-        return ShapeStandIn::Builtin(NARROW_ELLIPSE_TIP_ASSET);
-    }
-    if has(&["bristle", "fan", "hair", "fur", "dry", "streak", "scrape", "hatch", "line", "stripe"]) {
-        return ShapeStandIn::Builtin(BRISTLE_LINES_TIP_ASSET);
-    }
-    if has(&["splat", "flick", "spatter", "drip", "spray", "mist", "aero", "speckle"]) {
-        return ShapeStandIn::Builtin(SPLATTER_TIP_ASSET);
-    }
-    if has(&["dots", "stipple", "star", "sparkle", "glint", "flare", "twinkle"]) {
-        return ShapeStandIn::Builtin(SCATTERED_DOTS_TIP_ASSET);
-    }
-    if has(&["leaf", "foliage", "tree", "grass", "reed", "flower", "petal", "blossom"]) {
-        return ShapeStandIn::Builtin(LEAF_TIP_ASSET);
-    }
-    if has(&["water", "wash", "stain", "bleed", "blot", "blob", "cloud", "fog", "smoke"]) {
-        return ShapeStandIn::Builtin(WATERCOLOR_TIP_TEXTURE_ASSET);
-    }
-    ShapeStandIn::Builtin(ROUGH_BLOB_TIP_ASSET)
-}
-
-fn grain_stand_in(name: &str) -> Option<&'static str> {
-    let n = name.to_lowercase();
-    if n.contains("blank") {
-        return None;
-    }
-    let table: &[(&[&str], &'static str)] = &[
-        (&["oil-canvas", "wash", "water", "wet"], "cold_press"),
-        (&["canvas"], "canvas"),
-        (&["linen"], "linen"),
-        (&["weave", "burlap", "cloth", "fabric", "denim", "twill"], "burlap"),
-        (&["wood", "bark", "artery-ocean", "ripple"], "weathered_wood"),
-        (&["asphalt"], "asphalt"),
-        (&["concrete", "stone", "rock", "wall", "brick"], "concrete"),
-        (&["sand", "grit", "noise", "static"], "sand"),
-        (&["crumple", "crease", "fold"], "crumpled_paper"),
-        (&["crackle", "crack", "cell", "organic", "scale", "leather", "skin"], "cracked_earth"),
-        (&["charcoal", "willow", "chalk", "pastel"], "sanded_pastel"),
-        (&["dry", "rough", "coarse", "corse", "grunge", "dirt", "dust", "dirty"], "rough"),
-        (&["washi"], "washi"),
-        (&["fibre", "fiber", "hair", "straw", "papyrus"], "papyrus"),
-        (&["leaf"], "leaf"),
-        (&["hatch", "scratch", "diagonal", "grid", "graph"], "gesso_across"),
-        (&["stipple", "halftone", "dot", "spray"], "coarse_sanded"),
-        (&["paper", "cardboard", "recycled"], "drawing_paper"),
-    ];
-    Some(
-        table
-            .iter()
-            .find(|(words, _)| words.iter().any(|w| n.contains(w)))
-            .map_or("drawing_paper", |&(_, id)| id),
-    )
+    best.1
 }
 
 fn decode_procreate_gray(bytes: &[u8], invert: bool, cancelled: &AtomicBool) -> Option<(u32, u32, Vec<u8>)> {
@@ -567,8 +550,8 @@ fn read_zip_member<R: Read + Seek>(
 
 #[derive(Default)]
 struct ProcreateNotes {
-    stock_shape: bool,
-    stock_grain: bool,
+    stand_in_tip: bool,
+    stand_in_grain: bool,
     dual_brush: bool,
     materials: bool,
     wet_approx: bool,
@@ -583,8 +566,8 @@ struct ProcreateNotes {
 
 impl ProcreateNotes {
     fn merge(&mut self, other: &Self) {
-        self.stock_shape |= other.stock_shape;
-        self.stock_grain |= other.stock_grain;
+        self.stand_in_tip |= other.stand_in_tip;
+        self.stand_in_grain |= other.stand_in_grain;
         self.dual_brush |= other.dual_brush;
         self.materials |= other.materials;
         self.wet_approx |= other.wet_approx;
@@ -625,18 +608,21 @@ fn import_brush_in<R: Read + Seek>(
     };
     let archive = KeyedArchive::read(&archive_bytes, MAX_PLIST_BYTES)?;
     let root = archive.root().ok_or(BrushEntryError::Damaged)?;
-    let f = Fields(root);
+    let number = |key: &str| root.raw(key).and_then(archive_number);
+    let switched_on = |key: &str| matches!(number(key), Some(v) if v >= 0.5);
+    let text = |key: &str| archive_text(root, key);
+    let graph = |key: &str| archive_graph(root, key);
 
-    let raw_name = f.text("name").unwrap_or_else(|| "Imported Brush".into());
+    let raw_name = text("name").unwrap_or_else(|| "Imported Brush".into());
     let name: String = raw_name.trim().chars().take(MAX_BRUSH_NAME_LEN).collect();
     let name = if name.is_empty() { "Imported Brush".to_owned() } else { name };
-    let author = f.text("authorName");
+    let author = text("authorName");
 
     let mut settings = stamp_brush_base();
     let mut curves = layer_ui::CurveOverrides::new();
 
-    let shape_inverted = f.flag("shapeInverted");
-    let shape_bundled = f.text("bundledShapePath");
+    let shape_inverted = switched_on("shapeInverted");
+    let shape_bundled = text("bundledShapePath");
     let mut analytic_round = false;
     let mut tip = SavedBrushTip::Round;
     let shape_candidates: Vec<String> = match &shape_bundled {
@@ -683,14 +669,13 @@ fn import_brush_in<R: Read + Seek>(
             }
         }
     } else if let Some(stock) = &shape_bundled {
-        flags.stock_shape = true;
-        match shape_stand_in(stock) {
-            ShapeStandIn::Round(hardness) => {
+        flags.stand_in_tip = true;
+        match best_stand_in(stock, TIP_STAND_INS).unwrap_or(TipStandIn::Image(ROUGH_BLOB_TIP_ASSET)) {
+            TipStandIn::Round { hardness } => {
                 analytic_round = true;
-                tip = SavedBrushTip::Round;
                 settings.insert("hardness".into(), hardness);
             }
-            ShapeStandIn::Builtin(asset) => {
+            TipStandIn::Image(asset) => {
                 tip = SavedBrushTip::Image { asset: asset.into() };
             }
         }
@@ -698,10 +683,10 @@ fn import_brush_in<R: Read + Seek>(
         analytic_round = true;
     }
 
-    let max_size = f.num("maxSize").unwrap_or(1.0).clamp(0.01, 16.0) as f32;
-    let unit = PIXELS_PER_SIZE * if analytic_round { ROUND_TIP_SHARE } else { 1.0 };
-    let paint_size = f.num("paintSize").map(|v| v as f32).filter(|v| *v > 0.0);
-    let saved_range = match (f.num("minSize"), f.num("maxSize"), f.num("paintSize")) {
+    let max_size = number("maxSize").unwrap_or(1.0).clamp(0.01, 16.0) as f32;
+    let unit = PROCREATE_SIZE_UNIT_PX * if analytic_round { ROUND_STAND_IN_SCALE } else { 1.0 };
+    let paint_size = number("paintSize").map(|v| v as f32).filter(|v| *v > 0.0);
+    let saved_range = match (number("minSize"), number("maxSize"), number("paintSize")) {
         (Some(least), Some(most), Some(t)) if (0.0..=most).contains(&least) && (0.01..=16.0).contains(&most) && (0.0..=1.0).contains(&t) => {
             Some((least as f32, most as f32, t as f32))
         }
@@ -714,16 +699,15 @@ fn import_brush_in<R: Read + Seek>(
     .clamp(1.0, 2000.0);
     settings.insert("size".into(), size);
 
-    let raw_spacing = f.num("plotSpacing").map_or(0.1_f32, |v| v as f32);
-    let most_units = max_size.min(most_size_for_spacing(raw_spacing));
+    let raw_spacing = number("plotSpacing").map_or(0.1_f32, |v| v as f32);
 
     let spacing_offset_px = (PROCREATE_SPACING_OFFSET_PX
         + (raw_spacing.max(0.005) - PROCREATE_SPACING_FLOOR as f32).max(0.0) / std::f32::consts::SQRT_2)
         .clamp(0.0, 16.0);
     settings.insert("spacing_offset_px".into(), spacing_offset_px);
     let widens = |v: f64| v > 0.0 && v <= 10.0;
-    let spread = (f.num("plotSpacingVersion") == Some(1.0) && f.curve("dynamicsPressurePlotSpacingJitter").is_none())
-        .then(|| Some((f.num("plotSpacing")?, f.num("plotSpacingJitter")?, f.num("plotSpacingSpeed")?)))
+    let spread = (number("plotSpacingVersion") == Some(1.0) && graph("dynamicsPressurePlotSpacingJitter").is_none())
+        .then(|| Some((number("plotSpacing")?, number("plotSpacingJitter")?, number("plotSpacingSpeed")?)))
         .flatten()
         .filter(|&(s, j, k)| (widens(j) && k == 0.0 || j == 0.0 && widens(k)) && s.max(PROCREATE_SPACING_FLOOR) * (1.0 + j + k) <= 10.0);
     if let Some((s, j, k)) = spread {
@@ -736,22 +720,21 @@ fn import_brush_in<R: Read + Seek>(
             settings.insert("spacing@speed".into(), (k / (1.0 + k)) as f32);
         }
     } else {
-        if let Some(sp) = f.num("plotSpacing") {
+        if let Some(sp) = number("plotSpacing") {
             settings.insert("spacing".into(), (sp as f32).clamp(PROCREATE_SPACING_FLOOR as f32, 10.0));
         }
-        if let Some(sj) = f.num("plotSpacingJitter") {
+        if let Some(sj) = number("plotSpacingJitter") {
             let v = (sj as f32 / 10.0).clamp(0.0, 1.0);
             if v > 0.0 {
                 settings.insert("spacing_jitter".into(), v);
             }
         }
     }
-    let lateral = f.num("plotJitter").map(|v| (v as f32 * PROCREATE_JITTER_SCALE).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS));
+    let lateral = number("plotJitter").map(|v| (v as f32 * PROCREATE_JITTER_SCALE).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS));
     if let Some(j) = lateral && j > 0.0 {
         settings.insert("scatter_across".into(), j);
     }
-    let along = f
-        .num("plotJitterLongitudinal")
+    let along = number("plotJitterLongitudinal")
         .map(|v| (v as f32 * PROCREATE_JITTER_SCALE).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS))
         .or(lateral);
     if let Some(j) = along && j > 0.0 {
@@ -763,15 +746,15 @@ fn import_brush_in<R: Read + Seek>(
     }
     let smoothing = ["plotSmoothing", "plotMovingAverageStabilization", "plotFFTSmoothingAmount"]
         .into_iter()
-        .filter_map(|key| f.num(key))
+        .filter_map(&number)
         .reduce(f64::max);
     if let Some(smooth) = smoothing {
         settings.insert("smoothing_strength".into(), smooth.clamp(0.0, 1.0) as f32);
     }
-    if let Some(ps) = f.num("dynamicsPressureSmoothing").filter(|&v| v > 0.0) {
+    if let Some(ps) = number("dynamicsPressureSmoothing").filter(|&v| v > 0.0) {
         settings.insert("pressure_smoothing".into(), ps.clamp(0.0, 1.0) as f32);
     }
-    if let Some(falloff) = f.num("dynamicsFalloff").filter(|&v| v > 0.0) {
+    if let Some(falloff) = number("dynamicsFalloff").filter(|&v| v > 0.0) {
         let gap = (f64::from(size) * f64::from(settings.get("spacing").copied().unwrap_or(1.0)).max(0.005)).max(0.25);
         let (steps, points) = procreate_fall_off(falloff.min(1.0), gap);
         settings.insert("fade_steps".into(), steps);
@@ -779,133 +762,96 @@ fn import_brush_in<R: Read + Seek>(
         curves.insert(BrushCurveKey::Input(PenInput::Fade), CurveChoice::Points(points));
     }
 
-    let roundness = f.num("shapeRoundness").unwrap_or(1.0).clamp(0.02, 1.0) as f32;
+    let roundness = number("shapeRoundness").unwrap_or(1.0).clamp(0.02, 1.0) as f32;
     settings.insert("roundness".into(), roundness);
-    let shape_turn = match f.num("shapeOrientation").map_or(1, |n| n.round() as i64) {
-        2 => PI,
-        3 => FRAC_PI_2,
-        4 => -FRAC_PI_2,
-        _ => 0.0,
-    };
-    let angle = f.num("shapeAngle").unwrap_or(0.0) as f32 + shape_turn;
+    let angle = number("shapeAngle").unwrap_or(0.0) as f32 + orientation_turn(SHAPE_ORIENTATION_TURNS, number("shapeOrientation"));
     settings.insert("angle".into(), normalize_angle_radians(angle));
-    if let Some(sc) = f.num("shapeScatter") {
+    if let Some(sc) = number("shapeScatter") {
         let rot_jit = ((sc as f32) * 0.5).clamp(0.0, 1.0);
         if rot_jit > 0.0 {
             settings.insert("rotation_jitter".into(), rot_jit);
         }
     }
-    if let Some(cnt) = f.num("shapeCount") {
+    if let Some(cnt) = number("shapeCount") {
         let count = ((cnt * 15.0).floor() + 1.0).clamp(1.0, f64::from(MAX_BRUSH_STAMP_COUNT)) as f32;
         if count > 1.0 {
             settings.insert("count".into(), count);
         }
     }
-    if let Some(cj) = f.num("shapeCountJitter").filter(|&v| v > 0.0) {
+    if let Some(cj) = number("shapeCountJitter").filter(|&v| v > 0.0) {
         settings.insert("count_jitter".into(), (cj as f32).clamp(0.0, 1.0));
     }
-    if f.flag("shapeFlipXJitter") {
+    if switched_on("shapeFlipXJitter") {
         settings.insert("flip_x".into(), 0.5);
     }
-    if f.flag("shapeFlipYJitter") {
+    if switched_on("shapeFlipYJitter") {
         settings.insert("flip_y".into(), 0.5);
     }
-    let follow = if f.flag("shapeAzimuth") {
+    let follow = if switched_on("shapeAzimuth") {
         2.0
-    } else if f.num("shapeRotation").is_some_and(|v| v.abs() >= 0.5)
-        || f.num("shapeRollMode").is_some_and(|v| v.round() as i64 == 1)
+    } else if number("shapeRotation").is_some_and(|v| v.abs() >= 0.5)
+        || number("shapeRollMode").is_some_and(|v| v.round() as i64 == 1)
     {
         1.0
-    } else if f.flag("shapeRoll") {
+    } else if switched_on("shapeRoll") {
         3.0
     } else {
         0.0
     };
     settings.insert("angle_follow".into(), follow);
-    if f.flag("shapeRandomise") {
+    if switched_on("shapeRandomise") {
         settings.insert("angle@stroke_random".into(), 1.0);
     }
 
-    let min_op = f.num("minOpacity").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-    let max_op = (f.num("maxOpacity").unwrap_or(1.0) as f32).clamp(min_op.max(0.01), 1.0);
-    let glazed_flow = f.num("dynamicsGlazedFlow").unwrap_or(1.0).clamp(0.01, 1.0) as f32;
-    let flow_at_full = (min_op + (max_op - min_op) * glazed_flow).clamp(0.01, 1.0).powf(FLOW_POWER);
-    let opacity = f
-        .num("paintOpacity")
+    let min_op = number("minOpacity").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    let max_op = (number("maxOpacity").unwrap_or(1.0) as f32).clamp(min_op.max(0.01), 1.0);
+    let glazed_flow = number("dynamicsGlazedFlow").unwrap_or(1.0).clamp(0.01, 1.0) as f32;
+    let flow_at_full = (min_op + (max_op - min_op) * glazed_flow).clamp(0.01, 1.0).powf(OPACITY_FLOW_EXPONENT);
+    let opacity = number("paintOpacity")
         .filter(|&t| (0.0..1.0).contains(&t))
         .map_or(1.0, |t| ((min_op + (max_op - min_op) * t as f32) / max_op).clamp(0.01, 1.0));
     settings.insert("opacity".into(), opacity);
     settings.insert("flow".into(), flow_at_full);
 
-    let mut switches = (
-        f.flag("renderingRecursiveMixing"),
-        f.flag("renderingMaxTransfer"),
-        f.flag("renderingModulatedTransfer"),
-    );
-    let mut legacy_no_wet = false;
-    match f
-        .num("dynamicsRenderType")
-        .or_else(|| f.num("dynamicsGlazeType"))
-        .map(|t| t.round() as i64)
-    {
-        Some(kind @ 0..=3) => {
-            switches = match kind {
-                1 => (false, false, false),
-                2 => (false, true, false),
-                _ => (true, false, false),
-            };
-            if kind < 3 {
-                legacy_no_wet = true;
-            }
-        }
-        Some(_) => {}
-        None => {
-            if let Some(glazed) = f.num("dynamicsGlaze").map(|g| g >= 0.5) {
-                switches = if glazed { (false, false, false) } else { (true, false, false) };
-                if glazed {
-                    legacy_no_wet = true;
-                }
-            }
-        }
-    }
-    let overlap = match switches {
-        (false, true, _) => BrushAccumulation::Max,
-        (false, false, _) => BrushAccumulation::Flow,
-        (true, _, true) => BrushAccumulation::Gradual,
-        (true, _, false) => BrushAccumulation::Flow,
+    let older_render = match number("dynamicsRenderType").or_else(|| number("dynamicsGlazeType")) {
+        Some(kind) => usize::try_from(kind.round() as i64).ok().and_then(|slot| NUMBERED_RENDER_KINDS.get(slot).copied()),
+        None => number("dynamicsGlaze").map(|glaze| if glaze >= 0.5 { GLAZED } else { BLENDED }),
     };
-    settings.insert("overlap".into(), overlap as u8 as f32);
+    let render = older_render.unwrap_or_else(|| {
+        let overlap = if switched_on("renderingRecursiveMixing") {
+            if switched_on("renderingModulatedTransfer") { BrushAccumulation::Gradual } else { BrushAccumulation::Flow }
+        } else if switched_on("renderingMaxTransfer") {
+            BrushAccumulation::Max
+        } else {
+            BrushAccumulation::Flow
+        };
+        RenderKind { overlap, wet_mixing: true }
+    });
+    settings.insert("overlap".into(), render.overlap as u8 as f32);
 
-    if let Some(bm) = ["extendedBlend2", "extendedBlend", "blendMode"]
-        .iter()
-        .find_map(|k| f.num(k))
-        .and_then(|n| procreate_blend_mode(n.round() as i64))
-    {
-        settings.insert("blend_mode".into(), bm as u8 as f32);
+    let saved_blend = number("extendedBlend2").or_else(|| number("extendedBlend")).or_else(|| number("blendMode"));
+    if let Some(mode) = saved_blend.and_then(|id| procreate_blend(&PROCREATE_BRUSH_BLENDS, id)) {
+        settings.insert("blend_mode".into(), mode as u8 as f32);
     }
-    if f.flag("alphaThreshold") {
-        let amt = f.num("alphaThresholdAmount").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+    if switched_on("alphaThreshold") {
+        let amt = number("alphaThresholdAmount").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
         if amt > 0.0 {
             settings.insert("alpha_threshold".into(), amt);
         }
     }
-    if let Some(wet) = f.num("wetEdgesAmount").filter(|&v| v > 0.0) {
+    if let Some(wet) = number("wetEdgesAmount").filter(|&v| v > 0.0) {
         settings.insert("wet_edge".into(), wet.clamp(0.0, 1.0) as f32);
         flags.edges_approx = true;
     }
-    if let Some(burnt) = f.num("burntEdgesAmount").filter(|&v| v > 0.0) {
+    if let Some(burnt) = number("burntEdgesAmount").filter(|&v| v > 0.0) {
         settings.insert("burnt_edge".into(), burnt.clamp(0.0, 1.0) as f32);
         flags.edges_approx = true;
     }
 
-    let dilution = if legacy_no_wet {
-        0.0
-    } else {
-        f.num("dynamicsMix").unwrap_or(0.0).clamp(0.0, 1.0) as f32
-    };
+    let dilution = if render.wet_mixing { number("dynamicsMix").unwrap_or(0.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
     if dilution > 0.0 {
-        let charge = f.num("dynamicsLoad").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
-        let attack = f.num("dynamicsPressureMix").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+        let charge = number("dynamicsLoad").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+        let attack = number("dynamicsPressureMix").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
         let laid = (charge + (1.0 - dilution).powf(DILUTION_POWER)).min(1.0).max(attack);
         let stamps_per_step = layer_render_wgpu::WET_STEP_DIAMETERS / settings.get("spacing").copied().unwrap_or(1.0).max(0.005);
         settings.insert("dilution".into(), (1.0 - laid).powf(1.0 / stamps_per_step.max(1.0)));
@@ -913,31 +859,27 @@ fn import_brush_in<R: Read + Seek>(
             settings.insert("charge".into(), 0.0);
             settings.insert("attack".into(), 0.0);
         }
-        let pull = f
-            .num("dynamicsWetAccumulation")
-            .or_else(|| f.num("dynamicsSmudgeAccumulation"))
+        let pull = number("dynamicsWetAccumulation")
+            .or_else(|| number("dynamicsSmudgeAccumulation"))
             .unwrap_or(0.5)
             .clamp(0.0, 1.0) as f32;
         settings.insert("pull".into(), pull);
-        if f.num("dynamicsMixSoftening").is_some_and(|v| v > 0.0) {
+        if number("dynamicsMixSoftening").is_some_and(|v| v > 0.0) {
             flags.wet_approx = true;
         }
-        if let Some(blur) = f.num("dynamicsBlur").filter(|&v| v > 0.0) {
+        if let Some(blur) = number("dynamicsBlur").filter(|&v| v > 0.0) {
             settings.insert("blur".into(), (blur as f32).clamp(0.0, 1.0));
         }
-        if let Some(wj) = f.num("dynamicsWetnessJitter").filter(|&v| v > 0.0) {
+        if let Some(wj) = number("dynamicsWetnessJitter").filter(|&v| v > 0.0) {
             settings.insert("wetness_jitter".into(), (wj as f32).clamp(0.0, 1.0));
         }
         settings.insert("color_mixing".into(), f32::from(layer_core::ColorMixSpace::Classic as u8));
-        if f.num("dynamicsBlurJitter").is_some_and(|v| v > 0.0) {
+        if number("dynamicsBlurJitter").is_some_and(|v| v > 0.0) {
             flags.wet_approx = true;
         }
     }
 
-    let older_grain = f.num("grainOrientation").is_none()
-        && f.num("textureOrientation").is_some()
-        && f.num("textureApplication").is_some_and(|v| v.round() as i64 == 1);
-    let grain_bundled = f.text("bundledGrainPath");
+    let grain_bundled = text("bundledGrainPath");
     let grain_candidates: Vec<String> = match &grain_bundled {
         Some(p) => {
             let file = p.rsplit('/').next().unwrap_or(p);
@@ -975,89 +917,76 @@ fn import_brush_in<R: Read + Seek>(
             }
         }
     } else if let Some(stock) = &grain_bundled
-        && let Some(paper_id) = grain_stand_in(stock)
+        && let Some(paper_id) = best_stand_in(stock, GRAIN_STAND_INS).unwrap_or(Some(DEFAULT_PAPER))
     {
-        flags.stock_grain = true;
+        flags.stand_in_grain = true;
         texture = Some(SavedBrushTexture::Image { asset: paper_asset_id(paper_id) });
     }
 
     if texture.is_some() {
-        let depth = f.num("grainDepth").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
+        let depth = number("grainDepth").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
         settings.insert("grain_depth".into(), depth);
-        let scale = f.num("textureScale").filter(|&v| v > 0.0).map(|v| v as f32);
+        let scale = number("textureScale").filter(|&v| v > 0.0).map(|v| v as f32);
         if scale.is_some() || reduced != 1.0 {
             settings.insert("grain_scale".into(), (scale.unwrap_or(1.0) * reduced).clamp(0.05, 16.0));
         }
-        let placement = match f.num("textureApplication").map(|v| v.round() as i64) {
+        let placement = match number("textureApplication").map(|v| v.round() as i64) {
             Some(1) => GrainPlacement::PerStroke,
             _ => GrainPlacement::Moving,
         };
         settings.insert("grain_placement".into(), placement as u8 as f32);
         let moving = placement == GrainPlacement::Moving;
-        if f.num("textureApplication") == Some(0.0)
-            && f.num("grainDepth") == Some(1.0)
-            && f.num("grainDepthMinimum") == Some(0.0)
-            && f.num("textureDepthTilt") == Some(0.0)
-            && f.curve("dynamicsPressureGrainDepthCurve").is_none()
-            && let Some(jitter) = f.num("grainDepthJitter").filter(|v| *v > 0.0 && *v <= 1.0)
+        if number("textureApplication") == Some(0.0)
+            && number("grainDepth") == Some(1.0)
+            && number("grainDepthMinimum") == Some(0.0)
+            && number("textureDepthTilt") == Some(0.0)
+            && graph("dynamicsPressureGrainDepthCurve").is_none()
+            && let Some(jitter) = number("grainDepthJitter").filter(|v| *v > 0.0 && *v <= 1.0)
         {
             settings.insert("grain_depth@random".into(), jitter as f32);
         }
-        let follows_size = (f.num("textureApplication") == Some(0.0) && depth > 0.0 && f.curve("dynamicsPressureGrainZoomCurve").is_none())
-            .then(|| f.num("textureZoom"))
+        let follows_size = (number("textureApplication") == Some(0.0) && depth > 0.0 && graph("dynamicsPressureGrainZoomCurve").is_none())
+            .then(|| number("textureZoom"))
             .flatten()
             .filter(|z| (0.0..=1.0).contains(z));
         if let Some(zoom) = follows_size {
             if zoom < 1.0 {
                 settings.insert("grain_grows".into(), (1.0 - zoom) as f32);
             }
-        } else if moving && let Some(zoom) = f.num("textureZoom").filter(|&v| v > 0.0) {
+        } else if moving && let Some(zoom) = number("textureZoom").filter(|&v| v > 0.0) {
             settings.insert("grain_grows".into(), (zoom as f32).clamp(0.0, 1.0));
         }
-        let grain_orient = if older_grain {
-            match f.num("textureOrientation").map_or(1, |n| n.round() as i64) {
-                1 => 3,
-                2 => 4,
-                3 => 2,
-                _ => 1,
-            }
-        } else {
-            ["grainOrientation", "textureOrientation"]
-                .iter()
-                .find_map(|k| f.num(k))
-                .map_or(1, |n| n.round() as i64)
+        let (orientation, saved_orientation) = match (number("grainOrientation"), number("textureOrientation"), placement) {
+            (None, Some(texture), GrainPlacement::PerStroke) => (TEXTURIZED_BEFORE_GRAIN_ORIENTATION, Some(texture)),
+            (grain, texture, _) => (GRAIN_ORIENTATION, grain.or(texture)),
         };
-        let grain_turn = match grain_orient {
-            2 => PI,
-            3 => -FRAC_PI_2,
-            4 => FRAC_PI_2,
-            _ => 0.0,
-        };
-        let turns_with_stroke = (f.num("textureApplication") == Some(0.0) && depth > 0.0)
-            .then(|| f.num("textureRotation"))
+        let orientation_angle = orientation_turn(orientation.turns, saved_orientation);
+        let turns_with_stroke = (number("textureApplication") == Some(0.0) && depth > 0.0)
+            .then(|| number("textureRotation"))
             .flatten()
             .filter(|v| *v != 0.0 && (-1.0..=1.0).contains(v));
         if let Some(turns) = turns_with_stroke {
             settings.insert("grain_turns".into(), turns as f32);
         }
-        let grain_rot = if turns_with_stroke.is_some() { 0.0 } else { f.num("textureRotation").unwrap_or(0.0) as f32 } + grain_turn;
+        let grain_rot = if turns_with_stroke.is_some() { 0.0 } else { number("textureRotation").unwrap_or(0.0) as f32 } + orientation_angle;
         if grain_rot.abs() > 1e-4 {
             settings.insert("grain_rotation".into(), normalize_angle_radians(grain_rot));
         }
-        if f.flag("textureInverted") && !older_grain {
+        if orientation.honours_inversion && switched_on("textureInverted") {
             settings.insert("grain_invert".into(), 1.0);
         }
-        if moving && f.num("textureOffsetJitter").is_none_or(|v| v >= 0.5) {
+        if moving && number("textureOffsetJitter").is_none_or(|v| v >= 0.5) {
             settings.insert("grain_new_position".into(), 1.0);
         }
-        if let Some(br) = f.num("textureBrightness") {
+        if let Some(br) = number("textureBrightness") {
             settings.insert("grain_brightness".into(), (br as f32).clamp(-1.0, 1.0));
         }
-        if let Some(ct) = f.num("textureContrast") {
+        if let Some(ct) = number("textureContrast") {
             settings.insert("grain_contrast".into(), (ct as f32).clamp(-1.0, 1.0));
         }
-        if let Some(gm) = ["grainBlendModeExtended", "grainBlendMode"].iter().find_map(|k| f.num(k)) {
-            settings.insert("grain_mode".into(), procreate_grain_mode(gm.round() as i64) as u8 as f32);
+        if let Some(saved) = number("grainBlendModeExtended").or_else(|| number("grainBlendMode")) {
+            let mode = procreate_blend(&PROCREATE_GRAIN_BLENDS, saved).unwrap_or(GrainBlendMode::Multiply);
+            settings.insert("grain_mode".into(), mode as u8 as f32);
         }
     }
 
@@ -1093,14 +1022,14 @@ fn import_brush_in<R: Read + Seek>(
         ("dynamicsJitterSize", "size_jitter"),
         ("dynamicsJitterOpacity", "opacity@random"),
     ] {
-        if let Some(v) = f.num(src).filter(|&v| v > 0.0) {
+        if let Some(v) = number(src).filter(|&v| v > 0.0) {
             settings.insert(dst.into(), (v as f32).clamp(0.0, 1.0));
         }
     }
-    let lighter_only = |light: &str, dark: &str| (f.num(dark) == Some(0.0)).then(|| f.num(light)).flatten().filter(|v| *v > 0.0 && *v <= 1.0).map(|v| v as f32);
-    let either = |light: &str, dark: &str| Some(f.num(light).unwrap_or(0.0).max(f.num(dark).unwrap_or(0.0)).clamp(0.0, 1.0) as f32).filter(|v| *v > 0.0);
+    let lighter_only = |light: &str, dark: &str| (number(dark) == Some(0.0)).then(|| number(light)).flatten().filter(|v| *v > 0.0 && *v <= 1.0).map(|v| v as f32);
+    let either = |light: &str, dark: &str| Some(number(light).unwrap_or(0.0).max(number(dark).unwrap_or(0.0)).clamp(0.0, 1.0) as f32).filter(|v| *v > 0.0);
     let one_copy = settings.get("count").is_none_or(|&count| count <= 1.0);
-    if one_copy && f.curve("dynamicsPressureLightnessJitterCurve").is_none() && let Some(light) = lighter_only("dynamicsJitterLightness", "dynamicsJitterDarkness") {
+    if one_copy && graph("dynamicsPressureLightnessJitterCurve").is_none() && let Some(light) = lighter_only("dynamicsJitterLightness", "dynamicsJitterDarkness") {
         settings.insert("stamp_lightness_jitter@random".into(), light);
     } else if let Some(stamp_lit) = either("dynamicsJitterLightness", "dynamicsJitterDarkness") {
         settings.insert("stamp_lightness_jitter".into(), stamp_lit);
@@ -1110,20 +1039,20 @@ fn import_brush_in<R: Read + Seek>(
     } else if let Some(stroke_lit) = either("dynamicsJitterStrokeLightness", "dynamicsJitterStrokeDarkness") {
         settings.insert("stroke_lightness_jitter".into(), stroke_lit);
     }
-    if let Some(min_r) = f.num("dynamicsPressureShapeRoundnessMinimum") {
+    if let Some(min_r) = number("dynamicsPressureShapeRoundnessMinimum") {
         let amt = (1.0 - min_r).clamp(0.0, 1.0) as f32;
         if amt > 0.0 {
             settings.insert("roundness@pressure".into(), amt);
         }
     }
-    if let Some(min_r) = f.num("dynamicsTiltShapeRoundnessMinimum") {
+    if let Some(min_r) = number("dynamicsTiltShapeRoundnessMinimum") {
         let amt = (1.0 - min_r).clamp(0.0, 1.0) as f32;
         if amt > 0.0 {
             settings.insert("roundness@tilt".into(), amt);
         }
     }
 
-    let shaped = |curve: &str| f.curve(curve).and_then(|p| normalize_capy_curve(&p)).filter(|points| !layer_ui::same_curve_points(points, &LINEAR_CURVE));
+    let shaped = |curve: &str| graph(curve).and_then(|p| normalize_capy_curve(&p)).filter(|points| !layer_ui::same_curve_points(points, &LINEAR_CURVE));
     let overall = shaped("dynamicsPressureOverall");
     let flow_graph = settings
         .get("flow@pressure")
@@ -1139,7 +1068,7 @@ fn import_brush_in<R: Read + Seek>(
             (key, combined.unwrap_or_else(|| LINEAR_CURVE.to_vec()))
         })
         .collect();
-    let p_op = f.num("dynamicsPressureOpacity").unwrap_or(0.0) as f32;
+    let p_op = number("dynamicsPressureOpacity").unwrap_or(0.0) as f32;
     if (max_op - min_op).abs() < 1e-4 {
         settings.remove("opacity@pressure");
         responses.retain(|(k, _)| *k != "opacity@pressure");
@@ -1156,7 +1085,7 @@ fn import_brush_in<R: Read + Seek>(
                     (1.0 + p_op * c).clamp(0.0, 1.0)
                 };
                 let ranged = (min_op + (max_op - min_op) * glazed_flow * p_alpha).clamp(0.01, 1.0);
-                let ratio = (ranged.powf(FLOW_POWER) / flow_at_full.max(1e-5)).clamp(0.0, 1.0);
+                let ratio = (ranged.powf(OPACITY_FLOW_EXPONENT) / flow_at_full.max(1e-5)).clamp(0.0, 1.0);
                 [p, ratio]
             })
             .collect();
@@ -1170,12 +1099,12 @@ fn import_brush_in<R: Read + Seek>(
     let speed_keys: Vec<&'static str> = ["size@speed", "opacity@speed", "spacing@speed"].into_iter().filter(|key| settings.contains_key(*key)).collect();
     if !speed_keys.is_empty() {
         let (slower, wider) = (procreate_speed_curve(|fast| 1.0 - fast), procreate_speed_curve(|fast| fast));
-        let speed_op = f.num("dynamicsSpeedOpacity").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        let speed_op = number("dynamicsSpeedOpacity").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
         let eased_op = (speed_op > 0.0).then(|| {
             settings.insert("opacity@speed".into(), 1.0);
             procreate_speed_curve(|fast| {
                 let ranged = (min_op + (max_op - min_op) * glazed_flow * (1.0 - speed_op * fast).clamp(0.0, 1.0)).clamp(0.01, 1.0);
-                (ranged.powf(FLOW_POWER) / flow_at_full.max(1e-5)).clamp(0.0, 1.0)
+                (ranged.powf(OPACITY_FLOW_EXPONENT) / flow_at_full.max(1e-5)).clamp(0.0, 1.0)
             })
         });
         let shared = if speed_keys.iter().all(|key| *key == "spacing@speed") {
@@ -1199,7 +1128,7 @@ fn import_brush_in<R: Read + Seek>(
                 (key, pts)
             })));
     }
-    let tilt_angle = |key: &str| f.num(key).or_else(|| f.num("dynamicsTiltAngle")).unwrap_or(0.0) as f32;
+    let tilt_angle = |key: &str| number(key).or_else(|| number("dynamicsTiltAngle")).unwrap_or(0.0) as f32;
     if let Some(growth) = settings.get("size@tilt").copied() {
         let base = settings.get("size").copied().unwrap_or(1.0);
         let leaned = (base + growth * unit * procreate_tilt_reach(1.0, tilt_angle("sizeTiltAngle"))).min(base.max(unit));
@@ -1223,34 +1152,31 @@ fn import_brush_in<R: Read + Seek>(
             own.iter().filter(|(key, _)| settings.contains_key(*key)).map(|(key, points)| (*key, points.as_slice()))));
     }
 
-    let least = f.num("minSize").map_or(0.0, |v| v as f32).clamp(0.0, most_units) * unit;
-    let small = if most_units < SMALL_PREVIEW_UNITS { (0.1 - most_units.min(0.08)) * 9.5 } else { 0.0 };
-    let speed_size = 0.3 * f.num("dynamicsSpeedSize").unwrap_or(0.0).abs() as f32;
-    let share = (speed_size + small + f.num("previewSize").unwrap_or(0.3) as f32 / (most_units / 2.0).max(1.0)).clamp(0.0, 1.0);
+    let least = number("minSize").map_or(0.0, |v| v as f32).clamp(0.0, max_size) * unit;
+    let small = if max_size < SMALL_PREVIEW_UNITS { (0.1 - max_size.min(0.08)) * 9.5 } else { 0.0 };
+    let speed_size = 0.3 * number("dynamicsSpeedSize").unwrap_or(0.0).abs() as f32;
+    let share = (speed_size + small + number("previewSize").unwrap_or(0.3) as f32 / (max_size / 2.0).max(1.0)).clamp(0.0, 1.0);
     let upright = 1.0 - settings.get("size@tilt").copied().unwrap_or(0.0);
     let canvas_scale = layer_ui::PREVIEW_CANVAS[1] as f32 / layer_ui::PROCREATE_PREVIEW_CANVAS[1];
     let preview = layer_ui::BrushPreview {
-        size: (least + (most_units * unit - least) * share) * canvas_scale / upright.max(0.01),
-        pressure_min: f.num("previewPressureMinimum").unwrap_or(0.0) as f32,
-        pressure_scale: f.num("previewPressureScale").unwrap_or(1.0) as f32,
-        tilt_angle: f.flag("previewTiltEnabled").then(|| f.num("previewTiltAngleOffset").unwrap_or(0.0) as f32),
-        wet_mix: f.num("previewWetMixEnabled").is_none_or(|v| v >= 0.5),
+        size: (least + (max_size * unit - least) * share) * canvas_scale / upright.max(0.01),
+        pressure_min: number("previewPressureMinimum").unwrap_or(0.0) as f32,
+        pressure_scale: number("previewPressureScale").unwrap_or(1.0) as f32,
+        tilt_angle: switched_on("previewTiltEnabled").then(|| number("previewTiltAngleOffset").unwrap_or(0.0) as f32),
+        wet_mix: number("previewWetMixEnabled").is_none_or(|v| v >= 0.5),
     };
     settings.extend(preview.clamped().settings().map(|(key, value)| (key.to_owned(), value)));
 
-    let taper_start = f
-        .num("pencilTaperStartLength")
-        .or_else(|| f.num("taperStartLength"))
+    let taper_start = number("pencilTaperStartLength")
+        .or_else(|| number("taperStartLength"))
         .unwrap_or(0.0)
         .clamp(0.0, f64::from(BrushTaper::MAX_PROPORTIONAL_SHARE)) as f32;
-    let taper_end = f
-        .num("pencilTaperEndLength")
-        .or_else(|| f.num("taperEndLength"))
+    let taper_end = number("pencilTaperEndLength")
+        .or_else(|| number("taperEndLength"))
         .unwrap_or(0.0)
         .clamp(0.0, f64::from(BrushTaper::MAX_PROPORTIONAL_SHARE)) as f32;
-    let taper_size = f
-        .num("pencilTaperSize")
-        .or_else(|| f.num("taperSize"))
+    let taper_size = number("pencilTaperSize")
+        .or_else(|| number("taperSize"))
         .unwrap_or(0.0)
         .clamp(0.0, 1.0) as f32;
     if (taper_start > 0.0 || taper_end > 0.0) && taper_size > 0.0 {
@@ -1259,7 +1185,7 @@ fn import_brush_in<R: Read + Seek>(
         settings.insert("taper_end_share".into(), taper_end);
         settings.insert("taper_pointiness".into(), taper_size);
     } else if ["pencilTaper", "taper"].into_iter().all(|prefix| {
-        let field = |name: &str| f.num(&format!("{prefix}{name}")).filter(|v| (0.0..=1.0).contains(v));
+        let field = |name: &str| number(&format!("{prefix}{name}")).filter(|v| (0.0..=1.0).contains(v));
         match ["Size", "Opacity", "StartLength", "EndLength"].map(field) {
             [Some(size), Some(_), Some(start), Some(end)] => size == 0.0 || start == 0.0 && end == 0.0,
             _ => false,
@@ -1273,9 +1199,9 @@ fn import_brush_in<R: Read + Seek>(
     }
     if zip.entry_index(&format!("{prefix}Metallic.png")).is_some()
         || zip.entry_index(&format!("{prefix}Roughness.png")).is_some()
-        || f.text("bundledMetallicPath").is_some()
-        || f.text("bundledRoughnessPath").is_some()
-        || f.num("metallicAmount").is_some_and(|v| v > 0.01)
+        || text("bundledMetallicPath").is_some()
+        || text("bundledRoughnessPath").is_some()
+        || number("metallicAmount").is_some_and(|v| v > 0.01)
     {
         flags.materials = true;
     }
@@ -1465,7 +1391,7 @@ pub fn read_procreate<R: Read + Seek>(
     if flags.unsupported_versions > 0 {
         push_note(&mut notes, BrushImportNote::ProcreateUnsupportedVersions { count: flags.unsupported_versions });
     }
-    if flags.stock_shape || flags.stock_grain {
+    if flags.stand_in_tip || flags.stand_in_grain {
         push_note(&mut notes, BrushImportNote::ProcreateStockAssetsReplaced);
     }
     if flags.damaged_image {

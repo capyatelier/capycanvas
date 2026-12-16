@@ -1080,6 +1080,82 @@ fn procreate_grain_height_modes_import_from_both_numberings() {
 }
 
 #[test]
+fn procreate_stock_tips_and_grains_pick_capy_stand_ins_by_whole_words() {
+    use layer_core::paper::paper_asset_id;
+    use layer_core::{ROUGH_BLOB_TIP_ASSET, SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET, WATERCOLOR_TIP_TEXTURE_ASSET};
+    let stock = |key: &'static str, path: &str| {
+        let archive = build_procreate_archive(|b| vec![("name", b.string("Stock")), (key, b.string(path))], 100_000);
+        let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
+        let read = read_brush_file(&mut Cursor::new(&zip), "stock.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        read.manifest.brushes.into_iter().next().unwrap()
+    };
+    let round = |path: &str| {
+        let brush = stock("bundledShapePath", path);
+        assert_eq!(brush.tip, Some(SavedBrushTip::Round), "{path}");
+        brush.settings["hardness"]
+    };
+    assert_eq!(
+        ["Hard", "Medium-Hard", "Medium", "Soft", "Shade", "Blank"].map(|name| round(&format!("Brush-Preset-{name}.png"))),
+        [0.95, 0.75, 0.5, 0.15, 0.15, 1.0],
+    );
+    let image = |path: &str| stock("bundledShapePath", path).tip;
+    let builtin = |asset: &str| Some(SavedBrushTip::Image { asset: asset.into() });
+    assert_eq!(image("Brush-Artery-Burst.jpg"), builtin(SPLATTER_TIP_ASSET));
+    assert_eq!(image("Brush-Preset-Halftone.png"), builtin(SCATTERED_DOTS_TIP_ASSET));
+    assert_eq!(image("Brush-Artery-Water-Bleed.jpg"), builtin(WATERCOLOR_TIP_TEXTURE_ASSET));
+    assert_eq!(image("Procreate_Library/Shearwater_Shape.png"), builtin(ROUGH_BLOB_TIP_ASSET));
+
+    let paper = |path: &str| stock("bundledGrainPath", path).texture;
+    let builtin_paper = |id: &str| Some(SavedBrushTexture::Image { asset: paper_asset_id(id) });
+    assert_eq!(paper("Pastel-Board-Coarse.jpg"), builtin_paper("coarse_sanded"));
+    assert_eq!(paper("Pastel-Board-Wash.jpg"), builtin_paper("cold_press"));
+    assert_eq!(paper("Brush-Artery-Charcoal-Rough.jpg"), builtin_paper("sanded_pastel"));
+    assert_eq!(paper("Brush-Preset-Square-Dots.jpg"), builtin_paper("pastel_paper"));
+    assert_eq!(paper("Brush-Artery-Worn-Dots.jpg"), builtin_paper("sand"));
+    assert_eq!(paper("Procreate_Library/Sandpiper_Grain.png"), builtin_paper(layer_core::paper::DEFAULT_PAPER));
+    assert_eq!(paper("Brush-Preset-Blank.png"), None);
+}
+
+#[test]
+fn procreate_orientations_turn_shapes_and_grains_by_quarter_turns() {
+    let grain = layer_core::tip_masks::encode_tip_png(16, 16, &[128; 256]).unwrap();
+    let turned = |fields: Vec<(&'static str, f64)>| {
+        let brush = procreate_brush_with(fields, &[("Grain.png", &grain)]);
+        let quarter_turns = |key: &str| (brush.settings.get(key).copied().unwrap_or(0.0) / std::f32::consts::FRAC_PI_2).round();
+        (quarter_turns("angle"), quarter_turns("grain_rotation"), brush.settings.contains_key("grain_invert"))
+    };
+    let shape = |orientation: f64| turned(vec![("shapeOrientation", orientation)]).0;
+    assert_eq!([1.0, 2.0, 3.0, 4.0, 5.0].map(shape), [0.0, -2.0, 1.0, -1.0, 0.0]);
+    let moving = |key: &'static str, orientation: f64| turned(vec![("textureApplication", 0.0), (key, orientation)]).1;
+    assert_eq!([1.0, 2.0, 3.0, 4.0].map(|o| moving("grainOrientation", o)), [0.0, -2.0, -1.0, 1.0]);
+    assert_eq!([1.0, 2.0, 3.0, 4.0].map(|o| moving("textureOrientation", o)), [0.0, -2.0, -1.0, 1.0]);
+    let texturized = |fields: Vec<(&'static str, f64)>| turned([vec![("textureApplication", 1.0), ("textureInverted", 1.0)], fields].concat());
+    assert_eq!(
+        [1.0, 2.0, 3.0, 4.0].map(|o| texturized(vec![("textureOrientation", o)])),
+        [(0.0, -1.0, false), (0.0, 1.0, false), (0.0, -2.0, false), (0.0, 0.0, false)],
+    );
+    assert_eq!(texturized(vec![("grainOrientation", 3.0), ("textureOrientation", 1.0)]), (0.0, -1.0, true));
+}
+
+#[test]
+fn procreate_numbered_render_kinds_and_glaze_pick_overlap_and_wet_mixing() {
+    use layer_core::BrushAccumulation::{Flow, Gradual, Max};
+    let render = |fields: Vec<(&'static str, f64)>| {
+        let brush = procreate_brush([vec![("dynamicsMix", 0.5)], fields].concat());
+        (brush.settings["overlap"], brush.settings.contains_key("dilution"))
+    };
+    let (flow, max, gradual) = (Flow as u8 as f32, Max as u8 as f32, Gradual as u8 as f32);
+    assert_eq!([0.0, 1.0, 2.0, 3.0].map(|kind| render(vec![("dynamicsRenderType", kind)])), [(flow, false), (flow, false), (max, false), (flow, true)]);
+    assert_eq!(render(vec![("dynamicsGlazeType", 2.0), ("renderingRecursiveMixing", 1.0)]), (max, false));
+    assert_eq!(render(vec![("dynamicsGlaze", 1.0)]), (flow, false));
+    assert_eq!(render(vec![("dynamicsGlaze", 0.0), ("renderingMaxTransfer", 1.0)]), (flow, true));
+    assert_eq!(render(vec![("renderingMaxTransfer", 1.0)]), (max, true));
+    assert_eq!(render(vec![("renderingRecursiveMixing", 1.0), ("renderingMaxTransfer", 1.0)]), (flow, true));
+    assert_eq!(render(vec![("renderingRecursiveMixing", 1.0), ("renderingModulatedTransfer", 1.0)]), (gradual, true));
+    assert_eq!(render(vec![("dynamicsRenderType", 7.0), ("dynamicsGlaze", 1.0), ("renderingRecursiveMixing", 1.0), ("renderingModulatedTransfer", 1.0)]), (gradual, true));
+}
+
+#[test]
 fn procreate_spacing_jitter_and_speed_only_widen_the_gap() {
     let spacing = |extra: Vec<(&'static str, f64)>| {
         let brush = procreate_brush([vec![("plotSpacingVersion", 1.0), ("plotSpacing", 0.1)], extra].concat());
@@ -2839,6 +2915,6 @@ fn procreate_imports_edges_pressure_smoothing_and_preview_fields() {
     assert_eq!(preview.tilt_angle, Some(-0.675));
     assert!(!preview.wet_mix);
     let share = (0.3_f32 * 0.8 + 0.02 * 9.5 + 0.3).clamp(0.0, 1.0);
-    let expected_size = 0.1 * unit + (1.0 - 0.1) * unit * share;
+    let expected_size = 0.1 * unit + (2.0 - 0.1) * unit * share;
     assert!((preview.size - expected_size).abs() < 0.1, "preview size {} vs {}", preview.size, expected_size);
 }
