@@ -3631,7 +3631,7 @@ struct LayerSnapshotHeader {
 struct LayerSnapshot {
     header: LayerSnapshotHeader,
     punches: Vec<(usize, [u32; 4], u32)>,
-    commands: Vec<(DrawCmd, LayerCmdPlacement)>,
+    commands: Vec<(DrawCmd, LayerCmdPlacement, PixelRect)>,
 }
 
 fn layer_commands(
@@ -3701,8 +3701,26 @@ impl LayerSnapshot {
         Self {
             header: Self::header(renderer, tx, extent),
             punches: layer_punches(&renderer.glass_classification.punches, range.clone()).collect(),
-            commands: layer_commands(tx, range, scale).map(|(c, p)| (strip_tree_ids(c), p)).collect(),
+            commands: layer_commands(tx, range, scale).map(|(cmd, placement)| {
+                let bounds = cmd.world_bounds(&tx.transforms).expand(crate::composed::SHADOW_REACH).to_pixel_rect(scale, extent);
+                (strip_tree_ids(cmd), placement, bounds)
+            }).collect(),
         }
+    }
+
+    fn changes_since(&self, earlier: &Self) -> Option<Vec<PixelRect>> {
+        if self.header != earlier.header || self.punches != earlier.punches {
+            return None;
+        }
+        let (old, new) = (&earlier.commands[..], &self.commands[..]);
+        let head = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let (old, new) = (&old[head..], &new[head..]);
+        let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+        let (old, new) = (&old[..old.len() - tail], &new[..new.len() - tail]);
+        let aligned = old.len() == new.len();
+        Some(old.iter().zip(new).filter(|(a, b)| aligned && a != b).flat_map(|(a, b)| [a.2, b.2])
+            .chain(old.iter().chain(new).filter(|_| !aligned).map(|c| c.2))
+            .collect())
     }
 
     fn matches(&self, renderer: &UiRenderer, tx: &SceneTransaction, range: std::ops::Range<usize>, extent: [u32; 2]) -> bool {
@@ -3715,7 +3733,7 @@ impl LayerSnapshot {
         let scale = tx.display_list.scale.max(0.1);
         let mut stored = self.commands.iter();
         layer_commands(tx, range, scale).all(|(cmd, placement)| {
-            stored.next().is_some_and(|(c, p)| *p == placement && cmd_matches_stripped(c, cmd))
+            stored.next().is_some_and(|(c, p, _)| *p == placement && cmd_matches_stripped(c, cmd))
         }) && stored.next().is_none()
     }
 }
@@ -3926,19 +3944,25 @@ impl CompositorDriver {
                     let matches = self.prev_layer_snapshots[i].as_ref()
                         .is_some_and(|snap| snap.matches(&self.renderer, active_scene, range.clone(), target_extent));
                     let changed = !matches || (i == 0 && (layer_config_changed || fading));
+                    let mut base_changes = None;
                     if changed {
-                        self.prev_layer_snapshots[i] = Some(LayerSnapshot::capture(&self.renderer, active_scene, range.clone(), target_extent));
+                        let next = LayerSnapshot::capture(&self.renderer, active_scene, range.clone(), target_extent);
+                        if i == 0 {
+                            base_changes = self.prev_layer_snapshots[0].as_ref().and_then(|earlier| next.changes_since(earlier));
+                        }
+                        self.prev_layer_snapshots[i] = Some(next);
                         self.layer_versions[i] += 1;
                     }
                     let version = self.layer_versions[i];
                     let slot_stale = self.slot_layer_versions[slot][i] != version;
                     let (view, redraw_rects, is_full, damage_cull) = if i == 0 {
                         if changed {
-                            base_damage = if explicit_full || fading || present_damage.is_empty() {
-                                vec![full_rect]
-                            } else {
-                                present_damage.clone()
-                            };
+                            if !(explicit_full || fading) {
+                                base_damage = present_damage.iter().copied()
+                                    .filter(|r| base_changes.as_ref().is_none_or(|changes| changes.iter().any(|c| !c.intersect(*r).is_empty())))
+                                    .collect();
+                            }
+                            if base_damage.is_empty() { base_damage.push(full_rect); }
                         }
                         if !(changed || slot_stale) {
                             self.damage.push_frame(&base_damage, 1, target_extent);

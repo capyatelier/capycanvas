@@ -600,7 +600,37 @@ fn elevated_drawer_blurs_ordered_lower_stack_survives_delayed_frame_and_updates_
             "{name}: dragging elevated panel over stationary base UI must run 0 elevated blur passes"
         );
 
-        let rest_again = build(glyph_fill, [0.2, 0.2, 0.9, 1.0], [0.0, 0.0], false, false, vec![Rect::new(30.0, 34.0, 170.0, 200.0)]);
+        for step in 1..=4 {
+            let drag = build(
+                glyph_fill,
+                [0.2 + step as f32 * 0.1, 0.2, 0.9, 1.0],
+                [step as f32 * 4.0, step as f32 * 2.0],
+                false,
+                false,
+                vec![Rect::new(30.0, 34.0, 170.0, 200.0), Rect::new(338.0, 18.0, 32.0, 32.0)],
+            );
+            rig.present_scene(&r, &drag, [0.1, 0.1, 0.1, 1.0], false);
+        }
+        assert_eq!(
+            rig.presenter.elevated_backdrop_frames()[0],
+            blur_before_drag,
+            "{name}: a panel moving while far base UI changes must run 0 elevated blur passes"
+        );
+        let drag_over_change = build(
+            [0.5, 0.5, 0.5, 1.0],
+            [0.6, 0.2, 0.9, 1.0],
+            [20.0, 10.0],
+            false,
+            false,
+            vec![Rect::new(30.0, 34.0, 170.0, 200.0), Rect::new(70.0, 94.0, 24.0, 68.0)],
+        );
+        rig.present_scene(&r, &drag_over_change, [0.1, 0.1, 0.1, 1.0], false);
+        assert!(
+            rig.presenter.elevated_backdrop_frames()[0] > blur_before_drag,
+            "{name}: a panel moving while the UI under it changes must re-blur"
+        );
+
+        let rest_again = build(glyph_fill, [0.2, 0.2, 0.9, 1.0], [0.0, 0.0], false, false, vec![Rect::new(30.0, 34.0, 170.0, 200.0), Rect::new(70.0, 94.0, 24.0, 68.0), Rect::new(338.0, 18.0, 32.0, 32.0)]);
         let (_, px_rest) = rig.present_scene(&r, &rest_again, [0.1, 0.1, 0.1, 1.0], false);
         let blur_before_far = rig.presenter.elevated_backdrop_frames()[0];
         let far_edit = build(

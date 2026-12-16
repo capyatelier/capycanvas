@@ -155,7 +155,7 @@ impl ChromeSlots {
     }
 }
 
-const SHADOW_REACH: f32 = 32.0;
+pub(crate) const SHADOW_REACH: f32 = 32.0;
 const COVERAGE_TILE: u32 = 64;
 
 pub fn chrome_coverage(scene: &SceneTransaction, extent: [u32; 2]) -> Vec<PixelRect> {
