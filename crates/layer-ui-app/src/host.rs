@@ -91,12 +91,6 @@ pub(crate) struct SessionReports {
     popup_open: bool,
 }
 
-impl SessionReports {
-    pub(crate) fn popup_open_changed(&mut self, popup_open: bool) -> bool {
-        std::mem::replace(&mut self.popup_open, popup_open) != popup_open
-    }
-}
-
 #[derive(Clone, Default)]
 pub(crate) struct LayoutTree {
     pub(crate) theme: Option<CapyTheme>,
@@ -1956,8 +1950,12 @@ impl WorkspaceHost {
 
     fn changed_session_facts(&mut self) -> Option<ChromeChange> {
         let popup_open = self.popup_open();
-        self.state.reports.popup_open_changed(popup_open)
-            .then(|| self.chrome_change(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport)).flatten()
+        if self.state.reports.popup_open == popup_open {
+            return None;
+        }
+        let change = self.chrome_change(&self.state.layout, layer_ui::ChromeEvent::Refresh, None, self.state.layout.viewport)?;
+        self.state.reports.popup_open = popup_open;
+        Some(change)
     }
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
@@ -2334,5 +2332,69 @@ mod edge_back_tests {
         let _ = host.dispatch_pointer(mouse(PointerPhase::Move, [90.0, tile_y], 26 * MS));
         let mouse_up = host.dispatch_pointer(mouse(PointerPhase::Up, [90.0, tile_y], 42 * MS));
         assert!(!has_leave(&mouse_up));
+    }
+
+    #[test]
+    fn closing_popover_under_modal_dialog_reports_popup_closed_after_dialog_closes() {
+        let viewport = [1440.0, 900.0];
+        let mut session = crate::tests::test_session_with_preset(
+            Platform::Gtk,
+            [1440, 900],
+            layer_ui::WorkspacePreset::Illustrator,
+        );
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut rev = 1u64;
+        let mut snap = crate::tests::snap_from(&mut session, None, rev);
+        host.update_snapshot(snap.clone(), rev);
+        let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+
+        let opener = host.build_accessibility_tree().nodes.iter().find_map(|(_, node)| {
+            node.author_id().is_some_and(|id| id.starts_with("tool-setting-inputs-")).then(|| {
+                let b = node.bounds().expect("pen dynamics opener bounds");
+                [(b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5]
+            })
+        }).expect("Paint pen dynamics opener");
+        let _ = host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, opener, viewport, 100));
+        let up = host.dispatch_pointer(PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, opener, viewport, 120));
+        assert!(host.popup_open());
+        rev += 1;
+        let opened = host.build_scene(viewport, 1.0, Some(true), rev);
+        let (ev, facts, vp) = up.ops.into_iter().find_map(|op| match op {
+            AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }) => Some((event, facts, viewport)),
+            _ => None,
+        }).or(opened.chrome).expect("popover open reports popup_open = true");
+        assert!(facts.popup_open);
+        let _ = session.input(layer_ui::UiInput::Chrome { event: ev, facts, viewport: vp }).unwrap();
+
+        let open_modal = session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut session, open_modal, rev));
+        host.update_snapshot(snap.clone(), rev);
+        rev += 1;
+        let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+
+        let dismissed = host.dismiss_transient(None);
+        assert!(dismissed.consumed && !host.popup_open());
+        rev += 1;
+        let while_modal = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert!(while_modal.chrome.is_none());
+
+        let close_modal = session.dispatch(UiAction::CloseSettings).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut session, close_modal, rev));
+        host.update_snapshot(snap.clone(), rev);
+        rev += 1;
+        let after_modal = host.build_scene(viewport, 1.0, Some(true), rev);
+        let (ev, facts, vp) = after_modal.chrome.expect("closing dialog reports popup_open = false");
+        assert!(!facts.popup_open);
+        let _ = session.input(layer_ui::UiInput::Chrome { event: ev, facts, viewport: vp }).unwrap();
+
+        let contact = session.input(layer_ui::UiInput::Chrome {
+            event: layer_ui::ChromeEvent::Contact { position: [720.0, 450.0], canvas: true },
+            facts,
+            viewport: vp,
+        }).unwrap();
+        assert!(!contact.handled && !contact.dismiss_popups);
     }
 }
