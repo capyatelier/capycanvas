@@ -1292,7 +1292,7 @@ fn mixed_save_repairs_deleted_selection_on_window_and_recovery_while_store_enfor
     b.dispatch(UiAction::BrushLibrary {
         action: BrushLibraryAction::MoveBrushes {
             ids: [moved_p].into(),
-            destination: SetKey::Builtin(layer_ui::ToolGroup::Paint),
+            destination: SetKey::Builtin(layer_ui::ToolGroup::Blend),
             index: None,
         },
     });
