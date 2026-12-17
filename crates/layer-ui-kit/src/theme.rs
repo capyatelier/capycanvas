@@ -1436,7 +1436,6 @@ pub enum CapyDialog {
     Search,
     Sheet,
     Floating,
-    FloatingGlass,
     FloatingSheet,
     Strip,
 }
@@ -2566,13 +2565,10 @@ impl DialogCatalog for CapyTheme {
         use DefaultDialogClass::{Modal, Search};
         let dc = if class == CapyDialog::Search { Search } else { Modal };
         let mut s = self.ctk_base().dialog_style(dc, tone, state);
-        if matches!(class, CapyDialog::Search | CapyDialog::Floating | CapyDialog::FloatingGlass | CapyDialog::FloatingSheet) {
-            s.surface_fill = self.palette.popup_surface;
+        if matches!(class, CapyDialog::Search | CapyDialog::Floating | CapyDialog::FloatingSheet) {
+            (s.surface_fill, s.glass) = (self.palette.surface, Some(GlassMode::ElevatedBlur));
             s.surface_border = self.std_border(self.palette.popover_border);
-            if matches!(class, CapyDialog::FloatingGlass | CapyDialog::FloatingSheet) {
-                (s.surface_fill, s.glass) = (self.palette.surface, Some(GlassMode::ElevatedBlur));
-            }
-            if matches!(class, CapyDialog::Floating | CapyDialog::FloatingGlass) {
+            if class == CapyDialog::Floating {
                 s.radius = self.metrics.radius.surface;
             }
             if class == CapyDialog::FloatingSheet {

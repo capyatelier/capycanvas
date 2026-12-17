@@ -12617,18 +12617,55 @@ fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_fr
     }
 }
 
+fn assert_glass_window(scene: &ctk_scene::SceneTransaction, surface: ctk_scene::Rect, dark: bool, label: &str) {
+    use ctk_scene::DrawCmd;
+    let palette = if dark { layer_ui_kit::CapyTheme::dark_default() } else { layer_ui_kit::CapyTheme::light_default() }.palette;
+    let covered = |cmd: &DrawCmd| {
+        let shared = cmd.world_bounds(&scene.transforms).intersect(surface);
+        shared.width * shared.height / (surface.width * surface.height)
+    };
+    assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, tint, .. }
+        if *tint == palette.surface.0) && covered(cmd) > 0.9), "{label}: the body is elevated panel glass");
+    let covers: Vec<_> = scene.display_list.commands.iter()
+        .filter(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if fill[3] >= 0.99) && covered(cmd) > 0.5).collect();
+    assert!(covers.is_empty(), "{label}: an opaque card hides the glass: {covers:?}");
+}
+
+#[test]
+fn pen_response_windows_and_the_command_bar_are_glass_in_both_themes() {
+    use layer_ui_kit::components::header::ids::{COMMAND_BAR_NODE_ID, FloatingPanelId};
+    const MS: u64 = 1_000_000;
+    for theme in [layer_ui::Theme::Light, layer_ui::Theme::Dark] {
+        let dark = theme == layer_ui::Theme::Dark;
+        for (command, node) in [(CommandId::PenPressure, FloatingPanelId::Calibration.node()), (CommandId::PenTilt, FloatingPanelId::Calibration.node()),
+            (CommandId::SearchCommands, COMMAND_BAR_NODE_ID)] {
+            let mut session = test_session();
+            session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+            session.dispatch(UiAction::Invoke { command }).unwrap();
+            let mut host = WorkspaceHost::new();
+            host.set_accessibility_active(true);
+            let mut snap = snap_from(&mut session, None, 1);
+            for now in [MS, 600 * MS, 1200 * MS] {
+                host.update_snapshot(snap.clone(), now);
+                for action in host.build_scene([1200.0, 900.0], 1.0, Some(dark), now).actions { session.dispatch(action).unwrap(); }
+                snap = snap_from(&mut session, Some(&snap), now + 1);
+            }
+            let scene = host.build_scene([1200.0, 900.0], 1.0, Some(dark), 1800 * MS).scene;
+            assert_glass_window(&scene, node_bounds(&host, node), dark, &format!("{theme:?} {command:?}"));
+        }
+    }
+}
+
 #[test]
 fn brush_pages_slide_side_by_side_on_glass_in_the_floating_window_and_the_drawer() {
     use crate::property_nodes::PropertyTarget;
     use layer_ui::{BrushLibraryAction, LibraryPage};
     use layer_ui_kit::components::header::ids::FloatingPanelId;
     const MS: u64 = 1_000_000;
-    let area = |rect: ctk_scene::Rect| rect.width * rect.height;
     let viewport = [1400.0, 900.0];
     let stack = ctk::hash_key(("floating-panel", FloatingPanelId::BrushSettings.node().0));
     for (theme, anchored) in [(layer_ui::Theme::Dark, true), (layer_ui::Theme::Dark, false), (layer_ui::Theme::Light, false)] {
         let dark = theme == layer_ui::Theme::Dark;
-        let palette = if dark { layer_ui_kit::CapyTheme::dark_default() } else { layer_ui_kit::CapyTheme::light_default() }.palette;
         let (mut session, mut host, mut snap, mut now) = open_sketch_brush_drawer(viewport);
         session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
         if !anchored { session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap(); }
@@ -12642,12 +12679,7 @@ fn brush_pages_slide_side_by_side_on_glass_in_the_floating_window_and_the_drawer
         let surface = if anchored { host.target_rect(TargetQuery::Drawer).unwrap() } else { node_bounds(&host, FloatingPanelId::BrushSettings.node()) };
         let check = |host: &mut WorkspaceHost, now: u64, label: &str| {
             let scene = host.build_scene(viewport, 1.0, Some(dark), now).scene;
-            let world = |cmd: &DrawCmd| cmd.world_bounds(&scene.transforms);
-            assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, tint, .. }
-                if *tint == palette.surface.0) && area(world(cmd).intersect(surface)) > area(surface) * 0.9), "{label}: the body is elevated panel glass");
-            let covers: Vec<_> = scene.display_list.commands.iter().filter(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if fill[3] >= 0.99)
-                && area(world(cmd).intersect(surface)) > area(surface) * 0.5).collect();
-            assert!(covers.is_empty(), "{label}: an opaque card hides the glass: {covers:?}");
+            assert_glass_window(&scene, surface, dark, label);
             let page = |role: &str| {
                 let root = host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, role))));
                 scene.transforms.get(root).map(|_| scene.transforms.world_offset(root)[0])

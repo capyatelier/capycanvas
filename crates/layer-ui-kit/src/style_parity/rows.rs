@@ -307,7 +307,7 @@ fn popups() -> Vec<Row> {
         row!("dialog.alert.heading.color", "dialog.alert sheet color var(--dialog-fg-color)", |d| c(d.native_fg()), |d| c(d.theme.dialog_style(CapyDialog::Alert, SurfaceTone::Opaque, REST).heading_color)),
         row!("dialog.modal.shadow.near.alpha", "floating-sheet > sheet box-shadow 0 0 5px 2px RGB(0 0 6/10%)", |_d| n(0.10), |d| n(d.theme.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, REST).shadows[1].color.0[3])),
         row!("dialog.modal.highlight", "floating-sheet > sheet outline 1px var(--line-highlight)", |d| c(d.glass(d.pal.lines.settings.highlight)), |d| c(d.theme.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, REST).highlight)),
-        row!("dialog.search.fill", ".command-bar background-color var(--panel-bg)", |d| c(d.hex(d.pal.panel)), |d| c(d.theme.dialog_style(CapyDialog::Search, SurfaceTone::Opaque, REST).surface_fill)),
+        row!("dialog.search.fill", "window.glass .command-bar background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(d.theme.dialog_style(CapyDialog::Search, SurfaceTone::Opaque, REST).surface_fill)),
         row!("dialog.search.radius", ".command-bar border-radius var(--command-radius)", |_d| n(layer_ui::COMMAND_SEARCH_STYLE.radius as f32), |d| n(d.theme.dialog_style(CapyDialog::Search, SurfaceTone::Opaque, REST).radius)),
         row!("dialog.search.border", ".command-bar box-shadow 0 0 0 1px var(--line-popover-border)", |d| c(d.glass(d.pal.lines.popover_border)), |d| c(d.theme.dialog_style(CapyDialog::Search, SurfaceTone::Opaque, REST).surface_border.color)),
     ]

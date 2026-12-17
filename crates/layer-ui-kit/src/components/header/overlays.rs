@@ -1773,11 +1773,7 @@ where
         }
         DialogSlot::Footer => DialogFooter { responses: &footer, lead: panel.footer.lead, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
     };
-    let class = match panel.id {
-        a11y::FloatingPanelId::Calibration => CapyDialog::Floating,
-        a11y::FloatingPanelId::BrushSettings if panel.narrow => CapyDialog::FloatingSheet,
-        a11y::FloatingPanelId::BrushSettings => CapyDialog::FloatingGlass,
-    };
+    let class = if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating };
     match host {
         PanelHost::Floating { viewport } => {
             DialogSurface {

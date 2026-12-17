@@ -10,7 +10,8 @@ It has no tabs, docking targets, workspace persistence or workspace undo entry.
 Each client reuses its existing panel surfaces, theme roles and curve widget. The Close
 button uses the shared window-close glyph in a 16px icon box, with a compact
 squircle hover area and space around it in the title bar.
-Its opaque background prevents inner controls from requesting canvas backdrops.
+Its body is [panel glass](panel-transparency.md); its inner controls never request
+canvas backdrops.
 Pressure and tilt utilities stay above workspace panels, expanded columns and
 their drawer connections. Each opening starts near the upper-right corner of
 the clear canvas area with a 16-pixel inset, avoiding floating panels and open
