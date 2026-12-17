@@ -3354,28 +3354,10 @@ fn count_slices(data: &[u8]) -> u32 {
     if data.len() < 4 {
         return 0;
     }
-    let version = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
-    if version == 6 && data.len() >= 28 {
-        let mut pos = 20usize;
-        if pos + 4 <= data.len() {
-            let name_chars =
-                u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
-                    as usize;
-            pos = pos.saturating_add(4 + name_chars.saturating_mul(2));
-            if pos + 4 <= data.len() {
-                return u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
-                    .max(1);
-            }
-        }
+    match psd_format::slices::SlicesResource::from_bytes(data) {
+        Ok(resource) => resource.slices.iter().filter(|s| s.origin != 0).count() as u32,
+        Err(_) => 1,
     }
-    if version >= 7
-        && data.len() >= 8
-        && let Ok((vd, _)) = VersionedDescriptor::parse_prefix(&data[4..])
-        && let Some(DescriptorValue::List(list)) = vd.descriptor.get("slices")
-    {
-        return list.len() as u32;
-    }
-    1
 }
 
 fn count_samplers(res_id: u16, data: &[u8]) -> u32 {
