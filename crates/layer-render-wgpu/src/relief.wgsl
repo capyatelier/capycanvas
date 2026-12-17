@@ -123,8 +123,8 @@ fn relief_piece(o: vec2<f32>, v: vec2<f32>, ray: vec4<f32>, bounds: vec2<f32>, g
     return vec2<f32>(integral,inner.y-inner.x+2.0*right);
 }
 
-fn relief_slab(o:f32,v:f32,inverse:f32,extent:f32)->vec2<f32> {
-    if abs(v)<0.000001 {
+fn relief_slab(o:f32,inverse:f32,extent:f32)->vec2<f32> {
+    if inverse==0.0 {
         return select(vec2<f32>(1.0,-1.0),vec2<f32>(-1000000.0,1000000.0),abs(o)<=extent);
     }
     let a=(-extent-o)*inverse;
@@ -134,12 +134,11 @@ fn relief_slab(o:f32,v:f32,inverse:f32,extent:f32)->vec2<f32> {
 fn relief_beveled_range(o:vec2<f32>,v:vec2<f32>,rim:vec2<f32>,inverse:vec4<f32>)->vec2<f32> {
     let face=vec2<f32>(1.0)-rim;
     let oo=o/rim;
-    let vv=v/rim;
     let diagonal=1.0+face.x/rim.x+face.y/rim.y;
-    let ax=relief_slab(o.x,v.x,inverse.x,1.0);
-    let ay=relief_slab(o.y,v.y,inverse.y,1.0);
-    let plus=relief_slab(oo.x+oo.y,vv.x+vv.y,inverse.z,diagonal);
-    let minus=relief_slab(oo.x-oo.y,vv.x-vv.y,inverse.w,diagonal);
+    let ax=relief_slab(o.x,inverse.x,1.0);
+    let ay=relief_slab(o.y,inverse.y,1.0);
+    let plus=relief_slab(oo.x+oo.y,inverse.z,diagonal);
+    let minus=relief_slab(oo.x-oo.y,inverse.w,diagonal);
     let lo=max(max(ax.x,ay.x),max(plus.x,minus.x));
     let hi=min(min(ax.y,ay.y),min(plus.y,minus.y));
     let tolerance=0.0000005*max(1.0,max(abs(o.x),abs(o.y)));

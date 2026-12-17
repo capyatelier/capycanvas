@@ -1450,4 +1450,87 @@ mod tests {
                 "{name}: the loop must use the bounded sample count");
         }
     }
+
+    #[test]
+    fn tilted_beveled_dry_strokes_do_not_drop_sections_at_45_degrees() {
+        use layer_core::{color::RgbSpace, DefaultBrushPreset, Document, DocumentNames, EffectValue, PortableId, TextureSource};
+        use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenPhase, SampleFlags, ViewTransform, input_queue};
+        use crate::test_support::{pen, view, wait_until};
+
+        let extent = [1200u32, 360u32];
+        let color = [0xc9, 0x56, 0x4a].map(|c| RgbSpace::Srgb.decode(f64::from(c) / 255.) as f32);
+        let d45 = 45.0_f32.to_radians() * std::f32::consts::FRAC_1_SQRT_2;
+        let d62 = 62.0_f32.to_radians() * std::f32::consts::FRAC_1_SQRT_2;
+        let rows: [(&str, f32, [f32; 2]); 3] = [
+            ("45deg +45az", 70.0, [d45, d45]),
+            ("62deg +45az", 180.0, [d62, d62]),
+            ("62deg -45az", 290.0, [d62, -d62]),
+        ];
+        for (preset, acc) in [
+            (DefaultBrushPreset::PastelBlock, BrushAccumulation::Flow),
+            (DefaultBrushPreset::PastelBlock, BrushAccumulation::Uniform),
+            (DefaultBrushPreset::Chalk, BrushAccumulation::Flow),
+        ] {
+            let mut doc = Document::new(PortableId::random(), extent[0], extent[1],
+                DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+            let mut paper = doc.paper(None).texture;
+            if let TextureSource::Program(instance) = &mut paper {
+                let seed = instance.program.parameters.iter().position(|p| p.key.as_ref() == "seed").unwrap();
+                instance.values[seed] = EffectValue::Number(7.);
+            }
+            doc.set_paper_texture(Some(paper));
+            let renderer = crate::WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+            let (mut input, consumer) = input_queue(8192);
+            let mut engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+            let mut brush = layer_core::default_brush(preset);
+            brush.rendering.accumulation = acc;
+            brush.color_rgba_linear = [color[0], color[1], color[2], 1.];
+            engine.set_brush(brush).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            let mut clock = 1_000_000_000u64;
+            let settle = |engine: &mut CanvasEngine<crate::WgpuRasterizer>, clock: &mut u64| {
+                wait_until("dry stroke settles", || {
+                    *clock += 16_666_667;
+                    engine.render_frame_for(*clock, *clock + 16_666_667).unwrap();
+                    engine.backend_mut().wait_idle().unwrap();
+                    if engine.has_pending_input() || engine.has_pending_document_edits() { Err(()) } else { Ok(()) }
+                });
+            };
+            settle(&mut engine, &mut clock);
+            let mut seq = 0u64;
+            for &(_, y, tilt) in &rows {
+                let start = clock + 16_666_667;
+                let count = 240u64;
+                let mut frame = start;
+                for i in 0..=count {
+                    let t = i as f32 / count as f32;
+                    let x = 90.0 + 1020.0 * t;
+                    let pressure = (0.7 * (t / 0.06).min((1. - t) / 0.06).clamp(0.1, 1.)).clamp(0.01, 1.);
+                    let ts = start + i * 1_000_000_000 / 240;
+                    seq += 1;
+                    let mut ev = pen(seq, if i == 0 { PenPhase::Down } else if i == count { PenPhase::Up } else { PenPhase::Move },
+                        [x, y], SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::MEASURED_TILT.0));
+                    ev.timestamp_ns = ts;
+                    ev.pressure = pressure;
+                    ev.tilt_radians = tilt;
+                    input.push(ev).unwrap();
+                    if ts >= frame || i == count {
+                        engine.render_frame_for(ts, ts + 16_666_667).unwrap();
+                        engine.backend_mut().wait_idle().unwrap();
+                        frame = ts + 16_666_667;
+                    }
+                    clock = ts;
+                }
+                settle(&mut engine, &mut clock);
+            }
+            let rgba = engine.backend_mut().readback_srgb_rgba8().unwrap();
+            for &(label, cy, _) in &rows {
+                let cy = cy as usize;
+                let gap_cols = (150..1050usize).filter(|&x| {
+                    !(cy - 40..cy + 40).any(|y| rgba[(y * extent[0] as usize + x) * 4 + 1] < 245)
+                }).count();
+                assert_eq!(gap_cols, 0, "{preset:?} {acc:?} {label} dropped {gap_cols}/900 columns");
+            }
+        }
+    }
 }
