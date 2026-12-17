@@ -8,6 +8,7 @@ struct DabExtra {
     params: vec4<f32>,
     grain_xform: vec4<f32>,
     fade_grain_lod: vec4<f32>,
+    post: vec4<f32>,
 }
 
 struct TileJob {
@@ -27,6 +28,7 @@ struct AccumUniform {
     grain_axes: vec4<f32>,
     grain_params: vec4<f32>,
     blend_params: vec4<u32>,
+    grain_sharp: vec4<u32>,
 }
 
 @group(0) @binding(1) var<storage, read> jobs: array<TileJob>;
@@ -44,6 +46,20 @@ const FLAG_HAS_EXTRA: u32 = 4u;
 const FLAG_NO_AA: u32 = 8u;
 const FLAG_MOVING_GRAIN: u32 = 16u;
 const FLAG_TILT_FADE: u32 = 32u;
+const FLAG_ORDERED_TIP: u32 = 64u;
+const FLAG_CLASSIC_LOD: u32 = 128u;
+const FLAG_SHARP_GRAIN: u32 = 256u;
+
+fn post_ordered_mask(loc_y: f32, m_in: f32, lod: f32, grad_k: f32, post: vec4<f32>) -> f32 {
+    var m = m_in;
+    if grad_k > 0.0 {
+        let g = 1.0 - grad_k * (1.0 - clamp(loc_y * post.x + 0.5, 0.0, 1.0));
+        m *= g * g * g;
+    }
+    if post.y > 1.0 { m = clamp(post.y * m - post.z, 0.0, 1.0); }
+    if lod < 0.0 { let s = min(-2.0 * lod, 1.0); m *= s * s; }
+    return m;
+}
 
 fn tilt_fade(d: vec2<f32>, fade: vec2<f32>) -> f32 {
     return clamp(1.0 - dot(d, fade), 0.0, 1.0);

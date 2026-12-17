@@ -1,8 +1,8 @@
 use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
 use super::{
     BrushJobBudget, ReadBrushArchive, check_cancelled, finalize_pack, manifest_refusal,
-    normalize_angle_radians, paper_extent, push_note, stamp_brush_base, store_texture_asset,
-    store_tip_asset, texture_scale_factor,
+    normalize_angle_radians, paper_extent, push_note, stamp_brush_base, store_square_tip_asset,
+    store_texture_asset, texture_scale_factor,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::authored::PortableId;
@@ -14,8 +14,8 @@ use layer_core::{
     AlphaCutoffMode, AmplitudeLaw, AngleLaw, BRISTLE_LINES_TIP_ASSET, BrushAccumulation,
     BrushBlendMode, BrushOptions, BrushTaper, CountLaw, CurveEvaluator, DEFAULT_PREVIEW_SIZE,
     DEFAULT_TILT_ANGLE_FRACTION, DefaultBrushPreset, GrainBlendMode, GrainPlacement, InputFilter,
-    LEAF_TIP_ASSET, MAX_BRUSH_SCATTER_DIAMETERS, MAX_NATURAL_CURVE_KNOTS, NARROW_ELLIPSE_TIP_ASSET,
-    ROUGH_BLOB_TIP_ASSET, ResponseChannel, SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET,
+    LEAF_TIP_ASSET, MAX_BRUSH_SCATTER_DIAMETERS, MAX_NATURAL_CURVE_KNOTS, MIN_GRAIN_SCALE,
+    NARROW_ELLIPSE_TIP_ASSET, ROUGH_BLOB_TIP_ASSET, ResponseChannel, SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET,
     StrokePreviewParams, TaperMode, TiltGate, TiltGateChannel, ToolSliderPair, ToolSlot,
     WATERCOLOR_TIP_TEXTURE_ASSET, decode_scatter_diameters, decode_spacing, is_diagonal_raw,
     normalize_natural_knots, parse_curve_point, resolve_size_bounds_px, slider_diameter_px,
@@ -303,21 +303,17 @@ const PROCREATE_BRUSH_BLENDS: [(i64, BrushBlendMode); 26] = [
     (34, BrushBlendMode::Darken),
 ];
 
-const PROCREATE_GRAIN_BLENDS: [(i64, GrainBlendMode); 13] = [
-    (1, GrainBlendMode::Multiply),
-    (7, GrainBlendMode::Subtract),
-    (8, GrainBlendMode::Burn),
-    (9, GrainBlendMode::Dodge),
-    (10, GrainBlendMode::Burn),
-    (11, GrainBlendMode::Overlay),
-    (19, GrainBlendMode::Darken),
-    (20, GrainBlendMode::HardMix),
-    (27, GrainBlendMode::Height),
-    (28, GrainBlendMode::LinearHeight),
-    (30, GrainBlendMode::Height),
-    (31, GrainBlendMode::LinearHeight),
-    (34, GrainBlendMode::Darken),
-];
+const PROCREATE_GRAIN_BLENDS: [(i64, GrainBlendMode); 29] = {
+    use GrainBlendMode::*;
+    [
+        (0, Normal), (1, Multiply), (2, Screen), (3, LinearDodge), (4, Lighten), (5, Exclusion),
+        (6, Difference), (7, Subtract), (8, LinearBurn), (9, Dodge), (10, Burn), (11, Overlay),
+        (12, HardLight), (13, PassThrough), (14, PassThrough), (15, PassThrough), (16, PassThrough),
+        (17, SoftLight), (19, Darken), (20, HardMix), (21, VividLight), (22, LinearLight),
+        (23, PinLight), (24, PassThrough), (25, PassThrough), (26, Divide), (27, Height),
+        (28, LinearHeight), (34, Darken),
+    ]
+};
 
 const SHAPE_ORIENTATION_TURNS: [f32; 4] = [0.0, PI, FRAC_PI_2, -FRAC_PI_2];
 
@@ -366,12 +362,13 @@ fn procreate_blend<T: Copy>(table: &[(i64, T)], saved: f64) -> Option<T> {
 #[derive(Clone, Copy)]
 enum TipStandIn {
     Round { hardness: f32 },
+    Square,
     Image(&'static str),
 }
 
 const TIP_STAND_INS: &[(TipStandIn, &[&str])] = &[
-    (TipStandIn::Round { hardness: 1.0 }, &["blank"]),
-    (TipStandIn::Round { hardness: 0.95 }, &["hard"]),
+    (TipStandIn::Square, &["blank"]),
+    (TipStandIn::Round { hardness: 1.0 }, &["hard"]),
     (TipStandIn::Round { hardness: 0.5 }, &["medium"]),
     (TipStandIn::Round { hardness: 0.75 }, &["medium", "hard", "mediumhard"]),
     (TipStandIn::Round { hardness: 0.15 }, &["soft", "shade", "airbrush"]),
@@ -415,71 +412,102 @@ fn best_stand_in<T: Copy>(stock_path: &str, table: &[(T, &[&str])]) -> Option<T>
     best.1
 }
 
-fn decode_procreate_gray(bytes: &[u8], invert: bool, cancelled: &AtomicBool) -> Option<(u32, u32, Vec<u8>)> {
+fn blank_grain(
+    level: u8, assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>, budget: &mut BrushJobBudget,
+) -> Result<Option<SavedBrushTexture>, BrushEntryError> {
+    match store_texture_asset(256, 256, &[level; 256 * 256], assets, budget) {
+        Ok(asset) => Ok(Some(SavedBrushTexture::Image { asset })),
+        Err(BrushImportRefusal::MemoryBudget) => Err(BrushEntryError::MemoryBudget),
+        Err(BrushImportRefusal::TooManyAssets) => Err(BrushEntryError::TooManyAssets),
+        Err(_) => Ok(None),
+    }
+}
+
+fn decode_procreate_gray(bytes: &[u8], invert: bool, cancelled: &AtomicBool) -> Option<(u32, u32, u32, Vec<u8>)> {
     let limits = DecodeLimits { source_bytes: MAX_IMAGE_BYTES, codec_bytes: 64 << 20, dimension: 8192 };
     let source = read_photo_detailed_with_cancel(Cursor::new(bytes), limits, cancelled).ok()?.source;
     let [w, h] = source.extent;
     if w == 0 || h == 0 || source.interpretation.channels == SourceChannels::Cmyk {
         return None;
     }
-    let ch = source.interpretation.channels;
+    let (ch, depth) = (source.interpretation.channels, source.interpretation.depth);
     let nch = ch.count();
-    let depth = source.interpretation.depth;
     let mut rows = source.rows();
     let mut buf = vec![0u8; source.row_bytes()];
-    let mut out = Vec::with_capacity((w as usize).checked_mul(h as usize)?);
+    let mut lum = Vec::with_capacity((w as usize).checked_mul(h as usize)?);
     for y in 0..h {
         rows.read(y, &mut buf).ok()?;
         let sample = |i: usize| -> f32 {
             match depth {
-                SampleDepth::U8 => buf.get(i).copied().unwrap_or(0) as f32 / 255.0,
-                SampleDepth::U16 => buf
-                    .get(i * 2..i * 2 + 2)
+                SampleDepth::U8 => f32::from(buf.get(i).copied().unwrap_or(0)),
+                SampleDepth::U16 => buf.get(i * 2..i * 2 + 2)
                     .and_then(|s| s.try_into().ok())
-                    .map_or(0.0, |b| u16::from_le_bytes(b) as f32 / 65535.0),
-                SampleDepth::F16 => buf
-                    .get(i * 2..i * 2 + 2)
+                    .map_or(0.0, |b| f32::from(u16::from_le_bytes(b) >> 8)),
+                SampleDepth::F16 => buf.get(i * 2..i * 2 + 2)
                     .and_then(|s| s.try_into().ok())
                     .map_or(0.0, |b| {
-                        let bits = u16::from_le_bytes(b);
-                        let exp = (bits >> 10) & 0x1F;
-                        let mant = bits & 0x03FF;
-                        let sign = if (bits & 0x8000) != 0 { -1.0 } else { 1.0 };
-                        let v = if exp == 0 {
-                            sign * (f32::from(mant) / 1024.0) * 2.0f32.powi(-14)
-                        } else if exp == 31 {
-                            0.0
-                        } else {
-                            sign * (1.0 + f32::from(mant) / 1024.0) * 2.0f32.powi(i32::from(exp) - 15)
-                        };
-                        v.clamp(0.0, 1.0)
+                        let v = layer_core::color::f16::from_bits(u16::from_le_bytes(b)).to_f32();
+                        if v.is_finite() { v.clamp(0.0, 1.0) * 255.0 } else { 0.0 }
                     }),
-                SampleDepth::F32 => buf
-                    .get(i * 4..i * 4 + 4)
+                SampleDepth::F32 => buf.get(i * 4..i * 4 + 4)
                     .and_then(|s| s.try_into().ok())
-                    .map_or(0.0, f32::from_le_bytes)
-                    .clamp(0.0, 1.0),
+                    .map_or(0.0, |b| {
+                        let v = f32::from_le_bytes(b);
+                        if v.is_finite() { v.clamp(0.0, 1.0) * 255.0 } else { 0.0 }
+                    }),
             }
         };
         for x in 0..w as usize {
-            let base = x * nch;
-            let lum = match ch {
-                SourceChannels::Gray => sample(base),
-                SourceChannels::GrayAlpha => sample(base) * sample(base + 1),
-                SourceChannels::Rgb => 0.2126 * sample(base) + 0.7152 * sample(base + 1) + 0.0722 * sample(base + 2),
+            let b = x * nch;
+            let v = match ch {
+                SourceChannels::Gray => sample(b),
+                SourceChannels::GrayAlpha => sample(b) * sample(b + 1) / 255.0,
+                SourceChannels::Rgb => 0.299 * sample(b) + 0.587 * sample(b + 1) + 0.114 * sample(b + 2),
                 SourceChannels::Rgba => {
-                    (0.2126 * sample(base) + 0.7152 * sample(base + 1) + 0.0722 * sample(base + 2)) * sample(base + 3)
+                    (0.299 * sample(b) + 0.587 * sample(b + 1) + 0.114 * sample(b + 2)) * sample(b + 3) / 255.0
                 }
                 SourceChannels::Cmyk => return None,
             };
-            let mut byte = (lum.clamp(0.0, 1.0) * 255.0).round() as u8;
-            if invert {
-                byte = 255 - byte;
-            }
-            out.push(byte);
+            lum.push(v);
         }
     }
-    Some((w, h, out))
+    let side = if w.max(h) > 256 { w.max(h).next_power_of_two().min(1024) } else { 256 };
+    let (n, wu, hu) = (side as usize, w as usize, h as usize);
+    let finish = |v: f32| {
+        let v = if invert { 255.0 - v } else { v };
+        v.clamp(0.0, 255.0).round() as u8
+    };
+    let mut out = Vec::with_capacity(n * n);
+    if wu < n || hu < n {
+        let xw: Vec<_> = (0..n).map(|i| {
+            let s = ((i as f32 + 0.5) * wu as f32 / n as f32 - 0.5).clamp(0.0, (wu - 1) as f32);
+            let i0 = s.floor() as usize;
+            (i0, (i0 + 1).min(wu - 1), s - i0 as f32)
+        }).collect();
+        for y in 0..n {
+            let sy = ((y as f32 + 0.5) * hu as f32 / n as f32 - 0.5).clamp(0.0, (hu - 1) as f32);
+            let (y0, ty) = (sy.floor() as usize, sy - sy.floor());
+            let (r0, r1) = (&lum[y0 * wu..], &lum[(y0 + 1).min(hu - 1) * wu..]);
+            for &(x0, x1, tx) in &xw {
+                let a = r0[x0] + (r0[x1] - r0[x0]) * tx;
+                let b = r1[x0] + (r1[x1] - r1[x0]) * tx;
+                out.push(finish(a + (b - a) * ty));
+            }
+        }
+    } else {
+        for y in 0..n {
+            let (y0, y1) = (y * hu / n, (y + 1) * hu / n);
+            for x in 0..n {
+                let (x0, x1) = (x * wu / n, (x + 1) * wu / n);
+                let mut sum = 0.0_f32;
+                for yy in y0..y1 {
+                    for xx in x0..x1 { sum += lum[yy * wu + xx]; }
+                }
+                out.push(finish(sum / ((y1 - y0) * (x1 - x0)) as f32));
+            }
+        }
+    }
+    Some((w, h, side, out))
 }
 
 enum ZipReadError {
@@ -558,7 +586,7 @@ impl ProcreateNotes {
 #[derive(Default)]
 struct ImageCaches {
     tips: HashMap<(usize, bool), (String, bool)>,
-    textures: HashMap<usize, (String, f32)>,
+    textures: HashMap<(usize, bool), (String, f32)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -605,7 +633,7 @@ fn import_brush_in<R: Read + Seek>(
     let shape_candidates: Vec<String> = match &shape_bundled {
         Some(p) => {
             let file = p.rsplit('/').next().unwrap_or(p);
-            vec![format!("{prefix}{p}"), format!("{prefix}{file}"), format!("{prefix}Shape.png")]
+            vec![format!("{prefix}{p}"), format!("{prefix}{file}")]
         }
         None => vec![format!("{prefix}Shape.png")],
     };
@@ -617,32 +645,28 @@ fn import_brush_in<R: Read + Seek>(
             flags.downsampled |= ds;
             tip = SavedBrushTip::Image { asset };
         } else {
+            let damaged = |flags: &mut ProcreateNotes, tip: &mut SavedBrushTip| {
+                flags.damaged_image = true;
+                *tip = SavedBrushTip::Image { asset: ROUGH_BLOB_TIP_ASSET.into() };
+            };
             match read_zip_member(zip, input, &cand, MAX_IMAGE_BYTES, budget) {
                 Ok(Some((_, img_bytes))) => {
-                    if let Some((w, h, pixels)) = decode_procreate_gray(&img_bytes, shape_inverted, cancelled) {
-                        match store_tip_asset(w, h, &pixels, assets, budget) {
-                            Ok((asset, ds)) => {
+                    if let Some((w, h, side, pixels)) = decode_procreate_gray(&img_bytes, shape_inverted, cancelled) {
+                        match store_square_tip_asset(side, &pixels, assets, budget) {
+                            Ok(asset) => {
+                                let ds = w.max(h) > side;
                                 flags.downsampled |= ds;
                                 caches.tips.insert((idx, shape_inverted), (asset.clone(), ds));
                                 tip = SavedBrushTip::Image { asset };
                             }
                             Err(BrushImportRefusal::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
                             Err(BrushImportRefusal::TooManyAssets) => return Err(BrushEntryError::TooManyAssets),
-                            Err(_) => {
-                                flags.damaged_image = true;
-                                analytic_round = true;
-                            }
+                            Err(_) => damaged(flags, &mut tip),
                         }
-                    } else {
-                        flags.damaged_image = true;
-                        analytic_round = true;
-                    }
+                    } else { damaged(flags, &mut tip); }
                 }
                 Err(ZipReadError::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
-                Ok(None) | Err(ZipReadError::Damaged) => {
-                    flags.damaged_image = true;
-                    analytic_round = true;
-                }
+                Ok(None) | Err(ZipReadError::Damaged) => damaged(flags, &mut tip),
             }
         }
     } else if let Some(stock) = &shape_bundled {
@@ -652,13 +676,20 @@ fn import_brush_in<R: Read + Seek>(
                 analytic_round = true;
                 settings.insert("hardness".into(), hardness);
             }
+            TipStandIn::Square => {
+                let asset = store_square_tip_asset(256, &[255; 256 * 256], assets, budget).map_err(|refusal| match refusal {
+                    BrushImportRefusal::TooManyAssets => BrushEntryError::TooManyAssets,
+                    _ => BrushEntryError::MemoryBudget,
+                })?;
+                tip = SavedBrushTip::Image { asset };
+            }
             TipStandIn::Image(asset) => {
                 tip = SavedBrushTip::Image { asset: asset.into() };
             }
         }
     } else {
         analytic_round = true;
-        settings.insert("hardness".into(), 1.0);
+        settings.insert("hardness".into(), 0.92);
     }
 
     let spacing = decode_spacing(number("plotSpacing").unwrap_or(0.0)).clamp(0.005, 10.0);
@@ -833,105 +864,87 @@ fn import_brush_in<R: Read + Seek>(
         }
     }
 
+    let placement = if switched_on("textureApplication") {
+        GrainPlacement::PerStroke
+    } else {
+        GrainPlacement::Moving
+    };
+    let (grain_orient, saved_grain_orient) =
+        match (number("grainOrientation"), number("textureOrientation"), placement) {
+        (None, Some(texture), GrainPlacement::PerStroke) => (TEXTURIZED_BEFORE_GRAIN_ORIENTATION, Some(texture)),
+        (grain, texture, _) => (GRAIN_ORIENTATION, grain.or(texture)),
+    };
+    let grain_inverted = grain_orient.honours_inversion && switched_on("textureInverted");
     let grain_bundled = text("bundledGrainPath");
     let grain_candidates: Vec<String> = match &grain_bundled {
         Some(p) => {
             let file = p.rsplit('/').next().unwrap_or(p);
-            vec![format!("{prefix}{p}"), format!("{prefix}{file}"), format!("{prefix}Grain.png")]
+            vec![format!("{prefix}{p}"), format!("{prefix}{file}")]
         }
         None => vec![format!("{prefix}Grain.png")],
     };
     let embedded_grain = grain_candidates
         .iter()
         .find_map(|cand| zip.entry_index(cand).map(|idx| (idx, cand.clone())));
-    let (mut texture, mut reduced): (Option<SavedBrushTexture>, f32) = (None, 1.0);
+    let (mut texture, mut reduced, mut grain_baked_invert): (Option<SavedBrushTexture>, f32, bool) = (None, 1.0, false);
     if let Some((idx, cand)) = embedded_grain {
-        if let Some((asset, ratio)) = caches.textures.get(&idx).cloned() {
+        grain_baked_invert = true;
+        if let Some((asset, ratio)) = caches.textures.get(&(idx, grain_inverted)).cloned() {
             (texture, reduced) = (Some(SavedBrushTexture::Image { asset }), ratio);
         } else {
+            let mut damaged_blank = false;
             match read_zip_member(zip, input, &cand, MAX_IMAGE_BYTES, budget) {
                 Ok(Some((_, img_bytes))) => {
-                    if let Some((w, h, pixels)) = decode_procreate_gray(&img_bytes, false, cancelled) {
-                        match store_texture_asset(w, h, &pixels, assets, budget) {
+                    if let Some((w, h, side, pixels)) = decode_procreate_gray(&img_bytes, grain_inverted, cancelled) {
+                        match store_texture_asset(side, side, &pixels, assets, budget) {
                             Ok(asset) => {
                                 reduced = texture_scale_factor((w, h), paper_extent(w, h));
-                                caches.textures.insert(idx, (asset.clone(), reduced));
+                                caches.textures.insert((idx, grain_inverted), (asset.clone(), reduced));
                                 texture = Some(SavedBrushTexture::Image { asset });
                             }
                             Err(BrushImportRefusal::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
                             Err(BrushImportRefusal::TooManyAssets) => return Err(BrushEntryError::TooManyAssets),
-                            Err(_) => flags.damaged_image = true,
+                            Err(_) => damaged_blank = true,
                         }
-                    } else {
-                        flags.damaged_image = true;
-                    }
+                    } else { damaged_blank = true; }
                 }
                 Err(ZipReadError::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
-                Ok(None) | Err(ZipReadError::Damaged) => flags.damaged_image = true,
+                Ok(None) | Err(ZipReadError::Damaged) => damaged_blank = true,
+            }
+            if damaged_blank {
+                flags.damaged_image = true;
+                texture = blank_grain(if grain_inverted { 0 } else { 255 }, assets, budget)?;
             }
         }
-    } else if let Some(stock) = &grain_bundled
-        && let Some(paper_id) = best_stand_in(stock, GRAIN_STAND_INS).unwrap_or(Some(DEFAULT_PAPER))
-    {
-        flags.stand_in_grain = true;
-        texture = Some(SavedBrushTexture::Image { asset: paper_asset_id(paper_id) });
+    } else if let Some(stock) = &grain_bundled {
+        let tone_of_white = number("textureBrightness").unwrap_or(0.0) + 0.5 * number("textureContrast").unwrap_or(0.0);
+        if let Some(paper_id) = best_stand_in(stock, GRAIN_STAND_INS).unwrap_or(Some(DEFAULT_PAPER)) {
+            flags.stand_in_grain = true;
+            texture = Some(SavedBrushTexture::Image { asset: paper_asset_id(paper_id) });
+        } else if tone_of_white < 0.0 && !grain_inverted {
+            texture = blank_grain(255, assets, budget)?;
+        }
     }
 
-    let has_curve = |ch| curves.contains_key(&BrushCurveKey::from_response_channel(ch));
     if texture.is_some() {
         let depth = number("grainDepth").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
         settings.insert("grain_depth".into(), depth);
-        let scale = number("textureScale").filter(|&v| v > 0.0).map(|v| v as f32);
+        let scale = number("textureScale").map(|v| (v as f32).max(0.0));
         if scale.is_some() || reduced != 1.0 {
-            settings.insert("grain_scale".into(), (scale.unwrap_or(1.0) * reduced).clamp(0.05, 16.0));
+            settings.insert("grain_scale".into(), (scale.unwrap_or(1.0) * reduced).clamp(MIN_GRAIN_SCALE, 16.0));
         }
-        let placement = match number("textureApplication").map(|v| v.round() as i64) {
-            Some(1) => GrainPlacement::PerStroke,
-            _ => GrainPlacement::Moving,
-        };
         settings.insert("grain_placement".into(), placement as u8 as f32);
-        let moving = placement == GrainPlacement::Moving;
-        if number("textureApplication") == Some(0.0)
-            && number("grainDepth") == Some(1.0)
-            && number("grainDepthMinimum") == Some(0.0)
-            && number("textureDepthTilt") == Some(0.0)
-            && !has_curve(ResponseChannel::GrainDepth)
-            && let Some(jitter) = number("grainDepthJitter").filter(|v| *v > 0.0 && *v <= 1.0)
-        {
-            settings.insert("grain_depth@random".into(), jitter as f32);
+        let orientation_angle = orientation_turn(grain_orient.turns, saved_grain_orient);
+        if let Some(turns) = number("textureRotation").map(signed_f32).filter(|&v| v != 0.0) {
+            settings.insert("grain_turns".into(), turns);
         }
-        let follows_size = (number("textureApplication") == Some(0.0)
-            && depth > 0.0 && !has_curve(ResponseChannel::GrainZoom))
-            .then(|| number("textureZoom"))
-            .flatten()
-            .filter(|z| (0.0..=1.0).contains(z));
-        if let Some(zoom) = follows_size {
-            if zoom < 1.0 {
-                settings.insert("grain_grows".into(), (1.0 - zoom) as f32);
-            }
-        } else if moving && let Some(zoom) = number("textureZoom").filter(|&v| v > 0.0) {
-            settings.insert("grain_grows".into(), (zoom as f32).clamp(0.0, 1.0));
+        if orientation_angle.abs() > 1e-4 {
+            settings.insert("grain_rotation".into(), normalize_angle_radians(orientation_angle));
         }
-        let (orientation, saved_orientation) = match (number("grainOrientation"), number("textureOrientation"), placement) {
-            (None, Some(texture), GrainPlacement::PerStroke) => (TEXTURIZED_BEFORE_GRAIN_ORIENTATION, Some(texture)),
-            (grain, texture, _) => (GRAIN_ORIENTATION, grain.or(texture)),
-        };
-        let orientation_angle = orientation_turn(orientation.turns, saved_orientation);
-        let turns_with_stroke = (number("textureApplication") == Some(0.0) && depth > 0.0)
-            .then(|| number("textureRotation"))
-            .flatten()
-            .filter(|v| *v != 0.0 && (-1.0..=1.0).contains(v));
-        if let Some(turns) = turns_with_stroke {
-            settings.insert("grain_turns".into(), turns as f32);
-        }
-        let grain_rot = if turns_with_stroke.is_some() { 0.0 } else { number("textureRotation").unwrap_or(0.0) as f32 } + orientation_angle;
-        if grain_rot.abs() > 1e-4 {
-            settings.insert("grain_rotation".into(), normalize_angle_radians(grain_rot));
-        }
-        if orientation.honours_inversion && switched_on("textureInverted") {
+        if grain_inverted && !grain_baked_invert {
             settings.insert("grain_invert".into(), 1.0);
         }
-        if moving && number("textureOffsetJitter").is_none_or(|v| v >= 0.5) {
+        if placement == GrainPlacement::Moving && number("textureOffsetJitter").is_none_or(|v| v >= 0.5) {
             settings.insert("grain_new_position".into(), 1.0);
         }
         if let Some(br) = number("textureBrightness") {
@@ -940,10 +953,10 @@ fn import_brush_in<R: Read + Seek>(
         if let Some(ct) = number("textureContrast") {
             settings.insert("grain_contrast".into(), (ct as f32).clamp(-1.0, 1.0));
         }
-        let grain_mode = number("grainBlendModeExtended")
-            .or_else(|| number("grainBlendMode"))
-            .and_then(|saved| procreate_blend(&PROCREATE_GRAIN_BLENDS, saved))
-            .unwrap_or(GrainBlendMode::Multiply);
+        let grain_mode = match number("grainBlendModeExtended").or_else(|| number("grainBlendMode")) {
+            Some(saved) => procreate_blend(&PROCREATE_GRAIN_BLENDS, saved).unwrap_or(GrainBlendMode::Normal),
+            None => GrainBlendMode::Multiply,
+        };
         settings.insert("grain_mode".into(), grain_mode as u8 as f32);
     }
 
@@ -1057,6 +1070,7 @@ fn import_brush_in<R: Read + Seek>(
         (TiltGateChannel::Size, "sizeTiltAngle"),
         (TiltGateChannel::Opacity, "opacityTiltAngle"),
         (TiltGateChannel::Gradation, "gradationTiltAngle"),
+        (TiltGateChannel::Bleed, "bleedTiltAngle"),
         (TiltGateChannel::Roundness, "shapeRoundnessTiltAngle"),
         (TiltGateChannel::Hue, "hueTiltAngle"),
         (TiltGateChannel::Saturation, "saturationTiltAngle"),
@@ -1065,6 +1079,7 @@ fn import_brush_in<R: Read + Seek>(
     ] { add_gate(ch, false, number(key).map(sat_f32)); }
     for (ch, sw, key) in [
         (TiltGateChannel::StampCount, "shapeCountTilt", "shapeCountTiltAngle"),
+        (TiltGateChannel::GrainDepth, "textureDepthTilt", "textureDepthTiltAngle"),
         (TiltGateChannel::HueJitter, "hueJitterTilt", "hueJitterTiltAngle"),
         (TiltGateChannel::SaturationJitter, "saturationJitterTilt", "saturationJitterTiltAngle"),
         (TiltGateChannel::LightnessJitter, "lightnessJitterTilt", "lightnessJitterTiltAngle"),
@@ -1099,6 +1114,13 @@ fn import_brush_in<R: Read + Seek>(
             number("dynamicsJitterDarkness").map_or(0.0, sat_f32),
             number("dynamicsJitterStrokeDarkness").map_or(0.0, sat_f32),
         ],
+        grain_depth_min: number("grainDepthMinimum").map_or(0.0, sat_f32),
+        grain_depth_jitter: number("grainDepthJitter").map_or(0.0, sat_f32),
+        grain_movement: number("textureMovement").map_or(0.0, sat_f32),
+        grain_zoom: number("textureZoom").map_or(0.0, sat_f32),
+        bleed: ["dynamicsPressureBleed", "dynamicsTiltBleed"].map(|k| {
+            number(k).map_or(0.0, |v| (v.max(0.0).powf(1.0 / 2.2) as f32).clamp(0.0, 1.0).powf(2.2))
+        }),
     };
 
     let brush = PackBrush {

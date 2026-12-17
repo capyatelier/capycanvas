@@ -1,3 +1,48 @@
+fn ordered_j(x_in: f32) -> f32 {
+    let x = clamp(x_in, -1.5, 1.5);
+    if x < -0.5 { let u = x + 1.5; return u * u * u / 6.0; }
+    if x > 0.5 { let u = 1.5 - x; return 1.0 - u * u * u / 6.0; }
+    return 0.5 + 0.75 * x - x * x * x / 3.0;
+}
+
+fn eval_tip_flags(local: vec2<f32>, lod: f32, edge: f32, flags: u32) -> f32 {
+    let no_aa = (flags & 8u) != 0u;
+    if (flags & 64u) == 0u {
+        return eval_tip(local, lod, edge, no_aa);
+    }
+    if lod < 0.0 {
+        let r = -lod;
+        let d = length(local) * r;
+        let inner = min(edge, 0.999) * r;
+        let outer = r + 0.5;
+        if no_aa {
+            let rim = clamp(r - d + 0.5, 0.0, 1.0);
+            return select(min(rim, 1.0 - smoothstep(inner, outer, d)), 0.0, rim <= 0.0);
+        }
+        let lod_cap = select(5.0, 4.0, (flags & 128u) != 0u);
+        let q = 2.0 * (r / 0.797 + 0.70710678);
+        let l = clamp(log2(1024.0 / q), 0.0, 2.0 + lod_cap);
+        let b = fract(l);
+        let t = q * exp2(floor(l)) / 1024.0;
+        let e = mix(ordered_j((r - d) / t), ordered_j((r - d) / (2.0 * t)), b);
+        let w = sqrt((outer - inner) * (outer - inner) + 5.0 * mix(t * t, 4.0 * t * t, b));
+        let m = 0.5 * (inner + outer);
+        return min(e, 1.0 - smoothstep(max(0.0, m - 0.5 * w), m + 0.5 * w, d));
+    }
+    let uv = local * 0.5 + vec2<f32>(0.5);
+    if uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 {
+        return 0.0;
+    }
+    let layers = max(textureNumLayers(tip_tex), 1u);
+    let layer = min(u32(max(edge, 0.0) + 0.5), layers - 1u);
+    if no_aa {
+        let dims = vec2<f32>(textureDimensions(tip_tex, 0));
+        let tc = clamp(vec2<i32>(floor(uv * dims)), vec2<i32>(0), vec2<i32>(dims) - vec2<i32>(1));
+        return textureLoad(tip_tex, tc, i32(layer), 0).r;
+    }
+    return textureSampleLevel(tip_tex, tip_sampler, uv, layer, lod).r;
+}
+
 fn eval_tip(local: vec2<f32>, lod: f32, edge: f32, no_aa: bool) -> f32 {
     if lod < 0.0 {
         let r2 = dot(local, local);

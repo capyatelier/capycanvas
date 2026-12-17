@@ -106,6 +106,7 @@ struct EvaluatedDab {
     spacing: f32,
     direction_radians: f32,
     base_angle: f32,
+    grain_meta: [f32; 2],
     roundness: f32,
     tilt_fade: [f32; 2],
     values: Registers,
@@ -152,6 +153,8 @@ struct OrderedPath {
     first_group: Option<FirstGroup>,
     moved: bool,
     emitted_copies: usize,
+    grain_read: [f32; 2],
+    grain_prev: [f32; 2],
 }
 
 /// Stateful emitter for one stroke. Reset it with the committed stroke ID so
@@ -382,6 +385,10 @@ impl DabGenerator {
         self.diameter_scale = ctx.diameter_scale(brush);
         if brush.stabilization.filter == layer_core::InputFilter::Ordered {
             self.path.ctx = Some(ctx);
+            if brush.grain.as_ref().is_some_and(|g| g.offset_jitter
+                && g.placement == layer_core::GrainPlacement::Moving) {
+                self.path.grain_read = [0x2c1b_3c6d, 0x297a_2d39].map(|s| half_open_unit(hash32(self.stroke_seed ^ s)));
+            }
             self.input = InputPipeline::Ordered(Arc::new(ordered_filter::OrderedInputPipeline::from_brush(brush, ctx)));
         }
     }
@@ -560,10 +567,15 @@ impl DabGenerator {
                 if self.path.heading_rad.replace(dir).is_none() {
                     if let Some(fg) = self.path.first_group.take() {
                         let (ds, dc) = (fg.eff * (dir - fg.rest)).sin_cos();
+                        let q = std::f32::consts::FRAC_PI_4 + self.stroke_turn(brush);
+                        let dg = brush.grain.as_ref().filter(|g| g.placement == layer_core::GrainPlacement::Moving)
+                            .map_or(0.0, |g| g.rotate_with_stroke
+                                * (wrap_pi(q + fg.eff * dir) - wrap_pi(q + fg.eff * fg.rest)));
                         for mut d in fg.dabs.iter().copied() {
                             if fg.eff != 0.0 {
                                 let [c, s] = d.rotation;
                                 d.rotation = [c * dc - s * ds, s * dc + c * ds];
+                                if d.previous_contact[3] > 0.0 { d.previous_contact[2] += dg; }
                             }
                             include_dab(&mut damage, d);
                             output.push(d);
@@ -1633,6 +1645,7 @@ impl DabGenerator {
         let geom = self.tip_geometry(point, values, brush, chord);
         let (diameter, mut radii) = (geom.diameter, geom.radii);
         let center = Point { x: point.position().x + geom.offset[0], y: point.position().y + geom.offset[1] };
+        let mut grain_turn = 0.0;
         let mut rotation = if brush.shape.angle_law == layer_core::AngleLaw::Simultaneous {
             let pen_rot = brush.shape.follow_tilt > 0.5 && ctx.is_pen;
             let eff_follow = if pen_rot { 0.0 } else { brush.shape.follow_direction };
@@ -1646,7 +1659,10 @@ impl DabGenerator {
             let az = if pen_rot {
                 (if lean > 0.0 { tilt_direction } else { 0.0 }) - std::f32::consts::FRAC_PI_2
             } else { 0.0 };
-            st + eff_follow * heading + brush.angle_radians + az + roll
+            let (turned, own) = (st + eff_follow * heading, brush.angle_radians + az + roll);
+            grain_turn = wrap_pi(std::f32::consts::FRAC_PI_4 + turned) + own
+                - if pen_rot { std::f32::consts::PI } else { 0.0 };
+            turned + own
         } else {
             finite_or(values.rotation, brush.angle_radians)
                 + direction * brush.shape.follow_direction
@@ -1689,53 +1705,62 @@ impl DabGenerator {
             layer_core::OrderedStrokeContext::apply_diameter_scale(brush.resolved_diameter(), self.diameter_scale);
         let charge = brush.wet_mix.charge
             * (-brush.wet_mix.charge_depletion * point.stroke_distance / resolved_diameter).exp();
-        let (strength, grad_tilt) = if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
-            let def = layer_core::BrushOptions::default();
-            let o = brush.options.as_deref().unwrap_or(&def);
-            let reach = |ch| {
-                if ctx.has_tilt() { layer_core::tilt_reach(lean, o.effective_tilt_angle(ch)) } else { 0.0 }
-            };
-            let op_tilt = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::TiltMagnitude).max(0.0);
-            let t_op = 1.0 - reach(layer_core::TiltGateChannel::Opacity).sqrt() * op_tilt;
-            let op_sp = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Speed);
-            let b_op = signed_speed_factor(op_sp, point.speed).clamp(0.0, 1.0);
-            let f_raw = if o.recursive_mixing {
-                brush.flow * brush.opacity.clamp(0.0, 1.0).powf(2.5)
+        let one_sided = brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided;
+        let one_sided_stamp = one_sided && brush.is_stamp();
+        let (strength, grad_tilt, grain_tilt, bleed) =
+            if one_sided {
+                use layer_core::TiltGateChannel as Tc;
+                let def = layer_core::BrushOptions::default();
+                let o = brush.options.as_deref().unwrap_or(&def);
+                let reach = |ch| {
+                    if ctx.has_tilt() { layer_core::tilt_reach(lean, o.effective_tilt_angle(ch)) } else { 0.0 }
+                };
+                let op_tilt = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::TiltMagnitude).max(0.0);
+                let t_op = 1.0 - reach(Tc::Opacity).sqrt() * op_tilt;
+                let op_sp = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Speed);
+                let b_op = signed_speed_factor(op_sp, point.speed).clamp(0.0, 1.0);
+                let f_raw = if o.recursive_mixing {
+                    brush.flow * brush.opacity.clamp(0.0, 1.0).powf(2.5)
+                } else { brush.flow };
+                let rest = f_raw.clamp(0.0, 1.0).powf(0.4) * t_op * b_op;
+                let op_p = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Pressure);
+                let a_op = if ctx.pressure_enabled || ctx.finger_force.is_some() {
+                    signed_pressure_factor(op_p, point.response_lanes[1])
+                } else { 1.0 };
+                let (min_o, max_o) = (brush.bounds.minimum_opacity, brush.bounds.maximum_opacity);
+                let mut alpha = (min_o + (max_o - min_o) * rest * a_op).clamp(0.01, 1.0).powf(2.5);
+                let through = brush.natural_curve_sample(
+                    layer_core::ResponseChannel::TransferModulation, point.response_lanes[4].clamp(0.0, 1.0),
+                );
+                let flow_p = mapping_amount(brush, BrushTarget::Flow, BrushSensor::Pressure);
+                let cap = (1.0 - flow_p * (1.0 - through)).clamp(0.0, 1.0);
+                let capped = brush.rendering.accumulation == layer_core::BrushAccumulation::Capped;
+                if !capped { alpha *= cap; }
+                if o.run_out > 0.0 {
+                    alpha *= 1.0 - (o.run_out * (point.stroke_distance.max(0.0) / 33.0).cbrt()).clamp(0.0, 1.0);
+                }
+                values.opacity = if capped { cap } else { 1.0 };
+                let (b0, b1) = (o.bleed[0], (o.bleed[1] * reach(Tc::Bleed)).clamp(0.0, 1.0));
+                let bleed = (brush.is_stamp() && b0 + b1 > 0.0).then(|| {
+                    (b0 + b1, (b0 * point.response_lanes[2].clamp(0.0, 1.0) + b1) / (b0 + b1))
+                });
+                let gt = if o.tilt_enabled(Tc::GrainDepth) { reach(Tc::GrainDepth) } else { 0.0 };
+                (alpha.clamp(0.0, 1.0), reach(Tc::Gradation), gt, bleed)
             } else {
-                brush.flow
+                let falloff = if brush.path.falloff_distance > 0.0 {
+                    (1.0 - point.stroke_distance / (brush.path.falloff_distance * diameter).max(0.01)).clamp(0.0, 1.0)
+                } else { 1.0 };
+                values.opacity = (values.opacity * falloff).clamp(0.0, 1.0);
+                (brush.flow * finite_or(values.flow, 1.).clamp(0.0, 1.0), tilt, 0.0, None)
             };
-            let rest = f_raw.clamp(0.0, 1.0).powf(0.4) * t_op * b_op;
-            let op_p = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Pressure);
-            let a_op = if ctx.pressure_enabled || ctx.finger_force.is_some() {
-                signed_pressure_factor(op_p, point.response_lanes[1])
-            } else { 1.0 };
-            let (min_o, max_o) = (brush.bounds.minimum_opacity, brush.bounds.maximum_opacity);
-            let mut alpha = (min_o + (max_o - min_o) * rest * a_op).clamp(0.01, 1.0).powf(2.5);
-            let through = brush.natural_curve_sample(
-                layer_core::ResponseChannel::TransferModulation, point.response_lanes[4].clamp(0.0, 1.0),
-            );
-            let flow_p = mapping_amount(brush, BrushTarget::Flow, BrushSensor::Pressure);
-            let cap = (1.0 - flow_p * (1.0 - through)).clamp(0.0, 1.0);
-            let capped = brush.rendering.accumulation == layer_core::BrushAccumulation::Capped;
-            if !capped { alpha *= cap; }
-            if o.run_out > 0.0 {
-                alpha *= 1.0 - (o.run_out * (point.stroke_distance.max(0.0) / 33.0).cbrt()).clamp(0.0, 1.0);
-            }
-            values.opacity = if capped { cap } else { 1.0 };
-            (alpha.clamp(0.0, 1.0), reach(layer_core::TiltGateChannel::Gradation))
-        } else {
-            let falloff = if brush.path.falloff_distance > 0.0 {
-                (1.0 - point.stroke_distance / (brush.path.falloff_distance * diameter).max(0.01)).clamp(0.0, 1.0)
-            } else { 1.0 };
-            values.opacity = (values.opacity * falloff).clamp(0.0, 1.0);
-            (brush.flow * finite_or(values.flow, 1.).clamp(0.0, 1.0), tilt)
-        };
         let shaped_pressure = transfer
             .map_or(point.point.pressure, |transfer| transfer.apply(point.point.pressure, |p| p));
-        let fade = if brush.is_stamp() && lean > 0.0 {
-            (brush.shape.tilt_gradation * grad_tilt).clamp(0.0, 1.0) / lean
-        } else { 0.0 };
-        let tilt_fade = if fade > 0.0 { [-point.point.tilt[0] * fade, -point.point.tilt[1] * fade] } else { [0.0; 2] };
+        let tilt_fade = if brush.is_stamp() && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+            [(brush.shape.tilt_gradation * grad_tilt).max(0.0), 0.0]
+        } else if brush.is_stamp() && lean > 0.0 && brush.shape.tilt_gradation * grad_tilt > 0.0 {
+            let fade = (brush.shape.tilt_gradation * grad_tilt).clamp(0.0, 1.0) / lean;
+            [-point.point.tilt[0] * fade, -point.point.tilt[1] * fade]
+        } else { [0.0; 2] };
         let (flow, pressure) = if let Some(contact) = brush.contact.filter(|c| c.dry.is_some()) {
             (1., (shaped_pressure * contact.pressure_gain).clamp(0., 1.) * strength)
         } else {
@@ -1765,10 +1790,10 @@ impl DabGenerator {
                     values.grain_depth.clamp(0.0, if brush.contact.is_some_and(|c| c.dry.is_some()) { 2. } else { 1. }),
                     values.pull.clamp(0.0, 1.0),
                     (values.deposit * charge).clamp(0.0, 1.0),
-                    dry_relief.map_or(values.deform_strength.clamp(0., 1.), |_| {
+                    dry_relief.map_or(bleed.map_or(if one_sided_stamp { 0.0 } else { values.deform_strength.clamp(0., 1.) }, |b| b.0), |_| {
                         let t = (contact_tilt * std::f32::consts::FRAC_PI_2
                             / layer_core::BrushDryMedia::WRITING_TILT_RADIANS).clamp(0., 1.);
-                        t*t*(3.-2.*t)
+                        t * t * (3. - 2. * t)
                     }),
                 ],
                 previous: [0.0; 4],
@@ -1776,7 +1801,7 @@ impl DabGenerator {
                     shaped_pressure,
                     contact_tilt,
                     point.stroke_distance / resolved_diameter,
-                    (self.stroke_seed & 65535) as f32,
+                    bleed.map_or((self.stroke_seed & 65535) as f32, |b| b.1),
                 ], |r| [pressure, r[0], r[1], r[2]]),
                 previous_contact: if liquify {
                     [layer_core::liquify::substeps(brush.deform.mode, radii, hardness, deformation, motion) as f32,
@@ -1796,6 +1821,7 @@ impl DabGenerator {
             },
             direction_radians: direction,
             base_angle: rotation,
+            grain_meta: [grain_turn, grain_tilt],
             roundness: geom.roundness,
             tilt_fade,
             values,
@@ -1909,10 +1935,13 @@ impl DabGenerator {
             } else {
                 self.next_random()
             };
-            let mut dab = self.copy_contact(evaluated, brush, variant);
+            let (mut dab, size_s, spread) = self.copy_contact(evaluated, brush, variant);
             if stamp {
                 dab.previous_contact = pack_stamp_dab_metadata(evaluated.tilt_fade, evaluated.direction_radians, brush.diameter);
                 dab.previous[3] = stamp_tip_index(&brush.tip, evaluated.index, u32::from(particle), variant) as f32;
+                if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+                    self.apply_ordered_grain(evaluated, brush, variant, size_s, spread, &mut dab);
+                }
             } else if is_swept_contact(brush) {
                 connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab, strand_diameter(brush).is_some());
             }
@@ -1922,6 +1951,39 @@ impl DabGenerator {
             output.push(dab);
         }
         (copy_seed, count)
+    }
+
+    fn apply_ordered_grain(
+        &mut self, eval: &EvaluatedDab, brush: &BrushSnapshot, variant: u32, size_s: f32, spread: f32, dab: &mut Dab,
+    ) {
+        let Some(grain) = &brush.grain else { return; };
+        use layer_core::ResponseChannel as Rc;
+        let def = layer_core::BrushOptions::default();
+        let (o, p) = (brush.options.as_deref().unwrap_or(&def), eval.pose.response_lanes[4].clamp(0.0, 1.0));
+        let curve = |ch| brush.natural_curve_sample(ch, p);
+        let (b, m) = (grain.depth.max(0.001), o.grain_depth_min.clamp(0.0, 1.0));
+        let dj = if o.grain_depth_jitter > 0.0 {
+            o.grain_depth_jitter * curve(Rc::GrainDepthJitter) * half_open_unit(hash32(variant ^ 0x45d9_f3b1))
+        } else { 0.0 };
+        let r = (m + (b - m) * (1.0 - dj) * curve(Rc::GrainDepth) * (1.0 - eval.grain_meta[1])).clamp(0.0, 1.0) / b;
+        dab.material[0] = (grain.depth * r).clamp(0.0, 1.0);
+        if grain.placement != layer_core::GrainPlacement::Moving { return; }
+        let (a_px, f) = layer_core::ordered_grain_base(grain.scale);
+        let sq = eval.dab.radii[0] * 2.0
+            / if brush.tip == layer_core::BrushTip::AnalyticEllipse { layer_core::ANALYTIC_UNIT_SCALE } else { 1.0 };
+        let (q, z, fc) = ((sq * size_s).max(0.001), (o.grain_zoom * curve(Rc::GrainZoom)).clamp(0.0, 1.0),
+            f * curve(Rc::GrainScale));
+        let ck = 256.0 * std::f32::consts::SQRT_2;
+        let t = (q / ((std::f32::consts::FRAC_1_SQRT_2 / fc.max(1.0 / 32.0)) * (1.0 - z)
+            + (q / (ck * fc).max(ck / 4096.0)) * z)).max(1.0);
+        let step = (o.grain_movement * curve(Rc::GrainMovement)) / t;
+        for (i, c) in [dab.center.x, dab.center.y].into_iter().enumerate() {
+            self.path.grain_read[i] += (c - self.path.grain_prev[i]) * step;
+            self.path.grain_prev[i] = c;
+            dab.previous[i + 1] = self.path.grain_read[i] * t;
+        }
+        dab.previous_contact[2] = grain.rotate_with_stroke * (eval.grain_meta[0] + spread);
+        dab.previous_contact[3] = (t / a_px.max(1.0)).max(0.001);
     }
 
     fn record_contact(&mut self, pose: DynamicPoint, variant: u32, index: u32, copy_seed: u32, copies: u8) {
@@ -1943,8 +2005,9 @@ impl DabGenerator {
         self.interval_peak = 0.;
     }
 
-    fn copy_contact(&self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, variant: u32) -> Dab {
+    fn copy_contact(&self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, variant: u32) -> (Dab, f32, f32) {
         let mut dab = evaluated.dab;
+        let (mut size_s, mut spread) = (1.0_f32, 0.0_f32);
         let stamp = brush.is_stamp();
         let diameter = dab.radii[0] * 2.0;
         let distortion = if brush.execution == layer_core::BrushExecution::Liquify
@@ -2002,14 +2065,14 @@ impl DabGenerator {
                     let e = amt.clamp(0.0, 1.0) * brush.natural_curve_sample(ch, p);
                     if e > 0.0 { 1.0 - e * half_open_unit(hash32(variant ^ salt)) } else { 1.0 }
                 };
-                let s = draw(brush.shape.size_jitter, layer_core::ResponseChannel::SizeJitter, 0x31e7_9db5);
+                size_s = draw(brush.shape.size_jitter, layer_core::ResponseChannel::SizeJitter, 0x31e7_9db5);
                 let [jv, jh] = brush.options.as_deref().map_or([0.0; 2], |o| o.axis_jitter);
                 let yr = draw(jv, layer_core::ResponseChannel::ShapeRoundnessVerticalJitter, 0x4c95_7f2d);
                 let xr = draw(jh, layer_core::ResponseChannel::ShapeRoundnessHorizontalJitter, 0x1b87_3593);
                 let m = xr.max(yr).max(0.001);
                 let (xs, ys) = ((xr / m).max(0.05), yr / m);
                 let floor = if brush.tip == layer_core::BrushTip::AnalyticEllipse { 0.25 } else { 0.01 };
-                let rx = (dab.radii[0] * s * xs).max(floor);
+                let rx = (dab.radii[0] * size_s * xs).max(floor);
                 dab.radii = [rx, rx * (evaluated.roundness * ys / xs).clamp(0.05, 20.0)];
                 let op_j = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Random).max(0.0);
                 let j_op = draw(op_j, layer_core::ResponseChannel::OpacityJitter, 0x5c3a_19e7);
@@ -2021,7 +2084,7 @@ impl DabGenerator {
             let angle = if brush.shape.angle_law == layer_core::AngleLaw::Simultaneous {
                 let sc = brush.shape.rotation_jitter.clamp(0.0, 1.0)
                     * brush.natural_curve_sample(layer_core::ResponseChannel::ShapeScatter, p);
-                let spread = if sc > 0.0 {
+                spread = if sc > 0.0 {
                     (2.0 * half_open_unit(hash32(variant ^ 0x967a_889b)) - 1.0) * sc * std::f32::consts::TAU
                 } else { 0.0 };
                 evaluated.base_angle + spread
@@ -2057,7 +2120,7 @@ impl DabGenerator {
         } else {
             resolve_color(self.space, brush.color_rgba_linear, evaluated.values, brush, variant, self.stroke_seed)
         };
-        dab
+        (dab, size_s, spread)
     }
 
     fn emit_dry(

@@ -715,6 +715,19 @@ pub enum GrainBlendMode {
     Darken = 8,
     HardMix = 9,
     Compare = 10,
+    Normal = 11, LinearBurn = 12, Lighten = 13, Difference = 14, Divide = 15,
+    Screen = 16, LinearDodge = 17, Exclusion = 18, HardLight = 19, SoftLight = 20,
+    VividLight = 21, LinearLight = 22, PinLight = 23, PassThrough = 24,
+}
+impl GrainBlendMode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        [
+            Self::Multiply, Self::Subtract, Self::Height, Self::LinearHeight, Self::Outline, Self::Burn, Self::Dodge,
+            Self::Overlay, Self::Darken, Self::HardMix, Self::Compare, Self::Normal, Self::LinearBurn, Self::Lighten,
+            Self::Difference, Self::Divide, Self::Screen, Self::LinearDodge, Self::Exclusion, Self::HardLight,
+            Self::SoftLight, Self::VividLight, Self::LinearLight, Self::PinLight, Self::PassThrough,
+        ].get(usize::from(v)).copied()
+    }
 }
 
 pub(crate) fn default_one() -> f32 {
@@ -1907,7 +1920,7 @@ impl BrushSnapshot {
 
 fn validate_grain(grain: &BrushGrain, maximum_depth: f32) -> Result<(), BrushError> {
     if !(0.0..=maximum_depth).contains(&grain.depth)
-        || !(0.05..=16.0).contains(&grain.scale)
+        || !(MIN_GRAIN_SCALE..=16.0).contains(&grain.scale)
         || !grain.rotation_radians.is_finite()
         || !(-1.0..=1.0).contains(&grain.brightness)
         || !(-1.0..=1.0).contains(&grain.contrast)
@@ -4261,6 +4274,8 @@ mod tests {
 
         let mut bad_grain = stamp.clone();
         bad_grain.grain.as_mut().unwrap().scale = 0.01;
+        bad_grain.validate().unwrap();
+        bad_grain.grain.as_mut().unwrap().scale = MIN_GRAIN_SCALE * 0.5;
         assert!(bad_grain.validate().is_err());
         let mut bad_bias = stamp.clone();
         bad_bias.path.particle_bias = 1.5;

@@ -1005,7 +1005,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         applicable: textured,
         options: || GRAIN_MODES.iter().map(|(mode, label)| (*mode as u8, *label)).collect(),
         get: |b| b.grain.as_ref().map_or(0, |g| g.mode as u8),
-        set: |b, v| GRAIN_MODES.iter().find(|(m, _)| *m as u8 == v).zip(b.grain.as_mut()).map(|((m, _), g)| g.mode = *m).is_some(),
+        set: |b, v| GrainBlendMode::from_u8(v).zip(b.grain.as_mut()).map(|(m, g)| g.mode = m).is_some(),
     },
     ChoiceSetting {
         id: "grain_invert",
@@ -1289,6 +1289,7 @@ pub(crate) fn is_stored_setting(id: &str) -> bool {
 pub(crate) fn is_v4_setting(id: &str, value: f32) -> bool {
     V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
         || (id == "overlap" && value == f32::from(BrushAccumulation::Capped as u8))
+        || (id == "grain_mode" && value >= 11.0) || (id == "grain_scale" && value < 0.05)
         || (dynamic(id).is_some() && value < 0.0)
 }
 pub(crate) fn supports_stored(brush: &BrushSnapshot, id: &str) -> bool {
@@ -1712,7 +1713,14 @@ const DEFINITIONS: &[Definition] = &[
     Definition::field("flip_y", MessageId::BRUSH_SETTINGS_FLIP_VERTICAL, Some(MessageId::TOOL_SETTING_GROUP_TIP), NumericControl::percent, |b| b.is_stamp().then_some(&mut b.shape.flip_y_probability)).editor().neutral(0.0),
     Definition::field("material_hardness", MessageId::TOOL_SETTING_MATERIAL_HARDNESS, Some(MessageId::TOOL_SETTING_GROUP_MATERIAL), NumericControl::percent, |b| b.contact.as_mut()?.dry.as_mut().map(|d| &mut d.loading)),
     Definition::field("grain_depth", MessageId::TOOL_SETTING_GRAIN_DEPTH, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), NumericControl::percent, |b| b.grain.as_mut().map(|g| &mut g.depth)),
-    Definition::field("grain_scale", MessageId::BRUSH_SETTINGS_TEXTURE_SCALE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE), || NumericControl { min: 0.05, soft_min: 0.05, max: 16., soft_max: 4., ..NumericControl::percent() }, |b| grain(b, |g| &mut g.scale)).neutral(1.0),
+    Definition::field(
+        "grain_scale", MessageId::BRUSH_SETTINGS_TEXTURE_SCALE, Some(MessageId::TOOL_SETTING_GROUP_TEXTURE),
+        || NumericControl {
+            min: f64::from(layer_core::MIN_GRAIN_SCALE), soft_min: 0.05, max: 16., soft_max: 4.,
+            ..NumericControl::percent()
+        },
+        |b| grain(b, |g| &mut g.scale),
+    ).neutral(1.0),
     Definition::field(
         "grain_rotation",
         MessageId::BRUSH_SETTINGS_TEXTURE_ROTATION,
@@ -2002,7 +2010,10 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
         let mut next = brush.clone();
         let option = (value.fract() == 0. && (0. ..=255.).contains(&value)).then_some(value as u8);
         let offered = |option: u8| if choice.toggle { option <= 1 } else {
-            (choice.options)().iter().any(|(v, _)| *v == option) || (choice.id == "overlap" && option == BrushAccumulation::Capped as u8)
+            (choice.options)().iter().any(|(v, _)| *v == option)
+                || (choice.id == "overlap" && option == BrushAccumulation::Capped as u8)
+                || (choice.id == "grain_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
+                    && GrainBlendMode::from_u8(option).is_some())
         };
         if !option.is_some_and(|option| offered(option) && (choice.set)(&mut next, option)) {
             return Err("Unknown choice".into());

@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 pub const TIP_MASK_SIZE: u32 = 256;
 pub const TIP_PREVIEW_SIZE: u32 = 64;
 pub const MAX_TIP_SIDE: u32 = 512;
+pub const MAX_STORED_TIP_SIDE: u32 = 1024;
 pub const TIP_ASSET_PREFIX: &str = "tip://";
 
 pub const BUILTIN_TIPS: [&str; 7] = [
@@ -259,7 +260,7 @@ pub fn tip_mask_from_source(
 }
 
 pub fn encode_tip_png(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, String> {
-    if width == 0 || height == 0 || width > MAX_TIP_SIDE || height > MAX_TIP_SIDE {
+    if width == 0 || height == 0 || width > MAX_STORED_TIP_SIDE || height > MAX_STORED_TIP_SIDE {
         return Err("Invalid tip mask dimensions".into());
     }
     if pixels.len() != (width as usize) * (height as usize) {
@@ -284,8 +285,8 @@ pub fn decode_tip_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         || info.bit_depth != png::BitDepth::Eight
         || info.width == 0
         || info.height == 0
-        || info.width > MAX_TIP_SIDE
-        || info.height > MAX_TIP_SIDE
+        || info.width > MAX_STORED_TIP_SIDE
+        || info.height > MAX_STORED_TIP_SIDE
     {
         return Err("Not a stored tip image".into());
     }

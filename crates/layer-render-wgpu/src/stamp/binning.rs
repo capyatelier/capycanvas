@@ -12,6 +12,9 @@ pub(crate) const FLAG_HAS_EXTRA: u32 = 4;
 pub(crate) const FLAG_NO_AA: u32 = 8;
 pub(crate) const FLAG_MOVING_GRAIN: u32 = 16;
 pub(crate) const FLAG_TILT_FADE: u32 = 32;
+pub(crate) const FLAG_ORDERED_TIP: u32 = 64;
+pub(crate) const FLAG_CLASSIC_LOD: u32 = 128;
+pub(crate) const FLAG_SHARP_GRAIN: u32 = 256;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -27,10 +30,14 @@ pub(crate) struct DabExtra {
     pub params: [f32; 4],
     pub grain_xform: [f32; 4],
     pub fade_grain_lod: [f32; 4],
+    pub post: [f32; 4],
 }
 
 impl DabExtra {
-    pub(crate) const EMPTY: Self = Self { color: [0.0; 4], params: [0.0; 4], grain_xform: [0.0; 4], fade_grain_lod: [0.0; 4] };
+    pub(crate) const EMPTY: Self = Self {
+        color: [0.0; 4], params: [0.0; 4], grain_xform: [0.0; 4],
+        fade_grain_lod: [0.0; 4], post: [0.0, 1.0, 0.0, 0.0],
+    };
 }
 
 pub(crate) fn dab_has_tilt_fade(dab: &Dab) -> bool {
@@ -71,6 +78,7 @@ pub(crate) struct AccumUniform {
     pub grain_axes: [f32; 4],
     pub grain_params: [f32; 4],
     pub blend_params: [u32; 4],
+    pub grain_sharp: [u32; 4],
 }
 
 pub(crate) const RESOLVE_ERASE: u32 = 1;
@@ -87,6 +95,7 @@ pub(crate) const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024;
 pub(crate) const RESOLVE_PITCH_4: u32 = 2048;
 pub(crate) const RESOLVE_WET_MIX: u32 = 4096;
 pub(crate) const RESOLVE_WET_HOLDS_ALPHA: u32 = 8192;
+pub(crate) const RESOLVE_SHARP_GRAIN: u32 = 16384;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -304,19 +313,7 @@ pub(crate) fn rule_code(acc: BrushAccumulation) -> u32 {
 }
 
 pub(crate) fn grain_mode_code(mode: GrainBlendMode) -> u32 {
-    match mode {
-        GrainBlendMode::Multiply => 0,
-        GrainBlendMode::Subtract => 1,
-        GrainBlendMode::Height => 2,
-        GrainBlendMode::LinearHeight => 3,
-        GrainBlendMode::Outline => 4,
-        GrainBlendMode::Burn => 5,
-        GrainBlendMode::Dodge => 6,
-        GrainBlendMode::Overlay => 7,
-        GrainBlendMode::Darken => 8,
-        GrainBlendMode::HardMix => 9,
-        GrainBlendMode::Compare => 10,
-    }
+    mode as u32
 }
 
 pub(crate) fn dab_flow_cap(rule: BrushAccumulation, dab: &Dab) -> (f32, f32) {
@@ -360,22 +357,41 @@ pub(crate) fn dab_is_fed(rule: BrushAccumulation, dab: &Dab) -> bool {
 pub(crate) fn encode_dab_geom(
     dab: &Dab,
     tip_side: u32,
-    analytic: bool,
-    no_aa: bool,
+    style: &DabStyle,
 ) -> ([f32; 2], [f32; 2], f32, f32) {
-    let (ax, ay, lod, edge, _) = encode_dab_geom_shifted(dab, tip_side, analytic, no_aa, 0, false);
+    let (ax, ay, lod, edge, _) = encode_dab_geom_shifted(dab, tip_side, style, 0);
     (ax, ay, lod, edge)
 }
 
 pub(crate) fn encode_dab_geom_shifted(
     dab: &Dab,
     tip_side: u32,
-    analytic: bool,
-    no_aa: bool,
+    style: &DabStyle,
     display_shift: u32,
-    disk_clip: bool,
 ) -> ([f32; 2], [f32; 2], f32, f32, [f32; 2]) {
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    let no_aa = !style.rendering.anti_aliasing;
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let [cos, sin] = if dab.rotation[0].is_finite() && dab.rotation[1].is_finite() {
+        dab.rotation
+    } else { [1.0, 0.0] };
+    let fx = if dab.texture_sign[0] < 0.0 { -1.0 } else { 1.0 };
+    let fy = if dab.texture_sign[1] < 0.0 { -1.0 } else { 1.0 };
+    if style.ordered_stamp {
+        let g = layer_render::ordered_dab_geom(dab, style, display_shift);
+        let (ax, ay) = ([g.cos * fx / g.hx, g.sin * fx / g.hx], [-g.sin * fy / g.hy, g.cos * fy / g.hy]);
+        if analytic {
+            return (ax, ay, -g.r, dab.hardness.clamp(0.0, 1.0), [g.hx * fx, g.hy * fy]);
+        }
+        let rim = std::f32::consts::FRAC_1_SQRT_2;
+        let (fill_x, fill_y) = ((g.hx - rim) / g.hx, (g.hy - rim) / g.hy);
+        let w = if fill_y < fill_x { g.hx.min(rim / (1.0 - fill_y).max(1e-6)) } else { g.hx };
+        let side = tip_side.max(1) as f32;
+        let cap = if style.classic_tip_lod { 4.0 } else { 5.0 } + (side / 256.0).log2();
+        let lod = (0.5 * side / w).log2().clamp(0.0, cap.max(0.0));
+        return (ax, ay, lod, dab.previous[3].max(0.0), [g.hx * fx, g.hy * fy]);
+    }
+    let disk_clip = !analytic && !style.is_stamp();
     let mut rx = (dab.radii[0] * inv_scale).max(0.005);
     let mut ry = (dab.radii[1] * inv_scale).max(0.005);
     let cone = analytic || (!disk_clip && rx.min(ry) <= 1.0);
@@ -384,9 +400,6 @@ pub(crate) fn encode_dab_geom_shifted(
         rx += 0.5;
         ry += 0.5;
     }
-    let [cos, sin] = dab.rotation;
-    let fx = if dab.texture_sign[0] < 0.0 { -1.0 } else { 1.0 };
-    let fy = if dab.texture_sign[1] < 0.0 { -1.0 } else { 1.0 };
     let ax = [cos * fx / rx, sin * fx / rx];
     let ay = [-sin * fy / ry, cos * fy / ry];
     let min_r = rx.min(ry);
@@ -406,35 +419,46 @@ pub(crate) fn dab_moving_grain_xform(
     dab: &Dab,
     grain_tile: [f32; 4],
     grain_axes: [f32; 4],
-) -> [f32; 4] {
+    grain_extent: [u32; 2],
+    display_shift: u32,
+) -> ([f32; 4], [f32; 2], f32) {
     let Some(grain) = style.grain.as_ref() else {
-        return [0.0; 4];
+        return ([0.0; 4], [0.0; 2], 0.0);
     };
+    let [a0, a1, a2, a3] = grain_axes;
+    if style.ordered_stamp {
+        let sz = if dab.previous_contact[3].is_finite() && dab.previous_contact[3] != 0.0 {
+            dab.previous_contact[3]
+        } else { 1.0 };
+        let period = (grain_tile[0] * sz.abs()).max(1e-4);
+        let sy = if sz < 0.0 { -period } else { period };
+        let (sj, cj) = if dab.previous_contact[2].is_finite() { dab.previous_contact[2].sin_cos() } else { (0.0, 1.0) };
+        let xf = [
+            (a0 * cj + a2 * sj) / period, (-a0 * sj + a2 * cj) / period,
+            (a1 * cj + a3 * sj) / sy, (-a1 * sj + a3 * cj) / sy,
+        ];
+        let inv = 1.0 / (1u32 << display_shift) as f32;
+        let ox = if dab.previous[1].is_finite() { dab.previous[1] * inv } else { 0.0 };
+        let oy = if dab.previous[2].is_finite() { dab.previous[2] * inv } else { 0.0 };
+        let raw_lod = (grain_extent[0].max(1) as f32 / period).log2().max(0.0);
+        let lod = if style.sharp_grain { raw_lod.round() } else { raw_lod };
+        return (xf, [(a0 * ox + a2 * oy) / period, (a1 * ox + a3 * oy) / sy], lod);
+    }
     let dab_diam = (dab.radii[0].max(dab.radii[1]) * 2.0).max(0.01);
-    let base_diam = if dab.previous_contact[3] > 0.0 {
-        dab.previous_contact[3]
-    } else {
-        dab_diam
-    };
+    let base_diam = if dab.previous_contact[3] > 0.0 { dab.previous_contact[3] } else { dab_diam };
     let size_ratio = (dab_diam / base_diam).clamp(0.05, 16.0);
     let size_scale = (1.0 + (size_ratio - 1.0) * grain.scale_with_size.clamp(0.0, 1.0)).max(0.05);
-    let tilt = dab.contact[1].clamp(0.0, 1.0);
     let tilt_compress = if grain.tilt_size_compression {
-        (1.0 - 0.65 * tilt).max(0.2)
-    } else {
-        1.0
-    };
+        (1.0 - 0.65 * dab.contact[1].clamp(0.0, 1.0)).max(0.2)
+    } else { 1.0 };
     let tile_x = (grain_tile[0] * size_scale).max(1e-4);
     let tile_y = (grain_tile[1] * size_scale * tilt_compress).max(1e-4);
-    let angle = dab.previous_contact[2] * grain.rotate_with_stroke.clamp(-1.0, 1.0);
-    let (s, c) = angle.sin_cos();
-    let [a0, a1, a2, a3] = grain_axes;
-    [
-        (a0 * c - a2 * s) / tile_x,
-        (a0 * s + a2 * c) / tile_x,
-        (a1 * c - a3 * s) / tile_y,
-        (a1 * s + a3 * c) / tile_y,
-    ]
+    let (s, c) = (dab.previous_contact[2] * grain.rotate_with_stroke.clamp(-1.0, 1.0)).sin_cos();
+    let xf = [
+        (a0 * c - a2 * s) / tile_x, (a0 * s + a2 * c) / tile_x,
+        (a1 * c - a3 * s) / tile_y, (a1 * s + a3 * c) / tile_y,
+    ];
+    (xf, [0.0; 2], moving_grain_lod(xf, grain_extent, [1.0, 1.0]))
 }
 
 pub(crate) fn grain_lod(texels_per_px: [f32; 2]) -> f32 {
@@ -491,6 +515,16 @@ pub(crate) fn stroke_grain_transform(
         .texture
         .as_ref()
         .is_some_and(|asset| !layer_core::paper::is_builtin_paper_asset(&asset.0));
+    if style.ordered_stamp {
+        let (a_px, f) = layer_core::ordered_grain_base(grain.scale);
+        let k = if uses_mask_extent && grain.placement == GrainPlacement::PerStroke {
+            (grain_extent[0].max(1) as f32 * f * std::f32::consts::FRAC_1_SQRT_2).max(1.0)
+        } else { a_px.max(1.0) };
+        let (sin, cos) = grain.rotation_radians.sin_cos();
+        let raw_lod = (grain_extent[0].max(1) as f32 / k).log2().max(0.0);
+        let lod = if style.sharp_grain { raw_lod.round() } else { raw_lod };
+        return ([k, k, 0.0, 0.0], [cos, sin, -sin, cos], lod);
+    }
     let (base_tile, base_axes) = if uses_mask_extent {
         (
             [grain_extent[0].max(1) as f32, grain_extent[1].max(1) as f32, 0.0, 0.0],
@@ -569,16 +603,8 @@ pub(crate) fn stroke_grain_transform_shifted(
     jitter_seed: Option<u64>,
     display_shift: u32,
 ) -> ([f32; 4], [f32; 4], f32) {
-    let (tile, rot_axes, _) = stroke_grain_transform(style, paper, grain_extent, jitter_seed);
+    let (tile, rot_axes, lod) = stroke_grain_transform(style, paper, grain_extent, jitter_seed);
     if display_shift == 0 || style.grain.is_none() {
-        let rate_x = (rot_axes[0].hypot(rot_axes[2]) / tile[0].max(1e-4)) * grain_extent[0].max(1) as f32;
-        let rate_y = (rot_axes[1].hypot(rot_axes[3]) / tile[1].max(1e-4)) * grain_extent[1].max(1) as f32;
-        let texels_per_px = rate_x.max(rate_y);
-        let lod = if style.grain.is_some() && texels_per_px > 1.0 {
-            texels_per_px.log2()
-        } else {
-            0.0
-        };
         return (tile, rot_axes, lod);
     }
     let inv = 1.0 / (1u32 << display_shift) as f32;
@@ -591,12 +617,12 @@ pub(crate) fn stroke_grain_transform_shifted(
 }
 
 pub(crate) fn choose_tile_size(
-    rule: BrushAccumulation,
+    style: &DabStyle,
     dabs: &[Dab],
-    analytic: bool,
     extent: [u32; 2],
     display_shift: u32,
 ) -> u32 {
+    let rule = style.rendering.accumulation;
     let mut costs = [0u64; 3];
     let sizes = [16u32, 32, 64];
     for dab in dabs {
@@ -604,7 +630,7 @@ pub(crate) fn choose_tile_size(
             continue;
         }
         let Some((min_x, min_y, max_x, max_y)) =
-            dab_pixel_bounds_shifted(dab, analytic, extent, display_shift)
+            layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift)
         else {
             continue;
         };
@@ -818,19 +844,13 @@ pub(crate) fn filter_active_dabs<'a>(
     extent: [u32; 2],
 ) -> std::borrow::Cow<'a, [Dab]> {
     let rule = style.rendering.accumulation;
-    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
-    if dabs
-        .iter()
-        .all(|d| dab_is_fed(rule, d) && dab_pixel_bounds(d, analytic, extent).is_some())
-    {
+    let ok = |d: &Dab| {
+        dab_is_fed(rule, d) && layer_render::stamp_dab_pixel_bounds_for_style(d, style, extent, 0).is_some()
+    };
+    if dabs.iter().all(ok) {
         std::borrow::Cow::Borrowed(dabs)
     } else {
-        std::borrow::Cow::Owned(
-            dabs.iter()
-                .filter(|d| dab_is_fed(rule, d) && dab_pixel_bounds(d, analytic, extent).is_some())
-                .cloned()
-                .collect(),
-        )
+        std::borrow::Cow::Owned(dabs.iter().filter(|d| ok(d)).cloned().collect())
     }
 }
 
@@ -906,69 +926,42 @@ pub(crate) fn classify_packing_for(
             matches!(g.mode, GrainBlendMode::HardMix | GrainBlendMode::Compare)
         });
     let has_extra = reduced_pitch.is_none()
-        && (storage != StorageMode::Scalar || grain_varies || moving_grain || discontinuous_grain);
+        && (storage != StorageMode::Scalar || grain_varies || moving_grain
+            || discontinuous_grain || style.ordered_stamp);
     (has_grain, moving_grain, has_extra)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bin_dabs(
-    style: &DabStyle,
-    dabs: &[Dab],
-    extent: [u32; 2],
-    tip: TipMetrics,
-    space: RgbSpace,
-    storage: StorageMode,
-    relief: f32,
-    grain_tile: [f32; 4],
-    grain_axes: [f32; 4],
-    grain_extent: [u32; 2],
-    reduced_pitch: Option<u32>,
+    style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
+    storage: StorageMode, relief: f32, grain_tile: [f32; 4], grain_axes: [f32; 4],
+    grain_extent: [u32; 2], reduced_pitch: Option<u32>,
 ) -> BinnedBatch {
     bin_dabs_shifted(
-        style,
-        dabs,
-        extent,
-        tip,
-        space,
-        storage,
-        relief,
-        grain_tile,
-        grain_axes,
-        grain_extent,
-        reduced_pitch,
-        0,
+        style, dabs, extent, tip, space, storage, relief,
+        grain_tile, grain_axes, grain_extent, reduced_pitch, 0,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn bin_dabs_shifted(
-    style: &DabStyle,
-    dabs: &[Dab],
-    extent: [u32; 2],
-    tip: TipMetrics,
-    space: RgbSpace,
-    storage: StorageMode,
-    relief: f32,
-    grain_tile: [f32; 4],
-    grain_axes: [f32; 4],
-    grain_extent: [u32; 2],
-    reduced_pitch: Option<u32>,
-    display_shift: u32,
+    style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
+    storage: StorageMode, relief: f32, grain_tile: [f32; 4], grain_axes: [f32; 4],
+    grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32,
 ) -> BinnedBatch {
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
-    let no_aa = !style.rendering.anti_aliasing;
     let rule = style.rendering.accumulation;
     let tile_size = if reduced_pitch.is_some() {
         SLOT_SIDE
     } else {
-        choose_tile_size(rule, dabs, analytic, extent, display_shift)
+        choose_tile_size(style, dabs, extent, display_shift)
     };
     let mut active_with_bounds = Vec::with_capacity(dabs.len());
     for dab in dabs {
         if !dab_is_fed(rule, dab) {
             continue;
         }
-        if let Some(b) = dab_pixel_bounds_shifted(dab, analytic, extent, display_shift) {
+        if let Some(b) = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift) {
             active_with_bounds.push((*dab, b));
         }
     }
@@ -987,14 +980,12 @@ pub(crate) fn bin_dabs_shifted(
     let pad = reduced_pitch.unwrap_or(0);
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
 
-    let disk_clip = !analytic && !style.is_stamp();
     for (dab, (min_x, min_y, max_x, max_y)) in &active_with_bounds {
         let min_x = min_x.saturating_sub(pad);
         let min_y = min_y.saturating_sub(pad);
         let max_x = max_x.saturating_add(pad).min(extent[0]);
         let max_y = max_y.saturating_add(pad).min(extent[1]);
-        let (ax, ay, lod, edge, signed_radii) =
-            encode_dab_geom_shifted(dab, tip.side, analytic, no_aa, display_shift, disk_clip);
+        let (ax, ay, lod, edge, signed_radii) = encode_dab_geom_shifted(dab, tip.side, style, display_shift);
         radii.push(signed_radii);
         let mut dab = *dab;
         if !analytic && lod < 0.0 {
@@ -1010,18 +1001,31 @@ pub(crate) fn bin_dabs_shifted(
                 style.mode,
             );
             let gd = (dab.material[0] * relief).clamp(0.0, 1.0);
-            let grain_xform = if moving_grain {
-                dab_moving_grain_xform(style, dab, grain_tile, grain_axes)
+            let (grain_xform, goff, glod) = if moving_grain {
+                dab_moving_grain_xform(style, dab, grain_tile, grain_axes, grain_extent, display_shift)
             } else {
-                [0.0; 4]
+                ([0.0; 4], [0.0; 2], 0.0)
             };
             let extra_idx = extras.len() as u32;
-            let [fade_x, fade_y] = dab_tilt_fade(dab, display_shift);
+            let (fade, post) = if style.ordered_stamp {
+                let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+                let gk = fin(dab.previous_contact[0]).max(0.0).sqrt().min(1.0);
+                let hy = signed_radii[1].abs();
+                let gh = if analytic { 0.5 * hy / (hy + std::f32::consts::FRAC_1_SQRT_2) } else { 0.5 };
+                let bb = 8.0 * fin(dab.material[3]).clamp(0.0, 2.0);
+                let bp = fin(dab.contact[3]).clamp(0.0, 1.0);
+                let bsub = if bb > 0.0 { bb / (bb * bp).max(1e-4).sqrt() } else { 0.0 };
+                ([goff[0], goff[1], glod, gk], [gh, 1.0 + bb, bsub, 0.0])
+            } else {
+                let [fx, fy] = dab_tilt_fade(dab, display_shift);
+                ([fx, fy, glod, 0.0], [0.0, 1.0, 0.0, 0.0])
+            };
             extras.push(DabExtra {
                 color: [rgb[0], rgb[1], rgb[2], cap],
                 params: [lod, edge, gd, eff_flow],
                 grain_xform,
-                fade_grain_lod: [fade_x, fade_y, moving_grain_lod(grain_xform, grain_extent, [1.0, 1.0]), 0.0],
+                fade_grain_lod: fade,
+                post,
             });
             extra_idx
         } else {

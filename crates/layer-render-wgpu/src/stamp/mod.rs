@@ -14,11 +14,12 @@ use crate::{
     page_coordinates, page_rect, paper, residency, resident, submission,
 };
 use binning::{
-    AccumUniform, BinnedBatch, CompactDab, CopyParams, DabExtra, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN, FLAG_INVERT_GRAIN,
-    FLAG_MOVING_GRAIN, FLAG_NO_AA, FLAG_TILT_FADE, PodBytes, PreviewDab, PreviewParams, PromoteParams, StripLitParams,
-    PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES, RESOLVE_BEHIND, RESOLVE_ERASE,
-    RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_PER_STROKE_GRAIN,
-    RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_REDUCE_PERCEPTUAL, RESOLVE_WET_HOLDS_ALPHA, RESOLVE_WET_MIX, ResolveParams,
+    AccumUniform, BinnedBatch, CompactDab, CopyParams, DabExtra, FLAG_CLASSIC_LOD, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN,
+    FLAG_INVERT_GRAIN, FLAG_MOVING_GRAIN, FLAG_NO_AA, FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, PodBytes,
+    PreviewDab, PreviewParams, PromoteParams, StripLitParams, PromoteReducedParams, PromoteReducedSlot,
+    RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES, RESOLVE_BEHIND, RESOLVE_ERASE, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN,
+    RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4,
+    RESOLVE_REDUCE_PERCEPTUAL, RESOLVE_SHARP_GRAIN, RESOLVE_WET_HOLDS_ALPHA, RESOLVE_WET_MIX, ResolveParams,
     TileJob, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes, bin_dabs, bin_dabs_shifted,
     classify_batch_dabs, classify_storage, classify_storage_for, dab_flow_cap, dab_is_fed,
     dab_moving_grain_xform, dab_pixel_bounds, encode_dab_geom, encode_dab_rgb, grain_lod, grain_mode_code, hairline, hairlines, dab_tilt_fade,
@@ -118,14 +119,13 @@ fn preview_dabs(
     doc_step: [f32; 2],
 ) -> (Vec<PreviewDab>, Vec<[f32; 4]>) {
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
-    let no_aa = !style.rendering.anti_aliasing;
     let rule = style.rendering.accumulation;
     let moving_grain = style.grain.as_ref().is_some_and(|g| g.placement == GrainPlacement::Moving);
     let mut out = Vec::with_capacity(dabs_in.len().max(1));
     let mut extents = Vec::with_capacity(dabs_in.len().max(1));
     for dab in dabs_in {
         let mut dab = hairline(*dab, style, 0);
-        let (ax, ay, lod, edge) = encode_dab_geom(&dab, tip.side, analytic, no_aa);
+        let (ax, ay, lod, edge) = encode_dab_geom(&dab, tip.side, style);
         if !analytic && lod < 0.0 {
             dab.color_rgba_linear[3] *= tip.metrics().coverage_of(&dab);
         }
@@ -133,7 +133,7 @@ fn preview_dabs(
         let (eff_flow, cap) = dab_flow_cap(rule, dab);
         let gd = (dab.material[0] * relief).clamp(0.0, 1.0);
         let grain_xform = if moving_grain {
-            dab_moving_grain_xform(style, dab, grain_tile, grain_axes)
+            dab_moving_grain_xform(style, dab, grain_tile, grain_axes, [256, 256], 0).0
         } else {
             [0.0; 4]
         };
@@ -145,8 +145,13 @@ fn preview_dabs(
             grain_xform,
             grain_lod: [moving_grain_lod(grain_xform, grain_extent, doc_step), 0.0, 0.0, 0.0],
         });
-        let b = dab.bounds();
-        extents.push([b.min.x, b.min.y, b.max.x, b.max.y]);
+        let ext = if style.ordered_stamp {
+            layer_render::ordered_dab_geom(dab, style, 0).world_bounds(dab.center)
+        } else {
+            let b = dab.bounds();
+            [b.min.x, b.min.y, b.max.x, b.max.y]
+        };
+        extents.push(ext);
     }
     if out.is_empty() {
         out.push(PreviewDab {
@@ -393,12 +398,10 @@ fn record_rect_pages(map: &mut IdMap<[u32; 2], PixelRect>, rect: PixelRect) {
 
 fn grain_tone_mode(style: &DabStyle, force_multiply: bool) -> (f32, f32, u32, bool) {
     style.grain.as_ref().map_or((0.0, 0.0, 0, false), |g| {
-        (
-            g.brightness.clamp(-1.0, 1.0),
-            g.contrast.clamp(-1.0, 1.0),
-            if force_multiply { 0 } else { grain_mode_code(g.mode) },
-            g.invert,
-        )
+        let c = g.contrast.clamp(-1.0, 1.0);
+        let contrast = if style.ordered_stamp && c > 0.0 { c / (0.9 * (1.0 + c)) } else { c };
+        let mode = if force_multiply { 0 } else { grain_mode_code(g.mode) };
+        (g.brightness.clamp(-1.0, 1.0), contrast, mode | if style.ordered_stamp { 32 } else { 0 }, g.invert)
     })
 }
 
@@ -810,15 +813,25 @@ fn wet_chunks<T>(queue: &[T], k: usize, exchanged: u32) -> impl Iterator<Item = 
     opening.chunks(1).chain(rest.chunks(k))
 }
 
-fn wet_accum_flags(style: &DabStyle, binned: &BinnedBatch) -> u32 {
-    let mut accum_flags = 0u32;
-    if binned.has_grain { accum_flags |= FLAG_HAS_GRAIN; }
-    if style.grain.as_ref().is_some_and(|g| g.invert) { accum_flags |= FLAG_INVERT_GRAIN; }
-    if binned.has_extra { accum_flags |= FLAG_HAS_EXTRA; }
-    if !style.rendering.anti_aliasing { accum_flags |= FLAG_NO_AA; }
-    if binned.moving_grain { accum_flags |= FLAG_MOVING_GRAIN; }
-    if binned.tilt_fade { accum_flags |= FLAG_TILT_FADE; }
-    accum_flags
+fn sharp_grain_host(view: &wgpu::TextureView, sharp: bool, lod: f32) -> ([u32; 4], f32) {
+    if !sharp { return ([0; 4], lod); }
+    let s = view.texture().size();
+    let max_lvl = view.texture().mip_level_count().saturating_sub(1);
+    ([s.width, s.height, max_lvl, 0], lod.round().max(0.0).min(max_lvl as f32))
+}
+
+fn accum_flags(style: &DabStyle, binned: &BinnedBatch) -> u32 {
+    let mut f = 0u32;
+    if binned.has_grain { f |= FLAG_HAS_GRAIN; }
+    if style.grain.as_ref().is_some_and(|g| g.invert) { f |= FLAG_INVERT_GRAIN; }
+    if binned.has_extra { f |= FLAG_HAS_EXTRA; }
+    if !style.rendering.anti_aliasing { f |= FLAG_NO_AA; }
+    if binned.moving_grain { f |= FLAG_MOVING_GRAIN; }
+    if binned.tilt_fade { f |= FLAG_TILT_FADE; }
+    if style.ordered_stamp { f |= FLAG_ORDERED_TIP; }
+    if style.classic_tip_lod { f |= FLAG_CLASSIC_LOD; }
+    if style.sharp_grain { f |= FLAG_SHARP_GRAIN; }
+    f
 }
 
 fn expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) -> Vec<Dab> {
@@ -980,8 +993,8 @@ struct StrokeResources {
     grain_axes: [f32; 4],
     grain_lod: f32,
     grain_depth: f32,
-    grain_view: wgpu::TextureView,
     grain_extent: [u32; 2],
+    grain_view: wgpu::TextureView,
     selection_bind_group: wgpu::BindGroup,
     committed_slots: IdMap<[u32; 2], u32>,
     preview_slots: IdMap<[u32; 2], u32>,
@@ -1085,6 +1098,19 @@ pub(crate) struct PredecessorPages {
 }
 
 impl StrokeResources {
+    fn refresh_live(
+        &mut self, sel: wgpu::BindGroup, mask_default: f32,
+        grain_extent: [u32; 2], grain_view: wgpu::TextureView, style: DabStyle,
+    ) {
+        self.selection_bind_group = sel;
+        self.mask_default = mask_default;
+        if !self.storage.is_reduced() {
+            self.grain_extent = grain_extent;
+            self.grain_view = grain_view;
+            self.style = style;
+        }
+    }
+
     fn total_bounds(&self) -> PixelRect {
         let combined = self.committed_bounds.union(self.preview_bounds);
         if combined.is_empty() {
@@ -2576,6 +2602,7 @@ impl StampEngine {
         if invert_grain {
             mode_flags |= RESOLVE_INVERT_GRAIN;
         }
+        if stroke.style.sharp_grain { mode_flags |= RESOLVE_SHARP_GRAIN; }
         if apply_edges {
             mode_flags |= RESOLVE_APPLY_EDGES;
         }
@@ -2682,48 +2709,25 @@ impl StampEngine {
         };
         let preview_slots =
             second.map_or(preview_slots, |second| second_role(second, stroke.style.diameter, stroke.light));
+        let (grain_sharp, grain_lod) = sharp_grain_host(&stroke.grain_view, stroke.style.sharp_grain, stroke.grain_lod);
         let params = ResolveParams {
-            page_origin_extent: [
-                page[0] * PAGE_SIZE,
-                page[1] * PAGE_SIZE,
-                stroke.extent[0],
-                stroke.extent[1],
-            ],
+            page_origin_extent: [page[0] * PAGE_SIZE, page[1] * PAGE_SIZE, stroke.extent[0], stroke.extent[1]],
             constant_color,
             grain_tile: stroke.grain_tile,
             grain_axes: stroke.grain_axes,
             grain_edge: [
-                stroke.grain_depth,
-                rendering.wet_edge.clamp(0.0, 1.0),
-                rendering.burnt_edge.clamp(0.0, 1.0),
-                rendering.edge_width.clamp(1.0, 16.0),
+                stroke.grain_depth, rendering.wet_edge.clamp(0.0, 1.0),
+                rendering.burnt_edge.clamp(0.0, 1.0), rendering.edge_width.clamp(1.0, 16.0),
             ],
-            grain_tone: [grain_brightness, grain_contrast, 0.0, 0.0],
-            threshold_color_mode: [
-                stroke.style.rendering.alpha_threshold.clamp(0.0, 1.0),
-                cm_code,
-                cm_thresh,
-                stroke.grain_lod,
-            ],
+            grain_tone: [grain_brightness, grain_contrast, grain_sharp[0] as f32, grain_sharp[1] as f32],
+            threshold_color_mode: [rendering.alpha_threshold.clamp(0.0, 1.0), cm_code, cm_thresh, grain_lod],
             flags: [
-                blend_code,
-                mode_flags,
-                if stroke.is_mask { 0 } else { convert_mode },
+                blend_code, mode_flags, if stroke.is_mask { 0 } else { convert_mode },
                 u32::from(region.slot_mask) | (grain_mode << 16),
             ],
             native_quant,
-            dirty_origin_size: [
-                region.src_origin[0],
-                region.src_origin[1],
-                region.size[0],
-                region.size[1],
-            ],
-            out_origin_reduce: [
-                region.out_origin[0],
-                region.out_origin[1],
-                packed_reduce,
-                valid_packed,
-            ],
+            dirty_origin_size: [region.src_origin[0], region.src_origin[1], region.size[0], region.size[1]],
+            out_origin_reduce: [region.out_origin[0], region.out_origin[1], packed_reduce, valid_packed],
             slots,
             amount_slots,
             preview_slots,
@@ -2759,12 +2763,11 @@ fn grain_paper_identity(id: &layer_core::AssetId) -> u64 {
     hash.max(1)
 }
 
-fn resolve_grain_source(
-    r: &WgpuRasterizer,
-    style: &DabStyle,
-) -> Result<(wgpu::TextureView, [u32; 2], paper::Grain, f32, u64), GpuRasterError> {
+type GrainSource = (wgpu::TextureView, [u32; 2], paper::Grain, f32, u64, bool);
+
+fn resolve_grain_source(r: &WgpuRasterizer, style: &DabStyle) -> Result<GrainSource, GpuRasterError> {
     let Some(grain) = style.grain.as_ref() else {
-        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0));
+        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true));
     };
     if let Some(binding) = WgpuRasterizer::grain_paper_binding(style) {
         if let Ok(tile) = paper::PaperTile::new(&binding.surface) {
@@ -2772,22 +2775,19 @@ fn resolve_grain_source(
             if let Some(view) = r.papers.view(&id) {
                 let relief = r.papers.relief(&id).unwrap_or(1.0);
                 let identity = if grain.texture.is_some() { grain_paper_identity(&id) } else { 0 };
-                return Ok((view.clone(), tile.texels(), tile.grain(&binding), relief, identity));
+                return Ok((view.clone(), tile.texels(), tile.grain(&binding), relief, identity, relief <= 0.0));
             }
         }
-        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0));
+        return Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true));
     }
     if let Some(asset_id) = &grain.texture {
         let mask = r.mask(asset_id)?;
         return Ok((
-            mask.view.clone(),
-            [mask.extent[0], mask.extent[1]],
-            paper::Grain::FLAT,
-            1.0,
-            mask.identity,
+            mask.view.clone(), [mask.extent[0], mask.extent[1]], paper::Grain::FLAT,
+            1.0, mask.identity, mask.l_tip_euc == 0.0,
         ));
     }
-    Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0))
+    Ok((r.empty_paper_view.clone(), [1, 1], paper::Grain::FLAT, 0.0, 0, true))
 }
 
 pub fn batch_touched_pages(style: &DabStyle, dabs: &[Dab], extent: [u32; 2]) -> BTreeSet<[u32; 2]> {
@@ -3201,42 +3201,21 @@ impl WgpuRasterizer {
                 flags: u32::from(fresh),
             });
         }
-        let mut accum_flags = 0u32;
-        if binned.has_grain {
-            accum_flags |= FLAG_HAS_GRAIN;
-        }
-        if style.grain.as_ref().is_some_and(|g| g.invert) {
-            accum_flags |= FLAG_INVERT_GRAIN;
-        }
-        if binned.has_extra {
-            accum_flags |= FLAG_HAS_EXTRA;
-        }
-        if !style.rendering.anti_aliasing {
-            accum_flags |= FLAG_NO_AA;
-        }
-        if binned.moving_grain {
-            accum_flags |= FLAG_MOVING_GRAIN;
-        }
-        if binned.tilt_fade {
-            accum_flags |= FLAG_TILT_FADE;
-        }
+        let accum_flags = accum_flags(style, binned);
         let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
         let blend_code = if needs_per_dab_blend(style, is_mask) {
             resolve_blend_code(style, self.document_color)
         } else {
             0
         };
+        let (grain_sharp, grain_lod) = sharp_grain_host(grain_view, style.sharp_grain, grain_lod);
         let uniform = AccumUniform {
-            extent_rule_flags: [
-                extent[0],
-                extent[1],
-                rule_code(style.rendering.accumulation),
-                accum_flags,
-            ],
+            extent_rule_flags: [extent[0], extent[1], rule_code(style.rendering.accumulation), accum_flags],
             grain_tile,
             grain_axes,
             grain_params: [grain_depth, grain_lod, grain_brightness, grain_contrast],
             blend_params: [blend_code, grain_mode, pitch, 0],
+            grain_sharp,
         };
         let pool_buf = if dst_preview {
             self.stamp.preview_pools[storage.index()]
@@ -3481,13 +3460,12 @@ impl WgpuRasterizer {
             false,
         );
 
-        let analytic = matches!(batch.style.tip, BrushTip::AnalyticEllipse);
         let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
         let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
         let mut damage = PixelRect::EMPTY;
         for dab in slice {
             if let Some((min_x, min_y, max_x, max_y)) =
-                binning::dab_pixel_bounds_shifted(dab, analytic, display_extent, display_shift)
+                layer_render::stamp_dab_pixel_bounds_for_style(dab, &batch.style, display_extent, display_shift)
             {
                 let rect = PixelRect::new(
                     (min_x << display_shift).min(extent[0]),
@@ -3563,7 +3541,7 @@ impl WgpuRasterizer {
             return StampPreviewPreflight::Deferred;
         };
         let _ = self.prepare_paper(&batch.style, crate::startup::BRUSH);
-        let Ok((_, _, _, relief, grain_identity)) = resolve_grain_source(self, &batch.style) else {
+        let Ok((_, _, _, relief, grain_identity, _)) = resolve_grain_source(self, &batch.style) else {
             return StampPreviewPreflight::Deferred;
         };
         let doc_depth = self.document_color.depth;
@@ -3656,14 +3634,13 @@ impl WgpuRasterizer {
             extent[0].div_ceil(1u32 << display_shift),
             extent[1].div_ceil(1u32 << display_shift),
         ];
-        let analytic = matches!(batch.style.tip, BrushTip::AnalyticEllipse);
         let sx_max = display_extent[0].div_ceil(SLOT_SIDE);
         let sy_max = display_extent[1].div_ceil(SLOT_SIDE);
         let mut slots: std::collections::BTreeSet<[u32; 2]> = std::collections::BTreeSet::new();
         for &raw_dab in active_dabs.iter() {
             let dab = hairline(raw_dab, &batch.style, display_shift);
             if let Some((min_x, min_y, max_x, max_y)) =
-                layer_render::stamp_dab_pixel_bounds_shifted(&dab, analytic, display_extent, display_shift)
+                layer_render::stamp_dab_pixel_bounds_for_style(&dab, &batch.style, display_extent, display_shift)
             {
                 let sx0 = min_x / SLOT_SIDE;
                 let sy0 = min_y / SLOT_SIDE;
@@ -3776,7 +3753,7 @@ impl WgpuRasterizer {
         };
         let space = self.device.working_space();
         let disk_clip_mask = is_mask && !batch.style.is_stamp();
-        let style: std::borrow::Cow<'_, DabStyle> = if disk_clip_mask {
+        let mut style: std::borrow::Cow<'_, DabStyle> = if disk_clip_mask {
             let mut normalized = batch.style.clone();
             normalized.execution = layer_core::BrushExecution::Dry;
             normalized.grain = None;
@@ -3786,7 +3763,6 @@ impl WgpuRasterizer {
         } else {
             std::borrow::Cow::Borrowed(&batch.style)
         };
-        let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
         let mut active_dabs = binning::filter_active_dabs(&style, raw_slice, extent);
         if disk_clip_mask && batch.style.opacity != 1.0 {
             for dab in active_dabs.to_mut() {
@@ -3801,12 +3777,13 @@ impl WgpuRasterizer {
             Err(err) => return Err(err),
         };
         self.prepare_paper(&style, crate::startup::BRUSH)?;
-        let (grain_view, grain_extent, paper_grain, relief, grain_identity) =
+        let (grain_view, grain_extent, paper_grain, relief, grain_identity, grain_uniform) =
             match resolve_grain_source(self, &style) {
                 Ok(grain) => grain,
                 Err(_) if preview => return Ok(PixelRect::EMPTY),
                 Err(err) => return Err(err),
             };
+        if grain_uniform && style.sharp_grain { style.to_mut().sharp_grain = false; }
 
         let doc_depth = self.document_color.depth;
         let is_float = doc_depth.is_float();
@@ -3825,13 +3802,7 @@ impl WgpuRasterizer {
                 && !preview
                 && let Some(active) = self.stamp.active.as_mut()
             {
-                active.selection_bind_group = selection_bind_group;
-                active.mask_default = mask_default;
-                if !active.storage.is_reduced() {
-                    active.grain_view = grain_view;
-                    active.grain_extent = grain_extent;
-                    active.style = style.into_owned();
-                }
+                active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, style.into_owned());
             }
             return Ok(PixelRect::EMPTY);
         }
@@ -3989,8 +3960,8 @@ impl WgpuRasterizer {
                 grain_axes,
                 grain_lod,
                 grain_depth,
-                grain_view: grain_view.clone(),
                 grain_extent,
+                grain_view: grain_view.clone(),
                 selection_bind_group: selection_bind_group.clone(),
                 committed_slots: IdMap::default(),
                 preview_slots: IdMap::default(),
@@ -4136,13 +4107,10 @@ impl WgpuRasterizer {
                         self.stamp.active.as_mut().unwrap().reduced = next_reduced.take();
                     }
                     if let Some(active) = self.stamp.active.as_mut() {
-                        active.selection_bind_group = selection_bind_group.clone();
-                        active.mask_default = mask_default;
-                        if !active.storage.is_reduced() {
-                            active.grain_view = grain_view.clone();
-                            active.grain_extent = grain_extent;
-                            active.style = style.as_ref().clone();
-                        }
+                        active.refresh_live(
+                            selection_bind_group.clone(), mask_default, grain_extent,
+                            grain_view.clone(), style.as_ref().clone(),
+                        );
                     }
                 }
             }
@@ -4226,7 +4194,9 @@ impl WgpuRasterizer {
             };
             let halo = active.edge_radius.max(pitch);
             for dab in raw_chunk {
-                if let Some((min_x, min_y, max_x, max_y)) = dab_pixel_bounds(dab, analytic, extent) {
+                if let Some((min_x, min_y, max_x, max_y)) =
+                    layer_render::stamp_dab_pixel_bounds_for_style(dab, &batch.style, extent, 0)
+                {
                     let rect = PixelRect::new(min_x, min_y, max_x, max_y);
                     let expanded = if halo > 0 { rect.expand(halo, extent) } else { rect };
                     record_rect_pages(&mut batch_page_rects, expanded);
@@ -4281,13 +4251,7 @@ impl WgpuRasterizer {
             } else if !preview
                 && let Some(active) = self.stamp.active.as_mut()
             {
-                active.selection_bind_group = selection_bind_group;
-                active.mask_default = mask_default;
-                if !active.storage.is_reduced() {
-                    active.grain_view = grain_view;
-                    active.grain_extent = grain_extent;
-                    active.style = style.into_owned();
-                }
+                active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, style.into_owned());
             }
             return Ok(PixelRect::EMPTY);
         }
@@ -4585,12 +4549,14 @@ impl WgpuRasterizer {
                 let tex_idx = if let Some(idx) = tex_slices.iter().position(|(f, _)| *f == chunk.accum_flags) {
                     idx
                 } else {
+                    let (grain_sharp, wet_grain_lod) = sharp_grain_host(grain_view, style.sharp_grain, grain_lod);
                     let uniform = AccumUniform {
                         extent_rule_flags: [extent[0], extent[1], rule, chunk.accum_flags],
                         grain_tile,
                         grain_axes,
-                        grain_params: [grain_depth, grain_lod, grain_brightness, grain_contrast],
+                        grain_params: [grain_depth, wet_grain_lod, grain_brightness, grain_contrast],
                         blend_params: [blend_code, grain_mode, u32::from(is_behind), mix_space | transparency],
+                        grain_sharp,
                     };
                     let slice = uniform_arena.push_pod(std::slice::from_ref(&uniform));
                     tex_slices.push((chunk.accum_flags, slice));
@@ -4851,7 +4817,8 @@ impl WgpuRasterizer {
         {
             let active = self.stamp.active.as_ref().unwrap();
             for chunk in wet_chunks(&queue, microbatch_k, exchanged) {
-                let binned = bin_dabs(&style, chunk, extent, tip.metrics(), space, storage, relief, grain_tile, grain_axes, grain_extent, None);
+                let binned = bin_dabs(&style, chunk, extent, tip.metrics(), space, storage, relief,
+                    grain_tile, grain_axes, grain_extent, None);
                 if binned.sub_tiles.is_empty() { continue; }
                 for &coord in &binned.touched_slots {
                     if !active.committed_slots.contains_key(&coord) {
@@ -5020,7 +4987,7 @@ impl WgpuRasterizer {
                         }
                     }
                 }
-                let accum_flags = wet_accum_flags(&style, &binned);
+                let accum_flags = accum_flags(&style, &binned);
                 prepared_chunks.push(PreparedWetMicrobatch {
                     pickup_dabs,
                     initialized,
@@ -5797,7 +5764,7 @@ impl WgpuRasterizer {
         let [width, height] = request.size;
         let tip = resolve_tip_source(self, &request.style)?;
         let second_view = wet_second_view(self, &request.style)?;
-        let (grain_view, grain_extent, paper_grain, relief, _) = resolve_grain_source(self, &request.style)?;
+        let (grain_view, grain_extent, paper_grain, relief, _, _) = resolve_grain_source(self, &request.style)?;
         let (mut grain_tile, grain_axes, _) = stroke_grain_transform(&request.style, paper_grain, grain_extent, None);
         let doc_step_x = (request.bounds.max.x - request.bounds.min.x).abs() / width.max(1) as f32;
         let doc_step_y = (request.bounds.max.y - request.bounds.min.y).abs() / height.max(1) as f32;
@@ -5878,12 +5845,13 @@ impl WgpuRasterizer {
         let mut cursor = WetCursor::default();
         let mut prepared_chunks = Vec::new();
         for chunk in wet_chunks(&scaled, microbatch_k, 0) {
-            let mut binned = bin_dabs(&request.style, chunk, [width, height], tip.metrics(), space, StorageMode::ColorHdr16, relief, grain_tile, grain_axes, grain_extent, None);
+            let mut binned = bin_dabs(&request.style, chunk, [width, height], tip.metrics(), space,
+                StorageMode::ColorHdr16, relief, grain_tile, grain_axes, grain_extent, None);
             if binned.sub_tiles.is_empty() { continue; }
             let Some((pickup_dabs, deposit_dabs)) = prepare_wet_microbatch(
                 &request.style, chunk, [width, height], &mut cursor, &mut binned, |c| c[1] * nx + c[0], |c| c[1] * nx + c[0],
             ) else { continue; };
-            let accum_flags = wet_accum_flags(&request.style, &binned);
+            let accum_flags = accum_flags(&request.style, &binned);
             prepared_chunks.push(PreparedWetMicrobatch {
                 pickup_dabs,
                 initialized,
@@ -6020,7 +5988,7 @@ impl WgpuRasterizer {
         }
         let [width, height] = request.size;
         let tip = resolve_tip_source(self, &request.style)?;
-        let (grain_view, grain_extent, paper_grain, relief, _) =
+        let (grain_view, grain_extent, paper_grain, relief, _, _) =
             resolve_grain_source(self, &request.style)?;
         let (grain_tile, grain_axes, _) =
             stroke_grain_transform(&request.style, paper_grain, grain_extent, None);
@@ -6115,7 +6083,9 @@ impl WgpuRasterizer {
                 width,
                 height,
                 primaries.len() as u32,
-                (rule_code(rule) & 7) | (pflags << 3) | (grain_mode << 9),
+                (rule_code(rule) & 7) | (pflags << 3) | ((grain_mode & 63) << 9)
+                    | (u32::from(request.style.ordered_stamp) << 15)
+                    | (u32::from(request.style.classic_tip_lod) << 16),
             ],
         };
         let second_pass = match second {

@@ -1,32 +1,23 @@
 override ACCUM_FAST: bool = false;
 
-fn sample_color_grain_canvas(world: vec2<f32>, invert: bool) -> f32 {
+fn sample_color_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
     if ACCUM_FAST {
         let p = world + frame.grain_tile.zw;
         let uv = vec2<f32>(dot(frame.grain_axes.xz, p), dot(frame.grain_axes.yw, p)) / frame.grain_tile.xy;
         let raw = textureSampleLevel(grain_tex, grain_sampler, uv, frame.grain_params.y).r;
-        return select(raw, 1.0 - raw, invert);
+        return select(raw, 1.0 - raw, (flags & FLAG_INVERT_GRAIN) != 0u);
     }
-    return sample_grain_canvas(world, invert);
+    return sample_grain_canvas(world, flags);
 }
 
 fn eval_color_grain(
-    tip: f32,
-    d: vec2<f32>,
-    canvas_g: f32,
-    extra: DabExtra,
-    has_grain: bool,
-    moving_grain: bool,
-    invert_grain: bool,
-    grain_mode: u32,
+    tip: f32, d: vec2<f32>, canvas_g: f32, extra: DabExtra,
+    has_grain: bool, moving_grain: bool, flags: u32, grain_mode: u32,
 ) -> f32 {
-    if ACCUM_FAST {
-        return select(tip, tip * mix(1.0, canvas_g, extra.params.z), has_grain);
-    }
-    if tip <= 0.0 || !has_grain {
-        return tip;
-    }
-    let g = select(canvas_g, sample_grain_moving(d, extra.grain_xform, extra.fade_grain_lod.z, invert_grain), moving_grain);
+    if ACCUM_FAST { return select(tip, tip * mix(1.0, canvas_g, extra.params.z), has_grain); }
+    if tip <= 0.0 || !has_grain { return tip; }
+    let goff = select(vec2<f32>(0.0), extra.fade_grain_lod.xy, (flags & FLAG_ORDERED_TIP) != 0u);
+    let g = select(canvas_g, sample_grain_moving(d, extra.grain_xform, goff, extra.fade_grain_lod.z, flags), moving_grain);
     return apply_grain_mode(tip, g, extra.params.z, grain_mode);
 }
 
@@ -99,19 +90,18 @@ fn main(
     let grain_mode = frame.blend_params.y;
     let fresh = (job.flags & 1u) != 0u;
     let has_grain = (flags & FLAG_HAS_GRAIN) != 0u;
-    let invert_grain = (flags & FLAG_INVERT_GRAIN) != 0u;
-    let no_aa = (flags & FLAG_NO_AA) != 0u;
     let moving_grain = !ACCUM_FAST && (flags & FLAG_MOVING_GRAIN) != 0u;
-    let tilted = (flags & FLAG_TILT_FADE) != 0u;
+    let ordered = (flags & FLAG_ORDERED_TIP) != 0u;
+    let tilted = !ordered && (flags & FLAG_TILT_FADE) != 0u;
 
     let wy = f32(gy) + 0.5;
     let wx0 = f32(gx0) + 0.5;
     var grain0 = 1.0;
     var grain1 = 1.0;
     if has_grain && !moving_grain {
-        grain0 = sample_color_grain_canvas(vec2<f32>(wx0, wy), invert_grain);
+        grain0 = sample_color_grain_canvas(vec2<f32>(wx0, wy), flags);
         if has_p1 {
-            grain1 = sample_color_grain_canvas(vec2<f32>(wx0 + 1.0, wy), invert_grain);
+            grain1 = sample_color_grain_canvas(vec2<f32>(wx0 + 1.0, wy), flags);
         }
     }
 
@@ -131,11 +121,12 @@ fn main(
         let center = cd.c_ax.xy;
         let d0 = vec2<f32>(wx0, wy) - center;
         let loc0 = tip_local(vec2<f32>(wx0, wy), center, ax, ay);
-        var tip0 = eval_tip(loc0, extra.params.x, extra.params.y, no_aa);
+        var tip0 = eval_tip_flags(loc0, extra.params.x, extra.params.y, flags);
         if tilted {
             tip0 *= tilt_fade(d0, extra.fade_grain_lod.xy);
         }
-        let m0 = eval_color_grain(tip0, d0, grain0, extra, has_grain, moving_grain, invert_grain, grain_mode);
+        var m0 = eval_color_grain(tip0, d0, grain0, extra, has_grain, moving_grain, flags, grain_mode);
+        if ordered && m0 > 0.0 { m0 = post_ordered_mask(loc0.y, m0, extra.params.x, extra.fade_grain_lod.w, extra.post); }
         if m0 > 0.0 {
             if !loaded0 {
                 state0 = load_color_state(pidx0);
@@ -146,11 +137,13 @@ fn main(
         }
         if has_p1 {
             let loc1 = tip_local(vec2<f32>(wx0 + 1.0, wy), center, ax, ay);
-            var tip1 = eval_tip(loc1, extra.params.x, extra.params.y, no_aa);
+            var tip1 = eval_tip_flags(loc1, extra.params.x, extra.params.y, flags);
+            let d1 = d0 + vec2<f32>(1.0, 0.0);
             if tilted {
-                tip1 *= tilt_fade(d0 + vec2<f32>(1.0, 0.0), extra.fade_grain_lod.xy);
+                tip1 *= tilt_fade(d1, extra.fade_grain_lod.xy);
             }
-            let m1 = eval_color_grain(tip1, d0 + vec2<f32>(1.0, 0.0), grain1, extra, has_grain, moving_grain, invert_grain, grain_mode);
+            var m1 = eval_color_grain(tip1, d1, grain1, extra, has_grain, moving_grain, flags, grain_mode);
+            if ordered && m1 > 0.0 { m1 = post_ordered_mask(loc1.y, m1, extra.params.x, extra.fade_grain_lod.w, extra.post); }
             if m1 > 0.0 {
                 if !loaded1 {
                     state1 = load_color_state(pidx0 + 1u);

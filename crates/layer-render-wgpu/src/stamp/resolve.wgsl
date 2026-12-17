@@ -37,6 +37,7 @@ const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024u;
 const RESOLVE_PITCH_4: u32 = 2048u;
 const RESOLVE_WET_MIX: u32 = 4096u;
 const RESOLVE_WET_HOLDS_ALPHA: u32 = 8192u;
+const RESOLVE_SHARP_GRAIN: u32 = 16384u;
 
 fn slot_at(tx: u32, ty: u32) -> i32 {
     let idx = ty * 6u + tx;
@@ -77,11 +78,12 @@ fn combine_preview_sample(c: vec4<f32>, p: vec4<f32>, preview_is_max: bool) -> v
     return vec4<f32>(p.rgb + c.rgb * inv, p.a + c.a * inv);
 }
 
-fn resolve_grain(world: vec2<f32>, invert: bool) -> f32 {
+fn resolve_grain(world: vec2<f32>, mode_flags: u32) -> f32 {
     let p = world + params.grain_tile.zw;
     let uv = vec2<f32>(dot(params.grain_axes.xz, p), dot(params.grain_axes.yw, p)) / params.grain_tile.xy;
-    let raw = textureSampleLevel(grain_tex, grain_sampler, uv, params.threshold_color_mode.w).r;
-    return adjust_grain(raw, params.grain_tone.x, params.grain_tone.y, invert);
+    let sharp = (mode_flags & RESOLVE_SHARP_GRAIN) != 0u;
+    let raw = sample_grain_raw(uv, params.threshold_color_mode.w, sharp, vec2<u32>(params.grain_tone.zw), 15u);
+    return adjust_grain(raw, params.grain_tone.x, params.grain_tone.y, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
 }
 
 fn apply_alpha_threshold(a: f32, thresh: f32, no_aa: bool) -> f32 {
@@ -235,7 +237,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         }
         var a = h_raw;
         if (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
-            let g = resolve_grain(world, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
+            let g = resolve_grain(world, mode_flags);
             a = apply_grain_mode(a, g, params.grain_edge.x, params.flags.w >> 16u);
         }
         a = apply_alpha_threshold(a, params.threshold_color_mode.x, (mode_flags & RESOLVE_NO_AA) != 0u);
@@ -278,8 +280,10 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
     let raw = read_stroke_sample(coord, world, mode_flags);
     var a = raw.a;
     if a > 0.0 && (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
-        let g = resolve_grain(world, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
-        a = apply_grain_mode(a, g, params.grain_edge.x, params.flags.w >> 16u);
+        let g = resolve_grain(world, mode_flags);
+        let gm = params.flags.w >> 16u;
+        let x = apply_grain_mode(a, g, params.grain_edge.x, gm);
+        a = select(x, a + min(a / 0.015686275, 1.0) * (x - a), (gm & 32u) != 0u && x > a);
     }
     a = apply_alpha_threshold(a, params.threshold_color_mode.x, (mode_flags & RESOLVE_NO_AA) != 0u);
     if a <= 0.0 {

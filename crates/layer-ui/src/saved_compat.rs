@@ -393,6 +393,7 @@ fn complete_editing(english:&Localizer)->EditingState {
             axis_jitter: [0.2, 0.3], tilt_compression: 0.6, tilt_roundness_max: 0.8, tilt_roundness_amount: 0.4,
             pressure_roundness_amount: 0.5, size_tilt: 0.35, oriented: true, roll_relative: true, run_out: 0.4,
             darkness_jitter: [0.2, 0.1],
+            grain_depth_min: 0.15, grain_depth_jitter: 0.25, grain_movement: 0.5, grain_zoom: 0.4, bleed: [0.2, 0.3],
             ..layer_core::BrushOptions::default()
         };
         options.tilt_gates.insert(layer_core::TiltGateChannel::ScatterAcross, layer_core::TiltGate { enabled: true, angle: Some(0.3) });

@@ -364,6 +364,11 @@ pub struct BrushOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub roll_relative: bool,
     #[serde(default, skip_serializing_if = "is_zero_f32")] pub run_out: f32,
     #[serde(default, skip_serializing_if = "is_zero_arr")] pub darkness_jitter: [f32; 2],
+    #[serde(default, skip_serializing_if = "is_zero_f32")] pub grain_depth_min: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")] pub grain_depth_jitter: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")] pub grain_movement: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")] pub grain_zoom: f32,
+    #[serde(default, skip_serializing_if = "is_zero_arr")] pub bleed: [f32; 2],
 }
 
 impl Default for BrushOptions {
@@ -375,7 +380,8 @@ impl Default for BrushOptions {
             motion: [0.0; 3], lane_response: [0.0; 5], screen_size: false, axis_jitter: [0.0; 2],
             tilt_compression: 1.0, tilt_roundness_max: 1.0, tilt_roundness_amount: 0.0,
             pressure_roundness_amount: 0.0, size_tilt: 0.0, oriented: false, roll_relative: false,
-            run_out: 0.0, darkness_jitter: [0.0; 2],
+            run_out: 0.0, darkness_jitter: [0.0; 2], grain_depth_min: 0.0, grain_depth_jitter: 0.0,
+            grain_movement: 0.0, grain_zoom: 0.0, bleed: [0.0; 2],
         }
     }
 }
@@ -399,11 +405,12 @@ impl BrushOptions {
         let signed = |v: f32| v.is_finite() && (-1.0..=1.0).contains(&v);
         let scalars = [
             self.spacing_speed, self.global_tilt_angle, self.tilt_compression, self.tilt_roundness_max,
-            self.size_tilt, self.run_out,
+            self.size_tilt, self.run_out, self.grain_depth_min, self.grain_depth_jitter,
+            self.grain_movement, self.grain_zoom,
         ];
         let valid = self.tool_pairs.iter().flatten().all(|p| unit(p.size) && unit(p.opacity))
             && self.finger_pressure.into_iter().chain(self.motion).chain(self.lane_response)
-                .chain(self.axis_jitter).chain(self.darkness_jitter).chain(scalars).all(unit)
+                .chain(self.axis_jitter).chain(self.darkness_jitter).chain(self.bleed).chain(scalars).all(unit)
             && signed(self.tilt_roundness_amount) && signed(self.pressure_roundness_amount)
             && self.tilt_gates.values().all(|g| g.angle.is_none_or(unit))
             && self.preview.is_none_or(|p| {
@@ -445,6 +452,11 @@ pub fn spacing_step_px(spacing: f32, legacy_stride: bool, diameter: f32, analyti
     (spacing.max(0.005) * square * taper_thinning * (262.0 / 256.0) * aspect.min(1.0) * stride + spacing_offset_px(spacing)).max(0.25)
 }
 pub fn decode_scatter_diameters(raw: f64) -> f32 { 3.0 * ((raw / 3.0).max(0.0).powf(1.0 / 2.2) as f32).clamp(0.0, 2.0).powf(2.2) }
+pub const MIN_GRAIN_SCALE: f32 = 16.0 * (4.0 / 1024.0) * (4.0 / 1024.0);
+pub fn ordered_grain_base(scale: f32) -> (f32, f32) {
+    let a = (1024.0 * (scale.max(0.0) / 16.0).sqrt().clamp(0.0, 1.0)).max(4.0);
+    (a, 16.0 * (a / 1024.0) * (a / 1024.0))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MotionKernel { pub radius: usize, pub weights: Arc<[f32]> }

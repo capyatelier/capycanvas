@@ -59,11 +59,11 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
     let count = params.params_u.z;
     let rule = params.params_u.w & 7u;
     let flags = (params.params_u.w >> 3u) & 63u;
-    let grain_mode = params.params_u.w >> 9u;
+    let grain_mode = (params.params_u.w >> 9u) & 63u;
+    let tip_flags = (flags & PREVIEW_NO_AA) | (((params.params_u.w >> 15u) & 3u) << 6u);
     let has_grain = (flags & PREVIEW_HAS_GRAIN) != 0u;
     let per_stroke_grain = (flags & PREVIEW_PER_STROKE_GRAIN) != 0u;
     let invert_grain = (flags & PREVIEW_INVERT_GRAIN) != 0u;
-    let no_aa = (flags & PREVIEW_NO_AA) != 0u;
     let shape_only = (flags & PREVIEW_SHAPE_ONLY) != 0u;
     let moving_grain = (flags & PREVIEW_MOVING_GRAIN) != 0u;
     let strength = params.params_f.x;
@@ -94,7 +94,7 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
             let d = world - dab.c_ax.xy;
             let loc = vec2<f32>(dot(d, ax), dot(d, ay));
             let fade = vec2<f32>(dab.extra.w, bitcast<f32>(dab.ay_packed.w));
-            let tip = eval_tip(loc, dab.extra.x, dab.extra.y, no_aa) * clamp(1.0 - dot(d, fade), 0.0, 1.0);
+            let tip = eval_tip_flags(loc, dab.extra.x, dab.extra.y, tip_flags) * clamp(1.0 - dot(d, fade), 0.0, 1.0);
             if tip <= 0.0 {
                 continue;
             }

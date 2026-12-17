@@ -493,27 +493,29 @@ fn read_stroke_sample(local_p: vec2<i32>, world: vec2<f32>, mode_flags: u32) -> 
     if all(anchors == vec4<f32>(0.0)) {
         return vec4<f32>(0.0);
     }
-    let r = resolve_grain(world, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
+    let r = resolve_grain(world, mode_flags);
     let a = eval_cubic_anchors(anchors, r);
     return vec4<f32>(0.0, 0.0, 0.0, a);
 }
 "#;
 
 const ACCUM_GRAIN_SAMPLE: &str = r#"
-fn sample_grain_canvas(world: vec2<f32>, invert: bool) -> f32 {
+fn sample_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
     let p = world + frame.grain_tile.zw;
     let uv = vec2<f32>(dot(frame.grain_axes.xz, p), dot(frame.grain_axes.yw, p)) / frame.grain_tile.xy;
-    let raw = textureSampleLevel(grain_tex, grain_sampler, uv, frame.grain_params.y).r;
-    return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, invert);
+    let sharp = (flags & FLAG_SHARP_GRAIN) != 0u;
+    let raw = sample_grain_raw(uv, frame.grain_params.y, sharp, frame.grain_sharp.xy, frame.grain_sharp.z);
+    return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, (flags & FLAG_INVERT_GRAIN) != 0u);
 }
-fn sample_grain_moving(dp: vec2<f32>, xform: vec4<f32>, lod: f32, invert: bool) -> f32 {
+fn sample_grain_moving(dp: vec2<f32>, xform: vec4<f32>, extra_off: vec2<f32>, lod: f32, flags: u32) -> f32 {
     let off = vec2<f32>(
         dot(frame.grain_axes.xz, frame.grain_tile.zw),
         dot(frame.grain_axes.yw, frame.grain_tile.zw),
     ) / frame.grain_tile.xy;
-    let uv = vec2<f32>(dot(dp, xform.xy), dot(dp, xform.zw)) + off;
-    let raw = textureSampleLevel(grain_tex, grain_sampler, uv, lod).r;
-    return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, invert);
+    let uv = vec2<f32>(dot(dp, xform.xy), dot(dp, xform.zw)) + off + extra_off;
+    let sharp = (flags & FLAG_SHARP_GRAIN) != 0u;
+    let raw = sample_grain_raw(uv, lod, sharp, frame.grain_sharp.xy, frame.grain_sharp.z);
+    return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, (flags & FLAG_INVERT_GRAIN) != 0u);
 }
 "#;
 

@@ -1048,7 +1048,7 @@ impl DabGenerator {
         let stamp = brush.is_stamp();
         let connected = brush.contact.is_some();
         let heading = strand_diameter(brush).is_some();
-        let shaped_dab = |evaluated: &EvaluatedDab, seed| if dry { evaluated.dab } else { self.copy_contact(evaluated, brush, seed) };
+        let shaped_dab = |e: &EvaluatedDab, s| if dry { e.dab } else { self.copy_contact(e, brush, s).0 };
         let thinning = resolution.preview.zip(size_mapping(brush).map(|(_, mapping)| mapping));
         let mut linked = previous.map(|(_, dab)| dab);
         let mut push = |mut dab: Dab, output: &mut Vec<Dab>| {

@@ -242,6 +242,24 @@ fn box_resize_gray(w: u32, h: u32, pixels: &[u8], nw: u32, nh: u32) -> Vec<u8> {
     out
 }
 
+pub(super) fn store_square_tip_asset(
+    side: u32, pixels: &[u8],
+    assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
+    budget: &mut BrushJobBudget,
+) -> Result<String, BrushImportRefusal> {
+    if side == 0 || pixels.len() != (side as usize).saturating_mul(side as usize) {
+        return Err(BrushImportRefusal::InvalidImage);
+    }
+    let id = tip_identity(side, side, pixels);
+    let key = (BrushAssetKind::Tip, id.clone());
+    if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(key) {
+        let png = encode_tip_png(side, side, pixels).map_err(|_| BrushImportRefusal::InvalidImage)?;
+        budget.charge_assets(1, png.len() as u64)?;
+        e.insert(png);
+    }
+    Ok(tip_asset_id(&id))
+}
+
 pub(super) fn store_tip_asset(
     w: u32, h: u32, pixels: &[u8],
     assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
@@ -268,14 +286,7 @@ pub(super) fn store_tip_asset(
         }
         buf
     };
-    let id = tip_identity(side, side, &square);
-    let key = (BrushAssetKind::Tip, id.clone());
-    if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(key) {
-        let png = encode_tip_png(side, side, &square).map_err(|_| BrushImportRefusal::InvalidImage)?;
-        budget.charge_assets(1, png.len() as u64)?;
-        e.insert(png);
-    }
-    Ok((tip_asset_id(&id), downsampled))
+    Ok((store_square_tip_asset(side, &square, assets, budget)?, downsampled))
 }
 
 pub(super) fn paper_extent(w: u32, h: u32) -> (u32, u32) {

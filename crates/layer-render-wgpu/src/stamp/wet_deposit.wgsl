@@ -8,6 +8,7 @@ struct DabExtra {
     params: vec4<f32>,
     grain_xform: vec4<f32>,
     fade_grain_lod: vec4<f32>,
+    post: vec4<f32>,
 }
 
 struct TileJob {
@@ -27,6 +28,7 @@ struct AccumUniform {
     grain_axes: vec4<f32>,
     grain_params: vec4<f32>,
     blend_params: vec4<u32>,
+    grain_sharp: vec4<u32>,
 }
 
 struct WetDepositDabs {
@@ -54,6 +56,7 @@ const FLAG_HAS_EXTRA: u32 = 4u;
 const FLAG_NO_AA: u32 = 8u;
 const FLAG_MOVING_GRAIN: u32 = 16u;
 const FLAG_TILT_FADE: u32 = 32u;
+const FLAG_SHARP_GRAIN: u32 = 256u;
 
 struct Held {
     paint: vec4<f32>,
@@ -164,9 +167,8 @@ fn eval_wet_mask(world: vec2<f32>, cd: CompactDab, extra: DabExtra, canvas_g: f3
     }
     if m > 0.0 && (flags & FLAG_HAS_GRAIN) != 0u {
         let moving = (flags & FLAG_MOVING_GRAIN) != 0u;
-        let invert = (flags & FLAG_INVERT_GRAIN) != 0u;
-        let g = select(canvas_g, sample_grain_moving(d, extra.grain_xform, extra.fade_grain_lod.z, invert), moving);
-        m = apply_grain_mode(m, g, extra.params.z, grain_mode);
+        let mg = sample_grain_moving(d, extra.grain_xform, vec2<f32>(0.0), extra.fade_grain_lod.z, flags);
+        m = apply_grain_mode(m, select(canvas_g, mg, moving), extra.params.z, grain_mode);
     }
     return vec3<f32>(loc.x, loc.y, m);
 }
@@ -199,9 +201,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let wx0 = f32(gx0) + 0.5;
     var grain = vec2<f32>(1.0);
     if (flags & FLAG_HAS_GRAIN) != 0u && (flags & FLAG_MOVING_GRAIN) == 0u {
-        let inv = (flags & FLAG_INVERT_GRAIN) != 0u;
-        grain.x = sample_grain_canvas(vec2<f32>(wx0, wy), inv);
-        if has_p1 { grain.y = sample_grain_canvas(vec2<f32>(wx0 + 1.0, wy), inv); }
+        grain.x = sample_grain_canvas(vec2<f32>(wx0, wy), flags);
+        if has_p1 { grain.y = sample_grain_canvas(vec2<f32>(wx0 + 1.0, wy), flags); }
     }
 
     var state = array<vec4<f32>, 2>(vec4<f32>(0.0), vec4<f32>(0.0));

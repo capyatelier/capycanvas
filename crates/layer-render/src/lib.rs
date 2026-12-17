@@ -331,6 +331,9 @@ pub struct DabStyle {
     pub second_tip: Option<layer_core::BrushSecondTip>,
     pub second_color: [f32; 3],
     pub grain_seed: Option<u64>,
+    pub ordered_stamp: bool,
+    pub classic_tip_lod: bool,
+    pub sharp_grain: bool,
 }
 impl DabStyle {
     pub fn is_stamp(&self) -> bool {
@@ -405,6 +408,9 @@ impl DabStyle {
             second_tip: brush.second_tip_for(tool, false).cloned(),
             second_color: std::array::from_fn(|i| brush.color_dynamics.secondary_color_rgba_linear[i]),
             grain_seed: None,
+            ordered_stamp: brush.stabilization.filter == layer_core::InputFilter::Ordered,
+            classic_tip_lod: brush.options.as_deref().is_some_and(|o| o.classic_tip_lod),
+            sharp_grain: brush.options.as_deref().is_some_and(|o| o.sharp_grain),
         }
     }
 }
@@ -566,6 +572,9 @@ fn stamp_thinnest_drawn(style: &DabStyle, display_shift: u32) -> f32 {
 }
 
 pub fn stamp_is_hairline(dab: &Dab, style: &DabStyle, display_shift: u32) -> bool {
+    if style.ordered_stamp {
+        return false;
+    }
     let thinnest = dab.radii[0].min(dab.radii[1]);
     let least = stamp_thinnest_drawn(style, display_shift);
     if style.rendering.anti_aliasing {
@@ -591,31 +600,102 @@ pub fn stamp_hairline(mut dab: Dab, style: &DabStyle, display_shift: u32) -> Dab
     dab
 }
 
+pub fn ordered_analytic_radius(rx: f32, thinning: f32, hardness: f32, no_aa: bool) -> f32 {
+    let r = rx.max(0.0);
+    if r <= 0.0 || !r.is_finite() { return 0.0; }
+    let h = if thinning.is_finite() { thinning.clamp(0.0, 1.0) } else { 1.0 };
+    let b = if h > 0.0 { r / h } else { r };
+    let t = if hardness.is_finite() { ((hardness - 0.75) / 0.2).clamp(0.0, 1.0) } else { 1.0 };
+    let z = 1.0 - t * (0.45 - 0.14 * b).max(0.0);
+    let f = if no_aa || !b.is_finite() { 0.0 } else {
+        0.25 * (b - 1.0).clamp(0.0, 1.0) * (1.0 - 0.5 * ((b - 8.0) / 24.0).clamp(0.0, 1.0))
+    };
+    (r * (1.096 + (0.971 - 1.096) * t) + h * ((0.36 + (0.735 - 0.36) * t) * z - f)).max(0.0)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct OrderedDabGeom {
+    pub r: f32, pub hx: f32, pub hy: f32, pub pad_x: f32, pub pad_y: f32, pub cos: f32, pub sin: f32,
+}
+impl OrderedDabGeom {
+    pub fn world_bounds(self, center: Point) -> [f32; 4] {
+        let (ex, ey) = (self.hx + self.pad_x, self.hy + self.pad_y);
+        let (dx, dy) = ((ex * self.cos).abs() + (ey * self.sin).abs(), (ex * self.sin).abs() + (ey * self.cos).abs());
+        [center.x - dx, center.y - dy, center.x + dx, center.y + dy]
+    }
+}
+
+pub fn ordered_dab_geom(dab: &Dab, style: &DabStyle, display_shift: u32) -> OrderedDabGeom {
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    let no_aa = !style.rendering.anti_aliasing;
+    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let [cos, sin] = if dab.rotation[0].is_finite() && dab.rotation[1].is_finite() { dab.rotation } else { [1.0, 0.0] };
+    let aspect = if dab.radii[0] > 0.0 && dab.radii[1].is_finite() {
+        (dab.radii[1] / dab.radii[0]).clamp(0.05, 20.0)
+    } else { 1.0 };
+    let rim = std::f32::consts::FRAC_1_SQRT_2;
+    if analytic {
+        let grown = ordered_analytic_radius(dab.radii[0], 1.0, dab.hardness, no_aa);
+        let r = ((grown + 0.5) * inv_scale - 0.5).max(0.0).max(0.25);
+        let (hx, hy) = (r, (r * aspect).max(0.001));
+        let pad = |h: f32| if no_aa { 1.0 } else { (h * (1.0 / 0.797 - 1.0) + rim).max(1.0) };
+        OrderedDabGeom { r, hx, hy, pad_x: pad(hx), pad_y: pad(hy), cos, sin }
+    } else {
+        let r = ((dab.radii[0].max(0.0) + rim) * inv_scale - rim).max(0.0).max(0.01);
+        let (hx, hy) = (r + rim, (r * aspect).max(0.001) + rim);
+        OrderedDabGeom { r, hx, hy, pad_x: 1.0, pad_y: 1.0, cos, sin }
+    }
+}
+
+fn clamp_pixel_box(cx: f32, cy: f32, hx: f32, hy: f32, extent: [u32; 2]) -> Option<(u32, u32, u32, u32)> {
+    let min_x = (cx - hx).floor().max(0.0) as u32;
+    let min_y = (cy - hy).floor().max(0.0) as u32;
+    let max_x = ((cx + hx).ceil().max(0.0) as u32).min(extent[0]);
+    let max_y = ((cy + hy).ceil().max(0.0) as u32).min(extent[1]);
+    (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
+}
+
+pub fn stamp_dab_pixel_bounds_for_style(
+    dab: &Dab,
+    style: &DabStyle,
+    extent: [u32; 2],
+    display_shift: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if !style.ordered_stamp {
+        let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+        return stamp_dab_pixel_bounds_shifted(dab, analytic, extent, display_shift);
+    }
+    if ![dab.center.x, dab.center.y, dab.radii[0], dab.radii[1], dab.flow, dab.color_rgba_linear[3]]
+        .into_iter().all(f32::is_finite)
+    { return None; }
+    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let g = ordered_dab_geom(dab, style, display_shift);
+    let (ex, ey) = (g.hx + g.pad_x, g.hy + g.pad_y);
+    clamp_pixel_box(
+        dab.center.x * inv_scale, dab.center.y * inv_scale,
+        (ex * g.cos).abs() + (ey * g.sin).abs() + 1.0, (ex * g.sin).abs() + (ey * g.cos).abs() + 1.0, extent,
+    )
+}
+
 pub fn stamp_dab_pixel_bounds_shifted(
     dab: &Dab,
     analytic: bool,
     extent: [u32; 2],
     display_shift: u32,
 ) -> Option<(u32, u32, u32, u32)> {
+    if ![dab.center.x, dab.center.y, dab.radii[0], dab.radii[1]].into_iter().all(f32::is_finite) {
+        return None;
+    }
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
-    let cx = dab.center.x * inv_scale;
-    let cy = dab.center.y * inv_scale;
     let rx = (dab.radii[0] * inv_scale).max(1.0);
     let ry = (dab.radii[1] * inv_scale).max(1.0);
     let [cos, sin] = dab.rotation;
     let (hx, hy) = if analytic {
         ((rx * cos).hypot(ry * sin) + 1.0, (rx * sin).hypot(ry * cos) + 1.0)
     } else {
-        (
-            (rx * cos).abs() + (ry * sin).abs() + 1.0,
-            (rx * sin).abs() + (ry * cos).abs() + 1.0,
-        )
+        ((rx * cos).abs() + (ry * sin).abs() + 1.0, (rx * sin).abs() + (ry * cos).abs() + 1.0)
     };
-    let min_x = (cx - hx).floor().max(0.0) as u32;
-    let min_y = (cy - hy).floor().max(0.0) as u32;
-    let max_x = ((cx + hx).ceil().max(0.0) as u32).min(extent[0]);
-    let max_y = ((cy + hy).ceil().max(0.0) as u32).min(extent[1]);
-    (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
+    clamp_pixel_box(dab.center.x * inv_scale, dab.center.y * inv_scale, hx, hy, extent)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -661,6 +741,7 @@ pub fn stamp_reduced_plan_kind(
         || style.rendering.wet_edge > 0.0
         || style.rendering.burnt_edge > 0.0
         || per_dab_blend
+        || style.ordered_stamp
         || stamp_second_field(style, is_mask).is_some()
     {
         return None;

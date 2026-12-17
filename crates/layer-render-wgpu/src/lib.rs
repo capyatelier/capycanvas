@@ -2003,7 +2003,7 @@ impl WgpuRasterizer {
             self.tip_arrays.push(entry);
             return Ok(out);
         }
-        let side = max_side.clamp(1, layer_core::tip_masks::MAX_TIP_SIDE);
+        let side = max_side.clamp(1, layer_core::tip_masks::MAX_STORED_TIP_SIDE);
         let levels = 32 - side.leading_zeros();
         let layers = assets.len() as u32;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -7214,6 +7214,9 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
             contact: None,
             retouch: None,
             blend_space: layer_core::BlendSpace::Linear,
+            ordered_stamp: false,
+            classic_tip_lod: false,
+            sharp_grain: false,
         }
     }
 

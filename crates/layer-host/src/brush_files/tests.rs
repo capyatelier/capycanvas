@@ -970,7 +970,7 @@ fn procreate_moving_grain_turns_with_the_stroke_and_texturized_grain_stays_put()
         let grain = snap.grain.unwrap();
         (grain.scale_with_size, grain.offset_jitter, grain.rotate_with_stroke, brush.settings.get("grain_rotation").map(|r| (r * 1000.0).round() / 1000.0))
     };
-    assert_eq!(grain_of(1.0, 1.0, 1.0), (0.0, false, 0.0, Some(1.0)));
+    assert_eq!(grain_of(1.0, 1.0, 1.0), (0.0, false, 1.0, None));
     assert_eq!(grain_of(0.0, 1.0, 1.0), (0.0, true, 1.0, None));
     assert_eq!(grain_of(0.0, -1.0, 3.0), (0.0, true, -1.0, Some(-1.571)));
 }
@@ -978,30 +978,27 @@ fn procreate_moving_grain_turns_with_the_stroke_and_texturized_grain_stays_put()
 #[test]
 fn procreate_moving_grain_zoom_runs_from_following_size_to_cropped() {
     let grain = layer_core::tip_masks::encode_tip_png(16, 16, &[128; 256]).unwrap();
-    let grows = |mut fields: Vec<(&'static str, f64)>| {
+    let zoom_of = |mut fields: Vec<(&'static str, f64)>| {
         fields.push(("textureApplication", 0.0));
         let brush = procreate_brush_with(fields, &[("Grain.png", &grain)]);
-        let base = brush.base_preset().unwrap() as u32;
-        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().grain.unwrap().scale_with_size
+        brush.to_snapshot().unwrap().options.as_deref().map_or(0.0, |o| o.grain_zoom)
     };
-    assert_eq!([1.0, 0.0, 0.25].map(|zoom| grows(vec![("textureZoom", zoom)])), [0.0, 1.0, 0.75]);
-    assert_eq!(grows(vec![("textureZoom", 0.25), ("grainDepth", 0.0)]), 0.25);
+    assert_eq!([1.0, 0.0, 0.25].map(|zoom| zoom_of(vec![("textureZoom", zoom)])), [1.0, 0.0, 0.25]);
+    assert_eq!(zoom_of(vec![("textureZoom", 0.25), ("grainDepth", 0.0)]), 0.25);
     let graph = procreate_brush_with_curves(vec![("textureApplication", 0.0), ("textureZoom", 0.25)], &[("dynamicsPressureGrainZoomCurve", &[(0.0, 0.0), (1.0, 1.0)])], &[("Grain.png", &grain)]);
-    assert_eq!(graph.settings.get("grain_grows"), Some(&0.25));
+    assert_eq!(graph.options.as_ref().unwrap().grain_zoom, 0.25);
 }
 
 #[test]
 fn procreate_grain_depth_jitter_varies_depth_at_random() {
     let grain = layer_core::tip_masks::encode_tip_png(16, 16, &[128; 256]).unwrap();
-    let random_depth = |minimum: f64| {
+    let opts = |minimum: f64| {
         let brush = procreate_brush_with(vec![("textureApplication", 0.0), ("grainDepth", 1.0), ("grainDepthMinimum", minimum), ("textureDepthTilt", 0.0), ("grainDepthJitter", 0.25)], &[("Grain.png", &grain)]);
-        let base = brush.base_preset().unwrap() as u32;
-        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
-        snap.mappings.iter().find(|m| m.target == layer_core::BrushTarget::GrainDepth && m.sensor == layer_core::BrushSensor::Random).map(|m| (m.curve.sample(0.0) * m.output_scale + m.output_bias, m.curve.sample(1.0) * m.output_scale + m.output_bias))
+        let o = brush.to_snapshot().unwrap().options.unwrap();
+        (o.grain_depth_min, o.grain_depth_jitter)
     };
-    let (low, high) = random_depth(0.0).unwrap();
-    assert!((low - 0.75).abs() < 1e-4 && (high - 1.0).abs() < 1e-4, "{low} {high}");
-    assert_eq!(random_depth(0.2), None);
+    assert_eq!(opts(0.0), (0.0, 0.25));
+    assert_eq!(opts(0.2), (0.2, 0.25));
 }
 
 #[test]
@@ -1074,9 +1071,10 @@ fn procreate_grain_height_modes_import_from_both_numberings() {
     let as_value = |mode: GrainBlendMode| Some(mode as u8 as f32);
     assert_eq!(mode(vec![("grainBlendMode", 27.0)]), as_value(GrainBlendMode::Height));
     assert_eq!(mode(vec![("grainBlendModeExtended", 28.0), ("grainBlendMode", 27.0)]), as_value(GrainBlendMode::LinearHeight));
-    assert_eq!(mode(vec![("grainBlendModeExtended", 30.0)]), as_value(GrainBlendMode::Height));
-    assert_eq!(mode(vec![("grainBlendModeExtended", 31.0)]), as_value(GrainBlendMode::LinearHeight));
-    assert_eq!(mode(vec![("grainBlendModeExtended", 29.0)]), as_value(GrainBlendMode::Multiply));
+    assert_eq!(mode(vec![("grainBlendModeExtended", 30.0)]), as_value(GrainBlendMode::Normal));
+    assert_eq!(mode(vec![("grainBlendModeExtended", 31.0)]), as_value(GrainBlendMode::Normal));
+    assert_eq!(mode(vec![("grainBlendModeExtended", 29.0)]), as_value(GrainBlendMode::Normal));
+    assert_eq!(mode(vec![]), as_value(GrainBlendMode::Multiply));
 }
 
 #[test]
@@ -1095,9 +1093,11 @@ fn procreate_stock_tips_and_grains_pick_capy_stand_ins_by_whole_words() {
         brush.settings["hardness"]
     };
     assert_eq!(
-        ["Hard", "Medium-Hard", "Medium", "Soft", "Shade", "Blank"].map(|name| round(&format!("Brush-Preset-{name}.png"))),
-        [0.95, 0.75, 0.5, 0.15, 0.15, 1.0],
+        ["Hard", "Medium-Hard", "Medium", "Soft", "Shade"].map(|name| round(&format!("Brush-Preset-{name}.png"))),
+        [1.0, 0.75, 0.5, 0.15, 0.15],
     );
+    let full_square = layer_core::tip_masks::tip_asset_id(&layer_core::tip_masks::tip_identity(256, 256, &[255; 256 * 256]));
+    assert_eq!(stock("bundledShapePath", "Brush-Preset-Blank.png").tip, Some(SavedBrushTip::Image { asset: full_square }));
     let image = |path: &str| stock("bundledShapePath", path).tip;
     let builtin = |asset: &str| Some(SavedBrushTip::Image { asset: asset.into() });
     assert_eq!(image("Brush-Artery-Burst.jpg"), builtin(SPLATTER_TIP_ASSET));
@@ -1117,12 +1117,31 @@ fn procreate_stock_tips_and_grains_pick_capy_stand_ins_by_whole_words() {
 }
 
 #[test]
+fn a_blank_procreate_grain_is_kept_only_when_its_tone_weakens_the_paint() {
+    let kept = |fields: &[(&'static str, f64)]| {
+        let archive = build_procreate_archive(|b| {
+            let mut entries = vec![("name", b.string("Blank")), ("bundledGrainPath", b.string("Brush-Preset-Blank.png"))];
+            entries.extend(fields.iter().map(|&(key, value)| (key, super::plist::Value::Real(value))));
+            entries
+        }, 100_000);
+        let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
+        let read = read_brush_file(&mut Cursor::new(&zip), "blank.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        read.manifest.brushes.into_iter().next().unwrap().texture.is_some()
+    };
+    assert!(kept(&[("textureBrightness", -0.25)]));
+    assert!(kept(&[("textureContrast", -0.36)]));
+    assert!(!kept(&[("textureBrightness", 0.75), ("textureContrast", 0.98)]));
+    assert!(!kept(&[("textureBrightness", 0.6), ("textureContrast", -0.33)]));
+}
+
+#[test]
 fn procreate_orientations_turn_shapes_and_grains_by_quarter_turns() {
     let grain = layer_core::tip_masks::encode_tip_png(16, 16, &[128; 256]).unwrap();
+    let plain_tex = procreate_brush_with(vec![("textureApplication", 1.0)], &[("Grain.png", &grain)]).texture;
     let turned = |fields: Vec<(&'static str, f64)>| {
         let brush = procreate_brush_with(fields, &[("Grain.png", &grain)]);
         let quarter_turns = |key: &str| (brush.settings.get(key).copied().unwrap_or(0.0) / std::f32::consts::FRAC_PI_2).round();
-        (quarter_turns("angle"), quarter_turns("grain_rotation"), brush.settings.contains_key("grain_invert"))
+        (quarter_turns("angle"), quarter_turns("grain_rotation"), brush.texture != plain_tex)
     };
     let shape = |orientation: f64| turned(vec![("shapeOrientation", orientation)]).0;
     assert_eq!([1.0, 2.0, 3.0, 4.0, 5.0].map(shape), [0.0, 2.0, 1.0, -1.0, 0.0]);
@@ -1480,6 +1499,8 @@ fn clip_studio_resized_ribbons_keep_their_fixed_taper_length() {
     assert!((snap.taper.fixed_widths[0] * snap.diameter - 60.0).abs() < 1e-3, "{}", snap.taper.fixed_widths[0] * snap.diameter);
 }
 
+mod procreate_sources;
+
 #[test]
 fn clip_studio_tips_blended_by_darken_never_build_up_within_a_stroke() {
     let rows = [
@@ -1509,6 +1530,66 @@ fn clip_studio_tips_blended_by_darken_never_build_up_within_a_stroke() {
     let overlap = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap().settings.get("overlap").copied();
     let (max, uniform) = (Some(layer_core::BrushAccumulation::Max as u8 as f32), Some(layer_core::BrushAccumulation::Uniform as u8 as f32));
     assert_eq!(rows.map(|row| overlap(row.0)), [max, uniform, uniform, uniform, uniform, uniform]);
+}
+
+mod procreate_grain;
+
+#[test]
+fn procreate_dabs_without_bleed_keep_their_full_coverage() {
+    let shape = layer_core::tip_masks::encode_tip_png(8, 8, &[255; 64]).unwrap();
+    let pack = procreate_brush_with_curves(
+        vec![("maxSize", 0.25), ("paintSize", 1.0), ("paintOpacity", 1.0), ("plotSpacing", 0.2)], &[], &[("Shape.png", &shape)],
+    );
+    let points: Vec<_> = (0..3).map(|i| layer_core::StrokePoint {
+        position: layer_core::Point { x: 40.0 + i as f32 * 40.0, y: 40.0 },
+        pressure: 1.0, elapsed_micros: i * 8000, tilt: [0.0; 2], twist: 0.0,
+    }).collect();
+    let mut stroke = layer_core::Stroke::new(
+        layer_core::StrokeId(12), layer_core::SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
+        layer_core::StrokeTool::Brush, pack.to_snapshot().unwrap(), points,
+    ).unwrap();
+    stroke.pen_up = true;
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
+    assert!(dabs.len() >= 2);
+    assert!(dabs.iter().all(|dab| dab.material[3] == 0.0), "{:?}", dabs[0].material);
+}
+
+#[test]
+fn procreate_bleed_and_first_group_moving_grain_turn_follow_equations() {
+    let shape = layer_core::tip_masks::encode_tip_png(8, 8, &[255; 64]).unwrap();
+    let grain = layer_core::tip_masks::encode_tip_png(8, 8, &(0..64).map(|i| (i * 4) as u8).collect::<Vec<_>>()).unwrap();
+    let pack = procreate_brush_with_curves(
+        vec![
+            ("textureApplication", 0.0), ("textureOffsetJitter", 0.0), ("textureScale", 1.0),
+            ("textureRotation", 0.5), ("shapeRotation", 1.0), ("minSize", 0.0), ("maxSize", 0.25),
+            ("paintSize", 1.0), ("paintOpacity", 1.0), ("plotSpacingVersion", 1.0), ("plotSpacing", 0.2),
+            ("dynamicsPressureSize", 0.0), ("dynamicsPressureOpacity", 0.0), ("plotSmoothing", 0.0),
+            ("dynamicsPressureBleed", 0.5), ("dynamicsTiltBleed", 0.5), ("bleedTiltAngle", 0.5),
+        ],
+        &[],
+        &[("Shape.png", &shape), ("Grain.png", &grain)],
+    );
+    let brush = pack.to_snapshot().unwrap();
+    let points: Vec<_> = (0..3).map(|i| layer_core::StrokePoint {
+        position: layer_core::Point { x: 40.0 + i as f32 * 40.0, y: 40.0 },
+        pressure: 0.4, elapsed_micros: i * 8000, tilt: [0.0; 2], twist: 0.0,
+    }).collect();
+    let mut stroke = layer_core::Stroke::new(
+        layer_core::StrokeId(11), layer_core::SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
+        layer_core::StrokeTool::Brush, brush.clone(), points,
+    ).unwrap();
+    stroke.pen_up = true;
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
+    assert!(dabs.len() >= 2);
+    let b0 = (0.5_f64.powf(1.0 / 2.2) as f32).powf(2.2);
+    let b1 = b0 * (1.0 / 1024.0);
+    assert!((dabs[0].material[3] - (b0 + b1)).abs() < 1e-4, "bleed={}", dabs[0].material[3]);
+    assert!((dabs[0].contact[3] - (b0 * 0.4 + b1) / (b0 + b1)).abs() < 1e-3);
+    let expected_turn = 0.5 * (std::f32::consts::FRAC_PI_4 + brush.angle_radians);
+    assert!((dabs[0].previous_contact[2] - expected_turn).abs() < 1e-3, "first group grain turn={}", dabs[0].previous_contact[2]);
+    assert!((dabs[0].previous_contact[2] - dabs[1].previous_contact[2]).abs() < 1e-3);
 }
 
 #[test]
@@ -2397,16 +2478,22 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(wb.settings.get("alpha_cutoff_mode"), Some(&1.0));
     assert_eq!(wb.settings.get("wet_edge"), Some(&0.4));
     assert_eq!(wb.settings.get("grain_placement"), Some(&(GrainPlacement::PerStroke as u8 as f32)));
-    assert_eq!(wb.settings.get("grain_mode"), Some(&(GrainBlendMode::Height as u8 as f32)));
-    assert_eq!(wb.settings.get("grain_invert"), Some(&1.0));
+    assert_eq!(wb.settings.get("grain_mode"), Some(&(GrainBlendMode::Normal as u8 as f32)));
+    let Some(SavedBrushTexture::Image { asset: tex_asset }) = &wb.texture else { panic!("embedded grain expected") };
+    let tex_id = layer_core::paper::paper_id_from_asset(tex_asset).unwrap();
+    let tex_img = stored_paper(tex_id, &res.assets[&(BrushAssetKind::Texture, tex_id.to_string())]).unwrap();
+    let mut tex_row = vec![0; tex_img.row_bytes()];
+    tex_img.rows().read(0, &mut tex_row).unwrap();
+    assert_eq!((tex_row[0], tex_row[255]), (255, 255 - 119));
     assert_eq!(wb.settings.get("taper"), Some(&(TaperMode::Proportional as u8 as f32)));
     assert!(wb.to_snapshot().unwrap().natural_curves.as_ref().unwrap().table(layer_core::ResponseChannel::PressureOverall).is_some());
     assert_eq!(wb.meta.as_ref().and_then(|m| m.maker.as_deref()), Some("Atelier Pro"));
     let Some(SavedBrushTip::Image { asset: tip_asset }) = &wb.tip else { panic!("embedded tip expected") };
     let tip_id = tip_id_from_asset(tip_asset).unwrap();
-    let (_, _, decoded_tip) = decode_tip_png(res.assets.get(&(BrushAssetKind::Tip, tip_id.to_string())).unwrap()).unwrap();
+    let (tw, th, decoded_tip) = decode_tip_png(res.assets.get(&(BrushAssetKind::Tip, tip_id.to_string())).unwrap()).unwrap();
+    assert_eq!((tw, th), (256, 256));
     assert_eq!(decoded_tip[0], 35);
-    assert_eq!(decoded_tip[1], 215);
+    assert_eq!(decoded_tip[255], 215);
 
     assert!(res.notes.contains(&BrushImportNote::ProcreateStockAssetsReplaced));
     assert!(res.notes.contains(&BrushImportNote::ProcreateDualBrushFirstOnly));
@@ -3107,7 +3194,7 @@ fn procreate_paired_sliders_finger_pressures_and_raw_defaults() {
     assert_eq!(ext.effective_pair(ToolSlot::Smudge), ToolSliderPair::preview_fallback(0.4));
     assert_eq!(ext.tool_pairs[ToolSlot::Erase as usize], Some(ToolSliderPair::from_raw(0.75, 0.3)));
     assert_eq!(ext.finger_pressure, [0.6, 0.45, 1.0]);
-    assert_eq!(snap.hardness, 1.0);
+    assert!((snap.hardness - 0.92).abs() < 1e-6);
     assert_eq!(snap.stabilization.strength, 0.0);
     assert_eq!(snap.spacing, layer_core::SPACING_FLOOR);
 }

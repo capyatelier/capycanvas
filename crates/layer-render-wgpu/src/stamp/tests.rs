@@ -143,6 +143,9 @@ fn stamp_style(
         liquify: None,
         retouch: None,
         selection: None,
+        ordered_stamp: false,
+        classic_tip_lod: false,
+        sharp_grain: false,
     }
 }
 
@@ -771,6 +774,8 @@ fn live_stamp_resolves_over_watercolor_wetness_and_matches_merged() {
     assert_eq!(live_erase, merged_erase);
 }
 
+mod ordered_tip;
+
 #[test]
 fn alpha_threshold_smooth_with_aa_and_hard_without_aa_on_paint_and_mask() {
     let extent = [128, 128];
@@ -845,6 +850,77 @@ fn alpha_threshold_smooth_with_aa_and_hard_without_aa_on_paint_and_mask() {
         let hard_mid = hard_px.iter().filter(|p| p[3] > 0.01 && p[3] < 0.44).count();
         assert_eq!(hard_mid, 0, "is_mask={is_mask}: hard threshold must leave no intermediate alpha");
     }
+}
+
+mod ordered_grain;
+
+#[test]
+fn ordered_grain_sharp_gradation_bleed_and_blend_modes_match_equations() {
+    use ordered_tip::{close, ordered, sample};
+    let id_uni = AssetId::from("test:g1-uni");
+    let id_grad = AssetId::from("test:g1-grad");
+    let id_hi = AssetId::from("test:g1-hi512");
+    let mut style = ordered(BrushAccumulation::Flow);
+    style.grain = Some(BrushGrain {
+        placement: GrainPlacement::PerStroke, depth: 1.0, scale: 1.0, mode: GrainBlendMode::Multiply,
+        texture: Some(id_uni.clone()), ..Default::default()
+    });
+    style.sharp_grain = true;
+    let d0 = make_dab([32.5; 2], 16.0, [1.0; 4], 1.0, 1.0);
+    let uni_px = sample(style.clone(), &[d0], Some((&id_uni, 256, &vec![128u8; 256 * 256])));
+    close(pixel_at(&uni_px, 64, 32, 32)[3], 128.0 / 255.0);
+    close(pixel_at(&uni_px, 64, 35, 34)[3], 128.0 / 255.0);
+
+    let mut non_uni = vec![128u8; 256 * 256];
+    non_uni[0] = 120;
+    let mut noisy_style = style.clone();
+    noisy_style.grain.as_mut().unwrap().texture = Some(id_grad.clone());
+    let noisy_px = sample(noisy_style, &[d0], Some((&id_grad, 256, &non_uni)));
+    let diffs = (28..36).any(|x| (pixel_at(&noisy_px, 64, x, 32)[3] - 128.0 / 255.0).abs() > 0.01);
+    assert!(diffs, "non-uniform 256 sharp grain must apply cell noise");
+
+    let hi: Vec<u8> = (0..512 * 512).map(|i| if (i % 512) < 256 { 40 } else { 220 }).collect();
+    let mut hi_style = style.clone();
+    hi_style.grain.as_mut().unwrap().texture = Some(id_hi.clone());
+    hi_style.grain.as_mut().unwrap().scale = 0.25;
+    let hi_px = sample(hi_style, &[d0], Some((&id_hi, 512, &hi)));
+    let vals: Vec<f32> = (24..40).map(|x| pixel_at(&hi_px, 64, x, 32)[3]).collect();
+    assert!(vals.iter().all(|&a| (a - 40.0 / 255.0).abs() < 0.02 || (a - 220.0 / 255.0).abs() < 0.02),
+        "512 sharp grain must point-sample without blending across edge: {vals:?}");
+
+    let mut grad_style = ordered(BrushAccumulation::Flow);
+    grad_style.rendering.anti_aliasing = false;
+    let mut dg = make_dab([32.5, 32.5], 16.0, [1.0; 4], 1.0, 1.0);
+    dg.previous_contact[0] = 0.25;
+    let gpx = sample(grad_style.clone(), &[dg], None);
+    let r = layer_render::ordered_analytic_radius(16.0, 1.0, 1.0, true);
+    let ghalf = 0.5 * r / (r + std::f32::consts::FRAC_1_SQRT_2);
+    for dy in [-6i32, 0, 6] {
+        let g = 1.0 - 0.5 * (1.0 - ((dy as f32 / r) * ghalf + 0.5).clamp(0.0, 1.0));
+        close(pixel_at(&gpx, 64, 32, (32 + dy) as u32)[3], g * g * g);
+    }
+
+    let mut db = make_dab([32.5, 32.5], 16.0, [1.0; 4], 1.0, 1.0);
+    db.material[3] = 0.25;
+    db.contact[3] = 0.5;
+    let bpx = sample(grad_style, &[db], None);
+    let expected_bleed = (3.0 - 2.0 / 1.0_f32.sqrt()).clamp(0.0, 1.0);
+    close(pixel_at(&bpx, 64, 32, 32)[3], expected_bleed);
+
+    let mode_alpha = |mode| {
+        let mut st = ordered(BrushAccumulation::Flow);
+        st.grain = Some(BrushGrain {
+            placement: GrainPlacement::PerStroke, depth: 0.5, scale: 1.0, mode,
+            texture: Some(id_uni.clone()), ..Default::default()
+        });
+        let d = make_dab([32.5; 2], 16.0, [1.0; 4], 0.6, 1.0);
+        let px = sample(st, &[d], Some((&id_uni, 256, &vec![51u8; 256 * 256])));
+        pixel_at(&px, 64, 32, 32)[3]
+    };
+    close(mode_alpha(GrainBlendMode::Subtract), 0.5 * 0.6 + 0.5 * (0.6 - 0.2));
+    close(mode_alpha(GrainBlendMode::PassThrough), 0.6);
+    close(mode_alpha(GrainBlendMode::Difference), 0.5 * 0.6 + 0.5 * 0.4);
+    close(mode_alpha(GrainBlendMode::LinearBurn), 0.5 * 0.6 + 0.5 * 0.0);
 }
 
 #[test]
@@ -3778,6 +3854,7 @@ fn oracle_apply_grain(tip: f64, g: f64, depth: f64, mode: GrainBlendMode) -> f64
             let th = (1.0 - g) * d;
             if tip >= th { tip } else { tip * (1.0 - d) }
         }
+        _ => tip * mix(1.0, g, d),
     }
 }
 
@@ -4049,7 +4126,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
             if tip <= 0.0 {
                 continue;
             }
-            let xf = dab_moving_grain_xform(&moving_style, dab, grain_tile, grain_axes);
+            let xf = dab_moving_grain_xform(&moving_style, dab, grain_tile, grain_axes, [gside, gside], 0).0;
             let dp = [world[0] - f64::from(dab.center.x), world[1] - f64::from(dab.center.y)];
             let u = dp[0] * f64::from(xf[0]) + dp[1] * f64::from(xf[1]);
             let v = dp[0] * f64::from(xf[2]) + dp[1] * f64::from(xf[3]);
