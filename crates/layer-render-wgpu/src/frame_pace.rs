@@ -44,12 +44,12 @@ impl Chunk {
     }
 }
 
-struct Chunks { kinds: [Chunk; 2], in_flight: [usize; 2], in_flight_frames: usize, last_gpu_ms: Option<f64> }
+struct Chunks { kinds: [Chunk; 2], in_flight: [usize; 2], in_flight_frames: usize, last_gpu_ms: Option<f64>, last_paint: Option<(u64, f64)> }
 impl Default for Chunks {
     fn default() -> Self { Self::new([MOVING_TAPS, IDLE_TAPS]) }
 }
 impl Chunks {
-    fn new([moving, idle]: [u64; 2]) -> Self { Self { kinds: [Chunk::new(moving, true), Chunk::new(idle, false)], in_flight: [0; 2], in_flight_frames: 0, last_gpu_ms: None } }
+    fn new([moving, idle]: [u64; 2]) -> Self { Self { kinds: [Chunk::new(moving, true), Chunk::new(idle, false)], in_flight: [0; 2], in_flight_frames: 0, last_gpu_ms: None, last_paint: None } }
     fn outstanding_ms(&self) -> f64 { self.kinds.iter().zip(self.in_flight).filter(|(_, frames)| *frames > 0).map(|(chunk, frames)| chunk.work_ms() * frames as f64).sum() }
     fn in_flight_gpu_ms(&self) -> f64 {
         if self.in_flight_frames == 0 { 0.0 } else { self.in_flight_frames as f64 * self.last_gpu_ms.unwrap_or(f64::INFINITY) }
@@ -93,15 +93,22 @@ impl FramePace {
         self.grant = Some(grant);
         grant.taps
     }
-    pub fn submitted(&mut self, encoder: &crate::submission::CommandEncoder, submitted: Instant) {
+    pub fn submitted(&mut self, encoder: &crate::submission::CommandEncoder, submitted: Instant, paint_cells: u64) {
         let (Some(grant), Some((begun, earlier))) = (self.grant.take(), self.begun.clone()) else { return };
         let cpu_ms = milliseconds(submitted.saturating_duration_since(begun));
         let (chunks, interval_ms) = (self.chunks.clone(), self.interval_ms(grant.kind));
         chunks.lock().unwrap().submit(grant);
         encoder.on_submitted_work_done(move || {
             let gpu_ms = busy_ms(earlier.get().copied(), submitted, Instant::now());
-            chunks.lock().unwrap().complete(grant, [cpu_ms, gpu_ms], interval_ms);
+            let mut guard = chunks.lock().unwrap();
+            guard.complete(grant, [cpu_ms, gpu_ms], interval_ms);
+            if paint_cells > 0 {
+                guard.last_paint = Some((paint_cells, gpu_ms));
+            }
         });
+    }
+    pub fn take_paint_timing(&self) -> Option<(u64, f64)> {
+        self.chunks.lock().unwrap().last_paint.take()
     }
     pub fn allow_stamp_preview(&self) -> bool {
         let chunks = self.chunks.lock().unwrap();

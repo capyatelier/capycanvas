@@ -62,6 +62,9 @@ impl CanvasRenderer for AttachedRenderer {
     fn memory_headroom(&self) -> Option<u64> {
         self.0.as_deref().and_then(CanvasRenderer::memory_headroom)
     }
+    fn take_paint_timing(&self) -> Option<(u64, f64)> {
+        self.0.as_deref().and_then(CanvasRenderer::take_paint_timing)
+    }
     fn new_drawing_working_bytes(&self,viewport:[u32;2])->Option<u64> {
         self.0.as_deref().and_then(|gpu|gpu.new_drawing_working_bytes(viewport))
     }

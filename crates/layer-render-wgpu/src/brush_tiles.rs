@@ -869,9 +869,9 @@ mod tests {
             }, |_| [1024, 256]).unwrap();
             assert!(packet_tiles[0].is_empty(), "stamp packet bypasses legacy tile planner: {style:?}");
             for dab in unfed {
-                assert!(crate::stamp::batch_touched_pages(&style, &[dab], [1024, 256]).is_empty(), "{style:?} {dab:?}");
+                assert!(layer_render::stamp_touched_pages(&style, &[dab], [1024, 256], 0).is_empty(), "{style:?} {dab:?}");
             }
-            assert_eq!(crate::stamp::batch_touched_pages(&style, &[fed], [1024, 256]).into_iter().collect::<Vec<_>>(), [[3, 0]], "{style:?}");
+            assert_eq!(layer_render::stamp_touched_pages(&style, &[fed], [1024, 256], 0).into_iter().collect::<Vec<_>>(), [[3, 0]], "{style:?}");
         }
         let planned = |batch: DabBatch, color| unfed.iter().all(|dab| pages(&batch, std::slice::from_ref(dab), color) == [[0, 0]]);
         assert!(planned(DabBatch { kind: DabBatchKind::Preview, ..batch(&dry, 1) }, LayerColorMode::FullColor));

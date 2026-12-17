@@ -338,9 +338,11 @@ pub(crate) fn grain_mode_code(mode: GrainBlendMode) -> u32 {
     mode as u32
 }
 
-pub(crate) fn dab_flow_cap(rule: BrushAccumulation, dab: &Dab) -> (f32, f32) {
-    layer_render::stamp_dab_flow_cap(rule, dab)
-}
+pub(crate) use layer_render::{
+    stamp_dab_flow_cap as dab_flow_cap, stamp_dab_is_fed as dab_is_fed,
+    stamp_dab_pixel_bounds_shifted as dab_pixel_bounds_shifted, stamp_hairline as hairline,
+    stamp_is_hairline as is_hairline,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TipMetrics<'a> {
@@ -355,25 +357,12 @@ impl TipMetrics<'_> {
     }
 }
 
-pub(crate) fn is_hairline(dab: &Dab, style: &DabStyle, display_shift: u32) -> bool {
-    layer_render::stamp_is_hairline(dab, style, display_shift)
-}
-
-pub(crate) fn hairline(dab: Dab, style: &DabStyle, display_shift: u32) -> Dab {
-    layer_render::stamp_hairline(dab, style, display_shift)
-}
-
 pub(crate) fn hairlines<'a>(dabs: &'a [Dab], style: &DabStyle, display_shift: u32) -> std::borrow::Cow<'a, [Dab]> {
     if dabs.iter().any(|dab| is_hairline(dab, style, display_shift)) {
         std::borrow::Cow::Owned(dabs.iter().map(|&dab| hairline(dab, style, display_shift)).collect())
     } else {
         std::borrow::Cow::Borrowed(dabs)
     }
-}
-
-pub(crate) fn dab_is_fed(rule: BrushAccumulation, dab: &Dab) -> bool {
-    let (eff_flow, cap) = dab_flow_cap(rule, dab);
-    eff_flow > 0.0 && cap > 0.0
 }
 
 pub(crate) fn encode_dab_geom_shifted(
@@ -665,21 +654,8 @@ pub(crate) fn choose_tile_size(
     sizes[best]
 }
 
-pub(crate) fn dab_pixel_bounds(
-    dab: &Dab,
-    analytic: bool,
-    extent: [u32; 2],
-) -> Option<(u32, u32, u32, u32)> {
+pub(crate) fn dab_pixel_bounds(dab: &Dab, analytic: bool, extent: [u32; 2]) -> Option<(u32, u32, u32, u32)> {
     dab_pixel_bounds_shifted(dab, analytic, extent, 0)
-}
-
-pub(crate) fn dab_pixel_bounds_shifted(
-    dab: &Dab,
-    analytic: bool,
-    extent: [u32; 2],
-    display_shift: u32,
-) -> Option<(u32, u32, u32, u32)> {
-    layer_render::stamp_dab_pixel_bounds_shifted(dab, analytic, extent, display_shift)
 }
 
 pub(crate) fn classify_color_range(

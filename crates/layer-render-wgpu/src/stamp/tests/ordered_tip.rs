@@ -198,7 +198,7 @@ fn wet_reversal_substep_draws_its_whole_scaled_extent() {
     let first = make_dab([56.5, 128.5], 96., [1.; 4], 0.5, 0.75);
     let mut last = make_dab([72.5, 128.5], 96., [1.; 4], 0.5, 0.75);
     last.rotation = [-1., 0.000001];
-    let mid = expand_wet_dabs(&style, &[first, last], &mut None)[1];
+    let mid = layer_render::stamp_expand_wet_dabs(&style, &[first, last], &mut None)[1];
     assert_eq!(mid.rotation, [0., 0.5]);
     let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
     let doc = doc_with_color(extent, color, LayerColorMode::FullColor);

@@ -560,7 +560,161 @@ pub fn watercolor_footprint(dabs: &[Dab], margin: bool, tiles: [u32; 2]) -> impl
     })
 }
 
+pub const MAX_SMUDGE_DABS_PER_BATCH: usize = 6;
+pub const MATERIAL_TILE_CELLS: u64 = 8_192;
 pub const STAMP_SLOT_SIDE: u32 = 64;
+
+pub fn stamp_wet_dispatch_len(len: usize, k: usize, exchanged: u32) -> usize {
+    let opening = k.saturating_sub(exchanged as usize).min(len);
+    opening + (len - opening) / k * k
+}
+
+pub fn stamp_wet_groups<T>(dabs: &[T], k: usize, exchanged: u32) -> impl Iterator<Item = &[T]> {
+    let (opening, rest) = dabs.split_at(k.saturating_sub(exchanged as usize).min(dabs.len()));
+    opening.chunks(1).chain(rest.chunks(k))
+}
+
+pub fn stamp_expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) -> Vec<Dab> {
+    let sub = style.wet_substeps();
+    let primaries = slice.iter().copied().filter(|dab| !dab.is_second_tip());
+    if sub <= 1 {
+        let out: Vec<Dab> = primaries.collect();
+        if let Some(&last) = out.last() {
+            *last_dab = Some(last);
+        }
+        return out;
+    }
+    let scale_flow = matches!(
+        style.rendering.accumulation,
+        layer_core::BrushAccumulation::Flow | layer_core::BrushAccumulation::Gradual
+    );
+    let mut out = Vec::with_capacity(slice.len() * sub);
+    for dab in primaries {
+        if let Some(prev) = *last_dab {
+            let dist = (dab.center.x - prev.center.x).hypot(dab.center.y - prev.center.y);
+            let diam = (dab.radii[0].max(dab.radii[1]) * 2.0).max(1.0);
+            if dist > 0.05 * diam && dist <= 1.2 * diam {
+                let n = (dist / (0.05 * diam)).ceil().clamp(1.0, sub as f32) as usize;
+                let scale_f = |f: f32| {
+                    if scale_flow && f < 1.0 {
+                        1.0 - (1.0 - f.clamp(0.0, 1.0)).powf(1.0 / n as f32)
+                    } else {
+                        f
+                    }
+                };
+                for step in 1..=n {
+                    let t = step as f32 / n as f32;
+                    let lerp = |a: f32, b: f32| a + (b - a) * t;
+                    let rx = lerp(prev.rotation[0], dab.rotation[0]);
+                    let ry = lerp(prev.rotation[1], dab.rotation[1]);
+                    let rl = rx.hypot(ry).max(1e-6);
+                    let mut interp = dab;
+                    interp.center = Point {
+                        x: lerp(prev.center.x, dab.center.x),
+                        y: lerp(prev.center.y, dab.center.y),
+                    };
+                    interp.radii = [lerp(prev.radii[0], dab.radii[0]), lerp(prev.radii[1], dab.radii[1])];
+                    interp.rotation = [rx / rl, ry / rl];
+                    interp.color_rgba_linear =
+                        std::array::from_fn(|i| lerp(prev.color_rgba_linear[i], dab.color_rgba_linear[i]));
+                    interp.flow = scale_f(lerp(prev.flow, dab.flow));
+                    interp.hardness = lerp(prev.hardness, dab.hardness);
+                    interp.material = std::array::from_fn(|i| lerp(prev.material[i], dab.material[i]));
+                    interp.contact = std::array::from_fn(|i| lerp(prev.contact[i], dab.contact[i]));
+                    out.push(interp);
+                }
+                *last_dab = Some(dab);
+                continue;
+            }
+        }
+        out.push(dab);
+        *last_dab = Some(dab);
+    }
+    out
+}
+
+pub fn stamp_wet_valid_dab(style: &DabStyle, dab: Dab, extent: [u32; 2]) -> Option<Dab> {
+    let dab = stamp_hairline(dab, style, 0);
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    (stamp_dab_is_fed(style.rendering.accumulation, &dab)
+        && stamp_dab_pixel_bounds_shifted(&dab, analytic, extent, 0).is_some())
+    .then_some(dab)
+}
+
+pub fn stamp_wet_work(
+    style: &DabStyle,
+    slice: &[Dab],
+    extent: [u32; 2],
+    exchanged: u32,
+    limit: Option<u64>,
+) -> (usize, u64) {
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    let (mut taken, mut cells) = (0usize, 0u64);
+    for group in stamp_wet_groups(slice, style.wet_microbatch_k(), exchanged) {
+        let (mut x0, mut y0, mut x1, mut y1, mut n) = (u32::MAX, u32::MAX, 0u32, 0u32, 0u64);
+        for dab in group {
+            if let Some((a, b, c, d)) = stamp_dab_pixel_bounds_shifted(dab, analytic, extent, 0) {
+                (x0, y0, x1, y1) = (x0.min(a), y0.min(b), x1.max(c), y1.max(d));
+                n += 1;
+            }
+        }
+        let next_cells = if n > 0 && x0 < x1 && y0 < y1 {
+            let (w, h) = (x1 - x0, y1 - y0);
+            let blur = if style.wet_mix.blur > 0.0 { n * 8_192 } else { 0 };
+            cells.saturating_add(n * 4_096 + blur + u64::from(w) * u64::from(h) + 16_384)
+        } else {
+            cells
+        };
+        if let Some(max_cells) = limit && taken > 0 && next_cells > max_cells {
+            break;
+        }
+        cells = next_cells;
+        taken += group.len();
+    }
+    (taken, cells)
+}
+
+pub fn covered_tiles(rect: Rect) -> u32 {
+    if rect.is_empty() {
+        return 0;
+    }
+    let tile = layer_core::raster::TILE_SIZE as f32;
+    let span = |min: f32, max: f32| ((max / tile).ceil() - (min.max(0.) / tile).floor()).max(0.) as u32;
+    span(rect.min.x, rect.max.x) * span(rect.min.y, rect.max.y)
+}
+
+pub fn paint_work(
+    batches: &[DabBatch],
+    dabs: &[Dab],
+    mut extent_of: impl FnMut(SourceTarget) -> [u32; 2],
+) -> u64 {
+    let mut cells = 0u64;
+    for batch in batches {
+        if batch.kind != DabBatchKind::Persistent || batch.style.execution.retouches() {
+            continue;
+        }
+        if batch.style.stamp_wet_mix() && !batch.target.is_coverage() {
+            let start = batch.first_dab as usize;
+            let Some(slice) = dabs.get(start..start.saturating_add(batch.dab_count as usize)) else { continue };
+            let exchanged = if batch.stroke_start { 0 } else { batch.first_stroke_dab as u32 };
+            let (_, c) = stamp_wet_work(&batch.style, slice, extent_of(batch.target), exchanged, None);
+            cells = cells.saturating_add(c);
+        } else if !matches!(batch.style.execution, BrushExecution::Dry | BrushExecution::Watercolor) {
+            let tiles = covered_tiles(batch.damage);
+            if tiles > 0 {
+                let passes = if batch.style.execution == BrushExecution::Smudge
+                    && batch.style.blender.kind == layer_core::BlenderKind::Dither
+                {
+                    batch.dab_count.div_ceil(MAX_SMUDGE_DABS_PER_BATCH as u32)
+                } else {
+                    1
+                };
+                cells = cells.saturating_add(u64::from(tiles) * MATERIAL_TILE_CELLS * u64::from(passes));
+            }
+        }
+    }
+    cells
+}
 
 pub fn stamp_edge_radius(style: &DabStyle) -> u32 {
     let r = style.rendering;
@@ -1665,6 +1819,9 @@ pub trait CanvasRenderer {
     /// Device memory still free for this drawing's layers, when the driver
     /// reports it.
     fn memory_headroom(&self) -> Option<u64> {
+        None
+    }
+    fn take_paint_timing(&self) -> Option<(u64, f64)> {
         None
     }
     fn new_drawing_working_bytes(&self, _viewport: [u32; 2]) -> Option<u64> { None }

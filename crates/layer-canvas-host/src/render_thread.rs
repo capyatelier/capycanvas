@@ -1078,6 +1078,7 @@ struct FrameReport {
     sent: AtomicU64,
     handled: AtomicU64,
     wet: std::sync::Mutex<layer_render::WetStatus>,
+    paint_timing: std::sync::Mutex<Option<(u64, f64)>>,
     live_edit_outcomes: std::sync::Mutex<VecDeque<layer_render::LiveEditOutcome>>,
     has_live_edit_outcomes: AtomicBool,
 }
@@ -1928,6 +1929,13 @@ impl CanvasRenderer for RenderWorker {
     fn supports_raster_damage(&self) -> bool { true }
     fn memory_headroom(&self) -> Option<u64> {
         self.snapshot_gpu.as_ref().and_then(|gpu| gpu.memory_headroom())
+    }
+    fn take_paint_timing(&self) -> Option<(u64, f64)> {
+        self.report
+            .paint_timing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
     fn new_drawing_working_bytes(&self,viewport:[u32;2])->Option<u64> {
         self.snapshot_gpu.as_ref().map(|gpu|gpu.new_drawing_working_bytes(viewport))
@@ -3473,6 +3481,9 @@ impl Worker {
         let settling = self.renderer.has_pending_submission();
         if report.settling.swap(settling, Ordering::AcqRel) && !settling {
             wake_canvas(&self.wake, &self.presented_chrome);
+        }
+        if let Some(timing) = self.renderer.take_paint_timing() {
+            *report.paint_timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(timing);
         }
         let outlook = self.renderer.outlook(stamp);
         let demand = WgpuRasterizer::host_demand(outlook, stamp);

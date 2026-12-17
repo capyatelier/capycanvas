@@ -1172,7 +1172,6 @@ impl WgpuRasterizer {
         let retained=source_access::retained_targets(packet.scene);
         let reset=packet.reset_layers||packet.document_extent!=self.document_extent;
         let mut required:BTreeMap<SourceTarget,BTreeSet<[u32;2]>>=BTreeMap::new();
-        let mut wet_last_dabs:IdMap<(SourceTarget,layer_core::StrokeId),layer_render::Dab>=IdMap::default();
         for (index,(batch,tiles)) in packet.dab_batches.iter().zip(plans).enumerate() {
             if matches!(batch.target,SourceTarget::Paint(_)) {
                 let coordinates=required.entry(batch.target).or_default();
@@ -1184,11 +1183,8 @@ impl WgpuRasterizer {
                 }
                 if batch.style.stamp_wet_mix() && batch.kind!=DabBatchKind::Preview {
                     let extent=packet.scene.target_extent(batch.target);
-                    let mut last=wet_last_dabs.get(&(batch.target,batch.stroke_id)).copied()
-                        .or_else(||self.stamp.wet_last_dab(batch.target,batch.stroke_id));
                     let dabs=packet.dabs.get(batch.first_dab as usize..batch.first_dab as usize+batch.dab_count as usize).unwrap_or_default();
-                    coordinates.extend(self.stamp.wet_batch_touched_pages(batch.target,batch.stroke_id,&batch.style,dabs,extent,&mut last));
-                    if let Some(d)=last {wet_last_dabs.insert((batch.target,batch.stroke_id),d);}
+                    coordinates.extend(layer_render::stamp_touched_pages(&batch.style,dabs,extent,0));
                 }
                 if let DabBatchKind::RasterOperation(index)=batch.kind {
                     let extent=packet.scene.target_extent(batch.target);let bounds=batch_pixel_rect(batch,extent);
