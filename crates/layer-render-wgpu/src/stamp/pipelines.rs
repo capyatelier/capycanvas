@@ -591,13 +591,25 @@ fn compose_resolve(space: layer_core::color::RgbSpace, sampling: &str, out_kind:
     compose_wgsl(&parts).into_owned()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResolveRoute {
+    General,
+    OrderedPacked,
+    OrderedDirect,
+    OrderedSeparate,
+    Fast,
+}
+
 pub(crate) const ACCUM_ORDERED: usize = 1;
 pub(crate) const ACCUM_SHARP: usize = 2;
 pub(crate) const ACCUM_DIRECT: usize = 4;
 pub(crate) const ACCUM_VARIANTS: usize = 8;
-pub(crate) const PACKED_RESOLVE: u16 = 1 << ACCUM_VARIANTS;
-pub(crate) const GENERAL_RESOLVE: u16 = PACKED_RESOLVE << 1;
-const SPECIAL_MODES: [StorageMode; 3] = [StorageMode::Scalar, StorageMode::ColorSdr, StorageMode::ColorF32];
+pub(crate) const RESOLVE_GENERAL: u16 = 1 << ACCUM_VARIANTS;
+pub(crate) const RESOLVE_DIRECT: u16 = RESOLVE_GENERAL << 1;
+pub(crate) const RESOLVE_ORDERED: u16 = RESOLVE_DIRECT << 1;
+pub(crate) const RESOLVE_FAST_BIT: u16 = RESOLVE_ORDERED << 1;
+pub(crate) const RESOLVE_PACKED: u16 = RESOLVE_FAST_BIT << 1;
+const FAST_MODES: [StorageMode; 2] = [StorageMode::Scalar, StorageMode::ColorSdr];
 
 fn accum_variants(
     device: &PipelineDevice, label: String, layout: &wgpu::PipelineLayout,
@@ -816,8 +828,12 @@ pub(crate) struct StampPipelines {
     pub accum_signed: Deferred<wgpu::ComputePipeline>,
     pub resolve: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
     pub resolve_half: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
-    pub resolve_fast: [Deferred<wgpu::ComputePipeline>; SPECIAL_MODES.len()],
-    pub resolve_fast_half: [Deferred<wgpu::ComputePipeline>; SPECIAL_MODES.len()],
+    pub resolve_direct: [Deferred<wgpu::ComputePipeline>; 2],
+    pub resolve_direct_half: [Deferred<wgpu::ComputePipeline>; 2],
+    pub resolve_ordered: [Deferred<wgpu::ComputePipeline>; SECOND_MODES.len()],
+    pub resolve_ordered_half: [Deferred<wgpu::ComputePipeline>; SECOND_MODES.len()],
+    pub resolve_fast: [Deferred<wgpu::ComputePipeline>; FAST_MODES.len()],
+    pub resolve_fast_half: [Deferred<wgpu::ComputePipeline>; FAST_MODES.len()],
     pub resolve_second: [Deferred<wgpu::ComputePipeline>; 4],
     pub resolve_second_half: [Deferred<wgpu::ComputePipeline>; 4],
     pub resolve_mask: Deferred<wgpu::ComputePipeline>,
@@ -1117,12 +1133,18 @@ impl StampPipelines {
             let mode = modes[i];
             Deferred::compute(device, format!("stamp resolve half {mode:?}"), &resolve_half_pl_layout, &resolve_half_shaders[i], "main")
         });
-        let special = |mode: StorageMode, label: &str, layout, shader| {
-            let constants = if mode == StorageMode::ColorF32 { &[("RESOLVE_DIRECT_ONLY", 1.0)] } else { &[("RESOLVE_FAST", 1.0)] };
+        let specialized = |mode: StorageMode, label: &str, layout, shader, constants: &'static [(&'static str, f64)]| {
             Deferred::compute_with_constants(device, format!("stamp resolve {label} {mode:?}"), layout, shader, "main", constants)
         };
-        let resolve_fast = SPECIAL_MODES.map(|m| special(m, "fast", &resolve_pl_layout, &resolve_shaders[m.index()]));
-        let resolve_fast_half = SPECIAL_MODES.map(|m| special(m, "fast half", &resolve_half_pl_layout, &resolve_half_shaders[m.index()]));
+        let f32_i = StorageMode::ColorF32.index();
+        let resolve_direct = [("packed", &[("RESOLVE_ROUTE", 1.0)]), ("direct", &[("RESOLVE_ROUTE", 3.0)])]
+            .map(|(label, route)| specialized(StorageMode::ColorF32, label, &resolve_pl_layout, &resolve_shaders[f32_i], route));
+        let resolve_direct_half = [("packed half", &[("RESOLVE_ROUTE", 1.0)]), ("direct half", &[("RESOLVE_ROUTE", 3.0)])]
+            .map(|(label, route)| specialized(StorageMode::ColorF32, label, &resolve_half_pl_layout, &resolve_half_shaders[f32_i], route));
+        let resolve_ordered = SECOND_MODES.map(|m| specialized(m, "ordered", &resolve_pl_layout, &resolve_shaders[m.index()], &[("RESOLVE_ROUTE", 2.0)]));
+        let resolve_ordered_half = SECOND_MODES.map(|m| specialized(m, "ordered half", &resolve_half_pl_layout, &resolve_half_shaders[m.index()], &[("RESOLVE_ROUTE", 2.0)]));
+        let resolve_fast = FAST_MODES.map(|m| specialized(m, "fast", &resolve_pl_layout, &resolve_shaders[m.index()], &[("RESOLVE_FAST", 1.0)]));
+        let resolve_fast_half = FAST_MODES.map(|m| specialized(m, "fast half", &resolve_half_pl_layout, &resolve_half_shaders[m.index()], &[("RESOLVE_FAST", 1.0)]));
         let second_shaders = SECOND_IO.map(|io| {
             Deferred::wgsl(device, "stamp resolve second", resolve_second_wgsl(space, sampling, io, ResolveOut::Rgba32Float))
         });
@@ -1197,6 +1219,10 @@ impl StampPipelines {
             accum_signed,
             resolve,
             resolve_half,
+            resolve_direct,
+            resolve_direct_half,
+            resolve_ordered,
+            resolve_ordered_half,
             resolve_fast,
             resolve_fast_half,
             resolve_second,
@@ -1232,14 +1258,22 @@ impl StampPipelines {
         &self.resolve[mode.index()]
     }
 
-    pub fn color_resolve(&self, mode: StorageMode, half: bool, special: bool) -> &Deferred<wgpu::ComputePipeline> {
-        if special {
-            let i = SPECIAL_MODES.iter().position(|&m| m == mode).expect("specialized resolve storage");
-            if half { &self.resolve_fast_half[i] } else { &self.resolve_fast[i] }
-        } else if half {
-            &self.resolve_half[mode.index()]
-        } else {
-            self.resolve_pipeline(mode)
+    pub fn color_resolve(&self, mode: StorageMode, half: bool, route: ResolveRoute) -> &Deferred<wgpu::ComputePipeline> {
+        match route {
+            ResolveRoute::General => if half { &self.resolve_half[mode.index()] } else { self.resolve_pipeline(mode) },
+            ResolveRoute::OrderedPacked | ResolveRoute::OrderedDirect => {
+                debug_assert_eq!(mode, StorageMode::ColorF32);
+                let i = usize::from(route == ResolveRoute::OrderedDirect);
+                if half { &self.resolve_direct_half[i] } else { &self.resolve_direct[i] }
+            }
+            ResolveRoute::OrderedSeparate => {
+                let i = SECOND_MODES.iter().position(|&m| m == mode).expect("ordered resolve storage");
+                if half { &self.resolve_ordered_half[i] } else { &self.resolve_ordered[i] }
+            }
+            ResolveRoute::Fast => {
+                let i = FAST_MODES.iter().position(|&m| m == mode).expect("fast resolve storage");
+                if half { &self.resolve_fast_half[i] } else { &self.resolve_fast[i] }
+            }
         }
     }
 
@@ -1288,17 +1322,25 @@ impl StampPipelines {
         include_half: bool,
         include_mask: bool,
     ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
-        let packed = mode == StorageMode::ColorF32 && variants & PACKED_RESOLVE != 0;
-        let general = !packed || variants & GENERAL_RESOLVE != 0;
-        let fast = packed || matches!(mode, StorageMode::Scalar | StorageMode::ColorSdr);
+        let general = variants & RESOLVE_GENERAL != 0;
+        let packed = mode == StorageMode::ColorF32 && variants & RESOLVE_PACKED != 0;
+        let direct = mode == StorageMode::ColorF32 && variants & RESOLVE_DIRECT != 0;
+        let ordered = !mode.is_reduced() && variants & RESOLVE_ORDERED != 0;
+        let fast = matches!(mode, StorageMode::Scalar | StorageMode::ColorSdr) && variants & RESOLVE_FAST_BIT != 0;
         let fast_variants = if mode == StorageMode::ColorSdr { variants } else { 0 };
         let fast_accum = (0..ACCUM_VARIANTS).filter(move |v| fast_variants & (1 << v) != 0).map(|v| &self.accum_color_fast[v]);
         self.accum_pipelines(mode, variants).chain(fast_accum).chain([
-            general.then(|| self.resolve_pipeline(mode)),
+            general.then(|| self.color_resolve(mode, false, ResolveRoute::General)),
+            packed.then(|| self.color_resolve(mode, false, ResolveRoute::OrderedPacked)),
+            direct.then(|| self.color_resolve(mode, false, ResolveRoute::OrderedDirect)),
+            ordered.then(|| self.color_resolve(mode, false, ResolveRoute::OrderedSeparate)),
+            fast.then(|| self.color_resolve(mode, false, ResolveRoute::Fast)),
             (mode == StorageMode::ColorF32).then_some(&self.wet_seed[1]),
-            fast.then(|| self.color_resolve(mode, false, true)),
-            (include_half && general).then(|| self.color_resolve(mode, true, false)),
-            (include_half && fast).then(|| self.color_resolve(mode, true, true)),
+            (include_half && general).then(|| self.color_resolve(mode, true, ResolveRoute::General)),
+            (include_half && packed).then(|| self.color_resolve(mode, true, ResolveRoute::OrderedPacked)),
+            (include_half && direct).then(|| self.color_resolve(mode, true, ResolveRoute::OrderedDirect)),
+            (include_half && ordered).then(|| self.color_resolve(mode, true, ResolveRoute::OrderedSeparate)),
+            (include_half && fast).then(|| self.color_resolve(mode, true, ResolveRoute::Fast)),
             include_mask.then(|| self.resolve_mask_pipeline(mode)),
         ]
         .into_iter()

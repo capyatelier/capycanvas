@@ -123,12 +123,55 @@ pub(crate) fn accum_variant(style: &DabStyle, is_mask: bool) -> usize {
     .sum()
 }
 
+pub(crate) fn style_resolve_route(style: &DabStyle, is_mask: bool) -> pipelines::ResolveRoute {
+    if style.stamp_direct_feedback(is_mask) {
+        if style.stamp_direct_separate() { pipelines::ResolveRoute::OrderedDirect } else { pipelines::ResolveRoute::OrderedPacked }
+    } else if style.ordered_stamp && (is_mask || !style.stamp_wet_mix()) {
+        pipelines::ResolveRoute::OrderedSeparate
+    } else {
+        pipelines::ResolveRoute::General
+    }
+}
+
+fn ordered_fast_resolve_possible(style: &DabStyle, is_mask: bool) -> bool {
+    !is_mask
+        && !style.gamma_blend
+        && style.rendering.wet_edge <= 0.0
+        && style.rendering.burnt_edge <= 0.0
+        && style.rendering.alpha_cutoff_mode != layer_core::AlphaCutoffMode::Hard
+        && style.rendering.alpha_threshold <= 0.0
+        && !style.alpha_locked
+        && style.selection.is_none()
+        && second_field(style, is_mask).is_none()
+        && !style.grain.as_ref().is_some_and(|g| {
+            g.placement == GrainPlacement::PerStroke
+                && g.depth > 0.0
+                && (g.texture.is_some() || style.paper.is_some())
+        })
+        && (style.mode == DabMode::Erase
+            || style.rendering.blend_mode == BrushBlendMode::Normal)
+}
+
 pub(crate) fn accum_variants(style: &DabStyle, is_mask: bool) -> u16 {
     let variant = accum_variant(style, is_mask);
     let second = second_field(style, is_mask)
         .map_or(0, |second| 1 << accum_variant(&second_accum_style(style, second), false));
-    let packed = variant & pipelines::ACCUM_DIRECT != 0 && !style.stamp_direct_separate();
-    1 << variant | second | if packed { pipelines::PACKED_RESOLVE } else { pipelines::GENERAL_RESOLVE }
+    let resolve = match style_resolve_route(style, is_mask) {
+        pipelines::ResolveRoute::OrderedPacked => pipelines::RESOLVE_PACKED,
+        pipelines::ResolveRoute::OrderedDirect => pipelines::RESOLVE_DIRECT,
+        pipelines::ResolveRoute::OrderedSeparate => {
+            pipelines::RESOLVE_ORDERED
+                | if ordered_fast_resolve_possible(style, is_mask) {
+                    pipelines::RESOLVE_FAST_BIT
+                } else {
+                    0
+                }
+        }
+        pipelines::ResolveRoute::General | pipelines::ResolveRoute::Fast => {
+            pipelines::RESOLVE_GENERAL | pipelines::RESOLVE_FAST_BIT
+        }
+    };
+    1 << variant | second | resolve
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,13 +384,7 @@ fn is_fast_resolve_style(
     has_base: Option<bool>,
     blend_code: u32,
 ) -> bool {
-    let ordered_ok = !style.ordered_stamp
-        || (!style.gamma_blend
-            && style.rendering.wet_edge <= 0.0
-            && style.rendering.burnt_edge <= 0.0
-            && style.rendering.alpha_cutoff_mode != layer_core::AlphaCutoffMode::Hard
-            && (style.mode == DabMode::Erase
-                || style.rendering.blend_mode == BrushBlendMode::Normal));
+    let ordered_ok = !style.ordered_stamp || ordered_fast_resolve_possible(style, is_mask);
     !is_mask
         && ordered_ok
         && !style.stamp_direct_feedback(is_mask)
@@ -643,7 +680,7 @@ pub(crate) struct PreparedStampResolve {
 pub(crate) struct StampResolveJob {
     pub target: SourceTarget,
     pub storage: StorageMode,
-    pub fast: bool,
+    pub route: pipelines::ResolveRoute,
     pub second: bool,
     pub mask_out: bool,
     pub half_out: bool,
@@ -671,8 +708,7 @@ impl StampResolveJob {
         } else if self.second {
             pipelines.resolve_second_pipeline(self.storage, self.half_out)
         } else {
-            let direct = self.params.flags[1] & (RESOLVE_DIRECT_FEEDBACK | RESOLVE_DIRECT_SEPARATE);
-            pipelines.color_resolve(self.storage, self.half_out, self.fast || direct == RESOLVE_DIRECT_FEEDBACK)
+            pipelines.color_resolve(self.storage, self.half_out, self.route)
         }
     }
 
@@ -2879,10 +2915,15 @@ impl StampEngine {
             preview_slots,
         };
 
+        let route = if fast {
+            pipelines::ResolveRoute::Fast
+        } else {
+            style_resolve_route(&stroke.style, stroke.is_mask)
+        };
         Some(StampResolveJob {
             target,
             storage,
-            fast,
+            route,
             second: second.is_some(),
             mask_out,
             half_out,
@@ -3851,8 +3892,9 @@ impl WgpuRasterizer {
         }
         let needed = slots.len().saturating_add(second_needed);
         let max_slots = preview_max_slots(&self.device, planned_storage).max(1);
+        let packed = batch.style.stamp_direct_feedback(is_mask) && !batch.style.stamp_direct_separate();
         if needed as u32 > max_slots
-            || !preview_request_fits(planned_storage, needed, variants & pipelines::PACKED_RESOLVE != 0, dabs.len())
+            || !preview_request_fits(planned_storage, needed, packed, dabs.len())
         {
             return StampPreviewPreflight::Refused;
         }
@@ -6029,7 +6071,7 @@ impl WgpuRasterizer {
         let dabs_src: &[Dab] = active_dabs.as_deref().unwrap_or(&request.dabs);
         let storage = classify_storage(&style, dabs_src, false, space, layer_core::color::SampleDepth::U8);
         let accum_pl: Vec<_> = self.pipelines.stamp.accum_pipelines(storage, self.dispatched_accum_variants(&style, false)).cloned().collect();
-        let resolve_pl = self.pipelines.stamp.color_resolve(storage, true, direct && !style.stamp_direct_separate()).clone();
+        let resolve_pl = self.pipelines.stamp.color_resolve(storage, true, style_resolve_route(&style, false)).clone();
         if !accum_pl.iter().all(|pipeline| self.background_pipeline_ready(pipeline)) || !self.background_pipeline_ready(&resolve_pl)
             || !self.paper_ready(&style, crate::startup::OTHER)? || self.missing_brush_texture(&style).is_some()
         {
@@ -6154,7 +6196,7 @@ impl WgpuRasterizer {
             }
         }
         if !dispatches.is_empty() {
-            let resolve_pl = self.pipelines.stamp.color_resolve(sw.storage, true, direct && !sw.style.stamp_direct_separate()).clone();
+            let resolve_pl = self.pipelines.stamp.color_resolve(sw.storage, true, style_resolve_route(&sw.style, false)).clone();
             let pbuf = arena.into_buffer(&self.device, "stamp swatch resolve", wgpu::BufferUsages::UNIFORM);
             let psize = std::num::NonZeroU64::new(std::mem::size_of::<ResolveParams>() as u64);
             let g0 = bindings::group(&self.device, "stamp swatch resolve", &self.pipelines.stamp.resolve_half_layout, [

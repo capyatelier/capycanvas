@@ -416,6 +416,7 @@ pub struct ShaderBrushKey {
     reach: dry_material::Reach,
     second: (u8, Vec<layer_core::AssetId>),
     wet: [bool; 2],
+    stamp: [(u8, u16); 2],
 }
 fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> layer_render::DabStyle {
     let target = document.drawing_target().or(document.working.target);
@@ -429,11 +430,20 @@ fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> 
 }
 impl ShaderBrushKey {
     pub fn new(document: &Document, brush: &BrushSnapshot) -> Self {
+        let mask = document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage);
+        let depth = document.composition().color.depth;
+        let stamp_of = |s: &layer_render::DabStyle| if s.is_stamp() {
+            (crate::stamp::binning::style_storage(s, mask, depth) as u8, crate::stamp::accum_variants(s, mask))
+        } else {
+            (0, 0)
+        };
         let mut style = brush_style(document, brush, StrokeTool::Brush);
         let paint = BrushPassPlan::for_style(&style);
+        let paint_stamp = stamp_of(&style);
         let wet = [style.stamp_wet_mix(), style.wet_mix.blur > 0.0];
         style.mode = DabMode::Erase;
         let erase = BrushPassPlan::for_style(&style);
+        let erase_stamp = stamp_of(&style);
         Self {
             textures: WgpuRasterizer::texture_set_key(&style),
             mask_tip: style.tip.is_mask(),
@@ -447,6 +457,7 @@ impl ShaderBrushKey {
             reach: if style.is_stamp() { dry_material::Reach::NONE } else { dry_material::Reach::of(brush) },
             second: (style.second_tip.as_ref().map_or(0, |second| second.mode as u8), crate::stamp::second_tip_assets(&style).to_vec()),
             wet,
+            stamp: [paint_stamp, erase_stamp],
         }
     }
 }

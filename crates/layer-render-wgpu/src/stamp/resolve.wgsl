@@ -1,4 +1,4 @@
-override RESOLVE_DIRECT_ONLY: bool = false;
+override RESOLVE_ROUTE: u32 = 0u;
 override RESOLVE_FAST: bool = false;
 
 struct ResolveParams {
@@ -281,14 +281,14 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
     }
     let world = vec2<f32>(world_u) + vec2<f32>(0.5);
     let edge_code = params.flags.z >> 8u;
-    if RESOLVE_DIRECT_ONLY || (mode_flags & RESOLVE_DIRECT_FEEDBACK) != 0u {
+    if RESOLVE_ROUTE == 1u || RESOLVE_ROUTE == 3u || (RESOLVE_ROUTE == 0u && (mode_flags & RESOLVE_DIRECT_FEEDBACK) != 0u) {
         let slot = slot_at((local_u.x >> 6u) + 1u, (local_u.y >> 6u) + 1u);
         if slot < 0 { return untouched_value(base, mode_flags, convert_mode); }
         let st = read_stroke_texel(u32(slot), local_u.x & 63u, local_u.y & 63u);
         if st.w < 256.0 { return untouched_value(base, mode_flags, convert_mode); }
         let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
         var out_col = unpack_direct_rgba(st.x, st.w);
-        if !RESOLVE_DIRECT_ONLY && (mode_flags & RESOLVE_DIRECT_SEPARATE) != 0u {
+        if RESOLVE_ROUTE != 1u && (mode_flags & RESOLVE_DIRECT_SEPARATE) != 0u {
             let laid = clamp(st.z, 0.0, 1.0);
             if laid <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
             let pooled = pool_ordered(laid, params.grain_edge.y);
@@ -307,7 +307,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         *touched = true;
         return finalize_color_out(select(out_col, working_decode(out_col), perceptual), convert_mode);
     }
-    if (mode_flags & RESOLVE_ORDERED) != 0u {
+    if RESOLVE_ROUTE == 2u || (RESOLVE_ROUTE == 0u && (mode_flags & RESOLVE_ORDERED) != 0u) {
         let raw = read_stroke_sample(coord, world, mode_flags);
         if raw.a <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
         let is_mask = (mode_flags & RESOLVE_MASK) != 0u;
@@ -903,53 +903,62 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_
     let convert_mode = params.flags.z & 255u;
     let reduce_shift = params.out_origin_reduce.z & 0xfu;
     let out_coord = vec2<i32>(params.out_origin_reduce.xy + id.xy);
-    if reduce_shift == 0u {
-        let local_u = params.dirty_origin_size.xy + id.xy;
-        let slot_mask = params.flags.w & 0xffffu;
-        if slot_mask != 0xffffu {
-            let local_slot = ((local_u.y >> 6u) & 3u) * 4u + ((local_u.x >> 6u) & 3u);
-            if (slot_mask & (1u << local_slot)) == 0u {
-                return;
-            }
-        }
-        var touched = false;
-        store_resolve_out(out_coord, resolve_pixel(local_u, mode_flags, convert_mode, &touched));
-        return;
-    }
     let texel = params.dirty_origin_size.xy + id.xy;
     let start = texel << vec2<u32>(reduce_shift);
-    let local_slot = ((start.y >> 6u) & 3u) * 4u + ((start.x >> 6u) & 3u);
-    if (params.flags.w & (1u << local_slot)) == 0u {
-        return;
-    }
-    let valid_packed = params.out_origin_reduce.w;
-    let valid_size = vec2<u32>(valid_packed & 0xffffu, valid_packed >> 16u);
-    let side = 1u << reduce_shift;
-    let box_size = min(vec2<u32>(side), valid_size - start);
-    let perceptual_reduce = (mode_flags & RESOLVE_REDUCE_PERCEPTUAL) != 0u;
-    let dim_u = textureDimensions(base_tex);
-    let linear_fast = !perceptual_reduce
-        && (mode_flags & RESOLVE_HAS_BASE) != 0u
-        && (mode_flags & RESOLVE_MASK) == 0u
-        && all(box_size == vec2<u32>(side))
-        && all((dim_u & (dim_u - vec2<u32>(1u))) == vec2<u32>(0u));
-    if box_slot_empty(start, box_size) && (mode_flags & RESOLVE_MASK) == 0u {
-        if (mode_flags & RESOLVE_HAS_BASE) == 0u {
-            store_resolve_out(out_coord, vec4<f32>(0.0));
+    let slot_mask = params.flags.w & 0xffffu;
+    if reduce_shift != 0u || slot_mask != 0xffffu {
+        let local_slot = ((start.y >> 6u) & 3u) * 4u + ((start.x >> 6u) & 3u);
+        if (slot_mask & (1u << local_slot)) == 0u {
             return;
         }
-        if linear_fast {
-            store_resolve_out(out_coord, reduce_base_linear(start, side, vec2<f32>(dim_u)));
+    }
+    if RESOLVE_ROUTE < 2u {
+        if reduce_shift == 0u {
+            var touched = false;
+            store_resolve_out(out_coord, resolve_pixel(start, mode_flags, convert_mode, &touched));
             return;
         }
-        store_resolve_out(out_coord, average_base_box(start, box_size, perceptual_reduce));
-        return;
     }
+    var box_size = vec2<u32>(1u);
+    var side = 1u;
+    var perceptual_reduce = false;
+    var dim_u = vec2<u32>(0u);
+    var linear_fast = false;
+    if reduce_shift != 0u {
+        let valid_packed = params.out_origin_reduce.w;
+        let valid_size = vec2<u32>(valid_packed & 0xffffu, valid_packed >> 16u);
+        side = 1u << reduce_shift;
+        box_size = min(vec2<u32>(side), valid_size - start);
+        perceptual_reduce = (mode_flags & RESOLVE_REDUCE_PERCEPTUAL) != 0u;
+        dim_u = textureDimensions(base_tex);
+        linear_fast = !perceptual_reduce
+            && (mode_flags & RESOLVE_HAS_BASE) != 0u
+            && (mode_flags & RESOLVE_MASK) == 0u
+            && all(box_size == vec2<u32>(side))
+            && all((dim_u & (dim_u - vec2<u32>(1u))) == vec2<u32>(0u));
+        if box_slot_empty(start, box_size) && (mode_flags & RESOLVE_MASK) == 0u {
+            if (mode_flags & RESOLVE_HAS_BASE) == 0u {
+                store_resolve_out(out_coord, vec4<f32>(0.0));
+                return;
+            }
+            if linear_fast {
+                store_resolve_out(out_coord, reduce_base_linear(start, side, vec2<f32>(dim_u)));
+                return;
+            }
+            store_resolve_out(out_coord, average_base_box(start, box_size, perceptual_reduce));
+            return;
+        }
+    }
+    let pixel_convert = select(0u, convert_mode, reduce_shift == 0u);
     var sum = vec4<f32>(0.0);
     var any_touched = false;
     for (var sy = 0u; sy < box_size.y; sy = sy + 1u) {
         for (var sx = 0u; sx < box_size.x; sx = sx + 1u) {
-            var v = resolve_pixel(start + vec2<u32>(sx, sy), mode_flags, 0u, &any_touched);
+            var v = resolve_pixel(start + vec2<u32>(sx, sy), mode_flags, pixel_convert, &any_touched);
+            if reduce_shift == 0u {
+                store_resolve_out(out_coord, v);
+                return;
+            }
             if perceptual_reduce {
                 v = working_encode(v);
             }

@@ -4748,7 +4748,7 @@ fn empty_layer_stamp_merge_skips_companions_and_multiply_over_base_uses_fast_res
             ResolveRegion::full_page(),
         )
         .unwrap();
-    assert!(job.fast, "MultiplyGlaze over existing base must use resolve_fast");
+    assert_eq!(job.route, pipelines::ResolveRoute::Fast, "MultiplyGlaze over existing base must use resolve_fast");
     let live_mult = r.readback_srgb_rgba8().unwrap();
 
     submit_settled(
@@ -13289,10 +13289,15 @@ fn packed_feedback_prepares_both_outputs_and_admits_one_large_preview() {
     let separate = accum_variants(&edge, false);
     let f32_mode = StorageMode::ColorF32;
     let p = &r.pipelines.stamp;
-    for (set, general, small) in [(packed, false, true), (separate, true, false), (packed | separate, true, true)] {
+    for (set, plain, edges) in [(packed, true, false), (separate, false, true), (packed | separate, true, true)] {
         for half in [false, true] {
-            for (special, want) in [(false, general), (true, small)] {
-                let id = p.color_resolve(f32_mode, half, special).identity();
+            for (route, want) in [
+                (pipelines::ResolveRoute::General, false),
+                (pipelines::ResolveRoute::OrderedPacked, plain),
+                (pipelines::ResolveRoute::OrderedDirect, edges),
+                (pipelines::ResolveRoute::OrderedSeparate, false),
+            ] {
+                let id = p.color_resolve(f32_mode, half, route).identity();
                 assert_eq!(p.mode_pipelines(f32_mode, set, true, false).any(|v| v.identity() == id), want);
             }
         }
@@ -13325,4 +13330,109 @@ fn ordered_scalar_max_omits_only_empty_corners_at_native_and_preview_scale() {
             assert!(b.touched_slots.contains(&slot), "dropped {slot:?} at shift {shift}");
         }
     }
+}
+
+#[test]
+fn ordered_styles_never_require_general_resolve() {
+    use std::collections::HashSet;
+    let r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    let p = &r.pipelines.stamp;
+    let grain = |placement| Some(BrushGrain {
+        placement,
+        depth: 0.8,
+        scale: 1.0,
+        mode: GrainBlendMode::Multiply,
+        texture: Some(AssetId::from("test:grain")),
+        ..Default::default()
+    });
+    let general_ids: HashSet<usize> = pipelines::SECOND_MODES
+        .into_iter()
+        .flat_map(|m| [p.resolve[m.index()].identity(), p.resolve_half[m.index()].identity()])
+        .collect();
+    let mut checked = 0usize;
+    for acc in [BrushAccumulation::Flow, BrushAccumulation::Max, BrushAccumulation::Capped, BrushAccumulation::Gradual] {
+        for recursive_mixing in [false, true] {
+            for gamma_blend in [false, true] {
+                for (wet_edge, burnt_edge) in [(0.0, 0.0), (0.4, 0.0), (0.0, 0.4), (0.3, 0.3)] {
+                    for g in [None, grain(GrainPlacement::Moving), grain(GrainPlacement::PerStroke)] {
+                        for cutoff in [layer_core::AlphaCutoffMode::Smooth, layer_core::AlphaCutoffMode::Hard] {
+                            for blend_mode in [
+                                BrushBlendMode::Normal, BrushBlendMode::Multiply,
+                                BrushBlendMode::Behind, BrushBlendMode::Overlay,
+                                BrushBlendMode::ColorBurn, BrushBlendMode::Shade,
+                            ] {
+                                for mode in [DabMode::Paint, DabMode::Erase] {
+                                    let mut style = ordered_tip::ordered(acc);
+                                    style.mode = mode;
+                                    style.recursive_mixing = recursive_mixing;
+                                    style.gamma_blend = gamma_blend;
+                                    style.rendering.wet_edge = wet_edge;
+                                    style.rendering.burnt_edge = burnt_edge;
+                                    style.rendering.alpha_cutoff_mode = cutoff;
+                                    style.rendering.blend_mode = blend_mode;
+                                    style.grain = g.clone();
+                                    for is_mask in [false, true] {
+                                        let variants = accum_variants(&style, is_mask);
+                                        for depth in [SampleDepth::U8, SampleDepth::F32] {
+                                            let base_mode = binning::style_storage(&style, is_mask, depth);
+                                            let mut modes = vec![base_mode, StorageMode::ColorF32];
+                                            if !is_mask && mode == DabMode::Paint && !style.stamp_direct_feedback(false) {
+                                                modes.push(StorageMode::ColorSdr);
+                                                modes.push(StorageMode::ColorHdr16);
+                                            }
+                                            for m in modes {
+                                                let prepared: HashSet<usize> = p
+                                                    .mode_pipelines(m, variants, true, is_mask)
+                                                    .map(crate::Deferred::identity)
+                                                    .collect();
+                                                for id in &prepared {
+                                                    assert!(
+                                                        !general_ids.contains(id),
+                                                        "ordered style required general resolve: acc={acc:?} rec={recursive_mixing} gamma={gamma_blend} edges=({wet_edge},{burnt_edge}) cutoff={cutoff:?} blend={blend_mode:?} mode={mode:?} mask={is_mask} storage={m:?}"
+                                                    );
+                                                }
+                                                let route = style_resolve_route(&style, is_mask);
+                                                if !matches!(route, pipelines::ResolveRoute::OrderedPacked | pipelines::ResolveRoute::OrderedDirect) || m == StorageMode::ColorF32 {
+                                                    for half in [false, true] {
+                                                        assert!(prepared.contains(&p.color_resolve(m, half, route).identity()));
+                                                    }
+                                                }
+                                                if matches!(m, StorageMode::Scalar | StorageMode::ColorSdr) {
+                                                    let doc_color = DocumentColor { space: RgbSpace::Srgb, depth };
+                                                    let code = resolve_blend_code(&style, doc_color);
+                                                    let per_stroke = style.grain.as_ref().is_some_and(|g| g.placement == GrainPlacement::PerStroke);
+                                                    let fast = is_fast_resolve_style(&style, is_mask, LayerColorMode::FullColor, doc_color, per_stroke, false, Some(true), code);
+                                                    if fast {
+                                                        for half in [false, true] {
+                                                            assert!(prepared.contains(&p.color_resolve(m, half, pipelines::ResolveRoute::Fast).identity()));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        let mut needs = crate::compile::Needs::default();
+                                        needs.stroke(&r, &style, crate::dry_material::Reach::NONE, is_mask, true);
+                                        assert!(
+                                            needs.compute.iter().all(|pipe| !general_ids.contains(&pipe.identity())),
+                                            "startup stroke needs required general resolve for ordered style"
+                                        );
+                                        checked += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(checked > 1000);
+    let mut control = ordered_tip::ordered(BrushAccumulation::Flow);
+    control.ordered_stamp = false;
+    let control_variants = accum_variants(&control, false);
+    let control_ids: HashSet<usize> = p.mode_pipelines(StorageMode::Scalar, control_variants, true, false)
+        .map(crate::Deferred::identity)
+        .collect();
+    assert!(control_ids.contains(&p.resolve[StorageMode::Scalar.index()].identity()));
+    assert!(control_ids.contains(&p.resolve_half[StorageMode::Scalar.index()].identity()));
 }
