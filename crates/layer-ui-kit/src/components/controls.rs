@@ -554,9 +554,13 @@ impl BrushSwatchTexture {
         ctx.declare(rect).image(texture, uv, tint.with_alpha(alpha)).finish();
     }
 
-    pub fn paint_cutout<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, alpha: f32) {
+    pub fn paint_cutout<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, [top, bottom]: [f32; 2], alpha: f32) {
         let (texture, uv, _) = self.texture_and_uv(theme);
-        paint_eraser_cutout_band(ctx, theme, rect, uv, [(rect.width * 0.035).round(), (rect.height * 0.12).round()], texture, alpha);
+        let inset = [rect.width * 0.035, rect.height * 0.12];
+        let scale = ((bottom - top) / (rect.height - inset[1] * 2.0)).clamp(0.0, 1.0);
+        let (inset, width, height) = (inset.map(|v| v * scale), rect.width * scale, rect.height * scale);
+        let fitted = Rect::new(rect.x + (rect.width - width) * 0.5, bottom + inset[1] - height, width, height);
+        paint_eraser_cutout_band(ctx, theme, fitted, uv, inset, texture, alpha);
     }
 }
 
@@ -669,15 +673,15 @@ pub fn paint_brush_preview_row<T, O>(
         let name_style = m.typography.body;
         let preview_w = (row_rect.width - pad_x * 2.0).max(16.0);
         let preview_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
+        let label_band_h = name_style.line_height.min(preview_rect.height * 0.42);
+        let label_band_y = preview_rect.max_y() - label_band_h;
         if let Some(swatch) = spec.swatch {
             if spec.erase_cutout {
-                swatch.paint_cutout(ctx, theme, preview_rect, content_alpha);
+                swatch.paint_cutout(ctx, theme, preview_rect, [row_rect.y + m.spacing.xs, label_band_y], content_alpha);
             } else {
                 swatch.paint(ctx, theme, preview_rect, content_alpha);
             }
         }
-        let label_band_h = name_style.line_height.min(preview_rect.height * 0.42);
-        let label_band_y = preview_rect.max_y() - label_band_h;
 
         let lead_x = preview_rect.x;
         let mut trail_max_x = preview_rect.max_x();
@@ -2201,26 +2205,33 @@ mod tests {
     }
 
     #[test]
-    fn brush_preview_row_erase_cutout_draws_rounded_band_with_remapped_uv_in_both_themes() {
-        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
-            for swatch in [BrushSwatchTexture::Bundled(9), BrushSwatchTexture::Mask(9)] {
-                let (layout, commands) = capture([300., 100.], |ctx| paint_brush_preview_row(ctx, &theme, BrushPreviewRowSpec {
-                    key: 0, rect: Rect::new(0., 0., 226., 54.), icon: "eraser", label: "Charcoal",
-                    swatch: Some(swatch), erase_cutout: true, changed: false, unavailable: false,
-                    state: Interaction::SELECTED, library: None,
-                }));
-                let (rect, uv, tint, radii, cutout) = commands.iter().find_map(|cmd| match cmd {
-                    DrawCmd::Image { texture_id: 9, rect, uv, tint, radii, cutout, .. } => {
-                        Some((*rect, *uv, *tint, *radii, *cutout))
+    fn an_eraser_band_shows_the_whole_stroke_above_the_brush_name_at_every_drawer_size() {
+        for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for scale in [layer_ui::DrawerScale::ONE, layer_ui::DrawerScale::from_tile_height(48.), layer_ui::DrawerScale::from_tile_height(72.)] {
+                let theme = base.for_drawer(Some(scale));
+                let full = scale.brush_drawer_width() - scale.brush_sidebar_width() - theme.metrics.drawer.padding * 2.;
+                for width in [full, 226., 374.] {
+                    let row = Rect::new(0., 0., width, brush_library_row_height(&theme, width));
+                    for swatch in [BrushSwatchTexture::Bundled(9), BrushSwatchTexture::Mask(9)] {
+                        let (layout, commands) = capture([width, row.height], |ctx| paint_brush_preview_row(ctx, &theme, BrushPreviewRowSpec {
+                            key: 0, rect: row, icon: "eraser", label: "Charcoal",
+                            swatch: Some(swatch), erase_cutout: true, changed: false, unavailable: false,
+                            state: Interaction::SELECTED, library: None,
+                        }));
+                        let (band, uv, tint, radii) = commands.iter().find_map(|cmd| match cmd {
+                            DrawCmd::Image { texture_id: 9, rect, uv, tint, radii, cutout: true, .. } => Some((*rect, *uv, *tint, *radii)),
+                            _ => None,
+                        }).expect("cutout row swatch");
+                        assert_eq!(tint, theme.palette.eraser_band.0);
+                        assert!((radii.0[0] - band.height * 0.5).abs() < 0.01);
+                        assert!(band.y >= row.y + theme.metrics.spacing.xs - 0.01 && band.max_y() <= layout.label_rect.y + 0.01,
+                            "{width} wide: {band:?} in {row:?} above {:?}", layout.label_rect);
+                        assert!(band.x > layout.preview_rect.x && band.max_x() < layout.preview_rect.max_x());
+                        let (_, [u0, v0, u1, v1], _) = swatch.texture_and_uv(&theme);
+                        let shown = [(uv[0] - u0) / (u1 - u0), (uv[1] - v0) / (v1 - v0), (uv[2] - u0) / (u1 - u0), (uv[3] - v0) / (v1 - v0)];
+                        assert!(shown.iter().zip([0.035, 0.12, 0.965, 0.88]).all(|(a, b)| (a - b).abs() < 1e-4), "{width} wide shows {shown:?}");
                     }
-                    _ => None,
-                }).expect("cutout row swatch");
-                assert!(cutout);
-                assert_eq!(tint, theme.palette.eraser_band.0);
-                assert!(rect.x > layout.preview_rect.x && rect.max_x() < layout.preview_rect.max_x());
-                assert!(rect.y > layout.preview_rect.y && rect.max_y() < layout.preview_rect.max_y());
-                assert!((radii.0[0] - rect.height * 0.5).abs() < 0.01);
-                assert!(uv[0] > 0.0 && uv[2] < 1.0);
+                }
             }
         }
     }
