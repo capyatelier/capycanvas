@@ -857,7 +857,7 @@ mod tests {
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 2, false);
         interaction.step_layout_motion(&snapshot.bubbles, &snapshot.bubble_placements, 0, &[], 60_000_001, false);
         assert!(visual(&interaction).lift_scale > 1.);
-        assert!(visual(&interaction).lift_scale < layer_ui::BUBBLE_LIFTED_SCALE);
+        assert!(visual(&interaction).lift_scale < layer_ui_kit::components::bubble::BUBBLE_LIFTED_SCALE);
         let up = interaction.handle_pointer::<AppIntent>(&PointerEvent::touch(1, PointerPhase::Up, release_pos, [240., 240.], 61_000_000),
             input(None), bubbles, &snapshot.bubble_placements, || 8, &mut effect);
         assert!(up.consumed && up.ops.len() == 1);

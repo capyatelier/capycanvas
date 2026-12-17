@@ -176,7 +176,7 @@ impl BubbleInteraction {
         let live = |id: &u32| placements.iter().any(|p| p.id == *id);
         self.lift.retain(live); self.fade.retain(live);
         for &p in placements {
-            let target = self.project(p).lift_scale();
+            let target = if self.project(p).lifted { super::BUBBLE_LIFTED_SCALE } else { 1.0 };
             self.lift.set_target(p.id, target, target, bubble_lift_transition(), now_ns, reduced);
             let fading = faded.contains(&p.id);
             self.fade.set_target(p.id, if fading { FADED_BUBBLE } else { 1. }, 1., bubble_fade_transition(!fading), now_ns, reduced);
@@ -210,7 +210,7 @@ impl BubbleInteraction {
             face: state_of(BubblePart::Face { id }, ids.root),
             history_halves: [0, 1].map(|index| state_of(BubblePart::HistoryHalf { id, index }, ids.half(index))),
             lifted: p.lifted, homing: p.homing,
-            lift_scale: self.lift.sample(&id, p.lift_scale()) * press.map_or(1., Contact::pinch) * (0.6 + 0.4 * face_in),
+            lift_scale: self.lift.sample(&id, if p.lifted { super::BUBBLE_LIFTED_SCALE } else { 1.0 }) * press.map_or(1., Contact::pinch) * (0.6 + 0.4 * face_in),
             opacity: opacity * face_in, targetable: self.fade.target(&id).is_none_or(|target| target >= 1.) && opacity > FADED_BUBBLE,
         }
     }

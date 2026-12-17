@@ -31,15 +31,11 @@ pub const PALETTE_PILL: [f32; 2] = [184., 30.];
 pub const STROKE_FADE: f32 = 48.;
 pub const FADED_BUBBLE: f32 = 0.2;
 pub const SECOND_FINGER_REACH: f32 = 90.;
-pub const BUBBLE_HOMING_ALPHA: f32 = 0.55;
-pub const BUBBLE_HOMING_SCALE: f32 = 0.82;
 pub const BUBBLE_EDGE_INSET: f32 = 8.0;
 pub const BUBBLE_GLIDE_DECELERATION: f32 = 9.048477;
 pub const BUBBLE_GLIDE_MAX_SPEED: f32 = 1080.0;
 pub const BUBBLE_GLIDE_STOP_SPEED: f32 = 12.0;
 pub const BUBBLE_GLIDE_REBOUND: f32 = 0.25;
-pub const BUBBLE_LIFTED_SCALE: f32 = 1.04;
-pub const BUBBLE_DISABLED_ALPHA: f32 = 0.45;
 pub const BUBBLE_RING_DISABLED_ALPHA: f32 = 0.4;
 
 pub fn bubble_shadow(lifted: bool) -> [f32; 3] {
@@ -1533,9 +1529,6 @@ pub struct BubblePlacement {
     pub lifted: bool,
     pub homing: bool,
     pub displaced: bool,
-}
-impl BubblePlacement {
-    pub fn lift_scale(self) -> f32 { if self.lifted { BUBBLE_LIFTED_SCALE } else { 1.0 } }
 }
 
 #[derive(Clone, Debug, Serialize)]

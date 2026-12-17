@@ -16,7 +16,10 @@ use super::surface::dock_panel_shell;
 
 use crate::theme::{CapySurface, CapyTheme};
 
-pub use layer_ui::{BUBBLE_DISABLED_ALPHA, BUBBLE_HOMING_ALPHA, BUBBLE_HOMING_SCALE, BUBBLE_LIFTED_SCALE};
+pub const BUBBLE_HOMING_ALPHA: f32 = 0.55;
+pub const BUBBLE_HOMING_SCALE: f32 = 0.82;
+pub const BUBBLE_LIFTED_SCALE: f32 = 1.04;
+pub const BUBBLE_DISABLED_ALPHA: f32 = 0.45;
 use layer_ui::BUBBLE_RING_DISABLED_ALPHA;
 pub fn bubble_lift_transition() -> ctk::Transition {
     ctk::Transition { prop: ctk::AnimProp::Scale, ..crate::CAPY_METRICS.motion.control_state() }

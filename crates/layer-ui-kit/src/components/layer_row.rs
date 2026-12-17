@@ -596,10 +596,7 @@ pub fn paint_selection_ring<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyThem
 }
 
 fn tile_state<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, key: impl Hash, state: Interaction) {
-    let target = if state.contains(Interaction::DISABLED) { 0.0 }
-        else if state.is_pressed() { 0.16 }
-        else if state.is_hovered() { 0.08 }
-        else { 0.0 };
+    let target = CapyTheme::state_amount(state, 0.08, 0.16);
     let alpha = ctx.transition_value(("tile-state", key), target, Some(theme.metrics.motion.control_state()));
     if alpha <= 0.0 { return; }
     ctx.declare(rect).radii(Radii::uniform(theme.metrics.drawer.layer_thumb_radius())).shape(theme.metrics.radius.corner_shape)
