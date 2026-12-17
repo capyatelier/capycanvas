@@ -337,7 +337,7 @@ impl ScreenSwitch {
         let now_ns = self.motion_now(now_ns);
         let current = self.sample_at(now_ns, motion);
         let offscreen = tile_rect.is_none();
-        let tile = tile_rect.unwrap_or_else(|| scaled_rect(canvas_rect, motion.grid_scale));
+        let tile = tile_rect.unwrap_or_else(|| canvas_rect.scale_about_center(motion.grid_scale));
         let (start_p, start_v, start_ns, start_fades) = match self.state {
             SwitchState::Closing { key: prev_key, .. }
             | SwitchState::Scrubbing { key: prev_key, .. }
@@ -375,7 +375,7 @@ impl ScreenSwitch {
         let now_ns = self.motion_now(now_ns);
         let current = self.sample_at(now_ns, motion);
         let offscreen = tile_rect.is_none();
-        let tile = tile_rect.unwrap_or_else(|| scaled_rect(canvas_rect, motion.grid_scale));
+        let tile = tile_rect.unwrap_or_else(|| canvas_rect.scale_about_center(motion.grid_scale));
         let (start_p, start_v, start_fades) = match self.state {
             SwitchState::Opening { key: prev_key, .. } if prev_key == key => {
                 let (p, v) = self.live_motion_state(now_ns, motion);
@@ -433,7 +433,7 @@ impl ScreenSwitch {
     ) {
         let ScrubSample { progress, now_ns } = sample;
         let offscreen = tile_rect.is_none();
-        let tile = tile_rect.unwrap_or_else(|| scaled_rect(canvas_rect, motion.grid_scale));
+        let tile = tile_rect.unwrap_or_else(|| canvas_rect.scale_about_center(motion.grid_scale));
         let next_p = (1.0 - progress.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         let velocity = match self.state {
             SwitchState::Scrubbing {
@@ -548,7 +548,7 @@ impl ScreenSwitch {
                         *offscreen = false;
                     }
                     None => {
-                        *tile = scaled_rect(canvas_rect, motion.grid_scale);
+                        *tile = canvas_rect.scale_about_center(motion.grid_scale);
                         *offscreen = true;
                     }
                 }
@@ -774,7 +774,7 @@ impl ScreenSwitch {
         let (hero_rect, hero_radius, hero_opacity, hero_progress) = if reduced_motion {
             (canvas, 0.0, 1.0 - secondary_opacity, 0.0)
         } else if offscreen {
-            (scaled_rect(canvas, lerp(motion.grid_scale, 1.0, p)), 0.0, 1.0 - secondary_opacity, 1.0 - p)
+            (canvas.scale_about_center(lerp(motion.grid_scale, 1.0, p)), 0.0, 1.0 - secondary_opacity, 1.0 - p)
         } else {
             (lerp_rect(tile, canvas, p), lerp(motion.corner_radius, 0.0, p), 1.0, 1.0 - p)
         };
@@ -885,12 +885,6 @@ fn lerp_rect(a: Rect, b: Rect, t: f32) -> Rect {
         lerp(a.width, b.width, t),
         lerp(a.height, b.height, t),
     )
-}
-
-fn scaled_rect(rect: Rect, scale: f32) -> Rect {
-    let w = rect.width * scale;
-    let h = rect.height * scale;
-    Rect::new(rect.x + (rect.width - w) * 0.5, rect.y + (rect.height - h) * 0.5, w, h)
 }
 
 #[cfg(test)]

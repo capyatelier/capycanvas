@@ -342,6 +342,11 @@ impl Rect {
         Self { x: self.x * factor, y: self.y * factor, width: self.width * factor, height: self.height * factor }
     }
 
+    pub fn scale_about_center(self, factor: f32) -> Self {
+        let (w, h) = (self.width * factor, self.height * factor);
+        Self::new(self.x + (self.width - w) * 0.5, self.y + (self.height - h) * 0.5, w, h)
+    }
+
     pub fn to_pixel_rect(self, scale: f32, viewport: [u32; 2]) -> PixelRect {
         if self.is_empty() || scale <= 0.0 || viewport[0] == 0 || viewport[1] == 0 {
             return PixelRect::EMPTY;

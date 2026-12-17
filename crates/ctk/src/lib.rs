@@ -74,7 +74,7 @@ pub use layout::{
     grid_nav, place, resize_rect_by_edges, strip_natural_width, visible_rows, wrap,
 };
 pub use motion::{
-    AnimTarget, Animation, AnimationStepOutcome, CompositorMotionState,
+    AnimationStepOutcome, CompositorMotionState, DeclaredScale,
     DirectScrollTarget, ScrollFlingAnim,
 };
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, MountedPartBuilder, MountedParts, PartTable, Target};
@@ -106,7 +106,7 @@ pub use style::{
     DefaultSliderClass, DefaultSurfaceClass, DefaultTabBarClass, DefaultTheme, DefaultToastClass,
     DefaultWindowControlClass, DialogCatalog, DialogStyle, ElevationTokens, FocusRing,
     GlassSurfaceStyle, IconNames, IconRole, IconTokens, Lerp, ListMotion, MenuButtonCatalog, MenuButtonMetrics, MenuButtonStyle,
-    MenuCatalog, MenuCheckRow, MenuStyle, MotionTokens, ParleyTextMeasurer, PopupMotion, RadiusTokens, ReorderCatalog, ReorderStyle, ScrollbarCatalog,
+    MenuCatalog, MenuCheckRow, MenuStyle, MotionTokens, ParleyTextMeasurer, PopupMotion, PressStyle, RadiusTokens, ReorderCatalog, ReorderStyle, ScrollbarCatalog,
     ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow, SharedElementMotion,
     SliderCatalog, SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceFrame, SurfaceMotion, SurfaceTone,
     ContrastFill, TabBarCatalog, TabBarStyle, TextInputCatalog, TextInputStyle, TextMeasureCache, ToastCatalog,

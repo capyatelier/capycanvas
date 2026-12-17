@@ -285,6 +285,25 @@ pub struct SharedElementMotion {
 pub struct ListMotion { pub shift: Transition, pub fade: Transition }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PressStyle {
+    pub depth: f32,
+    pub max_inset: f32,
+    pub press: Curve,
+    pub release: Curve,
+}
+
+impl PressStyle {
+    pub fn scale_for(self, rect: Rect) -> f32 {
+        let max_dim = rect.width.max(rect.height);
+        if max_dim <= 0.0 || self.depth >= 1.0 {
+            return 1.0;
+        }
+        let capped = 1.0 - 2.0 * self.max_inset.max(0.0) / max_dim;
+        self.depth.max(capped).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SurfaceMotion { pub from: SurfaceFrame, pub enter: Transition, pub to: SurfaceFrame, pub exit: Transition }
 
 impl SurfaceMotion {

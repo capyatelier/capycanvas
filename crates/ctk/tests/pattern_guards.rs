@@ -96,7 +96,7 @@ const APP_DEADLINE_ALLOW: [(&str, usize, &str); 2] = [
 
 const APP_TWEEN_ALLOW: [(&str, usize, &str); 3] = [
     ("layer-ui-app/src/drawers.rs", 7, "audit 6: drawer and progress tweens move onto ctk Transition"),
-    ("layer-ui-app/src/scene.rs", 2, "audit 6: drawer and progress tweens move onto ctk Transition"),
+    ("layer-ui-app/src/scene.rs", 1, "audit 6: drawer and progress tweens move onto ctk Transition"),
     ("layer-ui-app/src/workspace.rs", 2, "audit 6: drawer and progress tweens move onto ctk Transition"),
 ];
 

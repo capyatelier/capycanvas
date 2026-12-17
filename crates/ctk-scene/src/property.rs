@@ -9,11 +9,18 @@ impl NodeId {
     pub(crate) const fn raw(self) -> u32 { self.0 }
 }
 
+pub const PRESS_TRANSFORM_SLOTS: usize = 16;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TransformId(u32);
 
 impl TransformId {
     pub const ROOT: Self = Self(0);
+
+    pub const fn press_slot(slot: usize) -> Self {
+        debug_assert!(slot < PRESS_TRANSFORM_SLOTS);
+        Self(1 + slot as u32)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +33,7 @@ impl Default for TransformIdAllocator {
 }
 
 impl TransformIdAllocator {
-    pub const fn new() -> Self { Self { next: 1 } }
+    pub const fn new() -> Self { Self { next: 1 + PRESS_TRANSFORM_SLOTS as u32 } }
 
     pub fn alloc(&mut self) -> TransformId {
         let id = TransformId(self.next);
@@ -88,7 +95,13 @@ impl Default for TransformTree {
 
 impl TransformTree {
     pub fn new() -> Self {
-        Self { nodes: vec![TransformNode::identity()], world_scales: vec![[1.0, 1.0]], resolve_state: Vec::new() }
+        let count = 1 + PRESS_TRANSFORM_SLOTS;
+        let mut nodes = Vec::with_capacity(count);
+        nodes.push(TransformNode::identity());
+        for _ in 0..PRESS_TRANSFORM_SLOTS {
+            nodes.push(TransformNode { parent: Some(TransformId::ROOT), ..TransformNode::identity() });
+        }
+        Self { nodes, world_scales: vec![[1.0, 1.0]; count], resolve_state: Vec::new() }
     }
 
     pub fn copy_from(&mut self, src: &Self) {

@@ -12,7 +12,7 @@ use crate::focus::{FocusEntry, FocusManager, ModalFocus};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
 use crate::interaction::InteractionSnapshot;
 use crate::anim::Transition;
-use crate::motion::CompositorMotionState;
+use crate::motion::{CompositorMotionState, DeclaredScale};
 use crate::style::SurfaceFrame;
 use crate::tree::PodDamageTracker;
 
@@ -237,6 +237,7 @@ pub struct RetainedSubtree<T, O> {
     pub(crate) surfaces: Vec<PaintedSurface>,
     scrolls: Vec<ScrollNode>,
     transforms: Vec<SubtreeTransform>,
+    declared_scales: Vec<DeclaredScale>,
     pub(crate) hits: Vec<HitEntry<T>>,
     hit_owners: Vec<O>,
     pub(crate) overlays: Vec<PaintOverlay>,
@@ -261,6 +262,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
         Self {
             revision: 0, root_transform: None,
             commands: Vec::new(), layers: Vec::new(), clips: Vec::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
+            declared_scales: Vec::new(),
             hits: Vec::new(), hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), distinct_hit_owners: Vec::new(),
             a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
@@ -304,6 +306,7 @@ pub struct SubtreeBuilder<T, O> {
     pub(crate) pen_surfaces: Vec<Rect>,
     pub interaction: InteractionSnapshot<O, T>,
     pub transforms: Vec<SubtreeTransform>,
+    pub(crate) declared_scales: Vec<DeclaredScale>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
@@ -326,6 +329,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
             clips: ClipTree::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
             hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), interaction, transforms: Vec::new(),
+            declared_scales: Vec::new(),
             a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
@@ -494,7 +498,7 @@ impl<T, O> SubtreeBuilder<T, O> {
         RetainedSubtree {
             revision, root_transform, commands: self.list.commands, layers: self.list.layers,
             clips: self.clips.nodes().to_vec(), effects: self.effects, surfaces: self.surfaces, scrolls: self.scrolls.nodes().to_vec(),
-            transforms: self.transforms, hits: self.hits.drain_entries(),
+            transforms: self.transforms, declared_scales: self.declared_scales, hits: self.hits.drain_entries(),
             hit_owners: self.hit_owners, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, pen_surfaces: self.pen_surfaces, distinct_hit_owners,
             a11y_nodes: self.a11y_nodes, a11y_focus: self.a11y_focus,
             focus_entries: self.focus_entries, modal: self.modal,
@@ -513,6 +517,7 @@ pub struct SubtreeSpliceTarget<'a, T, O> {
     pub list: &'a mut DisplayList,
     pub hits: &'a mut OwnedHits<T, O>,
     pub damage: &'a mut Vec<Rect>,
+    pub declared_scales: &'a mut Vec<DeclaredScale>,
 }
 
 pub struct SceneAssembly<T, O> {
@@ -523,6 +528,7 @@ pub struct SceneAssembly<T, O> {
     pub list: DisplayList,
     pub hits: OwnedHits<T, O>,
     pub damage: Vec<Rect>,
+    pub declared_scales: Vec<DeclaredScale>,
 }
 
 impl<T, O> SceneAssembly<T, O> {
@@ -534,6 +540,7 @@ impl<T, O> SceneAssembly<T, O> {
         Self {
             transforms, clips: ClipTree::new(), effects: EffectTree::new(),
             scrolls: ScrollTree::new(), list, hits: OwnedHits::new(), damage: Vec::new(),
+            declared_scales: Vec::new(),
         }
     }
 
@@ -541,6 +548,7 @@ impl<T, O> SceneAssembly<T, O> {
         SubtreeSpliceTarget {
             transforms: &mut self.transforms, clips: &mut self.clips, effects: &mut self.effects, scrolls: &mut self.scrolls,
             list: &mut self.list, hits: &mut self.hits, damage: &mut self.damage,
+            declared_scales: &mut self.declared_scales,
         }
     }
 
@@ -548,8 +556,9 @@ impl<T, O> SceneAssembly<T, O> {
     pub fn finalize(
         mut self, viewport: [f32; 2], surface_hash: u64,
         force_full: bool, now_ns: u64, damage: &mut PodDamageTracker,
-        motion: &CompositorMotionState,
+        motion: &mut CompositorMotionState,
     ) -> (SceneTransaction, OwnedHits<T, O>) {
+        motion.set_declared_scales(self.declared_scales);
         self.transforms.resolve();
         self.effects.resolve();
         let hit_regions = self.hits.to_hit_test_regions();
@@ -576,7 +585,7 @@ impl SceneAssembly<(), ()> {
         let mut assembly = Self::new(TransformTree::new(), viewport, scale, 0.0);
         out.finish(0, None, Rect::from_size(viewport), false, |()| ())
             .splice_into([0.0; 2], false, false, &mut assembly.splice_target(), |()| ());
-        assembly.finalize(viewport, 0, true, 0, &mut PodDamageTracker::default(), &CompositorMotionState::default()).0
+        assembly.finalize(viewport, 0, true, 0, &mut PodDamageTracker::default(), &mut CompositorMotionState::default()).0
     }
 }
 
@@ -671,6 +680,7 @@ impl<T, O> RetainedSubtree<T, O> {
             target.transforms.set_node(st.id, st.parent, translation, st.scale);
         }
         if let Some(root) = self.root_transform { target.transforms.set_moving(root, moving); }
+        target.declared_scales.extend_from_slice(&self.declared_scales);
         let clip = target.clips.splice(&self.clips);
         let effect = target.effects.splice(&self.effects);
         let scroll = target.scrolls.splice(&self.scrolls);
@@ -808,7 +818,7 @@ mod overlay_surface_tests {
     fn assemble(components: &mut Components<Panel>, size: [f32; 2]) -> SceneTransaction {
         let mut assembly = SceneAssembly::new(TransformTree::new(), size, 1.25, 0.);
         components.build_scene(&(), size, 1.25, &mut assembly.splice_target());
-        let (scene, hits) = assembly.finalize(size, 1, true, 0, &mut PodDamageTracker::new(), &CompositorMotionState::new());
+        let (scene, hits) = assembly.finalize(size, 1, true, 0, &mut PodDamageTracker::new(), &mut CompositorMotionState::new());
         assert_eq!(hits.hit_test_owned([75., 9.]).map(|(_, owner, target, _)| (owner, *target)), Some((1, 7)));
         scene
     }

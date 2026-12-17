@@ -929,7 +929,6 @@ pub(crate) fn build_scene_inner(
         }
         motion_settled |= settle_drawer_transitions(state, now_ns);
         motion_settled |= state.expansion.settle(now_ns);
-        state.motion.settle_elapsed_tweens(now_ns);
         let keys = scene_component_keys(state, snap, &resolved);
         optimistic_sdr = state.panels.optimistic_sdr();
         resolved_owned = Some(Arc::new(resolved));
@@ -1119,7 +1118,7 @@ pub(crate) fn build_scene_inner(
         ),
     ));
     let (mut scene, hits) = assembly.finalize(
-        viewport, surface_hash, force_full, now_ns, damage, &state.motion,
+        viewport, surface_hash, force_full, now_ns, damage, &mut state.motion,
     );
     {
         let list = Arc::make_mut(&mut scene.display_list);

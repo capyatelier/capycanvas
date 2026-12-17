@@ -13,8 +13,9 @@ impl Interaction {
     pub const SELECTED: Self = Self(1 << 3);
     pub const DISABLED: Self = Self(1 << 4);
     pub const FOCUS_VISIBLE: Self = Self(1 << 5);
+    pub const CONTACT: Self = Self(1 << 6);
 
-    const MASK: u16 = 0x3f;
+    const MASK: u16 = 0x7f;
 
     pub const fn bits(self) -> u16 { self.0 }
     pub const fn is_empty(self) -> bool { self.0 == 0 }
@@ -26,6 +27,7 @@ impl Interaction {
     pub const fn is_selected(self) -> bool { self.contains(Self::SELECTED) }
     pub const fn is_disabled(self) -> bool { self.contains(Self::DISABLED) }
     pub const fn is_focus_visible(self) -> bool { self.contains(Self::FOCUS_VISIBLE) }
+    pub const fn is_contacted(self) -> bool { self.contains(Self::CONTACT) }
     pub fn insert(&mut self, flag: Self) { self.0 |= flag.0 & Self::MASK; }
     pub fn remove(&mut self, flag: Self) { self.0 &= !flag.0; }
     pub fn set(&mut self, flag: Self, enabled: bool) {
@@ -54,6 +56,7 @@ impl BitAnd for Interaction {
 pub struct InteractionSnapshot<O, T> {
     pub hovered: Option<(O, T)>,
     pub pressed: Option<(O, T)>,
+    pub contact: Option<(O, T)>,
     pub focused_node: Option<NodeId>,
     pub focus_visible: bool,
 }
@@ -64,7 +67,7 @@ impl<O, T> Default for InteractionSnapshot<O, T> {
 
 impl<O, T> InteractionSnapshot<O, T> {
     pub const fn empty() -> Self {
-        Self { hovered: None, pressed: None, focused_node: None, focus_visible: false }
+        Self { hovered: None, pressed: None, contact: None, focused_node: None, focus_visible: false }
     }
 
     pub fn for_node(&self, node: NodeId) -> Interaction {
@@ -91,6 +94,7 @@ impl<O, T> InteractionSnapshot<O, T> {
         let mut state = node.map_or(Interaction::NONE, |id| self.for_node(id));
         if self.hovered.as_ref().is_some_and(&matches) { state.insert(Interaction::HOVER); }
         if self.pressed.as_ref().is_some_and(&matches) { state.insert(Interaction::PRESSED); }
+        if self.contact.as_ref().is_some_and(&matches) { state.insert(Interaction::CONTACT); }
         state
     }
 }
@@ -116,12 +120,15 @@ mod tests {
         let snap = InteractionSnapshot {
             hovered: Some((1u8, "ok")),
             pressed: Some((1u8, "ok")),
+            contact: Some((1u8, "touch")),
             focused_node: Some(node),
             focus_visible: true,
         };
         let state = snap.for_owned_target(&1, &"ok", Some(node));
-        assert!(state.is_hovered() && state.is_pressed());
+        assert!(state.is_hovered() && state.is_pressed() && !state.is_contacted());
         assert!(state.is_focused() && state.is_focus_visible());
+        let touched = snap.for_owned_target(&1, &"touch", None);
+        assert!(touched.is_contacted() && !touched.is_pressed() && !touched.is_hovered());
         assert_eq!(snap.for_owned_target(&1, &"cancel", None), Interaction::NONE);
     }
 }

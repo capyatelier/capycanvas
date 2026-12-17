@@ -690,3 +690,54 @@ fn hit_regions_respect_circle_and_squircle_shapes_and_signed_radii() {
     assert_eq!(CursorIcon::Hidden.css_name(), "none");
     assert_eq!(CursorIcon::ZoomIn.css_name(), "zoom-in");
 }
+
+#[test]
+fn fixed_press_slots_sit_below_allocator_and_resolve_with_parent_and_child() {
+    let mut alloc = crate::TransformIdAllocator::new();
+    let parent = alloc.alloc();
+    let child = alloc.alloc();
+    assert_eq!(alloc.slot_count(), 1 + crate::PRESS_TRANSFORM_SLOTS + 2);
+    for slot in 0..crate::PRESS_TRANSFORM_SLOTS {
+        assert_ne!(parent, TransformId::press_slot(slot));
+        assert_ne!(child, TransformId::press_slot(slot));
+    }
+
+    let mut transforms = TransformTree::new();
+    assert_eq!(transforms.len(), 1 + crate::PRESS_TRANSFORM_SLOTS);
+    alloc.seed_tree(&mut transforms);
+    let press_tx = TransformId::press_slot(0);
+    let pivot = [100.0, 150.0];
+    let scale = 0.95;
+    let tr = [pivot[0] * (1.0 - scale), pivot[1] * (1.0 - scale)];
+    transforms.set_node(parent, Some(TransformId::ROOT), [100.0, -40.0], [1.0, 1.0]);
+    transforms.set_node(press_tx, Some(parent), tr, [scale, scale]);
+    transforms.set_node(child, Some(press_tx), [10.0, 0.0], [1.0, 1.0]);
+    transforms.resolve();
+
+    let mut clips = ClipTree::new();
+    let parent_clip = clips.push(ClipNode {
+        parent: None,
+        rect: Rect::new(0.0, 0.0, 200.0, 300.0),
+        radii: Radii::uniform(12.0),
+        transform: parent,
+    });
+    let child_clip = clips.push(ClipNode {
+        parent: Some(parent_clip),
+        rect: Rect::new(50.0, 100.0, 100.0, 100.0),
+        radii: Radii::uniform(10.0),
+        transform: press_tx,
+    });
+
+    let (parent_rect, parent_radii) = clips.resolved(parent_clip, &transforms).unwrap();
+    assert_eq!(parent_rect, Rect::new(100.0, -40.0, 200.0, 300.0));
+    assert_eq!(parent_radii, Radii::uniform(12.0));
+
+    let (child_rect, child_radii) = clips.resolved(child_clip, &transforms).unwrap();
+    assert!((child_rect.width - 95.0).abs() < 1e-4 && (child_rect.height - 95.0).abs() < 1e-4);
+    assert!((child_rect.x - 152.5).abs() < 1e-4 && (child_rect.y - 62.5).abs() < 1e-4);
+    assert!((child_radii.0[0] - 9.5).abs() < 1e-4);
+
+    let nested = transforms.transform_rect(child, Rect::new(0.0, 0.0, 20.0, 20.0));
+    assert!((nested.width - 19.0).abs() < 1e-4);
+    assert!((nested.x - (100.0 + pivot[0] * (1.0 - scale) + 10.0 * scale)).abs() < 1e-4);
+}

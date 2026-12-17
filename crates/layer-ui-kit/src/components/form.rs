@@ -3540,12 +3540,12 @@ mod tests {
         let mut comps = Components::new();
         comps.push(TestForm { theme: CapyTheme::default(), loc: layer_ui::Localizer::shared(layer_ui::UiLanguage::English), pool: ctk::StableTransformPool::default() });
         let mut damage = PodDamageTracker::new();
-        let motion = CompositorMotionState::new();
+        let mut motion = CompositorMotionState::new();
 
         let mut paint_form = |open: bool, now_ns: u64| {
             let mut assembly = SceneAssembly::new(TransformTree::new(), [rect.width, rect.height], 1.0, 0.0);
             comps.build_selected(&open, ([rect.width, rect.height], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
-            assembly.finalize([rect.width, rect.height], 1, false, now_ns, &mut damage, &motion).0
+            assembly.finalize([rect.width, rect.height], 1, false, now_ns, &mut damage, &mut motion).0
         };
 
         let text_bounds = |scene: &ctk_scene::SceneTransaction, label: &str| -> Option<Rect> {

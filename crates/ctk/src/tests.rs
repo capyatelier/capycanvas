@@ -627,6 +627,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
+        declared_scales: &mut Vec::new(),
     };
     let offsets = subtree.splice_into([100.0, 50.0], false, true, &mut target, |_| Owner::PanelB);
     assert!(!offsets.clip.is_zero());
@@ -1042,6 +1043,7 @@ fn splice_toy_scene(
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
+        declared_scales: &mut Vec::new(),
     };
     host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target);
     (transforms, list, hits)
@@ -1634,6 +1636,7 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
             scrolls: &mut scrolls,
             list: &mut list,
             hits: &mut hits,
+            declared_scales: &mut Vec::new(),
         };
         host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target);
     };
@@ -1704,6 +1707,7 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
             scrolls: &mut scrolls,
             list: &mut list,
             hits: &mut hits,
+            declared_scales: &mut Vec::new(),
         };
         host.build_scene(&ctx, [400.0, 300.0], 1.0, &mut target);
     };
@@ -1779,6 +1783,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
+        declared_scales: &mut Vec::new(),
     };
     host.build_scene(&ctx, [300.0, 100.0], 1.0, &mut target);
     let _ = host.build_accessibility(
@@ -1800,7 +1805,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
     let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Down, [150.0, 20.0]));
     assert_eq!(
         host.interaction(&ToyKey::Slider),
-        crate::Interaction::HOVER | crate::Interaction::PRESSED
+        crate::Interaction::HOVER | crate::Interaction::PRESSED | crate::Interaction::CONTACT
     );
 
     let _ = host.route_pointer(&mut ctx, &hits, ptr(PointerPhase::Move, [20.0, 20.0]));
@@ -1856,7 +1861,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
 
     let touch_down = PointerEvent::touch(1, PointerPhase::Down, [150.0, 20.0], [300.0, 100.0], 10);
     let _ = host.route_pointer(&mut ctx, &hits, touch_down);
-    assert_eq!(host.interaction(&ToyKey::Slider), crate::Interaction::PRESSED);
+    assert_eq!(host.interaction(&ToyKey::Slider), crate::Interaction::PRESSED | crate::Interaction::CONTACT);
     let touch_up = PointerEvent::touch(1, PointerPhase::Up, [150.0, 20.0], [300.0, 100.0], 11);
     let _ = host.route_pointer(&mut ctx, &hits, touch_up);
     assert_eq!(host.interaction(&ToyKey::Slider), crate::Interaction::NONE);
@@ -2292,10 +2297,10 @@ fn scene_assembly_finalizes_damage_and_effects() {
     let mut assembly = crate::SceneAssembly::<u32, u8>::new(TransformTree::new(), [400.0, 300.0], 1.0, 15.0);
     assembly.hits.push(Rect::new(10.0, 10.0, 80.0, 40.0), true, None, 1u8, 42u32);
 
-    let motion = CompositorMotionState::new();
+    let mut motion = CompositorMotionState::new();
     let mut damage = crate::PodDamageTracker::new();
     damage.begin_frame();
-    let (scene, hits) = assembly.finalize([400.0, 300.0], 7, false, 0, &mut damage, &motion);
+    let (scene, hits) = assembly.finalize([400.0, 300.0], 7, false, 0, &mut damage, &mut motion);
     assert!(scene.full_redraw);
     assert_eq!(hits.iter().count(), 1);
 }
@@ -4337,7 +4342,7 @@ fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
     let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
     let subtree = builder.finish_owned(1, 0u8);
     subtree.splice_into([0.0, 0.0], false, true, &mut assembly.splice_target(), |_| 0u8);
-    let (scene, hits) = assembly.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
+    let (scene, hits) = assembly.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &mut CompositorMotionState::new());
 
     let sq_quad = scene.display_list.commands.iter().find_map(|c| match *c {
         DrawCmd::QuadSdf { rect, shape, radii, fill, .. } if rect == sq && fill[3] > 0.0 => Some((shape, radii)),
@@ -4363,7 +4368,7 @@ fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
         .expect("mounted shaped button");
     let mut masm = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
     mb.finish_owned(1, 0u8).splice_into([0.0, 0.0], false, true, &mut masm.splice_target(), |_| 0u8);
-    let (_, mhits) = masm.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
+    let (_, mhits) = masm.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &mut CompositorMotionState::new());
     assert_eq!(mhits.hit_test([mounted_rect.x + 27.0, mounted_rect.y + 27.0]).map(|(_, t, _)| *t), Some(local_hit));
     assert_eq!(mhits.hit_test([mounted_rect.max_x() - 1.0, mounted_rect.y + 1.0]), None);
 }
@@ -4449,7 +4454,7 @@ fn capture_displaced_subtree_flags_root_transform_moving() {
         let mut hits = crate::OwnedHits::new();
         let mut target = SubtreeSpliceTarget {
             transforms: &mut transforms, clips: &mut clips, effects: &mut effects, damage: &mut Vec::new(),
-            scrolls: &mut scrolls, list: &mut list, hits: &mut hits,
+            scrolls: &mut scrolls, list: &mut list, hits: &mut hits, declared_scales: &mut Vec::new(),
         };
         subtree.splice_into([20.0, 10.0], moving, true, &mut target, |_| ());
         transforms.resolve();
@@ -4457,4 +4462,500 @@ fn capture_displaced_subtree_flags_root_transform_moving() {
     };
     assert!(!splice(false));
     assert!(splice(true), "displaced root transform must be flagged moving during capture");
+}
+
+#[test]
+fn contact_signal_and_press_surface_follow_tactile_press_rules() {
+    use crate::{
+        BuildInputs, Component, ComponentInput, Components, CompositorMotionState, Curve, GestureOffers,
+        Interaction, MouseButton, PaintCtx, PodDamageTracker, PointerEvent, PointerPhase,
+        PressStyle, SceneAssembly, TooltipCatalog, Update, WindowShell,
+    };
+    use ctk_scene::{Color, Rect, TransformTree};
+
+    const MS: u64 = 1_000_000;
+    const STYLE: PressStyle = PressStyle {
+        depth: 0.97,
+        max_inset: 3.0,
+        press: Curve::critical_spring(56.0),
+        release: Curve::critical_spring(38.0),
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum Part { Scroll, Item(u8), PlainTap, Disabled }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Env {
+        accept_hold: bool,
+        show_item: bool,
+        item_disabled: bool,
+        version: u32,
+    }
+
+    struct PressList {
+        seen_pressed_tint: std::cell::Cell<bool>,
+    }
+
+    impl Component for PressList {
+        type Key = u8;
+        type Target = Part;
+        type Msg = ();
+        type BuildCtx<'a> = Env;
+        type EventCtx<'a> = Env;
+
+        fn key(&self) -> u8 { 1 }
+
+        fn gesture_offers(_ctx: &Env, target: &Part, event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
+            match target {
+                Part::Scroll => Some(GestureOffers::scroll(contact_gestures::Axis::Vertical)),
+                Part::Item(0) => Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG),
+                Part::Item(1) => Some(GestureOffers::TAP | GestureOffers::DRAG),
+                Part::PlainTap => event.source.is_touch().then_some(GestureOffers::TAP),
+                Part::Disabled => Some(GestureOffers::TAP),
+                Part::Item(_) => None,
+            }
+        }
+
+        fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, Part, u8>) {
+            let show_item = inputs.read(|e| e.show_item);
+            let item_disabled = inputs.read(|e| e.item_disabled);
+            let _ = inputs.read(|e| e.version);
+            let container = ctx.begin_hit_container(Part::Scroll);
+            ctx.hit(Rect::new(0.0, 0.0, 300.0, 300.0), Part::Scroll);
+            if show_item {
+                let r = Rect::new(20.0, 20.0, 100.0, 100.0);
+                let state = ctx.interaction_for_owned(&1, &Part::Item(0), None)
+                    .with(Interaction::DISABLED, item_disabled);
+                ctx.press_surface(("item", 0u8), r, state, STYLE, |ctx, eff| {
+                    self.seen_pressed_tint.set(eff.is_pressed());
+                    ctx.declare(r).fill(Color::WHITE).finish();
+                });
+                ctx.hit(r, Part::Item(0));
+            }
+            let r1 = Rect::new(140.0, 20.0, 100.0, 100.0);
+            let s1 = ctx.interaction_for_owned(&1, &Part::Item(1), None);
+            ctx.press_surface(("item", 1u8), r1, s1, STYLE, |ctx, _| {
+                ctx.declare(r1).fill(Color::WHITE).finish();
+            });
+            ctx.hit(r1, Part::Item(1));
+            ctx.end_hit_container(container);
+
+            let rp = Rect::new(20.0, 150.0, 80.0, 40.0);
+            let sp = ctx.interaction_for_owned(&1, &Part::PlainTap, None);
+            ctx.press_surface(("plain", 0u8), rp, sp, STYLE, |ctx, _| {
+                ctx.declare(rp).fill(Color::WHITE).finish();
+            });
+            ctx.hit(rp, Part::PlainTap);
+
+            let rd = Rect::new(140.0, 150.0, 80.0, 40.0);
+            let sd = ctx.interaction_for_owned(&1, &Part::Disabled, None).with(Interaction::DISABLED, true);
+            ctx.press_surface(("disabled", 0u8), rd, sd, STYLE, |ctx, _| {
+                ctx.declare(rd).fill(Color::WHITE).finish();
+            });
+            ctx.hit(rd, Part::Disabled);
+            ctx.set_base_rect(Rect::new(0.0, 0.0, 300.0, 300.0), false);
+        }
+
+        fn handle(
+            &mut self, ctx: &mut Env, _hit: Option<&crate::RoutedHit<Part, u8>>, _rect: Rect,
+            input: ComponentInput<'_, Part, u8>,
+        ) -> Update<()> {
+            match input {
+                ComponentInput::Pointer(ev, _) => crate::button_pointer_update(ev, Update::consumed),
+                ComponentInput::LongPress(_) if ctx.accept_hold => Update::consumed(),
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let mut comps = Components::new();
+    comps.push(PressList { seen_pressed_tint: std::cell::Cell::new(false) });
+    let mut shell: WindowShell<(), (), Part, u8> = WindowShell::new(0, 0, [Part::Scroll; 3]);
+    let mut env = Env { accept_hold: false, show_item: true, item_disabled: false, version: 0 };
+    let mut damage = PodDamageTracker::new();
+    let mut ui_motion = CompositorMotionState::new();
+    let mut comp_motion = CompositorMotionState::new();
+    let vp = [300.0, 300.0];
+
+    let build = |comps: &mut Components<PressList>, env: &Env, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, now_ns: u64, force_rebuild: bool| {
+        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0);
+        comps.build_selected(env, (vp, 1.0), now_ns, &mut assembly.splice_target(), |_| force_rebuild, |_, _, _| {});
+        assembly.finalize(vp, 1, false, now_ns, damage, ui_motion)
+    };
+
+    let (rest_scene, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 0, false);
+    assert!(rest_scene.display_list.commands.iter().all(|c| c.transform() == ctk_scene::TransformId::ROOT));
+    assert!(ui_motion.declared_scales().is_empty());
+
+    let touch = |id, phase, pos, t| PointerEvent::touch(id, phase, pos, vp, t).with_device_ns(t);
+    let down = touch(1, PointerPhase::Down, [70.0, 70.0], 10 * MS);
+    let out = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], down, |_, _, _, _, _| false, |_, _| env);
+    assert!(out.needs_rebuild);
+    assert_eq!(comps.contact(), Some(&(1, Part::Item(0))));
+    assert_eq!(comps.pressed(), None, "touch in scroll path keeps PRESSED withheld");
+
+    let (pressed_scene, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 10 * MS, false);
+    assert_eq!(ui_motion.declared_scales().len(), 1);
+    assert_eq!(ui_motion.declared_scales()[0].transform, ctk_scene::TransformId::press_slot(0));
+    assert!((ui_motion.declared_scales()[0].target - 0.97).abs() < 1e-5);
+    assert!(!comps.get(&1).unwrap().seen_pressed_tint.get());
+
+    comp_motion.sync_from(&ui_motion);
+    let mut working = pressed_scene.clone();
+    comp_motion.apply_and_step(50 * MS, &mut working);
+    let comp_scale = comp_motion.live_scale(ui_motion.declared_scales()[0].key).unwrap();
+    let ui_scale = comps.press_scale_at(&1, ("item", 0u8), 50 * MS);
+    assert!((comp_scale - ui_scale).abs() < 1e-5, "press_scale_at {ui_scale} must match compositor {comp_scale}");
+
+    let up = touch(1, PointerPhase::Up, [70.0, 70.0], 60 * MS);
+    let out = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], up, |_, _, _, _, _| false, |_, _| env);
+    assert!(out.needs_rebuild);
+    assert_eq!(comps.contact(), None);
+
+    let (ret_scene, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 60 * MS, false);
+    assert_eq!(ui_motion.declared_scales().len(), 1, "returning keeps transform slot alive");
+    assert_eq!(ui_motion.declared_scales()[0].transform, ctk_scene::TransformId::press_slot(0));
+    assert_eq!(ui_motion.declared_scales()[0].target, 1.0);
+    comp_motion.sync_from(&ui_motion);
+    let mut ret_working = ret_scene.clone();
+    comp_motion.apply_and_step(500 * MS, &mut ret_working);
+    assert!(!comp_motion.is_active());
+
+    let (settled_scene, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 800 * MS, false);
+    assert!(ui_motion.declared_scales().is_empty(), "settled return prunes and rebuilds owner on cache-eligible build");
+    assert!(settled_scene.display_list.commands.iter().all(|c| c.transform() == ctk_scene::TransformId::ROOT));
+    comp_motion.sync_from(&ui_motion);
+    assert!(!comp_motion.is_active());
+
+    let sec = PointerEvent::mouse(MouseButton::Secondary, PointerPhase::Down, [70.0, 70.0], vp, 900 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], sec, |_, _, _, _, _| false, |_, _| env);
+    assert_eq!(comps.contact(), None, "secondary mouse must not set CONTACT");
+    let mid = PointerEvent::mouse(MouseButton::Middle, PointerPhase::Down, [70.0, 70.0], vp, 910 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], mid, |_, _, _, _, _| false, |_, _| env);
+    assert_eq!(comps.contact(), None, "middle mouse must not set CONTACT");
+
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(2, PointerPhase::Down, [60.0, 170.0], 1000 * MS), |_, _, _, _, _| false, |_, _| env);
+    assert_eq!(comps.contact(), Some(&(1, Part::PlainTap)));
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(2, PointerPhase::Move, [60.0, 210.0], 1010 * MS), |_, _, _, _, _| false, |_, _| env);
+    assert_eq!(comps.contact(), None, "slop past tap clears CONTACT even without drag competitor");
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(2, PointerPhase::Up, [60.0, 210.0], 1020 * MS), |_, _, _, _, _| false, |_, _| env);
+
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(3, PointerPhase::Down, [190.0, 70.0], 1100 * MS), |_, _, _, _, _| false, |_, _| env);
+    assert_eq!(comps.contact(), Some(&(1, Part::Item(1))));
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(3, PointerPhase::Move, [230.0, 70.0], 1110 * MS), |_, _, _, _, _| false, |_, _| env);
+    assert_eq!(comps.contact(), None, "drag winner replay must never re-arm CONTACT");
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(3, PointerPhase::Up, [230.0, 70.0], 1120 * MS), |_, _, _, _, _| false, |_, _| env);
+
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(4, PointerPhase::Down, [70.0, 70.0], 1200 * MS), |_, _, _, _, _| false, |_, _| env);
+    assert_eq!(comps.contact(), Some(&(1, Part::Item(0))));
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(5, PointerPhase::Down, [180.0, 70.0], 1210 * MS), |_, _, _, _, _| false, |_, _| env);
+    assert_eq!(comps.contact(), None, "second finger clears CONTACT");
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(4, PointerPhase::Cancel, [70.0, 70.0], 1220 * MS), |_, _, _, _, _| false, |_, _| env);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(5, PointerPhase::Cancel, [180.0, 70.0], 1220 * MS), |_, _, _, _, _| false, |_, _| env);
+
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(6, PointerPhase::Down, [70.0, 70.0], 1300 * MS), |_, _, _, _, _| false, |_, _| env);
+    let tip = crate::DefaultTheme::dark().tooltip_style(crate::DefaultClass, crate::SurfaceTone::Opaque);
+    let _ = crate::dispatch_timers(&mut comps, &mut shell, 1300 * MS + crate::LONG_PRESS_NS + MS, &tip, |_| env);
+    assert_eq!(comps.contact(), Some(&(1, Part::Item(0))), "declined hold keeps CONTACT");
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(6, PointerPhase::Cancel, [70.0, 70.0], 2000 * MS), |_, _, _, _, _| false, |_, _| env);
+    assert_eq!(comps.contact(), None);
+
+    env.accept_hold = true;
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(7, PointerPhase::Down, [70.0, 70.0], 2100 * MS), |_, _, _, _, _| false, |_, _| env);
+    let _ = crate::dispatch_timers(&mut comps, &mut shell, 2100 * MS + crate::LONG_PRESS_NS + MS, &tip, |_| env);
+    assert_eq!(comps.contact(), None, "accepted hold clears CONTACT");
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(7, PointerPhase::Cancel, [70.0, 70.0], 2700 * MS), |_, _, _, _, _| false, |_, _| env);
+
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(8, PointerPhase::Down, [180.0, 170.0], 2800 * MS), |_, _, _, _, _| false, |_, _| env);
+    let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2800 * MS, false);
+    assert!(ui_motion.declared_scales().is_empty(), "disabled item never shrinks");
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(8, PointerPhase::Up, [180.0, 170.0], 2810 * MS), |_, _, _, _, _| false, |_, _| env);
+
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], touch(9, PointerPhase::Down, [70.0, 70.0], 2900 * MS), |_, _, _, _, _| false, |_, _| env);
+    let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2900 * MS, false);
+    assert_eq!(ui_motion.declared_scales().len(), 1, "normal motion emits scale transform before toggle");
+    comps.set_reduced_motion(true);
+    let (rm_scene, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2905 * MS, false);
+    assert!(ui_motion.declared_scales().is_empty(), "toggling reduced motion mid-press drops scale transform");
+    assert!(rm_scene.display_list.commands.iter().all(|c| c.transform() == ctk_scene::TransformId::ROOT));
+    assert!(comps.get(&1).unwrap().seen_pressed_tint.get(), "reduced motion turns contact into PRESSED tint");
+    assert_eq!(comps.press_scale_at(&1, ("item", 0u8), 2950 * MS), 1.0);
+
+    env.show_item = false;
+    let (_, next_hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2910 * MS, true);
+    comps.reconcile_long_press_target(&next_hits);
+    assert_eq!(comps.contact(), None, "removing pressed target clears CONTACT");
+    let _ = hits;
+}
+
+#[test]
+fn fixed_press_slots_isolate_new_stable_transforms_preserve_nested_children_and_cap_without_eviction() {
+    use crate::{
+        BuildInputs, Component, ComponentInput, Components, CompositorMotionState, Curve, Interaction,
+        MouseButton, PaintCtx, PodDamageTracker, PointerEvent, PointerPhase, PressStyle,
+        SceneAssembly, StableTransformPool, Update, WindowShell,
+    };
+    use ctk_scene::{Color, Rect, TransformId};
+
+    const MS: u64 = 1_000_000;
+    const STYLE: PressStyle = PressStyle {
+        depth: 0.97,
+        max_inset: 3.0,
+        press: Curve::critical_spring(56.0),
+        release: Curve::critical_spring(38.0),
+    };
+
+    struct Env {
+        open_drawer: bool,
+        batch_press: usize,
+    }
+
+    struct NestedHost {
+        pool: StableTransformPool<u8>,
+    }
+    impl Component for NestedHost {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = Env;
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+
+        fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, u8, u8>) {
+            let open_drawer = inputs.read(|e| e.open_drawer);
+            let batch_press = inputs.read(|e| e.batch_press);
+            let pool = &self.pool;
+            if batch_press > 0 {
+                for i in 0..batch_press {
+                    let r = Rect::new(i as f32 * 10.0, 0.0, 40.0, 40.0);
+                    ctx.press_surface(("slot", i as u32), r, Interaction::CONTACT, STYLE, |ctx, _| {
+                        ctx.declare(r).fill(Color::WHITE).finish();
+                    });
+                }
+                return;
+            }
+            let parent_tx = ctx.alloc_transform(pool, 1, [100.0, 0.0], [1.0, 1.0]);
+            ctx.with_transform(parent_tx, |ctx| {
+                let tile = Rect::new(0.0, 0.0, 100.0, 100.0);
+                let state = ctx.interaction_for_owned(&1, &1, None);
+                ctx.press_surface("tile", tile, state, STYLE, |ctx, _| {
+                    ctx.declare(tile).fill(Color::WHITE).finish();
+                    let icon_tx = ctx.alloc_transform(pool, 2, [10.0, 0.0], [1.0, 1.0]);
+                    ctx.with_transform(icon_tx, |ctx| {
+                        ctx.declare(Rect::new(0.0, 0.0, 20.0, 20.0)).fill(Color::WHITE).finish();
+                    });
+                });
+                ctx.hit(Rect::new(100.0, 0.0, 100.0, 100.0), 1);
+            });
+            if open_drawer {
+                let drawer_tx = ctx.alloc_transform(pool, 3, [200.0, 10.0], [1.0, 1.0]);
+                ctx.with_transform(drawer_tx, |ctx| {
+                    ctx.declare(Rect::new(0.0, 0.0, 50.0, 50.0)).fill(Color::WHITE).finish();
+                });
+            }
+        }
+
+        fn handle(
+            &mut self, _: &mut (), _: Option<&crate::RoutedHit<u8, u8>>, _: Rect,
+            input: ComponentInput<'_, u8, u8>,
+        ) -> Update<()> {
+            match input {
+                ComponentInput::Pointer(ev, _) => crate::button_pointer_update(ev, Update::consumed),
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let mut comps = Components::new();
+    comps.push(NestedHost { pool: StableTransformPool::new() });
+    let mut shell: WindowShell<(), (), u8, u8> = WindowShell::new(0, 0, [0; 3]);
+    let mut env = Env { open_drawer: false, batch_press: 0 };
+    let mut damage = PodDamageTracker::new();
+    let mut ui_motion = CompositorMotionState::new();
+    let vp = [400.0, 200.0];
+
+    let build = |comps: &mut Components<NestedHost>, env: &Env, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, now_ns: u64| {
+        let tree = comps.get(&1).unwrap().pool.build_tree();
+        let mut assembly = SceneAssembly::new(tree, vp, 1.0, 0.0);
+        comps.build_selected(env, (vp, 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+        assembly.finalize(vp, 1, false, now_ns, damage, ui_motion)
+    };
+
+    let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 0);
+    let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [150.0, 50.0], vp, 10 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], down, |_, _, _, _, _| false, |_, _| ());
+    let (pressed, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 10 * MS);
+
+    let icon_bounds = pressed.display_list.commands[1].world_bounds(&pressed.transforms);
+    let expected_x = 100.0 + 50.0 * (1.0 - 0.97) + 10.0 * 0.97;
+    assert!((icon_bounds.x - expected_x).abs() < 1e-3, "nested child must keep parent offset and press scale: {icon_bounds:?}");
+    assert!((icon_bounds.width - 20.0 * 0.97).abs() < 1e-3);
+
+    let up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [150.0, 50.0], vp, 30 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], up, |_, _, _, _, _| false, |_, _| ());
+    env.open_drawer = true;
+    let (with_drawer, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 30 * MS);
+
+    let press_tx = ui_motion.declared_scales()[0].transform;
+    let drawer_tx = comps.get(&1).unwrap().pool.lookup(&3).unwrap();
+    assert_eq!(press_tx, TransformId::press_slot(0));
+    assert_ne!(drawer_tx, press_tx);
+    assert_eq!(with_drawer.transforms.world_offset(drawer_tx), [200.0, 10.0]);
+    assert_eq!(with_drawer.transforms.world_scale(drawer_tx), [1.0, 1.0]);
+
+    env.batch_press = ctk_scene::PRESS_TRANSFORM_SLOTS + 1;
+    let (capped, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 900 * MS);
+    assert_eq!(ui_motion.declared_scales().len(), ctk_scene::PRESS_TRANSFORM_SLOTS);
+    assert_eq!(capped.display_list.commands[ctk_scene::PRESS_TRANSFORM_SLOTS].transform(), TransformId::ROOT);
+
+    let standalone = SceneAssembly::standalone(vp, 1.0, |ctx| {
+        let r = Rect::new(0.0, 0.0, 40.0, 40.0);
+        ctx.press_surface("standalone", r, Interaction::CONTACT, STYLE, |ctx, _| {
+            ctx.declare(r).fill(Color::WHITE).finish();
+        });
+    });
+    assert_eq!(standalone.display_list.commands[0].transform(), TransformId::ROOT);
+}
+
+#[test]
+fn press_keys_are_scoped_per_owner_and_reconcile_end_schedules_return_repaint() {
+    use crate::{
+        BuildInputs, Component, ComponentInput, Components, CompositorMotionState, Curve,
+        GestureOffers, MouseButton, PaintCtx, PodDamageTracker, PointerEvent, PointerPhase,
+        PressStyle, SceneAssembly, Update, WindowShell,
+    };
+    use ctk_scene::{Color, Rect, TransformId, TransformTree};
+
+    const MS: u64 = 1_000_000;
+    const STYLE: PressStyle = PressStyle {
+        depth: 0.97,
+        max_inset: 3.0,
+        press: Curve::critical_spring(56.0),
+        release: Curve::critical_spring(38.0),
+    };
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum Part { Scroll, Brush }
+
+    #[derive(Clone, Copy)]
+    struct Env { has_scroll: bool }
+
+    struct BrushOwner { id: u8, x: f32 }
+    impl Component for BrushOwner {
+        type Key = u8;
+        type Target = Part;
+        type Msg = ();
+        type BuildCtx<'a> = Env;
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { self.id }
+
+        fn gesture_offers(_: &(), target: &Part, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
+            match target {
+                Part::Scroll => Some(GestureOffers::scroll(contact_gestures::Axis::Vertical)),
+                Part::Brush => Some(GestureOffers::TAP),
+            }
+        }
+
+        fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, Part, u8>) {
+            let has_scroll = inputs.read(|e| e.has_scroll);
+            let r = Rect::new(self.x, 10.0, 100.0, 100.0);
+            let paint_brush = |ctx: &mut PaintCtx<'_, Part, u8>| {
+                let state = ctx.interaction_for_owned(&self.id, &Part::Brush, None);
+                ctx.press_surface(("brush", 7u8), r, state, STYLE, |ctx, _| {
+                    ctx.declare(r).fill(Color::WHITE).finish();
+                });
+                ctx.hit(r, Part::Brush);
+            };
+            if self.id == 1 && has_scroll {
+                let c = ctx.begin_hit_container(Part::Scroll);
+                ctx.hit(Rect::new(0.0, 0.0, 120.0, 120.0), Part::Scroll);
+                paint_brush(ctx);
+                ctx.end_hit_container(c);
+            } else {
+                paint_brush(ctx);
+            }
+        }
+
+        fn handle(
+            &mut self, _: &mut (), _: Option<&crate::RoutedHit<Part, u8>>, _: Rect,
+            input: ComponentInput<'_, Part, u8>,
+        ) -> Update<()> {
+            match input {
+                ComponentInput::Pointer(ev, _) => crate::button_pointer_update(ev, Update::consumed),
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    let mut comps = Components::new();
+    comps.push(BrushOwner { id: 1, x: 10.0 });
+    comps.push(BrushOwner { id: 2, x: 140.0 });
+    let mut shell: WindowShell<(), (), Part, u8> = WindowShell::new(0, 0, [Part::Scroll; 3]);
+    let mut env = Env { has_scroll: false };
+    let mut damage = PodDamageTracker::new();
+    let mut ui_motion = CompositorMotionState::new();
+    let vp = [300.0, 140.0];
+
+    let build = |comps: &mut Components<BrushOwner>, env: &Env, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, now_ns: u64, force: bool| {
+        let mut assembly = SceneAssembly::new(TransformTree::new(), vp, 1.0, 0.0);
+        comps.build_selected(env, (vp, 1.0), now_ns, &mut assembly.splice_target(), |_| force, |_, _, _| {});
+        assembly.finalize(vp, 1, false, now_ns, damage, ui_motion)
+    };
+
+    let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 0, false);
+    let down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [50.0, 50.0], vp, 10 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], down, |_, _, _, _, _| false, |_, _| ());
+    let (s1, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 10 * MS, true);
+    let (s2, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 50 * MS, true);
+    assert_eq!(ui_motion.declared_scales().len(), 1);
+    assert_eq!(s1.display_list.commands[1].transform(), TransformId::ROOT);
+    assert_eq!(s2.display_list.commands[1].transform(), TransformId::ROOT);
+    assert!(comps.press_scale_at(&1, ("brush", 7u8), 50 * MS) < 0.99);
+    assert_eq!(comps.press_scale_at(&2, ("brush", 7u8), 50 * MS), 1.0);
+    let up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [50.0, 50.0], vp, 60 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], up, |_, _, _, _, _| false, |_, _| ());
+    let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 900 * MS, false);
+
+    env.has_scroll = true;
+    let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 910 * MS, true);
+    let tdown = PointerEvent::touch(1, PointerPhase::Down, [50.0, 50.0], vp, 920 * MS).with_device_ns(920 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], tdown, |_, _, _, _, _| false, |_, _| ());
+    let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 920 * MS, false);
+    assert!((ui_motion.declared_scales()[0].target - 0.97).abs() < 1e-5);
+
+    env.has_scroll = false;
+    let (_, next_hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 940 * MS, true);
+    comps.reconcile_long_press_target(&next_hits);
+    assert_eq!(comps.contact(), None);
+    assert!(comps.has_active_transitions(), "reconcile ending contact must schedule one repaint");
+
+    let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 945 * MS, false);
+    assert_eq!(ui_motion.declared_scales().len(), 1);
+    assert_eq!(ui_motion.declared_scales()[0].target, 1.0, "scheduled repaint must emit return target");
+    assert!(!comps.has_active_transitions(), "scheduled repaint flag must clear after one build");
+
+    let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2000 * MS, false);
+    assert!(ui_motion.declared_scales().is_empty());
+    let left_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [50.0, 50.0], vp, 2010 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], left_down, |_, _, _, _, _| false, |_, _| ());
+    let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2010 * MS, false);
+    let left_up = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [50.0, 50.0], vp, 2030 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], left_up, |_, _, _, _, _| false, |_, _| ());
+    let (_, hits) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2030 * MS, false);
+    let left_slot = ui_motion.declared_scales()[0].transform;
+
+    comps.sync_transition_theme(1);
+    let right_down = PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [180.0, 50.0], vp, 2040 * MS);
+    let _ = crate::dispatch_pointer_event(&mut comps, &hits, &mut shell, &[], right_down, |_, _, _, _, _| false, |_, _| ());
+    let (_, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2040 * MS, false);
+    assert_eq!(ui_motion.declared_scales().len(), 2, "theme change must preserve returning slot");
+    assert_ne!(ui_motion.declared_scales()[0].transform, ui_motion.declared_scales()[1].transform);
+    assert_eq!(ui_motion.declared_scales()[0].transform, left_slot);
+
+    let (settled, _) = build(&mut comps, &env, &mut damage, &mut ui_motion, 2900 * MS, false);
+    assert_eq!(ui_motion.declared_scales().len(), 1, "returning owner is still found and pruned after theme change");
+    assert_ne!(ui_motion.declared_scales()[0].transform, left_slot);
+    assert_eq!(settled.display_list.commands[0].transform(), TransformId::ROOT);
 }

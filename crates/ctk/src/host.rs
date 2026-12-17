@@ -396,7 +396,11 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
         T: PartialEq + Hash,
     {
         let mut rebuild = false;
-        for (old, new) in [(before.hovered.as_ref(), components.hovered()), (before.pressed.as_ref(), components.pressed())] {
+        for (old, new) in [
+            (before.hovered.as_ref(), components.hovered()),
+            (before.pressed.as_ref(), components.pressed()),
+            (before.contact.as_ref(), components.contact()),
+        ] {
             if old == new { continue; }
             for (owner, target) in [old, new].into_iter().flatten() {
                 if owner == &self.header_key && self.window_controls.contains(target) {

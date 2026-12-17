@@ -398,6 +398,31 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.with_effect(effect, f)
     }
 
+    pub fn press_surface<R>(
+        &mut self, key: impl Hash, rect: Rect, state: Interaction, style: crate::PressStyle,
+        paint: impl FnOnce(&mut Self, Interaction) -> R,
+    ) -> R {
+        let active = state.is_contacted() && !state.is_disabled();
+        let Some(transitions) = self.transitions else { return paint(self, state); };
+        self.out.mark_used_interaction();
+        let press_key = hash_key(("press", key));
+        if self.reduced_motion() {
+            transitions.resolve_press(press_key, [0.0; 2], 1.0, false, style, self.now_ns);
+            return paint(self, state.with(Interaction::PRESSED, state.is_pressed() || active));
+        }
+        let pivot = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let target = if active { style.scale_for(rect) } else { 1.0 };
+        let Some(decl) = transitions.resolve_press(press_key, pivot, target, active, style, self.now_ns) else {
+            return paint(self, state);
+        };
+        let translation = [0, 1].map(|axis| decl.pivot[axis] * (1.0 - decl.target));
+        self.out.transforms.push(SubtreeTransform {
+            id: decl.transform, parent: Some(self.transform), translation, scale: [decl.target, decl.target],
+        });
+        self.out.declared_scales.push(decl);
+        self.with_transform(decl.transform, |ctx| paint(ctx, state))
+    }
+
     pub fn surface<R>(
         &mut self, key: impl Hash, motion: crate::SurfaceMotion, transform: TransformId, pivot: [f32; 2], f: impl FnOnce(&mut Self) -> R,
     ) -> R {

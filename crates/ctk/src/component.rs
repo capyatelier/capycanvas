@@ -173,10 +173,19 @@ pub(crate) enum PointerAdmission {
     PenCancelTouch,
 }
 
+#[derive(Clone, Copy)]
+struct PressTravel {
+    origin: [f32; 2],
+    strayed: bool,
+    activate_on: crate::ActivateOn,
+    tap_live: bool,
+}
+
 struct InteractionState<K, T> {
     hovered: Option<(K, T)>,
     pressed: [Option<(K, T)>; ContactLane::COUNT],
-    press_travel: [Option<([f32; 2], bool, crate::ActivateOn)>; ContactLane::COUNT],
+    contact: [Option<(K, T)>; ContactLane::COUNT],
+    press_travel: [Option<PressTravel>; ContactLane::COUNT],
     clicks: DoubleClickTracker<(K, T)>,
     owner_revs: HashMap<K, u64>,
 }
@@ -186,6 +195,7 @@ impl<K, T> Default for InteractionState<K, T> {
         Self {
             hovered: None,
             pressed: Default::default(),
+            contact: Default::default(),
             press_travel: Default::default(),
             clicks: DoubleClickTracker::new(),
             owner_revs: HashMap::new(),
@@ -263,6 +273,35 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
         Self::take_slot(&mut self.pressed[lane.index()], &mut self.owner_revs)
     }
 
+    fn clear_contact_in(&mut self, lane: ContactLane) {
+        if let Some(travel) = self.press_travel[lane.index()].as_mut() { travel.tap_live = false; }
+        Self::take_slot(&mut self.contact[lane.index()], &mut self.owner_revs);
+    }
+
+    fn clear_contact_if(&mut self, mut pred: impl FnMut(&K, &T) -> bool) -> bool {
+        let mut cleared = false;
+        for lane in ContactLane::ALL {
+            if self.contact[lane.index()].as_ref().is_some_and(|(k, t)| pred(k, t)) {
+                Self::take_slot(&mut self.contact[lane.index()], &mut self.owner_revs);
+                cleared = true;
+            }
+        }
+        cleared
+    }
+
+    fn set_contact_in(&mut self, lane: ContactLane, next: Option<(K, T)>) -> bool
+    where
+        T: PartialEq,
+    {
+        Self::replace_slot(&mut self.contact[lane.index()], &mut self.owner_revs, next)
+    }
+
+    fn contact(&self) -> Option<&(K, T)> {
+        ContactLane::PRIORITY
+            .into_iter()
+            .find_map(|lane| self.contact[lane.index()].as_ref())
+    }
+
     fn pressed_in(&self, lane: ContactLane) -> Option<&(K, T)> {
         self.pressed[lane.index()].as_ref()
     }
@@ -285,13 +324,13 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
     }
 
     fn stays_within_press_slop(&mut self, lane: ContactLane, event: &PointerEvent) -> bool {
-        let Some((origin, strayed, _)) = self.press_travel[lane.index()].as_mut() else { return true };
-        *strayed |= event.moved_past(*origin);
-        !*strayed
+        let Some(travel) = self.press_travel[lane.index()].as_mut() else { return true };
+        travel.strayed |= event.moved_past(travel.origin);
+        !travel.strayed
     }
 
     fn activates_on_release(&self, lane: ContactLane) -> bool {
-        self.press_travel[lane.index()].is_none_or(|(.., on)| on == crate::ActivateOn::Release)
+        self.press_travel[lane.index()].is_none_or(|travel| travel.activate_on == crate::ActivateOn::Release)
     }
 
     fn take_pressed_routed_in(&mut self, lane: ContactLane) -> Option<RoutedHit<T, K>> {
@@ -305,6 +344,7 @@ impl<K: Eq + Hash + Clone, T> InteractionState<K, T> {
         InteractionSnapshot {
             hovered: self.hovered.clone(),
             pressed: self.pressed(shows_press).cloned(),
+            contact: self.contact().cloned(),
             focused_node: focus.focused(),
             focus_visible: focus.focus_visible(),
         }
@@ -360,6 +400,7 @@ pub struct Components<C: Component> {
     retired: Vec<crate::retained::RetiredSurface<C::Key>>,
     a11y_owners: RefCell<Arc<NodeOwners<C::Key>>>,
     declares_a11y: bool,
+    reconcile_repaint: bool,
 }
 
 impl<C: Component> Default for Components<C> {
@@ -374,7 +415,7 @@ impl<C: Component> Components<C> {
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
-            a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
+            a11y_owners: RefCell::new(Arc::default()), declares_a11y: true, reconcile_repaint: false,
         }
     }
 
@@ -430,7 +471,13 @@ impl<C: Component> Components<C> {
     }
 
     pub fn set_reduced_motion(&mut self, reduced: bool) {
-        self.transitions.borrow_mut().set_reduced_motion(reduced);
+        let mut transitions = self.transitions.borrow_mut();
+        if transitions.reduced_motion() != reduced {
+            for owner in transitions.press_owners() {
+                self.interaction.bump(&owner);
+            }
+        }
+        transitions.set_reduced_motion(reduced);
         if reduced { self.retired.clear(); }
     }
 
@@ -439,7 +486,7 @@ impl<C: Component> Components<C> {
     }
 
     pub fn has_active_transitions(&self) -> bool {
-        self.transitions.borrow().has_active() || !self.retired.is_empty()
+        self.reconcile_repaint || self.transitions.borrow().has_active() || !self.retired.is_empty()
     }
 
     pub fn set_fallback_focus(&mut self, node: Option<NodeId>) {
@@ -543,6 +590,7 @@ impl<C: Component> Components<C> {
             self.interaction.clear_hovered();
         }
         self.interaction.clear_pressed_if(|k, _| !self.index.contains_key(k));
+        self.interaction.clear_contact_if(|k, _| !self.index.contains_key(k));
         self.focus.reconcile_mounts(&self.mounts);
     }
 
@@ -592,14 +640,51 @@ impl<C: Component> Components<C> {
     }
 
     pub fn reconcile_long_press_target(&mut self, hits: &OwnedHits<C::Target, C::Key>) -> bool
-    where C::Target: PartialEq {
+    where C::Target: Clone + PartialEq {
+        let before = self.contact().cloned();
         let mut disarmed = false;
-        for g in self.gestures.iter_mut().flatten() {
-            let armed = g.deadline().is_some();
-            g.reconcile(hits);
-            disarmed |= armed && g.deadline().is_none();
+        for lane in ContactLane::ALL {
+            if let Some(g) = self.gestures[lane.index()].as_mut() {
+                let armed = g.deadline().is_some();
+                g.reconcile(hits);
+                disarmed |= armed && g.deadline().is_none();
+            }
+            if let Some(travel) = self.interaction.press_travel[lane.index()].as_mut()
+                && travel.tap_live
+                && self.interaction.pressed[lane.index()]
+                    .as_ref()
+                    .is_some_and(|(k, t)| !hits.contains_owned_target(k, t))
+            {
+                travel.tap_live = false;
+            }
+            self.sync_contact(lane);
+        }
+        if before.as_ref() != self.contact() {
+            self.reconcile_repaint = true;
         }
         disarmed
+    }
+
+    fn derived_contact_in(&self, lane: ContactLane) -> Option<(C::Key, C::Target)>
+    where C::Target: Clone {
+        if let Some(g) = self.gestures[lane.index()].as_ref().filter(|g| !g.direct) {
+            g.pending_tap_contact()
+        } else if self.interaction.press_travel[lane.index()].is_some_and(|travel| travel.tap_live) {
+            self.interaction.pressed_in(lane).cloned()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn sync_contact(&mut self, lane: ContactLane) -> bool
+    where C::Target: Clone + PartialEq {
+        let next = self.derived_contact_in(lane);
+        self.interaction.set_contact_in(lane, next)
+    }
+
+    pub fn press_scale_at(&self, owner: &C::Key, key: impl Hash, now_ns: u64) -> f32 {
+        let scoped = crate::tree::hash_key((owner, crate::tree::hash_key(("press", key))));
+        self.transitions.borrow().press_scale_at(scoped, now_ns)
     }
 
     pub fn get(&self, key: &C::Key) -> Option<&C> { self.index.get(key).map(|&i| &self.entries[i]) }
@@ -612,6 +697,9 @@ impl<C: Component> Components<C> {
             return CaptureTransition::Unchanged;
         };
         self.interaction.take_pressed_in(lane);
+        if !self.has_mounted_contact_in(lane) {
+            self.interaction.clear_contact_in(lane);
+        }
         CaptureTransition::Released(source)
     }
     pub fn has_mounted_contact(&self) -> bool { self.gestures.iter().flatten().any(|g| !g.direct) }
@@ -653,6 +741,7 @@ impl<C: Component> Components<C> {
     pub fn pressed(&self) -> Option<&(C::Key, C::Target)> {
         self.interaction.pressed(|lane| self.dispatcher.shows_press_in(lane))
     }
+    pub fn contact(&self) -> Option<&(C::Key, C::Target)> { self.interaction.contact() }
     pub fn pressed_in(&self, lane: ContactLane) -> Option<&(C::Key, C::Target)> {
         self.interaction.pressed_in(lane).filter(|_| self.dispatcher.shows_press_in(lane))
     }
@@ -801,6 +890,7 @@ impl<C: Component> Components<C> {
         Interaction::NONE
             .with(Interaction::HOVER, self.interaction.hovered.as_ref().is_some_and(&pred))
             .with(Interaction::PRESSED, self.pressed().is_some_and(&pred))
+            .with(Interaction::CONTACT, self.contact().is_some_and(&pred))
     }
 
     pub fn interaction(&self, key: &C::Key) -> Interaction {
@@ -874,6 +964,7 @@ impl<C: Component> Components<C> {
     pub fn clear_interaction_if(&mut self, pred: impl Fn(&C::Key, &C::Target) -> bool) -> bool {
         let mut changed = self.clear_hover_if(&pred);
         changed |= self.interaction.clear_pressed_if(&pred);
+        changed |= self.interaction.clear_contact_if(&pred);
         changed
     }
 
@@ -897,6 +988,7 @@ impl<C: Component> Components<C> {
     ) where
         C::Target: Clone + PartialEq,
     {
+        self.reconcile_repaint = false;
         let prev_focused = self.focus.focused();
         let prev_event = prev_focused.and_then(|id| self.event_owner_of(id));
         let prev_render = prev_focused.and_then(|id| self.render_owner_of(id));
@@ -1013,7 +1105,10 @@ impl<C: Component> Components<C> {
                 self.input_mounts.push(mount);
             }
         }
-        self.transitions.borrow_mut().retain_painted(|owner| self.caches.get(owner).is_some_and(|cache| cache.last_visible));
+        self.transitions.borrow_mut().retain_painted(
+            |owner| self.caches.get(owner).is_some_and(|cache| cache.last_visible),
+            |owner| self.interaction.bump(owner),
+        );
         self.retired.retain(|retired| match retired.frame(now_ns) {
             Some(frame) => { retired.splice(frame, target); true }
             None => { target.damage.push(retired.bounds); false }
@@ -1177,10 +1272,16 @@ impl<C: Component> Components<C> {
                         if !preserve_hover {
                             interaction.sync_hover(is_touch, pair.clone());
                         }
+                        let primary = !matches!(ev.source, crate::PointerSource::Mouse { button } if button != crate::MouseButton::Primary);
                         interaction.set_pressed_in(lane, pair);
                         let declared = hit_ref.map(|(r, _)| (C::activate_on(ctx, &r.target), C::container_handle(ctx, &r.target)));
                         let activate_on = declared.map_or_default(|(on, _)| on);
-                        interaction.press_travel[lane.index()] = Some((ev.pos, false, activate_on));
+                        interaction.press_travel[lane.index()] = Some(PressTravel {
+                            origin: ev.pos,
+                            strayed: false,
+                            activate_on,
+                            tap_live: primary && ev.gesture.is_none(),
+                        });
                         let ev = &ev.delivered(activate_on == crate::ActivateOn::Press, declared.and_then(|(_, handle)| handle), 0);
                         let (routed, rect) =
                             hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
@@ -1210,6 +1311,11 @@ impl<C: Component> Components<C> {
                             );
                         }
                         let is_up = ev.phase == PointerPhase::Up;
+                        if (is_up || !stayed || !over)
+                            && let Some(travel) = interaction.press_travel[lane.index()].as_mut()
+                        {
+                            travel.tap_live = false;
+                        }
                         let release_activates = interaction.activates_on_release(lane);
                         let routed = if is_up {
                             interaction.take_pressed_routed_in(lane)
@@ -1259,6 +1365,7 @@ impl<C: Component> Components<C> {
             }
         }
         if !self.dispatcher.has_lane_capture(lane) { self.interaction.take_pressed_in(lane); }
+        self.sync_contact(lane);
         let mut combined = Update::ignored();
         resp.resolve_initial_focus(self.focus.primary_input());
         if let Some(node) = resp.last_focus() {
@@ -1380,6 +1487,7 @@ impl<C: Component> Components<C> {
         if transition != CaptureTransition::Unchanged {
             self.interaction.take_pressed_in(lane);
         }
+        self.interaction.clear_contact_in(lane);
         resp.resolve_initial_focus(self.focus.primary_input());
         if let Some(node) = resp.last_focus() {
             let modality = self.focus.modality();

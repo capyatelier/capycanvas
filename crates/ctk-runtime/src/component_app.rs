@@ -100,15 +100,20 @@ where
     }
 
     fn notify(&mut self, event: AppEvent) -> NotifyOutcome {
-        NotifyOutcome::rebuild(matches!(event, AppEvent::WindowChrome(_) | AppEvent::Snapshot { .. } | AppEvent::Platform(_)))
+        NotifyOutcome::rebuild(match event {
+            AppEvent::AnimationTick => self.components.has_active_transitions(),
+            AppEvent::WindowChrome(_) | AppEvent::Snapshot { .. } | AppEvent::Platform(_) => true,
+            _ => false,
+        })
     }
 
     fn build_scene(&mut self, vp: [f32; 2], scale: f32, now_ns: u64) -> BuiltAppScene<()> {
         let mut assembly = SceneAssembly::new(TransformTree::new(), vp, scale, 0.0);
-        self.components.build_scene(&(), vp, scale, &mut assembly.splice_target());
-        let motion = CompositorMotionState::new();
-        let (scene, hits) = assembly.finalize(vp, 0, false, now_ns, &mut self.damage, &motion);
+        self.components.build_selected(&(), (vp, scale), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+        let mut motion = CompositorMotionState::new();
+        let (scene, hits) = assembly.finalize(vp, 0, false, now_ns, &mut self.damage, &mut motion);
         self.hits = hits;
+        self.components.reconcile_long_press_target(&self.hits);
         BuiltAppScene {
             content_gesture: None,
             chrome_backdrop: None,
@@ -117,7 +122,7 @@ where
             actions: Vec::new(),
             effects: Vec::new(),
             direct_scroll_targets: Vec::new(),
-            animating: false,
+            animating: self.components.has_active_transitions(),
             glass_still: None,
             hides_content: false,
             ime_active: false,
@@ -131,5 +136,82 @@ where
 
     fn cursor_decision(&self) -> ctk::CursorDecision {
         self.shell.cursor_decision()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ctk::{
+        BuildInputs, ComponentInput, Curve, KeyModifiers, MouseButton, PaintCtx, PointerPhase,
+        PointerSource, PressStyle, RoutedHit, Update, button_pointer_update,
+    };
+    use ctk_scene::{Color, Rect};
+
+    struct PressButton;
+
+    impl Component for PressButton {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+
+        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, u8, u8>) {
+            let rect = Rect::new(20.0, 20.0, 100.0, 60.0);
+            let state = ctx.interaction_for_owned(&1, &1, None);
+            let style = PressStyle {
+                depth: 0.97,
+                max_inset: 3.0,
+                press: Curve::critical_spring(56.0),
+                release: Curve::critical_spring(38.0),
+            };
+            ctx.press_surface("btn", rect, state, style, |ctx, _| {
+                ctx.declare(rect).fill(Color::WHITE).finish();
+            });
+            ctx.hit(rect, 1);
+        }
+
+        fn handle(
+            &mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect,
+            input: ComponentInput<'_, u8, u8>,
+        ) -> Update<()> {
+            match input {
+                ComponentInput::Pointer(ev, _) => button_pointer_update(ev, Update::consumed),
+                _ => Update::ignored(),
+            }
+        }
+    }
+
+    #[test]
+    fn component_app_passes_now_ns_so_press_scale_animates_after_startup() {
+        let mut app = ComponentApp::new([PressButton], Box::new(|_, _| {}));
+        let vp = [200.0, 100.0];
+        let _ = app.build_scene(vp, 1.0, 0);
+
+        let t0 = 1_000_000_000u64;
+        let _ = app.handle_input(AppInput::Pointer {
+            phase: PointerPhase::Down,
+            source: PointerSource::Mouse { button: MouseButton::Primary },
+            pos: [60.0, 50.0],
+            viewport: vp,
+            modifiers: KeyModifiers::default(),
+            press_grant: None,
+            input_ns: t0,
+            now_ns: t0,
+            presentation: None,
+        });
+        let built = app.build_scene(vp, 1.0, t0);
+        assert_eq!(built.motion.declared_scales().len(), 1);
+        assert_eq!(built.motion.declared_scales()[0].started_ns, t0);
+
+        let mut comp = CompositorMotionState::new();
+        comp.sync_from(&built.motion);
+        let mut scene = built.scene.clone();
+        let step = comp.apply_and_step(t0 + 16_000_000, &mut scene);
+        let scale = comp.live_scale(built.motion.declared_scales()[0].key).unwrap();
+        assert!(step.any_active && scale > 0.971 && scale < 0.999, "must animate after startup: {scale}");
     }
 }

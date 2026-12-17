@@ -24,7 +24,7 @@ pub use geometry::{
 };
 pub use property::{
     ClipId, ClipIdAllocator, ClipNode, ClipOffset, ClipTree, EffectId, EffectOffset, EffectTree, NodeId,
-    OptimisticContact, ScrollId, ScrollNode, ScrollOffset, ScrollTree, SyncedScrollOffset,
+    OptimisticContact, PRESS_TRANSFORM_SLOTS, ScrollId, ScrollNode, ScrollOffset, ScrollTree, SyncedScrollOffset,
     TransformId, TransformIdAllocator, TransformTree,
 };
 

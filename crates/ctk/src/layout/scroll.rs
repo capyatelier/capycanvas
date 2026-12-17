@@ -255,11 +255,11 @@ mod tests {
         let mut comps = Components::new();
         comps.push(ListHost { pool: StableTransformPool::default(), last: None });
         let mut damage = PodDamageTracker::new();
-        let motion = CompositorMotionState::new();
+        let mut motion = CompositorMotionState::new();
         let mut paint = |items: &[(u64, f32, f32)], now_ns: u64| {
             let mut assembly = SceneAssembly::new(TransformTree::new(), [240.0, 300.0], 1.0, 0.0);
             comps.build_selected(&items, ([240.0, 300.0], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
-            let scene = assembly.finalize([240.0, 300.0], 1, false, now_ns, &mut damage, &motion).0;
+            let scene = assembly.finalize([240.0, 300.0], 1, false, now_ns, &mut damage, &mut motion).0;
             let rows = comps.get(&1).unwrap().last.clone().unwrap();
             (scene, rows)
         };
@@ -311,11 +311,11 @@ mod tests {
         comps.set_reduced_motion(true);
         comps.push(ListHost { pool: StableTransformPool::default(), last: None });
         let mut damage = PodDamageTracker::new();
-        let motion = CompositorMotionState::new();
+        let mut motion = CompositorMotionState::new();
         let mut paint = |items: &[(u64, f32, f32)], now_ns: u64| {
             let mut assembly = SceneAssembly::new(TransformTree::new(), [240.0, 300.0], 1.0, 0.0);
             comps.build_selected(&items, ([240.0, 300.0], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
-            let scene = assembly.finalize([240.0, 300.0], 1, false, now_ns, &mut damage, &motion).0;
+            let scene = assembly.finalize([240.0, 300.0], 1, false, now_ns, &mut damage, &mut motion).0;
             let rows = comps.get(&1).unwrap().last.clone().unwrap();
             (scene, rows)
         };

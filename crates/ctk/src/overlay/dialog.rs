@@ -1272,14 +1272,14 @@ mod tests {
         let mut comps = Components::<SheetComp>::new();
         comps.sync_order(&[1], |_| SheetComp { pool: StableTransformPool::new() });
         let mut damage = crate::tree::PodDamageTracker::new();
-        let comp_motion = crate::CompositorMotionState::new();
+        let mut comp_motion = crate::CompositorMotionState::new();
         let pull_pool = StableTransformPool::<u8>::new();
         let pull_tx = pull_pool.id_for(2);
         let mut build_sheet = |open: bool, pull: Option<DialogPull>, now_ns: u64| {
             let mut assembly = SceneAssembly::<u8, u8>::new(ctk_scene::TransformTree::new(), [400.0, 600.0], 1.0, 0.0);
             let mut target = assembly.splice_target();
             comps.build_selected(&SheetCtx { open, pull }, ([400.0, 600.0], 1.0), now_ns, &mut target, |_| true, |_, _, _| {});
-            assembly.finalize([400.0, 600.0], 1, true, now_ns, &mut damage, &comp_motion).0
+            assembly.finalize([400.0, 600.0], 1, true, now_ns, &mut damage, &mut comp_motion).0
         };
         let sheet_y = |scene: &ctk_scene::SceneTransaction| -> Option<f32> {
             scene.display_list.commands.iter().filter_map(|cmd| match cmd {
@@ -1489,11 +1489,11 @@ mod tests {
         let mut comps = Components::new();
         comps.push(PageHost { pool: StableTransformPool::default() });
         let mut damage = PodDamageTracker::new();
-        let motion = CompositorMotionState::new();
+        let mut motion = CompositorMotionState::new();
         let mut frame = |comps: &mut Components<PageHost>, page: u64, now_ns: u64| {
             let mut assembly = SceneAssembly::new(TransformTree::new(), [320.0, 240.0], 1.0, 0.0);
             comps.build_selected(&page, ([320.0, 240.0], 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
-            let (scene, _) = assembly.finalize([320.0, 240.0], 1, false, now_ns, &mut damage, &motion);
+            let (scene, _) = assembly.finalize([320.0, 240.0], 1, false, now_ns, &mut damage, &mut motion);
             let mut old_count = 0usize;
             let mut new_opacity = None;
             for cmd in &scene.display_list.commands {

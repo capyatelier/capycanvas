@@ -111,6 +111,7 @@ pub(super) struct MountedContacts<C: Component> {
     hold_drag: bool,
     held: bool,
     suppressed: bool,
+    on_leaf: bool,
     pub(super) direct: bool,
     mouse_hold: bool,
 }
@@ -118,7 +119,18 @@ pub(super) struct MountedContacts<C: Component> {
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
         Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
-            winner: None, press: None, directional: None, hold_drag: false, held: false, suppressed: false, direct: false, mouse_hold: false }
+            winner: None, press: None, directional: None, hold_drag: false, held: false, suppressed: false, on_leaf: true, direct: false, mouse_hold: false }
+    }
+    pub(super) fn pending_tap_contact(&self) -> Option<(C::Key, C::Target)> where C::Target: Clone {
+        if self.direct || self.suppressed || self.winner.is_some() || !self.on_leaf
+            || self.paths.len() != 1 || self.recognizer.decided().is_some()
+            || matches!(self.source, PointerSource::Mouse { button } if button != crate::MouseButton::Primary)
+        {
+            return None;
+        }
+        let ((hit, _), offers) = self.paths[0].first()?;
+        (offers.0 & (GestureOffers::TAP.0 | GestureOffers::NEEDS_COMPETITOR) != 0)
+            .then(|| (hit.owner.clone(), hit.target.clone()))
     }
     pub(super) fn hold_after_down(event: PointerEvent, hit: ComponentHit<C>, policy: Policy, context: bool) -> Self {
         Self::observe(event, vec![(hit, if context { GestureOffers::HOLD_DRAG } else { GestureOffers::HOLD })], policy)
@@ -268,6 +280,7 @@ impl<C: Component> Components<C> {
                 }
             }
             self.gestures[lane.index()] = Some(g);
+            self.sync_contact(lane);
         }
         out
     }
@@ -356,6 +369,15 @@ impl<C: Component> Components<C> {
         scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
+        let result = self.route_mounted_pointer_inner(ctx, hits, scrolls, event, current);
+        self.sync_contact(lane);
+        result
+    }
+
+    fn route_mounted_pointer_inner(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
+        scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
+    ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
+        let lane = ContactLane::of(event.source);
         let mut event = event.with_slop(self.gesture_policy.slop);
         let current = self.pressed_within_slop(lane, hits, scrolls, &event, current);
         if let Some(handoff) = self.caption_handoff(ctx, hits, lane, &event, current.as_ref()) { return handoff; }
@@ -423,6 +445,11 @@ impl<C: Component> Components<C> {
             self.gestures[lane.index()] = Some(g);
             return (Update::ignored(), CaptureTransition::Unchanged);
         };
+        if phase == Phase::Move && g.paths.len() == 1 {
+            g.on_leaf = g.paths[0].first().is_some_and(|((leaf, _), _)| {
+                current.as_ref().is_some_and(|(under, _)| under == leaf)
+            });
+        }
         let live = g.winner.as_ref().is_none_or(|((hit, _), _)| self.target_is_live(&hit.target));
         let mut out = Update::consumed();
         let mut transition = CaptureTransition::Unchanged;

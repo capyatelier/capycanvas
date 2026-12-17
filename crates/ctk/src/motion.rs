@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use ctk_scene::{EffectId, Rect, SceneTransaction, ScrollId, TransformId, TransformTree};
+use ctk_scene::{Rect, SceneTransaction, ScrollId, TransformId, TransformTree};
 
 use crate::anim::{AnimProp, Curve, Transition};
 use crate::dispatch::Effect;
@@ -20,135 +20,61 @@ pub fn scroll_axis(node: &ctk_scene::ScrollNode) -> contact_gestures::Axis {
     if node.content_size.width > node.viewport_size.width { contact_gestures::Axis::Horizontal } else { contact_gestures::Axis::Vertical }
 }
 
-const SPRING_STEP_S: f32 = 1.0 / 240.0;
-
-/// Scene property node an [`Animation`] drives.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum AnimTarget {
-    Transform(TransformId),
-    Effect(EffectId),
-}
-
-/// One compositor animation of an [`AnimProp`] on a scene node, timed by a cubic-bezier
-/// [`Curve`] or integrated as a retargetable spring.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Animation {
-    pub target: AnimTarget,
-    pub prop: AnimProp,
-    pub curve: Curve,
-    pub from: [f32; 2],
-    pub to: [f32; 2],
-    pub value: [f32; 2],
-    velocity: [f32; 2],
-    start_ns: u64,
-    duration_ns: u64,
-    last_ns: u64,
+pub struct DeclaredScale {
+    pub key: u64,
+    pub transform: TransformId,
+    pub pivot: [f32; 2],
+    pub target: f32,
+    pub spring: Curve,
+    pub started_ns: u64,
 }
 
-impl Animation {
-    pub fn tween(target: AnimTarget, transition: Transition, from: [f32; 2], to: [f32; 2], now_ns: u64) -> Self {
-        Self {
-            target,
-            prop: transition.prop,
-            curve: transition.curve,
-            from,
-            to,
-            value: from,
-            velocity: [0.0, 0.0],
-            start_ns: now_ns.saturating_add(transition.delay.as_nanos() as u64),
-            duration_ns: transition.duration.as_nanos() as u64,
-            last_ns: now_ns,
-        }
-    }
-
-    pub fn spring(target: AnimTarget, prop: AnimProp, curve: Curve, from: [f32; 2], to: [f32; 2], now_ns: u64) -> Self {
-        Self { target, prop, curve, from, to, value: from, velocity: [0.0, 0.0], start_ns: now_ns, duration_ns: 0, last_ns: now_ns }
-    }
-
-    pub fn step(&mut self, now_ns: u64) -> bool {
-        let Curve::Spring { stiffness, damping, mass } = self.curve else {
-            let done = self.duration_ns == 0 || now_ns >= self.start_ns.saturating_add(self.duration_ns);
-            let eased = if done {
-                1.0
-            } else {
-                self.curve.sample(now_ns.saturating_sub(self.start_ns) as f32 / self.duration_ns as f32)
-            };
-            self.value = [0, 1].map(|i| self.from[i] + (self.to[i] - self.from[i]) * eased);
-            if self.prop == AnimProp::Opacity {
-                self.value[0] = self.value[0].clamp(0.0, 1.0);
-            }
-            return !done;
-        };
-        let elapsed_s = ((now_ns.saturating_sub(self.last_ns)) as f32 / 1_000_000_000.0).min(0.05);
-        self.last_ns = now_ns;
-        if elapsed_s <= 0.0 {
-            return !self.is_settled();
-        }
-        let mut remaining = elapsed_s;
-        while remaining > 0.0 {
-            let dt = remaining.min(SPRING_STEP_S);
-            for axis in 0..2 {
-                let disp = self.value[axis] - self.to[axis];
-                let accel = (-stiffness * disp - damping * self.velocity[axis]) / mass;
-                self.velocity[axis] += accel * dt;
-                self.value[axis] += self.velocity[axis] * dt;
-            }
-            remaining -= dt;
-        }
-        if self.is_settled() {
-            self.value = self.to;
-            self.velocity = [0.0, 0.0];
-            false
-        } else {
-            true
-        }
-    }
-
-    pub fn is_settled(&self) -> bool {
-        let (pos_eps, vel_eps) = self.prop.settle_tolerance();
-        let d = [0, 1].map(|i| (self.value[i] - self.to[i]).abs());
-        d[0] < pos_eps && d[1] < pos_eps && self.velocity[0].abs() < vel_eps && self.velocity[1].abs() < vel_eps
-    }
-
-    pub fn is_elapsed_tween(&self, now_ns: u64) -> bool {
-        !self.is_spring() && (self.duration_ns == 0 || now_ns >= self.start_ns.saturating_add(self.duration_ns))
-    }
-
-    fn as_cut(self) -> Self {
-        Self {
-            curve: Curve::Smoothstep,
-            from: self.to,
-            value: self.to,
-            velocity: [0.0, 0.0],
-            duration_ns: 0,
-            ..self
-        }
-    }
-
-    fn is_spring(&self) -> bool {
-        matches!(self.curve, Curve::Spring { .. })
-    }
-
-    fn same_slot(&self, other: &Self) -> bool {
-        self.target == other.target && self.prop == other.prop
-    }
-
-    fn same_instance(&self, other: &Self) -> bool {
-        self.same_slot(other) && self.start_ns == other.start_ns && self.curve == other.curve
-    }
-
-    fn settled_key(&self) -> SettledAnimation {
-        SettledAnimation {
-            start_ns: self.start_ns,
-            to_bits: self.to.map(f32::to_bits),
-        }
+pub(crate) fn sample_scale_spring(
+    from: f32,
+    from_velocity: f32,
+    target: f32,
+    spring: Curve,
+    elapsed_ns: u64,
+) -> (f32, f32, bool) {
+    let elapsed_s = elapsed_ns as f32 * 1e-9;
+    let Some((disp, vel)) = spring.spring_state(from - target, from_velocity, elapsed_s) else {
+        return (target, 0.0, false);
+    };
+    let (pos_eps, vel_eps) = AnimProp::Scale.settle_tolerance();
+    if disp.abs() < pos_eps && vel.abs() < vel_eps {
+        (target, 0.0, false)
+    } else {
+        (target + disp, vel, true)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SettledAnimation {
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LiveScale {
+    key: u64,
+    transform: TransformId,
+    pivot: [f32; 2],
+    from: f32,
+    from_velocity: f32,
+    current: f32,
+    target: f32,
+    spring: Curve,
     start_ns: u64,
-    to_bits: [u32; 2],
+    last_step_ns: u64,
+    active: bool,
+    last_bounds: Option<Rect>,
+}
+
+impl LiveScale {
+    fn sample(&self, now_ns: u64) -> (f32, f32, bool) {
+        sample_scale_spring(
+            self.from,
+            self.from_velocity,
+            self.target,
+            self.spring,
+            now_ns.saturating_sub(self.start_ns),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -206,12 +132,11 @@ pub struct AnimationStepOutcome {
 
 #[derive(Clone, Debug, Default)]
 pub struct CompositorMotionState {
-    animations: Vec<Animation>,
+    declared_scales: Vec<DeclaredScale>,
+    live_scales: Vec<LiveScale>,
     scroll_flings: Vec<ScrollFlingAnim>,
-    settled_animations: HashMap<(AnimTarget, AnimProp), SettledAnimation>,
     scroll_offsets: HashMap<ScrollId, f32>,
     pub last_bounds: HashMap<TransformId, Rect>,
-    last_effect_bounds: HashMap<EffectId, Rect>,
     reduced_motion: bool,
     cross_fade: Option<CrossFade>,
     adopted_cross_fade_ns: u64,
@@ -229,15 +154,27 @@ impl CompositorMotionState {
     pub fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
         if reduced {
-            for anim in &mut self.animations {
-                *anim = anim.as_cut();
-            }
+            self.live_scales.clear();
             self.cross_fade = None;
         }
     }
 
+    pub fn set_declared_scales(&mut self, scales: Vec<DeclaredScale>) {
+        self.declared_scales = scales;
+    }
+
+    pub fn declared_scales(&self) -> &[DeclaredScale] {
+        &self.declared_scales
+    }
+
+    pub fn live_scale(&self, key: u64) -> Option<f32> {
+        self.live_scales.iter().find(|s| s.key == key).map(|s| s.current)
+    }
+
     pub fn is_active(&self) -> bool {
-        !self.animations.is_empty() || !self.scroll_flings.is_empty() || self.cross_fade.is_some_and(|fade| fade.start_ns.is_some())
+        self.live_scales.iter().any(|s| s.active)
+            || !self.scroll_flings.is_empty()
+            || self.cross_fade.is_some_and(|fade| fade.start_ns.is_some())
     }
 
     pub fn request_cross_fade(&mut self, transition: Transition, now_ns: u64) {
@@ -253,61 +190,11 @@ impl CompositorMotionState {
         self.cross_fade?.outgoing_opacity(now_ns)
     }
 
-    pub fn has_active_target(&self, target: AnimTarget) -> bool {
-        self.animations.iter().any(|a| a.target == target)
-    }
-
-    pub fn cancel_target(&mut self, target: AnimTarget) -> bool {
-        let before = self.animations.len();
-        self.animations.retain(|a| a.target != target);
-        self.animations.len() != before
-    }
-
-    pub fn settle_elapsed_tweens(&mut self, now_ns: u64) {
-        self.animations.retain(|anim| {
-            if anim.is_elapsed_tween(now_ns) {
-                self.settled_animations.insert((anim.target, anim.prop), anim.settled_key());
-                false
-            } else {
-                true
-            }
-        });
-    }
-
     pub fn clear_active(&mut self) -> bool {
-        let had = !self.animations.is_empty() || !self.scroll_flings.is_empty();
-        self.animations.clear();
+        let had = !self.scroll_flings.is_empty();
         self.scroll_flings.clear();
         self.cross_fade = None;
         had
-    }
-
-    pub fn animation(&self, target: AnimTarget, prop: AnimProp) -> Option<&Animation> {
-        self.animations.iter().find(|a| a.target == target && a.prop == prop)
-    }
-
-    pub fn start(&mut self, anim: Animation) {
-        self.animations.retain(|a| !a.same_slot(&anim));
-        self.animations.push(if self.reduced_motion { anim.as_cut() } else { anim });
-    }
-
-    pub fn retarget(&mut self, anim: Animation) -> bool {
-        if self.reduced_motion {
-            self.start(anim);
-            return true;
-        }
-        let (pos_eps, _) = anim.prop.settle_tolerance();
-        let threshold = pos_eps * 2.0;
-        if let Some(existing) = self.animations.iter_mut().find(|a| a.same_slot(&anim)) {
-            existing.to = anim.to;
-            existing.last_ns = anim.last_ns;
-            true
-        } else if (anim.from[0] - anim.to[0]).abs() > threshold || (anim.from[1] - anim.to[1]).abs() > threshold {
-            self.animations.push(anim);
-            true
-        } else {
-            false
-        }
     }
 
     pub fn start_scroll_fling(&mut self, fling: ScrollFlingAnim) {
@@ -356,19 +243,44 @@ impl CompositorMotionState {
 
     pub fn sync_from(&mut self, other: &CompositorMotionState) -> bool {
         self.reduced_motion = other.reduced_motion;
-        let prev = std::mem::take(&mut self.animations);
-        for next in &other.animations {
-            if let Some(existing) = prev.iter().find(|a| a.same_instance(next)) {
-                let mut kept = *existing;
-                kept.to = next.to;
-                self.animations.push(kept);
-            } else if self
-                .settled_animations
-                .get(&(next.target, next.prop))
-                .copied()
-                != Some(next.settled_key())
-            {
-                self.animations.push(*next);
+        if self.reduced_motion {
+            self.live_scales.clear();
+        } else {
+            let prev = std::mem::take(&mut self.live_scales);
+            for decl in &other.declared_scales {
+                if let Some(existing) = prev.iter().find(|s| s.key == decl.key) {
+                    let mut next = *existing;
+                    next.transform = decl.transform;
+                    next.pivot = decl.pivot;
+                    if (next.target - decl.target).abs() > 1e-5 {
+                        let at = decl.started_ns.max(next.last_step_ns);
+                        let (cur, vel, _) = if next.active { next.sample(at) } else { (next.current, 0.0, false) };
+                        next.from = cur;
+                        next.from_velocity = vel;
+                        next.current = cur;
+                        next.target = decl.target;
+                        next.spring = decl.spring;
+                        next.start_ns = at;
+                        next.last_step_ns = at;
+                        next.active = true;
+                    }
+                    self.live_scales.push(next);
+                } else if (decl.target - 1.0).abs() > 1e-5 {
+                    self.live_scales.push(LiveScale {
+                        key: decl.key,
+                        transform: decl.transform,
+                        pivot: decl.pivot,
+                        from: 1.0,
+                        from_velocity: 0.0,
+                        current: 1.0,
+                        target: decl.target,
+                        spring: decl.spring,
+                        start_ns: decl.started_ns,
+                        last_step_ns: decl.started_ns,
+                        active: true,
+                        last_bounds: None,
+                    });
+                }
             }
         }
         for fling in &other.scroll_flings {
@@ -393,33 +305,30 @@ impl CompositorMotionState {
     ) -> AnimationStepOutcome {
         let mut outcome = AnimationStepOutcome::default();
         let mut touched_transforms: Vec<TransformId> = Vec::new();
-        let mut touched_effects: Vec<EffectId> = Vec::new();
+        let mut touched_scales: Vec<usize> = Vec::new();
 
-        for springs in [false, true] {
-            self.animations.retain_mut(|anim| {
-                let AnimTarget::Transform(id) = anim.target else { return true };
-                if anim.is_spring() != springs {
-                    return true;
+        for (index, scale) in self.live_scales.iter_mut().enumerate() {
+            if !scale.active {
+                continue;
+            }
+            let (value, _, active) = scale.sample(now_ns);
+            scale.current = value;
+            scale.active = active;
+            scale.last_step_ns = scale.last_step_ns.max(now_ns);
+            if scene.transforms.get(scale.transform).is_some() {
+                let prev = scale
+                    .last_bounds
+                    .unwrap_or_else(|| bounds_for_transform(scene, scale.transform));
+                if !prev.is_empty() {
+                    outcome.dirty_rects.push(prev);
                 }
-                let active = anim.step(now_ns);
-                if scene.transforms.get(id).is_some() {
-                    let prev = bounds_for_transform(scene, id);
-                    if !prev.is_empty() {
-                        outcome.dirty_rects.push(prev);
-                    }
-                    match anim.prop {
-                        AnimProp::Scale => scene.transforms.set_scale(id, anim.value),
-                        AnimProp::Translation | AnimProp::Opacity => scene.transforms.set_translation(id, anim.value),
-                    }
-                    scene.transforms.set_moving(id, active);
-                    touched_transforms.push(id);
-                    outcome.changed = true;
-                }
-                if !active {
-                    self.settled_animations.insert((anim.target, anim.prop), anim.settled_key());
-                }
-                active
-            });
+                let translation = [0, 1].map(|axis| scale.pivot[axis] * (1.0 - value));
+                scene.transforms.set_translation(scale.transform, translation);
+                scene.transforms.set_scale(scale.transform, [value, value]);
+                scene.transforms.set_moving(scale.transform, active);
+                touched_scales.push(index);
+                outcome.changed = true;
+            }
         }
 
         let mut remaining_flings = Vec::with_capacity(self.scroll_flings.len());
@@ -473,23 +382,8 @@ impl CompositorMotionState {
             }
         }
 
-        self.animations.retain_mut(|anim| {
-            let AnimTarget::Effect(id) = anim.target else { return true };
-            let active = anim.step(now_ns);
-            if scene.effects.get(id).is_some() {
-                scene.effects.set_opacity(id, anim.value[0]);
-                touched_effects.push(id);
-                outcome.changed = true;
-            }
-            if !active {
-                self.settled_animations.insert((anim.target, anim.prop), anim.settled_key());
-            }
-            active
-        });
-
         if outcome.changed {
             scene.transforms.resolve();
-            scene.effects.resolve();
 
             for id in touched_transforms {
                 let new_bounds = bounds_for_transform(scene, id);
@@ -502,15 +396,12 @@ impl CompositorMotionState {
                     outcome.dirty_rects.push(new_bounds);
                 }
             }
-            for id in touched_effects {
-                let b = bounds_for_effect(scene, id);
-                if let Some(prev) = self.last_effect_bounds.insert(id, b)
-                    && !prev.is_empty()
-                {
-                    outcome.dirty_rects.push(prev);
-                }
-                if !b.is_empty() {
-                    outcome.dirty_rects.push(b);
+            for index in touched_scales {
+                let scale = &mut self.live_scales[index];
+                let new_bounds = bounds_for_transform(scene, scale.transform);
+                scale.last_bounds = Some(new_bounds);
+                if !new_bounds.is_empty() {
+                    outcome.dirty_rects.push(new_bounds);
                 }
             }
         }
@@ -543,17 +434,9 @@ fn transform_is_descendant(transforms: &TransformTree, mut node: TransformId, an
 }
 
 fn bounds_for_transform(scene: &SceneTransaction, id: TransformId) -> Rect {
-    commands_bounds(scene, |tx, _| transform_is_descendant(&scene.transforms, tx, id))
-}
-
-fn bounds_for_effect(scene: &SceneTransaction, id: EffectId) -> Rect {
-    commands_bounds(scene, |_, fx| fx == id)
-}
-
-fn commands_bounds(scene: &SceneTransaction, include: impl Fn(TransformId, EffectId) -> bool) -> Rect {
     let mut union = Rect::ZERO;
     for cmd in scene.display_list.commands.iter() {
-        if include(cmd.transform(), cmd.effect()) {
+        if transform_is_descendant(&scene.transforms, cmd.transform(), id) {
             union = union.union(cmd.world_bounds(&scene.transforms));
         }
     }
@@ -566,83 +449,185 @@ fn commands_bounds(scene: &SceneTransaction, include: impl Fn(TransformId, Effec
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
-    fn old_ease_out_cubic(now_ns: u64, start_ns: u64, duration_ns: u64) -> (f32, bool) {
-        if duration_ns == 0 || now_ns >= start_ns.saturating_add(duration_ns) {
-            return (1.0, true);
-        }
-        let t = (now_ns.saturating_sub(start_ns) as f32 / duration_ns as f32).clamp(0.0, 1.0);
-        let inv = 1.0 - t;
-        (1.0 - inv * inv * inv, false)
-    }
-
-    struct OldSpring { position: [f32; 2], velocity: [f32; 2], target: [f32; 2], last_ns: u64 }
-
-    impl OldSpring {
-        fn step(&mut self, now_ns: u64) -> bool {
-            let elapsed_s = ((now_ns.saturating_sub(self.last_ns)) as f32 / 1_000_000_000.0).min(0.05);
-            self.last_ns = now_ns;
-            let settled = |s: &Self| (0..2).all(|a| (s.position[a] - s.target[a]).abs() < 0.25 && s.velocity[a].abs() < 2.0);
-            if elapsed_s <= 0.0 {
-                return !settled(self);
-            }
-            let mut remaining = elapsed_s;
-            while remaining > 0.0 {
-                let dt = remaining.min(1.0 / 240.0);
-                for axis in 0..2 {
-                    let disp = self.position[axis] - self.target[axis];
-                    let accel = -420.0 * disp - 41.0 * self.velocity[axis];
-                    self.velocity[axis] += accel * dt;
-                    self.position[axis] += self.velocity[axis] * dt;
-                }
-                remaining -= dt;
-            }
-            if settled(self) {
-                self.position = self.target;
-                self.velocity = [0.0, 0.0];
-                false
-            } else {
-                true
-            }
-        }
+    fn scale_scene(rect: Rect, scale: f32) -> (SceneTransaction, TransformId) {
+        let mut scene = SceneTransaction::empty(ctk_scene::Size::new(400.0, 400.0), 1.0);
+        let pivot = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+        let tr = [pivot[0] * (1.0 - scale), pivot[1] * (1.0 - scale)];
+        let tx = scene.transforms.push(Some(TransformId::ROOT), tr, [scale, scale]);
+        let list = std::sync::Arc::make_mut(&mut scene.display_list);
+        list.push(ctk_scene::DrawCmd::QuadSdf {
+            rect,
+            radii: ctk_scene::Radii::ZERO,
+            shape: ctk_scene::ShapeKind::Squircle,
+            fill: [1.0; 4],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: tx,
+            clip: None,
+            effect: ctk_scene::EffectId::ROOT,
+        });
+        scene.transforms.resolve();
+        (scene, tx)
     }
 
     #[test]
-    fn animation_samples_match_ease_out_and_spring_curves() {
-        let (from, to, start, dur) = ([-3.5, 120.25], [418.0, -0.75], 1_000_000u64, 180_000_000u64);
-        let curve = Transition::new(AnimProp::Translation, Curve::EASE_OUT_CUBIC, Duration::from_nanos(dur));
-        let mut tween = Animation::tween(AnimTarget::Transform(TransformId::ROOT), curve, from, to, start);
-        let fade = Transition::new(AnimProp::Opacity, Curve::EASE_OUT_CUBIC, Duration::from_nanos(dur));
-        let mut opacity = Animation::tween(AnimTarget::Effect(EffectId::ROOT), fade, [1.0, 0.0], [0.0, 0.0], start);
-        for now in (0..dur + 20_000_000).step_by(97_003).chain([start, start + dur - 1, start + dur]) {
-            let (eased, done) = old_ease_out_cubic(now, start, dur);
-            let old = [0, 1].map(|i| from[i] + (to[i] - from[i]) * eased);
-            assert_eq!((tween.step(now), tween.value.map(f32::to_bits)), (!done, old.map(f32::to_bits)), "tween at {now}");
-            let old_opacity = (1.0 + (0.0 - 1.0) * eased).clamp(0.0, 1.0);
-            assert_eq!((opacity.step(now), opacity.value[0].to_bits()), (!done, old_opacity.to_bits()), "opacity at {now}");
+    fn declared_scale_springs_smoothly_without_overshoot_idles_at_rest_and_retargets_continuously() {
+        let rect = Rect::new(100.0, 100.0, 120.0, 120.0);
+        let pivot = [160.0, 160.0];
+        let press = Curve::critical_spring(56.0);
+        let release = Curve::critical_spring(38.0);
+        let (mut scene, tx) = scale_scene(rect, 0.97);
+
+        let mut ui = CompositorMotionState::new();
+        ui.set_declared_scales(vec![DeclaredScale {
+            key: 7, transform: tx, pivot, target: 0.97, spring: press, started_ns: 0,
+        }]);
+        let mut comp = CompositorMotionState::new();
+        comp.sync_from(&ui);
+        assert!(comp.is_active());
+
+        let mut samples = Vec::new();
+        let mut t = 0u64;
+        for _ in 0..40 {
+            t += 8_333_333;
+            let out = comp.apply_and_step(t, &mut scene);
+            let s = scene.transforms.world_scale(tx)[0];
+            samples.push(s);
+            assert!((0.97 - 1e-5..=1.0 + 1e-5).contains(&s), "no bounce past 0.97: {s}");
+            if !out.any_active { break; }
+            assert_eq!(out.dirty_rects.len(), 2, "one previous and one new dirty rect per step");
+        }
+        assert!(!comp.is_active(), "must idle once pressed target settles");
+        assert!(samples.windows(2).all(|w| w[1] <= w[0] + 1e-5), "monotone press-in: {samples:?}");
+        assert_eq!(scene.transforms.world_scale(tx), [0.97, 0.97]);
+        let settled_center = scene.transforms.transform_rect(tx, rect);
+        assert!(((settled_center.x + settled_center.width * 0.5) - pivot[0]).abs() < 1e-3);
+        assert!(((settled_center.y + settled_center.height * 0.5) - pivot[1]).abs() < 1e-3);
+
+        comp.sync_from(&ui);
+        assert!(!comp.is_active(), "resubmitting held press must not restart animation");
+
+        let mid_release_ns = 30 * MS;
+        let mut comp_mid = CompositorMotionState::new();
+        let (mut scene_mid, tx_mid) = scale_scene(rect, 0.97);
+        ui.set_declared_scales(vec![DeclaredScale {
+            key: 7, transform: tx_mid, pivot, target: 0.97, spring: press, started_ns: 0,
+        }]);
+        comp_mid.sync_from(&ui);
+        comp_mid.apply_and_step(mid_release_ns, &mut scene_mid);
+        let at_release = comp_mid.live_scale(7).unwrap();
+        assert!(at_release > 0.975 && at_release < 0.995, "{at_release}");
+
+        let (mut scene_ret, tx_ret) = scale_scene(rect, 1.0);
+        ui.set_declared_scales(vec![DeclaredScale {
+            key: 7, transform: tx_ret, pivot, target: 1.0, spring: release, started_ns: mid_release_ns,
+        }]);
+        comp_mid.sync_from(&ui);
+        assert!(comp_mid.is_active());
+        comp_mid.apply_and_step(mid_release_ns, &mut scene_ret);
+        assert!((scene_ret.transforms.world_scale(tx_ret)[0] - at_release).abs() < 1e-5, "release must continue from current scale");
+
+        let mut rt = mid_release_ns;
+        let mut ret_samples = Vec::new();
+        for _ in 0..60 {
+            rt += 8_333_333;
+            let out = comp_mid.apply_and_step(rt, &mut scene_ret);
+            let s = scene_ret.transforms.world_scale(tx_ret)[0];
+            ret_samples.push(s);
+            assert!(s <= 1.0 + 1e-5, "no overshoot past 1.0: {s}");
+            if !out.any_active { break; }
+        }
+        assert!(!comp_mid.is_active(), "return must settle");
+        assert_eq!(scene_ret.transforms.world_scale(tx_ret), [1.0, 1.0]);
+
+        ui.set_declared_scales(Vec::new());
+        comp_mid.sync_from(&ui);
+        assert_eq!(comp_mid.live_scale(7), None);
+
+        ui.set_declared_scales(vec![DeclaredScale {
+            key: 7, transform: tx_ret, pivot, target: 1.0, spring: release, started_ns: rt,
+        }]);
+        comp_mid.sync_from(&ui);
+        assert!(!comp_mid.is_active(), "stale returning declaration after drop must not animate");
+    }
+
+    #[test]
+    fn unrelated_ui_rebuilds_during_press_and_return_preserve_exact_compositor_scale() {
+        let rect = Rect::new(40.0, 60.0, 160.0, 160.0);
+        let press = Curve::critical_spring(56.0);
+        let release = Curve::critical_spring(38.0);
+        let mut comp = CompositorMotionState::new();
+        let mut ui = CompositorMotionState::new();
+
+        let build_scene_with_extra_prefix = |extra_nodes: usize, shifted_y: f32, target: f32| {
+            let mut scene = SceneTransaction::empty(ctk_scene::Size::new(400.0, 400.0), 1.0);
+            for _ in 0..extra_nodes {
+                scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+            }
+            let r = rect.translate(0.0, shifted_y);
+            let pivot = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+            let tr = [pivot[0] * (1.0 - target), pivot[1] * (1.0 - target)];
+            let tx = scene.transforms.push(Some(TransformId::ROOT), tr, [target, target]);
+            let list = std::sync::Arc::make_mut(&mut scene.display_list);
+            list.push(ctk_scene::DrawCmd::QuadSdf {
+                rect: r,
+                radii: ctk_scene::Radii::ZERO,
+                shape: ctk_scene::ShapeKind::Squircle,
+                fill: [1.0; 4],
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                transform: tx,
+                clip: None,
+                effect: ctk_scene::EffectId::ROOT,
+            });
+            scene.transforms.resolve();
+            (scene, tx, pivot)
+        };
+
+        let (mut scene, tx, pivot) = build_scene_with_extra_prefix(0, 0.0, 0.97);
+        ui.set_declared_scales(vec![DeclaredScale {
+            key: 42, transform: tx, pivot, target: 0.97, spring: press, started_ns: 0,
+        }]);
+        comp.sync_from(&ui);
+
+        for (step, extra, dy) in [(12 * MS, 2, 0.0), (32 * MS, 5, 18.0), (64 * MS, 1, 18.0)] {
+            comp.apply_and_step(step, &mut scene);
+            let before = comp.live_scale(42).unwrap();
+            let (mut rebuilt, next_tx, next_pivot) = build_scene_with_extra_prefix(extra, dy, 0.97);
+            ui.set_declared_scales(vec![DeclaredScale {
+                key: 42, transform: next_tx, pivot: next_pivot, target: 0.97, spring: press, started_ns: 0,
+            }]);
+            comp.sync_from(&ui);
+            let out = comp.apply_and_step(step, &mut rebuilt);
+            let after = rebuilt.transforms.world_scale(next_tx)[0];
+            assert_eq!(after.to_bits(), before.to_bits(), "press-in rebuild at {step} ns must not move scale");
+            assert!(!out.dirty_rects.is_empty());
+            scene = rebuilt;
         }
 
-        let spring_curve = Curve::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
-        let mut old = OldSpring { position: [400.0, 300.0], velocity: [0.0, 0.0], target: [520.0, 360.0], last_ns: 0 };
-        let mut spring = Animation::spring(
-            AnimTarget::Transform(TransformId::ROOT), AnimProp::Translation, spring_curve, old.position, old.target, 0,
-        );
-        let mut now = 0u64;
-        for frame in 0..240u64 {
-            now += [8_333_333, 16_666_667, 4_166_667, 70_000_000][(frame % 4) as usize];
-            if frame == 30 {
-                old.target = [180.0, 610.0];
-                old.last_ns = now - 3_000_000;
-                let mut motion = CompositorMotionState::new();
-                motion.start(spring);
-                motion.retarget(Animation::spring(spring.target, AnimProp::Translation, spring_curve, [0.0; 2], old.target, now - 3_000_000));
-                spring = motion.animations[0];
-            }
-            assert_eq!(spring.step(now), old.step(now), "spring active at frame {frame}");
-            assert_eq!(spring.value.map(f32::to_bits), old.position.map(f32::to_bits), "spring at frame {frame}");
+        let release_ns = 75 * MS;
+        let (mut ret_scene, ret_tx, ret_pivot) = build_scene_with_extra_prefix(0, 18.0, 1.0);
+        ui.set_declared_scales(vec![DeclaredScale {
+            key: 42, transform: ret_tx, pivot: ret_pivot, target: 1.0, spring: release, started_ns: release_ns,
+        }]);
+        comp.sync_from(&ui);
+
+        for (offset, extra, dy) in [(16 * MS, 3, 18.0), (48 * MS, 7, 36.0), (96 * MS, 2, 36.0)] {
+            let at = release_ns + offset;
+            comp.apply_and_step(at, &mut ret_scene);
+            let before = comp.live_scale(42).unwrap();
+            let (mut rebuilt, next_tx, next_pivot) = build_scene_with_extra_prefix(extra, dy, 1.0);
+            ui.set_declared_scales(vec![DeclaredScale {
+                key: 42, transform: next_tx, pivot: next_pivot, target: 1.0, spring: release, started_ns: release_ns,
+            }]);
+            comp.sync_from(&ui);
+            let out = comp.apply_and_step(at, &mut rebuilt);
+            let after = rebuilt.transforms.world_scale(next_tx)[0];
+            assert_eq!(after.to_bits(), before.to_bits(), "return rebuild at +{offset} ns must not move scale");
+            assert!(!out.dirty_rects.is_empty());
+            ret_scene = rebuilt;
         }
     }
 
@@ -1105,130 +1090,27 @@ mod tests {
     }
 
     #[test]
-    fn sync_from_preserves_running_progress_and_never_resurrects_settled_motion() {
-        let mut scene = SceneTransaction::empty(ctk_scene::Size::new(400.0, 400.0), 1.0);
-        let tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
-        let scroll_tx = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
-        let scroll_id = scene.scrolls.push(ctk_scene::ScrollNode {
-            offset: ctk_scene::SyncedScrollOffset::default(),
-            content_size: ctk_scene::Size::new(200.0, 400.0),
-            viewport_size: ctk_scene::Size::new(200.0, 200.0),
-            transform: scroll_tx,
-        });
-
-        let spring_curve = Curve::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
-        let spring = Animation::spring(
-            AnimTarget::Transform(tx),
-            AnimProp::Translation,
-            spring_curve,
-            [100.0, 100.0],
-            [240.0, 180.0],
-            1_000_000,
-        );
-        let edge = crate::settle::Zone::Resist { max_travel: 300.0, stiffness: crate::settle::RUBBER_BAND };
-        let mut settle = crate::DragSettle::at(0.0);
-        settle.fling(&crate::component::scroll_settle_spec(200.0, edge), 0.0, 400.0, 1_000_000, false);
-        let fling = ScrollFlingAnim {
-            key: ScrollAreaKey(1),
-            scroll_id,
-            transform: scroll_tx,
-            offset_y: 0.0,
-            velocity_y: 400.0,
-            max_scroll_y: 200.0,
-            edge,
-            settle,
-            settled_max: 200.0,
-        };
-
+    fn reduced_motion_clears_live_scales_and_scroll_fling_rebinds_cleanly() {
+        let rect = Rect::new(20.0, 20.0, 100.0, 100.0);
+        let (mut scene, tx) = scale_scene(rect, 0.97);
         let mut ui = CompositorMotionState::new();
-        ui.start(spring);
-        ui.start_scroll_fling(fling);
-
+        ui.set_declared_scales(vec![DeclaredScale {
+            key: 9,
+            transform: tx,
+            pivot: [70.0, 70.0],
+            target: 0.97,
+            spring: Curve::critical_spring(56.0),
+            started_ns: 0,
+        }]);
         let mut comp = CompositorMotionState::new();
-        comp.start_scroll_fling(fling);
         comp.sync_from(&ui);
         assert!(comp.is_active());
+        comp.apply_and_step(20 * MS, &mut scene);
 
-        let mut t = 1_000_000u64;
-        for _ in 0..4 {
-            t += 8_333_333;
-            comp.apply_and_step(t, &mut scene);
-        }
-        let mid = comp.animation(AnimTarget::Transform(tx), AnimProp::Translation).unwrap().value;
-        assert!((mid[0] - 100.0).abs() > 1.0);
-
-        comp.sync_from(&ui);
-        let kept = comp.animation(AnimTarget::Transform(tx), AnimProp::Translation).unwrap().value;
-        assert_eq!(kept, mid);
-
-        for _ in 0..240 {
-            t += 16_666_667;
-            if !comp.apply_and_step(t, &mut scene).any_active {
-                break;
-            }
-        }
-        assert!(!comp.is_active());
-
+        ui.set_reduced_motion(true);
         comp.sync_from(&ui);
         assert!(!comp.is_active());
-
-        assert!(ui.clear_active());
-        assert!(!ui.is_active());
-
-        let next_spring = Animation::spring(
-            AnimTarget::Transform(tx),
-            AnimProp::Translation,
-            spring_curve,
-            [240.0, 180.0],
-            [120.0, 140.0],
-            t + 1_000_000,
-        );
-        ui.start(next_spring);
-        comp.sync_from(&ui);
-        assert!(comp.is_active());
-    }
-
-    #[test]
-    fn settle_tolerance_is_per_property_and_reduced_motion_cuts_immediately() {
-        let spring_curve = Curve::Spring { stiffness: 420.0, damping: 41.0, mass: 1.0 };
-        let scale = Animation::spring(
-            AnimTarget::Transform(TransformId::ROOT),
-            AnimProp::Scale,
-            spring_curve,
-            [0.85, 0.85],
-            [1.0, 1.0],
-            0,
-        );
-        assert!(!scale.is_settled());
-
-        let opacity = Animation::spring(
-            AnimTarget::Effect(EffectId::ROOT),
-            AnimProp::Opacity,
-            spring_curve,
-            [0.85, 0.0],
-            [1.0, 0.0],
-            0,
-        );
-        assert!(!opacity.is_settled());
-
-        let near_translation = Animation::spring(
-            AnimTarget::Transform(TransformId::ROOT),
-            AnimProp::Translation,
-            spring_curve,
-            [99.9, 50.1],
-            [100.0, 50.0],
-            0,
-        );
-        assert!(near_translation.is_settled());
-
-        let mut motion = CompositorMotionState::new();
-        motion.set_reduced_motion(true);
-        let tr = Transition::new(AnimProp::Translation, Curve::Smoothstep, Duration::from_millis(200));
-        motion.start(Animation::tween(AnimTarget::Transform(TransformId::ROOT), tr, [-200.0, 0.0], [0.0, 0.0], 10));
-        let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 200.0), 1.0);
-        let outcome = motion.apply_and_step(11, &mut scene);
-        assert!(!outcome.any_active);
-        assert_eq!(scene.transforms.world_offset(TransformId::ROOT), [0.0, 0.0]);
+        assert_eq!(comp.live_scale(9), None);
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use ctk_scene::{Color, Radii, Rect, ShapeKind};
 
-use crate::anim::Transition;
-use crate::style::{Border, FocusRing, Shadow, SurfaceMotion};
+use crate::anim::{AnimProp, Curve, Transition};
+use crate::style::{Border, FocusRing, PressStyle, Shadow, SurfaceMotion};
 
 pub trait Lerp: Copy {
     fn lerp(self, other: Self, t: f32) -> Self;
@@ -175,6 +175,32 @@ impl<K: Eq + Hash, V: Lerp + PartialEq> RetainedTweens<K, V> {
     pub fn clear(&mut self) { self.entries.clear(); }
 }
 
+const PRESS_SETTLE_MARGIN_NS: u64 = 150_000_000;
+
+#[derive(Clone, Copy, Debug)]
+struct PressEntry {
+    slot: u8,
+    from: f32,
+    velocity: f32,
+    target: f32,
+    spring: Curve,
+    start_ns: u64,
+    settle_ns: Option<u64>,
+}
+
+impl PressEntry {
+    fn sample(&self, now_ns: u64) -> (f32, f32) {
+        let (scale, vel, _) = crate::motion::sample_scale_spring(
+            self.from,
+            self.velocity,
+            self.target,
+            self.spring,
+            now_ns.saturating_sub(self.start_ns),
+        );
+        (scale, vel)
+    }
+}
+
 pub(crate) trait TransitionResolver {
     fn resolve(
         &self,
@@ -189,6 +215,15 @@ pub(crate) trait TransitionResolver {
     fn resolve_settle(&self, key: u64, target: f32, held: bool, spring: crate::SpringParams, now_ns: u64) -> f32;
     fn present_settle(&self, key: u64, settle: crate::DragSettle, now_ns: u64) -> f32;
     fn resolve_surface(&self, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame;
+    fn resolve_press(
+        &self,
+        key: u64,
+        pivot: [f32; 2],
+        target: f32,
+        active: bool,
+        style: PressStyle,
+        now_ns: u64,
+    ) -> Option<crate::DeclaredScale>;
     fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>);
     fn remember_ring(&self, key: u64, ring: RingShape);
     fn sync_list(&self, list: u64, entries: &[(u64, f32)]) -> Option<Vec<(u64, f32)>>;
@@ -250,6 +285,7 @@ pub struct ControlTransitions<O> {
     value_targets: HashMap<u64, f32>,
     settles: HashMap<u64, crate::DragSettle>,
     surfaces: StyleTweens<u64, SurfaceFrame>,
+    presses: HashMap<u64, PressEntry>,
     pub(crate) retiring: HashMap<u64, SurfaceFrame>,
     rings: HashMap<u64, RingShape>,
     lists: HashMap<u64, ListMemory>,
@@ -272,6 +308,7 @@ impl<O> Default for ControlTransitions<O> {
             value_targets: HashMap::new(),
             settles: HashMap::new(),
             surfaces: StyleTweens::new(),
+            presses: HashMap::new(),
             retiring: HashMap::new(),
             rings: HashMap::new(),
             lists: HashMap::new(),
@@ -303,6 +340,7 @@ impl<O: Clone> ControlTransitions<O> {
             self.values.clear();
             self.settles.clear();
             self.surfaces.clear();
+            self.presses.clear();
             self.active_owners.clear();
         }
     }
@@ -326,6 +364,7 @@ impl<O: Clone> ControlTransitions<O> {
     pub(crate) fn set_current_owner(&mut self, owner: Option<O>) where O: PartialEq {
         for key in self.previously_painted.drain() {
             self.surfaces.remove(&key);
+            self.presses.remove(&key);
             self.active_owners.remove(&key);
         }
         if let Some(owner) = &owner {
@@ -334,9 +373,113 @@ impl<O: Clone> ControlTransitions<O> {
         self.current_owner = owner;
     }
 
-    pub(crate) fn retain_painted(&mut self, mut keep: impl FnMut(&O) -> bool) {
+    pub(crate) fn retain_painted(&mut self, mut keep: impl FnMut(&O) -> bool, mut bump_owner: impl FnMut(&O)) {
         let surfaces = &mut self.surfaces;
-        self.painted.retain(|key, owner| keep(owner) || { surfaces.remove(key); false });
+        let presses = &mut self.presses;
+        self.painted.retain(|key, owner| {
+            if keep(owner) {
+                true
+            } else {
+                surfaces.remove(key);
+                if presses.remove(key).is_some() {
+                    bump_owner(owner);
+                }
+                false
+            }
+        });
+    }
+
+    pub fn press_scale_at(&self, key: u64, now_ns: u64) -> f32 {
+        if self.reduced_motion { return 1.0; }
+        self.presses.get(&key).map_or(1.0, |entry| entry.sample(now_ns).0)
+    }
+
+    pub(crate) fn press_owners(&self) -> Vec<O> {
+        self.presses.keys().filter_map(|key| self.painted.get(key).cloned()).collect()
+    }
+
+    fn next_free_press_slot(&self) -> Option<u8> {
+        let mut used = 0u16;
+        for entry in self.presses.values() {
+            used |= 1u16 << entry.slot;
+        }
+        (0..ctk_scene::PRESS_TRANSFORM_SLOTS as u8).find(|&slot| (used & (1u16 << slot)) == 0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_press_for(
+        &mut self,
+        owner: &O,
+        key: u64,
+        pivot: [f32; 2],
+        target: f32,
+        active: bool,
+        style: PressStyle,
+        now_ns: u64,
+    ) -> Option<crate::DeclaredScale> {
+        if self.reduced_motion {
+            self.presses.remove(&key);
+            self.painted.remove(&key);
+            self.previously_painted.remove(&key);
+            return None;
+        }
+        let declare = |entry: &PressEntry, target: f32| crate::DeclaredScale {
+            key,
+            transform: ctk_scene::TransformId::press_slot(entry.slot as usize),
+            pivot,
+            target,
+            spring: entry.spring,
+            started_ns: entry.start_ns,
+        };
+        if active {
+            if let Some(entry) = self.presses.get_mut(&key) {
+                self.painted.insert(key, owner.clone());
+                self.previously_painted.remove(&key);
+                if entry.settle_ns.is_some() || (entry.target - target).abs() > 1e-4 {
+                    let (cur, vel) = entry.sample(now_ns);
+                    *entry = PressEntry {
+                        slot: entry.slot, from: cur, velocity: vel, target,
+                        spring: style.press, start_ns: now_ns, settle_ns: None,
+                    };
+                }
+                return Some(declare(entry, entry.target));
+            }
+            let slot = self.next_free_press_slot()?;
+            self.painted.insert(key, owner.clone());
+            self.previously_painted.remove(&key);
+            let entry = PressEntry {
+                slot, from: 1.0, velocity: 0.0, target,
+                spring: style.press, start_ns: now_ns, settle_ns: None,
+            };
+            self.presses.insert(key, entry);
+            return Some(declare(&entry, entry.target));
+        }
+        let entry = self.presses.get_mut(&key)?;
+        let Some(deadline) = entry.settle_ns else {
+            let (cur, vel) = entry.sample(now_ns);
+            let settle_s = style.release
+                .spring_settle_from(cur - 1.0, vel, AnimProp::Scale.settle_tolerance().0)
+                .unwrap_or(0.25);
+            let deadline = now_ns
+                .saturating_add((settle_s * 1e9) as u64)
+                .saturating_add(PRESS_SETTLE_MARGIN_NS);
+            *entry = PressEntry {
+                slot: entry.slot, from: cur, velocity: vel, target: 1.0,
+                spring: style.release, start_ns: now_ns, settle_ns: Some(deadline),
+            };
+            self.painted.insert(key, owner.clone());
+            self.previously_painted.remove(&key);
+            return Some(declare(entry, 1.0));
+        };
+        if now_ns >= deadline {
+            self.presses.remove(&key);
+            self.painted.remove(&key);
+            self.previously_painted.remove(&key);
+            return None;
+        }
+        self.painted.insert(key, owner.clone());
+        self.previously_painted.remove(&key);
+        Some(declare(entry, 1.0))
     }
 
     pub fn resolve_surface_for(&mut self, owner: &O, key: u64, motion: SurfaceMotion, now_ns: u64) -> SurfaceFrame {
@@ -348,7 +491,7 @@ impl<O: Clone> ControlTransitions<O> {
     }
 
     pub fn retain_owners(&mut self, mut keep: impl FnMut(&O) -> bool) {
-        self.retain_painted(&mut keep);
+        self.retain_painted(&mut keep, |_| {});
         self.key_owners.retain(|key, owner| {
             if keep(owner) {
                 true
@@ -368,6 +511,19 @@ impl<O: Clone> ControlTransitions<O> {
     }
 
     pub fn step(&mut self, now_ns: u64, mut bump_owner: impl FnMut(&O)) -> bool {
+        let settled: Vec<u64> = self
+            .presses
+            .iter()
+            .filter_map(|(&key, entry)| {
+                entry.settle_ns.is_some_and(|deadline| now_ns >= deadline).then_some(key)
+            })
+            .collect();
+        for key in settled {
+            self.presses.remove(&key);
+            if let Some(owner) = self.painted.remove(&key) {
+                bump_owner(&owner);
+            }
+        }
         if !self.has_active() {
             return false;
         }
@@ -545,6 +701,21 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return SurfaceFrame::SETTLED };
         this.resolve_surface_for(&owner, crate::tree::hash_key((&owner, key)), motion, now_ns)
+    }
+
+    fn resolve_press(
+        &self,
+        key: u64,
+        pivot: [f32; 2],
+        target: f32,
+        active: bool,
+        style: PressStyle,
+        now_ns: u64,
+    ) -> Option<crate::DeclaredScale> {
+        let mut this = self.borrow_mut();
+        let owner = this.current_owner.clone()?;
+        let scoped = crate::tree::hash_key((&owner, key));
+        this.resolve_press_for(&owner, scoped, pivot, target, active, style, now_ns)
     }
 
     fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>) {
