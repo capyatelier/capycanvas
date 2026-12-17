@@ -48,11 +48,11 @@ fn layered_header_params(
         (32, 3) => 32u16,
         _ => return None,
     };
-    let standard_channels = matches!(
-        (tags.samples_per_pixel.checked_sub(cc), tags.extra_samples.as_slice()),
-        (Some(0), []) | (Some(1), [1 | 2])
-    );
-    standard_channels.then_some((color_mode, cc, depth))
+    let extra = tags.samples_per_pixel.checked_sub(cc)?;
+    if tags.extra_samples.len() > usize::from(extra) {
+        return None;
+    }
+    Some((color_mode, cc, depth))
 }
 
 struct ReadAtCursor<'a> {
@@ -299,6 +299,19 @@ fn import_layered_tiff_read_at(
     if file.unreadable_layer_block().is_some() {
         return Err(PsdImportError::NotPsd);
     }
+    let has_composite_alpha = tags.samples_per_pixel > cc
+        && matches!(tags.extra_samples.first().copied(), Some(1 | 2));
+    let (spot_channels, non_spot) = crate::pixels::classify_extra_channels(
+        &file,
+        usize::from(cc),
+        usize::from(tags.samples_per_pixel),
+        has_composite_alpha,
+    );
+    let skipped_extras = SkippedResourceExtras {
+        spot_channels,
+        skipped_channels: non_spot.into_iter().map(|(_, name)| name).collect(),
+        ..SkippedResourceExtras::default()
+    };
     match import_built_psd_file(
         &file,
         source_name,
@@ -306,7 +319,7 @@ fn import_layered_tiff_read_at(
         false,
         None,
         &[],
-        &SkippedResourceExtras::default(),
+        &skipped_extras,
         cancelled,
     ) {
         Ok(mut outcome) => {
@@ -785,14 +798,14 @@ mod tests {
         assert!(!is_layered_tiff(&mut Cursor::new(&lab_bytes), &cancel));
         assert!(matches!(import_psd_bytes(&lab_bytes, "lab.tif", &PsdImportLimits::default(), &cancel), Err(PsdImportError::NotPsd)));
 
-        let mut spot = SyntheticTiff::rgb8(8, 6, [0, 0, 0, 255], true);
-        spot.samples_per_pixel = 5;
-        spot.extra_samples = vec![2, 0];
-        spot.strip = vec![0; 8 * 6 * 5];
-        spot.isd = Some(valid_isd.clone());
-        let spot_bytes = spot.encode();
-        assert!(!is_layered_tiff(&mut Cursor::new(&spot_bytes), &cancel));
-        assert!(matches!(import_psd_bytes(&spot_bytes, "spot.tif", &PsdImportLimits::default(), &cancel), Err(PsdImportError::NotPsd)));
+        let mut bad_extra = SyntheticTiff::rgb8(8, 6, [0, 0, 0, 255], true);
+        bad_extra.samples_per_pixel = 3;
+        bad_extra.extra_samples = vec![2];
+        bad_extra.strip = vec![0; 8 * 6 * 3];
+        bad_extra.isd = Some(valid_isd.clone());
+        let bad_extra_bytes = bad_extra.encode();
+        assert!(!is_layered_tiff(&mut Cursor::new(&bad_extra_bytes), &cancel));
+        assert!(matches!(import_psd_bytes(&bad_extra_bytes, "bad-extra.tif", &PsdImportLimits::default(), &cancel), Err(PsdImportError::NotPsd)));
 
         let mut rotated = SyntheticTiff::rgb8(8, 6, [0, 0, 0, 255], true);
         rotated.orientation = 6;
@@ -869,5 +882,126 @@ mod tests {
             import_psd_bytes(&le_tiff, "le.tiff", &between_3x_4x, &cancel),
             Err(PsdImportError::NotPsd)
         ));
+    }
+
+    #[test]
+    fn layered_tiff_extra_samples_open_and_report_skipped_channels() {
+        let cancel = AtomicBool::new(false);
+        let mut clean_builder = PsdBuilder::new(8, 6);
+        clean_builder.push_layer(LayerSpec::new("Background", 0, 0, 8, 6, PixelData::Rgba8([10, 20, 200, 255].repeat(48))));
+        clean_builder.push_layer(LayerSpec::new("Art", 0, 0, 8, 6, PixelData::Rgba8([220, 40, 30, 255].repeat(48))));
+        let mut clean_psd = PsdFile::from_bytes(&clean_builder.to_bytes().unwrap()).unwrap();
+        let (clean_isd, _) = ImageSourceData::for_tiff(&mut clean_psd, true).to_bytes(ByteOrder::Little).unwrap();
+
+        let mut unicode_names = Vec::new();
+        for name in ["Spot A", "Alpha 1", "Spot B"] {
+            let units: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            unicode_names.extend_from_slice(&(units.len() as u32).to_be_bytes());
+            for u in units {
+                unicode_names.extend_from_slice(&u.to_be_bytes());
+            }
+        }
+        let mut display_info = vec![0, 0, 0, 1];
+        for kind in [2u8, 1, 2] {
+            display_info.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50, kind]);
+        }
+        let resources = psd_format::tiff::resources_to_bytes(&[
+            ImageResource::new(res_ids::UNICODE_ALPHA_NAMES, unicode_names),
+            ImageResource::new(1077, display_info),
+        ])
+        .unwrap();
+
+        let mut six = SyntheticTiff::rgb8(8, 6, [0, 0, 0, 255], true);
+        six.samples_per_pixel = 6;
+        six.extra_samples = vec![0, 0, 0];
+        six.strip = vec![0; 8 * 6 * 6];
+        six.isd = Some(clean_isd.clone());
+        six.resources = Some(resources);
+        let six_bytes = six.encode();
+        assert!(is_layered_tiff(&mut Cursor::new(&six_bytes), &cancel));
+        let out = import_psd_bytes(&six_bytes, "selections.tif", &PsdImportLimits::default(), &cancel).unwrap();
+        assert_eq!(out.document.scene().order().len(), 2);
+        assert!(!out.report.is_clean());
+        assert!(out.report.has_saved_composite);
+        assert_eq!(out.report.extras.spot_channels, 2);
+        assert!(out.report.items.iter().any(|i| matches!(
+            &i.kind,
+            ReportKind::DamagedChannelsSkipped { count: 1, channels } if channels == &["Alpha 1"]
+        )));
+        let stored = out.document.import_report().expect("stored report present");
+        assert!(stored.has_saved_composite);
+        assert_eq!(stored.extras.spot_channels, 2);
+        assert!(stored.items.iter().any(|i| matches!(
+            &i.kind,
+            ReportKind::DamagedChannelsSkipped { count: 1, channels } if channels == &["Alpha 1"]
+        )));
+
+        let mut alpha_plus_sel = SyntheticTiff::rgb8(8, 6, [0, 0, 0, 255], true);
+        alpha_plus_sel.samples_per_pixel = 5;
+        alpha_plus_sel.extra_samples = vec![2, 0];
+        alpha_plus_sel.strip = vec![0; 8 * 6 * 5];
+        alpha_plus_sel.isd = Some(clean_isd.clone());
+        let bytes = alpha_plus_sel.encode();
+        assert!(is_layered_tiff(&mut Cursor::new(&bytes), &cancel));
+        let out = import_psd_bytes(&bytes, "alpha-sel.tif", &PsdImportLimits::default(), &cancel).unwrap();
+        assert!(!out.report.is_clean());
+        assert!(out.report.items.iter().any(|i| matches!(
+            &i.kind,
+            ReportKind::DamagedChannelsSkipped { count: 1, channels } if channels == &["Alpha 1"]
+        )));
+
+        let mut missing_extra = SyntheticTiff::rgb8(8, 6, [0, 0, 0, 255], true);
+        missing_extra.samples_per_pixel = 4;
+        missing_extra.extra_samples = Vec::new();
+        missing_extra.isd = Some(clean_isd.clone());
+        let bytes = missing_extra.encode();
+        let out = import_psd_bytes(&bytes, "missing-extra.tif", &PsdImportLimits::default(), &cancel).unwrap();
+        assert!(!out.report.is_clean());
+        assert!(out.report.items.iter().any(|i| matches!(
+            &i.kind,
+            ReportKind::DamagedChannelsSkipped { count: 1, channels } if channels == &["Alpha 1"]
+        )));
+
+        let mut premul_only = SyntheticTiff::rgb8(8, 6, [0, 0, 0, 255], true);
+        premul_only.samples_per_pixel = 4;
+        premul_only.extra_samples = vec![1];
+        premul_only.isd = Some(clean_isd);
+        let bytes = premul_only.encode();
+        let out = import_psd_bytes(&bytes, "premul-clean.tif", &PsdImportLimits::default(), &cancel).unwrap();
+        assert!(out.report.is_clean(), "{:?}", out.report);
+        assert!(out.document.import_report().is_none());
+
+        let mut gray = PsdBuilder::new(4, 4).color_mode(ColorMode::Grayscale);
+        gray.push_layer(LayerSpec::new("Ink", 0, 0, 4, 4, PixelData::GrayA8([120, 255].repeat(16))));
+        let mut gray_psd = PsdFile::from_bytes(&gray.to_bytes().unwrap()).unwrap();
+        let (gray_isd, _) = ImageSourceData::for_tiff(&mut gray_psd, true).to_bytes(ByteOrder::Little).unwrap();
+        let mut gray_tiff = SyntheticTiff::rgb8(4, 4, [0, 0, 0, 255], true);
+        gray_tiff.photometric = 1;
+        gray_tiff.samples_per_pixel = 3;
+        gray_tiff.extra_samples = vec![0, 0];
+        gray_tiff.strip = vec![0; 4 * 4 * 3];
+        gray_tiff.isd = Some(gray_isd);
+        let out = import_psd_bytes(&gray_tiff.encode(), "gray-sel.tif", &PsdImportLimits::default(), &cancel).unwrap();
+        assert!(out.report.items.iter().any(|i| matches!(
+            &i.kind,
+            ReportKind::DamagedChannelsSkipped { count: 2, channels } if channels == &["Alpha 1", "Alpha 2"]
+        )));
+
+        let mut cmyk = PsdBuilder::new(4, 4).color_mode(ColorMode::Cmyk);
+        cmyk.push_layer(LayerSpec::new("Print", 0, 0, 4, 4, PixelData::Cmyka8([0, 255, 255, 0, 255].repeat(16))));
+        let mut cmyk_psd = PsdFile::from_bytes(&cmyk.to_bytes().unwrap()).unwrap();
+        let (cmyk_isd, _) = ImageSourceData::for_tiff(&mut cmyk_psd, true).to_bytes(ByteOrder::Little).unwrap();
+        let mut cmyk_tiff = SyntheticTiff::rgb8(4, 4, [0, 0, 0, 255], true);
+        cmyk_tiff.photometric = 5;
+        cmyk_tiff.samples_per_pixel = 5;
+        cmyk_tiff.extra_samples = vec![0];
+        cmyk_tiff.strip = vec![0; 4 * 4 * 5];
+        cmyk_tiff.icc = Some(crate::tests::synthetic_cmyk_icc());
+        cmyk_tiff.isd = Some(cmyk_isd);
+        let out = import_psd_bytes(&cmyk_tiff.encode(), "cmyk-sel.tif", &PsdImportLimits::default(), &cancel).unwrap();
+        assert!(out.report.items.iter().any(|i| matches!(
+            &i.kind,
+            ReportKind::DamagedChannelsSkipped { count: 1, channels } if channels == &["Alpha 1"]
+        )));
     }
 }

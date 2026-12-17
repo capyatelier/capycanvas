@@ -1730,34 +1730,16 @@ pub struct DecodedAlphaChannels {
     pub damaged_channel_names: Vec<String>,
 }
 
-pub fn decode_alpha_channels_as_selections(
+pub(crate) fn classify_extra_channels(
     file: &PsdFile,
-    decoded_merged: Option<&[u8]>,
-    budget_bytes: u64,
-    cancelled: &AtomicBool,
-) -> Result<DecodedAlphaChannels, PsdImportError> {
-    check_cancelled(cancelled)?;
-    let Some(color_channels) = file.header.color_mode.color_channels() else {
-        return Ok(DecodedAlphaChannels {
-            selections: Vec::new(),
-            spot_channels: 0,
-            damaged_channels: 0,
-            damaged_channel_names: Vec::new(),
-        });
-    };
-    let cc = usize::from(color_channels);
-    let total_channels = usize::from(file.header.channels);
-    let has_merged_alpha = merged_has_alpha(file, decoded_merged, cancelled)?;
+    cc: usize,
+    total_channels: usize,
+    has_merged_alpha: bool,
+) -> (u32, Vec<(usize, String)>) {
     let extra_start = cc + usize::from(has_merged_alpha);
     if total_channels <= extra_start {
-        return Ok(DecodedAlphaChannels {
-            selections: Vec::new(),
-            spot_channels: 0,
-            damaged_channels: 0,
-            damaged_channel_names: Vec::new(),
-        });
+        return (0, Vec::new());
     }
-
     let display_infos: Vec<psd_format::channel_resources::DisplayInfo> =
         if let Some(res) = file.resource(1077) {
             psd_format::channel_resources::display_info(&res.data, true).collect()
@@ -1791,6 +1773,29 @@ pub fn decode_alpha_channels_as_selections(
             non_spot_channels.push((ch_idx, name));
         }
     }
+    (spot_count, non_spot_channels)
+}
+
+pub fn decode_alpha_channels_as_selections(
+    file: &PsdFile,
+    decoded_merged: Option<&[u8]>,
+    budget_bytes: u64,
+    cancelled: &AtomicBool,
+) -> Result<DecodedAlphaChannels, PsdImportError> {
+    check_cancelled(cancelled)?;
+    let Some(color_channels) = file.header.color_mode.color_channels() else {
+        return Ok(DecodedAlphaChannels {
+            selections: Vec::new(),
+            spot_channels: 0,
+            damaged_channels: 0,
+            damaged_channel_names: Vec::new(),
+        });
+    };
+    let cc = usize::from(color_channels);
+    let total_channels = usize::from(file.header.channels);
+    let has_merged_alpha = merged_has_alpha(file, decoded_merged, cancelled)?;
+    let (spot_count, non_spot_channels) =
+        classify_extra_channels(file, cc, total_channels, has_merged_alpha);
     if non_spot_channels.is_empty() {
         return Ok(DecodedAlphaChannels {
             selections: Vec::new(),

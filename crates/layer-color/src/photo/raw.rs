@@ -66,6 +66,9 @@ pub(super) struct TiffPage {
     pub first_ifd: u64,
     pub little: bool,
     pub big: bool,
+    pub photometric: Option<u16>,
+    pub photometric_patch: Option<(u64, u8)>,
+    pub samples_per_pixel: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -558,8 +561,9 @@ fn scan_raw_tiff(
         let (mut has_width, mut has_length, mut has_isd, mut seen_subifds, mut inconclusive) =
             (false, false, false, false, false);
         let (mut new_subfile_type, mut old_subfile_type) = (None, None);
+        let (mut photometric, mut photometric_patch, mut samples_per_pixel) = (None, None, 1u16);
         let mut subifds = Vec::new();
-        for entry in table.chunks_exact(entry_size) {
+        for (idx, entry) in table.chunks_exact(entry_size).enumerate() {
             check_cancel(cancelled)?;
             let tag = exif::read_u16(little, &entry[..2]);
             let ty = exif::read_u16(little, &entry[2..4]);
@@ -583,17 +587,30 @@ fn scan_raw_tiff(
             if tag == TAG_IMAGE_LENGTH && count == 1 {
                 has_length = true;
             }
+            if tag == TAG_SAMPLES_PER_PIXEL
+                && let Some(v) = read_u32_tag(little, ty, count, raw_val).and_then(|v| u16::try_from(v).ok())
+            {
+                samples_per_pixel = v;
+            }
             if tag == TAG_IMAGE_SOURCE_DATA && matches!(ty, exif::BYTE | exif::UNDEFINED) && count >= 36 {
                 has_isd = true;
             }
             if tag == TAG_PHOTOMETRIC_INTERPRETATION {
                 has_photometric = true;
+                photometric = None;
+                photometric_patch = None;
                 if let Some(value) = read_u32_tag(little, ty, count, raw_val) {
                     if matches!(value, PHOTOMETRIC_CFA | PHOTOMETRIC_LINEAR_RAW) {
                         return Ok((TiffScan::CameraRaw, None));
                     }
                     if value == PHOTOMETRIC_TRANSPARENCY_MASK {
                         is_mask_photometric = true;
+                    }
+                    if let Ok(v) = u16::try_from(value) {
+                        photometric = Some(v);
+                        let val_rel = if big { 12u64 } else { 8u64 };
+                        let width = if ty == exif::SHORT { 2u8 } else { 4u8 };
+                        photometric_patch = Some((entries_offset + (idx * entry_size) as u64 + val_rel, width));
                     }
                 }
             }
@@ -635,7 +652,7 @@ fn scan_raw_tiff(
             if !auxiliary && has_width && has_length {
                 top_real_pages += 1;
                 if first_top_real.is_none() {
-                    first_top_real = Some(offset);
+                    first_top_real = Some((offset, photometric, photometric_patch, samples_per_pixel));
                     if want_layered && has_isd {
                         layered_tags = scanner.parse_layered_tags(entries_offset, table)?;
                     }
@@ -667,7 +684,18 @@ fn scan_raw_tiff(
     }
 
     match (top_real_pages, first_top_real) {
-        (1, Some(offset)) => Ok((TiffScan::Plain(TiffPage { offset, first_ifd, little, big }), layered_tags)),
+        (1, Some((offset, photometric, photometric_patch, samples_per_pixel))) => Ok((
+            TiffScan::Plain(TiffPage {
+                offset,
+                first_ifd,
+                little,
+                big,
+                photometric,
+                photometric_patch,
+                samples_per_pixel,
+            }),
+            layered_tags,
+        )),
         (2.., _) => Ok((TiffScan::MultiPage, None)),
         _ => Ok((TiffScan::Inconclusive, None)),
     }

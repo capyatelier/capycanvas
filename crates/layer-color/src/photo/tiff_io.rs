@@ -11,22 +11,37 @@ use tiff::{
 struct StartAtIfd<R> {
     inner: R,
     pos: u64,
-    patch_start: u64,
-    patch_end: u64,
-    patch: [u8; 8],
+    patches: Vec<(u64, Vec<u8>)>,
 }
 
 impl<R: Read + Seek> StartAtIfd<R> {
-    fn new(mut inner: R, origin: u64, page: raw::TiffPage) -> Result<Self, String> {
+    fn new(mut inner: R, origin: u64, page: raw::TiffPage, patch_photometric: bool) -> Result<Self, String> {
         let pos = inner.stream_position().map_err(err)?;
-        let (patch_start, patch_len, patch) = if page.big {
-            let b = if page.little { page.offset.to_le_bytes() } else { page.offset.to_be_bytes() };
-            (origin + 8, 8u64, b)
+        let mut patches = vec![if page.big {
+            (
+                origin + 8,
+                if page.little { page.offset.to_le_bytes().to_vec() } else { page.offset.to_be_bytes().to_vec() },
+            )
         } else {
-            let b = if page.little { (page.offset as u32).to_le_bytes() } else { (page.offset as u32).to_be_bytes() };
-            (origin + 4, 4u64, [b[0], b[1], b[2], b[3], 0, 0, 0, 0])
-        };
-        Ok(Self { inner, pos, patch_start, patch_end: patch_start + patch_len, patch })
+            (
+                origin + 4,
+                if page.little {
+                    (page.offset as u32).to_le_bytes().to_vec()
+                } else {
+                    (page.offset as u32).to_be_bytes().to_vec()
+                },
+            )
+        }];
+        if patch_photometric && let Some((val_offset, width)) = page.photometric_patch {
+            let bytes = match (width, page.little) {
+                (2, true) => 1u16.to_le_bytes().to_vec(),
+                (2, false) => 1u16.to_be_bytes().to_vec(),
+                (_, true) => 1u32.to_le_bytes().to_vec(),
+                (_, false) => 1u32.to_be_bytes().to_vec(),
+            };
+            patches.push((origin + val_offset, bytes));
+        }
+        Ok(Self { inner, pos, patches })
     }
 }
 
@@ -35,13 +50,15 @@ impl<R: Read> Read for StartAtIfd<R> {
         let start = self.pos;
         let n = self.inner.read(buf)?;
         let end = start + n as u64;
-        let lo = start.max(self.patch_start);
-        let hi = end.min(self.patch_end);
-        if lo < hi {
-            let dst = (lo - start) as usize;
-            let src = (lo - self.patch_start) as usize;
-            let count = (hi - lo) as usize;
-            buf[dst..dst + count].copy_from_slice(&self.patch[src..src + count]);
+        for (patch_start, bytes) in &self.patches {
+            let lo = start.max(*patch_start);
+            let hi = end.min(*patch_start + bytes.len() as u64);
+            if lo < hi {
+                let dst = (lo - start) as usize;
+                let src = (lo - *patch_start) as usize;
+                let count = (hi - lo) as usize;
+                buf[dst..dst + count].copy_from_slice(&bytes[src..src + count]);
+            }
         }
         self.pos = end;
         Ok(n)
@@ -63,7 +80,7 @@ fn photo_metadata(
     let end = input.seek(std::io::SeekFrom::End(0)).map_err(err)?;
     let length = end - origin;
     input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
-    let mut found = super::exif::read(&mut StartAtIfd::new(&mut *input, origin, page)?, origin, length).ok();
+    let mut found = super::exif::read(&mut StartAtIfd::new(&mut *input, origin, page, false)?, origin, length).ok();
     let empty = found.as_ref().is_none_or(|f| f.directories.is_empty() && f.xmp.is_none() && f.iptc.is_none());
     if empty && page.offset != page.first_ifd {
         input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
@@ -87,7 +104,11 @@ pub(super) fn read_tiff(
     codec_limits.decoding_buffer_size = limits.codec_bytes;
     codec_limits.intermediate_buffer_size = limits.codec_bytes;
     codec_limits.ifd_value_size = crate::MAX_ICC_BYTES;
-    let mut decoder = tiff::decoder::Decoder::new(StartAtIfd::new(input, origin, page)?)
+    let patch_photometric = matches!(
+        (page.photometric, page.samples_per_pixel),
+        (Some(0), 2..) | (Some(2), 5..) | (Some(5), 6..)
+    ) && page.photometric_patch.is_some();
+    let mut decoder = tiff::decoder::Decoder::new(StartAtIfd::new(input, origin, page, patch_photometric)?)
         .map_err(err)?
         .with_limits(codec_limits);
     let (w, h) = decoder.dimensions().map_err(err)?;
@@ -127,38 +148,55 @@ pub(super) fn read_tiff(
     {
         return Err("SDR TIFF import requires unsigned integer samples".into());
     }
-    let (channels, bits) = match decoder.colortype().map_err(err)? {
-        ColorType::Gray(bits) => (SourceChannels::Gray, bits),
-        ColorType::GrayA(bits) => (SourceChannels::GrayAlpha, bits),
-        // The pinned decoder reports gray alpha as Multiband. Only accept
-        // the standard black-is-zero layout with one explicitly straight alpha.
-        ColorType::Multiband {
-            bit_depth,
-            num_samples: 2,
-        } if decoder
-            .find_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
-            .map_err(err)?
-            == Some(1)
-            && decoder
-                .find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)
-                .map_err(err)?
-                == Some(vec![2]) =>
-        {
-            (SourceChannels::GrayAlpha, bit_depth)
-        }
-        ColorType::RGB(bits) => (SourceChannels::Rgb, bits),
-        ColorType::RGBA(bits) => (SourceChannels::Rgba, bits),
-        ColorType::CMYK(bits) => (SourceChannels::Cmyk, bits),
+    let (bits, in_samples) = match decoder.colortype().map_err(err)? {
+        ColorType::Gray(bits) => (bits, 1usize),
+        ColorType::GrayA(bits) => (bits, 2),
+        ColorType::RGB(bits) => (bits, 3),
+        ColorType::RGBA(bits) => (bits, 4),
+        ColorType::CMYK(bits) => (bits, 4),
+        ColorType::CMYKA(bits) => (bits, 5),
+        ColorType::Multiband { bit_depth, num_samples } => (bit_depth, usize::from(num_samples)),
         _ => return Err("Unsupported TIFF channel layout".into()),
     };
-    if channels.has_alpha()
-        && decoder
+    let photometric = if patch_photometric {
+        page.photometric
+    } else {
+        decoder
+            .find_tag_unsigned::<u16>(Tag::PhotometricInterpretation)
+            .map_err(err)?
+    };
+    let (color_channels, invert_gray) = match photometric {
+        Some(0) => (1usize, in_samples > 1),
+        Some(1) => (1, false),
+        Some(2) => (3, false),
+        Some(5) => (4, false),
+        _ => return Err("Unsupported TIFF channel layout".into()),
+    };
+    let Some(extra_count) = in_samples.checked_sub(color_channels) else {
+        return Err("Unsupported TIFF channel layout".into());
+    };
+    let (has_alpha, premultiplied) = if extra_count > 0 {
+        match decoder
             .find_tag_unsigned_vec::<u16>(Tag::ExtraSamples)
             .map_err(err)?
-            != Some(vec![2])
-    {
-        return Err("TIFF import currently requires explicitly unassociated alpha".into());
-    }
+            .and_then(|v| v.first().copied())
+        {
+            Some(2) => (true, false),
+            Some(1) => (true, true),
+            _ => (false, false),
+        }
+    } else {
+        (false, false)
+    };
+    let channels = match (color_channels, has_alpha) {
+        (1, false) => SourceChannels::Gray,
+        (1, true) => SourceChannels::GrayAlpha,
+        (3, false) => SourceChannels::Rgb,
+        (3, true) => SourceChannels::Rgba,
+        (4, false) => SourceChannels::Cmyk,
+        (4, true) => return Err("CMYK TIFF with transparency is not supported".into()),
+        _ => return Err("Unsupported TIFF channel layout".into()),
+    };
     let depth = match bits {
         8 => SampleDepth::U8,
         16 => SampleDepth::U16,
@@ -172,6 +210,13 @@ pub(super) fn read_tiff(
     let interpretation = interpretation(channels, depth, profile)?;
     let pixel_bytes = interpretation.pixel_bytes();
     let row_bytes = w as usize * pixel_bytes;
+    let layout = ChunkLayout {
+        in_samples,
+        out_samples: channels.count(),
+        premultiplied,
+        invert_gray,
+        row_bytes,
+    };
     let mut builder = SourceBuilder::new(extent, interpretation, limits.source_bytes)?;
     let count = match decoder.get_chunk_type() {
         ChunkType::Strip => decoder.strip_count(),
@@ -196,26 +241,17 @@ pub(super) fn read_tiff(
         let mut band = vec![0; size];
         for cx in 0..columns {
             let index = cy * columns + cx;
-            let (data_w, data_h) = decoder.chunk_data_dimensions(index);
-            let decoded = decoder.read_chunk(index).map_err(err)?;
-            let bytes = match decoded {
-                DecodingResult::U8(v) if depth == SampleDepth::U8 => v,
+            let data_dims = decoder.chunk_data_dimensions(index);
+            let copy_dims = (chunk_w.min(w - cx * chunk_w) as usize, height as usize);
+            let dst_x_bytes = cx as usize * chunk_w as usize * pixel_bytes;
+            match decoder.read_chunk(index).map_err(err)? {
+                DecodingResult::U8(v) if depth == SampleDepth::U8 => {
+                    copy_chunk(&v, &mut band, data_dims, copy_dims, dst_x_bytes, layout)?;
+                }
                 DecodingResult::U16(v) if depth == SampleDepth::U16 => {
-                    v.into_iter().flat_map(u16::to_le_bytes).collect()
+                    copy_chunk(&v, &mut band, data_dims, copy_dims, dst_x_bytes, layout)?;
                 }
                 _ => return Err("TIFF decoder changed the declared sample depth".into()),
-            };
-            let width = chunk_w.min(w - cx * chunk_w) as usize * pixel_bytes;
-            if data_h < height
-                || data_w as usize * pixel_bytes < width
-                || bytes.len() != data_w as usize * data_h as usize * pixel_bytes
-            {
-                return Err("Incomplete TIFF chunk".into());
-            }
-            for y in 0..height as usize {
-                let from = y * data_w as usize * pixel_bytes;
-                let to = y * row_bytes + cx as usize * chunk_w as usize * pixel_bytes;
-                band[to..to + width].copy_from_slice(&bytes[from..from + width]);
             }
         }
         for row in band.chunks_exact(row_bytes) {
@@ -224,6 +260,109 @@ pub(super) fn read_tiff(
     }
     let source = super::orientation::normalize(builder.finish()?, resolution, orientation, limits.source_bytes)?;
     Ok((source, photo))
+}
+
+#[derive(Clone, Copy)]
+struct ChunkLayout {
+    in_samples: usize,
+    out_samples: usize,
+    premultiplied: bool,
+    invert_gray: bool,
+    row_bytes: usize,
+}
+
+trait TiffSample: Copy + Into<u64> {
+    const BYTES: usize;
+    const MAX: u64;
+    fn copy_unchanged(_src: &[Self], _dst: &mut [u8]) -> bool {
+        false
+    }
+    fn write_le(self, dst: &mut [u8]);
+    fn from_u64(v: u64) -> Self;
+}
+
+impl TiffSample for u8 {
+    const BYTES: usize = 1;
+    const MAX: u64 = u8::MAX as u64;
+    fn copy_unchanged(src: &[u8], dst: &mut [u8]) -> bool {
+        dst.copy_from_slice(src);
+        true
+    }
+    fn write_le(self, dst: &mut [u8]) {
+        dst[0] = self;
+    }
+    fn from_u64(v: u64) -> Self {
+        v as u8
+    }
+}
+
+impl TiffSample for u16 {
+    const BYTES: usize = 2;
+    const MAX: u64 = u16::MAX as u64;
+    fn write_le(self, dst: &mut [u8]) {
+        dst.copy_from_slice(&self.to_le_bytes());
+    }
+    fn from_u64(v: u64) -> Self {
+        v as u16
+    }
+}
+
+fn copy_chunk<T: TiffSample>(
+    src: &[T],
+    band: &mut [u8],
+    data_dims: (u32, u32),
+    copy_dims: (usize, usize),
+    dst_x_bytes: usize,
+    layout: ChunkLayout,
+) -> Result<(), String> {
+    let (data_w, data_h) = (data_dims.0 as usize, data_dims.1 as usize);
+    let (width_px, height) = copy_dims;
+    let expected = data_w
+        .checked_mul(data_h)
+        .and_then(|n| n.checked_mul(layout.in_samples));
+    if data_h < height || data_w < width_px || expected != Some(src.len()) {
+        return Err("Incomplete TIFF chunk".into());
+    }
+    let out_row_width = width_px * layout.out_samples * T::BYTES;
+    let color_samples = layout.out_samples - usize::from(layout.premultiplied);
+    for y in 0..height {
+        let from = y * data_w * layout.in_samples;
+        let row_src = &src[from..from + width_px * layout.in_samples];
+        let to = y * layout.row_bytes + dst_x_bytes;
+        let row_dst = &mut band[to..to + out_row_width];
+        if layout.in_samples == layout.out_samples
+            && !layout.premultiplied
+            && !layout.invert_gray
+            && T::copy_unchanged(row_src, row_dst)
+        {
+            continue;
+        }
+        for (s, d) in row_src
+            .chunks_exact(layout.in_samples)
+            .zip(row_dst.chunks_exact_mut(layout.out_samples * T::BYTES))
+        {
+            if layout.premultiplied {
+                let Some(a) = std::num::NonZeroU64::new(s[color_samples].into()) else {
+                    d.fill(0);
+                    continue;
+                };
+                for i in 0..color_samples {
+                    let raw: u64 = s[i].into();
+                    let c = if layout.invert_gray && i == 0 { T::MAX - raw } else { raw };
+                    let v = ((c * T::MAX + a.get() / 2) / a).min(T::MAX);
+                    T::from_u64(v).write_le(&mut d[i * T::BYTES..(i + 1) * T::BYTES]);
+                }
+                s[color_samples].write_le(&mut d[color_samples * T::BYTES..(color_samples + 1) * T::BYTES]);
+            } else {
+                for i in 0..layout.out_samples {
+                    let raw: u64 = s[i].into();
+                    let v = if layout.invert_gray && i == 0 { T::MAX - raw } else { raw };
+                    T::from_u64(v).write_le(&mut d[i * T::BYTES..(i + 1) * T::BYTES]);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A directory entry written with its own TIFF type.

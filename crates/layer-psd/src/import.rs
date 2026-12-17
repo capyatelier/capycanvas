@@ -54,6 +54,8 @@ pub(crate) struct SkippedResourceExtras {
     pub(crate) reference_layers: u32,
     pub(crate) groups: bool,
     pub(crate) reference_images: u32,
+    pub(crate) spot_channels: u32,
+    pub(crate) skipped_channels: Vec<String>,
 }
 
 fn keep_import_resource(id: u16, data_len: u64, skipped: &mut SkippedResourceExtras) -> bool {
@@ -1535,8 +1537,14 @@ fn import_parsed_file_with_clip_extras(
     report.extras.spot_channels = report
         .extras
         .spot_channels
-        .saturating_add(decoded_alpha.spot_channels);
-    if decoded_alpha.damaged_channels > 0 {
+        .saturating_add(decoded_alpha.spot_channels)
+        .saturating_add(skipped_extras.spot_channels);
+    if !skipped_extras.skipped_channels.is_empty() {
+        report.push_document(ReportKind::DamagedChannelsSkipped {
+            count: u32::try_from(skipped_extras.skipped_channels.len()).unwrap_or(u32::MAX),
+            channels: skipped_extras.skipped_channels.clone(),
+        });
+    } else if decoded_alpha.damaged_channels > 0 {
         report.push_document(ReportKind::DamagedChannelsSkipped {
             count: decoded_alpha.damaged_channels,
             channels: decoded_alpha.damaged_channel_names,

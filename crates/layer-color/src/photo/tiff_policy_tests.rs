@@ -104,17 +104,29 @@ fn unsupported_tiff_layouts_and_classic_output_overflow_fail_explicitly() {
             .unwrap_err()
             .contains("Planar TIFF")
     );
-    {
-        let (tag, value, reason) = (Tag::ExtraSamples, 1, "unassociated alpha");
-        let mut file = Cursor::new(Vec::new());
-        {
-            let mut encoder = TiffEncoder::new(&mut file).unwrap();
-            let mut image = encoder.new_image::<colortype::RGBA8>(2, 2).unwrap();
-            image.encoder().write_tag(tag, &[value as u16][..]).unwrap();
-            image.write_data(&[127; 16]).unwrap();
-        }
-        let error = read_photo(Cursor::new(file.into_inner()), crate::photo::DecodeLimits::from_memory_budget(crate::photo::PhotoMemoryBudget::from_limit(1 << 30))).unwrap_err();
-        assert!(error.contains(reason), "{reason}: {error}");
+    for (samples, extra) in [(5u16, &[1u16][..]), (5, &[2]), (6, &[1, 0]), (6, &[2, 0])] {
+        let bytes = build_extra_samples_tiff(
+            false,
+            false,
+            2,
+            2,
+            8,
+            5,
+            samples,
+            Some(extra),
+            false,
+            false,
+            None,
+            &vec![100u8; 4 * usize::from(samples)],
+        );
+        let error = read_photo(
+            Cursor::new(bytes),
+            crate::photo::DecodeLimits::from_memory_budget(
+                crate::photo::PhotoMemoryBudget::from_limit(1 << 30),
+            ),
+        )
+        .unwrap_err();
+        assert!(error.contains("CMYK TIFF with transparency"), "samples={samples} extra={extra:?}: {error}");
     }
     let mut file = Cursor::new(Vec::new());
     {
@@ -841,4 +853,346 @@ fn single_page_tiff_skips_preview_and_mask_ifds_while_refusing_real_multipage() 
     });
     assert_eq!(read_photo(Cursor::new(&two_real_plus_raw), limits).unwrap_err(), CAMERA_RAW_UNSUPPORTED);
     assert_eq!(read_photo_preview(Cursor::new(&two_real_plus_raw), limits, 512, &cancel).unwrap_err(), CAMERA_RAW_UNSUPPORTED);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_extra_samples_tiff(
+    big: bool,
+    be: bool,
+    w: u32,
+    h: u32,
+    bits: u16,
+    photometric: u16,
+    samples: u16,
+    extra: Option<&[u16]>,
+    tiled: bool,
+    predictor_deflate: bool,
+    icc: Option<&[u8]>,
+    raw_pixels: &[u8],
+) -> Vec<u8> {
+    let mut t = TiffBuilder::new(big, be);
+    let sample_bytes = usize::from(bits / 8);
+    let pixel_bytes = usize::from(samples) * sample_bytes;
+    let encode_chunk = |chunk: &[u8], cw: usize, ch: usize| -> Vec<u8> {
+        if !predictor_deflate {
+            return chunk.to_vec();
+        }
+        let row_bytes = cw * pixel_bytes;
+        let mut pred = Vec::with_capacity(chunk.len());
+        for y in 0..ch {
+            let row = &chunk[y * row_bytes..(y + 1) * row_bytes];
+            if bits == 8 {
+                for i in 0..row.len() {
+                    let prev = if i >= usize::from(samples) { row[i - usize::from(samples)] } else { 0 };
+                    pred.push(row[i].wrapping_sub(prev));
+                }
+            } else {
+                let vals: Vec<u16> = row
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| if be { u16::from_be_bytes(*b) } else { u16::from_le_bytes(*b) })
+                    .collect();
+                for i in 0..vals.len() {
+                    let prev = if i >= usize::from(samples) { vals[i - usize::from(samples)] } else { 0 };
+                    let diff = vals[i].wrapping_sub(prev);
+                    pred.extend_from_slice(&if be { diff.to_be_bytes() } else { diff.to_le_bytes() });
+                }
+            }
+        }
+        let mut zlib = vec![0x78u8, 0x01, 0x01];
+        let len = pred.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(&pred);
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in &pred {
+            a = (a + u32::from(byte)) % 65521;
+            b = (b + a) % 65521;
+        }
+        zlib.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        zlib
+    };
+
+    let mut entries: Vec<(u16, u16, u64, [u8; 8])> = vec![
+        (256, 4, 1, t.inline_u32(w)),
+        (257, 4, 1, t.inline_u32(h)),
+        (259, 3, 1, t.inline_u16(if predictor_deflate { 8 } else { 1 })),
+        (262, 3, 1, t.inline_u16(photometric)),
+        (277, 3, 1, t.inline_u16(samples)),
+    ];
+    if predictor_deflate {
+        entries.push((317, 3, 1, t.inline_u16(2)));
+    }
+    let push_u16_tag = |t: &mut TiffBuilder, tag: u16, vals: &[u16]| -> (u16, u16, u64, [u8; 8]) {
+        let inline_cap = if t.big { 4 } else { 2 };
+        if vals.len() <= inline_cap {
+            let mut out = [0u8; 8];
+            for (i, &v) in vals.iter().enumerate() {
+                out[i * 2..i * 2 + 2].copy_from_slice(&t.u16_bytes(v));
+            }
+            (tag, 3, vals.len() as u64, out)
+        } else {
+            let mut raw = Vec::with_capacity(vals.len() * 2);
+            for &v in vals {
+                raw.extend_from_slice(&t.u16_bytes(v));
+            }
+            let off = t.push_data(&raw);
+            (tag, 3, vals.len() as u64, t.inline_offset(off))
+        }
+    };
+    entries.push(push_u16_tag(&mut t, 258, &vec![bits; usize::from(samples)]));
+    if let Some(ex) = extra {
+        entries.push(push_u16_tag(&mut t, 338, ex));
+    }
+    if let Some(profile) = icc {
+        let off = t.push_data(profile);
+        entries.push((34675, 7, profile.len() as u64, t.inline_offset(off)));
+    }
+
+    if tiled {
+        let (tw, th) = (4u32, 2u32);
+        let cols = w.div_ceil(tw);
+        let rows_tiles = h.div_ceil(th);
+        let mut offsets = Vec::new();
+        let mut counts = Vec::new();
+        for ty in 0..rows_tiles {
+            for tx in 0..cols {
+                let mut tile = vec![0u8; (tw * th) as usize * pixel_bytes];
+                for y in 0..th {
+                    let sy = ty * th + y;
+                    if sy >= h {
+                        continue;
+                    }
+                    for x in 0..tw {
+                        let sx = tx * tw + x;
+                        if sx >= w {
+                            continue;
+                        }
+                        let src = ((sy * w + sx) as usize) * pixel_bytes;
+                        let dst = ((y * tw + x) as usize) * pixel_bytes;
+                        tile[dst..dst + pixel_bytes].copy_from_slice(&raw_pixels[src..src + pixel_bytes]);
+                    }
+                }
+                let data = encode_chunk(&tile, tw as usize, th as usize);
+                offsets.push(t.push_data(&data));
+                counts.push(data.len() as u64);
+            }
+        }
+        entries.push((322, 4, 1, t.inline_u32(tw)));
+        entries.push((323, 4, 1, t.inline_u32(th)));
+        if offsets.len() == 1 {
+            entries.push((324, if big { 16 } else { 4 }, 1, t.inline_offset(offsets[0])));
+            entries.push((325, if big { 16 } else { 4 }, 1, t.inline_offset(counts[0])));
+        } else {
+            let o = t.push_offsets(&offsets);
+            let c = t.push_offsets(&counts);
+            let ty = if big { 16 } else { 4 };
+            entries.push((324, ty, offsets.len() as u64, t.inline_offset(o)));
+            entries.push((325, ty, counts.len() as u64, t.inline_offset(c)));
+        }
+    } else {
+        let data = encode_chunk(raw_pixels, w as usize, h as usize);
+        let strip = t.push_data(&data);
+        let ty = if big { 16 } else { 4 };
+        entries.push((273, ty, 1, t.inline_offset(strip)));
+        entries.push((278, 4, 1, t.inline_u32(h)));
+        entries.push((279, ty, 1, t.inline_offset(data.len() as u64)));
+    }
+    entries.sort_by_key(|e| e.0);
+    let root = t.push_ifd(&entries, 0);
+    t.patch_first_ifd(root);
+    t.into_vec()
+}
+
+#[test]
+fn tiff_extra_samples_and_premultiplied_alpha_follow_spec() {
+    let limits = DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(1 << 30));
+    let u16_bytes = |be: bool, vals: &[u16]| -> Vec<u8> {
+        vals.iter()
+            .flat_map(|v| if be { v.to_be_bytes() } else { v.to_le_bytes() })
+            .collect()
+    };
+    let read_u16_pixels = |src: &SourceImage| -> Vec<u16> {
+        rows(src)
+            .concat()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect()
+    };
+
+    let premul_rgb8 = [
+        64u8, 32, 1, 128,
+        200, 100, 50, 100,
+        90, 80, 70, 0,
+        12, 34, 56, 255,
+    ];
+    let expected_rgb8 = vec![
+        128u8, 64, 2, 128,
+        255, 255, 128, 100,
+        0, 0, 0, 0,
+        12, 34, 56, 255,
+    ];
+    for (big, be, tiled, pred) in [
+        (false, false, false, false),
+        (false, true, true, false),
+        (true, false, false, true),
+        (true, true, true, true),
+    ] {
+        let mut six = Vec::new();
+        for px in premul_rgb8.as_chunks::<4>().0 {
+            six.extend_from_slice(px);
+            six.extend_from_slice(&[77, 88]);
+        }
+        let bytes = build_extra_samples_tiff(big, be, 4, 1, 8, 2, 6, Some(&[1, 0, 2]), tiled, pred, None, &six);
+        let src = read_photo(Cursor::new(&bytes), limits)
+            .unwrap_or_else(|e| panic!("rgb8 premul+extra big={big} be={be} tiled={tiled} pred={pred}: {e}"));
+        assert_eq!(src.interpretation.channels, SourceChannels::Rgba);
+        assert_eq!(rows(&src).concat(), expected_rgb8);
+    }
+
+    let premul_rgb16 = [
+        16384u16, 8192, 1, 32768,
+        40000, 20000, 10000, 20000,
+        5000, 4000, 3000, 0,
+        1234, 5678, 9012, 65535,
+    ];
+    let expected_rgb16 = vec![
+        32768u16, 16384, 2, 32768,
+        65535, 65535, 32768, 20000,
+        0, 0, 0, 0,
+        1234, 5678, 9012, 65535,
+    ];
+    for (be, tiled, pred) in [(false, false, false), (true, true, true)] {
+        let mut five = Vec::new();
+        for px in premul_rgb16.as_chunks::<4>().0 {
+            five.extend_from_slice(px);
+            five.push(4242);
+        }
+        let raw = u16_bytes(be, &five);
+        let bytes = build_extra_samples_tiff(false, be, 4, 1, 16, 2, 5, Some(&[1, 0]), tiled, pred, None, &raw);
+        let src = read_photo(Cursor::new(&bytes), limits).unwrap();
+        assert_eq!(src.interpretation.channels, SourceChannels::Rgba);
+        assert_eq!(src.interpretation.depth, SampleDepth::U16);
+        assert_eq!(read_u16_pixels(&src), expected_rgb16);
+    }
+
+    for (extra, tiled, pred) in [
+        (Some(&[0u16, 0, 0][..]), false, false),
+        (Some(&[0, 2, 1]), true, true),
+        (Some(&[99, 2, 1]), false, false),
+        (None, true, false),
+    ] {
+        let mut raw8 = Vec::new();
+        let mut exp8 = Vec::new();
+        for y in 0..3u8 {
+            for x in 0..5u8 {
+                let rgb = [x * 40 + 10, y * 70 + 20, x * 20 + y * 30];
+                raw8.extend_from_slice(&rgb);
+                raw8.extend_from_slice(&[0, 128, 255]);
+                exp8.extend_from_slice(&rgb);
+            }
+        }
+        let bytes = build_extra_samples_tiff(false, false, 5, 3, 8, 2, 6, extra, tiled, pred, None, &raw8);
+        let src = read_photo(Cursor::new(&bytes), limits)
+            .unwrap_or_else(|e| panic!("rgb8 opaque extra={extra:?} tiled={tiled} pred={pred}: {e}"));
+        assert_eq!(src.interpretation.channels, SourceChannels::Rgb);
+        assert_eq!(rows(&src).concat(), exp8);
+    }
+
+    let straight_rgb8 = [10u8, 20, 30, 128, 200, 40, 50, 60, 0, 100];
+    let straight_bytes = build_extra_samples_tiff(false, false, 2, 1, 8, 2, 5, Some(&[2, 1]), false, true, None, &straight_rgb8);
+    let straight = read_photo(Cursor::new(&straight_bytes), limits).unwrap();
+    assert_eq!(straight.interpretation.channels, SourceChannels::Rgba);
+    assert_eq!(rows(&straight).concat(), vec![10, 20, 30, 128, 40, 50, 60, 0]);
+
+    for (photometric, g0, g1, g2) in [(1u16, 64u8, 90u8, 12u8), (0, 255 - 64, 255 - 90, 255 - 12)] {
+        let premul_g8 = [g0, 128, 55, g1, 0, 66, g2, 255, 77];
+        let b = build_extra_samples_tiff(false, false, 3, 1, 8, photometric, 3, Some(&[1, 0]), false, false, None, &premul_g8);
+        let s = read_photo(Cursor::new(&b), limits).unwrap();
+        assert_eq!(s.interpretation.channels, SourceChannels::GrayAlpha);
+        assert_eq!(rows(&s).concat(), vec![128, 128, 0, 0, 12, 255]);
+
+        let op_g8 = [g0, 0, 99, g2, 128, 11];
+        let b = build_extra_samples_tiff(false, false, 2, 1, 8, photometric, 3, Some(&[0, 2]), true, false, None, &op_g8);
+        let s = read_photo(Cursor::new(&b), limits).unwrap();
+        assert_eq!(s.interpretation.channels, SourceChannels::Gray);
+        assert_eq!(rows(&s).concat(), vec![64, 12]);
+    }
+
+    let premul_g16 = u16_bytes(false, &[16384, 32768, 999, 5000, 0, 888, 40000, 20000, 777]);
+    let b = build_extra_samples_tiff(false, false, 3, 1, 16, 1, 3, Some(&[1, 0]), false, true, None, &premul_g16);
+    let s = read_photo(Cursor::new(&b), limits).unwrap();
+    assert_eq!(s.interpretation.channels, SourceChannels::GrayAlpha);
+    assert_eq!(read_u16_pixels(&s), vec![32768, 32768, 0, 0, 65535, 20000]);
+
+    let op_g16 = u16_bytes(true, &[1111, 2222, 3333, 4444]);
+    let b = build_extra_samples_tiff(false, true, 2, 1, 16, 1, 2, None, true, false, None, &op_g16);
+    let s = read_photo(Cursor::new(&b), limits).unwrap();
+    assert_eq!(s.interpretation.channels, SourceChannels::Gray);
+    assert_eq!(read_u16_pixels(&s), vec![1111, 3333]);
+
+    let mut cmyk = moxcms::ColorProfile::default();
+    cmyk.color_space = moxcms::DataColorSpace::Cmyk;
+    cmyk.pcs = moxcms::DataColorSpace::Xyz;
+    cmyk.profile_class = moxcms::ProfileClass::OutputDevice;
+    cmyk.lut_a_to_b_perceptual = Some(moxcms::LutWarehouse::Lut(moxcms::LutDataType {
+        num_input_channels: 4,
+        num_output_channels: 3,
+        num_clut_grid_points: 2,
+        matrix: moxcms::Matrix3d::IDENTITY,
+        num_input_table_entries: 2,
+        num_output_table_entries: 2,
+        input_table: moxcms::LutStore::Store16([0, u16::MAX].repeat(4)),
+        clut_table: moxcms::LutStore::Store16(vec![0; 16 * 3]),
+        output_table: moxcms::LutStore::Store16([0, u16::MAX].repeat(3)),
+        lut_type: moxcms::LutType::Lut16,
+    }));
+    let cmyk_icc = cmyk.encode().unwrap();
+
+    for (bits, extra, tiled) in [
+        (8u16, Some(&[0u16, 2][..]), false),
+        (8, None, true),
+        (16, Some(&[0, 0]), true),
+        (16, Some(&[99]), false),
+    ] {
+        let samples = if extra.is_some_and(|e| e.len() == 2) { 6u16 } else { 5 };
+        if bits == 8 {
+            let mut raw = vec![10u8, 20, 30, 40];
+            raw.resize(usize::from(samples), 255);
+            raw.extend_from_slice(&[50, 60, 70, 80]);
+            raw.resize(2 * usize::from(samples), 0);
+            let b = build_extra_samples_tiff(false, false, 2, 1, 8, 5, samples, extra, tiled, true, Some(&cmyk_icc), &raw);
+            let s = read_photo(Cursor::new(&b), limits).unwrap();
+            assert_eq!(s.interpretation.channels, SourceChannels::Cmyk);
+            assert_eq!(rows(&s).concat(), vec![10, 20, 30, 40, 50, 60, 70, 80]);
+        } else {
+            let mut vals = vec![100u16, 200, 300, 400];
+            vals.resize(usize::from(samples), 65535);
+            vals.extend_from_slice(&[500, 600, 700, 800]);
+            vals.resize(2 * usize::from(samples), 0);
+            let raw = u16_bytes(false, &vals);
+            let b = build_extra_samples_tiff(false, false, 2, 1, 16, 5, samples, extra, tiled, false, Some(&cmyk_icc), &raw);
+            let s = read_photo(Cursor::new(&b), limits).unwrap();
+            assert_eq!(s.interpretation.channels, SourceChannels::Cmyk);
+            assert_eq!(read_u16_pixels(&s), vec![100, 200, 300, 400, 500, 600, 700, 800]);
+        }
+    }
+
+    let stray_extra = build_extra_samples_tiff(false, false, 2, 1, 8, 2, 3, Some(&[2]), false, false, None, &[10, 20, 30, 40, 50, 60]);
+    let stray = read_photo(Cursor::new(&stray_extra), limits).unwrap();
+    assert_eq!(stray.interpretation.channels, SourceChannels::Rgb);
+    assert_eq!(rows(&stray).concat(), vec![10, 20, 30, 40, 50, 60]);
+
+    let plain_rgb = build_extra_samples_tiff(false, false, 32, 32, 8, 2, 3, None, false, false, None, &[42u8; 32 * 32 * 3]);
+    let exact_strip = DecodeLimits { codec_bytes: 32 * 32 * 3 * 3, ..limits };
+    assert_eq!(read_photo(Cursor::new(&plain_rgb), exact_strip).unwrap().interpretation.channels, SourceChannels::Rgb);
+
+    let wide = build_extra_samples_tiff(false, false, 32, 32, 16, 2, 8, Some(&[0; 5]), false, false, None, &vec![1u8; 32 * 32 * 8 * 2]);
+    let over_out_under_in = DecodeLimits { codec_bytes: 30_000, ..limits };
+    assert!(read_photo(Cursor::new(&wide), over_out_under_in).is_err());
+    let enough = DecodeLimits { codec_bytes: 60_000, ..limits };
+    assert_eq!(read_photo(Cursor::new(&wide), enough).unwrap().interpretation.channels, SourceChannels::Rgb);
 }

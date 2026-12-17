@@ -1569,5 +1569,35 @@ mod tests {
         assert!(!report.has_saved_image_actions);
         assert!(report.saved_image_applicable);
         assert!(!report.sections.is_empty());
+
+        let en = Localizer::shared(UiLanguage::English);
+        let ja = Localizer::shared(UiLanguage::Japanese);
+        let doc = crate::new_drawing(16, 16, &en).unwrap();
+        let skipped = ImportReportRecord {
+            composition: doc.artwork.root,
+            source_name: "selections.tif".into(),
+            items: vec![ImportReportItem {
+                kind: ImportReportKind::DamagedChannelsSkipped {
+                    count: 1,
+                    channels: vec!["Alpha 1".into()],
+                },
+                occurrence_id: None,
+                layer_name: None,
+                hidden: false,
+                fonts: Vec::new(),
+            }],
+            extras: ImportDocumentExtras {
+                spot_channels: 2,
+                ..ImportDocumentExtras::default()
+            },
+            has_saved_composite: true,
+        };
+        let view = build_import_report_view(&doc, &skipped, &ImportReportState::default(), false, &en);
+        assert!(view.file_had_saved_image);
+        assert!(!view.has_saved_image_actions);
+        assert_eq!(view.sections[0].rows[0].title, "Channels skipped");
+        assert_eq!(view.sections[0].rows[0].count_label, "Alpha 1");
+        assert!(view.sections[0].extras_line.as_deref().is_some_and(|s| s.contains("2 spot channels")));
+        assert_ne!(format_import_report_short_summary(&skipped, &ja), "Channels skipped");
     }
 }
