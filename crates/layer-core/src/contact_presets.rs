@@ -40,22 +40,22 @@ pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
     use DefaultBrushPreset::*;
     let pose = |radii, relief| BrushDryPose { radii, relief };
     let (diameter, flow, paper, loading, softness, corner, poses) = match preset {
-        Pencil => (14., 0.70, 1.1, 0.70, 0.05, 0., [
-            pose([0.65, 0.65], [0., 0.70, 0.]), pose([1., 0.65], [0., 0.5, 0.25]),
-            pose([4.8, 1.2], [0.04, 0.25, 0.5])]),
-        GrainPencil => (18., 0.80, 1.55, 0.68, 0.05, 0., [
+        Pencil => (14., 0.70, 0.55, 0.65, 0.14, 0., [
+            pose([0.65, 0.65], [0., 0.55, 0.]), pose([1., 0.65], [0., 0.33, 0.25]),
+            pose([4.8, 1.2], [0.03, 0.16, 0.43])]),
+        GrainPencil => (24., 0.90, 1.05, 0.55, 0.26, 0., [
             pose([0.65, 0.65], [0.03, 0.65, 0.]), pose([1., 0.72], [0.05, 0.42, 0.30]),
             pose([4.0, 1.15], [0.08, 0.20, 0.55])]),
-        Woodless => (32., 0.94, 1.55, 0.40, 0.07, 0., [
-            pose([0.65, 0.65], [0.02, 0.50, 0.15]), pose([1., 0.75], [0.04, 0.22, 0.42]),
-            pose([4.6, 1.35], [0.08, 0.10, 0.62])]),
-        Mechanical => (10., 0.68, 1.15, 0.78, 0.03, 0., [
-            pose([0.75, 0.75], [0.02, 0.85, 0.]), pose([1., 0.80], [0.04, 0.68, 0.10]),
-            pose([1.35, 0.85], [0.06, 0.55, 0.20])]),
-        ColorLead => (44., 0.88, 1.15, 0.38, 0.06, 0., [
-            pose([0.85, 0.85], [0.01, 0.35, 0.18]), pose([1., 0.95], [0.01, 0.18, 0.28]),
-            pose([2.8, 1.15], [0.04, 0.10, 0.48])]),
-        PointyPencil => (9., 0.70, 0.9, 0.75, 0.05, 0., [
+        Woodless => (36., 1.0, 0.7, 0.12, 0.26, 0., [
+            pose([0.65, 0.65], [0., 0.4, 0.1]), pose([1., 0.75], [0., 0.15, 0.25]),
+            pose([4.6, 1.35], [0.03, 0.06, 0.45])]),
+        Mechanical => (6., 0.68, 0.16, 0.60, 0.18, 0., [
+            pose([0.8, 0.8], [0., 0.2, 0.]), pose([1., 0.85], [0., 0.2, 0.05]),
+            pose([1.2, 0.9], [0.02, 0.2, 0.1])]),
+        ColorLead => (26., 0.88, 0.55, 0.22, 0.20, 0., [
+            pose([0.85, 0.85], [0., 0.35, 0.1]), pose([1., 0.95], [0., 0.22, 0.2]),
+            pose([2.8, 1.15], [0.03, 0.1, 0.4])]),
+        PointyPencil => (10., 0.70, 0.5, 0.60, 0.14, 0., [
             pose([0.55, 0.55], [0., 0.95, 0.]), pose([0.9, 0.5], [0., 0.8, 0.]),
             pose([5., 0.8], [0.05, 0.35, 0.45])]),
         ShadingPencil => (37., 0.63, 1.35, 0.65, 0.05, 0., [
@@ -64,52 +64,54 @@ pub(crate) fn dry_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         Charcoal => (24., 0.85, 1.6, 0.55, 0.05, 0., [
             pose([0.65, 0.65], [0.06, 0.5, 0.25]), pose([1., 0.65], [0.09, 0.15, 0.6]),
             pose([2., 0.8], [0.14, 0.07, 0.75])]),
-        DeepCharcoal => (100., 0.98, 1.65, 0.14, 0.28, 0., [
-            pose([0.75, 0.75], [0.04, 0.24, 0.22]), pose([1., 1.0], [0.05, 0.08, 0.42]),
-            pose([2.4, 1.35], [0.09, 0.04, 0.58])]),
-        LightCharcoal => (96., 0.72, 2.05, 0.55, 0.40, 0., [
-            pose([0.75, 0.75], [0.06, 0.42, 0.28]), pose([1., 1.0], [0.08, 0.24, 0.48]),
-            pose([2.4, 1.40], [0.12, 0.12, 0.62])]),
-        Chalk => (36./1.6_f32.hypot(0.85), 0.75, 1.4, 0.15, 0.05, 0.24, [
-            pose([0.55, 0.55], [0.09, 0.65, 0.]), pose([1., 0.8], [0.12, 0.65, 0.]),
-            pose([1.6, 0.85], [0.16, 0.65, 0.])]),
-        PastelBlock => (64./1.95, 0.85, 1.45, 0.60, 0.05, 0.3, [
-            pose([0.55, 0.55], [0.08, 0.65, 0.]), pose([1., 0.65], [0.10, 0.65, 0.]),
-            pose([3.2, 0.55], [0.14, 0.65, 0.])]),
-        Crayon => (32./2.6, 0.70, 0.8, 0.90, 0.05, 0., [
-            pose([0.65, 0.65], [0., 0.6, 0.15]), pose([1., 0.7], [0., 0.4, 0.3]),
-            pose([2.6, 0.85], [0.03, 0.1, 0.6])]),
+        DeepCharcoal => (72., 0.98, 1.25, 0.12, 0.15, 0., [
+            pose([0.75, 0.75], [0., 0.3, 0.1]), pose([1., 1.0], [0., 0.08, 0.3]),
+            pose([2.4, 1.35], [0.04, 0.04, 0.5])]),
+        LightCharcoal => (72., 0.72, 0.95, 0.38, 0.17, 0., [
+            pose([0.75, 0.75], [0.04, 0.4, 0.2]), pose([1., 1.0], [0.05, 0.22, 0.4]),
+            pose([2.4, 1.35], [0.08, 0.08, 0.55])]),
+        Chalk => (46., 0.75, 1.0, 0.05, 0.10, 0., [
+            pose([1.0, 0.8], [0., 0.6, 0.]), pose([1.6, 1.0], [0., 0.45, 0.1]),
+            pose([1.8, 1.05], [0., 0.4, 0.1])]),
+        PastelBlock => (90., 0.85, 1.35, 0.50, 0.16, 0.6, [
+            pose([1.0, 0.62], [0.06, 0.30, 0.]), pose([1.95, 1.2], [0.06, 0.30, 0.]),
+            pose([2.6, 1.2], [0.06, 0.30, 0.])]),
+        Crayon => (28., 0.70, 0.9, 0.30, 0.30, 0., [
+            pose([0.8, 0.8], [0., 0.5, 0.1]), pose([1., 0.85], [0., 0.3, 0.3]),
+            pose([2.4, 1.0], [0.03, 0.1, 0.6])]),
         _ => unreachable!(),
     };
     let writing = poses[1].radii[0].max(poses[1].radii[1]);
     let poses = poses.map(|mut p| { p.radii = p.radii.map(|v| v / writing); p });
     let minimum_size = match preset {
-        Mechanical => 0.72,
-        ColorLead => 0.84,
-        DeepCharcoal => 0.52,
+        Mechanical => 0.85,
+        PastelBlock => 0.80,
+        Chalk | Crayon => 0.75,
+        ColorLead => 0.70,
         ShadingPencil => 0.65,
         LightCharcoal => 0.60,
         Charcoal => 0.55,
-        Woodless => 0.42,
+        DeepCharcoal => 0.50,
+        Woodless => 0.40,
         GrainPencil => 0.25,
-        Chalk | PastelBlock | Crayon => 0.75,
+        PointyPencil => 0.10,
         _ => 0.15,
     };
     let color_rgba_linear = match preset {
         ColorLead => [0.479, 0.051, 0.027, 1.],
         _ => [0.014, 0.013, 0.012, 1.],
     };
-    let grain_scale = match preset {
-        GrainPencil => 0.75,
-        ColorLead => 0.85,
-        DeepCharcoal => 1.45,
-        LightCharcoal => 1.5,
-        _ => 1.0,
+    let paper_id = match preset {
+        DeepCharcoal => Some("washi"),
+        LightCharcoal => Some("newsprint"),
+        Chalk => Some("cold_press"),
+        _ => None,
     };
+    let opacity = if preset == Crayon { 0.88 } else { 1. };
     BrushSnapshot {
-        diameter, flow, hardness: 1., seed: 0x4452_594d,
+        diameter, opacity, flow, hardness: 1., seed: 0x4452_594d,
         color_rgba_linear,
-        grain: Some(BrushGrain { scale: grain_scale, ..crate::presets::paper_grain(1.) }),
+        grain: Some(paper_id.map_or_else(|| crate::presets::paper_grain(1.), |id| crate::presets::fixed_paper_grain(id, 1.))),
         contact: Some(BrushContact { paper, pressure_gain: 1.,
             dry: Some(BrushDryMedia { poses, softness, loading, corner,
                 relief_offset: if preset == PointyPencil { 0.65 } else { 0. } }), ..Default::default() }),
@@ -192,10 +194,10 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.hardness = 0.98;
             brush.mappings = Arc::from([BrushMapping {
                 curve: BrushCurve {
-                    samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(0.95)),
+                    samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(0.8)),
                 },
-                output_scale: 0.78,
-                output_bias: 0.22,
+                output_scale: 0.90,
+                output_bias: 0.10,
                 ..BrushMapping::pressure_size()
             }]);
         }
@@ -256,45 +258,34 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }
         Fude => {
             brush.diameter = 72.0;
-            brush.hardness = 0.92;
-            model.edge_roughness = 0.03;
+            brush.hardness = 0.97;
+            model.edge_roughness = 0.02;
             model.edge_scale = 1.4;
-            model.pooling = 0.12;
-            brush.mappings = Arc::from([
-                BrushMapping {
-                    curve: BrushCurve {
-                        samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(1.35)),
-                    },
-                    output_scale: 0.96,
-                    output_bias: 0.04,
-                    ..BrushMapping::pressure_size()
+            brush.mappings = Arc::from([BrushMapping {
+                curve: BrushCurve {
+                    samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(1.35)),
                 },
-                BrushMapping {
-                    sensor: BrushSensor::Pressure,
-                    target: BrushTarget::Flow,
-                    combine: BrushCombine::Multiply,
-                    input_min: 0.0,
-                    input_max: 1.0,
-                    output_scale: 0.50,
-                    output_bias: 0.50,
-                    curve: BrushCurve::LINEAR,
-                },
-            ]);
+                output_scale: 0.975,
+                output_bias: 0.025,
+                ..BrushMapping::pressure_size()
+            }]);
         }
         FlyingWhite => {
-            brush.diameter = 82.0;
+            brush.diameter = 70.0;
             brush.hardness = 0.88;
-            brush.aspect = 0.62;
+            brush.aspect = 0.8;
             brush.shape.follow_direction = 1.0;
-            model.fibers = 22.0;
+            model.fibers = 36.0;
             model.fiber_strength = 1.0;
-            model.depletion = 0.085;
-            model.edge_roughness = 0.26;
+            model.depletion = 0.03;
+            model.edge_roughness = 0.06;
             model.edge_scale = 2.0;
             brush.mappings = Arc::from([BrushMapping {
-                curve: BrushCurve::LINEAR,
-                output_scale: 0.60,
-                output_bias: 0.40,
+                curve: BrushCurve {
+                    samples: std::array::from_fn(|i| (i as f32 / 15.0).powf(0.6)),
+                },
+                output_scale: 0.94,
+                output_bias: 0.06,
                 ..BrushMapping::pressure_size()
             }]);
         }

@@ -2204,7 +2204,8 @@ mod tests {
             (DefaultBrushPreset::CombBlender, &["spread", "edge_keeping"], &["streaks"]),
             (DefaultBrushPreset::TextureBlender, &["texture_kept", "detail_size"], &["stretch"]),
             (DefaultBrushPreset::ColorMixer, &["pull", "average_pickup", "persistence", "pressure_refill"], &["spread"]),
-            (DefaultBrushPreset::WetBlender, &["average_pickup", "pressure_refill"], &["persistence", "spread"]),
+            (DefaultBrushPreset::WetBlender, &["average_pickup", "persistence", "pressure_refill"], &["spread"]),
+            (DefaultBrushPreset::MixingBrush, &["average_pickup", "pressure_refill"], &["persistence", "spread"]),
             (DefaultBrushPreset::GPen, &[], &["spread", "average_pickup", "streaks"]),
         ] {
             let ids = ids(preset);

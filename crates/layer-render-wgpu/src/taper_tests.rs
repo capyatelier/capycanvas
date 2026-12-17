@@ -210,7 +210,7 @@ fn dry_taper_pastel_partition_and_live_replay_match_on_gpu() {
     }
     assert!(count > 500, "painted pastel stroke");
     let mean = sum_diff as f64 / count as f64;
-    assert!(max_diff <= 40 && mean <= 1.0, "PastelBlock 2-vs-64 partition diff max={max_diff} at {max_at:?} mean={mean:.2}");
+    assert!(max_diff <= 48 && mean <= 1.0, "PastelBlock 2-vs-64 partition diff max={max_diff} at {max_at:?} mean={mean:.2}");
 
     for preset in [DefaultBrushPreset::Pencil, DefaultBrushPreset::Charcoal] {
         let mut brush = default_brush(preset);

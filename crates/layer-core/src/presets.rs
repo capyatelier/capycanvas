@@ -351,30 +351,33 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         DefaultBrushPreset::LiquifyCrystals => liquify(360.0, 0.4, 0.1, BrushDeform {
             mode: LiquifyMode::Crystals, strength: 0.7, distortion: 0.6, ..Default::default()
         }),
-        DefaultBrushPreset::SoftBlender => blender(BlenderKind::Soft, BlenderSpec { reach: 0.15, rate: 4.5, pull: 0.6, paper: Some(0.0), ..BlenderSpec::BASE }),
-        DefaultBrushPreset::Blur => blender(BlenderKind::Blur, BlenderSpec { reach: 0.2, rate: 6.0, ..BlenderSpec::BASE }),
+        DefaultBrushPreset::SoftBlender => blender(BlenderKind::Soft, BlenderSpec { reach: 0.14, rate: 12.0, pull: 0.6, paper: Some(0.0), mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
+        DefaultBrushPreset::Blur => blender(BlenderKind::Blur, BlenderSpec { reach: 0.24, rate: 14.0, ..BlenderSpec::BASE }),
         DefaultBrushPreset::Sharpen => blender(BlenderKind::Sharpen, BlenderSpec { reach: 0.06, rate: 3.0, character: 0.8, ..BlenderSpec::BASE }),
         DefaultBrushPreset::BristleBlender => blender(BlenderKind::Bristle,
             BlenderSpec { reach: 0.03, rate: 30.0, pull: 0.85, character: 1.0, scale: 0.5, paper: Some(1.0), tip: Tip::BRUSH, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::GrainyBlender => blender(BlenderKind::Grainy, BlenderSpec { reach: 0.2, rate: 4.0, pull: 0.3, paper: Some(1.0), ..BlenderSpec::BASE }),
+        DefaultBrushPreset::GrainyBlender => BrushSnapshot {
+            grain: Some(fixed_paper_grain("coarse_sanded", 1.0)),
+            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.12, rate: 10.0, pull: 0.6, tip: Tip::GRAINY, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })
+        },
         DefaultBrushPreset::TextureBlender => blender(BlenderKind::TextureKeeping,
             BlenderSpec { reach: 0.18, rate: 4.0, pull: 0.4, character: 0.9, scale: 0.05, ..BlenderSpec::BASE }),
         DefaultBrushPreset::HueBlender => blender(BlenderKind::Hue, BlenderSpec { reach: 0.2, rate: 4.0, pull: 0.2, ..BlenderSpec::BASE }),
         DefaultBrushPreset::BlendingKnife => BrushSnapshot { aspect: 0.25, flow: 0.95,
             shape: BrushShape { follow_direction: 1.0, ..BrushShape::default() },
             ..blender(BlenderKind::Knife, BlenderSpec { rate: 20.0, pull: 0.9, character: 0.5, scale: 0.15, hardness: 0.95,
-                paper: Some(1.0), tip: Tip::BLADE, ..BlenderSpec::BASE }) },
-        DefaultBrushPreset::BlendingStump => BrushSnapshot { diameter: 40.0,
-            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.06, rate: 14.0, pull: 0.35, hardness: 0.7, paper: Some(1.0), tip: Tip::STUMP, ..BlenderSpec::BASE }) },
-        DefaultBrushPreset::Tissue => BrushSnapshot { diameter: 120.0,
-            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.3, rate: 3.0, pull: 0.5, hardness: 0.2, paper: Some(1.0), tip: Tip::TISSUE, lift: 0.15, ..BlenderSpec::BASE }) },
+                paper: Some(1.0), tip: Tip::BLADE, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) },
+        DefaultBrushPreset::BlendingStump => BrushSnapshot { diameter: 64.0,
+            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.18, rate: 30.0, pull: 0.75, hardness: 0.7, paper: Some(1.0), tip: Tip::STUMP, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) },
+        DefaultBrushPreset::Tissue => BrushSnapshot { diameter: 160.0,
+            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.35, rate: 12.0, pull: 0.4, hardness: 0.1, paper: Some(1.0), tip: Tip::TISSUE, lift: 0.12, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }) },
         DefaultBrushPreset::ScatterBlender => blender(BlenderKind::Scatter, BlenderSpec { reach: 0.2, rate: 3.0, pull: 0.2, character: 1.0, ..BlenderSpec::BASE }),
         DefaultBrushPreset::PainterlyBlender => blender(BlenderKind::Painterly, BlenderSpec { reach: 0.25, rate: 8.0, pull: 0.6, character: 2.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
         DefaultBrushPreset::CrystalBlender => blender(BlenderKind::Crystal, BlenderSpec { reach: 0.06, rate: 4.0, scale: 0.18, ..BlenderSpec::BASE }),
         DefaultBrushPreset::Marbling => blender(BlenderKind::Marbling, BlenderSpec { rate: 30.0, pull: 0.4, character: 1.0, scale: 0.45, ..BlenderSpec::BASE }),
         DefaultBrushPreset::CombBlender => blender(BlenderKind::Comb, BlenderSpec { reach: 0.35, rate: 14.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
         DefaultBrushPreset::DitherBlender => blender(BlenderKind::Dither, BlenderSpec { reach: 0.08, rate: 6.0, hardness: 0.9, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::WetBlender => wet_blender(0.55, 0.0, 0.3),
+        DefaultBrushPreset::WetBlender => wet_blender(0.85, 0.15, 0.0),
         DefaultBrushPreset::ColorMixer => {
             let mut brush = wet_blender(0.3, 1.0, 0.0);
             brush.wet_mix.stretch = 0.6;
@@ -510,7 +513,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             follow_direction: 1.0,
             hardness: 1.0,
             water_load: 1.0,
-            strength: 0.85,
+            strength: 0.55,
             capacity: 1.4,
             pull: 0.0,
             pull_scale: 1.0,
@@ -566,16 +569,16 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         }),
         DefaultBrushPreset::Filbert => watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Filbert,
-            diameter: 72.0,
+            diameter: 110.0,
             follow_direction: 0.0,
             hardness: 0.4,
             water_load: 0.75,
-            strength: 0.63,
+            strength: 0.48,
             capacity: 1.0,
             pull: 2.0 / 9.0,
             pull_scale: 1.0,
             character: 0.8,
-            ridge: 0.8,
+            ridge: 0.4,
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         }),
@@ -615,7 +618,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             follow_direction: 1.0,
             hardness: 1.0,
             water_load: 1.0,
-            strength: 0.85,
+            strength: 0.62,
             capacity: 3.0,
             pull: 0.0,
             pull_scale: 5.0 / 6.0,
@@ -672,17 +675,17 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         DefaultBrushPreset::InkWash => BrushSnapshot {
             color_rgba_linear: [0.022, 0.022, 0.028, 1.0],
             ..watercolor_brush(WatercolorBrushSpec {
-                tip: WatercolorTip::Mop,
-                diameter: 210.0,
+                tip: WatercolorTip::Round,
+                diameter: 96.0,
                 follow_direction: 1.0,
-                hardness: 0.12,
-                water_load: 0.50,
-                strength: 0.34,
+                hardness: 1.0,
+                water_load: 0.75,
+                strength: 0.36,
                 capacity: 3.0,
                 pull: 0.0,
                 pull_scale: 0.35,
                 character: 0.0,
-                ridge: 0.0,
+                ridge: 1.0,
                 hair_drag: 0.0,
                 conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
             })
@@ -712,7 +715,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             wet_mix: wet_mix(0.82, 0.88, 0.025, 0.16, 0.18, 0.08),
         }),
         DefaultBrushPreset::NaturalBlender => BrushSnapshot {
-            blender: BrushBlender { kind: BlenderKind::Soft, reach: 0.12, rate: 5.5, character: 0.55, scale: 0.6,
+            blender: BrushBlender { kind: BlenderKind::Soft, reach: 0.12, rate: 16.0, character: 0.35, scale: 0.6,
                 cell_size: 1.0, pressure_gain: Tip::BRUSH.pressure_gain, engagement: Tip::BRUSH.engagement, recess: Tip::BRUSH.recess, lift: 0.0 },
             ..painter_brush(PainterBrushSpec {
                 diameter: 440.0,
@@ -762,7 +765,8 @@ impl Tip {
     const BRUSH: Self = Self { pressure_gain: 1.0, engagement: 0.1, recess: 0.4 };
     const BLADE: Self = Self { pressure_gain: 1.2, engagement: 0.05, recess: 0.0 };
     const STUMP: Self = Self { pressure_gain: 1.6, engagement: 0.08, recess: 0.4 };
-    const TISSUE: Self = Self { pressure_gain: 1.0, engagement: 0.2, recess: 0.0 };
+    const GRAINY: Self = Self { pressure_gain: 0.7, engagement: 0.08, recess: 0.2 };
+    const TISSUE: Self = Self { pressure_gain: 1.4, engagement: 0.2, recess: 0.0 };
 }
 
 fn blender(kind: BlenderKind, spec: BlenderSpec) -> BrushSnapshot {
@@ -960,6 +964,10 @@ pub(crate) fn paper_grain(depth: f32) -> BrushGrain {
     BrushGrain::paper(depth)
 }
 
+pub(crate) fn fixed_paper_grain(paper_id: &str, depth: f32) -> BrushGrain {
+    BrushGrain { texture: Some(AssetId(crate::paper::paper_asset_id(paper_id).into())), ..paper_grain(depth) }
+}
+
 fn wet_mix(
     amount_of_paint: f32,
     pull: f32,
@@ -1097,16 +1105,16 @@ mod tests {
             (DefaultBrushPreset::WatercolorWash, 20, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.8, 0.5, 1.8, 1.0, 1.0, 1.0, 1.0),
             (DefaultBrushPreset::Mop, 71, WatercolorTip::Mop, 160.0, 1.0, 1.5, 0.55, 0.45, 3.0, 0.8, 0.5, 0.3, 0.5),
             (DefaultBrushPreset::WatercolorDetail, 67, WatercolorTip::Round, 20.0, 1.0, 4.0, 0.7, 0.85, 1.5, 1.0, 0.5, 0.5, 0.5),
-            (DefaultBrushPreset::WetWatercolor, 21, WatercolorTip::Round, 80.0, 1.0, 4.0, 1.0, 0.85, 1.4, 0.6, 0.6, 0.6, 1.0),
+            (DefaultBrushPreset::WetWatercolor, 21, WatercolorTip::Round, 80.0, 1.0, 4.0, 1.0, 0.55, 1.4, 0.6, 0.6, 0.6, 1.0),
             (DefaultBrushPreset::FlatWash, 70, WatercolorTip::Flat, 96.0, 0.0, 4.0, 0.7, 0.5, 1.2, 1.0, 0.8, 0.8, 1.0),
             (DefaultBrushPreset::WatercolorGlaze, 68, WatercolorTip::Round, 96.0, 1.0, 4.0, 0.6, 0.33, 1.6, 0.3, 0.4, 0.3, 0.3),
             (DefaultBrushPreset::DryBrush, 76, WatercolorTip::Round, 80.0, 1.0, 4.0, 0.25, 0.95, 1.0, 1.0, 1.5, 1.0, 1.0),
             (DefaultBrushPreset::Rigger, 73, WatercolorTip::Rigger, 24.0, 1.0, 4.0, 0.9, 0.9, 2.5, 0.6, 0.6, 0.5, 0.5),
             (DefaultBrushPreset::ClearWater, 69, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.7, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0),
             (DefaultBrushPreset::LiftingBrush, 75, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.12, 0.0, 1.0, 1.5, 1.0, 0.0, 1.0),
-            (DefaultBrushPreset::Filbert, 72, WatercolorTip::Filbert, 72.0, 0.0, 2.5, 0.75, 0.63, 1.0, 1.0, 0.8, 0.8, 1.0),
-            (DefaultBrushPreset::Charger, 74, WatercolorTip::Round, 56.0, 1.0, 4.0, 1.0, 0.85, 3.0, 0.5, 0.5, 0.3, 0.5),
-            (DefaultBrushPreset::InkWash, 88, WatercolorTip::Mop, 210.0, 1.0, 1.8, 0.50, 0.34, 3.0, 0.21, 0.0, 0.0, 0.0),
+            (DefaultBrushPreset::Filbert, 72, WatercolorTip::Filbert, 110.0, 0.0, 2.5, 0.75, 0.48, 1.0, 1.0, 0.8, 0.4, 1.0),
+            (DefaultBrushPreset::Charger, 74, WatercolorTip::Round, 56.0, 1.0, 4.0, 1.0, 0.62, 3.0, 0.5, 0.5, 0.3, 0.5),
+            (DefaultBrushPreset::InkWash, 88, WatercolorTip::Round, 96.0, 1.0, 4.0, 0.75, 0.36, 3.0, 0.21, 0.0, 1.0, 0.0),
         ];
 
         let actual_order: Vec<u32> = DefaultBrushPreset::ALL
@@ -1216,17 +1224,17 @@ mod tests {
             P::BristleBlender,
             P::PainterlyBlender,
             P::CombBlender,
-        ];
-        let oklab = [
             P::SoftBlender,
-            P::Blur,
+            P::GrainyBlender,
+            P::BlendingKnife,
             P::BlendingStump,
             P::Tissue,
+        ];
+        let oklab = [
+            P::Blur,
             P::TextureBlender,
             P::HueBlender,
             P::Sharpen,
-            P::GrainyBlender,
-            P::BlendingKnife,
             P::ScatterBlender,
             P::CrystalBlender,
             P::Marbling,

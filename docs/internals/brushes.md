@@ -20,7 +20,7 @@ captured for a stroke. It includes the tip, spacing, sensor mappings, color and
 rendering behavior. Built-in definitions live in
 [`presets.rs`](../../crates/layer-core/src/presets.rs); shared tool controls expose
 the editable settings.
-Preset constructors share liquify settings, painter mappings and paper grain. Grain brushes read the drawing's [Paper](../development/paper.md); a preset sets only how strongly it catches the tooth.
+Preset constructors share liquify settings, painter mappings and paper grain. Grain brushes read the drawing's [Paper](../development/paper.md); a preset sets only how strongly it catches the tooth. Deep Charcoal, Light Charcoal, Chalk and the Grainy Blender are the exceptions: their grain is their look, so each names a built-in paper with `fixed_paper_grain`.
 
 Strength is the primary application control: pigment transfer for drawing,
 removal for erasing, mixing for smudging and deformation for Liquify. Painting
@@ -311,7 +311,7 @@ Color pickup controls the pulling of paint along the stroke.
 | --- | --- | --- |
 | Smudge, Soft Blender, Natural Blender, Blending Stump, Tissue | Color pickup, Spread | Streaks, Texture strength |
 | Blur | Spread | — |
-| Grainy Blender | Spread, Texture strength | Color pickup |
+| Grainy Blender | Spread, Texture strength | Color pickup, Streaks |
 | Bristle Blender | Color pickup, Streaks, Spread | Texture strength |
 | Blending Knife | Color pickup, Streaks | Texture strength |
 | Texture-Keeping Blender | Texture kept, Detail size, Spread | Color pickup |

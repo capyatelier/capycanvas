@@ -28,9 +28,9 @@ fn color_mixing_is_a_tool_option_of_mixing_brushes_kept_per_brush() {
         assert_eq!(shown(&s), mixing, "{preset:?}");
         assert!(s.command(CommandId::ColorMixPaint).selected, "{preset:?} mixes in Paint by default");
     }
-    s.select_brush(DefaultBrushPreset::SoftBlender as u32).unwrap();
+    s.select_brush(DefaultBrushPreset::Blur as u32).unwrap();
     assert_eq!(shown(&s), mixing);
-    assert!(s.command(CommandId::ColorMixOklab).selected, "SoftBlender mixes in Oklab by default");
+    assert!(s.command(CommandId::ColorMixOklab).selected, "Blur mixes in Oklab by default");
     s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
     assert!(shown(&s).is_empty(), "Watercolor has no Color mixing");
     let blender = DefaultBrushPreset::NaturalBlender as u32;

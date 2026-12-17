@@ -457,7 +457,8 @@ fn blending_amount_follows_distance_not_spacing() {
         let mut brush = brush(P::SoftBlender, 48.);
         brush.spacing = spacing;
         canvas.stroke(1, &brush, &contacts(&brush, &line([66., 4.], [66., 124.])), 6, false);
-        (pixel(&canvas.composite(), 60, 64)[0] - pixel(&before, 60, 64)[0]).abs()
+        let [after, before] = [canvas.composite(), before].map(|image| pixel(&image, 60, 64));
+        (0..3).map(|c| (after[c] - before[c]).abs()).fold(0., f64::max)
     };
     let [dense, sparse] = [mixed(0.02), mixed(0.06)];
     assert!((dense - sparse).abs() < 0.3 * dense.max(sparse), "{dense} vs {sparse}");

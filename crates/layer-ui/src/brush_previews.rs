@@ -136,19 +136,6 @@ impl BrushPreview {
         Self::at_size(diameter.clamp(DEFAULT_SIZES[0], DEFAULT_SIZES[1]))
     }
 
-    pub fn for_preset(preset: layer_core::DefaultBrushPreset, diameter: f32) -> Self {
-        match preset {
-            layer_core::DefaultBrushPreset::InkWash => Self {
-                size: diameter,
-                pressure_min: 0.40,
-                pressure_scale: 0.60,
-                ..Self::at_size(diameter)
-            }
-            .clamped(),
-            _ => Self::for_diameter(diameter),
-        }
-    }
-
     pub fn clamped(self) -> Self {
         let finite = |value: f32, fallback: f32| if value.is_finite() { value } else { fallback };
         Self {

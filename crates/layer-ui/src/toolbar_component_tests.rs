@@ -385,14 +385,14 @@ fn toolbar_component_defaults_round_trip_on_supported_hosts() {
 fn toolbar_dry_settings_preserve_writing_size_and_default_pose_footprints() {
     use layer_core::DefaultBrushPreset as P;
     let mut s=session(Platform::Gtk);
-    for (preset,diameter,poses,block,loading,gain) in [
-        (P::Pencil,67.2f64,[[0.65f64,0.65],[1.,0.65],[4.8,1.2]],false,0.70,0.7),
-        (P::PointyPencil,50.,[[0.55,0.55],[0.9,0.5],[5.,0.8]],false,0.75,0.7),
-        (P::ShadingPencil,96.2,[[0.28,0.28],[1.,0.55],[2.6,0.8]],false,0.65,0.63),
-        (P::Charcoal,48.,[[0.65,0.65],[1.,0.65],[2.,0.8]],false,0.55,0.85),
-        (P::Chalk,36.,[[0.55,0.55],[1.,0.8],[1.6,0.85]],true,0.15,0.75),
-        (P::PastelBlock,64.,[[0.55,0.55],[1.,0.65],[3.2,0.55]],true,0.60,0.85),
-        (P::Crayon,32.,[[0.65,0.65],[1.,0.7],[2.6,0.85]],false,0.90,0.7),
+    for (preset,diameter,poses,loading,softness,gain) in [
+        (P::Pencil,14f64,[[0.65f64,0.65],[1.,0.65],[4.8,1.2]],0.65,0.14,0.7),
+        (P::PointyPencil,10.,[[0.55,0.55],[0.9,0.5],[5.,0.8]],0.60,0.14,0.7),
+        (P::ShadingPencil,37.,[[0.28,0.28],[1.,0.55],[2.6,0.8]],0.65,0.05,0.63),
+        (P::Charcoal,24.,[[0.65,0.65],[1.,0.65],[2.,0.8]],0.55,0.05,0.85),
+        (P::Chalk,46.,[[1.,0.8],[1.6,1.],[1.8,1.05]],0.05,0.10,0.75),
+        (P::PastelBlock,90.,[[1.,0.62],[1.95,1.2],[2.6,1.2]],0.50,0.16,0.85),
+        (P::Crayon,28.,[[0.8,0.8],[1.,0.85],[2.4,1.]],0.30,0.30,0.7),
     ] {
         s.dispatch(UiAction::SelectBrush {id:preset as u32}).unwrap();
         let fields=&s.state().tool_settings;
@@ -411,11 +411,11 @@ fn toolbar_dry_settings_preserve_writing_size_and_default_pose_footprints() {
         let brush=s.engine.configured_brush();let dry=brush.contact.unwrap().dry.unwrap();
         assert_eq!((brush.flow,dry.loading,brush.contact.unwrap().pressure_gain),(gain,loading,1.),"{preset:?}: authored defaults");
         assert_eq!(material.value,loading);
-        assert_eq!(dry.softness,0.05);
+        assert_eq!(dry.softness,softness);
         assert_eq!(dry.poses[1].radii[0].max(dry.poses[1].radii[1]),1.,"{preset:?}: 40° long axis");
-        let extent=if preset==P::PastelBlock {1.95} else {poses.iter().map(|p|if block {p[0].hypot(p[1])} else {p[0].max(p[1])}).fold(0f64,f64::max)};
+        let writing=poses[1][0].max(poses[1][1]);
         for (pose,expected) in dry.poses.iter().zip(poses) {for (axis,&expected_radius) in expected.iter().enumerate() {
-            assert!((f64::from(brush.diameter*pose.radii[axis])-diameter*expected_radius/extent).abs()<2e-5,
+            assert!((f64::from(brush.diameter*pose.radii[axis])-diameter*expected_radius/writing).abs()<2e-5,
                 "{preset:?}: full-pressure footprint axis{axis}");
         }}
         let mut support_brush=brush.clone();support_brush.diameter=24.;
@@ -446,7 +446,7 @@ fn toolbar_dry_settings_preserve_writing_size_and_default_pose_footprints() {
             s.dispatch(UiAction::SetToolSetting {id:id.into(),value}).unwrap();
         }
         let brush=s.engine.configured_brush();let edited=brush.contact.unwrap().dry.unwrap();
-        assert_eq!((edited.softness,edited.loading),(0.05,0.65));
+        assert_eq!((edited.softness,edited.loading),(softness,0.65));
         assert_eq!(edited.poses,dry.poses);assert_eq!(brush.grain.as_ref().unwrap().depth,2.);
         let before=brush.clone();
         for (id,value) in [("grain_depth",2.01),("contact_softness",0.12),

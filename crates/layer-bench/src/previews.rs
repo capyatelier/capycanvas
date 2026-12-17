@@ -349,7 +349,7 @@ fn staged(scene: impl FnOnce(&mut Canvas) -> Result<(), String>) -> Result<([u32
 }
 
 fn sample_stroke(preset: Preset, tones: &Tones) -> Result<([u32; 2], Vec<u8>), Box<dyn Error>> {
-    let preview = layer_ui::BrushPreview::for_preset(preset, default_brush(preset).diameter);
+    let preview = layer_ui::BrushPreview::for_diameter(default_brush(preset).diameter);
     let mut canvas = Canvas::configured(layer_ui::PREVIEW_CANVAS, [0.0; 4])?;
     canvas.set_brush(brush(preset, preview.size, 1.0, tones.strong))?;
     let mut snapshot = canvas.engine.brush().clone();
