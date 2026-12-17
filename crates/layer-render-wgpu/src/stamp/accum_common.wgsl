@@ -1,3 +1,9 @@
+override ACCUM_ORDERED: bool = false;
+override ACCUM_SHARP: bool = false;
+override ACCUM_DIRECT: bool = false;
+
+fn grain_sharp(flags: u32) -> bool { return ACCUM_SHARP; }
+
 struct CompactDab {
     c_ax: vec4<f32>,
     ay_packed: vec4<u32>,

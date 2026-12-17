@@ -294,37 +294,23 @@ impl Needs {
         reach: dry_material::Reach, mask: bool, preview: bool,
     ) {
         if style.is_stamp() {
+            let variants = r.dispatched_accum_variants(style, mask);
             let is_float = r.document_color.depth.is_float();
             let include_half = !mask && !is_float;
+            let mode = crate::stamp::binning::style_storage(style, mask, r.document_color.depth);
             if style.stamp_wet_mix() && !mask {
-                let wet_f32 = r.document_color.depth != layer_core::color::SampleDepth::U8;
-                let mode = if wet_f32 {
-                    crate::stamp::pool::StorageMode::ColorF32
-                } else {
-                    crate::stamp::pool::StorageMode::ColorHdr16
-                };
-                self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, include_half, false).cloned());
+                let wet_f32 = mode == crate::stamp::pool::StorageMode::ColorF32;
+                self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, variants, include_half, false).cloned());
                 self.compute.extend(r.pipelines.stamp.wet_pipelines(crate::stamp::wet_variant(wet_f32, style), style.wet_mix.blur > 0.0).cloned());
                 self.compute.push(r.pipelines.stamp.copy_slots.clone());
                 return;
             }
-            let mode = if crate::stamp::binning::needs_per_dab_blend(style, mask) {
-                if is_float
-                    && crate::stamp::binning::blend_mode_may_exceed_unit(style.rendering.blend_mode)
-                {
-                    crate::stamp::pool::StorageMode::ColorF32
-                } else {
-                    crate::stamp::pool::StorageMode::ColorSdr
-                }
-            } else {
-                crate::stamp::pool::StorageMode::Scalar
-            };
-            self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, include_half, mask).cloned());
+            self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, variants, include_half, mask).cloned());
             if let Some(second) = crate::stamp::second_field(style, mask) {
-                self.compute.extend(r.pipelines.stamp.second_pipelines(mode, include_half, second.mode == layer_core::SecondTipMode::Lightness).cloned());
+                self.compute.extend(r.pipelines.stamp.second_pipelines(mode, variants, include_half, second.mode == layer_core::SecondTipMode::Lightness).cloned());
             }
             if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(style, mask) {
-                self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, include_half, mask).cloned());
+                self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, variants, include_half, mask).cloned());
                 self.compute.push(r.pipelines.stamp.promote_reduced.clone());
             }
             if preview {
@@ -2352,7 +2338,8 @@ mod gpu_tests {
             crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(30),
                 |progress| progress.brush_ready, format_args!("{mode:?} brush preparation timed out"));
             let signed = mode == layer_core::SecondTipMode::Lightness;
-            assert!(renderer.pipelines.stamp.second_ready(crate::stamp::pool::StorageMode::Scalar, true, signed),
+            let variants = crate::stamp::accum_variants(&layer_render::DabStyle::for_brush(&brush, StrokeTool::Brush), false);
+            assert!(renderer.pipelines.stamp.second_ready(crate::stamp::pool::StorageMode::Scalar, variants, true, signed),
                 "{mode:?}: the second tip's passes are ready before the first preview");
         }
     }

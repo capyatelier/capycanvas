@@ -1101,7 +1101,7 @@ mod tests {
                     } else {
                         crate::stamp::pool::StorageMode::Scalar
                     };
-                    assert!(renderer.pipelines.stamp.accum_pipeline(mode).ready());
+                    assert!(renderer.pipelines.stamp.accum_pipeline(mode, crate::stamp::accum_variant(&style, false)).ready());
                     assert!(renderer.pipelines.stamp.resolve_pipeline(mode).ready());
                     continue;
                 }

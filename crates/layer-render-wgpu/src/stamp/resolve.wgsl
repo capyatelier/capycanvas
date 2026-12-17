@@ -1,3 +1,4 @@
+override RESOLVE_DIRECT_ONLY: bool = false;
 override RESOLVE_FAST: bool = false;
 
 struct ResolveParams {
@@ -280,14 +281,14 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
     }
     let world = vec2<f32>(world_u) + vec2<f32>(0.5);
     let edge_code = params.flags.z >> 8u;
-    if (mode_flags & RESOLVE_DIRECT_FEEDBACK) != 0u {
+    if RESOLVE_DIRECT_ONLY || (mode_flags & RESOLVE_DIRECT_FEEDBACK) != 0u {
         let slot = slot_at((local_u.x >> 6u) + 1u, (local_u.y >> 6u) + 1u);
         if slot < 0 { return untouched_value(base, mode_flags, convert_mode); }
         let st = read_stroke_texel(u32(slot), local_u.x & 63u, local_u.y & 63u);
         if st.w < 256.0 { return untouched_value(base, mode_flags, convert_mode); }
         let perceptual = (mode_flags & RESOLVE_PERCEPTUAL) != 0u;
         var out_col = unpack_direct_rgba(st.x, st.w);
-        if (mode_flags & RESOLVE_DIRECT_SEPARATE) != 0u {
+        if !RESOLVE_DIRECT_ONLY && (mode_flags & RESOLVE_DIRECT_SEPARATE) != 0u {
             let laid = clamp(st.z, 0.0, 1.0);
             if laid <= 0.0 { return untouched_value(base, mode_flags, convert_mode); }
             let pooled = pool_ordered(laid, params.grain_edge.y);

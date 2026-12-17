@@ -26,48 +26,54 @@ fn grain_dodge(a: f32, g: f32) -> f32 {
 }
 
 fn apply_grain_mode(tip: f32, g: f32, depth: f32, mode_in: u32) -> f32 {
+    if (mode_in & 32u) != 0u { return apply_grain_ordered(tip, g, depth, mode_in & 31u); }
+    return apply_grain_plain(tip, g, depth, mode_in & 31u);
+}
+
+fn apply_grain_ordered(tip: f32, g: f32, depth: f32, mode: u32) -> f32 {
     if tip <= 0.0 { return 0.0; }
     let d = clamp(depth, 0.0, 1.0);
-    let ordered = (mode_in & 32u) != 0u;
-    let mode = mode_in & 31u;
-    if !ordered && d <= 0.0 { return tip; }
-    if ordered {
-        switch mode {
-            case 2u: { return clamp(12.0 * tip * d - g, 0.0, 1.0); }
-            case 3u: { let v = 12.0 * tip * d; return clamp(max(v * (1.0 - g), clamp(v - g, 0.0, 1.0)), 0.0, 1.0); }
-            default: {}
-        }
-        if d <= 0.0 { return tip; }
-        var z = tip;
-        switch mode {
-            case 0u: { return tip * mix(1.0, g, d); }
-            case 1u: { z = max(tip - g, 0.0); }
-            case 5u: { z = grain_burn(tip, g); }
-            case 6u: { z = grain_dodge(tip, g); }
-            case 7u: { let t = 2.0 * tip - 1.0; z = select(g + t - g * t, g * 2.0 * tip, tip <= 0.5); }
-            case 8u: { z = min(tip, g); }
-            case 9u: {
-                let b = select(min(tip / max(2.0 - 2.0 * g, 1.0 / 16384.0), 1.0),
-                    1.0 - min((1.0 - tip) / max(2.0 * g, 1.0 / 16384.0), 1.0), g < 0.5);
-                z = step(0.5, b);
-            }
-            case 11u: { z = g + tip * (1.0 - g); }
-            case 12u: { z = max(0.0, tip + g - 1.0); }
-            case 13u: { z = max(tip, g); }
-            case 14u: { z = abs(tip - g); }
-            case 15u: { z = min(1.0, tip / max(g, 1.0 / 16384.0)); }
-            case 16u: { z = tip + g - tip * g; }
-            case 17u: { z = min(tip + g, 1.0); }
-            case 18u: { z = tip + g - 2.0 * tip * g; }
-            case 19u: { let t = 2.0 * g - 1.0; z = select(tip + t - tip * t, tip * 2.0 * g, g <= 0.5); }
-            case 20u: { let k = 0.5 * tip + 0.25; z = select(1.0 - 2.0 * (1.0 - g) * (1.0 - k), 2.0 * g * k, g < 0.5); }
-            case 21u: { z = select(grain_dodge(tip, 2.0 * (g - 0.5)), grain_burn(tip, 2.0 * g), g <= 0.5); }
-            case 22u: { z = tip + 2.0 * g - 1.0; }
-            case 23u: { z = select(max(tip, 2.0 * g - 1.0), min(tip, 2.0 * g), g <= 0.5); }
-            default: { return tip; }
-        }
-        return mix(tip, clamp(z, 0.0, 1.0), d);
+    switch mode {
+        case 2u: { return clamp(12.0 * tip * d - g, 0.0, 1.0); }
+        case 3u: { let v = 12.0 * tip * d; return clamp(max(v * (1.0 - g), clamp(v - g, 0.0, 1.0)), 0.0, 1.0); }
+        default: {}
     }
+    if d <= 0.0 { return tip; }
+    var z = tip;
+    switch mode {
+        case 0u: { return tip * mix(1.0, g, d); }
+        case 1u: { z = max(tip - g, 0.0); }
+        case 5u: { z = grain_burn(tip, g); }
+        case 6u: { z = grain_dodge(tip, g); }
+        case 7u: { let t = 2.0 * tip - 1.0; z = select(g + t - g * t, g * 2.0 * tip, tip <= 0.5); }
+        case 8u: { z = min(tip, g); }
+        case 9u: {
+            let b = select(min(tip / max(2.0 - 2.0 * g, 1.0 / 16384.0), 1.0),
+                1.0 - min((1.0 - tip) / max(2.0 * g, 1.0 / 16384.0), 1.0), g < 0.5);
+            z = step(0.5, b);
+        }
+        case 11u: { z = g + tip * (1.0 - g); }
+        case 12u: { z = max(0.0, tip + g - 1.0); }
+        case 13u: { z = max(tip, g); }
+        case 14u: { z = abs(tip - g); }
+        case 15u: { z = min(1.0, tip / max(g, 1.0 / 16384.0)); }
+        case 16u: { z = tip + g - tip * g; }
+        case 17u: { z = min(tip + g, 1.0); }
+        case 18u: { z = tip + g - 2.0 * tip * g; }
+        case 19u: { let t = 2.0 * g - 1.0; z = select(tip + t - tip * t, tip * 2.0 * g, g <= 0.5); }
+        case 20u: { let k = 0.5 * tip + 0.25; z = select(1.0 - 2.0 * (1.0 - g) * (1.0 - k), 2.0 * g * k, g < 0.5); }
+        case 21u: { z = select(grain_dodge(tip, 2.0 * (g - 0.5)), grain_burn(tip, 2.0 * g), g <= 0.5); }
+        case 22u: { z = tip + 2.0 * g - 1.0; }
+        case 23u: { z = select(max(tip, 2.0 * g - 1.0), min(tip, 2.0 * g), g <= 0.5); }
+        default: { return tip; }
+    }
+    return mix(tip, clamp(z, 0.0, 1.0), d);
+}
+
+fn apply_grain_plain(tip: f32, g: f32, depth: f32, mode: u32) -> f32 {
+    if tip <= 0.0 { return 0.0; }
+    let d = clamp(depth, 0.0, 1.0);
+    if d <= 0.0 { return tip; }
     var z = tip;
     switch mode {
         case 1u: { return clamp(tip - (1.0 - g) * d, 0.0, 1.0); }

@@ -139,6 +139,13 @@ measured on low and mid tiers:
   Airbrush 1536 px (82.6/s) still miss. Pen-up settle is longer on most rows.
   See the [Low](performance/low-tier.md#stamp-brushes) and
   [Mid](performance/mid-tier.md#stamp-brushes) profiles.
+- Imported Procreate brushes (2026-12-16): Montezuma and Ringaroona meet the rate
+  on every tier. Brushes that mix with the paint under them miss it at 512 px on
+  Mid and Top, where De Anza reaches 56.3 and 66.9/s. Anemone 1024 px misses on
+  Low at 49.5/s, and Snow Daisy misses on every tier. See the
+  [Low](performance/low-tier.md#imported-procreate-brushes),
+  [Mid](performance/mid-tier.md#imported-procreate-brushes) and
+  [Top](performance/top-tier.md#imported-procreate-brushes) profiles.
 - Clone, Healing and Spot Healing at 512 px reach 114–120 fresh updates/s on
   the mid tier and 185–192 on the top tier. Their completion gaps meet the
   moving-stroke criterion. Bounded Healing finalization keeps navigation input

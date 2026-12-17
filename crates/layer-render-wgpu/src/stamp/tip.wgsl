@@ -6,10 +6,14 @@ fn ordered_j(x_in: f32) -> f32 {
 }
 
 fn eval_tip_flags(local: vec2<f32>, lod: f32, edge: f32, flags: u32) -> f32 {
-    let no_aa = (flags & 8u) != 0u;
     if (flags & 64u) == 0u {
-        return eval_tip(local, lod, edge, no_aa);
+        return eval_tip(local, lod, edge, (flags & 8u) != 0u);
     }
+    return eval_tip_ordered(local, lod, edge, flags);
+}
+
+fn eval_tip_ordered(local: vec2<f32>, lod: f32, edge: f32, flags: u32) -> f32 {
+    let no_aa = (flags & 8u) != 0u;
     if lod < 0.0 {
         let r = -lod;
         let d = length(local) * r;

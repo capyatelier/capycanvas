@@ -53,10 +53,14 @@ fn preview_max_slots(device: &PipelineDevice, mode: StorageMode) -> u32 {
     let cap = match mode {
         StorageMode::ReducedSingle | StorageMode::Scalar => 1024,
         StorageMode::ReducedAnchor4 => 512,
-        StorageMode::ColorSdr | StorageMode::ColorHdr16 => 256,
-        StorageMode::ColorF32 => 128,
+        StorageMode::ColorSdr | StorageMode::ColorHdr16 | StorageMode::ColorF32 => 256,
     };
     SlotPool::max_slots_for(device, mode).min(cap)
+}
+
+fn preview_request_fits(mode: StorageMode, slots: usize, packed: bool, dabs: usize) -> bool {
+    mode != StorageMode::ColorF32 || slots <= 128 || (packed && dabs == 1
+        && slots as u64 * u64::from(SLOT_SIDE * SLOT_SIDE) <= crate::brush_stamp::MAX_PAIRS_PER_SUBMISSION)
 }
 
 pub(crate) fn view_zoom(transform: [f32; 6]) -> f32 {
@@ -106,6 +110,25 @@ fn second_accum_style(style: &DabStyle, second: &layer_core::BrushSecondTip) -> 
         selection: None,
         ..style.clone()
     }
+}
+
+pub(crate) fn accum_variant(style: &DabStyle, is_mask: bool) -> usize {
+    [
+        (style.ordered_stamp, pipelines::ACCUM_ORDERED),
+        (style.sharp_grain, pipelines::ACCUM_SHARP),
+        (style.stamp_direct_feedback(is_mask), pipelines::ACCUM_DIRECT),
+    ]
+    .into_iter()
+    .filter_map(|(on, bit)| on.then_some(bit))
+    .sum()
+}
+
+pub(crate) fn accum_variants(style: &DabStyle, is_mask: bool) -> u16 {
+    let variant = accum_variant(style, is_mask);
+    let second = second_field(style, is_mask)
+        .map_or(0, |second| 1 << accum_variant(&second_accum_style(style, second), false));
+    let packed = variant & pipelines::ACCUM_DIRECT != 0 && !style.stamp_direct_separate();
+    1 << variant | second | if packed { pipelines::PACKED_RESOLVE } else { pipelines::GENERAL_RESOLVE }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -647,16 +670,9 @@ impl StampResolveJob {
             pipelines.resolve_mask_pipeline(self.storage)
         } else if self.second {
             pipelines.resolve_second_pipeline(self.storage, self.half_out)
-        } else if self.fast {
-            if self.half_out {
-                pipelines.resolve_fast_half_pipeline(self.storage)
-            } else {
-                pipelines.resolve_fast_pipeline(self.storage)
-            }
-        } else if self.half_out {
-            pipelines.resolve_half_pipeline(self.storage)
         } else {
-            pipelines.resolve_pipeline(self.storage)
+            let direct = self.params.flags[1] & (RESOLVE_DIRECT_FEEDBACK | RESOLVE_DIRECT_SEPARATE);
+            pipelines.color_resolve(self.storage, self.half_out, self.fast || direct == RESOLVE_DIRECT_FEEDBACK)
         }
     }
 
@@ -1419,6 +1435,7 @@ pub(crate) struct StampPacketRequirements {
     pub resolve_mask_modes: [bool; StorageMode::COUNT],
     pub second_modes: [bool; StorageMode::COUNT],
     pub second_signed: bool,
+    pub accum_variants: u16,
     pub promote: bool,
     pub promote_reduced: bool,
     pub copy_slots: bool,
@@ -2084,6 +2101,7 @@ impl StampEngine {
         packet: &layer_render::FramePacket<'_>,
         space: layer_core::color::RgbSpace,
         depth: layer_core::color::SampleDepth,
+        variants_of: impl Fn(&DabStyle, bool) -> u16,
     ) -> StampPacketRequirements {
         let mut reqs = StampPacketRequirements::default();
         let mark_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, is_mask: bool| {
@@ -2098,6 +2116,7 @@ impl StampEngine {
             reqs.copy_slots = true;
         };
         let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources| {
+            reqs.accum_variants |= variants_of(&stroke.style, stroke.is_mask);
             mark_mode(reqs, stroke.storage, stroke.is_mask);
             if let Some(second) = second_field(&stroke.style, stroke.is_mask).filter(|_| !stroke.storage.is_reduced()) {
                 reqs.second_modes[stroke.storage.index()] = true;
@@ -2141,6 +2160,7 @@ impl StampEngine {
         });
 
         let mut step = |batch: &DabBatch, is_mask: bool| {
+            reqs.accum_variants |= variants_of(&batch.style, is_mask);
             let dabs = packet
                 .dabs
                 .get(batch.first_dab as usize..batch.first_dab.saturating_add(batch.dab_count) as usize)
@@ -2973,6 +2993,13 @@ struct ReducedPromoteMeta {
 }
 
 impl WgpuRasterizer {
+    pub(crate) fn dispatched_accum_variants(&self, style: &DabStyle, is_mask: bool) -> u16 {
+        if style.sharp_grain && resolve_grain_source(self, style).is_ok_and(|grain| grain.5) {
+            return accum_variants(&DabStyle { sharp_grain: false, ..style.clone() }, is_mask);
+        }
+        accum_variants(style, is_mask)
+    }
+
     pub(crate) fn stage_stamp_resolve_jobs(
         &mut self,
         encoder: &mut submission::CommandEncoder,
@@ -3387,13 +3414,15 @@ impl WgpuRasterizer {
             StorageMode::ReducedSingle => ((SLOT_SIDE / pitch) >> 4).pow(2),
             StorageMode::ReducedAnchor4 => ((SLOT_SIDE / pitch) >> 3).pow(2),
         };
+        let variant = accum_variant(style, is_mask);
         let accum_pipeline = if signed {
             &self.pipelines.stamp.accum_signed
         } else if use_fast_color {
-            &self.pipelines.stamp.accum_color_fast
+            &self.pipelines.stamp.accum_color_fast[variant]
         } else {
-            self.pipelines.stamp.accum_pipeline(storage)
+            self.pipelines.stamp.accum_pipeline(storage, variant)
         };
+        #[cfg(test)] if !signed { crate::test_support::record_accum_variant(variant); }
         let pass = encoder.compute_pass();
         pass.set_pipeline(accum_pipeline);
         pass.set_bind_group(0, &data_group, &[]);
@@ -3738,7 +3767,8 @@ impl WgpuRasterizer {
             || (classify_storage(&batch.style, &active_dabs, is_mask, space, doc_depth), false),
             |cert| (cert.plan.mode, true),
         );
-        if !self.pipelines.stamp.preview_ready(planned_storage, !is_float, is_mask) {
+        let variants = self.dispatched_accum_variants(&batch.style, is_mask);
+        if !self.pipelines.stamp.preview_ready(planned_storage, variants, !is_float, is_mask) {
             return StampPreviewPreflight::Deferred;
         }
         let second_needed = if let Some(second) = second_field(&batch.style, is_mask) {
@@ -3746,9 +3776,9 @@ impl WgpuRasterizer {
             if planned_storage != StorageMode::Scalar {
                 return StampPreviewPreflight::Refused;
             }
-            if !self.pipelines.stamp.second_ready(planned_storage, !is_float, signed) {
+            if !self.pipelines.stamp.second_ready(planned_storage, variants, !is_float, signed) {
                 self.compilation.require(
-                    self.pipelines.stamp.second_pipelines(planned_storage, !is_float, signed),
+                    self.pipelines.stamp.second_pipelines(planned_storage, variants, !is_float, signed),
                     crate::startup::BRUSH,
                 );
                 return StampPreviewPreflight::Deferred;
@@ -3757,14 +3787,13 @@ impl WgpuRasterizer {
             if resolve_tip_source(self, &second_style).is_err() {
                 return StampPreviewPreflight::Deferred;
             }
-            let second_analytic = matches!(second_style.tip, BrushTip::AnalyticEllipse);
             let sx_max_full = extent[0].div_ceil(SLOT_SIDE);
             let sy_max_full = extent[1].div_ceil(SLOT_SIDE);
             let mut second_slots: std::collections::BTreeSet<[u32; 2]> = std::collections::BTreeSet::new();
             for hit in raw_slice.iter().filter(|d| d.is_second_tip()) {
                 let dab = hairline(second_hit_dab(hit), &second_style, 0);
                 if let Some((min_x, min_y, max_x, max_y)) =
-                    layer_render::stamp_dab_pixel_bounds_shifted(&dab, second_analytic, extent, 0)
+                    layer_render::stamp_dab_pixel_bounds_for_style(&dab, &second_style, extent, 0)
                 {
                     let sx0 = min_x / SLOT_SIDE;
                     let sy0 = min_y / SLOT_SIDE;
@@ -3822,7 +3851,9 @@ impl WgpuRasterizer {
         }
         let needed = slots.len().saturating_add(second_needed);
         let max_slots = preview_max_slots(&self.device, planned_storage).max(1);
-        if needed as u32 > max_slots {
+        if needed as u32 > max_slots
+            || !preview_request_fits(planned_storage, needed, variants & pipelines::PACKED_RESOLVE != 0, dabs.len())
+        {
             return StampPreviewPreflight::Refused;
         }
         if self.stamp.can_alloc_preview_slots(&self.device, planned_storage, needed) {
@@ -4093,11 +4124,12 @@ impl WgpuRasterizer {
                 || (!need_new
                     && !active_empty
                     && planned_storage != self.stamp.active.as_ref().unwrap().storage)
-                || !self.pipelines.stamp.preview_ready(planned_storage, !is_float, is_mask)
+                || !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), !is_float, is_mask)
                 || second_field(&style, is_mask).is_some_and(|second| {
                     planned_storage != StorageMode::Scalar
                         || !self.pipelines.stamp.second_ready(
                             planned_storage,
+                            accum_variants(&style, is_mask),
                             !is_float,
                             second.mode == SecondTipMode::Lightness,
                         )
@@ -4313,12 +4345,10 @@ impl WgpuRasterizer {
                 }
             } else { IdMap::default() };
             let allocated_slots = if preview {
-                let Some(slots) = self.stamp.try_alloc_preview_slots(
-                    &self.device,
-                    encoder,
-                    storage,
-                    missing_coords.len(),
-                ) else {
+                let count = missing_coords.len();
+                let slots = preview_request_fits(storage, count, needs_seed, raw_slice.len())
+                    .then(|| self.stamp.try_alloc_preview_slots(&self.device, encoder, storage, count)).flatten();
+                let Some(slots) = slots else {
                     self.stamp.clear_preview();
                     if need_new {
                         self.stamp.active = None;
@@ -4501,7 +4531,9 @@ impl WgpuRasterizer {
         let signed = second.mode == SecondTipMode::Lightness;
         if preview
             && (active.storage != StorageMode::Scalar
-                || !self.pipelines.stamp.second_ready(active.storage, !self.document_color.depth.is_float(), signed))
+                || !self.pipelines.stamp.second_ready(
+                    active.storage, self.dispatched_accum_variants(&batch.style, false), !self.document_color.depth.is_float(), signed,
+                ))
         {
             return Ok(PixelRect::EMPTY);
         }
@@ -5996,9 +6028,9 @@ impl WgpuRasterizer {
         let active_dabs = (!direct).then(|| binning::filter_active_dabs(&style, &request.dabs, src_extent));
         let dabs_src: &[Dab] = active_dabs.as_deref().unwrap_or(&request.dabs);
         let storage = classify_storage(&style, dabs_src, false, space, layer_core::color::SampleDepth::U8);
-        let accum_pl = self.pipelines.stamp.accum_pipeline(storage).clone();
-        let resolve_pl = self.pipelines.stamp.resolve_half_pipeline(storage).clone();
-        if !self.background_pipeline_ready(&accum_pl) || !self.background_pipeline_ready(&resolve_pl)
+        let accum_pl: Vec<_> = self.pipelines.stamp.accum_pipelines(storage, self.dispatched_accum_variants(&style, false)).cloned().collect();
+        let resolve_pl = self.pipelines.stamp.color_resolve(storage, true, direct && !style.stamp_direct_separate()).clone();
+        if !accum_pl.iter().all(|pipeline| self.background_pipeline_ready(pipeline)) || !self.background_pipeline_ready(&resolve_pl)
             || !self.paper_ready(&style, crate::startup::OTHER)? || self.missing_brush_texture(&style).is_some()
         {
             return Ok(None);
@@ -6122,7 +6154,7 @@ impl WgpuRasterizer {
             }
         }
         if !dispatches.is_empty() {
-            let resolve_pl = self.pipelines.stamp.resolve_half_pipeline(sw.storage).clone();
+            let resolve_pl = self.pipelines.stamp.color_resolve(sw.storage, true, direct && !sw.style.stamp_direct_separate()).clone();
             let pbuf = arena.into_buffer(&self.device, "stamp swatch resolve", wgpu::BufferUsages::UNIFORM);
             let psize = std::num::NonZeroU64::new(std::mem::size_of::<ResolveParams>() as u64);
             let g0 = bindings::group(&self.device, "stamp swatch resolve", &self.pipelines.stamp.resolve_half_layout, [

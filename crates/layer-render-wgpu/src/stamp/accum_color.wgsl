@@ -16,9 +16,10 @@ fn eval_color_grain(
 ) -> f32 {
     if ACCUM_FAST { return select(tip, tip * mix(1.0, canvas_g, extra.params.z), has_grain); }
     if tip <= 0.0 || !has_grain { return tip; }
-    let goff = select(vec2<f32>(0.0), extra.fade_grain_lod.xy, (flags & FLAG_ORDERED_TIP) != 0u);
+    let goff = select(vec2<f32>(0.0), extra.fade_grain_lod.xy, ACCUM_ORDERED);
     let g = select(canvas_g, sample_grain_moving(d, extra.grain_xform, goff, extra.fade_grain_lod.z, flags), moving_grain);
-    return apply_grain_mode(tip, g, extra.params.z, grain_mode);
+    if ACCUM_ORDERED { return apply_grain_ordered(tip, g, extra.params.z, grain_mode & 31u); }
+    return apply_grain_plain(tip, g, extra.params.z, grain_mode);
 }
 
 fn step_color(
@@ -96,13 +97,18 @@ fn accum_hit_pixel(
     extra: DabExtra, canvas_g: f32, sel: f32, rule: u32, blend_code: u32, flags: u32, grain_mode: u32,
     pidx: u32, loaded: ptr<function, bool>, state: ptr<function, vec4<f32>>, dirty: ptr<function, bool>,
 ) {
-    let direct = !ACCUM_FAST && (flags & FLAG_DIRECT_FEEDBACK) != 0u;
-    let ordered = (flags & FLAG_ORDERED_TIP) != 0u;
+    let direct = !ACCUM_FAST && ACCUM_DIRECT;
+    let ordered = ACCUM_ORDERED;
     if direct && (flags & FLAG_DIRECT_SEPARATE) == 0u && sel <= 0.0 { return; }
     let d = world - center;
     let loc = tip_local(world, center, ax, ay);
-    var tip = eval_tip_flags(loc, extra.params.x, extra.params.y, flags);
-    if !ordered && (flags & FLAG_TILT_FADE) != 0u { tip *= tilt_fade(d, extra.fade_grain_lod.xy); }
+    var tip = 0.0;
+    if ordered {
+        tip = eval_tip_ordered(loc, extra.params.x, extra.params.y, flags);
+    } else {
+        tip = eval_tip(loc, extra.params.x, extra.params.y, (flags & FLAG_NO_AA) != 0u);
+        if (flags & FLAG_TILT_FADE) != 0u { tip *= tilt_fade(d, extra.fade_grain_lod.xy); }
+    }
     if direct && tip * clamp(extra.params.w, 0.0, 1.0) <= 0.0 { return; }
     let moving_grain = !ACCUM_FAST && (flags & FLAG_MOVING_GRAIN) != 0u;
     var m = eval_color_grain(tip, d, canvas_g, extra, (flags & FLAG_HAS_GRAIN) != 0u, moving_grain, flags, grain_mode);
@@ -157,7 +163,7 @@ fn main(
     }
     var sel0 = 1.0;
     var sel1 = 1.0;
-    if !ACCUM_FAST && (flags & FLAG_ORDERED_TIP) != 0u && (flags & FLAG_DIRECT_SEPARATE) == 0u {
+    if !ACCUM_FAST && ACCUM_ORDERED && (flags & FLAG_DIRECT_SEPARATE) == 0u {
         sel0 = brush_selection_at(vec2<f32>(wx0, wy));
         if has_p1 { sel1 = brush_selection_at(vec2<f32>(wx0 + 1.0, wy)); }
     }

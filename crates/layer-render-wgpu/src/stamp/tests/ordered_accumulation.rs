@@ -168,3 +168,62 @@ fn feedback_cancel_restores_a_nonempty_target() {
     let after = canonical_pixels(&mut renderer);
     assert_eq!(crate::test_support::max_error(&before, &after), 0.);
 }
+
+#[test]
+fn accumulation_dispatches_the_route_specialized_kernel() {
+    use crate::stamp::pipelines::{ACCUM_DIRECT, ACCUM_ORDERED};
+    let plain = stamp_style(BrushAccumulation::Flow, 1., BlendSpace::Linear, BrushBlendMode::Normal);
+    for (style, variant) in [(plain, 0), (ordered(BrushAccumulation::Flow), ACCUM_ORDERED), (direct(), ACCUM_ORDERED | ACCUM_DIRECT)] {
+        crate::test_support::take_accum_variants();
+        sample(style, &[hit([1., 0., 0.], 1., 1.)], None);
+        let used = crate::test_support::take_accum_variants();
+        assert!(!used.is_empty() && used.iter().all(|&v| v == variant), "dispatched {used:?}, expected {variant}");
+    }
+}
+
+#[test]
+fn choosing_a_brush_prepares_the_storage_its_strokes_draw_in() {
+    let mut feedback = ordered(BrushAccumulation::Gradual);
+    feedback.recursive_mixing = true;
+    let mut cutoff = ordered(BrushAccumulation::Flow);
+    cutoff.rendering.alpha_cutoff_mode = layer_core::AlphaCutoffMode::Hard;
+    let r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
+    for (name, style) in [("feedback", feedback), ("hard cutoff", cutoff), ("plain", ordered(BrushAccumulation::Flow))] {
+        let dabs = [make_dab([32.5; 2], 16.0, [1.0; 4], 1.0, 1.0)];
+        let drawn = classify_storage(&style, &dabs, false, RgbSpace::Srgb, r.document_color.depth);
+        let mut needs = crate::compile::Needs::default();
+        needs.style(&r, &style, crate::dry_material::Reach::NONE, false, true);
+        let variants = r.dispatched_accum_variants(&style, false);
+        for pipeline in r.pipelines.stamp.mode_pipelines(drawn, variants, true, false) {
+            assert!(needs.compute.iter().any(|p| p.identity() == pipeline.identity()), "{name} draws in {drawn:?} but a kernel is missing");
+        }
+    }
+}
+
+#[test]
+fn readiness_compiles_only_the_kernel_the_grain_dispatches() {
+    use crate::stamp::pipelines::{ACCUM_ORDERED, ACCUM_SHARP};
+    let mut noisy = vec![128u8; 256 * 256];
+    noisy[0] = 120;
+    for (name, bytes, variant) in [("test:c1-flat", vec![128u8; 256 * 256], ACCUM_ORDERED), ("test:c1-noisy", noisy, ACCUM_ORDERED | ACCUM_SHARP)] {
+        let id = AssetId::from(name);
+        let mut style = ordered(BrushAccumulation::Flow);
+        style.grain = Some(BrushGrain {
+            placement: GrainPlacement::PerStroke, depth: 1.0, scale: 1.0, mode: GrainBlendMode::Multiply,
+            texture: Some(id.clone()), ..Default::default()
+        });
+        style.sharp_grain = true;
+        let mut r = WgpuRasterizer::new_native_headless(DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 }).unwrap();
+        r.prepare_asset(&id, HostImage { width: 256, height: 256, stride: 256, format: PixelFormat::R8Unorm, bytes: &bytes }).unwrap();
+        let mut needs = crate::compile::Needs::default();
+        needs.style(&r, &style, crate::dry_material::Reach::NONE, false, true);
+        let compiled: Vec<usize> = (0..ACCUM_ORDERED + ACCUM_SHARP + 1)
+            .filter(|&v| needs.compute.iter().any(|p| p.identity() == r.pipelines.stamp.accum_pipeline(StorageMode::Scalar, v).identity()))
+            .collect();
+        assert_eq!(compiled, [variant], "{name} compiles {compiled:?}");
+        crate::test_support::take_accum_variants();
+        sample(style, &[make_dab([32.5; 2], 16.0, [1.0; 4], 1.0, 1.0)], Some((&id, 256, &bytes)));
+        let used = crate::test_support::take_accum_variants();
+        assert!(!used.is_empty() && used.iter().all(|&v| v == variant), "{name} dispatched {used:?}, expected {variant}");
+    }
+}

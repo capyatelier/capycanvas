@@ -763,6 +763,22 @@ fn needs_f32_storage(style: &DabStyle, is_mask: bool) -> bool {
         || (style.ordered_stamp && style.rendering.alpha_cutoff_mode == layer_core::AlphaCutoffMode::Hard)
 }
 
+pub(crate) fn style_storage(style: &DabStyle, is_mask: bool, depth: SampleDepth) -> StorageMode {
+    if needs_f32_storage(style, is_mask) {
+        StorageMode::ColorF32
+    } else if !is_mask && style.stamp_wet_mix() {
+        if depth != SampleDepth::U8 { StorageMode::ColorF32 } else { StorageMode::ColorHdr16 }
+    } else if needs_per_dab_blend(style, is_mask) {
+        if depth.is_float() && blend_mode_may_exceed_unit(style.rendering.blend_mode) {
+            StorageMode::ColorF32
+        } else {
+            StorageMode::ColorSdr
+        }
+    } else {
+        StorageMode::Scalar
+    }
+}
+
 pub(crate) fn classify_storage_for(
     style: &DabStyle,
     dabs: &[Dab],
@@ -787,11 +803,7 @@ pub(crate) fn classify_storage_for(
         };
     }
     if style.stamp_wet_mix() {
-        let needed = if depth != SampleDepth::U8 {
-            StorageMode::ColorF32
-        } else {
-            StorageMode::ColorHdr16
-        };
+        let needed = style_storage(style, is_mask, depth);
         return match existing {
             Some((current, _)) if current.rank() > needed.rank() => current,
             _ => needed,
@@ -799,9 +811,8 @@ pub(crate) fn classify_storage_for(
     }
     if needs_per_dab_blend(style, is_mask) {
         let mut needed = classify_color_range(style, dabs, space, existing.map(|(_, rgb)| rgb));
-        if depth.is_float() && blend_mode_may_exceed_unit(style.rendering.blend_mode) && needed.rank() < StorageMode::ColorF32.rank() {
-            needed = StorageMode::ColorF32;
-        }
+        let floor = style_storage(style, is_mask, depth);
+        if needed.rank() < floor.rank() { needed = floor; }
         return match existing {
             Some((current, _)) if current.rank() > needed.rank() => current,
             _ => needed,
@@ -1052,11 +1063,17 @@ pub(crate) fn bin_dabs_shifted(
                 word7,
             ],
         });
+        let radius2 = if analytic && style.ordered_stamp && rule == BrushAccumulation::Max
+            && storage == StorageMode::Scalar && !has_grain && reduced_pitch.is_none() && style.second_tip.is_none()
+        {
+            let g = layer_render::ordered_dab_geom(dab, style, display_shift);
+            (g.hx + g.pad_x).max(g.hy + g.pad_y).powi(2) / (g.cos * g.cos + g.sin * g.sin)
+        } else { f32::INFINITY };
         bounds.push((
             min_x / tile_size,
             min_y / tile_size,
             max_x.div_ceil(tile_size).min(tx_max),
-            max_y.div_ceil(tile_size).min(ty_max),
+            max_y.div_ceil(tile_size).min(ty_max), radius2,
         ));
     }
 
@@ -1064,15 +1081,26 @@ pub(crate) fn bin_dabs_shifted(
         extras.push(DabExtra::EMPTY);
     }
 
+    let tiles = |idx: usize| {
+        let (x0, y0, x1, y1, radius2) = bounds[idx];
+        let [cx, cy, _, _] = encoded[idx].c_ax;
+        let side = tile_size as f32;
+        (y0..y1).flat_map(move |ty| {
+            let mut row = x0..x1;
+            if radius2.is_finite() {
+                let dy = ((cy - (ty as f32 + 0.5) * side).abs() - 0.5 * side).max(0.0);
+                let dx = (radius2 - dy * dy).max(0.0).sqrt() + 1.0;
+                row.start = x0.max((cx - dx).floor() as u32 / tile_size);
+                row.end = x1.min(((cx + dx).ceil() as u32).div_ceil(tile_size));
+            }
+            row.map(move |tx| [tx, ty])
+        })
+    };
     let mut tile_counts: IdMap<[u32; 2], u32> = IdMap::default();
     let mut total_intersections = 0usize;
-    for &(x0, y0, x1, y1) in &bounds {
-        for ty in y0..y1 {
-            for tx in x0..x1 {
-                *tile_counts.entry([tx, ty]).or_insert(0) += 1;
-                total_intersections += 1;
-            }
-        }
+    for tile in (0..bounds.len()).flat_map(tiles) {
+        *tile_counts.entry(tile).or_insert(0) += 1;
+        total_intersections += 1;
     }
 
     let mut keys: Vec<[u32; 2]> = tile_counts.keys().copied().collect();
@@ -1107,14 +1135,11 @@ pub(crate) fn bin_dabs_shifted(
         };
         total_intersections
     ];
-    for (idx, &(x0, y0, x1, y1)) in bounds.iter().enumerate() {
-        let dab = encoded[idx];
-        for ty in y0..y1 {
-            for tx in x0..x1 {
-                let pos = tile_cursors.get_mut(&[tx, ty]).unwrap();
-                compact_stream[*pos as usize] = dab;
-                *pos += 1;
-            }
+    for (idx, dab) in encoded.iter().enumerate() {
+        for tile in tiles(idx) {
+            let pos = tile_cursors.get_mut(&tile).unwrap();
+            compact_stream[*pos as usize] = *dab;
+            *pos += 1;
         }
     }
 

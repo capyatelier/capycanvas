@@ -641,14 +641,32 @@ pub fn ordered_analytic_radius(rx: f32, thinning: f32, hardness: f32, no_aa: boo
 
 #[derive(Clone, Copy, Debug)]
 pub struct OrderedDabGeom {
-    pub r: f32, pub hx: f32, pub hy: f32, pub pad_x: f32, pub pad_y: f32, pub cos: f32, pub sin: f32,
+    pub r: f32, pub hx: f32, pub hy: f32, pub pad_x: f32, pub pad_y: f32, pub cos: f32, pub sin: f32, pub elliptic: bool,
 }
 impl OrderedDabGeom {
-    pub fn world_bounds(self, center: Point) -> [f32; 4] {
+    pub fn half_extent(self) -> [f32; 2] {
         let (ex, ey) = (self.hx + self.pad_x, self.hy + self.pad_y);
-        let (dx, dy) = ((ex * self.cos).abs() + (ey * self.sin).abs(), (ex * self.sin).abs() + (ey * self.cos).abs());
+        let (c, s) = (self.cos, self.sin);
+        let n = c * c + s * s;
+        if n < 1e-12 {
+            return [f32::MAX; 2];
+        }
+        if self.elliptic {
+            [(ex * c).hypot(ey * s) / n, (ex * s).hypot(ey * c) / n]
+        } else {
+            [((ex * c).abs() + (ey * s).abs()) / n, ((ex * s).abs() + (ey * c).abs()) / n]
+        }
+    }
+    pub fn world_bounds(self, center: Point) -> [f32; 4] {
+        let [dx, dy] = self.half_extent();
         [center.x - dx, center.y - dy, center.x + dx, center.y + dy]
     }
+}
+
+pub fn ordered_analytic_reach(r: f32, no_aa: bool) -> f32 {
+    if no_aa { return 1.0; }
+    let q = 2.0 * (r / 0.797 + std::f32::consts::FRAC_1_SQRT_2);
+    3.0 * (q / 1024.0).max(1.0) * 1.001
 }
 
 pub fn ordered_dab_geom(dab: &Dab, style: &DabStyle, display_shift: u32) -> OrderedDabGeom {
@@ -665,12 +683,12 @@ pub fn ordered_dab_geom(dab: &Dab, style: &DabStyle, display_shift: u32) -> Orde
         let grown = ordered_analytic_radius(dab.radii[0], 1.0, dab.hardness, no_aa);
         let r = ((grown + 0.5) * inv_scale - 0.5).max(if direct { 0.5 } else { 0.25 });
         let (hx, hy) = (r, (r * aspect).max(0.001));
-        let pad = |h: f32| if no_aa { 1.0 } else { (h * (1.0 / 0.797 - 1.0) + rim).max(1.0) };
-        OrderedDabGeom { r, hx, hy, pad_x: pad(hx), pad_y: pad(hy), cos, sin }
+        let reach = ordered_analytic_reach(r, no_aa) / r;
+        OrderedDabGeom { r, hx, hy, pad_x: hx * reach, pad_y: hy * reach, cos, sin, elliptic: true }
     } else {
         let r = ((dab.radii[0].max(0.0) + rim) * inv_scale - rim).max(if direct { 0.5 } else { 0.01 });
         let (hx, hy) = (r + rim, (r * aspect).max(0.001) + rim);
-        OrderedDabGeom { r, hx, hy, pad_x: 1.0, pad_y: 1.0, cos, sin }
+        OrderedDabGeom { r, hx, hy, pad_x: 1.0, pad_y: 1.0, cos, sin, elliptic: false }
     }
 }
 
@@ -696,12 +714,8 @@ pub fn stamp_dab_pixel_bounds_for_style(
         .into_iter().all(f32::is_finite) || dab.radii[0] <= 0.0 || dab.radii[1] <= 0.0
     { return None; }
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
-    let g = ordered_dab_geom(dab, style, display_shift);
-    let (ex, ey) = (g.hx + g.pad_x, g.hy + g.pad_y);
-    clamp_pixel_box(
-        dab.center.x * inv_scale, dab.center.y * inv_scale,
-        (ex * g.cos).abs() + (ey * g.sin).abs() + 1.0, (ex * g.sin).abs() + (ey * g.cos).abs() + 1.0, extent,
-    )
+    let [dx, dy] = ordered_dab_geom(dab, style, display_shift).half_extent();
+    clamp_pixel_box(dab.center.x * inv_scale, dab.center.y * inv_scale, dx + 1.0, dy + 1.0, extent)
 }
 
 pub fn stamp_dab_pixel_bounds_shifted(
@@ -831,7 +845,6 @@ fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
     extent: [u32; 2],
     pad: u32,
 ) {
-    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
     let rule = style.rendering.accumulation;
     let halo = stamp_edge_radius(style).max(pad);
     let sx_max = extent[0].div_ceil(STAMP_SLOT_SIDE);
@@ -851,9 +864,7 @@ fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
         if !stamp_dab_is_fed(rule, &dab) {
             continue;
         }
-        if let Some((min_x, min_y, max_x, max_y)) =
-            stamp_dab_pixel_bounds_shifted(&dab, analytic, extent, 0)
-        {
+        if let Some((min_x, min_y, max_x, max_y)) = stamp_dab_pixel_bounds_for_style(&dab, style, extent, 0) {
             let sx0 = min_x.saturating_sub(pad) / STAMP_SLOT_SIDE;
             let sy0 = min_y.saturating_sub(pad) / STAMP_SLOT_SIDE;
             let sx1 = max_x.saturating_add(pad).min(extent[0]).div_ceil(STAMP_SLOT_SIDE).min(sx_max);

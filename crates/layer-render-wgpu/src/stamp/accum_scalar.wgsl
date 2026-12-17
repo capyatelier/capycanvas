@@ -5,12 +5,15 @@ fn scalar_mask(
     fade: vec4<f32>, post: vec3<f32>, gr: f32, gd: f32, flags: u32, grain_mode: u32,
 ) -> f32 {
     let loc = vec2<f32>(dot(d, ax), dot(d, ay));
-    var t = eval_tip_flags(loc, lod, edge, flags);
-    let ordered = (flags & FLAG_ORDERED_TIP) != 0u;
-    if !ordered && (flags & FLAG_TILT_FADE) != 0u { t *= tilt_fade(d, fade.xy); }
-    var m = select(t, apply_grain_mode(t, gr, gd, grain_mode), (flags & FLAG_HAS_GRAIN) != 0u);
-    if ordered && m > 0.0 { m = post_ordered_mask(loc.y, m, lod, fade.w, post, false); }
-    return m;
+    if ACCUM_ORDERED {
+        var m = eval_tip_ordered(loc, lod, edge, flags);
+        if (flags & FLAG_HAS_GRAIN) != 0u { m = apply_grain_ordered(m, gr, gd, grain_mode & 31u); }
+        if m > 0.0 { m = post_ordered_mask(loc.y, m, lod, fade.w, post, false); }
+        return m;
+    }
+    var t = eval_tip(loc, lod, edge, (flags & FLAG_NO_AA) != 0u);
+    if (flags & FLAG_TILT_FADE) != 0u { t *= tilt_fade(d, fade.xy); }
+    return select(t, apply_grain_plain(t, gr, gd, grain_mode), (flags & FLAG_HAS_GRAIN) != 0u);
 }
 
 @compute @workgroup_size(4, 16)
@@ -58,7 +61,7 @@ fn main(
     let has_grain = (flags & FLAG_HAS_GRAIN) != 0u;
     let has_extra = (flags & FLAG_HAS_EXTRA) != 0u;
     let moving_grain = (flags & FLAG_MOVING_GRAIN) != 0u;
-    let ordered = (flags & FLAG_ORDERED_TIP) != 0u;
+    let ordered = ACCUM_ORDERED;
 
     var gc0 = 1.0;
     var gc1 = 1.0;

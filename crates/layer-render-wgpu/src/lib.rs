@@ -2392,12 +2392,15 @@ impl WgpuRasterizer {
             &packet,
             self.device.working_space(),
             self.document_color.depth,
+            |style, mask| self.dispatched_accum_variants(style, mask),
         );
         let include_half = !self.document_color.depth.is_float();
         for mode in stamp::pool::StorageMode::ALL {
             if stamp_reqs.modes[mode.index()] {
                 self.require_brush(
-                    self.pipelines.stamp.mode_pipelines(mode, include_half, stamp_reqs.resolve_mask_modes[mode.index()]),
+                    self.pipelines.stamp.mode_pipelines(
+                        mode, stamp_reqs.accum_variants, include_half, stamp_reqs.resolve_mask_modes[mode.index()],
+                    ),
                     &mut compiling.compute,
                 );
             } else if stamp_reqs.resolve_mask_modes[mode.index()] {
@@ -2410,7 +2413,7 @@ impl WgpuRasterizer {
         for mode in stamp::pipelines::SECOND_MODES {
             if stamp_reqs.second_modes[mode.index()] {
                 self.require_brush(
-                    self.pipelines.stamp.second_pipelines(mode, include_half, stamp_reqs.second_signed),
+                    self.pipelines.stamp.second_pipelines(mode, stamp_reqs.accum_variants, include_half, stamp_reqs.second_signed),
                     &mut compiling.compute,
                 );
             }

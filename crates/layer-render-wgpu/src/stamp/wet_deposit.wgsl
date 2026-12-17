@@ -59,6 +59,8 @@ const FLAG_MOVING_GRAIN: u32 = 16u;
 const FLAG_TILT_FADE: u32 = 32u;
 const FLAG_SHARP_GRAIN: u32 = 256u;
 
+fn grain_sharp(flags: u32) -> bool { return (flags & FLAG_SHARP_GRAIN) != 0u; }
+
 struct Held {
     paint: vec4<f32>,
     found: bool,

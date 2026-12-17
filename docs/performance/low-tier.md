@@ -38,6 +38,28 @@ The candidate meets the target for Airbrush, Paintbrush, Dual Texture and Marker
 - Pen-up settle is 150–400 ms longer on every stamp row except Dual Texture
   1024 px; it delays no moving frame.
 
+### Imported Procreate brushes
+
+Measured 2026-12-16 against `7b76fde28`, before imported brushes took the ordered
+stroke path: 12 MP photo under an empty paint layer, 60 Hz,
+three six-second strokes per block, thermal status 0.
+Medians of two blocks per build, p99 the worst stroke.
+Every row but Anemone was measured before the last two shader changes.
+
+| Row | Fresh input updates/s, control → candidate | Fresh input p99 gap ms | Pen-up settle ms |
+| --- | ---: | ---: | ---: |
+| Anemone 1024 px, one block | 89.7 → 49.5 | 20.1 → 32.6 | 292 → 285 |
+| De Anza 323 px | 142.0 → 96.8 | 15.2 → 19.8 | 130 → 153 |
+| Ringaroona 1024 px | 68.6 → 91.9 | 31.4 → 29.3 | 532 → 396 |
+| Montezuma 1024 px | 12.4 → 141.7 | 133.6 → 14.9 | 682 → 127 |
+| Snow Daisy 1024 px | 31.3 → 20.9 | 36.4 → 60.2 | 384 → 419 |
+
+- Anemone misses the rate. Its dabs are 10% wider than before, the size the file
+  asks for, and each one costs more to paint.
+- Snow Daisy misses on both builds and is slower now.
+- De Anza's first stroke takes 1.28 s on a fresh install when drawn 1 s after
+  choosing the brush, 50 ms after 20 s and 27 ms after a restart.
+
 ## Stroke patches at 100%
 
 Measured 2026-11-18 against `b8f470bb4`: benchmark APKs in ABBA order, candidate

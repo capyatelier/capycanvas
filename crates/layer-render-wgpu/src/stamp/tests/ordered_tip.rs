@@ -164,3 +164,65 @@ fn ordered_preview_preserves_the_grown_rim() {
         assert!((a - b).abs() <= 1.1 / 255.);
     }
 }
+
+#[test]
+fn filtered_analytic_slots_follow_the_tip_support() {
+    let extent = [1024, 1024];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+    let mut dab = make_dab([512., 512.], 200., [1.; 4], 1., 0.75);
+    dab.rotation = [std::f32::consts::FRAC_1_SQRT_2; 2];
+    let style = ordered(BrushAccumulation::Flow);
+    let reach = 200_f32 * 1.096 + 0.36 + 3.;
+    let open = make_batch(target(&doc), 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent);
+    submit_settled(&mut renderer, FramePacket { dabs: &[dab], dab_batches: &[open], ..packet(doc.scene(), extent) });
+    let slots = renderer.stamp.active.as_ref().unwrap().committed_slots.len();
+    let side = (512. + reach + 1.).ceil() as usize / 64 - (512. - reach - 1.).floor() as usize / 64 + 1;
+    assert!(slots <= side * side, "{slots} slots for a {side}x{side} slot support");
+    let close_batch = make_batch(target(&doc), 1, DabBatchKind::Persistent, false, true, 0, 0, style, extent);
+    submit_settled(&mut renderer, FramePacket { dabs: &[], dab_batches: &[close_batch], ..packet(doc.scene(), extent) });
+    let pixels = canonical_pixels(&mut renderer);
+    let row: Vec<u32> = (0..1024).filter(|&x| pixel_at(&pixels, 1024, x, 512)[3] > 0.).collect();
+    let (first, last) = (row[0] as f32 + 0.5 - 512., *row.last().unwrap() as f32 + 0.5 - 512.);
+    assert!(-first > reach - 4. && last > reach - 4., "coverage {first}..{last} stops inside the rim");
+    assert!(-first < reach && last < reach, "coverage {first}..{last} leaves the support");
+}
+
+#[test]
+fn wet_reversal_substep_draws_its_whole_scaled_extent() {
+    let extent = [256, 256];
+    let mut style = ordered(BrushAccumulation::Flow);
+    style.spacing = 0.1;
+    style.wet_mix = layer_core::BrushWetMix { dilution: 0.5, ..Default::default() };
+    let first = make_dab([56.5, 128.5], 96., [1.; 4], 0.5, 0.75);
+    let mut last = make_dab([72.5, 128.5], 96., [1.; 4], 0.5, 0.75);
+    last.rotation = [-1., 0.000001];
+    let mid = expand_wet_dabs(&style, &[first, last], &mut None)[1];
+    assert_eq!(mid.rotation, [0., 0.5]);
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+    let batch = make_batch(target(&doc), 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent);
+    submit_settled(&mut renderer, FramePacket { dabs: &[mid], dab_batches: &[batch], ..packet(doc.scene(), extent) });
+    let pixels = canonical_pixels(&mut renderer);
+    for x in [128, 200, 255] {
+        assert!(pixel_at(&pixels, 256, x, 128)[3] > 0., "substep paint stops before ({x}, 128)");
+    }
+}
+
+#[test]
+fn ordered_rim_pages_are_prepared_for_the_merge() {
+    let extent = [512, 256];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+    let dab = make_dab([214., 128.], 40., [1.; 4], 1., 0.5);
+    let style = ordered(BrushAccumulation::Flow);
+    let plain = layer_render::stamp_dab_pixel_bounds_shifted(&dab, true, extent, 0).unwrap();
+    assert!(plain.2 <= 256, "plain bounds {plain:?} reach the second page");
+    let batch = make_batch(target(&doc), 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent);
+    submit_settled(&mut renderer, FramePacket { dabs: &[dab], dab_batches: &[batch], ..packet(doc.scene(), extent) });
+    let pixels = canonical_pixels(&mut renderer);
+    assert!(pixel_at(&pixels, 512, 256, 128)[3] > 0., "rim paint missing from the second page");
+}

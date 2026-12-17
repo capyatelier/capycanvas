@@ -520,7 +520,7 @@ const ACCUM_GRAIN_SAMPLE: &str = r#"
 fn sample_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
     let p = world + frame.grain_tile.zw;
     let uv = vec2<f32>(dot(frame.grain_axes.xz, p), dot(frame.grain_axes.yw, p)) / frame.grain_tile.xy;
-    let sharp = (flags & FLAG_SHARP_GRAIN) != 0u;
+    let sharp = grain_sharp(flags);
     let raw = sample_grain_raw(uv, frame.grain_params.y, sharp, frame.grain_sharp.xy, frame.grain_sharp.z);
     return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, (flags & FLAG_INVERT_GRAIN) != 0u);
 }
@@ -530,7 +530,7 @@ fn sample_grain_moving(dp: vec2<f32>, xform: vec4<f32>, extra_off: vec2<f32>, lo
         dot(frame.grain_axes.yw, frame.grain_tile.zw),
     ) / frame.grain_tile.xy;
     let uv = vec2<f32>(dot(dp, xform.xy), dot(dp, xform.zw)) + off + extra_off;
-    let sharp = (flags & FLAG_SHARP_GRAIN) != 0u;
+    let sharp = grain_sharp(flags);
     let raw = sample_grain_raw(uv, lod, sharp, frame.grain_sharp.xy, frame.grain_sharp.z);
     return adjust_grain(raw, frame.grain_params.z, frame.grain_params.w, (flags & FLAG_INVERT_GRAIN) != 0u);
 }
@@ -589,6 +589,29 @@ fn compose_resolve(space: layer_core::color::RgbSpace, sampling: &str, out_kind:
     parts.extend_from_slice(storage);
     parts.push(include_str!("resolve.wgsl"));
     compose_wgsl(&parts).into_owned()
+}
+
+pub(crate) const ACCUM_ORDERED: usize = 1;
+pub(crate) const ACCUM_SHARP: usize = 2;
+pub(crate) const ACCUM_DIRECT: usize = 4;
+pub(crate) const ACCUM_VARIANTS: usize = 8;
+pub(crate) const PACKED_RESOLVE: u16 = 1 << ACCUM_VARIANTS;
+pub(crate) const GENERAL_RESOLVE: u16 = PACKED_RESOLVE << 1;
+const SPECIAL_MODES: [StorageMode; 3] = [StorageMode::Scalar, StorageMode::ColorSdr, StorageMode::ColorF32];
+
+fn accum_variants(
+    device: &PipelineDevice, label: String, layout: &wgpu::PipelineLayout,
+    shader: &Deferred<wgpu::ShaderModule>, used: usize, fast: bool,
+) -> [Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS] {
+    let flag = |v: usize, bit: usize| f64::from(u8::from(v & bit != 0));
+    let built: Vec<_> = (0..=used).map(|v| {
+        let mut constants = vec![
+            ("ACCUM_ORDERED", flag(v, ACCUM_ORDERED)), ("ACCUM_SHARP", flag(v, ACCUM_SHARP)), ("ACCUM_DIRECT", flag(v, ACCUM_DIRECT)),
+        ];
+        if fast { constants.push(("ACCUM_FAST", 1.0)); }
+        Deferred::specialized(device, format!("{label} {v}"), layout, shader, "main", constants)
+    }).collect();
+    std::array::from_fn(|v| built[v & used].clone())
 }
 
 fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
@@ -788,13 +811,13 @@ pub(crate) struct StampPipelines {
     pub wet_seed_layout: wgpu::BindGroupLayout,
     pub wet_pickup_layout: wgpu::BindGroupLayout,
     pub wet_deposit_data_layout: wgpu::BindGroupLayout,
-    pub accum: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
-    pub accum_color_fast: Deferred<wgpu::ComputePipeline>,
+    pub accum: [[Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS]; StorageMode::COUNT],
+    pub accum_color_fast: [Deferred<wgpu::ComputePipeline>; ACCUM_VARIANTS],
     pub accum_signed: Deferred<wgpu::ComputePipeline>,
     pub resolve: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
     pub resolve_half: [Deferred<wgpu::ComputePipeline>; StorageMode::COUNT],
-    pub resolve_fast: [Deferred<wgpu::ComputePipeline>; 2],
-    pub resolve_fast_half: [Deferred<wgpu::ComputePipeline>; 2],
+    pub resolve_fast: [Deferred<wgpu::ComputePipeline>; SPECIAL_MODES.len()],
+    pub resolve_fast_half: [Deferred<wgpu::ComputePipeline>; SPECIAL_MODES.len()],
     pub resolve_second: [Deferred<wgpu::ComputePipeline>; 4],
     pub resolve_second_half: [Deferred<wgpu::ComputePipeline>; 4],
     pub resolve_mask: Deferred<wgpu::ComputePipeline>,
@@ -1067,16 +1090,16 @@ impl StampPipelines {
             Deferred::wgsl(device, "stamp accum", accum_wgsl(space, mode))
         });
         let accum = std::array::from_fn(|i| {
-            let mode = modes[i];
-            Deferred::compute(device, format!("stamp accum {mode:?}"), &accum_pl_layout, &accum_shaders[i], "main")
+            let used = match modes[i] {
+                StorageMode::Scalar => ACCUM_ORDERED | ACCUM_SHARP,
+                StorageMode::ReducedSingle | StorageMode::ReducedAnchor4 => 0,
+                _ => ACCUM_VARIANTS - 1,
+            };
+            accum_variants(device, format!("stamp accum {:?}", modes[i]), &accum_pl_layout, &accum_shaders[i], used, false)
         });
-        let accum_color_fast = Deferred::compute_with_constants(
-            device,
-            "stamp accum color fast",
-            &accum_pl_layout,
-            &accum_shaders[StorageMode::ColorSdr.index()],
-            "main",
-            &[("ACCUM_FAST", 1.0)],
+        let accum_color_fast = accum_variants(
+            device, "stamp accum color fast".into(), &accum_pl_layout,
+            &accum_shaders[StorageMode::ColorSdr.index()], ACCUM_ORDERED, true,
         );
         let accum_signed_shader = Deferred::wgsl(device, "stamp accum signed", accum_signed_wgsl());
         let accum_signed = Deferred::compute(device, "stamp accum signed", &accum_pl_layout, &accum_signed_shader, "main");
@@ -1094,27 +1117,12 @@ impl StampPipelines {
             let mode = modes[i];
             Deferred::compute(device, format!("stamp resolve half {mode:?}"), &resolve_half_pl_layout, &resolve_half_shaders[i], "main")
         });
-        let fast_modes = [StorageMode::Scalar, StorageMode::ColorSdr];
-        let resolve_fast = fast_modes.map(|mode| {
-            Deferred::compute_with_constants(
-                device,
-                format!("stamp resolve fast {mode:?}"),
-                &resolve_pl_layout,
-                &resolve_shaders[mode.index()],
-                "main",
-                &[("RESOLVE_FAST", 1.0)],
-            )
-        });
-        let resolve_fast_half = fast_modes.map(|mode| {
-            Deferred::compute_with_constants(
-                device,
-                format!("stamp resolve fast half {mode:?}"),
-                &resolve_half_pl_layout,
-                &resolve_half_shaders[mode.index()],
-                "main",
-                &[("RESOLVE_FAST", 1.0)],
-            )
-        });
+        let special = |mode: StorageMode, label: &str, layout, shader| {
+            let constants = if mode == StorageMode::ColorF32 { &[("RESOLVE_DIRECT_ONLY", 1.0)] } else { &[("RESOLVE_FAST", 1.0)] };
+            Deferred::compute_with_constants(device, format!("stamp resolve {label} {mode:?}"), layout, shader, "main", constants)
+        };
+        let resolve_fast = SPECIAL_MODES.map(|m| special(m, "fast", &resolve_pl_layout, &resolve_shaders[m.index()]));
+        let resolve_fast_half = SPECIAL_MODES.map(|m| special(m, "fast half", &resolve_half_pl_layout, &resolve_half_shaders[m.index()]));
         let second_shaders = SECOND_IO.map(|io| {
             Deferred::wgsl(device, "stamp resolve second", resolve_second_wgsl(space, sampling, io, ResolveOut::Rgba32Float))
         });
@@ -1212,24 +1220,27 @@ impl StampPipelines {
         }
     }
 
-    pub fn accum_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
-        &self.accum[mode.index()]
+    pub fn accum_pipeline(&self, mode: StorageMode, variant: usize) -> &Deferred<wgpu::ComputePipeline> {
+        &self.accum[mode.index()][variant]
+    }
+
+    pub fn accum_pipelines(&self, mode: StorageMode, variants: u16) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        (0..ACCUM_VARIANTS).filter(move |v| variants & (1 << v) != 0).map(move |v| self.accum_pipeline(mode, v))
     }
 
     pub fn resolve_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
         &self.resolve[mode.index()]
     }
 
-    pub fn resolve_half_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
-        &self.resolve_half[mode.index()]
-    }
-
-    pub fn resolve_fast_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
-        &self.resolve_fast[mode.index()]
-    }
-
-    pub fn resolve_fast_half_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
-        &self.resolve_fast_half[mode.index()]
+    pub fn color_resolve(&self, mode: StorageMode, half: bool, special: bool) -> &Deferred<wgpu::ComputePipeline> {
+        if special {
+            let i = SPECIAL_MODES.iter().position(|&m| m == mode).expect("specialized resolve storage");
+            if half { &self.resolve_fast_half[i] } else { &self.resolve_fast[i] }
+        } else if half {
+            &self.resolve_half[mode.index()]
+        } else {
+            self.resolve_pipeline(mode)
+        }
     }
 
     pub fn resolve_second_pipeline(&self, mode: StorageMode, half: bool) -> &Deferred<wgpu::ComputePipeline> {
@@ -1243,22 +1254,22 @@ impl StampPipelines {
     pub fn second_pipelines(
         &self,
         mode: StorageMode,
+        variants: u16,
         include_half: bool,
         signed: bool,
     ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
-        [
-            Some(self.accum_pipeline(StorageMode::Scalar)),
+        self.accum_pipelines(StorageMode::Scalar, variants).chain([
             signed.then_some(&self.accum_signed),
             Some(&self.copy_slots),
             Some(self.resolve_second_pipeline(mode, false)),
             include_half.then(|| self.resolve_second_pipeline(mode, true)),
         ]
         .into_iter()
-        .flatten()
+        .flatten())
     }
 
-    pub fn second_ready(&self, mode: StorageMode, include_half: bool, signed: bool) -> bool {
-        self.second_pipelines(mode, include_half, signed).all(Deferred::ready)
+    pub fn second_ready(&self, mode: StorageMode, variants: u16, include_half: bool, signed: bool) -> bool {
+        self.second_pipelines(mode, variants, include_half, signed).all(Deferred::ready)
     }
 
     pub fn resolve_mask_pipeline(&self, mode: StorageMode) -> &Deferred<wgpu::ComputePipeline> {
@@ -1273,22 +1284,25 @@ impl StampPipelines {
     pub fn mode_pipelines(
         &self,
         mode: StorageMode,
+        variants: u16,
         include_half: bool,
         include_mask: bool,
     ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
-        let fast = matches!(mode, StorageMode::Scalar | StorageMode::ColorSdr);
-        [
-            Some(self.accum_pipeline(mode)),
-            Some(self.resolve_pipeline(mode)),
+        let packed = mode == StorageMode::ColorF32 && variants & PACKED_RESOLVE != 0;
+        let general = !packed || variants & GENERAL_RESOLVE != 0;
+        let fast = packed || matches!(mode, StorageMode::Scalar | StorageMode::ColorSdr);
+        let fast_variants = if mode == StorageMode::ColorSdr { variants } else { 0 };
+        let fast_accum = (0..ACCUM_VARIANTS).filter(move |v| fast_variants & (1 << v) != 0).map(|v| &self.accum_color_fast[v]);
+        self.accum_pipelines(mode, variants).chain(fast_accum).chain([
+            general.then(|| self.resolve_pipeline(mode)),
             (mode == StorageMode::ColorF32).then_some(&self.wet_seed[1]),
-            (mode == StorageMode::ColorSdr).then_some(&self.accum_color_fast),
-            fast.then(|| self.resolve_fast_pipeline(mode)),
-            include_half.then(|| self.resolve_half_pipeline(mode)),
-            (include_half && fast).then(|| self.resolve_fast_half_pipeline(mode)),
+            fast.then(|| self.color_resolve(mode, false, true)),
+            (include_half && general).then(|| self.color_resolve(mode, true, false)),
+            (include_half && fast).then(|| self.color_resolve(mode, true, true)),
             include_mask.then(|| self.resolve_mask_pipeline(mode)),
         ]
         .into_iter()
-        .flatten()
+        .flatten())
     }
 
     pub fn wet_pipelines(&self, variant: usize, include_blur: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
@@ -1303,10 +1317,10 @@ impl StampPipelines {
         .flatten()
     }
 
-    pub fn preview_ready(&self, mode: StorageMode, include_half: bool, include_mask: bool) -> bool {
+    pub fn preview_ready(&self, mode: StorageMode, variants: u16, include_half: bool, include_mask: bool) -> bool {
         self.copy_slots.ready()
             && self
-                .mode_pipelines(mode, include_half, include_mask)
+                .mode_pipelines(mode, variants, include_half, include_mask)
                 .all(Deferred::ready)
     }
 }

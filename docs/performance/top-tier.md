@@ -5,6 +5,31 @@
 Reference: Wacom MovinkPad Pro 14 (DTHA140) with a 1800 × 2880, 120 Hz OLED. The
 canvas is 9504 × 6336. Every row targets **120 fps** unless marked soft.
 
+## Imported Procreate brushes
+
+Measured 2026-12-16 against `7b76fde28`, before imported brushes took the ordered
+stroke path: 61 MP photo under an empty paint layer, 120 Hz,
+three six-second strokes per block, thermal status 0.
+Medians of two blocks per build, p99 the worst stroke.
+Montezuma, Snow Daisy and Peregrine were measured before the last two shader
+changes.
+
+| Row | Fresh input updates/s, control → candidate | Fresh input p99 gap ms | Pen-up settle ms |
+| --- | ---: | ---: | ---: |
+| Anemone 2048 px | 179.3 → 228.5 | 12.0 → 11.5 | 233 → 170 |
+| De Anza 323 px | 228.5 → 156.0 | 13.4 → 19.1 | 128 → 135 |
+| De Anza 512 px | 228.1 → 66.9 | 12.3 → 36.7 | 142 → 145 |
+| Ringaroona 2048 px | 132.0 → 197.5 | 18.6 → 23.7 | 352 → 92 |
+| Montezuma 1024 px | 55.7 → 228.3 | 28.3 → 12.4 | 411 → 114 |
+| Snow Daisy 1024 px | 35.7 → 111.6 | 30.6 → 20.7 | 273 → 215 |
+| Peregrine 6 px | 228.7 → 230.8 | 13.6 → 13.5 | 157 → 117 |
+
+- De Anza 512 px misses the rate, and 323 px the p99 gap. De Anza mixes each dab
+  with the paint under it; before, it drew without mixing.
+- Ringaroona misses the p99 gap and Snow Daisy both limits, on both builds.
+- De Anza's first stroke takes 0.49 s on a fresh install when drawn 1 s after
+  choosing the brush, and 23 ms or less after 20 s or a restart.
+
 ## Stroke patches at 100%
 
 Measured 2026-11-18 against `b8f470bb4`: benchmark APKs in ABBA order, candidate

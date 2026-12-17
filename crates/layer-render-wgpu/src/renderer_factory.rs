@@ -304,10 +304,10 @@ mod tests {
         let second = factory.rasterizer(DocumentColor::default()).unwrap();
         assert!(Arc::ptr_eq(&first.pipelines, &second.pipelines));
         pollster::block_on(first.compilation.prepare_all([&first.pipelines.export])).unwrap();
-        pollster::block_on(first.compilation.prepare_all([&first.pipelines.stamp.accum[0], &first.pipelines.stamp.resolve[0]])).unwrap();
+        pollster::block_on(first.compilation.prepare_all([&first.pipelines.stamp.accum[0][0], &first.pipelines.stamp.resolve[0]])).unwrap();
         assert_eq!(first.pipelines.export.compile(), second.pipelines.export.compile());
-        assert_eq!(first.pipelines.stamp.accum[0].compile(), second.pipelines.stamp.accum[0].compile());
-        assert_ne!(first.pipelines.stamp.accum[0].compile(), second.pipelines.stamp.resolve[0].compile());
+        assert_eq!(first.pipelines.stamp.accum[0][0].compile(), second.pipelines.stamp.accum[0][0].compile());
+        assert_ne!(first.pipelines.stamp.accum[0][0].compile(), second.pipelines.stamp.resolve[0].compile());
         assert!(Arc::ptr_eq(&first.recipes.masks, &second.recipes.masks));
         assert!(Arc::ptr_eq(&first.recipes.selection, &second.recipes.selection));
         assert!(Arc::ptr_eq(&first.recipes.transforms, &second.recipes.transforms));
