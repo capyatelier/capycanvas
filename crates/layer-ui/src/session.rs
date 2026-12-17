@@ -7119,23 +7119,24 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn reconfigure_active_brush(&mut self) -> Result<(), String> {
         let id = self.state.brush.preset;
         let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
-        if let Some(drag) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).filter(|d| d.preset == id)
-            && !brush.mappings.is_empty()
-        {
-            let compiled = crate::brush_settings::compile_brush_curve(&drag.live_points);
-            let mut mappings = brush.mappings.to_vec();
-            for mapping in &mut mappings {
-                let own = crate::BrushCurveKey::of_mapping(mapping);
-                let previewed = match drag.key {
-                    crate::BrushCurveKey::Setting(_) => own == Some(drag.key),
-                    crate::BrushCurveKey::Input(input) => crate::PenInput::of(mapping.sensor) == input
-                        && own.is_none_or(|key| self.tools.follows_shared_curve(id, key)),
-                };
-                if previewed {
-                    mapping.curve = compiled;
+        if let Some(drag) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).filter(|d| d.preset == id) {
+            let compiled = crate::tools::preview_curve_edit(&mut brush, drag.key, &drag.live_points);
+            if !brush.mappings.is_empty() {
+                let mut mappings = brush.mappings.to_vec();
+                for mapping in &mut mappings {
+                    let own = crate::BrushCurveKey::of_mapping(mapping);
+                    let previewed = match drag.key {
+                        crate::BrushCurveKey::Setting(_) => own == Some(drag.key),
+                        crate::BrushCurveKey::Channel(_) => false,
+                        crate::BrushCurveKey::Input(input) => crate::PenInput::of(mapping.sensor) == input
+                            && own.is_none_or(|key| self.tools.follows_shared_curve(id, key)),
+                    };
+                    if previewed {
+                        mapping.curve = compiled;
+                    }
                 }
+                brush.mappings = mappings.into();
             }
-            brush.mappings = mappings.into();
         }
         self.prepare_brush_tips(&mut brush, true)?;
         brush.diameter = self.state.brush.diameter;
@@ -7926,6 +7927,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn apply_camera(&mut self) {
         self.sync_ruler_snapping();
+        self.engine.set_display_scale(self.surface_scale());
         self.engine.set_view(
             self.state.camera.view(),
             self.state.camera.input_transform(),

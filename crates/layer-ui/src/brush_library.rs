@@ -1007,6 +1007,7 @@ impl BrushValuesDelta {
             if !self.baseline.is_empty() { self.baseline.apply_own(own, redo); }
             if let Some((bg, ag)) = self.generation { step_generation(&mut own.generation, bg, ag, redo); }
         }
+        current.refresh_compiled_curves(preset);
     }
 }
 
@@ -1141,8 +1142,8 @@ fn apply_order_deltas<C: Copy + Ord, T: Copy + Eq>(
 
 fn same_own_brush(a: &crate::tools::OwnBrush, b: &crate::tools::OwnBrush) -> bool {
     a.base == b.base && a.name == b.name && a.settings == b.settings && a.colors == b.colors
-        && a.curves == b.curves && a.tip == b.tip && a.texture == b.texture
-        && a.brush_type == b.brush_type && a.meta == b.meta && a.generation == b.generation
+        && a.curves == b.curves && a.tip == b.tip && a.second_tip == b.second_tip && a.texture == b.texture
+        && a.brush_type == b.brush_type && a.options == b.options && a.meta == b.meta && a.generation == b.generation
 }
 
 fn same_own_set(a: &OwnSet, b: &OwnSet) -> bool {
@@ -1265,7 +1266,7 @@ fn brush_values_differ(before: &ToolMemory, after: &ToolMemory, id: u32) -> bool
         || before.brush_types.get(&id) != after.brush_types.get(&id)
         || before.brushes.get(&id).zip(after.brushes.get(&id)).is_some_and(|(b, a)| {
             b.settings != a.settings || b.colors != a.colors || b.curves != a.curves
-                || b.tip != a.tip || b.second_tip != a.second_tip || b.texture != a.texture || b.brush_type != a.brush_type
+                || b.tip != a.tip || b.second_tip != a.second_tip || b.texture != a.texture || b.brush_type != a.brush_type || b.options != a.options
         })
 }
 
@@ -1293,7 +1294,7 @@ impl BrushHistoryPatch {
                     }
                 }
                 (None, Some(a)) => { brushes.entry(id).or_insert((None, Some(strip_brush_uid(a.clone())))); }
-                (Some(b), Some(a)) if b.base != a.base || b.meta != a.meta => {
+                (Some(b), Some(a)) if b.base != a.base || b.options != a.options || b.meta != a.meta => {
                     brushes.entry(id).or_insert((Some(strip_brush_uid(b.clone())), Some(strip_brush_uid(a.clone()))));
                 }
                 (Some(b), Some(a)) if b.name != a.name => {
@@ -1516,6 +1517,7 @@ impl BrushHistoryPatch {
                     current.deleted.remove(&id);
                     current.deletion_epochs.remove(&id);
                     current.bump_next_brush(id);
+                    current.refresh_compiled_curves(id);
                 }
                 None => {
                     if let Some(removed) = current.brushes.remove(&id) {

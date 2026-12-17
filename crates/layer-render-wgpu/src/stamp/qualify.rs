@@ -353,7 +353,7 @@ pub(crate) fn check_batch_cert(
             BrushAccumulation::Uniform => {
                 cap_scale * state.sum_grad * h * std::f64::consts::FRAC_1_SQRT_2
             }
-            BrushAccumulation::Gradual => return None,
+            BrushAccumulation::Gradual | BrushAccumulation::Capped => return None,
         };
         let e_grain = if plan.mode == StorageMode::ReducedAnchor4 && state.dab_hits >= 4 {
             let lagrange = state.sum_b.powi(4) * d.powi(4) / 1944.0;
@@ -365,7 +365,7 @@ pub(crate) fn check_batch_cert(
             BrushAccumulation::Max => state.max_sample_err,
             BrushAccumulation::Flow => state.sum_sample_err,
             BrushAccumulation::Uniform => cap_scale * state.sum_sample_err,
-            BrushAccumulation::Gradual => return None,
+            BrushAccumulation::Gradual | BrushAccumulation::Capped => return None,
         };
         let delta_num = match rule {
             BrushAccumulation::Max => ETA + 2.0 * EPS,
@@ -378,7 +378,7 @@ pub(crate) fn check_batch_cert(
             BrushAccumulation::Max => ETA,
             BrushAccumulation::Flow => f64::from(state.dab_hits) * ETA,
             BrushAccumulation::Uniform => ETA + cap_scale * f64::from(state.dab_hits) * ETA,
-            BrushAccumulation::Gradual => return None,
+            BrushAccumulation::Gradual | BrushAccumulation::Capped => return None,
         };
         let total = resolve_gain
             * (e_spatial

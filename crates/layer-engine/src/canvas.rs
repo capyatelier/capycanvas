@@ -4,7 +4,7 @@
 //! producer. Renderers receive one borrowed packet per display frame. The two
 //! queue halves may also run sequentially on one event loop.
 
-use crate::brush::{DabGenerator, HeldStroke, Release, damage_for_dabs, pen_up_settlement_micros};
+use crate::brush::{DabGenerator, HeldStroke, Release, damage_for_dabs};
 use crate::feedback::{
     FeedbackConfigError, InstantFeedbackConfig, MAX_FINALIZATION_LAG_MICROS, PreviewTip,
     TipInput, TipSource, finalized_count_at, tip_times,
@@ -161,6 +161,7 @@ struct ActiveStroke {
     tool_is_pen: bool,
     effective_tilt: bool,
     input_scale: f32,
+    ordered_context: layer_core::OrderedStrokeContext,
     selection_version: Option<layer_core::raster::ContentStamp>,
     damage: Rect,
 }
@@ -240,6 +241,8 @@ struct ContactSettings {
     instant_feedback: InstantFeedbackConfig,
     ruler_snapping: Option<f32>,
     live_contact: Option<crate::live_edit::LiveContactMetadata>,
+    display_scale: f32,
+    finger_pressure_enabled: bool,
 }
 #[derive(Clone, Debug)]
 #[allow(clippy::large_enum_variant)]
@@ -368,6 +371,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 brush: BrushSnapshot::default(), tool: StrokeTool::Brush, retouch: None,
                 clone_source: CloneSource::default(), clone_generation: 0, paint_color: None,
                 pressure: PressureCurve::default(), tilt: crate::TiltCurve::default(), instant_feedback: InstantFeedbackConfig::default(), ruler_snapping: Some(12.), live_contact: None,
+                display_scale: 1.0, finger_pressure_enabled: false,
             },
             used_colors: Vec::new(),
             recording: Default::default(),
@@ -1742,8 +1746,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.apply_edit(Edit::Occurrence(layer_core::RecordChange::replace(&self.document().artwork.occurrences, id, Some(occurrence)).map_err(DocumentError::InvalidLayerOperation)?))
     }
 
-    pub fn set_brush(&mut self, brush: BrushSnapshot) -> Result<(), BrushError> {
+    pub fn set_brush(&mut self, mut brush: BrushSnapshot) -> Result<(), BrushError> {
         brush.validate()?;
+        brush.prepare_motion_kernels(self.settings.brush.motion_kernels.0.as_ref());
         self.settings.brush = brush;
         self.refresh_retouch();
         self.backend.prepare_liquify(self.liquify_targets());
@@ -2338,6 +2343,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn set_pressure_curve(&mut self, pressure: PressureCurve) {
         self.settings.pressure = pressure;
     }
+    pub fn set_display_scale(&mut self, scale: f32) { if scale.is_finite() && scale > 0.0 { self.settings.display_scale = scale; } }
+    pub fn set_finger_pressure_enabled(&mut self, enabled: bool) { self.settings.finger_pressure_enabled = enabled; }
 
     /// UI supplies a logical hit distance converted into document units.
     /// A stroke's selected guide remains fixed until that stroke ends.
@@ -4055,7 +4062,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let settled = self.frame_clock_ns.map_or(u32::MAX, |now| (now.saturating_sub(parked) / 1_000).min(u64::from(u32::MAX)) as u32);
         let active = self.active_stroke.as_ref().unwrap();
         let duration = active.momentum.as_ref().map_or_else(
-            || pen_up_settlement_micros(&active.brush.stabilization, !self.estimates.live.is_empty()),
+            || self.dab_generator.pen_up_settlement_micros(&active.brush, !self.estimates.live.is_empty()),
             |(tail, _)| (tail.len() as u32 * 1_000_000).div_ceil(60));
         let interrupted = self.input.peek().is_some_and(|event| event.phase != PenPhase::Hover && !event.flags.contains(SampleFlags::CORRECTION));
         let finish = self.frame_clock_ns.is_none() || settled >= duration || interrupted
@@ -4103,6 +4110,61 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         Self::resolve_brush_for_input(&self.settings.brush, event, Some(input_scale)).into_owned()
     }
 
+    fn resolve_ordered_context(
+        &self,
+        event: &PenEvent,
+        tool: StrokeTool,
+        brush: &BrushSnapshot,
+        zoom: f32,
+        in_pad: bool,
+    ) -> layer_core::OrderedStrokeContext {
+        let is_pen = event.tool.is_pen();
+        let slot = match (tool, brush.execution) {
+            (StrokeTool::Eraser, _) => 2,
+            (_, BrushExecution::Smudge) => 1,
+            _ => 0,
+        };
+        let finger_force = (!is_pen && self.settings.finger_pressure_enabled)
+            .then(|| brush.options.as_ref().map_or(1.0, |o| o.finger_pressure[slot]).clamp(0.0, 1.0));
+        let zoom_ok = zoom.is_finite() && zoom > 0.0;
+        let route_eligible = brush.is_stamp()
+            && brush.second_tip.is_none()
+            && !brush.mixes_stamp_paint()
+            && !brush.options.as_deref().is_some_and(|o| o.recursive_mixing);
+        let destep_until = if !in_pad && zoom_ok && route_eligible
+            && crate::brush::ordered_filter::is_exact_integer(event.surface_position)
+        { u32::MAX } else { 0 };
+        layer_core::OrderedStrokeContext {
+            is_pen,
+            zoom: if zoom_ok { zoom } else { 1.0 },
+            display_scale: self.settings.display_scale,
+            pressure_enabled: is_pen || finger_force.is_some(),
+            finger_force,
+            in_pad,
+            destep_until,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn cut_ordered_destep(&mut self, index: usize, surface_position: layer_core::Point) {
+        if crate::brush::ordered_filter::is_exact_integer(surface_position) { return; }
+        let Some(active) = self.active_stroke.as_mut() else { return; };
+        let candidate = if self.builder.real_points()[index].elapsed_micros == 0 { 0 } else { index as u32 };
+        let cut = active.ordered_context.destep_until.min(candidate);
+        if cut != active.ordered_context.destep_until {
+            active.ordered_context.destep_until = cut;
+            self.dab_generator.set_ordered_destep_until(cut);
+        }
+    }
+
+    fn push_event_and_observe(&mut self, event: PenEvent, transform: ViewTransform) {
+        let prev = self.builder.real_points().len();
+        self.builder.push(event, transform, self.settings.pressure.clone());
+        let len = self.builder.real_points().len();
+        if len > prev { self.cut_ordered_destep(len - 1, event.surface_position); }
+        self.record_builder_sample(event);
+    }
+
     pub fn resolve_preview_stroke(
         &self,
         brush: &BrushSnapshot,
@@ -4114,7 +4176,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some(&first) = events.first() else {
             return Ok((brush.clone(), Vec::new(), Vec::new()));
         };
-        let resolved = Self::resolve_brush_for_input(brush, &first, Some(input_scale)).into_owned();
+        let mut resolved = Self::resolve_brush_for_input(brush, &first, Some(input_scale)).into_owned();
+        resolved.prepare_motion_kernels(None);
+        let ordered_context = self.resolve_ordered_context(&first, StrokeTool::Brush, &resolved, input_scale, true);
         let transform = ViewTransform { revision: 0, surface_to_document };
         let (pressure_curve, tilt_curve) = if apply_calibration {
             (self.settings.pressure.clone(), self.settings.tilt.clone())
@@ -4134,6 +4198,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .unwrap_or(SourceTarget::Paint(layer_core::authored::PaintHandle::INVALID));
         let mut stroke = Stroke::new(StrokeId(1), target, StrokeTool::Brush, resolved, points)?;
         stroke.barrel_twist = first.flags.contains(SampleFlags::BARREL_TWIST);
+        stroke.ordered_context = Some(ordered_context);
         stroke.pen_up = true;
         let mut dabs = Vec::new();
         DabGenerator::generate(&stroke, self.document().composition().color.space, &mut dabs);
@@ -4175,6 +4240,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.metrics.last_consumed_paint_ns = self.metrics.last_consumed_paint_ns.max(event.timestamp_ns);
         }
         let mut transform = self.event_transform(&event);
+        let pre_guide = transform.surface_to_document;
         let ruler = self.snap_to_ruler(&event, &mut transform, self.active_ruler_constraint());
         if let Some(active) = &mut self.active_stroke {
             active.ruler = ruler;
@@ -4256,10 +4322,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         };
                     }
                 }
+                let det = (f64::from(pre_guide[0]) * f64::from(pre_guide[3])
+                    - f64::from(pre_guide[1]) * f64::from(pre_guide[2])).abs();
+                let zoom = if det > 1e-12 && det.is_finite() { (1.0 / det.sqrt()) as f32 } else { 1.0 };
                 let mut style = DabStyle::for_brush(&brush, tool);
-                if style.second_tip.is_none() {
-                    brush.second_tip = None;
-                }
+                if style.second_tip.is_none() { brush.second_tip = None; }
+                let ordered_context = self.resolve_ordered_context(&event, tool, &brush, zoom, false);
+                style.diameter = ordered_context.scale_diameter(&brush, style.diameter);
                 style.alpha_locked = alpha_locked;
                 if brush.execution == BrushExecution::Liquify
                     && let SourceTarget::Paint(handle) = target
@@ -4336,7 +4405,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         && tool == StrokeTool::Brush
                         && !matches!(brush.execution, BrushExecution::Smudge | BrushExecution::Liquify)
                         && !brush.execution.retouches()
-                        && brush.opacity > 0.
+                        && brush.resolved_opacity() > 0.
                         && brush.flow > 0.
                         && brush.color_rgba_linear[3] > 0.)
                         .then_some(self.settings.paint_color)
@@ -4374,6 +4443,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     tool_is_pen,
                     effective_tilt,
                     input_scale,
+                    ordered_context,
                     selection_version,
                     damage: Rect::EMPTY,
                 };
@@ -4401,7 +4471,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 self.builder.begin_calibrated(event, transform, self.settings.pressure.clone(), self.settings.tilt.clone());
                 self.record_builder_sample(event);
                 let active = self.active_stroke.as_mut().expect("set above");
-                self.dab_generator.reset_for_stroke(id, &active.brush);
+                self.dab_generator.reset_for_stroke_with_context(id, &active.brush, active.ordered_context);
                 self.dab_generator.set_barrel_twist(active.barrel_twist);
                 active.taper = self.dab_generator.begin_taper(&active.brush).then(HeldStroke::default);
                 let point = *self
@@ -4416,8 +4486,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if self.active_stroke.is_none() {
                     return Ok(());
                 }
-                self.builder.push(event, transform, self.settings.pressure.clone());
-                self.record_builder_sample(event);
+                self.push_event_and_observe(event, transform);
                 let active = self.active_stroke.as_mut().unwrap();
                 if !event.flags.contains(SampleFlags::PREDICTED) {
                     active.last_real_frame_ns = self.frame_clock_ns;
@@ -4439,11 +4508,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 let momentum = self.active_stroke.as_ref().unwrap().momentum.is_some();
                 if self.pending_up.take().is_none() && !momentum && self.builder.real_points().len()<MAX_CONTACT_POINTS {
-                    self.builder.push(event, transform, self.settings.pressure.clone());
-                    self.record_builder_sample(event);
+                    self.push_event_and_observe(event, transform);
                     self.ramp_estimates_to_lift(event);
                     let active = self.active_stroke.as_ref().unwrap();
-                    let settles = pen_up_settlement_micros(&active.brush.stabilization, false) > 0 && active.tip.curve_preview.is_present();
+                    let settles = self.dab_generator.pen_up_settlement_micros(&active.brush, false) > 0
+                        && active.tip.curve_preview.is_present();
                     if self.frame_clock_ns.is_some() && (settles || !self.estimates.live.is_empty()) {
                         let frozen = if crate::brush::has_completions(&active.brush) {
                             let real = self.builder.real_points();
@@ -4980,6 +5049,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 self.restore_rasters.push((stroke.target, before.clone()));
             }
             let mut style = DabStyle::for_brush(&stroke.brush, stroke.tool);
+            if let Some(ctx) = stroke.ordered_context { style.diameter = ctx.scale_diameter(&stroke.brush, style.diameter); }
             style.alpha_locked = stroke.alpha_locked;
             if stroke.brush.execution == BrushExecution::Liquify
                 && let SourceTarget::Paint(handle) = stroke.target
@@ -5097,7 +5167,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         if let Some(active) = self.active_stroke.as_ref() {
             let mut generator = DabGenerator::new(self.document().composition().color.space);
-            generator.reset_for_stroke(active.id, &active.brush);
+            generator.reset_for_stroke_with_context(active.id, &active.brush, active.ordered_context);
             generator.set_barrel_twist(active.barrel_twist);
             let point_count = self.finalized_real_points;
             if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
@@ -5299,6 +5369,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         stroke.alpha_locked = alpha_locked;
         stroke.blend_space = active.style.blend_space;
         stroke.barrel_twist = active.barrel_twist;
+        stroke.ordered_context = Some(active.ordered_context);
         stroke.taper_cuts = active.taper.as_ref().map_or_else(Default::default, |taper| taper.cuts().into());
         stroke.rests = active.rests.into();
         stroke.selection = active.style.selection.clone();
@@ -5938,6 +6009,7 @@ mod tests {
         Edit::Composition(layer_core::RecordChange::replace(&document.artwork.compositions, document.artwork.root, Some(composition)).unwrap())
     }
 
+    use crate::brush::pen_up_settlement_micros;
     use crate::feedback::surface_distance;
     use crate::input::{InputProducer, SampleFlags, ToolKind, input_queue};
     use crate::test_support::{event, view};
@@ -6154,6 +6226,7 @@ mod tests {
             retouch: None,
             blend_space: Default::default(),
             paper: None,
+            ordered_context: None,
         };
         let replay = |limit| {
             let mut generator = DabGenerator::new(engine.document().composition().color.space);
@@ -6190,6 +6263,7 @@ mod tests {
             retouch: None,
             blend_space: Default::default(),
             paper: None,
+            ordered_context: None,
         };
         let mut replay = |limit| {
             (engine.completed_stroke, engine.completed_dab_limit, engine.rebuild_completed) = (Some(CompletedStroke::Owned(stroke.clone())), limit, true);
@@ -12172,6 +12246,180 @@ mod tests {
         }
     }
 
+        #[test]
+        fn real_suffix_without_prediction() {
+            let (mut input, mut engine) = engine("held", 128, 128);
+            let mut brush = layer_core::BrushSnapshot::default();
+            brush.stabilization.filter = layer_core::InputFilter::Ordered;
+            brush.stabilization.strength = 0.;
+            brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions { motion: [0., 0., 0.3], ..Default::default() }));
+            engine.set_brush(brush).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            input.push(event(1, PenPhase::Down, 30.)).unwrap();
+            engine.render_frame().unwrap();
+            assert_eq!(engine.finalized_real_points, 1);
+            assert!(!engine.backend().preview.is_empty());
+        }
+
+        #[test]
+        fn integer_screen_settlement() {
+            let (mut input, mut engine) = engine("integers", 128, 128);
+            let mut brush = layer_core::BrushSnapshot::default();
+            brush.stabilization.filter = layer_core::InputFilter::Ordered;
+            brush.stabilization.strength = 0.;
+            brush.diameter = 1.;
+            brush.spacing = 0.2;
+            engine.set_brush(brush).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            input.push(event(1, PenPhase::Down, 30.)).unwrap();
+            input.push(event(2, PenPhase::Move, 31.)).unwrap();
+            engine.render_frame().unwrap();
+            assert_eq!(engine.finalized_real_points, 2);
+            assert!(!engine.backend().preview.is_empty(), "unsettled last 1 px should be visible in preview");
+        }
+
+        #[test]
+        fn ordered_context_live_replay_rebuild_finger_force_screen_size_and_destep_cut() {
+            let (mut input, mut engine) = engine("ordered-e2e", 256, 256);
+            engine.set_view(
+                ViewState { document_to_surface: [2., 0., 0., 2., 0., 0.], ..view(256, 256) },
+                ViewTransform { revision: 2, surface_to_document: [0.5, 0., 0., 0.5, 0., 0.] },
+            );
+            engine.set_display_scale(1.0);
+            engine.set_finger_pressure_enabled(true);
+            let mut brush = layer_core::BrushSnapshot::default();
+            brush.stabilization.filter = layer_core::InputFilter::Ordered;
+            brush.stabilization.strength = 0.5;
+            brush.diameter = 16.0;
+            brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions {
+                motion: [0.25, 0.2, 0.0],
+                finger_pressure: [0.4, 0.8, 0.6],
+                screen_size: true,
+                ..Default::default()
+            }));
+            engine.set_brush(brush).unwrap();
+            let prepared_kernel = std::sync::Arc::clone(engine.settings.brush.motion_kernels.0.as_ref().unwrap());
+            engine.set_brush(engine.settings.brush.clone()).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&prepared_kernel, engine.settings.brush.motion_kernels.0.as_ref().unwrap()));
+
+            let make_ev = |seq: u64, phase: PenPhase, x: f32, y: f32| PenEvent {
+                tool: ToolKind::Finger,
+                view_revision: 2,
+                surface_position: layer_core::Point { x, y },
+                pressure: 1.0,
+                timestamp_ns: 1_000_000_000 + seq * 8_333_000,
+                ..event(seq, phase, x)
+            };
+            input.push(make_ev(1, PenPhase::Down, 20., 40.)).unwrap();
+            for i in 2..=12u64 {
+                let frac = if i >= 8 { 0.25 } else { 0.0 };
+                input.push(make_ev(i, PenPhase::Move, 20. + i as f32 * 4. + frac, 40. + (i as f32).sin() * 6.)).unwrap();
+            }
+            input.push(make_ev(13, PenPhase::Up, 72.25, 42.0)).unwrap();
+            engine.render_frame().unwrap();
+
+            let live_dabs = engine.backend().persistent.clone();
+            assert!(!live_dabs.is_empty());
+            let stroke = engine.completed_stroke.as_ref().unwrap().clone();
+            let ctx = stroke.ordered_context.expect("ordered context sealed on stroke");
+            assert!(!ctx.is_pen);
+            assert_eq!(ctx.finger_force, Some(0.4));
+            assert!((ctx.zoom - 2.0).abs() < 1e-5);
+            assert_eq!(ctx.destep_until, 1);
+
+            let mut replay_dabs = Vec::new();
+            DabGenerator::generate(&stroke, engine.document().composition().color.space, &mut replay_dabs);
+            assert_eq!(live_dabs, replay_dabs);
+
+            let live_job = crate::live_edit::LiveEditDabJob {
+                id: 1,
+                target_generation: 1,
+                is_settle: true,
+                stroke: std::sync::Arc::new((*stroke).clone()),
+                live_holds: std::sync::Arc::from([]),
+                seed_stroke_id: stroke.id,
+                brush: stroke.brush.clone(),
+                space: engine.document().composition().color.space,
+                max_dabs: 100_000,
+            };
+            let encoded = live_job.encode_request().unwrap();
+            let worker_reply = crate::live_edit::live_edit_dabs_worker_job(encoded);
+            let rebuilt_worker = crate::live_edit::LiveEditDabJob::decode_reply(worker_reply).0.unwrap().0;
+            let rebuilt_direct = live_job.run().0.unwrap().0;
+            assert_eq!(live_dabs, rebuilt_direct);
+            assert_eq!(live_dabs, rebuilt_worker);
+            for dab in &live_dabs {
+                assert!(dab.radii[0] <= 4.0 + 1e-4, "screen_size + finger_force should scale radius, got {}", dab.radii[0]);
+            }
+        }
+
+
+    #[test]
+    fn recheck_p1b_corrected_fractional_down() {
+        let (mut input, mut engine) = engine("correction", 128, 128);
+        let mut b = layer_core::BrushSnapshot::default();
+        b.stabilization.filter = layer_core::InputFilter::Ordered;
+        b.stabilization.strength = 0.;
+        engine.set_brush(b).unwrap();
+        let mut down = event(1, PenPhase::Down, 8.);
+        down.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+        input.push(down).unwrap();
+        engine.render_frame().unwrap();
+        let mut change = down;
+        change.flags = SampleFlags(SampleFlags::CORRECTION.0 | SampleFlags::ESTIMATED.0);
+        change.surface_position.x = 8.25;
+        input.push(change).unwrap();
+        engine.render_frame().unwrap();
+        assert_eq!(engine.builder.real_points()[0].position.x, 8.25);
+        assert_eq!(engine.active_stroke.as_ref().unwrap().ordered_context.destep_until, 0);
+    }
+
+    #[test]
+    fn recheck_p1b_in_place_skips_pixel_destep() {
+        let (mut input, mut engine) = engine("direct", 128, 128);
+        let mut brush = layer_core::BrushSnapshot::default();
+        brush.stabilization.filter = layer_core::InputFilter::Ordered;
+        brush.stabilization.strength = 0.;
+        brush.rendering.accumulation = layer_core::BrushAccumulation::Gradual;
+        brush.options = Some(std::sync::Arc::new(layer_core::BrushOptions { recursive_mixing: true, ..Default::default() }));
+        engine.set_brush(brush).unwrap();
+        input.push(event(1, PenPhase::Down, 15.)).unwrap();
+        engine.render_frame().unwrap();
+        assert_eq!(engine.active_stroke.as_ref().unwrap().ordered_context.destep_until, 0);
+    }
+
+    #[test]
+    fn recheck_p1b_zoom_uses_admitted_view_revision() {
+        let (mut input, mut engine) = engine("revision", 128, 128);
+        let mut b = layer_core::BrushSnapshot::default();
+        b.stabilization.filter = layer_core::InputFilter::Ordered;
+        b.stabilization.strength = 0.;
+        b.options = Some(std::sync::Arc::new(layer_core::BrushOptions { screen_size: true, ..Default::default() }));
+        engine.set_brush(b).unwrap();
+        engine.set_view(view(128,128), ViewTransform { revision: 2, ..ViewTransform::IDENTITY });
+        input.push(PenEvent { view_revision: 2, ..event(1, PenPhase::Down, 30.) }).unwrap();
+        engine.set_view(ViewState { document_to_surface: [2.,0.,0.,2.,0.,0.], ..view(128,128) },
+            ViewTransform { revision: 3, surface_to_document: [0.5,0.,0.,0.5,0.,0.] });
+        engine.render_frame().unwrap();
+        assert_eq!(engine.builder.real_points()[0].position.x, 30.);
+        assert_eq!(engine.active_stroke.as_ref().unwrap().ordered_context.zoom, 1.);
+    }
+
+    #[test]
+    fn p1c_first_batch_fractional_disables_destep() {
+        let (mut input, mut engine) = engine("first-batch", 128, 128);
+        let mut b = layer_core::BrushSnapshot::default();
+        b.stabilization.filter = layer_core::InputFilter::Ordered;
+        b.stabilization.strength = 0.;
+        engine.set_brush(b).unwrap();
+        let down = event(1, PenPhase::Down, 10.);
+        let mut second = event(2, PenPhase::Move, 11.25);
+        second.timestamp_ns = down.timestamp_ns;
+        input.push(down).unwrap();
+        input.push(second).unwrap();
+        engine.render_frame().unwrap();
+        assert_eq!(engine.active_stroke.as_ref().unwrap().ordered_context.destep_until, 0);
+    }
     #[test]
     fn disabled_feedback_has_no_preview_work() {
         let (mut producer, mut engine) = engine("feedback-off", 64, 64);

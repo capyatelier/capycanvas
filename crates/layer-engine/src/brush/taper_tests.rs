@@ -118,7 +118,7 @@ fn an_overflowing_mapping_bounds_widths_by_the_largest_size() {
     mappings[0].output_scale = 1e38;
     mappings[0].output_bias = 0.;
     brush.mappings = mappings.into();
-    assert_eq!(TaperPlan::new(&brush).unwrap().full_width, tip_diameter(&brush, brush.bounds.maximum_size));
+    assert_eq!(TaperPlan::new(&brush).unwrap().full_width, tip_diameter(&brush, brush.resolved_size_bounds().1));
 }
 
 #[test]
@@ -224,6 +224,7 @@ fn the_start_follows_its_prefix_peak_and_the_end_its_running_peak() {
     let plan = TaperPlan::new(&brush).unwrap();
     let pose = |d: f32, pressure: f32| DynamicPoint {
         point: crate::test_support::point(d, 0., pressure, d as u32),
+        response_lanes: [pressure; 5],
         speed: 0.,
         direction_turns: 0.,
         direction_unwrapped: 0.,
@@ -462,7 +463,7 @@ impl Shape {
 
     fn span(&self, peak: f32) -> [f32; 2] {
         let mapping = &self.brush.mappings[0];
-        let reference = self.natural(super::taper::mapping_output(mapping, peak, None).mul_add(1. / mapping.output_scale, -mapping.output_bias / mapping.output_scale));
+        let reference = self.natural(super::taper::mapping_output(&self.brush, mapping, peak, None).mul_add(1. / mapping.output_scale, -mapping.output_bias / mapping.output_scale));
         let floor = if self.raw { 0. } else { self.natural(0.) };
         [floor, reference - floor]
     }

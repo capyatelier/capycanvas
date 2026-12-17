@@ -3,7 +3,7 @@
 use crate::NumericControl;
 use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::sync::Arc;
-use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecondTip, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, SecondTipMode, TaperMode, WatercolorTip, WetTransparency};
+use layer_core::{AlphaCutoffMode, BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecondTip, CurveEvaluator, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, MAX_BRUSH_DIAMETER, SecondTipMode, TaperMode, WatercolorTip, WetTransparency};
 use layer_engine::{can_taper, supports_timed_emission, supports_tip_variation};
 use serde::Serialize;
 
@@ -861,7 +861,14 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         applicable: BrushSnapshot::is_stamp,
         options: || OVERLAPS.iter().map(|(rule, label)| (*rule as u8, *label)).collect(),
         get: |b| b.rendering.accumulation as u8,
-        set: |b, v| OVERLAPS.iter().find(|(rule, _)| *rule as u8 == v).map(|(rule, _)| b.rendering.accumulation = *rule).is_some(),
+        set: |b, v| match v {
+            0 => { b.rendering.accumulation = BrushAccumulation::Flow; true }
+            1 => { b.rendering.accumulation = BrushAccumulation::Uniform; true }
+            2 => { b.rendering.accumulation = BrushAccumulation::Max; true }
+            3 => { b.rendering.accumulation = BrushAccumulation::Gradual; true }
+            4 => { b.rendering.accumulation = BrushAccumulation::Capped; true }
+            _ => false,
+        },
     },
     ChoiceSetting {
         id: "wet_transparency",
@@ -1259,13 +1266,18 @@ pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
 }
 
 pub(crate) fn is_stored_setting(id: &str) -> bool {
-    matches!(id, "pressure_smoothing" | "spacing_offset_px" | "burnt_edge" | "wet_edge")
+    matches!(id, "pressure_smoothing" | "spacing_offset_px" | "burnt_edge" | "wet_edge" | "min_size" | "max_size" | "min_opacity" | "max_opacity" | "alpha_cutoff_mode" | "curve_evaluator" | "input_filter")
+}
+
+pub(crate) fn is_v4_setting(id: &str, value: f32) -> bool {
+    matches!(id, "min_size" | "max_size" | "min_opacity" | "max_opacity" | "alpha_cutoff_mode" | "curve_evaluator" | "input_filter")
+        || (id == "overlap" && value == f32::from(BrushAccumulation::Capped as u8))
 }
 
 pub(crate) fn supports_stored(brush: &BrushSnapshot, id: &str) -> bool {
     match id {
-        "pressure_smoothing" => true,
-        "spacing_offset_px" | "burnt_edge" | "wet_edge" => brush.is_stamp(),
+        "pressure_smoothing" | "min_size" | "max_size" | "min_opacity" | "max_opacity" | "curve_evaluator" | "input_filter" => true,
+        "spacing_offset_px" | "burnt_edge" | "wet_edge" | "alpha_cutoff_mode" => brush.is_stamp(),
         _ => false,
     }
 }
@@ -1275,23 +1287,20 @@ pub(crate) fn apply_stored(
     id: &str,
     value: f32,
 ) -> Result<BrushSnapshot, crate::WorkspaceValidationError> {
-    if !value.is_finite() {
-        return Err("Invalid brush setting value".into());
-    }
+    if !value.is_finite() { return Err("Invalid brush setting value".into()); }
     let mut next = brush.clone();
     match id {
-        "pressure_smoothing" if (0.0..=1.0).contains(&value) => {
-            next.stabilization.pressure_smoothing = value;
-        }
-        "spacing_offset_px" if brush.is_stamp() && (0.0..=16.0).contains(&value) => {
-            next.path.spacing_offset_px = value;
-        }
-        "burnt_edge" if brush.is_stamp() && (0.0..=1.0).contains(&value) => {
-            next.rendering.burnt_edge = value;
-        }
-        "wet_edge" if brush.is_stamp() && (0.0..=1.0).contains(&value) => {
-            next.rendering.wet_edge = value;
-        }
+        "pressure_smoothing" if (0.0..=1.0).contains(&value) => next.stabilization.pressure_smoothing = value,
+        "spacing_offset_px" if brush.is_stamp() && (0.0..=16.0).contains(&value) => next.path.spacing_offset_px = value,
+        "burnt_edge" if brush.is_stamp() && (0.0..=1.0).contains(&value) => next.rendering.burnt_edge = value,
+        "wet_edge" if brush.is_stamp() && (0.0..=1.0).contains(&value) => next.rendering.wet_edge = value,
+        "min_size" if (0.0..=MAX_BRUSH_DIAMETER).contains(&value) => next.bounds.minimum_size = value,
+        "max_size" if (0.01..=MAX_BRUSH_DIAMETER).contains(&value) => next.bounds.maximum_size = value,
+        "min_opacity" if (0.0..=1.0).contains(&value) => next.bounds.minimum_opacity = value,
+        "max_opacity" if (0.0..=1.0).contains(&value) => next.bounds.maximum_opacity = value,
+        "alpha_cutoff_mode" if brush.is_stamp() && matches!(value, 0.0 | 1.0) => next.rendering.alpha_cutoff_mode = if value == 1.0 { AlphaCutoffMode::Hard } else { AlphaCutoffMode::Smooth },
+        "curve_evaluator" if matches!(value, 0.0 | 1.0) => next.curve_evaluator = if value == 1.0 { CurveEvaluator::NaturalTable } else { CurveEvaluator::CapyResponse },
+        "input_filter" if matches!(value, 0.0 | 1.0) => next.stabilization.filter = if value == 1.0 { layer_core::InputFilter::Ordered } else { layer_core::InputFilter::Causal },
         _ => return Err("Invalid brush setting value".into()),
     }
     validate_settled(&next)?;
@@ -1967,7 +1976,9 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
         if !choice.applies(brush) { return Err("This setting is not used by the selected tool".into()); }
         let mut next = brush.clone();
         let option = (value.fract() == 0. && (0. ..=255.).contains(&value)).then_some(value as u8);
-        let offered = |option: u8| if choice.toggle { option <= 1 } else { (choice.options)().iter().any(|(v, _)| *v == option) };
+        let offered = |option: u8| if choice.toggle { option <= 1 } else {
+            (choice.options)().iter().any(|(v, _)| *v == option) || (choice.id == "overlap" && option == BrushAccumulation::Capped as u8)
+        };
         if !option.is_some_and(|option| offered(option) && (choice.set)(&mut next, option)) {
             return Err("Unknown choice".into());
         }

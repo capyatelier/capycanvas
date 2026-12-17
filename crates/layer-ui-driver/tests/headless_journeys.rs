@@ -4425,6 +4425,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
             second_tip: None,
             texture: None,
             brush_type: None,
+            options: None,
             meta: Some(BrushMeta { maker: Some("Atelier Capy".into()), pack: Some("Ink Studio".into()), original_name: Some("Sumi Wash".into()), source_file: None, source_uid: None }),
         });
         pack.assets.push(PackAsset {
@@ -4518,7 +4519,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
             name: "Dry Reed".into(),
             set: Some(PortableSetRef::Own(backup_set_uid)),
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+            tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
         backup.members.insert(PortableSetRef::Own(backup_set_uid), vec![PortableBrushRef::Own(backup_brush_uid)]);
         let backup_file = dir.join("studio-backup.capybrushes");

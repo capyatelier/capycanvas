@@ -107,6 +107,7 @@ fn apply_matching_curves(
         let own = crate::BrushCurveKey::of_mapping(mapping);
         let matched = keys.iter().any(|&key| match key {
             crate::BrushCurveKey::Setting(_) => own == Some(key),
+            crate::BrushCurveKey::Channel(_) => false,
             crate::BrushCurveKey::Input(input) => {
                 crate::PenInput::of(mapping.sensor) == input
                     && own.is_none_or(|k| !own_overrides.contains(&k))
@@ -373,19 +374,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.engine.live_edit_preset_id() != Some(preset) {
             return;
         }
-        let compiled = crate::brush_settings::compile_brush_curve(&points);
         let own_overrides = match key {
             crate::BrushCurveKey::Input(_) => self.tools.own_curve_override_keys(preset),
-            crate::BrushCurveKey::Setting(_) => std::collections::BTreeSet::new(),
+            crate::BrushCurveKey::Setting(_) | crate::BrushCurveKey::Channel(_) => std::collections::BTreeSet::new(),
         };
         let edit = LiveBrushEdit::Apply(Box::new(move |accepted| {
             let mut next = accepted.clone();
+            let compiled = crate::tools::preview_curve_edit(&mut next, key, &points);
             if !next.mappings.is_empty() {
                 let mut mappings = next.mappings.to_vec();
                 for mapping in &mut mappings {
                     let own = crate::BrushCurveKey::of_mapping(mapping);
                     let matched = match key {
                         crate::BrushCurveKey::Setting(_) => own == Some(key),
+                        crate::BrushCurveKey::Channel(_) => false,
                         crate::BrushCurveKey::Input(input) => {
                             crate::PenInput::of(mapping.sensor) == input
                                 && own.is_none_or(|k| !own_overrides.contains(&k))

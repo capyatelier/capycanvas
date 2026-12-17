@@ -261,7 +261,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         tool_slots: Option<ToolSlotMemory>,
         receipt: &BrushLibraryReceipt,
     ) {
-        if let Some(tools) = tools {
+        if let Some(mut tools) = tools {
+            tools.refresh_all_compiled_curves();
             self.tools = Gated::new(tools);
             if let Some(tool_slots) = tool_slots {
                 self.state.tool_slots = Gated::new(tool_slots);
@@ -279,7 +280,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_op_queue.pending = false;
     }
 
-    pub(crate) fn sync_reload_tools(&mut self, tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {
+    pub(crate) fn sync_reload_tools(&mut self, mut tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {
+        tools.refresh_all_compiled_curves();
         self.tools = Gated::new(tools);
         self.state.tool_slots = Gated::new(tool_slots);
     }
@@ -288,7 +290,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_op_queue.pending = false;
     }
 
-    pub(crate) fn sync_restore_editing(&mut self, tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {
+    pub(crate) fn sync_restore_editing(&mut self, mut tools: tools::ToolMemory, tool_slots: ToolSlotMemory) {
+        tools.refresh_all_compiled_curves();
         self.tools = Gated::new(tools);
         self.state.tool_slots = Gated::new(tool_slots);
     }

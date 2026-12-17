@@ -78,6 +78,7 @@ impl EditingState {
         }
         let mut restored = crate::saved_state::restore_fields(value, || Self::new_localized(localization), |state| state.validate().is_ok());
         restored.version = 4;
+        restored.tools.refresh_all_compiled_curves();
         restored
     }
     pub fn repair_dependent_choices(&mut self) {

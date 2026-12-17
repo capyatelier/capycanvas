@@ -13,6 +13,8 @@ pub(crate) struct PreviewTip {
     pub preview_taper: bool,
     pub frame_lift: Option<LiftPreview>,
     real: Option<f32>,
+    ordered_scratch: Option<Box<crate::brush::ordered_filter::OrderedInputPipeline>>,
+    predicted: Vec<StrokePoint>,
 }
 
 pub(crate) struct TipInput<'a> {
@@ -91,18 +93,22 @@ impl PreviewTip {
         let estimate = if input.feedback.enabled && input.ending.is_none() && !input.boundary {
             self.prediction.estimate_for(input.real, input.platform, input.requested, input.now, input.transform, input.feedback)
         } else { None };
-        let predicted: Vec<_> = if input.ending.is_none() {
-            let points = estimate.map_or_else(Vec::new, |estimate| {
-                self.prediction.preview_points(latest, input.platform, estimate).collect()
-            });
+        self.predicted.clear();
+        if input.ending.is_none() {
+            if let Some(est) = estimate {
+                self.predicted.extend(self.prediction.preview_points(latest, input.platform, est));
+            }
             self.preview_taper = estimate.is_some_and(|estimate| estimate.source != TipSource::Real);
-            points
-        } else { Vec::new() };
+        }
+        if tip.is_ordered() {
+            tip.preview_ordered(&mut self.ordered_scratch, input.pending, &self.predicted, input.brush, output);
+            return estimate.filter(|_| input.ending.is_none()).map(|e| e.source);
+        }
         let has_field = if let Some(model) = generator.preview_model(input.brush, input.real, input.ending.is_some()).filter(|_| input.feedback.enabled) {
             if let Some(ready) = input.ending {
                 self.curve_preview.land(input.now, ready, model);
             } else {
-                self.curve_preview.observe(input.now, model, &input.brush.stabilization, &predicted);
+                self.curve_preview.observe(input.now, model, &input.brush.stabilization, &self.predicted);
             }
             self.curve_preview.is_present()
         } else { false };
@@ -137,7 +143,7 @@ impl PreviewTip {
         let predicted_dab_start = output.len();
         let taper_start = tip.modeled_position().unwrap_or(latest.position);
         let taper = estimate.source != TipSource::Real;
-        for point in predicted {
+        for point in self.predicted.iter().copied() {
             tip.append_preview(point, input.brush, field, output);
         }
         // Flush the actual swept endpoint just as finalization does. Coverage

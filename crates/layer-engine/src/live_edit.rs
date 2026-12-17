@@ -164,7 +164,7 @@ impl LiveEditDabJob {
     pub fn run(self) -> LiveEditDabOutput {
         LiveEditDabOutput(generate_live_dabs(
             &self.stroke.points, &self.stroke.taper_cuts, &self.live_holds, self.stroke.pen_up,
-            self.stroke.barrel_twist, self.seed_stroke_id, &self.brush, self.space, self.max_dabs,
+            self.stroke.barrel_twist, self.stroke.ordered_context, self.seed_stroke_id, &self.brush, self.space, self.max_dabs,
         ))
     }
 
@@ -175,6 +175,7 @@ impl LiveEditDabJob {
             live_holds: self.live_holds.to_vec(),
             pen_up: self.stroke.pen_up,
             barrel_twist: self.stroke.barrel_twist,
+            ordered_context: self.stroke.ordered_context,
             seed_stroke_id: self.seed_stroke_id.0,
             brush_json: serde_json::to_vec(&self.brush).map_err(|e| e.to_string())?,
             space: self.space,
@@ -710,7 +711,9 @@ pub(crate) fn resolve_live_brush_and_style(
         brush.stabilization.strength = 0.0;
     }
 
+    brush.prepare_motion_kernels(editable.stroke.brush.motion_kernels.0.as_ref());
     let mut style = DabStyle::for_brush(&brush, editable.stroke.tool);
+    if let Some(ctx) = editable.stroke.ordered_context { style.diameter = ctx.scale_diameter(&brush, style.diameter); }
     if style.second_tip.is_none() {
         brush.second_tip = None;
     }
@@ -783,13 +786,15 @@ fn generate_live_dabs(
     live_holds: &[(u32, u32)],
     pen_up: bool,
     barrel_twist: bool,
+    ordered_context: Option<layer_core::OrderedStrokeContext>,
     seed_stroke_id: StrokeId,
     brush: &BrushSnapshot,
     space: layer_core::color::RgbSpace,
     max_dabs: usize,
 ) -> Result<(Vec<Dab>, Rect), LiveEditNotice> {
     let mut generator = DabGenerator::new(space);
-    generator.reset_for_stroke(seed_stroke_id, brush);
+    let ctx = ordered_context.unwrap_or_else(|| layer_core::OrderedStrokeContext::for_view(true, brush.stabilization.input_scale, 1.0));
+    generator.reset_for_stroke_with_context(seed_stroke_id, brush, ctx);
     generator.set_barrel_twist(barrel_twist);
     generator.set_dab_budget(Some(max_dabs));
     generator.begin_taper(brush);
@@ -847,6 +852,8 @@ struct LiveEditDabRequest {
     live_holds: Vec<(u32, u32)>,
     pen_up: bool,
     barrel_twist: bool,
+    #[serde(default)]
+    ordered_context: Option<layer_core::OrderedStrokeContext>,
     seed_stroke_id: u64,
     brush_json: Vec<u8>,
     space: layer_core::color::RgbSpace,
@@ -891,10 +898,11 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
     let (req, _): (LiveEditDabRequest, _) =
         bincode::serde::decode_from_slice(&input, bincode::config::standard())
             .map_err(|e| e.to_string())?;
-    let brush: BrushSnapshot = serde_json::from_slice(&req.brush_json).map_err(|e| e.to_string())?;
+    let mut brush: BrushSnapshot = serde_json::from_slice(&req.brush_json).map_err(|e| e.to_string())?;
+    brush.prepare_motion_kernels(None);
     let result = generate_live_dabs(
         &req.points, &req.taper_cuts, &req.live_holds, req.pen_up, req.barrel_twist,
-        StrokeId(req.seed_stroke_id), &brush, req.space, req.max_dabs,
+        req.ordered_context, StrokeId(req.seed_stroke_id), &brush, req.space, req.max_dabs,
     )
     .map(|(dabs, bounds)| (dabs.into_iter().map(pack_dab).collect(), bounds));
     bincode::serde::encode_to_vec(&LiveEditDabReply { result }, bincode::config::standard())

@@ -212,3 +212,44 @@ fn resetting_a_pen_amount_mid_drag_drops_the_drag_on_its_curve() {
     let _ = s.dispatch(contact(ContactPhase::Up, [55.0, 80.0]));
     assert!(!s.tools.curves.get(&paintbrush).is_some_and(|curves| curves.contains_key(&flow)), "a reset ends the drag on that curve");
 }
+
+#[test]
+fn natural_evaluator_reuses_unchanged_tables_and_tracks_three_point_edit_and_shared_revert() {
+    use layer_core::ResponseChannel::{PressureOverall, PressureSize};
+    let l = english();
+    let mut tools = crate::tools::ToolMemory::default();
+    let id = tools.duplicate(DefaultBrushPreset::Paintbrush as u32, &l).unwrap();
+    let own = tools.brushes.get_mut(&id).unwrap();
+    own.settings.insert("curve_evaluator".into(), 1.0);
+    own.settings.insert("size@pressure".into(), 1.0);
+    own.curves.insert(crate::PenInput::Pressure.into(), curve_points(&[[0.0, 0.0], [0.5, 0.2], [1.0, 1.0]]));
+    own.curves.insert(curve_key("size@pressure"), curve_points(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]]));
+    tools.refresh_all_compiled_curves();
+
+    let before = tools.brush(id).unwrap();
+    let again = tools.brush(id).unwrap();
+    assert!(std::sync::Arc::ptr_eq(before.natural_curves.as_ref().unwrap(), again.natural_curves.as_ref().unwrap()));
+
+    let natural_half = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]]).sample(0.5);
+    let hermite_half = layer_core::curve_value(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]], 0.5);
+    assert!((natural_half - hermite_half).abs() > 0.04);
+    assert!((pressure_curve_at(&before, layer_core::BrushTarget::Diameter, 0.5) - natural_half).abs() < 1e-2);
+
+    let edited = vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]];
+    tools.set_curve(id, curve_key("size@pressure"), edited.clone()).unwrap();
+    let after_edit = tools.brush(id).unwrap();
+    let after_edit_again = tools.brush(id).unwrap();
+    assert!(std::sync::Arc::ptr_eq(after_edit.natural_curves.as_ref().unwrap(), after_edit_again.natural_curves.as_ref().unwrap()));
+    assert!(after_edit.natural_curves.as_ref().unwrap().table(PressureOverall).unwrap()
+        .shares_storage_with(before.natural_curves.as_ref().unwrap().table(PressureOverall).unwrap()));
+    let expected_edit = layer_core::NaturalCurveTable::from_knots(&edited).sample(0.25);
+    assert!((pressure_curve_at(&after_edit, layer_core::BrushTarget::Diameter, 0.25) - expected_edit).abs() < 1e-2);
+
+    assert!(tools.use_shared_curve(id, curve_key("size@pressure")).unwrap());
+    let after_shared = tools.brush(id).unwrap();
+    assert!(!after_shared.natural_curves.as_ref().unwrap().has(PressureSize));
+    assert!(after_shared.natural_curves.as_ref().unwrap().table(PressureOverall).unwrap()
+        .shares_storage_with(before.natural_curves.as_ref().unwrap().table(PressureOverall).unwrap()));
+    let expected_shared = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.2], [1.0, 1.0]]).sample(0.5);
+    assert!((pressure_curve_at(&after_shared, layer_core::BrushTarget::Diameter, 0.5) - expected_shared).abs() < 0.02);
+}

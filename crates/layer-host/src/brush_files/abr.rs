@@ -316,7 +316,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name, set: None, settings, colors: BTreeMap::new(), curves: BTreeMap::new(),
-                tip, second_tip: None, texture: None, brush_type: None, meta: None,
+                tip, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
             });
         }
     } else {
@@ -551,7 +551,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name, set, settings, colors: BTreeMap::new(), curves,
-                tip: Some(tip), second_tip: None, texture, brush_type: None, meta: None,
+                tip: Some(tip), second_tip: None, texture, brush_type: None, options: None, meta: None,
             });
         }
         for (idx, sample) in abr.samples.iter().enumerate() {
@@ -566,7 +566,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name: format!("Sampled Brush {}", idx + 1), set: None, settings, colors: BTreeMap::new(), curves: BTreeMap::new(),
-                tip: Some(SavedBrushTip::Image { asset }), second_tip: None, texture: None, brush_type: None, meta: None,
+                tip: Some(SavedBrushTip::Image { asset }), second_tip: None, texture: None, brush_type: None, options: None, meta: None,
             });
         }
         if missing_tips > 0 {

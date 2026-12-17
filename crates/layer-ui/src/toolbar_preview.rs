@@ -327,7 +327,7 @@ pub fn swatch_stroke(preview: &crate::BrushPreview, brush: &mut BrushSnapshot, c
         brush.wet_mix.dilution = 0.0;
     }
     brush.bounds.minimum_size = brush.bounds.minimum_size.min(brush.diameter).max(0.01);
-    brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.diameter);
+    brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.diameter).max(brush.bounds.minimum_size);
     brush.stabilization.strength = 0.;
     brush.stabilization.pressure_smoothing = 0.;
     let samples: Vec<_> = preview.samples(canvas).collect();

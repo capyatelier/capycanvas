@@ -887,6 +887,7 @@ fn group_move_undo_restores_adjacent_order_and_ten_thousand_brush_move_uses_line
             second_tip: None,
             texture: None,
             brush_type: None,
+            options: None,
             original: None,
             uid: None,
             meta: None,
@@ -976,6 +977,7 @@ fn large_selection_drop_refusal_and_destination_submenu_stay_linear() {
                 second_tip: None,
                 texture: None,
                 brush_type: None,
+                options: None,
                 original: None,
                 uid: None,
                 meta: None,
@@ -1129,7 +1131,7 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
                 name: "Pack GPen".into(),
                 set: None,
                 settings: Default::default(), colors: Default::default(), curves: Default::default(),
-                tip: None, second_tip: None, texture: None, brush_type: None,
+                tip: None, second_tip: None, texture: None, brush_type: None, options: None,
                 meta: Some(BrushMeta { maker: Some("Momo".into()), ..Default::default() }),
             },
             PackBrush {
@@ -1138,7 +1140,7 @@ fn pack_import_creates_independent_copy_keeps_mixed_sets_and_undoes_cleanly() {
                 name: "Pack Eraser".into(),
                 set: None,
                 settings: Default::default(), colors: Default::default(), curves: Default::default(),
-                tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+                tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
             },
         ],
         assets: Vec::new(), set_order: Vec::new(), layouts: Default::default(), family_layouts: Default::default(), members: Default::default(),
@@ -1323,6 +1325,7 @@ fn own_brush_preview_settings_survive_loading_and_set_its_preview() {
         second_tip: None,
         texture: None,
         brush_type: None,
+        options: None,
         original: None,
         uid: None,
         meta: None,
@@ -1367,6 +1370,7 @@ fn imported_brush_swatch_draws_its_saved_preview_on_the_preview_canvas() {
             second_tip: None,
             texture: None,
             brush_type: None,
+            options: None,
             meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
@@ -1415,6 +1419,7 @@ fn imported_brush_swatch_draws_its_saved_preview_on_the_preview_canvas() {
             second_tip: None,
             texture: None,
             brush_type: None,
+            options: None,
             meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
@@ -2117,7 +2122,7 @@ fn direct_import_makes_one_set_per_file_selects_it_and_shows_undo_toast() {
             name: name.into(),
             set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+            tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
     };
@@ -2245,7 +2250,7 @@ fn direct_import_reports_file_notes_and_skipped_files_with_undo() {
             name: name.into(),
             set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+            tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
     };
@@ -2301,7 +2306,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
             name: name.into(),
             set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+            tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
     };
@@ -2595,7 +2600,7 @@ fn direct_import_puts_refused_filenames_before_notes_in_first_lines() {
             name: "Imported Brush".into(),
             set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+            tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
     };

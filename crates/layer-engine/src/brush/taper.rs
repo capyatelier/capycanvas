@@ -95,12 +95,21 @@ pub(super) fn shaped(value: f32, reference: f32, floor: f32, progress: f32, expo
     profile + (value.max(floor) - profile) * entry * entry * (3. - 2. * entry)
 }
 
-pub(super) fn mapping_output(mapping: &BrushMapping, input: f32, transfer: Option<Transfer>) -> f32 {
+pub(super) fn mapping_output(brush: &BrushSnapshot, mapping: &BrushMapping, input: f32, transfer: Option<Transfer>) -> f32 {
     let width = mapping.input_max - mapping.input_min;
     let normalize = |input: f32| if width.abs() > f32::EPSILON { (input - mapping.input_min) / width } else { 0.0 };
-    let output = mapping.curve.sample(normalize(input));
+    let natural = (brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable && mapping.sensor == BrushSensor::Pressure)
+        .then(|| {
+            let set = brush.natural_curves.as_ref()?;
+            layer_core::ResponseChannel::for_pressure_target(mapping.target)
+                .and_then(|ch| set.table(ch))
+                .or_else(|| set.table(layer_core::ResponseChannel::PressureOverall))
+        })
+        .flatten();
+    let sample = |x: f32| natural.map_or_else(|| mapping.curve.sample(x), |table| table.sample(x));
+    let output = sample(normalize(input));
     transfer
-        .map_or(output, |transfer| transfer.apply(output, |pressure| mapping.curve.sample(normalize(pressure))))
+        .map_or(output, |transfer| transfer.apply(output, |pressure| sample(normalize(pressure))))
         .mul_add(mapping.output_scale, mapping.output_bias)
 }
 
@@ -113,15 +122,16 @@ pub(super) fn combine(target: f32, contribution: f32, combine: BrushCombine) -> 
 }
 
 fn mapped_width(brush: &BrushSnapshot, mapping: &BrushMapping, pressure: f32, transfer: Option<Transfer>) -> f32 {
-    tip_diameter(brush, combine(brush.diameter, mapping_output(mapping, pressure, transfer), mapping.combine))
+    tip_diameter(brush, combine(brush.resolved_diameter(), mapping_output(brush, mapping, pressure, transfer), mapping.combine))
 }
 
 fn full_width(brush: &BrushSnapshot, mapping: &BrushMapping) -> f32 {
+    let base = brush.resolved_diameter();
     let finite = [0., 1.].into_iter().all(|pressure| {
-        let output = mapping_output(mapping, pressure, None);
-        output.is_finite() && combine(brush.diameter, output, mapping.combine).is_finite()
+        let output = mapping_output(brush, mapping, pressure, None);
+        output.is_finite() && combine(base, output, mapping.combine).is_finite()
     });
-    if finite { mapped_width(brush, mapping, 1., None) } else { tip_diameter(brush, brush.bounds.maximum_size) }
+    if finite { mapped_width(brush, mapping, 1., None) } else { tip_diameter(brush, brush.resolved_size_bounds().1) }
 }
 
 pub(crate) fn tapers(brush: &BrushSnapshot) -> bool {
@@ -178,7 +188,7 @@ impl TaperPlan {
             exponent: exponent(brush.taper.pointiness),
             mapping: index,
             full_width,
-            unit: brush.diameter.max(0.01),
+            unit: brush.resolved_diameter(),
             pages: MAX_HELD_PAGES.max(Self::contact_pages(full_width * extent)),
         })
     }
@@ -343,6 +353,7 @@ fn between(from: DynamicPoint, to: DynamicPoint, t: f32) -> DynamicPoint {
             elapsed_micros: (f64::from(a.elapsed_micros)
                 + (f64::from(b.elapsed_micros) - f64::from(a.elapsed_micros)) * f64::from(t)) as u32,
         },
+        response_lanes: std::array::from_fn(|i| mix(from.response_lanes[i], to.response_lanes[i])),
         speed: mix(from.speed, to.speed),
         direction_turns: turn(from.direction_turns, to.direction_turns, 1.),
         direction_unwrapped: mix(from.direction_unwrapped, to.direction_unwrapped),
@@ -988,7 +999,7 @@ fn estimated(brush: &BrushSnapshot, mapping: &BrushMapping, template: &Dab, jitt
     }
     let ratio = mapped_width(brush, mapping, pressure, transfer) * jitter / (2. * template.radii[0]).max(f32::EPSILON);
     contact[0] = shaped;
-    contact[2] = pose.stroke_distance / brush.diameter.max(0.01);
+    contact[2] = pose.stroke_distance / brush.resolved_diameter();
     Dab { radii: template.radii.map(|radius| radius * ratio), contact, ..*template }
 }
 
@@ -1078,7 +1089,7 @@ impl DabGenerator {
                     dab.previous_contact = super::pack_stamp_dab_metadata(
                         evaluated.as_ref().map_or([original.previous_contact[0], original.previous_contact[1]], |e| e.tilt_fade),
                         evaluated.as_ref().map_or(original.previous_contact[2], |e| e.direction_radians),
-                        brush.diameter,
+                        brush.resolved_diameter(),
                     );
                     dab.previous[3] = super::stamp_tip_index(&brush.tip, record.index, copy as u32, copy_seed) as f32;
                 }

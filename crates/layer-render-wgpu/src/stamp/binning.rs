@@ -298,7 +298,7 @@ pub(crate) fn rule_code(acc: BrushAccumulation) -> u32 {
     match acc {
         BrushAccumulation::Flow => 0,
         BrushAccumulation::Uniform => 1,
-        BrushAccumulation::Max => 2,
+        BrushAccumulation::Max | BrushAccumulation::Capped => 2,
         BrushAccumulation::Gradual => 3,
     }
 }

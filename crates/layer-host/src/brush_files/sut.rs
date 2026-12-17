@@ -918,7 +918,7 @@ pub fn read_sut(
         manifest.brushes.push(PackBrush {
             uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: name.to_string(), set, settings, colors: BTreeMap::new(), curves,
-            tip: Some(tip), second_tip: None, texture, brush_type: None, meta: None,
+            tip: Some(tip), second_tip: None, texture, brush_type: None, options: None, meta: None,
         });
     }
 

@@ -3191,6 +3191,7 @@ mod tests {
             second_tip: None,
             texture: None,
             brush_type: None,
+            options: None,
             meta: None,
         });
         let mut archive = Vec::new();

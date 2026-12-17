@@ -120,9 +120,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         &mut self,
         key: Token,
         amend: impl Fn(&Capture, layer_core::StrokePoint) -> layer_core::StrokePoint,
-    ) -> (bool, bool, bool) {
+    ) -> (bool, bool, bool, Option<usize>) {
         let consumed = self.finalized_real_points;
-        let (mut changed, mut moved, mut anchored) = (false, false, false);
+        let (mut changed, mut moved, mut anchored, mut first_index) = (false, false, false, None);
         if let Some(estimate) = self.estimates.live.get(&key) {
             for &index in estimate.indices.iter().filter(|index| **index >= consumed) {
                 let old = self.builder.real_points()[index];
@@ -135,9 +135,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 changed = true;
                 moved |= shifted;
                 anchored |= shifted && index == 0;
+                first_index = Some(first_index.map_or(index, |cur: usize| cur.min(index)));
             }
         }
-        (changed, moved, anchored)
+        (changed, moved, anchored, first_index)
     }
 
     pub(super) fn ramp_estimates_to_lift(&mut self, lift: PenEvent) {
@@ -163,10 +164,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub(super) fn correct_input(&mut self, event: PenEvent) -> bool {
         let key = (event.device_id, event.sequence);
         // All spatial/pressure policy belongs to the original observation.
-        let (changed, moved, anchored) = self.amend_estimate(key, |capture, old| layer_core::StrokePoint {
+        let (changed, moved, anchored, first_index) = self.amend_estimate(key, |capture, old| layer_core::StrokePoint {
             elapsed_micros: old.elapsed_micros,
             ..calibrated_stroke_point(event, capture.transform, capture.curve.clone(), &capture.tilt, 0)
         });
+        if let Some(idx) = first_index {
+            self.cut_ordered_destep(idx, event.surface_position);
+        }
         if !event.flags.contains(SampleFlags::ESTIMATED) {
             if let Some(capture) = self.estimates.capture(&key) {
                 self.estimates.measure(capture.elapsed_micros, event.pressure);

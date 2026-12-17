@@ -9974,7 +9974,7 @@ mod tests {
             name: "Clean Ink".into(),
             set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+            tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
         let mut good_bytes = Vec::new();
         layer_host::brush_files::write_capybrushes(&mut good_bytes, &manifest, |_, _| Err(layer_ui::BrushImportRefusal::MissingAsset)).unwrap();
@@ -10018,7 +10018,7 @@ mod tests {
             set: None,
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
             tip: Some(layer_ui::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
-            second_tip: None, texture: None, brush_type: None, meta: None,
+            second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
         let mut tip_pack_bytes = Vec::new();
         layer_host::brush_files::write_capybrushes(&mut tip_pack_bytes, &tip_manifest, |_, _| Ok(tip_png.clone())).unwrap();

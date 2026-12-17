@@ -258,22 +258,35 @@ pub type CurveOverrides = std::collections::BTreeMap<BrushCurveKey, CurveChoice>
 pub enum BrushCurveKey {
     Input(PenInput),
     Setting(&'static str),
+    Channel(layer_core::ResponseChannel),
 }
 
 impl BrushCurveKey {
     pub fn parse(key: &str) -> Option<Self> {
         PenInput::ALL.into_iter().find(|input| input.key() == key).map(Self::Input)
             .or_else(|| tool_settings::dynamic(key).map(|entry| Self::Setting(entry.0)))
+            .or_else(|| layer_core::ResponseChannel::from_saved_key(key)
+                .filter(|ch| !ch.is_shared_setting_key())
+                .map(Self::Channel))
     }
 
     pub fn of_mapping(mapping: &layer_core::BrushMapping) -> Option<Self> {
         tool_settings::dynamic_for(mapping.target, mapping.sensor).map(Self::Setting)
     }
 
+    pub fn from_response_channel(channel: layer_core::ResponseChannel) -> Self {
+        Self::parse(channel.saved_key()).unwrap_or(Self::Channel(channel))
+    }
+
+    pub fn response_channel(self) -> Option<layer_core::ResponseChannel> {
+        layer_core::ResponseChannel::from_saved_key(self.as_str())
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Input(input) => input.key(),
             Self::Setting(key) => key,
+            Self::Channel(channel) => channel.saved_key(),
         }
     }
 
@@ -281,11 +294,16 @@ impl BrushCurveKey {
         match self {
             Self::Input(input) => input,
             Self::Setting(key) => tool_settings::dynamic(key).map_or(PenInput::Pressure, |entry| PenInput::of(entry.3)),
+            Self::Channel(_) => PenInput::Pressure,
         }
     }
 
     pub fn is_setting(self) -> bool {
         matches!(self, Self::Setting(_))
+    }
+
+    pub fn is_channel(self) -> bool {
+        matches!(self, Self::Channel(_))
     }
 }
 
@@ -350,10 +368,16 @@ impl<'de> Deserialize<'de> for CurveChoice {
     }
 }
 
-pub(crate) fn valid_curve_choice(key: BrushCurveKey, choice: &CurveChoice, live: bool) -> bool {
+pub(crate) fn valid_curve_choice(key: BrushCurveKey, choice: &CurveChoice, live: bool, natural: bool) -> bool {
     match choice {
-        CurveChoice::Points(points) => valid_curve_points(points),
-        CurveChoice::Shared => live && key.is_setting(),
+        CurveChoice::Points(points) => {
+            if natural {
+                layer_core::valid_natural_knots(points)
+            } else {
+                !key.is_channel() && valid_curve_points(points)
+            }
+        }
+        CurveChoice::Shared => live && (key.is_setting() || (natural && key.is_channel())),
     }
 }
 
@@ -507,9 +531,10 @@ pub(crate) fn rebase_brush_for_type(source: &BrushSnapshot, target: BrushType) -
     }
     let template = crate::tools::defaults(target.template_preset());
     let mut out = template.clone();
-    out.diameter = source.diameter.clamp(out.bounds.minimum_size, out.bounds.maximum_size);
+    let (lo, hi) = out.resolved_size_bounds();
+    out.diameter = source.diameter.clamp(lo, hi);
     if target != BrushType::Liquify {
-        out.opacity = source.opacity.clamp(out.bounds.minimum_opacity, out.bounds.maximum_opacity);
+        out.opacity = source.opacity.clamp(0.0, 1.0);
         out.flow = source.flow.clamp(0.0, 1.0);
     }
     if tool_settings::supports(&out, "hardness") {

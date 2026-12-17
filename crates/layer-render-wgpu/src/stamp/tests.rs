@@ -241,7 +241,7 @@ fn oracle_step_color(
                 a_next,
             ]
         }
-        BrushAccumulation::Max => {
+        BrushAccumulation::Max | BrushAccumulation::Capped => {
             if w > a {
                 let d = w - a;
                 [state[0] + rgb[0] * d, state[1] + rgb[1] * d, state[2] + rgb[2] * d, w]
@@ -4799,7 +4799,7 @@ fn m2_tip_reduced_qualification_parity_and_canonical_promotion() {
                     let c = f64::from(cap);
                     if c <= s { s } else { (s + w * (c - s)).min(c) }
                 }
-                BrushAccumulation::Max => s.max(w),
+                BrushAccumulation::Max | BrushAccumulation::Capped => s.max(w),
                 BrushAccumulation::Gradual => s + w * (1.0 - s) * (1.0 - s),
             };
         }

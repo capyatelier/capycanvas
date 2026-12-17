@@ -362,20 +362,21 @@ impl DabStyle {
         } else {
             brush.execution_class()
         };
+        let diameter = brush.resolved_diameter();
         let contact = if watercolor_erase {
             None
         } else {
             brush.contact.map(|mut material| {
                 if execution != BrushExecution::Watercolor {
-                    material.fibers *= (brush.diameter / 128.).max(1.);
+                    material.fibers *= (diameter / 128.).max(1.);
                 }
                 material
             })
         };
         Self {
-            diameter: brush.diameter,
+            diameter,
             spacing: brush.spacing,
-            opacity: brush.opacity.clamp(brush.bounds.minimum_opacity, brush.bounds.maximum_opacity),
+            opacity: brush.resolved_opacity(),
             alpha_locked: false,
             selection: None,
             tip: brush.tip.clone(),
@@ -541,7 +542,8 @@ pub fn stamp_dab_flow_cap(rule: layer_core::BrushAccumulation, dab: &Dab) -> (f3
         layer_core::BrushAccumulation::Uniform => (flow, pa),
         layer_core::BrushAccumulation::Flow
         | layer_core::BrushAccumulation::Max
-        | layer_core::BrushAccumulation::Gradual => (flow * pa, 1.0),
+        | layer_core::BrushAccumulation::Gradual
+        | layer_core::BrushAccumulation::Capped => (flow * pa, 1.0),
     }
 }
 

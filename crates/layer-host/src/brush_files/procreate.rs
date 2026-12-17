@@ -1,8 +1,8 @@
 use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
 use super::{
-    BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, finalize_pack, input_curves, manifest_refusal,
-    normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
-    paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor,
+    BrushJobBudget, ReadBrushArchive, check_cancelled, finalize_pack, input_curves, manifest_refusal,
+    normalize_angle_radians, paper_extent, push_note, stamp_brush_base, store_texture_asset,
+    store_tip_asset, texture_scale_factor,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::authored::PortableId;
@@ -11,10 +11,15 @@ use layer_core::color::source::SourceChannels;
 use layer_core::package::archive::LooseZip;
 use layer_core::paper::{DEFAULT_PAPER, paper_asset_id};
 use layer_core::{
-    BRISTLE_LINES_TIP_ASSET, BrushAccumulation, BrushBlendMode, BrushTaper, DefaultBrushPreset,
-    GrainBlendMode, GrainPlacement, LEAF_TIP_ASSET, MAX_BRUSH_SCATTER_DIAMETERS,
-    MAX_BRUSH_STAMP_COUNT, NARROW_ELLIPSE_TIP_ASSET, ROUGH_BLOB_TIP_ASSET,
-    SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET, TaperMode, WATERCOLOR_TIP_TEXTURE_ASSET,
+    ANALYTIC_UNIT_SCALE, AlphaCutoffMode, BRISTLE_LINES_TIP_ASSET, BrushAccumulation,
+    BrushBlendMode, BrushOptions, BrushTaper, CurveEvaluator, DEFAULT_PREVIEW_SIZE,
+    DEFAULT_TILT_ANGLE_FRACTION, DefaultBrushPreset, GrainBlendMode, GrainPlacement, InputFilter,
+    LEAF_TIP_ASSET, MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_NATURAL_CURVE_KNOTS,
+    NARROW_ELLIPSE_TIP_ASSET, ROUGH_BLOB_TIP_ASSET, ResponseChannel, SCATTERED_DOTS_TIP_ASSET,
+    SIZE_UNIT_PX, SPLATTER_TIP_ASSET, StrokePreviewParams, TaperMode, TiltGate, TiltGateChannel,
+    ToolSliderPair, ToolSlot, WATERCOLOR_TIP_TEXTURE_ASSET, decode_scatter_diameters,
+    decode_spacing, is_diagonal_raw, normalize_natural_knots, parse_curve_point,
+    resolve_size_bounds_px, slider_diameter_px,
 };
 use layer_ui::brush_library::{BrushMeta, SET_NAME_LIMIT};
 use layer_ui::brush_pack::{
@@ -34,23 +39,23 @@ const MAX_PLIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SET_PLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BRUSHES_PER_FILE: usize = 256;
-const MAX_CURVE_POINTS: usize = 64;
 const MAX_BRUSH_NAME_LEN: usize = 120;
-const PROCREATE_SIZE_UNIT_PX: f32 = 256.0;
-const ROUND_STAND_IN_SCALE: f32 = 0.8157;
 const TILT_FULL_LEAN_ALTITUDE: f32 = 0.19099;
 const TILT_LOWEST_ALTITUDE: f32 = 0.28648;
 const TILT_REACH_END_ALTITUDES: [f32; 2] = [0.38198, 1.0];
 const SPEED_RAMP: [f32; 2] = [1500.0, 7500.0];
 const RESPONSE_STEPS: usize = 6;
 const SMALL_PREVIEW_UNITS: f32 = 4.0;
-const DILUTION_POWER: f32 = 2.4;
 const OPACITY_FLOW_EXPONENT: f32 = 2.5;
-const PROCREATE_SPACING_FLOOR: f64 = 0.0083;
-const PROCREATE_SPACING_OFFSET_PX: f32 = 0.5;
-const PROCREATE_JITTER_SCALE: f32 = 0.5;
 const PROCREATE_JITTER_BIAS: f32 = 0.5;
-const COMPOSED_CURVE_STEPS: usize = 15;
+
+fn sat_f32(v: f64) -> f32 {
+    v.clamp(0.0, 1.0) as f32
+}
+
+fn signed_f32(v: f64) -> f32 {
+    v.clamp(-1.0, 1.0) as f32
+}
 
 fn ramp(at: f32, [start, end]: [f32; 2]) -> f32 {
     let share = (at - start) / (end - start);
@@ -84,22 +89,6 @@ fn procreate_tilt_curve(angle: f32, shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]>
 fn procreate_speed_curve(shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
     let fastest = layer_core::BrushSensor::Speed.natural_range().1;
     response_from(SPEED_RAMP[0] / fastest, |x| shape(ramp(x * fastest, SPEED_RAMP).sqrt()))
-}
-
-fn compose_curves(outer: Option<&[[f32; 2]]>, inner: Option<&[[f32; 2]]>) -> Option<Vec<[f32; 2]>> {
-    match (outer, inner) {
-        (None, None) => None,
-        (Some(o), None) => Some(o.to_vec()),
-        (None, Some(i)) => Some(i.to_vec()),
-        (Some(o), Some(i)) => Some(
-            (0..=COMPOSED_CURVE_STEPS)
-                .map(|k| {
-                    let x = k as f32 / COMPOSED_CURVE_STEPS as f32;
-                    [x, layer_core::curve_value(o, layer_core::curve_value(i, x)).clamp(0.0, 1.0)]
-                })
-                .collect(),
-        ),
-    }
 }
 
 fn is_folder_brush_archive(name: &str) -> bool {
@@ -273,23 +262,68 @@ fn archive_text(record: KeyedObject<'_>, key: &str) -> Option<String> {
     record.string(key).filter(|text| !matches!(text.as_str(), "" | "$null"))
 }
 
-fn graph_point(text: &str) -> Option<(f32, f32)> {
-    let coordinates: Vec<f32> = text
-        .split(['{', ',', '}'])
-        .filter(|piece| !piece.trim().is_empty())
-        .map(|piece| piece.trim().parse().ok().filter(|coordinate: &f32| coordinate.is_finite()).map(|coordinate| coordinate.clamp(0.0, 1.0)))
-        .collect::<Option<_>>()?;
-    let [x, y] = coordinates[..] else { return None };
-    Some((x, y))
+fn archive_raw_graph(record: KeyedObject<'_>, key: &str) -> Option<Vec<[f32; 2]>> {
+    let stored = record.object(key)?.values("points");
+    let points: Vec<[f32; 2]> = stored
+        .iter()
+        .filter_map(|value| parse_curve_point(value.as_str()?))
+        .collect();
+    (points.len() >= 2).then_some(points)
 }
 
-fn archive_graph(record: KeyedObject<'_>, key: &str) -> Option<Vec<(f32, f32)>> {
-    let stored = record.object(key)?.values("points");
-    let points: Vec<(f32, f32)> = stored.iter().take(MAX_CURVE_POINTS).filter_map(|value| graph_point(value.as_str()?)).collect();
-    match points.len() {
-        0 | 1 => None,
-        _ => Some(points),
+const PROCREATE_PRESSURE_GRAPHS: [(&str, ResponseChannel); 36] = {
+    use ResponseChannel::*;
+    [
+        ("dynamicsPressurePlotJitterCurve", PlotJitter), ("dynamicsPressurePlotJitterLongitudinalCurve", PlotJitterLongitudinal),
+        ("dynamicsPressureStampCountCurve", StampCount), ("dynamicsPressureStampCountJitterCurve", StampCountJitter),
+        ("dynamicsPressureSizeJitterCurve", SizeJitter), ("dynamicsPressureOpacityJitterCurve", OpacityJitter),
+        ("dynamicsPressureShapeScatterCurve", ShapeScatter), ("dynamicsPressureShapeRoundessVerticalJitterCurve", ShapeRoundnessVerticalJitter),
+        ("dynamicsPressureShapeRoundessHorizontalJitterCurve", ShapeRoundnessHorizontalJitter), ("dynamicsPressureGrainMovementCurve", GrainMovement),
+        ("dynamicsPressureGrainScaleCurve", GrainScale), ("dynamicsPressureGrainZoomCurve", GrainZoom),
+        ("dynamicsPressureGrainDepthCurve", GrainDepth), ("dynamicsPressureGrainDepthJitterCurve", GrainDepthJitter),
+        ("dynamicsPressureGradeCurve", Grade), ("dynamicsPressureBlurCurve", Blur),
+        ("dynamicsPressureBlurJitterCurve", BlurJitter), ("dynamicsPressureWetnessCurve", Wetness),
+        ("dynamicsPressureHueCurve", Hue), ("dynamicsPressureSaturationCurve", Saturation),
+        ("dynamicsPressureBrightnessCurve", Brightness), ("dynamicsPressureSecondaryColorCurve", SecondaryColor),
+        ("dynamicsPressureHueJitterCurve", HueJitter), ("dynamicsPressureSaturationJitterCurve", SaturationJitter),
+        ("dynamicsPressureLightnessJitterCurve", LightnessJitter), ("dynamicsPressureDarknessJitterCurve", DarknessJitter),
+        ("dynamicsPressureSecondaryColorJitterCurve", SecondaryColorJitter), ("dynamicsPressureTransferModulationCurve", TransferModulation),
+        ("dynamicsPressureBleedCurve", Bleed), ("dynamicsPressureShapeRoundnessCurve", ShapeRoundness),
+        ("dynamicsPressureDilutionCurve", Dilution), ("dynamicsPressureCharge", Charge),
+        ("dynamicsPressureAttackCurve", Attack), ("dynamicsPressureWetPullCurve", WetPull),
+        ("dynamicsPressureSmudgePullCurve", SmudgePull), ("dynamicsPressurePlotSpacingJitter", PlotSpacingJitter),
+    ]
+};
+
+fn load_responses(record: KeyedObject<'_>, inherit_longitudinal: bool) -> Result<BTreeMap<ResponseChannel, Vec<[f32; 2]>>, BrushEntryError> {
+    let mut responses = BTreeMap::new();
+    for (key, channel) in [
+        ("dynamicsPressureOverall", ResponseChannel::PressureOverall),
+        ("dynamicsPressureSizeCurve", ResponseChannel::PressureSize),
+        ("dynamicsPressureOpacityCurve", ResponseChannel::PressureOpacity),
+    ] {
+        if let Some(raw) = archive_raw_graph(record, key)
+            && !is_diagonal_raw(&raw)
+        {
+            let knots = normalize_natural_knots(&raw);
+            if knots.len() > MAX_NATURAL_CURVE_KNOTS { return Err(BrushEntryError::Damaged); }
+            responses.insert(channel, knots);
+        }
     }
+    for (key, channel) in PROCREATE_PRESSURE_GRAPHS {
+        if let Some(raw) = archive_raw_graph(record, key) {
+            let knots = normalize_natural_knots(&raw);
+            if knots.len() > MAX_NATURAL_CURVE_KNOTS { return Err(BrushEntryError::Damaged); }
+            responses.insert(channel, knots);
+        }
+    }
+    if inherit_longitudinal
+        && !responses.contains_key(&ResponseChannel::PlotJitterLongitudinal)
+        && let Some(lateral) = responses.get(&ResponseChannel::PlotJitter).cloned()
+    {
+        responses.insert(ResponseChannel::PlotJitterLongitudinal, lateral);
+    }
+    Ok(responses)
 }
 
 const PROCREATE_BRUSH_BLENDS: [(i64, BrushBlendMode); 26] = [
@@ -356,16 +390,25 @@ fn orientation_turn(turns: [f32; 4], saved: Option<f64>) -> f32 {
         .unwrap_or(0.0)
 }
 
-#[derive(Clone, Copy)]
-struct RenderKind {
-    overlap: BrushAccumulation,
-    wet_mixing: bool,
+fn decode_transfer(number: &impl Fn(&str) -> Option<f64>) -> (BrushAccumulation, bool, bool) {
+    use BrushAccumulation::*;
+    let flags = || {
+        let on = |k| number(k).is_some_and(|v| v >= 0.5);
+        let acc = match (on("renderingMaxTransfer"), on("renderingModulatedTransfer")) {
+            (true, false) => Max, (true, true) => Capped, (false, false) => Flow, (false, true) => Gradual,
+        };
+        (acc, on("renderingRecursiveMixing"), false)
+    };
+    if let Some(kind) = number("dynamicsRenderType").or_else(|| number("dynamicsGlazeType")) {
+        return match kind.round() as i64 {
+            0 => (Flow, true, true), 1 => (Flow, false, true), 2 => (Max, false, true), 3 => (Flow, true, false), _ => flags(),
+        };
+    }
+    if let Some(glaze) = number("dynamicsGlaze") {
+        return if glaze >= 0.5 { (Flow, false, true) } else { (Flow, true, false) };
+    }
+    flags()
 }
-
-const GLAZED: RenderKind = RenderKind { overlap: BrushAccumulation::Flow, wet_mixing: false };
-const GLAZED_TO_PEAK: RenderKind = RenderKind { overlap: BrushAccumulation::Max, wet_mixing: false };
-const BLENDED: RenderKind = RenderKind { overlap: BrushAccumulation::Flow, wet_mixing: true };
-const NUMBERED_RENDER_KINDS: [RenderKind; 4] = [GLAZED, GLAZED, GLAZED_TO_PEAK, BLENDED];
 
 fn procreate_blend<T: Copy>(table: &[(i64, T)], saved: f64) -> Option<T> {
     let id = saved.round() as i64;
@@ -611,7 +654,6 @@ fn import_brush_in<R: Read + Seek>(
     let number = |key: &str| root.raw(key).and_then(archive_number);
     let switched_on = |key: &str| matches!(number(key), Some(v) if v >= 0.5);
     let text = |key: &str| archive_text(root, key);
-    let graph = |key: &str| archive_graph(root, key);
 
     let raw_name = text("name").unwrap_or_else(|| "Imported Brush".into());
     let name: String = raw_name.trim().chars().take(MAX_BRUSH_NAME_LEN).collect();
@@ -681,79 +723,93 @@ fn import_brush_in<R: Read + Seek>(
         }
     } else {
         analytic_round = true;
+        settings.insert("hardness".into(), 1.0);
     }
 
-    let max_size = number("maxSize").unwrap_or(1.0).clamp(0.01, 16.0) as f32;
-    let unit = PROCREATE_SIZE_UNIT_PX * if analytic_round { ROUND_STAND_IN_SCALE } else { 1.0 };
-    let paint_size = number("paintSize").map(|v| v as f32).filter(|v| *v > 0.0);
-    let saved_range = match (number("minSize"), number("maxSize"), number("paintSize")) {
-        (Some(least), Some(most), Some(t)) if (0.0..=most).contains(&least) && (0.01..=16.0).contains(&most) && (0.0..=1.0).contains(&t) => {
-            Some((least as f32, most as f32, t as f32))
-        }
+    let spacing = decode_spacing(number("plotSpacing").unwrap_or(0.0)).clamp(0.005, 10.0);
+    let spacing_jitter = number("plotSpacingJitter").map_or(0.0, |v| (v / 10.0).clamp(0.0, 1.0) as f32);
+    let spacing_speed = number("plotSpacingSpeed").map_or(0.0, |v| (v / 10.0).clamp(0.0, 1.0) as f32);
+    let legacy_spacing_stride = match number("plotSpacingVersion") {
+        Some(v) => signed_f32(v) < 0.5,
+        None => number("dualBlendMode").is_some(),
+    };
+    let preview_size = number("previewSize").map_or(DEFAULT_PREVIEW_SIZE, signed_f32);
+    let slider_pair = |size_key: &str, opacity_key: &str| match (number(size_key), number(opacity_key)) {
+        (Some(s), Some(o)) => Some(ToolSliderPair::from_raw(s, o)),
         _ => None,
     };
-    let size = match saved_range {
-        Some((least, most, t)) if least > 0.0 && t < 1.0 || t < 0.01 => unit * (least + (most - least) * t),
-        _ => paint_size.map_or(max_size * unit, |s| max_size * unit * s.clamp(0.01, 1.0)),
-    }
-    .clamp(1.0, 2000.0);
+    let tool_pairs = [
+        slider_pair("paintSize", "paintOpacity"),
+        slider_pair("smudgeSize", "smudgeOpacity"),
+        slider_pair("eraseSize", "eraseOpacity"),
+    ];
+    let finger_pressure = [
+        number("paintPressure").map_or(1.0, sat_f32),
+        number("smudgePressure").map_or(1.0, sat_f32),
+        number("erasePressure").map_or(1.0, sat_f32),
+    ];
+    let authored_max_size = number("maxSize").map(|v| v.max(0.0) as f32);
+    let raw_max_size = authored_max_size.unwrap_or(1.0);
+    let raw_min_size = number("minSize").map(|v| v.max(0.0) as f32);
+    let unit = SIZE_UNIT_PX * if analytic_round { ANALYTIC_UNIT_SCALE } else { 1.0 };
+    let (lower_px, upper_px) = resolve_size_bounds_px(spacing, analytic_round, raw_max_size, raw_min_size);
+    let paint_pair = tool_pairs[ToolSlot::Paint as usize].unwrap_or_else(|| ToolSliderPair::preview_fallback(preview_size));
+    let size = slider_diameter_px(lower_px, upper_px, paint_pair.size);
+    settings.insert("curve_evaluator".into(), f32::from(CurveEvaluator::NaturalTable as u8));
     settings.insert("size".into(), size);
+    if let Some(min_raw) = raw_min_size {
+        settings.insert("min_size".into(), (unit * min_raw).min(layer_core::MAX_BRUSH_DIAMETER));
+    }
+    if let Some(max_raw) = authored_max_size {
+        settings.insert("max_size".into(), (unit * max_raw).clamp(0.5, layer_core::MAX_BRUSH_DIAMETER));
+    }
+    settings.insert("spacing".into(), spacing);
+    if spacing_jitter > 0.0 {
+        settings.insert("spacing_jitter".into(), spacing_jitter);
+    }
 
-    let raw_spacing = number("plotSpacing").map_or(0.1_f32, |v| v as f32);
-
-    let spacing_offset_px = (PROCREATE_SPACING_OFFSET_PX
-        + (raw_spacing.max(0.005) - PROCREATE_SPACING_FLOOR as f32).max(0.0) / std::f32::consts::SQRT_2)
-        .clamp(0.0, 16.0);
-    settings.insert("spacing_offset_px".into(), spacing_offset_px);
-    let widens = |v: f64| v > 0.0 && v <= 10.0;
-    let spread = (number("plotSpacingVersion") == Some(1.0) && graph("dynamicsPressurePlotSpacingJitter").is_none())
-        .then(|| Some((number("plotSpacing")?, number("plotSpacingJitter")?, number("plotSpacingSpeed")?)))
-        .flatten()
-        .filter(|&(s, j, k)| (widens(j) && k == 0.0 || j == 0.0 && widens(k)) && s.max(PROCREATE_SPACING_FLOOR) * (1.0 + j + k) <= 10.0);
-    if let Some((s, j, k)) = spread {
-        let s = s.max(PROCREATE_SPACING_FLOOR);
-        if j > 0.0 {
-            settings.insert("spacing".into(), (s * (1.0 + j / 2.0)) as f32);
-            settings.insert("spacing_jitter".into(), (j / (2.0 + j)) as f32);
-        } else {
-            settings.insert("spacing".into(), (s * (1.0 + k)) as f32);
-            settings.insert("spacing@speed".into(), (k / (1.0 + k)) as f32);
-        }
-    } else {
-        if let Some(sp) = number("plotSpacing") {
-            settings.insert("spacing".into(), (sp as f32).clamp(PROCREATE_SPACING_FLOOR as f32, 10.0));
-        }
-        if let Some(sj) = number("plotSpacingJitter") {
-            let v = (sj as f32 / 10.0).clamp(0.0, 1.0);
-            if v > 0.0 {
-                settings.insert("spacing_jitter".into(), v);
-            }
-        }
+    let global_tilt_angle = number("dynamicsTiltAngle").map_or(DEFAULT_TILT_ANGLE_FRACTION, sat_f32);
+    let lateral_d = decode_scatter_diameters(number("plotJitter").unwrap_or(0.0)).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS);
+    let lateral_tilt = switched_on("plotJitterTilt");
+    let lateral_tilt_angle = number("plotJitterTiltAngle").map(sat_f32);
+    let raw_longitudinal = number("plotJitterLongitudinal");
+    let inherit_longitudinal = raw_longitudinal.is_none();
+    let along_d = raw_longitudinal
+        .map_or(lateral_d, |v| decode_scatter_diameters(v).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS));
+    let longitudinal_tilt = match number("plotJitterLongitudinalTilt") {
+        Some(v) => v >= 0.5,
+        None if inherit_longitudinal => lateral_tilt,
+        None => false,
+    };
+    let longitudinal_tilt_angle = match number("plotJitterLongitudinalTiltAngle") {
+        Some(v) => Some(sat_f32(v)),
+        None if inherit_longitudinal => lateral_tilt_angle,
+        None => None,
+    };
+    let responses = load_responses(root, inherit_longitudinal)?;
+    for (&channel, knots) in &responses {
+        curves.insert(BrushCurveKey::from_response_channel(channel), CurveChoice::Points(knots.clone()));
     }
-    let lateral = number("plotJitter").map(|v| (v as f32 * PROCREATE_JITTER_SCALE).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS));
-    if let Some(j) = lateral && j > 0.0 {
-        settings.insert("scatter_across".into(), j);
+    if lateral_d > 0.0 {
+        settings.insert("scatter_across".into(), lateral_d);
     }
-    let along = number("plotJitterLongitudinal")
-        .map(|v| (v as f32 * PROCREATE_JITTER_SCALE).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS))
-        .or(lateral);
-    if let Some(j) = along && j > 0.0 {
-        settings.insert("scatter_along".into(), j);
+    if along_d > 0.0 {
+        settings.insert("scatter_along".into(), along_d);
     }
-    if lateral.is_some_and(|j| j > 0.0) || along.is_some_and(|j| j > 0.0) {
+    if lateral_d > 0.0 || along_d > 0.0 {
         settings.insert("scatter_radial".into(), 1.0);
         settings.insert("scatter_bias".into(), PROCREATE_JITTER_BIAS);
     }
-    let smoothing = ["plotSmoothing", "plotMovingAverageStabilization", "plotFFTSmoothingAmount"]
-        .into_iter()
-        .filter_map(&number)
-        .reduce(f64::max);
-    if let Some(smooth) = smoothing {
-        settings.insert("smoothing_strength".into(), smooth.clamp(0.0, 1.0) as f32);
-    }
+    settings.insert("input_filter".into(), f32::from(InputFilter::Ordered as u8));
+    settings.insert("smoothing_strength".into(), number("plotSmoothing").map_or(0.0, sat_f32));
     if let Some(ps) = number("dynamicsPressureSmoothing").filter(|&v| v > 0.0) {
-        settings.insert("pressure_smoothing".into(), ps.clamp(0.0, 1.0) as f32);
+        settings.insert("pressure_smoothing".into(), sat_f32(ps));
     }
+    let motion = ["plotFFTSmoothingAmount", "plotFFTSmoothingBias", "plotMovingAverageStabilization"].map(|k| number(k).map_or(0.0, sat_f32));
+    let lane_response = number("dynamicsPressureSpeed").map_or_else(|| {
+        let g = number("dynamicsPressureResponse").map_or(0.0, sat_f32);
+        [number("dynamicsPressureSizeSpeed").map_or(0.0, sat_f32), number("dynamicsPressureOpacitySpeed").map_or(0.0, sat_f32), number("dynamicsPressureBleedSpeed").map_or(0.0, sat_f32), g, g]
+    }, |v| [sat_f32(v); 5]);
     if let Some(falloff) = number("dynamicsFalloff").filter(|&v| v > 0.0) {
         let gap = (f64::from(size) * f64::from(settings.get("spacing").copied().unwrap_or(1.0)).max(0.005)).max(0.25);
         let (steps, points) = procreate_fall_off(falloff.min(1.0), gap);
@@ -803,41 +859,33 @@ fn import_brush_in<R: Read + Seek>(
         settings.insert("angle@stroke_random".into(), 1.0);
     }
 
-    let min_op = number("minOpacity").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-    let max_op = (number("maxOpacity").unwrap_or(1.0) as f32).clamp(min_op.max(0.01), 1.0);
-    let glazed_flow = number("dynamicsGlazedFlow").unwrap_or(1.0).clamp(0.01, 1.0) as f32;
-    let flow_at_full = (min_op + (max_op - min_op) * glazed_flow).clamp(0.01, 1.0).powf(OPACITY_FLOW_EXPONENT);
-    let opacity = number("paintOpacity")
-        .filter(|&t| (0.0..1.0).contains(&t))
-        .map_or(1.0, |t| ((min_op + (max_op - min_op) * t as f32) / max_op).clamp(0.01, 1.0));
-    settings.insert("opacity".into(), opacity);
+    let min_op = number("minOpacity").map_or(0.0, sat_f32);
+    let max_op = number("maxOpacity").map_or(1.0, sat_f32);
+    let glazed_flow = number("dynamicsGlazedFlow").map_or(1.0, sat_f32).clamp(0.01, 1.0);
+    let clamped_max_op = max_op.clamp(min_op.max(0.01), 1.0);
+    let flow_at_full = (min_op + (clamped_max_op - min_op) * glazed_flow).clamp(0.01, 1.0).powf(OPACITY_FLOW_EXPONENT);
+    settings.insert("opacity".into(), paint_pair.opacity);
+    settings.insert("min_opacity".into(), min_op);
+    settings.insert("max_opacity".into(), max_op);
     settings.insert("flow".into(), flow_at_full);
 
-    let older_render = match number("dynamicsRenderType").or_else(|| number("dynamicsGlazeType")) {
-        Some(kind) => usize::try_from(kind.round() as i64).ok().and_then(|slot| NUMBERED_RENDER_KINDS.get(slot).copied()),
-        None => number("dynamicsGlaze").map(|glaze| if glaze >= 0.5 { GLAZED } else { BLENDED }),
-    };
-    let render = older_render.unwrap_or_else(|| {
-        let overlap = if switched_on("renderingRecursiveMixing") {
-            if switched_on("renderingModulatedTransfer") { BrushAccumulation::Gradual } else { BrushAccumulation::Flow }
-        } else if switched_on("renderingMaxTransfer") {
-            BrushAccumulation::Max
-        } else {
-            BrushAccumulation::Flow
-        };
-        RenderKind { overlap, wet_mixing: true }
-    });
-    settings.insert("overlap".into(), render.overlap as u8 as f32);
+    let (overlap, recursive_mixing, clear_dilution) = decode_transfer(&number);
+    settings.insert("overlap".into(), overlap as u8 as f32);
 
     let saved_blend = number("extendedBlend2").or_else(|| number("extendedBlend")).or_else(|| number("blendMode"));
     if let Some(mode) = saved_blend.and_then(|id| procreate_blend(&PROCREATE_BRUSH_BLENDS, id)) {
         settings.insert("blend_mode".into(), mode as u8 as f32);
     }
+    let shape_filter_raw = number("shapeFilter");
+    let shape_sharp = shape_filter_raw.is_some_and(|v| v < 0.5);
+    let classic_tip_lod = !shape_sharp && shape_filter_raw.is_some() && switched_on("shapeFilterMode");
+    settings.insert("anti_aliasing".into(), if shape_sharp { 0.0 } else { 1.0 });
+    let sharp_grain = number("textureFilter").is_some_and(|v| v < 0.5);
+
     if switched_on("alphaThreshold") {
-        let amt = number("alphaThresholdAmount").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
-        if amt > 0.0 {
-            settings.insert("alpha_threshold".into(), amt);
-        }
+        let amt = number("alphaThresholdAmount").map_or(0.0, sat_f32);
+        settings.insert("alpha_threshold".into(), amt);
+        settings.insert("alpha_cutoff_mode".into(), f32::from(AlphaCutoffMode::Hard as u8));
     }
     if let Some(wet) = number("wetEdgesAmount").filter(|&v| v > 0.0) {
         settings.insert("wet_edge".into(), wet.clamp(0.0, 1.0) as f32);
@@ -848,14 +896,13 @@ fn import_brush_in<R: Read + Seek>(
         flags.edges_approx = true;
     }
 
-    let dilution = if render.wet_mixing { number("dynamicsMix").unwrap_or(0.0).clamp(0.0, 1.0) as f32 } else { 0.0 };
+    let raw_dilution = if clear_dilution { 0.0 } else { number("dynamicsMix").map_or(0.0, signed_f32) };
+    let dilution = raw_dilution.max(0.0);
     if dilution > 0.0 {
         let charge = number("dynamicsLoad").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
         let attack = number("dynamicsPressureMix").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
-        let laid = (charge + (1.0 - dilution).powf(DILUTION_POWER)).min(1.0).max(attack);
-        let stamps_per_step = layer_render_wgpu::WET_STEP_DIAMETERS / settings.get("spacing").copied().unwrap_or(1.0).max(0.005);
-        settings.insert("dilution".into(), (1.0 - laid).powf(1.0 / stamps_per_step.max(1.0)));
-        if laid <= 0.0 {
+        settings.insert("dilution".into(), dilution);
+        if dilution >= 1.0 && charge <= 0.0 && attack <= 0.0 {
             settings.insert("charge".into(), 0.0);
             settings.insert("attack".into(), 0.0);
         }
@@ -940,12 +987,12 @@ fn import_brush_in<R: Read + Seek>(
             && number("grainDepth") == Some(1.0)
             && number("grainDepthMinimum") == Some(0.0)
             && number("textureDepthTilt") == Some(0.0)
-            && graph("dynamicsPressureGrainDepthCurve").is_none()
+            && !responses.contains_key(&ResponseChannel::GrainDepth)
             && let Some(jitter) = number("grainDepthJitter").filter(|v| *v > 0.0 && *v <= 1.0)
         {
             settings.insert("grain_depth@random".into(), jitter as f32);
         }
-        let follows_size = (number("textureApplication") == Some(0.0) && depth > 0.0 && graph("dynamicsPressureGrainZoomCurve").is_none())
+        let follows_size = (number("textureApplication") == Some(0.0) && depth > 0.0 && !responses.contains_key(&ResponseChannel::GrainZoom))
             .then(|| number("textureZoom"))
             .flatten()
             .filter(|z| (0.0..=1.0).contains(z));
@@ -984,10 +1031,11 @@ fn import_brush_in<R: Read + Seek>(
         if let Some(ct) = number("textureContrast") {
             settings.insert("grain_contrast".into(), (ct as f32).clamp(-1.0, 1.0));
         }
-        if let Some(saved) = number("grainBlendModeExtended").or_else(|| number("grainBlendMode")) {
-            let mode = procreate_blend(&PROCREATE_GRAIN_BLENDS, saved).unwrap_or(GrainBlendMode::Multiply);
-            settings.insert("grain_mode".into(), mode as u8 as f32);
-        }
+        let grain_mode = number("grainBlendModeExtended")
+            .or_else(|| number("grainBlendMode"))
+            .and_then(|saved| procreate_blend(&PROCREATE_GRAIN_BLENDS, saved))
+            .unwrap_or(GrainBlendMode::Multiply);
+        settings.insert("grain_mode".into(), grain_mode as u8 as f32);
     }
 
     for (src, dst) in [
@@ -1029,7 +1077,7 @@ fn import_brush_in<R: Read + Seek>(
     let lighter_only = |light: &str, dark: &str| (number(dark) == Some(0.0)).then(|| number(light)).flatten().filter(|v| *v > 0.0 && *v <= 1.0).map(|v| v as f32);
     let either = |light: &str, dark: &str| Some(number(light).unwrap_or(0.0).max(number(dark).unwrap_or(0.0)).clamp(0.0, 1.0) as f32).filter(|v| *v > 0.0);
     let one_copy = settings.get("count").is_none_or(|&count| count <= 1.0);
-    if one_copy && graph("dynamicsPressureLightnessJitterCurve").is_none() && let Some(light) = lighter_only("dynamicsJitterLightness", "dynamicsJitterDarkness") {
+    if one_copy && !responses.contains_key(&ResponseChannel::LightnessJitter) && let Some(light) = lighter_only("dynamicsJitterLightness", "dynamicsJitterDarkness") {
         settings.insert("stamp_lightness_jitter@random".into(), light);
     } else if let Some(stamp_lit) = either("dynamicsJitterLightness", "dynamicsJitterDarkness") {
         settings.insert("stamp_lightness_jitter".into(), stamp_lit);
@@ -1052,64 +1100,18 @@ fn import_brush_in<R: Read + Seek>(
         }
     }
 
-    let shaped = |curve: &str| graph(curve).and_then(|p| normalize_capy_curve(&p)).filter(|points| !layer_ui::same_curve_points(points, &LINEAR_CURVE));
-    let overall = shaped("dynamicsPressureOverall");
-    let flow_graph = settings
-        .get("flow@pressure")
-        .is_some_and(|amount| *amount > 0.0)
-        .then_some(("flow@pressure", "dynamicsPressureTransferModulationCurve"));
-    let own_curves: Vec<_> = [("size@pressure", "dynamicsPressureSizeCurve"), ("opacity@pressure", "dynamicsPressureOpacityCurve")].into_iter().chain(flow_graph).collect();
-    let mut responses: Vec<(&'static str, Vec<[f32; 2]>)> = settings.iter()
-        .filter(|&(key, &amount)| amount > 0.0 && key.ends_with("@pressure"))
-        .filter_map(|(key, _)| match layer_ui::BrushCurveKey::parse(key)? { layer_ui::BrushCurveKey::Setting(key) => Some(key), _ => None })
-        .map(|key| {
-            let own = own_curves.iter().find(|(own, _)| *own == key).and_then(|(_, curve)| shaped(curve));
-            let combined = compose_curves(own.as_deref(), overall.as_deref());
-            (key, combined.unwrap_or_else(|| LINEAR_CURVE.to_vec()))
-        })
-        .collect();
-    let p_op = number("dynamicsPressureOpacity").unwrap_or(0.0) as f32;
-    if (max_op - min_op).abs() < 1e-4 {
-        settings.remove("opacity@pressure");
-        responses.retain(|(k, _)| *k != "opacity@pressure");
-    } else if p_op.abs() > 1e-4 {
-        let own_op = shaped("dynamicsPressureOpacityCurve");
-        let op_base = compose_curves(own_op.as_deref(), overall.as_deref());
-        let pts: Vec<[f32; 2]> = (0..=COMPOSED_CURVE_STEPS)
-            .map(|k| {
-                let p = k as f32 / COMPOSED_CURVE_STEPS as f32;
-                let c = op_base.as_deref().map_or(p, |pts| layer_core::curve_value(pts, p));
-                let p_alpha = if p_op >= 0.0 {
-                    (1.0 - p_op * (1.0 - c)).clamp(0.0, 1.0)
-                } else {
-                    (1.0 + p_op * c).clamp(0.0, 1.0)
-                };
-                let ranged = (min_op + (max_op - min_op) * glazed_flow * p_alpha).clamp(0.01, 1.0);
-                let ratio = (ranged.powf(OPACITY_FLOW_EXPONENT) / flow_at_full.max(1e-5)).clamp(0.0, 1.0);
-                [p, ratio]
-            })
-            .collect();
-        settings.insert("opacity@pressure".into(), 1.0);
-        responses.retain(|(k, _)| *k != "opacity@pressure");
-        responses.push(("opacity@pressure", pts));
-    }
-    let shared = overall.or_else(|| responses.iter().find(|(key, _)| *key == "size@pressure").map(|(_, size)| size.clone())
-        .filter(|size| responses.iter().all(|(_, points)| layer_ui::same_curve_points(points, size))));
-    curves.extend(input_curves(PenInput::Pressure, Some(shared.as_deref().unwrap_or(&LINEAR_CURVE)), responses.iter().map(|(key, points)| (*key, points.as_slice()))));
-    let speed_keys: Vec<&'static str> = ["size@speed", "opacity@speed", "spacing@speed"].into_iter().filter(|key| settings.contains_key(*key)).collect();
+    let speed_keys: Vec<&'static str> = ["size@speed", "opacity@speed"].into_iter().filter(|key| settings.contains_key(*key)).collect();
     if !speed_keys.is_empty() {
-        let (slower, wider) = (procreate_speed_curve(|fast| 1.0 - fast), procreate_speed_curve(|fast| fast));
+        let slower = procreate_speed_curve(|fast| 1.0 - fast);
         let speed_op = number("dynamicsSpeedOpacity").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
         let eased_op = (speed_op > 0.0).then(|| {
             settings.insert("opacity@speed".into(), 1.0);
             procreate_speed_curve(|fast| {
-                let ranged = (min_op + (max_op - min_op) * glazed_flow * (1.0 - speed_op * fast).clamp(0.0, 1.0)).clamp(0.01, 1.0);
+                let ranged = (min_op + (clamped_max_op - min_op) * glazed_flow * (1.0 - speed_op * fast).clamp(0.0, 1.0)).clamp(0.01, 1.0);
                 (ranged.powf(OPACITY_FLOW_EXPONENT) / flow_at_full.max(1e-5)).clamp(0.0, 1.0)
             })
         });
-        let shared = if speed_keys.iter().all(|key| *key == "spacing@speed") {
-            wider.as_slice()
-        } else if speed_keys.iter().all(|key| *key == "opacity@speed")
+        let shared = if speed_keys.iter().all(|key| *key == "opacity@speed")
             && let Some(eased) = eased_op.as_deref()
         {
             eased
@@ -1118,9 +1120,7 @@ fn import_brush_in<R: Read + Seek>(
         };
         curves.extend(input_curves(PenInput::Speed, Some(shared),
             speed_keys.iter().map(|&key| {
-                let pts = if key == "spacing@speed" {
-                    wider.as_slice()
-                } else if key == "opacity@speed" && let Some(eased) = eased_op.as_deref() {
+                let pts = if key == "opacity@speed" && let Some(eased) = eased_op.as_deref() {
                     eased
                 } else {
                     slower.as_slice()
@@ -1152,14 +1152,15 @@ fn import_brush_in<R: Read + Seek>(
             own.iter().filter(|(key, _)| settings.contains_key(*key)).map(|(key, points)| (*key, points.as_slice()))));
     }
 
-    let least = number("minSize").map_or(0.0, |v| v as f32).clamp(0.0, max_size) * unit;
-    let small = if max_size < SMALL_PREVIEW_UNITS { (0.1 - max_size.min(0.08)) * 9.5 } else { 0.0 };
+    let max_size_preview = raw_max_size.clamp(0.01, 16.0);
+    let least = raw_min_size.unwrap_or(0.0).clamp(0.0, max_size_preview) * unit;
+    let small = if max_size_preview < SMALL_PREVIEW_UNITS { (0.1 - max_size_preview.min(0.08)) * 9.5 } else { 0.0 };
     let speed_size = 0.3 * number("dynamicsSpeedSize").unwrap_or(0.0).abs() as f32;
-    let share = (speed_size + small + number("previewSize").unwrap_or(0.3) as f32 / (max_size / 2.0).max(1.0)).clamp(0.0, 1.0);
+    let share = (speed_size + small + preview_size / (max_size_preview / 2.0).max(1.0)).clamp(0.0, 1.0);
     let upright = 1.0 - settings.get("size@tilt").copied().unwrap_or(0.0);
     let canvas_scale = layer_ui::PREVIEW_CANVAS[1] as f32 / layer_ui::PROCREATE_PREVIEW_CANVAS[1];
     let preview = layer_ui::BrushPreview {
-        size: (least + (max_size * unit - least) * share) * canvas_scale / upright.max(0.01),
+        size: (least + (max_size_preview * unit - least) * share) * canvas_scale / upright.max(0.01),
         pressure_min: number("previewPressureMinimum").unwrap_or(0.0) as f32,
         pressure_scale: number("previewPressureScale").unwrap_or(1.0) as f32,
         tilt_angle: switched_on("previewTiltEnabled").then(|| number("previewTiltAngleOffset").unwrap_or(0.0) as f32),
@@ -1214,6 +1215,29 @@ fn import_brush_in<R: Read + Seek>(
         source_uid: None,
     };
 
+    let mut tilt_gates = BTreeMap::new();
+    for (ch, en, ang) in [
+        (TiltGateChannel::ScatterAcross, lateral_tilt, lateral_tilt_angle),
+        (TiltGateChannel::ScatterAlong, longitudinal_tilt, longitudinal_tilt_angle),
+    ] {
+        if en || ang.is_some() { tilt_gates.insert(ch, TiltGate { enabled: en, angle: ang }); }
+    }
+    let options = BrushOptions {
+        spacing_caps_size: true, tool_pairs, finger_pressure, spacing_speed, legacy_spacing_stride,
+        recursive_mixing, global_tilt_angle, tilt_gates, classic_tip_lod, sharp_grain,
+        preview: Some(StrokePreviewParams {
+            stamp: switched_on("stamp"), size: preview_size,
+            pressure_min: number("previewPressureMinimum").map_or(0.0, signed_f32),
+            pressure_scale: number("previewPressureScale").map_or(0.5, |v| signed_f32(v / 2.0)),
+            tilt_enabled: switched_on("previewTiltEnabled"),
+            tilt_offset: number("previewTiltAngleOffset").map_or(0.0, signed_f32),
+            wet_mix: switched_on("previewWetMixEnabled"),
+        }),
+        motion,
+        lane_response,
+        screen_size: false,
+    };
+
     let brush = PackBrush {
         uid: PortableId::random(),
         base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
@@ -1226,6 +1250,7 @@ fn import_brush_in<R: Read + Seek>(
         second_tip: None,
         texture,
         brush_type: None,
+        options: (!options.is_default()).then_some(options),
         meta: Some(meta),
     };
     brush.validate_authored().map_err(|_| BrushEntryError::Damaged)?;

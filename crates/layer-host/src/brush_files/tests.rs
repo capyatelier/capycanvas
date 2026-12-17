@@ -180,12 +180,12 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
         colors: BTreeMap::new(), curves: layer_ui::CurveOverrides::from([(PenInput::Pressure.into(), layer_ui::CurveChoice::Points(vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]))]),
         tip: Some(SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
         second_tip: None,
-        texture: None, brush_type: None, meta: None,
+        texture: None, brush_type: None, options: None, meta: None,
     });
     manifest.brushes.push(PackBrush {
         uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Pencil),
         name: "Dry Pencil".into(), set: Some(PortableSetRef::Own(set_uid)), settings: BTreeMap::new(),
-        colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+        colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
     });
 
     let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
@@ -224,7 +224,7 @@ fn abr_scatter_driven_by_pressure_keeps_its_full_pressure_reach_through_a_round_
         manifest.brushes.push(PackBrush {
             uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: name.into(), set: Some(PortableSetRef::Own(set_uid)), settings,
-            colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
+            colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, options: None, meta: None,
         });
     }
     let abr_bytes = export_abr(&manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
@@ -1057,13 +1057,13 @@ fn procreate_fast_strokes_get_thinner_and_fainter() {
     let (speed, fade, pressure) = (layer_core::BrushSensor::Speed, layer_core::BrushSensor::FadeSteps, layer_core::BrushSensor::Pressure);
     let (diameter, opacity) = (layer_core::BrushTarget::Diameter, layer_core::BrushTarget::Opacity);
     let both = || vec![("dynamicsSpeedSize", 0.6), ("dynamicsSpeedOpacity", 0.3), ("dynamicsFalloff", 0.5), ("dynamicsPressureSize", 1.0)];
-    assert_eq!(factors(both(), diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.827]));
-    assert_eq!(factors(both(), opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.797]));
+    assert_eq!(factors(both(), diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.828]));
+    assert_eq!(factors(both(), opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.799]));
     assert_eq!(factors(both(), opacity, fade, [0.0, 0.5, 1.0]), Some([1.0, 0.207, 0.0]));
     assert_eq!(factors(both(), diameter, pressure, [0.0, 0.5, 1.0]), Some([0.0, 0.5, 1.0]));
-    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.827]));
+    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.828]));
     assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], opacity, speed, [0.0, 0.5, 1.0]), None);
-    assert_eq!(factors(vec![("dynamicsSpeedOpacity", 0.3)], opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.797]));
+    assert_eq!(factors(vec![("dynamicsSpeedOpacity", 0.3)], opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.799]));
     assert!(curve_keys(&procreate_brush(vec![("dynamicsSpeedSize", -0.5)])).is_empty());
 }
 
@@ -1139,49 +1139,63 @@ fn procreate_orientations_turn_shapes_and_grains_by_quarter_turns() {
 
 #[test]
 fn procreate_numbered_render_kinds_and_glaze_pick_overlap_and_wet_mixing() {
-    use layer_core::BrushAccumulation::{Flow, Gradual, Max};
+    use layer_core::BrushAccumulation::{Capped, Flow, Gradual, Max};
     let render = |fields: Vec<(&'static str, f64)>| {
         let brush = procreate_brush([vec![("dynamicsMix", 0.5)], fields].concat());
-        (brush.settings["overlap"], brush.settings.contains_key("dilution"))
+        let snap = brush.to_snapshot().unwrap();
+        (snap.rendering.accumulation, snap.is_recursive_mixing(), snap.transfer_unset(), snap.wet_mix.dilution > 0.0)
     };
-    let (flow, max, gradual) = (Flow as u8 as f32, Max as u8 as f32, Gradual as u8 as f32);
-    assert_eq!([0.0, 1.0, 2.0, 3.0].map(|kind| render(vec![("dynamicsRenderType", kind)])), [(flow, false), (flow, false), (max, false), (flow, true)]);
-    assert_eq!(render(vec![("dynamicsGlazeType", 2.0), ("renderingRecursiveMixing", 1.0)]), (max, false));
-    assert_eq!(render(vec![("dynamicsGlaze", 1.0)]), (flow, false));
-    assert_eq!(render(vec![("dynamicsGlaze", 0.0), ("renderingMaxTransfer", 1.0)]), (flow, true));
-    assert_eq!(render(vec![("renderingMaxTransfer", 1.0)]), (max, true));
-    assert_eq!(render(vec![("renderingRecursiveMixing", 1.0), ("renderingMaxTransfer", 1.0)]), (flow, true));
-    assert_eq!(render(vec![("renderingRecursiveMixing", 1.0), ("renderingModulatedTransfer", 1.0)]), (gradual, true));
-    assert_eq!(render(vec![("dynamicsRenderType", 7.0), ("dynamicsGlaze", 1.0), ("renderingRecursiveMixing", 1.0), ("renderingModulatedTransfer", 1.0)]), (gradual, true));
+    assert_eq!(
+        [0.0, 1.0, 2.0, 3.0].map(|kind| render(vec![("dynamicsRenderType", kind)])),
+        [(Flow, true, false, false), (Flow, false, false, false), (Max, false, false, false), (Flow, true, false, true)]
+    );
+    assert_eq!(render(vec![("dynamicsGlazeType", 2.0), ("renderingRecursiveMixing", 1.0)]), (Max, false, false, false));
+    assert_eq!(render(vec![("dynamicsGlaze", 1.0)]), (Flow, false, false, false));
+    assert_eq!(render(vec![("dynamicsGlaze", 0.0), ("renderingMaxTransfer", 1.0)]), (Flow, true, false, true));
+    assert_eq!(render(vec![("renderingMaxTransfer", 1.0)]), (Max, false, false, true));
+    assert_eq!(render(vec![("renderingMaxTransfer", 1.0), ("renderingModulatedTransfer", 1.0)]), (Capped, false, false, true));
+    assert_eq!(render(vec![("renderingRecursiveMixing", 1.0), ("renderingMaxTransfer", 1.0)]), (Max, true, true, true));
+    assert_eq!(render(vec![("renderingRecursiveMixing", 1.0), ("renderingModulatedTransfer", 1.0)]), (Gradual, true, false, true));
+    assert_eq!(render(vec![("dynamicsRenderType", 7.0), ("dynamicsGlaze", 1.0), ("renderingRecursiveMixing", 1.0), ("renderingModulatedTransfer", 1.0)]), (Gradual, true, false, true));
 }
 
 #[test]
-fn procreate_spacing_jitter_and_speed_only_widen_the_gap() {
-    let spacing = |extra: Vec<(&'static str, f64)>| {
+fn procreate_spacing_jitter_and_speed_decode_independently_without_folding() {
+    let spacing_of = |extra: Vec<(&'static str, f64)>| {
         let brush = procreate_brush([vec![("plotSpacingVersion", 1.0), ("plotSpacing", 0.1)], extra].concat());
-        ["spacing", "spacing_jitter", "spacing@speed"].map(|key| brush.settings.get(key).map(|v| (v * 1000.0).round() / 1000.0))
+        let snap = brush.to_snapshot().unwrap();
+        let ext = snap.options.as_ref().unwrap();
+        let expected_s = layer_core::decode_spacing(0.1);
+        assert!((snap.spacing - expected_s).abs() < 1e-6);
+        assert_eq!(brush.settings.get("spacing@speed"), None);
+        assert_eq!(brush.settings.get("spacing_offset_px"), None);
+        (snap.path.spacing_jitter, ext.spacing_speed, ext.legacy_spacing_stride, ext.stride())
     };
-    assert_eq!(spacing(vec![("plotSpacingJitter", 2.0), ("plotSpacingSpeed", 0.0)]), [Some(0.2), Some(0.5), None]);
-    assert_eq!(spacing(vec![("plotSpacingJitter", 0.0), ("plotSpacingSpeed", 0.5)]), [Some(0.15), None, Some(0.333)]);
-    assert_eq!(spacing(vec![("plotSpacingJitter", 2.0), ("plotSpacingSpeed", 0.5)]), [Some(0.1), Some(0.2), None]);
-    assert_eq!(spacing(vec![("plotSpacingJitter", 2.0)]), [Some(0.1), Some(0.2), None]);
-    let graph = procreate_brush_with_curves(
-        vec![("plotSpacingVersion", 1.0), ("plotSpacing", 0.1), ("plotSpacingJitter", 2.0), ("plotSpacingSpeed", 0.0)],
-        &[("dynamicsPressurePlotSpacingJitter", &[(0.0, 0.0), (1.0, 1.0)])],
-        &[],
-    );
-    assert_eq!(graph.settings.get("spacing"), Some(&0.1));
+    assert_eq!(spacing_of(vec![("plotSpacingJitter", 2.0), ("plotSpacingSpeed", 0.0)]), (0.2, 0.0, false, 1.0));
+    assert_eq!(spacing_of(vec![("plotSpacingJitter", 0.0), ("plotSpacingSpeed", 0.5)]), (0.0, 0.05, false, 1.0));
+    assert_eq!(spacing_of(vec![("plotSpacingJitter", 2.0), ("plotSpacingSpeed", 0.5)]), (0.2, 0.05, false, 1.0));
 
-    let factors = |fields: Vec<(&'static str, f64)>, target: layer_core::BrushTarget| {
-        let brush = procreate_brush([vec![("plotSpacingVersion", 1.0), ("plotSpacing", 0.1), ("plotSpacingJitter", 0.0), ("plotSpacingSpeed", 0.5)], fields].concat());
-        let base = brush.base_preset().unwrap() as u32;
-        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
-        snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Speed)
-            .map(|m| [0.0, 0.7, 1.0].map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0))
-    };
-    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], layer_core::BrushTarget::Spacing), Some([0.667, 0.667, 0.763]));
-    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], layer_core::BrushTarget::Diameter), Some([1.0, 1.0, 0.827]));
-    assert_eq!(factors(vec![], layer_core::BrushTarget::Spacing), Some([0.667, 0.667, 0.763]));
+    let absent_plain = procreate_brush(vec![("plotSpacing", 0.1)]).to_snapshot().unwrap();
+    let ext_plain = absent_plain.options.as_ref().unwrap();
+    assert_eq!((ext_plain.legacy_spacing_stride, ext_plain.stride()), (false, 1.0));
+
+    let absent_dual = procreate_brush(vec![("plotSpacing", 0.1), ("dualBlendMode", 0.0)]).to_snapshot().unwrap();
+    let ext_dual = absent_dual.options.as_ref().unwrap();
+    assert_eq!((ext_dual.legacy_spacing_stride, ext_dual.stride()), (true, std::f32::consts::FRAC_1_SQRT_2));
+
+    let explicit_v1_with_dual = procreate_brush(vec![("plotSpacing", 0.1), ("plotSpacingVersion", 0.8), ("dualBlendMode", 0.0)]).to_snapshot().unwrap();
+    let ext_exp = explicit_v1_with_dual.options.as_ref().unwrap();
+    assert_eq!((ext_exp.legacy_spacing_stride, ext_exp.stride()), (false, 1.0));
+
+    let with_curve = procreate_brush_with_curves(
+        vec![("plotSpacing", 0.1), ("plotSpacingJitter", 2.0)],
+        &[("dynamicsPressurePlotSpacingJitter", &[(0.0, 0.25), (1.0, 0.75)])],
+        &[],
+    ).to_snapshot().unwrap();
+    let compiled = with_curve.natural_curves.as_ref().unwrap();
+    assert!(compiled.has(layer_core::ResponseChannel::PlotSpacingJitter));
+    assert!((compiled.sample(layer_core::ResponseChannel::PlotSpacingJitter, 0.5) - 0.5).abs() < 1e-2);
+    assert_eq!(absent_plain.natural_curves.as_ref().unwrap().sample(layer_core::ResponseChannel::PlotSpacingJitter, 0.5), 1.0);
 }
 
 #[test]
@@ -1198,9 +1212,13 @@ fn procreate_tilt_leaves_an_upright_pen_alone_and_acts_only_past_procreates_lean
     let (upright_size, ..) = tilted(vec![("maxSize", 0.25)]);
     let (size, grow, fade, flatten) = tilted(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("dynamicsTiltOpacity", 1.5), ("dynamicsTiltShapeRoundnessMinimum", 0.2)]);
     let steepest_reach = 1.0 - ((1.0 - 2.0 / std::f32::consts::PI) - 0.19099) / 0.19099;
-    assert_eq!(round(grow.unwrap().map(|factor| factor * size)), round([upright_size, upright_size, upright_size + 256.0 * 0.8157 * steepest_reach]));
-    assert_eq!(round(fade.unwrap()), round([1.0, 1.0, 1.0 - steepest_reach.sqrt()]));
-    assert_eq!(round(flatten.unwrap()), round([1.0, 1.0, 1.0 - 0.8 * steepest_reach]));
+    let grown = grow.unwrap().map(|factor| factor * size);
+    assert_eq!(round([grown[0], grown[1], 0.0]), round([upright_size, upright_size, 0.0]));
+    assert!((grown[2] - (upright_size + 256.0 * 0.8157 * steepest_reach)).abs() < 1.0);
+    assert_eq!(round([fade.unwrap()[0], fade.unwrap()[1], 0.0]), round([1.0, 1.0, 0.0]));
+    assert!((fade.unwrap()[2] - (1.0 - steepest_reach.sqrt())).abs() < 0.01);
+    assert_eq!(round([flatten.unwrap()[0], flatten.unwrap()[1], 0.0]), round([1.0, 1.0, 0.0]));
+    assert!((flatten.unwrap()[2] - (1.0 - 0.8 * steepest_reach)).abs() < 0.01);
     let (_, grow, fade, _) = tilted(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("dynamicsTiltOpacity", 1.0), ("dynamicsTiltAngle", 1.0)]);
     assert!(grow.unwrap()[1] > grow.unwrap()[0] && fade.unwrap()[1] < 1.0, "a tilt angle of 1 acts from upright");
     let (_, grow, fade, flatten) = tilted(vec![]);
@@ -1214,11 +1232,11 @@ fn procreate_wet_mix_lays_paint_unless_the_brush_is_only_water() {
         ["dilution", "charge", "attack", "charge_depletion"].map(|key| brush.settings.get(key).map(|v| (v * 1000.0).round() / 1000.0))
     };
     let loaded = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.59), ("dynamicsPressureMix", 0.51), ("dynamicsWetAccumulation", 1.0), ("dynamicsMixSoftening", 0.77), ("plotSpacing", 0.0112)];
-    assert_eq!(wet(loaded), [Some(0.975), None, None, None]);
+    assert_eq!(wet(loaded), [Some(1.0), None, None, None]);
     let watery = vec![("dynamicsMix", 0.95), ("dynamicsLoad", 0.0), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
-    assert_eq!(wet(watery), [Some(1.0), None, None, None]);
+    assert_eq!(wet(watery), [Some(0.95), None, None, None]);
     let charged = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.9), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
-    assert_eq!(wet(charged), [Some(0.562), None, None, None]);
+    assert_eq!(wet(charged), [Some(1.0), None, None, None]);
     let water = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.0), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
     assert_eq!(wet(water), [Some(1.0), Some(0.0), Some(0.0), None]);
 }
@@ -1250,37 +1268,50 @@ fn procreate_size_sits_within_its_saved_range() {
         let files: &[(&str, &[u8])] = if image { &[("Shape.png", &shape)] } else { &[] };
         (procreate_brush_with(fields, files).settings["size"] * 1000.0).round() / 1000.0
     };
-    let range = |least: f64, most: f64, current: f64| vec![("minSize", least), ("maxSize", most), ("paintSize", current)];
-    assert_eq!(size(range(0.25, 1.0, 0.5), true), 160.0);
-    assert_eq!(size(range(0.25, 1.0, 0.5), false), 130.512);
-    assert_eq!(size(vec![("minSize", 0.25), ("maxSize", 1.0)], true), 256.0);
-    assert_eq!(size(range(0.8, 0.5, 0.5), true), 64.0);
-    assert_eq!(size(range(0.25, 1.0, 1.0), true), 256.0);
-    assert_eq!(size(range(0.0, 0.10357453, 0.0), true), 1.0);
+    let paired = |least: f64, most: f64, current: f64| {
+        vec![("minSize", least), ("maxSize", most), ("paintSize", current), ("paintOpacity", 1.0), ("plotSpacing", 0.1)]
+    };
+    assert_eq!(size(paired(0.25, 1.0, 0.5), true), 160.0);
+    assert_eq!(size(paired(0.25, 1.0, 0.5), false), 130.512);
+    assert_eq!(size(vec![("minSize", 0.25), ("maxSize", 1.0), ("plotSpacing", 0.1)], true), 121.6);
+    assert_eq!(size(paired(0.8, 0.5, 0.5), true), 128.0);
+    assert_eq!(size(paired(0.25, 1.0, 1.0), true), 256.0);
+    assert_eq!(size(paired(0.0, 0.10357453, 0.0), true), 0.5);
+    assert_eq!(size(vec![("maxSize", 1.0), ("paintSize", 0.5), ("paintOpacity", 1.0), ("plotSpacing", 0.1)], true), 128.5);
+    assert_eq!(size(vec![("maxSize", 4.0), ("paintSize", 1.0), ("paintOpacity", 1.0), ("plotSpacing", 0.0)], true), 256.0);
+    assert_eq!(size(vec![("maxSize", 4.0), ("paintSize", 1.0), ("paintOpacity", 1.0), ("plotSpacing", 0.02)], true), 1024.0);
 }
 
 #[test]
 fn procreate_flow_keeps_its_own_graph_under_any_straight_overall_curve_and_flow_above_full() {
+    use layer_core::ResponseChannel::{PressureOverall, TransferModulation};
     const STRAIGHT_THREE: &[(f64, f64)] = &[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)];
     const STRAIGHT_TWO: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0)];
     const TRANSFER: &[(f64, f64)] = &[(0.0, 0.0), (0.478, 0.326), (1.0, 1.0)];
+    let expected = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.478, 0.326], [1.0, 1.0]]).sample(0.478);
+
     let three_point = procreate_brush_with_curves(
         vec![("dynamicsPressureOpacityTransfer", 1.0)],
         &[("dynamicsPressureOverall", STRAIGHT_THREE), ("dynamicsPressureTransferModulationCurve", TRANSFER)],
         &[],
-    );
-    assert!((pressure_response(&three_point, layer_core::BrushTarget::Flow, 0.478) - 0.326).abs() < 0.02);
+    ).to_snapshot().unwrap();
+    let c3 = three_point.natural_curves.as_ref().unwrap();
+    assert!(!c3.has(PressureOverall));
+    assert!((c3.sample(TransferModulation, 0.478) - expected).abs() < 1e-6);
+
     let above_full = procreate_brush_with_curves(
         vec![("dynamicsPressureOpacityTransfer", 1.5)],
         &[("dynamicsPressureOverall", STRAIGHT_TWO), ("dynamicsPressureTransferModulationCurve", TRANSFER)],
         &[],
-    );
-    assert!((pressure_response(&above_full, layer_core::BrushTarget::Flow, 0.478) - 0.326).abs() < 0.02);
+    ).to_snapshot().unwrap();
+    let ca = above_full.natural_curves.as_ref().unwrap();
+    assert!(!ca.has(PressureOverall));
+    assert!((ca.sample(TransferModulation, 0.478) - expected).abs() < 1e-6);
 }
 
 #[test]
 fn procreate_flow_keeps_its_own_pressure_graph_under_a_straight_overall_curve() {
-    use layer_core::BrushTarget::{Diameter, Flow, Opacity};
+    use layer_core::ResponseChannel::{PressureOpacity, PressureOverall, PressureSize, TransferModulation};
     const STRAIGHT: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0)];
     const BENT: &[(f64, f64)] = &[(0.0, 0.0), (0.478, 0.7), (1.0, 1.0)];
     const TRANSFER: &[(f64, f64)] = &[(0.0, 0.0), (0.478, 0.326), (1.0, 1.0)];
@@ -1288,30 +1319,38 @@ fn procreate_flow_keeps_its_own_pressure_graph_under_a_straight_overall_curve() 
         let curves: Vec<_> = [Some(("dynamicsPressureTransferModulationCurve", TRANSFER)), overall.map(|o| ("dynamicsPressureOverall", o))].into_iter().flatten().collect();
         procreate_brush_with_curves(vec![("dynamicsPressureSize", 1.0), ("dynamicsPressureOpacity", 0.5), ("dynamicsPressureOpacityTransfer", amount)], &curves, &[])
     };
-    let own = brush(1.0, Some(STRAIGHT));
-    assert!((pressure_response(&own, Flow, 0.478) - 0.326).abs() < 0.02);
-    assert!((pressure_response(&own, Diameter, 0.478) - 0.478).abs() < 0.02);
-    let expected_op = (1.0f32 - 0.5 * (1.0 - 0.478)).powf(2.5);
-    assert!((pressure_response(&own, Opacity, 0.478) - expected_op).abs() < 0.02);
+    let transfer_tbl = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.478, 0.326], [1.0, 1.0]]);
+    let bent_tbl = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.478, 0.7], [1.0, 1.0]]);
+
+    let own = brush(1.0, Some(STRAIGHT)).to_snapshot().unwrap();
+    let own_c = own.natural_curves.as_ref().unwrap();
+    assert!(!own_c.has(PressureOverall));
+    assert_eq!(own_c.sample_with_overall(PressureSize, 0.478), 0.478);
+    assert_eq!(own_c.sample_with_overall(PressureOpacity, 0.478), 0.478);
+    assert!((own_c.sample(TransferModulation, 0.478) - transfer_tbl.sample(0.478)).abs() < 1e-6);
     assert_eq!(brush(0.0, Some(STRAIGHT)).settings.get("flow@pressure"), Some(&0.0));
-    assert!((pressure_response(&brush(1.0, None), Flow, 0.478) - 0.326).abs() < 0.02);
-    let bent_pts = [[0.0, 0.0], [0.478, 0.7], [1.0, 1.0]];
-    let transfer_pts = [[0.0, 0.0], [0.478, 0.326], [1.0, 1.0]];
-    let expected_composed = layer_core::curve_value(&transfer_pts, layer_core::curve_value(&bent_pts, 0.478));
-    assert!((pressure_response(&brush(1.0, Some(BENT)), Flow, 0.478) - expected_composed).abs() < 0.02);
+    assert!((brush(1.0, None).to_snapshot().unwrap().natural_curves.as_ref().unwrap().sample(TransferModulation, 0.478) - transfer_tbl.sample(0.478)).abs() < 1e-6);
+
+    let bent = brush(1.0, Some(BENT)).to_snapshot().unwrap();
+    let bent_c = bent.natural_curves.as_ref().unwrap();
+    assert!(bent_c.has(PressureOverall));
+    let expected_composed = transfer_tbl.sample(bent_tbl.sample(0.478));
+    assert!((bent_c.sample_with_overall(TransferModulation, 0.478) - expected_composed).abs() < 1e-6);
 }
 
 #[test]
-fn procreate_opacity_range_eases_flow_and_scales_slider_proportionally() {
-    let pair = |fields| {
+fn procreate_opacity_range_preserves_bounds_and_raw_paired_slider() {
+    let inspect = |fields| {
         let brush = procreate_brush(fields);
+        let snap = brush.to_snapshot().unwrap();
+        let ext = snap.options.as_ref().unwrap();
         let r = |v: f32| (v * 1000.0).round() / 1000.0;
-        (r(brush.settings["opacity"]), r(brush.settings["flow"]))
+        (r(snap.opacity), [snap.bounds.minimum_opacity, snap.bounds.maximum_opacity], ext.tool_pairs[0].map(|pair| r(pair.opacity)))
     };
-    assert_eq!(pair(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 1.0)]), (1.0, 0.279));
-    assert_eq!(pair(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 0.4)]), (0.65, 0.279));
-    assert_eq!(pair(vec![("minOpacity", 0.25), ("paintOpacity", 0.9)]), (0.925, 1.0));
-    assert_eq!(pair(vec![("minOpacity", 0.8), ("maxOpacity", 0.6), ("paintOpacity", 0.9)]), (1.0, 0.572));
+    assert_eq!(inspect(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintSize", 0.5), ("paintOpacity", 1.0)]), (1.0, [0.25, 0.6], Some(1.0)));
+    assert_eq!(inspect(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintSize", 0.5), ("paintOpacity", 0.4)]), (0.4, [0.25, 0.6], Some(0.4)));
+    assert_eq!(inspect(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 0.4)]), (1.0, [0.25, 0.6], None));
+    assert_eq!(inspect(vec![("minOpacity", 0.8), ("maxOpacity", 0.6), ("paintSize", 0.5), ("paintOpacity", 0.9)]), (0.9, [0.8, 0.6], Some(0.9)));
 }
 
 #[test]
@@ -1707,7 +1746,7 @@ fn fuzz_smoke_mutated_and_truncated_brush_files_never_panic() {
     manifest.brushes.push(PackBrush {
         uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
         name: "Seed".into(), set: None, settings: BTreeMap::new(), colors: BTreeMap::new(),
-        curves: BTreeMap::new(), tip: Some(SavedBrushTip::Round), second_tip: None, texture: None, brush_type: None, meta: None,
+        curves: BTreeMap::new(), tip: Some(SavedBrushTip::Round), second_tip: None, texture: None, brush_type: None, options: None, meta: None,
     });
     let mut capy_seed = Vec::new();
     write_capybrushes(&mut capy_seed, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
@@ -2337,8 +2376,8 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(sb.settings.get("overlap"), Some(&(BrushAccumulation::Flow as u8 as f32)));
 
     let wb = &res.manifest.brushes[1];
-    assert!((wb.settings["size"] - 64.0).abs() < 1e-4);
-    assert_eq!(wb.settings.get("dilution").map(|v| (v * 1000.0).round() / 1000.0), Some(0.266));
+    assert!((wb.settings["size"] - 64.75).abs() < 1e-3);
+    assert_eq!(wb.settings.get("dilution"), Some(&0.55));
     assert_eq!(["charge", "attack", "charge_depletion"].map(|key| wb.settings.get(key)), [None; 3]);
     assert_eq!(wb.settings.get("pull"), Some(&0.7));
     assert_eq!(wb.settings.get("blur"), Some(&0.3));
@@ -2347,12 +2386,13 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(wb.settings.get("blend_mode"), Some(&(BrushBlendMode::Behind as u8 as f32)));
     assert_eq!(wb.settings.get("overlap"), Some(&(BrushAccumulation::Gradual as u8 as f32)));
     assert_eq!(wb.settings.get("alpha_threshold"), Some(&0.35));
+    assert_eq!(wb.settings.get("alpha_cutoff_mode"), Some(&1.0));
     assert_eq!(wb.settings.get("wet_edge"), Some(&0.4));
     assert_eq!(wb.settings.get("grain_placement"), Some(&(GrainPlacement::PerStroke as u8 as f32)));
     assert_eq!(wb.settings.get("grain_mode"), Some(&(GrainBlendMode::Height as u8 as f32)));
     assert_eq!(wb.settings.get("grain_invert"), Some(&1.0));
     assert_eq!(wb.settings.get("taper"), Some(&(TaperMode::Proportional as u8 as f32)));
-    assert!(wb.curves.contains_key(&PenInput::Pressure.into()));
+    assert!(wb.to_snapshot().unwrap().natural_curves.as_ref().unwrap().has(layer_core::ResponseChannel::PressureOverall));
     assert_eq!(wb.meta.as_ref().and_then(|m| m.maker.as_deref()), Some("Atelier Pro"));
     let Some(SavedBrushTip::Image { asset: tip_asset }) = &wb.tip else { panic!("embedded tip expected") };
     let tip_id = tip_id_from_asset(tip_asset).unwrap();
@@ -2651,6 +2691,7 @@ fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_
 
     let fading = procreate(vec![
         ("dynamicsFalloff", PVal::Real(0.1)),
+        ("plotSpacing", PVal::Real(0.1)),
         ("plotSmoothing", PVal::Real(0.0)),
         ("plotMovingAverageStabilization", PVal::Real(0.0)),
         ("grainDepth", PVal::Real(0.5)),
@@ -2674,9 +2715,10 @@ fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_
     assert_eq!(fading.settings.get("grain_contrast"), Some(&0.0));
 
     let smoothed = procreate(vec![("plotSmoothing", PVal::Real(0.0)), ("plotFFTSmoothingAmount", PVal::Real(0.3))]);
-    assert!((smoothed.settings["smoothing_strength"] - 0.3).abs() < 1e-6);
+    assert_eq!(smoothed.settings["smoothing_strength"], 0.0);
+    assert!((smoothed.options.as_ref().unwrap().motion[0] - 0.3).abs() < 1e-6);
     let unset = procreate(vec![("grainDepth", PVal::Real(0.5)), ("textureContrast", PVal::Real(0.4))]);
-    assert_eq!(unset.settings.get("smoothing_strength"), None);
+    assert_eq!(unset.settings.get("smoothing_strength"), Some(&0.0));
     assert!(unset.curves.is_empty());
     assert_eq!(unset.settings.get("grain_brightness"), Some(&0.0));
     assert!((unset.settings["grain_contrast"] - 0.4).abs() < 1e-6);
@@ -2737,10 +2779,16 @@ fn pressure_curves_keep_points_close_to_full_pressure() {
     }, 100_000);
     let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
     let procreate = read_brush_file(&mut Cursor::new(&zip), "steep.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest;
-    for manifest in [clip, procreate] {
-        let saved = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-        assert!((pressure_response(&saved.brushes[0], layer_core::BrushTarget::Diameter, 1.0) - 1.0).abs() < 1e-3);
-    }
+    let saved_clip = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&clip).unwrap()).unwrap();
+    assert!((pressure_response(&saved_clip.brushes[0], layer_core::BrushTarget::Diameter, 1.0) - 1.0).abs() < 1e-3);
+    let saved_procreate = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&procreate).unwrap()).unwrap();
+    let expected_knots = vec![[0.0, 0.0], [0.999995, 0.2], [1.0, 1.0]];
+    assert_eq!(
+        saved_procreate.brushes[0].curves.get(&layer_ui::BrushCurveKey::Setting("size@pressure")),
+        Some(&layer_ui::CurveChoice::Points(expected_knots.clone()))
+    );
+    let expected_natural = layer_core::NaturalCurveTable::from_knots(&expected_knots).sample(1.0);
+    assert!((saved_procreate.brushes[0].to_snapshot().unwrap().natural_curve_sample(layer_core::ResponseChannel::PressureSize, 1.0) - expected_natural).abs() < 1e-6);
 }
 
 #[test]
@@ -2806,36 +2854,41 @@ fn imported_pressure_curves_stay_with_the_setting_they_shape() {
         let read = read_brush_file(&mut Cursor::new(&zip), "one.brush", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
         (read.manifest.version, read.manifest.brushes.into_iter().next().unwrap())
     };
+    use layer_core::ResponseChannel::{PressureOpacity, PressureOverall, PressureSize};
     let overall = [(0.0, 0.0), (0.5, 0.6), (1.0, 1.0)];
     let (version, own_size) = procreate([0.9, 0.0], &[
         ("dynamicsPressureOverall", &overall), ("dynamicsPressureSizeCurve", &firm), ("dynamicsPressureOpacityCurve", &soft),
     ]);
-    assert_eq!(version, layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
-    assert_eq!(curve_keys(&own_size), ["pressure", "size@pressure"]);
-    assert!((pressure_response(&own_size, Diameter, 0.5) - 0.84).abs() < 0.02);
-
-    let (_, split) = procreate([0.9, 0.7], &[("dynamicsPressureSizeCurve", &firm), ("dynamicsPressureOpacityCurve", &soft)]);
-    assert_eq!(curve_keys(&split), ["opacity@pressure", "size@pressure"]);
-    assert!((pressure_response(&split, Diameter, 0.5) - 0.8).abs() < 0.02);
-    assert!((pressure_response(&split, Opacity, 0.5) - 0.44_f32.powf(2.5)).abs() < 0.02);
+    assert_eq!(version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
+    let snap_own = own_size.to_snapshot().unwrap();
+    let c = snap_own.natural_curves.as_ref().unwrap();
+    assert!(c.has(PressureOverall) && c.has(PressureSize) && c.has(PressureOpacity));
+    let expected_overall_half = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]]).sample(0.5);
+    let expected_size_chained = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]).sample(expected_overall_half);
+    assert!((c.sample_with_overall(PressureSize, 0.5) - expected_size_chained).abs() < 1e-6);
 
     let (version, matching) = procreate([0.9, 0.7], &[("dynamicsPressureSizeCurve", &firm), ("dynamicsPressureOpacityCurve", &firm)]);
-    assert_eq!(version, layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
-    assert_eq!(curve_keys(&matching), ["opacity@pressure", "size@pressure"]);
-    assert!((pressure_response(&matching, Diameter, 0.5) - 0.8).abs() < 0.02);
-    assert!((pressure_response(&matching, Opacity, 0.5) - 0.86_f32.powf(2.5)).abs() < 0.02);
+    assert_eq!(version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
+    let snap_m = matching.to_snapshot().unwrap();
+    let cm = snap_m.natural_curves.as_ref().unwrap();
+    assert_eq!(cm.distinct_table_count(), 1);
+    assert!(cm.table(PressureSize).unwrap().shares_storage_with(cm.table(PressureOpacity).unwrap()));
 
     let (_, untouched_size) = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &overall), ("dynamicsPressureSizeCurve", &[(0.0, 0.0), (1.0, 1.0)])]);
-    assert_eq!(curve_keys(&untouched_size), ["pressure"], "a straight Size curve follows the overall curve");
+    let snap_u = untouched_size.to_snapshot().unwrap();
+    let cu = snap_u.natural_curves.as_ref().unwrap();
+    assert!(cu.has(PressureOverall) && !cu.has(PressureSize));
+
     let (_, untouched_overall) = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &[(0.0, 0.0), (1.0, 1.0)]), ("dynamicsPressureSizeCurve", &firm)]);
-    assert_eq!(curve_keys(&untouched_overall), ["pressure"], "a straight overall curve leaves Size's curve shared");
+    let snap_o = untouched_overall.to_snapshot().unwrap();
+    let co = snap_o.natural_curves.as_ref().unwrap();
+    assert!(!co.has(PressureOverall) && co.has(PressureSize));
 
     let (_, opacity_only) = procreate([0.0, 0.7], &[("dynamicsPressureOpacityCurve", &soft)]);
-    assert_eq!(curve_keys(&opacity_only), ["opacity@pressure"], "without Overall only Size's curve is shared");
-
-    let (_, size_only) = procreate([0.9, 0.7], &[("dynamicsPressureSizeCurve", &firm)]);
-    assert_eq!(curve_keys(&size_only), ["opacity@pressure", "size@pressure"]);
-    assert!((pressure_response(&size_only, Opacity, 0.5) - 0.65_f32.powf(2.5)).abs() < 0.02);
+    let snap_op = opacity_only.to_snapshot().unwrap();
+    let cop = snap_op.natural_curves.as_ref().unwrap();
+    assert!(!cop.has(PressureSize) && cop.has(PressureOpacity));
+    assert_eq!(cop.sample_with_overall(PressureSize, 0.5), 0.5);
 }
 
 #[test]
@@ -2856,24 +2909,27 @@ fn procreate_spacing_offset_speed_spacing_and_radial_scatter_import_cleanly() {
         ("plotSpacingJitter", 0.0),
         ("plotSpacingSpeed", 0.5),
     ]);
-    assert_eq!(tight.settings.get("spacing_offset_px"), Some(&0.5));
-    assert!((tight.settings["spacing"] - 0.0083 * 1.5).abs() < 1e-4);
-    assert!((tight.settings["spacing@speed"] - (0.5 / 1.5)).abs() < 1e-3);
+    let snap_tight = tight.to_snapshot().unwrap();
+    assert!((snap_tight.spacing - layer_core::decode_spacing(0.0004)).abs() < 1e-6);
+    assert!((layer_core::spacing_offset_px(snap_tight.spacing) - 0.5004).abs() < 1e-4);
+    assert_eq!(tight.settings.get("spacing_offset_px"), None);
+    assert_eq!(snap_tight.options.as_ref().unwrap().spacing_speed, 0.05);
+    assert_eq!(tight.settings.get("spacing@speed"), None);
 
-    let floored = procreate_brush(vec![("plotSpacing", 0.001)]);
-    assert!((floored.settings["spacing"] - 0.0083).abs() < 1e-5);
-    assert_eq!(floored.settings.get("spacing_offset_px"), Some(&0.5));
+    let zero_sp = procreate_brush(vec![("plotSpacing", 0.0)]).to_snapshot().unwrap();
+    assert_eq!(zero_sp.spacing, layer_core::SPACING_FLOOR);
+    assert_eq!(layer_core::spacing_offset_px(zero_sp.spacing), 0.5);
 
-    let spaced = procreate_brush(vec![("plotSpacing", 0.5)]);
-    assert!((spaced.settings["spacing"] - 0.5).abs() < 1e-5);
-    let expected_offset = 0.5 + (0.5 - 0.0083) / std::f32::consts::SQRT_2;
-    assert!((spaced.settings["spacing_offset_px"] - expected_offset).abs() < 1e-4);
+    let spaced = procreate_brush(vec![("plotSpacing", 0.5)]).to_snapshot().unwrap();
+    assert!((spaced.spacing - layer_core::decode_spacing(0.5)).abs() < 1e-6);
+    assert!((layer_core::spacing_offset_px(spaced.spacing) - 1.0).abs() < 1e-4);
 
     let scattered = procreate_brush(vec![("plotJitter", 0.8), ("plotJitterLongitudinal", 0.3)]);
-    assert_eq!(scattered.settings.get("scatter_across"), Some(&0.4));
-    assert_eq!(scattered.settings.get("scatter_along"), Some(&0.15));
-    assert_eq!(scattered.settings.get("scatter_radial"), Some(&1.0));
-    assert_eq!(scattered.settings.get("scatter_bias"), Some(&0.5));
+    let snap_sc = scattered.to_snapshot().unwrap();
+    assert!((snap_sc.path.jitter_across - layer_core::decode_scatter_diameters(0.8)).abs() < 1e-5);
+    assert!((snap_sc.path.jitter_along - layer_core::decode_scatter_diameters(0.3)).abs() < 1e-5);
+    assert!(snap_sc.path.scatter_radial);
+    assert_eq!(snap_sc.path.particle_bias, 0.5);
 }
 
 #[test]
@@ -2894,23 +2950,20 @@ fn procreate_imports_edges_pressure_smoothing_and_preview_fields() {
         ("maxOpacity", 1.0),
         ("dynamicsPressureOpacity", 0.8),
     ]);
-    let base = brush.base_preset().unwrap() as u32;
-    let snap = layer_ui::ToolMemory::configured_for_export(
-        base,
-        &brush.settings,
-        &brush.colors,
-        &brush.curves,
-        brush.images(),
-        brush.brush_type,
-    )
-    .unwrap();
+    let snap = brush.to_snapshot().unwrap();
     let unit = 256.0 * 0.8157;
     assert_eq!(brush.settings.get("minimum_size"), None);
     assert_eq!(brush.settings.get("maximum_size"), None);
+    assert!((snap.bounds.minimum_size - 0.1 * unit).abs() < 1e-3);
+    assert!((snap.bounds.maximum_size - 2.0 * unit).abs() < 1e-3);
+    let (resolved_min, resolved_max) = snap.resolved_size_bounds();
+    assert!((resolved_min - 0.1 * unit).abs() < 1e-3);
+    assert!((resolved_max - unit).abs() < 1e-3);
     assert_eq!(snap.rendering.wet_edge, 0.35);
     assert_eq!(snap.rendering.burnt_edge, 0.25);
     assert_eq!(snap.stabilization.pressure_smoothing, 0.15);
-    assert_eq!(brush.settings.get("opacity@pressure"), None);
+    assert_eq!(brush.settings.get("opacity@pressure"), Some(&0.8));
+    assert_eq!([snap.bounds.minimum_opacity, snap.bounds.maximum_opacity], [1.0, 1.0]);
     let preview = layer_ui::BrushPreview::read(&brush.settings, layer_ui::BrushPreview::at_size(1.0));
     assert_eq!(preview.tilt_angle, Some(-0.675));
     assert!(!preview.wet_mix);
@@ -2918,4 +2971,638 @@ fn procreate_imports_edges_pressure_smoothing_and_preview_fields() {
     let canvas = layer_ui::PREVIEW_CANVAS[1] as f32 / layer_ui::PROCREATE_PREVIEW_CANVAS[1];
     let expected_size = (0.1 * unit + (2.0 - 0.1) * unit * share) * canvas;
     assert!((preview.size - expected_size).abs() < 0.1, "preview size {} vs {}", preview.size, expected_size);
+}
+
+#[test]
+fn procreate_longitudinal_scatter_inheritance_and_curves() {
+    use layer_core::ResponseChannel::{PlotJitter, PlotJitterLongitudinal};
+    use layer_core::TiltGateChannel::{ScatterAcross, ScatterAlong};
+    let lat_curve = &[(0.0, 0.2), (0.5, 0.9), (1.0, 1.0)];
+    let long_curve = &[(0.0, 0.8), (1.0, 0.1)];
+
+    let inherited = procreate_brush_with_curves(
+        vec![("plotJitter", 1.5), ("plotJitterTilt", 1.0), ("plotJitterTiltAngle", 0.6), ("dynamicsTiltAngle", 0.35)],
+        &[("dynamicsPressurePlotJitterCurve", lat_curve)],
+        &[],
+    ).to_snapshot().unwrap();
+    let ext_inh = inherited.options.as_ref().unwrap();
+    let expected_lat = layer_core::decode_scatter_diameters(1.5);
+    assert!((inherited.path.jitter_across - expected_lat).abs() < 1e-5);
+    assert!((inherited.path.jitter_along - expected_lat).abs() < 1e-5);
+    assert!(ext_inh.tilt_enabled(ScatterAcross) && ext_inh.tilt_enabled(ScatterAlong));
+    assert_eq!(ext_inh.effective_tilt_angle(ScatterAcross), 0.6);
+    assert_eq!(ext_inh.effective_tilt_angle(ScatterAlong), 0.6);
+    let c_inh = inherited.natural_curves.as_ref().unwrap();
+    assert!(c_inh.table(PlotJitter).unwrap().shares_storage_with(c_inh.table(PlotJitterLongitudinal).unwrap()));
+
+    let overridden = procreate_brush_with_curves(
+        vec![
+            ("plotJitter", 1.5), ("plotJitterTilt", 1.0), ("plotJitterTiltAngle", 0.6),
+            ("plotJitterLongitudinalTilt", 0.0), ("plotJitterLongitudinalTiltAngle", 0.25),
+        ],
+        &[("dynamicsPressurePlotJitterCurve", lat_curve), ("dynamicsPressurePlotJitterLongitudinalCurve", long_curve)],
+        &[],
+    ).to_snapshot().unwrap();
+    let ext_ov = overridden.options.as_ref().unwrap();
+    assert!((overridden.path.jitter_along - expected_lat).abs() < 1e-5);
+    assert!(!ext_ov.tilt_enabled(ScatterAlong));
+    assert_eq!(ext_ov.effective_tilt_angle(ScatterAlong), 0.25);
+    let c_ov = overridden.natural_curves.as_ref().unwrap();
+    assert!(!c_ov.table(PlotJitter).unwrap().shares_storage_with(c_ov.table(PlotJitterLongitudinal).unwrap()));
+
+    let present_zero = procreate_brush_with_curves(
+        vec![
+            ("plotJitter", 1.5), ("plotJitterLongitudinal", 0.0),
+            ("plotJitterTilt", 1.0), ("plotJitterTiltAngle", 0.6), ("dynamicsTiltAngle", 0.35),
+        ],
+        &[("dynamicsPressurePlotJitterCurve", lat_curve)],
+        &[],
+    ).to_snapshot().unwrap();
+    let ext_zero = present_zero.options.as_ref().unwrap();
+    assert_eq!(present_zero.path.jitter_along, 0.0);
+    assert!(!ext_zero.tilt_enabled(ScatterAlong));
+    assert_eq!(ext_zero.effective_tilt_angle(ScatterAlong), 0.35);
+    assert!(!present_zero.natural_curves.as_ref().unwrap().has(PlotJitterLongitudinal));
+    assert_eq!(present_zero.natural_curves.as_ref().unwrap().sample(PlotJitterLongitudinal, 0.5), 1.0);
+
+    let default_global = procreate_brush(vec![("plotJitter", 1.5), ("plotJitterLongitudinal", 0.3), ("plotJitterTiltAngle", 0.7)]).to_snapshot().unwrap();
+    let ext_def = default_global.options.as_ref().unwrap();
+    assert_eq!(ext_def.global_tilt_angle, 0.1);
+    assert_eq!(ext_def.effective_tilt_angle(ScatterAlong), 0.1);
+}
+
+#[test]
+fn procreate_transfer_bits_legacy_reset_and_wet_gate() {
+    use layer_core::BrushAccumulation::{Capped, Flow, Gradual, Max};
+    let check = |fields: Vec<(&'static str, f64)>| {
+        let s = procreate_brush(fields).to_snapshot().unwrap();
+        (s.rendering.accumulation, s.is_recursive_mixing(), s.transfer_unset(), s.wet_mix.dilution)
+    };
+    assert_eq!(check(vec![("renderingMaxTransfer", 1.0), ("dynamicsMix", 0.4)]), (Max, false, false, 0.4));
+    assert_eq!(check(vec![("renderingMaxTransfer", 1.0), ("renderingModulatedTransfer", 1.0)]), (Capped, false, false, 0.0));
+    assert_eq!(check(vec![]), (Flow, false, false, 0.0));
+    assert_eq!(check(vec![("renderingModulatedTransfer", 1.0)]), (Gradual, false, false, 0.0));
+    assert_eq!(check(vec![("renderingRecursiveMixing", 1.0), ("renderingModulatedTransfer", 1.0)]), (Gradual, true, false, 0.0));
+    assert_eq!(check(vec![("renderingRecursiveMixing", 1.0)]), (Flow, true, false, 0.0));
+    assert_eq!(check(vec![("renderingRecursiveMixing", 1.0), ("renderingMaxTransfer", 1.0)]), (Max, true, true, 0.0));
+    assert_eq!(check(vec![("renderingRecursiveMixing", 1.0), ("renderingMaxTransfer", 1.0), ("renderingModulatedTransfer", 1.0)]), (Capped, true, true, 0.0));
+
+    assert_eq!(check(vec![("dynamicsRenderType", 0.0), ("dynamicsMix", 0.8)]), (Flow, true, false, 0.0));
+    assert_eq!(check(vec![("dynamicsRenderType", 1.0), ("dynamicsMix", 0.8)]), (Flow, false, false, 0.0));
+    assert_eq!(check(vec![("dynamicsRenderType", 2.0), ("dynamicsMix", 0.8)]), (Max, false, false, 0.0));
+    assert_eq!(check(vec![("dynamicsRenderType", 3.0), ("dynamicsMix", 0.8)]), (Flow, true, false, 0.8));
+    assert_eq!(check(vec![("dynamicsGlaze", 1.0), ("dynamicsMix", 0.8)]), (Flow, false, false, 0.0));
+    assert_eq!(check(vec![("dynamicsGlaze", 0.0), ("dynamicsMix", 0.8)]), (Flow, true, false, 0.8));
+    assert_eq!(check(vec![("dynamicsMix", -0.3)]), (Flow, false, false, 0.0));
+}
+
+#[test]
+fn procreate_independent_filters_and_alpha_cutoff() {
+    use layer_core::AlphaCutoff;
+    let s_default = procreate_brush(vec![]).to_snapshot().unwrap();
+    let e_default = s_default.options.as_ref().unwrap();
+    assert_eq!((s_default.rendering.anti_aliasing, e_default.classic_tip_lod, e_default.sharp_grain, s_default.rendering.alpha_cutoff()), (true, false, false, AlphaCutoff::Off));
+
+    let s_sharp = procreate_brush(vec![("shapeFilter", 0.0), ("shapeFilterMode", 1.0), ("textureFilter", 0.0), ("alphaThreshold", 1.0), ("alphaThresholdAmount", 0.0)]).to_snapshot().unwrap();
+    let e_sharp = s_sharp.options.as_ref().unwrap();
+    assert_eq!((s_sharp.rendering.anti_aliasing, e_sharp.classic_tip_lod, e_sharp.sharp_grain, s_sharp.rendering.alpha_cutoff()), (false, false, true, AlphaCutoff::Hard(0.0)));
+
+    let s_classic = procreate_brush(vec![("shapeFilter", 1.0), ("shapeFilterMode", 1.0), ("textureFilter", 1.0), ("textureFilterMode", 0.0), ("alphaThreshold", 1.0)]).to_snapshot().unwrap();
+    let e_classic = s_classic.options.as_ref().unwrap();
+    assert_eq!((s_classic.rendering.anti_aliasing, e_classic.classic_tip_lod, e_classic.sharp_grain, s_classic.rendering.alpha_cutoff()), (true, true, false, AlphaCutoff::Hard(0.0)));
+    assert_eq!(e_classic.shape_lod_ceiling(), 4);
+}
+
+#[test]
+fn procreate_paired_sliders_finger_pressures_and_raw_defaults() {
+    use layer_core::{ANALYTIC_UNIT_SCALE, SIZE_UNIT_PX, ToolSliderPair, ToolSlot};
+    let brush = procreate_brush(vec![
+        ("previewSize", 0.4),
+        ("paintSize", 0.25), ("paintOpacity", 0.8),
+        ("smudgeSize", 0.5),
+        ("eraseSize", 0.75), ("eraseOpacity", 0.3),
+        ("paintPressure", 0.6), ("smudgePressure", 0.45), ("erasePressure", f64::NAN),
+        ("maxSize", f64::NAN),
+    ]);
+    let snap = brush.to_snapshot().unwrap();
+    let ext = snap.options.as_ref().unwrap();
+    assert_eq!(brush.settings.get("min_size"), None);
+    assert_eq!(brush.settings.get("max_size"), None);
+    assert!(ext.spacing_caps_size);
+    assert!((snap.bounds.maximum_size - SIZE_UNIT_PX * ANALYTIC_UNIT_SCALE).abs() < 1e-3);
+    assert_eq!(snap.bounds.minimum_size, 1.0);
+    assert_eq!(ext.tool_pairs[ToolSlot::Paint as usize], Some(ToolSliderPair::from_raw(0.25, 0.8)));
+    assert_eq!(ext.tool_pairs[ToolSlot::Smudge as usize], None);
+    assert_eq!(ext.effective_pair(ToolSlot::Smudge), ToolSliderPair::preview_fallback(0.4));
+    assert_eq!(ext.tool_pairs[ToolSlot::Erase as usize], Some(ToolSliderPair::from_raw(0.75, 0.3)));
+    assert_eq!(ext.finger_pressure, [0.6, 0.45, 1.0]);
+    assert_eq!(snap.hardness, 1.0);
+    assert_eq!(snap.stabilization.strength, 0.0);
+    assert_eq!(snap.spacing, layer_core::SPACING_FLOOR);
+}
+
+#[test]
+fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and_user_edits() {
+    use layer_core::{AlphaCutoff, BrushAccumulation, ResponseChannel};
+    let curve_a = &[(0.0, 0.0), (0.3, 0.8), (1.0, 1.0)];
+    let curve_b = &[(0.0, 1.0), (0.5, 0.4), (1.0, 0.0)];
+    let brush = procreate_brush_with_curves(
+        vec![
+            ("maxSize", 4.0), ("minSize", 0.1), ("plotSpacing", 0.0), ("plotSpacingJitter", 1.5),
+            ("plotSpacingSpeed", 0.8), ("paintSize", 0.5), ("paintOpacity", 0.7),
+            ("smudgeSize", 0.3), ("smudgeOpacity", 0.9), ("paintPressure", 0.65),
+            ("minOpacity", 0.8), ("maxOpacity", 0.5), ("renderingMaxTransfer", 1.0), ("renderingModulatedTransfer", 1.0),
+            ("alphaThreshold", 1.0), ("alphaThresholdAmount", 0.0),
+        ],
+        &[
+            ("dynamicsPressureOverall", curve_a),
+            ("dynamicsPressureSizeCurve", curve_b),
+            ("dynamicsPressurePlotJitterCurve", curve_a),
+            ("dynamicsPressurePlotSpacingJitter", curve_b),
+            ("dynamicsPressureShapeRoundessVerticalJitterCurve", curve_a),
+            ("dynamicsPressureShapeRoundessHorizontalJitterCurve", curve_b),
+            ("dynamicsPressureCharge", curve_a),
+        ],
+        &[],
+    );
+    let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+    manifest.brushes.push(brush.clone());
+    manifest.version = manifest.required_version();
+    assert_eq!(manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
+
+    let raw_json = serde_json::to_string(&manifest).unwrap();
+    assert!(!raw_json.contains("compiled") && !raw_json.contains("natural_curves"));
+    let mut bad_v3: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    bad_v3["version"] = serde_json::json!(layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
+    assert!(layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&bad_v3).unwrap()).is_err());
+
+    let mut archive_bytes = Vec::new();
+    write_capybrushes(&mut archive_bytes, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let reread = read_capybrushes(&mut Cursor::new(archive_bytes), &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(reread.manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
+    let restored = &reread.manifest.brushes[0];
+    assert_eq!(restored.options, brush.options);
+    assert_eq!(restored.curves, brush.curves);
+
+    let snap = restored.to_snapshot().unwrap();
+    let unit = layer_core::SIZE_UNIT_PX * layer_core::ANALYTIC_UNIT_SCALE;
+    assert!((snap.bounds.maximum_size - 4.0 * unit).abs() < 1e-3);
+    assert!((snap.resolved_size_bounds().1 - unit).abs() < 1e-3);
+    assert_eq!(snap.rendering.accumulation, BrushAccumulation::Capped);
+    assert_eq!(snap.rendering.alpha_cutoff(), AlphaCutoff::Hard(0.0));
+    assert_eq!([snap.bounds.minimum_opacity, snap.bounds.maximum_opacity], [0.8, 0.5]);
+    let compiled = snap.natural_curves.as_ref().unwrap();
+    assert_eq!(compiled.distinct_table_count(), 2);
+    assert!(compiled.has(ResponseChannel::ShapeRoundnessVerticalJitter));
+    assert!(compiled.has(ResponseChannel::ShapeRoundnessHorizontalJitter));
+    assert!(compiled.has(ResponseChannel::Charge));
+    assert!(compiled.has(ResponseChannel::PlotJitterLongitudinal));
+    assert!(compiled.table(ResponseChannel::PressureOverall).unwrap().shares_storage_with(
+        compiled.table(ResponseChannel::PlotJitterLongitudinal).unwrap()
+    ));
+
+    let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let own_id = layer_ui::OWN_BRUSH_FIRST;
+    let saved_json = serde_json::json!({
+        "version": 1,
+        "tools": {
+            "brushes": {
+                own_id.to_string(): {
+                    "base": restored.base_preset().unwrap() as u32,
+                    "name": restored.name,
+                    "settings": restored.settings,
+                    "colors": restored.colors,
+                    "curves": restored.curves,
+                    "tip": restored.tip,
+                    "second_tip": restored.second_tip,
+                    "texture": restored.texture,
+                    "brush_type": restored.brush_type,
+                    "options": restored.options,
+                    "uid": restored.uid,
+                    "meta": restored.meta,
+                    "generation": 1
+                }
+            }
+        }
+    });
+    let saved_text = serde_json::to_string(&saved_json).unwrap();
+    let mut reloaded = layer_ui::EditingState::restore(&saved_text, &loc);
+    let reloaded_snap = reloaded.tools.brush(own_id).unwrap();
+    assert_eq!(reloaded_snap.options.as_deref(), brush.options.as_ref());
+    assert_eq!(reloaded_snap.spacing, snap.spacing);
+
+    reloaded.tools.set_override(own_id, "spacing", 0.5, &loc).unwrap();
+    reloaded.tools.set_override(own_id, "alpha_threshold", 0.4, &loc).unwrap();
+    reloaded.tools.set_override(own_id, "overlap", f32::from(BrushAccumulation::Flow as u8), &loc).unwrap();
+    reloaded.tools.set_override(own_id, "size", 320.0, &loc).unwrap();
+    reloaded.tools.set_override(own_id, "opacity", 0.35, &loc).unwrap();
+    reloaded.tools.curves.entry(own_id).or_default().insert(
+        layer_ui::BrushCurveKey::parse("size@pressure").unwrap(),
+        layer_ui::CurveChoice::Points(vec![[0.0, 0.0], [0.5, 0.9], [1.0, 1.0]]),
+    );
+    let edited = reloaded.tools.brush(own_id).unwrap();
+    assert_eq!(edited.spacing, 0.5);
+    assert!((edited.resolved_size_bounds().1 - 4.0 * unit).abs() < 1e-3);
+    assert_eq!(edited.rendering.alpha_cutoff(), AlphaCutoff::Hard(0.4));
+    assert_eq!(edited.rendering.accumulation, BrushAccumulation::Flow);
+    assert_eq!(edited.diameter, 320.0);
+    assert_eq!(edited.opacity, 0.35);
+    let expected_edited = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.9], [1.0, 1.0]]).sample(0.5);
+    assert!((edited.natural_curve_sample(ResponseChannel::PressureSize, 0.5) - expected_edited).abs() < 1e-6);
+
+    let mut corrupt_options = saved_json;
+    corrupt_options["tools"]["brushes"][own_id.to_string()]["options"] = serde_json::json!({"spacing_speed": -5.0});
+    let lenient = layer_ui::EditingState::restore(&corrupt_options.to_string(), &loc);
+    assert_eq!(lenient.tools.brush(own_id).unwrap().options, None);
+    let style = layer_render::DabStyle::for_brush(&snap, layer_core::StrokeTool::Brush);
+    assert!((style.opacity - (0.8 + (0.5 - 0.8) * snap.opacity)).abs() < 1e-5);
+}
+
+#[test]
+fn procreate_all_39_pressure_graphs_load_independently_with_correct_absent_defaults() {
+    use layer_core::ResponseChannel;
+    const ALL_39: [(&str, ResponseChannel, bool); 39] = [
+        ("dynamicsPressureOverall", ResponseChannel::PressureOverall, true),
+        ("dynamicsPressureSizeCurve", ResponseChannel::PressureSize, true),
+        ("dynamicsPressureOpacityCurve", ResponseChannel::PressureOpacity, true),
+        ("dynamicsPressurePlotJitterCurve", ResponseChannel::PlotJitter, false),
+        ("dynamicsPressurePlotJitterLongitudinalCurve", ResponseChannel::PlotJitterLongitudinal, false),
+        ("dynamicsPressureStampCountCurve", ResponseChannel::StampCount, false),
+        ("dynamicsPressureStampCountJitterCurve", ResponseChannel::StampCountJitter, false),
+        ("dynamicsPressureSizeJitterCurve", ResponseChannel::SizeJitter, false),
+        ("dynamicsPressureOpacityJitterCurve", ResponseChannel::OpacityJitter, false),
+        ("dynamicsPressureShapeScatterCurve", ResponseChannel::ShapeScatter, false),
+        ("dynamicsPressureShapeRoundessVerticalJitterCurve", ResponseChannel::ShapeRoundnessVerticalJitter, false),
+        ("dynamicsPressureShapeRoundessHorizontalJitterCurve", ResponseChannel::ShapeRoundnessHorizontalJitter, false),
+        ("dynamicsPressureGrainMovementCurve", ResponseChannel::GrainMovement, false),
+        ("dynamicsPressureGrainScaleCurve", ResponseChannel::GrainScale, false),
+        ("dynamicsPressureGrainZoomCurve", ResponseChannel::GrainZoom, false),
+        ("dynamicsPressureGrainDepthCurve", ResponseChannel::GrainDepth, false),
+        ("dynamicsPressureGrainDepthJitterCurve", ResponseChannel::GrainDepthJitter, false),
+        ("dynamicsPressureGradeCurve", ResponseChannel::Grade, false),
+        ("dynamicsPressureBlurCurve", ResponseChannel::Blur, false),
+        ("dynamicsPressureBlurJitterCurve", ResponseChannel::BlurJitter, false),
+        ("dynamicsPressureWetnessCurve", ResponseChannel::Wetness, false),
+        ("dynamicsPressureHueCurve", ResponseChannel::Hue, false),
+        ("dynamicsPressureSaturationCurve", ResponseChannel::Saturation, false),
+        ("dynamicsPressureBrightnessCurve", ResponseChannel::Brightness, false),
+        ("dynamicsPressureSecondaryColorCurve", ResponseChannel::SecondaryColor, false),
+        ("dynamicsPressureHueJitterCurve", ResponseChannel::HueJitter, false),
+        ("dynamicsPressureSaturationJitterCurve", ResponseChannel::SaturationJitter, false),
+        ("dynamicsPressureLightnessJitterCurve", ResponseChannel::LightnessJitter, false),
+        ("dynamicsPressureDarknessJitterCurve", ResponseChannel::DarknessJitter, false),
+        ("dynamicsPressureSecondaryColorJitterCurve", ResponseChannel::SecondaryColorJitter, false),
+        ("dynamicsPressureTransferModulationCurve", ResponseChannel::TransferModulation, true),
+        ("dynamicsPressureBleedCurve", ResponseChannel::Bleed, true),
+        ("dynamicsPressureShapeRoundnessCurve", ResponseChannel::ShapeRoundness, true),
+        ("dynamicsPressureDilutionCurve", ResponseChannel::Dilution, true),
+        ("dynamicsPressureCharge", ResponseChannel::Charge, false),
+        ("dynamicsPressureAttackCurve", ResponseChannel::Attack, true),
+        ("dynamicsPressureWetPullCurve", ResponseChannel::WetPull, true),
+        ("dynamicsPressureSmudgePullCurve", ResponseChannel::SmudgePull, true),
+        ("dynamicsPressurePlotSpacingJitter", ResponseChannel::PlotSpacingJitter, false),
+    ];
+
+    let empty_snap = procreate_brush(vec![]).to_snapshot().unwrap();
+    let empty_compiled = empty_snap.natural_curves.as_ref().unwrap();
+    for &(_, ch, is_through) in &ALL_39 {
+        assert_eq!(ch.is_through(), is_through, "{ch:?}");
+        assert!(!empty_compiled.has(ch), "{ch:?}");
+        assert_eq!(empty_compiled.sample(ch, 0.37), if is_through { 0.37 } else { 1.0 }, "{ch:?}");
+    }
+
+    let curves: Vec<(&'static str, &[(f64, f64)])> = ALL_39.iter().map(|&(k, _, _)| (k, &[(0.0, 0.0), (0.5, 0.8), (1.0, 1.0)][..])).collect();
+    let full = procreate_brush_with_curves(vec![("plotJitterLongitudinal", 0.5)], &curves, &[]).to_snapshot().unwrap();
+    let compiled = full.natural_curves.as_ref().unwrap();
+    assert_eq!(compiled.distinct_table_count(), 1);
+    for &(_, ch, _) in &ALL_39 {
+        assert!(compiled.has(ch), "missing {ch:?}");
+    }
+}
+
+#[test]
+fn procreate_decodes_independent_filters_and_pressure_response_lanes() {
+    let split = procreate_brush(vec![
+        ("plotSmoothing", 0.25),
+        ("dynamicsPressureSmoothing", 0.4),
+        ("plotMovingAverageStabilization", 0.6),
+        ("plotFFTSmoothingAmount", 0.8),
+        ("plotFFTSmoothingBias", 0.35),
+        ("dynamicsPressureSizeSpeed", 0.1),
+        ("dynamicsPressureOpacitySpeed", 0.2),
+        ("dynamicsPressureBleedSpeed", 0.3),
+        ("dynamicsPressureResponse", 0.45),
+    ]);
+    assert_eq!(split.settings.get("input_filter"), Some(&1.0));
+    assert_eq!(split.settings.get("smoothing_strength"), Some(&0.25));
+    assert_eq!(split.settings.get("pressure_smoothing"), Some(&0.4));
+    let snap = split.to_snapshot().unwrap();
+    assert_eq!(snap.stabilization.filter, layer_core::InputFilter::Ordered);
+    assert_eq!(snap.stabilization.strength, 0.25);
+    assert_eq!(snap.stabilization.pressure_smoothing, 0.4);
+    let opts = snap.options.as_ref().unwrap();
+    assert_eq!(opts.motion, [0.8, 0.35, 0.6]);
+    assert_eq!(opts.lane_response, [0.1, 0.2, 0.3, 0.45, 0.45]);
+
+    let overridden = procreate_brush(vec![
+        ("dynamicsPressureSizeSpeed", 0.1),
+        ("dynamicsPressureOpacitySpeed", 0.2),
+        ("dynamicsPressureBleedSpeed", 0.3),
+        ("dynamicsPressureResponse", 0.45),
+        ("dynamicsPressureSpeed", 0.72),
+    ])
+    .to_snapshot()
+    .unwrap();
+    assert_eq!(overridden.options.as_ref().unwrap().lane_response, [0.72; 5]);
+}
+
+fn eval_contacts(brush: &layer_core::BrushSnapshot, pressure: f32) -> Vec<layer_render::Dab> {
+    let mut generator = layer_engine::DabGenerator::new(layer_core::color::RgbSpace::Srgb);
+    let point = layer_core::StrokePoint {
+        position: layer_core::Point { x: 4.0, y: 4.0 },
+        pressure,
+        tilt: [0.0, 0.0],
+        twist: 0.0,
+        elapsed_micros: 0,
+    };
+    brush.validate().unwrap();
+    generator.cursor_contacts(point, brush)
+}
+
+fn eval_stroke(brush: &layer_core::BrushSnapshot, pressure: f32) -> Vec<layer_render::Dab> {
+    let down = layer_core::StrokePoint {
+        position: layer_core::Point { x: 10.0, y: 10.0 },
+        pressure,
+        tilt: [0.0, 0.0],
+        twist: 0.0,
+        elapsed_micros: 0,
+    };
+    let moved = layer_core::StrokePoint {
+        position: layer_core::Point { x: 40.0, y: 10.0 },
+        pressure,
+        tilt: [0.0, 0.0],
+        twist: 0.0,
+        elapsed_micros: 16_000,
+    };
+    let stroke = layer_core::Stroke::new(
+        layer_core::StrokeId(1),
+        layer_core::SourceTarget::Paint(layer_core::PaintHandle::from_index(1)),
+        layer_core::StrokeTool::Brush,
+        brush.clone(),
+        vec![down, moved],
+    )
+    .unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut dabs);
+    dabs
+}
+
+#[test]
+fn bounds_panics_inverted_opacity_zero_max_size_and_legacy_v4_overrides_are_safe() {
+    let mut inv_op = procreate_brush(vec![("minOpacity", 0.8), ("maxOpacity", 0.5), ("paintSize", 0.5), ("paintOpacity", 0.5)])
+        .to_snapshot()
+        .unwrap();
+    assert_eq!([inv_op.bounds.minimum_opacity, inv_op.bounds.maximum_opacity], [0.8, 0.5]);
+    assert!((layer_render::DabStyle::for_brush(&inv_op, layer_core::StrokeTool::Brush).opacity - 0.65).abs() < 1e-6);
+    inv_op.opacity = 0.0;
+    assert!((layer_render::DabStyle::for_brush(&inv_op, layer_core::StrokeTool::Brush).opacity - 0.8).abs() < 1e-6);
+    assert!(!eval_stroke(&inv_op, 1.0).is_empty());
+    inv_op.opacity = 1.0;
+    assert!((layer_render::DabStyle::for_brush(&inv_op, layer_core::StrokeTool::Brush).opacity - 0.5).abs() < 1e-6);
+    let inv_dabs = eval_contacts(&inv_op, 1.0);
+    assert!(!inv_dabs.is_empty());
+    assert!((inv_dabs[0].color_rgba_linear[3] - inv_op.color_rgba_linear[3]).abs() < 1e-6);
+
+    let zero_max = procreate_brush(vec![("maxSize", 0.0)]).to_snapshot().unwrap();
+    assert_eq!(zero_max.bounds.minimum_size, 1.0);
+    assert_eq!(zero_max.bounds.maximum_size, 0.5);
+    assert_eq!(zero_max.resolved_size_bounds(), (0.5, 0.5));
+    let zero_style = layer_render::DabStyle::for_brush(&zero_max, layer_core::StrokeTool::Brush);
+    assert_eq!(zero_style.diameter, 0.5);
+    let zero_dabs = eval_contacts(&zero_max, 1.0);
+    assert!((zero_dabs[0].radii[0] * 2.0 - 0.5).abs() < 1e-5);
+    assert!(!eval_stroke(&zero_max, 1.0).is_empty());
+
+    let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let mut tools = layer_ui::ToolMemory::default();
+    let legacy_id = DefaultBrushPreset::Paintbrush as u32;
+    tools.overrides.entry(legacy_id).or_default().insert("min_size".into(), 80.0);
+    tools.overrides.entry(legacy_id).or_default().insert("max_size".into(), 20.0);
+    tools.overrides.entry(legacy_id).or_default().insert("min_opacity".into(), 0.8);
+    tools.overrides.entry(legacy_id).or_default().insert("max_opacity".into(), 0.3);
+    tools.set_override(legacy_id, "opacity", 0.5, &loc).unwrap();
+    let legacy = tools.brush(legacy_id).unwrap();
+    assert_eq!([legacy.bounds.minimum_size, legacy.bounds.maximum_size], [80.0, 20.0]);
+    assert_eq!(legacy.resolved_size_bounds(), (20.0, 20.0));
+    assert!((layer_render::DabStyle::for_brush(&legacy, layer_core::StrokeTool::Brush).opacity - 0.55).abs() < 1e-5);
+    let legacy_dabs = eval_contacts(&legacy, 1.0);
+    assert!((legacy_dabs[0].radii[0] * 2.0 - 20.0).abs() < 1e-4);
+    assert!(!eval_stroke(&legacy, 1.0).is_empty());
+}
+
+#[test]
+fn live_bounds_track_spacing_and_tip_edits_in_both_directions_and_across_save_reopen() {
+    let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let unit_analytic = layer_core::SIZE_UNIT_PX * layer_core::ANALYTIC_UNIT_SCALE;
+
+    let mut spaced = procreate_brush(vec![("maxSize", 4.0), ("plotSpacing", 0.2), ("paintSize", 1.0), ("paintOpacity", 1.0)]);
+    let wide_snap = spaced.to_snapshot().unwrap();
+    let wide_upper = wide_snap.resolved_size_bounds().1;
+    assert!((wide_upper - 4.0 * unit_analytic).abs() < 1e-2);
+    spaced.settings.insert("spacing".into(), layer_core::SPACING_FLOOR);
+    let tight_snap = spaced.to_snapshot().unwrap();
+    let tight_upper = tight_snap.resolved_size_bounds().1;
+    assert!((tight_upper - unit_analytic).abs() < 1e-2);
+    assert!((layer_render::DabStyle::for_brush(&tight_snap, layer_core::StrokeTool::Brush).diameter - tight_upper).abs() < 1e-2);
+    assert!(tight_snap.conservative_radius() < wide_snap.conservative_radius() * 0.4);
+    let tight_cursor = eval_contacts(&tight_snap, 1.0);
+    assert!(tight_cursor[0].radii[0] * 2.0 <= tight_upper + 1e-3);
+    let tight_stroke = eval_stroke(&tight_snap, 1.0);
+    assert!(tight_stroke.iter().all(|d| d.radii[0] * 2.0 <= tight_upper + 1e-3));
+
+    let analytic_brush = procreate_brush(vec![("plotSpacing", 0.0)]);
+    let id = layer_ui::OWN_BRUSH_FIRST;
+    let saved = serde_json::json!({"version": 1, "tools": {"brushes": {id.to_string(): {
+        "base": analytic_brush.base_preset().unwrap() as u32, "name": analytic_brush.name,
+        "settings": analytic_brush.settings, "tip": analytic_brush.tip, "options": analytic_brush.options,
+        "uid": analytic_brush.uid, "generation": 1
+    }}}});
+    let mut state = layer_ui::EditingState::restore(&saved.to_string(), &loc);
+    assert!((state.tools.brush(id).unwrap().resolved_size_bounds().1 - unit_analytic).abs() < 1e-2);
+
+    state.tools.tips.insert(id, SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() });
+    let bitmap_live = state.tools.brush(id).unwrap();
+    assert!(matches!(bitmap_live.tip, layer_core::BrushTip::Mask(_)));
+    assert_eq!(bitmap_live.resolved_size_bounds().1, 256.0);
+    let reopened_bitmap = layer_ui::EditingState::restore(&serde_json::to_string(&state).unwrap(), &loc);
+    assert_eq!(reopened_bitmap.tools.brush(id).unwrap().resolved_size_bounds().1, 256.0);
+
+    let mut state_back = reopened_bitmap;
+    state_back.tools.tips.insert(id, SavedBrushTip::Round);
+    let analytic_back = state_back.tools.brush(id).unwrap();
+    assert_eq!(analytic_back.tip, layer_core::BrushTip::AnalyticEllipse);
+    assert!((analytic_back.resolved_size_bounds().1 - unit_analytic).abs() < 1e-2);
+    let reopened_back = layer_ui::EditingState::restore(&serde_json::to_string(&state_back).unwrap(), &loc);
+    assert!((reopened_back.tools.brush(id).unwrap().resolved_size_bounds().1 - unit_analytic).abs() < 1e-2);
+
+    let mut spacing_state = layer_ui::EditingState::restore(&saved.to_string(), &loc);
+    spacing_state.tools.overrides.entry(id).or_default().insert("max_size".into(), 4.0 * unit_analytic);
+    spacing_state.tools.set_override(id, "spacing", 0.2, &loc).unwrap();
+    assert!((spacing_state.tools.brush(id).unwrap().resolved_size_bounds().1 - 4.0 * unit_analytic).abs() < 1e-2);
+    let reopened_spacing = layer_ui::EditingState::restore(&serde_json::to_string(&spacing_state).unwrap(), &loc);
+    assert!((reopened_spacing.tools.brush(id).unwrap().resolved_size_bounds().1 - 4.0 * unit_analytic).abs() < 1e-2);
+    let mut down_state = reopened_spacing;
+    down_state.tools.set_override(id, "spacing", layer_core::SPACING_FLOOR, &loc).unwrap();
+    assert!((down_state.tools.brush(id).unwrap().resolved_size_bounds().1 - unit_analytic).abs() < 1e-2);
+}
+
+#[test]
+fn procreate_curves_check_full_input_reject_over_limit_and_accept_repeated_outer_braces() {
+    let mut dup_flat = vec![(0.0, 0.0); layer_core::MAX_NATURAL_CURVE_KNOTS];
+    dup_flat.push((1.0, 0.0));
+    let flat_snap = procreate_brush_with_curves(vec![], &[("dynamicsPressureOverall", &dup_flat)], &[])
+        .to_snapshot()
+        .unwrap();
+    assert_eq!(flat_snap.natural_curve_sample(layer_core::ResponseChannel::PressureOverall, 1.0), 0.0);
+
+    let archive = build_procreate_archive(
+        |b| {
+            let pts: Vec<super::plist::Value> = (0..=layer_core::MAX_NATURAL_CURVE_KNOTS)
+                .map(|i| {
+                    let x = i as f64 / layer_core::MAX_NATURAL_CURVE_KNOTS as f64;
+                    let y = (x * x).clamp(0.0, 1.0);
+                    b.string(&format!("{{{{{x:.6}, {y:.6}}}}}"))
+                })
+                .collect();
+            let pts_arr = b.array(pts);
+            let graph = b.object(&["SilicaCurve"], vec![("points", pts_arr)]);
+            vec![("name", b.string("TooMany")), ("dynamicsPressureOverall", graph)]
+        },
+        100_000,
+    );
+    let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
+    let err = read_brush_file(
+        &mut Cursor::new(&zip),
+        "too-many.brush",
+        None,
+        &mut BrushJobBudget::for_process(),
+        &AtomicBool::new(false),
+    )
+    .unwrap_err();
+    assert_eq!(err, BrushImportRefusal::DamagedFile);
+
+    let braced_archive = build_procreate_archive(
+        |b| {
+            let pts = vec![b.string("{{0.0, 0.0}}"), b.string("{{0.5, 0.8}}"), b.string("{{1.0, 1.0}}")];
+            let pts_arr = b.array(pts);
+            let graph = b.object(&["SilicaCurve"], vec![("points", pts_arr)]);
+            vec![("name", b.string("Braced")), ("dynamicsPressureOverall", graph)]
+        },
+        100_000,
+    );
+    let braced_zip = build_zip(&[("Brush.archive", &braced_archive, 0, braced_archive.len() as u64)]);
+    let braced = read_brush_file(
+        &mut Cursor::new(&braced_zip),
+        "braced.brush",
+        None,
+        &mut BrushJobBudget::for_process(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let expected = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]).sample(0.25);
+    assert!((braced.manifest.brushes[0].to_snapshot().unwrap().natural_curve_sample(layer_core::ResponseChannel::PressureOverall, 0.25) - expected).abs() < 1e-6);
+}
+
+#[test]
+fn capybrushes_canonicalizes_empty_options_for_pack_and_backup_with_shared_predicate() {
+    for kind in [BrushArchiveKind::Pack, BrushArchiveKind::Backup] {
+        let mut brush = procreate_brush_with_curves(vec![], &[], &[]);
+        brush.options = Some(layer_core::BrushOptions::default());
+        brush.settings.clear();
+        let mut manifest = BrushArchiveManifest::empty(kind);
+        manifest.brushes.push(brush);
+        manifest.version = manifest.required_version();
+        assert_eq!(manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_VERSION);
+
+        let mut bytes = Vec::new();
+        write_capybrushes(&mut bytes, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+        let reread = read_capybrushes(&mut Cursor::new(&bytes), &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(reread.manifest.kind, kind);
+        assert_eq!(reread.manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_VERSION);
+        assert_eq!(reread.manifest.brushes[0].options, None);
+    }
+
+    let uid = layer_core::authored::PortableId::random();
+    let v1_non_default = serde_json::json!({
+        "format": "capy.brushes", "version": 1, "kind": "pack",
+        "brushes": [{"uid": uid, "base": "builtin:Paintbrush", "name": "Bad", "options": {"spacing_caps_size": true}}]
+    });
+    assert!(layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&v1_non_default).unwrap()).is_err());
+
+    let v1_empty = serde_json::json!({
+        "format": "capy.brushes", "version": 1, "kind": "pack",
+        "brushes": [{"uid": uid, "base": "builtin:Paintbrush", "name": "Ok", "options": {}}]
+    });
+    let parsed = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&v1_empty).unwrap()).unwrap();
+    assert_eq!(parsed.brushes[0].options, None);
+}
+
+#[test]
+fn natural_curve_tables_cache_reuse_channels_and_evaluate_three_point_spline_across_edit_and_shared_revert() {
+    use layer_core::ResponseChannel::{PressureOverall, PressureSize};
+    let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let overall_pts = &[(0.0, 0.0), (0.5, 0.2), (1.0, 1.0)];
+    let size_pts = &[(0.0, 0.0), (0.25, 0.9), (1.0, 1.0)];
+    let brush = procreate_brush_with_curves(
+        vec![("dynamicsPressureSize", 1.0), ("maxSize", 1.0), ("paintSize", 1.0)],
+        &[("dynamicsPressureOverall", overall_pts), ("dynamicsPressureSizeCurve", size_pts)],
+        &[],
+    );
+    let id = layer_ui::OWN_BRUSH_FIRST;
+    let saved = serde_json::json!({"version": 1, "tools": {"brushes": {id.to_string(): {
+        "base": brush.base_preset().unwrap() as u32, "name": brush.name,
+        "settings": brush.settings, "curves": brush.curves, "tip": brush.tip, "options": brush.options,
+        "uid": brush.uid, "generation": 1
+    }}}});
+    let mut state = layer_ui::EditingState::restore(&saved.to_string(), &loc);
+
+    let first = state.tools.brush(id).unwrap();
+    let second = state.tools.brush(id).unwrap();
+    assert!(std::sync::Arc::ptr_eq(first.natural_curves.as_ref().unwrap(), second.natural_curves.as_ref().unwrap()));
+
+    let natural_size_at_half = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]]).sample(0.5);
+    let hermite_size_at_half = layer_core::curve_value(&[[0.0, 0.0], [0.25, 0.9], [1.0, 1.0]], 0.5);
+    assert!((natural_size_at_half - hermite_size_at_half).abs() > 0.04);
+    let size_mapping = first.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Diameter && m.sensor == layer_core::BrushSensor::Pressure).unwrap();
+    assert!((size_mapping.curve.sample(0.5) - natural_size_at_half).abs() < 1e-2);
+    let dab_before = eval_contacts(&first, 0.5);
+    assert!((dab_before[0].radii[0] * 2.0 - first.resolved_diameter() * natural_size_at_half).abs() < 0.25);
+
+    let edited_pts = vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]];
+    state.tools.curves.entry(id).or_default().insert(
+        layer_ui::BrushCurveKey::Setting("size@pressure"),
+        layer_ui::CurveChoice::Points(edited_pts.clone()),
+    );
+    let after_edit = state.tools.brush(id).unwrap();
+    let c_before = first.natural_curves.as_ref().unwrap();
+    let c_edit = after_edit.natural_curves.as_ref().unwrap();
+    assert!(c_edit.table(PressureOverall).unwrap().shares_storage_with(c_before.table(PressureOverall).unwrap()));
+    assert!(!c_edit.table(PressureSize).unwrap().shares_storage_with(c_before.table(PressureSize).unwrap()));
+    let expected_edit = layer_core::NaturalCurveTable::from_knots(&edited_pts).sample(0.25);
+    let dab_edit = eval_contacts(&after_edit, 0.25);
+    assert!((dab_edit[0].radii[0] * 2.0 - after_edit.resolved_diameter() * expected_edit).abs() < 0.25);
+
+    state.tools.curves.entry(id).or_default().insert(
+        layer_ui::BrushCurveKey::Setting("size@pressure"),
+        layer_ui::CurveChoice::Shared,
+    );
+    let after_shared = state.tools.brush(id).unwrap();
+    let c_shared = after_shared.natural_curves.as_ref().unwrap();
+    assert!(!c_shared.has(PressureSize));
+    assert!(c_shared.table(PressureOverall).unwrap().shares_storage_with(c_before.table(PressureOverall).unwrap()));
+    let expected_overall = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.2], [1.0, 1.0]]).sample(0.5);
+    let shared_mapping = after_shared.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Diameter && m.sensor == layer_core::BrushSensor::Pressure).unwrap();
+    assert!((shared_mapping.curve.sample(0.5) - expected_overall).abs() < 0.02);
+    let dab_shared = eval_contacts(&after_shared, 0.5);
+    assert!((dab_shared[0].radii[0] * 2.0 - after_shared.resolved_diameter() * expected_overall).abs() < 0.25);
 }

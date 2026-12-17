@@ -376,6 +376,24 @@ fn complete_editing(english:&Localizer)->EditingState {
             source_uid: Some(PortableId::random()),
         });
         brush.second_tip = Some(crate::SavedBrushTip::Round);
+        let mut options = layer_core::BrushOptions {
+            spacing_caps_size: true,
+            tool_pairs: [Some(layer_core::ToolSliderPair::from_raw(0.4, 0.7)), None, None],
+            finger_pressure: [0.6, 0.8, 1.0],
+            spacing_speed: 0.2,
+            legacy_spacing_stride: true,
+            recursive_mixing: true,
+            global_tilt_angle: 0.25,
+            classic_tip_lod: true,
+            sharp_grain: true,
+            preview: Some(layer_core::StrokePreviewParams { stamp: true, size: 0.4, pressure_min: -0.1, pressure_scale: 0.6, tilt_enabled: true, tilt_offset: 0.2, wet_mix: true }),
+            motion: [0.25, 0.5, 0.15],
+            lane_response: [0.1, 0.2, 0.3, 0.4, 0.4],
+            screen_size: true,
+            ..layer_core::BrushOptions::default()
+        };
+        options.tilt_gates.insert(layer_core::TiltGateChannel::ScatterAcross, layer_core::TiltGate { enabled: true, angle: Some(0.3) });
+        brush.options = Some(options);
     }
     let own2 = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
     let own3 = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();

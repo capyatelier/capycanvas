@@ -23,6 +23,8 @@ pub mod package;
 pub mod binary_payload;
 mod image_metadata;
 pub use image_metadata::{ImageResolution, PhotoMetadata, ResolutionUnit};
+mod brush_options;
+pub use brush_options::*;
 mod contact;
 pub use contact::{BrushBristles, BrushContact, BrushDryMedia, BrushDryPose};
 mod contact_presets;
@@ -690,6 +692,7 @@ pub enum BrushAccumulation {
     Uniform = 1,
     Max = 2,
     Gradual = 3,
+    Capped = 4,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -907,6 +910,8 @@ pub struct BrushStabilization {
     pub strength: f32,
     pub input_scale: f32,
     pub pressure_smoothing: f32,
+    #[serde(default)]
+    pub filter: InputFilter,
 }
 
 impl Default for BrushStabilization {
@@ -915,6 +920,7 @@ impl Default for BrushStabilization {
             strength: 0.06,
             input_scale: 1.0,
             pressure_smoothing: 0.0,
+            filter: InputFilter::Causal,
         }
     }
 }
@@ -1112,6 +1118,8 @@ pub struct BrushRendering {
     pub blend_mode: BrushBlendMode,
     pub accumulation: BrushAccumulation,
     pub alpha_threshold: f32,
+    #[serde(default)]
+    pub alpha_cutoff_mode: AlphaCutoffMode,
     pub wet_edge: f32,
     pub burnt_edge: f32,
     pub edge_width: f32,
@@ -1120,12 +1128,23 @@ pub struct BrushRendering {
     pub anti_aliasing: bool,
 }
 
+impl BrushRendering {
+    pub fn alpha_cutoff(&self) -> AlphaCutoff {
+        match self.alpha_cutoff_mode {
+            AlphaCutoffMode::Hard => AlphaCutoff::Hard(self.alpha_threshold),
+            AlphaCutoffMode::Smooth if self.alpha_threshold > 0.0 => AlphaCutoff::Smooth(self.alpha_threshold),
+            AlphaCutoffMode::Smooth => AlphaCutoff::Off,
+        }
+    }
+}
+
 impl Default for BrushRendering {
     fn default() -> Self {
         Self {
             blend_mode: BrushBlendMode::Normal,
             accumulation: BrushAccumulation::Flow,
             alpha_threshold: 0.0,
+            alpha_cutoff_mode: AlphaCutoffMode::Smooth,
             wet_edge: 0.0,
             burnt_edge: 0.0,
             edge_width: 0.0,
@@ -1405,6 +1424,14 @@ pub struct BrushSnapshot {
     pub contact: Option<BrushContact>,
     #[serde(default)]
     pub second_tip: Option<BrushSecondTip>,
+    #[serde(default)]
+    pub curve_evaluator: CurveEvaluator,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Arc<BrushOptions>>,
+    #[serde(skip)]
+    pub natural_curves: Option<Arc<CompiledCurveSet>>,
+    #[serde(skip)]
+    pub motion_kernels: PreparedMotionKernels,
 }
 
 impl Default for BrushSnapshot {
@@ -1436,6 +1463,10 @@ impl Default for BrushSnapshot {
             bounds: BrushBounds::default(),
             contact: None,
             second_tip: None,
+            curve_evaluator: CurveEvaluator::CapyResponse,
+            options: None,
+            natural_curves: None,
+            motion_kernels: PreparedMotionKernels::default(),
         }
     }
 }
@@ -1489,6 +1520,9 @@ impl BrushSnapshot {
         if let Some(second) = &self.second_tip {
             second.validate()?;
         }
+        if let Some(options) = &self.options {
+            options.validate()?;
+        }
         if self.mappings.len() > MAX_BRUSH_MAPPINGS {
             return Err(BrushError::TooManyMappings);
         }
@@ -1535,6 +1569,38 @@ impl BrushSnapshot {
 
     pub fn is_stamp(&self) -> bool {
         is_stamp_config(self.execution_class(), self.contact)
+    }
+
+    pub fn is_recursive_mixing(&self) -> bool { self.options.as_ref().is_some_and(|o| o.recursive_mixing) }
+    pub fn transfer_unset(&self) -> bool {
+        self.is_recursive_mixing() && matches!(self.rendering.accumulation, BrushAccumulation::Max | BrushAccumulation::Capped)
+    }
+    pub fn resolved_size_bounds(&self) -> (f32, f32) {
+        let upper = if self.options.as_ref().is_some_and(|o| o.spacing_caps_size) {
+            spacing_ceiling_px(self.spacing, self.tip == BrushTip::AnalyticEllipse)
+                .min(self.bounds.maximum_size.max(0.5))
+        } else {
+            self.bounds.maximum_size
+        }
+        .clamp(0.01, MAX_BRUSH_DIAMETER);
+        (upper.min(self.bounds.minimum_size).max(0.0), upper)
+    }
+    pub fn resolved_diameter(&self) -> f32 {
+        let (lower, upper) = self.resolved_size_bounds();
+        self.diameter.clamp(lower, upper).clamp(0.01, MAX_BRUSH_DIAMETER)
+    }
+    pub fn resolved_opacity(&self) -> f32 {
+        let slider = self.opacity.clamp(0.0, 1.0);
+        (self.bounds.minimum_opacity + (self.bounds.maximum_opacity - self.bounds.minimum_opacity) * slider).clamp(0.0, 1.0)
+    }
+    pub fn natural_curve_sample(&self, channel: ResponseChannel, p: f32) -> f32 {
+        self.natural_curves.as_ref().map_or_else(|| if channel.is_through() { p } else { 1.0 }, |set| set.sample(channel, p))
+    }
+    pub fn prepare_motion_kernels(&mut self, previous: Option<&Arc<MotionKernels>>) {
+        self.motion_kernels.0 = if self.stabilization.filter == InputFilter::Ordered {
+            let reuse = self.motion_kernels.0.as_ref().or(previous);
+            self.options.as_ref().and_then(|o| MotionKernels::compile_reusing(reuse, o.motion[0], o.motion[1]))
+        } else { None };
     }
 
     pub fn mixes_stamp_paint(&self) -> bool {
@@ -1700,11 +1766,12 @@ impl BrushSnapshot {
             || self.shape.count > MAX_BRUSH_STAMP_COUNT
             || transport_invalid
             || self.contact.is_some_and(|c| c.dry.is_some()) && self.execution != BrushExecution::Dry
-            || self.bounds.minimum_size < 0.01
+            || self.bounds.minimum_size < 0.0
+            || self.bounds.minimum_size > MAX_BRUSH_DIAMETER
+            || self.bounds.maximum_size < 0.01
             || self.bounds.maximum_size > MAX_BRUSH_DIAMETER
-            || self.bounds.minimum_size > self.bounds.maximum_size
-            || !(0.0..=self.bounds.maximum_opacity).contains(&self.bounds.minimum_opacity)
-            || self.bounds.maximum_opacity > 1.0
+            || !(0.0..=1.0).contains(&self.bounds.minimum_opacity)
+            || !(0.0..=1.0).contains(&self.bounds.maximum_opacity)
             || !(self.blender.engagement > 0.0 && self.blender.engagement <= 1.0)
             || !(1.0..=BLENDER_CELL_SIZE_LIMIT as f32).contains(&self.blender.cell_size)
             || self.blender.cell_size.fract() != 0.0
@@ -1723,8 +1790,9 @@ impl BrushSnapshot {
     pub fn conservative_radius(&self) -> f32 {
         let (_, diameter_max) = self.target_range(BrushTarget::Diameter);
         let (aspect_min, aspect_max) = self.target_range(BrushTarget::Aspect);
+        let (lower, upper) = self.resolved_size_bounds();
         let diameter = diameter_max
-            .clamp(self.bounds.minimum_size, self.bounds.maximum_size)
+            .clamp(lower, upper)
             .clamp(0.01, MAX_BRUSH_DIAMETER);
         let aspect_min = aspect_min.clamp(0.02, 50.0);
         let aspect_max = aspect_max.clamp(0.02, 50.0);
@@ -1748,8 +1816,9 @@ impl BrushSnapshot {
     pub fn conservative_minor_radius(&self) -> f32 {
         let (_, diameter_max) = self.target_range(BrushTarget::Diameter);
         let (aspect_min, _) = self.target_range(BrushTarget::Aspect);
+        let (lower, upper) = self.resolved_size_bounds();
         let diameter = diameter_max
-            .clamp(self.bounds.minimum_size, self.bounds.maximum_size)
+            .clamp(lower, upper)
             .clamp(0.01, MAX_BRUSH_DIAMETER);
         let aspect = aspect_min.clamp(0.02, 50.0);
         let shape = self.contact.and_then(|c| c.dry)
@@ -1768,7 +1837,7 @@ impl BrushSnapshot {
 
     pub fn target_range(&self, target: BrushTarget) -> (f32, f32) {
         let base = match target {
-            BrushTarget::Diameter => self.diameter,
+            BrushTarget::Diameter => self.resolved_diameter(),
             BrushTarget::Opacity => self.opacity,
             BrushTarget::Flow => self.flow,
             BrushTarget::Hardness => self.hardness,
@@ -1897,6 +1966,7 @@ pub struct Stroke {
     /// How its dabs lay over paint, captured at contact start.
     pub blend_space: BlendSpace,
     pub paper: Option<paper::PaperBinding>,
+    pub ordered_context: Option<OrderedStrokeContext>,
 }
 
 impl Stroke {
@@ -1904,10 +1974,11 @@ impl Stroke {
         id: StrokeId,
         target: SourceTarget,
         tool: StrokeTool,
-        brush: BrushSnapshot,
+        mut brush: BrushSnapshot,
         points: impl Into<Arc<[StrokePoint]>>,
     ) -> Result<Self, DocumentError> {
         brush.validate().map_err(DocumentError::InvalidBrush)?;
+        brush.prepare_motion_kernels(None);
         let mut points = points.into();
         if points.is_empty() {
             return Err(DocumentError::EmptyStroke);
@@ -1950,6 +2021,7 @@ impl Stroke {
             retouch: None,
             blend_space: BlendSpace::Linear,
             paper: None,
+            ordered_context: None,
         })
     }
 }
