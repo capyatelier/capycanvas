@@ -4834,3 +4834,104 @@ fn slow_drying_scales_forced_freeze_and_updates_live_washes() {
     replacement.adopt_committed_pages(&mut r);
     assert_eq!(replacement.watercolor_evaporation().to_bits(), fast.to_bits());
 }
+
+#[test]
+fn fine_watercolor_edges_do_not_darken_and_subcell_hairlines_stay_shift_invariant() {
+    use layer_core::{color::RgbSpace, DocumentNames, EffectValue, PortableId, TextureSource};
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenPhase, SampleFlags, ViewTransform, input_queue};
+    use crate::test_support::{pen, view, wait_until};
+
+    let extent = [800, 400];
+    let blue_rgb = [0x2f, 0x5a, 0xa8].map(|c| RgbSpace::Srgb.decode(f64::from(c) / 255.) as f32);
+    let render = |preset: DefaultBrushPreset, diameter: Option<f32>, ys: &[(f32, f32)]| -> Vec<u8> {
+        let mut doc = Document::new(PortableId::random(), extent[0], extent[1], DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let mut paper = doc.paper(None).texture;
+        if let TextureSource::Program(instance) = &mut paper {
+            let seed = instance.program.parameters.iter().position(|p| p.key.as_ref() == "seed").unwrap();
+            instance.values[seed] = EffectValue::Number(7.);
+        }
+        doc.set_paper_texture(Some(paper));
+        let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let (mut input, consumer) = input_queue(4096);
+        let mut engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+        let mut brush = layer_core::default_brush(preset);
+        if let Some(d) = diameter { brush.diameter = d; }
+        brush.color_rgba_linear = [blue_rgb[0], blue_rgb[1], blue_rgb[2], 1.];
+        engine.set_brush(brush).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+        let mut clock = 1_000_000_000u64;
+        let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, clock: &mut u64| {
+            wait_until("watercolor stroke settles", || {
+                *clock += 16_666_667;
+                engine.render_frame_for(*clock, *clock + 16_666_667).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                if engine.has_pending_input() || engine.has_pending_document_edits() { Err(()) } else { Ok(()) }
+            });
+        };
+        settle(&mut engine, &mut clock);
+        let mut seq = 0u64;
+        for &(y, level) in ys {
+            let start = clock + 16_666_667;
+            let count = 288u64;
+            let mut frame = start;
+            for i in 0..=count {
+                let t = i as f32 / count as f32;
+                let x = 80. + 640. * t;
+                let pressure = (level * (t / 0.06).min((1. - t) / 0.06).clamp(0.1, 1.)).clamp(0.01, 1.);
+                let ts = start + i * 1_000_000_000 / 240;
+                seq += 1;
+                let mut ev = pen(seq, if i == 0 { PenPhase::Down } else if i == count { PenPhase::Up } else { PenPhase::Move }, [x, y], SampleFlags::PRIMARY);
+                ev.timestamp_ns = ts;
+                ev.pressure = pressure;
+                input.push(ev).unwrap();
+                if ts >= frame || i == count {
+                    engine.render_frame_for(ts, ts + 16_666_667).unwrap();
+                    engine.backend_mut().wait_idle().unwrap();
+                    frame = ts + 16_666_667;
+                }
+                clock = ts;
+            }
+            for _ in 0..12 { clock += 16_666_667; engine.render_frame_for(clock, clock + 16_666_667).unwrap(); }
+            settle(&mut engine, &mut clock);
+        }
+        for _ in 0..40 { clock += 16_666_667; engine.render_frame_for(clock, clock + 16_666_667).unwrap(); }
+        settle(&mut engine, &mut clock);
+        engine.backend_mut().readback_srgb_rgba8().unwrap()
+    };
+    let row_min_luma = |rgba: &[u8], y: usize| -> f32 {
+        (150..650usize).map(|x| {
+            let p = &rgba[(y * extent[0] as usize + x) * 4..][..4];
+            0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
+        }).fold(255.0f32, f32::min)
+    };
+    let col_od = |rgba: &[u8], y0: usize, y1: usize| -> f64 {
+        (150..650usize).map(|x| {
+            (y0..y1).map(|y| {
+                let p = &rgba[(y * extent[0] as usize + x) * 4..][..4];
+                let luma = (0.2126 * f64::from(p[0]) + 0.7152 * f64::from(p[1]) + 0.0722 * f64::from(p[2])) / 255.;
+                -luma.clamp(1e-4, 1.).ln()
+            }).sum::<f64>()
+        }).sum::<f64>() / 500.
+    };
+
+    for (preset, edges, interior) in [
+        (DefaultBrushPreset::Rigger, [299usize, 304], 301..=302),
+        (DefaultBrushPreset::WatercolorDetail, [295, 308], 300..=303),
+    ] {
+        let rgba = render(preset, None, &[(302., 0.55)]);
+        let core_min = interior.map(|y| row_min_luma(&rgba, y)).fold(255.0f32, f32::min);
+        for edge in edges {
+            let edge_min = row_min_luma(&rgba, edge);
+            assert!(
+                edge_min >= core_min - 8.0,
+                "{preset:?} edge y={edge} min luma {edge_min:.1} darkened below core {core_min:.1}"
+            );
+        }
+    }
+
+    let fine = render(DefaultBrushPreset::WatercolorDetail, Some(4.), &[(200., 0.20), (242., 0.20)]);
+    let boundary_od = col_od(&fine, 196, 205);
+    let center_od = col_od(&fine, 238, 247);
+    assert!(boundary_od >= 0.55 && center_od >= 0.55, "hairline washed out: boundary={boundary_od:.2} center={center_od:.2}");
+    assert!((boundary_od - center_od).abs() <= 0.12 * center_od, "hairline not shift-invariant: boundary={boundary_od:.2} center={center_od:.2}");
+}

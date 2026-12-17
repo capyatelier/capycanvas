@@ -6536,26 +6536,37 @@ fn coarse_pitch_invariants_overlap_conservation_history_halo_and_contact() {
         assert_eq!(partial[(y * PAGE_SIZE + x) as usize].map(f32::to_bits), with_empty[(y * PAGE_SIZE + x) as usize].map(f32::to_bits));
     } }
 
-    let mut dilute = h.layer_at_pitch(pitch, &[[0, 0]], [256, 256]);
-    let last_col = 0xC0C0C0C0u32;
-    h.set_tile(&dilute, [0, 0], |[x, y]| if (x, y) == (15, 16) {
-        Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.001, 0.001, 0.001, 0.12], word: last_col }
-    } else { Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 } });
-    let mut ddry = vec![0u32; 32 * 32 * 2];
-    ddry[(16 * 32 + 15) * 2 + 1] = last_col;
-    h.r.queue.write_texture(slot_copy(dilute.dry_cov_texture(), dilute.slot([0, 0]).unwrap(), pitch),
-        &ddry.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 8), rows_per_image: Some(32) }, pitch.slot_extent());
-    let dout = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
-    let full = crate::PixelRect::full([PAGE_SIZE; 2]);
-    h.run_with_uploads(|e, u| {
-        dilute.prepare(e, u).unwrap();
-        dilute.prepare_bake(e, u, &[[0, 0]], Finish::default(), |_| full).unwrap();
-        dilute.bake_region(e, [0, 0], None, &dout.create_view(&Default::default()), Finish::default(), full).unwrap();
-    });
-    let dpx = float_pixels(&h.r, &dout);
-    let (d127, d128) = (dpx[132 * PAGE_SIZE as usize + 127][3] * 255., dpx[132 * PAGE_SIZE as usize + 128][3] * 255.);
-    assert!(d127 > d128 && (d127 - 1.02).abs() < 0.02 && (d128 - 1.01).abs() < 0.02, "dilute rim: {d127} -> {d128}");
+    for p in [CellPitch::Coarse, CellPitch::Fine] {
+        let (cell_px, slot) = (p.cell_pixels(), p.slot_cells());
+        let expected = 0.001 * cell_px as f32 * 255.;
+        for (col, word) in [(3u32, 0xC0C0C0C0u32), (2, 0x30303030)] {
+            let mut dilute = h.layer_at_pitch(p, &[[0, 0]], [256, 256]);
+            h.set_tile(&dilute, [0, 0], |[x, y]| if (x, y) == (15, 16) {
+                Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.001, 0.001, 0.001, 0.12], word }
+            } else { Cell { state: [0.; 4], pops: [0.; 4], deposit: [0.; 4], word: 0 } });
+            let mut ddry = vec![0u32; (slot * slot * 2) as usize];
+            ddry[((16 * slot + 15) * 2 + 1) as usize] = word;
+            h.r.queue.write_texture(slot_copy(dilute.dry_cov_texture(), dilute.slot([0, 0]).unwrap(), p),
+                &ddry.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(),
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(slot * 8), rows_per_image: Some(slot) }, p.slot_extent());
+            let dout = page_texture(&h.r, wgpu::TextureFormat::Rgba32Float);
+            let full = crate::PixelRect::full([PAGE_SIZE; 2]);
+            h.run_with_uploads(|e, u| {
+                dilute.prepare(e, u).unwrap();
+                dilute.prepare_bake(e, u, &[[0, 0]], Finish::default(), |_| full).unwrap();
+                dilute.bake_region(e, [0, 0], None, &dout.create_view(&Default::default()), Finish::default(), full).unwrap();
+            });
+            let dpx = float_pixels(&h.r, &dout);
+            let row = (16 * cell_px + cell_px / 2) as usize * PAGE_SIZE as usize;
+            let x0 = (15 * cell_px + col * (cell_px / 4) - 1) as usize;
+            let cols: [f32; 4] = std::array::from_fn(|i| dpx[row + x0 + i][3] * 255.);
+            let total: f32 = cols.iter().sum();
+            assert!((total - expected).abs() < 0.02, "dilute conservation ({p:?}, col={col}): {cols:?} sum={total}");
+            if p == CellPitch::Coarse {
+                assert!(cols[2] > cols[3] && cols[1] > cols[0], "dilute rim taper (col={col}): {cols:?}");
+            }
+        }
+    }
 
     let base_tex = page_texture(&hv.r, wgpu::TextureFormat::Rgba32Float);
     let base_px = vec![[0.42f32, 0.42, 0.42, 0.70]; (PAGE_SIZE * PAGE_SIZE) as usize];

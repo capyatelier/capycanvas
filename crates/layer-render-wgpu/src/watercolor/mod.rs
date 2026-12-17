@@ -349,8 +349,8 @@ const ENTRIES: [(&str, &[Binding], bool); Entry::RibbonScatterAux as usize + 1] 
         Binding::TileFlagsRo], false),
     ("reach_v", &[Binding::Params, Binding::ReachH, Binding::ReachOut, Binding::BakeBatch, Binding::TileFlagsRo], false),
     ("clear_reach_dirty", &[Binding::BakeBatch, Binding::TileFlags], false),
-    ("bake_prep", &[Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::PaperSource, Binding::PaperSampler,
-        Binding::BakeBatch, Binding::PrepAOut, Binding::PrepBOut], false),
+    ("bake_prep", &[Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::Reach, Binding::DryCov,
+        Binding::PaperSource, Binding::PaperSampler, Binding::BakeBatch, Binding::PrepAOut, Binding::PrepBOut], false),
     ("bake_prep_coarse", &[Binding::Params, Binding::State, Binding::Deposit, Binding::Link, Binding::Reach, Binding::DryCov,
         Binding::PaperSource, Binding::PaperSampler, Binding::BakeBatch, Binding::PrepAOut, Binding::PrepBOut, Binding::PrepROut], false),
     ("bake_subcells", &[Binding::Params, Binding::Words, Binding::DryCov, Binding::BakeBatch, Binding::PrepSubOut], false),
@@ -2986,6 +2986,7 @@ impl WetLayer {
                 });
                 layer.bound(Entry::BakePrep, &[
                     layer.step_params.as_entire_binding(), fields.state.resource(), fields.deposit.resource(), layer.atlas.link.resource(),
+                    layer.atlas.reach.resource(), layer.atlas.dry_cov.resource(),
                     wgpu::BindingResource::TextureView(&layer.paper), wgpu::BindingResource::Sampler(&layer.pipelines.sampler),
                     list, layer.prep[0].resource(), layer.prep[1].resource(),
                 ])

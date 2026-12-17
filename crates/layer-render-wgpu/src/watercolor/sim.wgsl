@@ -3389,9 +3389,21 @@ fn prep_density_at(h: Home, g: vec2<i32>, cl: vec2<i32>, in_pad: bool) -> PrepDe
         let wt = clamp(max(d.w, min(s.x / cap, 2.0)), 0.0, 1.0);
         let phi = phi_of(s.x, cap);
         let wet_gain = 1.0 + WET_DARKENING * clamp(s.x / cap, 0.0, 1.0);
+        let contact = textureLoad(dry_cov_in, c.at, 0);
+        let area = f32(covered(contact.y)) / 48.0;
+        var scale = 1.0;
+        if area > 0.0 {
+            let reach_c = textureLoad(reach_in, h.at + cl, 0).x;
+            let dry_c = bitcast<f32>(contact.x);
+            let bulk_c = max(
+                smoothstep(0.42, 0.58, reach_c),
+                select(0.0, smoothstep(DRY_EDGE.x, DRY_EDGE.y, dry_c), dry_c > 0.0),
+            );
+            scale = 1.0 / max(1e-6, area + (1.0 - area) * bulk_c);
+        }
         return PrepDensity(
-            vec4<f32>((d.xyz + s.yzw * (1.0 - phi)) * wt, wt),
-            vec4<f32>(s.yzw * (phi * wet_gain) * wt, p),
+            vec4<f32>((d.xyz + s.yzw * (1.0 - phi)) * (wt * scale), wt),
+            vec4<f32>(s.yzw * (phi * wet_gain * wt * scale), p),
         );
     }
     return PrepDensity(vec4<f32>(0.0), vec4<f32>(0.0, 0.0, 0.0, absent_cell_height(g)));
@@ -3473,14 +3485,9 @@ fn bake_subcells(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgrou
     let c = cell(h, cl);
     var word = 0u;
     var contact_word = 0u;
-    var n_lo = 0.0;
-    var n_hi = 0.0;
     if c.inside {
         word = textureLoad(words_in, c.at, 0).x;
         contact_word = textureLoad(dry_cov_in, c.at, 0).y;
-        let n = covered(contact_word);
-        n_lo = f32((n & 7u) * 32u) * (1.0 / 255.0);
-        n_hi = f32((n >> 3u) * 32u) * (1.0 / 255.0);
     }
     let dst_base = vec2<i32>(i32(batch_idx & 3u) * SUB_PITCH, i32(batch_idx >> 2u) * SUB_PITCH);
     let sub_lo = vec2<i32>(start * 4u);
@@ -3498,7 +3505,7 @@ fn bake_subcells(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgrou
                 let xy = vec2<i32>(dx, dy);
                 let lvl = level_at(word, xy);
                 let contact = min(level_at(contact_word, xy), lvl);
-                out_v = vec4<f32>(f32(lvl * 64u) * (1.0 / 255.0), f32(contact * 64u) * (1.0 / 255.0), n_lo, n_hi);
+                out_v = vec4<f32>(f32(lvl * 64u) * (1.0 / 255.0), f32(contact * 64u) * (1.0 / 255.0), 0.0, 0.0);
             }
             textureStore(prep_sub_out, dst_base + tx_base + vec2<i32>(dx, dy), out_v);
         }
@@ -3519,18 +3526,18 @@ fn dry_cov_tap(h: Home, tile_g: vec2<i32>, doc_max: vec2<i32>, c_off: vec2<i32>)
     return bitcast<f32>(textureLoad(dry_cov_in, c.at, 0).x);
 }
 
-fn coverage_tap(h: Home, tile_g: vec2<i32>, sc: vec2<i32>) -> vec3<f32> {
+fn coverage_tap(h: Home, tile_g: vec2<i32>, sc: vec2<i32>) -> vec2<f32> {
     let global_sub = tile_g * 4 + sc;
-    if any(global_sub < vec2<i32>(0)) || any(global_sub * SUB_PX >= vec2<i32>(params.extent)) { return vec3<f32>(0.0); }
+    if any(global_sub < vec2<i32>(0)) || any(global_sub * SUB_PX >= vec2<i32>(params.extent)) { return vec2<f32>(0.0); }
     let cl = sc >> vec2<u32>(2u);
-    if any(cl < vec2<i32>(-1)) || any(cl > vec2<i32>(SLOT)) { return vec3<f32>(0.0); }
+    if any(cl < vec2<i32>(-1)) || any(cl > vec2<i32>(SLOT)) { return vec2<f32>(0.0); }
     let c = cell(h, cl);
-    if !c.inside { return vec3<f32>(0.0); }
+    if !c.inside { return vec2<f32>(0.0); }
     let xy = sc & vec2<i32>(3);
     let lvl = level_at(textureLoad(words_in, c.at, 0).x, xy);
     let contact_word = textureLoad(dry_cov_in, c.at, 0).y;
     let contact = min(level_at(contact_word, xy), lvl);
-    return vec3<f32>(f32(lvl) * (1.0 / 3.0), f32(contact) * (1.0 / 3.0), f32(covered(contact_word)) / 48.0);
+    return vec2<f32>(f32(lvl) * (1.0 / 3.0), f32(contact) * (1.0 / 3.0));
 }
 
 @compute @workgroup_size(16, 16)
@@ -3549,7 +3556,6 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
     let center = (vec2<f32>(pixel) + 0.5) / SCALE;
     var level_f = 0.0;
     var native_alpha = 0.0;
-    var contact_area = 0.0;
     if CELL_PX == 4u {
         let level = level_at(textureLoad(words_in, base_at + local, 0).x, within);
         level_f = f32(level) / 3.0;
@@ -3568,7 +3574,6 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
                           mix(coverage_tap(h, tile_g, q + vec2<i32>(0, 1)), coverage_tap(h, tile_g, q + vec2<i32>(1, 1)), f.x), f.y);
             level_f = min(raw.x, sel_cap);
             native_alpha = min(raw.y, level_f);
-            contact_area = raw.z;
         }
     }
     var paint = vec4<f32>(0.0);
@@ -3602,16 +3607,7 @@ fn bake_sample(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgr
                 let gran_g = (GRANULATION * 0.5) * GRAN_WEIGHT;
                 let gran = (1.0 + gran_g * (0.5 - pixel_h)) / max(1.0 + gran_g * (0.5 - b.w), 1e-3);
                 let density = (a.xyz / norm) * gran + (b.xyz / norm);
-                if bulk_alpha > 0.0 { t += bulk_alpha * (exp(-density) - vec3<f32>(1.0)); }
-                if native_alpha > bulk_alpha {
-                    var area = contact_area;
-                    if CELL_PX == 4u {
-                        let contact = textureLoad(dry_cov_in, base_at + local, 0).y;
-                        area = f32(covered(contact)) / 48.0;
-                    }
-                    let painted = max(1e-6, area + (1.0 - area) * bulk_alpha);
-                    t += (native_alpha - bulk_alpha) * (exp(-density / painted) - vec3<f32>(1.0));
-                }
+                t += max(native_alpha, bulk_alpha) * (exp(-density) - vec3<f32>(1.0));
             }
         }
         var under = vec4<f32>(0.0);
@@ -3635,7 +3631,6 @@ fn bake_sample_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num
     let center = (vec2<f32>(pixel) + 0.5) / SCALE;
     var level_f = 0.0;
     var native_alpha = 0.0;
-    var contact_area = 0.0;
     let in_doc = in_document(doc_px);
     let sel_cap = select(0.0, select(1.0, f32(selected_level(doc_px)) * (1.0 / 3.0), brush_selection.info.y != 0u), in_doc);
     if sel_cap > 0.0 {
@@ -3644,7 +3639,6 @@ fn bake_sample_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num
         let j = round(textureSampleLevel(prep_sub_in, linear_clamp, sub_uv, 0.0) * 255.0);
         level_f = min(j.x * (1.0 / 192.0), sel_cap);
         native_alpha = min(j.y * (1.0 / 192.0), level_f);
-        contact_area = (j.z + 8.0 * j.w) * (1.0 / 1536.0);
     }
     var paint = vec4<f32>(0.0);
     if baked.y != 0u || level_f > 0.0 {
@@ -3666,11 +3660,7 @@ fn bake_sample_packed(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num
                 let gran_g = (GRANULATION * 0.5) * GRAN_WEIGHT;
                 let gran = (1.0 + gran_g * (0.5 - pixel_h)) / max(1.0 + gran_g * (0.5 - b.w), 1e-3);
                 let density = (a.xyz / norm) * gran + (b.xyz / norm);
-                if bulk_alpha > 0.0 { t += bulk_alpha * (exp(-density) - vec3<f32>(1.0)); }
-                if native_alpha > bulk_alpha {
-                    let painted = max(1e-6, contact_area + (1.0 - contact_area) * bulk_alpha);
-                    t += (native_alpha - bulk_alpha) * (exp(-density / painted) - vec3<f32>(1.0));
-                }
+                t += max(native_alpha, bulk_alpha) * (exp(-density) - vec3<f32>(1.0));
             }
         }
         var under = vec4<f32>(0.0);
