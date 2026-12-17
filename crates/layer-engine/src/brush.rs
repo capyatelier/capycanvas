@@ -49,6 +49,7 @@ static EMPTY_CONTACTS: LazyLock<Arc<Vec<Dab>>> = LazyLock::new(Default::default)
 #[derive(Clone, Copy, Debug)]
 struct Rest {
     pose: DynamicPoint,
+    tap_pressure: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -179,7 +180,6 @@ pub struct DabGenerator {
     fan_slide: f32,
     touchdown: Point,
     tap_peak: Option<DynamicPoint>,
-    peak_pressure: f32,
     fan_roll: f32,
     fan_axis: [f32; 2],
     fan_heading: [f32; 2],
@@ -287,7 +287,6 @@ impl Default for DabGenerator {
             fan_slide: 0.,
             touchdown: Point { x: 0., y: 0. },
             tap_peak: None,
-            peak_pressure: 0.,
             fan_roll: 0.,
             fan_axis: [0.; 2],
             fan_heading: [0.; 2],
@@ -454,7 +453,6 @@ impl DabGenerator {
         pipe.step(point, |s| {
             let pt = s.to_stroke_point();
             self.stabilized_input = Some(pt);
-            self.peak_pressure = self.peak_pressure.max(pt.pressure);
             let d = if brush.is_stamp() {
                 self.feed_ordered(pt, s.response_lanes, s.dt_ms, destep, defer_first, brush, output)
             } else {
@@ -854,7 +852,7 @@ impl DabGenerator {
         if self.rest.is_some() {
             return true;
         }
-        self.rest = self.last.map(|pose| Rest { pose });
+        self.rest = self.last.map(|pose| Rest { pose, tap_pressure: None });
         true
     }
 
@@ -1207,9 +1205,9 @@ impl DabGenerator {
         if let Some(mut rest) = self.rest {
             let center = rest.pose.position();
             if (point.position.x - center.x).hypot(point.position.y - center.y) < epsilon {
-                if self.opening() && self.peak_pressure - rest.pose.point.pressure > REST_PRESSURE_STEP
+                if self.opening() && point.pressure - rest.pose.point.pressure > REST_PRESSURE_STEP
                 {
-                    rest.pose.point.pressure = self.peak_pressure;
+                    rest.pose.point.pressure = point.pressure;
                     self.rest = Some(rest);
                 }
                 return Rect::EMPTY;
@@ -1228,7 +1226,10 @@ impl DabGenerator {
             }
         } else if self.last.is_none() {
             let damage = self.feed_modeled_lanes(point, lanes, brush, output);
-            self.rest = self.last.map(|pose| Rest { pose });
+            self.rest = self.last.map(|pose| Rest {
+                pose,
+                tap_pressure: Some(pose.point.pressure),
+            });
             return damage;
         }
         let damage = self.feed_modeled_lanes(point, lanes, brush, output);
@@ -1245,7 +1246,7 @@ impl DabGenerator {
                     < epsilon
             })
         {
-            self.rest = self.last.map(|pose| Rest { pose });
+            self.rest = self.last.map(|pose| Rest { pose, tap_pressure: None });
         }
         damage
     }
@@ -1726,7 +1727,22 @@ impl DabGenerator {
     }
 
     fn stabilize(&mut self, point: StrokePoint, brush: &BrushSnapshot, field: Option<&dyn PositionField>) -> StrokePoint {
-        self.peak_pressure = self.peak_pressure.max(point.pressure);
+        if has_completions(brush)
+            && self.opening()
+            && let Some(rest) = &mut self.rest
+            && let Some(peak) = rest.tap_pressure
+        {
+            let center = rest.pose.position();
+            if (point.position.x - center.x).hypot(point.position.y - center.y)
+                < 3. / brush.stabilization.input_scale
+            {
+                if point.pressure - peak > REST_PRESSURE_STEP {
+                    rest.tap_pressure = Some(point.pressure);
+                }
+            } else {
+                rest.tap_pressure = None;
+            }
+        }
         let (position, pressure) = if let Some(field) = field {
             if let Some(s) = self.input.causal_mut() { s.observe(point); }
             let time = f64::from(point.elapsed_micros) * 1e-6;
@@ -2464,7 +2480,10 @@ impl DabGenerator {
         let mut damage = Rect::EMPTY;
         let rest = self.rest.take();
         if self.opening() {
-            if let Some(rest) = rest {
+            if let Some(mut rest) = rest {
+                if let Some(peak) = rest.tap_pressure {
+                    rest.pose.point.pressure = rest.pose.point.pressure.max(peak);
+                }
                 let tap = self.imprint(rest.pose, brush);
                 include_dab(&mut damage, tap.dab);
                 output.push(tap.dab);

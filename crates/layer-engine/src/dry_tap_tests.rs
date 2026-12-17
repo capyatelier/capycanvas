@@ -237,12 +237,14 @@ fn dry_drag_flushes_without_a_tap_and_replays_at_either_frame_cadence() {
             .find(|dab| dab.is_completion() && dab.previous_contact[..2] == [0.; 2])
             .unwrap();
         assert_eq!(ordinary[0].previous_contact, start.contact);
-        assert!(
-            start.contact[0]
-                > engine.settings.pressure.map(0.2)
-                    * engine.settings.brush.contact.unwrap().pressure_gain
-                    * engine.settings.brush.flow
+        assert_eq!(
+            start.contact[0],
+            engine.settings.pressure.map(0.2)
+                * engine.settings.brush.contact.unwrap().pressure_gain
+                * engine.settings.brush.flow,
+            "{preset:?}"
         );
+        assert!(ordinary[0].contact[0] > start.contact[0], "{preset:?}");
     }}}
 }
 

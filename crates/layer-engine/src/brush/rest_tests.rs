@@ -804,3 +804,70 @@ fn pending_up_preview_keeps_the_stored_up_time_when_rendered_late() {
     );
     assert_eq!(build(3_000_000), immediate);
 }
+
+#[test]
+fn fast_rising_dry_stroke_keeps_opening_monotone_and_taps_keep_peak() {
+    for (preset, strength, speed_px_per_s, ramp_s) in [
+        (DefaultBrushPreset::Pencil, 0.06, 1300., 0.018),
+        (DefaultBrushPreset::PointyPencil, 0.06, 1300., 0.018),
+        (DefaultBrushPreset::ShadingPencil, 0.06, 1300., 0.018),
+        (DefaultBrushPreset::Charcoal, 0.06, 1300., 0.018),
+        (DefaultBrushPreset::Chalk, 0.06, 1300., 0.018),
+        (DefaultBrushPreset::PastelBlock, 0.06, 1300., 0.018),
+        (DefaultBrushPreset::Crayon, 0.06, 1300., 0.018),
+        (DefaultBrushPreset::Pencil, 0.50, 600., 0.005),
+    ] {
+        let mut brush = default_brush(preset);
+        brush.stabilization.strength = strength;
+        let points: Vec<_> = (0..=72)
+            .map(|i| {
+                let seconds = i as f32 / 240.;
+                let pressure = (0.1 + 0.9 * (seconds / ramp_s)).clamp(0.1, 1.0);
+                point(100. + speed_px_per_s * seconds, 100., pressure, (seconds * 1e6) as u32)
+            })
+            .collect();
+        let stroke = Stroke::new(
+            StrokeId(7),
+            layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0)),
+            layer_core::StrokeTool::Brush,
+            brush.clone(),
+            points,
+        )
+        .unwrap();
+        let mut dabs = Vec::new();
+        DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+        let opening = dabs
+            .iter()
+            .find(|dab| dab.is_completion() && dab.previous_contact[..2] == [0.; 2])
+            .unwrap();
+        let body = dabs.iter().find(|dab| !dab.is_completion()).unwrap();
+        assert_eq!(body.previous_contact, opening.contact, "{preset:?} strength={strength}");
+        assert!(
+            opening.contact[0] <= body.contact[0],
+            "{preset:?} strength={strength}: opening {} > body {}",
+            opening.contact[0],
+            body.contact[0]
+        );
+        assert!(
+            opening.radii[0] <= body.radii[0],
+            "{preset:?} strength={strength}: opening r {} > body r {}",
+            opening.radii[0],
+            body.radii[0]
+        );
+    }
+
+    let brush = default_brush(DefaultBrushPreset::Pencil);
+    let mut tap = DabGenerator::default();
+    let mut dabs = Vec::new();
+    for (p, t) in [(0.2, 0), (0.8, 4_166), (0.1, 8_333)] {
+        tap.append(point(50., 100., p, t), &brush, &mut dabs);
+    }
+    tap.finish(&brush, &mut dabs);
+    let mut reference = DabGenerator::default();
+    let mut expected = Vec::new();
+    reference.append(point(50., 100., 0.8, 0), &brush, &mut expected);
+    reference.finish(&brush, &mut expected);
+    assert_eq!(dabs.len(), 1);
+    assert_eq!(dabs[0].radii, expected[0].radii);
+    assert_eq!(dabs[0].contact, expected[0].contact);
+}
