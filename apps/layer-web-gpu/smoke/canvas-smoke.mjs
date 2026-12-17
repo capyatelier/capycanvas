@@ -16,11 +16,13 @@ execFileSync(process.env.LAYER_WASM_BINDGEN || 'wasm-bindgen', ['--target', 'web
   join(target, 'wasm32-unknown-unknown/dev-perf/examples/canvas_smoke.wasm')], {stdio: 'inherit'});
 await writeFile(join(out, 'index.html'), `<!doctype html>
 <canvas id="canvas" width="256" height="256"></canvas>
+<canvas id="transform-canvas" width="256" height="256"></canvas>
 <canvas id="chunk-canvas" width="512" height="256"></canvas>
-<script type="module">import init, {draw_stroke, capture_chunk_with_comparison_tail} from './canvas_smoke.js';
+<script type="module">import init, {draw_stroke, capture_chunk_with_comparison_tail, transform_preview_keeps_stroke} from './canvas_smoke.js';
 const glue = new URL('./canvas_smoke.js', import.meta.url).href;
 window.smoke = init().then(async () => ({
   changed: await draw_stroke(document.getElementById('canvas'), glue),
+  transform: await transform_preview_keeps_stroke(document.getElementById('transform-canvas'), glue),
   chunkTiles: await capture_chunk_with_comparison_tail(document.getElementById('chunk-canvas'), glue),
 }));</script>`);
 

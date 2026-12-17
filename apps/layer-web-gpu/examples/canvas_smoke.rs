@@ -138,6 +138,38 @@ fn known_tile_pattern(pixel: impl Fn(u32, u32) -> [u8; 4]) -> Vec<u8> {
 }
 
 #[wasm_bindgen]
+pub async fn transform_preview_keeps_stroke(canvas: web_sys::HtmlCanvasElement, glue: String) -> Result<(), JsValue> {
+    let localizer = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let document = layer_ui::new_drawing(EXTENT, EXTENT, &localizer).map_err(js)?;
+    let mut session = open_session(canvas, &glue, document, [EXTENT; 2], localizer).await?;
+    let _ = session.dispatch(UiAction::SetZoom { zoom: 0.5 }).map_err(js)?;
+    let _ = session.dispatch(UiAction::SetBrushSize { value: 48. }).map_err(js)?;
+    settle(&mut session, |s| s.engine().backend().frames_idle()).await?;
+    let before = capture(&session).await?;
+    pen(&mut session, 1, PenPhase::Down, 48.);
+    for (step, x) in (56..=208).step_by(8).enumerate() {
+        pen(&mut session, step as u64 + 2, PenPhase::Move, x as f32);
+        let now = now_ns();
+        session.frame_deferring_publication(now, now).map_err(js)?;
+        sleep(4.).await;
+    }
+    pen(&mut session, 100, PenPhase::Up, 208.);
+    settle(&mut session, |s| !s.engine().has_active_stroke() && s.engine().backend().frames_idle()).await?;
+    if backed_tiles(&session).await? == 0 { return Err(js("Stroke captured no tiles")); }
+    let edited = capture(&session).await?;
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).map_err(js)?;
+    settle(&mut session, |s| s.state().layer_tools.tool == LayerCanvasTool::Transform && s.engine().backend().frames_idle()).await?;
+    let preview = capture(&session).await?;
+    let changed = |image: &[u8]| before.as_chunks::<4>().0.iter().zip(image.as_chunks::<4>().0)
+        .filter(|(a, b)| a[..3].iter().zip(&b[..3]).any(|(a, b)| a.abs_diff(*b) > 32)).count();
+    let (edited, preview) = (changed(&edited), changed(&preview));
+    if edited < 500 || preview * 2 < edited {
+        return Err(js(format!("Transform must preview the completed stroke: {edited} painted pixels, {preview} preview pixels")));
+    }
+    Ok(())
+}
+
+#[wasm_bindgen]
 pub async fn draw_stroke(canvas: web_sys::HtmlCanvasElement, glue: String) -> Result<u32, JsValue> {
     let localizer = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let document = layer_ui::new_drawing(EXTENT, EXTENT, &localizer).map_err(js)?;

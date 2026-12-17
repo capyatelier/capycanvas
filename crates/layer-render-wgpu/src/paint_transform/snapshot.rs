@@ -145,7 +145,6 @@ impl TileSnapshot {
         let receipt=encoder.submission();
         let pending=coordinates.iter().copied().filter(|c|self.contains(*c) && !self.pages.get(c).is_some_and(|page|page.readable(&receipt)))
             .try_fold(false,|pending,coordinate|->Result<bool,GpuRasterError> {
-                #[cfg(not(target_arch="wasm32"))]
                 if let Some((data,space,plane))=&self.backing && let Some(tile)=data.tiles.get(&layer_core::raster::TileKey {plane:*plane,coordinate}) {
                     match tile.try_backing() {
                         Some(Ok(blob))=>requested.raster(blob,*space,r.document_color().space),
@@ -174,7 +173,6 @@ impl TileSnapshot {
         if let Some(page) = self.pages.get(&coordinate) && let Some(read) = page.named.0.read(&page.named.1, Some(&encoder.submission())) {
             return Ok(Some(source_access::Sampled::read(&read).map(|view| source_access::RawTile { texture: page.texture.clone().into(), view })));
         }
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some((data, space, plane)) = &self.backing
             && let Some(tile) = data.tiles.get(&layer_core::raster::TileKey {
                 plane: *plane,
@@ -183,7 +181,7 @@ impl TileSnapshot {
         {
             if let Some((_,expected))=self.pages.get(&coordinate).map(|page|&page.named)
                 && tile.content_version().matches(expected)!=Some(true) {return Err(GpuRasterError::NotReady);}
-            let blob = if r.snapshot_worker {tile.wait_backing().map_err(GpuRasterError::Effect)?}
+            let blob = if r.snapshot_worker && cfg!(not(target_arch="wasm32")) {tile.wait_backing().map_err(GpuRasterError::Effect)?}
                 else {tile.try_backing().ok_or(GpuRasterError::NotReady)?.map_err(GpuRasterError::Effect)?};
             return r.backed_raster_tile(&blob, *space, encoder).map(|tile| Some(source_access::Sampled::new(tile, true)));
         }

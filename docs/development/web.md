@@ -51,7 +51,8 @@ second tab adopts none, and both restore again after a relaunch;
 `node apps/layer-web-gpu/smoke/gallery-open-smoke.mjs` (`--site=DIR` reuses a built site) opens a starter painting cold and warm and checks that every frame after the preview lands stays within a few levels of the canvas, so the hand-over shows no wash;
 `node apps/layer-web-gpu/smoke/launch-view-smoke.mjs` (`--site=DIR` reuses a built site) checks that the canvas and the gallery are saved as the last view, that reloading from the gallery paints the splash in the gallery colours and shows no canvas frame, and that reloading from a drawing reopens it;
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
-Chromium and checks that a worker encoded its tiles and that Transform opens on it and applies a flip;
+Chromium and checks that a worker encoded its tiles and that Transform shows it
+at 50% zoom, opens on it and applies a flip;
 `node apps/layer-web-gpu/smoke/watercolor-shader-smoke.mjs` validates the composed Watercolor WGSL module at 4 px and 8 px in WebGPU/Tint;
 `node apps/layer-web-gpu/smoke/watercolor-wet-flow-smoke.mjs` (`--site=DIR` reuses a built site) lifts a moving Watercolor stroke and checks that wet flow keeps scheduling frames and presenting without cursor input;
 `node apps/layer-web-gpu/smoke/menu-smoke.mjs` opens the File menu by press and
