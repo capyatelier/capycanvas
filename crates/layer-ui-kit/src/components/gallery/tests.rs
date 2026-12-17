@@ -46,6 +46,7 @@ fn picture(texture: Option<u64>, aspect: Option<f32>) -> GalleryStackPicture {
 
 fn folder(detail: &'static str, path: &'static str, cover: Option<GalleryStackPicture>, behind: [Option<GalleryStackPicture>; 2]) -> GalleryStackSpec<'static> {
     GalleryStackSpec {
+        key: ctk::hash_key(("gallery-stack", path, detail)),
         title: "Sketchbook",
         detail,
         a11y_label: "Sketchbook",
@@ -171,7 +172,8 @@ impl Bar {
             GallerySidebarItemSpec { is_add: true, ..row("Add folder", None, None, false, false, 0) },
             GallerySidebarItemSpec { is_trash: true, ..row("Recently deleted", None, Some(3), false, false, 0) },
         ]);
-        let drawing = |preview_texture| GalleryDrawingSpec {
+        let drawing = |key, preview_texture| GalleryDrawingSpec {
+            key,
             title: "Harbor study",
             detail: "2,400 × 1,600",
             a11y_label: "Harbor study",
@@ -185,11 +187,12 @@ impl Bar {
             importing: false,
         };
         let items: Vec<GalleryItemSpec<'_>> = match self.grid {
-            Grid::Drawings => (0..4).map(|_| GalleryItemSpec::Drawing(drawing(None))).collect(),
+            Grid::Drawings => (0..4u64).map(|i| GalleryItemSpec::Drawing(drawing(i + 1, None))).collect(),
             Grid::Tiles => tiles_folders().into_iter().map(GalleryItemSpec::Stack).chain([
-                GalleryItemSpec::Drawing(drawing(Some(13))),
-                GalleryItemSpec::Drawing(drawing(None)),
+                GalleryItemSpec::Drawing(drawing(101, Some(13))),
+                GalleryItemSpec::Drawing(drawing(102, None)),
                 GalleryItemSpec::Importable(GalleryImportableSpec {
+                    key: 201,
                     title: "Harbour at dusk.png",
                     badge: "PNG",
                     a11y_label: "Harbour at dusk.png",
@@ -198,6 +201,7 @@ impl Bar {
                     aspect_ratio: Some(1.5),
                 }),
                 GalleryItemSpec::Importable(GalleryImportableSpec {
+                    key: 202,
                     title: "Poster.psd",
                     badge: "PSD",
                     a11y_label: "Poster.psd",
@@ -770,6 +774,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
     let crumbs = [Crumb { label: "Capy Canvas", link: false, actionable: true }];
     let items = [
         GalleryItemSpec::Drawing(GalleryDrawingSpec {
+            key: 301,
             title: "Harbor study",
             detail: "2,400 × 1,600",
             a11y_label: "Harbor study",
@@ -1891,4 +1896,156 @@ fn transition_hero_targets_full_visible_window_extent_without_exterior_strips() 
         _ => None,
     });
     assert_eq!(rot_img, Some((88, vp_rect, [0.0, 0.0, 1.0, 1.0])));
+}
+
+#[test]
+fn gallery_press_shrinks_drawing_stack_and_importable_pictures_and_badges_while_captions_stay_fixed() {
+    let theme = CapyTheme::dark_default();
+    let viewport = [1280.0_f32, 720.0_f32];
+    let items = [
+        GalleryItemSpec::Drawing(GalleryDrawingSpec {
+            key: 11, title: "Alpha", detail: "1,000 × 1,000", a11y_label: "Alpha",
+            preview_texture: Some(501), aspect_ratio: Some(1.0), open: true, in_fallback: false,
+            cloud: CloudState::Local, selected: true, has_import_notes: true, importing: false,
+        }),
+        GalleryItemSpec::Stack(GalleryStackSpec {
+            key: 22, title: "Folder", detail: "2 drawings", a11y_label: "Folder", path: "Folder",
+            cover: Some(picture(Some(502), Some(1.0))), behind: [Some(picture(Some(503), Some(1.0))), None],
+            has_open: true, in_fallback: false, selected: false,
+        }),
+        GalleryItemSpec::Importable(GalleryImportableSpec {
+            key: 33, title: "Photo.png", badge: "PNG", a11y_label: "Photo.png",
+            icon: "layer-image-symbolic", preview_texture: Some(504), aspect_ratio: Some(1.0),
+        }),
+    ];
+    let wc = WindowControlLabels { minimize: "Min".into(), maximize: "Max".into(), restore: "Res".into(), close: "Close".into() };
+    let crumbs = [Crumb { label: "Capy", link: false, actionable: false }];
+    let pool = StableTransformPool::new();
+    let content = GalleryScreenContent {
+        viewport, safe_area: EdgeInsets::default(), keyboard_height: 0.0, phone: false, rtl: false,
+        chrome: WindowChromeState::default(), window_control_order: WindowControlOrder::default(),
+        window_control_labels: &wc, path: &crumbs, nested: false, zen_icon: "capy-looking-up",
+        back_label: "Back", more_label: "More", new_label: "New", new_drawing_label: "New",
+        is_trash: false, trash_note: None, empty_trash_label: None, empty_trash_enabled: false,
+        select_mode: true, select_label: "Select", files_label: None, done_label: "Done",
+        select_all_label: "All", selection_count_label: Some("1"), has_selection: true, chrome_progress: 1.0,
+        import_label: "Import", share_label: None, duplicate_label: "Dup", stack_label: "Stack",
+        move_to_primary_label: None, ungroup_label: None, delete_label: "Del",
+        can_stack_selection: false, can_move_selection: false, can_import: false, import_menu: false,
+        can_create: false, can_select: false, banner: None, import_progress: None, empty_note: None,
+        hidden_hero_index: None, sidebar_progress: 0.0, sidebar_width: 0.0, sidebar_items: &[],
+        sidebar_scroll_offset_y: 0.0, sidebar_drop_target: None, items: &items, rename: None,
+        drop_target: None, drag_ghost: None, arrangement: None, scroll_key: ScrollAreaKey(1),
+        scroll_offset_y: 0.0, scrollbar_presentation: None, sidebar_scrollbar_presentation: None,
+        scroll_transforms: &pool, a11y_root_label: "Gallery", a11y_grid_label: "Grid",
+        open_badge: "Open", device_badge: "Device", cloud_badge: "Cloud", downloading_badge: "DL",
+        import_notes_badge: "Notes",
+    };
+
+    struct GalleryProbe<'a> {
+        theme: &'a CapyTheme,
+        content: &'a GalleryScreenContent<'a>,
+        last: std::cell::RefCell<Option<GalleryMountedLayout>>,
+    }
+    impl Component for GalleryProbe<'_> {
+        type Key = u8;
+        type Target = LocalHit;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> u8 { 0 }
+        fn can_reuse(&self) -> bool { false }
+        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, LocalHit, u8>) {
+            let mount = ctx.mount_id(&0).unwrap();
+            let (_, layout) = mount_gallery_screen(ctx, 0u8, mount, self.theme, self.content);
+            *self.last.borrow_mut() = Some(layout);
+        }
+        fn handle(&mut self, _: &mut (), _: Option<&ctk::RoutedHit<LocalHit, u8>>, _: Rect, input: ctk::ComponentInput<'_, LocalHit, u8>) -> ctk::Update<()> {
+            match input {
+                ctk::ComponentInput::Pointer(ev, _) => ctk::button_pointer_update(ev, ctk::Update::consumed),
+                _ => ctk::Update::ignored(),
+            }
+        }
+    }
+
+    let mut comps = Components::new();
+    comps.push(GalleryProbe { theme: &theme, content: &content, last: std::cell::RefCell::new(None) });
+    let mut damage = ctk::PodDamageTracker::new();
+    let mut motion = ctk::CompositorMotionState::new();
+    let mut build = |comps: &mut Components<GalleryProbe<'_>>, now_ns: u64| {
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        comps.build_selected(&(), (viewport, 1.0), now_ns, &mut assembly.splice_target(), |_| true, |_, _, _| {});
+        let (scene, hits) = assembly.finalize(viewport, 1, true, now_ns, &mut damage, &mut motion);
+        (scene, hits, motion.declared_scales().to_vec())
+    };
+
+    let (_, hits, rest_scales) = build(&mut comps, 0);
+    assert!(rest_scales.is_empty());
+    let rest_rects: Vec<_> = comps.get(&0).unwrap().last.borrow().as_ref().unwrap().item_rects.clone();
+
+    let mut now = 10_000_000u64;
+    for (index, tex, badge, caption) in [
+        (0usize, 501u64, "Open", "Alpha"),
+        (1usize, 502u64, "Open", "Folder"),
+        (2usize, 504u64, "PNG", "Photo.png"),
+    ] {
+        let r = rest_rects[index].2;
+        let pt = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+        let down = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, pt, viewport, now);
+        let _ = comps.route_pointer(&mut (), &hits, down);
+        let (scene, _, scales) = build(&mut comps, now);
+        assert_eq!(scales.len(), 1);
+        let decl = scales[0];
+        assert!(decl.target < 1.0 && decl.target >= 0.97);
+        let img_tx = scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Image { texture_id, transform, .. } if *texture_id == tex => Some(*transform),
+            _ => None,
+        }).unwrap();
+        assert_eq!(img_tx, decl.transform, "tile {index} image must use press transform");
+        let badge_tx = scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == badge && run.transform == decl.transform => Some(run.transform),
+            _ => None,
+        });
+        assert_eq!(badge_tx, Some(decl.transform), "tile {index} badge must move with picture");
+        let cap_tx = scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == caption => Some(run.transform),
+            _ => None,
+        }).unwrap();
+        assert_ne!(cap_tx, decl.transform, "tile {index} caption must stay unscaled");
+        assert_eq!(scene.transforms.world_scale(cap_tx), [1.0, 1.0]);
+        assert_eq!(comps.get(&0).unwrap().last.borrow().as_ref().unwrap().item_rects[index], rest_rects[index]);
+        now += 20_000_000;
+        let up = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, pt, viewport, now);
+        let _ = comps.route_pointer(&mut (), &hits, up);
+        let (_, _, returning) = build(&mut comps, now);
+        assert_eq!(returning.len(), 1);
+        assert_eq!(returning[0].target, 1.0);
+        now += 600_000_000;
+        let (_, _, settled) = build(&mut comps, now);
+        assert!(settled.is_empty());
+        now += 10_000_000;
+    }
+
+    let hidden_content = GalleryScreenContent { hidden_hero_index: Some(0), ..content };
+    let mut hidden_comps = Components::new();
+    hidden_comps.push(GalleryProbe { theme: &theme, content: &hidden_content, last: std::cell::RefCell::new(None) });
+    let (_, hidden_hits, _) = build(&mut hidden_comps, now);
+    let r0 = rest_rects[0].2;
+    let down0 = ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, [r0.x + r0.width * 0.5, r0.y + r0.height * 0.5], viewport, now + 10_000_000);
+    let _ = hidden_comps.route_pointer(&mut (), &hidden_hits, down0);
+    let (hidden_scene, _, hidden_scales) = build(&mut hidden_comps, now + 10_000_000);
+    assert!(hidden_scales.is_empty(), "hidden hero tile emits no press scale");
+    assert!(!hidden_scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 501, .. })));
+    assert!(hidden_scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == "!")));
+    let mut tree = ctk::TreeBuilder::new(
+        crate::components::header::ids::ROOT_NODE_ID,
+        crate::components::header::ids::ROOT_NODE_ID,
+    );
+    tree.push_child(
+        crate::components::header::ids::ROOT_NODE_ID,
+        crate::components::header::ids::DRAWING_WORKSPACE_ROOT_NODE_ID,
+        accesskit::Node::new(accesskit::Role::GenericContainer),
+    );
+    let update = hidden_comps.build_accessibility(&(), tree, accesskit::Node::new(accesskit::Role::Window));
+    assert!(update.nodes.iter().any(|(_, n)| n.author_id() == Some("gallery-item-0-import-note")));
 }

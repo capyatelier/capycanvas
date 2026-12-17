@@ -665,7 +665,9 @@ pub(crate) fn update_snapshot(
                         .or_else(|| state.gallery_thumbs.get(&flown_key).map(|(_, tex, _)| *tex));
                 }
                 let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
-                let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, active.is_none(), true);
+                let press_scale = components.press_scale_at(&ComponentKey::Gallery, ("gallery-item", hero_key), now_ns);
+                let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, active.is_none(), true)
+                    .map(|r| r.scale_about_center(press_scale));
                 state.transition_hero_canvas_bounds = Some(bounds);
                 if reversing_same && state.screen_switch.target() == ctk::ScreenTarget::Primary {
                     state.screen_switch.retarget_open_canvas(bounds.clip_rect, now_ns, motion);

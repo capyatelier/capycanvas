@@ -388,7 +388,7 @@ pub(crate) struct GalleryOpen {
     pub(crate) canvas_size: Option<[u32; 2]>,
 }
 
-pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: u64, now_ns: u64) {
+pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: u64, now_ns: u64, press_scale: f32) {
     let Some(snap) = state.snapshot.clone().filter(|snap| snap.gallery.screen == ScreenMode::Gallery) else { return };
     let Some((item, canvas_size)) =
         snap.gallery.items.iter().find_map(|item| item.picture().filter(|(id, _)| *id == target).map(|(_, size)| (item, size)))
@@ -414,7 +414,8 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
     let resolved = state.layout.resolved.as_deref().or(fallback_resolved.as_ref());
     let live_camera = matches!(item, GalleryItem::Drawing(d) if d.open_tab.is_some()) && snap.gallery.active_drawing.as_ref() == Some(target);
     let bounds = crate::scene::gallery_canvas_bounds(state, Some(&snap), resolved, state.last_viewport, state.last_scale, live_camera);
-    let tile_rect = crate::scene::gallery_tile_paper_rect(state, Some(&snap), resolved, state.last_viewport, key, false, true);
+    let tile_rect = crate::scene::gallery_tile_paper_rect(state, Some(&snap), resolved, state.last_viewport, key, false, true)
+        .map(|r| r.scale_about_center(press_scale));
     let reduced_motion = state.reduced_motion_override.unwrap_or(snap.settings.reduced_motion);
     state.transition_hero_canvas_bounds = Some(bounds);
     state.screen_switch.begin_open(key, tile_rect, bounds.clip_rect, reduced_motion, now_ns, CAPY_METRICS.motion.shared_element());
@@ -517,6 +518,7 @@ impl GalleryScreenComponent {
             .zip(item_strings.iter())
             .map(|(item, (detail, a11y))| match item {
                 GalleryItem::Drawing(d) => GalleryItemSpec::Drawing(GalleryDrawingSpec {
+                    key: gallery_thumb_key(&d.id),
                     title: &d.name,
                     detail,
                     a11y_label: a11y,
@@ -531,6 +533,7 @@ impl GalleryScreenComponent {
                 }),
                 GalleryItem::Stack(s) => {
                     GalleryItemSpec::Stack(GalleryStackSpec {
+                        key: hash_key(("gallery-stack", &s.path)),
                         title: &s.name,
                         detail,
                         a11y_label: a11y,
@@ -547,6 +550,7 @@ impl GalleryScreenComponent {
                 GalleryItem::Importable(file) => {
                     let preview = picture(state, &file.id, file.modified_ms, file.bytes, file.preview_size);
                     GalleryItemSpec::Importable(GalleryImportableSpec {
+                        key: gallery_thumb_key(&file.id),
                         title: file.file_name(),
                         badge: detail,
                         a11y_label: a11y,
@@ -5227,5 +5231,56 @@ mod tests {
             assert!(host.snap_screen_switch_for_input(), "the first stroke clears the preview");
             assert!(!host.snap_screen_switch_for_input() && !host.screen_switch().is_animating());
         }
+    }
+
+    #[test]
+    fn gallery_touch_press_shrinks_immediately_and_opens_from_the_shrunken_rect() {
+        use crate::tests::OutcomeActions;
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let gallery = GalleryView {
+            screen: ScreenMode::Gallery,
+            items: (0..12).map(|i| sample_drawing(&format!("Item {i}"), false, false)).collect(),
+            ..GalleryView::default()
+        };
+
+        let run_open = |reduced: bool, hold_ns: u64| {
+            let mut host = WorkspaceHost::new();
+            host.set_reduced_motion(reduced);
+            host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
+            let rest = host.build_scene(viewport, 1.0, Some(true), 100_000_000);
+            assert!(rest.motion.declared_scales().is_empty());
+
+            let item_rect = gallery_part_rect(&host, GalleryPart::Item(0));
+            let pt = rect_center(item_rect);
+            let down_t = 200_000_000u64;
+            let down = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, pt, viewport, down_t).with_device_ns(down_t));
+            assert!(down.needs_rebuild);
+
+            let pressed = host.build_scene(viewport, 1.0, Some(true), down_t);
+            if reduced {
+                assert!(pressed.motion.declared_scales().is_empty(), "reduced motion never scales gallery tiles");
+            } else {
+                assert_eq!(pressed.motion.declared_scales().len(), 1);
+                let decl = pressed.motion.declared_scales()[0];
+                assert!(decl.target < 1.0 && decl.target >= 0.97);
+            }
+
+            let up_t = down_t + hold_ns;
+            let up = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Up, pt, viewport, up_t).with_device_ns(up_t));
+            assert!(up.into_ui_actions().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenDrawing { .. } })));
+            let sample = switch_sample(&host, up_t);
+            let opening = host.build_scene(viewport, 1.0, Some(true), up_t + 1_000_000);
+            assert!(opening.motion.declared_scales().is_empty(), "hidden hero drops its press scale track");
+            sample.hero_rect
+        };
+
+        let instant_hero = run_open(false, 0).expect("instant tap opens with hero rect");
+        let held_hero = run_open(false, 90_000_000).expect("held tap opens with hero rect");
+        assert!(held_hero.width < instant_hero.width - 1.0, "held press opens from shrunken rect: {held_hero:?} vs {instant_hero:?}");
+        assert!(((held_hero.x + held_hero.width * 0.5) - (instant_hero.x + instant_hero.width * 0.5)).abs() < 1.0);
+        let _ = run_open(true, 90_000_000);
     }
 }

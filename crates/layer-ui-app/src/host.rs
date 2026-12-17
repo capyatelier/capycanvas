@@ -2035,7 +2035,12 @@ impl WorkspaceHost {
                     })) => {
                         let ack_floor = self.ack_floor(out);
                         if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::ConfirmImportFile { target } = &action {
-                            crate::gallery::begin_open(&mut self.state, target, ack_floor, now_ns);
+                            let press_scale = self.components.press_scale_at(
+                                &crate::hit::ComponentKey::Gallery,
+                                ("gallery-item", crate::textures::gallery_thumb_key(target)),
+                                now_ns,
+                            );
+                            crate::gallery::begin_open(&mut self.state, target, ack_floor, now_ns, press_scale);
                         }
                         out.needs_rebuild = true;
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action })));

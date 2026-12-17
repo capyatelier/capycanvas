@@ -1772,6 +1772,15 @@ impl CapyTheme {
         self.tinted(base, Self::state_amount(state, hover_alpha, press_alpha))
     }
 
+    pub fn press(&self) -> ctk::PressStyle {
+        ctk::PressStyle {
+            depth: 0.97,
+            max_inset: 3.0,
+            press: ctk::Curve::critical_spring(56.0),
+            release: ctk::Curve::critical_spring(38.0),
+        }
+    }
+
     pub fn gallery_tokens(&self) -> GalleryTokens {
         let (m, c) = (&self.metrics, &self.palette);
         let t = &m.typography;

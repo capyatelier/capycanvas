@@ -8294,7 +8294,9 @@ fn touch_scroll_drag_and_fling_keep_compositor_direct_without_per_move_rebuilds(
     let start_y = list.y + list.height * 0.75;
     let down = host.touch_event(1, ContactPhase::Down, [lx, start_y], viewport, 10_000_000);
     assert!(down.consumed);
-    assert!(!down.needs_rebuild, "touch down on scrollable list must not rebuild scene");
+    assert!(down.needs_rebuild, "touch down on a brush row rebuilds once to start its press scale");
+    let down_scene = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
+    assert_eq!(down_scene.motion.declared_scales().len(), 1);
     assert!(host.has_active_drag());
 
     let mut sub_threshold_moves = 0usize;

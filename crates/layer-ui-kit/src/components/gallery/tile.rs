@@ -140,125 +140,132 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
     );
 
     let hidden_for_hero = content.hidden_hero_index == Some(index);
-    if !hidden_for_hero && !preview.is_empty() {
-        let radii = Radii::uniform(tokens.card_radius);
-        ctx.with_clip(preview, radii, |ctx| {
-            match drawing.preview_texture {
-                Some(tex) => {
-                    ctx.declare(preview).fill(tokens.preview_placeholder).finish();
-                    ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+    let mut paint_body = |ctx: &mut PaintCtx<'_, LocalHit, O>, state: Interaction| {
+        if !hidden_for_hero && !preview.is_empty() {
+            let radii = Radii::uniform(tokens.card_radius);
+            ctx.with_clip(preview, radii, |ctx| {
+                match drawing.preview_texture {
+                    Some(tex) => {
+                        ctx.declare(preview).fill(tokens.preview_placeholder).finish();
+                        ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+                    }
+                    None => {
+                        ctx.declare(preview).fill(tokens.preview_paper).finish();
+                    }
                 }
-                None => {
-                    ctx.declare(preview).fill(tokens.preview_paper).finish();
+                if matches!(drawing.cloud, CloudState::Evicted | CloudState::Downloading { .. }) {
+                    ctx.declare(preview).fill(tokens.cloud_scrim).finish();
+                    ctx.declare(preview)
+                        .icon("layer-cloud-download-symbolic", tokens.cloud_icon, Some(gm::CLOUD_ICON_SIZE))
+                        .finish();
                 }
+            });
+            if drawing.preview_texture.is_none() {
+                ctx.declare(preview).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
             }
-            if matches!(drawing.cloud, CloudState::Evicted | CloudState::Downloading { .. }) {
-                ctx.declare(preview).fill(tokens.cloud_scrim).finish();
-                ctx.declare(preview)
-                    .icon("layer-cloud-download-symbolic", tokens.cloud_icon, Some(gm::CLOUD_ICON_SIZE))
-                    .finish();
-            }
-        });
-        if drawing.preview_texture.is_none() {
-            ctx.declare(preview).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
+            paint_soft_frame(ctx, theme, tokens, preview, state, drawing.selected);
         }
-        paint_soft_frame(ctx, theme, tokens, preview, state, drawing.selected);
-    }
 
-    let mut badge_x = if content.rtl {
-        preview.max_x() - gm::PILL_INSET
+        let mut badge_x = if content.rtl {
+            preview.max_x() - gm::PILL_INSET
+        } else {
+            preview.x + gm::PILL_INSET
+        };
+        let badge_y = preview.y + gm::PILL_INSET;
+        let mut place_badge = |ctx: &mut PaintCtx<'_, LocalHit, O>, label: &str, fill: Color, fg: Color| {
+            let w = pill_width(ctx, tokens, label);
+            let rect = if content.rtl {
+                let x = badge_x - w;
+                badge_x = x - gm::PILL_GAP;
+                Rect::new(x, badge_y, w, gm::PILL_HEIGHT)
+            } else {
+                let x = badge_x;
+                badge_x = x + w + gm::PILL_GAP;
+                Rect::new(x, badge_y, w, gm::PILL_HEIGHT)
+            };
+            paint_pill(ctx, tokens, rect, fill, fg, label);
+        };
+
+        if drawing.open {
+            place_badge(ctx, content.open_badge, tokens.open_pill_fill, tokens.open_pill_text);
+        }
+        if drawing.in_fallback {
+            place_badge(ctx, content.device_badge, tokens.device_pill_fill, tokens.device_pill_text);
+        }
+        match drawing.cloud {
+            CloudState::Local | CloudState::Uploading | CloudState::Conflict => {}
+            CloudState::Evicted => {
+                place_badge(ctx, content.cloud_badge, tokens.device_pill_fill, tokens.device_pill_text);
+            }
+            CloudState::Downloading { .. } => {
+                place_badge(ctx, content.downloading_badge, tokens.device_pill_fill, tokens.device_pill_text);
+            }
+        }
+
+        if drawing.has_import_notes {
+            let size = gm::IMPORT_NOTE_BADGE_SIZE;
+            let mark_x = if content.rtl {
+                preview.x + gm::PILL_INSET
+            } else {
+                preview.max_x() - gm::PILL_INSET - size
+            };
+            let mark_rect = Rect::new(mark_x, preview.y + gm::PILL_INSET, size, size);
+            let c = &theme.palette;
+            let ink = if c.dark { c.panel_opaque } else { c.accent_fg };
+            let style = ctk::TypeStyle {
+                size: 11.5,
+                weight: 700.0,
+                line_height: size,
+            };
+            ctx.declare(mark_rect)
+                .circle()
+                .fill(c.warning)
+                .border(ctk::Border::new(tokens.background, 1.5))
+                .finish();
+            ctx.declare(mark_rect)
+                .text("!", style, ink, TextAlign::Center)
+                .max_lines(Some(1))
+                .finish();
+            if ctx.declares_a11y() {
+                let note_node = ctk::a11y::keyed_node(
+                    super::GALLERY_NODE_BASE,
+                    ctk::hash_key(("gallery-import-note", index)),
+                );
+                let label = content.import_notes_badge.to_owned();
+                let author_id = format!("gallery-item-{index}-import-note");
+                ctx.a11y_owned_scrolled(
+                    None,
+                    note_node,
+                    controls.owner,
+                    mark_rect,
+                    spec.scroll_viewport,
+                    move || {
+                        ctk::a11y::labeled_node(
+                            accesskit::Role::Image,
+                            author_id,
+                            label,
+                            Some(mark_rect),
+                        )
+                    },
+                );
+                grid_children.push(note_node);
+            }
+        }
+
+        if content.select_mode {
+            let check_x = if content.rtl {
+                preview.x + gm::PILL_INSET
+            } else {
+                preview.max_x() - gm::PILL_INSET - gm::CHECK_SIZE
+            };
+            let check_rect = Rect::new(check_x, preview.max_y() - gm::PILL_INSET - gm::CHECK_SIZE, gm::CHECK_SIZE, gm::CHECK_SIZE);
+            paint_select_check(ctx, tokens, check_rect, drawing.selected);
+        }
+    };
+    if hidden_for_hero || preview.is_empty() {
+        paint_body(ctx, state);
     } else {
-        preview.x + gm::PILL_INSET
-    };
-    let badge_y = preview.y + gm::PILL_INSET;
-    let mut place_badge = |ctx: &mut PaintCtx<'_, LocalHit, O>, label: &str, fill: Color, fg: Color| {
-        let w = pill_width(ctx, tokens, label);
-        let rect = if content.rtl {
-            let x = badge_x - w;
-            badge_x = x - gm::PILL_GAP;
-            Rect::new(x, badge_y, w, gm::PILL_HEIGHT)
-        } else {
-            let x = badge_x;
-            badge_x = x + w + gm::PILL_GAP;
-            Rect::new(x, badge_y, w, gm::PILL_HEIGHT)
-        };
-        paint_pill(ctx, tokens, rect, fill, fg, label);
-    };
-
-    if drawing.open {
-        place_badge(ctx, content.open_badge, tokens.open_pill_fill, tokens.open_pill_text);
-    }
-    if drawing.in_fallback {
-        place_badge(ctx, content.device_badge, tokens.device_pill_fill, tokens.device_pill_text);
-    }
-    match drawing.cloud {
-        CloudState::Local | CloudState::Uploading | CloudState::Conflict => {}
-        CloudState::Evicted => {
-            place_badge(ctx, content.cloud_badge, tokens.device_pill_fill, tokens.device_pill_text);
-        }
-        CloudState::Downloading { .. } => {
-            place_badge(ctx, content.downloading_badge, tokens.device_pill_fill, tokens.device_pill_text);
-        }
-    }
-
-    if drawing.has_import_notes {
-        let size = gm::IMPORT_NOTE_BADGE_SIZE;
-        let mark_x = if content.rtl {
-            preview.x + gm::PILL_INSET
-        } else {
-            preview.max_x() - gm::PILL_INSET - size
-        };
-        let mark_rect = Rect::new(mark_x, preview.y + gm::PILL_INSET, size, size);
-        let c = &theme.palette;
-        let ink = if c.dark { c.panel_opaque } else { c.accent_fg };
-        let style = ctk::TypeStyle {
-            size: 11.5,
-            weight: 700.0,
-            line_height: size,
-        };
-        ctx.declare(mark_rect)
-            .circle()
-            .fill(c.warning)
-            .border(ctk::Border::new(tokens.background, 1.5))
-            .finish();
-        ctx.declare(mark_rect)
-            .text("!", style, ink, TextAlign::Center)
-            .max_lines(Some(1))
-            .finish();
-        if ctx.declares_a11y() {
-            let note_node = ctk::a11y::keyed_node(
-                super::GALLERY_NODE_BASE,
-                ctk::hash_key(("gallery-import-note", index)),
-            );
-            let label = content.import_notes_badge.to_owned();
-            let author_id = format!("gallery-item-{index}-import-note");
-            ctx.a11y_owned_scrolled(
-                None,
-                note_node,
-                controls.owner,
-                mark_rect,
-                spec.scroll_viewport,
-                move || {
-                    ctk::a11y::labeled_node(
-                        accesskit::Role::Image,
-                        author_id,
-                        label,
-                        Some(mark_rect),
-                    )
-                },
-            );
-            grid_children.push(note_node);
-        }
-    }
-
-    if content.select_mode {
-        let check_x = if content.rtl {
-            preview.x + gm::PILL_INSET
-        } else {
-            preview.max_x() - gm::PILL_INSET - gm::CHECK_SIZE
-        };
-        let check_rect = Rect::new(check_x, preview.max_y() - gm::PILL_INSET - gm::CHECK_SIZE, gm::CHECK_SIZE, gm::CHECK_SIZE);
-        paint_select_check(ctx, tokens, check_rect, drawing.selected);
+        ctx.press_surface(("gallery-item", drawing.key), preview, state, theme.press(), paint_body);
     }
 
     if drop_active {
@@ -345,32 +352,39 @@ pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
         (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
     );
 
-    if !preview.is_empty() {
-        let radii = Radii::uniform(tokens.card_radius);
-        match file.preview_texture {
-            Some(tex) => ctx.with_clip(preview, radii, |ctx| {
-                ctx.declare(preview).fill(tokens.preview_placeholder).finish();
-                ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
-            }),
-            None => {
-                ctx.declare(preview).shape(tokens.corner_shape).radii(radii).fill(tokens.blank_card_fill).finish();
-                ctx.declare(preview).icon(file.icon, tokens.detail_color, Some(gm::IMPORTABLE_ICON_SIZE)).finish();
+    let paint_body = |ctx: &mut PaintCtx<'_, LocalHit, O>, state: Interaction| {
+        if !preview.is_empty() {
+            let radii = Radii::uniform(tokens.card_radius);
+            match file.preview_texture {
+                Some(tex) => ctx.with_clip(preview, radii, |ctx| {
+                    ctx.declare(preview).fill(tokens.preview_placeholder).finish();
+                    ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+                }),
+                None => {
+                    ctx.declare(preview).shape(tokens.corner_shape).radii(radii).fill(tokens.blank_card_fill).finish();
+                    ctx.declare(preview).icon(file.icon, tokens.detail_color, Some(gm::IMPORTABLE_ICON_SIZE)).finish();
+                }
             }
+            ctx.declare(preview)
+                .shape(tokens.corner_shape)
+                .radii(radii)
+                .fill(theme.state_tint(tokens.preview_overlay, state, gm::TILE_HOVER_TINT, gm::TILE_PRESS_TINT))
+                .border(tokens.tile_edge)
+                .focus_ring(tokens.focus_ring(state))
+                .finish();
         }
-        ctx.declare(preview)
-            .shape(tokens.corner_shape)
-            .radii(radii)
-            .fill(theme.state_tint(tokens.preview_overlay, state, gm::TILE_HOVER_TINT, gm::TILE_PRESS_TINT))
-            .border(tokens.tile_edge)
-            .focus_ring(tokens.focus_ring(state))
-            .finish();
-    }
 
-    if !file.badge.is_empty() {
-        let w = pill_width(ctx, tokens, file.badge);
-        let x = if content.rtl { preview.max_x() - gm::PILL_INSET - w } else { preview.x + gm::PILL_INSET };
-        let rect = Rect::new(x, preview.y + gm::PILL_INSET, w, gm::PILL_HEIGHT);
-        paint_pill(ctx, tokens, rect, tokens.device_pill_fill, tokens.device_pill_text, file.badge);
+        if !file.badge.is_empty() {
+            let w = pill_width(ctx, tokens, file.badge);
+            let x = if content.rtl { preview.max_x() - gm::PILL_INSET - w } else { preview.x + gm::PILL_INSET };
+            let rect = Rect::new(x, preview.y + gm::PILL_INSET, w, gm::PILL_HEIGHT);
+            paint_pill(ctx, tokens, rect, tokens.device_pill_fill, tokens.device_pill_text, file.badge);
+        }
+    };
+    if preview.is_empty() {
+        paint_body(ctx, state);
+    } else {
+        ctx.press_surface(("gallery-item", file.key), preview, state, theme.press(), paint_body);
     }
 
     let bound = MountedControl {

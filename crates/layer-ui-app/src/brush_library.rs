@@ -2082,4 +2082,51 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn brush_library_row_shrinks_on_touch_contact_and_returns_when_scroll_wins() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
+        session.set_viewport(viewport, [1200, 800]).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+        let opener = host.target_rect(crate::TargetQuery::HeaderTool(
+            layer_ui::ToolbarControl::Command { command: CommandId::Eraser },
+        )).unwrap();
+        let opener_pt = [opener.x + opener.width * 0.5, opener.y + opener.height * 0.5];
+        for t in [50_000_000u64, 100_000_000] {
+            for a in host.pointer_click(opener_pt, viewport, t).into_ui_actions() { session.dispatch(a).unwrap(); }
+            snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+            host.update_snapshot(snap.clone(), t + 10_000_000);
+            let _ = host.build_scene(viewport, 1.0, Some(true), t + 20_000_000);
+        }
+        let first_id = snap.brush_settings.as_deref().unwrap().library.as_deref().unwrap().brushes[0].id;
+        let rest = host.build_scene(viewport, 1.0, Some(true), 900_000_000);
+        assert!(rest.motion.declared_scales().is_empty());
+
+        let tree = host.build_accessibility_tree();
+        let nid = item_node(LibraryItem::Brush(first_id), FormTarget::Activate).unwrap();
+        let b = tree.nodes.iter().find(|(id, _)| *id == nid).and_then(|(_, n)| n.bounds()).unwrap();
+        let pt = [((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32];
+
+        let down_t = 1_000_000_000u64;
+        let down = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Down, pt, viewport, down_t).with_device_ns(down_t));
+        assert!(down.needs_rebuild);
+        let pressed = host.build_scene(viewport, 1.0, Some(true), down_t);
+        assert_eq!(pressed.motion.declared_scales().len(), 1);
+        assert!(pressed.motion.declared_scales()[0].target < 1.0);
+
+        let scroll_t = down_t + 30_000_000;
+        let moved = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Move, [pt[0], pt[1] - 48.0], viewport, scroll_t).with_device_ns(scroll_t));
+        assert!(moved.needs_rebuild);
+        let returning = host.build_scene(viewport, 1.0, Some(true), scroll_t);
+        assert_eq!(returning.motion.declared_scales().len(), 1);
+        assert_eq!(returning.motion.declared_scales()[0].target, 1.0);
+        let _ = host.dispatch_pointer(ctk::PointerEvent::touch(1, ctk::PointerPhase::Up, [pt[0], pt[1] - 48.0], viewport, scroll_t + 16_000_000).with_device_ns(scroll_t + 16_000_000));
+    }
 }

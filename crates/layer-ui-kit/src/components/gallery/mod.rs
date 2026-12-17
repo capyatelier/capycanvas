@@ -124,6 +124,7 @@ pub struct GalleryRenameSpec<'a> {
 }
 
 pub struct GalleryDrawingSpec<'a> {
+    pub key: u64,
     pub title: &'a str,
     pub detail: &'a str,
     pub a11y_label: &'a str,
@@ -144,6 +145,7 @@ pub struct GalleryStackPicture {
 }
 
 pub struct GalleryStackSpec<'a> {
+    pub key: u64,
     pub title: &'a str,
     pub detail: &'a str,
     pub a11y_label: &'a str,
@@ -161,6 +163,7 @@ impl GalleryStackSpec<'_> {
 }
 
 pub struct GalleryImportableSpec<'a> {
+    pub key: u64,
     pub title: &'a str,
     pub badge: &'a str,
     pub a11y_label: &'a str,

@@ -112,63 +112,65 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
     );
     let radii = Radii::uniform(tokens.card_radius);
-    for (depth, card) in layers.behind.into_iter().enumerate().rev() {
-        let Some(card) = card else { continue };
-        let picture = stack.cover.and(stack.behind[depth]);
-        let fill = match picture {
-            None => tokens.stack_sheet_fills[depth],
-            Some(GalleryStackPicture { texture: Some(_), .. }) => tokens.preview_placeholder,
-            Some(_) => tokens.blank_card_fill,
-        };
-        paint_card_behind(ctx, tokens, card, fill, picture.and_then(|p| Some((p.texture?, p.aspect))));
-    }
-    ctx.with_clip(front, radii, |ctx| match stack.cover_texture() {
-        Some(tex) => {
-            ctx.declare(front).fill(tokens.preview_placeholder).finish();
-            ctx.declare(front).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+    ctx.press_surface(("gallery-item", stack.key), front, state, theme.press(), |ctx, state| {
+        for (depth, card) in layers.behind.into_iter().enumerate().rev() {
+            let Some(card) = card else { continue };
+            let picture = stack.cover.and(stack.behind[depth]);
+            let fill = match picture {
+                None => tokens.stack_sheet_fills[depth],
+                Some(GalleryStackPicture { texture: Some(_), .. }) => tokens.preview_placeholder,
+                Some(_) => tokens.blank_card_fill,
+            };
+            paint_card_behind(ctx, tokens, card, fill, picture.and_then(|p| Some((p.texture?, p.aspect))));
         }
-        None => {
-            ctx.declare(front).fill(tokens.blank_card_fill).finish();
+        ctx.with_clip(front, radii, |ctx| match stack.cover_texture() {
+            Some(tex) => {
+                ctx.declare(front).fill(tokens.preview_placeholder).finish();
+                ctx.declare(front).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+            }
+            None => {
+                ctx.declare(front).fill(tokens.blank_card_fill).finish();
+            }
+        });
+        ctx.declare(front).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
+        paint_soft_frame(ctx, theme, tokens, front, state, stack.selected);
+
+        let mut badge_x = if content.rtl {
+            front.max_x() - gm::PILL_INSET
+        } else {
+            front.x + gm::PILL_INSET
+        };
+        let badge_y = front.y + gm::PILL_INSET;
+        let mut place_badge = |ctx: &mut PaintCtx<'_, LocalHit, O>, label: &str, fill: Color, fg: Color| {
+            let w = pill_width(ctx, tokens, label);
+            let rect = if content.rtl {
+                let x = badge_x - w;
+                badge_x = x - gm::PILL_GAP;
+                Rect::new(x, badge_y, w, gm::PILL_HEIGHT)
+            } else {
+                let x = badge_x;
+                badge_x = x + w + gm::PILL_GAP;
+                Rect::new(x, badge_y, w, gm::PILL_HEIGHT)
+            };
+            paint_pill(ctx, tokens, rect, fill, fg, label);
+        };
+        if stack.has_open {
+            place_badge(ctx, content.open_badge, tokens.open_pill_fill, tokens.open_pill_text);
+        }
+        if stack.in_fallback {
+            place_badge(ctx, content.device_badge, tokens.device_pill_fill, tokens.device_pill_text);
+        }
+
+        if content.select_mode {
+            let check_x = if content.rtl {
+                front.x + gm::PILL_INSET
+            } else {
+                front.max_x() - gm::PILL_INSET - gm::CHECK_SIZE
+            };
+            let check_rect = Rect::new(check_x, front.max_y() - gm::PILL_INSET - gm::CHECK_SIZE, gm::CHECK_SIZE, gm::CHECK_SIZE);
+            paint_select_check(ctx, tokens, check_rect, stack.selected);
         }
     });
-    ctx.declare(front).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
-    paint_soft_frame(ctx, theme, tokens, front, state, stack.selected);
-
-    let mut badge_x = if content.rtl {
-        front.max_x() - gm::PILL_INSET
-    } else {
-        front.x + gm::PILL_INSET
-    };
-    let badge_y = front.y + gm::PILL_INSET;
-    let mut place_badge = |ctx: &mut PaintCtx<'_, LocalHit, O>, label: &str, fill: Color, fg: Color| {
-        let w = pill_width(ctx, tokens, label);
-        let rect = if content.rtl {
-            let x = badge_x - w;
-            badge_x = x - gm::PILL_GAP;
-            Rect::new(x, badge_y, w, gm::PILL_HEIGHT)
-        } else {
-            let x = badge_x;
-            badge_x = x + w + gm::PILL_GAP;
-            Rect::new(x, badge_y, w, gm::PILL_HEIGHT)
-        };
-        paint_pill(ctx, tokens, rect, fill, fg, label);
-    };
-    if stack.has_open {
-        place_badge(ctx, content.open_badge, tokens.open_pill_fill, tokens.open_pill_text);
-    }
-    if stack.in_fallback {
-        place_badge(ctx, content.device_badge, tokens.device_pill_fill, tokens.device_pill_text);
-    }
-
-    if content.select_mode {
-        let check_x = if content.rtl {
-            front.x + gm::PILL_INSET
-        } else {
-            front.max_x() - gm::PILL_INSET - gm::CHECK_SIZE
-        };
-        let check_rect = Rect::new(check_x, front.max_y() - gm::PILL_INSET - gm::CHECK_SIZE, gm::CHECK_SIZE, gm::CHECK_SIZE);
-        paint_select_check(ctx, tokens, check_rect, stack.selected);
-    }
 
     if drop_active {
         StackDropZone::new(front).paint(ctx, theme);

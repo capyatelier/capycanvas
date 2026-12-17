@@ -638,106 +638,111 @@ pub fn paint_brush_preview_row<T, O>(
 ) -> BrushPreviewRowLayout {
     let (m, c) = (&theme.metrics, &theme.palette);
     let swipe = spec.library.as_ref().map_or(0.0, |l| l.swipe_offset);
+    let row_rect = if swipe > 0.0 { spec.rect.translate(-swipe, 0.0) } else { spec.rect };
+    let press_disabled = spec.state.is_disabled() || spec.unavailable || spec.library.as_ref().is_some_and(|l| l.lifted);
+    let press_state = spec.state.with(Interaction::DISABLED, press_disabled);
     let paint_inner = |ctx: &mut PaintCtx<'_, T, O>| {
-        let row_rect = if swipe > 0.0 { spec.rect.translate(-swipe, 0.0) } else { spec.rect };
-        let selected = spec.state.contains(Interaction::SELECTED);
-        let disabled = spec.state.contains(Interaction::DISABLED);
-        let base_fill = if selected { c.selection } else { Color::TRANSPARENT };
-        let tint = ctx.transition_value(("tool-preview", spec.key), CapyTheme::state_amount(spec.state, 0.08, 0.16), Some(m.motion.tint()));
-        let row_fill = theme.tinted(base_fill, tint);
-        let accent_ring = spec.library.as_ref().is_some_and(|l| l.accent_ring);
-        let border = if accent_ring {
-            ctk::Border::new(c.accent, m.border.selected)
-        } else {
-            theme.high_contrast_border()
-        };
-        if row_fill.0[3] > 0.0 || accent_ring || theme.high_contrast {
-            ctx.declare(row_rect)
-                .radius(m.drawer.row_radius)
-                .fill(row_fill)
-                .border(border)
-                .finish();
-        }
-        let lib = spec.library.as_ref();
-        let dimmed = lib.is_some_and(|l| l.lifted);
-        let content_alpha = if disabled {
-            0.45
-        } else if spec.unavailable || dimmed {
-            UNAVAILABLE_TOOL_ALPHA
-        } else {
-            1.0
-        };
-        let fg = c.text.with_alpha(content_alpha);
-
-        let (pad_x, pad_y) = (m.drawer.padding, library_row_pad_y(theme));
-        let name_style = m.typography.body;
-        let preview_w = (row_rect.width - pad_x * 2.0).max(16.0);
-        let preview_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
-        let label_band_h = name_style.line_height.min(preview_rect.height * 0.42);
-        let label_band_y = preview_rect.max_y() - label_band_h;
-        if let Some(swatch) = spec.swatch {
-            if spec.erase_cutout {
-                swatch.paint_cutout(ctx, theme, preview_rect, [row_rect.y + m.spacing.xs, label_band_y], content_alpha);
+        ctx.press_surface(spec.key, row_rect, press_state, theme.press(), |ctx, effective| {
+            let spec = BrushPreviewRowSpec { state: spec.state.with(Interaction::PRESSED, effective.is_pressed()), ..spec };
+            let selected = spec.state.contains(Interaction::SELECTED);
+            let disabled = spec.state.contains(Interaction::DISABLED);
+            let base_fill = if selected { c.selection } else { Color::TRANSPARENT };
+            let tint = ctx.transition_value(("tool-preview", spec.key), CapyTheme::state_amount(spec.state, 0.08, 0.16), Some(m.motion.tint()));
+            let row_fill = theme.tinted(base_fill, tint);
+            let accent_ring = spec.library.as_ref().is_some_and(|l| l.accent_ring);
+            let border = if accent_ring {
+                ctk::Border::new(c.accent, m.border.selected)
             } else {
-                swatch.paint(ctx, theme, preview_rect, content_alpha);
+                theme.high_contrast_border()
+            };
+            if row_fill.0[3] > 0.0 || accent_ring || theme.high_contrast {
+                ctx.declare(row_rect)
+                    .radius(m.drawer.row_radius)
+                    .fill(row_fill)
+                    .border(border)
+                    .finish();
             }
-        }
+            let lib = spec.library.as_ref();
+            let dimmed = lib.is_some_and(|l| l.lifted);
+            let content_alpha = if disabled {
+                0.45
+            } else if spec.unavailable || dimmed {
+                UNAVAILABLE_TOOL_ALPHA
+            } else {
+                1.0
+            };
+            let fg = c.text.with_alpha(content_alpha);
 
-        let lead_x = preview_rect.x;
-        let mut trail_max_x = preview_rect.max_x();
-        let mut chevron_rect = None;
-        if let Some(chev_state) = lib.and_then(|l| l.chevron) {
-            let cw = (m.icon.md + 8.0).min(preview_w * 0.25);
-            let ch = m.icon.md.max(name_style.line_height).min(row_rect.height);
-            let r = Rect::new(trail_max_x - cw, row_rect.y + (row_rect.height - ch) * 0.5, cw, ch);
-            Button::new(CapyButton::Ghost, r).icon(m.icons.submenu_arrow).state(chev_state).paint(ctx, theme);
-            chevron_rect = Some(r);
-            trail_max_x = r.x - m.spacing.xs;
-        }
-
-        let subtitle = lib.map_or("", |l| l.subtitle);
-        if !subtitle.is_empty() {
-            let sub_max_w = ((trail_max_x - lead_x) * 0.36).max(0.0);
-            if sub_max_w >= 16.0 {
-                let sub_w = ctx.measure_text(subtitle, m.typography.caption, None).width.ceil().min(sub_max_w);
-                let sub_lh = m.typography.caption.line_height.min(label_band_h);
-                let sub_r = Rect::new(trail_max_x - sub_w, label_band_y + (label_band_h - sub_lh) * 0.5, sub_w, sub_lh);
-                paint_text_styled(ctx, sub_r, subtitle, m.typography.caption, c.secondary_text.with_alpha(content_alpha), TextAlign::End, Some(1));
-                trail_max_x = sub_r.x - m.spacing.sm;
+            let (pad_x, pad_y) = (m.drawer.padding, library_row_pad_y(theme));
+            let name_style = m.typography.body;
+            let preview_w = (row_rect.width - pad_x * 2.0).max(16.0);
+            let preview_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
+            let label_band_h = name_style.line_height.min(preview_rect.height * 0.42);
+            let label_band_y = preview_rect.max_y() - label_band_h;
+            if let Some(swatch) = spec.swatch {
+                if spec.erase_cutout {
+                    swatch.paint_cutout(ctx, theme, preview_rect, [row_rect.y + m.spacing.xs, label_band_y], content_alpha);
+                } else {
+                    swatch.paint(ctx, theme, preview_rect, content_alpha);
+                }
             }
-        }
 
-        let (own, pinned) = (lib.is_some_and(|l| l.own), lib.is_some_and(|l| l.pinned));
-        let icon_sz = m.icon.xs.min(label_band_h);
-        let lead_w = [(spec.changed, BRUSH_SETTING_DOT_SIZE), (own, icon_sz), (pinned, icon_sz)]
-            .iter().filter(|(shown, _)| *shown).map(|(_, w)| w + m.spacing.xs).sum::<f32>();
-        let label_w = ctx.measure_text(spec.label, name_style, None).width.ceil().min((trail_max_x - lead_x - lead_w).max(8.0));
-        let mut cursor_x = trail_max_x - label_w - lead_w;
-        let dot_rect = spec.changed.then(|| {
-            let r = paint_changed_dot(ctx, theme, [cursor_x, label_band_y + (label_band_h - BRUSH_SETTING_DOT_SIZE) * 0.5]);
-            cursor_x += BRUSH_SETTING_DOT_SIZE + m.spacing.xs;
-            r
-        });
-        if own {
-            let own_r = Rect::new(cursor_x, label_band_y + (label_band_h - icon_sz) * 0.5, icon_sz, icon_sz);
-            ctx.declare(own_r).icon("layer-document-edit-symbolic", c.secondary_text.with_alpha(content_alpha), None).finish();
-            cursor_x += icon_sz + m.spacing.xs;
-        }
-        if pinned {
-            let pin_r = Rect::new(cursor_x, label_band_y + (label_band_h - icon_sz) * 0.5, icon_sz, icon_sz);
-            ctx.declare(pin_r).icon("layer-star-fill-symbolic", c.standalone_accent.with_alpha(content_alpha), None).finish();
-            cursor_x += icon_sz + m.spacing.xs;
-        }
-        let lh = name_style.line_height.min(label_band_h);
-        let label_rect = Rect::new(cursor_x, label_band_y + (label_band_h - lh) * 0.5, label_w, lh);
-        paint_text_styled(ctx, label_rect, spec.label, name_style, fg, TextAlign::Start, Some(1));
-        BrushPreviewRowLayout {
-            preview_rect,
-            icon_rect: Rect::ZERO,
-            label_rect,
-            dot_rect,
-            chevron_rect,
-        }
+            let lead_x = preview_rect.x;
+            let mut trail_max_x = preview_rect.max_x();
+            let mut chevron_rect = None;
+            if let Some(chev_state) = lib.and_then(|l| l.chevron) {
+                let cw = (m.icon.md + 8.0).min(preview_w * 0.25);
+                let ch = m.icon.md.max(name_style.line_height).min(row_rect.height);
+                let r = Rect::new(trail_max_x - cw, row_rect.y + (row_rect.height - ch) * 0.5, cw, ch);
+                Button::new(CapyButton::Ghost, r).icon(m.icons.submenu_arrow).state(chev_state).paint(ctx, theme);
+                chevron_rect = Some(r);
+                trail_max_x = r.x - m.spacing.xs;
+            }
+
+            let subtitle = lib.map_or("", |l| l.subtitle);
+            if !subtitle.is_empty() {
+                let sub_max_w = ((trail_max_x - lead_x) * 0.36).max(0.0);
+                if sub_max_w >= 16.0 {
+                    let sub_w = ctx.measure_text(subtitle, m.typography.caption, None).width.ceil().min(sub_max_w);
+                    let sub_lh = m.typography.caption.line_height.min(label_band_h);
+                    let sub_r = Rect::new(trail_max_x - sub_w, label_band_y + (label_band_h - sub_lh) * 0.5, sub_w, sub_lh);
+                    paint_text_styled(ctx, sub_r, subtitle, m.typography.caption, c.secondary_text.with_alpha(content_alpha), TextAlign::End, Some(1));
+                    trail_max_x = sub_r.x - m.spacing.sm;
+                }
+            }
+
+            let (own, pinned) = (lib.is_some_and(|l| l.own), lib.is_some_and(|l| l.pinned));
+            let icon_sz = m.icon.xs.min(label_band_h);
+            let lead_w = [(spec.changed, BRUSH_SETTING_DOT_SIZE), (own, icon_sz), (pinned, icon_sz)]
+                .iter().filter(|(shown, _)| *shown).map(|(_, w)| w + m.spacing.xs).sum::<f32>();
+            let label_w = ctx.measure_text(spec.label, name_style, None).width.ceil().min((trail_max_x - lead_x - lead_w).max(8.0));
+            let mut cursor_x = trail_max_x - label_w - lead_w;
+            let dot_rect = spec.changed.then(|| {
+                let r = paint_changed_dot(ctx, theme, [cursor_x, label_band_y + (label_band_h - BRUSH_SETTING_DOT_SIZE) * 0.5]);
+                cursor_x += BRUSH_SETTING_DOT_SIZE + m.spacing.xs;
+                r
+            });
+            if own {
+                let own_r = Rect::new(cursor_x, label_band_y + (label_band_h - icon_sz) * 0.5, icon_sz, icon_sz);
+                ctx.declare(own_r).icon("layer-document-edit-symbolic", c.secondary_text.with_alpha(content_alpha), None).finish();
+                cursor_x += icon_sz + m.spacing.xs;
+            }
+            if pinned {
+                let pin_r = Rect::new(cursor_x, label_band_y + (label_band_h - icon_sz) * 0.5, icon_sz, icon_sz);
+                ctx.declare(pin_r).icon("layer-star-fill-symbolic", c.standalone_accent.with_alpha(content_alpha), None).finish();
+                cursor_x += icon_sz + m.spacing.xs;
+            }
+            let lh = name_style.line_height.min(label_band_h);
+            let label_rect = Rect::new(cursor_x, label_band_y + (label_band_h - lh) * 0.5, label_w, lh);
+            paint_text_styled(ctx, label_rect, spec.label, name_style, fg, TextAlign::Start, Some(1));
+            BrushPreviewRowLayout {
+                preview_rect,
+                icon_rect: Rect::ZERO,
+                label_rect,
+                dot_rect,
+                chevron_rect,
+            }
+        })
     };
     if swipe > 0.0 {
         ctx.with_clip(spec.rect, Radii::ZERO, paint_inner)
@@ -1291,7 +1296,7 @@ impl ToolSetChoice<'_> {
             Some(true) => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 2, unavailable, item.changed)),
             Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state, unavailable)),
             None if item.preview.is_some() => {
-                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: self.key(), rect, icon, label, swatch, erase_cutout: false, changed: item.changed, unavailable, state, library: None });
+                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: ctk::hash_key(("tool-set-brush", item.preview)), rect, icon, label, swatch, erase_cutout: false, changed: item.changed, unavailable, state, library: None });
                 (E::ListRow, (row.icon_rect, row.label_rect))
             }
             None => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, if rect.height >= 40.0 { 2 } else { 1 }, unavailable, item.changed)),
