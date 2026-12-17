@@ -1,6 +1,6 @@
 use layer_core::{
-    BrushSnapshot, CompiledCurveSet, MotionKernel, MotionKernels, OrderedStrokeContext, Point,
-    ResponseChannel, StrokePoint,
+    BrushSnapshot, CompiledCurveSet, MotionKernel, OrderedStrokeContext, Point, ResponseChannel,
+    StrokePoint,
 };
 use std::collections::VecDeque;
 use std::f32::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
@@ -71,109 +71,46 @@ impl<T: Copy> SharedQueue<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct OrderedFilterConfig {
-    pub ctx: OrderedStrokeContext,
-    pub streamline: f32,
-    pub pressure_smoothing: f32,
-    pub motion_amount: f32,
-    pub motion_expression: f32,
-    pub stabilization: f32,
-    pub lane_response: [f32; 5],
-}
-
-impl OrderedFilterConfig {
-    pub fn from_brush(brush: &BrushSnapshot, ctx: OrderedStrokeContext) -> Self {
-        let (m, lane_response) =
-            brush.options.as_ref().map_or(([0.0; 3], [0.0; 5]), |opt| (opt.motion, opt.lane_response));
-        Self {
-            ctx,
-            streamline: brush.stabilization.strength.clamp(0.0, 1.0),
-            pressure_smoothing: brush.stabilization.pressure_smoothing.clamp(0.0, 1.0),
-            motion_amount: m[0].clamp(0.0, 1.0),
-            motion_expression: m[1].clamp(0.0, 1.0),
-            stabilization: m[2].clamp(0.0, 1.0),
-            lane_response,
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OrderedSample {
-    pub position: Point,
-    pub screen_position: Option<Point>,
-    pub pressure: f32,
-    pub has_pressure: bool,
-    pub time_ms: f64,
-    pub lean: f32,
-    pub azimuth: f32,
-    pub roll: f32,
+struct LanePoint {
+    xy_p: [f32; 3],
+    time_ms: f64,
+    lean: f32,
+    azimuth: f32,
+    roll: f32,
+    has_pressure: bool,
 }
-
-impl OrderedSample {
-    pub fn sanitize(mut self, is_pen: bool) -> Option<Self> {
-        self.pressure = if self.pressure.is_nan() { 0.0 } else { self.pressure.clamp(0.0, 1.0) };
-        if ![self.position.x, self.position.y, self.pressure].into_iter().all(f32::is_finite)
-            || !self.time_ms.is_finite()
-        { return None; }
-        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
-        (self.lean, self.azimuth, self.roll) = if is_pen {
-            (fin(self.lean).clamp(0.0, FRAC_PI_2), fin(self.azimuth), fin(self.roll))
-        } else { (0.0, 0.0, 0.0) };
-        self.screen_position = self.screen_position.filter(|p| p.x.is_finite() && p.y.is_finite());
-        Some(self)
-    }
-
-    pub fn from_stroke_point(pt: StrokePoint, ctx: OrderedStrokeContext, screen: Option<Point>) -> Option<Self> {
-        let lean = pt.tilt[0].hypot(pt.tilt[1]);
-        let (pressure, has_pressure) = match ctx.finger_force {
-            Some(force) => (force, true),
-            None if ctx.is_pen => (pt.pressure, true),
-            None => (1.0, false),
-        };
-        Self {
-            position: pt.position, screen_position: screen, pressure, has_pressure,
-            time_ms: f64::from(pt.elapsed_micros) * 1e-3, lean,
-            azimuth: if lean > 0.0 { pt.tilt[1].atan2(pt.tilt[0]) } else { 0.0 }, roll: pt.twist,
-        }.sanitize(ctx.is_pen)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FilteredSample {
-    pub position: Point,
-    pub pressure: f32,
-    pub response_lanes: [f32; 5],
-    pub time_ms: f64,
-    pub dt_ms: Option<f64>,
-    pub lean: f32,
-    pub azimuth: f32,
-    pub roll: f32,
-    pub has_pressure: bool,
-}
-
-impl FilteredSample {
-    pub fn to_stroke_point(self) -> StrokePoint {
-        let (s, c) = self.azimuth.sin_cos();
-        StrokePoint {
-            position: self.position,
-            pressure: self.pressure,
-            tilt: if self.lean > 0.0 { [self.lean * c, self.lean * s] } else { [0.0; 2] },
-            twist: self.roll,
-            elapsed_micros: (self.time_ms.max(0.0) * 1e3).round().min(f64::from(u32::MAX)) as u32,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LanePoint { xy_p: [f32; 3], time_ms: f64, lean: f32, azimuth: f32, roll: f32, has_pressure: bool }
 
 impl LanePoint {
-    fn from_sample(s: OrderedSample) -> Self {
-        Self {
-            xy_p: [s.position.x, s.position.y, s.pressure], time_ms: s.time_ms,
-            lean: s.lean, azimuth: s.azimuth, roll: s.roll, has_pressure: s.has_pressure,
+    fn from_stroke_point(pt: StrokePoint, ctx: OrderedStrokeContext) -> Option<Self> {
+        let raw_p = match ctx.finger_force {
+            Some(force) => force,
+            None if ctx.is_pen => pt.pressure,
+            None => 1.0,
+        };
+        let pressure = if raw_p.is_nan() { 0.0 } else { raw_p.clamp(0.0, 1.0) };
+        if ![pt.position.x, pt.position.y, pressure].into_iter().all(f32::is_finite) {
+            return None;
         }
+        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let raw_lean = pt.tilt[0].hypot(pt.tilt[1]);
+        let (lean, azimuth, roll) = if ctx.is_pen {
+            (
+                fin(raw_lean).clamp(0.0, FRAC_PI_2),
+                if raw_lean > 0.0 { fin(pt.tilt[1].atan2(pt.tilt[0])) } else { 0.0 },
+                fin(pt.twist),
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+        Some(Self {
+            xy_p: [pt.position.x, pt.position.y, pressure],
+            time_ms: f64::from(pt.elapsed_micros) * 1e-3,
+            lean,
+            azimuth,
+            roll,
+            has_pressure: ctx.is_pen || ctx.finger_force.is_some(),
+        })
     }
     fn lerp(a: Self, b: Self, t: f32) -> Self {
         Self {
@@ -181,6 +118,27 @@ impl LanePoint {
             time_ms: a.time_ms + (b.time_ms - a.time_ms) * f64::from(t),
             lean: a.lean + (b.lean - a.lean) * t,
             ..b
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FilteredSample {
+    point: LanePoint,
+    pub response_lanes: [f32; 5],
+    pub dt_ms: Option<f64>,
+}
+
+impl FilteredSample {
+    pub fn position(self) -> Point { Point { x: self.point.xy_p[0], y: self.point.xy_p[1] } }
+    pub fn to_stroke_point(self) -> StrokePoint {
+        let (s, c) = self.point.azimuth.sin_cos();
+        StrokePoint {
+            position: self.position(),
+            pressure: self.point.xy_p[2],
+            tilt: if self.point.lean > 0.0 { [self.point.lean * c, self.point.lean * s] } else { [0.0; 2] },
+            twist: self.point.roll,
+            elapsed_micros: (self.point.time_ms.max(0.0) * 1e3).round().min(f64::from(u32::MAX)) as u32,
         }
     }
 }
@@ -198,19 +156,6 @@ impl CenteredFilter {
     fn new(radius: usize, kernel: Option<MotionKernel>, detached: bool, period_ms: f64) -> Self {
         let meta = CenteredMeta { radius, detached, period_ms, ..CenteredMeta::default() };
         Self { meta, kernel, samples: SharedQueue::default() }
-    }
-    fn motion(cfg: &OrderedFilterConfig, prebuilt: Option<&MotionKernels>) -> Self {
-        let kernel = (!cfg.ctx.exact && !cfg.ctx.steady && cfg.motion_amount > 0.0)
-            .then(|| prebuilt.filter(|p| p.matches(cfg.motion_amount, cfg.motion_expression))
-                .map(|p| p.for_pointer(cfg.ctx.is_pen).clone()))
-            .flatten()
-            .filter(|k| k.radius > 0);
-        Self::new(kernel.as_ref().map_or(0, |k| k.radius), kernel, cfg.ctx.detached_motion, cfg.ctx.period_ms())
-    }
-    fn stabilization(cfg: &OrderedFilterConfig) -> Self {
-        let r = if cfg.ctx.exact || cfg.ctx.steady { 0 }
-            else { (120.0_f64 * f64::from(cfg.stabilization.clamp(0.0, 1.0)).powf(2.2)).floor() as usize };
-        Self::new(r, None, false, cfg.ctx.period_ms())
     }
     fn copy_from(&mut self, src: &Self) {
         self.meta = src.meta;
@@ -314,28 +259,16 @@ impl CenteredFilter {
 #[derive(Clone, Copy, Debug)]
 struct ClockStep { dt: Option<f64>, batched: bool, direct_steps: f64, resampler_steps: f64 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct StreamlineMeta {
     r_pos: f32, r_press: f32, period_ms: f64, use_queue: bool, direct_pressure_smooth: bool,
     pressure_enabled: bool, smoothed_pos: Option<[f32; 2]>, smoothed_p: Option<f32>, total_dt_ms: f64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct StreamlineStage { meta: StreamlineMeta, queue: SharedQueue<LanePoint>, batches: VecDeque<(usize, f64)> }
 
 impl StreamlineStage {
-    fn new(cfg: &OrderedFilterConfig) -> Self {
-        let (s, p) = (cfg.streamline.clamp(0.0, 1.0), cfg.pressure_smoothing.clamp(0.0, 1.0));
-        let pressure_enabled = cfg.ctx.pressure_enabled && (cfg.ctx.is_pen || cfg.ctx.finger_force.is_some());
-        let use_queue = (s > 0.0 || (pressure_enabled && p > 0.0)) && !cfg.ctx.steady && !cfg.ctx.exact;
-        let meta = StreamlineMeta {
-            r_pos: 0.96_f32 * s.powf(0.125), r_press: 0.999_f32 * p.powf(0.0625),
-            period_ms: cfg.ctx.period_ms(), use_queue,
-            direct_pressure_smooth: !use_queue && (cfg.ctx.steady || cfg.ctx.exact) && pressure_enabled && p > 0.0,
-            pressure_enabled, smoothed_pos: None, smoothed_p: None, total_dt_ms: 0.0,
-        };
-        Self { meta, queue: SharedQueue::default(), batches: VecDeque::new() }
-    }
     fn copy_from(&mut self, src: &Self) {
         self.meta = src.meta;
         self.batches.clone_from(&src.batches);
@@ -429,7 +362,7 @@ impl StreamlineStage {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct PressureLaneStage {
     curves: Option<Arc<CompiledCurveSet>>,
     ctx: OrderedStrokeContext,
@@ -439,18 +372,18 @@ struct PressureLaneStage {
     segments: u32,
 }
 
+pub(super) fn eval_response_lanes(curves: Option<&CompiledCurveSet>, p: f32) -> [f32; 5] {
+    let curve = |ch: ResponseChannel, x: f32| CompiledCurveSet::sample_opt(curves, ch, x);
+    let f0 = curve(ResponseChannel::PressureOverall, p.clamp(0.0, 1.0));
+    [
+        curve(ResponseChannel::PressureSize, f0), curve(ResponseChannel::PressureOpacity, f0),
+        curve(ResponseChannel::Bleed, f0), curve(ResponseChannel::ShapeRoundness, f0), f0,
+    ]
+}
+
 impl PressureLaneStage {
     fn evaluate(&mut self, pt: LanePoint, dt_ms: Option<f64>) -> FilteredSample {
-        let curve = |ch: ResponseChannel, p: f32| {
-            self.curves.as_ref().map_or_else(|| if ch.is_through() { p } else { 1.0 }, |set| set.sample(ch, p))
-        };
-        let mut raw = if !pt.has_pressure { [1.0; 5] } else {
-            let f0 = curve(ResponseChannel::PressureOverall, pt.xy_p[2].clamp(0.0, 1.0));
-            [
-                curve(ResponseChannel::PressureSize, f0), curve(ResponseChannel::PressureOpacity, f0),
-                curve(ResponseChannel::Bleed, f0), curve(ResponseChannel::ShapeRoundness, f0), f0,
-            ]
-        };
+        let mut raw = if !pt.has_pressure { [1.0; 5] } else { eval_response_lanes(self.curves.as_deref(), pt.xy_p[2]) };
         if self.ctx.is_pen && pt.has_pressure && self.ctx.pen_scale.is_finite() && self.ctx.pen_scale > 1.0 {
             for lane in &mut raw { *lane *= self.ctx.pen_scale; }
         }
@@ -476,21 +409,17 @@ impl PressureLaneStage {
         };
         self.prev_pos = Some(pos);
         self.prev_lanes = Some(lanes);
-        FilteredSample {
-            position: Point { x: pos[0], y: pos[1] }, pressure: pt.xy_p[2], response_lanes: lanes,
-            time_ms: pt.time_ms, dt_ms, lean: pt.lean, azimuth: pt.azimuth, roll: pt.roll,
-            has_pressure: pt.has_pressure,
-        }
+        FilteredSample { point: pt, response_lanes: lanes, dt_ms }
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 struct DestepEntry { sample: FilteredSample, gap_from_prev: f32, arc_screen: f32 }
 
-#[derive(Clone, Copy, Debug)]
-struct DestepMeta { zoom: f32, eligible: bool, active: Option<bool>, last_emitted_pos: Option<Point> }
+#[derive(Clone, Copy, Debug, Default)]
+struct DestepMeta { zoom: f32, active: bool, last_emitted_pos: Option<Point> }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct PixelDestepStage { meta: DestepMeta, entries: SharedQueue<DestepEntry>, settled: usize }
 
 impl PixelDestepStage {
@@ -499,26 +428,18 @@ impl PixelDestepStage {
         self.settled = src.settled;
         self.entries.clone_from(&src.entries);
     }
-    fn observe_screen(&mut self, is_integer: bool, emit: &mut impl FnMut(FilteredSample)) {
-        if !self.meta.eligible { self.meta.active = Some(false); return; }
-        match (self.meta.active, is_integer) {
-            (None, int) => self.meta.active = Some(int),
-            (Some(true), false) => { self.drain(emit); self.meta.active = Some(false); }
-            _ => {}
-        }
-    }
     fn walk_side(&self, c: usize, dir: isize, limit: f32, mut visit: impl FnMut(Point, f32)) -> f32 {
         let (mut s, mut i) = (0.0_f32, c);
         while (dir < 0 && i > 0) || (dir > 0 && i + 1 < self.entries.len()) {
             s += self.entries.at(if dir < 0 { i } else { i + 1 }).gap_from_prev;
             if s > limit { return s; }
             i = (i as isize + dir) as usize;
-            visit(self.entries.at(i).sample.position, dir as f32 * s);
+            visit(self.entries.at(i).sample.position(), dir as f32 * s);
         }
         s
     }
     fn adjust_at(&self, c: usize) -> Point {
-        let base = self.entries.at(c).sample.position;
+        let base = self.entries.at(c).sample.position();
         if c == 0 || c + 1 >= self.entries.len() { return base; }
         let behind = self.walk_side(c, -1, DESTEP_SUPPORT_PX, |_, _| {});
         let ahead = self.walk_side(c, 1, DESTEP_SUPPORT_PX, |_, _| {});
@@ -566,7 +487,9 @@ impl PixelDestepStage {
     fn settle_one(&mut self, emit: &mut impl FnMut(FilteredSample)) {
         let adj = self.adjust_at(self.settled);
         self.meta.last_emitted_pos = Some(adj);
-        emit(FilteredSample { position: adj, ..self.entries.at(self.settled).sample });
+        let mut out = self.entries.at(self.settled).sample;
+        (out.point.xy_p[0], out.point.xy_p[1]) = (adj.x, adj.y);
+        emit(out);
         self.settled += 1;
         while self.settled > 2
             && self.entries.at(self.settled - 1).arc_screen - self.entries.at(1).arc_screen > DESTEP_SUPPORT_PX
@@ -576,17 +499,17 @@ impl PixelDestepStage {
         }
     }
     fn push(&mut self, sample: FilteredSample, emit: &mut impl FnMut(FilteredSample)) {
-        if self.meta.active != Some(true) { emit(sample); return; }
+        if !self.meta.active { emit(sample); return; }
         let has_pending = self.entries.len() > self.settled;
+        let pos = sample.position();
         let (gap_from_prev, arc_screen) = if let Some(last) = self.entries.back_mut() {
-            let d = (sample.position.x - last.sample.position.x).hypot(sample.position.y - last.sample.position.y);
+            let last_pos = last.sample.position();
+            let d = (pos.x - last_pos.x).hypot(pos.y - last_pos.y);
             if d <= 1e-4 {
-                if has_pending {
-                    last.sample = FilteredSample { position: last.sample.position, ..sample };
-                } else {
-                    let pos = self.meta.last_emitted_pos.unwrap_or(sample.position);
-                    emit(FilteredSample { position: pos, ..sample });
-                }
+                let keep = if has_pending { last_pos } else { self.meta.last_emitted_pos.unwrap_or(pos) };
+                let mut merged = sample;
+                (merged.point.xy_p[0], merged.point.xy_p[1]) = (keep.x, keep.y);
+                if has_pending { last.sample = merged; } else { emit(merged); }
                 return;
             }
             let gap = d * self.meta.zoom;
@@ -626,27 +549,48 @@ pub struct OrderedInputPipeline {
 
 impl OrderedInputPipeline {
     pub fn from_brush(brush: &BrushSnapshot, ctx: OrderedStrokeContext) -> Self {
-        Self::with_kernels(
-            OrderedFilterConfig::from_brush(brush, ctx),
-            brush.natural_curves.clone(),
-            brush.motion_kernels.0.as_deref(),
-        )
-    }
-    pub fn with_kernels(
-        cfg: OrderedFilterConfig, curves: Option<Arc<CompiledCurveSet>>, kernels: Option<&MotionKernels>,
-    ) -> Self {
-        let eligible = !cfg.ctx.exact && !cfg.ctx.steady && cfg.ctx.zoom.is_finite() && cfg.ctx.zoom > 0.0;
-        let destep_meta = DestepMeta { zoom: cfg.ctx.zoom, eligible, active: None, last_emitted_pos: None };
+        let (motion, lane_response) =
+            brush.options.as_ref().map_or(([0.0; 3], [0.0; 5]), |opt| (opt.motion, opt.lane_response));
+        let (period_ms, active) = (ctx.period_ms(), !ctx.exact && !ctx.steady);
+        let motion_kernel = (active && motion[0] > 0.0)
+            .then(|| {
+                brush.motion_kernels.0.as_deref()
+                    .filter(|p| p.matches(motion[0], motion[1]))
+                    .map(|p| p.for_pointer(ctx.is_pen).clone())
+            })
+            .flatten()
+            .filter(|k| k.radius > 0);
+        let stab_radius = if active {
+            (120.0_f64 * f64::from(motion[2].clamp(0.0, 1.0)).powf(2.2)).floor() as usize
+        } else { 0 };
+        let (s, p) = (
+            brush.stabilization.strength.clamp(0.0, 1.0),
+            brush.stabilization.pressure_smoothing.clamp(0.0, 1.0),
+        );
+        let pressure_enabled = ctx.pressure_enabled && (ctx.is_pen || ctx.finger_force.is_some());
+        let use_queue = active && (s > 0.0 || (pressure_enabled && p > 0.0));
+        let destep_active = active && ctx.zoom.is_finite() && ctx.zoom > 0.0 && ctx.destep_until > 0;
         Self {
-            ctx: cfg.ctx, sample_count: 0, last_time_ms: None, history_time_ms: 0.0,
-            motion: CenteredFilter::motion(&cfg, kernels),
-            streamline: StreamlineStage::new(&cfg),
-            stabilization: CenteredFilter::stabilization(&cfg),
-            lanes: PressureLaneStage {
-                curves, ctx: cfg.ctx, lane_response: cfg.lane_response,
-                prev_pos: None, prev_lanes: None, segments: 0,
+            ctx, sample_count: 0, last_time_ms: None, history_time_ms: 0.0,
+            motion: CenteredFilter::new(
+                motion_kernel.as_ref().map_or(0, |k| k.radius), motion_kernel, ctx.detached_motion, period_ms,
+            ),
+            streamline: StreamlineStage {
+                meta: StreamlineMeta {
+                    r_pos: 0.96_f32 * s.powf(0.125), r_press: 0.999_f32 * p.powf(0.0625), period_ms, use_queue,
+                    direct_pressure_smooth: !active && pressure_enabled && p > 0.0, pressure_enabled,
+                    ..Default::default()
+                },
+                ..Default::default()
             },
-            destep: PixelDestepStage { meta: destep_meta, entries: SharedQueue::default(), settled: 0 },
+            stabilization: CenteredFilter::new(stab_radius, None, false, period_ms),
+            lanes: PressureLaneStage {
+                curves: brush.natural_curves.clone(), ctx, lane_response, ..Default::default()
+            },
+            destep: PixelDestepStage {
+                meta: DestepMeta { zoom: ctx.zoom, active: destep_active, ..Default::default() },
+                ..Default::default()
+            },
         }
     }
     pub fn copy_from(&mut self, src: &Self) {
@@ -659,6 +603,7 @@ impl OrderedInputPipeline {
         self.destep.copy_from(&src.destep);
     }
     pub fn context(&self) -> OrderedStrokeContext { self.ctx }
+    pub fn destep_active(&self) -> bool { self.destep.meta.active && self.sample_count < self.ctx.destep_until }
     pub fn set_destep_until(&mut self, cut: u32) { self.ctx.destep_until = cut; }
 
     fn advance_clock(&mut self, time_ms: f64) -> ClockStep {
@@ -670,28 +615,36 @@ impl OrderedInputPipeline {
         let signed = time_ms - prev;
         let batched = signed.abs() < 0.5;
         let dt = if batched { 0.0 } else { signed.clamp(0.5, 50.0) };
-        let direct_steps = if batched || signed == 0.0 { 1.0 } else { (signed.abs() / period_ms).min(24.0) };
+        let direct_steps = if batched { 1.0 } else { (signed.abs() / period_ms).min(24.0) };
         let next_hist = if time_ms > self.history_time_ms { time_ms } else { self.history_time_ms + 1000.0 / 120.0 };
         let resampler_steps = if batched { 1.0 } else { ((next_hist - self.history_time_ms) / period_ms).min(24.0) };
         (self.last_time_ms, self.history_time_ms) = (Some(time_ms), next_hist);
         ClockStep { dt: Some(dt), batched, direct_steps, resampler_steps }
     }
-    pub fn step(&mut self, sample: Option<OrderedSample>, mut emit: impl FnMut(FilteredSample)) {
+    pub fn step(&mut self, point: Option<StrokePoint>, mut emit: impl FnMut(FilteredSample)) {
+        let Some(pt) = point else { return self.step_lane(None, &mut emit); };
+        if let Some(lane) = LanePoint::from_stroke_point(pt, self.ctx) {
+            self.step_lane(Some(lane), &mut emit);
+        }
+    }
+    fn step_lane(&mut self, lane: Option<LanePoint>, emit: &mut impl FnMut(FilteredSample)) {
         let fixed = ClockStep {
             dt: Some(self.ctx.period_ms()), batched: false, direct_steps: 1.0, resampler_steps: 1.0,
         };
-        let input = sample.map(|s| {
-            let is_int = s.screen_position.map_or(self.sample_count < self.ctx.destep_until, is_exact_integer);
+        let input = lane.map(|pt| {
+            if self.destep.meta.active && self.sample_count >= self.ctx.destep_until {
+                self.destep.drain(emit);
+                self.destep.meta.active = false;
+            }
             self.sample_count = self.sample_count.saturating_add(1);
-            self.destep.observe_screen(is_int, &mut emit);
-            (LanePoint::from_sample(s), self.advance_clock(s.time_ms))
+            (pt, self.advance_clock(pt.time_ms))
         });
         let (motion, streamline, stab, lanes, destep) =
             (&mut self.motion, &mut self.streamline, &mut self.stabilization, &mut self.lanes, &mut self.destep);
         let mut after_sl = |pt, steps, dt| {
             if stab.meta.radius > 0 {
-                stab.feed(Some((pt, steps)), &mut |sp, sdt| destep.push(lanes.evaluate(sp, sdt), &mut emit));
-            } else { destep.push(lanes.evaluate(pt, dt), &mut emit); }
+                stab.feed(Some((pt, steps)), &mut |sp, sdt| destep.push(lanes.evaluate(sp, sdt), emit));
+            } else { destep.push(lanes.evaluate(pt, dt), emit); }
         };
         if motion.meta.radius > 0 {
             motion.feed(input.map(|(l, t)| (l, t.resampler_steps)), &mut |pt, _| {
@@ -703,9 +656,9 @@ impl OrderedInputPipeline {
         if input.is_none() {
             streamline.feed(None, &mut after_sl);
             if stab.meta.radius > 0 {
-                stab.feed(None, &mut |sp, sdt| destep.push(lanes.evaluate(sp, sdt), &mut emit));
+                stab.feed(None, &mut |sp, sdt| destep.push(lanes.evaluate(sp, sdt), emit));
             }
-            destep.drain(&mut emit);
+            destep.drain(emit);
         }
     }
 }
@@ -713,32 +666,80 @@ impl OrderedInputPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
+    use layer_core::{BrushOptions, InputFilter, MotionKernels};
+
+    #[derive(Clone, Copy, Debug, Default)]
+    struct OrderedFilterConfig {
+        ctx: OrderedStrokeContext,
+        streamline: f32,
+        pressure_smoothing: f32,
+        motion_amount: f32,
+        motion_expression: f32,
+        stabilization: f32,
+        lane_response: [f32; 5],
+    }
+
+    impl FilteredSample {
+        fn pressure(self) -> f32 { self.point.xy_p[2] }
+        fn lean(self) -> f32 { self.point.lean }
+    }
+
+    fn brush_for_config(cfg: OrderedFilterConfig, curves: Option<Arc<CompiledCurveSet>>) -> BrushSnapshot {
+        let mut brush = BrushSnapshot::default();
+        brush.stabilization.filter = InputFilter::Ordered;
+        brush.stabilization.strength = cfg.streamline;
+        brush.stabilization.pressure_smoothing = cfg.pressure_smoothing;
+        brush.options = Some(Arc::new(BrushOptions {
+            motion: [cfg.motion_amount, cfg.motion_expression, cfg.stabilization],
+            lane_response: cfg.lane_response,
+            ..Default::default()
+        }));
+        brush.natural_curves = curves;
+        brush
+    }
 
     impl OrderedInputPipeline {
         fn new(cfg: OrderedFilterConfig, curves: Option<Arc<CompiledCurveSet>>) -> Self {
-            let kernels = MotionKernels::compile_reusing(None, cfg.motion_amount, cfg.motion_expression);
-            Self::with_kernels(cfg, curves, kernels.as_deref())
+            let mut brush = brush_for_config(cfg, curves);
+            brush.prepare_motion_kernels(None);
+            Self::from_brush(&brush, cfg.ctx)
         }
-        fn push(&mut self, sample: OrderedSample, out: &mut Vec<FilteredSample>) { self.step(Some(sample), |s| out.push(s)); }
-        fn finish(&mut self, out: &mut Vec<FilteredSample>) { self.step(None, |s| out.push(s)); }
-        fn preview_suffix_into(&self, scratch: &mut Self, pending: &[OrderedSample], predicted: &[OrderedSample], out: &mut Vec<FilteredSample>) {
-            out.clear(); scratch.copy_from(self);
+        fn with_kernels(
+            cfg: OrderedFilterConfig,
+            curves: Option<Arc<CompiledCurveSet>>,
+            kernels: Option<&Arc<MotionKernels>>,
+        ) -> Self {
+            let mut brush = brush_for_config(cfg, curves);
+            brush.motion_kernels.0 = kernels.cloned();
+            Self::from_brush(&brush, cfg.ctx)
+        }
+        fn push(&mut self, lane: LanePoint, out: &mut Vec<FilteredSample>) {
+            self.step_lane(Some(lane), &mut |s| out.push(s));
+        }
+        fn finish(&mut self, out: &mut Vec<FilteredSample>) {
+            self.step_lane(None, &mut |s| out.push(s));
+        }
+        fn preview_suffix_into(
+            &self,
+            scratch: &mut Self,
+            pending: &[LanePoint],
+            predicted: &[LanePoint],
+            out: &mut Vec<FilteredSample>,
+        ) {
+            out.clear();
+            scratch.copy_from(self);
             for &s in pending.iter().chain(predicted) { scratch.push(s, out); }
             scratch.finish(out);
         }
-        fn preview_suffix(&self, pending: &[OrderedSample], predicted: &[OrderedSample]) -> Vec<FilteredSample> {
+        fn preview_suffix(&self, pending: &[LanePoint], predicted: &[LanePoint]) -> Vec<FilteredSample> {
             let (mut scratch, mut out) = (self.clone(), Vec::new());
             self.preview_suffix_into(&mut scratch, pending, predicted, &mut out);
             out
         }
     }
 
-    fn sample(x: f32, y: f32, p: f32, time_ms: f64) -> OrderedSample {
-        OrderedSample {
-            position: Point { x, y }, screen_position: None, pressure: p, has_pressure: true,
-            time_ms, lean: 0.2, azimuth: 0.5, roll: 0.1,
-        }.sanitize(true).unwrap()
+    fn sample(x: f32, y: f32, p: f32, time_ms: f64) -> LanePoint {
+        LanePoint { xy_p: [x, y, p], time_ms, lean: 0.2, azimuth: 0.5, roll: 0.1, has_pressure: true }
     }
 
     #[test]
@@ -754,21 +755,30 @@ mod tests {
 
     #[test]
     fn sanitation_finger_force_and_nonpen_pose_clear() {
-        let nonpen = OrderedSample {
-            position: Point { x: 1.0, y: 2.0 }, screen_position: None, pressure: f32::NAN,
-            has_pressure: false, time_ms: 0.0, lean: 1.0, azimuth: 1.0, roll: 1.0,
-        }.sanitize(false).unwrap();
-        assert_eq!((nonpen.pressure, nonpen.lean, nonpen.azimuth, nonpen.roll), (0.0, 0.0, 0.0, 0.0));
-        assert!(OrderedSample {
-            position: Point { x: f32::NAN, y: 0.0 }, screen_position: None, pressure: 0.5,
-            has_pressure: true, time_ms: 0.0, lean: 0.0, azimuth: 0.0, roll: 0.0,
-        }.sanitize(true).is_none());
+        let nan_pen = StrokePoint {
+            position: Point { x: 1.0, y: 2.0 }, pressure: f32::NAN,
+            tilt: [1.0, 0.0], twist: 1.0, elapsed_micros: 0,
+        };
+        let nonpen = LanePoint::from_stroke_point(nan_pen, OrderedStrokeContext { is_pen: false, ..Default::default() }).unwrap();
+        assert_eq!((nonpen.xy_p[2], nonpen.lean, nonpen.azimuth, nonpen.roll), (1.0, 0.0, 0.0, 0.0));
+        let pen_nan_p = LanePoint::from_stroke_point(nan_pen, OrderedStrokeContext::default()).unwrap();
+        assert_eq!(pen_nan_p.xy_p[2], 0.0);
+        let bad = StrokePoint { position: Point { x: f32::NAN, y: 0.0 }, ..nan_pen };
+        assert!(LanePoint::from_stroke_point(bad, OrderedStrokeContext::default()).is_none());
+
+        let mut pipe = OrderedInputPipeline::new(OrderedFilterConfig { streamline: 0.5, ..Default::default() }, None);
+        let mut out = Vec::new();
+        pipe.step(Some(StrokePoint { position: Point { x: 0.0, y: 0.0 }, pressure: 0.5, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 0 }), |s| out.push(s));
+        pipe.step(Some(StrokePoint { position: Point { x: 10.0, y: 0.0 }, pressure: 0.5, tilt: [0.0; 2], twist: 0.0, elapsed_micros: 4000 }), |s| out.push(s));
+        assert_eq!(out.len(), 1);
+        pipe.step(Some(bad), |s| out.push(s));
+        assert_eq!(out.len(), 1);
 
         let pt = StrokePoint { position: Point { x: 4.0, y: 5.0 }, pressure: 0.9, tilt: [0.3, 0.0], twist: 0.5, elapsed_micros: 1000 };
-        let forced = OrderedSample::from_stroke_point(pt, OrderedStrokeContext { is_pen: false, finger_force: Some(0.35), ..Default::default() }, None).unwrap();
-        assert_eq!((forced.pressure, forced.has_pressure, forced.lean, forced.roll), (0.35, true, 0.0, 0.0));
-        let plain_touch = OrderedSample::from_stroke_point(pt, OrderedStrokeContext { is_pen: false, ..Default::default() }, None).unwrap();
-        assert_eq!((plain_touch.pressure, plain_touch.has_pressure), (1.0, false));
+        let forced = LanePoint::from_stroke_point(pt, OrderedStrokeContext { is_pen: false, finger_force: Some(0.35), ..Default::default() }).unwrap();
+        assert_eq!((forced.xy_p[2], forced.has_pressure, forced.lean, forced.roll), (0.35, true, 0.0, 0.0));
+        let plain_touch = LanePoint::from_stroke_point(pt, OrderedStrokeContext { is_pen: false, ..Default::default() }).unwrap();
+        assert_eq!((plain_touch.xy_p[2], plain_touch.has_pressure), (1.0, false));
     }
 
     #[test]
@@ -797,10 +807,10 @@ mod tests {
         pipe.push(sample(120.0, 0.0, 0.8, 12.0 * 4.5), &mut out);
         assert_eq!(out.len(), 2);
         let expected_x = 10.0 * (1.0 - r_pos.powf((4.5 / t_ms) as f32));
-        assert!((out[1].position.x - expected_x).abs() < 1e-3);
+        assert!((out[1].position().x - expected_x).abs() < 1e-3);
         let mut drained = Vec::new();
         pipe.finish(&mut drained);
-        assert!((drained.last().unwrap().position.x - 120.0).abs() < 1e-3);
+        assert!((drained.last().unwrap().position().x - 120.0).abs() < 1e-3);
 
         let mut batch_pipe = OrderedInputPipeline::new(OrderedFilterConfig { streamline: 0.5, ..Default::default() }, None);
         let mut b_out = Vec::new();
@@ -808,7 +818,7 @@ mod tests {
             batch_pipe.push(sample(x, 0.0, 0.5, t), &mut b_out);
         }
         assert!(b_out.len() >= 4);
-        assert!((b_out[1].position.x - 10.0 * (1.0 - r_pos.powf((4.0 / t_ms) as f32))).abs() < 1e-3);
+        assert!((b_out[1].position().x - 10.0 * (1.0 - r_pos.powf((4.0 / t_ms) as f32))).abs() < 1e-3);
 
         let mut steady_pipe = OrderedInputPipeline::new(OrderedFilterConfig {
             ctx: OrderedStrokeContext { steady: true, ..Default::default() },
@@ -818,7 +828,7 @@ mod tests {
         let mut s_out = Vec::new();
         steady_pipe.push(sample(0.0, 0.0, 0.2, 0.0), &mut s_out);
         steady_pipe.push(sample(10.0, 0.0, 1.0, 2.0 * t_ms), &mut s_out);
-        assert!((s_out[1].pressure - (0.2 + 0.8 * (1.0 - r_press.powf(2.0)))).abs() < 1e-5);
+        assert!((s_out[1].pressure() - (0.2 + 0.8 * (1.0 - r_press.powf(2.0)))).abs() < 1e-5);
     }
 
     #[test]
@@ -829,11 +839,11 @@ mod tests {
         for i in 0..=4 { pipe.push(sample(7.0, 3.0, 0.5, i as f64 * t_ms), &mut out); }
         assert!(out.is_empty());
         pipe.push(sample(7.0, 3.0, 0.5, 5.0 * t_ms), &mut out);
-        assert_eq!((out.len(), out[0].position), (1, Point { x: 7.0, y: 3.0 }));
+        assert_eq!((out.len(), out[0].position()), (1, Point { x: 7.0, y: 3.0 }));
         for i in 6..=20 { pipe.push(sample(7.0 + (i - 5) as f32 * 2.0, 3.0, 0.5, i as f64 * t_ms), &mut out); }
         pipe.finish(&mut out);
         assert_eq!(out.len(), 21);
-        assert!((out[12].position.x - 21.0).abs() < 1e-4);
+        assert!((out[12].position().x - 21.0).abs() < 1e-4);
     }
 
     #[test]
@@ -864,41 +874,44 @@ mod tests {
         }
         attached.finish(&mut a_out);
         detached.finish(&mut d_out);
-        assert!((a_out.last().unwrap().position.x - 195.0).abs() < 1e-2);
-        assert!(d_out.last().unwrap().position.x < a_out.last().unwrap().position.x - 0.5);
+        assert!((a_out.last().unwrap().position().x - 195.0).abs() < 1e-2);
+        assert!(d_out.last().unwrap().position().x < a_out.last().unwrap().position().x - 0.5);
     }
 
     #[test]
     fn integer_screen_destep_smooths_staircase_and_flushes_on_fractional() {
-        let cfg = OrderedFilterConfig::default();
-        let screen_sample = |x: f32, y: f32, time_ms: f64| OrderedSample {
-            position: Point { x, y }, screen_position: Some(Point { x, y }), pressure: 0.5,
-            has_pressure: true, time_ms, lean: 0.0, azimuth: 0.0, roll: 0.0,
-        }.sanitize(true).unwrap();
+        let cfg = OrderedFilterConfig {
+            ctx: OrderedStrokeContext { destep_until: u32::MAX, ..Default::default() },
+            ..Default::default()
+        };
         let staircase = [
             (0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (3.0, 1.0), (4.0, 1.0),
             (4.0, 2.0), (5.0, 2.0), (6.0, 2.0), (6.0, 3.0), (7.0, 3.0), (8.0, 3.0),
             (8.0, 4.0), (9.0, 4.0), (10.0, 4.0), (10.0, 5.0), (11.0, 5.0), (12.0, 5.0),
         ];
         let (mut pipe, mut out) = (OrderedInputPipeline::new(cfg, None), Vec::new());
-        for (i, &(x, y)) in staircase.iter().enumerate() { pipe.push(screen_sample(x, y, i as f64 * 4.0), &mut out); }
+        for (i, &(x, y)) in staircase.iter().enumerate() { pipe.push(sample(x, y, 0.5, i as f64 * 4.0), &mut out); }
         pipe.finish(&mut out);
         assert_eq!(out.len(), staircase.len());
         let centerline = |x: f32| 0.5 * x - 0.5;
-        assert!((out[9].position.y - centerline(out[9].position.x)).abs() < (staircase[9].1 - centerline(staircase[9].0)).abs() * 0.2);
+        assert!((out[9].position().y - centerline(out[9].position().x)).abs() < (staircase[9].1 - centerline(staircase[9].0)).abs() * 0.2);
 
         let (mut pipe2, mut out2) = (OrderedInputPipeline::new(cfg, None), Vec::new());
-        for i in 0..4 { pipe2.push(screen_sample(i as f32, 0.0, i as f64 * 4.0), &mut out2); }
-        pipe2.push(screen_sample(4.25, 0.5, 16.0), &mut out2);
-        assert_eq!((out2.len(), out2.last().unwrap().position), (5, Point { x: 4.25, y: 0.5 }));
+        for i in 0..4 { pipe2.push(sample(i as f32, 0.0, 0.5, i as f64 * 4.0), &mut out2); }
+        pipe2.set_destep_until(4);
+        pipe2.push(sample(4.25, 0.5, 0.5, 16.0), &mut out2);
+        assert_eq!((out2.len(), out2.last().unwrap().position()), (5, Point { x: 4.25, y: 0.5 }));
     }
 
     #[test]
     fn five_response_lanes_and_pen_only_overrange() {
-        let mut map = BTreeMap::new();
-        map.insert(ResponseChannel::PressureOverall, vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]);
-        map.insert(ResponseChannel::PressureSize, vec![[0.0, 0.0], [1.0, 1.0]]);
-        let compiled = CompiledCurveSet::compile(&map);
+        let compiled = CompiledCurveSet::compile_updating(
+            None,
+            [
+                (ResponseChannel::PressureOverall, &[[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]][..]),
+                (ResponseChannel::PressureSize, &[[0.0, 0.0], [1.0, 1.0]][..]),
+            ],
+        );
         let cfg = OrderedFilterConfig {
             ctx: OrderedStrokeContext { pen_scale: 2.0, ..Default::default() },
             lane_response: [0.0, 0.5, 1.0, 0.25, 0.25],
@@ -936,7 +949,7 @@ mod tests {
         pipe.push(sample(0., 0., 0.2, 1.), &mut out);
         pipe.push(sample(0.25, 0., 1., 1.), &mut out);
         assert!((out[1].response_lanes[4] - 0.6).abs() < 1e-5, "expected 0.6, got {}", out[1].response_lanes[4]);
-        assert_eq!(out[1].pressure, 1.0);
+        assert_eq!(out[1].pressure(), 1.0);
 
         let mut neg_pipe = OrderedInputPipeline::new(cfg, None);
         let mut neg_out = Vec::new();
@@ -947,17 +960,19 @@ mod tests {
 
     #[test]
     fn soften_before_coalescing() {
-        let mut pipe = OrderedInputPipeline::new(OrderedFilterConfig::default(), None);
+        let cfg = OrderedFilterConfig {
+            ctx: OrderedStrokeContext { destep_until: u32::MAX, ..Default::default() },
+            ..Default::default()
+        };
+        let mut pipe = OrderedInputPipeline::new(cfg, None);
         let mut out = Vec::new();
         for (i, (x, p)) in [(0., 0.), (1., 1.), (1., 0.), (2., 0.)].into_iter().enumerate() {
-            let mut s = sample(x, 0., p, 4. * i as f64);
-            s.screen_position = Some(s.position);
-            pipe.push(s, &mut out);
+            pipe.push(sample(x, 0., p, 4. * i as f64), &mut out);
         }
         pipe.finish(&mut out);
         assert_eq!(out.len(), 3);
         assert!((out[1].response_lanes[4] - 1. / 3.).abs() < 1e-5, "expected 1/3, got {}", out[1].response_lanes[4]);
-        assert_eq!(out[1].pressure, 0.0);
+        assert_eq!(out[1].pressure(), 0.0);
     }
 
     #[test]
@@ -985,7 +1000,7 @@ mod tests {
         for s in [left, right] { pipe.push(s, &mut out); }
         pipe.finish(&mut out);
         let tip = out[1].to_stroke_point();
-        assert!((out[1].lean - 0.2).abs() < 1e-6);
+        assert!((out[1].lean() - 0.2).abs() < 1e-6);
         assert!((tip.tilt[0] + 0.2).abs() < 1e-5, "expected -0.2, got {}", tip.tilt[0]);
     }
 
@@ -1075,9 +1090,9 @@ mod tests {
         let mut out = Vec::new();
         for i in 0..2 {
             let pt = crate::test_support::point(i as f32 + 0.25, 10., 0.6, i * 8000);
-            let s = OrderedSample::from_stroke_point(pt, ctx, None).unwrap();
+            let s = LanePoint::from_stroke_point(pt, ctx).unwrap();
             assert!(!s.has_pressure);
-            p.push(s, &mut out);
+            p.step(Some(pt), |s| out.push(s));
         }
         assert_eq!(out.len(), 2);
     }
@@ -1088,7 +1103,7 @@ mod tests {
         let mut out = Vec::new();
         for (x, pressure) in [(0.,0.2), (1.,1.)] { p.push(sample(x, 0., pressure, x as f64 * 4.), &mut out); }
         assert!((out[1].response_lanes[4] - 0.6).abs() < 1e-6);
-        assert_eq!(out[1].pressure, 1.);
+        assert_eq!(out[1].pressure(), 1.);
     }
 
     #[test]
@@ -1099,7 +1114,7 @@ mod tests {
             p.push(sample(x, y, 1., i as f64 * 4.), &mut out);
         }
         p.finish(&mut out);
-        assert_eq!(out[2].position, Point { x: 0., y: 0. });
+        assert_eq!(out[2].position(), Point { x: 0., y: 0. });
     }
 
     #[test]

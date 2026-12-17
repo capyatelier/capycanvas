@@ -376,7 +376,11 @@ impl DabStyle {
         Self {
             diameter,
             spacing: brush.spacing,
-            opacity: brush.resolved_opacity(),
+            opacity: if execution == BrushExecution::Dry {
+                brush.dry_style_opacity()
+            } else {
+                brush.resolved_opacity()
+            },
             alpha_locked: false,
             selection: None,
             tip: brush.tip.clone(),
@@ -539,11 +543,10 @@ pub fn stamp_dab_flow_cap(rule: layer_core::BrushAccumulation, dab: &Dab) -> (f3
     let pa = dab.color_rgba_linear[3].clamp(0.0, 1.0);
     let flow = dab.flow.clamp(0.0, 1.0);
     match rule {
-        layer_core::BrushAccumulation::Uniform => (flow, pa),
+        layer_core::BrushAccumulation::Uniform | layer_core::BrushAccumulation::Capped => (flow, pa),
         layer_core::BrushAccumulation::Flow
         | layer_core::BrushAccumulation::Max
-        | layer_core::BrushAccumulation::Gradual
-        | layer_core::BrushAccumulation::Capped => (flow * pa, 1.0),
+        | layer_core::BrushAccumulation::Gradual => (flow * pa, 1.0),
     }
 }
 

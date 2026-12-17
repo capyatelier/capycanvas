@@ -390,6 +390,9 @@ fn complete_editing(english:&Localizer)->EditingState {
             motion: [0.25, 0.5, 0.15],
             lane_response: [0.1, 0.2, 0.3, 0.4, 0.4],
             screen_size: true,
+            axis_jitter: [0.2, 0.3], tilt_compression: 0.6, tilt_roundness_max: 0.8, tilt_roundness_amount: 0.4,
+            pressure_roundness_amount: 0.5, size_tilt: 0.35, oriented: true, roll_relative: true, run_out: 0.4,
+            darkness_jitter: [0.2, 0.1],
             ..layer_core::BrushOptions::default()
         };
         options.tilt_gates.insert(layer_core::TiltGateChannel::ScatterAcross, layer_core::TiltGate { enabled: true, angle: Some(0.3) });

@@ -814,6 +814,8 @@ fn brush_sizes_given_in_pixels_import_past_the_slider_limit() {
     assert_eq!(read.manifest.brushes.iter().map(configured).collect::<Vec<_>>(), [3072.0, 10000.0]);
 }
 
+mod procreate_pressure;
+
 #[test]
 fn clip_studio_three_point_pressure_graphs_bend_towards_their_middle_point() {
     let graphs = [
@@ -862,6 +864,8 @@ fn clip_studio_fixed_gaps_keep_their_own_pen_response() {
     let auto = brush("Auto");
     assert_eq!((auto.settings["spacing"], auto.settings.get("spacing@pressure")), (0.10, None));
 }
+
+mod procreate_path;
 
 #[test]
 fn clip_studio_fast_strokes_fall_to_the_velocity_minimum() {
@@ -927,6 +931,8 @@ fn clip_studio_tip_sequences_keep_repeated_slots() {
     let again = read_capybrushes(&mut Cursor::new(written), &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     assert_eq!(again.manifest.brushes[0].tip, read.manifest.brushes[0].tip);
 }
+
+mod procreate_scatter;
 
 fn procreate_brush(fields: Vec<(&'static str, f64)>) -> PackBrush {
     procreate_brush_with(fields, &[])
@@ -1006,7 +1012,7 @@ fn procreate_randomized_shapes_start_each_stroke_at_a_random_turn() {
         let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
         let turns: Vec<_> = snap.mappings.iter().filter(|m| m.sensor == layer_core::BrushSensor::StrokeRandom && m.target == layer_core::BrushTarget::Rotation)
             .map(|m| (m.combine, m.curve.sample(0.0) * m.output_scale + m.output_bias, m.curve.sample(1.0) * m.output_scale + m.output_bias)).collect();
-        (turns, brush.settings.get("angle_follow").copied(), brush.settings.contains_key("initial_direction"), brush.settings.get("rotation_jitter").copied())
+        (turns, brush.settings.get("follow_direction").copied(), brush.settings.contains_key("initial_direction"), brush.settings.get("rotation_jitter").copied())
     };
     let (turns, follow, initial, jitter) = turn(1.0);
     assert!(matches!(turns[..], [(layer_core::BrushCombine::Add, low, high)] if low.abs() < 1e-4 && (high - std::f32::consts::TAU).abs() < 1e-3), "{turns:?}");
@@ -1019,17 +1025,17 @@ fn procreate_lighter_only_jitter_never_darkens() {
     use layer_core::{BrushSensor, BrushTarget};
     let lightness = |darker: f64| {
         let brush = procreate_brush(vec![
-            ("dynamicsJitterLightness", 0.25), ("dynamicsJitterDarkness", darker), ("dynamicsJitterStrokeLightness", 0.1), ("dynamicsJitterStrokeDarkness", darker), ("dynamicsPressureBrightness", 0.5),
+            ("dynamicsJitterLightness", 0.25), ("dynamicsJitterDarkness", darker),
+            ("dynamicsJitterStrokeLightness", 0.1), ("dynamicsJitterStrokeDarkness", darker),
+            ("dynamicsPressureBrightness", 0.5),
         ]);
-        let base = brush.base_preset().unwrap() as u32;
-        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
-        let range = |sensor: BrushSensor| snap.mappings.iter().find(|m| m.target == BrushTarget::Lightness && m.sensor == sensor)
-            .map(|m| (m.combine, ((m.curve.sample(0.0) * m.output_scale + m.output_bias) * 100.0).round() / 100.0, ((m.curve.sample(1.0) * m.output_scale + m.output_bias) * 100.0).round() / 100.0));
-        (range(BrushSensor::Random), range(BrushSensor::StrokeRandom), range(BrushSensor::Pressure).is_some(), snap.color_dynamics.stamp_lightness_jitter, snap.color_dynamics.stroke_lightness_jitter)
+        let snap = brush.to_snapshot().unwrap();
+        let has_pressure = snap.mappings.iter().any(|m| m.target == BrushTarget::Lightness && m.sensor == BrushSensor::Pressure);
+        let dark = snap.options.as_deref().map_or([0.0; 2], |o| o.darkness_jitter);
+        (has_pressure, snap.color_dynamics.stamp_lightness_jitter, snap.color_dynamics.stroke_lightness_jitter, dark)
     };
-    let add = layer_core::BrushCombine::Add;
-    assert_eq!(lightness(0.0), (Some((add, 0.0, 0.25)), Some((add, 0.0, 0.1)), true, 0.0, 0.0));
-    assert_eq!(lightness(0.05), (None, None, true, 0.25, 0.1));
+    assert_eq!(lightness(0.0), (true, 0.25, 0.1, [0.0, 0.0]));
+    assert_eq!(lightness(0.05), (true, 0.25, 0.1, [0.05, 0.05]));
 }
 
 #[test]
@@ -1047,24 +1053,18 @@ fn procreate_faint_wet_and_burnt_edges_are_reported() {
 
 #[test]
 fn procreate_fast_strokes_get_thinner_and_fainter() {
-    let factors = |fields: Vec<(&'static str, f64)>, target: layer_core::BrushTarget, sensor: layer_core::BrushSensor, at: [f32; 3]| {
-        let brush = procreate_brush(fields);
-        let base = brush.base_preset().unwrap() as u32;
-        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
-        snap.mappings.iter().find(|m| m.target == target && m.sensor == sensor)
-            .map(|m| at.map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0))
-    };
-    let (speed, fade, pressure) = (layer_core::BrushSensor::Speed, layer_core::BrushSensor::FadeSteps, layer_core::BrushSensor::Pressure);
-    let (diameter, opacity) = (layer_core::BrushTarget::Diameter, layer_core::BrushTarget::Opacity);
-    let both = || vec![("dynamicsSpeedSize", 0.6), ("dynamicsSpeedOpacity", 0.3), ("dynamicsFalloff", 0.5), ("dynamicsPressureSize", 1.0)];
-    assert_eq!(factors(both(), diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.828]));
-    assert_eq!(factors(both(), opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.799]));
-    assert_eq!(factors(both(), opacity, fade, [0.0, 0.5, 1.0]), Some([1.0, 0.207, 0.0]));
-    assert_eq!(factors(both(), diameter, pressure, [0.0, 0.5, 1.0]), Some([0.0, 0.5, 1.0]));
-    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.828]));
-    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], opacity, speed, [0.0, 0.5, 1.0]), None);
-    assert_eq!(factors(vec![("dynamicsSpeedOpacity", 0.3)], opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.799]));
-    assert!(curve_keys(&procreate_brush(vec![("dynamicsSpeedSize", -0.5)])).is_empty());
+    let both = procreate_brush(vec![
+        ("dynamicsSpeedSize", 0.6), ("dynamicsSpeedOpacity", 0.3), ("dynamicsFalloff", 0.5),
+        ("dynamicsPressureSize", 1.0),
+    ]);
+    assert_eq!(both.settings.get("size@speed"), Some(&0.6));
+    assert_eq!(both.settings.get("opacity@speed"), Some(&0.3));
+    assert_eq!(both.settings.get("size@pressure"), Some(&1.0));
+    assert_eq!(both.options.as_ref().unwrap().run_out, 0.5);
+    assert!(curve_keys(&both).is_empty());
+    let neg = procreate_brush(vec![("dynamicsSpeedSize", -0.5)]);
+    assert_eq!(neg.settings.get("size@speed"), Some(&-0.5));
+    assert!(curve_keys(&neg).is_empty());
 }
 
 #[test]
@@ -1125,7 +1125,7 @@ fn procreate_orientations_turn_shapes_and_grains_by_quarter_turns() {
         (quarter_turns("angle"), quarter_turns("grain_rotation"), brush.settings.contains_key("grain_invert"))
     };
     let shape = |orientation: f64| turned(vec![("shapeOrientation", orientation)]).0;
-    assert_eq!([1.0, 2.0, 3.0, 4.0, 5.0].map(shape), [0.0, -2.0, 1.0, -1.0, 0.0]);
+    assert_eq!([1.0, 2.0, 3.0, 4.0, 5.0].map(shape), [0.0, 2.0, 1.0, -1.0, 0.0]);
     let moving = |key: &'static str, orientation: f64| turned(vec![("textureApplication", 0.0), (key, orientation)]).1;
     assert_eq!([1.0, 2.0, 3.0, 4.0].map(|o| moving("grainOrientation", o)), [0.0, -2.0, -1.0, 1.0]);
     assert_eq!([1.0, 2.0, 3.0, 4.0].map(|o| moving("textureOrientation", o)), [0.0, -2.0, -1.0, 1.0]);
@@ -1193,36 +1193,45 @@ fn procreate_spacing_jitter_and_speed_decode_independently_without_folding() {
         &[],
     ).to_snapshot().unwrap();
     let compiled = with_curve.natural_curves.as_ref().unwrap();
-    assert!(compiled.has(layer_core::ResponseChannel::PlotSpacingJitter));
+    assert!(compiled.table(layer_core::ResponseChannel::PlotSpacingJitter).is_some());
     assert!((compiled.sample(layer_core::ResponseChannel::PlotSpacingJitter, 0.5) - 0.5).abs() < 1e-2);
     assert_eq!(absent_plain.natural_curves.as_ref().unwrap().sample(layer_core::ResponseChannel::PlotSpacingJitter, 0.5), 1.0);
 }
 
 #[test]
 fn procreate_tilt_leaves_an_upright_pen_alone_and_acts_only_past_procreates_lean() {
-    let tilted = |fields: Vec<(&'static str, f64)>| {
-        let brush = procreate_brush(fields);
-        let base = brush.base_preset().unwrap() as u32;
-        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
-        let factor = |target: layer_core::BrushTarget| snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::TiltMagnitude)
-            .map(|m| [0.0, 0.6, 1.0].map(|lean| m.output_bias + m.output_scale * m.curve.sample(lean)));
-        (snap.diameter, factor(layer_core::BrushTarget::Diameter), factor(layer_core::BrushTarget::Opacity), factor(layer_core::BrushTarget::Aspect))
+    let snap = |fields: Vec<(&'static str, f64)>| procreate_brush(fields).to_snapshot().unwrap();
+    let probe = |s: &layer_core::BrushSnapshot, lean: f32| {
+        let mut g = layer_engine::DabGenerator::default();
+        g.reset_for_stroke(layer_core::StrokeId(1), s);
+        let mut out = Vec::new();
+        let pt = layer_core::StrokePoint {
+            position: layer_core::Point { x: 64.0, y: 64.0 }, pressure: 1.0,
+            tilt: [0.0, lean], twist: 0.0, elapsed_micros: 0,
+        };
+        g.append(pt, s, &mut out);
+        out[0]
     };
-    let round = |values: [f32; 3]| values.map(|v| (v * 1000.0).round() / 1000.0);
-    let (upright_size, ..) = tilted(vec![("maxSize", 0.25)]);
-    let (size, grow, fade, flatten) = tilted(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("dynamicsTiltOpacity", 1.5), ("dynamicsTiltShapeRoundnessMinimum", 0.2)]);
-    let steepest_reach = 1.0 - ((1.0 - 2.0 / std::f32::consts::PI) - 0.19099) / 0.19099;
-    let grown = grow.unwrap().map(|factor| factor * size);
-    assert_eq!(round([grown[0], grown[1], 0.0]), round([upright_size, upright_size, 0.0]));
-    assert!((grown[2] - (upright_size + 256.0 * 0.8157 * steepest_reach)).abs() < 1.0);
-    assert_eq!(round([fade.unwrap()[0], fade.unwrap()[1], 0.0]), round([1.0, 1.0, 0.0]));
-    assert!((fade.unwrap()[2] - (1.0 - steepest_reach.sqrt())).abs() < 0.01);
-    assert_eq!(round([flatten.unwrap()[0], flatten.unwrap()[1], 0.0]), round([1.0, 1.0, 0.0]));
-    assert!((flatten.unwrap()[2] - (1.0 - 0.8 * steepest_reach)).abs() < 0.01);
-    let (_, grow, fade, _) = tilted(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("dynamicsTiltOpacity", 1.0), ("dynamicsTiltAngle", 1.0)]);
-    assert!(grow.unwrap()[1] > grow.unwrap()[0] && fade.unwrap()[1] < 1.0, "a tilt angle of 1 acts from upright");
-    let (_, grow, fade, flatten) = tilted(vec![]);
-    assert_eq!((grow, fade, flatten), (None, None, None));
+    let base = snap(vec![("maxSize", 0.25)]);
+    let tilted = snap(vec![
+        ("maxSize", 0.25), ("dynamicsTiltSize", 1.0),
+        ("dynamicsTiltOpacity", 1.5), ("dynamicsTiltShapeRoundnessMinimum", 0.2),
+    ]);
+    let upright_size = probe(&base, 0.0).radii[0] * 2.0;
+    let d_zero = probe(&tilted, 0.0);
+    let d_lean = probe(&tilted, 1.0);
+    let reach = layer_core::tilt_reach(1.0, layer_core::DEFAULT_TILT_ANGLE_FRACTION);
+    assert!((d_zero.radii[0] * 2.0 - upright_size).abs() < 1.0);
+    let expected_size = upright_size + 256.0 * 0.8157 * reach;
+    assert!((d_lean.radii[0] * 2.0 - expected_size).abs() < 1.0);
+    assert!((d_lean.radii[1] / d_lean.radii[0] - (1.0 - 0.8 * reach)).abs() < 0.02);
+    let eff = |s: &layer_core::BrushSnapshot, d: &layer_render::Dab| {
+        layer_render::stamp_dab_flow_cap(s.rendering.accumulation, d).0
+    };
+    assert!(eff(&tilted, &d_lean) < eff(&tilted, &d_zero));
+    let wide = snap(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("dynamicsTiltOpacity", 1.0), ("dynamicsTiltAngle", 1.0)]);
+    let w_mid = probe(&wide, 0.6);
+    assert!(w_mid.radii[0] * 2.0 > upright_size && eff(&wide, &w_mid) < 1.0, "a tilt angle of 1 acts from upright");
 }
 
 #[test]
@@ -1258,7 +1267,8 @@ fn procreate_preview_size_pressure_and_tilt_become_the_brush_preview() {
     let (plain, _) = preview(vec![]);
     assert_eq!((round(plain.size), plain.pressure_min, plain.pressure_scale, plain.tilt_angle), (round(unit * 0.49 * canvas), 0.0, 1.0, None));
     let (leaning, tilt) = preview(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("previewSize", 0.5)]);
-    assert_eq!(round(leaning.size * (1.0 - tilt.unwrap())), round(0.25 * unit * 0.69 * canvas), "an upright pen previews at Procreate's size");
+    assert_eq!(tilt, None);
+    assert_eq!(round(leaning.size), round(0.25 * unit * 0.69 * canvas), "an upright pen previews at Procreate's size");
 }
 
 #[test]
@@ -1296,7 +1306,7 @@ fn procreate_flow_keeps_its_own_graph_under_any_straight_overall_curve_and_flow_
         &[],
     ).to_snapshot().unwrap();
     let c3 = three_point.natural_curves.as_ref().unwrap();
-    assert!(!c3.has(PressureOverall));
+    assert!(c3.table(PressureOverall).is_none());
     assert!((c3.sample(TransferModulation, 0.478) - expected).abs() < 1e-6);
 
     let above_full = procreate_brush_with_curves(
@@ -1305,7 +1315,7 @@ fn procreate_flow_keeps_its_own_graph_under_any_straight_overall_curve_and_flow_
         &[],
     ).to_snapshot().unwrap();
     let ca = above_full.natural_curves.as_ref().unwrap();
-    assert!(!ca.has(PressureOverall));
+    assert!(ca.table(PressureOverall).is_none());
     assert!((ca.sample(TransferModulation, 0.478) - expected).abs() < 1e-6);
 }
 
@@ -1324,7 +1334,7 @@ fn procreate_flow_keeps_its_own_pressure_graph_under_a_straight_overall_curve() 
 
     let own = brush(1.0, Some(STRAIGHT)).to_snapshot().unwrap();
     let own_c = own.natural_curves.as_ref().unwrap();
-    assert!(!own_c.has(PressureOverall));
+    assert!(own_c.table(PressureOverall).is_none());
     assert_eq!(own_c.sample_with_overall(PressureSize, 0.478), 0.478);
     assert_eq!(own_c.sample_with_overall(PressureOpacity, 0.478), 0.478);
     assert!((own_c.sample(TransferModulation, 0.478) - transfer_tbl.sample(0.478)).abs() < 1e-6);
@@ -1333,7 +1343,7 @@ fn procreate_flow_keeps_its_own_pressure_graph_under_a_straight_overall_curve() 
 
     let bent = brush(1.0, Some(BENT)).to_snapshot().unwrap();
     let bent_c = bent.natural_curves.as_ref().unwrap();
-    assert!(bent_c.has(PressureOverall));
+    assert!(bent_c.table(PressureOverall).is_some());
     let expected_composed = transfer_tbl.sample(bent_tbl.sample(0.478));
     assert!((bent_c.sample_with_overall(TransferModulation, 0.478) - expected_composed).abs() < 1e-6);
 }
@@ -1355,25 +1365,21 @@ fn procreate_opacity_range_preserves_bounds_and_raw_paired_slider() {
 
 #[test]
 fn procreate_brushes_without_taper_stay_untapered() {
-    let taper = |mut fields: Vec<(&'static str, f64)>| {
-        fields.push(("dynamicsPressureSize", 1.0));
-        let brush = procreate_brush(fields);
-        let base = brush.base_preset().unwrap() as u32;
-        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().taper
-    };
+    let taper = |fields| procreate_brush(fields).settings.get("taper").copied();
+    let (off, proportional) = (Some(f32::from(TaperMode::Off as u8)), Some(f32::from(TaperMode::Proportional as u8)));
     let zeros = |except: &[&str]| [
         "pencilTaperStartLength", "pencilTaperEndLength", "pencilTaperOpacity", "pencilTaperSize",
         "taperStartLength", "taperEndLength", "taperOpacity", "taperSize",
     ].into_iter().filter(|key| !except.contains(key)).map(|key| (key, 0.0)).collect::<Vec<_>>();
-    assert_eq!(taper(zeros(&[])).for_input(false).lengths(), None);
-    assert_eq!(taper(zeros(&["taperOpacity"])).for_input(false).lengths(), Some([BrushTaper::AUTO_WIDTHS; 2]));
+    assert_eq!(taper(zeros(&[])), off);
+    assert_eq!(taper(zeros(&["taperOpacity"])), None);
     let lengths = |length: f64| [zeros(&["pencilTaperStartLength", "taperEndLength"]), vec![("pencilTaperStartLength", length), ("taperEndLength", length)]].concat();
-    assert_eq!(taper(lengths(0.2)).for_input(false).lengths(), None);
-    assert_eq!(taper(lengths(1.5)).for_input(false).lengths(), Some([BrushTaper::AUTO_WIDTHS; 2]));
+    assert_eq!(taper(lengths(0.2)), off);
+    assert_eq!(taper(lengths(1.5)), None);
     let sizeless = [zeros(&["pencilTaperSize", "taperOpacity", "taperStartLength"]), vec![("pencilTaperSize", 1.0), ("taperOpacity", 1.0), ("taperStartLength", 0.2)]].concat();
-    assert_eq!(taper(sizeless).for_input(false).lengths(), None);
+    assert_eq!(taper(sizeless), off);
     let pencil = [zeros(&["pencilTaperStartLength", "pencilTaperSize"]), vec![("pencilTaperStartLength", 0.2), ("pencilTaperSize", 1.0)]].concat();
-    assert_eq!(taper(pencil).mode, TaperMode::Proportional);
+    assert_eq!(taper(pencil), proportional);
 }
 
 #[test]
@@ -1403,6 +1409,8 @@ fn clip_studio_random_size_stays_under_the_chosen_size() {
         assert!((brush(kept).settings["size_jitter"] - 0.4).abs() < 1e-6 && !brush(kept).settings.contains_key("size@random"), "{kept}");
     }
 }
+
+mod procreate_color;
 
 #[test]
 fn clip_studio_ribbons_take_their_size_across_the_stroke() {
@@ -2392,7 +2400,7 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(wb.settings.get("grain_mode"), Some(&(GrainBlendMode::Height as u8 as f32)));
     assert_eq!(wb.settings.get("grain_invert"), Some(&1.0));
     assert_eq!(wb.settings.get("taper"), Some(&(TaperMode::Proportional as u8 as f32)));
-    assert!(wb.to_snapshot().unwrap().natural_curves.as_ref().unwrap().has(layer_core::ResponseChannel::PressureOverall));
+    assert!(wb.to_snapshot().unwrap().natural_curves.as_ref().unwrap().table(layer_core::ResponseChannel::PressureOverall).is_some());
     assert_eq!(wb.meta.as_ref().and_then(|m| m.maker.as_deref()), Some("Atelier Pro"));
     let Some(SavedBrushTip::Image { asset: tip_asset }) = &wb.tip else { panic!("embedded tip expected") };
     let tip_id = tip_id_from_asset(tip_asset).unwrap();
@@ -2699,16 +2707,15 @@ fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_
         ("textureContrast", PVal::Real(0.0)),
     ]);
     let opacity_after = |brush: &PackBrush, length: f32| {
-        let gap = (brush.settings["size"] * brush.settings.get("spacing").copied().unwrap_or(1.0).max(0.005)).max(0.25);
-        let progress = length / gap / brush.settings["fade_steps"];
-        assert!(progress <= 1.0, "{length} px lies past the fade");
-        fade_multiplier(brush, layer_core::BrushTarget::Opacity, progress)
+        let run_out = brush.options.as_ref().map_or(0.0, |o| o.run_out);
+        1.0 - (run_out * (length / 33.0).cbrt()).clamp(0.0, 1.0)
     };
     assert!((opacity_after(&fading, 0.0) - 1.0).abs() < 1e-4);
+    assert!(!fading.settings.contains_key("fade_steps") && fading.curves.is_empty());
     let faint = procreate(vec![("dynamicsFalloff", PVal::Real(0.043)), ("plotSpacing", PVal::Real(0.005))]);
     for (brush, length, procreate) in [(&fading, 2_200.0, 0.594), (&fading, 17_600.0, 0.189), (&fading, 33_000.0, 0.0), (&faint, 4_000.0, 0.788)] {
         let opacity = opacity_after(brush, length);
-        assert!((opacity - procreate).abs() < 0.02, "{length} px: {opacity} against {procreate}");
+        assert!((opacity - procreate).abs() < 0.002, "{length} px: {opacity} against {procreate}");
     }
     assert_eq!(fading.settings.get("smoothing_strength"), Some(&0.0));
     assert_eq!(fading.settings.get("grain_brightness"), Some(&0.0));
@@ -2862,7 +2869,7 @@ fn imported_pressure_curves_stay_with_the_setting_they_shape() {
     assert_eq!(version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
     let snap_own = own_size.to_snapshot().unwrap();
     let c = snap_own.natural_curves.as_ref().unwrap();
-    assert!(c.has(PressureOverall) && c.has(PressureSize) && c.has(PressureOpacity));
+    assert!(c.table(PressureOverall).is_some() && c.table(PressureSize).is_some() && c.table(PressureOpacity).is_some());
     let expected_overall_half = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]]).sample(0.5);
     let expected_size_chained = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]).sample(expected_overall_half);
     assert!((c.sample_with_overall(PressureSize, 0.5) - expected_size_chained).abs() < 1e-6);
@@ -2871,34 +2878,38 @@ fn imported_pressure_curves_stay_with_the_setting_they_shape() {
     assert_eq!(version, layer_ui::brush_pack::BRUSH_ARCHIVE_EXTENDED_VERSION);
     let snap_m = matching.to_snapshot().unwrap();
     let cm = snap_m.natural_curves.as_ref().unwrap();
-    assert_eq!(cm.distinct_table_count(), 1);
+    assert_eq!(distinct_tables(cm), 1);
     assert!(cm.table(PressureSize).unwrap().shares_storage_with(cm.table(PressureOpacity).unwrap()));
 
     let (_, untouched_size) = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &overall), ("dynamicsPressureSizeCurve", &[(0.0, 0.0), (1.0, 1.0)])]);
     let snap_u = untouched_size.to_snapshot().unwrap();
     let cu = snap_u.natural_curves.as_ref().unwrap();
-    assert!(cu.has(PressureOverall) && !cu.has(PressureSize));
+    assert!(cu.table(PressureOverall).is_some() && cu.table(PressureSize).is_none());
 
     let (_, untouched_overall) = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &[(0.0, 0.0), (1.0, 1.0)]), ("dynamicsPressureSizeCurve", &firm)]);
     let snap_o = untouched_overall.to_snapshot().unwrap();
     let co = snap_o.natural_curves.as_ref().unwrap();
-    assert!(!co.has(PressureOverall) && co.has(PressureSize));
+    assert!(co.table(PressureOverall).is_none() && co.table(PressureSize).is_some());
 
     let (_, opacity_only) = procreate([0.0, 0.7], &[("dynamicsPressureOpacityCurve", &soft)]);
     let snap_op = opacity_only.to_snapshot().unwrap();
     let cop = snap_op.natural_curves.as_ref().unwrap();
-    assert!(!cop.has(PressureSize) && cop.has(PressureOpacity));
+    assert!(cop.table(PressureSize).is_none() && cop.table(PressureOpacity).is_some());
     assert_eq!(cop.sample_with_overall(PressureSize, 0.5), 0.5);
 }
 
 #[test]
-fn procreate_rotation_precedence_prefers_azimuth_then_rotation_then_roll() {
-    let follow = |fields| procreate_brush(fields).settings.get("angle_follow").copied();
-    assert_eq!(follow(vec![("shapeAzimuth", 1.0), ("shapeRotation", 1.0), ("shapeRoll", 1.0)]), Some(2.0));
-    assert_eq!(follow(vec![("shapeRotation", 1.0), ("shapeRoll", 1.0)]), Some(1.0));
-    assert_eq!(follow(vec![("shapeRollMode", 1.0), ("shapeRoll", 1.0)]), Some(1.0));
-    assert_eq!(follow(vec![("shapeRoll", 1.0)]), Some(3.0));
-    assert_eq!(follow(vec![]), Some(0.0));
+fn procreate_rotation_preserves_independent_simultaneous_channels() {
+    let channels = |fields| {
+        let s = procreate_brush(fields).to_snapshot().unwrap();
+        let rel = s.options.as_deref().is_some_and(|o| o.roll_relative);
+        (s.shape.angle_law, s.shape.follow_direction, s.shape.follow_tilt, s.shape.follow_twist, rel)
+    };
+    let sim = layer_core::AngleLaw::Simultaneous;
+    assert_eq!(channels(vec![("shapeAzimuth", 1.0), ("shapeRotation", -0.5), ("shapeRoll", 1.0)]), (sim, -0.5, 1.0, 1.0, false));
+    assert_eq!(channels(vec![("shapeRotation", 0.75), ("shapeRoll", 1.0), ("shapeRollMode", 1.0)]), (sim, 0.75, 1.0, 1.0, true));
+    assert_eq!(channels(vec![("shapeRoll", 1.0)]), (sim, 0.0, 1.0, 1.0, false));
+    assert_eq!(channels(vec![]), (sim, 0.0, 0.0, 0.0, false));
 }
 
 #[test]
@@ -3022,7 +3033,7 @@ fn procreate_longitudinal_scatter_inheritance_and_curves() {
     assert_eq!(present_zero.path.jitter_along, 0.0);
     assert!(!ext_zero.tilt_enabled(ScatterAlong));
     assert_eq!(ext_zero.effective_tilt_angle(ScatterAlong), 0.35);
-    assert!(!present_zero.natural_curves.as_ref().unwrap().has(PlotJitterLongitudinal));
+    assert!(present_zero.natural_curves.as_ref().unwrap().table(PlotJitterLongitudinal).is_none());
     assert_eq!(present_zero.natural_curves.as_ref().unwrap().sample(PlotJitterLongitudinal, 0.5), 1.0);
 
     let default_global = procreate_brush(vec![("plotJitter", 1.5), ("plotJitterLongitudinal", 0.3), ("plotJitterTiltAngle", 0.7)]).to_snapshot().unwrap();
@@ -3152,11 +3163,11 @@ fn procreate_extended_brush_round_trips_through_capybrushes_v4_editing_state_and
     assert_eq!(snap.rendering.alpha_cutoff(), AlphaCutoff::Hard(0.0));
     assert_eq!([snap.bounds.minimum_opacity, snap.bounds.maximum_opacity], [0.8, 0.5]);
     let compiled = snap.natural_curves.as_ref().unwrap();
-    assert_eq!(compiled.distinct_table_count(), 2);
-    assert!(compiled.has(ResponseChannel::ShapeRoundnessVerticalJitter));
-    assert!(compiled.has(ResponseChannel::ShapeRoundnessHorizontalJitter));
-    assert!(compiled.has(ResponseChannel::Charge));
-    assert!(compiled.has(ResponseChannel::PlotJitterLongitudinal));
+    assert_eq!(distinct_tables(compiled), 2);
+    assert!(compiled.table(ResponseChannel::ShapeRoundnessVerticalJitter).is_some());
+    assert!(compiled.table(ResponseChannel::ShapeRoundnessHorizontalJitter).is_some());
+    assert!(compiled.table(ResponseChannel::Charge).is_some());
+    assert!(compiled.table(ResponseChannel::PlotJitterLongitudinal).is_some());
     assert!(compiled.table(ResponseChannel::PressureOverall).unwrap().shares_storage_with(
         compiled.table(ResponseChannel::PlotJitterLongitudinal).unwrap()
     ));
@@ -3267,16 +3278,16 @@ fn procreate_all_39_pressure_graphs_load_independently_with_correct_absent_defau
     let empty_compiled = empty_snap.natural_curves.as_ref().unwrap();
     for &(_, ch, is_through) in &ALL_39 {
         assert_eq!(ch.is_through(), is_through, "{ch:?}");
-        assert!(!empty_compiled.has(ch), "{ch:?}");
+        assert!(empty_compiled.table(ch).is_none(), "{ch:?}");
         assert_eq!(empty_compiled.sample(ch, 0.37), if is_through { 0.37 } else { 1.0 }, "{ch:?}");
     }
 
     let curves: Vec<(&'static str, &[(f64, f64)])> = ALL_39.iter().map(|&(k, _, _)| (k, &[(0.0, 0.0), (0.5, 0.8), (1.0, 1.0)][..])).collect();
     let full = procreate_brush_with_curves(vec![("plotJitterLongitudinal", 0.5)], &curves, &[]).to_snapshot().unwrap();
     let compiled = full.natural_curves.as_ref().unwrap();
-    assert_eq!(compiled.distinct_table_count(), 1);
+    assert_eq!(distinct_tables(compiled), 1);
     for &(_, ch, _) in &ALL_39 {
-        assert!(compiled.has(ch), "missing {ch:?}");
+        assert!(compiled.table(ch).is_some(), "missing {ch:?}");
     }
 }
 
@@ -3554,7 +3565,7 @@ fn natural_curve_tables_cache_reuse_channels_and_evaluate_three_point_spline_acr
     let overall_pts = &[(0.0, 0.0), (0.5, 0.2), (1.0, 1.0)];
     let size_pts = &[(0.0, 0.0), (0.25, 0.9), (1.0, 1.0)];
     let brush = procreate_brush_with_curves(
-        vec![("dynamicsPressureSize", 1.0), ("maxSize", 1.0), ("paintSize", 1.0)],
+        vec![("dynamicsPressureSize", 1.0), ("minSize", 0.0), ("maxSize", 1.0), ("paintSize", 1.0)],
         &[("dynamicsPressureOverall", overall_pts), ("dynamicsPressureSizeCurve", size_pts)],
         &[],
     );
@@ -3575,8 +3586,9 @@ fn natural_curve_tables_cache_reuse_channels_and_evaluate_three_point_spline_acr
     assert!((natural_size_at_half - hermite_size_at_half).abs() > 0.04);
     let size_mapping = first.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Diameter && m.sensor == layer_core::BrushSensor::Pressure).unwrap();
     assert!((size_mapping.curve.sample(0.5) - natural_size_at_half).abs() < 1e-2);
+    let composed_before = first.natural_curves.as_ref().unwrap().sample_with_overall(PressureSize, 0.5);
     let dab_before = eval_contacts(&first, 0.5);
-    assert!((dab_before[0].radii[0] * 2.0 - first.resolved_diameter() * natural_size_at_half).abs() < 0.25);
+    assert!((dab_before[0].radii[0] * 2.0 - first.resolved_diameter() * composed_before).abs() < 0.25);
 
     let edited_pts = vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]];
     state.tools.curves.entry(id).or_default().insert(
@@ -3588,7 +3600,7 @@ fn natural_curve_tables_cache_reuse_channels_and_evaluate_three_point_spline_acr
     let c_edit = after_edit.natural_curves.as_ref().unwrap();
     assert!(c_edit.table(PressureOverall).unwrap().shares_storage_with(c_before.table(PressureOverall).unwrap()));
     assert!(!c_edit.table(PressureSize).unwrap().shares_storage_with(c_before.table(PressureSize).unwrap()));
-    let expected_edit = layer_core::NaturalCurveTable::from_knots(&edited_pts).sample(0.25);
+    let expected_edit = c_edit.sample_with_overall(PressureSize, 0.25);
     let dab_edit = eval_contacts(&after_edit, 0.25);
     assert!((dab_edit[0].radii[0] * 2.0 - after_edit.resolved_diameter() * expected_edit).abs() < 0.25);
 
@@ -3598,11 +3610,30 @@ fn natural_curve_tables_cache_reuse_channels_and_evaluate_three_point_spline_acr
     );
     let after_shared = state.tools.brush(id).unwrap();
     let c_shared = after_shared.natural_curves.as_ref().unwrap();
-    assert!(!c_shared.has(PressureSize));
+    assert!(c_shared.table(PressureSize).is_none());
     assert!(c_shared.table(PressureOverall).unwrap().shares_storage_with(c_before.table(PressureOverall).unwrap()));
     let expected_overall = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.2], [1.0, 1.0]]).sample(0.5);
     let shared_mapping = after_shared.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Diameter && m.sensor == layer_core::BrushSensor::Pressure).unwrap();
     assert!((shared_mapping.curve.sample(0.5) - expected_overall).abs() < 0.02);
     let dab_shared = eval_contacts(&after_shared, 0.5);
     assert!((dab_shared[0].radii[0] * 2.0 - after_shared.resolved_diameter() * expected_overall).abs() < 0.25);
+}
+
+fn distinct_tables(set: &layer_core::CompiledCurveSet) -> usize {
+    use layer_core::ResponseChannel::*;
+    const ALL: [layer_core::ResponseChannel; layer_core::ResponseChannel::COUNT] = [
+        PressureOverall, PressureSize, PressureOpacity, PlotJitter, PlotJitterLongitudinal, StampCount,
+        StampCountJitter, SizeJitter, OpacityJitter, ShapeScatter, ShapeRoundnessVerticalJitter,
+        ShapeRoundnessHorizontalJitter, GrainMovement, GrainScale, GrainZoom, GrainDepth, GrainDepthJitter,
+        Grade, Blur, BlurJitter, Wetness, Hue, Saturation, Brightness, SecondaryColor, HueJitter,
+        SaturationJitter, LightnessJitter, DarknessJitter, SecondaryColorJitter, TransferModulation, Bleed,
+        ShapeRoundness, Dilution, Charge, Attack, WetPull, SmudgePull, PlotSpacingJitter,
+    ];
+    let mut seen: Vec<&layer_core::NaturalCurveTable> = Vec::new();
+    for ch in ALL {
+        if let Some(table) = set.table(ch) && !seen.iter().any(|other| table.shares_storage_with(other)) {
+            seen.push(table);
+        }
+    }
+    seen.len()
 }

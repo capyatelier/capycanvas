@@ -758,7 +758,7 @@ pub(crate) fn stage_tapered_stroke(
         if pen_up && end == count {
             generator.append_end(point, brush, &mut fed);
         } else {
-            generator.append(point, brush, &mut fed);
+            generator.append_committed(point, brush, &mut fed);
         }
         staged_count = staged_count.saturating_add(fed.len());
         if generator.budget_exceeded() || max_dabs.is_some_and(|limit| staged_count > limit) {
@@ -816,30 +816,19 @@ fn generate_live_dabs(
         if exceeded || generator.budget_exceeded() {
             return Err(LiveEditNotice::TooManyDabs);
         }
-        generator.drain_second(&mut dabs);
-        if generator.budget_exceeded() || dabs.len() > max_dabs {
-            return Err(LiveEditNotice::TooManyDabs);
-        }
     } else {
-        let mut holds = live_holds;
-        for (index, &point) in points.iter().enumerate() {
-            let last = index + 1 == points.len();
-            if pen_up && last {
-                generator.append_end(point, brush, &mut dabs);
-            } else {
-                generator.append(point, brush, &mut dabs);
-            }
-            generator.append_rests_after(index as u32 + 1, &mut holds, brush, &mut dabs);
-            generator.drain_second(&mut dabs);
-            if generator.budget_exceeded() || dabs.len() > max_dabs {
-                return Err(LiveEditNotice::TooManyDabs);
-            }
-        }
+        let mut exceeded = false;
+        generator.append_points_checked(points, live_holds, brush, pen_up, &mut dabs, |g, out| {
+            g.drain_second(out);
+            exceeded = g.budget_exceeded() || out.len() > max_dabs;
+            !exceeded
+        });
+        if exceeded { return Err(LiveEditNotice::TooManyDabs); }
         generator.finish(brush, &mut dabs);
-        generator.drain_second(&mut dabs);
-        if generator.budget_exceeded() || dabs.len() > max_dabs {
-            return Err(LiveEditNotice::TooManyDabs);
-        }
+    }
+    generator.drain_second(&mut dabs);
+    if generator.budget_exceeded() || dabs.len() > max_dabs {
+        return Err(LiveEditNotice::TooManyDabs);
     }
     let bounds = damage_for_dabs(&dabs);
     Ok((dabs, bounds))

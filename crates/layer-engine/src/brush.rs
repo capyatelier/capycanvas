@@ -105,6 +105,8 @@ struct EvaluatedDab {
     index: u32,
     spacing: f32,
     direction_radians: f32,
+    base_angle: f32,
+    roundness: f32,
     tilt_fade: [f32; 2],
     values: Registers,
 }
@@ -114,6 +116,12 @@ struct Evaluation {
     last: Option<DynamicPoint>,
     edge_normal: [f32; 2],
     azimuth: Option<f32>,
+    first_roll: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TipGeometry {
+    pub(crate) diameter: f32, pub(crate) roundness: f32, pub(crate) radii: [f32; 2], pub(crate) offset: [f32; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +130,28 @@ impl Default for InputPipeline { fn default() -> Self { Self::Causal(smoothing::
 impl InputPipeline {
     fn causal(&self) -> Option<&smoothing::PositionSmoother> { match self { Self::Causal(s) => Some(s), Self::Ordered(_) => None } }
     fn causal_mut(&mut self) -> Option<&mut smoothing::PositionSmoother> { match self { Self::Causal(s) => Some(s), Self::Ordered(_) => None } }
+}
+
+#[derive(Clone, Debug)]
+struct FirstGroup {
+    dabs: Arc<[Dab]>,
+    rest: f32,
+    eff: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct OrderedPath {
+    ctx: Option<layer_core::OrderedStrokeContext>,
+    prev: Option<DynamicPoint>,
+    next: Option<DynamicPoint>,
+    heading_vec: [f32; 2],
+    heading_rad: Option<f32>,
+    chord: [f32; 2],
+    pending_gap: Option<f32>,
+    gap_index: u32,
+    first_group: Option<FirstGroup>,
+    moved: bool,
+    emitted_copies: usize,
 }
 
 /// Stateful emitter for one stroke. Reset it with the committed stroke ID so
@@ -133,6 +163,7 @@ pub struct DabGenerator {
     last: Option<DynamicPoint>,
     stabilized_input: Option<StrokePoint>,
     input: InputPipeline,
+    path: OrderedPath,
     diameter_scale: f32,
     barrel_twist: bool,
     fan_slide: f32,
@@ -196,8 +227,15 @@ fn freezes_end(previous: Option<u32>, now: u32, brush: &BrushSnapshot) -> bool {
         && previous.is_some_and(|previous| now.saturating_sub(previous) >= REST_WINDOW_MICROS)
 }
 
-fn can_paint(brush: &BrushSnapshot) -> bool {
-    if brush.execution == layer_core::BrushExecution::Liquify { brush.deform.strength > 0. } else { brush.flow > 0. && brush.resolved_opacity() > 0. }
+pub(crate) fn can_paint(brush: &BrushSnapshot) -> bool {
+    match brush.execution_class() {
+        layer_core::BrushExecution::Liquify => brush.deform.strength > 0.,
+        layer_core::BrushExecution::Dry if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided => {
+            brush.dry_style_opacity() > 0.
+        }
+        _ if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided => brush.resolved_opacity() > 0.,
+        _ => brush.flow > 0. && brush.resolved_opacity() > 0.,
+    }
 }
 
 fn is_swept_contact(brush: &BrushSnapshot) -> bool {
@@ -233,6 +271,7 @@ impl Default for DabGenerator {
             last: None,
             stabilized_input: None,
             input: InputPipeline::default(),
+            path: OrderedPath::default(),
             diameter_scale: 1.0,
             barrel_twist: false,
             fan_slide: 0.,
@@ -305,7 +344,10 @@ impl DabGenerator {
     /// Resolve a cursor contact through the painting dynamics without advancing
     /// spacing, random state or committed input. Hover updates sensors only.
     pub fn cursor_contacts(&mut self, point: StrokePoint, brush: &BrushSnapshot) -> Vec<Dab> {
-        let current = self.characterize(point);
+        let lanes = if brush.curve_evaluator == layer_core::CurveEvaluator::NaturalTable {
+            ordered_filter::eval_response_lanes(brush.natural_curves.as_deref(), point.pressure)
+        } else { [point.pressure; 5] };
+        let current = self.characterize_lanes(point, lanes);
         let mut preview = self.preview();
         let evaluated = preview.evaluate(current, brush);
         let mut output = Vec::new();
@@ -338,12 +380,16 @@ impl DabGenerator {
         if !self.pending_contacts.is_empty() { Arc::make_mut(&mut self.pending_contacts).clear(); }
         self.cursor_seed(stroke_id, brush);
         self.diameter_scale = ctx.diameter_scale(brush);
-        if brush.stabilization.filter == layer_core::InputFilter::Ordered { self.input = InputPipeline::Ordered(Arc::new(ordered_filter::OrderedInputPipeline::from_brush(brush, ctx))); }
+        if brush.stabilization.filter == layer_core::InputFilter::Ordered {
+            self.path.ctx = Some(ctx);
+            self.input = InputPipeline::Ordered(Arc::new(ordered_filter::OrderedInputPipeline::from_brush(brush, ctx)));
+        }
     }
     pub(crate) fn set_ordered_destep_until(&mut self, cut: u32) {
+        if let Some(ctx) = &mut self.path.ctx { ctx.destep_until = cut; }
         if let InputPipeline::Ordered(o) = &mut self.input { Arc::make_mut(o).set_destep_until(cut); }
     }
-    pub(crate) fn is_ordered(&self) -> bool { matches!(self.input, InputPipeline::Ordered(_)) }
+    pub(crate) fn is_ordered(&self) -> bool { self.path.ctx.is_some() }
     pub(crate) fn pen_up_settlement_micros(&self, brush: &BrushSnapshot, awaiting_sensor: bool) -> u32 {
         match self.input {
             InputPipeline::Causal(_) => smoothing::pen_up_settlement_micros(&brush.stabilization, awaiting_sensor),
@@ -366,44 +412,194 @@ impl DabGenerator {
         };
         drop(src);
         for &pt in pending.iter().chain(predicted) {
-            self.step_ordered(pipe, Some(pt), brush, output);
+            self.step_ordered(pipe, Some(pt), true, brush, output);
             self.track_spray_rest(pt, brush, output);
         }
-        self.step_ordered(pipe, None, brush, output);
+        self.step_ordered(pipe, None, true, brush, output);
+        if let Some(fg) = self.path.first_group.take() { output.extend_from_slice(&fg.dabs); }
         self.flush_contact(brush, output);
     }
     fn step_ordered(
         &mut self,
         pipe: &mut ordered_filter::OrderedInputPipeline,
         point: Option<StrokePoint>,
+        defer_first: bool,
         brush: &BrushSnapshot,
         output: &mut Vec<Dab>,
     ) -> Rect {
-        let sample = match point {
-            Some(pt) => match ordered_filter::OrderedSample::from_stroke_point(pt, pipe.context(), None) {
-                Some(s) => Some(s),
-                None => return Rect::EMPTY,
-            },
-            None => None,
-        };
         let mut damage = Rect::EMPTY;
-        pipe.step(sample, |s| {
+        let destep = pipe.destep_active();
+        pipe.step(point, |s| {
             let pt = s.to_stroke_point();
             self.stabilized_input = Some(pt);
             self.peak_pressure = self.peak_pressure.max(pt.pressure);
-            damage = damage.union(self.append_modeled_lanes(pt, s.response_lanes, brush, output));
+            let d = if brush.is_stamp() {
+                self.feed_ordered(pt, s.response_lanes, s.dt_ms, destep, defer_first, brush, output)
+            } else {
+                self.append_modeled_lanes(pt, s.response_lanes, brush, output)
+            };
+            damage = damage.union(d);
         });
+        if point.is_none() && brush.is_stamp() && let Some((c, end)) = self.last.zip(self.path.next.take()) {
+            damage = damage.union(self.step_ordered_chord(c, end, None, brush, output));
+        }
         damage
     }
-    fn run_ordered(&mut self, point: Option<StrokePoint>, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
+    fn run_ordered(
+        &mut self, point: Option<StrokePoint>, defer_first: bool, brush: &BrushSnapshot, output: &mut Vec<Dab>,
+    ) -> Rect {
         let InputPipeline::Ordered(mut o) = std::mem::take(&mut self.input) else { unreachable!() };
-        let damage = self.step_ordered(Arc::make_mut(&mut o), point, brush, output);
+        let damage = self.step_ordered(Arc::make_mut(&mut o), point, defer_first, brush, output);
         self.input = InputPipeline::Ordered(o);
         damage
     }
-    fn finish_input(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
-        if self.is_ordered() { self.run_ordered(None, brush, output) }
-        else { self.input.causal_mut().and_then(smoothing::PositionSmoother::take_completion_model).map_or(Rect::EMPTY, |m| self.append_continuation(m.endpoint(), brush, &m, output)) }
+    fn tip_geometry(&self, pose: DynamicPoint, v: Registers, brush: &BrushSnapshot, chord: [f32; 2]) -> TipGeometry {
+        query_tip_geometry(
+            brush, self.ordered_context(), self.diameter_scale, (v.diameter, v.aspect), pose, chord[0], chord[1],
+        )
+    }
+    fn ordered_step(&self, pose: DynamicPoint, brush: &BrushSnapshot) -> f32 {
+        let v = self.mapped_values(pose, brush, 0, self.dab_index, None);
+        let g = self.tip_geometry(pose, v, brush, self.path.chord);
+        let legacy = brush.options.as_deref().is_some_and(|o| o.legacy_spacing_stride);
+        layer_core::spacing_step_px(
+            brush.spacing, legacy, g.diameter, brush.tip == layer_core::BrushTip::AnalyticEllipse, g.roundness, 1.0,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn feed_ordered(
+        &mut self, pt: StrokePoint, lanes: [f32; 5], dt_ms: Option<f64>, destep: bool,
+        defer_first: bool, brush: &BrushSnapshot, output: &mut Vec<Dab>,
+    ) -> Rect {
+        let ctx = self.ordered_context();
+        let Some(c) = self.last else {
+            let curr = dyn_pt(pt, lanes, 0.0, 0.0);
+            self.last = Some(curr);
+            if holds_first_imprint(brush) { self.held_imprint = Some(curr); return Rect::EMPTY; }
+            let mut damage = Rect::EMPTY;
+            self.open_second(curr, brush);
+            let eff = if brush.shape.follow_tilt > 0.5 && ctx.is_pen { 0.0 } else { brush.shape.follow_direction };
+            if !defer_first {
+                self.place_stamp(curr, brush, output, &mut damage);
+                return damage;
+            }
+            let mut first = Vec::new();
+            self.place_stamp(curr, brush, &mut first, &mut damage);
+            if eff != 0.0 || first.len() > 1 {
+                let rest = resting_heading(eff, self.stroke_turn(brush));
+                self.path.first_group = Some(FirstGroup { dabs: Arc::from(first), rest, eff });
+                return Rect::EMPTY;
+            }
+            output.extend(first);
+            return damage;
+        };
+        let q = layer_core::OrderedStrokeContext::positive_or_one(ctx.zoom / ctx.display_scale);
+        let tail = self.path.next.unwrap_or(c);
+        let px = (pt.position.x - tail.position().x).hypot(pt.position.y - tail.position().y);
+        let speed = if ctx.steady { 0.0 } else {
+            let f = dt_ms.filter(|&d| d > 0.0).map_or((60.0 / ctx.rate()) as f32, |d| (0.06 * d) as f32);
+            let v = ((q * px / f - 25.0) / 100.0).clamp(0.0, 1.0).sqrt();
+            let w = if self.speed_known { 3.0 / f } else { if px > 0.0 { self.speed_known = true; } 0.0 };
+            self.filtered_speed = ((v + w * self.filtered_speed) / (1.0 + w)).clamp(0.0, 1.0);
+            self.filtered_speed
+        };
+        if px <= 1e-4 {
+            let slot = self.path.next.as_mut().or(self.last.as_mut()).unwrap();
+            slot.point = StrokePoint { position: slot.position(), ..pt };
+            (slot.response_lanes, slot.speed) = (lanes, speed);
+            return Rect::EMPTY;
+        }
+        let curr = dyn_pt(pt, lanes, speed, tail.stroke_distance + px);
+        if ctx.exact {
+            return self.step_ordered_chord(c, curr, None, brush, output);
+        }
+        let Some(mut mid) = self.path.next.replace(curr) else { return Rect::EMPTY; };
+        if !destep {
+            let d0 = (mid.position().x - c.position().x).hypot(mid.position().y - c.position().y);
+            let w = ((4.0 - q * d0.max(px)) * 0.5).clamp(0.0, 1.0);
+            mid.point.position.x += ((c.position().x + curr.position().x) * 0.25 - mid.position().x * 0.5) * w;
+            mid.point.position.y += ((c.position().y + curr.position().y) * 0.25 - mid.position().y * 0.5) * w;
+        }
+        self.step_ordered_chord(c, mid, Some(curr), brush, output)
+    }
+    fn step_ordered_chord(
+        &mut self, p1: DynamicPoint, p2: DynamicPoint, p3: Option<DynamicPoint>,
+        brush: &BrushSnapshot, output: &mut Vec<Dab>,
+    ) -> Rect {
+        let p0 = if p3.is_some() || !self.ordered_context().exact { self.path.prev } else { None };
+        let (cdx, cdy) = (p2.position().x - p1.position().x, p2.position().y - p1.position().y);
+        let clen = cdx.hypot(cdy);
+        self.path.chord = [cdy.atan2(cdx), clen];
+        let pieces = if clen.is_finite() { ((clen / 4.0).ceil() as usize).clamp(1, 64) } else { 1 };
+        let d_ref = layer_core::OrderedStrokeContext::apply_diameter_scale(
+            brush.resolved_diameter(), self.diameter_scale,
+        );
+        let sp_speed = brush.options.as_deref().map_or(0.0, |o| o.spacing_speed);
+        let (mut from, mut arc, mut damage) = (p1, p1.stroke_distance, Rect::EMPTY);
+        for i in 1..=pieces {
+            let t = i as f32 / pieces as f32;
+            let mut to = ordered_interpolate(p1, p2, t);
+            to.point.position = if i < pieces {
+                catmull_rom(
+                    p0.map(DynamicPoint::position), p1.position(), p2.position(), p3.map(DynamicPoint::position), t,
+                )
+            } else { p2.position() };
+            let (dx, dy) = (to.position().x - from.position().x, to.position().y - from.position().y);
+            let l = dx.hypot(dy);
+            arc += l;
+            to.stroke_distance = arc;
+            if l <= 1e-4 { from = to; continue; }
+            self.path.moved = true;
+            let k = (l / (0.25 * d_ref).max(1.5)).min(1.0);
+            let hv = &mut self.path.heading_vec;
+            *hv = [hv[0] * (1.0 - k) + dx * (k / l), hv[1] * (1.0 - k) + dy * (k / l)];
+            if hv[0].hypot(hv[1]) > 1e-6 {
+                let dir = hv[1].atan2(hv[0]);
+                let turns = dir / std::f32::consts::TAU;
+                self.initial_direction.get_or_insert(turns);
+                if self.path.heading_rad.replace(dir).is_none() {
+                    if let Some(fg) = self.path.first_group.take() {
+                        let (ds, dc) = (fg.eff * (dir - fg.rest)).sin_cos();
+                        for mut d in fg.dabs.iter().copied() {
+                            if fg.eff != 0.0 {
+                                let [c, s] = d.rotation;
+                                d.rotation = [c * dc - s * ds, s * dc + c * ds];
+                            }
+                            include_dab(&mut damage, d);
+                            output.push(d);
+                        }
+                    }
+                    let m = DynamicPoint {
+                        direction_turns: turns.rem_euclid(1.0), direction_unwrapped: turns, speed: to.speed, ..from
+                    };
+                    self.release_imprint(Some(m), brush, output, &mut damage);
+                }
+            }
+            self.step_second(from, to, l, brush);
+            let (mut last, mut done) = (self.ordered_step(from, brush), 0.0_f32);
+            while self.path.emitted_copies < 400_000 && !self.budget_exceeded {
+                let rem = self.path.pending_gap.take().unwrap_or_else(|| {
+                    let at = ordered_interpolate(from, to, (done / l).clamp(0.0, 1.0));
+                    let j = if brush.path.spacing_jitter > 0.0 {
+                        let c = brush.natural_curve_sample(
+                            layer_core::ResponseChannel::PlotSpacingJitter, at.response_lanes[4].clamp(0.0, 1.0),
+                        );
+                        let seed = stamp_dab_seed(self.stroke_seed, self.path.gap_index, 0x7f4a_7c15);
+                        c * brush.path.spacing_jitter * 10.0 * half_open_unit(seed)
+                    } else { 0.0 };
+                    let widen = at.speed.clamp(0.0, 1.0) * sp_speed * 10.0 + j;
+                    self.path.gap_index = self.path.gap_index.wrapping_add(1);
+                    last = ((1.0 + widen.max(0.0)) * 0.5 * (last + self.ordered_step(at, brush))).max(0.25);
+                    last
+                });
+                if done + rem > l { self.path.pending_gap = Some(done + rem - l); break; }
+                done += rem;
+                self.place_stamp(ordered_interpolate(from, to, (done / l).clamp(0.0, 1.0)), brush, output, &mut damage);
+            }
+            from = to;
+        }
+        (self.path.prev, self.path.chord, self.last) = (Some(p1), [0.0; 2], Some(from));
+        damage
     }
 
     pub(crate) fn preview(&self) -> Self {
@@ -452,19 +648,27 @@ impl DabGenerator {
             Rect::EMPTY
         } else {
             let lifted = self.input.causal().map_or(point, |s| s.lift(point));
-            self.append(lifted, brush, output)
+            self.append_committed(lifted, brush, output)
         }
     }
 
     pub(crate) fn append_points(&mut self, points: &[StrokePoint], brush: &BrushSnapshot, ending: bool, output: &mut Vec<Dab>) -> Rect {
-        self.append_points_with_rests(points, &[], brush, ending, output)
+        self.append_points_checked(points, &[], brush, ending, output, |_, _| true)
     }
 
-    pub(crate) fn append_points_with_rests(&mut self, points: &[StrokePoint], mut rests: &[(u32, u32)], brush: &BrushSnapshot, ending: bool, output: &mut Vec<Dab>) -> Rect {
+    pub(crate) fn append_points_checked(
+        &mut self, points: &[StrokePoint], mut rests: &[(u32, u32)], brush: &BrushSnapshot,
+        ending: bool, output: &mut Vec<Dab>, mut after: impl FnMut(&mut Self, &mut Vec<Dab>) -> bool,
+    ) -> Rect {
         let mut damage = Rect::EMPTY;
         for (index, &point) in points.iter().enumerate() {
-            damage = damage.union(if ending && index + 1 == points.len() { self.append_end(point, brush, output) } else { self.append(point, brush, output) });
+            damage = damage.union(if ending && index + 1 == points.len() {
+                self.append_end(point, brush, output)
+            } else {
+                self.append_committed(point, brush, output)
+            });
             damage = damage.union(self.append_rests_after(index as u32 + 1, &mut rests, brush, output));
+            if !after(self, output) { break; }
         }
         damage
     }
@@ -602,11 +806,17 @@ impl DabGenerator {
         self.begin_taper(&stroke.brush);
     }
 
-    pub fn append(
-        &mut self,
-        point: StrokePoint,
-        brush: &BrushSnapshot,
-        output: &mut Vec<Dab>,
+    pub fn append(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
+        if self.is_ordered() {
+            return if can_paint(brush) {
+                self.run_ordered(Some(point), false, brush, output).union(self.track_spray_rest(point, brush, output))
+            } else { Rect::EMPTY };
+        }
+        self.append_with_field(point, brush, None, output)
+    }
+
+    pub(crate) fn append_committed(
+        &mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
         self.append_with_field(point, brush, None, output)
     }
@@ -625,30 +835,17 @@ impl DabGenerator {
         if !can_paint(brush) {
             return Rect::EMPTY;
         }
-        if self.is_ordered() { return self.run_ordered(Some(point), brush, output).union(self.track_spray_rest(point, brush, output)); }
+        if self.is_ordered() {
+            return self.run_ordered(Some(point), true, brush, output)
+                .union(self.track_spray_rest(point, brush, output));
+        }
         let previous = self.stabilized_input;
         let stabilized = self.stabilize(point, brush, field);
-        let mut damage = Rect::EMPTY;
-        if let Some(previous) = previous.filter(|previous| previous.elapsed_micros < point.elapsed_micros)
-            && brush.stabilization.strength > 0.
-        {
-            let begin = self.field_time(field, f64::from(previous.elapsed_micros) * 1e-6);
-            let end = self.field_time(field, f64::from(point.elapsed_micros) * 1e-6);
-            let tolerance = 0.05 / f64::from(brush.stabilization.input_scale).max(1e-6);
-            damage = damage.union(self.append_curve_interval(
-                previous,
-                stabilized,
-                begin,
-                end,
-                field,
-                tolerance,
-                brush,
-                output,
-                Self::append_modeled,
-            ));
-        }
-        damage = damage.union(self.append_modeled(stabilized, brush, output));
-        damage = damage.union(self.track_spray_rest(point, brush, output));
+        let end = f64::from(point.elapsed_micros) * 1e-6;
+        let curved = self.append_curve_to(
+            previous, stabilized, end, brush.stabilization.strength > 0., field, brush, output, Self::append_modeled,
+        );
+        let damage = curved.union(self.track_spray_rest(point, brush, output));
         if let Some(s) = self.input.causal_mut() { s.retain_from(point.elapsed_micros); }
         damage
     }
@@ -679,29 +876,15 @@ impl DabGenerator {
         let count = (target.saturating_sub(rest.emitted) as usize).min(MAX_DABS_PER_SEGMENT);
         if count == 0 { return None; }
         rest.emitted = rest.emitted.saturating_add(count as u32);
-        let pose = DynamicPoint {
-            point: rest.latest,
-            response_lanes: self.last.map_or([rest.latest.pressure; 5], |last| last.response_lanes),
-            speed: 0.,
-            direction_turns: self.last.map_or(0., |last| last.direction_turns),
-            direction_unwrapped: self.last.map_or(0., |last| last.direction_unwrapped),
-            stroke_distance: self.last.map_or(0., |last| last.stroke_distance),
-        };
+        let pose = self.last.map_or_else(
+            || dyn_pt(rest.latest, [rest.latest.pressure; 5], 0., 0.),
+            |last| DynamicPoint { point: rest.latest, speed: 0., ..last },
+        );
         let mut damage = Rect::EMPTY;
         self.release_imprint(None, brush, output, &mut damage);
         for _ in 0..count {
-            if self.budget_exceeded {
-                break;
-            }
-            let dab_index = self.dab_index;
-            let variant = if brush.is_stamp() {
-                stamp_dab_seed(self.stroke_seed, dab_index, 0)
-            } else {
-                self.next_random()
-            };
-            self.dab_index = self.dab_index.wrapping_add(1);
-            let mut evaluation = Evaluation { last: Some(pose), ..self.evaluation };
-            let evaluated = self.evaluate_variant(&mut evaluation, pose, brush, variant, dab_index, None);
+            if self.budget_exceeded { break; }
+            let evaluated = self.eval_dab(pose, brush, false);
             if !liquify_skipped(evaluated.dab, brush) { self.emit_copies(&evaluated, brush, false, output, &mut damage); }
         }
         Some(damage)
@@ -717,31 +900,30 @@ impl DabGenerator {
         let Some(field) = field.filter(|_| has_completions(brush)) else {
             return self.append_with_field(point, brush, field, output);
         };
-        if brush.flow <= 0. || brush.resolved_opacity() <= 0. {
+        if !can_paint(brush) {
             return Rect::EMPTY;
         }
         let previous = self.stabilized_input;
         let time = f64::from(point.elapsed_micros) * 1e-6;
         let (position, pressure) = field.sample(time);
         let current = self.stabilize_pose(StrokePoint { pressure, ..point }, brush, position);
+        self.append_curve_to(previous, current, time, true, Some(field), brush, output, Self::feed_point)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_curve_to(
+        &mut self, previous: Option<StrokePoint>, target: StrokePoint, end_time: f64, subdivide: bool,
+        field: Option<&dyn PositionField>, brush: &BrushSnapshot, output: &mut Vec<Dab>,
+        feed: fn(&mut Self, StrokePoint, &BrushSnapshot, &mut Vec<Dab>) -> Rect,
+    ) -> Rect {
         let mut damage = Rect::EMPTY;
-        if let Some(previous) =
-            previous.filter(|previous| previous.elapsed_micros < point.elapsed_micros)
-        {
-            let tolerance = 0.05 / f64::from(brush.stabilization.input_scale).max(1e-6);
-            damage = self.append_curve_interval(
-                previous,
-                current,
-                field.at(f64::from(previous.elapsed_micros) * 1e-6),
-                field.at(time),
-                Some(field),
-                tolerance,
-                brush,
-                output,
-                Self::feed_point,
-            );
+        if subdivide && let Some(prev) = previous && f64::from(prev.elapsed_micros) * 1e-6 < end_time {
+            let begin = self.field_time(field, f64::from(prev.elapsed_micros) * 1e-6);
+            let end = self.field_time(field, end_time);
+            let tol = 0.05 / f64::from(brush.stabilization.input_scale).max(1e-6);
+            damage = self.append_curve_interval(prev, target, begin, end, field, tol, brush, output, feed);
         }
-        damage.union(self.feed_point(current, brush, output))
+        damage.union(feed(self, target, brush, output))
     }
 
     fn field_time(&self, field: Option<&dyn PositionField>, time: f64) -> FieldTime {
@@ -774,40 +956,14 @@ impl DabGenerator {
     }
 
     pub(crate) fn append_continuation(&mut self, endpoint: StrokePoint, brush: &BrushSnapshot, field: &dyn PositionField, output: &mut Vec<Dab>) -> Rect {
-        let previous = if has_completions(brush) {
-            self.last.map(|last| last.point)
-        } else {
-            self.stabilized_input
-        };
-        let Some(previous) = previous else {
-            return Rect::EMPTY;
-        };
-        let begin = f64::from(previous.elapsed_micros) * 1e-6;
+        let prev = if has_completions(brush) { self.last.map(|l| l.point) } else { self.stabilized_input };
+        let Some(previous) = prev else { return Rect::EMPTY; };
         let end = f64::from(endpoint.elapsed_micros) * 1e-6;
-        if end <= begin { return Rect::EMPTY; }
+        if end <= f64::from(previous.elapsed_micros) * 1e-6 { return Rect::EMPTY; }
         let endpoint = StrokePoint { position: endpoint.position, pressure: field.sample(end).1, ..previous };
-        let tolerance = 0.05 / f64::from(brush.stabilization.input_scale).max(1e-6);
-        let damage = self.append_curve_interval(
-            previous,
-            endpoint,
-            field.at(begin),
-            field.at(end),
-            Some(field),
-            tolerance,
-            brush,
-            output,
-            if has_completions(brush) {
-                Self::feed_point
-            } else {
-                Self::append_modeled
-            },
-        );
+        let feed = if has_completions(brush) { Self::feed_point } else { Self::append_modeled };
         self.stabilized_input = Some(endpoint);
-        damage.union(if has_completions(brush) {
-            self.feed_point(endpoint, brush, output)
-        } else {
-            self.append_modeled(endpoint, brush, output)
-        })
+        self.append_curve_to(Some(previous), endpoint, end, true, Some(field), brush, output, feed)
     }
 
     fn append_modeled(&mut self, point: StrokePoint, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
@@ -946,20 +1102,13 @@ impl DabGenerator {
                 self.tap_peak = Some(current);
             }
             self.last = Some(current);
-            if brush.is_stamp()
-                && (brush.shape.follow_direction != 0.0
-                    || second_path(brush).is_some_and(|second| second.follow != 0.0)
-                    || brush.mappings.iter().any(|m| m.sensor == BrushSensor::Speed))
-            {
+            if brush.is_stamp() && holds_first_imprint(brush) {
                 self.held_imprint = Some(current);
                 return damage;
             }
             self.open_second(current, brush);
-            let evaluated = self.evaluate(current, brush);
-            self.emit_contacts(evaluated, brush, output, &mut damage);
-            if !is_swept_contact(brush) {
-                self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
-            }
+            let gap = self.place_stamp(current, brush, output, &mut damage);
+            if !is_swept_contact(brush) { self.distance_until_next = gap; }
             return damage;
         };
 
@@ -991,9 +1140,7 @@ impl DabGenerator {
             if brush.contact.is_some_and(|c| c.bristles.is_some()) {
                 self.append_swept(last, current, brush, output, &mut damage);
             } else if watercolor_due {
-                let evaluated = self.evaluate(current, brush);
-                self.emit_contacts(evaluated, brush, output, &mut damage);
-                self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
+                self.distance_until_next = self.place_stamp(current, brush, output, &mut damage);
             }
             self.last = Some(current);
             return damage;
@@ -1011,30 +1158,14 @@ impl DabGenerator {
             last.speed = current.speed;
         }
         self.release_imprint(Some(last), brush, output, &mut damage);
-        if let Some(second) = second_path(brush) {
-            let gap = second_gap(second, brush);
-            let mut at = self.second_until_next;
-            let mut placed = 0;
-            while at <= distance && placed < MAX_DABS_PER_SEGMENT && !self.budget_exceeded {
-                self.emit_second(interpolate(last, current, at / distance), second, brush);
-                at += gap;
-                placed += 1;
-            }
-            self.second_until_next = (at - distance).max(0.0);
-        }
-        let mut traveled = self.distance_until_next;
-        let mut emitted = 0;
+        self.step_second(last, current, distance, brush);
+        let (mut traveled, mut emitted) = (self.distance_until_next, 0);
         while traveled <= distance && emitted < MAX_DABS_PER_SEGMENT && !self.budget_exceeded {
-            let sample = interpolate(last, current, traveled / distance);
-            let evaluated = self.evaluate(sample, brush);
-            self.emit_contacts(evaluated, brush, output, &mut damage);
-            traveled += spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
+            traveled += self.place_stamp(interpolate(last, current, traveled / distance), brush, output, &mut damage);
             emitted += 1;
         }
         if emitted == 0 && watercolor_due {
-            let evaluated = self.evaluate(current, brush);
-            self.emit_contacts(evaluated, brush, output, &mut damage);
-            self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
+            self.distance_until_next = self.place_stamp(current, brush, output, &mut damage);
         } else {
             self.distance_until_next = (traveled - distance).max(0.0);
         }
@@ -1093,8 +1224,7 @@ impl DabGenerator {
         if (error2 > path_tolerance.powi(2) || pose_changed)
             && last.stroke_distance > start.stroke_distance
         {
-            let evaluated = self.evaluate(last, brush);
-            self.emit_contacts(evaluated, brush, output, damage);
+            self.place_stamp(last, brush, output, damage);
         }
 
         let start = self.evaluation.last.unwrap_or(last);
@@ -1105,8 +1235,7 @@ impl DabGenerator {
         if current.stroke_distance - start.stroke_distance >= (reference * 0.5).max(4.)
             || pose_changed
         {
-            let evaluated = self.evaluate(current, brush);
-            self.emit_contacts(evaluated, brush, output, damage);
+            self.place_stamp(current, brush, output, damage);
         } else if has_completions(brush)
             && let Some(path) = &mut self.dry_completion
         {
@@ -1121,7 +1250,9 @@ impl DabGenerator {
         let mut generator = Self::new(space);
         generator.reset_for_replay(stroke);
         let start = output.len();
-        let damage = generator.append_points_with_rests(&stroke.points, &stroke.rests, &stroke.brush, stroke.pen_up, output);
+        let damage = generator.append_points_checked(
+            &stroke.points, &stroke.rests, &stroke.brush, stroke.pen_up, output, |_, _| true,
+        );
         let damage = damage.union(generator.finish(&stroke.brush, output));
         let damage = if generator.shape_final(&stroke.brush, output, start) { damage.union(damage_for_dabs(&output[start..])) } else { damage };
         damage.union(generator.drain_second(output))
@@ -1163,12 +1294,16 @@ impl DabGenerator {
     }
 
     pub(crate) fn finish_contact(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
-        let mut damage = if self.is_ordered() { self.finish_input(brush, output) } else { Rect::EMPTY };
+        let mut damage = if self.is_ordered() { self.run_ordered(None, true, brush, output) } else { Rect::EMPTY };
+        if let Some(fg) = self.path.first_group.take() {
+            let slice = if self.path.moved { &fg.dabs[..] } else { &fg.dabs[..1.min(fg.dabs.len())] };
+            for &d in slice { include_dab(&mut damage, d); output.push(d); }
+        }
         if has_completions(brush) && self.rest.is_some() {
             return damage.union(self.finish_lift(brush, output));
         }
-        if !self.is_ordered() {
-            damage = damage.union(self.finish_input(brush, output));
+        if let Some(m) = self.input.causal_mut().and_then(smoothing::PositionSmoother::take_completion_model) {
+            damage = damage.union(self.append_continuation(m.endpoint(), brush, &m, output));
         }
         if has_completions(brush) {
             damage = damage.union(self.flush_contact(brush, output));
@@ -1184,25 +1319,39 @@ impl DabGenerator {
             Arc::make_mut(&mut self.pending_contacts).clear();
             self.dry_completion = Some(Default::default());
             self.last_contact = None;
-            let evaluated = self.evaluate(peak, brush);
-            self.emit_contacts(evaluated, brush, output, &mut damage);
+            self.place_stamp(peak, brush, output, &mut damage);
             return damage;
         }
         damage.union(self.flush_contact(brush, output))
     }
 
+    fn place_stamp(
+        &mut self, pose: DynamicPoint, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
+    ) -> f32 {
+        let evaluated = self.evaluate(pose, brush);
+        let gap = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
+        self.emit_contacts(evaluated, brush, output, damage);
+        gap
+    }
+
+    fn step_second(&mut self, from: DynamicPoint, to: DynamicPoint, distance: f32, brush: &BrushSnapshot) {
+        let Some(second) = second_path(brush) else { return; };
+        let (gap, mut at, mut placed) = (second_gap(second, brush), self.second_until_next, 0);
+        while at <= distance && placed < MAX_DABS_PER_SEGMENT && !self.budget_exceeded {
+            self.emit_second(interpolate(from, to, at / distance), second, brush);
+            at += gap;
+            placed += 1;
+        }
+        self.second_until_next = (at - distance).max(0.0);
+    }
+
     fn release_imprint(&mut self, moving: Option<DynamicPoint>, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect) {
         if let Some(held) = self.held_imprint.take() {
-            let pose = moving.map_or(held, |moving| DynamicPoint {
-                direction_turns: moving.direction_turns,
-                direction_unwrapped: moving.direction_unwrapped,
-                speed: moving.speed,
-                ..held
+            let pose = moving.map_or(held, |m| DynamicPoint {
+                direction_turns: m.direction_turns, direction_unwrapped: m.direction_unwrapped, speed: m.speed, ..held
             });
             self.open_second(pose, brush);
-            let evaluated = self.evaluate(pose, brush);
-            self.emit_contacts(evaluated, brush, output, damage);
-            self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
+            self.distance_until_next = self.place_stamp(pose, brush, output, damage);
         }
     }
 
@@ -1262,8 +1411,7 @@ impl DabGenerator {
             return damage;
         };
         if (last.position().x - dab.center.x).hypot(last.position().y - dab.center.y) > 0.0001 {
-            let evaluated = self.evaluate(last, brush);
-            self.emit_contacts(evaluated, brush, output, &mut damage);
+            self.place_stamp(last, brush, output, &mut damage);
         }
         if contact.bristles.is_some() {
             damage = damage.union(self.lift_fan(output));
@@ -1304,21 +1452,13 @@ impl DabGenerator {
         output.push(dab);
     }
 
+    #[cfg(test)]
     fn characterize(&mut self, point: StrokePoint) -> DynamicPoint {
         self.characterize_lanes(point, [point.pressure; 5])
     }
 
     fn characterize_lanes(&mut self, point: StrokePoint, response_lanes: [f32; 5]) -> DynamicPoint {
-        let Some(last) = self.last else {
-            return DynamicPoint {
-                point,
-                response_lanes,
-                speed: 0.0,
-                direction_turns: 0.0,
-                direction_unwrapped: 0.0,
-                stroke_distance: 0.0,
-            };
-        };
+        let Some(last) = self.last else { return dyn_pt(point, response_lanes, 0.0, 0.0); };
         let dx = point.position.x - last.point.position.x;
         let dy = point.position.y - last.point.position.y;
         let distance = dx.hypot(dy);
@@ -1409,6 +1549,10 @@ impl DabGenerator {
     }
 
     fn evaluate(&mut self, point: DynamicPoint, brush: &BrushSnapshot) -> EvaluatedDab {
+        self.eval_dab(point, brush, true)
+    }
+
+    fn eval_dab(&mut self, point: DynamicPoint, brush: &BrushSnapshot, commit: bool) -> EvaluatedDab {
         let dab_index = self.dab_index;
         let variant = if brush.is_stamp() {
             stamp_dab_seed(self.stroke_seed, dab_index, 0)
@@ -1416,9 +1560,9 @@ impl DabGenerator {
             self.next_random()
         };
         self.dab_index = self.dab_index.wrapping_add(1);
-        let mut evaluation = self.evaluation;
+        let mut evaluation = if commit { self.evaluation } else { Evaluation { last: Some(point), ..self.evaluation } };
         let evaluated = self.evaluate_variant(&mut evaluation, point, brush, variant, dab_index, None);
-        self.evaluation = evaluation;
+        if commit { self.evaluation = evaluation; }
         evaluated
     }
 
@@ -1458,9 +1602,11 @@ impl DabGenerator {
         values
     }
 
-    fn scaled_tip_size(&self, brush: &BrushSnapshot, values: Registers) -> (f32, f32) {
-        let (d, a) = tip_size(brush, values);
-        (layer_core::OrderedStrokeContext::apply_diameter_scale(d, self.diameter_scale), a)
+    fn ordered_context(&self) -> layer_core::OrderedStrokeContext { self.path.ctx.unwrap_or_default() }
+    fn stroke_turn(&self, brush: &BrushSnapshot) -> f32 {
+        brush.mappings.iter().take(MAX_BRUSH_MAPPINGS)
+            .find(|m| m.target == BrushTarget::Rotation && m.sensor == BrushSensor::StrokeRandom)
+            .map_or(0.0, |m| m.output_scale.max(0.0) * half_open_unit(hash32(self.stroke_seed ^ 0x517c_c1b7)))
     }
 
     fn evaluate_variant(
@@ -1473,20 +1619,40 @@ impl DabGenerator {
         transfer: Option<Transfer>,
     ) -> EvaluatedDab {
         let mut values = self.mapped_values(point, brush, variant, dab_index, transfer);
-        let (diameter, aspect) = self.scaled_tip_size(brush, values);
-        let direction = if brush.shape.initial_direction {
-            self.initial_direction.unwrap_or(point.direction_unwrapped)
+        let ctx = self.ordered_context();
+        let direction = if self.is_ordered() && brush.is_stamp() {
+            self.path.heading_rad.unwrap_or(0.0)
+        } else if brush.shape.initial_direction {
+            self.initial_direction.unwrap_or(point.direction_unwrapped) * std::f32::consts::TAU
         } else {
-            point.direction_unwrapped
-        } * std::f32::consts::TAU;
-        let center = point.position();
-        let tilt_direction = point.point.tilt[1].atan2(point.point.tilt[0]);
-        let tilt = (point.point.tilt[0].hypot(point.point.tilt[1]) / 1.2).clamp(0.0, 1.0);
-        let mut rotation = finite_or(values.rotation, brush.angle_radians)
-            + direction * brush.shape.follow_direction
-            + tilt_direction * brush.shape.follow_tilt
-            + point.point.twist * brush.shape.follow_twist;
-        let mut radii = [diameter * 0.5, diameter * 0.5 / aspect];
+            point.direction_unwrapped * std::f32::consts::TAU
+        };
+        let lean = point.point.tilt[0].hypot(point.point.tilt[1]);
+        let (tilt_direction, tilt) = (point.point.tilt[1].atan2(point.point.tilt[0]), (lean / 1.2).clamp(0.0, 1.0));
+        let chord = [if self.path.chord[1] > 0.0 { self.path.chord[0] } else { direction }, self.path.chord[1]];
+        let geom = self.tip_geometry(point, values, brush, chord);
+        let (diameter, mut radii) = (geom.diameter, geom.radii);
+        let center = Point { x: point.position().x + geom.offset[0], y: point.position().y + geom.offset[1] };
+        let mut rotation = if brush.shape.angle_law == layer_core::AngleLaw::Simultaneous {
+            let pen_rot = brush.shape.follow_tilt > 0.5 && ctx.is_pen;
+            let eff_follow = if pen_rot { 0.0 } else { brush.shape.follow_direction };
+            let st = self.stroke_turn(brush);
+            let heading = if self.initial_direction.is_some() { direction } else { resting_heading(eff_follow, st) };
+            let roll = if brush.shape.follow_twist > 0.5 && ctx.is_pen && self.barrel_twist {
+                let first = *evaluation.first_roll.get_or_insert(point.point.twist);
+                let rel = brush.options.as_deref().is_some_and(|o| o.roll_relative);
+                if rel { point.point.twist - first } else { point.point.twist }
+            } else { 0.0 };
+            let az = if pen_rot {
+                (if lean > 0.0 { tilt_direction } else { 0.0 }) - std::f32::consts::FRAC_PI_2
+            } else { 0.0 };
+            st + eff_follow * heading + brush.angle_radians + az + roll
+        } else {
+            finite_or(values.rotation, brush.angle_radians)
+                + direction * brush.shape.follow_direction
+                + tilt_direction * brush.shape.follow_tilt
+                + point.point.twist * brush.shape.follow_twist
+        };
         let mut contact_tilt = tilt;
         let mut dry_relief = None;
         if let Some(contact) = brush.contact {
@@ -1495,8 +1661,8 @@ impl DabGenerator {
                     &mut evaluation.azimuth, point.point, (tilt, tilt_direction), diameter, bristles, brush.angle_radians,
                 );
             } else if let Some(dry) = contact.dry {
-                contact_tilt = (point.point.tilt[0].hypot(point.point.tilt[1]) / std::f32::consts::FRAC_PI_2).clamp(0., 1.);
-                let pose = dry.pose(point.point.tilt[0].hypot(point.point.tilt[1]));
+                contact_tilt = (lean / std::f32::consts::FRAC_PI_2).clamp(0., 1.);
+                let pose = dry.pose(lean);
                 radii = dry_radii(radii, pose);
                 dry_relief = Some(pose.relief);
                 if contact_tilt > 0.02 {
@@ -1519,21 +1685,56 @@ impl DabGenerator {
             evaluation.edge_normal = [-motion[1] / length, motion[0] / length];
         }
         evaluation.last = Some(point);
-        let falloff = if brush.path.falloff_distance > 0.0 {
-            (1.0 - point.stroke_distance / (brush.path.falloff_distance * diameter).max(0.01))
-                .clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        values.opacity = (values.opacity * falloff).clamp(0.0, 1.0);
         let resolved_diameter =
             layer_core::OrderedStrokeContext::apply_diameter_scale(brush.resolved_diameter(), self.diameter_scale);
         let charge = brush.wet_mix.charge
             * (-brush.wet_mix.charge_depletion * point.stroke_distance / resolved_diameter).exp();
-        let strength = brush.flow * finite_or(values.flow, 1.).clamp(0.0, 1.0);
-        let shaped_pressure = transfer.map_or(point.point.pressure, |transfer| transfer.apply(point.point.pressure, |pressure| pressure));
-        let lean = point.point.tilt[0].hypot(point.point.tilt[1]);
-        let fade = if brush.is_stamp() && lean > 0.0 { (brush.shape.tilt_gradation * tilt).clamp(0.0, 1.0) / lean } else { 0.0 };
+        let (strength, grad_tilt) = if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+            let def = layer_core::BrushOptions::default();
+            let o = brush.options.as_deref().unwrap_or(&def);
+            let reach = |ch| {
+                if ctx.has_tilt() { layer_core::tilt_reach(lean, o.effective_tilt_angle(ch)) } else { 0.0 }
+            };
+            let op_tilt = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::TiltMagnitude).max(0.0);
+            let t_op = 1.0 - reach(layer_core::TiltGateChannel::Opacity).sqrt() * op_tilt;
+            let op_sp = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Speed);
+            let b_op = signed_speed_factor(op_sp, point.speed).clamp(0.0, 1.0);
+            let f_raw = if o.recursive_mixing {
+                brush.flow * brush.opacity.clamp(0.0, 1.0).powf(2.5)
+            } else {
+                brush.flow
+            };
+            let rest = f_raw.clamp(0.0, 1.0).powf(0.4) * t_op * b_op;
+            let op_p = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Pressure);
+            let a_op = if ctx.pressure_enabled || ctx.finger_force.is_some() {
+                signed_pressure_factor(op_p, point.response_lanes[1])
+            } else { 1.0 };
+            let (min_o, max_o) = (brush.bounds.minimum_opacity, brush.bounds.maximum_opacity);
+            let mut alpha = (min_o + (max_o - min_o) * rest * a_op).clamp(0.01, 1.0).powf(2.5);
+            let through = brush.natural_curve_sample(
+                layer_core::ResponseChannel::TransferModulation, point.response_lanes[4].clamp(0.0, 1.0),
+            );
+            let flow_p = mapping_amount(brush, BrushTarget::Flow, BrushSensor::Pressure);
+            let cap = (1.0 - flow_p * (1.0 - through)).clamp(0.0, 1.0);
+            let capped = brush.rendering.accumulation == layer_core::BrushAccumulation::Capped;
+            if !capped { alpha *= cap; }
+            if o.run_out > 0.0 {
+                alpha *= 1.0 - (o.run_out * (point.stroke_distance.max(0.0) / 33.0).cbrt()).clamp(0.0, 1.0);
+            }
+            values.opacity = if capped { cap } else { 1.0 };
+            (alpha.clamp(0.0, 1.0), reach(layer_core::TiltGateChannel::Gradation))
+        } else {
+            let falloff = if brush.path.falloff_distance > 0.0 {
+                (1.0 - point.stroke_distance / (brush.path.falloff_distance * diameter).max(0.01)).clamp(0.0, 1.0)
+            } else { 1.0 };
+            values.opacity = (values.opacity * falloff).clamp(0.0, 1.0);
+            (brush.flow * finite_or(values.flow, 1.).clamp(0.0, 1.0), tilt)
+        };
+        let shaped_pressure = transfer
+            .map_or(point.point.pressure, |transfer| transfer.apply(point.point.pressure, |p| p));
+        let fade = if brush.is_stamp() && lean > 0.0 {
+            (brush.shape.tilt_gradation * grad_tilt).clamp(0.0, 1.0) / lean
+        } else { 0.0 };
         let tilt_fade = if fade > 0.0 { [-point.point.tilt[0] * fade, -point.point.tilt[1] * fade] } else { [0.0; 2] };
         let (flow, pressure) = if let Some(contact) = brush.contact.filter(|c| c.dry.is_some()) {
             (1., (shaped_pressure * contact.pressure_gain).clamp(0., 1.) * strength)
@@ -1581,7 +1782,7 @@ impl DabGenerator {
                     [layer_core::liquify::substeps(brush.deform.mode, radii, hardness, deformation, motion) as f32,
                         (dab_index & 0xffffff) as f32, evaluation.edge_normal[0], evaluation.edge_normal[1]]
                 } else if brush.execution == layer_core::BrushExecution::Watercolor {
-                    [elapsed_dt, prev_pressure, tilt_direction, point.point.tilt[0].hypot(point.point.tilt[1]).sin()]
+                    [elapsed_dt, prev_pressure, tilt_direction, lean.sin()]
                 } else { [0.; 4] },
             },
             spacing: if is_swept_contact(brush) {
@@ -1594,6 +1795,8 @@ impl DabGenerator {
                 finite_or(values.spacing, brush.spacing).max(0.005)
             },
             direction_radians: direction,
+            base_angle: rotation,
+            roundness: geom.roundness,
             tilt_fade,
             values,
             pose: point,
@@ -1676,20 +1879,25 @@ impl DabGenerator {
 
     fn emit_copies(&mut self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, connect: bool, output: &mut Vec<Dab>, damage: &mut Rect) -> (u32, u8) {
         let stamp = brush.is_stamp();
-        let count = if stamp {
-            let maximum = (finite_or(evaluated.values.count, f32::from(brush.shape.count))
-                .round()
-                .clamp(1.0, f32::from(layer_core::MAX_BRUSH_STAMP_COUNT)) as u8)
-                .max(1);
-            let minimum = ((maximum as f32 * (1.0 - brush.shape.count_jitter)).ceil() as u8).clamp(1, maximum);
-            if minimum == maximum {
-                maximum
-            } else {
-                let count_roll = stamp_dab_seed(self.stroke_seed, evaluated.index, u32::MAX);
-                minimum + (count_roll % u32::from(maximum - minimum + 1)) as u8
+        let count = if !stamp { 1 } else if brush.shape.count_law == layer_core::CountLaw::GatedExcess {
+            let n = brush.shape.count.clamp(1, 16);
+            if n <= 1 { 1 } else {
+                use layer_core::{ResponseChannel as Rc, TiltGateChannel::StampCount as Sc};
+                let p = evaluated.pose.response_lanes[4].clamp(0.0, 1.0);
+                let lean = evaluated.pose.point.tilt[0].hypot(evaluated.pose.point.tilt[1]);
+                let tilt_m = tilt_gate(brush, self.ordered_context().has_tilt(), lean, Sc);
+                let c_curve = brush.natural_curve_sample(Rc::StampCount, p);
+                let j = brush.shape.count_jitter.clamp(0.0, 1.0) * brush.natural_curve_sample(Rc::StampCountJitter, p);
+                let seed = stamp_dab_seed(self.stroke_seed, evaluated.index, u32::MAX);
+                let u = if j > 0.0 { half_open_unit(seed) } else { 0.0 };
+                1 + (f32::from(n - 1) * tilt_m * c_curve * (1.0 - u * j)).clamp(0.0, 15.0).floor() as u8
             }
         } else {
-            1
+            let maximum = (finite_or(evaluated.values.count, f32::from(brush.shape.count))
+                .round().clamp(1.0, f32::from(layer_core::MAX_BRUSH_STAMP_COUNT)) as u8).max(1);
+            let minimum = ((maximum as f32 * (1.0 - brush.shape.count_jitter)).ceil() as u8).clamp(1, maximum);
+            let roll = stamp_dab_seed(self.stroke_seed, evaluated.index, u32::MAX);
+            if minimum == maximum { maximum } else { minimum + (roll % u32::from(maximum - minimum + 1)) as u8 }
         };
         let copy_seed = self.rng;
         for particle in 0..count {
@@ -1710,6 +1918,7 @@ impl DabGenerator {
             }
             include_dab(damage, dab);
             if connect { self.last_contact = Some(dab); }
+            self.path.emitted_copies = self.path.emitted_copies.saturating_add(1);
             output.push(dab);
         }
         (copy_seed, count)
@@ -1741,58 +1950,87 @@ impl DabGenerator {
         let distortion = if brush.execution == layer_core::BrushExecution::Liquify
             && !matches!(brush.deform.mode, layer_core::LiquifyMode::Crystals | layer_core::LiquifyMode::Reconstruct)
             { brush.deform.distortion * 0.1 } else { 0. };
-        let spread = |jitter: f32, mapped: f32| if stamp { (jitter + finite_or(mapped, 0.0)).max(0.0) } else { 0.0 };
-        let along = spread(brush.path.jitter_along, evaluated.values.scatter_along);
-        let across = spread(brush.path.jitter_across, evaluated.values.scatter_across);
-        let radial = stamp && brush.path.scatter_radial;
-        let (along, across) = if radial {
-            let set = |jitter: f32, target| jitter > 0.0 || brush.mappings.iter().any(|m| m.target == target);
-            let along_set = set(brush.path.jitter_along, layer_core::BrushTarget::ScatterAlong);
-            let across_set = set(brush.path.jitter_across, layer_core::BrushTarget::ScatterAcross);
-            (if along_set || !across_set { along } else { across }, if across_set || !along_set { across } else { along })
-        } else {
-            (along, across)
-        };
-        let max_along = (along + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
-        let max_across = (across + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
-        let bias = if stamp { brush.path.particle_bias.clamp(-1.0, 1.0) } else { 0.0 };
-        let (along, across) = if radial {
-            let (rx, ry) = (max_along, max_across);
-            let angle = hash_to_unit(hash32(variant ^ 0x68bc_21eb)) * std::f32::consts::TAU;
-            let radius =
-                hash_to_unit(hash32(variant ^ 0x02e5_be93)).powf(0.5 * 4.0_f32.powf(bias));
-            let (a_sin, a_cos) = angle.sin_cos();
-            (radius * a_cos * rx, radius * a_sin * ry)
-        } else if bias == 0.0 {
-            (
-                signed_unit(hash32(variant ^ 0x68bc_21eb)) * max_along,
-                signed_unit(hash32(variant ^ 0x02e5_be93)) * max_across,
-            )
-        } else {
-            let exp = 2.0_f32.powf(bias);
-            let shape = |h: u32| {
-                let s = signed_unit(h);
-                s.signum() * s.abs().powf(exp)
+        let (max_along, max_across) = if stamp && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+            use layer_core::{ResponseChannel as Rc, TiltGateChannel as Tc};
+            let p = evaluated.pose.response_lanes[4].clamp(0.0, 1.0);
+            let lean = evaluated.pose.point.tilt[0].hypot(evaluated.pose.point.tilt[1]);
+            let analytic = brush.tip == layer_core::BrushTip::AnalyticEllipse;
+            let sq = if analytic { diameter / layer_core::ANALYTIC_UNIT_SCALE } else { diameter };
+            let reach = 0.5 * sq * (1.0 + evaluated.roundness * evaluated.roundness).sqrt() + 1.0;
+            let axis = |base: f32, tch, rch| {
+                reach * base.max(0.0) * tilt_gate(brush, self.ordered_context().has_tilt(), lean, tch)
+                    * brush.natural_curve_sample(rch, p)
             };
             (
-                shape(hash32(variant ^ 0x68bc_21eb)) * max_along,
-                shape(hash32(variant ^ 0x02e5_be93)) * max_across,
+                axis(brush.path.jitter_along, Tc::ScatterAlong, Rc::PlotJitterLongitudinal),
+                axis(brush.path.jitter_across, Tc::ScatterAcross, Rc::PlotJitter),
             )
+        } else {
+            let spread = |j: f32, m: f32| if stamp { (j + finite_or(m, 0.0)).max(0.0) } else { 0.0 };
+            let (mut a, mut b) = (spread(brush.path.jitter_along, evaluated.values.scatter_along),
+                spread(brush.path.jitter_across, evaluated.values.scatter_across));
+            if stamp && brush.path.scatter_radial {
+                let set = |j: f32, t| j > 0.0 || brush.mappings.iter().any(|m| m.target == t);
+                let (sa, sb) = (set(brush.path.jitter_along, layer_core::BrushTarget::ScatterAlong),
+                    set(brush.path.jitter_across, layer_core::BrushTarget::ScatterAcross));
+                if !sa && sb { a = b; } else if !sb && sa { b = a; }
+            }
+            ((a + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter,
+             (b + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter)
+        };
+        let bias = if stamp { brush.path.particle_bias.clamp(-1.0, 1.0) } else { 0.0 };
+        let (h0, h1) = (hash32(variant ^ 0x68bc_21eb), hash32(variant ^ 0x02e5_be93));
+        let (along, across) = if stamp && brush.path.scatter_radial {
+            let (a_sin, a_cos) = (hash_to_unit(h0) * std::f32::consts::TAU).sin_cos();
+            let radius = hash_to_unit(h1).powf(0.5 * 4.0_f32.powf(bias));
+            (radius * a_cos * max_along, radius * a_sin * max_across)
+        } else if bias == 0.0 {
+            (signed_unit(h0) * max_along, signed_unit(h1) * max_across)
+        } else {
+            let exp = 2.0_f32.powf(bias);
+            let shape = |h| { let s = signed_unit(h); s.signum() * s.abs().powf(exp) };
+            (shape(h0) * max_along, shape(h1) * max_across)
         };
         let (sin, cos) = evaluated.direction_radians.sin_cos();
         dab.center.x += cos.mul_add(along, -sin * across);
         dab.center.y += sin.mul_add(along, cos * across);
 
         if supports_tip_variation(brush) {
-            let size = size_jitter(brush, variant);
-            dab.radii[0] *= size;
-            dab.radii[1] *= size;
-
-            let rotation = signed_unit(hash32(variant ^ 0x967a_889b))
-                * brush.shape.rotation_jitter
-                * std::f32::consts::TAU;
-            let current = dab.rotation[1].atan2(dab.rotation[0]) + rotation;
-            let (rotation_sin, rotation_cos) = current.sin_cos();
+            let p = evaluated.pose.response_lanes[4].clamp(0.0, 1.0);
+            if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+                let draw = |amt: f32, ch, salt: u32| {
+                    let e = amt.clamp(0.0, 1.0) * brush.natural_curve_sample(ch, p);
+                    if e > 0.0 { 1.0 - e * half_open_unit(hash32(variant ^ salt)) } else { 1.0 }
+                };
+                let s = draw(brush.shape.size_jitter, layer_core::ResponseChannel::SizeJitter, 0x31e7_9db5);
+                let [jv, jh] = brush.options.as_deref().map_or([0.0; 2], |o| o.axis_jitter);
+                let yr = draw(jv, layer_core::ResponseChannel::ShapeRoundnessVerticalJitter, 0x4c95_7f2d);
+                let xr = draw(jh, layer_core::ResponseChannel::ShapeRoundnessHorizontalJitter, 0x1b87_3593);
+                let m = xr.max(yr).max(0.001);
+                let (xs, ys) = ((xr / m).max(0.05), yr / m);
+                let floor = if brush.tip == layer_core::BrushTip::AnalyticEllipse { 0.25 } else { 0.01 };
+                let rx = (dab.radii[0] * s * xs).max(floor);
+                dab.radii = [rx, rx * (evaluated.roundness * ys / xs).clamp(0.05, 20.0)];
+                let op_j = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Random).max(0.0);
+                let j_op = draw(op_j, layer_core::ResponseChannel::OpacityJitter, 0x5c3a_19e7);
+                dab.flow = (dab.flow * j_op).clamp(0.0, 1.0);
+            } else {
+                let size = size_jitter(brush, variant);
+                dab.radii = [dab.radii[0] * size, dab.radii[1] * size];
+            }
+            let angle = if brush.shape.angle_law == layer_core::AngleLaw::Simultaneous {
+                let sc = brush.shape.rotation_jitter.clamp(0.0, 1.0)
+                    * brush.natural_curve_sample(layer_core::ResponseChannel::ShapeScatter, p);
+                let spread = if sc > 0.0 {
+                    (2.0 * half_open_unit(hash32(variant ^ 0x967a_889b)) - 1.0) * sc * std::f32::consts::TAU
+                } else { 0.0 };
+                evaluated.base_angle + spread
+            } else {
+                let delta = signed_unit(hash32(variant ^ 0x967a_889b))
+                    * brush.shape.rotation_jitter * std::f32::consts::TAU;
+                dab.rotation[1].atan2(dab.rotation[0]) + delta
+            };
+            let (rotation_sin, rotation_cos) = angle.sin_cos();
             dab.rotation = [rotation_cos, rotation_sin];
         }
         dab.texture_sign = if stamp {
@@ -1811,14 +2049,14 @@ impl DabGenerator {
         } else {
             [1.0, 1.0]
         };
-        dab.color_rgba_linear = resolve_color(
-            self.space,
-            brush.color_rgba_linear,
-            evaluated.values,
-            brush,
-            variant,
-            self.stroke_seed,
-        );
+        dab.color_rgba_linear = if stamp && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+            resolve_one_sided_color(
+                self.space, brush, evaluated.pose, self.ordered_context().has_tilt(),
+                brush.color_rgba_linear[3] * evaluated.values.opacity.clamp(0.0, 1.0), variant, self.stroke_seed,
+            )
+        } else {
+            resolve_color(self.space, brush.color_rgba_linear, evaluated.values, brush, variant, self.stroke_seed)
+        };
         dab
     }
 
@@ -1866,14 +2104,10 @@ impl DabGenerator {
 
     fn anchor_radius(&self, anchor: &Anchor, brush: &BrushSnapshot) -> f32 {
         let values = self.mapped_values(anchor.pose, brush, anchor.variant, self.dab_index, None);
-        let (diameter, aspect) = self.scaled_tip_size(brush, values);
-        let pose = brush
-            .contact
-            .unwrap()
-            .dry
-            .unwrap()
+        let geom = self.tip_geometry(anchor.pose, values, brush, [0.0; 2]);
+        let pose = brush.contact.unwrap().dry.unwrap()
             .pose(anchor.pose.point.tilt[0].hypot(anchor.pose.point.tilt[1]));
-        let radii = dry_radii([diameter * 0.5, diameter * 0.5 / aspect], pose);
+        let radii = dry_radii(geom.radii, pose);
         radii[0].min(radii[1])
     }
 
@@ -2099,9 +2333,7 @@ impl DabGenerator {
 fn size_jitter(brush: &BrushSnapshot, variant: u32) -> f32 {
     if supports_tip_variation(brush) {
         1.0 + signed_unit(hash32(variant ^ 0x31e7_9db5)) * brush.shape.size_jitter
-    } else {
-        1.0
-    }
+    } else { 1.0 }
 }
 
 fn random_variant(mut value: u32) -> u32 {
@@ -2111,8 +2343,79 @@ fn random_variant(mut value: u32) -> u32 {
     value
 }
 
-fn tip_size(brush: &BrushSnapshot, values: Registers) -> (f32, f32) {
-    (tip_diameter(brush, values.diameter), finite_or(values.aspect, brush.aspect).clamp(0.02, 50.0))
+pub(crate) fn wrap_pi(a: f32) -> f32 {
+    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+pub(crate) fn resting_heading(f: f32, turn: f32) -> f32 { -wrap_pi(std::f32::consts::FRAC_PI_4 * (1.0 + f) + turn) }
+pub(crate) fn half_open_unit(value: u32) -> f32 { ((value >> 8) as f32) * (1.0 / 16_777_216.0) }
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn mapping_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
+    brush.mappings.iter().take(MAX_BRUSH_MAPPINGS)
+        .find(|m| m.target == target && m.sensor == sensor)
+        .map_or(0.0, |m| {
+            let peak = if m.output_scale >= 0.0 { m.output_bias + m.output_scale } else { m.output_bias };
+            if m.combine == layer_core::BrushCombine::Multiply && peak > 0.0 {
+                (m.output_scale / peak).clamp(-1.0, 1.0)
+            } else { m.output_scale.clamp(-1.0, 1.0) }
+        })
+}
+
+fn signed_pressure_factor(a: f32, p: f32) -> f32 {
+    if a >= 0.0 { 1.0 - a * (1.0 - p) } else { 1.0 + a * p }
+}
+
+fn signed_speed_factor(a: f32, speed: f32) -> f32 {
+    let v = speed.clamp(0.0, 1.0);
+    if a >= 0.0 { 1.0 - a * v } else { 1.0 + a * (1.0 - v) }
+}
+
+fn query_tip_geometry(
+    brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext, z: f32,
+    (diameter_reg, aspect_reg): (f32, f32), pose: DynamicPoint, heading: f32, chord_len: f32,
+) -> TipGeometry {
+    if brush.shape.amplitude_law == layer_core::AmplitudeLaw::Symmetric {
+        let d = layer_core::OrderedStrokeContext::apply_diameter_scale(tip_diameter(brush, diameter_reg), z);
+        let a = finite_or(aspect_reg, brush.aspect).clamp(0.02, 50.0);
+        return TipGeometry { diameter: d, roundness: 1.0 / a, radii: [d * 0.5, d * 0.5 / a], offset: [0.0; 2] };
+    }
+    let def = layer_core::BrushOptions::default();
+    let (o, (lower_raw, upper_raw), base_d) =
+        (brush.options.as_deref().unwrap_or(&def), brush.resolved_size_bounds(), brush.resolved_diameter());
+    let d0 = if base_d.is_finite() { (z * base_d).max(0.5) } else { 1.0 };
+    let (l, u) = (d0.min(z * lower_raw), d0.max(z * upper_raw));
+    let h_cap = if o.spacing_caps_size {
+        layer_core::spacing_ceiling_px(brush.spacing, brush.tip == layer_core::BrushTip::AnalyticEllipse)
+    } else { MAX_BRUSH_DIAMETER };
+    let eval_z = |x: f32| (l + (d0 - l) * x.max(0.0)).min(u).min(if z > 1.0 { h_cap } else { f32::INFINITY });
+    let sz_p = mapping_amount(brush, BrushTarget::Diameter, BrushSensor::Pressure);
+    let sz_s = mapping_amount(brush, BrushTarget::Diameter, BrushSensor::Speed);
+    let a = if ctx.pressure_enabled || ctx.finger_force.is_some() {
+        signed_pressure_factor(sz_p, pose.response_lanes[0])
+    } else { 1.0 };
+    let x = (a * signed_speed_factor(sz_s, pose.speed).max(0.0)).max(0.0);
+    let (point, lanes) = (pose.point, pose.response_lanes);
+    let (drawn, lean) = (eval_z(x), point.tilt[0].hypot(point.tilt[1]));
+    let alpha = (if lean > 0.0 { point.tilt[1].atan2(point.tilt[0]) } else { 0.0 }) - std::f32::consts::FRAC_PI_2;
+    let reach = |ch| layer_core::tilt_reach(lean, o.effective_tilt_angle(ch));
+    let r_size = if ctx.has_tilt() && o.size_tilt > 0.0 { reach(layer_core::TiltGateChannel::Size) } else { 0.0 };
+    let comp_f = layer_core::tilt_compression_factor(o.tilt_compression, heading, alpha, chord_len);
+    let g = (o.size_tilt * r_size * comp_f * layer_core::tip_size_unit_px(&brush.tip) * z).max(0.0);
+    let d = (drawn + g).min(drawn.max(h_cap * z.min(1.0)));
+    let w = (d - g).max(0.001);
+    let base_r = (if brush.aspect > 1.0 { 1.0 / brush.aspect } else { brush.aspect }).clamp(0.05, 1.0);
+    let r0 = base_r * (1.0 - o.pressure_roundness_amount * (1.0 - lanes[3].clamp(0.0, 1.0)));
+    let mut r = (w / (w + g)) * eval_z(x * r0) / drawn.max(0.001) + (g / (w + g));
+    if ctx.has_tilt() && (!ctx.in_pad || o.preview.is_some_and(|p| p.tilt_enabled)) {
+        let rt = reach(layer_core::TiltGateChannel::Roundness);
+        r *= o.tilt_roundness_max * (1.0 - rt) + (1.0 - o.tilt_roundness_amount) * rt;
+    }
+    let rg = if ctx.has_tilt() && !ctx.in_pad { layer_core::tilt_reach(lean, o.global_tilt_angle) } else { 0.0 };
+    let offset = if rg > 1.0 / 1024.0 {
+        let off = d * 0.5 * rg * std::f32::consts::FRAC_1_SQRT_2;
+        [alpha.cos() * off, alpha.sin() * off]
+    } else { [0.0; 2] };
+    TipGeometry { diameter: d, roundness: r, radii: [d * 0.5, d * 0.5 * r], offset }
 }
 
 fn tip_diameter(brush: &BrushSnapshot, diameter: f32) -> f32 {
@@ -2319,39 +2622,78 @@ fn stamp_dab_seed(stroke_seed: u32, dab_index: u32, particle_index: u32) -> u32 
     )
 }
 
-fn interpolate_point(a: StrokePoint, b: StrokePoint, t: f32) -> StrokePoint {
+fn lerp_stroke_point(a: StrokePoint, b: StrokePoint, t: f32, elapsed_micros: u32, twist: f32) -> StrokePoint {
     StrokePoint {
         position: Point { x: mix(a.position.x, b.position.x, t), y: mix(a.position.y, b.position.y, t) },
         pressure: mix(a.pressure, b.pressure, t),
         tilt: [mix(a.tilt[0], b.tilt[0], t), mix(a.tilt[1], b.tilt[1], t)],
-        twist: mix_angle(a.twist, b.twist, t, std::f32::consts::TAU),
-        elapsed_micros: (f64::from(a.elapsed_micros) + f64::from(b.elapsed_micros.saturating_sub(a.elapsed_micros)) * f64::from(t)).round() as u32,
+        twist, elapsed_micros,
     }
 }
 
-fn interpolate(a: DynamicPoint, b: DynamicPoint, t: f32) -> DynamicPoint {
-    let mix = |a: f32, b: f32| a + (b - a) * t;
+fn lerp_dynamic(a: DynamicPoint, b: DynamicPoint, t: f32, elapsed: u32, twist: f32, dir: f32) -> DynamicPoint {
     DynamicPoint {
-        point: StrokePoint {
-            position: Point {
-                x: mix(a.point.position.x, b.point.position.x),
-                y: mix(a.point.position.y, b.point.position.y),
-            },
-            pressure: mix(a.point.pressure, b.point.pressure),
-            tilt: [
-                mix(a.point.tilt[0], b.point.tilt[0]),
-                mix(a.point.tilt[1], b.point.tilt[1]),
-            ],
-            twist: mix_angle(a.point.twist, b.point.twist, t, std::f32::consts::TAU),
-            elapsed_micros: mix(a.point.elapsed_micros as f32, b.point.elapsed_micros as f32)
-                as u32,
-        },
-        response_lanes: std::array::from_fn(|i| mix(a.response_lanes[i], b.response_lanes[i])),
-        speed: mix(a.speed, b.speed),
-        direction_turns: mix_angle(a.direction_turns, b.direction_turns, t, 1.0),
-        direction_unwrapped: mix(a.direction_unwrapped, b.direction_unwrapped),
-        stroke_distance: mix(a.stroke_distance, b.stroke_distance),
+        point: lerp_stroke_point(a.point, b.point, t, elapsed, twist),
+        response_lanes: std::array::from_fn(|i| mix(a.response_lanes[i], b.response_lanes[i], t)),
+        speed: mix(a.speed, b.speed, t), direction_turns: dir,
+        direction_unwrapped: mix(a.direction_unwrapped, b.direction_unwrapped, t),
+        stroke_distance: mix(a.stroke_distance, b.stroke_distance, t),
     }
+}
+
+fn interpolate_point(a: StrokePoint, b: StrokePoint, t: f32) -> StrokePoint {
+    let elapsed = (f64::from(a.elapsed_micros)
+        + f64::from(b.elapsed_micros.saturating_sub(a.elapsed_micros)) * f64::from(t)).round() as u32;
+    lerp_stroke_point(a, b, t, elapsed, mix_angle(a.twist, b.twist, t, std::f32::consts::TAU))
+}
+
+fn interpolate(a: DynamicPoint, b: DynamicPoint, t: f32) -> DynamicPoint {
+    let elapsed = mix(a.point.elapsed_micros as f32, b.point.elapsed_micros as f32, t) as u32;
+    lerp_dynamic(a, b, t, elapsed, mix_angle(a.point.twist, b.point.twist, t, std::f32::consts::TAU),
+        mix_angle(a.direction_turns, b.direction_turns, t, 1.0))
+}
+
+fn ordered_interpolate(a: DynamicPoint, b: DynamicPoint, t: f32) -> DynamicPoint {
+    if t <= 0.0 { return a; }
+    let (la, lb) = (a.point.tilt[0].hypot(a.point.tilt[1]), b.point.tilt[0].hypot(b.point.tilt[1]));
+    let lean = mix(la, lb, t);
+    let elapsed = (f64::from(a.point.elapsed_micros)
+        + (f64::from(b.point.elapsed_micros) - f64::from(a.point.elapsed_micros)) * f64::from(t)).round() as u32;
+    let mut out = lerp_dynamic(a, b, t, elapsed, b.point.twist, b.direction_turns);
+    out.point.tilt = if lb > 0.0 {
+        [b.point.tilt[0] * (lean / lb), b.point.tilt[1] * (lean / lb)]
+    } else { [lean, 0.0] };
+    out
+}
+
+fn dyn_pt(point: StrokePoint, response_lanes: [f32; 5], speed: f32, stroke_distance: f32) -> DynamicPoint {
+    DynamicPoint { point, response_lanes, speed, direction_turns: 0.0, direction_unwrapped: 0.0, stroke_distance }
+}
+
+fn tilt_gate(brush: &BrushSnapshot, has_tilt: bool, lean: f32, ch: layer_core::TiltGateChannel) -> f32 {
+    let Some(o) = brush.options.as_deref().filter(|o| has_tilt && o.tilt_enabled(ch)) else { return 1.0; };
+    layer_core::tilt_reach(lean, o.effective_tilt_angle(ch))
+}
+
+fn holds_first_imprint(brush: &BrushSnapshot) -> bool {
+    brush.shape.angle_law != layer_core::AngleLaw::Simultaneous
+        && (brush.shape.follow_direction != 0.0
+            || second_path(brush).is_some_and(|second| second.follow != 0.0)
+            || brush.mappings.iter().any(|m| m.sensor == BrushSensor::Speed))
+}
+
+fn catmull_rom(p0: Option<Point>, p1: Point, p2: Point, p3: Option<Point>, t: f32) -> Point {
+    let k = |a: Point, b: Point| (b.x - a.x).hypot(b.y - a.y).sqrt().max(1e-4);
+    let mix_u = |a: Point, b: Point, l: f32, r: f32, u: f32| {
+        let s = (u - l) / (r - l);
+        Point { x: a.x + (b.x - a.x) * s, y: a.y + (b.y - a.y) * s }
+    };
+    let (d12, d01) = (k(p1, p2), p0.map_or(0.0, |a| k(a, p1)));
+    let (t1, t2) = (d01, d01 + d12);
+    let (u, a2) = (t1 + d12 * t, mix_u(p1, p2, t1, t2, t1 + d12 * t));
+    let b1 = p0.map(|a| mix_u(mix_u(a, p1, 0.0, t1, u), a2, 0.0, t2, u));
+    let b2 = p3.map(|d| mix_u(a2, mix_u(p2, d, t2, t2 + k(p2, d), u), t1, t2 + k(p2, d), u));
+    match (b1, b2) { (Some(x), Some(y)) => mix_u(x, y, t1, t2, u), (Some(x), None) | (None, Some(x)) => x, _ => a2 }
 }
 
 fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
@@ -2396,86 +2738,131 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() { value } else { fallback }
 }
 
-fn resolve_color(
-    space: RgbSpace,
-    primary: [f32; 4],
-    values: Registers,
-    brush: &BrushSnapshot,
-    stamp_variant: u32,
-    stroke_seed: u32,
+fn hsv_tint_block(a: [f32; 4], seed: u32, salts: [u32; 4]) -> (f32, [f32; 2], [f32; 2]) {
+    let u: [f32; 4] = std::array::from_fn(|i| if a[i] > 0.0 { half_open_unit(hash32(seed ^ salts[i])) } else { 0.0 });
+    let (l, b) = (u[2] * a[2], u[3] * a[3]);
+    ((u[0] - 0.5) * a[0], [1.0 - a[1], u[1] * a[1]], [1.0 - l - b, l])
+}
+
+fn resolve_one_sided_color(
+    space: RgbSpace, brush: &BrushSnapshot, pose: DynamicPoint, has_tilt: bool,
+    alpha: f32, variant: u32, stroke_seed: u32,
 ) -> [f32; 4] {
-    let dynamics = brush.color_dynamics;
+    use layer_core::{ResponseChannel as Rc, TiltGateChannel as Tc};
+    let (dyn_, def) = (brush.color_dynamics, layer_core::BrushOptions::default());
+    let o = brush.options.as_deref().unwrap_or(&def);
+    let (p, lean) = (pose.response_lanes[4].clamp(0.0, 1.0), pose.point.tilt[0].hypot(pose.point.tilt[1]));
+    let reach = |ch| if has_tilt { layer_core::tilt_reach(lean, o.effective_tilt_angle(ch)) } else { 0.0 };
+    let copy_a = |amt: f32, tch, rch| {
+        let (a, c) = (amt.max(0.0), brush.natural_curve_sample(rch, p));
+        if has_tilt && o.tilt_enabled(tch) {
+            let has_c = brush.natural_curves.as_deref().is_some_and(|n| n.table(rch).is_some());
+            (a * reach(tch), if has_c { a * c } else { 0.0 })
+        } else { (a * c, 0.0) }
+    };
+    let pairs = [
+        copy_a(dyn_.stamp_hue_jitter, Tc::HueJitter, Rc::HueJitter),
+        copy_a(dyn_.stamp_saturation_jitter, Tc::SaturationJitter, Rc::SaturationJitter),
+        copy_a(dyn_.stamp_lightness_jitter, Tc::LightnessJitter, Rc::LightnessJitter),
+        copy_a(o.darkness_jitter[0], Tc::DarknessJitter, Rc::DarknessJitter),
+    ];
+    let (mut hc, mut sc, mut vc) =
+        hsv_tint_block(pairs.map(|x| x.0), variant, [0xa341_316c, 0xc801_3ea4, 0xad90_777d, 0x7e95_761e]);
+    let a2 = pairs.map(|x| x.1);
+    if a2.iter().any(|&v| v > 0.0) {
+        let (h2, s2, v2) = hsv_tint_block(a2, variant, [0x517c_c1b7, 0x2722_0a95, 0x94d0_49bb, 0xbf58_476d]);
+        (hc, sc, vc) = (hc + h2, [sc[0] + s2[0] - 1.0, sc[1] + s2[1]], [vc[0] + v2[0] - 1.0, vc[1] + v2[1]]);
+    }
+    let st = [
+        dyn_.stroke_hue_jitter, dyn_.stroke_saturation_jitter, dyn_.stroke_lightness_jitter, o.darkness_jitter[1],
+    ];
+    let (hs, ss, vs) =
+        hsv_tint_block(st.map(|v| v.max(0.0)), stroke_seed, [0x9e37_79b9, 0x243f_6a88, 0xb7e1_5163, 0x85a3_08d3]);
+    let off = |t, rch, tch| {
+        mapping_amount(brush, t, BrushSensor::Pressure) * brush.natural_curve_sample(rch, p)
+            + mapping_amount(brush, t, BrushSensor::TiltMagnitude) * reach(tch)
+    };
+    let fin = |v: f32, d: f32| if v.is_finite() { v.clamp(-4.0, 4.0) } else { d };
+    let comp = |s: [f32; 2], c: [f32; 2], o: f32| (fin(s[0] * c[0], 1.0), fin(s[1] * c[0] + c[1] + o, 0.0));
+    let dh = fin(hs + hc + off(BrushTarget::Hue, Rc::Hue, Tc::Hue), 0.0);
+    let (sk, sb) = comp(ss, sc, off(BrushTarget::Saturation, Rc::Saturation, Tc::Saturation));
+    let (vk, vb) = comp(vs, vc, off(BrushTarget::Lightness, Rc::Brightness, Tc::Brightness));
+    let (c1, c2) = copy_a(dyn_.stamp_secondary_jitter, Tc::SecondaryColorJitter, Rc::SecondaryColorJitter);
+    let ss_amt = dyn_.stroke_secondary_jitter.max(0.0);
+    let draw = |a: f32, seed: u32, salt: u32| if a > 0.0 { a * half_open_unit(hash32(seed ^ salt)) } else { 0.0 };
+    let mix = (draw(c1, variant, 0x62b8_2175) + draw(c2, variant, 0xd1b5_4a32)
+        + draw(ss_amt, stroke_seed, 0x1319_8a2e)
+        + off(BrushTarget::SecondaryColor, Rc::SecondaryColor, Tc::SecondaryColor)).clamp(0.0, 1.0);
+    let primary = brush.color_rgba_linear;
+    let id = dh == 0.0 && sk == 1.0 && sb == 0.0 && vk == 1.0 && vb == 0.0;
+    if id && mix == 0.0 { return [primary[0], primary[1], primary[2], alpha]; }
+    let mut enc = [0, 1, 2].map(|i| space.encode(f64::from(primary[i])) as f32);
+    if !id {
+        let val = enc[0].max(enc[1]).max(enc[2]);
+        let delta = val - enc[0].min(enc[1]).min(enc[2]);
+        let (h0, s0) = if delta <= 1e-5 { (0.0, 0.0) } else {
+            (hue_turns(enc.map(f64::from), f64::from(val), f64::from(delta)) as f32, delta / val)
+        };
+        let (h, s, v) = ((h0 + dh).rem_euclid(1.0), (sk * s0 + sb).clamp(0.0, 1.0), (vk * val + vb).clamp(0.0, 1.0));
+        enc = [5.0, 3.0, 1.0].map(|n| {
+            let k = 6.0 * (h + n / 6.0).rem_euclid(1.0);
+            v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)
+        });
+    }
+    if mix > 0.0 {
+        for i in 0..3 {
+            enc[i] += (space.encode(f64::from(dyn_.secondary_color_rgba_linear[i])) as f32 - enc[i]) * mix;
+        }
+    }
+    let lin = enc.map(|c| space.decode(f64::from(c)) as f32);
+    [lin[0], lin[1], lin[2], alpha]
+}
+
+fn resolve_color(
+    space: RgbSpace, primary: [f32; 4], values: Registers,
+    brush: &BrushSnapshot, stamp_variant: u32, stroke_seed: u32,
+) -> [f32; 4] {
+    let d = brush.color_dynamics;
     let stamp = [
-        signed_unit(hash32(stamp_variant ^ 0xa341_316c)),
-        signed_unit(hash32(stamp_variant ^ 0xc801_3ea4)),
-        signed_unit(hash32(stamp_variant ^ 0xad90_777d)),
-        hash_to_unit(hash32(stamp_variant ^ 0x7e95_761e)),
+        signed_unit(hash32(stamp_variant ^ 0xa341_316c)), signed_unit(hash32(stamp_variant ^ 0xc801_3ea4)),
+        signed_unit(hash32(stamp_variant ^ 0xad90_777d)), hash_to_unit(hash32(stamp_variant ^ 0x7e95_761e)),
     ];
     let stroke = [
-        signed_unit(hash32(stroke_seed ^ 0x9e37_79b9)),
-        signed_unit(hash32(stroke_seed ^ 0x243f_6a88)),
-        signed_unit(hash32(stroke_seed ^ 0xb7e1_5163)),
-        hash_to_unit(hash32(stroke_seed ^ 0x85a3_08d3)),
+        signed_unit(hash32(stroke_seed ^ 0x9e37_79b9)), signed_unit(hash32(stroke_seed ^ 0x243f_6a88)),
+        signed_unit(hash32(stroke_seed ^ 0xb7e1_5163)), hash_to_unit(hash32(stroke_seed ^ 0x85a3_08d3)),
     ];
-    let secondary_mix = (values.secondary_color
-        + stamp[3] * dynamics.stamp_secondary_jitter
-        + stroke[3] * dynamics.stroke_secondary_jitter)
-        .clamp(0.0, 1.0);
-    let secondary = dynamics.secondary_color_rgba_linear;
-    let mut linear = [
-        mix_color(primary[0], secondary[0], secondary_mix),
-        mix_color(primary[1], secondary[1], secondary_mix),
-        mix_color(primary[2], secondary[2], secondary_mix),
-    ];
-    let hue =
-        values.hue + stamp[0] * dynamics.stamp_hue_jitter + stroke[0] * dynamics.stroke_hue_jitter;
-    let saturation = values.saturation
-        + stamp[1] * dynamics.stamp_saturation_jitter
-        + stroke[1] * dynamics.stroke_saturation_jitter;
-    let lightness = values.lightness
-        + stamp[2] * dynamics.stamp_lightness_jitter
-        + stroke[2] * dynamics.stroke_lightness_jitter;
-    if hue != 0.0 || saturation != 0.0 || lightness != 0.0 {
-        // HSL is a coordinate operation in encoded document RGB. Extending
-        // its cube to contain the input preserves negative/above-one channels
-        // instead of mapping wide-gamut selections into bounded sRGB. In-gamut
-        // colors use the ordinary [0,1] cube. Double intermediates avoid
-        // overflow in that range calculation; emitted dabs remain Float32.
+    let secondary_mix =
+        (values.secondary_color + stamp[3] * d.stamp_secondary_jitter + stroke[3] * d.stroke_secondary_jitter)
+            .clamp(0.0, 1.0);
+    let sec = d.secondary_color_rgba_linear;
+    let mut linear = [0, 1, 2].map(|i| mix_color(primary[i], sec[i], secondary_mix));
+    let hue = values.hue + stamp[0] * d.stamp_hue_jitter + stroke[0] * d.stroke_hue_jitter;
+    let sat = values.saturation + stamp[1] * d.stamp_saturation_jitter + stroke[1] * d.stroke_saturation_jitter;
+    let lit = values.lightness + stamp[2] * d.stamp_lightness_jitter + stroke[2] * d.stroke_lightness_jitter;
+    if hue != 0.0 || sat != 0.0 || lit != 0.0 {
         let encoded = linear.map(|v| space.encode(f64::from(v)));
-        let low = encoded.into_iter().fold(0.0_f64, f64::min);
-        let high = encoded.into_iter().fold(1.0_f64, f64::max);
+        let (low, high) = (encoded.into_iter().fold(0.0_f64, f64::min), encoded.into_iter().fold(1.0_f64, f64::max));
         let span = high - low;
-        let (mut h, mut s, mut l) = rgb_to_hsl(encoded.map(|v| (v - low) / span));
-        h = (h + f64::from(hue)).rem_euclid(1.0);
-        s = (s + f64::from(saturation)).clamp(0.0, 1.0);
-        l = (l + f64::from(lightness)).clamp(0.0, 1.0);
-        linear = hsl_to_rgb(h, s, l).map(|v| space.decode(v * span + low) as f32);
+        let (h, s, l) = rgb_to_hsl(encoded.map(|v| (v - low) / span));
+        let rgb = hsl_to_rgb((h + f64::from(hue)).rem_euclid(1.0), (s + f64::from(sat)).clamp(0.0, 1.0),
+            (l + f64::from(lit)).clamp(0.0, 1.0));
+        linear = rgb.map(|v| space.decode(v * span + low) as f32);
     }
-    [
-        linear[0],
-        linear[1],
-        linear[2],
-        mix_color(primary[3], secondary[3], secondary_mix) * values.opacity.clamp(0.0, 1.0),
-    ]
+    [linear[0], linear[1], linear[2], mix_color(primary[3], sec[3], secondary_mix) * values.opacity.clamp(0.0, 1.0)]
+}
+
+fn hue_turns(rgb: [f64; 3], max: f64, delta: f64) -> f64 {
+    let sec = if max == rgb[0] { (rgb[1] - rgb[2]) / delta }
+        else if max == rgb[1] { (rgb[2] - rgb[0]) / delta + 2.0 }
+        else { (rgb[0] - rgb[1]) / delta + 4.0 };
+    (sec / 6.0).rem_euclid(1.0)
 }
 
 fn rgb_to_hsl(rgb: [f64; 3]) -> (f64, f64, f64) {
-    let maximum = rgb[0].max(rgb[1]).max(rgb[2]);
-    let minimum = rgb[0].min(rgb[1]).min(rgb[2]);
-    let lightness = (maximum + minimum) * 0.5;
-    let delta = maximum - minimum;
-    if delta == 0.0 {
-        return (0.0, 0.0, lightness);
-    }
-    let saturation = delta / (2.0 * lightness.min(1.0 - lightness));
-    let hue_sector = if maximum == rgb[0] {
-        ((rgb[1] - rgb[2]) / delta).rem_euclid(6.0)
-    } else if maximum == rgb[1] {
-        (rgb[2] - rgb[0]) / delta + 2.0
-    } else {
-        (rgb[0] - rgb[1]) / delta + 4.0
-    };
-    (hue_sector / 6.0, saturation, lightness)
+    let (maximum, minimum) = (rgb[0].max(rgb[1]).max(rgb[2]), rgb[0].min(rgb[1]).min(rgb[2]));
+    let (lightness, delta) = ((maximum + minimum) * 0.5, maximum - minimum);
+    if delta == 0.0 { return (0.0, 0.0, lightness); }
+    (hue_turns(rgb, maximum, delta), delta / (2.0 * lightness.min(1.0 - lightness)), lightness)
 }
 
 fn hsl_to_rgb(hue: f64, saturation: f64, lightness: f64) -> [f64; 3] {
@@ -4343,6 +4730,11 @@ mod tests {
         assert!(!dabs.is_empty());
         let after_down = dabs.len();
         generator.append(crate::test_support::point(60.0, 10.0, 0.8, 4_167), &ordered, &mut dabs);
+        let mut tip = generator.preview();
+        let (mut preview, mut scratch) = (Vec::new(), None);
+        tip.preview_ordered(&mut scratch, &[], &[], &ordered, &mut preview);
+        assert!(!preview.is_empty());
+        generator.append(crate::test_support::point(110.0, 10.0, 0.8, 8_334), &ordered, &mut dabs);
         assert!(dabs.len() > after_down);
         assert!(generator.preview_model(&ordered, &[], false).is_none());
         assert_eq!(generator.pen_up_settlement_micros(&ordered, false), 0);

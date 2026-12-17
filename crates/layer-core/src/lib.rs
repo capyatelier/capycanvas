@@ -416,11 +416,7 @@ impl BrushCurve {
     };
 
     pub fn sample(self, input: f32) -> f32 {
-        let position = input.clamp(0.0, 1.0) * (BRUSH_CURVE_SAMPLES - 1) as f32;
-        let lower = position.floor() as usize;
-        let upper = (lower + 1).min(BRUSH_CURVE_SAMPLES - 1);
-        let fraction = position - lower as f32;
-        self.samples[lower] + (self.samples[upper] - self.samples[lower]) * fraction
+        sample_uniform_table(&self.samples, input)
     }
 }
 
@@ -1006,23 +1002,20 @@ pub struct BrushShape {
     pub tilt_gradation: f32,
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub watercolor_tip: WatercolorTip,
+    #[serde(default)] pub count_law: CountLaw,
+    #[serde(default)] pub amplitude_law: AmplitudeLaw,
+    #[serde(default)] pub angle_law: AngleLaw,
 }
 
 impl Default for BrushShape {
     fn default() -> Self {
         Self {
-            count: 1,
-            count_jitter: 0.0,
-            size_jitter: 0.0,
-            rotation_jitter: 0.0,
-            follow_direction: 0.0,
-            follow_tilt: 0.0,
-            follow_twist: 0.0,
-            flip_x_probability: 0.0,
-            flip_y_probability: 0.0,
-            initial_direction: false,
-            tilt_gradation: 0.0,
-            watercolor_tip: WatercolorTip::Round,
+            count: 1, count_jitter: 0.0, size_jitter: 0.0, rotation_jitter: 0.0,
+            follow_direction: 0.0, follow_tilt: 0.0, follow_twist: 0.0,
+            flip_x_probability: 0.0, flip_y_probability: 0.0, initial_direction: false,
+            tilt_gradation: 0.0, watercolor_tip: WatercolorTip::Round,
+            count_law: CountLaw::InclusiveRange, amplitude_law: AmplitudeLaw::Symmetric,
+            angle_law: AngleLaw::FollowRegister,
         }
     }
 }
@@ -1576,14 +1569,13 @@ impl BrushSnapshot {
         self.is_recursive_mixing() && matches!(self.rendering.accumulation, BrushAccumulation::Max | BrushAccumulation::Capped)
     }
     pub fn resolved_size_bounds(&self) -> (f32, f32) {
-        let upper = if self.options.as_ref().is_some_and(|o| o.spacing_caps_size) {
-            spacing_ceiling_px(self.spacing, self.tip == BrushTip::AnalyticEllipse)
-                .min(self.bounds.maximum_size.max(0.5))
-        } else {
-            self.bounds.maximum_size
-        }
-        .clamp(0.01, MAX_BRUSH_DIAMETER);
-        (upper.min(self.bounds.minimum_size).max(0.0), upper)
+        resolve_size_bounds_px(
+            self.spacing,
+            self.tip == BrushTip::AnalyticEllipse,
+            self.options.as_ref().is_some_and(|o| o.spacing_caps_size),
+            self.bounds.minimum_size,
+            self.bounds.maximum_size,
+        )
     }
     pub fn resolved_diameter(&self) -> f32 {
         let (lower, upper) = self.resolved_size_bounds();
@@ -1593,8 +1585,11 @@ impl BrushSnapshot {
         let slider = self.opacity.clamp(0.0, 1.0);
         (self.bounds.minimum_opacity + (self.bounds.maximum_opacity - self.bounds.minimum_opacity) * slider).clamp(0.0, 1.0)
     }
+    pub fn dry_style_opacity(&self) -> f32 {
+        if self.options.as_deref().is_some_and(|o| o.recursive_mixing) { 1.0 } else { self.resolved_opacity() }
+    }
     pub fn natural_curve_sample(&self, channel: ResponseChannel, p: f32) -> f32 {
-        self.natural_curves.as_ref().map_or_else(|| if channel.is_through() { p } else { 1.0 }, |set| set.sample(channel, p))
+        CompiledCurveSet::sample_opt(self.natural_curves.as_deref(), channel, p)
     }
     pub fn prepare_motion_kernels(&mut self, previous: Option<&Arc<MotionKernels>>) {
         self.motion_kernels.0 = if self.stabilization.filter == InputFilter::Ordered {
@@ -1665,7 +1660,6 @@ impl BrushSnapshot {
             self.shape.count_jitter,
             self.shape.size_jitter,
             self.shape.rotation_jitter,
-            self.shape.follow_direction,
             self.shape.follow_tilt,
             self.shape.follow_twist,
             self.shape.flip_x_probability,
@@ -1755,6 +1749,8 @@ impl BrushSnapshot {
                 .any(|value| !value.is_finite())
             || !(0.0..=1.0).contains(&colors[3])
             || bounds.iter().any(|value| !value.is_finite())
+            || !self.shape.follow_direction.is_finite()
+            || !(-1.0..=1.0).contains(&self.shape.follow_direction)
             || !self.path.particle_bias.is_finite()
             || !(-1.0..=1.0).contains(&self.path.particle_bias)
             || self.path.fade_steps > 100_000
@@ -1787,13 +1783,23 @@ impl BrushSnapshot {
     /// Conservative document-space radius for validation, culling, and damage
     /// before exact dabs are available. Runtime evaluation applies the same
     /// hard safety limits, so a malformed preset cannot create unbounded work.
+    fn max_diameter_with_tilt(&self, diameter_max: f32) -> f32 {
+        let (lower, upper) = self.resolved_size_bounds();
+        let mut diameter = diameter_max.clamp(lower, upper).clamp(0.01, MAX_BRUSH_DIAMETER);
+        if let Some(opt) = self.options.as_deref().filter(|o| o.size_tilt > 0.0) {
+            let ceiling = if opt.spacing_caps_size {
+                spacing_ceiling_px(self.spacing, self.tip == BrushTip::AnalyticEllipse)
+            } else { MAX_BRUSH_DIAMETER };
+            let grown = diameter + opt.size_tilt * tip_size_unit_px(&self.tip);
+            diameter = grown.min(diameter.max(ceiling)).clamp(0.01, MAX_BRUSH_DIAMETER);
+        }
+        diameter
+    }
+
     pub fn conservative_radius(&self) -> f32 {
         let (_, diameter_max) = self.target_range(BrushTarget::Diameter);
         let (aspect_min, aspect_max) = self.target_range(BrushTarget::Aspect);
-        let (lower, upper) = self.resolved_size_bounds();
-        let diameter = diameter_max
-            .clamp(lower, upper)
-            .clamp(0.01, MAX_BRUSH_DIAMETER);
+        let diameter = self.max_diameter_with_tilt(diameter_max);
         let aspect_min = aspect_min.clamp(0.02, 50.0);
         let aspect_max = aspect_max.clamp(0.02, 50.0);
         let extent = diameter * (1.0 / aspect_min).max(aspect_max).max(1.0);
@@ -1816,10 +1822,7 @@ impl BrushSnapshot {
     pub fn conservative_minor_radius(&self) -> f32 {
         let (_, diameter_max) = self.target_range(BrushTarget::Diameter);
         let (aspect_min, _) = self.target_range(BrushTarget::Aspect);
-        let (lower, upper) = self.resolved_size_bounds();
-        let diameter = diameter_max
-            .clamp(lower, upper)
-            .clamp(0.01, MAX_BRUSH_DIAMETER);
+        let diameter = self.max_diameter_with_tilt(diameter_max);
         let aspect = aspect_min.clamp(0.02, 50.0);
         let shape = self.contact.and_then(|c| c.dry)
             .map_or(1_f32.min(1.0 / aspect), |dry| dry.minor_extent(aspect));
@@ -1831,6 +1834,7 @@ impl BrushSnapshot {
         [dynamics.stamp_hue_jitter, dynamics.stamp_saturation_jitter,
             dynamics.stamp_lightness_jitter, dynamics.stamp_secondary_jitter]
             .into_iter().any(|jitter| jitter != 0.0)
+            || self.options.as_deref().is_some_and(|o| o.darkness_jitter[0] != 0.0)
             || self.mappings.iter().take(MAX_BRUSH_MAPPINGS).any(|mapping| matches!(mapping.target,
                 BrushTarget::Hue | BrushTarget::Saturation | BrushTarget::Lightness | BrushTarget::SecondaryColor))
     }

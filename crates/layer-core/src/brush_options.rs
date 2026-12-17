@@ -85,58 +85,47 @@ pub fn compile_natural_curve(knots: &[[f32; 2]]) -> [f32; NATURAL_CURVE_SAMPLES]
     table
 }
 
-pub fn sample_natural_curve(table: &[f32; NATURAL_CURVE_SAMPLES], x: f32) -> f32 {
-    if !x.is_finite() { return table[0]; }
-    let pos = (NATURAL_CURVE_SAMPLES - 1) as f32 * x.clamp(0.0, 1.0);
-    let lo = (pos.floor() as usize).min(NATURAL_CURVE_SAMPLES - 1);
-    let hi = (lo + 1).min(NATURAL_CURVE_SAMPLES - 1);
+pub fn sample_uniform_table<const N: usize>(table: &[f32; N], x: f32) -> f32 {
+    let pos = x.clamp(0.0, 1.0) * (N - 1) as f32;
+    let lo = (pos.floor() as usize).min(N - 1);
+    let hi = (lo + 1).min(N - 1);
     table[lo] + (table[hi] - table[lo]) * (pos - lo as f32)
 }
 
-#[derive(Debug)]
-struct NaturalCurveData {
-    knots: Box<[[u32; 2]]>,
-    samples: [f32; NATURAL_CURVE_SAMPLES],
+pub fn sample_natural_curve(table: &[f32; NATURAL_CURVE_SAMPLES], x: f32) -> f32 {
+    if !x.is_finite() { table[0] } else { sample_uniform_table(table, x) }
 }
+
+#[derive(Debug)]
+struct NaturalCurveData { knots: Arc<[[u32; 2]]>, samples: [f32; NATURAL_CURVE_SAMPLES] }
 
 #[derive(Clone, Debug)]
 pub struct NaturalCurveTable(Arc<NaturalCurveData>);
 impl PartialEq for NaturalCurveTable {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || self.0.samples == other.0.samples
-    }
+    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) || self.0.samples == other.0.samples }
 }
 
 fn knot_bits(normalized: &[[f32; 2]]) -> Vec<[u32; 2]> {
     normalized.iter().map(|&[x, y]| [x.to_bits(), y.to_bits()]).collect()
 }
 
+fn same_slot(a: &Option<NaturalCurveTable>, b: &Option<NaturalCurveTable>) -> bool {
+    matches!((a, b), (None, None)) || matches!((a, b), (Some(a), Some(b)) if a.shares_storage_with(b))
+}
+
 impl NaturalCurveTable {
-    pub fn from_knots(knots: &[[f32; 2]]) -> Self {
-        let normalized = normalize_natural_knots(knots);
-        Self::from_normalized(knot_bits(&normalized), &normalized)
+    pub fn from_knots(knots: &[[f32; 2]]) -> Self { CompiledCurveSet::resolve_table(knots, |_| None) }
+    fn from_normalized(knots: Arc<[[u32; 2]]>, normalized: &[[f32; 2]]) -> Self {
+        Self(Arc::new(NaturalCurveData { knots, samples: compile_natural_curve(normalized) }))
     }
-    fn from_normalized(knots: Vec<[u32; 2]>, normalized: &[[f32; 2]]) -> Self {
-        Self(Arc::new(NaturalCurveData {
-            knots: knots.into_boxed_slice(),
-            samples: compile_natural_curve(normalized),
-        }))
-    }
-    fn matches_bits(&self, bits: &[[u32; 2]]) -> bool { self.0.knots.as_ref() == bits }
     fn matches_raw(&self, knots: &[[f32; 2]]) -> bool {
-        if knots.len() == self.0.knots.len()
-            && knots.iter().zip(self.0.knots.iter()).all(|(&[x, y], &[kx, ky])| {
+        let eq = |pts: &[[f32; 2]]| pts.len() == self.0.knots.len()
+            && pts.iter().zip(&*self.0.knots).all(|(&[x, y], &[kx, ky])| {
                 canonical_zero(x).to_bits() == kx && canonical_zero(y).to_bits() == ky
-            })
-        {
-            return true;
-        }
-        let normalized = normalize_natural_knots(knots);
-        normalized.len() == self.0.knots.len()
-            && normalized.iter().zip(self.0.knots.iter()).all(|(&[x, y], &[kx, ky])| x.to_bits() == kx && y.to_bits() == ky)
+            });
+        eq(knots) || eq(&normalize_natural_knots(knots))
     }
     pub fn sample(&self, x: f32) -> f32 { sample_natural_curve(&self.0.samples, x) }
-    pub fn samples(&self) -> &[f32; NATURAL_CURVE_SAMPLES] { &self.0.samples }
     pub fn shares_storage_with(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
 }
 
@@ -179,11 +168,6 @@ impl ResponseChannel {
     pub const COUNT: usize = 39;
     pub const fn saved_key(self) -> &'static str { RESPONSE_CHANNEL_KEYS[self as usize].1 }
     pub fn from_saved_key(key: &str) -> Option<Self> { RESPONSE_CHANNEL_KEYS.iter().find(|&&(_, k)| k == key).map(|&(ch, _)| ch) }
-    pub const fn is_shared_setting_key(self) -> bool {
-        matches!(self, Self::PressureOverall | Self::PressureSize | Self::PressureOpacity | Self::TransferModulation
-            | Self::ShapeRoundness | Self::PlotJitter | Self::PlotJitterLongitudinal | Self::StampCount
-            | Self::GrainDepth | Self::Hue | Self::Saturation | Self::Brightness | Self::SecondaryColor | Self::WetPull)
-    }
     pub const fn is_through(self) -> bool {
         matches!(self, Self::PressureOverall | Self::PressureSize | Self::PressureOpacity | Self::TransferModulation
             | Self::Bleed | Self::ShapeRoundness | Self::Dilution | Self::Attack | Self::WetPull | Self::SmudgePull)
@@ -212,66 +196,41 @@ impl ResponseChannel {
 pub struct CompiledCurveSet { tables: [Option<NaturalCurveTable>; ResponseChannel::COUNT] }
 
 impl CompiledCurveSet {
+    fn resolve_table(
+        knots: &[[f32; 2]], find: impl FnOnce(&[[u32; 2]]) -> Option<NaturalCurveTable>,
+    ) -> NaturalCurveTable {
+        let normalized = normalize_natural_knots(knots);
+        let key = knot_bits(&normalized);
+        find(&key).unwrap_or_else(|| NaturalCurveTable::from_normalized(key.into(), &normalized))
+    }
     pub fn compile_updating<'a>(
         previous: Option<&Arc<Self>>,
         entries: impl IntoIterator<Item = (ResponseChannel, &'a [[f32; 2]])>,
     ) -> Arc<Self> {
-        let mut local: HashMap<Vec<[u32; 2]>, NaturalCurveTable> = HashMap::new();
-        if let Some(prev) = previous {
-            for table in prev.tables.iter().flatten() {
-                local.entry(table.0.knots.to_vec()).or_insert_with(|| table.clone());
-            }
+        let mut local: HashMap<Arc<[[u32; 2]]>, NaturalCurveTable> = HashMap::new();
+        for table in previous.into_iter().flat_map(|p| p.tables.iter().flatten()) {
+            local.entry(Arc::clone(&table.0.knots)).or_insert_with(|| table.clone());
         }
         let mut tables: [Option<NaturalCurveTable>; ResponseChannel::COUNT] = std::array::from_fn(|_| None);
         for (channel, knots) in entries {
-            let normalized = normalize_natural_knots(knots);
-            let key = knot_bits(&normalized);
-            let table = if let Some(prev) = previous.and_then(|p| p.tables[channel as usize].as_ref()).filter(|t| t.matches_bits(&key)) {
-                prev.clone()
-            } else if let Some(existing) = local.get(&key) {
-                existing.clone()
-            } else {
-                let built = NaturalCurveTable::from_normalized(key.clone(), &normalized);
-                local.insert(key, built.clone());
-                built
-            };
+            let table = Self::resolve_table(knots, |key| local.get(key).cloned());
+            local.entry(Arc::clone(&table.0.knots)).or_insert_with(|| table.clone());
             tables[channel as usize] = Some(table);
         }
-        if let Some(prev) = previous
-            && tables.iter().zip(prev.tables.iter()).all(|(a, b)| match (a, b) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.shares_storage_with(b),
-                _ => false,
-            })
-        {
-            return prev.clone();
+        if let Some(prev) = previous && tables.iter().zip(&prev.tables).all(|(a, b)| same_slot(a, b)) {
+            return Arc::clone(prev);
         }
         Arc::new(Self { tables })
-    }
-    pub fn compile_iter<'a>(entries: impl IntoIterator<Item = (ResponseChannel, &'a [[f32; 2]])>) -> Arc<Self> {
-        Self::compile_updating(None, entries)
     }
     pub fn with_channel(previous: Option<&Arc<Self>>, channel: ResponseChannel, knots: Option<&[[f32; 2]]>) -> Arc<Self> {
         let mut tables = previous.map_or_else(|| std::array::from_fn(|_| None), |p| p.tables.clone());
         let next_slot = knots.map(|pts| {
-            let normalized = normalize_natural_knots(pts);
-            let key = knot_bits(&normalized);
-            if let Some(prev) = previous.and_then(|p| p.tables[channel as usize].as_ref()).filter(|t| t.matches_bits(&key)) {
-                prev.clone()
-            } else if let Some(existing) = previous.and_then(|p| p.tables.iter().flatten().find(|t| t.matches_bits(&key))) {
-                existing.clone()
-            } else {
-                NaturalCurveTable::from_normalized(key, &normalized)
-            }
+            Self::resolve_table(pts, |key| {
+                previous.and_then(|p| p.tables.iter().flatten().find(|t| t.0.knots.as_ref() == key)).cloned()
+            })
         });
-        if let Some(prev) = previous
-            && match (&tables[channel as usize], &next_slot) {
-                (None, None) => true,
-                (Some(a), Some(b)) => a.shares_storage_with(b),
-                _ => false,
-            }
-        {
-            return prev.clone();
+        if let Some(prev) = previous && same_slot(&tables[channel as usize], &next_slot) {
+            return Arc::clone(prev);
         }
         tables[channel as usize] = next_slot;
         Arc::new(Self { tables })
@@ -280,32 +239,17 @@ impl CompiledCurveSet {
         let mut seen = [false; ResponseChannel::COUNT];
         for (channel, knots) in entries {
             seen[channel as usize] = true;
-            if !self.tables[channel as usize].as_ref().is_some_and(|t| t.matches_raw(knots)) {
-                return false;
-            }
+            if !self.tables[channel as usize].as_ref().is_some_and(|t| t.matches_raw(knots)) { return false; }
         }
         self.tables.iter().zip(seen).all(|(slot, present)| slot.is_some() == present)
     }
-    pub fn compile(authored: &BTreeMap<ResponseChannel, Vec<[f32; 2]>>) -> Arc<Self> {
-        Self::compile_iter(authored.iter().map(|(&ch, pts)| (ch, pts.as_slice())))
-    }
-    pub fn has(&self, channel: ResponseChannel) -> bool { self.tables[channel as usize].is_some() }
     pub fn table(&self, channel: ResponseChannel) -> Option<&NaturalCurveTable> { self.tables[channel as usize].as_ref() }
-    pub fn sample(&self, channel: ResponseChannel, p: f32) -> f32 {
-        match &self.tables[channel as usize] {
-            Some(table) => table.sample(p),
-            None if channel.is_through() => p,
-            None => 1.0,
-        }
+    pub fn sample_opt(set: Option<&Self>, channel: ResponseChannel, p: f32) -> f32 {
+        set.and_then(|s| s.table(channel)).map_or(if channel.is_through() { p } else { 1.0 }, |t| t.sample(p))
     }
-    pub fn sample_with_overall(&self, channel: ResponseChannel, p: f32) -> f32 {
-        self.sample(channel, self.sample(ResponseChannel::PressureOverall, p))
-    }
-    pub fn distinct_table_count(&self) -> usize {
-        let mut ptrs: Vec<*const NaturalCurveData> = self.tables.iter().flatten().map(|t| Arc::as_ptr(&t.0)).collect();
-        ptrs.sort_unstable();
-        ptrs.dedup();
-        ptrs.len()
+    pub fn sample(&self, channel: ResponseChannel, p: f32) -> f32 { Self::sample_opt(Some(self), channel, p) }
+    pub fn sample_with_overall(&self, ch: ResponseChannel, p: f32) -> f32 {
+        self.sample(ch, self.sample(ResponseChannel::PressureOverall, p))
     }
 }
 
@@ -315,9 +259,17 @@ impl CompiledCurveSet {
 pub enum CurveEvaluator { #[default] CapyResponse = 0, NaturalTable = 1 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[repr(u8)]
+#[serde(rename_all = "snake_case")] #[repr(u8)]
 pub enum InputFilter { #[default] Causal = 0, Ordered = 1 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")] #[repr(u8)]
+pub enum CountLaw { #[default] InclusiveRange = 0, GatedExcess = 1 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")] #[repr(u8)]
+pub enum AmplitudeLaw { #[default] Symmetric = 0, OneSided = 1 }
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")] #[repr(u8)]
+pub enum AngleLaw { #[default] FollowRegister = 0, Simultaneous = 1 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -361,11 +313,12 @@ fn default_preview_size() -> f32 { DEFAULT_PREVIEW_SIZE }
 fn default_preview_pressure_scale() -> f32 { 0.5 }
 fn default_finger_pressure() -> [f32; 3] { [1.0; 3] }
 fn default_tilt_angle() -> f32 { DEFAULT_TILT_ANGLE_FRACTION }
+fn default_one() -> f32 { 1.0 }
 fn is_no_tool_pairs(v: &[Option<ToolSliderPair>; 3]) -> bool { v.iter().all(Option::is_none) }
 fn is_default_finger_pressure(v: &[f32; 3]) -> bool { *v == [1.0; 3] }
 fn is_zero_f32(v: &f32) -> bool { *v == 0.0 }
-fn is_zero_motion(v: &[f32; 3]) -> bool { *v == [0.0; 3] }
-fn is_zero_lane_response(v: &[f32; 5]) -> bool { *v == [0.0; 5] }
+fn is_one_f32(v: &f32) -> bool { *v == 1.0 }
+fn is_zero_arr<const N: usize>(v: &[f32; N]) -> bool { *v == [0.0; N] }
 fn is_default_tilt_angle(v: &f32) -> bool { *v == DEFAULT_TILT_ANGLE_FRACTION }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -398,19 +351,31 @@ pub struct BrushOptions {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub classic_tip_lod: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub sharp_grain: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub preview: Option<StrokePreviewParams>,
-    #[serde(default, skip_serializing_if = "is_zero_motion")] pub motion: [f32; 3],
-    #[serde(default, skip_serializing_if = "is_zero_lane_response")] pub lane_response: [f32; 5],
+    #[serde(default, skip_serializing_if = "is_zero_arr")] pub motion: [f32; 3],
+    #[serde(default, skip_serializing_if = "is_zero_arr")] pub lane_response: [f32; 5],
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub screen_size: bool,
+    #[serde(default, skip_serializing_if = "is_zero_arr")] pub axis_jitter: [f32; 2],
+    #[serde(default = "default_one", skip_serializing_if = "is_one_f32")] pub tilt_compression: f32,
+    #[serde(default = "default_one", skip_serializing_if = "is_one_f32")] pub tilt_roundness_max: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")] pub tilt_roundness_amount: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")] pub pressure_roundness_amount: f32,
+    #[serde(default, skip_serializing_if = "is_zero_f32")] pub size_tilt: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub oriented: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub roll_relative: bool,
+    #[serde(default, skip_serializing_if = "is_zero_f32")] pub run_out: f32,
+    #[serde(default, skip_serializing_if = "is_zero_arr")] pub darkness_jitter: [f32; 2],
 }
 
 impl Default for BrushOptions {
     fn default() -> Self {
         Self {
-            spacing_caps_size: false, tool_pairs: [None; 3], finger_pressure: [1.0; 3],
-            spacing_speed: 0.0, legacy_spacing_stride: false, recursive_mixing: false,
-            global_tilt_angle: DEFAULT_TILT_ANGLE_FRACTION, tilt_gates: BTreeMap::new(),
-            classic_tip_lod: false, sharp_grain: false, preview: None,
-            motion: [0.0; 3], lane_response: [0.0; 5], screen_size: false,
+            spacing_caps_size: false, tool_pairs: [None; 3], finger_pressure: [1.0; 3], spacing_speed: 0.0,
+            legacy_spacing_stride: false, recursive_mixing: false, global_tilt_angle: DEFAULT_TILT_ANGLE_FRACTION,
+            tilt_gates: BTreeMap::new(), classic_tip_lod: false, sharp_grain: false, preview: None,
+            motion: [0.0; 3], lane_response: [0.0; 5], screen_size: false, axis_jitter: [0.0; 2],
+            tilt_compression: 1.0, tilt_roundness_max: 1.0, tilt_roundness_amount: 0.0,
+            pressure_roundness_amount: 0.0, size_tilt: 0.0, oriented: false, roll_relative: false,
+            run_out: 0.0, darkness_jitter: [0.0; 2],
         }
     }
 }
@@ -422,35 +387,56 @@ impl BrushOptions {
     pub fn effective_tilt_angle(&self, channel: TiltGateChannel) -> f32 {
         self.tilt_gates.get(&channel).and_then(|g| g.angle).unwrap_or(self.global_tilt_angle)
     }
-    pub fn tilt_enabled(&self, channel: TiltGateChannel) -> bool { self.tilt_gates.get(&channel).is_some_and(|g| g.enabled) }
+    pub fn tilt_enabled(&self, channel: TiltGateChannel) -> bool {
+        self.tilt_gates.get(&channel).is_some_and(|g| g.enabled)
+    }
     pub fn effective_pair(&self, slot: ToolSlot) -> ToolSliderPair {
-        let preview_size = self.preview.map_or(DEFAULT_PREVIEW_SIZE, |p| p.size);
-        self.tool_pairs[slot as usize].unwrap_or_else(|| ToolSliderPair::preview_fallback(preview_size))
+        let fallback = self.preview.map_or(DEFAULT_PREVIEW_SIZE, |p| p.size);
+        self.tool_pairs[slot as usize].unwrap_or_else(|| ToolSliderPair::preview_fallback(fallback))
     }
     pub fn validate(&self) -> Result<(), BrushError> {
         let unit = |v: f32| v.is_finite() && (0.0..=1.0).contains(&v);
         let signed = |v: f32| v.is_finite() && (-1.0..=1.0).contains(&v);
+        let scalars = [
+            self.spacing_speed, self.global_tilt_angle, self.tilt_compression, self.tilt_roundness_max,
+            self.size_tilt, self.run_out,
+        ];
         let valid = self.tool_pairs.iter().flatten().all(|p| unit(p.size) && unit(p.opacity))
-            && self.finger_pressure.into_iter().all(unit) && unit(self.spacing_speed) && unit(self.global_tilt_angle)
-            && self.motion.into_iter().all(unit) && self.lane_response.into_iter().all(unit)
+            && self.finger_pressure.into_iter().chain(self.motion).chain(self.lane_response)
+                .chain(self.axis_jitter).chain(self.darkness_jitter).chain(scalars).all(unit)
+            && signed(self.tilt_roundness_amount) && signed(self.pressure_roundness_amount)
             && self.tilt_gates.values().all(|g| g.angle.is_none_or(unit))
-            && self.preview.is_none_or(|p| signed(p.size) && signed(p.pressure_min) && signed(p.pressure_scale) && signed(p.tilt_offset));
+            && self.preview.is_none_or(|p| {
+                [p.size, p.pressure_min, p.pressure_scale, p.tilt_offset].into_iter().all(signed)
+            });
         if valid { Ok(()) } else { Err(BrushError::InvalidAdvanced) }
     }
 }
 
-pub fn tip_size_unit_px(tip: &BrushTip) -> f32 { SIZE_UNIT_PX * if *tip == BrushTip::AnalyticEllipse { ANALYTIC_UNIT_SCALE } else { 1.0 } }
+pub fn tilt_reach(lean: f32, angle: f32) -> f32 {
+    if !lean.is_finite() { return 0.0; }
+    let flat = (1.0 - lean / std::f32::consts::FRAC_PI_2).clamp(0.0, 1.0).max(0.28648);
+    (1.0 - (flat - 0.19099) / (0.19099 + 0.61802 * angle.clamp(0.0, 1.0))).clamp(1.0 / 1024.0, 1.0)
+}
+pub fn tilt_compression_factor(compression: f32, heading: f32, azimuth_alpha: f32, chord_len: f32) -> f32 {
+    let c = compression.clamp(0.0, 1.0);
+    if c <= 0.0 || !chord_len.is_finite() || chord_len <= 0.0 { return 1.0; }
+    let q = (((heading - azimuth_alpha) / std::f32::consts::FRAC_PI_2 + 1.0).rem_euclid(2.0) - 1.0).abs();
+    (1.0 - c + c * q * (q + (1.0 - 1.0 / (chord_len * chord_len))).max(0.0).sqrt()).clamp(0.0, 1.0)
+}
+
+pub fn tip_unit_px(analytic: bool) -> f32 { SIZE_UNIT_PX * if analytic { ANALYTIC_UNIT_SCALE } else { 1.0 } }
+pub fn tip_size_unit_px(tip: &BrushTip) -> f32 { tip_unit_px(*tip == BrushTip::AnalyticEllipse) }
 pub fn decode_spacing(raw: f64) -> f32 { SPACING_FLOOR + (2.0 * SQRT_2) * ((raw / 2.0).max(0.0).powf(1.0 / 2.2) as f32).clamp(0.0, 1.0).powf(2.2) }
 pub fn recovered_raw_spacing(spacing: f32) -> f32 { (spacing - SPACING_FLOOR) / SQRT_2 }
 pub fn spacing_offset_px(spacing: f32) -> f32 { 0.5 + (spacing.max(0.005) - SPACING_FLOOR).max(0.0) / SQRT_2 }
 pub fn spacing_ceiling_px(spacing: f32, analytic: bool) -> f32 {
-    let unit = SIZE_UNIT_PX * if analytic { ANALYTIC_UNIT_SCALE } else { 1.0 };
-    unit * (1.0 + 15.0 * (((spacing - SPACING_FLOOR) / SQRT_2) / 0.02).clamp(0.0, 1.0))
+    tip_unit_px(analytic) * (1.0 + 15.0 * (recovered_raw_spacing(spacing) / 0.02).clamp(0.0, 1.0))
 }
-pub fn resolve_size_bounds_px(spacing: f32, analytic: bool, max_size: f32, min_size: Option<f32>) -> (f32, f32) {
-    let unit = SIZE_UNIT_PX * if analytic { ANALYTIC_UNIT_SCALE } else { 1.0 };
-    let upper = spacing_ceiling_px(spacing, analytic).min((unit * max_size.max(0.0)).max(0.5));
-    (upper.min(min_size.map_or(1.0, |v| unit * v.max(0.0))), upper)
+pub fn resolve_size_bounds_px(spacing: f32, analytic: bool, capped: bool, min_px: f32, max_px: f32) -> (f32, f32) {
+    let raw = if capped { spacing_ceiling_px(spacing, analytic).min(max_px.max(0.5)) } else { max_px };
+    let upper = raw.clamp(0.01, crate::MAX_BRUSH_DIAMETER);
+    (upper.min(min_px).max(0.0), upper)
 }
 pub fn slider_diameter_px(lower: f32, upper: f32, slider: f32) -> f32 { (lower + (upper - lower) * slider.clamp(0.0, 1.0).powf(2.2)).max(0.5) }
 pub fn spacing_step_px(spacing: f32, legacy_stride: bool, diameter: f32, analytic: bool, aspect: f32, taper_thinning: f32) -> f32 {
@@ -495,18 +481,27 @@ impl MotionKernels {
 #[derive(Clone, Debug, Default)]
 pub struct PreparedMotionKernels(pub Option<Arc<MotionKernels>>);
 impl PartialEq for PreparedMotionKernels { fn eq(&self, _: &Self) -> bool { true } }
+fn default_true() -> bool { true }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OrderedStrokeContext {
-    pub is_pen: bool, pub zoom: f32, pub display_scale: f32, pub pen_scale: f32, pub pressure_enabled: bool,
-    pub finger_force: Option<f32>, pub in_pad: bool, pub exact: bool, pub steady: bool, pub detached_motion: bool, pub destep_until: u32,
+    pub is_pen: bool, #[serde(default = "default_true")] pub tilt_measured: bool,
+    pub zoom: f32, pub display_scale: f32, pub pen_scale: f32, pub pressure_enabled: bool,
+    pub finger_force: Option<f32>, pub in_pad: bool, pub exact: bool, pub steady: bool,
+    pub detached_motion: bool, pub destep_until: u32,
 }
 impl Default for OrderedStrokeContext {
-    fn default() -> Self { Self { is_pen: true, zoom: 1.0, display_scale: 1.0, pen_scale: 1.0, pressure_enabled: true, finger_force: None, in_pad: false, exact: false, steady: false, detached_motion: false, destep_until: 0 } }
+    fn default() -> Self {
+        Self { is_pen: true, tilt_measured: true, zoom: 1.0, display_scale: 1.0, pen_scale: 1.0,
+            pressure_enabled: true, finger_force: None, in_pad: false, exact: false, steady: false,
+            detached_motion: false, destep_until: 0 }
+    }
 }
 impl OrderedStrokeContext {
+    pub fn positive_or_one(v: f32) -> f32 { if v.is_finite() && v > 0.0 { v } else { 1.0 } }
+    pub fn has_tilt(self) -> bool { self.is_pen && self.tilt_measured }
     pub fn for_view(is_pen: bool, zoom: f32, display_scale: f32) -> Self {
-        let pos = |v: f32| if v.is_finite() && v > 0.0 { v } else { 1.0 };
-        Self { is_pen, zoom: pos(zoom), display_scale: pos(display_scale), pressure_enabled: is_pen, ..Self::default() }
+        Self { is_pen, tilt_measured: is_pen, zoom: Self::positive_or_one(zoom),
+            display_scale: Self::positive_or_one(display_scale), pressure_enabled: is_pen, ..Self::default() }
     }
     pub fn rate(self) -> f64 { if self.is_pen { 240.0 } else { 120.0 } }
     pub fn period_ms(self) -> f64 { 1000.0 / self.rate() }
@@ -600,20 +595,26 @@ mod tests {
         authored.insert(ResponseChannel::PressureSize, knots_b);
         authored.insert(ResponseChannel::StampCount, vec![[0.0, 0.0], [1.0, 1.0]]);
 
-        let compiled = CompiledCurveSet::compile(&authored);
-        assert_eq!(compiled.distinct_table_count(), 3);
+        let compiled = CompiledCurveSet::compile_updating(None, authored.iter().map(|(&ch, pts)| (ch, pts.as_slice())));
+        let mut distinct: Vec<&NaturalCurveTable> = Vec::new();
+        for ch in RESPONSE_CHANNEL_KEYS.iter().map(|&(ch, _)| ch) {
+            if let Some(t) = compiled.table(ch) && !distinct.iter().any(|d| d.shares_storage_with(t)) {
+                distinct.push(t);
+            }
+        }
+        assert_eq!(distinct.len(), 3);
         assert!(compiled.table(ResponseChannel::PressureOverall).unwrap().shares_storage_with(compiled.table(ResponseChannel::PlotJitter).unwrap()));
         assert!(compiled.table(ResponseChannel::PlotJitter).unwrap().shares_storage_with(compiled.table(ResponseChannel::PlotJitterLongitudinal).unwrap()));
         assert!(!compiled.table(ResponseChannel::PressureOverall).unwrap().shares_storage_with(compiled.table(ResponseChannel::PressureSize).unwrap()));
 
-        assert!(!compiled.has(ResponseChannel::TransferModulation));
+        assert!(compiled.table(ResponseChannel::TransferModulation).is_none());
         assert_eq!(compiled.sample(ResponseChannel::TransferModulation, 0.37), 0.37);
         assert_eq!(compiled.sample(ResponseChannel::Bleed, 0.37), 0.37);
         assert_eq!(compiled.sample(ResponseChannel::ShapeRoundness, 0.37), 0.37);
-        assert!(!compiled.has(ResponseChannel::GrainDepth));
+        assert!(compiled.table(ResponseChannel::GrainDepth).is_none());
         assert_eq!(compiled.sample(ResponseChannel::GrainDepth, 0.37), 1.0);
         assert_eq!(compiled.sample(ResponseChannel::PlotSpacingJitter, 0.37), 1.0);
-        assert!(compiled.has(ResponseChannel::StampCount));
+        assert!(compiled.table(ResponseChannel::StampCount).is_some());
         assert!((compiled.sample(ResponseChannel::StampCount, 0.37) - 0.37).abs() < 1e-5);
 
         let overall_at_half = compiled.sample(ResponseChannel::PressureOverall, 0.5);
@@ -650,7 +651,7 @@ mod tests {
         let same_single = CompiledCurveSet::with_channel(Some(&single), ResponseChannel::PressureSize, Some(&edited_size));
         assert!(Arc::ptr_eq(&single, &same_single));
         let removed = CompiledCurveSet::with_channel(Some(&single), ResponseChannel::PressureSize, None);
-        assert!(!removed.has(ResponseChannel::PressureSize));
+        assert!(removed.table(ResponseChannel::PressureSize).is_none());
         assert!(removed.table(ResponseChannel::PressureOverall).unwrap().shares_storage_with(compiled.table(ResponseChannel::PressureOverall).unwrap()));
     }
 
@@ -670,12 +671,12 @@ mod tests {
         assert!((spacing_step_px(SPACING_FLOOR, false, 0.5, false, 0.05, 1.0) - expected_tiny_step).abs() < 1e-6);
 
         assert!((spacing_ceiling_px(s0, false) - 256.0).abs() < 1e-4);
-        let (low0, high0) = resolve_size_bounds_px(s0, false, 4.0, None);
+        let (low0, high0) = resolve_size_bounds_px(s0, false, true, 1.0, 4.0 * 256.0);
         assert_eq!(low0, 1.0);
         assert!((high0 - 256.0).abs() < 1e-4);
         let s_half_ceil = decode_spacing(0.01);
         assert!((spacing_ceiling_px(s_half_ceil, false) - 256.0 * 8.5).abs() < 0.05);
-        let (low1, high1) = resolve_size_bounds_px(s_half_ceil, false, 4.0, None);
+        let (low1, high1) = resolve_size_bounds_px(s_half_ceil, false, true, 1.0, 4.0 * 256.0);
         assert_eq!(low1, 1.0);
         assert!((high1 - 1024.0).abs() < 1e-3);
 
@@ -684,9 +685,9 @@ mod tests {
         assert_eq!(pair.opacity, 0.6);
         assert!((slider_diameter_px(low1, high1, pair.size) - (1.0 + (1024.0 - 1.0) * 0.25)).abs() < 1e-3);
 
-        let (tiny_low, tiny_high) = resolve_size_bounds_px(s0, false, 0.0, None);
+        let (tiny_low, tiny_high) = resolve_size_bounds_px(s0, false, true, 1.0, 0.0);
         assert_eq!((tiny_low, tiny_high, slider_diameter_px(tiny_low, tiny_high, 0.0)), (0.5, 0.5, 0.5));
-        let (zero_low, zero_high) = resolve_size_bounds_px(s0, false, 1.0, Some(0.0));
+        let (zero_low, zero_high) = resolve_size_bounds_px(s0, false, true, 0.0, 256.0);
         assert_eq!((zero_low, zero_high), (0.0, 256.0));
 
         assert_eq!(decode_scatter_diameters(0.0), 0.0);

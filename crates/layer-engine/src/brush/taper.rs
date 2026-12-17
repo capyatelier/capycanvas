@@ -1,7 +1,7 @@
 use super::{completion, connect_contact, dry_radii, extend_strands, has_completions, random_variant, size_jitter, strand_diameter, supports_tip_variation, tip_diameter, DabGenerator, DynamicPoint, EvaluatedDab, Evaluation};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushCombine, BrushDryMedia, BrushExecution, BrushMapping, BrushSensor,
-    BrushSnapshot, BrushTarget, Point, StrokePoint, TaperMode, MAX_BRUSH_MAPPINGS,
+    BrushSnapshot, BrushTarget, Point, TaperMode, MAX_BRUSH_MAPPINGS,
 };
 use layer_render::Dab;
 use std::collections::{HashMap, VecDeque};
@@ -148,6 +148,7 @@ fn size_mapping(brush: &BrushSnapshot) -> Option<(usize, &BrushMapping)> {
         || rendering.blend_mode != BrushBlendMode::Normal
         || rendering.edge_width != 0.
         || brush.transport.is_some()
+        || brush.stabilization.filter == layer_core::InputFilter::Ordered
         || brush.diameter.partial_cmp(&0.) != Some(std::cmp::Ordering::Greater)
     {
         return None;
@@ -341,24 +342,11 @@ impl Profile {
 }
 
 fn between(from: DynamicPoint, to: DynamicPoint, t: f32) -> DynamicPoint {
-    let mix = |a: f32, b: f32| a + (b - a) * t;
-    let turn = |a: f32, b: f32, period: f32| a + ((b - a + 0.5 * period).rem_euclid(period) - 0.5 * period) * t;
-    let (a, b) = (from.point, to.point);
-    DynamicPoint {
-        point: StrokePoint {
-            position: Point { x: mix(a.position.x, b.position.x), y: mix(a.position.y, b.position.y) },
-            pressure: mix(a.pressure, b.pressure),
-            tilt: [mix(a.tilt[0], b.tilt[0]), mix(a.tilt[1], b.tilt[1])],
-            twist: turn(a.twist, b.twist, std::f32::consts::TAU),
-            elapsed_micros: (f64::from(a.elapsed_micros)
-                + (f64::from(b.elapsed_micros) - f64::from(a.elapsed_micros)) * f64::from(t)) as u32,
-        },
-        response_lanes: std::array::from_fn(|i| mix(from.response_lanes[i], to.response_lanes[i])),
-        speed: mix(from.speed, to.speed),
-        direction_turns: turn(from.direction_turns, to.direction_turns, 1.),
-        direction_unwrapped: mix(from.direction_unwrapped, to.direction_unwrapped),
-        stroke_distance: mix(from.stroke_distance, to.stroke_distance),
-    }
+    let elapsed = (f64::from(from.point.elapsed_micros)
+        + (f64::from(to.point.elapsed_micros) - f64::from(from.point.elapsed_micros)) * f64::from(t)) as u32;
+    let twist = super::mix_angle_unwrapped(from.point.twist, to.point.twist, t, std::f32::consts::TAU);
+    let dir = super::mix_angle_unwrapped(from.direction_turns, to.direction_turns, t, 1.0);
+    super::lerp_dynamic(from, to, t, elapsed, twist, dir)
 }
 
 #[derive(Clone, Copy, Debug, Default)]

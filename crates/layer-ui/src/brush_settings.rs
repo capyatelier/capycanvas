@@ -265,9 +265,7 @@ impl BrushCurveKey {
     pub fn parse(key: &str) -> Option<Self> {
         PenInput::ALL.into_iter().find(|input| input.key() == key).map(Self::Input)
             .or_else(|| tool_settings::dynamic(key).map(|entry| Self::Setting(entry.0)))
-            .or_else(|| layer_core::ResponseChannel::from_saved_key(key)
-                .filter(|ch| !ch.is_shared_setting_key())
-                .map(Self::Channel))
+            .or_else(|| layer_core::ResponseChannel::from_saved_key(key).map(Self::Channel))
     }
 
     pub fn of_mapping(mapping: &layer_core::BrushMapping) -> Option<Self> {
@@ -1241,7 +1239,10 @@ pub(crate) fn setting_details(
             Some(BrushSettingDynamic {
                 input: pen,
                 setting: ToolSetting { preview: false, id: dynamic, label: localizer.text(pen.label()), label_id: pen.label(), group_id: "", group: Arc::from(""),
-                    numeric: crate::NumericControl::percent(), value, details: crate::ToolSettingDetails { description: localizer.text(pen.about()), ..Default::default() } },
+                    numeric: tool_settings::dynamic_numeric(brush), value,
+                    details: crate::ToolSettingDetails {
+                        description: localizer.text(pen.about()), ..Default::default()
+                    } },
                 changed: value != tool_settings::value(defaults, dynamic).unwrap_or(0.),
             })
         }).collect::<Vec<_>>()
@@ -1508,13 +1509,14 @@ pub fn same_curve_points(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
         && a.iter().zip(b).all(|(p, q)| (p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5)
 }
 
-pub(crate) fn compile_brush_curve(points: &[[f32; 2]]) -> layer_core::BrushCurve {
-    let mut samples = [0.0_f32; layer_core::BRUSH_CURVE_SAMPLES];
-    for (i, sample) in samples.iter_mut().enumerate() {
-        let x = i as f32 / (layer_core::BRUSH_CURVE_SAMPLES - 1) as f32;
-        *sample = layer_core::curve_value(points, x).clamp(0.0, 1.0);
+pub(crate) fn sample_brush_curve(mut eval: impl FnMut(f32) -> f32) -> layer_core::BrushCurve {
+    layer_core::BrushCurve {
+        samples: std::array::from_fn(|i| eval(i as f32 / (layer_core::BRUSH_CURVE_SAMPLES - 1) as f32)),
     }
-    layer_core::BrushCurve { samples }
+}
+
+pub(crate) fn compile_brush_curve(points: &[[f32; 2]]) -> layer_core::BrushCurve {
+    sample_brush_curve(|x| layer_core::curve_value(points, x).clamp(0.0, 1.0))
 }
 
 pub(crate) fn curve_points_from_brush_curve(curve: layer_core::BrushCurve) -> Vec<[f32; 2]> {
@@ -2081,7 +2083,7 @@ pub(crate) fn view(
             let Some(dynamic_id) = tool_settings::dynamic_id_for(setting.id, pen_input) else { continue };
             let current = tool_settings::value(input.brush, dynamic_id).unwrap_or(0.0);
             let default = tool_settings::value(input.defaults, dynamic_id).unwrap_or(0.0);
-            if current > 0.0 {
+            if current != 0.0 {
                 let binding_changed = (current - default).abs() > 1e-6;
                 let mut args = FluentArgs::new();
                 args.set("input", localizer.text(pen_input.label()).to_string());

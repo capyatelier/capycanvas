@@ -4119,6 +4119,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         in_pad: bool,
     ) -> layer_core::OrderedStrokeContext {
         let is_pen = event.tool.is_pen();
+        let tilt_measured = is_pen
+            && (event.flags.contains(SampleFlags::MEASURED_TILT) || event.tilt_radians != [0.; 2]);
         let slot = match (tool, brush.execution) {
             (StrokeTool::Eraser, _) => 2,
             (_, BrushExecution::Smudge) => 1,
@@ -4136,7 +4138,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         { u32::MAX } else { 0 };
         layer_core::OrderedStrokeContext {
             is_pen,
-            zoom: if zoom_ok { zoom } else { 1.0 },
+            tilt_measured,
+            zoom: layer_core::OrderedStrokeContext::positive_or_one(zoom),
             display_scale: self.settings.display_scale,
             pressure_enabled: is_pen || finger_force.is_some(),
             finger_force,
@@ -4176,8 +4179,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some(&first) = events.first() else {
             return Ok((brush.clone(), Vec::new(), Vec::new()));
         };
-        let mut resolved = Self::resolve_brush_for_input(brush, &first, Some(input_scale)).into_owned();
-        resolved.prepare_motion_kernels(None);
+        let resolved = Self::resolve_brush_for_input(brush, &first, Some(input_scale)).into_owned();
         let ordered_context = self.resolve_ordered_context(&first, StrokeTool::Brush, &resolved, input_scale, true);
         let transform = ViewTransform { revision: 0, surface_to_document };
         let (pressure_curve, tilt_curve) = if apply_calibration {
@@ -4405,8 +4407,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         && tool == StrokeTool::Brush
                         && !matches!(brush.execution, BrushExecution::Smudge | BrushExecution::Liquify)
                         && !brush.execution.retouches()
-                        && brush.resolved_opacity() > 0.
-                        && brush.flow > 0.
+                        && crate::brush::can_paint(&brush)
                         && brush.color_rgba_linear[3] > 0.)
                         .then_some(self.settings.paint_color)
                         .flatten(),
@@ -4569,7 +4570,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if terminal && self.builder.ending() {
                     self.dab_generator.append_end(point, &active.brush, &mut self.pending_chunk_dabs);
                 } else {
-                    self.dab_generator.append(point, &active.brush, &mut self.pending_chunk_dabs);
+                    self.dab_generator.append_committed(point, &active.brush, &mut self.pending_chunk_dabs);
                 }
             }
             if terminal { self.dab_generator.finish_contact(&active.brush, &mut self.pending_chunk_dabs); }
@@ -4581,7 +4582,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             Some((point, _)) if terminal && self.builder.ending() => {
                 self.dab_generator.append_end(point, &active.brush, &mut self.dabs)
             }
-            Some((point, _)) => self.dab_generator.append(point, &active.brush, &mut self.dabs),
+            Some((point, _)) => self.dab_generator.append_committed(point, &active.brush, &mut self.dabs),
             None => Rect::EMPTY,
         };
         if terminal {
@@ -4608,30 +4609,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn push_persistent_dabs(&mut self, start: usize, damage: Rect) {
-        if self.dabs.len() <= start {
-            return;
-        }
         let active = self.active_stroke.as_mut().expect("stroke remains active");
-        let stroke_start = !active.persistent_started;
-        active.persistent_started = true;
-        active.damage = active.damage.union(damage);
-        push_batches(
-            &mut self.batches,
-            &self.dabs,
-            DabBatch {
-                preview_end: None,
-                stroke_id: active.id,
-                target: active.target,
-                kind: DabBatchKind::Persistent,
-                stroke_start,
-                stroke_end: false,
-                first_dab: start.min(u32::MAX as usize) as u32,
-                dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize) as u32,
-                first_stroke_dab: 0,
-                style: active.style.clone(),
-                damage,
-            },
-        );
+        if push_persistent_range(
+            &mut self.batches, &self.dabs, active.id, active.target, &active.style,
+            start, damage, &mut active.persistent_started,
+        ) {
+            active.damage = active.damage.union(damage);
+        }
     }
 
     fn admit_stroke_dabs(&mut self, start: usize) -> bool {
@@ -4777,9 +4761,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if !matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
             return;
         }
-        let stroke_id = active.id;
-        let target = active.target;
-        let style = active.style.clone();
         let liquify = active.style.execution == BrushExecution::Liquify;
 
         let mut consumed = 0;
@@ -4795,11 +4776,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 break;
             }
 
-            let stroke_start = !self
-                .active_stroke
-                .as_ref()
-                .expect("stroke remains active")
-                .persistent_started;
             let start = self.dabs.len();
             self.dabs.extend_from_slice(&pending[..chunk_len]);
             consumed += chunk_len;
@@ -4807,57 +4783,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if self.dabs.len() == start {
                 continue;
             }
-            let primary_count = self.dabs.len() - start;
-            let raw_damage = damage_for_dabs(&self.dabs[start..]);
-            let (primary_delta, extras): ([f32; 2], Vec<_>) = {
-                let active = self.active_stroke.as_ref().expect("stroke remains active");
-                (
-                    active.primary_delta,
-                    active.extra_targets.iter().map(|e| (e.target, e.style.clone(), e.delta)).collect(),
-                )
-            };
-            let extra_slices: Vec<_> = extras.into_iter().map(|(extra_target, extra_style, delta)| {
-                let (first_dab, extra_damage) = push_translated_dabs(&mut self.dabs, start, primary_count, delta, raw_damage);
-                (extra_target, extra_style, first_dab, extra_damage)
-            }).collect();
-            let damage = translate_dabs_in_place(&mut self.dabs[start..start + primary_count], primary_delta, raw_damage);
-            push_batches(
-                &mut self.batches,
-                &self.dabs,
-                DabBatch {
-                    preview_end: None,
-                    stroke_id,
-                    target,
-                    kind: DabBatchKind::Persistent,
-                    stroke_start,
-                    stroke_end: false,
-                    first_dab: start.min(u32::MAX as usize) as u32,
-                    dab_count: primary_count.min(u32::MAX as usize) as u32,
-                    first_stroke_dab: 0,
-                    style: style.clone(),
-                    damage,
-                },
-            );
-            for (extra_target, extra_style, first_dab, extra_damage) in extra_slices {
-                push_batches(
-                    &mut self.batches,
-                    &self.dabs,
-                    DabBatch {
-                        preview_end: None,
-                        stroke_id,
-                        target: extra_target,
-                        kind: DabBatchKind::Persistent,
-                        stroke_start,
-                        stroke_end: false,
-                        first_dab: first_dab.min(u32::MAX as usize) as u32,
-                        dab_count: primary_count.min(u32::MAX as usize) as u32,
-                        first_stroke_dab: 0,
-                        style: extra_style,
-                        damage: extra_damage,
-                    },
-                );
-            }
             let active = self.active_stroke.as_mut().expect("stroke remains active");
+            push_translated_batches(
+                active, &mut self.dabs, &mut self.batches, start,
+                DabBatchKind::Persistent, !active.persistent_started, None,
+            );
             active.persistent_started = true;
             active.committed_chunk_dabs = active.committed_chunk_dabs.saturating_add(chunk_len);
         }
@@ -4982,56 +4912,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if self.dabs.len() == start && !(active.persistent_started && active.style.execution == BrushExecution::Liquify) {
             return;
         }
-        let primary_count = self.dabs.len().saturating_sub(start);
-        let raw_damage = damage_for_dabs(&self.dabs[start..]);
         let preview_end = self.dabs[start..]
             .iter()
             .rposition(|dab| dab.is_completion() && dab.previous_contact[2..] == [0.; 2])
             .map(|index| index as u32);
-        let (stroke_id, primary_target, stroke_start, primary_style, primary_delta) =
-            (active.id, active.target, !active.persistent_started, active.style.clone(), active.primary_delta);
-        let extras: Vec<_> = active.extra_targets.iter().map(|e| (e.target, e.style.clone(), e.delta)).collect();
-        let extra_slices: Vec<_> = extras.into_iter().map(|(extra_target, extra_style, delta)| {
-            let (first_dab, extra_damage) = push_translated_dabs(&mut self.dabs, start, primary_count, delta, raw_damage);
-            (extra_target, extra_style, first_dab, extra_damage)
-        }).collect();
-        let damage = translate_dabs_in_place(&mut self.dabs[start..start + primary_count], primary_delta, raw_damage);
-        push_batches(
-            &mut self.batches,
-            &self.dabs,
-            DabBatch {
-                preview_end,
-                stroke_id,
-                target: primary_target,
-                kind: DabBatchKind::Preview,
-                stroke_start,
-                stroke_end: false,
-                first_dab: start.min(u32::MAX as usize) as u32,
-                dab_count: primary_count.min(u32::MAX as usize) as u32,
-                first_stroke_dab: 0,
-                style: primary_style,
-                damage,
-            },
+        push_translated_batches(
+            active, &mut self.dabs, &mut self.batches, start,
+            DabBatchKind::Preview, !active.persistent_started, preview_end,
         );
-        for (extra_target, extra_style, first_dab, extra_damage) in extra_slices {
-            push_batches(
-                &mut self.batches,
-                &self.dabs,
-                DabBatch {
-                    preview_end,
-                    stroke_id,
-                    target: extra_target,
-                    kind: DabBatchKind::Preview,
-                    stroke_start,
-                    stroke_end: false,
-                    first_dab: first_dab.min(u32::MAX as usize) as u32,
-                    dab_count: primary_count.min(u32::MAX as usize) as u32,
-                    first_stroke_dab: 0,
-                    style: extra_style,
-                    damage: extra_damage,
-                },
-            );
-        }
     }
 
     #[cfg_attr(target_arch="wasm32",expect(clippy::arc_with_non_send_sync,reason="Shared single-threaded Wasm ownership preserves the native Arc contract"))]
@@ -5085,7 +4973,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     let mut damage = if stroke.pen_up && last {
                         generator.append_end(point, &stroke.brush, &mut self.dabs)
                     } else {
-                        generator.append(point, &stroke.brush, &mut self.dabs)
+                        generator.append_committed(point, &stroke.brush, &mut self.dabs)
                     };
                     damage = damage.union(generator.append_rests_after(point_index as u32 + 1, &mut rests, &stroke.brush, &mut self.dabs));
                     match remaining.as_mut() {
@@ -5118,28 +5006,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         let raw_damage = damage_for_dabs(&self.dabs);
                         damage = translate_dabs_in_place(&mut self.dabs, delta, raw_damage);
                     }
-                    if self.dabs.len() == start {
-                        continue;
-                    }
-                    push_batches(
-                        &mut self.batches,
-                        &self.dabs,
-                        DabBatch {
-                            preview_end: None,
-                            stroke_id: stroke.id,
-                            target: stroke.target,
-                            kind: DabBatchKind::Persistent,
-                            stroke_start: !started,
-                            stroke_end: false,
-                            first_dab: start.min(u32::MAX as usize) as u32,
-                            dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize)
-                                as u32,
-                            first_stroke_dab: 0,
-                            style: style.clone(),
-                            damage,
-                        },
+                    push_persistent_range(
+                        &mut self.batches, &self.dabs, stroke.id, stroke.target, &style, start, damage, &mut started,
                     );
-                    started = true;
                 }
             }
             if let Some(batch) = self
@@ -5173,7 +5042,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
                 let mut replay_dabs = Vec::new();
                 let ending = self.builder.ending() && point_count == self.builder.real_points().len();
-                generator.append_points_with_rests(&self.builder.real_points()[..point_count], &active.rests, &active.brush, ending, &mut replay_dabs);
+                generator.append_points_checked(
+                    &self.builder.real_points()[..point_count], &active.rests, &active.brush, ending, &mut replay_dabs,
+                    |_, _| true,
+                );
                 if let Some((tail, emitted)) = &active.momentum {
                     generator.finish_contact(&active.brush, &mut replay_dabs);
                     replay_dabs.extend_from_slice(&tail[..*emitted]);
@@ -5181,53 +5053,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 replay_dabs.truncate(active.committed_chunk_dabs.min(replay_dabs.len()));
                 if !replay_dabs.is_empty() {
                     let start = self.dabs.len();
-                    let primary_count = replay_dabs.len();
                     self.dabs.extend_from_slice(&replay_dabs);
-                    let raw_damage = damage_for_dabs(&self.dabs[start..]);
-                    let (stroke_id, primary_target, primary_style, primary_delta) =
-                        (active.id, active.target, active.style.clone(), active.primary_delta);
-                    let extras: Vec<_> = active.extra_targets.iter().map(|e| (e.target, e.style.clone(), e.delta)).collect();
-                    let extra_slices: Vec<_> = extras.into_iter().map(|(extra_target, extra_style, delta)| {
-                        let (first_dab, extra_damage) = push_translated_dabs(&mut self.dabs, start, primary_count, delta, raw_damage);
-                        (extra_target, extra_style, first_dab, extra_damage)
-                    }).collect();
-                    let damage = translate_dabs_in_place(&mut self.dabs[start..start + primary_count], primary_delta, raw_damage);
-                    push_batches(
-                        &mut self.batches,
-                        &self.dabs,
-                        DabBatch {
-                            preview_end: None,
-                            stroke_id,
-                            target: primary_target,
-                            kind: DabBatchKind::Persistent,
-                            stroke_start: true,
-                            stroke_end: false,
-                            first_dab: start.min(u32::MAX as usize) as u32,
-                            dab_count: primary_count.min(u32::MAX as usize) as u32,
-                            first_stroke_dab: 0,
-                            style: primary_style,
-                            damage,
-                        },
+                    push_translated_batches(
+                        active, &mut self.dabs, &mut self.batches, start, DabBatchKind::Persistent, true, None,
                     );
-                    for (extra_target, extra_style, first_dab, extra_damage) in extra_slices {
-                        push_batches(
-                            &mut self.batches,
-                            &self.dabs,
-                            DabBatch {
-                                preview_end: None,
-                                stroke_id,
-                                target: extra_target,
-                                kind: DabBatchKind::Persistent,
-                                stroke_start: true,
-                                stroke_end: false,
-                                first_dab: first_dab.min(u32::MAX as usize) as u32,
-                                dab_count: primary_count.min(u32::MAX as usize) as u32,
-                                first_stroke_dab: 0,
-                                style: extra_style,
-                                damage: extra_damage,
-                            },
-                        );
-                    }
                 }
                 return;
             }
@@ -5237,7 +5066,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let mut fed = Vec::new();
                 for (index, point) in self.builder.real_points()[..held.fed() as usize].iter().copied().enumerate() {
                     let end = index as u32 + 1;
-                    generator.append(point, &active.brush, &mut fed);
+                    generator.append_committed(point, &active.brush, &mut fed);
                     replica.stage(&mut generator, fed.drain(..), end);
                     if replica.at_cut(end) {
                         replica.seal();
@@ -5260,31 +5089,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .enumerate()
             {
                 let start = self.dabs.len();
-                let damage = generator.append(point, &active.brush, &mut self.dabs)
+                let damage = generator.append_committed(point, &active.brush, &mut self.dabs)
                     .union(generator.append_rests_after(point_index as u32 + 1, &mut rests, &active.brush, &mut self.dabs))
                     .union(generator.drain_second(&mut self.dabs));
-                if self.dabs.len() == start {
-                    continue;
-                }
-                push_batches(
-                    &mut self.batches,
-                    &self.dabs,
-                    DabBatch {
-                        preview_end: None,
-                        stroke_id: active.id,
-                        target: active.target,
-                        kind: DabBatchKind::Persistent,
-                        stroke_start: !started,
-                        stroke_end: false,
-                        first_dab: start.min(u32::MAX as usize) as u32,
-                        dab_count: self.dabs.len().saturating_sub(start).min(u32::MAX as usize)
-                            as u32,
-                        first_stroke_dab: 0,
-                        style: active.style.clone(),
-                        damage,
-                    },
+                push_persistent_range(
+                    &mut self.batches, &self.dabs, active.id, active.target, &active.style, start, damage, &mut started,
                 );
-                started = true;
             }
         }
     }
@@ -5744,6 +5554,87 @@ fn push_translated_dabs(dabs: &mut Vec<Dab>, start: usize, count: usize, delta: 
         dabs.push(translate_dab(dabs[index], delta));
     }
     (first, damage_for_dabs(&dabs[first..]))
+}
+
+fn push_translated_batches(
+    active: &ActiveStroke,
+    dabs: &mut Vec<Dab>,
+    batches: &mut Vec<DabBatch>,
+    start: usize,
+    kind: DabBatchKind,
+    stroke_start: bool,
+    preview_end: Option<u32>,
+) {
+    let count = dabs.len() - start;
+    let raw_damage = damage_for_dabs(&dabs[start..]);
+    let extras: Vec<_> = active
+        .extra_targets
+        .iter()
+        .map(|extra| {
+            let (first, damage) = push_translated_dabs(dabs, start, count, extra.delta, raw_damage);
+            (extra.target, &extra.style, first, damage)
+        })
+        .collect();
+    let damage = translate_dabs_in_place(&mut dabs[start..start + count], active.primary_delta, raw_damage);
+    let dab_count = count.min(u32::MAX as usize) as u32;
+    let mut emit = |target, style: &DabStyle, first: usize, damage| {
+        push_batches(
+            batches,
+            dabs,
+            DabBatch {
+                preview_end,
+                stroke_id: active.id,
+                target,
+                kind,
+                stroke_start,
+                stroke_end: false,
+                first_dab: first.min(u32::MAX as usize) as u32,
+                dab_count,
+                first_stroke_dab: 0,
+                style: style.clone(),
+                damage,
+            },
+        );
+    };
+    emit(active.target, &active.style, start, damage);
+    for (target, style, first, damage) in extras {
+        emit(target, style, first, damage);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_persistent_range(
+    batches: &mut Vec<DabBatch>,
+    dabs: &[Dab],
+    stroke_id: StrokeId,
+    target: SourceTarget,
+    style: &DabStyle,
+    start: usize,
+    damage: Rect,
+    started: &mut bool,
+) -> bool {
+    if dabs.len() <= start {
+        return false;
+    }
+    push_batches(
+        batches,
+        dabs,
+        DabBatch {
+            preview_end: None,
+            stroke_id,
+            target,
+            kind: DabBatchKind::Persistent,
+            stroke_start: !*started,
+            stroke_end: false,
+            first_dab: start.min(u32::MAX as usize) as u32,
+            dab_count: dabs.len().saturating_sub(start).min(u32::MAX as usize) as u32,
+            first_stroke_dab: 0,
+            style: style.clone(),
+            damage,
+        },
+    );
+    *started = true;
+    true
 }
 
 fn stamp_persistent_max_dabs(batch: &DabBatch) -> u32 {
@@ -8765,6 +8656,374 @@ mod tests {
         }
     }
 
+
+    fn predicted_session(feedback: bool, forecast: Option<f32>, cancel: bool, rebuild: bool) -> Vec<layer_render::Dab> {
+        let (mut input, mut engine) = engine("ordered", 256, 128);
+        let mut b = layer_core::BrushSnapshot::default();
+        b.stabilization.filter = layer_core::InputFilter::Ordered;
+        b.stabilization.strength = 0.;
+        b.shape.follow_direction = 1.;
+        engine.set_brush(b).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: feedback, ..Default::default() }).unwrap();
+        engine.render_frame().unwrap();
+        engine.backend.saw_reset = false;
+        for (i, (micros, x)) in [(0,32.25),(4_000,57.25),(12_000,72.25),(80_000,72.25),(84_000,36.25)].into_iter().enumerate() {
+            let phase = if i == 0 {PenPhase::Down} else {PenPhase::Move};
+            let time = 1_000_000_000 + micros * 1000;
+            let first_after_reset = rebuild && i == 3;
+            if first_after_reset {
+                engine.rebuild_all = true;
+            }
+            let submitted = engine.backend.persistent.len();
+            input.push(PenEvent {timestamp_ns: time, ..event(i as u64 + 1,phase,x)}).unwrap();
+            if let Some(px) = forecast.filter(|_| i == 2) {
+                input.push(PenEvent {timestamp_ns: time + 8_000_000, flags: SampleFlags::PREDICTED, ..event(84,PenPhase::Move,px)}).unwrap();
+            }
+            assert_eq!(engine.backend.persistent.len(), submitted);
+            engine.render_frame_for(time, time+8_000_000).unwrap();
+            assert_eq!(engine.backend.saw_reset, first_after_reset);
+            engine.backend.saw_reset = false;
+            assert!(!engine.backend.persistent.is_empty() || !engine.backend.preview.is_empty(), "blank frame {i}");
+        }
+        input.push(PenEvent {timestamp_ns: 1_090_000_000, ..event(9,if cancel {PenPhase::Cancel} else {PenPhase::Up},36.25)}).unwrap();
+        engine.render_frame_for(1_090_000_000,1_098_000_000).unwrap();
+        assert!(!engine.has_active_stroke());
+        assert!(engine.backend.preview.is_empty());
+        if cancel {
+            assert_eq!(engine.metrics.committed_strokes,0);
+            assert!(!engine.undo().unwrap());
+            return vec![];
+        }
+        let real = engine.completed_stroke.as_ref().unwrap();
+        assert!(real.points.iter().all(|point|point.position.x <= 72.25));
+        let mut replay=Vec::new();
+        DabGenerator::generate(real,engine.document().composition().color.space,&mut replay);
+        assert!(!replay.is_empty());
+        assert!(engine.backend.persistent==replay, "live {} vs replay {}", engine.backend.persistent.len(),replay.len());
+        replay
+    }
+
+    #[test]
+    fn zero_effective_wet_contact() {
+        let stroke = |mut brush: layer_core::BrushSnapshot| {
+            let (mut input, mut engine) = engine("d2-admission", 128, 128);
+            brush.color_rgba_linear = [0.5, 0.2, 0.1, 1.0];
+            engine.set_paint_color(
+                layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.5, 0.2, 0.1, 1.0]).unwrap(),
+            );
+            engine.set_brush(brush).unwrap();
+            engine.render_frame().unwrap();
+            input.push(event(1, PenPhase::Down, 32.25)).unwrap();
+            engine.render_frame().unwrap();
+            input.push(event(2, PenPhase::Up, 32.25)).unwrap();
+            engine.render_frame().unwrap();
+            (!engine.backend.persistent.is_empty(), !engine.used_colors.is_empty())
+        };
+        let mut brush = layer_core::BrushSnapshot::default();
+        brush.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
+        brush.bounds.minimum_opacity = 0.8;
+        brush.bounds.maximum_opacity = 0.0;
+        brush.opacity = 1.0;
+        brush.flow = 0.5_f32.powf(2.5);
+        brush.options = Some(Arc::new(layer_core::BrushOptions {
+            recursive_mixing: true, ..Default::default()
+        }));
+        brush.contact = Some(layer_core::BrushContact::default());
+        brush.wet_mix.pull = 0.25;
+        brush.validate().unwrap();
+        let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+        assert_eq!(brush.execution, layer_core::BrushExecution::Dry);
+        assert_eq!(style.execution, layer_core::BrushExecution::Wet);
+        assert_eq!(style.opacity, 0.);
+        let mut control = brush.clone();
+        control.opacity = 0.5;
+        assert_eq!(stroke(control), (true, true));
+        assert_eq!(stroke(brush), (false, false));
+    }
+
+    #[test]
+    fn pen_without_tilt_retains_ungated_hue_variation() {
+        let sample = |gate: bool, measured: bool| {
+            let (mut input, mut engine) = engine("d3-hue-gate", 256, 128);
+            let mut b = layer_core::BrushSnapshot::default();
+            b.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
+            b.shape.count = 16;
+            b.stabilization.filter = layer_core::InputFilter::Ordered;
+            b.stabilization.strength = 0.;
+            b.color_rgba_linear = [1., 0., 0., 1.];
+            b.color_dynamics.stamp_hue_jitter = 0.25;
+            let mut options = layer_core::BrushOptions::default();
+            options.tilt_gates.insert(layer_core::TiltGateChannel::HueJitter,
+                layer_core::TiltGate { enabled: gate, angle: Some(1.) });
+            b.options = Some(Arc::new(options));
+            engine.set_brush(b).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            engine.render_frame().unwrap();
+            for (i, phase, x) in [(1, PenPhase::Down, 32.25), (5, PenPhase::Move, 74.25), (9, PenPhase::Up, 96.25)] {
+                let mut p = event(i, phase, x);
+                assert_eq!(p.tool, ToolKind::Pen);
+                assert_eq!(p.tilt_radians, [0.; 2]);
+                if measured { p.flags = SampleFlags(p.flags.0 | SampleFlags::MEASURED_TILT.0); }
+                input.push(p).unwrap();
+                engine.render_frame().unwrap();
+            }
+            let dabs = &engine.backend.persistent;
+            assert!(dabs.len() >= 16);
+            let peak = dabs.iter().map(|d| {
+                let [_, g, b, _] = d.color_rgba_linear;
+                let enc = |v| layer_core::color::RgbSpace::Srgb.encode(f64::from(v));
+                (enc(g) - enc(b)).abs() / 6.
+            }).fold(0.0_f64, f64::max);
+            eprintln!("gate {gate}, measured {measured}, {} dabs, peak {peak} turns", dabs.len());
+            peak
+        };
+        let open = sample(false, false);
+        let upright = sample(true, true);
+        let unknown = sample(true, false);
+        assert!(open > 0.05);
+        assert!(upright <= 0.125 / 1024. + 1e-5);
+        assert!(unknown > 0.05);
+    }
+
+    #[test]
+    fn unmeasured_tilt_direct_offset_replay_and_rebuild() {
+        let run = |measured: bool| {
+            let (mut input, mut engine) = engine("d3-tilt-direct", 256, 128);
+            let mut b = layer_core::BrushSnapshot::default();
+            b.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
+            b.stabilization.filter = layer_core::InputFilter::Ordered;
+            b.stabilization.strength = 0.;
+            b.color_rgba_linear = [1., 0., 0., 1.];
+            b.mappings = Arc::from([layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::TiltMagnitude,
+                target: layer_core::BrushTarget::Hue,
+                combine: layer_core::BrushCombine::Add,
+                input_min: 0.0,
+                input_max: 1.0,
+                output_scale: 0.5,
+                output_bias: 0.0,
+                curve: layer_core::BrushCurve::LINEAR,
+            }]);
+            let mut options = layer_core::BrushOptions::default();
+            options.tilt_gates.insert(
+                layer_core::TiltGateChannel::Hue,
+                layer_core::TiltGate { enabled: false, angle: Some(1.0) },
+            );
+            b.options = Some(Arc::new(options));
+            engine.set_brush(b).unwrap();
+            engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+            engine.render_frame().unwrap();
+            for (i, phase, x) in [(1, PenPhase::Down, 32.25), (5, PenPhase::Move, 74.25), (9, PenPhase::Up, 96.25)] {
+                let mut p = event(i, phase, x);
+                if measured { p.flags = SampleFlags(p.flags.0 | SampleFlags::MEASURED_TILT.0); }
+                input.push(p).unwrap();
+                engine.render_frame().unwrap();
+            }
+            let live = engine.backend.persistent.clone();
+            let stroke = engine.completed_stroke.as_ref().unwrap().clone();
+            assert_eq!(stroke.ordered_context.unwrap().tilt_measured, measured);
+            let mut replayed = Vec::new();
+            crate::DabGenerator::generate(&stroke, layer_core::color::RgbSpace::Srgb, &mut replayed);
+            assert_eq!(replayed, live);
+            let job = crate::live_edit::LiveEditDabJob {
+                id: 1,
+                target_generation: 1,
+                is_settle: true,
+                stroke: Arc::new((*stroke).clone()),
+                live_holds: Arc::from([]),
+                seed_stroke_id: stroke.id,
+                brush: stroke.brush.clone(),
+                space: layer_core::color::RgbSpace::Srgb,
+                max_dabs: 100_000,
+            };
+            let rebuilt = crate::live_edit::LiveEditDabJob::decode_reply(
+                crate::live_edit::live_edit_dabs_worker_job(job.encode_request().unwrap()),
+            ).0.unwrap().0;
+            assert_eq!(rebuilt, live);
+            let enc = |v| layer_core::color::RgbSpace::Srgb.encode(f64::from(v));
+            let [_, g, bl, _] = live[0].color_rgba_linear;
+            (enc(g) - enc(bl)).abs() / 6.0
+        };
+        assert_eq!(run(false), 0.0);
+        assert!((run(true) - 0.5 / 1024.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn lift_replaces_predictions() {
+        let clean=predicted_session(false,None,false,false);
+        for f in [None,Some(150.25),Some(14.25)] {
+            assert!(clean==predicted_session(true,f,false,false), "{f:?}");
+        }
+    }
+
+    #[test]
+    fn rebuild_after_prediction_preserves_the_real_stroke() {
+        let clean = predicted_session(false, None, false, false);
+        for forecast in [Some(150.25), Some(14.25)] {
+            let restored = predicted_session(true, forecast, false, true);
+            assert!(clean == restored, "rebuilt {} vs clean {}", restored.len(), clean.len());
+        }
+    }
+
+    #[test]
+    fn cancel_removes_the_real_and_forecast_tail() {
+        for feedback in [false,true] {
+            predicted_session(feedback,Some(150.25),true,false);
+        }
+    }
+
+    fn ordered_first_group_session(
+        brush: layer_core::BrushSnapshot,
+        xs: [(u64, f32); 5],
+        end_x: f32,
+        feedback: bool,
+        forecast: Option<f32>,
+        cancel: bool,
+        rebuild: bool,
+    ) -> Vec<layer_render::Dab> {
+        let (mut input, mut engine) = engine("ordered-first-group", 256, 128);
+        engine.set_brush(brush).unwrap();
+        engine.set_instant_feedback(InstantFeedbackConfig { enabled: feedback, ..Default::default() }).unwrap();
+        engine.render_frame().unwrap();
+        engine.backend.saw_reset = false;
+        for (i, (micros, x)) in xs.into_iter().enumerate() {
+            let phase = if i == 0 { PenPhase::Down } else { PenPhase::Move };
+            let time = 1_000_000_000 + micros * 1000;
+            let first_after_reset = rebuild && i == 3;
+            if first_after_reset {
+                engine.rebuild_all = true;
+            }
+            let submitted = engine.backend.persistent.len();
+            input.push(PenEvent { timestamp_ns: time, ..event(i as u64 + 1, phase, x) }).unwrap();
+            if let Some(px) = forecast.filter(|_| i == 2) {
+                input.push(PenEvent {
+                    timestamp_ns: time + 8_000_000,
+                    flags: SampleFlags::PREDICTED,
+                    ..event(84, PenPhase::Move, px)
+                }).unwrap();
+            }
+            assert_eq!(engine.backend.persistent.len(), submitted);
+            engine.render_frame_for(time, time + 8_000_000).unwrap();
+            assert_eq!(engine.backend.saw_reset, first_after_reset);
+            engine.backend.saw_reset = false;
+            assert!(!engine.backend.persistent.is_empty() || !engine.backend.preview.is_empty(), "blank frame {i}");
+        }
+        input.push(PenEvent {
+            timestamp_ns: 1_090_000_000,
+            ..event(9, if cancel { PenPhase::Cancel } else { PenPhase::Up }, end_x)
+        }).unwrap();
+        engine.render_frame_for(1_090_000_000, 1_098_000_000).unwrap();
+        assert!(!engine.has_active_stroke());
+        assert!(engine.backend.preview.is_empty());
+        if cancel {
+            assert_eq!(engine.metrics.committed_strokes, 0);
+            assert!(!engine.undo().unwrap());
+            return vec![];
+        }
+        let real = engine.completed_stroke.as_ref().unwrap();
+        let mut replay = Vec::new();
+        DabGenerator::generate(real, engine.document().composition().color.space, &mut replay);
+        assert!(!replay.is_empty());
+        assert_eq!(engine.backend.persistent, replay);
+        replay
+    }
+
+    #[test]
+    fn ordered_simultaneous_first_group_direction_matches_replay() {
+        let mut brush = layer_core::BrushSnapshot::default();
+        brush.stabilization.filter = layer_core::InputFilter::Ordered;
+        brush.stabilization.strength = 0.;
+        brush.shape.follow_direction = 1.;
+        brush.shape.angle_law = layer_core::AngleLaw::Simultaneous;
+        let xs = [(0, 32.25), (4_000, 57.25), (12_000, 72.25), (80_000, 72.25), (84_000, 36.25)];
+        let clean = ordered_first_group_session(brush.clone(), xs, 36.25, false, None, false, false);
+        assert!((clean[0].rotation[0] - 1.0).abs() < 1e-4 && clean[0].rotation[1].abs() < 1e-4);
+        for (feedback, forecast, rebuild) in [
+            (true, None, false),
+            (true, Some(150.25), false),
+            (true, Some(14.25), false),
+            (true, Some(150.25), true),
+            (true, Some(14.25), true),
+            (false, None, true),
+        ] {
+            let run = ordered_first_group_session(brush.clone(), xs, 36.25, feedback, forecast, false, rebuild);
+            assert_eq!(clean, run);
+        }
+        for feedback in [false, true] {
+            ordered_first_group_session(brush.clone(), xs, 36.25, feedback, Some(150.25), true, false);
+        }
+    }
+
+    #[test]
+    fn ordered_gated_count_tap_commits_single_copy_live_and_on_replay() {
+        let mut brush = layer_core::BrushSnapshot::default();
+        brush.stabilization.filter = layer_core::InputFilter::Ordered;
+        brush.stabilization.strength = 0.;
+        brush.shape.count = 16;
+        brush.shape.count_law = layer_core::CountLaw::GatedExcess;
+        brush.shape.angle_law = layer_core::AngleLaw::Simultaneous;
+        let xs = [(0, 32.25), (4_000, 32.25), (12_000, 32.25), (80_000, 32.25), (84_000, 32.25)];
+        let clean = ordered_first_group_session(brush.clone(), xs, 32.25, false, None, false, false);
+        assert_eq!(clean.len(), 1);
+        for (feedback, forecast, rebuild) in [
+            (true, None, false),
+            (true, Some(150.25), false),
+            (true, Some(14.25), false),
+            (true, Some(150.25), true),
+            (true, Some(14.25), true),
+            (false, None, true),
+        ] {
+            let run = ordered_first_group_session(brush.clone(), xs, 32.25, feedback, forecast, false, rebuild);
+            assert_eq!(clean, run);
+        }
+        for feedback in [false, true] {
+            ordered_first_group_session(brush.clone(), xs, 32.25, feedback, Some(150.25), true, false);
+        }
+    }
+
+    #[test]
+    fn ordered_opacity_admission_handles_zero_flow_recursive_and_true_zero() {
+        let stroke = |mut brush: layer_core::BrushSnapshot| {
+            let (mut input, mut engine) = engine("d2-admission", 128, 128);
+            brush.color_rgba_linear = [0.5, 0.2, 0.1, 1.0];
+            engine.set_paint_color(
+                layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.5, 0.2, 0.1, 1.0]).unwrap(),
+            );
+            engine.set_brush(brush).unwrap();
+            engine.render_frame().unwrap();
+            input.push(event(1, PenPhase::Down, 32.25)).unwrap();
+            engine.render_frame().unwrap();
+            input.push(event(2, PenPhase::Up, 32.25)).unwrap();
+            engine.render_frame().unwrap();
+            (!engine.backend.persistent.is_empty(), !engine.used_colors.is_empty())
+        };
+        let mut zero_flow = layer_core::BrushSnapshot::default();
+        zero_flow.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
+        zero_flow.flow = 0.0;
+        zero_flow.bounds.minimum_opacity = 0.4;
+        zero_flow.bounds.maximum_opacity = 0.8;
+        assert_eq!(stroke(zero_flow), (true, true));
+
+        let mut recursive = layer_core::BrushSnapshot::default();
+        recursive.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
+        recursive.bounds.minimum_opacity = 0.8;
+        recursive.bounds.maximum_opacity = 0.0;
+        recursive.opacity = 1.0;
+        recursive.flow = 0.5_f32.powf(2.5);
+        recursive.options = Some(Arc::new(layer_core::BrushOptions {
+            recursive_mixing: true, ..Default::default()
+        }));
+        assert_eq!(stroke(recursive), (true, true));
+
+        let mut true_zero = layer_core::BrushSnapshot::default();
+        true_zero.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
+        true_zero.opacity = 0.0;
+        assert_eq!(stroke(true_zero), (false, false));
+
+        let legacy_zero = layer_core::BrushSnapshot { flow: 0.0, ..Default::default() };
+        assert_eq!(stroke(legacy_zero), (false, false));
+    }
+
     #[test]
     fn captured_rapid_lifts_match_replay_without_repainting_the_committed_prefix() {
         let rows: Vec<Vec<f32>> = include_str!("../tests/fixtures/wacom-rapid-lift.csv")
@@ -10784,6 +11043,31 @@ mod tests {
             let persistent = &engine.backend.persistent;
             assert!(width(&persistent[0]) <= 0.15 * 18. && width(persistent.last().unwrap()) <= 0.15 * 18.);
             assert_matches_replay(&mut engine, &live);
+        }
+    }
+
+    #[test]
+    fn ordered_strokes_never_hold_dabs_for_a_mapped_taper() {
+        let fixed = layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [2., 3.], ..Default::default() };
+        for (feedback, moving) in [(false, true), (true, true), (false, false), (true, false)] {
+            let draw = |taper| {
+                let (mut input, mut engine) = tapered_engine(taper, feedback);
+                let mut brush = layer_core::BrushSnapshot { taper, ..Default::default() };
+                brush.stabilization.filter = layer_core::InputFilter::Ordered;
+                brush.shape.count = 4;
+                brush.shape.follow_direction = 1.;
+                brush.shape.angle_law = layer_core::AngleLaw::Simultaneous;
+                brush.shape.amplitude_law = layer_core::AmplitudeLaw::OneSided;
+                engine.set_brush(brush).unwrap();
+                let events = if moving { circle(240) } else { pen_stroke(1, 30, 1_000_000_000, |_| ([512.; 2], 0.8)) };
+                draw_tapered(&mut engine, &mut input, &events, 4, |_, _| {});
+                let mut replay = Vec::new();
+                let space = engine.document().composition().color.space;
+                DabGenerator::generate(engine.completed_stroke.as_ref().unwrap(), space, &mut replay);
+                assert_eq!(engine.backend.persistent, replay);
+                replay
+            };
+            assert_eq!(draw(fixed), draw(Default::default()), "{feedback} {moving}");
         }
     }
 

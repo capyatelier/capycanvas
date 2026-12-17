@@ -3,7 +3,7 @@
 use crate::NumericControl;
 use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::sync::Arc;
-use layer_core::{AlphaCutoffMode, BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecondTip, CurveEvaluator, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, MAX_BRUSH_DIAMETER, SecondTipMode, TaperMode, WatercolorTip, WetTransparency};
+use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, BrushSecondTip, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, MAX_BRUSH_DIAMETER, SecondTipMode, TaperMode, WatercolorTip, WetTransparency};
 use layer_engine::{can_taper, supports_timed_emission, supports_tip_variation};
 use serde::Serialize;
 
@@ -436,14 +436,25 @@ fn additive_scale(target: BrushTarget) -> Option<f32> {
     }
 }
 
+pub(crate) fn dynamic_numeric(brush: &BrushSnapshot) -> NumericControl {
+    if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
+        NumericControl { min: -1., soft_min: -1., ..NumericControl::percent() }
+    } else {
+        NumericControl::percent()
+    }
+}
+
 fn dynamic_amount(brush: &BrushSnapshot, target: BrushTarget, sensor: BrushSensor) -> f32 {
+    let signed = brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided;
+    let lo = if signed { -1. } else { 0. };
     brush.mappings.iter().find(|m| m.target == target && m.sensor == sensor).map_or(0., |m| {
         if let Some(scale) = additive_scale(target) && m.combine == BrushCombine::Add {
-            return (m.output_scale.abs() / scale).clamp(0., 1.);
+            let v = if signed { m.output_scale / scale } else { m.output_scale.abs() / scale };
+            return v.clamp(lo, 1.);
         }
-        let peak = m.output_bias + m.output_scale;
+        let peak = if m.output_scale >= 0. { m.output_bias + m.output_scale } else { m.output_bias };
         if m.combine == BrushCombine::Multiply && peak > 0. {
-            (m.output_scale / peak).clamp(0., 1.)
+            (m.output_scale / peak).clamp(lo, 1.)
         } else {
             m.output_scale.abs().min(1.)
         }
@@ -457,10 +468,10 @@ fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSens
     let (input_min, input_max) = existing.map_or(sensor.natural_range(), |m| (m.input_min, m.input_max));
     let peak = existing
         .filter(|m| m.combine == BrushCombine::Multiply)
-        .map_or(1., |m| m.output_bias + m.output_scale)
+        .map_or(1., |m| if m.output_scale >= 0. { m.output_bias + m.output_scale } else { m.output_bias })
         .max(f32::EPSILON);
     mappings.retain(|m| !(m.target == target && m.sensor == sensor));
-    if amount > 0. {
+    if amount != 0. {
         let mapping = if let Some(scale) = additive_scale(target) {
             BrushMapping {
                 sensor, target, combine: BrushCombine::Add, input_min, input_max,
@@ -469,7 +480,9 @@ fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSens
         } else {
             BrushMapping {
                 sensor, target, combine: BrushCombine::Multiply, input_min, input_max,
-                output_scale: peak * amount, output_bias: peak * (1. - amount), curve,
+                output_scale: peak * amount,
+                output_bias: if amount > 0. { peak * (1. - amount) } else { peak },
+                curve,
             }
         };
         mappings.push(mapping);
@@ -1265,21 +1278,23 @@ pub(crate) fn label_for(id: &str, localizer: &Localizer) -> Option<Arc<str>> {
         .map(|d| localizer.text(d.label))
 }
 
+const V4_COMMON: &[&str] = &["min_size", "max_size", "min_opacity", "max_opacity", "curve_evaluator",
+    "input_filter", "follow_direction", "follow_tilt", "follow_twist"];
+const V4_STAMP: &[&str] = &["alpha_cutoff_mode", "count_law", "amplitude_law", "angle_law"];
+
 pub(crate) fn is_stored_setting(id: &str) -> bool {
-    matches!(id, "pressure_smoothing" | "spacing_offset_px" | "burnt_edge" | "wet_edge" | "min_size" | "max_size" | "min_opacity" | "max_opacity" | "alpha_cutoff_mode" | "curve_evaluator" | "input_filter")
+    V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
+        || matches!(id, "pressure_smoothing" | "spacing_offset_px" | "burnt_edge" | "wet_edge")
 }
-
 pub(crate) fn is_v4_setting(id: &str, value: f32) -> bool {
-    matches!(id, "min_size" | "max_size" | "min_opacity" | "max_opacity" | "alpha_cutoff_mode" | "curve_evaluator" | "input_filter")
+    V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
         || (id == "overlap" && value == f32::from(BrushAccumulation::Capped as u8))
+        || (dynamic(id).is_some() && value < 0.0)
 }
-
 pub(crate) fn supports_stored(brush: &BrushSnapshot, id: &str) -> bool {
-    match id {
-        "pressure_smoothing" | "min_size" | "max_size" | "min_opacity" | "max_opacity" | "curve_evaluator" | "input_filter" => true,
-        "spacing_offset_px" | "burnt_edge" | "wet_edge" | "alpha_cutoff_mode" => brush.is_stamp(),
-        _ => false,
-    }
+    V4_COMMON.contains(&id) || id == "pressure_smoothing"
+        || (brush.is_stamp()
+            && (V4_STAMP.contains(&id) || matches!(id, "spacing_offset_px" | "burnt_edge" | "wet_edge")))
 }
 
 pub(crate) fn apply_stored(
@@ -1289,18 +1304,27 @@ pub(crate) fn apply_stored(
 ) -> Result<BrushSnapshot, crate::WorkspaceValidationError> {
     if !value.is_finite() { return Err("Invalid brush setting value".into()); }
     let mut next = brush.clone();
+    use layer_core::{AlphaCutoffMode::*, AmplitudeLaw::*, AngleLaw::*, CountLaw::*, CurveEvaluator::*, InputFilter::*};
+    fn pick<T>(v: f32, a: T, b: T) -> T { if v == 1.0 { b } else { a } }
+    let (stamp, bit) = (brush.is_stamp(), matches!(value, 0.0 | 1.0));
     match id {
         "pressure_smoothing" if (0.0..=1.0).contains(&value) => next.stabilization.pressure_smoothing = value,
-        "spacing_offset_px" if brush.is_stamp() && (0.0..=16.0).contains(&value) => next.path.spacing_offset_px = value,
-        "burnt_edge" if brush.is_stamp() && (0.0..=1.0).contains(&value) => next.rendering.burnt_edge = value,
-        "wet_edge" if brush.is_stamp() && (0.0..=1.0).contains(&value) => next.rendering.wet_edge = value,
+        "spacing_offset_px" if stamp && (0.0..=16.0).contains(&value) => next.path.spacing_offset_px = value,
+        "burnt_edge" if stamp && (0.0..=1.0).contains(&value) => next.rendering.burnt_edge = value,
+        "wet_edge" if stamp && (0.0..=1.0).contains(&value) => next.rendering.wet_edge = value,
         "min_size" if (0.0..=MAX_BRUSH_DIAMETER).contains(&value) => next.bounds.minimum_size = value,
         "max_size" if (0.01..=MAX_BRUSH_DIAMETER).contains(&value) => next.bounds.maximum_size = value,
         "min_opacity" if (0.0..=1.0).contains(&value) => next.bounds.minimum_opacity = value,
         "max_opacity" if (0.0..=1.0).contains(&value) => next.bounds.maximum_opacity = value,
-        "alpha_cutoff_mode" if brush.is_stamp() && matches!(value, 0.0 | 1.0) => next.rendering.alpha_cutoff_mode = if value == 1.0 { AlphaCutoffMode::Hard } else { AlphaCutoffMode::Smooth },
-        "curve_evaluator" if matches!(value, 0.0 | 1.0) => next.curve_evaluator = if value == 1.0 { CurveEvaluator::NaturalTable } else { CurveEvaluator::CapyResponse },
-        "input_filter" if matches!(value, 0.0 | 1.0) => next.stabilization.filter = if value == 1.0 { layer_core::InputFilter::Ordered } else { layer_core::InputFilter::Causal },
+        "alpha_cutoff_mode" if stamp && bit => next.rendering.alpha_cutoff_mode = pick(value, Smooth, Hard),
+        "curve_evaluator" if bit => next.curve_evaluator = pick(value, CapyResponse, NaturalTable),
+        "input_filter" if bit => next.stabilization.filter = pick(value, Causal, Ordered),
+        "count_law" if stamp && bit => next.shape.count_law = pick(value, InclusiveRange, GatedExcess),
+        "amplitude_law" if stamp && bit => next.shape.amplitude_law = pick(value, Symmetric, OneSided),
+        "angle_law" if stamp && bit => next.shape.angle_law = pick(value, FollowRegister, Simultaneous),
+        "follow_direction" if (-1.0..=1.0).contains(&value) => next.shape.follow_direction = value,
+        "follow_tilt" if (0.0..=1.0).contains(&value) => next.shape.follow_tilt = value,
+        "follow_twist" if (0.0..=1.0).contains(&value) => next.shape.follow_twist = value,
         _ => return Err("Invalid brush setting value".into()),
     }
     validate_settled(&next)?;
@@ -1672,6 +1696,7 @@ const DEFINITIONS: &[Definition] = &[
             step: std::f64::consts::PI / 180.0,
             resolution: 0.0001,
             digits: 0,
+            min: -1e4, soft_min: -std::f64::consts::PI, max: 1e4, soft_max: std::f64::consts::PI,
             ..NumericControl::number(-std::f64::consts::PI, std::f64::consts::PI, 0.01, 2).unit("°")
         },
         |b| Some(&mut b.angle_radians),
@@ -1987,7 +2012,7 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
     }
     if let Some((_, base, target, sensor)) = dynamic(id) {
         self::value(brush, base).ok_or("This setting is not used by the selected tool")?;
-        NumericControl::percent().validate(value, crate::brush_settings::PenInput::of(sensor).label())?;
+        dynamic_numeric(brush).validate(value, crate::brush_settings::PenInput::of(sensor).label())?;
         let mut next = brush.clone();
         set_dynamic(&mut next, target, sensor, value);
         validate_settled(&next)?;

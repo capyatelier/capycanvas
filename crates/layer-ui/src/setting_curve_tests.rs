@@ -247,7 +247,7 @@ fn natural_evaluator_reuses_unchanged_tables_and_tracks_three_point_edit_and_sha
 
     assert!(tools.use_shared_curve(id, curve_key("size@pressure")).unwrap());
     let after_shared = tools.brush(id).unwrap();
-    assert!(!after_shared.natural_curves.as_ref().unwrap().has(PressureSize));
+    assert!(after_shared.natural_curves.as_ref().unwrap().table(PressureSize).is_none());
     assert!(after_shared.natural_curves.as_ref().unwrap().table(PressureOverall).unwrap()
         .shares_storage_with(before.natural_curves.as_ref().unwrap().table(PressureOverall).unwrap()));
     let expected_shared = layer_core::NaturalCurveTable::from_knots(&[[0.0, 0.0], [0.5, 0.2], [1.0, 1.0]]).sample(0.5);

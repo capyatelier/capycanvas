@@ -409,7 +409,7 @@ impl BrushArchiveManifest {
                 return Err(inv("Brush references a missing set"));
             }
             let baseline = validate_authored(base, tools::defaults(base), &b.settings, None, &b.colors, &b.curves, None, b.images(), b.brush_type, b.options.as_ref()).map_err(ManifestError::Invalid)?;
-            baselines.insert(b.uid, (base, baseline));
+            baselines.insert(b.uid, (base, baseline, &b.settings, &b.curves));
         }
         let check_set = |r: PortableSetRef| match r { PortableSetRef::Builtin(_) => Ok(()), PortableSetRef::Own(u) if set_uids.contains(&u) => Ok(()), _ => Err(inv("Manifest references an unknown set")) };
         let check_brush = |r: PortableBrushRef| match r { PortableBrushRef::Builtin(_) => Ok(()), PortableBrushRef::Own(u) if baselines.contains_key(&u) => Ok(()), _ => Err(inv("Manifest references an unknown brush")) };
@@ -434,16 +434,15 @@ impl BrushArchiveManifest {
         }
         let mut ov_targets = HashSet::new();
         let empty = crate::CurveOverrides::new();
-        let saved_of: HashMap<_, _> = self.brushes.iter().map(|b| (b.uid, (&b.settings, &b.curves))).collect();
         for ov in &self.overrides {
             check_brush(ov.target)?;
             if !ov_targets.insert(ov.target) { return Err(ManifestError::DuplicateBrushUid); }
-            let (base, baseline) = match ov.target { PortableBrushRef::Builtin(p) => (p, tools::defaults(p)), PortableBrushRef::Own(u) => baselines[&u].clone() };
-            let (saved_settings, saved_curves) = match ov.target {
-                PortableBrushRef::Own(u) => saved_of.get(&u).map_or((None, &empty), |&(s, c)| (Some(s), c)),
-                PortableBrushRef::Builtin(_) => (None, &empty),
+            let (base, baseline, saved_s, saved_c) = match ov.target {
+                PortableBrushRef::Builtin(p) => (p, tools::defaults(p), None, &empty),
+                PortableBrushRef::Own(u) => { let (b, s, sv, cv) = &baselines[&u]; (*b, s.clone(), Some(*sv), *cv) }
             };
-            validate_authored(base, baseline, &ov.settings, saved_settings, &ov.colors, &ov.curves, Some(saved_curves), ov.images(), ov.brush_type, None).map_err(ManifestError::Invalid)?;
+            validate_authored(base, baseline, &ov.settings, saved_s, &ov.colors, &ov.curves,
+                Some(saved_c), ov.images(), ov.brush_type, None).map_err(ManifestError::Invalid)?;
         }
         for &r in self.pins.iter().chain(&self.hidden_brushes) { check_brush(r)?; }
         for &r in &self.hidden_sets { check_set(r)?; }
