@@ -17,6 +17,7 @@ use std::{
 
 mod smoothing;
 pub mod ordered_filter;
+mod ordered_taper;
 mod completion;
 mod taper;
 #[cfg(test)]
@@ -109,6 +110,7 @@ struct EvaluatedDab {
     grain_meta: [f32; 2],
     roundness: f32,
     tilt_fade: [f32; 2],
+    taper: Option<ordered_taper::TaperHit>,
     values: Registers,
 }
 
@@ -122,7 +124,11 @@ struct Evaluation {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TipGeometry {
-    pub(crate) diameter: f32, pub(crate) roundness: f32, pub(crate) radii: [f32; 2], pub(crate) offset: [f32; 2],
+    pub(crate) diameter: f32,
+    pub(crate) roundness: f32,
+    pub(crate) radii: [f32; 2],
+    pub(crate) offset: [f32; 2],
+    taper: Option<ordered_taper::TaperHit>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +161,7 @@ struct OrderedPath {
     emitted_copies: usize,
     grain_read: [f32; 2],
     grain_prev: [f32; 2],
+    taper: Option<Box<ordered_taper::OrderedTaper>>,
 }
 
 /// Stateful emitter for one stroke. Reset it with the committed stroke ID so
@@ -385,6 +392,8 @@ impl DabGenerator {
         self.diameter_scale = ctx.diameter_scale(brush);
         if brush.stabilization.filter == layer_core::InputFilter::Ordered {
             self.path.ctx = Some(ctx);
+            self.path.taper = ordered_taper::OrderedTaperPlan::from_brush(brush, ctx)
+                .map(|p| Box::new(ordered_taper::OrderedTaper::new(p)));
             if brush.grain.as_ref().is_some_and(|g| g.offset_jitter
                 && g.placement == layer_core::GrainPlacement::Moving) {
                 self.path.grain_read = [0x2c1b_3c6d, 0x297a_2d39].map(|s| half_open_unit(hash32(self.stroke_seed ^ s)));
@@ -423,6 +432,9 @@ impl DabGenerator {
             self.track_spray_rest(pt, brush, output);
         }
         self.step_ordered(pipe, None, true, brush, output);
+        if let Some(show_end) = self.path.taper.as_ref().map(|t| t.plan.animate_tip) {
+            self.drain_ordered_taper(brush, show_end, false, false, output);
+        }
         if let Some(fg) = self.path.first_group.take() { output.extend_from_slice(&fg.dabs); }
         self.flush_contact(brush, output);
     }
@@ -434,6 +446,9 @@ impl DabGenerator {
         brush: &BrushSnapshot,
         output: &mut Vec<Dab>,
     ) -> Rect {
+        if let Some(pt) = point && let Some(taper) = self.path.taper.as_mut() {
+            taper.raw.push(pt, taper.plan);
+        }
         let mut damage = Rect::EMPTY;
         let destep = pipe.destep_active();
         pipe.step(point, |s| {
@@ -456,22 +471,58 @@ impl DabGenerator {
         &mut self, point: Option<StrokePoint>, defer_first: bool, brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
         let InputPipeline::Ordered(mut o) = std::mem::take(&mut self.input) else { unreachable!() };
-        let damage = self.step_ordered(Arc::make_mut(&mut o), point, defer_first, brush, output);
+        let mut damage = self.step_ordered(Arc::make_mut(&mut o), point, defer_first, brush, output);
         self.input = InputPipeline::Ordered(o);
+        if point.is_some() && self.path.taper.is_some() {
+            damage = damage.union(self.drain_ordered_taper(brush, false, false, true, output));
+        }
         damage
     }
-    fn tip_geometry(&self, pose: DynamicPoint, v: Registers, brush: &BrushSnapshot, chord: [f32; 2]) -> TipGeometry {
+    fn tip_geometry(
+        &self, pose: DynamicPoint, v: Registers, brush: &BrushSnapshot, chord: [f32; 2],
+        taper: Option<ordered_taper::TaperQuery<'_>>,
+    ) -> TipGeometry {
         query_tip_geometry(
-            brush, self.ordered_context(), self.diameter_scale, (v.diameter, v.aspect), pose, chord[0], chord[1],
+            brush, self.ordered_context(), self.diameter_scale, (v.diameter, v.aspect), pose, chord, taper,
         )
     }
-    fn ordered_step(&self, pose: DynamicPoint, brush: &BrushSnapshot) -> f32 {
+    fn ordered_step(
+        &self, pose: DynamicPoint, brush: &BrushSnapshot, taper: Option<ordered_taper::TaperQuery<'_>>,
+    ) -> f32 {
         let v = self.mapped_values(pose, brush, 0, self.dab_index, None);
-        let g = self.tip_geometry(pose, v, brush, self.path.chord);
+        let q = taper.filter(|t| t.plan.needs_rewalk());
+        let g = self.tip_geometry(pose, v, brush, self.path.chord, q);
+        let (round, thin) = g.taper.map_or((g.roundness, 1.0), |t| (t.round_out, t.d));
         let legacy = brush.options.as_deref().is_some_and(|o| o.legacy_spacing_stride);
         layer_core::spacing_step_px(
-            brush.spacing, legacy, g.diameter, brush.tip == layer_core::BrushTip::AnalyticEllipse, g.roundness, 1.0,
+            brush.spacing, legacy, g.diameter, brush.tip == layer_core::BrushTip::AnalyticEllipse, round, thin,
         )
+    }
+    fn place_ordered_first(
+        &mut self, curr: DynamicPoint, defer_first: bool, taper: Option<ordered_taper::TaperQuery<'_>>,
+        brush: &BrushSnapshot, output: &mut Vec<Dab>,
+    ) -> Rect {
+        if holds_first_imprint(brush) { self.held_imprint = Some(curr); return Rect::EMPTY; }
+        let mut damage = Rect::EMPTY;
+        if taper.is_none() { self.open_second(curr, brush); }
+        let eff = if brush.shape.follow_tilt > 0.5 && self.ordered_context().is_pen {
+            0.0
+        } else {
+            brush.shape.follow_direction
+        };
+        if !defer_first {
+            self.place_stamp_taper(curr, taper, brush, output, &mut damage);
+            return damage;
+        }
+        let mut first = Vec::new();
+        self.place_stamp_taper(curr, taper, brush, &mut first, &mut damage);
+        if eff != 0.0 || first.len() > 1 {
+            let rest = resting_heading(eff, self.stroke_turn(brush));
+            self.path.first_group = Some(FirstGroup { dabs: Arc::from(first), rest, eff });
+            return Rect::EMPTY;
+        }
+        output.extend(first);
+        damage
     }
     #[allow(clippy::too_many_arguments)]
     fn feed_ordered(
@@ -482,23 +533,14 @@ impl DabGenerator {
         let Some(c) = self.last else {
             let curr = dyn_pt(pt, lanes, 0.0, 0.0);
             self.last = Some(curr);
-            if holds_first_imprint(brush) { self.held_imprint = Some(curr); return Rect::EMPTY; }
-            let mut damage = Rect::EMPTY;
-            self.open_second(curr, brush);
-            let eff = if brush.shape.follow_tilt > 0.5 && ctx.is_pen { 0.0 } else { brush.shape.follow_direction };
-            if !defer_first {
-                self.place_stamp(curr, brush, output, &mut damage);
-                return damage;
-            }
-            let mut first = Vec::new();
-            self.place_stamp(curr, brush, &mut first, &mut damage);
-            if eff != 0.0 || first.len() > 1 {
-                let rest = resting_heading(eff, self.stroke_turn(brush));
-                self.path.first_group = Some(FirstGroup { dabs: Arc::from(first), rest, eff });
+            if self.path.taper.is_some() {
+                self.open_second(curr, brush);
+                self.path.taper.as_mut().unwrap().poses.push_back(ordered_taper::PendingPose {
+                    pose: curr, chord: [0.0; 2], heading_rad: None, initial_direction: None, first: true,
+                });
                 return Rect::EMPTY;
             }
-            output.extend(first);
-            return damage;
+            return self.place_ordered_first(curr, defer_first, None, brush, output);
         };
         let q = layer_core::OrderedStrokeContext::positive_or_one(ctx.zoom / ctx.display_scale);
         let tail = self.path.next.unwrap_or(c);
@@ -534,6 +576,70 @@ impl DabGenerator {
         brush: &BrushSnapshot, output: &mut Vec<Dab>,
     ) -> Rect {
         let p0 = if p3.is_some() || !self.ordered_context().exact { self.path.prev } else { None };
+        let Some(mut taper) = self.path.taper.take() else {
+            let (end_pt, damage) = self.walk_ordered_chord(p0, p1, p2, p3, None, None, brush, output);
+            (self.path.prev, self.last) = (Some(p1), Some(end_pt));
+            return damage;
+        };
+        let cp = self.walk_checkpoint(taper.pose_end());
+        let clen = (p2.position().x - p1.position().x).hypot(p2.position().y - p1.position().y);
+        if clen > 1e-4 { self.step_second(p1, p2, clen, brush); }
+        let end_distance = if taper.raw.start_settled(taper.plan) && taper.start_walked {
+            let mut poses = std::mem::take(&mut taper.poses);
+            let query = taper.query(p2.stroke_distance, false);
+            let (end_pt, _) = self.walk_ordered_chord(p0, p1, p2, p3, Some(query), Some(&mut poses), brush, output);
+            taper.poses = poses;
+            let d = end_pt.stroke_distance;
+            if taper.plan.end_rewalks() {
+                taper.push_chord(ordered_taper::RecordedChord { p0, p1, p2, p3, end_distance: d, cp });
+            } else { taper.push_knot(d); }
+            d
+        } else {
+            let d = chord_arc_length(p0, p1, p2, p3);
+            taper.push_chord(ordered_taper::RecordedChord { p0, p1, p2, p3, end_distance: d, cp });
+            self.settle_taper_start(&mut taper, d, brush);
+            d
+        };
+        self.path.taper = Some(taper);
+        (self.path.prev, self.last) = (Some(p1), Some(DynamicPoint { stroke_distance: end_distance, ..p2 }));
+        Rect::EMPTY
+    }
+    fn walk_checkpoint(&self, pose_ordinal: usize) -> ordered_taper::WalkCheckpoint {
+        ordered_taper::WalkCheckpoint {
+            heading_vec: self.path.heading_vec, heading_rad: self.path.heading_rad,
+            initial_direction: self.initial_direction, pending_gap: self.path.pending_gap,
+            gap_index: self.path.gap_index, moved: self.path.moved, pose_ordinal,
+        }
+    }
+    fn settle_taper_start(&mut self, taper: &mut ordered_taper::OrderedTaper, walked: f32, brush: &BrushSnapshot) {
+        if !taper.start_walked && taper.raw.start_settled(taper.plan) {
+            taper.start_walked = true;
+            self.rewalk_taper_from(taper, 0, walked, false, brush);
+            if !taper.plan.end_rewalks() { taper.chords.clear(); }
+        }
+    }
+    fn flush_first_group(&mut self, dir: f32, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect) {
+        let Some(fg) = self.path.first_group.take() else { return; };
+        let (ds, dc) = (fg.eff * (dir - fg.rest)).sin_cos();
+        let q = std::f32::consts::FRAC_PI_4 + self.stroke_turn(brush);
+        let dg = brush.grain.as_ref().filter(|g| g.placement == layer_core::GrainPlacement::Moving)
+            .map_or(0.0, |g| g.rotate_with_stroke * (wrap_pi(q + fg.eff * dir) - wrap_pi(q + fg.eff * fg.rest)));
+        for mut d in fg.dabs.iter().copied() {
+            if fg.eff != 0.0 {
+                let [c, s] = d.rotation;
+                d.rotation = [c * dc - s * ds, s * dc + c * ds];
+                if d.previous_contact[3] > 0.0 { d.previous_contact[2] += dg; }
+            }
+            include_dab(damage, d);
+            output.push(d);
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn walk_ordered_chord(
+        &mut self, p0: Option<DynamicPoint>, p1: DynamicPoint, p2: DynamicPoint, p3: Option<DynamicPoint>,
+        taper: Option<ordered_taper::TaperQuery<'_>>, mut poses: Option<&mut VecDeque<ordered_taper::PendingPose>>,
+        brush: &BrushSnapshot, output: &mut Vec<Dab>,
+    ) -> (DynamicPoint, Rect) {
         let (cdx, cdy) = (p2.position().x - p1.position().x, p2.position().y - p1.position().y);
         let clen = cdx.hypot(cdy);
         self.path.chord = [cdy.atan2(cdx), clen];
@@ -542,6 +648,7 @@ impl DabGenerator {
             brush.resolved_diameter(), self.diameter_scale,
         );
         let sp_speed = brush.options.as_deref().map_or(0.0, |o| o.spacing_speed);
+        let max_poses = self.dab_budget.map_or(400_000, |b| b.min(400_000));
         let (mut from, mut arc, mut damage) = (p1, p1.stroke_distance, Rect::EMPTY);
         for i in 1..=pieces {
             let t = i as f32 / pieces as f32;
@@ -565,31 +672,25 @@ impl DabGenerator {
                 let turns = dir / std::f32::consts::TAU;
                 self.initial_direction.get_or_insert(turns);
                 if self.path.heading_rad.replace(dir).is_none() {
-                    if let Some(fg) = self.path.first_group.take() {
-                        let (ds, dc) = (fg.eff * (dir - fg.rest)).sin_cos();
-                        let q = std::f32::consts::FRAC_PI_4 + self.stroke_turn(brush);
-                        let dg = brush.grain.as_ref().filter(|g| g.placement == layer_core::GrainPlacement::Moving)
-                            .map_or(0.0, |g| g.rotate_with_stroke
-                                * (wrap_pi(q + fg.eff * dir) - wrap_pi(q + fg.eff * fg.rest)));
-                        for mut d in fg.dabs.iter().copied() {
-                            if fg.eff != 0.0 {
-                                let [c, s] = d.rotation;
-                                d.rotation = [c * dc - s * ds, s * dc + c * ds];
-                                if d.previous_contact[3] > 0.0 { d.previous_contact[2] += dg; }
-                            }
-                            include_dab(&mut damage, d);
-                            output.push(d);
+                    if let Some(buf) = poses.as_deref_mut() {
+                        if let Some(fp) = buf.front_mut().filter(|p| p.first) {
+                            fp.heading_rad = Some(dir);
+                            fp.initial_direction = self.initial_direction;
                         }
+                    } else {
+                        self.flush_first_group(dir, brush, output, &mut damage);
+                        let m = DynamicPoint {
+                            direction_turns: turns.rem_euclid(1.0), direction_unwrapped: turns, speed: to.speed, ..from
+                        };
+                        self.release_imprint(Some(m), brush, output, &mut damage);
                     }
-                    let m = DynamicPoint {
-                        direction_turns: turns.rem_euclid(1.0), direction_unwrapped: turns, speed: to.speed, ..from
-                    };
-                    self.release_imprint(Some(m), brush, output, &mut damage);
                 }
             }
-            self.step_second(from, to, l, brush);
-            let (mut last, mut done) = (self.ordered_step(from, brush), 0.0_f32);
-            while self.path.emitted_copies < 400_000 && !self.budget_exceeded {
+            if poses.is_none() { self.step_second(from, to, l, brush); }
+            let (mut last, mut done) = (self.ordered_step(from, brush, taper), 0.0_f32);
+            while !self.budget_exceeded
+                && self.path.emitted_copies + poses.as_ref().map_or(0, |b| b.len()) < max_poses
+            {
                 let rem = self.path.pending_gap.take().unwrap_or_else(|| {
                     let at = ordered_interpolate(from, to, (done / l).clamp(0.0, 1.0));
                     let j = if brush.path.spacing_jitter > 0.0 {
@@ -601,16 +702,123 @@ impl DabGenerator {
                     } else { 0.0 };
                     let widen = at.speed.clamp(0.0, 1.0) * sp_speed * 10.0 + j;
                     self.path.gap_index = self.path.gap_index.wrapping_add(1);
-                    last = ((1.0 + widen.max(0.0)) * 0.5 * (last + self.ordered_step(at, brush))).max(0.25);
+                    last = ((1.0 + widen.max(0.0)) * 0.5 * (last + self.ordered_step(at, brush, taper))).max(0.25);
                     last
                 });
                 if done + rem > l { self.path.pending_gap = Some(done + rem - l); break; }
                 done += rem;
-                self.place_stamp(ordered_interpolate(from, to, (done / l).clamp(0.0, 1.0)), brush, output, &mut damage);
+                let at = ordered_interpolate(from, to, (done / l).clamp(0.0, 1.0));
+                if let Some(buf) = poses.as_deref_mut() {
+                    buf.push_back(ordered_taper::PendingPose {
+                        pose: at, chord: self.path.chord, heading_rad: self.path.heading_rad,
+                        initial_direction: self.initial_direction, first: false,
+                    });
+                } else {
+                    self.place_stamp_taper(at, taper, brush, output, &mut damage);
+                }
             }
             from = to;
         }
-        (self.path.prev, self.path.chord, self.last) = (Some(p1), [0.0; 2], Some(from));
+        self.path.chord = [0.0; 2];
+        (from, damage)
+    }
+    fn rewalk_taper_from(
+        &mut self, taper: &mut ordered_taper::OrderedTaper, idx: usize, walked: f32, end_active: bool,
+        brush: &BrushSnapshot,
+    ) {
+        let Some(first) = taper.chords.get(idx) else { return; };
+        let cp = first.cp;
+        (self.path.heading_vec, self.path.heading_rad, self.initial_direction) =
+            (cp.heading_vec, cp.heading_rad, cp.initial_direction);
+        (self.path.pending_gap, self.path.gap_index, self.path.moved) = (cp.pending_gap, cp.gap_index, cp.moved);
+        let keep = cp.pose_ordinal.saturating_sub(taper.emitted_poses);
+        taper.poses.truncate(keep);
+        if keep == 1 && let Some(fp) = taper.poses.front_mut().filter(|p| p.first) && cp.heading_rad.is_none() {
+            (fp.heading_rad, fp.initial_direction) = (None, None);
+        }
+        let (mut poses, mut chords, query, mut dummy) = (
+            std::mem::take(&mut taper.poses), std::mem::take(&mut taper.chords),
+            taper.query(walked, end_active), Vec::new(),
+        );
+        for c in &mut chords.range_mut(idx..) {
+            c.cp = self.walk_checkpoint(taper.emitted_poses + poses.len());
+            self.walk_ordered_chord(c.p0, c.p1, c.p2, c.p3, Some(query), Some(&mut poses), brush, &mut dummy);
+        }
+        (taper.poses, taper.chords) = (poses, chords);
+    }
+    fn emit_pending_pose(
+        &mut self, p: ordered_taper::PendingPose, query: ordered_taper::TaperQuery<'_>,
+        tap_lift: bool, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
+    ) {
+        let saved = (self.path.chord, self.path.heading_rad, self.initial_direction);
+        if p.first {
+            (self.path.chord, self.path.heading_rad, self.initial_direction) = ([0.0; 2], None, None);
+            if tap_lift {
+                let (mut first, mut tmp) = (Vec::new(), Rect::EMPTY);
+                self.place_stamp_taper(p.pose, Some(query), brush, &mut first, &mut tmp);
+                if let Some(&d) = first.first() { include_dab(damage, d); output.push(d); }
+            } else {
+                *damage = damage.union(self.place_ordered_first(p.pose, true, Some(query), brush, output));
+                if let Some(dir) = p.heading_rad { self.flush_first_group(dir, brush, output, damage); }
+            }
+        } else {
+            (self.path.chord, self.path.heading_rad, self.initial_direction) =
+                (p.chord, p.heading_rad, p.initial_direction);
+            self.place_stamp_taper(p.pose, Some(query), brush, output, damage);
+        }
+        (self.path.chord, self.path.heading_rad, self.initial_direction) = saved;
+    }
+    fn finish_ordered_taper(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
+        let nonmirrored = matches!(&self.input, InputPipeline::Ordered(p) if p.has_nonmirrored_endpoint());
+        let ext = nonmirrored.then(|| self.path.taper.as_ref().and_then(|t| t.raw.classic_extension(t.plan))).flatten();
+        if let Some((mut h, mut theta, mut delta, steps)) = ext && let Some(mut cur) = self.last {
+            let pre = cur.stroke_distance;
+            for _ in 0..steps {
+                (h, delta) = (h * 0.66, delta * 1.125);
+                theta += delta;
+                let pos = Point { x: cur.position().x + h * theta.cos(), y: cur.position().y + h * theta.sin() };
+                let next = DynamicPoint {
+                    point: StrokePoint { position: pos, ..cur.point }, stroke_distance: cur.stroke_distance + h, ..cur
+                };
+                self.step_ordered_chord(cur, next, None, brush, output);
+                cur = self.last.unwrap();
+            }
+            if let Some(t) = self.path.taper.as_mut() { t.extension_len = (cur.stroke_distance - pre).max(0.0); }
+        }
+        self.drain_ordered_taper(brush, true, true, false, output)
+    }
+    fn drain_ordered_taper(
+        &mut self, brush: &BrushSnapshot, end_active: bool, lift: bool, safe_only: bool, output: &mut Vec<Dab>,
+    ) -> Rect {
+        let Some(mut taper) = self.path.taper.take() else { return Rect::EMPTY; };
+        let walked = self.last.map_or(0.0, |p| p.stroke_distance);
+        let (batch, drop_chords) = if safe_only {
+            self.settle_taper_start(&mut taper, walked, brush);
+            let (emit, drop_c) = taper.safe_emit_plan(walked);
+            taper.emitted_poses += emit;
+            (taper.poses.drain(..emit).collect::<Vec<_>>(), drop_c)
+        } else {
+            if !taper.start_walked {
+                self.rewalk_taper_from(&mut taper, 0, walked, end_active, brush);
+            } else if end_active && taper.plan.end_rewalks() && !taper.chords.is_empty() {
+                let idx = taper.rewalk_index(walked);
+                self.rewalk_taper_from(&mut taper, idx, walked, true, brush);
+            }
+            let batch = if lift {
+                taper.chords.clear();
+                taper.emitted_poses += taper.poses.len();
+                taper.poses.drain(..).collect()
+            } else { taper.poses.iter().copied().collect() };
+            (batch, 0)
+        };
+        let mut damage = Rect::EMPTY;
+        if !batch.is_empty() {
+            let query = taper.query(walked, end_active);
+            for p in batch { self.emit_pending_pose(p, query, lift && walked <= 0.0, brush, output, &mut damage); }
+            if drop_chords > 0 { taper.chords.drain(..drop_chords); }
+            if safe_only { taper.prune(walked); }
+        }
+        self.path.taper = Some(taper);
         damage
     }
 
@@ -1307,6 +1515,9 @@ impl DabGenerator {
 
     pub(crate) fn finish_contact(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
         let mut damage = if self.is_ordered() { self.run_ordered(None, true, brush, output) } else { Rect::EMPTY };
+        if self.path.taper.is_some() {
+            damage = damage.union(self.finish_ordered_taper(brush, output));
+        }
         if let Some(fg) = self.path.first_group.take() {
             let slice = if self.path.moved { &fg.dabs[..] } else { &fg.dabs[..1.min(fg.dabs.len())] };
             for &d in slice { include_dab(&mut damage, d); output.push(d); }
@@ -1340,7 +1551,13 @@ impl DabGenerator {
     fn place_stamp(
         &mut self, pose: DynamicPoint, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
     ) -> f32 {
-        let evaluated = self.evaluate(pose, brush);
+        self.place_stamp_taper(pose, None, brush, output, damage)
+    }
+    fn place_stamp_taper(
+        &mut self, pose: DynamicPoint, taper: Option<ordered_taper::TaperQuery<'_>>,
+        brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect,
+    ) -> f32 {
+        let evaluated = self.eval_dab_taper(pose, brush, true, taper);
         let gap = spacing_for(evaluated.dab, evaluated.spacing, brush.path.spacing_offset_px);
         self.emit_contacts(evaluated, brush, output, damage);
         gap
@@ -1565,6 +1782,13 @@ impl DabGenerator {
     }
 
     fn eval_dab(&mut self, point: DynamicPoint, brush: &BrushSnapshot, commit: bool) -> EvaluatedDab {
+        self.eval_dab_taper(point, brush, commit, None)
+    }
+
+    fn eval_dab_taper(
+        &mut self, point: DynamicPoint, brush: &BrushSnapshot, commit: bool,
+        taper: Option<ordered_taper::TaperQuery<'_>>,
+    ) -> EvaluatedDab {
         let dab_index = self.dab_index;
         let variant = if brush.is_stamp() {
             stamp_dab_seed(self.stroke_seed, dab_index, 0)
@@ -1573,7 +1797,7 @@ impl DabGenerator {
         };
         self.dab_index = self.dab_index.wrapping_add(1);
         let mut evaluation = if commit { self.evaluation } else { Evaluation { last: Some(point), ..self.evaluation } };
-        let evaluated = self.evaluate_variant(&mut evaluation, point, brush, variant, dab_index, None);
+        let evaluated = self.evaluate_variant_taper(&mut evaluation, point, brush, variant, dab_index, None, taper);
         if commit { self.evaluation = evaluation; }
         evaluated
     }
@@ -1631,6 +1855,20 @@ impl DabGenerator {
         dab_index: u32,
         transfer: Option<Transfer>,
     ) -> EvaluatedDab {
+        self.evaluate_variant_taper(evaluation, point, brush, variant, dab_index, transfer, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_variant_taper(
+        &self,
+        evaluation: &mut Evaluation,
+        point: DynamicPoint,
+        brush: &BrushSnapshot,
+        variant: u32,
+        dab_index: u32,
+        transfer: Option<Transfer>,
+        taper: Option<ordered_taper::TaperQuery<'_>>,
+    ) -> EvaluatedDab {
         let mut values = self.mapped_values(point, brush, variant, dab_index, transfer);
         let ctx = self.ordered_context();
         let direction = if self.is_ordered() && brush.is_stamp() {
@@ -1643,7 +1881,8 @@ impl DabGenerator {
         let lean = point.point.tilt[0].hypot(point.point.tilt[1]);
         let (tilt_direction, tilt) = (point.point.tilt[1].atan2(point.point.tilt[0]), (lean / 1.2).clamp(0.0, 1.0));
         let chord = [if self.path.chord[1] > 0.0 { self.path.chord[0] } else { direction }, self.path.chord[1]];
-        let geom = self.tip_geometry(point, values, brush, chord);
+        let geom = self.tip_geometry(point, values, brush, chord, taper);
+        let mut taper_hit = geom.taper;
         let (diameter, mut radii) = (geom.diameter, geom.radii);
         let center = Point { x: point.position().x + geom.offset[0], y: point.position().y + geom.offset[1] };
         let mut grain_turn = 0.0;
@@ -1725,11 +1964,18 @@ impl DabGenerator {
                 } else { brush.flow };
                 let rest = f_raw.clamp(0.0, 1.0).powf(0.4) * t_op * b_op;
                 let op_p = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Pressure);
-                let a_op = if ctx.pressure_enabled || ctx.finger_force.is_some() {
+                let a_op = if ctx.pressure_active() {
                     signed_pressure_factor(op_p, point.response_lanes[1])
                 } else { 1.0 };
                 let (min_o, max_o) = (brush.bounds.minimum_opacity, brush.bounds.maximum_opacity);
                 let mut alpha = (min_o + (max_o - min_o) * rest * a_op).clamp(0.01, 1.0).powf(2.5);
+                if let Some(hit) = &mut taper_hit && hit.fading && a_op > 0.0 {
+                    let a1 = signed_pressure_factor(op_p, point.response_lanes[1] * hit.k);
+                    let h = (max_o - min_o) * rest;
+                    let q = (1.0 - min_o) / h;
+                    let u = if h > 0.0 && q.is_finite() { q.max(1.0) } else { f32::INFINITY };
+                    hit.o_mult *= (a1.min(u) / a_op.min(u)).max(0.0).powf(2.5);
+                }
                 let through = brush.natural_curve_sample(
                     layer_core::ResponseChannel::TransferModulation, point.response_lanes[4].clamp(0.0, 1.0),
                 );
@@ -1742,9 +1988,9 @@ impl DabGenerator {
                 }
                 values.opacity = if capped { cap } else { 1.0 };
                 let (b0, b1) = (o.bleed[0], (o.bleed[1] * reach(Tc::Bleed)).clamp(0.0, 1.0));
-                let bleed = (brush.is_stamp() && b0 + b1 > 0.0).then(|| {
-                    (b0 + b1, (b0 * point.response_lanes[2].clamp(0.0, 1.0) + b1) / (b0 + b1))
-                });
+                let bp = taper_hit.filter(|h| h.fading)
+                    .map_or(point.response_lanes[2], |h| point.response_lanes[2] * h.k).clamp(0.0, 1.0);
+                let bleed = (brush.is_stamp() && b0 + b1 > 0.0).then(|| (b0 + b1, (b0 * bp + b1) / (b0 + b1)));
                 let gt = if o.tilt_enabled(Tc::GrainDepth) { reach(Tc::GrainDepth) } else { 0.0 };
                 (alpha.clamp(0.0, 1.0), reach(Tc::Gradation), gt, bleed)
             } else {
@@ -1825,6 +2071,7 @@ impl DabGenerator {
             grain_meta: [grain_turn, grain_tilt],
             roundness: geom.roundness,
             tilt_fade,
+            taper: taper_hit,
             values,
             pose: point,
             variant,
@@ -1928,7 +2175,7 @@ impl DabGenerator {
         };
         let copy_seed = self.rng;
         for particle in 0..count {
-            if !self.consume_dab_budget() {
+            if (self.is_ordered() && self.path.emitted_copies >= 400_000) || !self.consume_dab_budget() {
                 return (copy_seed, particle);
             }
             let variant = if stamp {
@@ -1936,12 +2183,13 @@ impl DabGenerator {
             } else {
                 self.next_random()
             };
-            let (mut dab, size_s, spread) = self.copy_contact(evaluated, brush, variant);
+            let (mut dab, size_s, spread, unthinned_center) = self.copy_contact(evaluated, brush, variant);
             if stamp {
                 dab.previous_contact = pack_stamp_dab_metadata(evaluated.tilt_fade, evaluated.direction_radians, brush.diameter);
                 dab.previous[3] = stamp_tip_index(&brush.tip, evaluated.index, u32::from(particle), variant) as f32;
                 if brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
-                    self.apply_ordered_grain(evaluated, brush, variant, size_s, spread, &mut dab);
+                    if let Some(t) = evaluated.taper { dab.previous_contact[1] = 1.0 + t.s; }
+                    self.apply_ordered_grain(evaluated, brush, variant, size_s, spread, unthinned_center, &mut dab);
                 }
             } else if is_swept_contact(brush) {
                 connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab, strand_diameter(brush).is_some());
@@ -1954,8 +2202,10 @@ impl DabGenerator {
         (copy_seed, count)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_ordered_grain(
-        &mut self, eval: &EvaluatedDab, brush: &BrushSnapshot, variant: u32, size_s: f32, spread: f32, dab: &mut Dab,
+        &mut self, eval: &EvaluatedDab, brush: &BrushSnapshot, variant: u32, size_s: f32, spread: f32,
+        unthinned_center: Point, dab: &mut Dab,
     ) {
         let Some(grain) = &brush.grain else { return; };
         use layer_core::ResponseChannel as Rc;
@@ -1972,19 +2222,27 @@ impl DabGenerator {
         let (a_px, f) = layer_core::ordered_grain_base(grain.scale);
         let sq = eval.dab.radii[0] * 2.0
             / if brush.tip == layer_core::BrushTip::AnalyticEllipse { layer_core::ANALYTIC_UNIT_SCALE } else { 1.0 };
-        let (q, z, fc) = ((sq * size_s).max(0.001), (o.grain_zoom * curve(Rc::GrainZoom)).clamp(0.0, 1.0),
-            f * curve(Rc::GrainScale));
+        let (z, fc) = ((o.grain_zoom * curve(Rc::GrainZoom)).clamp(0.0, 1.0), f * curve(Rc::GrainScale));
         let ck = 256.0 * std::f32::consts::SQRT_2;
-        let t = (q / ((std::f32::consts::FRAC_1_SQRT_2 / fc.max(1.0 / 32.0)) * (1.0 - z)
-            + (q / (ck * fc).max(ck / 4096.0)) * z)).max(1.0);
-        let step = (o.grain_movement * curve(Rc::GrainMovement)) / t;
-        for (i, c) in [dab.center.x, dab.center.y].into_iter().enumerate() {
-            self.path.grain_read[i] += (c - self.path.grain_prev[i]) * step;
-            self.path.grain_prev[i] = c;
-            dab.previous[i + 1] = self.path.grain_read[i] * t;
+        let tile = |width: f32| {
+            let q = width.max(0.001);
+            (q / ((std::f32::consts::FRAC_1_SQRT_2 / fc.max(1.0 / 32.0)) * (1.0 - z)
+                + (q / (ck * fc).max(ck / 4096.0)) * z)).max(1.0)
+        };
+        let t_orig = tile(sq * size_s);
+        let t_out = eval.taper.map_or(t_orig, |t| tile(sq * t.d * size_s));
+        let step = (o.grain_movement * curve(Rc::GrainMovement)) / t_orig;
+        let (dx, dy) = (unthinned_center.x - self.path.grain_prev[0], unthinned_center.y - self.path.grain_prev[1]);
+        self.path.grain_prev = [unthinned_center.x, unthinned_center.y];
+        let angle = if o.oriented { self.ordered_context().view_rotation } else { 0.0 };
+        let (sin, cos) = if angle != 0.0 && angle.is_finite() { angle.sin_cos() } else { (0.0, 1.0) };
+        let rot = [cos * dx - sin * dy, sin * dx + cos * dy];
+        for i in 0..2 {
+            self.path.grain_read[i] += rot[i] * step;
+            dab.previous[i + 1] = self.path.grain_read[i] * t_out;
         }
         dab.previous_contact[2] = grain.rotate_with_stroke * (eval.grain_meta[0] + spread);
-        dab.previous_contact[3] = (t / a_px.max(1.0)).max(0.001);
+        dab.previous_contact[3] = (t_out / a_px.max(1.0)).max(0.001);
     }
 
     fn record_contact(&mut self, pose: DynamicPoint, variant: u32, index: u32, copy_seed: u32, copies: u8) {
@@ -2006,7 +2264,7 @@ impl DabGenerator {
         self.interval_peak = 0.;
     }
 
-    fn copy_contact(&self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, variant: u32) -> (Dab, f32, f32) {
+    fn copy_contact(&self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, variant: u32) -> (Dab, f32, f32, Point) {
         let mut dab = evaluated.dab;
         let (mut size_s, mut spread) = (1.0_f32, 0.0_f32);
         let stamp = brush.is_stamp();
@@ -2014,6 +2272,7 @@ impl DabGenerator {
         let distortion = if brush.execution == layer_core::BrushExecution::Liquify
             && !matches!(brush.deform.mode, layer_core::LiquifyMode::Crystals | layer_core::LiquifyMode::Reconstruct)
             { brush.deform.distortion * 0.1 } else { 0. };
+        let mut scatter_reach = 1.0_f32;
         let (max_along, max_across) = if stamp && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided {
             use layer_core::{ResponseChannel as Rc, TiltGateChannel as Tc};
             let p = evaluated.pose.response_lanes[4].clamp(0.0, 1.0);
@@ -2021,6 +2280,7 @@ impl DabGenerator {
             let analytic = brush.tip == layer_core::BrushTip::AnalyticEllipse;
             let sq = if analytic { diameter / layer_core::ANALYTIC_UNIT_SCALE } else { diameter };
             let reach = 0.5 * sq * (1.0 + evaluated.roundness * evaluated.roundness).sqrt() + 1.0;
+            scatter_reach = reach;
             let axis = |base: f32, tch, rch| {
                 reach * base.max(0.0) * tilt_gate(brush, self.ordered_context().has_tilt(), lean, tch)
                     * brush.natural_curve_sample(rch, p)
@@ -2056,8 +2316,11 @@ impl DabGenerator {
             (shape(h0) * max_along, shape(h1) * max_across)
         };
         let (sin, cos) = evaluated.direction_radians.sin_cos();
-        dab.center.x += cos.mul_add(along, -sin * across);
-        dab.center.y += sin.mul_add(along, cos * across);
+        let (sx, sy) = (cos.mul_add(along, -sin * across), sin.mul_add(along, cos * across));
+        let unthinned_center = Point { x: dab.center.x + sx, y: dab.center.y + sy };
+        let scale = evaluated.taper.map_or(1.0, |t| ((scatter_reach - 1.0) * t.d + 1.0) / scatter_reach.max(1.0));
+        dab.center.x += sx * scale;
+        dab.center.y += sy * scale;
 
         if supports_tip_variation(brush) {
             let p = evaluated.pose.response_lanes[4].clamp(0.0, 1.0);
@@ -2073,11 +2336,13 @@ impl DabGenerator {
                 let m = xr.max(yr).max(0.001);
                 let (xs, ys) = ((xr / m).max(0.05), yr / m);
                 let floor = if brush.tip == layer_core::BrushTip::AnalyticEllipse { 0.25 } else { 0.01 };
-                let rx = (dab.radii[0] * size_s * xs).max(floor);
-                dab.radii = [rx, rx * (evaluated.roundness * ys / xs).clamp(0.05, 20.0)];
+                let (d_mult, round_out) = evaluated.taper.map_or((1.0, evaluated.roundness), |t| (t.d, t.round_out));
+                let rx = (dab.radii[0] * d_mult * size_s * xs).max(floor);
+                dab.radii = [rx, rx * (round_out * ys / xs).clamp(0.05, 20.0)];
                 let op_j = mapping_amount(brush, BrushTarget::Opacity, BrushSensor::Random).max(0.0);
                 let j_op = draw(op_j, layer_core::ResponseChannel::OpacityJitter, 0x5c3a_19e7);
-                dab.flow = (dab.flow * j_op).clamp(0.0, 1.0);
+                let base_flow = (dab.flow * j_op).clamp(0.0, 1.0);
+                dab.flow = evaluated.taper.map_or(base_flow, |t| (base_flow * t.o_mult).clamp(0.0, 1.0));
             } else {
                 let size = size_jitter(brush, variant);
                 dab.radii = [dab.radii[0] * size, dab.radii[1] * size];
@@ -2121,7 +2386,7 @@ impl DabGenerator {
         } else {
             resolve_color(self.space, brush.color_rgba_linear, evaluated.values, brush, variant, self.stroke_seed)
         };
-        (dab, size_s, spread)
+        (dab, size_s, spread, unthinned_center)
     }
 
     fn emit_dry(
@@ -2168,7 +2433,7 @@ impl DabGenerator {
 
     fn anchor_radius(&self, anchor: &Anchor, brush: &BrushSnapshot) -> f32 {
         let values = self.mapped_values(anchor.pose, brush, anchor.variant, self.dab_index, None);
-        let geom = self.tip_geometry(anchor.pose, values, brush, [0.0; 2]);
+        let geom = self.tip_geometry(anchor.pose, values, brush, [0.0; 2], None);
         let pose = brush.contact.unwrap().dry.unwrap()
             .pose(anchor.pose.point.tilt[0].hypot(anchor.pose.point.tilt[1]));
         let radii = dry_radii(geom.radii, pose);
@@ -2434,14 +2699,36 @@ fn signed_speed_factor(a: f32, speed: f32) -> f32 {
     if a >= 0.0 { 1.0 - a * v } else { 1.0 + a * (1.0 - v) }
 }
 
+fn chord_arc_length(
+    p0: Option<DynamicPoint>, p1: DynamicPoint, p2: DynamicPoint, p3: Option<DynamicPoint>,
+) -> f32 {
+    let clen = (p2.position().x - p1.position().x).hypot(p2.position().y - p1.position().y);
+    let pieces = if clen.is_finite() { ((clen / 4.0).ceil() as usize).clamp(1, 64) } else { 1 };
+    let (mut prev, mut arc) = (p1.position(), p1.stroke_distance);
+    for i in 1..=pieces {
+        let to = if i < pieces {
+            catmull_rom(
+                p0.map(DynamicPoint::position), p1.position(), p2.position(), p3.map(DynamicPoint::position),
+                i as f32 / pieces as f32,
+            )
+        } else { p2.position() };
+        arc += (to.x - prev.x).hypot(to.y - prev.y);
+        prev = to;
+    }
+    arc
+}
+
 fn query_tip_geometry(
     brush: &BrushSnapshot, ctx: layer_core::OrderedStrokeContext, z: f32,
-    (diameter_reg, aspect_reg): (f32, f32), pose: DynamicPoint, heading: f32, chord_len: f32,
+    (diameter_reg, aspect_reg): (f32, f32), pose: DynamicPoint, [heading, chord_len]: [f32; 2],
+    taper: Option<ordered_taper::TaperQuery<'_>>,
 ) -> TipGeometry {
     if brush.shape.amplitude_law == layer_core::AmplitudeLaw::Symmetric {
         let d = layer_core::OrderedStrokeContext::apply_diameter_scale(tip_diameter(brush, diameter_reg), z);
         let a = finite_or(aspect_reg, brush.aspect).clamp(0.02, 50.0);
-        return TipGeometry { diameter: d, roundness: 1.0 / a, radii: [d * 0.5, d * 0.5 / a], offset: [0.0; 2] };
+        return TipGeometry {
+            diameter: d, roundness: 1.0 / a, radii: [d * 0.5, d * 0.5 / a], offset: [0.0; 2], taper: None,
+        };
     }
     let def = layer_core::BrushOptions::default();
     let (o, (lower_raw, upper_raw), base_d) =
@@ -2454,9 +2741,7 @@ fn query_tip_geometry(
     let eval_z = |x: f32| (l + (d0 - l) * x.max(0.0)).min(u).min(if z > 1.0 { h_cap } else { f32::INFINITY });
     let sz_p = mapping_amount(brush, BrushTarget::Diameter, BrushSensor::Pressure);
     let sz_s = mapping_amount(brush, BrushTarget::Diameter, BrushSensor::Speed);
-    let a = if ctx.pressure_enabled || ctx.finger_force.is_some() {
-        signed_pressure_factor(sz_p, pose.response_lanes[0])
-    } else { 1.0 };
+    let a = if ctx.pressure_active() { signed_pressure_factor(sz_p, pose.response_lanes[0]) } else { 1.0 };
     let x = (a * signed_speed_factor(sz_s, pose.speed).max(0.0)).max(0.0);
     let (point, lanes) = (pose.point, pose.response_lanes);
     let (drawn, lean) = (eval_z(x), point.tilt[0].hypot(point.tilt[1]));
@@ -2469,17 +2754,36 @@ fn query_tip_geometry(
     let w = (d - g).max(0.001);
     let base_r = (if brush.aspect > 1.0 { 1.0 / brush.aspect } else { brush.aspect }).clamp(0.05, 1.0);
     let r0 = base_r * (1.0 - o.pressure_roundness_amount * (1.0 - lanes[3].clamp(0.0, 1.0)));
-    let mut r = (w / (w + g)) * eval_z(x * r0) / drawn.max(0.001) + (g / (w + g));
+    let old_r_ratio = (w / (w + g)) * eval_z(x * r0) / drawn.max(0.001) + (g / (w + g));
+    let mut r = old_r_ratio;
     if ctx.has_tilt() && (!ctx.in_pad || o.preview.is_some_and(|p| p.tilt_enabled)) {
         let rt = reach(layer_core::TiltGateChannel::Roundness);
         r *= o.tilt_roundness_max * (1.0 - rt) + (1.0 - o.tilt_roundness_amount) * rt;
     }
+    let taper_hit = taper.map(|tq| {
+        let [mut s, o_base, k] = tq.eased_triple(pose.stroke_distance);
+        let fading = tq.plan.fading();
+        let x1 = if fading {
+            (signed_pressure_factor(sz_p, lanes[0] * k) * signed_speed_factor(sz_s, pose.speed).max(0.0)).max(0.0)
+        } else { x };
+        if fading && drawn > 0.0 { s *= eval_z(x1) / drawn; }
+        let j = w / (w + g);
+        let d_factor = j * s + (1.0 - j);
+        let round_out = if (fading || j < 1.0) && old_r_ratio > 0.0 {
+            let j_new = if d_factor > 0.0 { j * s / d_factor } else { j };
+            let r_new = if fading { (lanes[3] * k).clamp(0.0, 1.0) } else { lanes[3].clamp(0.0, 1.0) };
+            let r0_new = base_r * (1.0 - o.pressure_roundness_amount * (1.0 - r_new));
+            let new_r_ratio = 1.0 - j_new + j_new * eval_z(x1 * r0_new) / eval_z(x1).max(0.001);
+            (r * (new_r_ratio / old_r_ratio)).clamp(0.05, 20.0)
+        } else { r };
+        ordered_taper::TaperHit { d: d_factor, s: s.clamp(0.0, 1.0), o_mult: o_base, k, fading, round_out }
+    });
     let rg = if ctx.has_tilt() && !ctx.in_pad { layer_core::tilt_reach(lean, o.global_tilt_angle) } else { 0.0 };
     let offset = if rg > 1.0 / 1024.0 {
         let off = d * 0.5 * rg * std::f32::consts::FRAC_1_SQRT_2;
         [alpha.cos() * off, alpha.sin() * off]
     } else { [0.0; 2] };
-    TipGeometry { diameter: d, roundness: r, radii: [d * 0.5, d * 0.5 * r], offset }
+    TipGeometry { diameter: d, roundness: r, radii: [d * 0.5, d * 0.5 * r], offset, taper: taper_hit }
 }
 
 fn tip_diameter(brush: &BrushSnapshot, diameter: f32) -> f32 {

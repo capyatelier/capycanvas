@@ -4111,41 +4111,28 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn resolve_ordered_context(
-        &self,
-        event: &PenEvent,
-        tool: StrokeTool,
-        brush: &BrushSnapshot,
-        zoom: f32,
-        in_pad: bool,
+        &self, event: &PenEvent, tool: StrokeTool, brush: &BrushSnapshot, zoom: f32, in_pad: bool,
     ) -> layer_core::OrderedStrokeContext {
         let is_pen = event.tool.is_pen();
         let tilt_measured = is_pen
             && (event.flags.contains(SampleFlags::MEASURED_TILT) || event.tilt_radians != [0.; 2]);
         let slot = match (tool, brush.execution) {
-            (StrokeTool::Eraser, _) => 2,
-            (_, BrushExecution::Smudge) => 1,
-            _ => 0,
+            (StrokeTool::Eraser, _) => 2, (_, BrushExecution::Smudge) => 1, _ => 0,
         };
         let finger_force = (!is_pen && self.settings.finger_pressure_enabled)
             .then(|| brush.options.as_ref().map_or(1.0, |o| o.finger_pressure[slot]).clamp(0.0, 1.0));
-        let zoom_ok = zoom.is_finite() && zoom > 0.0;
-        let route_eligible = brush.is_stamp()
-            && brush.second_tip.is_none()
-            && !brush.mixes_stamp_paint()
+        let [va, vb] = [self.view.document_to_surface[0], self.view.document_to_surface[1]];
+        let view_rotation = if !in_pad && va.hypot(vb) > 1e-6 { vb.atan2(va) } else { 0.0 };
+        let route_eligible = brush.is_stamp() && brush.second_tip.is_none() && !brush.mixes_stamp_paint()
             && !brush.options.as_deref().is_some_and(|o| o.recursive_mixing);
-        let destep_until = if !in_pad && zoom_ok && route_eligible
+        let destep_until = if !in_pad && zoom.is_finite() && zoom > 0.0 && route_eligible
             && crate::brush::ordered_filter::is_exact_integer(event.surface_position)
         { u32::MAX } else { 0 };
         layer_core::OrderedStrokeContext {
-            is_pen,
-            tilt_measured,
-            zoom: layer_core::OrderedStrokeContext::positive_or_one(zoom),
+            is_pen, tilt_measured, zoom: layer_core::OrderedStrokeContext::positive_or_one(zoom),
             display_scale: self.settings.display_scale,
-            pressure_enabled: is_pen || finger_force.is_some(),
-            finger_force,
-            in_pad,
-            destep_until,
-            ..Default::default()
+            pressure_enabled: is_pen || finger_force.is_some(), finger_force,
+            view_rotation, in_pad, destep_until, ..Default::default()
         }
     }
 

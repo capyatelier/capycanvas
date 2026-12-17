@@ -680,7 +680,8 @@ pub fn ordered_dab_geom(dab: &Dab, style: &DabStyle, display_shift: u32) -> Orde
     let rim = std::f32::consts::FRAC_1_SQRT_2;
     let direct = style.stamp_direct_feedback(false);
     if analytic {
-        let grown = ordered_analytic_radius(dab.radii[0], 1.0, dab.hardness, no_aa);
+        let s = if dab.previous_contact[1] >= 1.0 { (dab.previous_contact[1] - 1.0).clamp(0.0, 1.0) } else { 1.0 };
+        let grown = ordered_analytic_radius(dab.radii[0], s, dab.hardness, no_aa);
         let r = ((grown + 0.5) * inv_scale - 0.5).max(if direct { 0.5 } else { 0.25 });
         let (hx, hy) = (r, (r * aspect).max(0.001));
         let reach = ordered_analytic_reach(r, no_aa) / r;

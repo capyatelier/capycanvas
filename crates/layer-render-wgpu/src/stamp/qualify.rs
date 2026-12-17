@@ -202,7 +202,7 @@ pub(crate) fn check_batch_cert(
         || tip.side == 0
         || tip.rim_max != 0.0
         || !tip.l_tip_euc.is_finite()
-        || dabs.iter().any(dab_has_tilt_fade)
+        || (!style.ordered_stamp && dabs.iter().any(dab_has_tilt_fade))
         || dabs.iter().any(|dab| is_hairline(dab, style, 0))
     {
         return None;

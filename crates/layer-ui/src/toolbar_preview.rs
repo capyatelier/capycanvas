@@ -423,6 +423,18 @@ pub(crate) fn shape_only(tool: Tool, brush: &BrushSnapshot) -> bool {
 const TAPER_PREVIEW_DIAMETER: f32 = 16.;
 const STAMP_ROWS: u32 = 192;
 
+#[test]
+fn mapped_taper_strip_span_and_cap() {
+    for (mode, fixed_widths, multiple) in [
+        (TaperMode::Fixed, [1., 1.], 4.), (TaperMode::Fixed, [2., 5.], 15.),
+        (TaperMode::Fixed, [200., 0.], 28.), (TaperMode::Auto, [1., 1.], 12.),
+        (TaperMode::Off, [1., 1.], 12.), (TaperMode::Proportional, [2., 5.], 12.),
+    ] {
+        let taper = BrushTaper { mode, fixed_widths, proportional_shares: [0.25; 2], pointiness: 0.5 };
+        assert_eq!(taper_preview_widths(&taper) * TAPER_PREVIEW_DIAMETER, 16. * multiple);
+    }
+}
+
 fn taper_preview_widths(taper: &BrushTaper) -> f32 {
     match taper.mode {
         TaperMode::Fixed => {

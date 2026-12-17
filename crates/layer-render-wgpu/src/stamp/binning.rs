@@ -995,7 +995,7 @@ pub(crate) fn bin_dabs_shifted(
     let active_only: Vec<Dab> = active_with_bounds.iter().map(|(d, _, _)| *d).collect();
     let (has_grain, moving_grain, has_extra) =
         classify_packing_for(style, &active_only, storage, relief, reduced_pitch);
-    let tilt_fade = reduced_pitch.is_none() && active_only.iter().any(dab_has_tilt_fade);
+    let tilt_fade = !style.ordered_stamp && reduced_pitch.is_none() && active_only.iter().any(dab_has_tilt_fade);
     let has_extra = has_extra || tilt_fade;
 
     let mut encoded = Vec::with_capacity(active_with_bounds.len());

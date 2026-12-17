@@ -935,6 +935,8 @@ fn clip_studio_tip_sequences_keep_repeated_slots() {
 }
 
 mod procreate_scatter;
+mod procreate_strokes;
+mod procreate_taper;
 
 fn procreate_brush(fields: Vec<(&'static str, f64)>) -> PackBrush {
     procreate_brush_with(fields, &[])
@@ -1381,21 +1383,21 @@ fn procreate_opacity_range_preserves_bounds_and_raw_paired_slider() {
 
 #[test]
 fn procreate_brushes_without_taper_stay_untapered() {
-    let taper = |fields| procreate_brush(fields).settings.get("taper").copied();
-    let (off, proportional) = (Some(f32::from(TaperMode::Off as u8)), Some(f32::from(TaperMode::Proportional as u8)));
+    let opts = |fields: Vec<(&'static str, f64)>| {
+        let brush = procreate_brush(fields);
+        assert_eq!(brush.settings.get("taper"), Some(&(TaperMode::Off as u8 as f32)));
+        brush.options.unwrap()
+    };
     let zeros = |except: &[&str]| [
         "pencilTaperStartLength", "pencilTaperEndLength", "pencilTaperOpacity", "pencilTaperSize",
         "taperStartLength", "taperEndLength", "taperOpacity", "taperSize",
     ].into_iter().filter(|key| !except.contains(key)).map(|key| (key, 0.0)).collect::<Vec<_>>();
-    assert_eq!(taper(zeros(&[])), off);
-    assert_eq!(taper(zeros(&["taperOpacity"])), None);
-    let lengths = |length: f64| [zeros(&["pencilTaperStartLength", "taperEndLength"]), vec![("pencilTaperStartLength", length), ("taperEndLength", length)]].concat();
-    assert_eq!(taper(lengths(0.2)), off);
-    assert_eq!(taper(lengths(1.5)), None);
-    let sizeless = [zeros(&["pencilTaperSize", "taperOpacity", "taperStartLength"]), vec![("pencilTaperSize", 1.0), ("taperOpacity", 1.0), ("taperStartLength", 0.2)]].concat();
-    assert_eq!(taper(sizeless), off);
+    let all_zero = opts(zeros(&[]));
+    assert_eq!((all_zero.touch_taper, all_zero.pen_taper, all_zero.taper_clock), (None, None, None));
     let pencil = [zeros(&["pencilTaperStartLength", "pencilTaperSize"]), vec![("pencilTaperStartLength", 0.2), ("pencilTaperSize", 1.0)]].concat();
-    assert_eq!(taper(pencil), proportional);
+    let p_opts = opts(pencil);
+    assert_eq!(p_opts.pen_taper, Some([0.2, 0.0, 1.0, 0.0, 0.0]));
+    assert_eq!(p_opts.taper_clock, Some(layer_core::TaperClock::Classic));
 }
 
 #[test]
@@ -2484,7 +2486,10 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     let mut tex_row = vec![0; tex_img.row_bytes()];
     tex_img.rows().read(0, &mut tex_row).unwrap();
     assert_eq!((tex_row[0], tex_row[255]), (255, 255 - 119));
-    assert_eq!(wb.settings.get("taper"), Some(&(TaperMode::Proportional as u8 as f32)));
+    assert_eq!(wb.settings.get("taper"), Some(&(TaperMode::Off as u8 as f32)));
+    let wb_opts = wb.options.as_ref().unwrap();
+    assert_eq!(wb_opts.pen_taper, Some([0.2, 0.3, 0.8, 0.0, 0.0]));
+    assert_eq!(wb_opts.taper_clock, Some(layer_core::TaperClock::Timed));
     assert!(wb.to_snapshot().unwrap().natural_curves.as_ref().unwrap().table(layer_core::ResponseChannel::PressureOverall).is_some());
     assert_eq!(wb.meta.as_ref().and_then(|m| m.maker.as_deref()), Some("Atelier Pro"));
     let Some(SavedBrushTip::Image { asset: tip_asset }) = &wb.tip else { panic!("embedded tip expected") };

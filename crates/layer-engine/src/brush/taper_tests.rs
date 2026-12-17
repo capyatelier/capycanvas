@@ -1,6 +1,25 @@
 use super::*;
 use layer_core::{BrushTaper, DefaultBrushPreset, TaperMode};
 
+#[test]
+fn mapped_fixed_zones_and_bounded_preview_chain() {
+    let mut b = pen(taper(TaperMode::Fixed, [2., 3.]));
+    let ink = draw(&b, line(400., |_| 1.));
+    b.taper.mode = TaperMode::Off;
+    let plain = draw(&b, line(400., |_| 1.));
+    assert!(ink.first().unwrap().radii[0] < plain.first().unwrap().radii[0]);
+    assert!(ink.last().unwrap().radii[0] < plain.last().unwrap().radii[0]);
+    assert!(ink.iter().filter(|x| (48. ..330.).contains(&x.center.x)).all(full));
+    let poses: Vec<_> = (0..=256).map(|i| Dab {
+        center: Point { x: i as f32, y: if i < 128 { 0. } else { (i-128) as f32 } },
+        radii: [9.;2], rotation: [1.,0.], ..plain[0]
+    }).collect();
+    let kept = super::taper::selection(&poses, 1., |_| 0.04);
+    assert_eq!((kept[0], *kept.last().unwrap()), (0,256));
+    assert!(kept.contains(&128));
+    assert!(kept.len() < 32 && kept.windows(2).all(|ij| ij[1] - ij[0] <= 32));
+}
+
 const STAMPS: [DefaultBrushPreset; 7] = [
     DefaultBrushPreset::Eraser,
     DefaultBrushPreset::Paintbrush,

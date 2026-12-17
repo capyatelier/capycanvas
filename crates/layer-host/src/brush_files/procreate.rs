@@ -12,11 +12,11 @@ use layer_core::package::archive::LooseZip;
 use layer_core::paper::{DEFAULT_PAPER, paper_asset_id};
 use layer_core::{
     AlphaCutoffMode, AmplitudeLaw, AngleLaw, BRISTLE_LINES_TIP_ASSET, BrushAccumulation,
-    BrushBlendMode, BrushOptions, BrushTaper, CountLaw, CurveEvaluator, DEFAULT_PREVIEW_SIZE,
+    BrushBlendMode, BrushOptions, CountLaw, CurveEvaluator, DEFAULT_PREVIEW_SIZE,
     DEFAULT_TILT_ANGLE_FRACTION, DefaultBrushPreset, GrainBlendMode, GrainPlacement, InputFilter,
     LEAF_TIP_ASSET, MAX_BRUSH_SCATTER_DIAMETERS, MAX_NATURAL_CURVE_KNOTS, MIN_GRAIN_SCALE,
     NARROW_ELLIPSE_TIP_ASSET, ROUGH_BLOB_TIP_ASSET, ResponseChannel, SCATTERED_DOTS_TIP_ASSET, SPLATTER_TIP_ASSET,
-    StrokePreviewParams, TaperMode, TiltGate, TiltGateChannel, ToolSliderPair, ToolSlot,
+    StrokePreviewParams, TaperClock, TaperMode, TiltGate, TiltGateChannel, ToolSliderPair, ToolSlot,
     WATERCOLOR_TIP_TEXTURE_ASSET, decode_scatter_diameters, decode_spacing, is_diagonal_raw,
     normalize_natural_knots, parse_curve_point, resolve_size_bounds_px, slider_diameter_px,
     tip_unit_px,
@@ -984,32 +984,22 @@ fn import_brush_in<R: Read + Seek>(
         }
     }
 
-    let taper_start = number("pencilTaperStartLength")
-        .or_else(|| number("taperStartLength"))
-        .unwrap_or(0.0)
-        .clamp(0.0, f64::from(BrushTaper::MAX_PROPORTIONAL_SHARE)) as f32;
-    let taper_end = number("pencilTaperEndLength")
-        .or_else(|| number("taperEndLength"))
-        .unwrap_or(0.0)
-        .clamp(0.0, f64::from(BrushTaper::MAX_PROPORTIONAL_SHARE)) as f32;
-    let taper_size = number("pencilTaperSize")
-        .or_else(|| number("taperSize"))
-        .unwrap_or(0.0)
-        .clamp(0.0, 1.0) as f32;
-    if (taper_start > 0.0 || taper_end > 0.0) && taper_size > 0.0 {
-        settings.insert("taper".into(), TaperMode::Proportional as u8 as f32);
-        settings.insert("taper_start_share".into(), taper_start);
-        settings.insert("taper_end_share".into(), taper_end);
-        settings.insert("taper_pointiness".into(), taper_size);
-    } else if ["pencilTaper", "taper"].into_iter().all(|prefix| {
-        let field = |name: &str| number(&format!("{prefix}{name}")).filter(|v| (0.0..=1.0).contains(v));
-        match ["Size", "Opacity", "StartLength", "EndLength"].map(field) {
-            [Some(size), Some(_), Some(start), Some(end)] => size == 0.0 || start == 0.0 && end == 0.0,
-            _ => false,
-        }
-    }) {
-        settings.insert("taper".into(), TaperMode::Off as u8 as f32);
-    }
+    settings.insert("taper".into(), TaperMode::Off as u8 as f32);
+    let touch_raw = ["taperStartLength", "taperEndLength", "taperSize", "taperOpacity", "taperShape"]
+        .map(|k| number(k).map(sat_f32));
+    let touch_taper = touch_raw.map(|v| v.unwrap_or(0.0));
+    let pen_keys = [
+        "pencilTaperStartLength", "pencilTaperEndLength", "pencilTaperSize", "pencilTaperOpacity", "pencilTaperShape",
+    ];
+    let pen_taper = std::array::from_fn(|i| number(pen_keys[i]).map(sat_f32).unwrap_or(touch_taper[i]));
+    let taper_pressure = number("taperPressure").map_or(0.0, sat_f32);
+    let animate_tip = number("pencilTipAnimation").is_none_or(|v| v >= 0.5);
+    let taper_clock = match number("taperVersion") {
+        Some(v) if v < 0.5 => TaperClock::Classic,
+        None if touch_raw[0].is_some() || touch_raw[1].is_some() => TaperClock::Classic,
+        _ => TaperClock::Timed,
+    };
+    let has_taper_opts = touch_taper != [0.0; 5] || pen_taper != [0.0; 5] || taper_pressure > 0.0 || !animate_tip;
 
     if zip.entry_index(&format!("{prefix}Sub01/Brush.archive")).is_some() {
         flags.dual_brush = true;
@@ -1094,6 +1084,11 @@ fn import_brush_in<R: Read + Seek>(
         }),
         burnt_edge_blend,
         gamma_blend,
+        touch_taper: (touch_taper != [0.0; 5]).then_some(touch_taper),
+        pen_taper: (pen_taper != [0.0; 5]).then_some(pen_taper),
+        taper_clock: has_taper_opts.then_some(taper_clock),
+        taper_pressure,
+        animate_tip,
     };
 
     let brush = PackBrush {

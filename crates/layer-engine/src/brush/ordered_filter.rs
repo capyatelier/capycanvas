@@ -109,7 +109,7 @@ impl LanePoint {
             lean,
             azimuth,
             roll,
-            has_pressure: ctx.is_pen || ctx.finger_force.is_some(),
+            has_pressure: ctx.has_pressure(),
         })
     }
     fn lerp(a: Self, b: Self, t: f32) -> Self {
@@ -567,7 +567,7 @@ impl OrderedInputPipeline {
             brush.stabilization.strength.clamp(0.0, 1.0),
             brush.stabilization.pressure_smoothing.clamp(0.0, 1.0),
         );
-        let pressure_enabled = ctx.pressure_enabled && (ctx.is_pen || ctx.finger_force.is_some());
+        let pressure_enabled = ctx.pressure_active();
         let use_queue = active && (s > 0.0 || (pressure_enabled && p > 0.0));
         let destep_active = active && ctx.zoom.is_finite() && ctx.zoom > 0.0 && ctx.destep_until > 0;
         Self {
@@ -605,6 +605,9 @@ impl OrderedInputPipeline {
     pub fn context(&self) -> OrderedStrokeContext { self.ctx }
     pub fn destep_active(&self) -> bool { self.destep.meta.active && self.sample_count < self.ctx.destep_until }
     pub fn set_destep_until(&mut self, cut: u32) { self.ctx.destep_until = cut; }
+    pub fn has_nonmirrored_endpoint(&self) -> bool {
+        self.sample_count > 0 && !(self.motion.meta.radius > 0 && self.motion.meta.detached)
+    }
 
     fn advance_clock(&mut self, time_ms: f64) -> ClockStep {
         let period_ms = self.ctx.period_ms();

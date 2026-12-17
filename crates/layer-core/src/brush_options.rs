@@ -276,6 +276,11 @@ pub enum AngleLaw { #[default] FollowRegister = 0, Simultaneous = 1 }
 #[repr(u8)]
 pub enum AlphaCutoffMode { #[default] Smooth = 0, Hard = 1 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum TaperClock { Classic = 0, Timed = 1 }
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum AlphaCutoff { Off, Smooth(f32), Hard(f32) }
 
@@ -318,6 +323,7 @@ fn is_no_tool_pairs(v: &[Option<ToolSliderPair>; 3]) -> bool { v.iter().all(Opti
 fn is_default_finger_pressure(v: &[f32; 3]) -> bool { *v == [1.0; 3] }
 fn is_zero_f32(v: &f32) -> bool { *v == 0.0 }
 fn is_one_f32(v: &f32) -> bool { *v == 1.0 }
+fn is_true_bool(v: &bool) -> bool { *v }
 fn is_zero_arr<const N: usize>(v: &[f32; N]) -> bool { *v == [0.0; N] }
 fn is_default_tilt_angle(v: &f32) -> bool { *v == DEFAULT_TILT_ANGLE_FRACTION }
 
@@ -371,6 +377,11 @@ pub struct BrushOptions {
     #[serde(default, skip_serializing_if = "is_zero_arr")] pub bleed: [f32; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")] pub burnt_edge_blend: Option<crate::BrushBlendMode>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub gamma_blend: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub touch_taper: Option<[f32; 5]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub pen_taper: Option<[f32; 5]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub taper_clock: Option<TaperClock>,
+    #[serde(default, skip_serializing_if = "is_zero_f32")] pub taper_pressure: f32,
+    #[serde(default = "default_true", skip_serializing_if = "is_true_bool")] pub animate_tip: bool,
 }
 
 impl Default for BrushOptions {
@@ -384,6 +395,7 @@ impl Default for BrushOptions {
             pressure_roundness_amount: 0.0, size_tilt: 0.0, oriented: false, roll_relative: false,
             run_out: 0.0, darkness_jitter: [0.0; 2], grain_depth_min: 0.0, grain_depth_jitter: 0.0,
             grain_movement: 0.0, grain_zoom: 0.0, bleed: [0.0; 2], burnt_edge_blend: None, gamma_blend: false,
+            touch_taper: None, pen_taper: None, taper_clock: None, taper_pressure: 0.0, animate_tip: true,
         }
     }
 }
@@ -408,11 +420,13 @@ impl BrushOptions {
         let scalars = [
             self.spacing_speed, self.global_tilt_angle, self.tilt_compression, self.tilt_roundness_max,
             self.size_tilt, self.run_out, self.grain_depth_min, self.grain_depth_jitter,
-            self.grain_movement, self.grain_zoom,
+            self.grain_movement, self.grain_zoom, self.taper_pressure,
         ];
         let valid = self.tool_pairs.iter().flatten().all(|p| unit(p.size) && unit(p.opacity))
             && self.finger_pressure.into_iter().chain(self.motion).chain(self.lane_response)
                 .chain(self.axis_jitter).chain(self.darkness_jitter).chain(self.bleed).chain(scalars).all(unit)
+            && self.touch_taper.is_none_or(|t| t.into_iter().all(unit))
+            && self.pen_taper.is_none_or(|t| t.into_iter().all(unit))
             && signed(self.tilt_roundness_amount) && signed(self.pressure_roundness_amount)
             && self.tilt_gates.values().all(|g| g.angle.is_none_or(unit))
             && self.preview.is_none_or(|p| {
@@ -500,19 +514,22 @@ fn default_true() -> bool { true }
 pub struct OrderedStrokeContext {
     pub is_pen: bool, #[serde(default = "default_true")] pub tilt_measured: bool,
     pub zoom: f32, pub display_scale: f32, pub pen_scale: f32, pub pressure_enabled: bool,
-    pub finger_force: Option<f32>, pub in_pad: bool, pub exact: bool, pub steady: bool,
-    pub detached_motion: bool, pub destep_until: u32,
+    pub finger_force: Option<f32>, #[serde(default)] pub view_rotation: f32,
+    pub in_pad: bool, pub exact: bool,
+    pub steady: bool, pub detached_motion: bool, pub destep_until: u32,
 }
 impl Default for OrderedStrokeContext {
     fn default() -> Self {
         Self { is_pen: true, tilt_measured: true, zoom: 1.0, display_scale: 1.0, pen_scale: 1.0,
-            pressure_enabled: true, finger_force: None, in_pad: false, exact: false, steady: false,
-            detached_motion: false, destep_until: 0 }
+            pressure_enabled: true, finger_force: None, view_rotation: 0.0,
+            in_pad: false, exact: false, steady: false, detached_motion: false, destep_until: 0 }
     }
 }
 impl OrderedStrokeContext {
     pub fn positive_or_one(v: f32) -> f32 { if v.is_finite() && v > 0.0 { v } else { 1.0 } }
     pub fn has_tilt(self) -> bool { self.is_pen && self.tilt_measured }
+    pub fn has_pressure(self) -> bool { self.is_pen || self.finger_force.is_some() }
+    pub fn pressure_active(self) -> bool { self.pressure_enabled && self.has_pressure() }
     pub fn for_view(is_pen: bool, zoom: f32, display_scale: f32) -> Self {
         Self { is_pen, tilt_measured: is_pen, zoom: Self::positive_or_one(zoom),
             display_scale: Self::positive_or_one(display_scale), pressure_enabled: is_pen, ..Self::default() }

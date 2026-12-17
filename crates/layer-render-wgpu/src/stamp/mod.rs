@@ -168,7 +168,7 @@ fn preview_dabs(
         let (gk, post) = if style.ordered_stamp {
             binning::ordered_post_params(dab, analytic, signed_radii[1].abs())
         } else { (0.0, [0.0, 1.0, 0.0]) };
-        let [fade_x, fade_y] = dab_tilt_fade(dab, 0);
+        let [fade_x, fade_y] = if style.ordered_stamp { [0.0; 2] } else { dab_tilt_fade(dab, 0) };
         out.push(PreviewDab {
             c_ax: [dab.center.x, dab.center.y, ax[0], ax[1]],
             ay_packed: [ay[0].to_bits(), ay[1].to_bits(), pack2x16unorm(eff_flow, cap), fade_y.to_bits()],

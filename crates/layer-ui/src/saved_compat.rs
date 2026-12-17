@@ -395,6 +395,8 @@ fn complete_editing(english:&Localizer)->EditingState {
             darkness_jitter: [0.2, 0.1],
             grain_depth_min: 0.15, grain_depth_jitter: 0.25, grain_movement: 0.5, grain_zoom: 0.4, bleed: [0.2, 0.3],
             burnt_edge_blend: Some(layer_core::BrushBlendMode::Overlay), gamma_blend: true,
+            touch_taper: Some([0.2, 0.3, 0.4, 0.5, 0.6]), pen_taper: Some([0.1, 0.2, 0.3, 0.4, 0.5]),
+            taper_clock: Some(layer_core::TaperClock::Timed), taper_pressure: 0.4, animate_tip: false,
             ..layer_core::BrushOptions::default()
         };
         options.tilt_gates.insert(layer_core::TiltGateChannel::ScatterAcross, layer_core::TiltGate { enabled: true, angle: Some(0.3) });

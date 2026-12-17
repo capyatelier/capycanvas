@@ -60,6 +60,20 @@ Every row but Anemone was measured before the last two shader changes.
 - De Anza's first stroke takes 1.28 s on a fresh install when drawn 1 s after
   choosing the brush, 50 ms after 20 s and 27 ms after a restart.
 
+Tapers as the brush file stores them, against the same build without them, same
+scene and contacts. Molesworth leaves out the first stroke after an install,
+which waits 11 s for its shaders on both builds.
+
+| Row | Fresh input updates/s, before → after | Fresh input p99 gap ms |
+| --- | ---: | ---: |
+| Anemone 1024 px | 51.8 → 49.5 | 37.3 → 38.8 |
+| Eddystone 256 px | 109.3 → 88.3 | 22.0 → 27.4 |
+| Molesworth 256 px | 136.3 → 104.7 | 15.9 → 22.0 |
+| Peregrine 6 px | 150.7 → 149.6 | 13.1 → 11.4 |
+
+- A long end taper is drawn again with each new sample, which is what Eddystone
+  and Molesworth pay for. Both still meet the rate and the p99 gap.
+
 ## Stroke patches at 100%
 
 Measured 2026-11-18 against `b8f470bb4`: benchmark APKs in ABBA order, candidate

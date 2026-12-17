@@ -78,6 +78,21 @@ Montezuma and Snow Daisy were measured before the last two shader changes.
 - De Anza's first stroke takes 0.54 s on a fresh install when drawn 1 s after
   choosing the brush, and 21 ms or less after 20 s or a restart.
 
+Tapers as the brush file stores them, against the same build without them, same
+scene and contacts. Molesworth leaves out the first stroke after an install,
+which waits 13 s for its shaders on both builds.
+
+| Row | Fresh input updates/s, before → after | Fresh input p99 gap ms |
+| --- | ---: | ---: |
+| Anemone 1536 px | 70.2 → 70.0 | 28.4 → 29.1 |
+| Eddystone 256 px | 122.9 → 101.9 | 28.1 → 29.9 |
+| Molesworth 256 px | 54.5 → 37.2 | 62.6 → 102.0 |
+| Peregrine 6 px | 165.5 → 164.4 | 16.8 → 14.9 |
+
+- A long end taper is drawn again with each new sample, which is what Eddystone
+  and Molesworth pay for. Molesworth and Anemone miss the rate on both builds,
+  and Eddystone the p99 gap.
+
 ## Stroke patches at 100%
 
 Measured 2026-11-18 against `b8f470bb4`: benchmark APKs in ABBA order, candidate
