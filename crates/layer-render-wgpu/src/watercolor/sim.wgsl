@@ -2270,14 +2270,23 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
     let at = padded(index) + local;
     var dw_acc = 0.0;
     if (flags_bits & 4u) != 0u {
-        let st_out = wg_b0[lane];
+        var st_out = wg_b0[lane];
         let st0_w = textureLoad(state_in, at, 0).x;
         dw_acc = st0_w - st_out.x;
         let dp0 = textureLoad(dep_in, at, 0);
         let p_c = height_of(textureLoad(link, at, 0).x);
-        let ext_w = max(dp0.w, min(wg_dpt[lane].z / capacity(p_c), 2.0));
-        let dep_out_xyz = dp0.xyz * wg_dpt[lane].y;
+        let c_out = capacity(p_c);
+        let ext_w = max(dp0.w, min(wg_dpt[lane].z / c_out, 2.0));
+        var dep_out_xyz = dp0.xyz * wg_dpt[lane].y;
         wg_dp[lane] = (wg_dp[lane] + (dp0.xyz - dep_out_xyz)) - wg_dpt[lane].x * brush_records[bslot].pickup_budget.xyz;
+        if any(dep_out_xyz > vec3<f32>(0.0)) {
+            let load1 = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6);
+            let relift = contact_exchange_fraction(st_out.x, c_out, load1, wg_dw[lane], 2.0, dab_at(i).rate.w);
+            let re = dep_out_xyz * relift;
+            dep_out_xyz -= re;
+            st_out = vec4<f32>(st_out.x, st_out.yzw + re);
+            wg_b0[lane] = st_out;
+        }
         let dep_out_v = vec4<f32>(dep_out_xyz, ext_w);
         let old_hold = textureLoad(hold_in, at, 0).x;
         let old_contact = textureLoad(dry_cov_in, at, 0).xy;
@@ -2319,6 +2328,14 @@ fn inject(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
     }
 }
 
+fn contact_exchange_fraction(w: f32, cap: f32, load: f32, footprint: f32, rate: f32, exposure: f32) -> f32 {
+    if w <= 1e-6 || footprint <= 0.0 { return 0.0; }
+    let film = max(w - cap, 0.0);
+    let depth = film + 0.12 * min(load / 0.7, 1.0) * min(w, cap);
+    let gate = 0.25 + 0.75 * clamp(film / 0.3, 0.0, 1.0);
+    return exchange_fraction(rate * footprint * min(depth, 0.6) * gate / w, exposure);
+}
+
 fn tip_exchange_fraction(index: u32, local: vec2<i32>, w: f32) -> f32 {
     if w <= 1e-6 { return 0.0; }
     let bslot = dab_meta.x;
@@ -2329,14 +2346,11 @@ fn tip_exchange_fraction(index: u32, local: vec2<i32>, w: f32) -> f32 {
     if (lword & LINK_ADMITTED) == 0u || !within_dab(i, pos, false) { return 0.0; }
     let paper = height_of(lword);
     let cap = capacity(paper);
-    let film = max(w - cap, 0.0);
     let load = brush_records[bslot].open_wp.x / max(brush_records[bslot].tip_cap.w, 1e-6);
-    let depth = film + 0.12 * min(load / 0.7, 1.0) * min(w, cap);
-    let gate = 0.25 + 0.75 * clamp(film / 0.3, 0.0, 1.0);
     let d = dab_at(i);
     let footprint = swept_shape(bslot, i, pos, 0.15 * (paper - 0.5),
         vec2<f32>(d.motion.w, d.abs_col.w), d.geom.x, true, false).x * eval_sel_frac(global);
-    return exchange_fraction(0.3 * footprint * min(depth, 0.6) * gate / w, d.rate.w);
+    return contact_exchange_fraction(w, cap, load, footprint, 0.3, d.rate.w);
 }
 
 struct TipExchange {

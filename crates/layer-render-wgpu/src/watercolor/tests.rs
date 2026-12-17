@@ -10417,3 +10417,75 @@ fn unpack_uf11(u: u32) -> f32 {
         assert_eq!(cur_fields, old_fields, "{pitch:?}: branchless settle diverged from branching settle");
     }
 }
+
+#[test]
+fn wet_brush_contact_relifts_deposited_pigment_without_dark_seams_for_clear_water_and_glaze() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(true);
+    let extent = [256, 256];
+    let blue = 1.4f32;
+    let seed = |[x, y]: [u32; 2]| {
+        if !(12..52).contains(&x) || !(16..48).contains(&y) {
+            return Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: 0 };
+        }
+        if (28..36).contains(&y) {
+            Cell { state: [0.02, 0.0, 0.0, 0.0], pops: [0.0; 4], deposit: [blue, 0.4, 0.05, 1.4], word: u32::MAX }
+        } else {
+            Cell { state: [0.08, blue, 0.4, 0.05], pops: [0.08 / 6.0; 4], deposit: [0.0, 0.0, 0.0, 1.4], word: u32::MAX }
+        }
+    };
+
+    for (preset, color) in [
+        (DefaultBrushPreset::ClearWater, [1.0, 1.0, 1.0, 0.0]),
+        (DefaultBrushPreset::WatercolorGlaze, [0.95, 0.25, 0.10, 1.0]),
+    ] {
+        let mut brush = layer_core::default_brush(preset);
+        brush.color_rgba_linear = color;
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let mut d0 = crate::tests::test_dab([128.0, 80.0], color, 0.54);
+        d0.radii = [32.0, 32.0];
+        d0.contact = [0.9, 0.0, 0.0, 0.0];
+        d0.previous_contact = [1.0 / 240.0, 0.9, 0.0, 0.0];
+        let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &d0, &style, CellPitch::Fine);
+        let mut dabs = Vec::new();
+        for i in 0..48 {
+            let mut d = d0;
+            d.center.y = 80.0 + i as f32 * 2.0;
+            d.motion = [0.0, 2.0];
+            if let Some((gd, _)) = rec.advance(&d, &style) {
+                dabs.push(gd);
+            }
+        }
+        let run = |chunk_size: usize| {
+            let mut layer = h.layer_in(&[[0, 0]], extent);
+            h.set_tile(&layer, [0, 0], seed);
+            h.run_with_uploads(|encoder, uploads| {
+                layer.open_brush(encoder, uploads, 0, &init, tip).unwrap();
+                for chunk in dabs.chunks(chunk_size) {
+                    layer.inject_stroke(encoder, uploads, 0, chunk, true, true).unwrap();
+                }
+                layer.settle_brushes(encoder, 1).unwrap();
+            });
+            (h.tile_rgba(&layer, 0, [0, 0]), h.tile_rgba(&layer, 2, [0, 0]))
+        };
+        let (st_rib, dp_rib) = run(16);
+        let (st_ord, dp_ord) = run(1);
+        assert_eq!(st_rib, st_ord, "{preset:?}: ribbon state must match ordered");
+        assert_eq!(dp_rib, dp_ord, "{preset:?}: ribbon deposit must match ordered");
+        let col_tot = |y: usize| st_rib[y * 64 + 32][1] + dp_rib[y * 64 + 32][0];
+        let dry_peak = (28..36).map(col_tot).fold(0.0f32, f32::max);
+        let wet_mean = ((22..28).chain(36..42)).map(col_tot).sum::<f32>() / 12.0;
+        if preset == DefaultBrushPreset::ClearWater {
+            assert!(
+                dry_peak < blue - 0.15,
+                "{preset:?}: dry-locked band failed to lift (dry_peak={dry_peak:.3}, wet_mean={wet_mean:.3})"
+            );
+        }
+        assert!(
+            dry_peak < blue && (dry_peak - wet_mean).abs() < 0.20,
+            "{preset:?}: dark seam across SETTLE boundary (dry_peak={dry_peak:.3}, wet_mean={wet_mean:.3})"
+        );
+    }
+}

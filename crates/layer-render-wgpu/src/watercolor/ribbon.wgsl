@@ -686,15 +686,8 @@ fn ribbon_hair_drag(cell_pos: vec2<f32>, a_sel: f32, w_h: f32, c_h: f32, brush_s
 }
 
 fn ribbon_tip_exchange(lword: u32, tip_fp: f32, st: vec4<f32>) -> TipExchange {
-    var h = 0.0;
-    if st.x > 1e-6 && tip_fp > 0.0 {
-        let cap = capacity(height_of(lword));
-        let film = max(st.x - cap, 0.0);
-        let load = wg_brush.open_wp.x / max(wg_brush.tip_cap.w, 1e-6);
-        let depth = film + 0.12 * min(load / 0.7, 1.0) * min(st.x, cap);
-        let gate = 0.25 + 0.75 * clamp(film / 0.3, 0.0, 1.0);
-        h = exchange_fraction(0.3 * tip_fp * min(depth, 0.6) * gate / st.x, wg_dab.rate.w);
-    }
+    let load = wg_brush.open_wp.x / max(wg_brush.tip_cap.w, 1e-6);
+    let h = contact_exchange_fraction(st.x, capacity(height_of(lword)), load, tip_fp, 0.3, wg_dab.rate.w);
     let radius = wg_brush.phys.x;
     let volume = max(3.0 * radius * radius, 1e-6);
     let fresh = wg_brush.tip_stock.xyz;
@@ -1016,21 +1009,29 @@ fn ribbon_stage_inject(lane: u32, cur_masks: vec4<u32>, u_water: vec4<u32>) {
                     let st_yzw = ribbon_cells_rw.live[c].state.yzw;
                     let from_s = st_yzw * min(frac_app * streak_f, 0.95);
                     let alpha_app = select(0.0, (bgt.x * (q_out * (0.6 + 0.8 * profile)) * streak_f) / max(wb_open, 1e-9), wb_open > 1e-9);
-                    ribbon_tmp_rw[c].state_tmp = vec4<f32>(w1, max(st_yzw - from_s + alpha_app * pb_eff, vec3<f32>(0.0)));
+                    var st_out = vec4<f32>(w1, max(st_yzw - from_s + alpha_app * pb_eff, vec3<f32>(0.0)));
                     dw_acc = w_sim - w1;
                     wg_dp[lane] += from_s;
                     wg_dpt[lane].x += alpha_app;
+                    let a_sel = contact.x * sel_frac;
                     {
                         let dp0 = ribbon_cells_rw.live[c].dep;
-                        let dep_out_xyz = dp0.xyz * wg_dpt[lane].y;
+                        var dep_out_xyz = dp0.xyz * wg_dpt[lane].y;
                         wg_dp[lane] = (wg_dp[lane] + (dp0.xyz - dep_out_xyz)) - wg_dpt[lane].x * wg_brush.pickup_budget.xyz;
+                        if any(dep_out_xyz > vec3<f32>(0.0)) {
+                            let load1 = wg_brush.open_wp.x / max(wg_brush.tip_cap.w, 1e-6);
+                            let relift = contact_exchange_fraction(st_out.x, c_h, load1, max(0.0, a_sel), 2.0, wg_dab.rate.w);
+                            let re = dep_out_xyz * relift;
+                            dep_out_xyz -= re;
+                            st_out = vec4<f32>(st_out.x, st_out.yzw + re);
+                        }
+                        ribbon_tmp_rw[c].state_tmp = st_out;
                         ribbon_tmp_rw[c].dep_tmp = vec4<f32>(dep_out_xyz, max(dp0.w, min(max(0.0, w1) / c_h, 2.0)));
                     }
                     {
                         let old_aux = ribbon_cells_rw.live[c].aux;
                         let old_dry = bitcast<f32>(old_aux.y);
                         let dry_cov = select(0.0, contact.z, q_out_app > 1e-6 && contact.z > 0.0);
-                        let a_sel = contact.x * sel_frac;
                         let word_flag = select(0u, 1u, a_sel > 0.01 || q_out_app > 1e-6 || dry_cov > 1e-4);
                         let px = raise_word(old_aux.z, select(0u, raise_word(0u, sample_pixels), q_out_app > 0.0));
                         let cov_chg = dry_cov > old_dry || px != old_aux.z;
