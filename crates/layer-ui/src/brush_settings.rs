@@ -410,6 +410,8 @@ pub struct BrushValues {
     #[serde(default)]
     pub generation: Option<u64>,
     pub overrides: BrushFields,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub eraser_values: std::collections::BTreeMap<String, f32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

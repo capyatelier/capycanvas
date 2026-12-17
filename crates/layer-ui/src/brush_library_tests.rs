@@ -778,6 +778,95 @@ fn delete_undo_redo_undo_keeps_brush() {
 }
 
 #[test]
+fn delete_own_brush_undo_restores_working_values_and_survives_reload() {
+    use crate::BrushSettingsAction;
+    let loc = Localizer::shared(UiLanguage::English);
+
+    let mut s = open_brush_library(DefaultBrushPreset::Charcoal);
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let copy = s.state.brush.preset;
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 72.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.42 }).unwrap();
+    assert!((s.state.brush.diameter - 72.0).abs() < 1e-3);
+    assert!((s.engine.configured_brush().flow - 0.42).abs() < 1e-3);
+
+    brush_settings(&mut s, BrushSettingsAction::Delete).unwrap();
+    assert!(!s.tools.exists(copy));
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(s.state.brush.preset, copy);
+    assert!((s.state.brush.diameter - 72.0).abs() < 1e-3);
+    assert!((s.engine.configured_brush().flow - 0.42).abs() < 1e-3);
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut reloaded = session(Platform::Gtk);
+    reloaded.restore_editing(EditingState::restore(&saved, &loc)).unwrap();
+    assert_eq!(reloaded.state.brush.preset, copy);
+    assert!((reloaded.state.brush.diameter - 72.0).abs() < 1e-3);
+    assert!((reloaded.engine.configured_brush().flow - 0.42).abs() < 1e-3);
+
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 80.0 }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Redo).unwrap();
+    assert!(!s.tools.exists(copy));
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert!((s.state.brush.diameter - 72.0).abs() < 1e-3);
+
+    let mut liq = open_brush_library(DefaultBrushPreset::LiquifyPush);
+    brush_settings(&mut liq, BrushSettingsAction::Duplicate).unwrap();
+    let liq_copy = liq.state.brush.preset;
+    liq.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 84.0 }).unwrap();
+    liq.dispatch(UiAction::SetToolSetting { id: "strength".into(), value: 0.65 }).unwrap();
+    brush_settings(&mut liq, BrushSettingsAction::Delete).unwrap();
+    brush_settings(&mut liq, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(liq.state.brush.preset, liq_copy);
+    assert!((liq.state.brush.diameter - 84.0).abs() < 1e-3);
+    assert!((liq.engine.configured_brush().deform.strength - 0.65).abs() < 1e-3);
+
+    let mut wc = open_brush_library(DefaultBrushPreset::WatercolorWash);
+    brush_settings(&mut wc, BrushSettingsAction::Duplicate).unwrap();
+    let wc_copy = wc.state.brush.preset;
+    wc.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 64.0 }).unwrap();
+    wc.dispatch(UiAction::SetToolSetting { id: "watercolor_strength".into(), value: 0.55 }).unwrap();
+    let expected_paint = wc.engine.configured_brush().wet_mix.amount_of_paint;
+    brush_settings(&mut wc, BrushSettingsAction::Delete).unwrap();
+    brush_settings(&mut wc, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(wc.state.brush.preset, wc_copy);
+    assert!((wc.state.brush.diameter - 64.0).abs() < 1e-3);
+    assert!((wc.engine.configured_brush().wet_mix.amount_of_paint - expected_paint).abs() < 1e-4);
+}
+
+#[test]
+fn editing_or_updating_own_brush_then_changing_size_keeps_new_size_on_undo() {
+    use crate::BrushSettingsAction;
+    let mut s = open_brush_library(DefaultBrushPreset::Charcoal);
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let copy = s.state.brush.preset;
+    let initial_grain = s.engine.configured_brush().grain.as_ref().unwrap().depth;
+
+    s.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.45 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 92.0 }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(s.state.brush.preset, copy);
+    assert!((s.engine.configured_brush().grain.as_ref().unwrap().depth - initial_grain).abs() < 1e-4);
+    assert!((s.state.brush.diameter - 92.0).abs() < 1e-3);
+
+    s.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.52 }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::UpdateDefault).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 108.0 }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(s.state.brush.preset, copy);
+    assert!((s.engine.configured_brush().grain.as_ref().unwrap().depth - 0.52).abs() < 1e-4);
+    assert!((s.state.brush.diameter - 108.0).abs() < 1e-3);
+    assert!(s.tools.has_changes(copy));
+
+    brush_settings(&mut s, BrushSettingsAction::ResetAll).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 116.0 }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(s.state.brush.preset, copy);
+    assert!((s.engine.configured_brush().grain.as_ref().unwrap().depth - 0.52).abs() < 1e-4);
+    assert!((s.state.brush.diameter - 116.0).abs() < 1e-3);
+}
+
+#[test]
 fn inverse_validation_refuses_taken_rename_and_changed_set_membership() {
     use crate::{BrushLibraryAction, BrushSettingsAction, SetKey};
     let mut s = open_brush_library(DefaultBrushPreset::Spray);

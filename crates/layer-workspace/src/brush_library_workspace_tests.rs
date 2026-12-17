@@ -2038,3 +2038,61 @@ fn two_windows_on_one_store_reconcile_remembered_eraser_across_sketch_paint_phot
     assert_eq!(b.host.session.state().brush.tool, Tool::Eraser);
     assert!((b.host.session.state().brush.diameter - 72.0).abs() < 1e-3);
 }
+
+#[test]
+fn delete_own_brush_undo_restores_drawing_and_erasing_working_values_across_store_reload() {
+    let charcoal = DefaultBrushPreset::Charcoal as u32;
+    let painter = model::DEFAULT_WORKSPACES[0].0;
+
+    let store = SqliteTestStore::new("delete-undo-working-values-reload");
+    let mut w = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
+    let _ = w.controller.input(&mut w.host.session, WorkspaceInput::Switch { id: painter.into() }, w.now).unwrap();
+    w.pump();
+
+    w.dispatch(UiAction::SelectBrush { id: charcoal });
+    w.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
+    w.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
+    let copy = w.host.session.state().brush.preset;
+    w.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 72.0 });
+    w.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.42 });
+
+    w.dispatch(UiAction::SelectEraserBrush { id: copy });
+    w.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 88.0 });
+    w.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.35 });
+
+    w.dispatch(UiAction::SelectBrush { id: copy });
+    w.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Delete });
+    w.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
+    assert_eq!(w.host.session.state().brush.preset, copy);
+    assert_eq!(w.host.session.state().brush.tool, Tool::Pencil);
+    assert!((w.host.session.state().brush.diameter - 72.0).abs() < 1e-3);
+    assert!((w.host.session.engine().configured_brush().flow - 0.42).abs() < 1e-3);
+
+    w.dispatch(UiAction::SelectEraserBrush { id: copy });
+    assert!((w.host.session.state().brush.diameter - 88.0).abs() < 1e-3);
+    assert!((w.host.session.engine().configured_brush().flow - 0.35).abs() < 1e-3);
+
+    w.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Delete });
+    w.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
+    assert_eq!(w.host.session.state().brush.preset, copy);
+    assert_eq!(w.host.session.state().brush.tool, Tool::Eraser);
+    assert!((w.host.session.state().brush.diameter - 88.0).abs() < 1e-3);
+    assert!((w.host.session.engine().configured_brush().flow - 0.35).abs() < 1e-3);
+
+    w.flush_save();
+    let _ = w.controller.input(&mut w.host.session, WorkspaceInput::Close, w.now).unwrap();
+    w.pump();
+    drop(w);
+
+    let mut reopened = ControllerWindow::open(store, Platform::Gtk, 3_000);
+    assert_eq!(reopened.controller.manager.active_id().as_deref(), Some(painter));
+    assert_eq!(reopened.host.session.state().brush.preset, copy);
+    assert_eq!(reopened.host.session.state().brush.tool, Tool::Eraser);
+    assert!((reopened.host.session.state().brush.diameter - 88.0).abs() < 1e-3);
+    assert!((reopened.host.session.engine().configured_brush().flow - 0.35).abs() < 1e-3);
+
+    reopened.dispatch(UiAction::SelectBrush { id: copy });
+    assert_eq!(reopened.host.session.state().brush.tool, Tool::Pencil);
+    assert!((reopened.host.session.state().brush.diameter - 72.0).abs() < 1e-3);
+    assert!((reopened.host.session.engine().configured_brush().flow - 0.42).abs() < 1e-3);
+}

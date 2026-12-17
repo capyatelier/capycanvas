@@ -237,6 +237,47 @@ fn eraser_drawer_delete_and_undo_restores_remembered_eraser() {
     assert_eq!(s.tools.eraser, Some(copy));
     assert_eq!(s.state().brush.preset, copy);
     assert_eq!(s.state().brush.tool, Tool::Eraser);
+    assert!((s.state().brush.diameter - 110.0).abs() < 1e-3);
+}
+
+#[test]
+fn eraser_drawer_delete_and_undo_restores_erasing_size_and_flow_and_survives_reload() {
+    let charcoal = DefaultBrushPreset::Charcoal as u32;
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut s = session(Platform::Gtk);
+    adopt_preset(&mut s, WorkspacePreset::Painter);
+    s.dispatch(UiAction::SelectBrush { id: charcoal }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
+    let copy = s.state().brush.preset;
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 52.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.85 }).unwrap();
+
+    s.dispatch(UiAction::SelectEraserBrush { id: copy }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 72.0 }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.35 }).unwrap();
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Delete }).unwrap();
+    assert!(!s.tools.exists(copy));
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+    assert_eq!(s.state().brush.preset, copy);
+    assert_eq!(s.state().brush.tool, Tool::Eraser);
+    assert!((s.state().brush.diameter - 72.0).abs() < 1e-3);
+    assert!((s.engine.configured_brush().flow - 0.35).abs() < 1e-3);
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut reloaded = session(Platform::Gtk);
+    reloaded.restore_editing(EditingState::restore(&saved, &loc)).unwrap();
+    adopt_preset(&mut reloaded, WorkspacePreset::Painter);
+    assert_eq!(reloaded.state().brush.preset, copy);
+    assert_eq!(reloaded.state().brush.tool, Tool::Eraser);
+    assert!((reloaded.state().brush.diameter - 72.0).abs() < 1e-3);
+    assert!((reloaded.engine.configured_brush().flow - 0.35).abs() < 1e-3);
+
+    reloaded.dispatch(UiAction::SelectBrush { id: copy }).unwrap();
+    assert_eq!(reloaded.state().brush.tool, Tool::Pencil);
+    assert!((reloaded.state().brush.diameter - 52.0).abs() < 1e-3);
+    assert!((reloaded.engine.configured_brush().flow - 0.85).abs() < 1e-3);
 }
 
 #[test]

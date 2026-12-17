@@ -1999,6 +1999,7 @@ impl ToolMemory {
                 texture: self.textures.get(&id).cloned(),
                 brush_type: self.brush_types.get(&id).copied(),
             },
+            eraser_values: self.eraser_values.get(&id).cloned().unwrap_or_default(),
         }
     }
     pub(crate) fn record_tombstone(&mut self, id: u32, base: u32, uid: Option<layer_core::authored::PortableId>) -> u64 {

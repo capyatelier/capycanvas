@@ -955,8 +955,13 @@ impl BrushFieldChanges {
         texture: Option<&crate::SavedBrushTexture>,
         brush_type: Option<crate::BrushType>,
         redo: bool,
+        skip_working: bool,
     ) -> bool {
-        check_nested_map(settings, &self.settings, redo)
+        let settings_ok = self.settings.iter().all(|(k, (b, a))| {
+            (skip_working && crate::tool_settings::is_working_setting(k))
+                || settings.and_then(|m| m.get(k)) == (if redo { b } else { a }).as_ref()
+        });
+        settings_ok
             && check_nested_map(colors, &self.colors, redo)
             && check_nested_map(curves, &self.curves, redo)
             && self.tip.as_ref().is_none_or(|(b, a)| tip == (if redo { b } else { a }).as_ref())
@@ -990,6 +995,8 @@ impl BrushFieldChanges {
 pub struct BrushValuesDelta {
     #[serde(default, skip_serializing_if = "BrushFieldChanges::is_empty")]
     pub overrides: BrushFieldChanges,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub eraser_values: MapDelta<String, f32>,
     #[serde(default, skip_serializing_if = "BrushFieldChanges::is_empty")]
     pub baseline: BrushFieldChanges,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1018,19 +1025,24 @@ impl BrushValuesDelta {
                 || crate::tool_settings::supersedes(k)
                     .is_some_and(|prev| before.overrides.settings.contains_key(prev) != after.overrides.settings.contains_key(prev))
         });
+        let eraser_values = if include_working {
+            diff_map(&before.eraser_values, &after.eraser_values)
+        } else {
+            BTreeMap::new()
+        };
         let baseline = before.baseline.as_ref().zip(after.baseline.as_ref())
             .map_or_default(|(b, a)| BrushFieldChanges::diff(b, a, |_| true));
-        let mut delta = Self { overrides, baseline, generation: None };
+        let mut delta = Self { overrides, eraser_values, baseline, generation: None };
         if !delta.is_empty() && let (Some(bg), Some(ag)) = (before.generation, after.generation) && bg != ag {
             delta.generation = Some((bg, ag));
         }
         delta
     }
 
-    pub fn is_empty(&self) -> bool { self.overrides.is_empty() && self.baseline.is_empty() }
+    pub fn is_empty(&self) -> bool { self.overrides.is_empty() && self.eraser_values.is_empty() && self.baseline.is_empty() }
 
     pub fn single_coalesce_key(&self) -> Option<String> {
-        if !self.baseline.is_empty() || !self.overrides.colors.is_empty()
+        if !self.baseline.is_empty() || !self.eraser_values.is_empty() || !self.overrides.colors.is_empty()
             || self.overrides.tip.is_some() || self.overrides.second_tip.is_some() || self.overrides.texture.is_some() || self.overrides.brush_type.is_some()
         {
             return None;
@@ -1049,6 +1061,7 @@ impl BrushValuesDelta {
 
     pub fn merge(&mut self, next: Self) {
         self.overrides.merge(next.overrides);
+        merge_map_delta(&mut self.eraser_values, next.eraser_values);
         self.baseline.merge(next.baseline);
         if let Some((nb, na)) = next.generation {
             self.generation = Some(match self.generation {
@@ -1058,7 +1071,7 @@ impl BrushValuesDelta {
         }
     }
 
-    fn can_apply_fields(&self, current: &ToolMemory, preset: u32, redo: bool, require_exists: bool) -> bool {
+    fn can_apply_fields(&self, current: &ToolMemory, preset: u32, redo: bool, require_exists: bool, skip_working: bool) -> bool {
         if require_exists && !current.exists(preset) { return false; }
         if !self.overrides.check(
             current.overrides.get(&preset),
@@ -1069,14 +1082,18 @@ impl BrushValuesDelta {
             current.textures.get(&preset),
             current.brush_types.get(&preset).copied(),
             redo,
+            skip_working,
         ) {
+            return false;
+        }
+        if !skip_working && !check_nested_map(current.eraser_values.get(&preset), &self.eraser_values, redo) {
             return false;
         }
         if !self.baseline.is_empty() {
             let Some(own) = current.brushes.get(&preset) else { return false };
             if !self.baseline.check(
                 Some(&own.settings), Some(&own.colors), Some(&own.curves),
-                own.tip.as_ref(), own.second_tip.as_ref(), own.texture.as_ref(), own.brush_type, redo,
+                own.tip.as_ref(), own.second_tip.as_ref(), own.texture.as_ref(), own.brush_type, redo, false,
             ) {
                 return false;
             }
@@ -1085,12 +1102,13 @@ impl BrushValuesDelta {
     }
 
     pub fn can_apply(&self, current: &ToolMemory, preset: u32, redo: bool) -> bool {
-        self.can_apply_fields(current, preset, redo, true)
+        self.can_apply_fields(current, preset, redo, true, false)
     }
 
     pub fn apply(&self, current: &mut ToolMemory, preset: u32, redo: bool) {
         if !current.exists(preset) { current.clear_brush_overrides(preset); return; }
         self.overrides.apply_overrides(current, preset, redo);
+        apply_nested_map(&mut current.eraser_values, preset, &self.eraser_values, redo);
         if let Some(own) = current.brushes.get_mut(&preset) {
             if !self.baseline.is_empty() { self.baseline.apply_own(own, redo); }
             if let Some((bg, ag)) = self.generation { step_generation(&mut own.generation, bg, ag, redo); }
@@ -1348,6 +1366,7 @@ struct TouchedOrder {
 
 fn brush_values_differ(before: &ToolMemory, after: &ToolMemory, id: u32) -> bool {
     before.overrides.get(&id) != after.overrides.get(&id)
+        || before.eraser_values.get(&id) != after.eraser_values.get(&id)
         || before.colors.get(&id) != after.colors.get(&id)
         || before.curves.get(&id) != after.curves.get(&id)
         || before.tips.get(&id) != after.tips.get(&id)
@@ -1411,6 +1430,7 @@ impl BrushHistoryPatch {
         let mut seen_values = BTreeSet::new();
         for &id in before.brushes.keys().chain(after.brushes.keys())
             .chain(before.overrides.keys()).chain(after.overrides.keys())
+            .chain(before.eraser_values.keys()).chain(after.eraser_values.keys())
             .chain(before.colors.keys()).chain(after.colors.keys())
             .chain(before.curves.keys()).chain(after.curves.keys())
             .chain(before.tips.keys()).chain(after.tips.keys())
@@ -1418,8 +1438,9 @@ impl BrushHistoryPatch {
             .chain(before.textures.keys()).chain(after.textures.keys())
             .chain(before.brush_types.keys()).chain(after.brush_types.keys())
         {
+            let include_working = before.exists(id) != after.exists(id);
             if seen_values.insert(id) && brush_values_differ(before, after, id) {
-                let delta = BrushValuesDelta::diff(&before.values(id), &after.values(id));
+                let delta = BrushValuesDelta::diff_with_options(&before.values(id), &after.values(id), None, include_working);
                 if !delta.is_empty() { values.insert(id, delta); }
             }
         }
@@ -1546,7 +1567,8 @@ impl BrushHistoryPatch {
         }
         for (&id, delta) in &self.values {
             let restoring = self.brushes.get(&id).is_some_and(|(b, a)| (if redo { a } else { b }).is_some());
-            if !delta.can_apply_fields(current, id, redo, !restoring) { return false; }
+            let deleting = self.brushes.get(&id).is_some_and(|(b, a)| (if redo { a } else { b }).is_none());
+            if !delta.can_apply_fields(current, id, redo, !restoring, deleting) { return false; }
         }
         if !self.members.iter().all(|(&set, (b, a))| {
             let Some(list) = (if redo { a } else { b }) else { return true };
