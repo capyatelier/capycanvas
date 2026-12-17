@@ -583,6 +583,7 @@ tool-figures-triangle = Dreieck
 tool-figures-polyline = Linienzug
 tool-group-drawing = Zeichnen
 brush-library-title = Pinsel
+brush-library-blenders-title = Verblender
 brush-library-recent = Zuletzt verwendet
 brush-library-search = Pinsel suchen
 brush-library-new-set = Neues Set

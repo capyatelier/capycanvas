@@ -583,6 +583,7 @@ tool-figures-triangle = Üçgen
 tool-figures-polyline = Çoklu çizgi
 tool-group-drawing = Çizim
 brush-library-title = Fırçalar
+brush-library-blenders-title = Karıştırıcılar
 brush-library-recent = Son Kullanılanlar
 brush-library-search = Fırça ara
 brush-library-new-set = Yeni Set

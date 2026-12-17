@@ -692,6 +692,17 @@ mod tests {
             assert_eq!(scaled.metrics.radius, base.metrics.radius);
             assert_eq!(scaled.metrics.icon, base.metrics.icon);
             assert_eq!(scaled.metrics.control_height, base.metrics.control_height);
+            assert_eq!(scaled.metrics.drawer.title, base.metrics.drawer.title);
+            assert_eq!(scaled.metrics.drawer.title.size, 15.0);
+            assert_eq!(scaled.metrics.drawer.title.weight, base.metrics.display.brush_name.weight);
+            assert_eq!(
+                base.for_drawer(Some(layer_ui::DrawerScale::from_tile_height(48.0))).metrics.drawer.title.size,
+                20.0,
+            );
+            assert_eq!(
+                base.for_drawer(Some(layer_ui::DrawerScale::from_tile_height(72.0))).metrics.drawer.title.size,
+                30.0,
+            );
             assert_eq!(scaled.metrics.layer_row_height, base.metrics.layer_row_height);
             assert_eq!(scaled.metrics.drawer.layer_thumb_size, base.metrics.drawer.layer_thumb_size);
             assert_eq!(scaled.metrics.drawer.layer_edge_inset, base.metrics.drawer.layer_edge_inset);

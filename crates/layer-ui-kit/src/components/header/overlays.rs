@@ -521,7 +521,6 @@ pub struct FloatingPanel<'a, I, K> {
     pub start: Option<PageButton<'a, I>>,
     pub eyebrow: &'a str,
     pub title: &'a str,
-    pub dialog_label: &'a str,
     pub title_tooltip: &'a str,
     pub title_part: Option<FormPart<I>>,
     pub name: Option<(FormPart<I>, &'a ctk::TextField)>,
@@ -1528,39 +1527,14 @@ where
             let hit_h = hit_side.min(full.height);
             let slot_gap = if scaled_header { (side + m.spacing.xs - hit_side).max(0.0) } else { m.spacing.xs };
             let mut left = rect.x;
-            let search_input_style = ctk::TextInputCatalog::text_input_style(
-                theme, CapyTextInput::Field, ctk::TextFieldKind::Search, ctx.tone, Interaction::NONE,
-            );
-            let search_field_icon_offset = search_input_style.pad_x
-                + search_input_style.icon.map_or(0.0, |(_, size)| size * 0.5);
-            let min_search_cx = full.x + 4.0 + (side * 0.5).max(search_field_icon_offset);
-            let search_icon_cx = if !panel.narrow {
-                (full.x + 2.0 * m.drawer.padding + m.icon.md * 0.5).max(min_search_cx)
-            } else if scaled_header {
-                (left + hit_side * 0.5).max(min_search_cx)
-            } else {
-                (left + side * 0.5).max(min_search_cx)
-            };
             if let Some((btn, node, hit)) = start_btn {
-                let is_search = matches!(btn.kind, PageButtonKind::Search { .. });
-                let visual_x = if is_search {
-                    search_icon_cx - side * 0.5
-                } else {
-                    left
-                };
                 let hit_r = if scaled_header {
-                    let hit_x = if is_search {
-                        (search_icon_cx - hit_side * 0.5).max(full.x)
-                    } else {
-                        left
-                    };
-                    Rect::new(hit_x, full.y + (full.height - hit_h) * 0.5, hit_side, hit_h)
+                    Rect::new(left, full.y + (full.height - hit_h) * 0.5, hit_side, hit_h)
                 } else {
-                    Rect::new(visual_x, rect.y + (rect.height - side) * 0.5, side, side)
+                    Rect::new(left, rect.y + (rect.height - side) * 0.5, side, side)
                 };
                 let r = if scaled_header {
-                    let x = if is_search { visual_x } else { hit_r.x + (hit_r.width - side) * 0.5 };
-                    Rect::new(x, hit_r.y + (hit_r.height - side) * 0.5, side, side)
+                    Rect::new(hit_r.x + (hit_r.width - side) * 0.5, hit_r.y + (hit_r.height - side) * 0.5, side, side)
                 } else {
                     hit_r
                 };
@@ -1572,7 +1546,8 @@ where
                 left = hit_r.max_x() + if scaled_header { slot_gap.max(bsh::BACK_GAP) } else { bsh::BACK_GAP };
             }
             let mut right = rect.max_x();
-            for (index, (tool, node, hit)) in tools.iter().enumerate().rev() {
+            let mut placed = Vec::with_capacity(tools.len());
+            for index in (0..tools.len()).rev() {
                 right -= hit_side;
                 let hit_r = Rect::new(right, full.y + (full.height - hit_h) * 0.5, hit_side, hit_h);
                 let r = if scaled_header {
@@ -1580,33 +1555,34 @@ where
                 } else {
                     Rect::new(right, rect.y + (rect.height - side) * 0.5, side, side)
                 };
+                let rule = (panel.tool_rule_before == Some(index)).then(|| {
+                    let rule_h = bsh::RULE_HEIGHT.min(rect.height);
+                    let rule_x = right - bsh::RULE_MARGIN - 1.0;
+                    right = rule_x - bsh::RULE_MARGIN;
+                    Rect::new(rule_x, rect.y + ((rect.height - rule_h) * 0.5).round(), 1.0, rule_h)
+                });
+                if rule.is_none() { right -= slot_gap; }
+                placed.push((hit_r, r, rule));
+            }
+            for ((tool, node, hit), (hit_r, r, rule)) in tools.iter().zip(placed.into_iter().rev()) {
+                if let Some(rule) = rule { ctx.declare(rule).fill(theme.palette.border).finish(); }
+                let target = if scaled_header { hit_r } else { r };
                 let state = ctk::paint::MountedButton { hit: *hit, node: *node, enabled: tool.enabled }
-                    .bind(ctx, owner, if scaled_header { hit_r } else { r }, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tool.label, if scaled_header { hit_r } else { r }));
+                    .bind(ctx, owner, target, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tool.label, target));
                 let button = ctk::Button::new(tool.class, r).radius(button_radius).state(state.with(Interaction::DISABLED, !tool.enabled));
                 match tool.icon { Some(icon) => button.icon(icon).paint(ctx, theme), None => button.label(tool.label).paint(ctx, theme) };
-                if panel.tool_rule_before == Some(index) {
-                    right -= bsh::RULE_MARGIN;
-                    let rule_h = bsh::RULE_HEIGHT.min(rect.height);
-                    let rule_x = right - 1.0;
-                    ctx.declare(Rect::new(rule_x, rect.y + ((rect.height - rule_h) * 0.5).round(), 1.0, rule_h))
-                        .fill(theme.palette.border).finish();
-                    right = rule_x - bsh::RULE_MARGIN;
-                } else {
-                    right -= slot_gap;
-                }
             }
             let title_gap = if scaled_header { m.drawer.padding } else { m.spacing.md };
             let free = (right - left - title_gap).max(0.0);
             if let Some((field, node, hit, placeholder)) = header_search {
                 let field_h = m.control_height.max(32.0).min(rect.height);
-                let (field_x, field_w) = if search_clear.is_some() {
-                    let x = search_icon_cx - search_field_icon_offset;
+                let field_w = if search_clear.is_some() {
                     let extra_gap = if scaled_header { (m.drawer.padding - slot_gap).max(0.0) } else { m.spacing.xs };
-                    (x, (right - x - extra_gap).max(0.0))
+                    (right - left - extra_gap).max(0.0)
                 } else {
-                    (left, free)
+                    free
                 };
-                let field_rect = Rect::new(field_x, rect.y + (rect.height - field_h) * 0.5, field_w, field_h);
+                let field_rect = Rect::new(left, rect.y + (rect.height - field_h) * 0.5, field_w, field_h);
                 let clear_side = search_clear.map_or(0.0, |_| field_h.min(field_rect.width));
                 let world = ctk::paint::MountedControl {
                     hit,
@@ -1648,10 +1624,22 @@ where
                     ctx.declare(icon_r).icon_id(ctk_scene::IconId::intern(icon), theme.palette.text.with_alpha(theme.palette.text.0[3] * alpha), Some(icon_size)).finish();
                 }
             } else {
-                let fixed_title = panel.id == a11y::FloatingPanelId::BrushSettings && !panel.narrow;
-                let title_w = if fixed_title { free.min(bsh::TITLES_WIDTH) } else { free };
                 let has_eyebrow = !panel.eyebrow.is_empty();
-                let titles = Rect::new(left, rect.y + (rect.height - caption.line_height - heading.line_height) * 0.5,
+                let drawer_title = full_bleed && !has_eyebrow;
+                let heading = if drawer_title { m.drawer.title } else { heading };
+                let title_x = if drawer_title {
+                    if panel.narrow {
+                        full.x + m.drawer.padding + m.drawer.chip_pad_x
+                    } else {
+                        full.x + 2.0 * m.drawer.padding
+                    }
+                } else {
+                    left
+                };
+                let title_free = (right - title_x - title_gap).max(0.0);
+                let fixed_title = !drawer_title && panel.id == a11y::FloatingPanelId::BrushSettings && !panel.narrow;
+                let title_w = if fixed_title { title_free.min(bsh::TITLES_WIDTH) } else { title_free };
+                let titles = Rect::new(title_x, rect.y + (rect.height - caption.line_height - heading.line_height) * 0.5,
                     title_w, caption.line_height);
                 if has_eyebrow {
                     ctx.declare(titles).text(panel.eyebrow, caption, style.body_color, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
@@ -1788,11 +1776,10 @@ where
         DialogSlot::Footer => DialogFooter { responses: &footer, lead: panel.footer.lead, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
     };
     let class = if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating };
-    let dialog_label = if panel.dialog_label.is_empty() { panel.title } else { panel.dialog_label };
     match host {
         PanelHost::Floating { viewport } => {
             DialogSurface {
-                class, viewport, layout, role: Role::Dialog, author: "floating-panel", label: dialog_label, description: "",
+                class, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
                 parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,
                 scrim: scrim.expect("floating panel scrim"), card, owner, motion: panel.motion,
             }.paint(out, theme, paint_slot);

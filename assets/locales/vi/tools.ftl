@@ -583,6 +583,7 @@ tool-figures-triangle = Hình tam giác
 tool-figures-polyline = Đường gấp khúc
 tool-group-drawing = Vẽ
 brush-library-title = Cọ
+brush-library-blenders-title = Cọ hòa màu
 brush-library-recent = Gần đây
 brush-library-search = Tìm cọ
 brush-library-new-set = Bộ mới

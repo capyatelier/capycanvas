@@ -583,6 +583,7 @@ tool-figures-triangle = Triángulo
 tool-figures-polyline = Polilínea
 tool-group-drawing = Dibujo
 brush-library-title = Pinceles
+brush-library-blenders-title = Mezcladores
 brush-library-recent = Recientes
 brush-library-search = Buscar pinceles
 brush-library-new-set = Nuevo conjunto

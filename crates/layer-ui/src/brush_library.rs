@@ -82,8 +82,8 @@ impl BrushSetFamily {
 
     pub fn title(self, l: &Localizer) -> Arc<str> {
         l.text(match self {
-            Self::Drawing => MessageId::WORKSPACE_PANEL_BRUSH_SETS,
-            Self::Sculpt => MessageId::COMMAND_SCULPT,
+            Self::Drawing => MessageId::BRUSH_LIBRARY_TITLE,
+            Self::Sculpt => MessageId::BRUSH_LIBRARY_BLENDERS_TITLE,
         })
     }
 }

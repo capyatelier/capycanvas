@@ -34,13 +34,19 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   at least 44 px), sidebar rows at tile height, brush rows as tall as their
   full-width stroke preview at its 5:1 shape (`brush_library_row_height`) with
   the name in the stroke's bottom-right corner, the selected row's chevron
-  centred at its right edge, and unchanged text sizes. One header spans the panel: on the Brushes and Sculpt pages, there is no
-  visible title; the search magnifier sits at the left lined up with the sidebar
-  icons and `+` (New Brush, New Set, Import Brushes…, Back Up Brushes…) sits at
-  the right, followed by `×` only when floating or on phones (tile drawers close
-  from their opener or Escape). Tapping search opens the search field in place
-  from the left with `×` inside the right end of the field while `+` stays on
-  the right; dragging the empty header still moves the floating window. On the
+  centred at its right edge, and unchanged row text sizes while the Library
+  header title scales with `k` (`DrawerMetrics::title`, `15 × k` rounded,
+  unscaled at 15 px). One header spans the panel: on the Library page, the
+  drawer title (**Brushes** for Brush and the floating window, **Blenders** for
+  Sculpt's drawer) sits on the left lined up with the sidebar icons (or the
+  first chip's text on narrow layouts) and shortens with an ellipsis before the
+  right-hand tools; the search magnifier sits immediately left of `+` (New
+  Brush, New Set, Import Brushes…, Back Up Brushes…), followed by `×` only when
+  floating or on phones (tile drawers close from their opener or Escape).
+  Tapping search opens the search field from the left over the title with `×`
+  inside the right end of the field while `+` stays on the right, and closing
+  search restores the title and focuses the search button; dragging the header,
+  including over the title, still moves the floating window. On the
   Settings page, Back (`‹`), the eyebrow with change count over the brush name,
   Undo and Redo, the search magnifier, ⋮, and `×` only when floating or on
   phones sit in the header; tapping search expands the search field between Back

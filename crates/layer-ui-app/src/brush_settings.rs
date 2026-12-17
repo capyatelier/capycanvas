@@ -575,21 +575,17 @@ fn paint_panel(
         let add_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_ADD_MENU);
         let lib_search = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_SEARCH);
         let search_open = state.brush_settings.library.search_open;
-        let start = (!search_open).then(|| PageButton {
-            item: part(BrushItem::SearchToggle, FormTarget::Activate),
-            label: lib_search.as_ref(),
-            icon: Some("system-search-symbolic"),
-            kind: PageButtonKind::Search { active: false },
-            class: CapyButton::Standard,
-            enabled: true,
-        });
         let search_clear = search_open.then(|| tool(
             BrushItem::SearchToggle,
             view.close_tooltip.as_ref(),
             "layer-window-close-symbolic",
             true,
         ));
-        let mut tools = vec![tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true)];
+        let mut tools = Vec::with_capacity(3);
+        if !search_open {
+            tools.push(tool(BrushItem::SearchToggle, lib_search.as_ref(), "system-search-symbolic", true));
+        }
+        tools.push(tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true));
         if view.tile_scale.is_none() {
             tools.push(close);
         }
@@ -597,10 +593,9 @@ fn paint_panel(
             bounds,
             narrow: compact,
             modal: view.dialog.modal,
-            start,
+            start: None,
             eyebrow: "",
-            title: "",
-            dialog_label: lib.eyebrow.as_ref(),
+            title: lib.eyebrow.as_ref(),
             title_tooltip: "",
             title_part: None,
             name: None,
@@ -684,7 +679,6 @@ fn paint_panel(
         bounds, narrow: view.narrow || view.phone, modal: view.dialog.modal,
         start,
         eyebrow: &eyebrow, title: &view.title,
-        dialog_label: "",
         title_tooltip: &view.name_tooltip,
         title_part: view.available.then(|| part(BrushItem::Grip, FormTarget::Label)),
         name: name_field.map(|field| (part(BrushItem::Name, FormTarget::Field), field)),

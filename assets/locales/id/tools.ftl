@@ -745,6 +745,7 @@ tool-figures-triangle = Segitiga
 tool-figures-polyline = Garis patah
 tool-group-drawing = Menggambar
 brush-library-title = Kuas
+brush-library-blenders-title = Pembaur
 brush-library-recent = Terbaru
 brush-library-search = Cari kuas
 brush-library-new-set = Set Baru

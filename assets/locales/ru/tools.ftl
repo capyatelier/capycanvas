@@ -586,6 +586,7 @@ tool-figures-triangle = Треугольник
 tool-figures-polyline = Ломаная
 tool-group-drawing = Рисование
 brush-library-title = Кисти
+brush-library-blenders-title = Смешиватели
 brush-library-recent = Недавние
 brush-library-search = Поиск кистей
 brush-library-new-set = Новый набор

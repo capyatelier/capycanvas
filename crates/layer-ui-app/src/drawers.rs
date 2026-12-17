@@ -259,9 +259,13 @@ impl MountedDockSurface {
             let tool = snapshot.customization.drawer.as_ref().is_some_and(|d| std::ptr::eq(d, drawer));
             let column = column_group.filter(|_| !tool);
             let drawer_parent = column.map_or(TOOL_DRAWER_NODE_ID, |group| NodeId(COLUMN_DRAWER_BASE + u64::from(group)));
+            let label = snapshot.brush_settings.as_deref()
+                .filter(|v| drawer.is_brush() && v.page == layer_ui::LibraryPage::Library)
+                .and_then(|v| v.library.as_deref())
+                .map_or("", |lib| lib.eyebrow.as_ref());
             let (body_hit, body_region) = surface.bind_body(out, rect, radii, Some(WorkspacePart::DrawerBody { id, transform_id: surface.tx }), PanelShellNode {
                 parent: WORKSPACE_CONTAINER_NODE_ID, node: drawer_parent,
-                author: column.map_or_else(|| "tool-drawer".into(), |group| format!("column-drawer-{group}")), label: "",
+                author: column.map_or_else(|| "tool-drawer".into(), |group| format!("column-drawer-{group}")), label,
             }).expect("drawer body is registered");
             let grip_hit = column_group.map(|group| surface.grip(group, active_panel));
             out.with_hit_parent(Some(body_region), |out| out.with_clip_id(Some(clip), |out| out.with_interactive(!animating, |out| {

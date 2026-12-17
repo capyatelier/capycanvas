@@ -583,6 +583,7 @@ tool-figures-triangle = Triangolo
 tool-figures-polyline = Polilinea
 tool-group-drawing = Disegno
 brush-library-title = Pennelli
+brush-library-blenders-title = Sfumini
 brush-library-recent = Recenti
 brush-library-search = Cerca pennelli
 brush-library-new-set = Nuovo set

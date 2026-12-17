@@ -583,6 +583,7 @@ tool-figures-triangle = 삼각형
 tool-figures-polyline = 꺾은선
 tool-group-drawing = 그리기
 brush-library-title = 브러시
+brush-library-blenders-title = 블렌더
 brush-library-recent = 최근 사용
 brush-library-search = 브러시 검색
 brush-library-new-set = 새 세트

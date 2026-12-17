@@ -582,6 +582,7 @@ tool-figures-triangle = สามเหลี่ยม
 tool-figures-polyline = เส้นหัก
 tool-group-drawing = วาดภาพ
 brush-library-title = แปรง
+brush-library-blenders-title = ตัวเกลี่ยสี
 brush-library-recent = ใช้ล่าสุด
 brush-library-search = ค้นหาแปรง
 brush-library-new-set = ชุดใหม่

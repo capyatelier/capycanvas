@@ -584,6 +584,7 @@ tool-figures-triangle = Triangle
 tool-figures-polyline = Polyline
 tool-group-drawing = Drawing
 brush-library-title = Brushes
+brush-library-blenders-title = Blenders
 brush-library-recent = Recent
 brush-library-search = Search brushes
 brush-library-new-set = New Set

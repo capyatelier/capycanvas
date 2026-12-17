@@ -952,9 +952,13 @@ impl DisplayType {
     };
 }
 
+const DRAWER_TITLE_SIZE: f32 = 15.0;
+const DRAWER_TITLE_LINE_RATIO: f32 = 1.3;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DrawerMetrics {
     pub tile_scale: Option<layer_ui::DrawerScale>,
+    pub title: TypeStyle,
     pub padding: f32,
     pub row_radius: f32,
     pub set_row_height: f32,
@@ -985,8 +989,15 @@ pub struct DrawerMetrics {
 }
 
 impl DrawerMetrics {
+    pub const fn title_style(scale: f32) -> TypeStyle {
+        let size = (DRAWER_TITLE_SIZE * scale + 0.5) as u32 as f32;
+        let line_height = (size * DRAWER_TITLE_LINE_RATIO + 0.5) as u32 as f32;
+        TypeStyle { size, line_height, weight: DisplayType::DEFAULT.brush_name.weight }
+    }
+
     pub const DEFAULT: Self = Self {
         tile_scale: None,
+        title: Self::title_style(1.0),
         padding: PANEL_CONTROL_METRICS.group_spacing,
         row_radius: PANEL_CONTROL_METRICS.control_radius,
         set_row_height: crate::metrics::brush_library::SET_ROW_HEIGHT,
@@ -1152,6 +1163,7 @@ impl CapyMetrics {
 
         self.drawer = DrawerMetrics {
             tile_scale: Some(scale),
+            title: DrawerMetrics::title_style(k),
             padding: pad,
             row_radius,
             set_row_height: row_h,

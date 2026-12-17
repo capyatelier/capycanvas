@@ -2336,10 +2336,13 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     }).unwrap();
     assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Sculpt));
     let liquify_set = library_view(&sketch).active_set().expect("imported liquify set stays selected");
-    assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Sculpt");
+    assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Blenders");
+    assert_eq!(library_view(&sketch).add_menu(sketch.localization()).title, "Blenders");
+    assert_eq!(CommandId::Sculpt.localized_label(sketch.localization()).as_ref(), "Sculpt");
     assert_eq!(ResolvedLibrary::of(&sketch.tools).primary_family_of_set(liquify_set), Some(BrushSetFamily::Sculpt));
     sketch.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
     assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Brushes");
+    assert_eq!(library_view(&sketch).add_menu(sketch.localization()).title, "Brushes");
 
     sketch.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
     sketch.dispatch(UiAction::ActivateHeaderItem { id: brush_hdr }).unwrap();

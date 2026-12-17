@@ -583,6 +583,7 @@ tool-figures-triangle = 三角形
 tool-figures-polyline = 折線
 tool-group-drawing = 繪畫
 brush-library-title = 筆刷
+brush-library-blenders-title = 混合器
 brush-library-recent = 最近使用
 brush-library-search = 搜尋筆刷
 brush-library-new-set = 新增筆刷組

@@ -19466,14 +19466,18 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
     let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
     let lib_toggle_rect = node_bounds(&host, toggle_node);
     let add_rect = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
-    assert!(lib_toggle_rect.x < drawer_rect.x + drawer_rect.width * 0.25, "Brushes search sits on the left: {lib_toggle_rect:?}");
+    assert!(lib_toggle_rect.max_x() <= add_rect.x + 0.01 && add_rect.x - lib_toggle_rect.max_x() <= 8.0, "Brushes search sits directly left of +: search={lib_toggle_rect:?} add={add_rect:?}");
     assert!(add_rect.x > drawer_rect.x + drawer_rect.width * 0.75, "+ sits on the right: {add_rect:?}");
     let lib_toggle_pt = [lib_toggle_rect.x + lib_toggle_rect.width * 0.5, lib_toggle_rect.y + lib_toggle_rect.height * 0.5];
 
     for (device, name) in [(0u8, "mouse"), (1u8, "pen"), (2u8, "finger")] {
         let _ = tap_with_device(&mut host, device, 100 + u64::from(device), lib_toggle_pt, viewport, &mut now);
-        let _ = host.build_scene(viewport, 1.0, Some(true), now);
+        let built_open = host.build_scene(viewport, 1.0, Some(true), now);
         assert!(has_node(&mut host, lib_search_node), "{name} tap on magnifier expands Brushes header search");
+        assert!(
+            !built_open.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Brushes")),
+            "{name} opening search hides the Brushes title"
+        );
         assert_eq!(host.focused_a11y_node(), Some(lib_search_node));
         let open_add_rect = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
         assert_eq!(open_add_rect, add_rect, "+ stays in place while Brushes search is open");
@@ -19495,8 +19499,13 @@ fn brush_drawer_header_search_on_both_pages_across_mouse_pen_finger_and_keyboard
         snap = snap_from(&mut session, Some(&snap), 11 + u64::from(device) * 2);
         host.update_snapshot(snap.clone(), now);
         now += 20_000_000;
-        let _ = host.build_scene(viewport, 1.0, Some(true), now);
+        let built_closed = host.build_scene(viewport, 1.0, Some(true), now);
         assert!(!has_node(&mut host, lib_search_node), "{name} tap on X closes Brushes header search");
+        assert!(
+            built_closed.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Brushes")),
+            "{name} closing search restores the Brushes title"
+        );
+        assert_eq!(host.focused_a11y_node(), Some(toggle_node), "{name} closing search focuses search button");
         assert!(snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().search_query.is_empty());
     }
 
@@ -21559,39 +21568,61 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let drawer_rect = host.target_rect(TargetQuery::Drawer).unwrap();
     let dark_theme = layer_ui_kit::CapyTheme::dark_default();
 
-    assert!(
-        !built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Brushes")),
-        "Brushes drawer header must not paint a title"
-    );
-    let search_icon_cx = |built: &crate::BuiltScene| {
-        let icon = built.scene.display_list.commands.iter().find_map(|c| match c {
-            DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "system-search-symbolic" => {
-                Some(world_rect_of_cmd(&built.scene, *rect, *transform))
+    let title_run = |built: &crate::BuiltScene, text: &str| {
+        built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == text => {
+                Some((world_rect_of_cmd(&built.scene, run.rect, run.transform), run.font_size))
             }
             _ => None,
-        }).expect("header search icon");
-        icon.x + icon.width * 0.5
+        })
     };
-    let search_cx = search_icon_cx(&built);
+    let assert_open_search_icon = |built: &crate::BuiltScene, host: &WorkspaceHost, label: &str| {
+        let field_r = node_bounds(host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Search)), T::Field));
+        let icon_r = built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "system-search-symbolic" => {
+                let wr = world_rect_of_cmd(&built.scene, *rect, *transform);
+                field_r.contains([wr.x + wr.width * 0.5, wr.y + wr.height * 0.5]).then_some(wr)
+            }
+            _ => None,
+        }).unwrap_or_else(|| panic!("{label}: open search field must paint magnifier icon inside {field_r:?}"));
+        let text_r = built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == "Search brushes" => {
+                let wr = world_rect_of_cmd(&built.scene, run.rect, run.transform);
+                field_r.contains([wr.x + 1.0, wr.y + wr.height * 0.5]).then_some(wr)
+            }
+            _ => None,
+        }).unwrap_or_else(|| panic!("{label}: open search field must paint text inside {field_r:?}"));
+        assert!(
+            icon_r.x >= field_r.x - 0.5
+                && icon_r.max_x() <= field_r.max_x() + 0.5
+                && icon_r.y >= field_r.y - 0.5
+                && icon_r.max_y() <= field_r.max_y() + 0.5,
+            "{label}: search icon {icon_r:?} must sit inside field {field_r:?}"
+        );
+        assert!(icon_r.max_x() < text_r.x, "{label}: search icon {icon_r:?} must sit left of field text {text_r:?}");
+    };
+    let (brushes_title, brushes_font) = title_run(&built, "Brushes").expect("Brushes drawer title");
+    assert_eq!(brushes_font, 20.0);
     let recent_icon = built.scene.display_list.commands.iter().find_map(|c| match c {
         DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-star-symbolic" => {
             Some(world_rect_of_cmd(&built.scene, *rect, *transform))
         }
         _ => None,
     }).expect("sidebar Recent icon");
-    let sidebar_cx = recent_icon.x + recent_icon.width * 0.5;
-    assert!((search_cx - sidebar_cx).abs() < 1.0, "search icon center ({search_cx}) must line up with sidebar icons ({sidebar_cx})");
+    assert!((brushes_title.x - recent_icon.x).abs() < 0.5, "Brushes title ({brushes_title:?}) must align with sidebar icons ({recent_icon:?})");
+    let sketch_search = node_bounds(&host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+    let sketch_add = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
+    assert!(sketch_search.max_x() <= sketch_add.x + 0.01 && sketch_add.x - sketch_search.max_x() <= 8.0);
+    assert!(brushes_title.max_x() < sketch_search.x);
     let sketch_toggle_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
     let _ = host.pointer_click(sketch_toggle_pt, viewport, now + 5_000_000);
     let built_sketch_open = host.build_scene(viewport, 1.0, Some(true), now + 10_000_000);
-    let sketch_open_cx = search_icon_cx(&built_sketch_open);
-    assert!(
-        (sketch_open_cx - search_cx).abs() < 0.5,
-        "Sketch drawer search magnifier must stay fixed when search opens: closed={search_cx} open={sketch_open_cx}"
-    );
+    assert!(title_run(&built_sketch_open, "Brushes").is_none(), "opening search hides Brushes title");
+    assert_open_search_icon(&built_sketch_open, &host, "anchored");
     let sketch_clear_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
     let _ = host.pointer_click(sketch_clear_pt, viewport, now + 15_000_000);
-    let _ = host.build_scene(viewport, 1.0, Some(true), now + 20_000_000);
+    let built_sketch_closed = host.build_scene(viewport, 1.0, Some(true), now + 20_000_000);
+    assert!(title_run(&built_sketch_closed, "Brushes").is_some(), "closing search restores Brushes title");
     assert!(
         !built.scene.display_list.commands.iter().any(|c| match c {
             DrawCmd::QuadSdf { rect, fill, transform, .. } if *fill == dark_theme.palette.sidebar_border.0 => {
@@ -21613,10 +21644,8 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     host.update_snapshot(snap.clone(), now + 50_000_000);
     now += 600_000_000;
     let built_sculpt = host.build_scene(viewport, 1.0, Some(true), now);
-    assert!(
-        !built_sculpt.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Sculpt")),
-        "Sculpt drawer header must not paint a title"
-    );
+    assert!(title_run(&built_sculpt, "Blenders").is_some(), "Sculpt drawer header must paint Blenders title");
+    assert!(title_run(&built_sculpt, "Sculpt").is_none(), "Sculpt drawer header must not paint Sculpt");
 
     let active_brush = snap.brush_settings.as_ref().unwrap().preset;
     let active_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(active_brush))), T::Activate));
@@ -21696,18 +21725,17 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     float_host.update_snapshot(float_snap.clone(), 0);
     let _ = float_host.build_scene(viewport, 1.0, Some(true), 0);
     let built_float = float_host.build_scene(viewport, 1.0, Some(true), 500_000_000);
-    let float_closed_cx = search_icon_cx(&built_float);
+    let (float_title, float_font) = title_run(&built_float, "Brushes").expect("floating Brushes title");
+    assert_eq!(float_font, 15.0);
     let float_toggle_pt = node_center(&mut float_host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
     let _ = float_host.pointer_click(float_toggle_pt, viewport, 510_000_000);
     let built_float_open = float_host.build_scene(viewport, 1.0, Some(true), 520_000_000);
-    let float_open_cx = search_icon_cx(&built_float_open);
-    assert!(
-        (float_open_cx - float_closed_cx).abs() < 0.5,
-        "floating window search magnifier must stay fixed when search opens: closed={float_closed_cx} open={float_open_cx}"
-    );
+    assert!(title_run(&built_float_open, "Brushes").is_none());
+    assert_open_search_icon(&built_float_open, &float_host, "floating");
     let float_clear_pt = node_center(&mut float_host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
     let _ = float_host.pointer_click(float_clear_pt, viewport, 530_000_000);
     let built_float = float_host.build_scene(viewport, 1.0, Some(true), 540_000_000);
+    assert!(title_run(&built_float, "Brushes").is_some());
     let float_bounds = layer_ui_kit::bounds_to_rect(float_snap.brush_settings.as_ref().unwrap().bounds);
     assert!(
         built_float.scene.display_list.commands.iter().any(|c| match c {
@@ -21721,13 +21749,13 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
         }),
         "floating Brushes window must use SURFACE_RADIUS (18)"
     );
-    let empty_hdr = [float_bounds.x + float_bounds.width * 0.5, float_bounds.y + 24.0];
-    let _ = float_host.pointer_event(ContactPhase::Down, PointerButton::Primary, empty_hdr, viewport, 600_000_000);
-    let _ = float_host.pointer_event(ContactPhase::Move, PointerButton::Primary, [empty_hdr[0] + 60.0, empty_hdr[1] + 40.0], viewport, 620_000_000);
-    let up = float_host.pointer_event(ContactPhase::Up, PointerButton::Primary, [empty_hdr[0] + 60.0, empty_hdr[1] + 40.0], viewport, 640_000_000);
+    let title_drag = [float_title.x + 12.0, float_title.y + float_title.height * 0.5];
+    let _ = float_host.pointer_event(ContactPhase::Down, PointerButton::Primary, title_drag, viewport, 600_000_000);
+    let _ = float_host.pointer_event(ContactPhase::Move, PointerButton::Primary, [title_drag[0] + 60.0, title_drag[1] + 40.0], viewport, 620_000_000);
+    let up = float_host.pointer_event(ContactPhase::Up, PointerButton::Primary, [title_drag[0] + 60.0, title_drag[1] + 40.0], viewport, 640_000_000);
     assert!(
         up.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Drag { .. } })),
-        "dragging empty middle of floating Brushes header must move window"
+        "dragging from Brushes title in floating header must move window"
     );
 
     let narrow_vp = [400.0, 900.0];
@@ -21740,15 +21768,15 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     narrow_lib_host.update_snapshot(narrow_lib_snap, 0);
     let _ = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 0);
     let built_narrow_closed = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 500_000_000);
-    let narrow_closed_cx = search_icon_cx(&built_narrow_closed);
+    let (narrow_title, narrow_font) = title_run(&built_narrow_closed, "Brushes").expect("narrow Brushes title");
+    assert_eq!(narrow_font, 15.0);
+    let (recent_chip_text, _) = title_run(&built_narrow_closed, "Recent").expect("narrow Recent chip text");
+    assert!((narrow_title.x - recent_chip_text.x).abs() < 0.5, "narrow title ({narrow_title:?}) aligns with Recent chip text ({recent_chip_text:?})");
     let narrow_toggle_pt = node_center(&mut narrow_lib_host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
     let _ = narrow_lib_host.pointer_click(narrow_toggle_pt, narrow_vp, 510_000_000);
     let built_narrow_open = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 520_000_000);
-    let narrow_open_cx = search_icon_cx(&built_narrow_open);
-    assert!(
-        (narrow_open_cx - narrow_closed_cx).abs() < 0.5,
-        "narrow search magnifier must stay fixed when search opens: closed={narrow_closed_cx} open={narrow_open_cx}"
-    );
+    assert!(title_run(&built_narrow_open, "Brushes").is_none());
+    assert_open_search_icon(&built_narrow_open, &narrow_lib_host, "narrow");
 
     let mut narrow_session = test_session_with_preset(Platform::Gtk, [400, 900], WorkspacePreset::Painter);
     narrow_session.set_viewport(narrow_vp, [400, 900]).unwrap();
@@ -21890,4 +21918,249 @@ fn brush_editor_dynamics_folding_taper_eye_36px_tracks_and_24px_pen_button_touch
     host.update_snapshot(snap, 780_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
     assert!(!has_curve(&host), "clearing search restores Pressure folded");
+}
+
+#[test]
+fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use ctk_scene::{DrawCmd, TextTruncate};
+    use layer_ui::{DrawerScale, HeaderSize, TileStyle, ToolbarControl, WorkspacePreset, WorkspaceState};
+    use layer_ui_kit::components::form::FormTarget as T;
+
+    let find_text = |built: &crate::BuiltScene, text: &str| {
+        built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::TextRun(run) if run.text.as_ref() == text => Some((
+                world_rect_of_cmd(&built.scene, run.rect, run.transform),
+                run.font_size,
+                run.font_weight,
+                run.max_lines,
+                run.truncate,
+            )),
+            _ => None,
+        })
+    };
+    let find_icon = |built: &crate::BuiltScene, name: &str| {
+        built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == name => {
+                Some(world_rect_of_cmd(&built.scene, *rect, *transform))
+            }
+            _ => None,
+        })
+    };
+    let a11y_label = |host: &WorkspaceHost, author: &str| -> Option<String> {
+        host.build_accessibility_tree()
+            .nodes
+            .into_iter()
+            .find(|(_, n)| n.author_id() == Some(author))
+            .and_then(|(_, n)| n.label().map(str::to_owned))
+    };
+    let assert_tab_order = |host: &mut WorkspaceHost, expected: &[accesskit::NodeId], mut t: u64, label: &str| {
+        let nodes: Vec<_> = host.focus_entries().iter().map(|e| e.node).collect();
+        let start = nodes.iter().position(|&n| n == expected[0])
+            .unwrap_or_else(|| panic!("{label}: search node missing from focus entries"));
+        assert_eq!(
+            &nodes[start..start + expected.len()],
+            expected,
+            "{label}: focus order must visit header tools left to right then body"
+        );
+        let _ = host.apply_accessibility_action(
+            accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: expected[0],
+                data: None,
+            },
+            t,
+        );
+        assert_eq!(host.focused_a11y_node(), Some(expected[0]), "{label}: focused search button");
+        let tab = ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_TAB,
+            utf8: String::new(),
+            modifiers: KeyModifiers::default(),
+        };
+        for &next in &expected[1..] {
+            t += 10_000_000;
+            assert!(host.key_event(&tab, t).consumed, "{label}: Tab consumed");
+            assert_eq!(host.focused_a11y_node(), Some(next), "{label}: Tab advances left to right");
+        }
+    };
+
+    let viewport = [1600.0, 960.0];
+    let check_wide = |built: &crate::BuiltScene, host: &WorkspaceHost, expected_title: &str, expected_size: f32, scaled: bool, panel_x: f32, pad: f32, a11y_author: &str| {
+        let (title_r, size, weight, max_lines, truncate) = find_text(built, expected_title)
+            .unwrap_or_else(|| panic!("expected title {expected_title:?} at size {expected_size}"));
+        let sidebar_icon = find_icon(built, "layer-star-symbolic").expect("sidebar Recent icon");
+        let search_r = node_bounds(host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+        let add_r = node_bounds(host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
+        assert_eq!(size, expected_size);
+        assert_eq!(weight, layer_ui_kit::CAPY_METRICS.display.brush_name.weight);
+        assert_eq!(max_lines, Some(1));
+        assert_eq!(truncate, TextTruncate::Ellipsis);
+        assert!((title_r.x - sidebar_icon.x).abs() < 0.5, "title {title_r:?} must align with sidebar icon {sidebar_icon:?}");
+        assert!((title_r.x - (panel_x + 2.0 * pad)).abs() < 0.5, "title {title_r:?} must sit at 2 * drawer.padding");
+        assert!((title_r.y + title_r.height * 0.5 - (search_r.y + search_r.height * 0.5)).abs() < 1.0, "title vertically centred in header");
+        assert!(search_r.max_x() <= add_r.x + 0.01 && search_r.intersect(add_r).is_empty(), "search left of + without overlap");
+        assert!(add_r.x - search_r.max_x() <= 8.0, "search directly left of +");
+        assert!(title_r.max_x() < search_r.x, "title ends before search: title={title_r:?} search={search_r:?}");
+        if scaled {
+            assert!(search_r.height >= 44.0 && add_r.height >= 44.0, "scaled header hit height >= 44: search={search_r:?} add={add_r:?}");
+        } else {
+            let close_r = node_bounds(host, dialog_node(DialogItem::Brush(B::Close), T::Activate));
+            assert!(add_r.max_x() <= close_r.x + 0.01 && add_r.intersect(close_r).is_empty());
+        }
+        assert_eq!(a11y_label(host, a11y_author).as_deref(), Some(expected_title));
+    };
+
+    for (header_size, expected_tile, expected_font, command, expected_title) in [
+        (HeaderSize::Small, 36.0f32, 15.0f32, CommandId::DrawingBrush, "Brushes"),
+        (HeaderSize::Medium, 48.0, 20.0, CommandId::DrawingBrush, "Brushes"),
+        (HeaderSize::Medium, 48.0, 20.0, CommandId::Sculpt, "Blenders"),
+    ] {
+        let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        layout.header.size = header_size;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let opener = host.target_rect(TargetQuery::HeaderTool(ToolbarControl::Command { command })).unwrap();
+        let pt = [opener.x + opener.width * 0.5, opener.y + opener.height * 0.5];
+        for a in host.pointer_click(pt, viewport, 50_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        if session.state().customization.drawer.is_none() {
+            for a in host.pointer_click(pt, viewport, 90_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 120_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+        let drawer_r = host.target_rect(TargetQuery::Drawer).unwrap();
+        let scale = DrawerScale::from_tile_height(expected_tile);
+        check_wide(&built, &host, expected_title, expected_font, true, drawer_r.x, scale.padding(), "tool-drawer");
+        if header_size == HeaderSize::Medium && command == CommandId::DrawingBrush {
+            let search_node = dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate);
+            let add_node = dialog_node(DialogItem::Brush(B::Add), T::Activate);
+            let recent_node = dialog_node(DialogItem::Brush(B::Library(LibraryItem::Recent)), T::Activate);
+            assert_tab_order(&mut host, &[search_node, add_node, recent_node], 810_000_000, "anchored library");
+        }
+        let lib = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
+        assert_eq!(lib.add_menu(&snap.settings.localization).title, expected_title);
+        if command == CommandId::Sculpt {
+            assert_eq!(CommandId::Sculpt.localized_label(&snap.settings.localization).as_ref(), "Sculpt");
+        }
+        if header_size == HeaderSize::Medium && command == CommandId::DrawingBrush {
+            let active_id = snap.brush_settings.as_ref().unwrap().preset;
+            session.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::OpenBrush { id: active_id } }).unwrap();
+            let ed_snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+            assert_eq!(ed_snap.brush_settings.as_ref().unwrap().page, layer_ui::LibraryPage::Brush);
+            host.update_snapshot(ed_snap, 860_000_000);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 1_400_000_000);
+            assert_eq!(a11y_label(&host, "tool-drawer"), None, "anchored editor drawer group must stay unnamed");
+        }
+    }
+
+    {
+        let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let bar_id = layout.add_toolbar(None, "Brush", &[ToolbarControl::Command { command: CommandId::DrawingBrush }]).unwrap();
+        layout.set_tile_style(bar_id, TileStyle::Large, viewport).unwrap();
+        let tile_id = layout.panel(bar_id).unwrap().tiles()[0].id;
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let tile_r = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+            Some((p, PanelPart::ToolbarTile { tile_id: t, .. })) if p == bar_id && t == tile_id => Some(*r),
+            _ => None,
+        }).expect("Large Brush tile");
+        let pt = [tile_r.x + tile_r.width * 0.5, tile_r.y + tile_r.height * 0.5];
+        for a in host.pointer_click(pt, viewport, 50_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        if session.state().customization.drawer.is_none() {
+            for a in host.pointer_click(pt, viewport, 90_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 120_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(true), 800_000_000);
+        let drawer_r = host.target_rect(TargetQuery::Drawer).unwrap();
+        let large_scale = DrawerScale::from_tile_height(72.0);
+        check_wide(&built, &host, "Brushes", 30.0, true, drawer_r.x, large_scale.padding(), "tool-drawer");
+
+        let toggle_node = dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate);
+        let search_node = dialog_node(DialogItem::Brush(B::Library(LibraryItem::Search)), T::Field);
+        let add_before = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
+        let toggle_pt = node_center(&mut host, toggle_node);
+        let _ = host.pointer_click(toggle_pt, viewport, 850_000_000);
+        let built_open = host.build_scene(viewport, 1.0, Some(true), 870_000_000);
+        assert!(find_text(&built_open, "Brushes").is_none(), "opening search hides title");
+        assert_eq!(host.focused_a11y_node(), Some(search_node));
+        assert_eq!(node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate)), add_before);
+
+        let _ = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 900_000_000);
+        let built_esc = host.build_scene(viewport, 1.0, Some(true), 920_000_000);
+        assert!(find_text(&built_esc, "Brushes").is_some(), "Escape closing search restores title");
+        assert_eq!(node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate)), add_before);
+        assert_eq!(host.focused_a11y_node(), Some(toggle_node), "Escape closing search focuses search button");
+    }
+
+    {
+        let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Painter);
+        session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+        let built = host.build_scene(viewport, 1.0, Some(true), 500_000_000);
+        let panel_x = snap.brush_settings.as_ref().unwrap().bounds.x;
+        check_wide(&built, &host, "Brushes", 15.0, false, panel_x, layer_ui_kit::CAPY_METRICS.drawer.padding, "floating-panel");
+        let search_node = dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate);
+        let add_node = dialog_node(DialogItem::Brush(B::Add), T::Activate);
+        let close_node = dialog_node(DialogItem::Brush(B::Close), T::Activate);
+        let recent_node = dialog_node(DialogItem::Brush(B::Library(LibraryItem::Recent)), T::Activate);
+        assert_tab_order(&mut host, &[search_node, add_node, close_node, recent_node], 520_000_000, "floating library");
+    }
+
+    {
+        let narrow_vp = [320.0, 720.0];
+        let mut session = test_session_with_preset(Platform::Gtk, [320, 720], WorkspacePreset::Painter);
+        session.set_viewport(narrow_vp, [320, 720]).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, narrow_vp, 1.0, 1);
+        let long_title = "Very Long Localized Brush Library Title That Must Truncate Before Search";
+        if let Some(bs) = std::sync::Arc::make_mut(&mut snap).brush_settings.as_mut() {
+            let view = std::sync::Arc::make_mut(bs);
+            view.title = std::sync::Arc::from(long_title);
+            if let Some(lib) = view.library.as_mut() {
+                std::sync::Arc::make_mut(lib).eyebrow = std::sync::Arc::from(long_title);
+            }
+        }
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(narrow_vp, 1.0, Some(true), 0);
+        let built = host.build_scene(narrow_vp, 1.0, Some(true), 500_000_000);
+        let (title_r, size, _, max_lines, truncate) = find_text(&built, long_title).expect("long title run");
+        let (recent_r, ..) = find_text(&built, "Recent").expect("narrow Recent chip text");
+        let search_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+        let add_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
+        let close_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Close), T::Activate));
+        let natural_w = ctk::with_shared_measurer(|m| {
+            m.measure(ctk_scene::TextMeasureRequest::new(long_title, layer_ui_kit::CAPY_METRICS.drawer.title.into())).width
+        });
+        assert_eq!(size, 15.0);
+        assert_eq!(max_lines, Some(1));
+        assert_eq!(truncate, TextTruncate::Ellipsis);
+        assert!((title_r.x - recent_r.x).abs() < 0.5, "320px narrow title aligns with first chip text");
+        assert!(title_r.max_x() < search_r.x, "long title must end before search: title={title_r:?} search={search_r:?}");
+        assert!(title_r.width < natural_w, "long title must be narrower than natural width ({natural_w}) so it truncates");
+        assert!(search_r.max_x() <= add_r.x + 0.01 && add_r.max_x() <= close_r.x + 0.01);
+    }
 }

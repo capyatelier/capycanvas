@@ -583,6 +583,7 @@ tool-figures-triangle = 三角形
 tool-figures-polyline = 折れ線
 tool-group-drawing = 描画
 brush-library-title = ブラシ
+brush-library-blenders-title = ブレンダー
 brush-library-recent = 最近使ったブラシ
 brush-library-search = ブラシを検索
 brush-library-new-set = 新しいセット
