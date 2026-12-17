@@ -1504,3 +1504,86 @@ fn live_edit_phase2_layer_mask_dry_stamp_and_contact_parity() {
         "non-dry brush on layer mask must stay excluded"
     );
 }
+
+#[test]
+fn live_edit_keeps_the_preview_on_screen_until_its_replacement_is_drawn() {
+    let stroke_points = [[180.0, 220.0], [270.0, 250.0], [350.0, 230.0]];
+    let stamp = |diameter| dry_brush(diameter, 0.8, 0.9);
+    let contact = |diameter| {
+        let mut brush = BrushSnapshot { diameter, ..default_brush(DefaultBrushPreset::GPen) };
+        brush.stabilization.strength = 0.0;
+        brush.taper.mode = layer_core::TaperMode::Off;
+        brush
+    };
+    let (paint_doc, _) = base_document_with_underpaint(SampleDepth::U8);
+    let mut mask_doc = paint_doc.clone();
+    let mut mask = layer_core::CoverageSnapshot::reveal_all(mask_doc.artwork.coverage.next_handle(), EXTENT, [0; 2]);
+    mask.source.default_coverage = 0.0;
+    crate::layer_tests::placement::set_mask(&mut mask_doc, mask);
+    mask_doc.working.target =
+        Some(SourceTarget::Coverage(crate::layer_tests::placement::mask_snapshot(&mask_doc).target));
+
+    type Brush<'a> = &'a dyn Fn(f32) -> BrushSnapshot;
+    let cases: [(&str, &Document, Brush<'_>, [f32; 3]); 5] = [
+        ("stamp", &paint_doc, &stamp, [18.0, 24.0, 44.0]),
+        ("wide stamp", &paint_doc, &stamp, [60.0, 120.0, 300.0]),
+        ("contact", &paint_doc, &contact, [18.0, 24.0, 44.0]),
+        ("mask stamp", &mask_doc, &stamp, [18.0, 24.0, 44.0]),
+        ("mask contact", &mask_doc, &contact, [18.0, 24.0, 44.0]),
+    ];
+    for (name, doc, brush, [drawn, first, last]) in cases {
+        let (mut producer, mut engine) = make_engine(doc.clone());
+        let mut now = drive_until_settled(&mut engine, 100_000_000);
+        set_brush_with_contact(&mut engine, brush(drawn), 42);
+        push_captured_stroke(&mut producer, &mut engine, 200, &stroke_points);
+        now = drive_until_settled(&mut engine, now.max(1_000_000_000));
+        let original = crate::test_support::canonical_pixels(engine.backend_mut());
+        let mut frame = |engine: &mut CanvasEngine<WgpuRasterizer>| {
+            engine.render_frame_at(now).unwrap();
+            now += 16_000_000;
+            crate::test_support::canonical_pixels(engine.backend_mut())
+        };
+
+        let mut shown = original.clone();
+        for diameter in [first, last] {
+            engine.preview_last_stroke(1, LiveBrushEdit::replace(brush(diameter)));
+            let job = engine.take_live_edit_dab_job().unwrap();
+            for _ in 0..2 {
+                assert!(frame(&mut engine) == shown, "{name}: the drag keeps what it shows until {diameter} is ready");
+            }
+            let id = job.id;
+            engine.complete_live_edit_dab_job(id, job.run());
+            while engine.live_edit_work_pending() {
+                frame(&mut engine);
+            }
+            let preview = frame(&mut engine);
+            assert!(preview != shown, "{name}: {diameter} is previewed");
+            shown = preview;
+        }
+
+        engine.settle_last_stroke(LiveBrushEdit::replace(brush(last)));
+        let job = engine.take_live_edit_dab_job().unwrap();
+        for _ in 0..3 {
+            assert!(frame(&mut engine) == shown, "{name}: the lifted preview stays until the stroke settles");
+        }
+        let id = job.id;
+        engine.complete_live_edit_dab_job(id, job.run());
+        let settled = frame(&mut engine);
+        assert!(settled != original, "{name}: the settled stroke replaces the preview");
+        while engine.live_edit_settle_pending() {
+            assert!(frame(&mut engine) == settled, "{name}: the settled stroke stays");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(frame(&mut engine) == settled, "{name}: the accepted stroke stays");
+
+        engine.preview_last_stroke(2, LiveBrushEdit::replace(brush(first)));
+        pump_live_dabs(&mut engine);
+        while engine.live_edit_work_pending() {
+            frame(&mut engine);
+        }
+        assert!(frame(&mut engine) != settled, "{name}: the next drag previews");
+        engine.cancel_live_edit_preview(Some(2));
+        frame(&mut engine);
+        assert!(frame(&mut engine) == settled, "{name}: cancelling restores the accepted stroke");
+    }
+}

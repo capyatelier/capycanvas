@@ -363,6 +363,121 @@ fn edit_last_stroke_slider_drag_records_one_brush_undo_step_and_one_document_ste
 }
 
 #[test]
+fn edit_last_stroke_keeps_each_released_preview_until_its_settled_stroke_is_drawn() {
+    use layer_render::LiveEditFrameMode::{Preview, Settle};
+    let mut s = session(Platform::Gtk);
+    select_dry_paintbrush(&mut s);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    invoke(&mut s, CommandId::EditLastStroke);
+    draw_live_stroke(&mut s, 100_000_000);
+    let mut now = 200_000_000;
+    let mut frame = |s: &mut UiSession<Recorder>| {
+        now += 16_000_000;
+        s.frame(now, now).unwrap();
+        s.engine.backend().live_edit_frame.map(|frame| frame.mode)
+    };
+    let mut settle = |s: &mut UiSession<Recorder>| {
+        let waiting = frame(s);
+        pump_live_dabs(s, 0);
+        let drawn = frame(s);
+        while s.engine.live_edit_settle_pending() {
+            frame(s);
+        }
+        (waiting, drawn)
+    };
+    let contact = |s: &mut UiSession<Recorder>, gesture_id, id: &str, phase, value| {
+        let action = Box::new(UiAction::ToolSettingContact { id: id.into(), phase, value: Some(value), gesture_id });
+        s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action }).unwrap();
+    };
+
+    let wet = ["dilution", "charge", "attack", "pull", "charge_depletion", "blur", "wetness_jitter"];
+    for (gesture, setting) in (1..).zip(brush_sliders(&s)) {
+        let to = |position| {
+            let operation = NumericOperation::Position { position };
+            setting.numeric.resolve(f64::from(setting.value), operation).unwrap().value as f32
+        };
+        let value = if (to(0.6) - setting.value).abs() > f32::EPSILON { to(0.6) } else { to(0.5) };
+        contact(&mut s, gesture, setting.id, ContactPhase::Down, setting.value);
+        contact(&mut s, gesture, setting.id, ContactPhase::Move, value);
+        live_frame(&mut s, 0);
+        if !s.engine.live_edit_preview_active() {
+            assert!(wet.contains(&setting.id), "{} previews", setting.id);
+            contact(&mut s, gesture, setting.id, ContactPhase::Cancel, value);
+            continue;
+        }
+        let strip = strip_brush(&s);
+        contact(&mut s, gesture, setting.id, ContactPhase::Up, value);
+        assert!(strip_brush(&s) == strip, "{}: the preview strip keeps the released brush", setting.id);
+        let shown = brush_sliders(&s).into_iter().find(|shown| shown.id == setting.id).unwrap().value;
+        assert_eq!(shown, value, "{}: the slider keeps the released value", setting.id);
+        assert_eq!(settle(&mut s), (Some(Preview), Some(Settle)), "{}", setting.id);
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
+        assert_eq!(settle(&mut s), (None, Some(Settle)), "undo {}", setting.id);
+    }
+
+    let phone = |s: &mut UiSession<Recorder>, phase, gesture_id| {
+        let control = ToolbarControl::BrushSizeSlider;
+        s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control, phase, gesture_id } }).unwrap();
+    };
+    let size = s.engine.configured_brush().diameter;
+    phone(&mut s, ContactPhase::Down, 1000);
+    contact(&mut s, 1000, "size", ContactPhase::Down, size);
+    contact(&mut s, 1000, "size", ContactPhase::Move, 64.0);
+    live_frame(&mut s, 0);
+    contact(&mut s, 1000, "size", ContactPhase::Up, 64.0);
+    phone(&mut s, ContactPhase::Up, 1000);
+    invoke(&mut s, CommandId::EditLastStroke);
+    assert_eq!(settle(&mut s), (Some(Preview), Some(Settle)), "phone slider, then the mode turned off");
+    invoke(&mut s, CommandId::EditLastStroke);
+
+    let key = crate::BrushCurveKey::Input(crate::PenInput::Pressure);
+    let curve = |s: &mut UiSession<Recorder>, action: fn(u64) -> crate::CurveEditorAction| {
+        let epoch = s.brush_settings.as_ref().unwrap().curve_epoch;
+        s.dispatch(UiAction::CurveEditor { target: crate::CurveEditorTarget::BrushInput { key }, action: action(epoch) }).unwrap();
+    };
+    let press = |epoch| curve_contact(epoch, ContactPhase::Down, 25.0);
+    let drag = |epoch| curve_contact(epoch, ContactPhase::Move, 15.0);
+    let lift = |epoch| curve_contact(epoch, ContactPhase::Up, 15.0);
+    let reset = |_| crate::CurveEditorAction::Reset;
+    for release in [lift as fn(u64) -> crate::CurveEditorAction, reset] {
+        curve(&mut s, press);
+        curve(&mut s, drag);
+        live_frame(&mut s, 0);
+        curve(&mut s, release);
+        assert_eq!(settle(&mut s), (Some(Preview), Some(Settle)), "response curve");
+    }
+
+    for action in [
+        UiAction::SetToolSetting { id: "size".into(), value: 61.0 },
+        UiAction::SetBrushOpacity { value: 0.4 },
+        UiAction::Invoke { command: CommandId::TaperFixed },
+        UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "size".into() } },
+    ] {
+        s.dispatch(action.clone()).unwrap();
+        assert_eq!(settle(&mut s), (None, Some(Settle)), "{action:?} has no preview to keep");
+    }
+}
+
+fn curve_contact(epoch: u64, phase: ContactPhase, y: f32) -> crate::CurveEditorAction {
+    crate::CurveEditorAction::Contact { epoch, phase, point: [50.0, y], extent: [100.0, 100.0] }
+}
+
+fn brush_sliders(s: &UiSession<Recorder>) -> Vec<ToolSetting> {
+    let rows = s.state.brush_settings.as_ref().unwrap().sections.iter().flat_map(|group| &group.rows).map(|row| &row.setting);
+    rows.flat_map(|setting| std::iter::once(setting).chain(setting.details.dynamics.iter().map(|dynamic| &dynamic.setting)))
+        .cloned()
+        .collect()
+}
+
+fn strip_brush(s: &UiSession<Recorder>) -> layer_core::BrushSnapshot {
+    let mut brush = s.shown_brush();
+    let mut mappings = brush.mappings.to_vec();
+    mappings.sort_by_key(|mapping| format!("{:?}", (mapping.target, mapping.sensor)));
+    brush.mappings = mappings.into();
+    brush
+}
+
+#[test]
 fn edit_last_stroke_reset_applies_explicit_default_and_cancel_leaves_no_history() {
     let mut s = session(Platform::Gtk);
     select_dry_paintbrush(&mut s);

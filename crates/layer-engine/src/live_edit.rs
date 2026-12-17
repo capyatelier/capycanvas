@@ -202,6 +202,19 @@ pub(crate) struct SettlePrep {
     pub style: DabStyle,
 }
 
+pub(crate) type LiveDabs = (DabStyle, Vec<Dab>, Rect);
+
+pub(crate) struct TransientScene {
+    pub scene: Arc<layer_core::SceneSnapshot>,
+    pub shown: Option<ShownLivePreview>,
+}
+
+pub(crate) struct ShownLivePreview {
+    pub frame: LiveEditFrame,
+    pub redraw: Option<Arc<LiveDabs>>,
+    pub over_before: bool,
+}
+
 pub(crate) struct ActiveLivePreview {
     pub target_generation: u64,
     pub gesture_id: u64,
@@ -211,13 +224,10 @@ pub(crate) struct ActiveLivePreview {
     pub brush: Option<BrushSnapshot>,
     pub pending_job_id: Option<u64>,
     pub pending_style: Option<DabStyle>,
-    pub prepared: Option<(DabStyle, Vec<Dab>, Rect)>,
+    pub prepared: Option<Arc<LiveDabs>>,
     pub visible_bounds: Rect,
     pub needs_submit: bool,
     pub fallback_on_release: bool,
-    pub intentional_empty: bool,
-    pub in_transient_base: bool,
-    pub submitted_attempt: Option<StrokeId>,
 }
 
 #[derive(Default)]
@@ -236,7 +246,7 @@ pub(crate) struct LiveEditState {
     pub accepted_settles: VecDeque<AcceptedLiveSettle>,
     pub active_preview: Option<ActiveLivePreview>,
     pub pending_dab_job: Option<LiveEditDabJob>,
-    pub transient_scene: Option<Arc<layer_core::SceneSnapshot>>,
+    pub transient_scene: Option<TransientScene>,
     pub pending_restore: Option<(SourceTarget, RasterRevision, StrokeId)>,
     pub frame_tag: Option<LiveEditFrame>,
     pub pending_preview_outcomes: Vec<(StrokeId, u64)>,
@@ -521,94 +531,84 @@ impl LiveEditState {
         }
     }
 
-    pub fn handle_outcome(&mut self, outcome: LiveEditOutcome) -> Option<(SourceTarget, RasterRevision, StrokeId)> {
-        let attempt = match outcome {
-            LiveEditOutcome::Rendered { attempt, .. }
-            | LiveEditOutcome::IntentionalEmpty { attempt, .. }
-            | LiveEditOutcome::Deferred { attempt, .. }
-            | LiveEditOutcome::Refused { attempt, .. } => attempt,
-        };
-        let attempt_target_gen = self
+    pub fn restore_last_good(&mut self) {
+        let shown = self.transient_scene.take().is_some_and(|transient| transient.shown.is_some());
+        let last_good = self.editable.as_ref().map(|e| (e.target, e.last_good_revision.clone()));
+        if let Some((target, revision)) = last_good.filter(|_| shown) {
+            self.pending_restore = Some((target, revision, self.next_attempt_id()));
+        }
+    }
+
+    pub fn shown_over_before(&self) -> bool {
+        self.transient_scene.as_ref().and_then(|t| t.shown.as_ref()).is_some_and(|shown| shown.over_before)
+    }
+
+    pub fn note_shown_preview(&mut self, frame: LiveEditFrame) {
+        let over_before = self.shown_over_before();
+        if let Some(preview) = self.active_preview.as_ref().filter(|p| p.attempt == frame.attempt)
+            && let Some(transient) = self.transient_scene.as_mut()
+        {
+            let redraw = preview
+                .prepared
+                .clone()
+                .filter(|dabs| !dabs.0.is_stamp() && frame.mode == LiveEditFrameMode::Preview);
+            transient.shown = Some(ShownLivePreview { frame, redraw, over_before });
+        }
+    }
+
+    fn forget_undrawn_preview(&mut self) {
+        if let Some(transient) = self.transient_scene.as_mut() {
+            transient.shown.take_if(|shown| !shown.over_before);
+        }
+    }
+
+    pub fn fall_back_on_release(&mut self) {
+        if let Some(preview) = self.active_preview.as_mut() {
+            preview.fallback_on_release = true;
+            preview.needs_submit = false;
+            preview.prepared = None;
+        }
+        self.restore_last_good();
+    }
+
+    pub fn refuse_preview(&mut self, attempt: StrokeId) {
+        if self.active_preview.as_ref().is_some_and(|p| p.attempt == attempt) {
+            self.forget_undrawn_preview();
+            self.fall_back_on_release();
+        }
+    }
+
+    pub fn handle_outcome(&mut self, outcome: LiveEditOutcome) {
+        let (LiveEditOutcome::Rendered { attempt, .. }
+        | LiveEditOutcome::IntentionalEmpty { attempt, .. }
+        | LiveEditOutcome::Deferred { attempt, .. }
+        | LiveEditOutcome::Refused { attempt, .. }) = outcome;
+        let drawn_generation = self
             .pending_preview_outcomes
             .iter()
             .position(|(pending_id, _)| *pending_id == attempt)
             .map(|pos| self.pending_preview_outcomes.remove(pos).1);
+        let preview = self.active_preview.as_mut().filter(|p| p.attempt == attempt);
         match outcome {
-            LiveEditOutcome::Rendered { attempt, .. }
-            | LiveEditOutcome::IntentionalEmpty { attempt, .. } => {
-                let is_empty = matches!(outcome, LiveEditOutcome::IntentionalEmpty { .. });
-                if let Some(preview) = self.active_preview.as_mut() {
-                    if preview.attempt == attempt {
-                        preview.in_transient_base = true;
-                        preview.needs_submit = false;
-                        if preview.prepared.as_ref().is_some_and(|(style, _, _)| style.is_stamp()) {
-                            preview.prepared = None;
-                        }
-                        if is_empty {
-                            preview.intentional_empty = true;
-                        }
-                        preview.submitted_attempt = Some(attempt);
-                        return None;
-                    }
-                    if attempt_target_gen == Some(preview.target_generation) {
-                        if !preview.fallback_on_release {
-                            preview.in_transient_base = true;
-                            return None;
-                        }
-                        if let Some(editable) = &self.editable {
-                            self.transient_scene = None;
-                            return Some((
-                                editable.target,
-                                editable.last_good_revision.clone(),
-                                self.next_attempt_id(),
-                            ));
-                        }
-                    }
-                    return None;
-                }
-                if self.active_settle.is_none()
-                    && let Some(editable) = &self.editable
-                    && attempt_target_gen == Some(editable.target_generation)
-                {
-                    self.transient_scene = None;
-                    return Some((
-                        editable.target,
-                        editable.last_good_revision.clone(),
-                        self.next_attempt_id(),
-                    ));
-                }
-                None
-            }
-            LiveEditOutcome::Deferred { attempt, .. } => {
-                if let Some(preview) = self.active_preview.as_mut()
-                    && preview.attempt == attempt
-                {
-                    preview.needs_submit = true;
-                    if !preview.in_transient_base {
-                        preview.submitted_attempt = None;
-                    }
-                }
-                None
-            }
-            LiveEditOutcome::Refused { attempt, .. } => {
-                let mut restore_target = None;
-                if let Some(preview) = self.active_preview.as_mut()
-                    && preview.attempt == attempt
-                {
-                    preview.fallback_on_release = true;
+            LiveEditOutcome::Rendered { .. } | LiveEditOutcome::IntentionalEmpty { .. } => {
+                if let Some(preview) = preview {
                     preview.needs_submit = false;
-                    preview.prepared = None;
-                    preview.submitted_attempt = None;
-                    if !preview.in_transient_base {
-                        self.transient_scene = None;
-                    } else if let Some(editable) = &self.editable {
-                        preview.in_transient_base = false;
-                        self.transient_scene = None;
-                        restore_target = Some((editable.target, editable.last_good_revision.clone()));
-                    }
+                    preview.prepared.take_if(|prepared| prepared.0.is_stamp());
                 }
-                restore_target.map(|(target, rev)| (target, rev, self.next_attempt_id()))
+                if drawn_generation.is_some()
+                    && drawn_generation == self.editable.as_ref().map(|e| e.target_generation)
+                    && let Some(shown) = self.transient_scene.as_mut().and_then(|t| t.shown.as_mut())
+                {
+                    shown.over_before = true;
+                }
             }
+            LiveEditOutcome::Deferred { .. } => {
+                if let Some(preview) = preview {
+                    preview.needs_submit = true;
+                    self.forget_undrawn_preview();
+                }
+            }
+            LiveEditOutcome::Refused { .. } => self.refuse_preview(attempt),
         }
     }
 }
@@ -1011,7 +1011,7 @@ pub(crate) fn build_transient_before_scene(
     target: SourceTarget,
     before: &RasterRevision,
     context: layer_core::authored::EvaluationContext,
-) -> Option<Arc<layer_core::SceneSnapshot>> {
+) -> Option<TransientScene> {
     let mut transient = doc.clone();
     transient
         .apply(Edit::SetRaster {
@@ -1021,7 +1021,7 @@ pub(crate) fn build_transient_before_scene(
         .ok()?;
     let mut ctx = context;
     ctx.retain_effects(&transient.artwork);
-    Some(transient.snapshot_with_context(ctx))
+    Some(TransientScene { scene: transient.snapshot_with_context(ctx), shown: None })
 }
 
 pub(crate) fn amend_error_notice(err: &layer_core::DocumentError) -> LiveEditNotice {

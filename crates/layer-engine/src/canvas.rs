@@ -813,7 +813,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .as_ref()
                 .is_some_and(|e| is_authorized(&self.editor, e, target_generation));
             let Some(style) = style.filter(|_| authorized) else {
-                self.live_edit.active_preview = None;
+                self.cancel_live_edit_preview(None);
                 return true;
             };
             let fallback = match &dabs_result {
@@ -824,42 +824,21 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }),
             };
             if fallback {
-                let mut restore = None;
-                if let Some(preview) = self.live_edit.active_preview.as_mut() {
-                    let had_drawn = preview.in_transient_base || preview.submitted_attempt.is_some();
-                    preview.fallback_on_release = true;
-                    preview.needs_submit = false;
-                    preview.prepared = None;
-                    preview.in_transient_base = false;
-                    preview.submitted_attempt = None;
-                    if had_drawn
-                        && let Some(editable) = self.live_edit.editable.as_ref()
-                    {
-                        restore = Some((editable.target, editable.last_good_revision.clone()));
-                    }
-                }
-                if let Some((target, rev)) = restore {
-                    self.live_edit.transient_scene = None;
-                    let attempt = self.live_edit.next_attempt_id();
-                    self.live_edit.pending_restore = Some((target, rev, attempt));
-                }
+                self.live_edit.fall_back_on_release();
                 return true;
             }
             match dabs_result {
                 Ok((dabs, bounds)) => {
-                    let intentional_empty = style.opacity <= 0.0
-                        || !dabs.iter().any(|d| crate::live_edit::live_dab_is_fed(&style, d));
                     if let Some(preview) = self.live_edit.active_preview.as_mut() {
-                        preview.prepared = Some((style, dabs, bounds));
+                        preview.prepared = Some(Arc::new((style, dabs, bounds)));
                         preview.visible_bounds = bounds;
-                        preview.intentional_empty = intentional_empty;
                         preview.needs_submit = true;
                     }
                     return true;
                 }
                 Err(notice) => {
                     self.live_edit.notices.push_back(notice);
-                    self.live_edit.active_preview = None;
+                    self.cancel_live_edit_preview(None);
                     return true;
                 }
             }
@@ -993,12 +972,19 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if gesture_id.is_some_and(|id| preview.gesture_id != id) {
             return;
         }
-        let preview = self.live_edit.active_preview.take().unwrap();
-        if let Some(job_id) = preview.pending_job_id
-            && self.live_edit.pending_dab_job.as_ref().is_some_and(|j| j.id == job_id)
-        {
-            self.live_edit.pending_dab_job = None;
+        self.release_live_edit_preview();
+        if !self.live_edit.settle_pending() {
+            self.live_edit.restore_last_good();
         }
+    }
+
+    fn release_live_edit_preview(&mut self) {
+        let Some(preview) = self.live_edit.active_preview.take() else {
+            return;
+        };
+        self.live_edit
+            .pending_dab_job
+            .take_if(|job| preview.pending_job_id == Some(job.id));
         let target = self
             .live_edit
             .editable
@@ -1008,19 +994,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if let Some(target) = target {
             self.withdraw_live_edit_attempt(preview.attempt, target, None);
         }
-        if preview.in_transient_base || preview.submitted_attempt.is_some() {
-            self.live_edit.transient_scene = None;
-            let restore_info = self
-                .live_edit
-                .editable
-                .as_ref()
-                .map(|editable| (editable.target, editable.last_good_revision.clone()));
-            if let Some((target, rev)) = restore_info {
-                let attempt = self.live_edit.next_attempt_id();
-                self.live_edit.pending_restore = Some((target, rev, attempt));
-            }
-        } else if self.live_edit.active_settle.is_none() {
-            self.live_edit.transient_scene = None;
+        if self.live_edit.active_settle.is_none() {
+            self.live_edit.transient_scene.take_if(|transient| transient.shown.is_none());
         }
     }
 
@@ -1045,11 +1020,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             else {
                 return LiveEditSubmitResult::NoTarget;
             };
-            let prev_in_transient = self
-                .live_edit
-                .active_preview
-                .as_ref()
-                .is_some_and(|p| p.target_generation == target_generation && p.in_transient_base);
             let attempt = self.live_edit.next_attempt_id();
             let candidate = self.live_edit.next_candidate_id();
             self.live_edit.active_preview = Some(ActiveLivePreview {
@@ -1065,9 +1035,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 visible_bounds: Rect::EMPTY,
                 needs_submit: true,
                 fallback_on_release: false,
-                intentional_empty: false,
-                in_transient_base: prev_in_transient,
-                submitted_attempt: None,
             });
             return LiveEditSubmitResult::Accepted;
         }
@@ -1091,30 +1058,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         else {
             return LiveEditSubmitResult::Declined(LiveEditNotice::CouldNotRedraw);
         };
-        let editable_target = editable.target;
         let editable_bounds = editable.current_visible_bounds;
         let stroke_seed = editable.seed_stroke_id;
         let stroke_clone = Arc::clone(&editable.stroke);
         let live_holds = Arc::clone(&editable.live_holds);
-        let prev_in_transient = self
-            .live_edit
-            .active_preview
-            .as_ref()
-            .is_some_and(|p| p.target_generation == target_generation && p.in_transient_base);
-        let prev_attempt = self.live_edit.active_preview.as_ref().map(|p| p.attempt);
-        if let Some(old_attempt) = prev_attempt {
-            self.withdraw_live_edit_attempt(old_attempt, editable_target, None);
-        }
+        self.release_live_edit_preview();
         let space = self.editor.document().composition().color.space;
         let job_id = self.live_edit.next_dab_job_id();
         let attempt = self.live_edit.next_attempt_id();
         let candidate = self.live_edit.next_candidate_id();
-        let prev_submitted = self
-            .live_edit
-            .active_preview
-            .as_ref()
-            .filter(|p| p.target_generation == target_generation)
-            .and_then(|p| p.submitted_attempt);
         self.live_edit.active_preview = Some(ActiveLivePreview {
             target_generation,
             gesture_id,
@@ -1128,9 +1080,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             visible_bounds: editable_bounds,
             needs_submit: false,
             fallback_on_release: false,
-            intentional_empty: false,
-            in_transient_base: prev_in_transient,
-            submitted_attempt: prev_submitted,
         });
         self.live_edit.pending_dab_job = Some(LiveEditDabJob {
             id: job_id,
@@ -1154,22 +1103,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             AcceptedLiveSettle, LiveEditNotice, LiveEditSubmitResult, MAX_ACCEPTED_SETTLES,
             is_authorized,
         };
-        if let Some(preview) = self.live_edit.active_preview.take() {
-            if let Some(job_id) = preview.pending_job_id
-                && self.live_edit.pending_dab_job.as_ref().is_some_and(|j| j.id == job_id)
-            {
-                self.live_edit.pending_dab_job = None;
-            }
-            if let Some(target) = self
-                .live_edit
-                .editable
-                .as_ref()
-                .map(|e| e.target)
-                .or_else(|| self.live_edit.frame_tag.map(|tag| tag.target))
-            {
-                self.withdraw_live_edit_attempt(preview.attempt, target, None);
-            }
-        }
+        self.release_live_edit_preview();
         let latest_provisional = self.latest_provisional_contact();
         let Some(target_generation) = self.live_edit.active_target_generation(latest_provisional)
         else {
@@ -2789,9 +2723,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return;
         }
         while let Some(outcome) = self.backend.take_live_edit_outcome() {
-            if let Some(restore) = self.live_edit.handle_outcome(outcome) {
-                self.live_edit.pending_restore = Some(restore);
-            }
+            self.live_edit.handle_outcome(outcome);
         }
     }
 
@@ -2911,7 +2843,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     self.live_edit
                         .notices
                         .push_back(crate::live_edit::amend_error_notice(&err));
-                    return false;
+                    return self.restore_live_transient_to_last_good(target, last_good);
                 }
             }
         }
@@ -2938,7 +2870,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         );
         let Some(transient) = transient else {
             self.live_edit.notices.push_back(LiveEditNotice::CouldNotRedraw);
-            return false;
+            return self.restore_live_transient_to_last_good(target, last_good);
         };
         self.live_edit.transient_scene = Some(transient);
         self.restore_rasters.retain(|(t, _)| *t != target);
@@ -3010,7 +2942,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 if let Some(brush) = resolved_brush {
                     preview.brush = Some(brush);
                 } else {
-                    self.live_edit.active_preview = None;
+                    self.cancel_live_edit_preview(None);
                     return;
                 }
             }
@@ -3049,7 +2981,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             ))
         });
         let Some((style, stroke, live_holds, seed_stroke_id, resolved_brush, space)) = resolved else {
-            self.live_edit.active_preview = None;
+            self.cancel_live_edit_preview(None);
             return;
         };
         let job_id = self.live_edit.next_dab_job_id();
@@ -3141,12 +3073,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             });
             return;
         }
+        if self.live_edit.active_preview.is_none() {
+            self.live_edit.restore_last_good();
+        }
     }
 
     fn prepare_live_edit_frame(&mut self) {
-        use crate::live_edit::{
-            build_transient_before_scene, is_authorized, live_frame_for_restore,
-        };
+        use crate::live_edit::live_frame_for_restore;
         self.live_edit.frame_tag = None;
         if !self.batches.is_empty()
             || self.active_stroke.is_some()
@@ -3179,105 +3112,72 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return;
         }
         self.advance_live_edit_dab_jobs();
-        if self.live_edit.settle_pending() {
-            return;
+        if self.live_edit.active_settle.is_none() && !self.prepare_live_preview_frame() {
+            self.repeat_shown_preview();
         }
-        let preview_meta = self.live_edit.active_preview.as_ref().map(|p| {
-            (
-                p.target_generation,
-                p.attempt,
-                p.candidate,
-                p.needs_submit,
-                p.fallback_on_release,
-                p.intentional_empty,
-                p.in_transient_base,
-                p.submitted_attempt,
-            )
+    }
+
+    fn repeat_shown_preview(&mut self) {
+        let Some(shown) = self.live_edit.transient_scene.as_ref().and_then(|t| t.shown.as_ref()) else {
+            return;
+        };
+        self.live_edit.frame_tag = Some(shown.frame);
+        if let Some(dabs) = shown.redraw.clone() {
+            self.push_live_preview_batch(shown.frame, &dabs);
+        }
+    }
+
+    fn push_live_preview_batch(&mut self, frame: layer_render::LiveEditFrame, (style, dabs, bounds): &crate::live_edit::LiveDabs) {
+        let first_dab = self.dabs.len().min(u32::MAX as usize) as u32;
+        self.dabs.extend_from_slice(dabs);
+        self.batches.push(DabBatch {
+            preview_end: None,
+            stroke_id: frame.attempt,
+            target: frame.target,
+            kind: DabBatchKind::Preview,
+            stroke_start: true,
+            stroke_end: false,
+            first_dab,
+            dab_count: dabs.len().min(u32::MAX as usize) as u32,
+            first_stroke_dab: 0,
+            style: style.clone(),
+            damage: *bounds,
         });
-        let Some((
-            preview_target_gen,
-            preview_attempt,
-            preview_candidate,
-            needs_submit,
-            fallback_on_release,
-            intentional_empty,
-            in_transient_base,
-            submitted_attempt,
-        )) = preview_meta
-        else {
-            return;
-        };
-        if fallback_on_release {
-            return;
-        }
-        let Some((target, before, authorized)) = self.live_edit.editable.as_ref().map(|e| {
-            (
-                e.target,
-                e.before.clone(),
-                is_authorized(&self.editor, e, preview_target_gen),
-            )
-        }) else {
-            self.live_edit.active_preview = None;
-            return;
-        };
-        if !authorized {
-            self.invalidate_live_edit();
-            return;
-        }
-        if !needs_submit {
-            if in_transient_base || submitted_attempt.is_some() {
-                if !intentional_empty
-                    && let Some((style, dabs, bounds)) = self
-                        .live_edit
-                        .active_preview
-                        .as_ref()
-                        .and_then(|p| p.prepared.as_ref())
-                        .filter(|(style, _, _)| !style.is_stamp())
-                {
-                    let first_dab = self.dabs.len().min(u32::MAX as usize) as u32;
-                    let dab_count = dabs.len().min(u32::MAX as usize) as u32;
-                    self.dabs.extend_from_slice(dabs);
-                    self.batches.push(DabBatch {
-                        preview_end: None,
-                        stroke_id: preview_attempt,
-                        target,
-                        kind: DabBatchKind::Preview,
-                        stroke_start: true,
-                        stroke_end: false,
-                        first_dab,
-                        dab_count,
-                        first_stroke_dab: 0,
-                        style: style.clone(),
-                        damage: *bounds,
-                    });
-                }
-                self.live_edit.frame_tag = Some(layer_render::LiveEditFrame {
-                    attempt: preview_attempt,
-                    candidate: preview_candidate,
-                    target,
-                    mode: if intentional_empty {
-                        layer_render::LiveEditFrameMode::IntentionalEmpty
-                    } else {
-                        layer_render::LiveEditFrameMode::Preview
-                    },
-                });
-            }
-            return;
-        }
-        let Some((style, dabs_len, bounds, has_fed)) = self
+    }
+
+    fn prepare_live_preview_frame(&mut self) -> bool {
+        use crate::live_edit::{build_transient_before_scene, is_authorized, live_dab_is_fed};
+        let Some(preview) = self
             .live_edit
             .active_preview
             .as_ref()
-            .and_then(|p| p.prepared.as_ref())
-            .map(|(style, dabs, bounds)| {
-                let has_fed = style.opacity > 0.0
-                    && dabs.iter().any(|d| crate::live_edit::live_dab_is_fed(style, d));
-                (style.clone(), dabs.len(), *bounds, has_fed)
-            })
+            .filter(|p| !p.fallback_on_release && !self.live_edit.settle_pending())
         else {
-            return;
+            return false;
         };
-        let entry_restore = !in_transient_base;
+        let Some(editable) = self.live_edit.editable.as_ref() else {
+            self.live_edit.active_preview = None;
+            return false;
+        };
+        if !is_authorized(&self.editor, editable, preview.target_generation) {
+            self.invalidate_live_edit();
+            return false;
+        }
+        let Some(dabs) = preview.prepared.clone().filter(|_| preview.needs_submit) else {
+            return false;
+        };
+        let (target, before) = (editable.target, editable.before.clone());
+        let has_fed = dabs.0.opacity > 0.0 && dabs.1.iter().any(|d| live_dab_is_fed(&dabs.0, d));
+        let frame = layer_render::LiveEditFrame {
+            attempt: preview.attempt,
+            candidate: preview.candidate,
+            target,
+            mode: if has_fed {
+                layer_render::LiveEditFrameMode::Preview
+            } else {
+                layer_render::LiveEditFrameMode::IntentionalEmpty
+            },
+        };
         if self.live_edit.transient_scene.is_none() {
             let Some(transient) = build_transient_before_scene(
                 self.editor.document(),
@@ -3286,59 +3186,24 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 self.evaluation_context.clone(),
             ) else {
                 self.invalidate_live_edit();
-                return;
+                return false;
             };
             self.live_edit.transient_scene = Some(transient);
         }
-        if entry_restore {
+        if !self.live_edit.shown_over_before() {
             self.restore_rasters.retain(|(t, _)| *t != target);
             self.restore_rasters.push((target, before));
         }
         if let Some(preview) = self.live_edit.active_preview.as_mut() {
-            preview.visible_bounds = bounds;
+            preview.visible_bounds = dabs.2;
             preview.needs_submit = false;
-            preview.intentional_empty = !has_fed;
         }
-        if !has_fed {
-            self.live_edit.frame_tag = Some(layer_render::LiveEditFrame {
-                attempt: preview_attempt,
-                candidate: preview_candidate,
-                target,
-                mode: layer_render::LiveEditFrameMode::IntentionalEmpty,
-            });
-            self.composite_all = true;
-            return;
+        if has_fed {
+            self.push_live_preview_batch(frame, &dabs);
         }
-        let first_dab = self.dabs.len().min(u32::MAX as usize) as u32;
-        let dab_count = dabs_len.min(u32::MAX as usize) as u32;
-        if let Some((_, dabs, _)) = self
-            .live_edit
-            .active_preview
-            .as_ref()
-            .and_then(|p| p.prepared.as_ref())
-        {
-            self.dabs.extend_from_slice(dabs);
-        }
-        self.batches.push(DabBatch {
-            preview_end: None,
-            stroke_id: preview_attempt,
-            target,
-            kind: DabBatchKind::Preview,
-            stroke_start: true,
-            stroke_end: false,
-            first_dab,
-            dab_count,
-            first_stroke_dab: 0,
-            style,
-            damage: bounds,
-        });
-        self.live_edit.frame_tag = Some(layer_render::LiveEditFrame {
-            attempt: preview_attempt,
-            candidate: preview_candidate,
-            target,
-            mode: layer_render::LiveEditFrameMode::Preview,
-        });
+        self.live_edit.frame_tag = Some(frame);
         self.composite_all = true;
+        true
     }
 
     fn render_frame_inner(
@@ -3485,7 +3350,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .scene_preview
             .as_ref()
             .map(|preview| preview.scene.view())
-            .or_else(|| self.live_edit.transient_scene.as_ref().map(|s| s.view()))
+            .or_else(|| self.live_edit.transient_scene.as_ref().map(|t| t.scene.view()))
             .unwrap_or_else(|| self.editor.document().scene());
         let packet = FramePacket {
             time_seconds: frame.time,
@@ -3585,27 +3450,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .or_else(|| self.live_edit.editable.as_ref().map(|e| e.target_generation))
                 .unwrap_or(0);
             match live.mode {
-                layer_render::LiveEditFrameMode::Preview => {
-                    if submitted_preview_batch {
+                layer_render::LiveEditFrameMode::Preview
+                | layer_render::LiveEditFrameMode::IntentionalEmpty => {
+                    if submitted_preview_batch || live.mode == layer_render::LiveEditFrameMode::IntentionalEmpty {
                         self.live_edit
                             .pending_preview_outcomes
                             .push((live.attempt, target_gen));
                     }
-                    if let Some(preview) = self.live_edit.active_preview.as_mut()
-                        && preview.attempt == live.attempt
-                    {
-                        preview.submitted_attempt = Some(live.attempt);
-                    }
-                }
-                layer_render::LiveEditFrameMode::IntentionalEmpty => {
-                    self.live_edit
-                        .pending_preview_outcomes
-                        .push((live.attempt, target_gen));
-                    if let Some(preview) = self.live_edit.active_preview.as_mut()
-                        && preview.attempt == live.attempt
-                    {
-                        preview.submitted_attempt = Some(live.attempt);
-                    }
+                    self.live_edit.note_shown_preview(live);
                 }
                 layer_render::LiveEditFrameMode::Settle => {
                     if let Some(settle) = self.live_edit.active_settle.as_mut()
@@ -3818,29 +3670,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     let _ = settle.publication.publish(Err(MEMORY_REFUSAL.into()));
                 }
                 self.poll_live_edit_settle();
-            } else if self
-                .live_edit
-                .active_preview
-                .as_ref()
-                .is_some_and(|p| p.attempt == refusal.stroke)
-            {
-                let mut restore_target = None;
-                if let Some(preview) = self.live_edit.active_preview.as_mut() {
-                    preview.fallback_on_release = true;
-                    preview.needs_submit = false;
-                    preview.prepared = None;
-                    self.live_edit.transient_scene = None;
-                    if preview.in_transient_base
-                        && let Some(editable) = &self.live_edit.editable
-                    {
-                        preview.in_transient_base = false;
-                        restore_target = Some((editable.target, editable.last_good_revision.clone()));
-                    }
-                }
-                if let Some((target, rev)) = restore_target {
-                    let attempt = self.live_edit.next_attempt_id();
-                    self.live_edit.pending_restore = Some((target, rev, attempt));
-                }
+            } else {
+                self.poll_live_edit_outcomes();
+                self.live_edit.refuse_preview(refusal.stroke);
             }
             return Ok(());
         }
@@ -14615,8 +14447,7 @@ mod tests {
             crate::LiveEditSubmitResult::Accepted
         );
         render_live_frame(&mut engine, 20_000_000);
-        assert!(!engine.live_edit.active_preview.as_ref().unwrap().in_transient_base);
-        assert!(engine.live_edit.active_preview.as_ref().unwrap().submitted_attempt.is_some());
+        assert!(!engine.live_edit.shown_over_before());
 
         engine.backend_mut().submitted_live_frames.clear();
         render_live_frame(&mut engine, 30_000_000);
@@ -14634,6 +14465,59 @@ mod tests {
             Some(layer_render::LiveEditFrameMode::Restore),
             "cancelling an unacknowledged submitted preview must restore last good pixels"
         );
+    }
+
+    #[test]
+    fn live_edit_lift_repeats_the_shown_preview_until_the_settled_stroke_replaces_it() {
+        use layer_render::{LiveEditFrameMode, LiveEditOutcome};
+        for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::GPen] {
+            let (mut producer, mut engine) = live_test_engine();
+            let brush = default_brush(preset);
+            let larger = BrushSnapshot { diameter: brush.diameter + 12.0, ..brush.clone() };
+            engine.set_brush(brush).unwrap();
+            draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 64.0);
+            let mut now = 0;
+            let mut frame = |engine: &mut CanvasEngine<RecordingRenderer>| {
+                now += 10_000_000;
+                engine.render_frame_at(now).unwrap();
+                engine.poll_stamp_publication().unwrap();
+                std::mem::take(&mut engine.backend_mut().submitted_live_frames)
+            };
+            while !matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }) {
+                frame(&mut engine);
+            }
+
+            engine.backend_mut().defer_live_outcomes = true;
+            engine.preview_last_stroke(1, crate::LiveBrushEdit::replace(larger.clone()));
+            pump_live_edit_dabs(&mut engine);
+            let shown = frame(&mut engine)[0];
+            assert_eq!(shown.mode, LiveEditFrameMode::Preview);
+
+            engine.settle_last_stroke(crate::LiveBrushEdit::replace(larger.clone()));
+            let job = engine.take_live_edit_dab_job().unwrap();
+            engine.backend_mut().live_edit_outcomes.push_back(LiveEditOutcome::Rendered {
+                attempt: shown.attempt,
+                candidate: shown.candidate,
+            });
+            assert_eq!(frame(&mut engine), [shown], "{preset:?}: a late reply keeps the preview");
+            assert_eq!(frame(&mut engine), [shown], "{preset:?}: waiting keeps the preview");
+            engine.preview_last_stroke(2, crate::LiveBrushEdit::replace(larger));
+            assert_eq!(frame(&mut engine), [shown], "{preset:?}: the next drag keeps the preview");
+            engine.cancel_live_edit_preview(Some(2));
+            assert_eq!(frame(&mut engine), [shown], "{preset:?}: cancelling the next drag keeps the preview");
+            let id = job.id;
+            engine.complete_live_edit_dab_job(id, job.run());
+            let settled = frame(&mut engine);
+            assert_eq!(settled.iter().map(|f| f.mode).collect::<Vec<_>>(), [LiveEditFrameMode::Settle], "{preset:?}");
+            assert_eq!(frame(&mut engine), [], "{preset:?}: the settled stroke needs no restore");
+            assert!(!engine.live_edit_settle_pending());
+
+            engine.preview_last_stroke(3, crate::LiveBrushEdit::Apply(Box::new(|accepted| Some(accepted.clone()))));
+            pump_live_edit_dabs(&mut engine);
+            assert_eq!(frame(&mut engine)[0].mode, LiveEditFrameMode::Preview);
+            engine.settle_last_stroke(crate::LiveBrushEdit::Apply(Box::new(|_| None)));
+            assert_eq!(frame(&mut engine)[0].mode, LiveEditFrameMode::Restore, "{preset:?}: a refused release restores the stroke");
+        }
     }
 
     #[test]
@@ -15031,8 +14915,7 @@ mod tests {
                 .any(|f| f.mode == layer_render::LiveEditFrameMode::Restore),
             "superseded Rendered(A) followed by Rendered(B) must not schedule a restore over B"
         );
-        assert!(engine.live_edit.transient_scene.is_some());
-        assert!(engine.live_edit.active_preview.as_ref().is_some_and(|p| p.in_transient_base));
+        assert!(engine.live_edit.shown_over_before());
     }
 
     #[test]
