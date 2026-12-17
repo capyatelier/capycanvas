@@ -18,8 +18,7 @@ $review=$null
 try{
     Enter-CapyEnvironment
     $env:CAPY_STORAGE_DIR=$storage
-    $review=Start-Process -FilePath $Executable -WorkingDirectory $run -PassThru
-    $null=$review.Handle
+    $review=Start-CtkReview $Executable $run @()
     if($WithoutGpu){
         $notice=Get-GpuNotice
         Wait-CtkUntil {$review.Refresh();$review.HasExited -or $null -ne (Find-CtkDialog $review)} 'The app did not show its GPU notice.' 60

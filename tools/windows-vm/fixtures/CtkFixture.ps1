@@ -24,7 +24,14 @@ public static class CtkInput {
     [DllImport("user32.dll")] static extern void DestroySyntheticPointerDevice(IntPtr device);
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out RECT rect);
     [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref POINT point);
-    [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint flags);
+    [DllImport("user32.dll")] static extern bool AttachThreadInput(uint attach, uint to, bool connect);
+    [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr window, int command);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out RECT rect);
     delegate bool EnumProc(IntPtr window, IntPtr parameter);
     [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr parameter);
@@ -44,6 +51,19 @@ public static class CtkInput {
             return true;
         }, IntPtr.Zero);
         return best;
+    }
+    public static bool Foreground(IntPtr window) {
+        if (GetAncestor(GetForegroundWindow(), 3) == window) return true;
+        uint ignored;
+        uint holder = GetWindowThreadProcessId(GetForegroundWindow(), out ignored);
+        uint self = GetCurrentThreadId();
+        bool attached = holder != 0 && holder != self && AttachThreadInput(self, holder, true);
+        try {
+            if (IsIconic(window)) ShowWindow(window, 9);
+            BringWindowToTop(window);
+            SetForegroundWindow(window);
+        } finally { if (attached) AttachThreadInput(self, holder, false); }
+        return GetAncestor(GetForegroundWindow(), 3) == window;
     }
     public static bool Close(IntPtr window) { return PostMessage(window, 0x0010, IntPtr.Zero, IntPtr.Zero); }
     public static int[] Bounds(IntPtr window) {
@@ -125,6 +145,7 @@ function Write-CtkContext($Review, [string]$Run) {
 }
 
 function Start-CtkReview([string]$Executable, [string]$Run, [string[]]$Files) {
+    $env:CAPY_LATENCY_TRACE = '1'
     $arguments = @($Files | ForEach-Object { '"' + $_ + '"' })
     $review = if ($arguments.Count) { Start-Process -FilePath $Executable -ArgumentList $arguments -WorkingDirectory $Run -PassThru } else { Start-Process -FilePath $Executable -WorkingDirectory $Run -PassThru }
     $null = $review.Handle
@@ -136,22 +157,18 @@ function Wait-CtkReady($Review, [string]$Storage, [string]$Label) {
     Wait-CtkUntil { $Review.Refresh(); $Review.HasExited -or [CtkInput]::MainWindow($Review.Id) -ne [IntPtr]::Zero } "The $Label did not open its window." 60
     if ($Review.HasExited) { throw "The $Label exited with code $($Review.ExitCode)." }
     Wait-CtkUntil { @(Get-ChildItem -LiteralPath $Storage -Recurse -File -Filter 'workspaces.sqlite3' -ErrorAction SilentlyContinue).Count } "The $Label did not open its workspace store." 60
-    try { Wait-CtkUntil { $Review.Refresh(); (Get-CtkCanvasBrightness $Review) -gt 128 } "The $Label did not leave its launch cover." 180 }
-    catch {
-        $diagnostic = Join-Path (Split-Path $env:CAPY_STORAGE_DIR) "cover-$($Review.Id)"
-        Save-CtkScreen "$diagnostic.png"
-        @{brightness = (Get-CtkCanvasBrightness $Review); window = [CtkInput]::Bounds([CtkInput]::MainWindow($Review.Id))} | ConvertTo-Json | Set-Content "$diagnostic.json"
-        throw
-    }
+    $run = Split-Path $env:CAPY_STORAGE_DIR
+    try { Wait-CtkUntil { $Review.Refresh(); @(Get-ChildItem -LiteralPath $run -File -Filter "presentation-probe-$($Review.Id)-*.json" -ErrorAction SilentlyContinue).Count } "The $Label was not ready to paint." 180 }
+    catch { Save-CtkScreen (Join-Path $run "launch-$($Review.Id).png"); throw }
 }
 
-function Get-CtkCanvasBrightness($Review) {
+function Get-CtkCentreBrightness($Review) {
     $bounds = [CtkInput]::Bounds([CtkInput]::MainWindow($Review.Id))
     if ($bounds.Count -ne 4 -or $bounds[2] -le 0 -or $bounds[3] -le 0) { return -1 }
     $bitmap = [System.Drawing.Bitmap]::new(16, 16)
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     try {
-        $graphics.CopyFromScreen([int]($bounds[0] + $bounds[2] / 2 - 8), [int]($bounds[1] + $bounds[3] * 3 / 4 - 8), 0, 0, $bitmap.Size)
+        $graphics.CopyFromScreen([int]($bounds[0] + $bounds[2] / 2 - 8), [int]($bounds[1] + $bounds[3] / 2 - 8), 0, 0, $bitmap.Size)
         $total = 0
         for ($x = 0; $x -lt 16; $x++) { for ($y = 0; $y -lt 16; $y++) { $color = $bitmap.GetPixel($x, $y); $total += ($color.R + $color.G + $color.B) / 3 } }
         $total / 256
@@ -198,8 +215,8 @@ function Write-CtkWindows($Review, [string]$Path) {
 
 function Focus-CtkWindow($Review) {
     $Review.Refresh()
-    [void][CtkInput]::SetForegroundWindow([CtkInput]::MainWindow($Review.Id))
-    Start-Sleep -Milliseconds 300
+    $window = [CtkInput]::MainWindow($Review.Id)
+    Wait-CtkUntil { [CtkInput]::Foreground($window) } 'The app window did not become the foreground window.'
 }
 
 function Send-CtkKeys($Review, [uint16[]]$Keys) {
@@ -228,10 +245,18 @@ function Invoke-CtkPreferences($Review, [string]$Setting, [switch]$Change) {
     $state
 }
 
+function New-CtkDrawing($Review) {
+    Send-CtkKeys $Review @(0x11, 0x4E)
+    Wait-CtkUntil { $null -ne (Find-CtkNamed $Review 'Create') } 'Ctrl+N did not open New Drawing.'
+    Send-CtkKeys $Review @(0x0D)
+    Wait-CtkUntil { $null -eq (Find-CtkNamed $Review 'Create') -and $null -eq (Find-CtkNamed $Review 'New drawing') } 'New Drawing did not open a canvas.'
+}
+
 function Invoke-CtkPenStroke($Review) {
     Focus-CtkWindow $Review
+    Wait-CtkUntil { $script:paper = Get-CtkCentreBrightness $Review; $script:paper -gt 128 } 'The window centre is not paper, so the pen has nothing to paint on.'
     [CtkInput]::Stroke([CtkInput]::MainWindow($Review.Id)) | Set-Content (Join-Path (Split-Path $env:CAPY_STORAGE_DIR) 'stroke.txt')
-    Start-Sleep -Seconds 1
+    Wait-CtkUntil { (Get-CtkCentreBrightness $Review) -lt $script:paper - 4 } 'The pen stroke did not reach the paper.'
 }
 
 function Save-CtkDrawing($Review, [string]$Path) {

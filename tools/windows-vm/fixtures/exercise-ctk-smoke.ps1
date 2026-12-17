@@ -37,12 +37,14 @@ try {
     Wait-CtkReady $review $storage 'first launch'
     Save-CtkScreen (Join-Path $run '1-launched.png')
     $zen = Invoke-CtkPreferences $review 'Show Capy in Zen mode' -Change
+    New-CtkDrawing $review
     Invoke-CtkPenStroke $review
     Save-CtkScreen (Join-Path $run '3-stroke.png')
+    $starters = @(Get-ChildItem -LiteralPath $galleryDir -File -Filter '*.capy' | ForEach-Object Name)
     Send-CtkKeys $review @(0x11, 0x53)
     $script:galleryFile = $null
     Wait-CtkUntil {
-        $found = @(Get-ChildItem -LiteralPath $galleryDir -File -Filter '*.capy' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 })
+        $found = @(Get-ChildItem -LiteralPath $galleryDir -File -Filter '*.capy' -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 -and $starters -notcontains $_.Name })
         if ($found.Count -gt 0) { $script:galleryFile = $found[0]; $true } else { $false }
     } 'Ctrl+S did not save the drawing to the gallery.' 60
     Save-CtkDrawingAs $review $drawing
