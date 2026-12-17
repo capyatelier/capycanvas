@@ -3070,6 +3070,42 @@ fn interned_dynamic_icon_id_rasterizes_and_renders() {
 }
 
 #[test]
+fn overlapping_glass_keeps_its_tint_along_every_soft_edge() {
+    let (device, queue) = headless_device();
+    let extent = [160u32, 128];
+    for (mode, alpha) in [(GlassMode::ElevatedBlur, 0.8), (GlassMode::CanvasBlur, 0.8), (GlassMode::CanvasBlur, 1.0)] {
+        let (tex, view) = create_target(&device, extent);
+        let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+        let mut driver = CompositorDriver::new(&device, &queue, renderer);
+        let mut transforms = TransformTree::new();
+        let surface = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(160.0, 128.0), 1.0);
+        let pieces = [
+            (Rect::new(10.0, 10.0, 140.0, 108.0), Radii::ZERO),
+            (Rect::new(40.3, 20.0, 60.0, 60.0), Radii::new(18.0, 18.0, 0.0, 0.0)),
+            (Rect::new(34.3, 74.0, 7.0, 7.0), Radii::new(-6.0, 0.0, 0.0, 0.0)),
+        ];
+        for (rect, radii) in pieces {
+            list.push(DrawCmd::GlassPanel {
+                rect, radii, shape: ShapeKind::Squircle, tint: [0.3, 0.3, 0.3, alpha], border_color: [0.0; 4], border_width: 0.0,
+                mode, transform: surface, clip: None, effect: EffectId::ROOT, contrast: None,
+            });
+        }
+        let tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        let px = readback_rgba8(&device, &queue, &tex, extent);
+        let expected = px_at(&px, extent[0], 12, 12);
+        for y in 12..116 {
+            for x in 12..148 {
+                let got = px_at(&px, extent[0], x, y);
+                assert!((0..4).all(|c| got[c].abs_diff(expected[c]) <= 2), "{mode:?} {alpha} at {x},{y}: {got:?}, expected {expected:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn glass_panel_negative_radii_renders_concave_corners() {
     let (device, queue) = headless_device();
     let extent = [160u32, 128];

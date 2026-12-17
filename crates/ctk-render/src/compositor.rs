@@ -473,10 +473,17 @@ impl ResolvedClip {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum QuadBlend {
     Normal,
-    Punch,
+    Punch { tint: f32 },
+}
+
+impl QuadBlend {
+    fn punches(self) -> bool { matches!(self, Self::Punch { .. }) }
+    fn border(self, color: [f32; 4]) -> [f32; 4] {
+        match self { Self::Normal => color, Self::Punch { tint } => [0.0, 0.0, 0.0, tint] }
+    }
 }
 
 pub(crate) fn resolve_scene_clips(
@@ -950,15 +957,15 @@ impl UiRenderer {
         let crop = Rect::new(crop_px.x as f32, crop_px.y as f32, crop_px.width as f32, crop_px.height as f32);
         let spans = self.path_masks.spans(path, crop, origin, factors);
         if spans.is_empty() { return; }
-        if blend == QuadBlend::Punch { let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace); }
+        if blend.punches() { let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace); }
         let start = self.quads.len() as u32;
         for &(bounds, cov) in spans.iter() {
             self.quads.push(QuadInstance {
                 bounds: bounds.translate(crop.x, crop.y).to_array(), fill: [rgb[0], rgb[1], rgb[2], alpha * cov],
-                clip_rect, clip_radii, ..Default::default()
+                border_color: blend.border([0.0; 4]), clip_rect, clip_radii, ..Default::default()
             });
         }
-        let pipe = if blend == QuadBlend::Punch { PipelineKind::QuadSdfReplace } else { PipelineKind::QuadSdf };
+        let pipe = if blend.punches() { PipelineKind::QuadSdfReplace } else { PipelineKind::QuadSdf };
         self.push_batch(pipe, 0, start, spans.len() as u32, crop_px);
     }
 
@@ -969,10 +976,10 @@ impl UiRenderer {
         target_extent: [u32; 2], damage_cull: Option<PixelRect>, blend: QuadBlend,
     ) {
         let Some((clip_rect, clip_radii, px_rect)) = self.prepare_item_clip(cmd_idx, clip, px_bounds, outer_rect, target_extent, damage_cull) else { return };
-        let (lazy, pipe) = if blend == QuadBlend::Punch { (LazyKind::ConcaveReplace, PipelineKind::ConcaveReplace) } else { (LazyKind::Concave, PipelineKind::Concave) };
+        let (lazy, pipe) = if blend.punches() { (LazyKind::ConcaveReplace, PipelineKind::ConcaveReplace) } else { (LazyKind::Concave, PipelineKind::Concave) };
         let _ = self.pipelines.ensure_lazy(device, lazy);
         let start = self.concaves.push_one(ConcaveInstance {
-            bounds: px_bounds.to_array(), radii: r_px, fill, border_color, clip_rect, clip_radii, params: [bw, f32::from(is_circle), 1.0, 0.0],
+            bounds: px_bounds.to_array(), radii: r_px, fill, border_color: blend.border(border_color), clip_rect, clip_radii, params: [bw, f32::from(is_circle), 1.0, 0.0],
         });
         self.push_batch(pipe, 0, start, 1, px_rect);
     }
@@ -1014,15 +1021,12 @@ impl UiRenderer {
                 return;
             }
         }
-        let fill = match blend {
-            QuadBlend::Normal => fill_rgba,
-            QuadBlend::Punch => [0.0; 4],
-        };
-        if blend != QuadBlend::Punch && fill[3] <= 0.0 {
+        let fill = if blend.punches() { [0.0; 4] } else { fill_rgba };
+        if !blend.punches() && fill[3] <= 0.0 {
             return;
         }
         let (pieces, count) = subtract_occluders(inner, cmd_idx, &self.occluders);
-        let pipe = if blend == QuadBlend::Punch || fill[3] >= 0.999 {
+        let pipe = if blend.punches() || fill[3] >= 0.999 {
             PipelineKind::QuadSolidOpaque
         } else {
             PipelineKind::QuadSolid
@@ -1094,7 +1098,8 @@ impl UiRenderer {
             }
         }
 
-        let replace = blend == QuadBlend::Punch;
+        let replace = blend.punches();
+        let border_rgba = blend.border(border_rgba);
         if !has_border
             && max_r <= 0.0
             && is_int_rect(px_bounds)
@@ -2295,7 +2300,7 @@ impl UiRenderer {
                     let factors = tx.transforms.world_scale(*transform).map(|v| v * scale);
                     if let Some(overlap) = punch_overlap.filter(|_| punch_strength > 0.0) {
                         let punch_vis = visible.intersect(overlap.expand(1.5).to_pixel_rect(1.0, target_extent));
-                        self.emit_path_quad_spans(device, path, punch_vis, [origin.x, origin.y], factors, [0.0; 3], punch_strength, clip_rect, clip_radii, QuadBlend::Punch);
+                        self.emit_path_quad_spans(device, path, punch_vis, [origin.x, origin.y], factors, [0.0; 3], punch_strength, clip_rect, clip_radii, QuadBlend::Punch { tint: tint[3] });
                         if tint[3] <= 0.0 { continue; }
                     }
                     self.emit_path_quad_spans(device, path, visible, [origin.x, origin.y], factors, [tint[0], tint[1], tint[2]], tint[3] * opacity, clip_rect, clip_radii, QuadBlend::Normal);
@@ -2316,12 +2321,12 @@ impl UiRenderer {
                         let ov = overlap.expand(1.5);
                         if has_neg {
                             self.emit_signed_concave(device, cmd_idx, *clip, px_bounds, px_bounds.expand(1.5).intersect(ov),
-                                r_px, 0.0, is_circle, [0.0, 0.0, 0.0, punch_strength], [0.0; 4], target_extent, damage_cull, QuadBlend::Punch);
+                                r_px, 0.0, is_circle, [0.0, 0.0, 0.0, punch_strength], [0.0; 4], target_extent, damage_cull, QuadBlend::Punch { tint: tint[3] });
                         } else {
                             let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace);
                             let ov_box = [ov.x.floor(), ov.y.floor(), ov.max_x().ceil(), ov.max_y().ceil()];
                             self.emit_quad_cmd(cmd_idx, px_bounds, r_px, 0.0, *shape, [0.0, 0.0, 0.0, punch_strength],
-                                [0.0; 4], resolved_clip, target_extent, damage_cull, QuadBlend::Punch, Some(ov_box));
+                                [0.0; 4], resolved_clip, target_extent, damage_cull, QuadBlend::Punch { tint: tint[3] }, Some(ov_box));
                         }
                     }
                     let fill_rgba = scale_alpha(tint, opacity);
