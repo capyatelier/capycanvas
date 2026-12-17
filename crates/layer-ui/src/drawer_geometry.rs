@@ -5,7 +5,7 @@ use serde_json::{Value,json};
 #[derive(Deserialize)]
 struct Geometry {
     #[serde(default)]
-    brush_family: Option<BrushSetFamily>,
+    picker: Option<DrawerPicker>,
     anchor:DrawerAnchor,
     columns:Vec<Vec<Panel>>,
     tabs:Option<DrawerTabs>,
@@ -14,7 +14,7 @@ struct Geometry {
 }
 impl Geometry {
     fn drawer(self)->ContentDrawer {
-        ContentDrawer {brush_family:self.brush_family,anchor:self.anchor,columns:self.columns,tabs:self.tabs,compact:self.compact,
+        ContentDrawer {picker:self.picker,anchor:self.anchor,columns:self.columns,tabs:self.tabs,compact:self.compact,
             layer_properties:self.layer_properties,tool_set:None,sets_column:false,dismissal:DrawerDismissal::OutsideContact}
     }
 }
@@ -64,11 +64,11 @@ impl LayoutResolveInput<'_> {
     pub fn drawer_geometry(&self,viewport:[f32;2],source:&str)->Result<Value,String> {
         let request:Request=serde_json::from_str(source).map_err(|error|error.to_string())?;
         if !viewport.into_iter().all(|value|value.is_finite()&&value>0.)
-            ||(request.model.columns.is_empty()&&request.model.brush_family.is_none())
+            ||(request.model.columns.is_empty()&&request.model.picker.is_none())
             ||request.model.columns.iter().any(Vec::is_empty)
             ||request.heights.as_ref().is_some_and(|heights|
-                (request.model.brush_family.is_none()&&heights.len()!=request.model.columns.len())
-                ||(request.model.brush_family.is_some()&&heights.len()>1)
+                (request.model.picker.is_none()&&heights.len()!=request.model.columns.len())
+                ||(request.model.picker.is_some()&&heights.len()>1)
                 ||heights.iter().any(|height|!height.is_finite()||*height<0.)) {
             return Err("Invalid drawer measurements".into());
         }
@@ -262,7 +262,7 @@ fn brush_family_drawer_geometry_accepts_empty_columns() {
         items: vec![HeaderItemBounds { id, bounds: Bounds { x: 300., y: 0., width: 40., height: 60. } }],
     };
     let model = ContentDrawer::for_header(&layout, id).unwrap();
-    assert_eq!(model.brush_family, Some(BrushSetFamily::Drawing));
+    assert_eq!(model.picker, Some(DrawerPicker::Brush { family: BrushSetFamily::Drawing }));
     assert!(model.columns.is_empty());
     let reply = pure_drawer(&layout, &model, &[], &[], &[]);
     assert_eq!(reply["placement"]["columns"].as_array().unwrap().len(), 1);

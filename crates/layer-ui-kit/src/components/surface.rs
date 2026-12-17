@@ -646,7 +646,7 @@ pub fn resolve_drawer_placement(
     metrics: &CapyMetrics,
     content: DrawerContentMeasure<'_>,
 ) -> Option<DrawerPlacement> {
-    if drawer.is_brush() {
+    if drawer.is_picker() {
         return drawer.placement_in(input, viewport, &[], None);
     }
     let layout: &DockLayout = input;
@@ -1007,7 +1007,7 @@ mod tests {
         let least = layout.measurements[1].minimum_content_height();
         assert_eq!(least, 176.0);
         let drawer = ContentDrawer {
-            layer_properties: None, tool_set: None, sets_column: false, brush_family: None, anchor: DrawerAnchor::Header { id: 1 },
+            layer_properties: None, tool_set: None, sets_column: false, picker: None, anchor: DrawerAnchor::Header { id: 1 },
             columns: vec![vec![Panel::Color, Panel::Palettes]], dismissal: layer_ui::DrawerDismissal::OutsideContact, tabs: None, compact: false,
         };
         for hdr in [false, true] {
@@ -1155,7 +1155,7 @@ mod tests {
             layer_properties: None,
             tool_set: None,
             sets_column: false,
-            brush_family: None,
+            picker: None,
             anchor: DrawerAnchor::Header { id: select_id },
             columns: vec![vec![Panel::Tools], vec![Panel::ToolSettings]],
             dismissal: layer_ui::DrawerDismissal::OutsideContact,
@@ -1181,7 +1181,7 @@ mod tests {
         layout.set_tile_style(bar, layer_ui::TileStyle::Large, [1600.0, 1200.0]).unwrap();
         let tile = layout.panel(bar).unwrap().tiles()[0].id;
         let drawer = ContentDrawer {
-            brush_family: None,
+            picker: None,
             layer_properties: None,
             tool_set: None,
             sets_column: false,
@@ -1222,7 +1222,7 @@ mod tests {
     fn tight_large_color_drawer_keeps_saved_colors_and_palette_chooser_visible() {
         use crate::components::charts::{PalettePanelRects, palette_choice_rows};
         let drawer = ContentDrawer {
-            brush_family: None,
+            picker: None,
             layer_properties: None,
             tool_set: None,
             sets_column: false,

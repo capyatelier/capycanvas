@@ -156,7 +156,7 @@ pub fn layout_change_description(before: &DockLayout, after: &DockLayout) -> Lay
     if before.canvas_info != after.canvas_info {
         return LayoutChange::CanvasInfo;
     }
-    if before.canvas_bar != after.canvas_bar {
+    if before.canvas_bar != after.canvas_bar || before.bar_settings != after.bar_settings {
         return LayoutChange::CanvasBar;
     }
     let added: Vec<_> = after

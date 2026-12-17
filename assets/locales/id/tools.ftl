@@ -446,7 +446,14 @@ tool-figures-polygon = Poligon
 tool-figures-star = Bintang
 tool-control-corner-radius = Jari-jari sudut
 tool-control-corners = Sudut
+tool-control-corners-count = { $count ->
+   *[other] { $count } sudut
+}
 tool-control-points = Ujung
+tool-control-points-count = { $count ->
+   *[other] { $count } ujung
+}
+tool-control-outline-or-fill = Garis luar atau isi
 tool-control-inner-radius = Jari-jari dalam
 brush-preset-soft-blender = Pembaur Lembut
 brush-preset-blur = Buram
@@ -749,6 +756,8 @@ tool-group-drawing = Menggambar
 brush-library-title = Kuas
 brush-library-blenders-title = Pembaur
 brush-library-erasers-title = Penghapus
+brush-library-fill-and-shape-title = Isian & Bentuk
+tool-picker-set-shape = Bentuk
 brush-library-recent = Terbaru
 brush-library-search = Cari kuas
 brush-library-new-set = Set Baru
@@ -787,6 +796,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } dari
 brush-library-import-skipped-one = 1 referensi kuas atau set yang tidak tersedia dilewati
 brush-library-import-skipped-many = { $count } referensi kuas atau set yang tidak tersedia dilewati
 brush-library-no-matches = Tidak ada kuas yang cocok
+tool-picker-no-matches = Tidak ada alat yang cocok
 brush-library-recent-empty = Kuas yang Anda pakai menggambar tampil di sini
 brush-library-new-or-manage = Set baru atau kelola kuas
 brush-library-tip-load-failed = Tidak dapat memuat ujung kuas ini

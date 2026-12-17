@@ -260,9 +260,8 @@ impl MountedDockSurface {
             let column = column_group.filter(|_| !tool);
             let drawer_parent = column.map_or(TOOL_DRAWER_NODE_ID, |group| NodeId(COLUMN_DRAWER_BASE + u64::from(group)));
             let label = snapshot.brush_settings.as_deref()
-                .filter(|v| drawer.is_brush() && v.page == layer_ui::LibraryPage::Library)
-                .and_then(|v| v.library.as_deref())
-                .map_or("", |lib| lib.eyebrow.as_ref());
+                .filter(|v| drawer.is_picker() && v.page == layer_ui::LibraryPage::Library)
+                .map_or("", |v| v.library.as_deref().map(|l| l.eyebrow.as_ref()).or_else(|| v.drawer_picker.as_deref().map(|p| p.title.as_ref())).unwrap_or(""));
             let (body_hit, body_region) = surface.bind_body(out, rect, radii, Some(WorkspacePart::DrawerBody { id, transform_id: surface.tx }), PanelShellNode {
                 parent: WORKSPACE_CONTAINER_NODE_ID, node: drawer_parent,
                 author: column.map_or_else(|| "tool-drawer".into(), |group| format!("column-drawer-{group}")), label,
@@ -294,7 +293,7 @@ impl MountedDockSurface {
                     }
                 }
 
-                if drawer.is_brush() {
+                if drawer.is_picker() {
                     out.with_surface_motion(animating, |out| {
                         crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, drawer_parent);
                     });

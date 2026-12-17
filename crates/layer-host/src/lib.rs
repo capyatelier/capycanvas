@@ -103,7 +103,7 @@ pub fn finish_native_process() {
 #[cfg(not(target_arch="wasm32"))]
 struct SnapshotKey {
     revision: u64,
-    canvas_bar: Option<layer_ui::CanvasBarPresentation>,
+    canvas_bars: [Option<layer_ui::CanvasBarPresentation>; 2],
     localization_generation: u64,
     command_search_revision: u64,
     logical: [f32; 2],

@@ -220,6 +220,70 @@ pub struct FormOrdered<'a, I> { pub entry: FormEntry<'a>, pub toggle: Option<For
 pub struct OrderedDrag { pub from: usize, pub to: usize, pub offset: [f32; 2] }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderedListStep {
+    Moved,
+    Dropped { from: usize, to: usize },
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrderedListGeometry {
+    pub origin_y: f32,
+    pub first: usize,
+    pub pitch: f32,
+    pub count: usize,
+    pub midpoint_after: bool,
+}
+
+pub struct OrderedListDrag {
+    reorder: ReorderDrag<usize>,
+    geometry: OrderedListGeometry,
+    to: usize,
+}
+
+impl OrderedListDrag {
+    pub fn pickup(from: usize, event: &PointerEvent, grab: Rect, mut geometry: OrderedListGeometry) -> Self {
+        geometry.pitch = geometry.pitch.max(1.0);
+        Self { reorder: ReorderDrag::pickup(from, event, grab), geometry, to: from }
+    }
+
+    pub fn state(&self) -> OrderedDrag {
+        OrderedDrag { from: *self.reorder.source(), to: self.to, offset: self.reorder.drag.delta() }
+    }
+
+    fn slot(&self, y: f32) -> usize {
+        let g = self.geometry;
+        let pos = (y - g.origin_y) / g.pitch;
+        let slot = if g.midpoint_after {
+            (pos + 0.5).floor() + g.first as f32
+        } else {
+            (pos - 0.5).ceil() + g.first as f32
+        };
+        slot.clamp(0.0, g.count as f32) as usize
+    }
+
+    pub fn track<J>(&mut self, event: &PointerEvent, scroll: &mut ScrollView) -> (Update<J>, Option<OrderedListStep>) {
+        let tracked = self.reorder.track(event, || 0);
+        let step = tracked.intents_iter().next().copied();
+        let mut update: Update<J> = tracked.flat_map(|_| Update::consumed());
+        let outcome = match step {
+            Some(ReorderStep::Moved(point)) => {
+                let edge = self.reorder.edge_scroll(scroll.viewport(), event.now_ns);
+                update.merge(scroll.scroll_by(edge));
+                self.to = self.slot(point[1] + scroll.offset_y());
+                Some(OrderedListStep::Moved)
+            }
+            Some(ReorderStep::Dropped(point)) => {
+                Some(OrderedListStep::Dropped { from: *self.reorder.source(), to: self.slot(point[1] + scroll.offset_y()) })
+            }
+            Some(ReorderStep::Cancelled) => Some(OrderedListStep::Cancelled),
+            None => None,
+        };
+        (update.with_consumed(true), outcome)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TileSize { Preview, Large, Medium, Small, Well, Icon }
 
 impl TileSize {
@@ -1299,9 +1363,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             if ctx.declares_a11y() {
                                 ctx.a11y_owned_scrolled(Some(binding.parent), node, binding.owner, r, binding.clip, || labeled_node(Role::Button, "", row.entry.label, Some(r)));
                             }
-                            let size = theme.metrics.icon.md;
-                            ctx.declare(Rect::new(r.x + (r.width - size) * 0.5, r.y + (r.height - size) * 0.5, size, size))
-                                .icon("layer-grip-symbolic", m.muted, Some(size)).finish();
+                            paint_reorder_grip(ctx, theme, r);
                         }
                         if let Some(toggle) = &row.toggle {
                             let r = slot(m.control);
@@ -2416,7 +2478,7 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
 fn paint_eye_button<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
     theme: &CapyTheme,
-    m: &Metrics,
+    _m: &Metrics,
     binding: &mut FormBinding<'_, O, I>,
     id: I,
     eye: &FormNumberEye<'_>,
@@ -2433,17 +2495,37 @@ fn paint_eye_button<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         let (eye_hit, _) = (binding.bind)(part, eye.label);
         ctx.hit(eye_r, eye_hit);
     }
-    let icon = if eye.shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" };
+    paint_eye_toggle(ctx, theme, eye_r, eye.shown, eye.enabled, state);
+}
+
+pub fn paint_eye_toggle<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, shown: bool, enabled: bool, state: Interaction) {
+    let icon = if shown { "layer-eye-symbolic" } else { "layer-eye-hidden-symbolic" };
     let text = theme.palette.text;
-    let ink = if !eye.shown || !eye.enabled {
-        text.with_alpha(text.0[3] * m.f.toggle_fade[usize::from(state.is_hovered() && eye.enabled)])
+    let ink = if !shown || !enabled {
+        text.with_alpha(text.0[3] * theme.metrics.form.toggle_fade[usize::from(state.is_hovered() && enabled)])
     } else {
         text
     };
-    ctx.declare(eye_r).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).finish();
+    ctx.declare(rect).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).finish();
     let size = theme.metrics.icon.md;
-    ctx.declare(Rect::new(eye_r.x + (eye_r.width - size) * 0.5, eye_r.y + (eye_r.height - size) * 0.5, size, size))
+    ctx.declare(Rect::new(rect.x + (rect.width - size) * 0.5, rect.y + (rect.height - size) * 0.5, size, size))
         .icon(icon, ink, Some(size)).finish();
+}
+
+pub fn paint_reorder_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
+    let size = theme.metrics.icon.md;
+    ctx.declare(Rect::new(rect.x + (rect.width - size) * 0.5, rect.y + (rect.height - size) * 0.5, size, size))
+        .icon("layer-grip-symbolic", theme.palette.secondary_text, Some(size)).finish();
+}
+
+pub fn paint_reorder_feedback<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, list: Rect, insert_y: f32, ghost: Rect, label: &str) {
+    ctx.declare(Rect::new(list.x, insert_y - 1.0, list.width, 2.0)).fill(theme.palette.accent).finish();
+    ctk::PickupGhost { rect: ghost, removing: false }.paint(ctx, theme, |ctx, rect| {
+        let lh = theme.metrics.typography.body.line_height.min(rect.height);
+        let pad = theme.metrics.form.ordered_pad;
+        super::controls::paint_text_styled(ctx, Rect::new(rect.x + pad, rect.y + (rect.height - lh) * 0.5, (rect.width - pad * 2.0).max(0.0), lh),
+            label, theme.metrics.typography.body, theme.palette.text, TextAlign::Start, Some(1));
+    });
 }
 
 struct MoreRow<'a, I> {
@@ -2813,16 +2895,6 @@ struct FieldPress<I> { item: I, drag: ctk::ScrubDrag }
 
 type Numbers<I> = HashMap<I, (NumericControl, f64)>;
 
-struct FormDrag<I> { item: I, reorder: ReorderDrag<usize>, rows: Vec<(usize, Rect)>, count: usize, to: usize }
-
-impl<I> FormDrag<I> {
-    fn slot(&self, point: [f32; 2]) -> usize {
-        let (Some(&(first, top)), Some(&(last, bottom))) = (self.rows.first(), self.rows.last()) else { return 0 };
-        let pitch = ((bottom.max_y() - top.y) / (last + 1 - first) as f32).max(1.0);
-        (((point[1] - top.y) / pitch - 0.5).ceil() + first as f32).clamp(0.0, self.count as f32) as usize
-    }
-}
-
 pub struct FormPress<'a, I> {
     pub part: FormPart<I>,
     pub rect: Rect,
@@ -2852,7 +2924,7 @@ pub struct FormHost<I: Eq + Hash> {
     scroll: ScrollView,
     layer_scroll: ScrollView,
     strip_scroll: ScrollView,
-    drag: Option<FormDrag<I>>,
+    drag: Option<(I, OrderedListDrag)>,
     contact: Option<(I, Rect, [f32; 2])>,
     page: (u64, u8),
     rail_page: u64,
@@ -3147,36 +3219,30 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
 
     fn lift(&mut self, item: I, from: usize, rows: Vec<(usize, Rect)>, count: usize, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
         let grab = rows.iter().find(|(index, _)| *index == from)?.1;
-        self.drag = Some(FormDrag { item, reorder: ReorderDrag::pickup(from, event, grab), rows, count, to: from });
+        let (&(first, top), &(last, bottom)) = (rows.first()?, rows.last()?);
+        let pitch = (bottom.max_y() - top.y) / (last + 1 - first) as f32;
+        let geometry = OrderedListGeometry { origin_y: top.y, first, pitch, count, midpoint_after: false };
+        self.drag = Some((item, OrderedListDrag::pickup(from, event, grab, geometry)));
         Some(Update::consumed().with_capture().with_rebuild())
     }
 
     fn drag(&mut self, event: &PointerEvent) -> Option<Update<FormEvent<I>>> {
-        let drag = self.drag.as_mut()?;
-        let tracked = drag.reorder.track(event, || 0);
-        let step = tracked.intents_iter().next().copied();
-        let mut update = tracked.flat_map(|_| Update::consumed());
-        let content = |point: [f32; 2], offset: f32| [point[0], point[1] + offset];
+        let (item, drag) = self.drag.as_mut()?;
+        let item = *item;
+        let (mut update, step) = drag.track(event, &mut self.scroll);
         match step {
-            Some(ReorderStep::Moved(point)) => {
-                let edge = drag.reorder.edge_scroll(self.scroll.viewport(), event.now_ns);
-                update.merge(self.scroll.scroll_by(edge));
-                drag.to = drag.slot(content(point, self.scroll.offset_y()));
-            }
-            Some(ReorderStep::Dropped(point)) => {
-                let (item, from, to) = (drag.item, *drag.reorder.source(), drag.slot(content(point, self.scroll.offset_y())));
+            Some(OrderedListStep::Dropped { from, to }) => {
                 self.drag = None;
                 if to != from && to != from + 1 { update.push_intent(FormEvent::Reorder { item, from, to }); }
             }
-            Some(ReorderStep::Cancelled) => self.drag = None,
-            None => {}
+            Some(OrderedListStep::Cancelled) => self.drag = None,
+            Some(OrderedListStep::Moved) | None => {}
         }
-        Some(update.with_consumed(true))
+        Some(update)
     }
 
     pub fn ordered(&self, item: I) -> Option<OrderedDrag> {
-        self.drag.as_ref().filter(|drag| drag.item == item)
-            .map(|drag| OrderedDrag { from: *drag.reorder.source(), to: drag.to, offset: drag.reorder.drag.delta() })
+        self.drag.as_ref().filter(|(drag_item, _)| *drag_item == item).map(|(_, drag)| drag.state())
     }
 }
 
@@ -3612,5 +3678,31 @@ mod tests {
         assert!((cy_0 - y_200).abs() < 1.0, "More/Fewer must start closing up from expanded y: {cy_0} vs {y_200}");
         assert!(cy_0 > cy_20 && cy_20 > cy_60 && cy_60 > cy_200, "More/Fewer must close up smoothly: 0={cy_0}, 20={cy_20}, 60={cy_60}, 200={cy_200}");
         assert!((cy_200 - more_closed.y).abs() < 1.0);
+    }
+
+    #[test]
+    fn ordered_list_drag_preserves_midpoint_rounding_for_both_hosts() {
+        let grab = Rect::new(0.0, 0.0, 200.0, 40.0);
+        let down = PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Down, [10.0, 20.0], [400.0, 400.0], 1);
+        let form_geo = OrderedListGeometry { origin_y: 0.0, first: 0, pitch: 40.0, count: 4, midpoint_after: false };
+        let bar_geo = OrderedListGeometry { midpoint_after: true, ..form_geo };
+        let mut form_drag = OrderedListDrag::pickup(0, &down, grab, form_geo);
+        let mut bar_drag = OrderedListDrag::pickup(0, &down, grab, bar_geo);
+        let mut scroll = ScrollView::new(ctk::ScrollAreaKey(1));
+
+        let at_mid = PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, [10.0, 20.0], [400.0, 400.0], 2);
+        assert_eq!(form_drag.track::<()>(&at_mid, &mut scroll).1, Some(OrderedListStep::Dropped { from: 0, to: 0 }));
+        assert_eq!(bar_drag.track::<()>(&at_mid, &mut scroll).1, Some(OrderedListStep::Dropped { from: 0, to: 1 }));
+
+        let mut form_drag2 = OrderedListDrag::pickup(0, &down, grab, form_geo);
+        let mut bar_drag2 = OrderedListDrag::pickup(0, &down, grab, bar_geo);
+        let past_mid = PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, [10.0, 20.1], [400.0, 400.0], 3);
+        assert_eq!(form_drag2.track::<()>(&past_mid, &mut scroll).1, Some(OrderedListStep::Dropped { from: 0, to: 1 }));
+        let before_mid = PointerEvent::mouse(ctk::MouseButton::Primary, PointerPhase::Up, [10.0, 19.9], [400.0, 400.0], 3);
+        assert_eq!(bar_drag2.track::<()>(&before_mid, &mut scroll).1, Some(OrderedListStep::Dropped { from: 0, to: 0 }));
+
+        scroll.sync_offset(40.0, Some(200.0));
+        let mut scrolled_bar = OrderedListDrag::pickup(0, &down, grab, bar_geo);
+        assert_eq!(scrolled_bar.track::<()>(&at_mid, &mut scroll).1, Some(OrderedListStep::Dropped { from: 0, to: 2 }));
     }
 }

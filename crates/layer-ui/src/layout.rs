@@ -1186,6 +1186,12 @@ pub enum SettingsPresentation {
     FixedBar,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BarEntry {
+    pub id: String,
+    pub visible: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DockLayout {
     #[serde(default, deserialize_with = "crate::lenient::optional_vec")]
@@ -1234,6 +1240,8 @@ pub struct DockLayout {
     pub bubbles: BubbleLayout,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::or_default")]
     pub brush_settings_position: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty", deserialize_with = "crate::lenient::map_of_vecs")]
+    pub bar_settings: std::collections::BTreeMap<String, Vec<BarEntry>>,
     next_tile_id: u32,
     next_id: u32,
 }
@@ -2086,6 +2094,7 @@ impl Default for DockLayout {
             bottom_inset: 0.0,
             bubbles: BubbleLayout::default(),
             brush_settings_position: None,
+            bar_settings: std::collections::BTreeMap::new(),
             next_tile_id: initial_tile_id(),
             bands: vec![
                 DockBand {
@@ -2168,6 +2177,12 @@ impl DockLayout {
     }
     pub fn fixed_settings(&self) -> bool {
         self.settings_presentation() == SettingsPresentation::FixedBar
+    }
+    pub fn set_bar_settings(&mut self, key: String, entries: Vec<BarEntry>) {
+        self.bar_settings.insert(key, entries);
+    }
+    pub fn reset_bar_settings(&mut self, key: &str) -> bool {
+        self.bar_settings.remove(key).is_some()
     }
     pub fn resolve_settings_defaults(&mut self, preset: crate::WorkspacePreset) {
         if self.settings_presentation.is_none() {

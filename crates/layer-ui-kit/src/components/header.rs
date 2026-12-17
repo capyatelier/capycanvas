@@ -959,15 +959,90 @@ fn canvas_bar_caption_width(theme: &CapyTheme, caption: Option<&str>) -> f32 {
         + CANVAS_BAR_CAPTION_LEADING + CANVAS_BAR_CAPTION_TRAILING)
 }
 
-pub fn canvas_bar_measure(bar: &CanvasBarView, theme: &CapyTheme) -> layer_ui::CanvasBarMeasure {
-    let group = |items: &[CanvasBarItem]| items.iter().map(|item| {
-        let mut width = 0.0;
-        CanvasBarControlSpec::visit(item, |control| width += control.width(theme, width == 0.0));
-        width
+pub fn canvas_bar_tile_rect(slot: Rect, index: usize) -> Rect {
+    let side = slot.height;
+    Rect::new(slot.x + index as f32 * (side + CANVAS_BAR_GAP), slot.y, side, side)
+}
+
+pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Localizer, lone_slider: bool) -> f32 {
+    let m = &theme.metrics;
+    let text_w = |text: &str| measure_text_style(text, m.typography.label, None, Some(1))[0].ceil();
+    let num_w = |text: &str| with_shared_measurer(|cached| {
+        let style = TextStyle::new(m.typography.label.size)
+            .with_weight(m.typography.label.weight)
+            .with_tabular_nums(true);
+        cached.measure(TextMeasureRequest::new(text, style).with_max_lines(Some(1))).width.ceil()
+    });
+    let face = item.setting.as_ref().map(|s| s.face);
+    match &item.option {
+        ToolOption::Numeric(field) => {
+            let val_w = field.numeric.width_samples(true).iter().map(|s| num_w(s)).fold(num_w("888"), f32::max);
+            match face {
+                Some(layer_ui::CanvasBarFace::Count) => {
+                    let count_w = [1.0, 5.0, field.numeric.max as f32]
+                        .into_iter()
+                        .filter_map(|v| layer_ui::format_bar_count(field.id, v, loc))
+                        .map(|s| num_w(&s))
+                        .fold(val_w, f32::max);
+                    (CANVAS_BAR_HEIGHT * 2.0 + CANVAS_BAR_GAP * 2.0 + (count_w + CANVAS_BAR_TEXT_PAD_X * 2.0).max(32.0)).ceil()
+                }
+                Some(layer_ui::CanvasBarFace::ScalarGlyph) => {
+                    let base = (m.icon.md + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(96.0);
+                    if lone_slider { base.max(240.0).ceil() } else { base.ceil() }
+                }
+                _ => {
+                    let base = (text_w(&field.label) + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(118.0);
+                    if lone_slider { base.max(240.0).ceil() } else { base.ceil() }
+                }
+            }
+        }
+        ToolOption::Range { label, .. } => (text_w(label) + m.spacing.md + num_w("-10.0..10.0") + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(132.0).ceil(),
+        ToolOption::Gradient(_) => (150.0 + CANVAS_BAR_CLEARANCE * 2.0).ceil(),
+        ToolOption::Checklist { label, .. } => {
+            let icon_w = if item.icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
+            (text_w(label) + icon_w + m.icon.chevron + m.spacing.sm + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+        }
+        ToolOption::Choice { segmented, items, .. } => {
+            let icon = item.icon.or_else(|| items.first().and_then(|c| (!c.icon.is_empty()).then_some(c.icon)));
+            if item.icon_only && icon.is_some() {
+                let count = if *segmented { items.len().max(1) } else { 1 };
+                count as f32 * CANVAS_BAR_HEIGHT + count.saturating_sub(1) as f32 * CANVAS_BAR_GAP
+            } else if !segmented && item.setting.is_some() {
+                let widest = items.iter().map(|c| text_w(&c.label)).fold(0.0_f32, f32::max);
+                (widest + m.icon.chevron + m.spacing.sm + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+            } else {
+                let caption = if item.label.is_empty() { items.first().map_or("", |c| c.label.as_ref()) } else { item.label.as_ref() };
+                let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
+                (text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+            }
+        }
+        ToolOption::Action { state, .. } => {
+            let icon = item.icon.or(state.icon);
+            if item.icon_only && icon.is_some() {
+                CANVAS_BAR_HEIGHT
+            } else {
+                let caption = if item.label.is_empty() { state.label.as_ref() } else { item.label.as_ref() };
+                let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
+                (text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+            }
+        }
+    }
+}
+
+pub fn canvas_bar_measure(bar: &CanvasBarView, theme: &CapyTheme, loc: &Localizer) -> layer_ui::CanvasBarMeasure {
+    let settings = bar.context.kind.is_settings();
+    let lone_slider = settings && bar.items.len() == 1 && bar.items[0].setting.as_ref()
+        .is_some_and(|s| matches!(s.face, layer_ui::CanvasBarFace::ScalarGlyph | layer_ui::CanvasBarFace::ScalarName));
+    let group = |items: &[CanvasBarItem], lone: bool| items.iter().map(|item| {
+        if settings { settings_item_width(item, theme, loc, lone) } else {
+            let mut width = 0.0;
+            CanvasBarControlSpec::visit(item, |control| width += control.width(theme, width == 0.0));
+            width
+        }
     }).collect();
     layer_ui::CanvasBarMeasure {
-        context: bar.context, label: canvas_bar_caption_width(theme, bar.label.as_deref()), items: group(&bar.items),
-        completion: group(&bar.completion), more: CANVAS_BAR_HEIGHT, height: CANVAS_BAR_HEIGHT,
+        context: bar.context, label: canvas_bar_caption_width(theme, bar.label.as_deref()), items: group(&bar.items, lone_slider),
+        completion: group(&bar.completion, false), more: CANVAS_BAR_HEIGHT, height: CANVAS_BAR_HEIGHT,
         gap: CANVAS_BAR_GAP, padding: 0.0,
     }
 }
@@ -975,6 +1050,83 @@ pub fn canvas_bar_measure(bar: &CanvasBarView, theme: &CapyTheme) -> layer_ui::C
 pub fn measure_canvas_action_bar(theme: &CapyTheme, caption: Option<&str>, items: &[CanvasBarControlSpec<'_>]) -> [f32; 2] {
     let width = items.iter().fold(canvas_bar_caption_width(theme, caption), |width, control| width + control.width(theme, width == 0.0));
     [width.ceil(), CANVAS_BAR_HEIGHT]
+}
+
+pub fn paint_canvas_bar_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
+    let style = theme.surface_style(CapySurface::Overlay, ctx.tone);
+    ctx.glass_surface(rect, Radii::uniform(theme.metrics.radius.surface), ShapeKind::Squircle, style, GlassMode::CanvasBlur);
+    ctx.record_damage(rect);
+}
+
+pub fn canvas_bar_control_rect(slot: Rect, theme: &CapyTheme) -> Rect {
+    let h = theme.metrics.control_height.min(slot.height);
+    let pad = ((slot.height - h) * 0.5).max(0.0);
+    Rect::new(slot.x + pad, slot.y + pad, (slot.width - pad * 2.0).max(0.0), h)
+}
+
+pub fn canvas_bar_count_rects(slot: Rect, theme: &CapyTheme) -> (Rect, Rect, Rect) {
+    let (side, h) = (slot.height, theme.metrics.control_height.min(slot.height));
+    let dec = Rect::new(slot.x, slot.y, side, side);
+    let inc = Rect::new(slot.max_x() - side, slot.y, side, side);
+    let readout = Rect::new(dec.max_x() + CANVAS_BAR_GAP, slot.y + (slot.height - h) * 0.5, (inc.x - dec.max_x() - CANVAS_BAR_GAP * 2.0).max(0.0), h);
+    (dec, readout, inc)
+}
+
+pub fn paint_bar_page_dots<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, active: usize, count: usize) {
+    if count < 2 { return; }
+    let (dot, gap) = (3.0, 2.5);
+    let mut x = slot.x + (slot.width - (count as f32 * dot + (count - 1) as f32 * gap)) * 0.5;
+    let y = slot.max_y() - 4.0;
+    for i in 0..count {
+        ctx.declare(Rect::new(x, y, dot, dot)).circle().fill(theme.palette.text.with_alpha(if i == active { 0.85 } else { 0.30 })).finish();
+        x += dot + gap;
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CanvasBarButtonDraw<'a> {
+    pub label: &'a str, pub icon: Option<&'static str>, pub icon_only: bool,
+    pub accent: bool, pub selected: bool, pub enabled: bool,
+    pub has_menu: bool, pub menu_marker: bool, pub text_padding: f32, pub transition_key: u64,
+}
+impl<'a> CanvasBarButtonDraw<'a> {
+    pub fn bar(label: &'a str, icon: Option<&'static str>, icon_only: bool, transition_key: u64) -> Self {
+        Self { label, icon, icon_only, accent: false, selected: false, enabled: true, has_menu: false, menu_marker: false, text_padding: CANVAS_BAR_TEXT_PAD_X, transition_key }
+    }
+}
+
+pub fn paint_canvas_bar_button<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radii: Radii, spec: CanvasBarButtonDraw<'_>, interaction: Interaction,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let state = interaction.with(Interaction::SELECTED, spec.selected).with(Interaction::DISABLED, !spec.enabled);
+    let style = theme.button_style(CapyButton::Header, ctx.tone, state);
+    ctx.set_transition_key(hash_key((0x4342_u32, spec.transition_key)), state);
+    let fill = ctx.transition_fill(bar_button_fill(theme, spec.accent, spec.selected, state), style.transition);
+    ctx.declare(rect).radii(radii).fill(fill).focus_ring(style.focus_ring).finish();
+    let fg_base = if spec.accent { c.accent_fg } else { c.text };
+    let fg = if spec.enabled { fg_base } else { fg_base.with_alpha(DISABLED_BAR_ALPHA) };
+    if spec.icon_only {
+        if let Some(icon) = spec.icon { ctx.declare(rect).icon(icon, fg, Some(m.icon.md)).finish(); }
+        if spec.menu_marker { paint_tool_group_marker(ctx, theme, rect, fg); }
+    } else {
+        let mut cx = rect.x + spec.text_padding;
+        if let Some(icon) = spec.icon {
+            let ir = Rect::new(cx, rect.y + (rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
+            ctx.declare(ir).icon(icon, fg, Some(m.icon.md)).finish();
+            cx = ir.max_x() + m.spacing.md;
+        }
+        let menu_reserve = if spec.has_menu { m.icon.chevron + m.spacing.sm } else { 0.0 };
+        let text_w = (rect.max_x() - spec.text_padding - menu_reserve - cx).max(8.0);
+        let th = m.typography.label.line_height;
+        let align = if spec.icon.is_none() && !spec.has_menu { TextAlign::Center } else { TextAlign::Start };
+        ctx.declare(Rect::new(cx, rect.y + (rect.height - th) * 0.5, text_w, th))
+            .text(spec.label, m.typography.label, fg, align).text_truncate(TextTruncate::Ellipsis).max_lines(Some(1)).finish();
+        if spec.has_menu {
+            let cr = Rect::new(rect.max_x() - spec.text_padding - m.icon.chevron, rect.y + (rect.height - m.icon.chevron) * 0.5, m.icon.chevron, m.icon.chevron);
+            ctx.declare(cr).icon(m.icons.dropdown_arrow, fg, Some(m.icon.chevron)).finish();
+        }
+    }
 }
 
 pub fn paint_canvas_action_bar<T, O>(
@@ -989,15 +1141,7 @@ pub fn paint_canvas_action_bar<T, O>(
         return;
     }
     let (m, c) = (&theme.metrics, &theme.palette);
-    let panel_style = theme.surface_style(CapySurface::Overlay, ctx.tone);
-    ctx.glass_surface(
-        bar_rect,
-        Radii::uniform(m.radius.surface),
-        ShapeKind::Squircle,
-        panel_style,
-        GlassMode::CanvasBlur,
-    );
-    ctx.record_damage(bar_rect);
+    paint_canvas_bar_surface(ctx, theme, bar_rect);
 
     let natural_w = measure_canvas_action_bar(theme, caption, items)[0];
     let scale = (bar_rect.width / natural_w.max(1.0)).min(1.0);
@@ -1039,48 +1183,12 @@ pub fn paint_canvas_action_bar<T, O>(
         let has_menu = matches!(item.target, CanvasBarTarget::Menu(_));
         let (interaction, key) = on_item(ctx, idx, item_rect);
         let selected = item.checked.unwrap_or(interaction.is_selected());
-        let state = interaction.with(Interaction::SELECTED, selected)
-            .with(Interaction::DISABLED, !item.enabled);
-        let fill_target = bar_button_fill(theme, item.accent, selected, state);
-        let style = theme.button_style(CapyButton::Header, ctx.tone, state);
-        ctx.set_transition_key(hash_key((0x4342_u32, key)), state);
-        let fill = ctx.transition_fill(fill_target, style.transition);
-        ctx.declare(item_rect).radii(radii).fill(fill).focus_ring(style.focus_ring).finish();
-        let fg_base = if item.accent { c.accent_fg } else { c.text };
-        let fg = if item.enabled { fg_base } else { fg_base.with_alpha(DISABLED_BAR_ALPHA) };
-        if is_icon_tile {
-            if let Some(icon) = item.icon {
-                ctx.declare(item_rect).icon(icon, fg, Some(m.icon.md)).finish();
-            }
-            if has_menu && !matches!(item.target, CanvasBarTarget::Menu(CanvasBarMenuId::More)) {
-                paint_tool_group_marker(ctx, theme, item_rect, fg);
-            }
-        } else {
-            let mut cx = item_rect.x + item.text_padding();
-            if let Some(icon) = item.icon {
-                let ir = Rect::new(cx, item_rect.y + (item_rect.height - m.icon.md) * 0.5, m.icon.md, m.icon.md);
-                ctx.declare(ir).icon(icon, fg, Some(m.icon.md)).finish();
-                cx = ir.max_x() + m.spacing.md;
-            }
-            let menu_reserve = if has_menu { m.icon.chevron + m.spacing.sm } else { 0.0 };
-            let text_w = (item_rect.max_x() - item.text_padding() - menu_reserve - cx).max(8.0);
-            let th = m.typography.label.line_height;
-            let align = if item.icon.is_none() && !has_menu { TextAlign::Center } else { TextAlign::Start };
-            ctx.declare(Rect::new(cx, item_rect.y + (item_rect.height - th) * 0.5, text_w, th))
-                .text(item.label, m.typography.label, fg, align)
-                .text_truncate(TextTruncate::Ellipsis)
-                .max_lines(Some(1))
-                .finish();
-            if has_menu {
-                let cr = Rect::new(
-                    item_rect.max_x() - item.text_padding() - m.icon.chevron,
-                    item_rect.y + (item_rect.height - m.icon.chevron) * 0.5,
-                    m.icon.chevron,
-                    m.icon.chevron,
-                );
-                ctx.declare(cr).icon(m.icons.dropdown_arrow, fg, Some(m.icon.chevron)).finish();
-            }
-        }
+        paint_canvas_bar_button(ctx, theme, item_rect, radii, CanvasBarButtonDraw {
+            label: item.label, icon: item.icon, icon_only: is_icon_tile, accent: item.accent,
+            selected, enabled: item.enabled, has_menu,
+            menu_marker: is_icon_tile && has_menu && !matches!(item.target, CanvasBarTarget::Menu(CanvasBarMenuId::More)),
+            text_padding: item.text_padding(), transition_key: key,
+        }, interaction);
         x += w + right * scale;
     }
 }

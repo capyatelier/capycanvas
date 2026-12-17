@@ -287,7 +287,20 @@ tool-figures-polygon = Многоугольник
 tool-figures-star = Звезда
 tool-control-corner-radius = Радиус углов
 tool-control-corners = Углы
+tool-control-corners-count = { $count ->
+    [one] { $count } угол
+    [few] { $count } угла
+    [many] { $count } углов
+   *[other] { $count } угла
+}
 tool-control-points = Лучи
+tool-control-points-count = { $count ->
+    [one] { $count } луч
+    [few] { $count } луча
+    [many] { $count } лучей
+   *[other] { $count } луча
+}
+tool-control-outline-or-fill = Контур или заливка
 tool-control-inner-radius = Внутренний радиус
 brush-preset-soft-blender = Мягкое смешивание
 brush-preset-blur = Размытие
@@ -590,6 +603,8 @@ tool-group-drawing = Рисование
 brush-library-title = Кисти
 brush-library-blenders-title = Смешиватели
 brush-library-erasers-title = Ластики
+brush-library-fill-and-shape-title = Заливка и фигуры
+tool-picker-set-shape = Фигуры
 brush-library-recent = Недавние
 brush-library-search = Поиск кистей
 brush-library-new-set = Новый набор
@@ -628,6 +643,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } из
 brush-library-import-skipped-one = Пропущена 1 недоступная ссылка на кисть или набор
 brush-library-import-skipped-many = Пропущено недоступных ссылок на кисти или наборы: { $count }
 brush-library-no-matches = Подходящих кистей нет
+tool-picker-no-matches = Подходящих инструментов нет
 brush-library-recent-empty = Кисти, которыми вы рисуете, появятся здесь
 brush-library-new-or-manage = Новый набор или управление кистями
 brush-library-tip-load-failed = Не удалось загрузить кончик этой кисти

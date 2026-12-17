@@ -1,3 +1,4 @@
+use crate::toolbar_components::SettingEntry;
 use crate::{
     CommandId, CommandState, MessageId, SelectionTool, ToolActionGroup, ToolActionRow, ToolOption, ToolSetItem,
     ToolSetting, ToolSettingAction, ToolbarContext, UiAction, UiState,
@@ -144,7 +145,7 @@ impl UiState {
             let size = choices.pop();
             return ToolPanelView { context, rows: size.into_iter().map(|size| ToolPanelRow::Sampler { source: choices.pop(), size }).collect() };
         }
-        let find = |id: CommandId| self.commands.iter().find(|c| c.id == id);
+        let joined = self.joined_tool_actions();
         let caption = |c: &CommandState| self.canvas_bar.as_ref().into_iter().flat_map(|bar| &bar.completion)
             .find_map(|item| match &item.option { ToolOption::Action { state, .. } if state.id == c.id => Some(item.label.clone()), _ => None })
             .unwrap_or_else(|| crate::tool_action_label(c, l));
@@ -158,9 +159,9 @@ impl UiState {
         let compact = self.layer_tools.tool.selection_tool() == Some(SelectionTool::Tonal);
         let top_mode = |group: ToolActionGroup| group.segmented() && group != ToolActionGroup::ColorMixing;
         let mut rows = Vec::new();
-        if let Some(group) = self.tool_actions.iter().find_map(|a| a.group().filter(|g| top_mode(*g))) {
-            let items = self.tool_actions.iter().filter(|a| a.group().is_some_and(top_mode))
-                .filter_map(|a| find(a.command).map(|c| command(a, c, caption(c)))).collect();
+        if let Some(group) = joined.iter().find_map(|(a, _)| a.group().filter(|g| top_mode(*g))) {
+            let items = joined.iter().filter(|(a, _)| a.group().is_some_and(top_mode))
+                .map(|(a, c)| command(a, c, caption(c))).collect();
             rows.push(ToolPanelRow::Modes { label: group.localized_label(l), items });
             if !compact && self.layer_tools.tool.selection_tool().is_some() {
                 rows.push(ToolPanelRow::SelectMenu { label: l.text(MessageId::MENU_SELECT) });
@@ -174,7 +175,7 @@ impl UiState {
                 action: edit(UiAction::BrushSettings { action: crate::BrushSettingsAction::ResetSetting { id: setting.id.into() } }),
             }),
         };
-        let controls: Vec<_> = self.tool_panel_settings().collect();
+        let entries = self.setting_entries(self.tool_panel_settings(), compact);
         let taper_shown = self.key_settings.as_ref().is_none_or(|keys| keys.contains(&crate::tool_settings::TAPER));
         let taper_option = taper_shown.then(|| {
             self.tool_extra.iter().find(|o| matches!(o, ToolOption::Choice { id: crate::tool_settings::TAPER, .. }))
@@ -183,15 +184,17 @@ impl UiState {
         let mut taper_emitted = taper_option.is_none();
         let mut group = "";
         let mut grid = None;
-        for control in &controls {
-            if compact && control.id == "tonal_upper" { continue; }
-            if compact && control.id == "tonal_lower" && let Some(upper) = controls.iter().find(|f| f.id == "tonal_upper") {
-                rows.push(ToolPanelRow::Range {
-                    id: "tonal", label: l.text(MessageId::TOOLBAR_RANGE_IN_STOPS_RELATIVE_TO_REFERENCE_WHITE_0),
-                    bounds: Box::new([number(control, ToolPanelEntry::Inline), number(upper, ToolPanelEntry::Inline)]),
-                });
-                continue;
-            }
+        for entry in entries {
+            let control = match entry {
+                SettingEntry::Range { id, label, bounds: [lower, upper] } => {
+                    rows.push(ToolPanelRow::Range {
+                        id, label,
+                        bounds: Box::new([number(lower, ToolPanelEntry::Inline), number(upper, ToolPanelEntry::Inline)]),
+                    });
+                    continue;
+                }
+                SettingEntry::Single(control) => control,
+            };
             if group.is_empty() || group != control.group_id {
                 group = control.group_id;
                 grid = None;
@@ -237,16 +240,15 @@ impl UiState {
         }
         let mut dropdowns = Vec::new();
         let mut open_row = None;
-        for action in &self.tool_actions {
-            let Some(state) = find(action.command) else { continue };
+        for &(action, state) in &joined {
             if let Some(group) = action.group() {
                 if top_mode(group) { continue; }
                 if action.checkable {
                     open_row = None;
                     if !dropdowns.contains(&group) {
                         dropdowns.push(group);
-                        let items = self.tool_actions.iter().filter(|a| a.checkable && a.group() == Some(group))
-                            .filter_map(|a| find(a.command).map(|c| command(a, c, c.label.clone()))).collect();
+                        let items = joined.iter().filter(|(a, _)| a.checkable && a.group() == Some(group))
+                            .map(|(a, c)| command(a, c, c.label.clone())).collect();
                         let reset = (group == ToolActionGroup::ColorMixing).then(|| choice_reset(crate::tool_settings::COLOR_MIXING)).flatten();
                         rows.push(if group.segmented() {
                             ToolPanelRow::Segmented { id: group.id(), label: group.localized_label(l), items, reset }

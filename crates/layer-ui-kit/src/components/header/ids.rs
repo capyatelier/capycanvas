@@ -19,6 +19,7 @@ pub const COMMAND_BAR_NODE_ID: NodeId = NodeId(17);
 pub const COMMAND_SEARCH_NODE_ID: NodeId = NodeId(18);
 pub const COMMAND_SEARCH_CLOSE_NODE_ID: NodeId = NodeId(20);
 pub const COMMAND_RESULTS_NODE_ID: NodeId = NodeId(21);
+pub const SETTINGS_BAR_NODE_ID: NodeId = NodeId(27);
 pub const HEADER_MENU_BASE: u64 = 100;
 pub const DRAWING_TAB_BASE: u64 = 200;
 pub const COMMAND_RESULT_BASE: u64 = 400;

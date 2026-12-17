@@ -284,7 +284,14 @@ tool-figures-polygon = 多邊形
 tool-figures-star = 星形
 tool-control-corner-radius = 圓角半徑
 tool-control-corners = 角數
+tool-control-corners-count = { $count ->
+   *[other] { $count } 角
+}
 tool-control-points = 星角數
+tool-control-points-count = { $count ->
+   *[other] { $count } 星角
+}
+tool-control-outline-or-fill = 輪廓或填色
 tool-control-inner-radius = 內半徑
 brush-preset-soft-blender = 柔和混色
 brush-preset-blur = 模糊
@@ -587,6 +594,8 @@ tool-group-drawing = 繪畫
 brush-library-title = 筆刷
 brush-library-blenders-title = 混合器
 brush-library-erasers-title = 橡皮擦
+brush-library-fill-and-shape-title = 填色與形狀
+tool-picker-set-shape = 形狀
 brush-library-recent = 最近使用
 brush-library-search = 搜尋筆刷
 brush-library-new-set = 新增筆刷組
@@ -625,6 +634,7 @@ brush-library-a11y-brush = { $name }，{ $tool } › { $set }，第 { $position 
 brush-library-import-skipped-one = 已略過 1 個無法使用的筆刷或筆刷組參照
 brush-library-import-skipped-many = 已略過 { $count } 個無法使用的筆刷或筆刷組參照
 brush-library-no-matches = 沒有符合的筆刷
+tool-picker-no-matches = 沒有符合的工具
 brush-library-recent-empty = 繪圖時使用過的筆刷會顯示在這裡
 brush-library-new-or-manage = 新增筆刷組或管理筆刷
 brush-library-tip-load-failed = 無法載入此筆刷的筆尖

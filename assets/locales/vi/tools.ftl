@@ -284,7 +284,14 @@ tool-figures-polygon = Đa giác
 tool-figures-star = Ngôi sao
 tool-control-corner-radius = Bán kính góc
 tool-control-corners = Số góc
+tool-control-corners-count = { $count ->
+   *[other] { $count } góc
+}
 tool-control-points = Số cánh
+tool-control-points-count = { $count ->
+   *[other] { $count } cánh
+}
+tool-control-outline-or-fill = Viền hoặc tô đầy
 tool-control-inner-radius = Bán kính trong
 brush-preset-soft-blender = Hòa màu mềm
 brush-preset-blur = Làm mờ
@@ -587,6 +594,8 @@ tool-group-drawing = Vẽ
 brush-library-title = Cọ
 brush-library-blenders-title = Cọ hòa màu
 brush-library-erasers-title = Tẩy
+brush-library-fill-and-shape-title = Tô màu và hình
+tool-picker-set-shape = Hình
 brush-library-recent = Gần đây
 brush-library-search = Tìm cọ
 brush-library-new-set = Bộ mới
@@ -625,6 +634,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } trê
 brush-library-import-skipped-one = Đã bỏ qua 1 tham chiếu cọ hoặc bộ không khả dụng
 brush-library-import-skipped-many = Đã bỏ qua { $count } tham chiếu cọ hoặc bộ không khả dụng
 brush-library-no-matches = Không có cọ nào khớp
+tool-picker-no-matches = Không có công cụ nào khớp
 brush-library-recent-empty = Cọ bạn dùng để vẽ sẽ hiện tại đây
 brush-library-new-or-manage = Bộ mới hoặc quản lý cọ
 brush-library-tip-load-failed = Không thể tải đầu cọ này

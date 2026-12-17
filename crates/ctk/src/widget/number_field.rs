@@ -433,6 +433,7 @@ pub struct NumberReadoutStyle {
     pub text_color: Color,
     pub text: TypeStyle,
     pub pad_x: f32,
+    pub align: TextAlign,
 }
 
 #[derive(Clone, Copy)]
@@ -478,7 +479,7 @@ impl<C: Copy> NumberReadout<'_, C> {
             lh,
         );
         ctx.declare(text_r)
-            .text(self.text, self.style.text, self.style.text_color, TextAlign::End)
+            .text(self.text, self.style.text, self.style.text_color, self.style.align)
             .text_tabular_nums(true)
             .max_lines(Some(1))
             .finish();

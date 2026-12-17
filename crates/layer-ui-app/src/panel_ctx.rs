@@ -14,8 +14,8 @@ use layer_ui::{
     Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::controls::{
-    PanelSliderDraw, TextRole, paint_control_button,
-    paint_gradient_bar, paint_separator, paint_text, paint_text_lines,
+    GradientBarGeometry, PanelSliderDraw, TextRole, paint_control_button,
+    paint_gradient_bar, paint_gradient_bar_geometry, paint_separator, paint_text, paint_text_lines,
 };
 use layer_ui_kit::{CapyClass, CapySeparator, CapyTheme, components::layer_row::BubbleCardLayout, metrics::slider};
 
@@ -120,6 +120,9 @@ pub(crate) fn paint_mounted_panel<'a>(
             output, panel_clip: body, viewport: f.viewport, scrollbars: f.scrollbars,
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
             document_stand_in_texture: f.document_stand_in_texture,
+            settings_bar_fit: slot.is_settings_bar().then(|| f.settings_bar.map(|(_, fit)| fit)).flatten(),
+            bar_editor_generation: (slot == PanelSlot::SettingsBarPopover)
+                .then(|| s.panels.settings_bar_editor_generation(snapshot.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|b| b.key.as_deref()))).flatten(),
         };
         let card = pctx.layer_card().map(|card| {
             let layout = BubbleCardLayout::for_disclosure(
@@ -221,6 +224,8 @@ pub struct PanelContentContext<'a> {
     pub(crate) file_drop: Option<layer_ui::LayerDropHint>,
     pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) document_stand_in_texture: Option<u64>,
+    pub(crate) settings_bar_fit: Option<&'a layer_ui::SettingsBarFit>,
+    pub(crate) bar_editor_generation: Option<u64>,
 }
 
 pub(crate) use ctk::paint::MountedFocus;
@@ -538,6 +543,11 @@ impl<'a> PanelContentContext<'a> {
         &mut self, rect: Rect, radii: Radii, gradient: &GradientDefinition, selected_stop: Option<usize>, interaction: Interaction,
     ) {
         paint_gradient_bar(&mut self.paint, self.theme, rect, radii, gradient, selected_stop, interaction);
+    }
+    pub fn gradient_bar_geometry(
+        &mut self, geometry: GradientBarGeometry, radii: Radii, gradient: &GradientDefinition, selected_stop: Option<usize>, interaction: Interaction,
+    ) {
+        paint_gradient_bar_geometry(&mut self.paint, self.theme, geometry, radii, gradient, selected_stop, interaction);
     }
     pub fn numeric_slider(&mut self, id: SliderId, label: &str, numeric: &NumericControl, base_value: f32, rect: Rect, enabled: bool) {
         if rect.width < slider::LABELED_MIN_WIDTH || rect.height < slider::LABELED_MIN_HEIGHT { return; }

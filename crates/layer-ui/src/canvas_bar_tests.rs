@@ -2019,7 +2019,7 @@ fn canvas_bar_hidden_camera_motion_defers_geometry_until_one_current_reveal() {
     for index in 0..24 {
         invoke(&mut s, if index % 2 == 0 { CommandId::ZoomIn } else { CommandId::ZoomOut });
         assert!(s.canvas_bar_presentation().unwrap().layout.is_none());
-        let skipped: Option<()> = s.canvas_bar.measured_when_ready(|_| panic!("hidden bar prepared native geometry"));
+        let skipped: Option<()> = s.canvas_bar.command.measured_when_ready(|_| panic!("hidden bar prepared native geometry"));
         assert!(skipped.is_none());
     }
     let current = *s.canvas_bar_presentation().unwrap();
@@ -2032,7 +2032,7 @@ fn canvas_bar_hidden_camera_motion_defers_geometry_until_one_current_reveal() {
     assert!(layout.bounds.x >= 0. && layout.bounds.x + layout.bounds.width <= viewport[0]);
     assert!(layout.bounds.y >= 0. && layout.bounds.y + layout.bounds.height <= viewport[1]);
     let calls = std::cell::Cell::new(0);
-    s.canvas_bar.measured_when_ready(|_| calls.set(calls.get() + 1));
+    s.canvas_bar.command.measured_when_ready(|_| calls.set(calls.get() + 1));
     assert_eq!(calls.get(), 1);
     let revision = s.state.revision;
     assert_eq!(s.dispatch(UiAction::RevealCanvasBar { context, hold: current.hold }).unwrap().regions, 0);
@@ -2080,8 +2080,22 @@ fn canvas_bar_published_geometry_avoids_a_moved_floating_obstacle() {
     let initial = *s.canvas_bar_presentation().unwrap();
     let bounds = initial.layout.unwrap().bounds;
     s.dispatch(UiAction::MoveGroup { group, target: DockTarget::Float { position: [bounds.x, bounds.y] }, viewport }).unwrap();
-    assert_eq!(s.canvas_bar_presentation().unwrap().context, initial.context);
-    assert_ne!(s.canvas_bar_presentation().unwrap().layout, initial.layout);
+    let moved = *s.canvas_bar_presentation().unwrap();
+    assert_eq!(moved.context, initial.context);
+    assert_ne!(moved.layout, initial.layout);
+    let moved_bounds = moved.layout.unwrap().bounds;
+    let float_bounds = s.layout(viewport).groups.into_iter().find(|g| g.id == group && g.floating).unwrap().bounds;
+    let grab = [float_bounds.x + 20., float_bounds.y + 10.];
+    let drop = [moved_bounds.x + 20., moved_bounds.y + 10.];
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Down, grab, viewport);
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Move, drop, viewport);
+    drag(&mut s, DockItem::Group { group }, ContactPhase::Up, drop, viewport);
+    let held = *s.canvas_bar_presentation().unwrap();
+    assert!(held.layout.is_none());
+    s.dispatch(UiAction::RevealCanvasBar { context: held.context, hold: held.hold }).unwrap();
+    let after_drag = *s.canvas_bar_presentation().unwrap();
+    assert_eq!(after_drag.context, initial.context);
+    assert_ne!(after_drag.layout, moved.layout);
 }
 
 #[test]

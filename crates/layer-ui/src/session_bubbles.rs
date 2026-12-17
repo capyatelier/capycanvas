@@ -686,7 +686,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             BubbleSource::Medium { group } => column(crate::brush_library::SetKey::Builtin(group), None, &[]),
             BubbleSource::Control { control: ToolbarControl::BrushSet { set } } => column(set, None, &[]),
             BubbleSource::Control { control } => {
-                let Some(group) = control.tool_group() else { return Default::default() };
+                let Some(group) = control.tool_group_in(self.state.workspace.layout.fixed_settings()) else { return Default::default() };
                 let choices = self.group_choices(group, None);
                 let shown = chooser.medium.or_else(|| {
                     choices.iter().find_map(|(variant, item)| item.selected.then(|| variant_set(*variant)).flatten())
@@ -989,7 +989,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             BubbleSource::Control { control: ToolbarControl::Brush { id } } => UiAction::SelectBrush { id },
             BubbleSource::Control { control: ToolbarControl::BrushSet { set } } => UiAction::SelectLibrarySet { set },
             BubbleSource::Control { control } => {
-                let group = control.tool_group().ok_or("This tool is unavailable")?;
+                let group = control.tool_group_in(self.state.workspace.layout.fixed_settings()).ok_or("This tool is unavailable")?;
                 self.variant_action(self.group_activation(group))
             }
         };
@@ -1632,7 +1632,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .tools
                 .brush_for_set_in(&self.state.library_faces.resolved, set)
                 .and_then(brush),
-            (BubbleKind::Dial, BubbleSource::Control { control }) => match self.group_variant(control.tool_group()?) {
+            (BubbleKind::Dial, BubbleSource::Control { control }) => match self.group_variant(control.tool_group_in(self.state.workspace.layout.fixed_settings())?) {
                 ToolVariant::BrushGroup { group } => self
                     .tools
                     .brush_for_set_in(&self.state.library_faces.resolved, crate::brush_library::SetKey::Builtin(group))

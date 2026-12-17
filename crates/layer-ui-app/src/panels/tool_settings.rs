@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use ctk::{
     ImeCursorState, Interaction,
     PointerPhase, ScrollAreaKey, ScrollView, SliderGroup,
@@ -6,14 +7,23 @@ use ctk::{
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
 use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{
-    NumericControl, NumericKind, Panel, UiAction,
+    BarEntry, CanvasBarFace, CanvasBarItem, CanvasBarSlot, CanvasBarView, CustomizationAction,
+    NumericControl, NumericKind, Panel, ToolOption, UiAction,
 };
 use layer_ui_kit::components::controls::{
-    TextRole, ToolChoiceItem, ToolChoices, ToolField, ToolNumberStyle, ToolSettingsList,
-    labeled_control_rows,
+    GradientBarGeometry, TextRole, ToolChoiceItem, ToolChoices, ToolControlStyle, ToolField,
+    ToolNumberStyle, ToolSettingsList, labeled_control_rows, paint_panel_menu,
+};
+use layer_ui_kit::components::form::{
+    OrderedListDrag, OrderedListGeometry, OrderedListStep, paint_eye_toggle,
+    paint_reorder_feedback, paint_reorder_grip,
+};
+use layer_ui_kit::components::header::{
+    CanvasBarButtonDraw, canvas_bar_control_rect, canvas_bar_count_rects, canvas_bar_tile_rect,
+    paint_bar_page_dots, paint_canvas_bar_button,
 };
 use layer_ui_kit::components::number_row::{
-    NumberRow, NumberRowLayout, NumberRowMode,
+    NumberRow, NumberRowLayout, NumberRowMode, SettingsBarPopover, paint_numeric_readout_aligned,
 };
 
 use crate::SliderId;
@@ -49,8 +59,65 @@ pub(crate) fn tool_choice_menu<'a>(label: &str, items: impl Iterator<Item = Tool
 }
 
 const DYNAMICS_SURFACE: u64 = 0x7072_6573_7375_7265;
+pub(crate) const SETTINGS_BAR_SURFACE_KEY: u64 = 0x7365_7474_696e_6773;
+const BAR_EDITOR_SURFACE_KEY: u64 = 0x7365_7474_696e_6564;
+pub(crate) const SETTINGS_BAR_MORE_KEY: u64 = 0x7365_7474_696e_6d6f;
+pub(crate) const BAR_A11Y_MOVE_UP: i32 = 1;
+pub(crate) const BAR_A11Y_MOVE_DOWN: i32 = 2;
+
+fn applicable_bar_entries(bar: &CanvasBarView) -> Vec<(usize, &layer_ui::SettingsBarEntry, &CanvasBarItem)> {
+    bar.entries
+        .iter()
+        .enumerate()
+        .filter_map(|(full_idx, entry)| entry.item.as_ref().map(|item| (full_idx, entry, item)))
+        .collect()
+}
+
+fn set_bar_entries(bar: &CanvasBarView, edit: impl FnOnce(&mut Vec<BarEntry>)) -> Option<UiAction> {
+    let key = bar.key.as_deref()?;
+    let mut entries: Vec<_> = bar.entries.iter().map(|e| BarEntry { id: e.id.clone(), visible: e.visible }).collect();
+    edit(&mut entries);
+    Some(UiAction::Customize { action: CustomizationAction::SetBarSettings { key: key.to_owned(), entries } })
+}
+
+pub(crate) fn step_bar_entry(bar: &CanvasBarView, id: u64, delta: isize) -> Option<UiAction> {
+    let rows = applicable_bar_entries(bar);
+    let vis_index = rows.iter().position(|(_, e, _)| hash_key(e.id.as_str()) == id)?;
+    let next = usize::try_from(vis_index as isize + delta).ok()?;
+    if next >= rows.len() {
+        return None;
+    }
+    set_bar_entries(bar, |entries| entries.swap(rows[vis_index].0, rows[next].0))
+}
+
+fn single_bar_action(face: Option<CanvasBarFace>, option: &ToolOption) -> Option<(ToolChoiceItem<'_>, Option<&str>, bool)> {
+    match (face, option) {
+        (Some(CanvasBarFace::Action), ToolOption::Choice { items, .. }) if items.len() == 1 => {
+            Some((ToolChoiceItem::Choice(&items[0]), items[0].disabled_reason.as_deref(), false))
+        }
+        (_, ToolOption::Action { state, checkable }) => {
+            Some((ToolChoiceItem::Command(state), state.disabled_reason.as_deref(), *checkable))
+        }
+        _ => None,
+    }
+}
+
+fn bar_item_name(item: &CanvasBarItem) -> &str {
+    match &item.option {
+        ToolOption::Numeric(s) => &s.label,
+        ToolOption::Range { label, .. } | ToolOption::Choice { label, .. } | ToolOption::Checklist { label, .. } => label,
+        ToolOption::Gradient(c) => &c.label,
+        ToolOption::Action { state, .. } => &state.label,
+    }
+}
 
 pub struct ToolSettingsPanel {
+    slot: crate::hit::PanelSlot,
+    bar_context: Option<layer_ui::CanvasBarContext>,
+    captured_context: Option<layer_ui::CanvasBarContext>,
+    bar_editor: ctk::Popover<u64>,
+    bar_drag: Option<(u64, OrderedListDrag)>,
+    active_pages: HashMap<u64, String>,
     dynamics: ctk::Popover<&'static str>,
     pub(crate) sliders: AppSliderGroup,
     pub(crate) scroll: ScrollView,
@@ -58,24 +125,467 @@ pub struct ToolSettingsPanel {
     gradient: super::gradient::GradientEditor,
 }
 
+pub(crate) fn settings_bar_edit_context(state: &crate::host::HostState, layout: &crate::host::LayoutTree, mount: ctk::MountId) -> Option<layer_ui::CanvasBarContext> {
+    state.panels.slot_for(mount).is_some_and(crate::hit::PanelSlot::is_settings_bar).then(|| {
+        state.panels.captured_bar_context(mount)
+            .or_else(|| layout.snapshot.as_deref().and_then(|s| s.bar_view(CanvasBarSlot::Settings)).map(|b| b.context))
+    }).flatten()
+}
+
+pub(crate) fn wrap_settings_bar_update(context: Option<layer_ui::CanvasBarContext>, update: Update<AppIntent>) -> Update<AppIntent> {
+    let Some(context) = context else { return update };
+    update.flat_map(|intent| Update::intent(match intent {
+        AppIntent::Session(crate::panels::SessionCommand::Ui(action)) => AppIntent::from(match action {
+            a @ (UiAction::CanvasBarEdit { .. } | UiAction::GradientColorMenu { .. }
+                | UiAction::Customize { action: CustomizationAction::SetBarSettings { .. } | CustomizationAction::ResetBarSettings { .. } }) => a,
+            other => UiAction::CanvasBarEdit { context, action: Box::new(other) },
+        }),
+        other => other,
+    }))
+}
+
 impl ToolSettingsPanel {
-    pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>) -> Self {
+    pub fn new(scroll_key: ScrollAreaKey, secondary: Option<ctk::MountId>, slot: crate::hit::PanelSlot) -> Self {
         Self {
+            slot,
+            bar_context: None,
+            captured_context: None,
+            bar_editor: ctk::Popover::default(),
+            bar_drag: None,
+            active_pages: HashMap::new(),
             dynamics: ctk::Popover::default(),
-            sliders: SliderGroup::with_filter(|id| matches!(id, SliderId::ToolSetting(_) | SliderId::GradientPosition { target: layer_ui::GradientDestination::Tool { .. }, .. })).with_hold_precision(),
+            sliders: SliderGroup::with_filter(|id| {
+                matches!(
+                    id,
+                    SliderId::ToolSetting(_)
+                        | SliderId::GradientPosition { target: layer_ui::GradientDestination::Tool { .. }, .. }
+                )
+            })
+            .with_hold_precision(),
             scroll: ScrollView::new(scroll_key),
-            controls: NumericPanelControls::new(Panel::ToolSettings, secondary), gradient: Default::default(),
+            controls: NumericPanelControls::new(Panel::ToolSettings, secondary),
+            gradient: Default::default(),
         }
     }
 
-    pub(super) fn dynamics_opener(&self, mount: ctk::MountId, primary: bool) -> Option<accesskit::NodeId> {
-        let key = PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(self.dynamics.open_key()?))));
+    pub(super) fn captured_bar_context(&self) -> Option<layer_ui::CanvasBarContext> { self.captured_context }
+    pub(super) fn bar_editor_generation(&self, mount: ctk::MountId, key: &str) -> Option<u64> {
+        (self.bar_editor.open_key() == Some(hash_key(key))).then(|| self.bar_editor.generation(mount))
+    }
+    pub(super) fn sync_bar_capture(&mut self, presented: Option<layer_ui::CanvasBarContext>) {
+        let active = self.sliders.has_active() || self.controls.state.has_active_drag() || self.controls.state.editing_id().is_some()
+            || self.gradient.dragging() || self.gradient.holding();
+        if active { self.captured_context = self.captured_context.or(presented); } else { self.captured_context = None; }
+    }
+
+    pub(super) fn step_bar_page(&mut self, bar: &CanvasBarView, fit: &layer_ui::SettingsBarFit, delta: isize) -> bool {
+        let (Some(key), len) = (bar.key.as_deref(), fit.paged_sliders.len()) else { return false };
+        if len < 2 { return false; }
+        let next = (self.paged_index(bar, fit).unwrap_or(0) as isize + delta).rem_euclid(len as isize) as usize;
+        self.active_pages.insert(hash_key(key), fit.paged_sliders[next].clone());
+        self.controls.revision = self.controls.revision.wrapping_add(1);
+        true
+    }
+    fn paged_index(&self, bar: &CanvasBarView, fit: &layer_ui::SettingsBarFit) -> Option<usize> {
+        (fit.paged_sliders.len() >= 2).then(|| bar.key.as_deref()
+            .and_then(|k| self.active_pages.get(&hash_key(k)))
+            .and_then(|id| fit.paged_sliders.iter().position(|s| s == id)).unwrap_or(0))
+    }
+
+    fn bind_published_bar_menu(
+        ctx: &mut PanelContentContext<'_>,
+        rect: Rect,
+        key: u64,
+        context: layer_ui::CanvasBarContext,
+        dropdown: &layer_ui::CanvasBarDropdown<'_>,
+        author: &str,
+        icon_only: bool,
+    ) -> (Interaction, bool) {
+        let enabled = dropdown.enabled && ctx.snapshot.canvas_bar_menu(context, dropdown.menu).is_some();
+        let node = ctx.button_node(&PanelPartKey::Menu(key)).unwrap();
+        let state = ctx.interaction_for_part(&PanelPartKey::Menu(key), Some(node));
+        let part = PanelPart::Menu {
+            key: crate::popup::PanelMenuKey::canvas_bar(key, context, dropdown.menu, ctx.snapshot),
+            source: crate::popup::MenuSource::Published(crate::popup::AppPopupKey::CanvasBarMenu { context, id: dropdown.menu }),
+            node,
+        };
+        super::bind_button_target(
+            ctx, rect, part, node, dropdown.label,
+            super::PanelButtonOptions { enabled, has_popup: true, icon_only, author_id: Some(author), ..Default::default() },
+        );
+        (state, enabled)
+    }
+
+    fn paint_settings_bar(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+        let (Some(bar), Some(fit)) = (ctx.snapshot.bar_view(CanvasBarSlot::Settings), ctx.settings_bar_fit) else { return };
+        ctx.push_part_cursor(body, CursorIcon::Default, PanelPart::Local { key: SETTINGS_BAR_SURFACE_KEY });
+        let page = self.paged_index(bar, fit);
+        for (idx, entry) in fit.items.iter().enumerate() {
+            let slot_rect = layer_ui_kit::bounds_to_rect(entry.bounds).translate(body.x, body.y);
+            let paged = page.filter(|_| fit.paged_sliders.iter().any(|s| s == &entry.id));
+            let id = paged.map_or(entry.id.as_str(), |p| fit.paged_sliders[p].as_str());
+            if let Some(item) = bar.items.iter().find(|i| i.setting_id() == Some(id)) {
+                self.paint_bar_entry(ctx, bar.context, slot_rect, entry.compact, item, idx);
+            }
+            if let Some(p) = paged {
+                paint_bar_page_dots(&mut ctx.paint, ctx.theme, slot_rect, p, fit.paged_sliders.len());
+            }
+        }
+        let more_r = layer_ui_kit::bounds_to_rect(fit.more).translate(body.x, body.y);
+        if !more_r.is_empty() {
+            let state = ctx.interaction_for_part(&PanelPartKey::Local(SETTINGS_BAR_MORE_KEY), None);
+            let mut draw = CanvasBarButtonDraw::bar("", Some("layer-more-symbolic"), true, hash_key((ctx.panel_mount, SETTINGS_BAR_MORE_KEY)));
+            draw.selected = bar.key.as_deref().is_some_and(|k| self.bar_editor.open_key() == Some(hash_key(k)));
+            paint_canvas_bar_button(&mut ctx.paint, ctx.theme, more_r, Radii::uniform(more_r.height * 0.5), draw, state);
+            let label = ctx.snapshot.settings.localization.text(layer_ui::MessageId::TOOLBAR_MORE);
+            super::bind_panel_button(ctx, more_r, SETTINGS_BAR_MORE_KEY, None, &label, super::PanelButtonOptions {
+                author_id: Some("settings-bar-more"), has_popup: true, icon_only: true, ..Default::default()
+            });
+        }
+        for (idx, entry) in fit.completion.iter().enumerate() {
+            let slot_rect = layer_ui_kit::bounds_to_rect(entry.bounds).translate(body.x, body.y);
+            if let Some(item) = bar.completion.iter().find(|i| i.setting_id() == Some(entry.id.as_str())) {
+                self.paint_bar_entry(ctx, bar.context, slot_rect, entry.compact, item, fit.items.len() + idx);
+            }
+        }
+    }
+
+    fn paint_settings_bar_popover(&self, ctx: &mut PanelContentContext<'_>, opener: Rect) {
+        let Some(bar) = ctx.snapshot.bar_view(CanvasBarSlot::Settings) else { return };
+        let Some(tool_key) = bar.key.as_deref() else { return };
+        ctx.panel_clip = Rect::from_size(ctx.viewport);
+        let loc = &ctx.snapshot.settings.localization;
+        let fallback_title = loc.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
+        let title = bar.label.as_deref().unwrap_or(fallback_title.as_ref());
+        let reset_label = loc.text(layer_ui::MessageId::COMMON_RESET);
+        let rows = applicable_bar_entries(bar);
+        let popup = SettingsBarPopover::paint(
+            &mut ctx.paint, ctx.theme, opener, Rect::from_size(ctx.viewport), title, &reset_label, rows.len(),
+        );
+        if let Some(generation) = ctx.bar_editor_generation {
+            ctx.bind_popover(popup.outline, opener, generation, BAR_EDITOR_SURFACE_KEY);
+        }
+        let reset_key = hash_key(("settings-bar-reset", tool_key));
+        let can_reset = ctx.snapshot.layout.workspace.layout.bar_settings.contains_key(tool_key);
+        let reset_state = ctx.action_state(reset_key, can_reset);
+        SettingsBarPopover::paint_reset(&mut ctx.paint, ctx.theme, popup.reset, &reset_label, reset_state);
+        super::bind_panel_button(
+            ctx, popup.reset, reset_key,
+            UiAction::Customize { action: CustomizationAction::ResetBarSettings { key: tool_key.to_owned() } },
+            &reset_label,
+            super::PanelButtonOptions { enabled: can_reset, author_id: Some("settings-bar-reset"), ..Default::default() },
+        );
+        let drag_id = self.bar_drag.as_ref().map(|(id, _)| *id);
+        let total = rows.len();
+        ctx.with_scroll(popup.list, popup.content_height, |ctx, _| {
+            for (vis_idx, &(full_idx, entry, item)) in rows.iter().enumerate() {
+                let row_id = hash_key(entry.id.as_str());
+                let icon = item.icon;
+                let label = bar_item_name(item);
+                let row = popup.row(ctx.theme, vis_idx, icon.is_some());
+                let eye_key = hash_key(("settings-bar-eye", entry.id.as_str()));
+                let eye_state = ctx.action_state(eye_key, true);
+                paint_eye_toggle(&mut ctx.paint, ctx.theme, row.eye, entry.visible, true, eye_state);
+                let eye_author = format!("settings-bar-eye-{}", entry.id);
+                super::bind_panel_button(
+                    ctx, row.eye, eye_key, None, label,
+                    super::PanelButtonOptions { role: accesskit::Role::Switch, toggled: Some(entry.visible), icon_only: true, author_id: Some(&eye_author), ..Default::default() },
+                );
+                SettingsBarPopover::paint_row_meta(&mut ctx.paint, ctx.theme, &row, icon, label, entry.visible, drag_id == Some(row_id));
+                let face = item.setting.as_ref().map(|s| s.face);
+                if let Some((choice, reason, checkable)) = single_bar_action(face, &item.option) {
+                    let author = format!("settings-bar-popover-{}", entry.id);
+                    let tip = reason.unwrap_or(choice.label());
+                    let box_r = row.square_control();
+                    if checkable {
+                        let key = hash_key(("settings-bar-popover-check", entry.id.as_str()));
+                        let state = ctx.action_state(key, choice.enabled());
+                        SettingsBarPopover::paint_check(&mut ctx.paint, ctx.theme, box_r, choice.selected(), state);
+                        super::bind_panel_button(
+                            ctx, box_r, key, choice_action(choice), tip,
+                            super::PanelButtonOptions {
+                                enabled: choice.enabled(),
+                                role: accesskit::Role::CheckBox,
+                                toggled: Some(choice.selected()),
+                                author_id: Some(&author),
+                                ..Default::default()
+                            },
+                        );
+                    } else if let Some(btn_icon) = item.icon.or_else(|| choice.icon()) {
+                        let key = hash_key(("settings-bar-popover-action", entry.id.as_str()));
+                        super::paint_panel_icon_button(
+                            ctx, box_r, key, choice_action(choice), tip,
+                            super::PanelButtonOptions { enabled: choice.enabled(), author_id: Some(&author), ..Default::default() },
+                            super::PanelIcon::Standard(btn_icon),
+                        );
+                    } else {
+                        self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Buttons(ToolChoices::One(choice), ToolControlStyle::Button, 22), None);
+                    }
+                } else {
+                    match &item.option {
+                        ToolOption::Numeric(s) => {
+                            self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Number(s, ToolNumberStyle::Inline, None), None);
+                        }
+                        ToolOption::Range { label, bounds: [lo, hi], .. } => {
+                            self.controls.paint_field(ctx, None, full_idx, row.control, ToolField::Range(label, [lo, hi], false), None);
+                        }
+                        ToolOption::Gradient(c) => self.gradient.paint_strip(ctx, GradientBarGeometry::inset(row.control), c, !c.disabled),
+                        ToolOption::Choice { .. } | ToolOption::Checklist { .. } => if let Some(d) = item.dropdown_in(true) {
+                            let key = hash_key(("settings-bar-popover-menu", entry.id.as_str()));
+                            let author = format!("settings-bar-popover-{}", entry.id);
+                            let (state, enabled) = Self::bind_published_bar_menu(ctx, row.control, key, bar.context, &d, &author, false);
+                            ctx.with_inventory(|p, t, rec| {
+                                paint_panel_menu(p, t, layer_ui_kit::CapyMenuButton::ChoiceField, row.control, None, d.caption, state.with(Interaction::DISABLED, !enabled), rec);
+                            });
+                        },
+                        ToolOption::Action { .. } => unreachable!(),
+                    }
+                }
+                paint_reorder_grip(&mut ctx.paint, ctx.theme, row.grip);
+                let grip_node = ctx.scoped_node(accesskit::NodeId(hash_key(("settings-bar-grip", entry.id.as_str()))));
+                let part = PanelPart::BarReorderGrip {
+                    id: row_id,
+                    index: vis_idx,
+                    row_top: row.row.y,
+                    pitch: popup.pitch,
+                    count: total,
+                    node: grip_node,
+                };
+                let grip_cursor = ctk::CursorRole::Handle { lifted: self.bar_drag.is_some() }.icon();
+                let author = format!("settings-bar-grip-{}", entry.id);
+                let loc = &ctx.snapshot.settings.localization;
+                if ctx.bind_control(
+                    row.grip,
+                    part,
+                    crate::panel_ctx::MountedFocus::Button.control(grip_node, grip_cursor),
+                    None,
+                    |hit, bounds| {
+                        let mut node = ctk::a11y::focusable_node(accesskit::Role::Button, author, label, bounds);
+                        if vis_idx > 0 {
+                            node.push_custom_action(accesskit::CustomAction {
+                                id: BAR_A11Y_MOVE_UP,
+                                description: loc.text(layer_ui::MessageId::NATIVE_HEADER_MOVE_UP).to_string(),
+                            });
+                        }
+                        if vis_idx + 1 < total {
+                            node.push_custom_action(accesskit::CustomAction {
+                                id: BAR_A11Y_MOVE_DOWN,
+                                description: loc.text(layer_ui::MessageId::NATIVE_HEADER_MOVE_DOWN).to_string(),
+                            });
+                        }
+                        if !node.custom_actions().is_empty() {
+                            node.add_action(accesskit::Action::CustomAction);
+                        }
+                        (crate::targets::A11yBinding::PanelButton(hit), node)
+                    },
+                ).is_some() {
+                    ctx.parts.declare_tip(&PanelPartKey::BarReorderGrip(row_id), label);
+                }
+            }
+        });
+        if let Some((source_id, drag)) = &self.bar_drag
+            && let Some((vis_idx, &(_, _, item))) = rows.iter().enumerate().find(|(_, (_, e, _))| hash_key(e.id.as_str()) == *source_id)
+        {
+            let state = drag.state();
+            let label = bar_item_name(item);
+            let scroll_y = self.scroll.offset_y();
+            let insert_y = (popup.list.y + state.to as f32 * popup.pitch - scroll_y).clamp(popup.list.y, popup.list.max_y());
+            let ghost = popup.row(ctx.theme, vis_idx, false).row.translate(state.offset[0], state.offset[1] - scroll_y);
+            paint_reorder_feedback(&mut ctx.paint, ctx.theme, popup.list, insert_y, ghost, label);
+        }
+    }
+
+    fn paint_bar_entry(
+        &self, ctx: &mut PanelContentContext<'_>, context: layer_ui::CanvasBarContext,
+        slot_rect: Rect, compact: bool, item: &CanvasBarItem, row_idx: usize,
+    ) {
+        let Some(entry_id) = item.setting_id() else { return };
+        let face = item.setting.as_ref().map(|s| s.face);
+        let tile = |icon_only| {
+            let rect = if icon_only { slot_rect } else { canvas_bar_control_rect(slot_rect, ctx.theme) };
+            let r = if icon_only { rect.height * 0.5 } else { ctx.theme.metrics.radius.control.min(rect.height * 0.5) };
+            (rect, Radii::uniform(r))
+        };
+        let paint_btn = |ctx: &mut PanelContentContext<'_>, rect: Rect, radii: Radii, key: u64, draw: CanvasBarButtonDraw<'_>, action: UiAction, tip: &str, mut opts: super::PanelButtonOptions<'_>| {
+            let state = ctx.action_state(key, draw.enabled);
+            paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, radii, draw, state);
+            opts.enabled = draw.enabled;
+            opts.icon_only = draw.icon_only;
+            super::bind_panel_button(ctx, rect, key, action, tip, opts);
+        };
+        if let Some((choice, reason, checkable)) = single_bar_action(face, &item.option) {
+            let icon = item.icon.or_else(|| choice.icon());
+            let icon_only = item.icon_only && icon.is_some();
+            let key = hash_key(("settings-bar-action", entry_id));
+            let author = format!("settings-bar-{entry_id}");
+            let (rect, radii) = tile(icon_only);
+            let caption = if item.label.is_empty() { choice.label() } else { item.label.as_ref() };
+            let draw = CanvasBarButtonDraw {
+                selected: checkable && choice.selected(),
+                enabled: choice.enabled(),
+                accent: item.accent,
+                ..CanvasBarButtonDraw::bar(caption, icon, icon_only, hash_key((ctx.panel_mount, key)))
+            };
+            let tip = reason.unwrap_or(choice.label());
+            paint_btn(
+                ctx, rect, radii, key, draw, choice_action(choice), tip,
+                super::PanelButtonOptions {
+                    role: if checkable { accesskit::Role::CheckBox } else { accesskit::Role::Button },
+                    selected: checkable.then_some(choice.selected()),
+                    toggled: checkable.then_some(choice.selected()),
+                    author_id: Some(&author),
+                    ..Default::default()
+                },
+            );
+            return;
+        }
+        match (face, &item.option) {
+            (Some(CanvasBarFace::Count), ToolOption::Numeric(setting)) => {
+                let (dec_r, readout_r, inc_r) = canvas_bar_count_rects(slot_rect, ctx.theme);
+                let id = SliderId::ToolSetting(setting.id);
+                let value = ctx.slider_value(&id, setting.value);
+                let text = layer_ui::format_bar_count(setting.id, value, &ctx.snapshot.settings.localization)
+                    .unwrap_or_else(|| setting.numeric.compact_text(f64::from(value)));
+                let step = |ctx: &mut PanelContentContext<'_>, rect: Rect, icon, steps: f32, tag, enabled| {
+                    let key = hash_key(("settings-bar-step", setting.id, tag));
+                    let author = format!("settings-bar-{}-{tag}", setting.id);
+                    let label = format!("{} {}", setting.label, if steps < 0.0 { "−" } else { "+" });
+                    let draw = CanvasBarButtonDraw {
+                        enabled,
+                        ..CanvasBarButtonDraw::bar("", Some(icon), true, hash_key((ctx.panel_mount, key)))
+                    };
+                    paint_btn(
+                        ctx, rect, Radii::uniform(rect.height * 0.5), key, draw,
+                        UiAction::StepToolSetting { id: setting.id.into(), steps },
+                        &label,
+                        super::PanelButtonOptions { author_id: Some(&author), ..Default::default() },
+                    );
+                };
+                step(ctx, dec_r, "layer-minus-symbolic", -1.0, "dec", f64::from(value) > setting.numeric.min);
+                let editing = self.controls.state.editing_field(&id);
+                let node = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
+                let state = ctx.interaction_for_part(&PanelPartKey::NumericReadout(id.clone()), Some(node));
+                paint_numeric_readout_aligned(
+                    &mut ctx.paint, ctx.theme, readout_r, &text, state,
+                    editing.map(|(f, _)| f), editing.is_some_and(|(_, bad)| bad), TextAlign::Center,
+                );
+                ctx.record(ElementKind::TextRun, readout_r, Some(&text));
+                ctx.mount_numeric_row(
+                    id.clone(), None, &setting.numeric, value,
+                    NumberRowLayout { label_rect: Rect::ZERO, readout_rect: readout_r, hit_rect: readout_r, track_rect: None, dial_rect: None },
+                    editing,
+                );
+                ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id), &*setting.tooltip_localized(&ctx.snapshot.settings.localization));
+                step(ctx, inc_r, "layer-plus-symbolic", 1.0, "inc", f64::from(value) < setting.numeric.max);
+            }
+            (_, ToolOption::Numeric(setting)) => {
+                let icon = (face == Some(CanvasBarFace::ScalarGlyph)).then(|| item.icon.unwrap_or_else(|| layer_ui::tool_setting_icon(setting.id)));
+                self.controls.paint_field(ctx, None, row_idx, slot_rect, ToolField::Number(setting, ToolNumberStyle::Bar { icon }, None), None);
+            }
+            (_, ToolOption::Range { label, bounds: [lo, hi], .. }) => {
+                self.controls.paint_field(ctx, None, row_idx, canvas_bar_control_rect(slot_rect, ctx.theme), ToolField::Range(label, [lo, hi], false), None);
+            }
+            (_, ToolOption::Gradient(control)) => {
+                self.gradient.paint_strip(ctx, GradientBarGeometry::inset(canvas_bar_control_rect(slot_rect, ctx.theme)), control, !control.disabled);
+            }
+            (Some(CanvasBarFace::ChoiceMode), ToolOption::Choice { items: choices, .. }) if !compact && choices.len() > 1 => {
+                for (i, choice) in choices.iter().enumerate() {
+                    let r = canvas_bar_tile_rect(slot_rect, i);
+                    let key = hash_key(("settings-bar-mode", entry_id, i));
+                    let icon = (!choice.icon.is_empty()).then_some(choice.icon);
+                    let draw = CanvasBarButtonDraw {
+                        selected: choice.selected,
+                        enabled: choice.enabled,
+                        ..CanvasBarButtonDraw::bar(&choice.label, icon, icon.is_some(), hash_key((ctx.panel_mount, key)))
+                    };
+                    let author = format!("settings-bar-{entry_id}-{i}");
+                    paint_btn(
+                        ctx, r, Radii::uniform(r.height * 0.5),
+                        key, draw, choice.action.clone(), &choice.label,
+                        super::PanelButtonOptions {
+                            role: accesskit::Role::RadioButton,
+                            selected: Some(choice.selected),
+                            toggled: Some(choice.selected),
+                            author_id: Some(&author),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            (Some(CanvasBarFace::Toggle), ToolOption::Choice { label, items: choices, .. }) if choices.len() == 2 => {
+                let on = !choices[1].selected;
+                let next = if on { &choices[1] } else { &choices[0] };
+                let icon = item.icon.or_else(|| (!choices[0].icon.is_empty()).then_some(choices[0].icon));
+                let key = hash_key(("settings-bar-toggle", entry_id));
+                let author = format!("settings-bar-{entry_id}");
+                let (rect, radii) = tile(icon.is_some());
+                let draw = CanvasBarButtonDraw {
+                    selected: on,
+                    enabled: next.enabled,
+                    ..CanvasBarButtonDraw::bar(label, icon, icon.is_some(), hash_key((ctx.panel_mount, key)))
+                };
+                paint_btn(
+                    ctx, rect, radii, key, draw, next.action.clone(), label,
+                    super::PanelButtonOptions {
+                        role: accesskit::Role::CheckBox,
+                        selected: Some(on),
+                        toggled: Some(on),
+                        author_id: Some(&author),
+                        ..Default::default()
+                    },
+                );
+            }
+            (_, ToolOption::Choice { .. } | ToolOption::Checklist { .. }) => {
+                let Some(d) = item.dropdown_in(true) else { return };
+                let icon_only = item.icon_only && d.icon.is_some();
+                let key = hash_key(("settings-bar-menu", entry_id));
+                let author = format!("settings-bar-{entry_id}");
+                let (rect, radii) = tile(icon_only);
+                let (state, enabled) = Self::bind_published_bar_menu(ctx, rect, key, context, &d, &author, icon_only);
+                let draw = CanvasBarButtonDraw {
+                    selected: state.is_selected(),
+                    enabled,
+                    has_menu: true,
+                    menu_marker: icon_only,
+                    ..CanvasBarButtonDraw::bar(d.caption, d.icon, icon_only, hash_key((ctx.panel_mount, key)))
+                };
+                paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, radii, draw, state);
+            }
+            (_, ToolOption::Action { .. }) => unreachable!(),
+        }
+    }
+
+    pub(super) fn popover_opener(&self, mount: ctk::MountId, primary: bool) -> Option<accesskit::NodeId> {
+        let key = if let Some(id) = self.dynamics.open_key() {
+            PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(id))))
+        } else if self.bar_editor.open_key().is_some() {
+            PanelPartKey::Local(SETTINGS_BAR_MORE_KEY)
+        } else { return None };
         let node = crate::panel_ctx::panel_button_base_node(Panel::ToolSettings, &key)?;
         Some(crate::panel_ctx::scoped_panel_node((!primary).then_some(mount), node))
     }
 
-    pub(super) fn dismiss_dynamics(&mut self, mount: ctk::MountId, generation: Option<u64>) -> bool {
-        self.dynamics.dismiss(mount, generation) && self.cancel_dynamics_edit()
+    pub(super) fn dismiss_popovers(&mut self, mount: ctk::MountId, generation: Option<u64>) -> (bool, bool) {
+        let dyn_closed = self.dynamics.dismiss(mount, generation) && self.cancel_dynamics_edit();
+        let bar_closed = self.bar_editor.dismiss(mount, generation);
+        (dyn_closed || bar_closed, bar_closed)
+    }
+
+    pub(super) fn cancel_bar_interaction(&mut self) -> Update<AppIntent> {
+        let cancel = self.controls.state.cancel();
+        let mut out = self.controls.apply(&mut self.sliders, cancel, || 0);
+        out.merge(crate::panels::cancel_slider_group(&mut self.sliders));
+        out.merge(self.gradient.cancel());
+        if let Some(upd) = self.gradient.event(&PanelEvent::KeyEnd(ctk::KeyEnd::Cancel)) {
+            out.merge(upd);
+        }
+        if self.bar_drag.take().is_some() {
+            out.consumed = true;
+            out.rebuild = true;
+        }
+        self.captured_context = None;
+        self.controls.revision = self.controls.revision.wrapping_add(1);
+        out
     }
 
     fn close_dynamics(&mut self) -> bool { self.dynamics.close() && self.cancel_dynamics_edit() }
@@ -91,13 +601,18 @@ pub(super) fn content_height(snapshot: &layer_ui::UiSnapshot, width: f32, metric
 }
 
 impl PanelModule for ToolSettingsPanel {
-    fn extra_revision(&self) -> u64 { self.controls.revision.wrapping_add(self.dynamics.revision()) }
-    fn has_extra_interaction(&self) -> bool { self.controls.state.has_active_drag() || self.gradient.dragging() }
+    fn extra_revision(&self) -> u64 { self.controls.revision.wrapping_add(self.dynamics.revision()).wrapping_add(self.bar_editor.revision()) }
+    fn has_extra_interaction(&self) -> bool { self.controls.state.has_active_drag() || self.gradient.dragging() || self.bar_drag.is_some() }
     fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> { self.controls.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
+        match ctx.slot {
+            crate::hit::PanelSlot::SettingsBar => { self.paint_settings_bar(ctx, body); return; }
+            crate::hit::PanelSlot::SettingsBarPopover => { self.paint_settings_bar_popover(ctx, body); return; }
+            _ => {}
+        }
         let Some(viewport) = ToolSettingsList::viewport(body) else { return };
         let m = ctx.theme.metrics;
         let (rows, scroll_viewport, footer) =
@@ -139,20 +654,124 @@ impl PanelModule for ToolSettingsPanel {
     }
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
-        if let PanelEvent::Reconcile { snapshot, .. } = &event && self.dynamics.open_key().is_some_and(|id|
-            !snapshot.brush.tool_panel_settings().any(|s| s.id == id && !s.details.dynamics.is_empty())) {
-            self.close_dynamics();
+        if let PanelEvent::Reconcile { snapshot, .. } = &event {
+            if self.slot.is_settings_bar() {
+                let bar = snapshot.bar_view(CanvasBarSlot::Settings)
+                    .filter(|_| !snapshot.bar_presentation(CanvasBarSlot::Settings).is_some_and(|p| p.suppressed));
+                let next = bar.map(|b| b.context);
+                if self.bar_context != next {
+                    if self.bar_context.is_some() {
+                        let _ = self.cancel_bar_interaction();
+                    }
+                    self.bar_context = next;
+                }
+                if self.slot == crate::hit::PanelSlot::SettingsBar
+                    && (self.bar_editor.open_key() != bar.and_then(|b| b.key.as_deref()).map(hash_key)
+                        || crate::overlays::modal_open(snapshot))
+                {
+                    let _ = self.bar_editor.close();
+                }
+            }
+            if self.dynamics.open_key().is_some_and(|id|
+                !snapshot.brush.tool_panel_settings().any(|s| s.id == id && !s.details.dynamics.is_empty())) {
+                self.close_dynamics();
+            }
         }
-        if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event
-            && let Some(setting) = ctx.snapshot.and_then(|s| s.brush.tool_panel_settings().find(|setting|
+        if let PanelEvent::Pointer { event: ev, part, hit_rect, ctx } = &event {
+            if let Some((source_id, drag)) = self.bar_drag.as_mut() {
+                let source_id = *source_id;
+                let (mut update, step) = drag.track(ev, &mut self.scroll);
+                match step {
+                    Some(OrderedListStep::Moved) => {
+                        self.controls.revision = self.controls.revision.wrapping_add(1);
+                    }
+                    Some(OrderedListStep::Dropped { from, to }) => {
+                        self.bar_drag = None;
+                        self.controls.revision = self.controls.revision.wrapping_add(1);
+                        if to != from && to != from + 1
+                            && let Some(bar) = ctx.snapshot.and_then(|s| s.bar_view(CanvasBarSlot::Settings))
+                        {
+                            let rows = applicable_bar_entries(bar);
+                            if rows.get(from).is_some_and(|(_, e, _)| hash_key(e.id.as_str()) == source_id) {
+                                let dest_vis = ctk::reorder_index(from, to, rows.len());
+                                let (from_full, target_full) = (rows[from].0, rows[dest_vis].0);
+                                if let Some(action) = set_bar_entries(bar, |entries| {
+                                    let moved = entries.remove(from_full);
+                                    entries.insert(target_full, moved);
+                                }) {
+                                    update.push_intent(AppIntent::from(action));
+                                }
+                            }
+                        }
+                    }
+                    Some(OrderedListStep::Cancelled) => {
+                        self.bar_drag = None;
+                        self.controls.revision = self.controls.revision.wrapping_add(1);
+                    }
+                    None => {}
+                }
+                return update;
+            }
+            if let Some(PanelPart::BarReorderGrip { id, index, row_top, pitch, count, node }) = part {
+                if ctk::Pickup::Immediate.lifts(ev) {
+                    let geometry = OrderedListGeometry {
+                        origin_y: row_top - (*index as f32) * pitch,
+                        first: 0,
+                        pitch: *pitch,
+                        count: *count,
+                        midpoint_after: true,
+                    };
+                    let drag = OrderedListDrag::pickup(*index, ev, *hit_rect, geometry);
+                    self.bar_drag = Some((*id, drag));
+                    self.controls.revision = self.controls.revision.wrapping_add(1);
+                    return Update::consumed().with_capture().with_focus(*node).with_rebuild();
+                }
+                if matches!(ev.gesture, Some(ctk::GestureIntent::Tap(_))) {
+                    return Update::consumed().with_focus(*node);
+                }
+            }
+        }
+        if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event {
+            if *key == SETTINGS_BAR_MORE_KEY && let Some(tool_key) = ctx.snapshot
+                .and_then(|s| s.bar_view(CanvasBarSlot::Settings)).and_then(|b| b.key.as_deref()) {
+                let hash = hash_key(tool_key);
+                let same = self.bar_editor.open_key() == Some(hash);
+                let _ = self.bar_editor.close();
+                if !same { self.bar_editor.open(hash); }
+                return Update::consumed().with_rebuild();
+            }
+            if let Some(bar) = ctx.snapshot.and_then(|s| s.bar_view(CanvasBarSlot::Settings))
+                && let Some((full_idx, _, _)) = applicable_bar_entries(bar).into_iter()
+                    .find(|(_, e, _)| hash_key(("settings-bar-eye", e.id.as_str())) == *key)
+            {
+                return set_bar_entries(bar, |entries| entries[full_idx].visible = !entries[full_idx].visible)
+                    .map_or_else(Update::consumed, |a| Update::intent(AppIntent::from(a)));
+            }
+            if let Some(setting) = ctx.snapshot.and_then(|s| s.brush.tool_panel_settings().find(|setting|
                 !setting.details.dynamics.is_empty() && hash_key(("tool-setting-inputs", SliderId::ToolSetting(setting.id))) == *key)) {
-            let same = self.dynamics.open_key() == Some(setting.id);
-            self.close_dynamics();
-            if !same { self.dynamics.open(setting.id); }
-            return Update::consumed().with_rebuild();
+                let same = self.dynamics.open_key() == Some(setting.id);
+                self.close_dynamics();
+                if !same { self.dynamics.open(setting.id); }
+                return Update::consumed().with_rebuild();
+            }
+        }
+        if let PanelEvent::Key { key, phase: ctk::KeyPhase::Down(_), focused: Some(node), hit: Some(hit), ctx, .. } = &event
+            && !key.modifiers.primary()
+            && matches!(key.keysym, ctk::text_edit::KEYSYM_UP | ctk::text_edit::KEYSYM_DOWN)
+            && let Some(PanelPart::BarReorderGrip { id, .. }) = ctx.parts.panel_for_mount(ctx.panel_mount, *hit)
+            && let Some(bar) = ctx.snapshot.and_then(|s| s.bar_view(CanvasBarSlot::Settings))
+        {
+            let delta = if key.keysym == ctk::text_edit::KEYSYM_UP { -1 } else { 1 };
+            return match step_bar_entry(bar, id, delta) {
+                Some(action) => Update::intent(AppIntent::from(action)).with_focus(*node),
+                None => Update::consumed(),
+            };
         }
         self.controls.dispatch(&mut self.sliders, Some(&mut self.scroll), event, |_, e| match e {
-            PanelEvent::Pointer { part: Some(PanelPart::Local { key: DYNAMICS_SURFACE }), .. } => Some(Update::consumed()),
+            PanelEvent::Pointer { event: ev, part: Some(PanelPart::Local { key: SETTINGS_BAR_SURFACE_KEY }), .. }
+                if ev.gesture == Some(ctk::GestureIntent::Drag(ctk::GestureAxis::Vertical)) =>
+                    Some(Update::consumed().with_capture().with_rebuild()),
+            PanelEvent::Pointer { part: Some(PanelPart::Local { key: DYNAMICS_SURFACE | SETTINGS_BAR_SURFACE_KEY | BAR_EDITOR_SURFACE_KEY }), .. } => Some(Update::consumed()),
             _ => self.gradient.event(e),
         })
     }
@@ -284,7 +903,7 @@ impl NumericPanelControls {
         let BoundNumber { id, label, tooltip, numeric, value, style, dynamics, reset, enabled } = control;
         let (value, fill, mut text, mut state) = ctx.slider_eval(&id, numeric, value);
         let compact = matches!(style, ToolNumberStyle::Compact { .. });
-        if compact || matches!(style, ToolNumberStyle::Toolbar { .. }) { text = numeric.compact_text(f64::from(value)); }
+        if compact || matches!(style, ToolNumberStyle::Toolbar { .. } | ToolNumberStyle::Bar { .. }) { text = numeric.compact_text(f64::from(value)); }
         let readout = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
         let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value };
         let editor = bind.then(|| self.state.editing_field(&id)).flatten();
@@ -334,9 +953,9 @@ impl NumericPanelControls {
             }
         }
         if !enabled || !bind { return None; }
-        let accessible = if matches!(style, ToolNumberStyle::Inline | ToolNumberStyle::Toolbar { .. }) { layout.hit_rect } else { track };
+        let accessible = if matches!(style, ToolNumberStyle::Inline | ToolNumberStyle::Toolbar { .. } | ToolNumberStyle::Bar { .. }) { layout.hit_rect } else { track };
         let slider_part = layout.track_rect.map(|_| {
-            let surface = if matches!(row.mode, NumberRowMode::Slider { .. }) { super::SliderSurface::Track } else { super::SliderSurface::Scrub };
+            let surface = if matches!(row.mode, NumberRowMode::Slider { .. } | NumberRowMode::Bar { .. }) { super::SliderSurface::Track } else { super::SliderSurface::Scrub };
             (PanelPart::Slider {
                 id: id.clone(), tx: thumb, track_offset: track.translate(-layout.hit_rect.x, -layout.hit_rect.y), vertical, surface, numeric: numeric.clone(), value,
             }, accessible)
@@ -344,6 +963,9 @@ impl NumericPanelControls {
         ctx.mount_numeric_row(id.clone(), slider_part, numeric, value, layout, editor);
         if layout.track_rect.is_some() {
             ctx.parts.declare_tip(&PanelPartKey::Slider(id.clone()), tooltip);
+        }
+        if matches!(style, ToolNumberStyle::Bar { .. }) {
+            ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id.clone()), tooltip);
         }
         if !layout.label_rect.is_empty() {
             ctx.push_part_cursor(layout.label_rect, CursorIcon::Default, PanelPart::NumericLabel { id: id.clone(), numeric: numeric.clone() });
@@ -450,7 +1072,7 @@ mod tests {
             let parts: Vec<(Rect, PanelPart)> = host.latest_layout().hits.iter().filter_map(|(r, hit)| host.latest_layout().parts
                 .with_panel(*hit, |p, part| (p == Panel::ToolSettings).then(|| (*r, part.clone()))).flatten()).collect();
             let bound = |action: &UiAction| parts.iter().find(|(_, part)| part.button_action() == Some(action)).map(|(r, _)| *r);
-            let menu = |action: &UiAction| parts.iter().any(|(_, part)| matches!(part, PanelPart::Menu { model, .. }
+            let menu = |action: &UiAction| parts.iter().any(|(_, part)| matches!(part, PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), .. }
                 if model.sections.iter().flatten().any(|item| item.action.as_ref() == Some(action))));
             let number = |id: &str| parts.iter().any(|(_, part)| matches!(part, PanelPart::NumericReadout { id: SliderId::ToolSetting(n), .. } if *n == id));
             let mut clicks = Vec::new();
@@ -464,7 +1086,7 @@ mod tests {
                     R::Check(item) | R::Button(item) => commands(std::slice::from_ref(item)),
                     R::Dropdown { items, .. } => assert!(items.iter().all(|i| menu(&i.action)), "{command:?}: {row:?}"),
                     R::Sampler { source, size } => assert!(source.iter().chain([size]).flat_map(|c| &c.items).all(|i| menu(&i.action)), "{command:?}"),
-                    R::SelectMenu { .. } => assert!(parts.iter().any(|(_, part)| matches!(part, PanelPart::Menu { model, .. }
+                    R::SelectMenu { .. } => assert!(parts.iter().any(|(_, part)| matches!(part, PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), .. }
                         if Some(&**model) == snapshot.application_menu(layer_ui::ApplicationMenu::Select))), "{command:?}: Select menu"),
                     R::Number(n) => assert!(number(n.setting.id), "{command:?}: {}", n.setting.id),
                     R::Range { bounds, .. } => assert!(bounds.iter().all(|n| number(n.setting.id)), "{command:?}: range"),
@@ -553,7 +1175,7 @@ mod tests {
         host.build_scene([1440.0, 900.0], 1.0, Some(true), 2);
         let menus = |host: &WorkspaceHost| host.latest_layout().hits.iter().filter_map(|(_, hit)| {
             host.latest_layout().parts.with_panel(*hit, |p, part| {
-                if p == Panel::ToolSettings && let PanelPart::Menu { model, node, .. } = part {
+                if p == Panel::ToolSettings && let PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), node, .. } = part {
                     Some((*node, model.clone()))
                 } else { None }
             }).flatten()
@@ -980,5 +1602,1052 @@ mod tests {
         assert!(choice.note.contains("real pigment"), "{}", choice.note);
         assert!(snap.tool_panel.rows.iter().any(|row| matches!(row,
             layer_ui::ToolPanelRow::Segmented { id: "color-mixing", reset: None, items, .. } if items[0].selected)));
+    }
+
+    fn sketch_host(viewport: [f32; 2]) -> (UiSession<TestRenderer>, WorkspaceHost, Arc<UiSnapshot>, u64) {
+        let mut s = UiSession::blank_localized(
+            TestRenderer,
+            viewport.map(|v| v as u32),
+            Platform::Gtk,
+            Localizer::shared(UiLanguage::English),
+        ).unwrap();
+        let layout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
+        let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
+        s.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let _ = s.finish_workspace_startup();
+        s.set_host_attention(true);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let snap = Arc::new(snapshot_of(&s));
+        host.update_snapshot(snap.clone(), 1);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1);
+        (s, host, snap, 10)
+    }
+
+    fn sync_sketch(
+        s: &mut UiSession<TestRenderer>,
+        host: &mut WorkspaceHost,
+        snap: &mut Arc<UiSnapshot>,
+        rev: &mut u64,
+        viewport: [f32; 2],
+        actions: impl IntoIterator<Item = UiAction>,
+    ) {
+        for action in actions {
+            *rev += 1;
+            let change = s.dispatch(action).unwrap();
+            *snap = Arc::new(snap.publish_session(s, change, *rev));
+        }
+        host.update_snapshot(snap.clone(), *rev);
+        for _ in 0..3 {
+            *rev += 1;
+            let built = host.build_scene(viewport, 1.0, Some(true), *rev);
+            if built.actions.is_empty() {
+                break;
+            }
+            for action in built.actions {
+                *rev += 1;
+                let change = s.dispatch(action).unwrap();
+                *snap = Arc::new(snap.publish_session(s, change, *rev));
+            }
+            host.update_snapshot(snap.clone(), *rev);
+        }
+    }
+
+    fn a11y_bounds(host: &mut WorkspaceHost, author_id: &str) -> Option<(accesskit::NodeId, Rect)> {
+        let tree = host.build_accessibility_tree();
+        tree.nodes.iter().find_map(|(id, node)| {
+            (node.author_id() == Some(author_id)).then(|| {
+                let b = node.bounds()?;
+                Some((*id, Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)))
+            }).flatten()
+        })
+    }
+
+    #[test]
+    fn settings_bar_no_blink_controls_wrapping_zen_and_rebuild_parity() {
+        let viewport = [1280.0, 800.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+
+        let switches = [
+            UiAction::Invoke { command: CommandId::Fill },
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } } },
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Figure { shape: layer_ui::FigureShape::Rectangle, paint: layer_ui::FigurePaint::Both } } },
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Figure { shape: layer_ui::FigureShape::Polygon, paint: layer_ui::FigurePaint::Both } } },
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Ruler { kind: layer_ui::RulerKind::Straight } } },
+            UiAction::Invoke { command: CommandId::NewVectorLayer },
+            UiAction::Invoke { command: CommandId::Eraser },
+            UiAction::Invoke { command: CommandId::Fill },
+        ];
+        for action in switches {
+            rev += 1;
+            let change = s.dispatch(action).unwrap();
+            snap = Arc::new(snap.publish_session(&mut s, change, rev));
+            host.update_snapshot(snap.clone(), rev);
+            rev += 1;
+            let pending = host.build_scene(viewport, 1.0, Some(true), rev);
+            if s.state().settings_bar.is_some() {
+                let pending_tree = host.build_accessibility_tree();
+                assert!(pending_tree.nodes.iter().any(|(id, _)| *id == crate::a11y::SETTINGS_BAR_NODE_ID), "no blink on pending frame");
+            }
+            for measure in pending.actions {
+                rev += 1;
+                let c = s.dispatch(measure).unwrap();
+                snap = Arc::new(snap.publish_session(&mut s, c, rev));
+            }
+            host.update_snapshot(snap.clone(), rev);
+            rev += 1;
+            let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+            if s.state().settings_bar.is_some() {
+                let settled = host.build_accessibility_tree();
+                assert!(settled.nodes.iter().any(|(id, _)| *id == crate::a11y::SETTINGS_BAR_NODE_ID));
+            }
+        }
+
+        let (_, bar_rect) = a11y_bounds(&mut host, "settings-bar").expect("settings bar mounted");
+        assert!((bar_rect.height - 36.0).abs() < 0.5);
+        let (_, more_rect) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+        assert!((more_rect.height - 36.0).abs() < 0.5);
+        let tol_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::Slider { id: SliderId::ToolSetting("tolerance"), .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("tolerance bar slider");
+        assert!((tol_rect.height - 26.0).abs() < 0.5);
+        assert!((tol_rect.y - bar_rect.y - 5.0).abs() < 0.5);
+
+        let fill_ctx = snap.bar_view(CanvasBarSlot::Settings).unwrap().context;
+        let y = tol_rect.y + tol_rect.height * 0.5;
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [tol_rect.x + 12.0, y], viewport, 100));
+        assert!(down.ui_actions().any(|a| matches!(a, UiAction::CanvasBarEdit { context, action } if *context == fill_ctx && matches!(**action, UiAction::ToolSettingContact { ref id, .. } if id == "tolerance"))));
+        let mut bar_builds = 0usize;
+        for step in 1..=5 {
+            let x = tol_rect.x + 12.0 + step as f32 * 10.0;
+            let mv = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [x, y], viewport, 100 + step * 16));
+            let acts: Vec<_> = mv.into_ui_actions().collect();
+            assert!(!acts.is_empty());
+            for a in acts {
+                rev += 1;
+                let c = s.dispatch(a).unwrap();
+                snap = Arc::new(snap.publish_session(&mut s, c, rev));
+            }
+            host.update_snapshot(snap.clone(), rev);
+            let (built, mounted) = crate::tests::capture_mounted_builds(|| host.build_scene(viewport, 1.0, Some(true), rev + 1));
+            assert!(!built.actions.iter().any(|a| matches!(a, UiAction::MeasureCanvasBar { .. })), "no remeasure during drag");
+            bar_builds += mounted.len();
+        }
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [tol_rect.x + 62.0, y], viewport, 200));
+
+        let (mut ps, mut phost) = build_host();
+        let mut psnap = Arc::new(snapshot_of(&ps));
+        let mut prev = 20u64;
+        let c = ps.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+        psnap = Arc::new(psnap.publish_session(&mut ps, c, prev));
+        phost.update_snapshot(psnap.clone(), prev);
+        let _ = phost.build_scene([1440.0, 1200.0], 1.0, Some(true), prev);
+        let ptol = phost.latest_layout().hits.iter().find_map(|(r, hit)| {
+            phost.latest_layout().parts.with_panel(*hit, |p, part| match part {
+                PanelPart::Slider { id: SliderId::ToolSetting("tolerance"), .. } if p == Panel::ToolSettings => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("panel tolerance slider");
+        let py = ptol.y + ptol.height * 0.5;
+        let _ = phost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [ptol.x + 12.0, py], [1440.0, 1200.0], 100));
+        let mut panel_builds = 0usize;
+        for step in 1..=5 {
+            let x = ptol.x + 12.0 + step as f32 * 10.0;
+            let mv = phost.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [x, py], [1440.0, 1200.0], 100 + step * 16));
+            for a in mv.into_ui_actions() {
+                prev += 1;
+                let c = ps.dispatch(a).unwrap();
+                psnap = Arc::new(psnap.publish_session(&mut ps, c, prev));
+            }
+            phost.update_snapshot(psnap.clone(), prev);
+            let (_, mounted) = crate::tests::capture_mounted_builds(|| phost.build_scene([1440.0, 1200.0], 1.0, Some(true), prev + 1));
+            panel_builds += mounted.len();
+        }
+        assert!(bar_builds <= panel_builds, "bar drag builds ({bar_builds}) must not exceed panel drag builds ({panel_builds})");
+
+        let (_, gaps_rect) = a11y_bounds(&mut host, "settings-bar-close-gaps").expect("close-gaps toggle tile");
+        assert!((gaps_rect.width - 36.0).abs() < 0.5 && (gaps_rect.height - 36.0).abs() < 0.5);
+        let toggle_off = click_center(&mut host, gaps_rect, 290);
+        assert!(host.active_menu_popup().is_none(), "close-gaps on bar toggles instead of opening a menu");
+        assert!(toggle_off.ui_actions().any(|a| matches!(a, UiAction::CanvasBarEdit { action, .. } if matches!(**action, UiAction::Invoke { command: CommandId::CloseGapsOff }))));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, toggle_off.into_ui_actions());
+        let toggle_on = click_center(&mut host, gaps_rect, 295);
+        assert!(toggle_on.ui_actions().any(|a| matches!(a, UiAction::CanvasBarEdit { action, .. } if matches!(**action, UiAction::Invoke { command: CommandId::CloseGapsAuto }))));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, toggle_on.into_ui_actions());
+
+        let (source_node, source_rect) = a11y_bounds(&mut host, "settings-bar-selection-source").expect("selection-source menu");
+        let open_menu = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [source_rect.x + 10.0, source_rect.y + 10.0], viewport, 300));
+        assert!(open_menu.popup_changed && host.active_menu_popup().is_some());
+        let a11y_menu = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: source_node,
+            data: None,
+        }, 310);
+        assert!(a11y_menu.popup_changed || host.active_menu_popup().is_some());
+
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Figure { shape: layer_ui::FigureShape::Star, paint: layer_ui::FigurePaint::Both } } },
+        ]);
+        assert!(host.active_menu_popup().is_none(), "switching tools closes bar menu via menu_is_live");
+        for i in 0..3 {
+            let (_, mode_r) = a11y_bounds(&mut host, &format!("settings-bar-figure-mode-{i}")).expect("icon-only mode tile");
+            assert!((mode_r.width - 36.0).abs() < 0.5 && (mode_r.height - 36.0).abs() < 0.5);
+        }
+        let star_scene = host.build_scene(viewport, 1.0, Some(true), rev + 1);
+        let texts: Vec<_> = star_scene.scene.display_list.commands.iter().filter_map(|c| match c {
+            ctk_scene::DrawCmd::TextRun(run) => Some(run.text.to_string()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|t| t == "5 points"), "Star bar shows localized point count: {texts:?}");
+        assert!(!texts.iter().any(|t| matches!(t.as_str(), "Outline" | "Fill" | "Both")), "Mode tiles stay icon-only: {texts:?}");
+
+        let (inc_node, _) = a11y_bounds(&mut host, "settings-bar-figure_points-inc").expect("star points inc");
+        let step_out = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: inc_node,
+            data: None,
+        }, 320);
+        assert!(step_out.ui_actions().any(|a| matches!(a, UiAction::CanvasBarEdit { action, .. } if matches!(action.as_ref(), UiAction::StepToolSetting { id, .. } if id == "figure_points"))));
+        let count_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::NumericReadout { id: SliderId::ToolSetting("figure_points"), .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("figure_points numeric readout");
+        let _ = click_center(&mut host, count_rect, 325);
+        let _ = host.key_event(&key_press(ctk::text_edit::KEYSYM_BACKSPACE, ""), 326);
+        let _ = host.key_event(&key_press(0x38, "8"), 327);
+        let commit_count = host.key_event(&key_press(ctk::text_edit::KEYSYM_RETURN, ""), 328);
+        assert!(commit_count.ui_actions().any(|a| matches!(a, UiAction::CanvasBarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, value } if id == "figure_points" && (*value - 8.0).abs() < 0.1))));
+
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } } },
+        ]);
+        let grad_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::GradientBar { .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("gradient strip mounted on settings bar");
+        assert!((grad_rect.height - 26.0).abs() < 0.5);
+
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Invoke { command: CommandId::ZenMode }]);
+        let _ = host.build_scene(viewport, 1.0, Some(false), rev + 2_000_000_000);
+        let zen_tree = host.build_accessibility_tree();
+        assert!(!zen_tree.nodes.iter().any(|(id, _)| *id == crate::a11y::SETTINGS_BAR_NODE_ID), "Zen hides settings bar");
+    }
+
+    #[test]
+    fn settings_bar_popover_eyes_reorder_hidden_edit_reset_and_narrow_paging() {
+        let viewport = [1280.0, 800.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Invoke { command: CommandId::Fill }]);
+
+        let (_, more_rect) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+        let open = click_center(&mut host, more_rect, 100);
+        assert!(open.needs_rebuild);
+        rev += 1;
+        let pop_scene = host.build_scene(viewport, 1.0, Some(true), rev);
+        let pop_texts: Vec<_> = pop_scene.scene.display_list.commands.iter().filter_map(|c| match c {
+            ctk_scene::DrawCmd::TextRun(run) => Some(run.text.to_string()),
+            _ => None,
+        }).collect();
+        assert!(pop_texts.iter().any(|t| t == "Fill"), "⋮ heading is the tool name: {pop_texts:?}");
+        assert!(!pop_texts.iter().any(|t| t == "Tool"), "⋮ heading never falls back to Tool");
+        assert_eq!(pop_texts.iter().filter(|t| t.as_str() == "Smooth edges").count(), 1, "Smooth edges label is never repeated next to its checkbox");
+        assert!(a11y_bounds(&mut host, "settings-bar-eye-edge_offset").is_none(), "inapplicable edge_offset gets no row in ⋮");
+        assert!(a11y_bounds(&mut host, "settings-bar-eye-reference-layers").is_none(), "inapplicable reference-layers gets no row in ⋮");
+        assert!(a11y_bounds(&mut host, "settings-bar-eye-stop_at_colors").is_none(), "inapplicable stop_at_colors gets no row in ⋮");
+        let (_, gaps_pop) = a11y_bounds(&mut host, "settings-bar-popover-close-gaps").expect("⋮ keeps close-gaps menu");
+        let gaps_menu = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [gaps_pop.x + 8.0, gaps_pop.y + 8.0], viewport, 120));
+        assert!(gaps_menu.popup_changed && host.active_menu_popup().is_some());
+        let _ = host.key_event(&key_press(KEYSYM_ESCAPE, ""), 130);
+        assert!(host.active_menu_popup().is_none());
+
+        let tree = host.build_accessibility_tree();
+        let smooth = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("settings-bar-popover-smooth_region_edges")).expect("smooth edges checkbox");
+        assert_eq!(smooth.1.role(), accesskit::Role::CheckBox);
+        let mut seen = std::collections::HashSet::new();
+        for (id, _) in &tree.nodes {
+            assert!(seen.insert(*id), "duplicate NodeId {id:?} between settings bar and ⋮ popover");
+        }
+        let (_, eye_rect) = a11y_bounds(&mut host, "settings-bar-eye-opacity").expect("opacity eye toggle");
+        let toggle = click_center(&mut host, eye_rect, 200);
+        let toggle_actions: Vec<_> = toggle.into_ui_actions().collect();
+        assert!(toggle_actions.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } } if key == "fill" && entries.iter().any(|e| e.id == "opacity" && e.visible))));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, toggle_actions);
+        assert!(a11y_bounds(&mut host, "settings-bar-eye-opacity").is_some(), "⋮ stays open after eye toggle");
+
+        let (grip0_node, grip0) = a11y_bounds(&mut host, "settings-bar-grip-selection-source").expect("first grip");
+        let (grip1_node, _) = a11y_bounds(&mut host, "settings-bar-grip-close-gaps").expect("second grip");
+        let a11y_tree = host.build_accessibility_tree();
+        let g0_actions = a11y_tree.nodes.iter().find(|(id, _)| *id == grip0_node).unwrap().1.custom_actions();
+        assert_eq!(g0_actions.iter().map(|a| a.id).collect::<Vec<_>>(), vec![BAR_A11Y_MOVE_DOWN]);
+        let g1_actions = a11y_tree.nodes.iter().find(|(id, _)| *id == grip1_node).unwrap().1.custom_actions();
+        assert_eq!(g1_actions.iter().map(|a| a.id).collect::<Vec<_>>(), vec![BAR_A11Y_MOVE_UP, BAR_A11Y_MOVE_DOWN]);
+
+        let a11y_move = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::CustomAction,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: grip0_node,
+            data: Some(accesskit::ActionData::CustomAction(BAR_A11Y_MOVE_DOWN)),
+        }, 250);
+        let a11y_actions: Vec<_> = a11y_move.into_ui_actions().collect();
+        assert!(a11y_actions.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } } if key == "fill" && entries[0].id == "close-gaps" && entries[1].id == "selection-source")));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, a11y_actions);
+        let key_move = host.key_event(&key_press(ctk::text_edit::KEYSYM_UP, ""), 275);
+        let key_actions: Vec<_> = key_move.into_ui_actions().collect();
+        assert!(key_actions.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } } if key == "fill" && entries[0].id == "selection-source")));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, key_actions);
+
+        let (_, grip2) = a11y_bounds(&mut host, "settings-bar-grip-tolerance").expect("third grip");
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [grip0.x + 6.0, grip0.y + 6.0], viewport, 300));
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [grip0.x + 6.0, grip2.max_y() + 12.0], viewport, 320));
+        let drop = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [grip0.x + 6.0, grip2.max_y() + 12.0], viewport, 340));
+        let drop_actions: Vec<_> = drop.into_ui_actions().collect();
+        assert!(drop_actions.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::SetBarSettings { key, .. } } if key == "fill")));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, drop_actions);
+        assert!(a11y_bounds(&mut host, "settings-bar-reset").is_some(), "⋮ stays open after reorder");
+
+        let (_, reset_rect) = a11y_bounds(&mut host, "settings-bar-reset").expect("reset button");
+        let reset_actions: Vec<_> = click_center(&mut host, reset_rect, 400).into_ui_actions().collect();
+        assert!(reset_actions.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::ResetBarSettings { key } } if key == "fill")));
+
+        let esc = host.key_event(&key_press(KEYSYM_ESCAPE, ""), 500);
+        assert!(esc.consumed && esc.needs_rebuild);
+        rev += 1;
+        let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert!(a11y_bounds(&mut host, "settings-bar-eye-opacity").is_none(), "Escape closes ⋮ popover");
+
+        let narrow_vp = [390.0, 844.0];
+        s.set_viewport(narrow_vp, [390, 844]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, narrow_vp, []);
+        let find_bar_slider = |host: &WorkspaceHost| {
+            host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::Slider { id: SliderId::ToolSetting(name), .. } => Some((*name, *r)),
+                    _ => None,
+                }).flatten()
+            })
+        };
+        let (first_id, first_rect) = find_bar_slider(&host).expect("paged slider on narrow bar");
+        let (_, width_before) = a11y_bounds(&mut host, "settings-bar").expect("narrow bar");
+        let cx = first_rect.x + first_rect.width * 0.5;
+        let cy = first_rect.y + first_rect.height * 0.5;
+        let mut swipe_actions = Vec::new();
+        swipe_actions.extend(host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, [cx, cy], narrow_vp, 600)).into_ui_actions());
+        swipe_actions.extend(host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [cx, cy - 30.0], narrow_vp, 616)).into_ui_actions());
+        swipe_actions.extend(host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [cx, cy - 34.0], narrow_vp, 632)).into_ui_actions());
+        assert!(swipe_actions.is_empty(), "vertical swipe pages without editing value: {swipe_actions:?}");
+        rev += 1;
+        let _ = host.build_scene(narrow_vp, 1.0, Some(true), rev);
+        let (second_id, second_rect) = find_bar_slider(&host).expect("second paged slider");
+        assert_ne!(first_id, second_id, "vertical swipe advances paged slider");
+        let (_, width_after) = a11y_bounds(&mut host, "settings-bar").expect("narrow bar after page");
+        assert!((width_before.width - width_after.width).abs() < 0.5, "bar width stays constant across pages");
+
+        let mut hdrag_actions = Vec::new();
+        let hcy = second_rect.y + second_rect.height * 0.5;
+        hdrag_actions.extend(host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Down, [second_rect.x + 10.0, hcy], narrow_vp, 700)).into_ui_actions());
+        hdrag_actions.extend(host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Move, [second_rect.x + 48.0, hcy], narrow_vp, 716)).into_ui_actions());
+        hdrag_actions.extend(host.dispatch_pointer(PointerEvent::touch(2, PointerPhase::Up, [second_rect.x + 48.0, hcy], narrow_vp, 732)).into_ui_actions());
+        assert!(hdrag_actions.iter().any(|a| matches!(a, UiAction::CanvasBarEdit { action, .. } if matches!(**action, UiAction::ToolSettingContact { ref id, .. } if id == second_id))), "horizontal drag edits active paged slider: {hdrag_actions:?}");
+        let (after_drag_id, _) = find_bar_slider(&host).expect("slider stays on active page after horizontal drag");
+        assert_eq!(after_drag_id, second_id);
+
+        let resized_vp = [410.0, 844.0];
+        s.set_viewport(resized_vp, [410, 844]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, resized_vp, []);
+        let (after_resize_id, _) = find_bar_slider(&host).expect("paged slider survives viewport resize");
+        assert_eq!(after_resize_id, second_id);
+    }
+
+    #[test]
+    fn settings_bar_gradient_tap_opens_color_editor_drag_moves_and_more_has_extra_actions() {
+        let viewport = [1280.0, 800.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } } },
+        ]);
+
+        let find_grad_rect = |host: &WorkspaceHost| {
+            host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::GradientBar { .. } => Some(*r),
+                    _ => None,
+                }).flatten()
+            })
+        };
+        let tool_grad = |s: &UiSession<TestRenderer>| {
+            s.state().tool_extra.iter().find_map(|o| match o {
+                ToolOption::Gradient(c) => match &c.value {
+                    EffectValue::Gradient(g) => Some(g.clone()),
+                    _ => None,
+                },
+                _ => None,
+            }).expect("tool gradient")
+        };
+
+        let bar_rect = find_grad_rect(&host).expect("gradient bar mounted");
+        let track = layer_ui::GradientTrack::new(bar_rect.width);
+        let mid_x = bar_rect.x + track.x(0.5);
+        let mid_y = bar_rect.y + bar_rect.height * 0.5;
+        let mut add_actions = Vec::new();
+        add_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [mid_x, mid_y], viewport, 100)).into_ui_actions());
+        add_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [mid_x, mid_y], viewport, 120)).into_ui_actions());
+        assert!(!add_actions.iter().any(|a| matches!(a, UiAction::GradientColorMenu { .. })), "adding a new stop does not immediately open color editor");
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, add_actions);
+        assert_eq!(tool_grad(&s).stops.len(), 3);
+
+        let before_pos = tool_grad(&s).stops[1].position;
+        let stop_x = bar_rect.x + track.x(before_pos);
+        let mut tap_actions = Vec::new();
+        tap_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [stop_x, mid_y], viewport, 200)).into_ui_actions());
+        tap_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [stop_x + 1.0, mid_y], viewport, 210)).into_ui_actions());
+        tap_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [stop_x + 1.0, mid_y], viewport, 220)).into_ui_actions());
+        assert!(tap_actions.iter().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 1)), "tapping middle stop opens color editor for stop 1: {tap_actions:?}");
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, tap_actions);
+        assert!((tool_grad(&s).stops[1].position - before_pos).abs() < 1e-4, "tap within slop does not move stop");
+
+        let req_id = s.state().requests.iter().rev().find_map(|r| match &r.kind {
+            layer_ui::HostRequestKind::GradientColor { target, .. } if target.index == 1 => Some(r.id),
+            _ => None,
+        }).expect("gradient color request for stop 1");
+        let picked = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.15, 0.75, 0.35, 1.0]).unwrap();
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request: req_id } }).unwrap();
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: picked } } }).unwrap();
+        let expected_color = s.color_editor_view().unwrap().form.editor.value;
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply }).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, []);
+        assert_eq!(tool_grad(&s).stops[1].color, expected_color);
+
+        let mut drag_actions = Vec::new();
+        drag_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [stop_x, mid_y], viewport, 300)).into_ui_actions());
+        drag_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [stop_x + 24.0, mid_y], viewport, 320)).into_ui_actions());
+        drag_actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [stop_x + 24.0, mid_y], viewport, 340)).into_ui_actions());
+        assert!(!drag_actions.iter().any(|a| matches!(a, UiAction::GradientColorMenu { .. })), "dragging a stop never opens color editor");
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, drag_actions);
+        assert!(tool_grad(&s).stops[1].position > before_pos + 0.05);
+
+        let key_open = host.key_event(&key_press(ctk::text_edit::KEYSYM_RETURN, ""), 360);
+        assert!(key_open.ui_actions().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 1)));
+        let tree = host.build_accessibility_tree();
+        let (stop0_node, _) = tree.nodes.iter().find(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gradient-stop-") && id.ends_with("-0"))).expect("stop 0 a11y node");
+        let a11y_open = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: *stop0_node,
+            data: None,
+        }, 380);
+        assert!(a11y_open.ui_actions().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 0)));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, a11y_open.into_ui_actions());
+        let key_endpoint = host.key_event(&key_press(ctk::text_edit::KEYSYM_SPACE, " "), 390);
+        assert!(key_endpoint.ui_actions().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 0)));
+
+        let new_stop_x = bar_rect.x + track.x(tool_grad(&s).stops[1].position);
+        let mut reselect = Vec::new();
+        reselect.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [new_stop_x, mid_y], viewport, 400)).into_ui_actions());
+        reselect.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [new_stop_x, mid_y], viewport, 410)).into_ui_actions());
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, reselect);
+
+        let (_, more_rect) = a11y_bounds(&mut host, "settings-bar-more").expect("gradient more");
+        let _ = click_center(&mut host, more_rect, 450);
+        rev += 1;
+        let pop_scene = host.build_scene(viewport, 1.0, Some(true), rev);
+        let pop_texts: Vec<_> = pop_scene.scene.display_list.commands.iter().filter_map(|c| match c {
+            ctk_scene::DrawCmd::TextRun(run) => Some(run.text.to_string()),
+            _ => None,
+        }).collect();
+        assert!(pop_texts.iter().any(|t| t == "Linear"));
+        assert_eq!(pop_texts.iter().filter(|t| t.as_str() == "Reverse").count(), 1, "Reverse button uses icon without repeating text");
+        let pop_grad = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::GradientBar { tap_color: Some(_), .. } if (r.y - bar_rect.y).abs() > 10.0 => Some(*r),
+                _ => None,
+            }).flatten()
+        }).last().expect("gradient strip in ⋮");
+        let pop_track = layer_ui::GradientTrack::new(pop_grad.width);
+        let pop_stop_x = pop_grad.x + pop_track.x(tool_grad(&s).stops[1].position);
+        let pop_stop_y = pop_grad.y + pop_grad.height * 0.5;
+        let mut pop_tap = Vec::new();
+        pop_tap.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [pop_stop_x, pop_stop_y], viewport, 460)).into_ui_actions());
+        pop_tap.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [pop_stop_x, pop_stop_y], viewport, 470)).into_ui_actions());
+        assert!(pop_tap.iter().any(|a| matches!(a, UiAction::GradientColorMenu { target } if target.index == 1)), "tapping stop in ⋮ opens color editor");
+
+        let (_, interp_rect) = a11y_bounds(&mut host, "settings-bar-popover-gradient-interpolation").expect("Blend colors in");
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [interp_rect.x + 8.0, interp_rect.y + 8.0], viewport, 500));
+        let menu = host.active_menu_popup().expect("interpolation menu");
+        let classic = menu.items.iter().find(|item| matches!(
+            &item.action,
+            Some(UiAction::CanvasBarEdit { action, .. }) if matches!(
+                action.as_ref(),
+                UiAction::Effect { action: layer_ui::EffectAction::Gradient { edit: layer_ui::GradientEdit::Interpolation { value: layer_core::ColorMixSpace::Classic }, .. } }
+            )
+        )).expect("Classic blend option").rect;
+        let pick_classic = host.popup_pointer_click(host.menu_row_center(classic));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, pick_classic.into_ui_actions());
+        assert_eq!(tool_grad(&s).interpolation, layer_core::ColorMixSpace::Classic);
+
+        let (_, remove_rect) = a11y_bounds(&mut host, "settings-bar-popover-gradient-remove-stop").expect("Remove color");
+        let remove_out = click_center(&mut host, remove_rect, 550);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, remove_out.into_ui_actions());
+        assert_eq!(tool_grad(&s).stops.len(), 2);
+        assert!(a11y_bounds(&mut host, "settings-bar-popover-gradient-remove-stop").is_none(), "Remove color hides once only endpoints remain");
+
+        let (_, reset_rect) = a11y_bounds(&mut host, "settings-bar-popover-gradient-reset").expect("Reset gradient");
+        let reset_out = click_center(&mut host, reset_rect, 600);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, reset_out.into_ui_actions());
+        assert_eq!(tool_grad(&s).interpolation, layer_core::ColorMixSpace::Oklab);
+
+        s.dispatch(UiAction::Effect { action: layer_ui::EffectAction::Insert { effect: "gradient_map".into() } }).unwrap();
+        let layer_id = s.state().layer_properties.layer.expect("gradient map layer");
+        let prop_epoch = s.state().layer_properties.epoch;
+        let effect_target = layer_ui::GradientDestination::Effect { layer: layer_id, key: "gradient".into(), epoch: prop_epoch };
+        s.dispatch(effect_target.edit_action(layer_ui::GradientEdit::Stop { index: None, position: 0.5, color: None, remove: false }, None)).unwrap();
+        let effect_target = layer_ui::GradientDestination::Effect { layer: layer_id, key: "gradient".into(), epoch: s.state().layer_properties.epoch };
+        let effect_grad = |s: &UiSession<TestRenderer>| {
+            s.state().layer_properties.controls.iter().find(|c| c.key == "gradient").and_then(|c| match &c.value {
+                EffectValue::Gradient(g) => Some(g.clone()),
+                _ => None,
+            }).unwrap()
+        };
+        let before_undo = effect_grad(&s);
+        let original_stop1_color = before_undo.stops[1].color;
+        let tap_target = layer_ui::GradientColorTarget {
+            document_epoch: s.state().document_file.epoch,
+            destination: effect_target.clone(),
+            index: 1,
+            original: before_undo.clone(),
+        };
+        s.dispatch(effect_target.edit_action(layer_ui::GradientEdit::Stop { index: Some(1), position: before_undo.stops[1].position, color: None, remove: false }, Some(layer_ui::ContactPhase::Down))).unwrap();
+        s.dispatch(effect_target.edit_action(layer_ui::GradientEdit::Stop { index: Some(1), position: before_undo.stops[1].position, color: None, remove: false }, Some(layer_ui::ContactPhase::Up))).unwrap();
+        s.dispatch(UiAction::GradientColorMenu { target: tap_target }).unwrap();
+        let eff_req = s.state().requests.iter().rev().find_map(|r| match &r.kind {
+            layer_ui::HostRequestKind::GradientColor { target, .. } if target.index == 1 => Some(r.id),
+            _ => None,
+        }).expect("effect gradient color request");
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request: eff_req } }).unwrap();
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: picked } } }).unwrap();
+        let eff_expected = s.color_editor_view().unwrap().form.editor.value;
+        s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply }).unwrap();
+        assert_eq!(effect_grad(&s).stops[1].color, eff_expected);
+        s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        assert_eq!(effect_grad(&s).stops[1].color, original_stop1_color, "one undo restores stop color after tap + color edit");
+    }
+
+    #[test]
+    fn settings_bar_more_gradient_color_edit_allows_canvas_drag_and_undo() {
+        let viewport = [1366.0, 1024.0];
+        let tool_grad = |s: &UiSession<TestRenderer>| {
+            s.state().tool_extra.iter().find_map(|o| match o {
+                ToolOption::Gradient(c) => match &c.value {
+                    EffectValue::Gradient(g) => Some(g.clone()),
+                    _ => None,
+                },
+                _ => None,
+            }).expect("tool gradient")
+        };
+        let pointer = |touch: bool, phase: PointerPhase, pos: [f32; 2], t: u64| {
+            if touch {
+                PointerEvent::touch(1, phase, pos, viewport, t)
+            } else {
+                PointerEvent::mouse(MouseButton::Primary, phase, pos, viewport, t)
+            }
+        };
+        let canvas_contact_admitted = |s: &mut UiSession<TestRenderer>, facts: layer_ui::ChromeFacts| -> bool {
+            let reply = s.input(layer_ui::UiInput::Chrome {
+                event: layer_ui::ChromeEvent::Contact { position: [400.0, 400.0], canvas: true },
+                facts,
+                viewport,
+            }).unwrap();
+            !reply.handled
+        };
+        let sync_chrome = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>,
+            rev: &mut u64, facts: &mut layer_ui::ChromeFacts, outcomes: Vec<crate::host::UiEventOutcome>,
+            extra: Vec<UiAction>| -> Option<ctk_scene::NonmodalTransient>
+        {
+            let mut actions = Vec::new();
+            for out in outcomes {
+                for op in out.ops {
+                    match op {
+                        crate::host::AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts: next, viewport: vp }) => {
+                            *facts = next;
+                            let _ = s.input(layer_ui::UiInput::Chrome { event, facts: next, viewport: vp }).unwrap();
+                        }
+                        crate::host::AppOutputOp::Action(crate::SessionCommand::Ui(a)) => actions.push(a),
+                        _ => {}
+                    }
+                }
+            }
+            actions.extend(extra);
+            for action in actions {
+                *rev += 1;
+                let change = s.dispatch(action).unwrap();
+                *snap = Arc::new(snap.publish_session(s, change, *rev));
+            }
+            host.update_snapshot(snap.clone(), *rev);
+            let mut transient = None;
+            for _ in 0..3 {
+                *rev += 1;
+                let built = host.build_scene(viewport, 1.0, Some(true), *rev);
+                transient = built.scene.hit_regions.1;
+                if let Some((event, next, vp)) = built.chrome {
+                    *facts = next;
+                    let _ = s.input(layer_ui::UiInput::Chrome { event, facts: next, viewport: vp }).unwrap();
+                }
+                if built.actions.is_empty() {
+                    break;
+                }
+                for action in built.actions {
+                    *rev += 1;
+                    let change = s.dispatch(action).unwrap();
+                    *snap = Arc::new(snap.publish_session(s, change, *rev));
+                }
+                host.update_snapshot(snap.clone(), *rev);
+            }
+            transient
+        };
+
+        for touch in [false, true] {
+            let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+            let mut facts = layer_ui::ChromeFacts::default();
+            sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, vec![], vec![
+                UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } } },
+            ]);
+            let bar_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::GradientBar { .. } => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("gradient bar mounted");
+            let track = layer_ui::GradientTrack::new(bar_rect.width);
+            let mid = [bar_rect.x + track.x(0.5), bar_rect.y + bar_rect.height * 0.5];
+            let add_down = host.dispatch_pointer(pointer(touch, PointerPhase::Down, mid, 100));
+            let add_up = host.dispatch_pointer(pointer(touch, PointerPhase::Up, mid, 120));
+            sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, vec![add_down, add_up], vec![]);
+            assert_eq!(tool_grad(&s).stops.len(), 3);
+
+            let (_, more_rect) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+            let more_pos = [more_rect.x + more_rect.width * 0.5, more_rect.y + more_rect.height * 0.5];
+            let open_down = host.dispatch_pointer(pointer(touch, PointerPhase::Down, more_pos, 200));
+            let open_up = host.dispatch_pointer(pointer(touch, PointerPhase::Up, more_pos, 220));
+            let transient = sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, vec![open_down, open_up], vec![])
+                .expect("open ⋮ registers nonmodal transient");
+            assert!(facts.popup_open, "opening ⋮ reports popup_open = true");
+
+            let pop_grad = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::GradientBar { tap_color: Some(_), .. } if (r.y - bar_rect.y).abs() > 10.0 => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).last().expect("gradient strip in ⋮");
+            let pop_track = layer_ui::GradientTrack::new(pop_grad.width);
+            let stop_pos = [pop_grad.x + pop_track.x(tool_grad(&s).stops[1].position), pop_grad.y + pop_grad.height * 0.5];
+            let tap_down = host.dispatch_pointer(pointer(touch, PointerPhase::Down, stop_pos, 300));
+            let tap_up = host.dispatch_pointer(pointer(touch, PointerPhase::Up, stop_pos, 320));
+            sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, vec![tap_down, tap_up], vec![]);
+
+            let req_id = s.state().requests.iter().rev().find_map(|r| match &r.kind {
+                layer_ui::HostRequestKind::GradientColor { target, .. } if target.index == 1 => Some(r.id),
+                _ => None,
+            }).expect("gradient color request for stop 1");
+            let open_transient = sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, vec![], vec![
+                UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request: req_id } },
+            ]);
+
+            let green = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [43.0 / 255.0, 188.0 / 255.0, 94.0 / 255.0, 1.0]).unwrap();
+            let outside_dismiss = open_transient.or(Some(transient))
+                .filter(|t| !t.contains([450.0, 480.0]))
+                .map(|t| host.dismiss_transient(Some(t.generation)));
+            sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, outside_dismiss.into_iter().collect(), vec![
+                UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: green } } },
+            ]);
+            let expected_color = s.color_editor_view().unwrap().form.editor.value;
+            let after_apply = sync_chrome(&mut s, &mut host, &mut snap, &mut rev, &mut facts, vec![], vec![
+                UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply },
+            ]);
+            assert_eq!(tool_grad(&s).stops[1].color, expected_color);
+            assert!(after_apply.is_none(), "⋮ is closed after Use Color");
+            assert!(!facts.popup_open, "touch={touch}: popup_open must return to false once Color Editor closes");
+
+            assert!(canvas_contact_admitted(&mut s, facts), "touch={touch}: first canvas contact after Use Color must not be swallowed");
+        }
+
+        let (mut paint_s, mut paint_host) = build_host();
+        let mut paint_snap = Arc::new(snapshot_of(&paint_s));
+        let mut paint_rev = 10;
+        let mut paint_facts = layer_ui::ChromeFacts::default();
+        sync_chrome(&mut paint_s, &mut paint_host, &mut paint_snap, &mut paint_rev, &mut paint_facts, vec![], vec![
+            UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } } },
+        ]);
+        let panel_grad = paint_host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            paint_host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::GradientBar { .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("Paint tool panel gradient bar");
+        let panel_track = layer_ui::GradientTrack::new(panel_grad.width);
+        let pmid = [panel_grad.x + panel_track.x(0.5), panel_grad.y + panel_grad.height * 0.5];
+        let d1 = paint_host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pmid, viewport, 100));
+        let u1 = paint_host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pmid, viewport, 120));
+        sync_chrome(&mut paint_s, &mut paint_host, &mut paint_snap, &mut paint_rev, &mut paint_facts, vec![d1, u1], vec![]);
+        let (_, swatch_rect) = a11y_bounds(&mut paint_host, "gradient-stop-color").expect("Paint tool panel stop color swatch");
+        let click_swatch = click_center(&mut paint_host, swatch_rect, 200);
+        sync_chrome(&mut paint_s, &mut paint_host, &mut paint_snap, &mut paint_rev, &mut paint_facts, vec![click_swatch], vec![]);
+        let paint_req = paint_s.state().requests.iter().rev().find_map(|r| match &r.kind {
+            layer_ui::HostRequestKind::GradientColor { target, .. } if target.index == 1 => Some(r.id),
+            _ => None,
+        }).expect("Paint gradient color request");
+        let green = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [43.0 / 255.0, 188.0 / 255.0, 94.0 / 255.0, 1.0]).unwrap();
+        sync_chrome(&mut paint_s, &mut paint_host, &mut paint_snap, &mut paint_rev, &mut paint_facts, vec![], vec![
+            UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request: paint_req } },
+            UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Edit { action: layer_ui::ColorEditorAction::Color { color: green } } },
+            UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Apply },
+        ]);
+        assert!(!paint_facts.popup_open);
+        assert!(canvas_contact_admitted(&mut paint_s, paint_facts), "Paint Tool panel gradient contact is admitted immediately");
+    }
+
+    #[test]
+    fn settings_bar_more_closing_mid_contact_ends_active_contact_once() {
+        let viewport = [1280.0, 800.0];
+        let is_grad_cancel = |a: &UiAction| matches!(
+            a,
+            UiAction::CanvasBarEdit { action, .. } if matches!(
+                action.as_ref(),
+                UiAction::Effect { action: layer_ui::EffectAction::Gesture { phase: layer_ui::ContactPhase::Cancel, action } }
+                    if matches!(action.as_ref(), layer_ui::EffectAction::Gradient { .. })
+            )
+        );
+        let is_slider_cancel = |a: &UiAction| matches!(
+            a,
+            UiAction::CanvasBarEdit { action, .. } if matches!(
+                action.as_ref(),
+                UiAction::ToolSettingContact { phase: layer_ui::ContactPhase::Cancel, .. }
+            )
+        );
+        let open_linear_more = || {
+            let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+            sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
+                UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } } },
+            ]);
+            let (_, more_rect) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+            let _ = click_center(&mut host, more_rect, 100);
+            rev += 1;
+            let built = host.build_scene(viewport, 1.0, Some(true), rev);
+            let generation = built.scene.hit_regions.1.expect("⋮ transient").generation;
+            let bar_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::GradientBar { .. } => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("bar gradient");
+            let pop_grad = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::GradientBar { tap_color: Some(_), .. } if (r.y - bar_rect.y).abs() > 10.0 => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).last().expect("⋮ gradient");
+            (s, host, snap, rev, generation, pop_grad)
+        };
+
+        let (mut s, mut host, _snap, mut rev, generation, pop_grad) = open_linear_more();
+        let mid = [pop_grad.x + pop_grad.width * 0.5, pop_grad.y + pop_grad.height * 0.5];
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, mid, viewport, 200));
+        for a in down.into_ui_actions() { s.dispatch(a).unwrap(); }
+        let dismiss = host.dismiss_transient(Some(generation));
+        let dismiss_actions: Vec<_> = dismiss.into_ui_actions().collect();
+        assert_eq!(dismiss_actions.iter().filter(|a| is_grad_cancel(a)).count(), 1, "tap outside emits Cancel once: {dismiss_actions:?}");
+        for a in dismiss_actions { s.dispatch(a).unwrap(); }
+        rev += 1;
+        let built = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert_eq!(built.actions.iter().filter(|a| is_grad_cancel(a)).count(), 0, "unmount does not duplicate Cancel");
+        assert!(!host.has_active_drag(), "capture released on tap outside");
+        assert!(s.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).is_ok(), "session is idle after tap-outside Cancel");
+
+        let (mut s, mut host, mut snap, mut rev, _, pop_grad) = open_linear_more();
+        let mid = [pop_grad.x + pop_grad.width * 0.5, pop_grad.y + pop_grad.height * 0.5];
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, mid, viewport, 200));
+        for a in down.into_ui_actions() { s.dispatch(a).unwrap(); }
+        let change = s.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut s, change, rev));
+        host.update_snapshot(snap.clone(), rev);
+        rev += 1;
+        let built = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert_eq!(built.actions.iter().filter(|a| is_grad_cancel(a)).count(), 0);
+        assert!(!host.has_active_drag() && !host.has_pointer_capture(), "tool switch releases popover capture");
+        assert!(s.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).is_ok(), "session ended gradient contact on tool switch");
+
+        let (mut s, mut host, mut snap, mut rev, _, pop_grad) = open_linear_more();
+        let mid = [pop_grad.x + pop_grad.width * 0.5, pop_grad.y + pop_grad.height * 0.5];
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, mid, viewport, 200));
+        let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, mid, viewport, 210));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, down.into_ui_actions().chain(up.into_ui_actions()));
+        let key_down = host.key_press(&key_press(ctk::text_edit::KEYSYM_RIGHT, ""), ctk::KeyPhase::Down(None), 250);
+        for a in key_down.into_ui_actions() { s.dispatch(a).unwrap(); }
+        let esc = host.key_event(&key_press(KEYSYM_ESCAPE, ""), 280);
+        let esc_actions: Vec<_> = esc.into_ui_actions().collect();
+        assert_eq!(esc_actions.iter().filter(|a| is_grad_cancel(a)).count(), 1, "Escape ends held gradient key once: {esc_actions:?}");
+        for a in esc_actions { s.dispatch(a).unwrap(); }
+        rev += 1;
+        let built = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert_eq!(built.actions.iter().filter(|a| is_grad_cancel(a)).count(), 0, "unmount after Escape does not duplicate Cancel");
+        assert!(s.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).is_ok(), "session is idle after Escape Cancel");
+
+        let (mut s, mut host, mut snap, mut rev, _, pop_grad) = open_linear_more();
+        s.dispatch(UiAction::ColorSlotMenu { slot: layer_ui::ColorSlot::Foreground, library: false }).unwrap();
+        let slot_req = s.state().requests.iter().rev().find_map(|r| match r.kind {
+            layer_ui::HostRequestKind::ColorSlot { .. } => Some(r.id),
+            _ => None,
+        }).expect("color slot request");
+        let mid = [pop_grad.x + pop_grad.width * 0.5, pop_grad.y + pop_grad.height * 0.5];
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, mid, viewport, 200));
+        for a in down.into_ui_actions() { s.dispatch(a).unwrap(); }
+        let change = s.dispatch(UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::Open { request: slot_req } }).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut s, change, rev));
+        host.update_snapshot(snap.clone(), rev);
+        rev += 1;
+        let built = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert_eq!(built.actions.iter().filter(|a| is_grad_cancel(a)).count(), 1, "opening Color Editor closes ⋮ and emits Cancel once: {:?}", built.actions);
+        for a in built.actions { s.dispatch(a).unwrap(); }
+        assert!(!host.has_active_drag());
+        assert!(s.dispatch(UiAction::Invoke { command: CommandId::SelectAll }).is_ok());
+
+        let (mut s, mut host, _snap, mut rev, generation, _) = open_linear_more();
+        let opacity_slider = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::Slider { id: SliderId::ToolSetting("opacity"), .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).last().expect("⋮ opacity slider");
+        let sdown = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [opacity_slider.x + 12.0, opacity_slider.y + opacity_slider.height * 0.5], viewport, 300));
+        for a in sdown.into_ui_actions() { s.dispatch(a).unwrap(); }
+        let sdismiss = host.dismiss_transient(Some(generation));
+        let sdismiss_actions: Vec<_> = sdismiss.into_ui_actions().collect();
+        assert_eq!(sdismiss_actions.iter().filter(|a| is_slider_cancel(a)).count(), 1, "tap outside ends slider contact once: {sdismiss_actions:?}");
+        for a in sdismiss_actions { s.dispatch(a).unwrap(); }
+        rev += 1;
+        let built = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert_eq!(built.actions.iter().filter(|a| is_slider_cancel(a)).count(), 0);
+        assert!(!host.has_active_drag());
+
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
+            UiAction::Invoke { command: CommandId::NewVectorLayer },
+            UiAction::Layer { action: layer_ui::LayerAction::Tool {
+                tool: layer_ui::LayerCanvasTool::Figure {
+                    shape: layer_ui::FigureShape::Rectangle,
+                    paint: layer_ui::FigurePaint::Outline,
+                },
+            } },
+        ]);
+        let (_, more_rect) = a11y_bounds(&mut host, "settings-bar-more").expect("figure more");
+        let _ = click_center(&mut host, more_rect, 100);
+        rev += 1;
+        let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+        let opacity_slider = host.latest_layout().hits.iter().filter_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::Slider { id: SliderId::ToolSetting("opacity"), .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).last().expect("⋮ figure opacity slider");
+        let udown = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [opacity_slider.x + 12.0, opacity_slider.y + opacity_slider.height * 0.5], viewport, 200));
+        for a in udown.into_ui_actions() { s.dispatch(a).unwrap(); }
+        let undo_change = s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut s, undo_change, rev));
+        host.update_snapshot(snap.clone(), rev);
+        rev += 1;
+        let built = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert_eq!(built.actions.iter().filter(|a| is_slider_cancel(a)).count(), 0);
+        assert!(!host.has_active_drag() && !host.has_pointer_capture());
+
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [
+            UiAction::Invoke { command: CommandId::NewVectorLayer },
+            UiAction::Invoke { command: CommandId::Eraser },
+        ]);
+        let (_, ve_more) = a11y_bounds(&mut host, "settings-bar-more").expect("vector eraser more");
+        let _ = click_center(&mut host, ve_more, 300);
+        rev += 1;
+        let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+        let (_, ve_grip) = a11y_bounds(&mut host, "settings-bar-grip-vector-eraser-mode").expect("vector eraser grip");
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [ve_grip.x + 4.0, ve_grip.y + 4.0], viewport, 310));
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [ve_grip.x + 4.0, ve_grip.y + 20.0], viewport, 320));
+        assert!(host.has_active_drag());
+        let undo_ve = s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        rev += 1;
+        snap = Arc::new(snap.publish_session(&mut s, undo_ve, rev));
+        host.update_snapshot(snap.clone(), rev);
+        rev += 1;
+        let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert!(!host.has_active_drag() && !host.popup_open());
+    }
+
+    #[test]
+    fn settings_bar_more_grip_focuses_on_click_and_a11y_and_moves_with_arrows() {
+        let viewport = [1280.0, 800.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Invoke { command: CommandId::Fill }]);
+        let (_, more_rect) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+        let _ = click_center(&mut host, more_rect, 100);
+        rev += 1;
+        let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+
+        let tree = host.build_accessibility_tree();
+        let grips: Vec<_> = tree.nodes.iter()
+            .filter(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("settings-bar-grip-")))
+            .collect();
+        assert!(!grips.is_empty());
+        for (_, node) in &grips {
+            assert!(node.supports_action(accesskit::Action::Focus), "grip {:?} must support Action::Focus", node.author_id());
+        }
+
+        let (tol_node, tol_rect) = a11y_bounds(&mut host, "settings-bar-grip-tolerance").expect("tolerance grip");
+        let click_grip = click_center(&mut host, tol_rect, 200);
+        assert!(click_grip.consumed);
+        assert_eq!(host.focused_a11y_node(), Some(tol_node), "clicking grip focuses it");
+
+        let move_up = host.key_event(&key_press(ctk::text_edit::KEYSYM_UP, ""), 220);
+        let up_actions: Vec<_> = move_up.into_ui_actions().collect();
+        assert!(up_actions.iter().any(|a| matches!(
+            a,
+            UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } }
+                if key == "fill" && entries[1].id == "tolerance" && entries[2].id == "close-gaps"
+        )), "Up moves Tolerance above Close gaps: {up_actions:?}");
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, up_actions);
+        assert_eq!(host.focused_a11y_node(), Some(tol_node), "focus stays on Tolerance grip after Up");
+
+        let move_down = host.key_event(&key_press(ctk::text_edit::KEYSYM_DOWN, ""), 260);
+        let down_actions: Vec<_> = move_down.into_ui_actions().collect();
+        assert!(down_actions.iter().any(|a| matches!(
+            a,
+            UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } }
+                if key == "fill" && entries[1].id == "close-gaps" && entries[2].id == "tolerance"
+        )), "Down moves Tolerance back below Close gaps: {down_actions:?}");
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, down_actions);
+        assert_eq!(host.focused_a11y_node(), Some(tol_node), "focus stays on Tolerance grip after Down");
+
+        let (gaps_node, _) = a11y_bounds(&mut host, "settings-bar-grip-close-gaps").expect("close-gaps grip");
+        let _ = host.apply_accessibility_action(accesskit::ActionRequest {
+            action: accesskit::Action::Focus,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: gaps_node,
+            data: None,
+        }, 300);
+        assert_eq!(host.focused_a11y_node(), Some(gaps_node));
+        let gaps_up = host.key_event(&key_press(ctk::text_edit::KEYSYM_UP, ""), 320);
+        let gaps_actions: Vec<_> = gaps_up.into_ui_actions().collect();
+        assert!(gaps_actions.iter().any(|a| matches!(
+            a,
+            UiAction::Customize { action: CustomizationAction::SetBarSettings { key, entries } }
+                if key == "fill" && entries[0].id == "close-gaps" && entries[1].id == "selection-source"
+        )), "Up moves a11y-focused Close gaps above Selection source: {gaps_actions:?}");
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, gaps_actions);
+        assert_eq!(host.focused_a11y_node(), Some(gaps_node), "focus stays on Close gaps grip after Up");
+    }
+
+    #[test]
+    fn settings_bar_tool_switch_by_shortcut_cancels_held_slider_and_gradient_stop() {
+        let viewport = [1280.0, 800.0];
+        let switch_brush = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64| {
+            let key_out = host.key_event(&key_press(b'b' as u32, "b"), *rev + 1);
+            assert!(!key_out.consumed);
+            let reply = s.input(layer_ui::UiInput::Key {
+                key: "b".into(),
+                latin: Some("b".into()),
+                pressed: true,
+                repeat: false,
+                modifiers: layer_ui::Modifiers::default(),
+                editing: false,
+                divider: None,
+            }).unwrap();
+            assert!(reply.handled);
+            *rev += 1;
+            *snap = Arc::new(snap.publish_session(s, reply.change, *rev));
+            host.update_snapshot(snap.clone(), *rev);
+            *rev += 1;
+            let built = host.build_scene(viewport, 1.0, Some(true), *rev);
+            let actions = built.actions;
+            for action in &actions {
+                *rev += 1;
+                let c = s.dispatch(action.clone()).unwrap();
+                *snap = Arc::new(snap.publish_session(s, c, *rev));
+            }
+            host.update_snapshot(snap.clone(), *rev);
+            actions
+        };
+        let can_undo = |s: &UiSession<TestRenderer>| s.command(CommandId::Undo).enabled;
+        let fill_enabled = |s: &UiSession<TestRenderer>| s.command(CommandId::Fill).enabled;
+
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Invoke { command: CommandId::Fill }]);
+        assert!(!can_undo(&s));
+        let tol_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                PanelPart::Slider { id: SliderId::ToolSetting("tolerance"), .. } => Some(*r),
+                _ => None,
+            }).flatten()
+        }).expect("settings bar tolerance slider");
+        let sy = tol_rect.y + tol_rect.height * 0.5;
+        let sdown = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [tol_rect.x + 12.0, sy], viewport, 100));
+        for a in sdown.into_ui_actions() { s.dispatch(a).unwrap(); }
+        let smove = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [tol_rect.x + tol_rect.width - 8.0, sy], viewport, 120));
+        for a in smove.into_ui_actions() { s.dispatch(a).unwrap(); }
+        assert!(host.has_pointer_capture());
+
+        let slider_actions = switch_brush(&mut s, &mut host, &mut snap, &mut rev);
+        assert!(slider_actions.is_empty(), "session ended bar slider contact without UI queue: {slider_actions:?}");
+        assert!(!host.has_pointer_capture());
+        assert!(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [tol_rect.x + tol_rect.width - 8.0, sy], viewport, 140)).into_ui_actions().next().is_none());
+        assert!(s.state().notice.is_none());
+        assert!(fill_enabled(&s));
+        assert!(!can_undo(&s), "no extra undo step from cancelled bar slider");
+
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Layer {
+            action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } },
+        }]);
+        let grad_stops = |s: &UiSession<TestRenderer>| {
+            s.state().tool_extra.iter().find_map(|o| match o {
+                ToolOption::Gradient(c) => match &c.value {
+                    layer_core::EffectValue::Gradient(g) => Some(g.stops.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+        };
+        let before_stops = grad_stops(&s).expect("gradient stops");
+        assert!(!can_undo(&s));
+        let bar_grad = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| {
+                matches!(part, PanelPart::GradientBar { .. }).then_some(*r)
+            }).flatten()
+        }).expect("settings bar gradient track");
+        let gy = bar_grad.y + bar_grad.height * 0.5;
+        let gdown = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [bar_grad.x + bar_grad.width * 0.5, gy], viewport, 200));
+        for a in gdown.into_ui_actions() { s.dispatch(a).unwrap(); }
+        let gmove = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [bar_grad.x + bar_grad.width * 0.75, gy], viewport, 220));
+        for a in gmove.into_ui_actions() { s.dispatch(a).unwrap(); }
+        assert_ne!(grad_stops(&s).unwrap(), before_stops);
+        assert!(!fill_enabled(&s), "open gradient stop gesture marks session non-idle");
+
+        let grad_actions = switch_brush(&mut s, &mut host, &mut snap, &mut rev);
+        assert!(grad_actions.is_empty(), "session ended gradient contact without UI queue: {grad_actions:?}");
+        assert!(!host.has_pointer_capture());
+        assert!(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [bar_grad.x + bar_grad.width * 0.75, gy], viewport, 240)).into_ui_actions().next().is_none());
+        assert!(s.state().notice.is_none());
+        assert!(fill_enabled(&s), "gradient stop gesture is closed");
+        assert!(!can_undo(&s), "no extra undo step from cancelled gradient stop");
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Layer {
+            action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } },
+        }]);
+        assert_eq!(grad_stops(&s).unwrap(), before_stops, "cancelled gradient stop restores original stops");
     }
 }

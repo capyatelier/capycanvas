@@ -127,7 +127,7 @@ pub use brush_pack::{
 };
 mod brush_settings;
 mod brush_previews;
-pub use brush_previews::{BrushPreview, PreviewSample, PREVIEW_CANVAS, PREVIEW_PRESSURE_MIN, PREVIEW_PRESSURE_SCALE, PREVIEW_SIZE, PREVIEW_TILT_ANGLE, PREVIEW_WET_MIX, PROCREATE_PREVIEW_CANVAS, bundled_brush_preview};
+pub use brush_previews::{BrushPreview, PreviewSample, PREVIEW_CANVAS, PREVIEW_PRESSURE_MIN, PREVIEW_PRESSURE_SCALE, PREVIEW_SIZE, PREVIEW_TILT_ANGLE, PREVIEW_WET_MIX, PROCREATE_PREVIEW_CANVAS, TOOL_PREVIEW_FIRST, bundled_brush_preview, tool_preview_id, tool_preview_ids};
 pub use brush_settings::{
     tool_action_label, BrushCurveKey, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
@@ -183,7 +183,7 @@ mod panel_bridges;
 pub use panel_bridges::{PackedContourCommand, PanelBridge, PanelBridgeReceiver, PanelBridgeMeasure, PanelColumnMeasure, PanelBridgeFrame, PanelBridgePath, PanelColumnGeometry, PanelVectorSurface, PanelVectorCache};
 pub use drawers::{
     ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor, PhoneDrawerAnchor, DrawerConnection, DrawerDismissal,
-    DrawerFrameQuery, DrawerFrame, DrawerColorMeasure, DrawerMenuMeasurement, DrawerMeasure, DrawerPlacement, DrawerScale, DrawerSource, DrawerTabs, DrawerTileMeasurement, TileAnchor, drawer_frame,
+    DrawerFrameQuery, DrawerFrame, DrawerColorMeasure, DrawerMenuMeasurement, DrawerMeasure, DrawerPicker, DrawerPlacement, DrawerScale, DrawerSource, DrawerTabs, DrawerTileMeasurement, TileAnchor, drawer_frame,
 };
 mod interaction;
 mod layout;
@@ -200,8 +200,8 @@ mod session_gate;
 pub use session_gate::Gated;
 mod layer_relationships;
 pub use layer_relationships::{LayerAttachmentControl, LayerConnection, LayerRelation, LayerRelationKind};
-pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
-pub use session::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarSide, CanvasBarView, place_canvas_bar, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
+pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSet, DrawerPickerRow, DrawerPickerView, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
+pub use session::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, FittedBarRect, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, resolve_bar_entries, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
 pub mod keymaps;
 mod settings;
 mod saved_state;
@@ -247,7 +247,7 @@ pub use interaction::{
     TouchPolicy, UiInput,
 };
 pub use layout::{
-    Axis, Bounds, CollapsedColumn, CollapsedColumnPlacement, CollapsedGroup, OpenColumn,
+    Axis, BarEntry, Bounds, CollapsedColumn, CollapsedColumnPlacement, CollapsedGroup, OpenColumn,
     ColumnIcon, ColumnStack, Divider, DockBand, DockItem,
     DividerDrag, DividerGive, DockLayout, DockNode, DockTarget, LayoutResolveInput, Edge, EdgeAlignment, EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTarget, EDGE_GRAB_CATCH_UP_MS,
     EDGE_GRAB_DISTANCE, FloatingGroup, FloatingResizeHandle,
@@ -1812,6 +1812,8 @@ pub struct UiState {
     pub tool_set: ToolSetView,
     pub tool_panels: ToolPanels,
     pub canvas_bar: Option<CanvasBarView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_bar: Option<CanvasBarView>,
     pub layers: Vec<LayerState>,
     pub layer_tools: LayersView,
     pub new_drawing: Option<NewDrawingDialogView>,
@@ -2366,7 +2368,8 @@ pub mod regions {
     pub const BUBBLES: u32 = 8192;
     pub const TILT_CALIBRATION: u32 = 16384;
     pub const CANVAS_BAR_GEOMETRY: u32 = 32768;
-    pub const ALL: u32 = 65535;
+    pub const SETTINGS_BAR: u32 = 65536;
+    pub const ALL: u32 = 131071;
 }
 
 #[cfg(test)]

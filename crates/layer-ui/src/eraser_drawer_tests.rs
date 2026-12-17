@@ -17,7 +17,7 @@ fn first_other_drawing_brush(s: &UiSession<Recorder>, exclude: u32) -> u32 {
 
 fn open_anchored_erasers_drawer(s: &mut UiSession<Recorder>) {
     s.state.customization.drawer = Some(ContentDrawer {
-        brush_family: Some(crate::BrushSetFamily::Eraser),
+        picker: Some(crate::DrawerPicker::Brush { family: crate::BrushSetFamily::Eraser }),
         layer_properties: None,
         tool_set: None,
         sets_column: false,
@@ -537,6 +537,7 @@ fn eraser_drawer_search_recents_pins_and_upgrade_fallback() {
 #[test]
 fn eraser_drawer_vector_layer_exposes_and_switches_all_three_vector_eraser_modes() {
     let mut s = session(Platform::Gtk);
+    adopt_preset(&mut s, WorkspacePreset::Painter);
     invoke(&mut s, CommandId::NewVectorLayer);
     invoke(&mut s, CommandId::Eraser);
     open_anchored_erasers_drawer(&mut s);
@@ -547,13 +548,16 @@ fn eraser_drawer_vector_layer_exposes_and_switches_all_three_vector_eraser_modes
         (CommandId::EraseToIntersection, VectorEraser::ToIntersection),
     ];
     for (cmd, mode) in expected {
-        let modes = &s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().vector_modes;
-        assert_eq!(modes.len(), 3);
-        let action = modes.iter().find(|m| m.action == UiAction::Invoke { command: cmd }).unwrap().action.clone();
-        s.dispatch(action).unwrap();
+        let bar = s.state().settings_bar.as_ref().expect("vector eraser settings bar");
+        assert_eq!(bar.key.as_deref(), Some("vector_eraser"));
+        let ToolOption::Choice { items, .. } = &bar.items[0].option else { panic!("expected vector-eraser-mode choice") };
+        assert_eq!(items.len(), 3);
+        let action = items.iter().find(|m| m.action == UiAction::Invoke { command: cmd }).unwrap().action.clone();
+        s.dispatch(UiAction::CanvasBarEdit { context: bar.context, action: Box::new(action) }).unwrap();
         assert_eq!(s.state().settings.vector_eraser, mode);
-        let modes_after = &s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap().vector_modes;
-        assert!(modes_after.iter().find(|m| m.action == UiAction::Invoke { command: cmd }).unwrap().selected);
+        let bar_after = s.state().settings_bar.as_ref().unwrap();
+        let ToolOption::Choice { items: after, .. } = &bar_after.items[0].option else { panic!() };
+        assert!(after.iter().find(|m| m.action == UiAction::Invoke { command: cmd }).unwrap().selected);
     }
 }
 
@@ -627,7 +631,7 @@ fn eraser_drawer_layout_choice_separates_sketch_from_paint_and_photo_and_resolve
 
     s.dispatch(UiAction::ActivateHeaderItem { id: eraser_header_id }).unwrap();
     let drawer = s.state().customization.drawer.as_ref().expect("second tap opens Erasers drawer");
-    assert_eq!(drawer.brush_family, Some(crate::BrushSetFamily::Eraser));
+    assert_eq!(drawer.brush_family(), Some(crate::BrushSetFamily::Eraser));
     let lib = s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap();
     assert_eq!(lib.eyebrow.as_ref(), "Erasers");
 
@@ -658,7 +662,7 @@ fn eraser_drawer_layout_choice_separates_sketch_from_paint_and_photo_and_resolve
     }).unwrap().id;
     s.dispatch(UiAction::ActivateTile { panel: Panel::Toolbar, tile: photo_eraser_tile }).unwrap();
     let photo_drawer = s.state().customization.drawer.as_ref().expect("Photo Eraser opens panel drawer");
-    assert_eq!(photo_drawer.brush_family, None);
+    assert_eq!(photo_drawer.brush_family(), None);
     assert_eq!(photo_drawer.columns, vec![vec![Panel::Tools], vec![Panel::ToolSettings]]);
 }
 

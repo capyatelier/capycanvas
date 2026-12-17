@@ -284,7 +284,16 @@ tool-figures-polygon = Çokgen
 tool-figures-star = Yıldız
 tool-control-corner-radius = Köşe yarıçapı
 tool-control-corners = Köşe sayısı
+tool-control-corners-count = { $count ->
+    [one] { $count } köşe
+   *[other] { $count } köşe
+}
 tool-control-points = Kol sayısı
+tool-control-points-count = { $count ->
+    [one] { $count } kol
+   *[other] { $count } kol
+}
+tool-control-outline-or-fill = Anahat veya dolgu
 tool-control-inner-radius = İç yarıçap
 brush-preset-soft-blender = Yumuşak karıştırıcı
 brush-preset-blur = Bulanıklaştırma
@@ -587,6 +596,8 @@ tool-group-drawing = Çizim
 brush-library-title = Fırçalar
 brush-library-blenders-title = Karıştırıcılar
 brush-library-erasers-title = Silgiler
+brush-library-fill-and-shape-title = Dolgu ve Şekil
+tool-picker-set-shape = Şekil
 brush-library-recent = Son Kullanılanlar
 brush-library-search = Fırça ara
 brush-library-new-set = Yeni Set
@@ -625,6 +636,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } / { 
 brush-library-import-skipped-one = Kullanılamayan 1 fırça veya set başvurusu atlandı
 brush-library-import-skipped-many = Kullanılamayan { $count } fırça veya set başvurusu atlandı
 brush-library-no-matches = Eşleşen fırça yok
+tool-picker-no-matches = Eşleşen araç yok
 brush-library-recent-empty = Boyarken kullandığınız fırçalar burada görünür
 brush-library-new-or-manage = Yeni set veya fırçaları yönet
 brush-library-tip-load-failed = Bu fırçanın ucu yüklenemedi

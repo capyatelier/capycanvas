@@ -271,6 +271,11 @@ impl ColorPickerState {
     }
 }
 
+pub(crate) enum SettingEntry<'a> {
+    Single(&'a ToolSetting),
+    Range { id: &'static str, label: std::sync::Arc<str>, bounds: [&'a ToolSetting; 2] },
+}
+
 pub(crate) fn tool_panel_settings<'a>(
     settings: &'a [ToolSetting], keys: Option<&'a [&'static str]>,
 ) -> impl Iterator<Item = &'a ToolSetting> {
@@ -278,6 +283,82 @@ pub(crate) fn tool_panel_settings<'a>(
 }
 
 impl UiState {
+    pub(crate) fn joined_tool_actions(&self) -> Vec<(&ToolSettingAction, &CommandState)> {
+        self.tool_actions.iter()
+            .filter_map(|action| self.commands.iter().find(|c| c.id == action.command).map(|state| (action, state)))
+            .collect()
+    }
+
+    pub(crate) fn choice_option(id: &'static str, label: std::sync::Arc<str>, segmented: bool, mut items: Vec<ToolSetItem>) -> Option<ToolOption> {
+        if let Some(selected) = items.iter().rposition(|item| item.selected) {
+            for (index, item) in items.iter_mut().enumerate() { item.selected = index == selected; }
+        }
+        (items.len() > 1).then_some(ToolOption::Choice {
+            id, label, segmented, labeled: false, columns: None, beside: None, before: None, heading: None, items,
+        })
+    }
+
+    pub(crate) fn grouped_action_choice(&self, group: ToolActionGroup, joined: &[(&ToolSettingAction, &CommandState)]) -> Option<ToolOption> {
+        let items = joined.iter().filter(|(action, _)| action.group() == Some(group))
+            .map(|(_, state)| state.choice_item(state.label.clone())).collect();
+        Self::choice_option(group.id(), group.localized_label(&self.localization), group.segmented(), items)
+    }
+
+    pub(crate) fn setting_entries<'a>(&self, settings: impl IntoIterator<Item = &'a ToolSetting>, pair_tonal: bool) -> Vec<SettingEntry<'a>> {
+        let mut out = Vec::new();
+        let mut fields = settings.into_iter().peekable();
+        while let Some(field) = fields.next() {
+            if pair_tonal && field.id == "tonal_lower" && fields.peek().is_some_and(|next| next.id == "tonal_upper") {
+                out.push(SettingEntry::Range {
+                    id: "tonal",
+                    label: self.localization.text(MessageId::TOOLBAR_RANGE_IN_STOPS_RELATIVE_TO_REFERENCE_WHITE_0),
+                    bounds: [field, fields.next().unwrap()],
+                });
+            } else {
+                out.push(SettingEntry::Single(field));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn tool_setting_options(&self) -> Vec<ToolOption> {
+        let mut options = Vec::new();
+        if let LayerCanvasTool::Figure { shape, .. } = self.layer_tools.tool {
+            let modes = self.tool_set.subtools.iter().filter(|item| matches!(
+                item.action,
+                UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: s, .. } } } if s == shape
+            )).cloned().collect();
+            options.extend(Self::choice_option("figure-mode", self.localization.text(MessageId::TOOL_CONTROL_OUTLINE_OR_FILL), true, modes));
+        }
+        let eraser_modes = self.tool_set.subtools.iter().filter(|item| matches!(
+            item.action,
+            UiAction::Invoke { command: CommandId::EraseTouchedPart | CommandId::EraseWholePaths | CommandId::EraseToIntersection }
+        )).cloned().collect();
+        if let Some(choice) = Self::choice_option("vector-eraser-mode", self.localization.text(MessageId::COMMAND_ERASER), true, eraser_modes) {
+            return vec![choice];
+        }
+        let joined = self.joined_tool_actions();
+        let mut seen_groups = Vec::new();
+        for &(action, state) in &joined {
+            if let Some(group) = action.group() && action.checkable {
+                if !seen_groups.contains(&group) {
+                    seen_groups.push(group);
+                    options.extend(self.grouped_action_choice(group, &joined));
+                }
+                continue;
+            }
+            options.push(ToolOption::Action { state: state.clone(), checkable: action.checkable });
+        }
+        options.extend(self.tool_extra.iter().cloned());
+        for entry in self.setting_entries(&self.tool_settings, true) {
+            options.push(match entry {
+                SettingEntry::Single(field) => ToolOption::Numeric(field.clone()),
+                SettingEntry::Range { id, label, bounds: [low, high] } => ToolOption::Range { id, label, bounds: [low.clone(), high.clone()] },
+            });
+        }
+        options
+    }
+
     pub fn tool_panel_settings(&self) -> impl Iterator<Item = &ToolSetting> {
         tool_panel_settings(&self.tool_settings, self.key_settings.as_deref())
     }
@@ -358,7 +439,7 @@ impl UiState {
             | UiAction::CurveEditor { target: crate::CurveEditorTarget::BrushInput { .. }, .. } => {
                 self.brush_settings.as_ref().is_some_and(|view| view.available)
             }
-            UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. } => {
+            UiAction::SetToolSetting { id, .. } | UiAction::StepToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. } => {
                 crate::tool_settings::shown(&self.tool_settings, id).is_some()
                     || self.brush_settings.as_ref().is_some_and(|view| view.shows(id))
                     || offered_choice()
@@ -389,37 +470,13 @@ impl UiState {
                 ApplyTransform | CancelTransform | CompleteSelection | CancelSelection
             )
         };
-        let action = |a: &ToolSettingAction| {
-            self.commands
-                .iter()
-                .find(|c| c.id == a.command)
-                .map(|state| ToolOption::Action {
-                    state: state.clone(),
-                    checkable: a.checkable,
-                })
+        let joined = self.joined_tool_actions();
+        let to_action = |(a, state): &(&ToolSettingAction, &CommandState)| ToolOption::Action {
+            state: (*state).clone(),
+            checkable: a.checkable,
         };
-        options.extend(
-            self.tool_actions
-                .iter()
-                .filter(|a| completion(a.command))
-                .filter_map(action),
-        );
-        let choice = |id, label: std::sync::Arc<str>, segmented, mut items: Vec<ToolSetItem>| {
-            if let Some(selected) = items.iter().rposition(|item| item.selected) {
-                for (index, item) in items.iter_mut().enumerate() { item.selected = index == selected; }
-            }
-            (items.len() > 1).then_some(ToolOption::Choice {
-                id,
-                label,
-                segmented,
-                labeled: false,
-                columns: None,
-                beside: None,
-                before: None,
-                heading: None,
-                items,
-            })
-        };
+        options.extend(joined.iter().filter(|(a, _)| completion(a.command)).map(to_action));
+        let choice = Self::choice_option;
         if !self.toolbar_context().operation {
             options.extend(choice("tool", self.localization.text(MessageId::TOOLBAR_TOOL), false, self.tool_set.groups.clone()));
             let (samples, variants): (Vec<_>, Vec<_>) = self
@@ -454,14 +511,7 @@ impl UiState {
             ToolActionGroup::FillScope,
             ToolActionGroup::ColorMixing,
         ] {
-            let items = self
-                .tool_actions
-                .iter()
-                .filter(|a| a.group() == Some(group))
-                .filter_map(|a| self.commands.iter().find(|c| c.id == a.command))
-                .map(|c| c.choice_item(c.label.clone()))
-                .collect();
-            let option = choice(group.id(), group.localized_label(&self.localization), group.segmented(), items);
+            let option = self.grouped_action_choice(group, &joined);
             if group == ToolActionGroup::ColorMixing { grouped_choices.extend(option); }
             else { options.extend(option); }
         }
@@ -469,20 +519,22 @@ impl UiState {
             .filter(|option| !matches!(option,ToolOption::Choice {id:"gradient-shape",..})).cloned().partition(|option| option.anchor().is_some());
         options.extend(extras);
         let details = options.len();
-        let mut fields = self.tool_settings.iter().peekable();
-        while let Some(field) = fields.next() {
-            while let Some(index) = anchored.iter().position(|option| option.anchor() == Some(field.id)) {
+        for entry in self.setting_entries(&self.tool_settings, true) {
+            let anchor_id = match &entry {
+                SettingEntry::Single(field) => field.id,
+                SettingEntry::Range { bounds: [low, _], .. } => low.id,
+            };
+            while let Some(index) = anchored.iter().position(|option| option.anchor() == Some(anchor_id)) {
                 options.push(anchored.remove(index));
             }
-            if field.id == "tonal_lower" && fields.peek().is_some_and(|f| f.id == "tonal_upper") {
-                options.push(ToolOption::Range {
-                    id: "tonal",
-                    label: self.localization.text(MessageId::TOOLBAR_RANGE_IN_STOPS_RELATIVE_TO_REFERENCE_WHITE_0),
-                    bounds: [field.clone(), fields.next().unwrap().clone()],
-                });
-            } else {
-                options.push(ToolOption::Numeric(field.clone()));
-            }
+            options.push(match entry {
+                SettingEntry::Single(field) => ToolOption::Numeric(field.clone()),
+                SettingEntry::Range { id, label, bounds: [low, high] } => ToolOption::Range {
+                    id,
+                    label,
+                    bounds: [low.clone(), high.clone()],
+                },
+            });
         }
         options.extend(anchored);
         if !grouped_choices.is_empty() {
@@ -496,10 +548,7 @@ impl UiState {
                 _ => "",
             }));
         }
-        for a in self.tool_actions.iter().filter(|a| !completion(a.command) && a.group().is_none()) {
-            let Some(option) = action(a) else { continue };
-            options.push(option);
-        }
+        options.extend(joined.iter().filter(|(a, _)| !completion(a.command) && a.group().is_none()).map(to_action));
         options
     }
 }
@@ -734,7 +783,11 @@ pub fn toolbar_slider_styled_layout(width: f32, height: f32, axis: Axis, tile: T
 /// Icons belong to the shared field schema, including compact native hosts.
 pub fn tool_setting_icon(id: &str) -> &'static str {
     match id {
-        "size" | "unfilled_size" => "brush-size",
+        "size" => "brush-size",
+        "unfilled_size" => "size",
+        "figure_corner_radius" => "corner-points",
+        "figure_corners" => "polygon",
+        "figure_points" | "figure_inner_radius" => "star",
         "size_jitter" => "size-variation",
         "opacity" => "opacity",
         "flow" => "flow",

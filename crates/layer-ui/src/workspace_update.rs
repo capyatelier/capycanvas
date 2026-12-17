@@ -45,6 +45,8 @@ pub struct WorkspaceUpdate {
     /// None ends the presentation, including cancellation and undo/redo.
     pub drag: Option<WorkspaceDragPresentation>,
     pub canvas_bar: Option<crate::CanvasBarPresentation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_bar: Option<crate::CanvasBarPresentation>,
 }
 
 /// Absolute reflow publication shared by native transports and Wasm. Apply only

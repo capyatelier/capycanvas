@@ -147,6 +147,18 @@ The Crop tool (C; Shift+C in the GIMP keys) is in the Tools toolbar of the Photo
   - A crop that would exceed the drawing's tile or memory limits is refused before anything changes; the reason suggests Delete Cropped Pixels.
 - **Cancel** (Escape), Undo and switching tools close the crop and leave the drawing as it was. Losing window focus rolls back only a handle drag in progress.
 
+## Settings bar
+
+Sketch has no Tool panel. Tools that aren't brushes show their main settings on a second bar, `CanvasBarKind::Settings`, centered at the bottom of the canvas. Paint and Photo keep the Tool panel and never show it (`DockLayout::fixed_settings`).
+
+- **One job each:** the action bar is what to do with an object, the settings bar is how the tool works. A tool whose action bar already holds its settings, such as Transform or Crop, gets no settings bar. Selecting something doesn't move or resize the settings bar, and the action bar treats it as an obstacle, so a bar that needs the bottom edge sits just above it.
+- **What it shows:** `TOOL_BAR_SCHEMAS` in `canvas_bar/settings.rs` lists every setting of a tool in order, with the ones that show by default. Values, limits and actions come from the same `ToolOption` list as the Tool panel. To give a tool a bar, add its row there; a setting only needs its own line in `setting_face` when the default look is wrong.
+- **Look:** Tiles above apply. Square buttons are full-height tiles. Sliders, value menus, count text and the gradient strip are 26 pixels high, 5 pixels clear above and below. A slider carries its icon or name and its number inside and fills in gray, because blue means on. Use an icon alone where drawing apps agree on it and a word where an icon would be a guess, never both. A row of modes is icons only. Counts are −, number, +.
+- **⋮** lists the settings that apply right now, each with an eye, its icon and name, its control and a grip. The list is kept in `DockLayout.bar_settings` under the tool's key, holds settings that don't apply at the moment, and changes as one undoable layout edit. Reset removes the entry.
+- **Narrow screens:** sliders shrink first. If they still don't fit, the bar shows one at a time with dots below it, and a swipe up or down shows the next.
+- **Hosting:** the bar is a second mount of `ToolSettingsPanel` (`PanelSlot::SettingsBar`) and draws its fields in `NumberRowMode::Bar`, so dragging, precision, typing, stepping and accessibility are the Tool panel's. Its edits travel in `CanvasBarEdit` and are refused when the bar they came from is gone.
+- **Tests:** `crates/layer-ui/src/settings_bar_tests.rs` and the settings bar tests in `crates/layer-ui-app/src/panels/tool_settings.rs`.
+
 ## Implementation
 
 - **Shared model:** `crates/layer-ui/src/canvas_bar.rs` holds the context derivation, items, `CanvasBarEdit` validation, fitting, placement and the More menu. Transform geometry and modes live in `crates/layer-ui/src/operation.rs`, and the crop frame, its constraints and Straighten in `crates/layer-ui/src/crop.rs`. Applying a crop builds one `CanvasGeometryPlan` in `crates/layer-core/src/canvas_geometry.rs`. The crop bar takes its items from Tool Options, less Cancel and Apply; the transform bar takes the modes, the mode's own controls, Flip Horizontal and Snap from them.

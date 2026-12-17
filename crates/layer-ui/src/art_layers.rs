@@ -2097,7 +2097,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tonal=self.cancel_tonal();
         let effect = self.cancel_effect_gesture()?;
         let sdr = self.cancel_sdr_gesture()?;
-        let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points();
+        let transform = self.cancel_object_interaction()? || self.cancel_transform()? || self.cancel_vector_move() | self.cancel_vector_path() | self.cancel_vector_points() | self.cancel_vector_width_scrub();
         self.cancel_ruler_gesture();
         let selection = self.selection_tools.cancel();
         let region = self.region_tools.cancellable();

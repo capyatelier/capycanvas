@@ -80,6 +80,7 @@ const STROKE_DEFERRED_REGIONS: u32 = CHROME_IGNORED_REGIONS
     | layer_ui::regions::DOCUMENT
     | layer_ui::regions::COMMANDS
     | layer_ui::regions::CANVAS_BAR
+    | layer_ui::regions::SETTINGS_BAR
     | layer_ui::regions::HISTOGRAM;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +145,8 @@ pub enum ContinuousKey {
     EffectSet(u64, String),
     EffectLayerOpacity(u64),
     EffectNumber(u64, String),
+    GradientStopMove(layer_ui::GradientDestination, usize),
+    CanvasBarMove(layer_ui::CanvasBarContext, Box<ContinuousKey>),
     ProofDial,
 }
 
@@ -167,6 +170,11 @@ fn effect_action_continuous_key(action: &EffectAction) -> Option<ContinuousKey> 
             key,
             operation: NumericOperation::Value { .. } | NumericOperation::Position { .. },
         } => Some(ContinuousKey::EffectNumber(*layer, key.clone())),
+        EffectAction::Gradient {
+            target,
+            edit: layer_ui::GradientEdit::Stop { index: Some(index), remove: false, .. }
+                | layer_ui::GradientEdit::Position { index, .. },
+        } => Some(ContinuousKey::GradientStopMove(target.clone(), *index)),
         EffectAction::Gesture {
             phase: ContactPhase::Move,
             action,
@@ -205,6 +213,18 @@ fn continuous_action_key(action: &UiAction) -> Option<ContinuousKey> {
                 id.clone(),
                 *gesture_id,
             )),
+            UiAction::Effect { action: EffectAction::Gesture { phase: ContactPhase::Move, action } } => {
+                effect_action_continuous_key(action)
+            }
+            _ => None,
+        },
+        UiAction::CanvasBarEdit { context, action } => match action.as_ref() {
+            UiAction::ToolSettingContact { phase: ContactPhase::Move, .. }
+            | UiAction::ToolbarEdit { .. }
+            | UiAction::Effect { action: EffectAction::Gesture { phase: ContactPhase::Move, .. } } => {
+                continuous_action_key(action)
+                    .map(|inner| ContinuousKey::CanvasBarMove(*context, Box::new(inner)))
+            }
             _ => None,
         },
         UiAction::SetZoom { .. } => Some(ContinuousKey::Zoom),
@@ -262,8 +282,17 @@ fn continuous_action_key(action: &UiAction) -> Option<ContinuousKey> {
     }
 }
 
+fn unwrap_edit_action(mut action: &UiAction) -> &UiAction {
+    loop {
+        match action {
+            UiAction::CanvasBarEdit { action: inner, .. } | UiAction::ToolbarEdit { action: inner, .. } => action = inner,
+            _ => return action,
+        }
+    }
+}
+
 fn is_continuous_document_edit(action: &UiAction) -> bool {
-    match action {
+    match unwrap_edit_action(action) {
         UiAction::SetLayerOpacity { .. } => true,
         UiAction::Effect { action } => matches!(
             action,
@@ -1551,7 +1580,7 @@ impl OwnerRuntime {
         }
         if let UiAction::Effect {
             action: EffectAction::Gesture { phase, .. },
-        } = action
+        } = unwrap_edit_action(action)
         {
             match phase {
                 ContactPhase::Down | ContactPhase::Move => {
@@ -8190,6 +8219,7 @@ mod tests {
             (layer_ui::regions::BUBBLES, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow, SnapshotDelivery::SendNow),
             (layer_ui::regions::TILT_CALIBRATION, SnapshotDelivery::Skip, SnapshotDelivery::Skip, SnapshotDelivery::Skip),
             (layer_ui::regions::CANVAS_BAR_GEOMETRY, SnapshotDelivery::Skip, SnapshotDelivery::Skip, SnapshotDelivery::Skip),
+            (layer_ui::regions::SETTINGS_BAR, SnapshotDelivery::SendNow, SnapshotDelivery::Defer, SnapshotDelivery::Defer),
         ];
         let covered = table.iter().fold(0u32, |acc, (region, ..)| acc | *region);
         assert_eq!(covered, layer_ui::regions::ALL);
@@ -11685,5 +11715,52 @@ mod tests {
         });
         owner.turn();
         assert_eq!(owner.host_error(), None);
+    }
+
+    #[test]
+    fn continuous_action_key_coalesces_wrapped_canvas_bar_moves_by_context_and_gesture() {
+        let ctx1 = layer_ui::CanvasBarContext { generation: 1, kind: layer_ui::CanvasBarKind::Settings };
+        let ctx2 = layer_ui::CanvasBarContext { generation: 2, kind: layer_ui::CanvasBarKind::Settings };
+        let move_action = |ctx, value, gesture_id, phase| UiAction::CanvasBarEdit {
+            context: ctx,
+            action: Box::new(UiAction::ToolSettingContact {
+                id: "tolerance".into(),
+                value: Some(value),
+                phase,
+                gesture_id,
+            }),
+        };
+        assert_eq!(
+            continuous_action_key(&move_action(ctx1, 0.2, 5, ContactPhase::Move)),
+            continuous_action_key(&move_action(ctx1, 0.7, 5, ContactPhase::Move)),
+        );
+        assert_ne!(
+            continuous_action_key(&move_action(ctx1, 0.2, 5, ContactPhase::Move)),
+            continuous_action_key(&move_action(ctx2, 0.7, 5, ContactPhase::Move)),
+        );
+        assert_ne!(
+            continuous_action_key(&move_action(ctx1, 0.2, 5, ContactPhase::Move)),
+            continuous_action_key(&move_action(ctx1, 0.7, 6, ContactPhase::Move)),
+        );
+        for phase in [ContactPhase::Down, ContactPhase::Up, ContactPhase::Cancel] {
+            assert_eq!(continuous_action_key(&move_action(ctx1, 0.2, 5, phase)), None);
+        }
+        let target = layer_ui::GradientDestination::Tool { epoch: 1 };
+        let grad_move = |ctx, pos, index| UiAction::CanvasBarEdit {
+            context: ctx,
+            action: Box::new(target.edit_action(
+                layer_ui::GradientEdit::Stop { index: Some(index), position: pos, color: None, remove: false },
+                Some(ContactPhase::Move),
+            )),
+        };
+        assert_eq!(
+            continuous_action_key(&grad_move(ctx1, 0.25, 1)),
+            continuous_action_key(&grad_move(ctx1, 0.65, 1)),
+        );
+        assert_ne!(
+            continuous_action_key(&grad_move(ctx1, 0.25, 1)),
+            continuous_action_key(&grad_move(ctx1, 0.65, 2)),
+        );
+        assert!(is_continuous_document_edit(&grad_move(ctx1, 0.25, 1)));
     }
 }

@@ -292,6 +292,7 @@ pub enum BrushLibraryAction {
     BackToLibrary,
     NewBrushFromCurrent,
     SelectSet { set: SetKey },
+    SelectDrawerPickerSet { slot: crate::ToolSlotId },
     SelectRecent,
     SetSearch { query: String },
     BeginRenameSet { set: SetKey },
@@ -2448,8 +2449,6 @@ pub struct BrushLibraryView {
     pub share_preferred: bool,
     pub destinations: Vec<LibrarySetDestination>,
     pub sheet: Option<BrushLibrarySheetView>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub vector_modes: Vec<crate::ToolSetItem>,
 }
 
 fn lib_action(action: BrushLibraryAction) -> UiAction {

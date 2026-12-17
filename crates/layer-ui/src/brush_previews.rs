@@ -16,10 +16,67 @@ macro_rules! previews {
     };
 }
 
+pub const TOOL_PREVIEW_FIRST: u32 = 0x0080_0000;
+
+macro_rules! tool_preview_table {
+    ($($variant:pat => $name:literal),* $(,)?) => {
+        const TOOL_PREVIEWS: &[(&str, &[u8], &[u8])] = &[
+            $(($name,
+                include_bytes!(concat!("../../../assets/tool-previews/", $name, "-light.webp")),
+                include_bytes!(concat!("../../../assets/tool-previews/", $name, "-dark.webp")),
+            ),)*
+        ];
+
+        pub fn tool_preview_id(variant: crate::ToolVariant) -> Option<u32> {
+            use crate::{CommandId, FigureShape, RulerKind, ToolVariant};
+            use layer_core::GradientShape;
+            let mut idx = 0u32;
+            $(
+                if matches!(variant, $variant) {
+                    return Some(TOOL_PREVIEW_FIRST + idx);
+                }
+                idx += 1;
+            )*
+            let _ = idx;
+            None
+        }
+    };
+}
+
+tool_preview_table! {
+    ToolVariant::Command { command: CommandId::Fill } => "fill",
+    ToolVariant::Command { command: CommandId::LassoFill } => "lasso-fill",
+    ToolVariant::Command { command: CommandId::EncloseFill } => "enclose-and-fill",
+    ToolVariant::Command { command: CommandId::PaintUnfilled } => "paint-unfilled",
+    ToolVariant::Gradient { shape: GradientShape::Linear } => "gradient-linear",
+    ToolVariant::Gradient { shape: GradientShape::Radial } => "gradient-radial",
+    ToolVariant::Gradient { shape: GradientShape::Reflected } => "gradient-reflected",
+    ToolVariant::Figure { shape: FigureShape::Line } => "line",
+    ToolVariant::Figure { shape: FigureShape::Rectangle } => "rectangle",
+    ToolVariant::Figure { shape: FigureShape::Ellipse } => "ellipse",
+    ToolVariant::Figure { shape: FigureShape::Polygon } => "polygon",
+    ToolVariant::Figure { shape: FigureShape::Star } => "star",
+    ToolVariant::Figure { shape: FigureShape::Path } => "path",
+    ToolVariant::Ruler { kind: RulerKind::Straight } => "ruler-straight",
+    ToolVariant::Ruler { kind: RulerKind::Parallel } => "ruler-parallel",
+    ToolVariant::Ruler { kind: RulerKind::Radial } => "ruler-radial",
+}
+
+pub fn tool_preview_ids() -> impl Iterator<Item = (u32, &'static str)> {
+    TOOL_PREVIEWS
+        .iter()
+        .enumerate()
+        .map(|(idx, &(name, _, _))| (TOOL_PREVIEW_FIRST + idx as u32, name))
+}
+
 pub fn bundled_brush_preview(id: u32, theme: crate::Theme) -> Option<&'static [u8]> {
+    let tool = id.checked_sub(TOOL_PREVIEW_FIRST).and_then(|idx| {
+        let &(_, light, dark) = TOOL_PREVIEWS.get(idx as usize)?;
+        Some(if theme == crate::Theme::Dark { dark } else { light })
+    });
     match theme {
-        crate::Theme::Dark => previews!(id, "dark"),
-        crate::Theme::Light => previews!(id, "light"),
+        crate::Theme::Dark => previews!(id, "dark").or(tool),
+        crate::Theme::Light => previews!(id, "light").or(tool),
     }
 }
 

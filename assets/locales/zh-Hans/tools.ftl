@@ -284,7 +284,14 @@ tool-figures-polygon = 多边形
 tool-figures-star = 星形
 tool-control-corner-radius = 圆角半径
 tool-control-corners = 角数
+tool-control-corners-count = { $count ->
+   *[other] { $count } 角
+}
 tool-control-points = 星角数
+tool-control-points-count = { $count ->
+   *[other] { $count } 星角
+}
+tool-control-outline-or-fill = 轮廓或填充
 tool-control-inner-radius = 内半径
 brush-preset-soft-blender = 柔和混色
 brush-preset-blur = 模糊
@@ -587,6 +594,8 @@ tool-group-drawing = 绘画
 brush-library-title = 画笔
 brush-library-blenders-title = 混合器
 brush-library-erasers-title = 橡皮擦
+brush-library-fill-and-shape-title = 填充与形状
+tool-picker-set-shape = 形状
 brush-library-recent = 最近使用
 brush-library-search = 搜索画笔
 brush-library-new-set = 新建画笔组
@@ -625,6 +634,7 @@ brush-library-a11y-brush = { $name }，{ $tool } › { $set }，第 { $position 
 brush-library-import-skipped-one = 已跳过 1 个不可用的画笔或画笔组引用
 brush-library-import-skipped-many = 已跳过 { $count } 个不可用的画笔或画笔组引用
 brush-library-no-matches = 没有匹配的画笔
+tool-picker-no-matches = 没有匹配的工具
 brush-library-recent-empty = 绘制时使用过的画笔会显示在这里
 brush-library-new-or-manage = 新建组或管理画笔
 brush-library-tip-load-failed = 无法加载此画笔的笔尖

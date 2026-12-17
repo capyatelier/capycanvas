@@ -30,9 +30,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let tool = crate::brush_library::library_tool(self.state.library_faces.brush_memory_tool(preset, self.state.brush.tool));
                 let family = self.state.library_faces.brush_family(preset, self.state.brush.tool);
                 let was_open = self.brush_settings.is_some();
+                let was_brush_drawer = self.state.customization.drawer.as_ref().is_some_and(ContentDrawer::is_brush);
                 let session = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
-                let anchored = session.anchored;
-                if !was_open {
+                let anchored = session.anchored && was_brush_drawer;
+                session.anchored = anchored;
+                if !was_brush_drawer {
+                    session.picker = None;
+                }
+                if !was_open || !was_brush_drawer {
                     session.browsing_tool = tool;
                     session.family = family;
                     session.source = crate::brush_library::LibrarySource::Set { set };
@@ -42,7 +47,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.focused = true;
                 session.undo_focus = true;
                 self.brush_history.seed(preset, &self.tools.values(preset));
-                if !anchored && self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
+                let dismiss_drawer = self.phone_layout().is_some()
+                    || self.state.customization.drawer.as_ref().is_some_and(ContentDrawer::is_picker);
+                if !anchored && dismiss_drawer && self.state.customization.drawer.take().is_some() {
                     extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
                 }
                 self.refresh_commands();
@@ -53,7 +60,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_active_live_curve();
                 let was_anchored = self.brush_settings.as_ref().is_some_and(|s| s.anchored);
                 self.brush_settings = None;
-                if was_anchored && self.state.customization.drawer.as_ref().is_some_and(|d| d.is_brush()) {
+                if was_anchored && self.state.customization.drawer.as_ref().is_some_and(|d| d.is_picker()) {
                     self.state.customization.drawer = None;
                     extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
                 }
@@ -1433,7 +1440,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let viewport = self.logical_viewport.or(last_viewport);
         let mut tile_scale = None;
         if anchored {
-            if let Some(drawer) = self.state.customization.drawer.as_ref().filter(|d| d.is_brush()) {
+            if let Some(drawer) = self.state.customization.drawer.as_ref().filter(|d| d.is_picker()) {
                 let resolved_vp = viewport.unwrap_or([1440., 900.]);
                 tile_scale = drawer.tile_scale(&self.state.workspace.layout, resolved_vp).map(DrawerScale::factor);
                 if let Some(viewport) = viewport
@@ -1469,7 +1476,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 bounds.height = brush_settings::BRUSH_SETTINGS_HEIGHT;
             }
             let session_ref = self.brush_settings.as_ref().unwrap();
-            let library = self.build_brush_library_view(session_ref);
             let mut view = brush_settings::unavailable_view(
                 bounds,
                 session_ref.narrow,
@@ -1483,11 +1489,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             view.preset = self.state.brush.preset;
             view.page = crate::brush_library::LibraryPage::Library;
             view.can_back = false;
-            view.title = library.eyebrow.clone();
-            view.can_undo = self.brush_history.can(false);
-            view.can_redo = self.brush_history.can(true);
-            view.highlighted_brush = session_ref.highlight_brush;
-            view.library = Some(Arc::new(library));
+            if let Some(picker) = session_ref.picker.filter(|&p| p == DrawerPicker::FillAndShape)
+                && let Some(drawer) = self.state.customization.drawer.as_ref()
+            {
+                let tp = self.build_drawer_picker_view(picker, drawer.anchor);
+                view.title = tp.title.clone();
+                view.drawer_picker = Some(Arc::new(tp));
+            } else {
+                let library = self.build_brush_library_view(session_ref);
+                view.title = library.eyebrow.clone();
+                view.can_undo = self.brush_history.can(false);
+                view.can_redo = self.brush_history.can(true);
+                view.highlighted_brush = session_ref.highlight_brush;
+                view.library = Some(Arc::new(library));
+            }
             self.state.brush_settings = Some(view);
             return;
         }

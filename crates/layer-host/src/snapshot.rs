@@ -216,7 +216,10 @@ impl NativeHost {
     ) -> Result<Option<(S::Ok, bool)>, S::Error> {
         let key = SnapshotKey {
             revision: self.session.state().revision,
-            canvas_bar: self.session.canvas_bar_presentation().copied(),
+            canvas_bars: [
+                self.session.canvas_bar_presentation().copied(),
+                self.session.settings_bar_presentation().copied(),
+            ],
             localization_generation: self.localization_generation(),
             command_search_revision: self.session.command_search_revision(),
             logical: self.logical,
@@ -235,10 +238,10 @@ impl NativeHost {
         let changed_preview = color_preview.as_ref().map(|(_, value)| value)
             .filter(|value| self.last_color_preview.as_ref().is_none_or(|(_, last)| last != *value));
         let color_preview_changed = changed_preview.is_some();
-        let bar_changed = self.last_snapshot.as_ref().is_some_and(|previous| previous.canvas_bar != key.canvas_bar);
+        let bar_changed = self.last_snapshot.as_ref().is_some_and(|previous| previous.canvas_bars != key.canvas_bars);
         if self.last_workspace_model_revision == Some(self.session.workspace_model_revision())
             && self.last_snapshot.as_ref().is_some_and(|previous| {
-                (if bar_changed { SnapshotKey { revision: key.revision, canvas_bar: key.canvas_bar, ..previous.clone() } } else { previous.clone() }) == key
+                (if bar_changed { SnapshotKey { revision: key.revision, canvas_bars: key.canvas_bars, ..previous.clone() } } else { previous.clone() }) == key
             })
         {
             if self.last_camera_revision != Some(camera.revision) || bar_changed || color_preview_changed {
@@ -295,7 +298,7 @@ impl NativeHost {
             && self.last_snapshot.as_ref().is_some_and(|previous| {
                 SnapshotKey {
                     revision: key.revision,
-                    canvas_bar: key.canvas_bar,
+                    canvas_bars: key.canvas_bars,
                     ..previous.clone()
                 } == key
             })
@@ -326,7 +329,7 @@ impl NativeHost {
                     revision: key.revision,
                     logical: key.logical,
                     pixel_scale: key.pixel_scale,
-                    canvas_bar: key.canvas_bar,
+                    canvas_bars: key.canvas_bars,
                     ..previous.clone()
                 } == key
             })

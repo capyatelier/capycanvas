@@ -438,7 +438,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .or_else(|| resolved.primary_family_of_set(set));
 
         let mut extra = 0u32;
-        let anchored = match self.state.customization.drawer.as_ref().and_then(|d| d.brush_family.map(|f| (d.anchor, f))) {
+        let anchored = match self.state.customization.drawer.as_ref().and_then(|d| d.brush_family().map(|f| (d.anchor, f))) {
             Some((_, drawer_family)) if target_family == Some(drawer_family) => true,
             Some((anchor, _)) => {
                 if let Some(next_family) = target_family
@@ -466,6 +466,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         s.anchored = anchored;
         s.page = LibraryPage::Library;
         s.family = target_family;
+        s.picker = target_family.filter(|_| anchored).map(|family| crate::DrawerPicker::Brush { family });
         s.browsing_tool = browsing_tool;
         s.source = LibrarySource::Set { set };
         s.search_return_source = None;
@@ -491,29 +492,41 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn sync_brush_drawer(&mut self) -> u32 {
         let mut extra = 0u32;
-        if let Some(family) = self.state.customization.drawer.as_ref().and_then(|d| d.brush_family) {
-            let needs_open = self.brush_settings.as_ref().is_none_or(|s| !s.anchored || s.family != Some(family));
+        if let Some(picker) = self.state.customization.drawer.as_ref().and_then(|d| d.picker) {
+            let needs_open = self.brush_settings.as_ref().is_none_or(|s| !s.anchored || s.picker != Some(picker));
             if needs_open {
-                let resolved = &self.state.library_faces.resolved;
-                let active_set = (family != BrushSetFamily::Eraser || self.is_erasing())
-                    .then(|| resolved.set_of(self.state.brush.preset))
-                    .flatten()
-                    .filter(|&set| resolved.set_in_family(set, family))
-                    .or_else(|| resolved.first_set_of_family(family))
-                    .unwrap_or_else(|| family.default_set());
-                let tool = family.default_tool();
                 let prev = self.brush_settings.take();
                 let mut session = BrushSettingsSession {
                     page: LibraryPage::Library,
-                    source: LibrarySource::Set { set: active_set },
-                    browsing_tool: tool,
-                    family: Some(family),
+                    picker: Some(picker),
                     anchored: true,
                     section: prev.as_ref().map_or_else(brush_settings::BrushSettingsSection::default, |s| s.section),
                     focused: true,
                     undo_focus: true,
                     ..BrushSettingsSession::default()
                 };
+                match picker {
+                    crate::DrawerPicker::Brush { family } => {
+                        let resolved = &self.state.library_faces.resolved;
+                        let active_set = (family != BrushSetFamily::Eraser || self.is_erasing())
+                            .then(|| resolved.set_of(self.state.brush.preset))
+                            .flatten()
+                            .filter(|&set| resolved.set_in_family(set, family))
+                            .or_else(|| resolved.first_set_of_family(family))
+                            .unwrap_or_else(|| family.default_set());
+                        session.source = LibrarySource::Set { set: active_set };
+                        session.browsing_tool = family.default_tool();
+                        session.family = Some(family);
+                        self.brush_history.seed(self.state.brush.preset, &self.tools.values(self.state.brush.preset));
+                    }
+                    crate::DrawerPicker::FillAndShape => {
+                        let active_set = self.fill_and_shape_active_set();
+                        let entry = self.drawer_pickers.entry(picker).or_default();
+                        if entry.query.trim().is_empty() {
+                            entry.set = active_set;
+                        }
+                    }
+                }
                 if let Some(prev) = prev {
                     session.open_inputs = prev.open_inputs;
                     session.expanded_inputs = prev.expanded_inputs;
@@ -521,7 +534,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     session.curve_epoch = prev.curve_epoch;
                 }
                 self.brush_settings = Some(session);
-                self.brush_history.seed(self.state.brush.preset, &self.tools.values(self.state.brush.preset));
                 self.refresh_brush_settings();
                 self.refresh_commands();
                 extra |= crate::regions::BRUSH | crate::regions::COMMANDS;
@@ -596,12 +608,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     BrushLibraryAction::OpenLibrary => {
                         let (tool, set) = self.brush_location(self.state.brush.preset);
                         let family = self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool);
-                        if self.state.customization.drawer.as_ref().is_some_and(crate::ContentDrawer::is_brush) {
+                        if self.state.customization.drawer.as_ref().is_some_and(crate::ContentDrawer::is_picker) {
                             self.state.customization.drawer = None;
                             extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
                         }
                         let s = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
                         s.anchored = false;
+                        s.picker = None;
                         (s.page, s.browsing_tool, s.family, s.source, s.focused, s.undo_focus) =
                             (LibraryPage::Library, tool, family, LibrarySource::Set { set }, true, true);
                         (s.naming, s.renaming_set, s.search_return_source, s.highlight_brush, s.highlight_set) = (false, None, None, None, None);
@@ -659,10 +672,27 @@ impl<R: CanvasRenderer> UiSession<R> {
                         (s.browsing_tool, s.source, s.search_return_source, s.renaming_set, s.highlight_brush, s.highlight_set) =
                             (browsing_tool, LibrarySource::Set { set }, None, None, None, None);
                     }
+                    BrushLibraryAction::SelectDrawerPickerSet { slot } => {
+                        let picker = self.brush_settings.as_ref()
+                            .and_then(|s| s.picker)
+                            .filter(|&p| p == crate::DrawerPicker::FillAndShape)
+                            .ok_or("Picker is closed")?;
+                        if !Self::is_fill_and_shape_set(slot) {
+                            return Err("Unknown tool set".into());
+                        }
+                        let st = self.drawer_pickers.entry(picker).or_default();
+                        st.set = slot;
+                        st.query.clear();
+                    }
                     BrushLibraryAction::SelectRecent => {
                         let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;
                         (s.source, s.search_return_source, s.renaming_set, s.highlight_brush, s.highlight_set) =
                             (LibrarySource::Recent, None, None, None, None);
+                    }
+                    BrushLibraryAction::SetSearch { query }
+                        if self.brush_settings.as_ref().and_then(|s| s.picker) == Some(crate::DrawerPicker::FillAndShape) =>
+                    {
+                        self.drawer_pickers.entry(crate::DrawerPicker::FillAndShape).or_default().query = query;
                     }
                     BrushLibraryAction::SetSearch { query } => {
                         let resolved = &self.state.library_faces.resolved;
@@ -1042,11 +1072,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             l.text(MessageId::BRUSH_LIBRARY_TITLE)
         };
-        let vector_modes = if session.family == Some(BrushSetFamily::Eraser) {
-            self.vector_eraser_modes()
-        } else {
-            Vec::new()
-        };
         BrushLibraryView {
             eyebrow,
             tool: browsing_tool,
@@ -1065,7 +1090,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             share_preferred,
             destinations,
             sheet,
-            vector_modes,
         }
     }
 }

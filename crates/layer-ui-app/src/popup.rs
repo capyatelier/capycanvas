@@ -99,17 +99,32 @@ pub fn menu_sections(model: &ContextMenu, platform: Platform, localization: &Loc
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PanelMenuKey { pub(crate) id: u64, pub(crate) popup: layer_ui_kit::CapyMenu, panel: layer_ui::Panel, stamp: u64 }
+pub struct PanelMenuKey {
+    pub(crate) id: u64,
+    pub(crate) popup: layer_ui_kit::CapyMenu,
+    panel: layer_ui::Panel,
+    stamp: u64,
+    pub(crate) canvas_bar: Option<(layer_ui::CanvasBarContext, layer_ui::CanvasBarMenuId)>,
+}
 
 impl PanelMenuKey {
     pub(crate) fn new(id: u64, panel: layer_ui::Panel, snap: &UiSnapshot) -> Self {
-        Self { id, panel, popup: Default::default(), stamp: panel_context_stamp(snap, panel) }
+        Self { id, panel, popup: Default::default(), stamp: panel_context_stamp(snap, panel), canvas_bar: None }
     }
 
-    pub(crate) fn is_live(self, snap: &UiSnapshot) -> bool { self.stamp == panel_context_stamp(snap, self.panel) }
+    pub(crate) fn canvas_bar(id: u64, context: layer_ui::CanvasBarContext, menu: layer_ui::CanvasBarMenuId, snap: &UiSnapshot) -> Self {
+        Self { canvas_bar: Some((context, menu)), ..Self::new(id, layer_ui::Panel::ToolSettings, snap) }
+    }
+
+    pub(crate) fn is_live(self, snap: &UiSnapshot) -> bool {
+        match self.canvas_bar {
+            Some((context, id)) => snap.canvas_bar_menu(context, id).is_some(),
+            None => self.stamp == panel_context_stamp(snap, self.panel),
+        }
+    }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MenuSource {
     Published(AppPopupKey),
     Frozen(AppPopupKey, Arc<ContextMenu>),

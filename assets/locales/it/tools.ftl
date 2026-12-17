@@ -284,7 +284,16 @@ tool-figures-polygon = Poligono
 tool-figures-star = Stella
 tool-control-corner-radius = Raggio degli angoli
 tool-control-corners = Angoli
+tool-control-corners-count = { $count ->
+    [one] { $count } angolo
+   *[other] { $count } angoli
+}
 tool-control-points = Punte
+tool-control-points-count = { $count ->
+    [one] { $count } punta
+   *[other] { $count } punte
+}
+tool-control-outline-or-fill = Contorno o riempimento
 tool-control-inner-radius = Raggio interno
 brush-preset-soft-blender = Sfumino morbido
 brush-preset-blur = Sfocatura
@@ -587,6 +596,8 @@ tool-group-drawing = Disegno
 brush-library-title = Pennelli
 brush-library-blenders-title = Sfumini
 brush-library-erasers-title = Gomme
+brush-library-fill-and-shape-title = Riempimento e forma
+tool-picker-set-shape = Forma
 brush-library-recent = Recenti
 brush-library-search = Cerca pennelli
 brush-library-new-set = Nuovo set
@@ -625,6 +636,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } di {
 brush-library-import-skipped-one = Ignorato 1 riferimento a pennello o set non disponibile
 brush-library-import-skipped-many = Ignorati { $count } riferimenti a pennelli o set non disponibili
 brush-library-no-matches = Nessun pennello corrispondente
+tool-picker-no-matches = Nessuno strumento corrispondente
 brush-library-recent-empty = I pennelli con cui dipingi compaiono qui
 brush-library-new-or-manage = Nuovo set o gestisci pennelli
 brush-library-tip-load-failed = Impossibile caricare la punta di questo pennello

@@ -284,7 +284,16 @@ tool-figures-polygon = Vieleck
 tool-figures-star = Stern
 tool-control-corner-radius = Eckenradius
 tool-control-corners = Ecken
+tool-control-corners-count = { $count ->
+    [one] { $count } Ecke
+   *[other] { $count } Ecken
+}
 tool-control-points = Zacken
+tool-control-points-count = { $count ->
+    [one] { $count } Zacke
+   *[other] { $count } Zacken
+}
+tool-control-outline-or-fill = Umriss oder Füllung
 tool-control-inner-radius = Innenradius
 brush-preset-soft-blender = Weicher Mischpinsel
 brush-preset-blur = Weichzeichner
@@ -587,6 +596,8 @@ tool-group-drawing = Zeichnen
 brush-library-title = Pinsel
 brush-library-blenders-title = Verblender
 brush-library-erasers-title = Radierer
+brush-library-fill-and-shape-title = Füllung & Form
+tool-picker-set-shape = Form
 brush-library-recent = Zuletzt verwendet
 brush-library-search = Pinsel suchen
 brush-library-new-set = Neues Set
@@ -625,6 +636,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } von 
 brush-library-import-skipped-one = 1 nicht verfügbarer Pinsel- oder Set-Verweis übersprungen
 brush-library-import-skipped-many = { $count } nicht verfügbare Pinsel- oder Set-Verweise übersprungen
 brush-library-no-matches = Keine passenden Pinsel
+tool-picker-no-matches = Keine passenden Werkzeuge
 brush-library-recent-empty = Pinsel, mit denen du malst, erscheinen hier
 brush-library-new-or-manage = Neues Set oder Pinsel verwalten
 brush-library-tip-load-failed = Die Spitze dieses Pinsels konnte nicht geladen werden

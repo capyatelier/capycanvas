@@ -284,7 +284,16 @@ tool-figures-polygon = Polígono
 tool-figures-star = Estrella
 tool-control-corner-radius = Radio de las esquinas
 tool-control-corners = Esquinas
+tool-control-corners-count = { $count ->
+    [one] { $count } esquina
+   *[other] { $count } esquinas
+}
 tool-control-points = Puntas
+tool-control-points-count = { $count ->
+    [one] { $count } punta
+   *[other] { $count } puntas
+}
+tool-control-outline-or-fill = Contorno o relleno
 tool-control-inner-radius = Radio interior
 brush-preset-soft-blender = Mezclador suave
 brush-preset-blur = Desenfocar
@@ -587,6 +596,8 @@ tool-group-drawing = Dibujo
 brush-library-title = Pinceles
 brush-library-blenders-title = Mezcladores
 brush-library-erasers-title = Borradores
+brush-library-fill-and-shape-title = Relleno y forma
+tool-picker-set-shape = Forma
 brush-library-recent = Recientes
 brush-library-search = Buscar pinceles
 brush-library-new-set = Nuevo conjunto
@@ -625,6 +636,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } de {
 brush-library-import-skipped-one = Se omitió 1 referencia de pincel o conjunto no disponible
 brush-library-import-skipped-many = Se omitieron { $count } referencias de pincel o conjunto no disponibles
 brush-library-no-matches = No hay pinceles coincidentes
+tool-picker-no-matches = No hay herramientas coincidentes
 brush-library-recent-empty = Los pinceles con los que pintas aparecen aquí
 brush-library-new-or-manage = Nuevo conjunto o gestionar pinceles
 brush-library-tip-load-failed = No se pudo cargar la punta de este pincel

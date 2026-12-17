@@ -1252,7 +1252,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         control: ToolbarControl,
         anchor: DrawerAnchor,
     ) -> crate::session_gate::GateResult<UiChange> {
-        if let Some(group)=control.tool_group() {return self.activate_tool_group(group,anchor);}
+        if let Some(group) = control.tool_group_in(self.state.workspace.layout.fixed_settings()) { return self.activate_tool_group(group, anchor); }
         if control == ToolbarControl::Divider {
             return Ok(UiChange::default());
         }

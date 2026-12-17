@@ -283,7 +283,14 @@ tool-figures-polygon = รูปหลายเหลี่ยม
 tool-figures-star = ดาว
 tool-control-corner-radius = รัศมีมุม
 tool-control-corners = จำนวนมุม
+tool-control-corners-count = { $count ->
+   *[other] { $count } มุม
+}
 tool-control-points = จำนวนแฉก
+tool-control-points-count = { $count ->
+   *[other] { $count } แฉก
+}
+tool-control-outline-or-fill = เส้นขอบหรือเติมสี
 tool-control-inner-radius = รัศมีด้านใน
 brush-preset-soft-blender = เกลี่ยสีนุ่ม
 brush-preset-blur = เบลอ
@@ -586,6 +593,8 @@ tool-group-drawing = วาดภาพ
 brush-library-title = แปรง
 brush-library-blenders-title = ตัวเกลี่ยสี
 brush-library-erasers-title = ยางลบ
+brush-library-fill-and-shape-title = เติมสีและรูปร่าง
+tool-picker-set-shape = รูปร่าง
 brush-library-recent = ใช้ล่าสุด
 brush-library-search = ค้นหาแปรง
 brush-library-new-set = ชุดใหม่
@@ -624,6 +633,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } จ�
 brush-library-import-skipped-one = ข้ามการอ้างอิงแปรงหรือชุดที่ใช้ไม่ได้ 1 รายการ
 brush-library-import-skipped-many = ข้ามการอ้างอิงแปรงหรือชุดที่ใช้ไม่ได้ { $count } รายการ
 brush-library-no-matches = ไม่พบแปรงที่ตรงกัน
+tool-picker-no-matches = ไม่พบเครื่องมือที่ตรงกัน
 brush-library-recent-empty = แปรงที่คุณใช้วาดจะปรากฏที่นี่
 brush-library-new-or-manage = ชุดใหม่หรือจัดการแปรง
 brush-library-tip-load-failed = ไม่สามารถโหลดหัวแปรงนี้ได้

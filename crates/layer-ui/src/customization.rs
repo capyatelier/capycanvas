@@ -578,6 +578,13 @@ pub enum ContextTarget {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CustomizationAction {
     ToggleLayerDrawerProperties,
+    SetBarSettings {
+        key: String,
+        entries: Vec<crate::BarEntry>,
+    },
+    ResetBarSettings {
+        key: String,
+    },
     ToggleHeaderDrawer {
         id: u32,
     },
@@ -2311,6 +2318,29 @@ impl CustomizationState {
     }
     pub(crate) fn edit_localized(&mut self, layout: &mut DockLayout, action: CustomizationAction, platform: Platform, viewport: [f32; 2], localization: &Localizer) -> Result<u32, String> {
         use CustomizationAction::*;
+        match action {
+            SetBarSettings { key, entries } => {
+                if !crate::is_settings_bar_key(&key) {
+                    return Err("Unknown settings bar key".into());
+                }
+                if layout.bar_settings.get(&key).map(Vec::as_slice) == Some(entries.as_slice()) {
+                    return Ok(0);
+                }
+                layout.set_bar_settings(key, entries);
+                return Ok(regions::LAYOUT | regions::COMMANDS | regions::SETTINGS_BAR);
+            }
+            ResetBarSettings { key } => {
+                if !crate::is_settings_bar_key(&key) {
+                    return Err("Unknown settings bar key".into());
+                }
+                if !layout.bar_settings.contains_key(&key) {
+                    return Ok(0);
+                }
+                layout.reset_bar_settings(&key);
+                return Ok(regions::LAYOUT | regions::COMMANDS | regions::SETTINGS_BAR);
+            }
+            _ => {}
+        }
         let mut changed = regions::CUSTOMIZATION;
         let header_picker_action = self
             .picker
@@ -2340,6 +2370,7 @@ impl CustomizationState {
                     *open = !*open;
                 }
             }
+            SetBarSettings { .. } | ResetBarSettings { .. } => unreachable!(),
             Header { action } => {
                 use HeaderAction as H;
                 match action {

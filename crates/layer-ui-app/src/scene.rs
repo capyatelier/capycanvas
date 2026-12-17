@@ -90,7 +90,9 @@ impl Component for CapyComponent {
     type Msg = AppIntent;
 
     fn directional_claim(ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &ctk::PointerEvent) -> Option<ctk::DirectionalClaim<Self>> {
-        workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev).or_else(|| crate::overlays::dialog_swipe_claim(ctx, leaf, rect, ev))
+        workspace::WorkspaceController::directional_claim(ctx, leaf, rect, ev)
+            .or_else(|| crate::overlays::dialog_swipe_claim(ctx, leaf, rect, ev))
+            .or_else(|| settings_bar_page_claim(ctx, leaf, rect, ev))
     }
     fn holds_for_context(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();
@@ -198,7 +200,11 @@ impl Component for CapyComponent {
             let single = match part {
                 P::NumericLabel { .. } => G::TAP,
                 P::ScrollArea { max_scroll_y, .. } => if *max_scroll_y > 0. && ctk::allows_drag_scroll(ev.source) { G::scroll(ctk::GestureAxis::Vertical) } else { G::NONE },
-                P::Slider { vertical, surface: crate::panels::SliderSurface::Track, .. } if direct_touch => G::TAP | axis(*vertical),
+                P::Slider { id, vertical, surface: crate::panels::SliderSurface::Track, .. } if direct_touch => {
+                    let paged = matches!(id, crate::SliderId::ToolSetting(name)
+                        if is_paged_bar_slider(ctx.state(), layout, hit.mount, name));
+                    G::TAP | if paged { G::DRAG } else { axis(*vertical) }
+                }
                 P::NumericReadout { .. } if direct_touch => G::TAP | G::VERTICAL,
                 P::LayerRow { geometry, .. } if direct_touch || ev.source.is_pen() => {
                     let grip = geometry.at_hit(rect).grip.is_some_and(|r| r.contains(ev.pos));
@@ -215,6 +221,7 @@ impl Component for CapyComponent {
                 P::ToolbarTile { control, .. } if control.slider().is_none() =>
                     ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { G::DRAG } else { G::NONE },
                 P::ToolChoice { .. } => G::TAP | G::DRAG_OR_SCROLL,
+                P::BarReorderGrip { .. } => ctk::Pickup::Immediate.offers(),
                 p if (p.is_button() || matches!(p, P::Menu { .. })) && direct_touch => G::TAP_YIELDING_DRAGS,
                 _ => return None,
             };
@@ -259,6 +266,7 @@ impl Component for CapyComponent {
             Self::BrushSettings => chrome(crate::brush_settings::floating_visible(ctx)),
             Self::Calibration => chrome(crate::calibration::visible(ctx)),
             Self::Popups => live(popups_overlay_visible(ctx)),
+            Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => chrome(ctx.frame().settings_bar.is_some() && !ctx.frame().zen_hidden),
             Self::Panel(_, _) => ctk::Presence::Hidden,
             Self::Gallery(_) => ctx.frame().gallery,
             Self::TransitionHero => live(crate::gallery::hero_visible(ctx)),
@@ -293,6 +301,10 @@ impl Component for CapyComponent {
             Self::BrushSettings => with_chrome_effect(inputs, out, crate::brush_settings::build),
             Self::Calibration => with_chrome_effect(inputs, out, crate::calibration::build),
             Self::Popups => build_popups_overlay(inputs, out),
+            Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
+                let (effect, moving) = inputs.read(|ctx| (ctx.frame().zen_effect, ctx.frame().canvas_chrome_moving));
+                out.with_surface_motion(moving, |out| out.with_effect(effect, |out| build_settings_bar(inputs.current_frame(), out)));
+            }
             Self::Panel(_, _) => {}
             Self::Gallery(g) => g.build(inputs, out),
             Self::TransitionHero => crate::gallery::build_transition_hero(inputs, out),
@@ -386,7 +398,7 @@ impl CapyComponent {
             (Self::Phone(p), I::LongPress(_)) => p.long_press(ctx, hit_target),
             (Self::PhoneMenu(m), I::Pointer(ev, inter)) => m.handle_pointer(ctx, hit_target, ev, inter),
             (Self::PhoneMenu(m), I::Key(key, _)) => m.key(ctx, key),
-            (component @ (Self::Header(_) | Self::Canvas), I::Key(key, _)) if crate::panels::activation_key(key) => {
+            (component @ Self::Header(_), I::Key(key, _)) if crate::panels::activation_key(key) => {
                 let Some(node) = ctx.focused() else { return Update::ignored() };
                 component.accessibility_action(ctx, &ActionRequest {
                     action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
@@ -406,6 +418,12 @@ impl CapyComponent {
                 BubblesController::handle_gesture_in(ctx.state_mut(), &layout, gesture, hit_target, viewport)
             }
             (Self::Canvas, I::Pointer(ev, _)) => handle_canvas_pointer(ctx, hit_target, ev),
+            (Self::Canvas, I::Key(key, _)) if crate::panels::activation_key(key) => {
+                let Some(node) = ctx.focused() else { return Update::ignored() };
+                Self::Canvas.accessibility_action(ctx, &ActionRequest {
+                    action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None,
+                }).unwrap_or_else(Update::ignored)
+            }
             (Self::Launch, _) => Update::consumed(),
             (Self::Popups, I::Pointer(ev, _)) => handle_popups_pointer(ctx, down_hit, hit_target, ev),
             (Self::Popups, I::Key(key, _)) => handle_popups_key(ctx, key, ctx.now_ns()),
@@ -438,8 +456,10 @@ impl CapyComponent {
                         return update;
                     }
                 }
+                let bar_ctx = slot.is_settings_bar()
+                    .then(|| crate::panels::tool_settings::settings_bar_edit_context(ctx.state(), ctx.layout(), mount)).flatten();
                 let part = |h: Option<LocalHit>| h.and_then(|x| ctx.parts().panel_for_mount(mount, x));
-                match input {
+                let update = match input {
                     I::ContactGesture(event) => hit_target.and_then(|hit| ctx.layout().panel_gesture(mount, hit, event))
                         .map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action))),
                     I::Pointer(ev, interaction) => {
@@ -493,7 +513,11 @@ impl CapyComponent {
                         .map_or_else(Update::ignored, |v| v.event(PanelEvent::Ime(ime))),
                     I::FocusLost(node) => ctx.state_mut().panels.get_mut_by_mount(mount)
                         .map_or_else(Update::ignored, |v| v.event(PanelEvent::FocusLost(node))),
-                }
+                };
+                if slot.is_settings_bar() {
+                    ctx.state_mut().panels.sync_settings_bar_capture(mount, bar_ctx);
+                    crate::panels::tool_settings::wrap_settings_bar_update(bar_ctx, update)
+                } else { update }
             }
             _ => Update::ignored(),
         }
@@ -962,6 +986,47 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
 
+    let settings_bar_measure = snapshot.as_deref().and_then(|snap| {
+        let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings)?;
+        let m = &theme.metrics;
+        let key = (
+            bar.context,
+            [m.typography.label.size.to_bits(), m.control_height.to_bits(), m.icon.md.to_bits(), m.spacing.md.to_bits()],
+        );
+        let measure = if let Some((cached_key, cached)) = &state.reports.settings_bar_cache && *cached_key == key {
+            cached.clone()
+        } else {
+            let measured = layer_ui_kit::components::header::canvas_bar_measure(bar, &theme, &snap.settings.localization);
+            state.reports.settings_bar_cache = Some((key, measured.clone()));
+            measured
+        };
+        Some(layer_ui::UiAction::MeasureCanvasBar { measure })
+    });
+
+    let settings_bar_fallback = snapshot.as_deref().and_then(|snap| {
+        let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings)?;
+        let pres = snap.bar_presentation(layer_ui::CanvasBarSlot::Settings);
+        if pres.is_some_and(|p| p.suppressed) || (pres.is_some_and(|p| p.context == bar.context && p.layout.is_some()) && snap.settings_bar_fit.is_some()) { return None; }
+        let resolved = resolved_owned.as_deref()?;
+        let (_, measure) = state.reports.settings_bar_cache.as_ref().filter(|((ctx, _), _)| *ctx == bar.context)?;
+        let key = (bar.context, [resolved.work_area.x.to_bits(), resolved.work_area.y.to_bits(), resolved.work_area.width.to_bits(),
+            resolved.work_area.height.to_bits(), resolved.status.y.to_bits(), resolved.status.height.to_bits()], resolved.phone.is_some());
+        if state.reports.settings_bar_pending.as_ref().is_none_or(|(k, _)| *k != key) {
+            state.reports.settings_bar_pending = Some((key, layer_ui::place_settings_bar(bar, measure, resolved)));
+        }
+        let (layout, fit) = &state.reports.settings_bar_pending.as_ref()?.1;
+        Some((layer_ui_kit::bounds_to_rect(layout.bounds), fit.clone()))
+    });
+    let settings_bar = snapshot.as_deref().and_then(|snap| {
+        let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings)?;
+        let pres = snap.bar_presentation(layer_ui::CanvasBarSlot::Settings);
+        if pres.is_some_and(|p| p.suppressed) { return None; }
+        pres.filter(|p| p.context == bar.context).and_then(|p| p.layout)
+            .zip(snap.settings_bar_fit.as_ref().as_ref())
+            .map(|(layout, fit)| (layer_ui_kit::bounds_to_rect(layout.bounds), fit))
+            .or_else(|| settings_bar_fallback.as_ref().map(|(rect, fit)| (*rect, fit)))
+    });
+
     let expansion = if repaint.is_some() { state.layout.expansion.clone() } else {
         effective_layout.and_then(|layout| state.expansion.presented(layout, &theme, viewport, now_ns))
     };
@@ -1004,6 +1069,7 @@ pub(crate) fn build_scene_inner(
         canvas_chrome_moving: switch_sample.has_layout_motion(), document_stand_in_texture,
         transition_backdrop, transition_backdrop_fill,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
+        settings_bar,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
     let mut live_tab_groups = Vec::new();
@@ -1171,14 +1237,19 @@ pub(crate) fn build_scene_inner(
         close_menu_in(components, state, now_ns, &mut unmount_out);
     }
     let snap = snapshot.as_deref();
+    let command_bar_measure = snap
+        .and_then(|snap| snap.bar_view(layer_ui::CanvasBarSlot::Command).map(|bar| (snap, bar)))
+        .map(|(snap, bar)| layer_ui::UiAction::MeasureCanvasBar {
+            measure: layer_ui_kit::components::header::canvas_bar_measure(bar, &theme, &snap.settings.localization),
+        });
     let measured = [
         (MeasuredSurface::BubbleCard, crate::bubbles::BubblesController::measure_card(snap, &theme.metrics)),
         (MeasuredSurface::Phone, snap.and_then(|snap| crate::phone::metrics(state, snap))),
         (MeasuredSurface::Floating(FloatingPanelId::BrushSettings), crate::brush_settings::measure(snap, viewport, &theme)),
         (MeasuredSurface::BrushPad, crate::brush_settings::pad_size(snap, scale, &theme)),
         (MeasuredSurface::Floating(FloatingPanelId::Calibration), crate::calibration::measure(state, snap, viewport)),
-        (MeasuredSurface::CanvasBar, snap.and_then(|snap| snap.canvas_bar.as_ref().as_ref()).map(|bar|
-            layer_ui::UiAction::MeasureCanvasBar { measure: layer_ui_kit::components::header::canvas_bar_measure(bar, &theme) })),
+        (MeasuredSurface::CanvasBar(layer_ui::CanvasBarSlot::Command), command_bar_measure),
+        (MeasuredSurface::CanvasBar(layer_ui::CanvasBarSlot::Settings), settings_bar_measure),
     ];
     actions.extend(measured.into_iter().filter_map(|(surface, measure)| state.reports.surfaces.report(surface, measure)));
     for op in unmount_out.ops {
@@ -1323,6 +1394,65 @@ pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
     vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
 }
 
+fn is_paged_bar_slider(state: &HostState, layout: &crate::host::LayoutTree, mount: ctk::MountId, name: &str) -> bool {
+    state.panels.slot_for(mount) == Some(PanelSlot::SettingsBar)
+        && layout.snapshot.as_deref().and_then(|s| s.settings_bar_fit.as_ref().as_ref())
+            .or_else(|| state.reports.settings_bar_pending.as_ref().map(|(_, (_, fit))| fit))
+            .is_some_and(|fit| fit.paged_sliders.len() >= 2 && fit.paged_sliders.iter().any(|s| s == name))
+}
+
+fn settings_bar_page_claim(
+    ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &ctk::PointerEvent,
+) -> Option<ctk::DirectionalClaim<CapyComponent>> {
+    if leaf.owner != ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) { return None; }
+    let name = match ctx.parts().panel_for_mount(leaf.target.mount, leaf.target)? {
+        PanelPart::Slider { id: crate::SliderId::ToolSetting(n), .. } | PanelPart::NumericReadout { id: crate::SliderId::ToolSetting(n), .. } => n,
+        _ => return None,
+    };
+    if !is_paged_bar_slider(ctx.state(), ctx.layout(), leaf.target.mount, name) { return None; }
+    let surface = ctx.parts().panel_hit(leaf.target.mount, &crate::panels::PanelPartKey::Local(crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY))?;
+    let (origin_y, owner, mount) = (ev.pos[1], leaf.owner, leaf.target.mount);
+    Some(ctk::DirectionalClaim { track: Box::new(move |ctx, ev, axis| {
+        if axis != ctk::GestureAxis::Vertical { return ctk::ClaimProgress::Declined; }
+        let snap = ctx.layout().snapshot.clone();
+        if let Some(bar) = snap.as_deref().and_then(|s| s.bar_view(layer_ui::CanvasBarSlot::Settings))
+            && let Some(fit) = snap.as_deref().and_then(|s| s.settings_bar_fit.as_ref().as_ref()).cloned()
+                .or_else(|| ctx.state().reports.settings_bar_pending.as_ref().map(|(_, (_, fit))| fit.clone()))
+        {
+            ctx.state_mut().panels.step_settings_bar_page(mount, bar, &fit, if ev.pos[1] < origin_y { 1 } else { -1 });
+        }
+        ctk::ClaimProgress::Accepted((RoutedHit { owner, target: surface }, rect))
+    }) })
+}
+
+fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
+    let (s, f) = (ctx.state(), ctx.frame());
+    let (Some(snap), Some((rect, fit))) = (f.snapshot, f.settings_bar) else { return };
+    if rect.is_empty() { return; }
+    let key = ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings);
+    out.set_base_rect(rect, false);
+    layer_ui_kit::components::header::paint_canvas_bar_surface(out, &f.theme, rect);
+    let label = snap.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
+    out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
+        ctk::a11y::labeled_node(accesskit::Role::Toolbar, "settings-bar", label.as_ref(), Some(rect))
+    });
+    let mut output = PanelRenderOutput::default();
+    crate::panel_ctx::paint_mounted_panel(
+        s, f, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
+        rect, a11y::SETTINGS_BAR_NODE_ID, snap, None, None, &mut output,
+    );
+    let bar_key = snap.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|b| b.key.as_deref());
+    if let Some(generation) = s.panels.settings_bar_editor_generation(bar_key) {
+        let more_r = layer_ui_kit::bounds_to_rect(fit.more).translate(rect.x, rect.y);
+        let scope = out.begin_overlay();
+        crate::panel_ctx::paint_mounted_panel(
+            s, f, &f.theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
+            more_r, a11y::SETTINGS_BAR_NODE_ID, snap, None, None, &mut output,
+        );
+        out.end_surface_overlay(scope, generation);
+    }
+}
+
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
     let mut keys = vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Phone, ComponentKey::Bridges];
     let dragged_column = state.workspace.dragged_column(res);
@@ -1336,6 +1466,14 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.push(ComponentKey::PhoneMenu);
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
     keys.push(ComponentKey::Canvas);
+    keys.push(ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings));
+    let bar_open = snap.bar_view(layer_ui::CanvasBarSlot::Settings)
+        .filter(|_| !snap.bar_presentation(layer_ui::CanvasBarSlot::Settings).is_some_and(|p| p.suppressed))
+        .and_then(|b| b.key.as_deref())
+        .is_some_and(|key| state.panels.settings_bar_editor_generation(Some(key)).is_some());
+    if bar_open {
+        keys.push(ComponentKey::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings));
+    }
     let retiring = state.drawer_transitions.iter().filter_map(|(&id, t)| {
         crate::drawers::find_drawer(t.retiring.as_deref()?, id)
     });

@@ -2,7 +2,7 @@
 use crate::{Point, Rect};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u32)]
 #[serde(rename_all = "snake_case")]
 pub enum FigureShape {

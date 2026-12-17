@@ -61,6 +61,7 @@ impl GradientTrack {
 }
 
 impl GradientStopContact {
+    pub fn existing_stop(self) -> Option<usize> { self.existing }
     pub fn initial_edit(self) -> GradientEdit {
         GradientEdit::Stop { index: self.existing, position: self.position, color: None, remove: false }
     }
@@ -107,6 +108,21 @@ impl GradientControls {
         Self {destination,can_add:gradient.stops.len()<32,selected:selected.min(gradient.stops.len().saturating_sub(1)),interpolation_label:l.text(MessageId::RESOURCES_GRADIENT_INTERPOLATION).to_string(),
             interpolations:[(ColorMixSpace::Oklab,MessageId::RESOURCES_GRADIENT_MIX_OKLAB),(ColorMixSpace::LinearRgb,MessageId::RESOURCES_GRADIENT_MIX_LINEAR),(ColorMixSpace::Classic,MessageId::RESOURCES_GRADIENT_MIX_CLASSIC)].map(|(value,id)|(value,l.text(id).to_string())).into(),
             reverse_label:l.text(MessageId::RESOURCES_PARAMETER_GRADIENT_MAP_REVERSE).to_string()}
+    }
+
+    pub fn reverse_item(&self, enabled: bool) -> ToolSetItem {
+        ToolSetItem {
+            label: self.reverse_label.as_str().into(),
+            icon: "flip-horizontal",
+            action: self.destination.edit_action(GradientEdit::Reverse, None),
+            tap_action: None,
+            selected: false,
+            enabled,
+            disabled_reason: None,
+            tooltip: None,
+            preview: None,
+            changed: false,
+        }
     }
 }
 impl<R:CanvasRenderer> UiSession<R> {

@@ -3597,6 +3597,12 @@ pub(crate) fn record_mounted_build(key: crate::hit::ComponentKey) {
     MOUNTED_BUILDS.with_borrow_mut(|builds| { if let Some(builds) = builds { builds.push(key); } });
 }
 
+pub(crate) fn capture_mounted_builds<T>(f: impl FnOnce() -> T) -> (T, Vec<crate::hit::ComponentKey>) {
+    MOUNTED_BUILDS.set(Some(Vec::new()));
+    let value = f();
+    (value, MOUNTED_BUILDS.take().unwrap_or_default())
+}
+
 #[test]
 fn brush_only_publication_skips_unchanged_mounted_chrome_builds() {
     let vp = [1600., 1000.];
@@ -8603,7 +8609,7 @@ fn two_simultaneous_panel_placements_keep_distinct_mounts_tables_and_scroll_stat
         layer_properties: None,
         tool_set: None,
         sets_column: false,
-        brush_family: None,
+        picker: None,
         anchor: layer_ui::DrawerAnchor::Header { id: header_id },
         dismissal: layer_ui::DrawerDismissal::OutsideContact,
         tabs: None,
@@ -8656,7 +8662,7 @@ fn mounted_numeric_ime_follows_focus_between_dock_and_drawer_with_retained_scene
     let header_id = snap.layout.workspace.layout.header.entries().next().unwrap().id;
     let mut cust = (*snap.customization).clone();
     cust.drawer = Some(layer_ui::ContentDrawer {
-        layer_properties: None, tool_set: None, sets_column: false, brush_family: None,
+        layer_properties: None, tool_set: None, sets_column: false, picker: None,
         anchor: layer_ui::DrawerAnchor::Header { id: header_id },
         dismissal: layer_ui::DrawerDismissal::OutsideContact,
         tabs: None, columns: vec![vec![Panel::ToolSettings]], compact: false,
@@ -9811,7 +9817,7 @@ fn with_layers_header_drawer(snap: Arc<UiSnapshot>) -> Arc<UiSnapshot> {
         layer_properties: None,
         tool_set: None,
         sets_column: false,
-        brush_family: None,
+        picker: None,
         anchor: layer_ui::DrawerAnchor::Header { id: s.layout.workspace.layout.header.entries().next().expect("header item").id },
         dismissal: layer_ui::DrawerDismissal::OutsideContact,
         tabs: None,
@@ -11914,7 +11920,7 @@ fn mounted_tool_dropdown_paints_and_announces_only_the_selected_sample_size() {
             host.update_snapshot(apply_host_measurements(&mut session, vp, 1., t), t);
             host.build_scene(vp, 1., Some(dark), t);
             let opener = host.latest_layout().hits.iter().find_map(|(_, hit)| match host.latest_layout().parts.panel(*hit) {
-                Some((Panel::ToolSettings, PanelPart::Menu { model, node, .. })) if model.sections.iter().flatten().any(|row| matches!(&row.action, Some(UiAction::ToolbarEdit { action, .. }) if matches!(**action, UiAction::SetColorSampleSize { .. }))) => Some(node),
+                Some((Panel::ToolSettings, PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), node, .. })) if model.sections.iter().flatten().any(|row| matches!(&row.action, Some(UiAction::ToolbarEdit { action, .. }) if matches!(**action, UiAction::SetColorSampleSize { .. }))) => Some(node),
                 _ => None,
             }).expect("mounted Sample size field");
             assert!(a11y_click(&mut host, opener, t + 1).popup_changed);
@@ -19290,7 +19296,7 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
 
         session.dispatch(UiAction::Invoke { command: CommandId::DrawingBrush }).unwrap();
         session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: drawing_tile } }).unwrap();
-        assert_eq!(session.state().customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Drawing));
+        assert_eq!(session.state().customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Drawing));
         assert!(session.state().brush_settings.as_ref().is_some_and(|v| v.anchored && v.phone));
 
         let mut last_set = None;
@@ -19343,7 +19349,7 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
         let _ = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 620_000_000);
 
         session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: sculpt_tile } }).unwrap();
-        assert_eq!(session.state().customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Sculpt));
+        assert_eq!(session.state().customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Sculpt));
         assert!(session.state().brush_settings.as_ref().is_some_and(|v| v.anchored && v.phone));
         snap = snap_from(&mut session, Some(&snap), 3);
         host.update_snapshot(snap.clone(), 640_000_000);
@@ -19357,7 +19363,7 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
         assert_eq!(host.scroll_offset(chips_key), 0.0, "Sculpt chips scrolled fully left before switching back");
 
         session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: drawing_tile } }).unwrap();
-        assert_eq!(session.state().customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Drawing));
+        assert_eq!(session.state().customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Drawing));
         assert!(session.state().brush_settings.as_ref().is_some_and(|v| v.anchored && v.phone));
         snap = snap_from(&mut session, Some(&snap), 4);
         host.update_snapshot(snap.clone(), 1_240_000_000);
@@ -20364,7 +20370,7 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
     let sculpt_btn = host.target_rect(TargetQuery::HeaderTool(layer_ui::ToolbarControl::Command { command: CommandId::Sculpt })).unwrap();
     let sculpt_pt = [sculpt_btn.x + sculpt_btn.width * 0.5, sculpt_btn.y + sculpt_btn.height * 0.5];
     for a in host.pointer_click(sculpt_pt, viewport, now).into_ui_actions() { session.dispatch(a).unwrap(); }
-    if session.state().customization.drawer.as_ref().and_then(|d| d.brush_family) != Some(layer_ui::BrushSetFamily::Sculpt) {
+    if session.state().customization.drawer.as_ref().and_then(|d| d.brush_family()) != Some(layer_ui::BrushSetFamily::Sculpt) {
         now += 50_000_000;
         for a in host.pointer_click(sculpt_pt, viewport, now).into_ui_actions() { session.dispatch(a).unwrap(); }
     }

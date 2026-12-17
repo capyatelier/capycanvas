@@ -83,11 +83,15 @@ pub struct BuiltScene {
 pub type ChromeChange = (layer_ui::ChromeEvent, layer_ui::ChromeFacts, [f32; 2]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar, BubbleCard }
+pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar(layer_ui::CanvasBarSlot), BubbleCard }
+
+pub(crate) type SettingsBarPendingKey = (layer_ui::CanvasBarContext, [u32; 6], bool);
 
 #[derive(Default)]
 pub(crate) struct SessionReports {
     pub(crate) surfaces: ctk::MeasuredSurfaces<MeasuredSurface, UiAction>,
+    pub(crate) settings_bar_cache: Option<((layer_ui::CanvasBarContext, [u32; 4]), layer_ui::CanvasBarMeasure)>,
+    pub(crate) settings_bar_pending: Option<(SettingsBarPendingKey, (layer_ui::CanvasBarLayout, layer_ui::SettingsBarFit))>,
     popup_open: bool,
 }
 
@@ -404,6 +408,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) hero_doc_aspect: Option<f32>,
     pub(crate) hero_effect: EffectId,
     pub(crate) hero_backing: Option<ctk_scene::Color>,
+    pub(crate) settings_bar: Option<(Rect, &'a layer_ui::SettingsBarFit)>,
 }
 
 pub(crate) struct CapyCtx<'a> {
@@ -503,7 +508,8 @@ impl<'a> CapyEventCtx<'a> {
     }
 
     pub(crate) fn activate_panel_part(&mut self, mount: MountId, part: &PanelPart, rect: Rect) -> Option<ctk::Update<AppIntent>> {
-        match part {
+        let bar_ctx = crate::panels::tool_settings::settings_bar_edit_context(self.state, &self.layout, mount);
+        let update = match part {
             PanelPart::LayerBlendButton { document_id, layer_id, node } => {
                 let key = AppPopupKey::LayerBlend { document_id: document_id.clone(), layer_id: *layer_id, opener_mount: mount };
                 key.published_model(self.state.snapshot.as_deref()?).map(|_| ctk::Update::intent(
@@ -524,7 +530,8 @@ impl<'a> CapyEventCtx<'a> {
             }
             PanelPart::Menu { .. } => crate::panels::menu_part_update(part, rect, mount, self.state.snapshot.as_deref()?),
             other => other.button_action().cloned().map(|action| ctk::Update::intent(AppIntent::from(action))),
-        }
+        };
+        update.map(|u| crate::panels::tool_settings::wrap_settings_bar_update(bar_ctx, u))
     }
     pub(crate) fn now_ns(&self) -> u64 { self.now_ns }
     pub(crate) fn with_configuration_sliders(
@@ -834,9 +841,29 @@ impl WorkspaceHost {
         self.state.set_window_chrome(&mut self.components, chrome)
     }
     pub fn dismiss_transient(&mut self, generation: Option<u64>) -> UiEventOutcome {
-        let mut changed = self.state.panels.dismiss_transient(generation) | self.state.workspace.zoom.dismiss(generation)
+        let (mut changed, bar_closed) = self.state.panels.dismiss_transient(generation);
+        changed |= self.state.workspace.zoom.dismiss(generation)
             | crate::brush_settings::dismiss(&mut self.state, generation);
         let mut out = UiEventOutcome::default();
+        if bar_closed {
+            let mut win = WindowOutcome::default();
+            let popover = ComponentKey::Panel(crate::hit::PanelSlot::SettingsBarPopover, Panel::ToolSettings);
+            if self.components.captured_owner() == Some(popover) {
+                let focused = self.components.focused_node();
+                ctk::cancel_active_capture(&mut self.components, &mut self.state, 0, &mut win,
+                    |s| CapyEventCtx::new(s, &[], focused, 0));
+                self.inputs.release();
+            }
+            if let Some(mount) = self.components.mount_id(&popover) {
+                let bar_ctx = crate::panels::tool_settings::settings_bar_edit_context(&self.state, &self.state.layout, mount);
+                let upd = crate::panels::tool_settings::wrap_settings_bar_update(
+                    bar_ctx,
+                    self.state.panels.cancel_settings_bar_popover(mount),
+                );
+                self.state.apply_update(&mut self.components, upd, &mut win);
+            }
+            self.merge_outcome(win, 0, &mut out);
+        }
         if let Some(snapshot) = self.state.snapshot.as_deref()
             && let Some(receipt) = crate::panels::layers::opacity_receipt(snapshot)
             && generation.map_or_else(|| {
@@ -1734,6 +1761,32 @@ impl WorkspaceHost {
         out.needs_rebuild |= revealed;
         out
     }
+    fn schedule_bar_reveal(&mut self, slot: layer_ui::CanvasBarSlot, next: &UiSnapshot, now_ns: u64) {
+        let previous = self.state.snapshot.as_ref().and_then(|s| s.bar_presentation(slot));
+        let current = next.bar_presentation(slot);
+        if current == previous {
+            return;
+        }
+        let timer_key = match slot {
+            layer_ui::CanvasBarSlot::Command => ctk::hash_key("canvas-bar-reveal"),
+            layer_ui::CanvasBarSlot::Settings => ctk::hash_key("settings-bar-reveal"),
+        };
+        self.components.schedule(
+            timer_key,
+            current
+                .filter(|p| p.suppressed && p.hold.is_multiple_of(2))
+                .map(|p| {
+                    (
+                        now_ns.saturating_add(u64::from(layer_ui::CANVAS_BAR_REAPPEAR_MS) * 1_000_000),
+                        ctk::Update::intent(AppIntent::from(UiAction::RevealCanvasBar {
+                            context: p.context,
+                            hold: p.hold,
+                        })),
+                    )
+                }),
+        );
+    }
+
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
         ctk::style::text_measure::shared_resident_fonts().set_locale(next.settings.localization.language().tag());
         let notice_id = |snap: &UiSnapshot| snap.host.notice.as_ref().map(|notice| notice.id);
@@ -1743,12 +1796,8 @@ impl WorkspaceHost {
             self.components.schedule(notice_timer(notice), notice.map(|id| (now_ns.saturating_add(crate::overlays::NOTICE_TIMEOUT_NS),
                 ctk::Update::intent(AppIntent::from(UiAction::Notice { id, accept: false, action: None })))));
         }
-        let previous = self.state.snapshot.as_ref().and_then(|s| s.workspace_update.canvas_bar);
-        let current = next.workspace_update.canvas_bar;
-        if current != previous {
-            self.components.schedule(ctk::hash_key("canvas-bar-reveal"), current.filter(|p| p.layout.is_none() && p.hold.is_multiple_of(2))
-                .map(|p| (now_ns.saturating_add(u64::from(layer_ui::CANVAS_BAR_REAPPEAR_MS) * 1_000_000),
-                    ctk::Update::intent(AppIntent::from(UiAction::RevealCanvasBar { context: p.context, hold: p.hold })))));
+        for slot in layer_ui::CanvasBarSlot::ALL {
+            self.schedule_bar_reveal(slot, &next, now_ns);
         }
         let workspace_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
@@ -1759,8 +1808,15 @@ impl WorkspaceHost {
                 .is_some_and(|mount| self.state.panels.has_toolbar_brush_contact(mount))
             || (matches!(captured, Some(ComponentKey::BrushSettings)) && self.state.brush_settings.has_brush_contact())
         );
+        let settings_bar_ctx = |snap: &UiSnapshot| {
+            snap.bar_view(layer_ui::CanvasBarSlot::Settings)
+                .filter(|_| !snap.bar_presentation(layer_ui::CanvasBarSlot::Settings).is_some_and(|p| p.suppressed))
+                .map(|b| b.context)
+        };
+        let cancel_settings_bar = matches!(captured, Some(ComponentKey::Panel(slot, Panel::ToolSettings)) if slot.is_settings_bar())
+            && self.state.snapshot.as_deref().map(settings_bar_ctx) != Some(settings_bar_ctx(&next));
         let mut toolbar_changed = false;
-        if cancel_workspace || cancel_toolbar {
+        if cancel_workspace || cancel_toolbar || cancel_settings_bar {
             let mut canceled = WindowOutcome::default();
             let focused = self.components.focused_node();
             ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut canceled,

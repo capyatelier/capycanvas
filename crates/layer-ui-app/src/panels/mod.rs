@@ -79,7 +79,7 @@ pub(crate) enum PanelPartKey {
     NumericLabel(SliderId), NumericDial(SliderId), NumericRange(SliderId, SliderId),
     ScrollArea(ScrollAreaKey), Scrollbar(ScrollAreaKey), ToolbarTile(u32), LayerBlendButton { document_id: Option<Arc<str>>, layer: u64 },
     LayerRow { document: u64, layer: u64 }, LayerRenameInput(u64), ProofDial, CurvePlot(u64, String), GradientBar(layer_ui::GradientDestination), ColorWheelStage(Option<layer_ui::ColorEditContext>),
-    NavigatorOverview, TileGrip(u32, Panel),
+    NavigatorOverview, TileGrip(u32, Panel), BarReorderGrip(u64),
 }
 impl PanelPartKey { pub fn token(&self) -> u64 { hash_key(self) } }
 
@@ -92,7 +92,7 @@ pub(crate) enum PanelPart {
     ToolChoice { key: u64, action: UiAction, grab: layer_ui::BubbleGrab, source: ComponentKey },
     PaletteSwatch { palette: u64, id: u64, geometry: layer_ui_kit::components::charts::PaletteSwatchGeometry },
     PaletteName { target: palettes::NameTarget }, PaletteChoice(u64),
-    Menu { key: crate::popup::PanelMenuKey, model: Arc<layer_ui::ContextMenu>, node: NodeId }, Local { key: u64 }, LocalButton { key: u64 },
+    Menu { key: crate::popup::PanelMenuKey, source: crate::popup::MenuSource, node: NodeId }, Local { key: u64 }, LocalButton { key: u64 },
     ProofMode { mode: layer_ui::ProofMode },
     Slider {
         id: SliderId, tx: TransformId, track_offset: Rect, surface: SliderSurface,
@@ -114,12 +114,20 @@ pub(crate) enum PanelPart {
     LayerSwipeAction { document: u64, id: u64, key: u64, swipe: layer_ui::LayerSwipePolicy, action: UiAction },
     LayerRenameInput { id: u64 }, ProofDial { size: f32 }, NavigatorOverview,
     CurvePlot { layer_id: u64, key: String, label: String, epoch: u64, inset: f32, points: usize },
-    GradientBar { target: layer_ui::GradientDestination, positions: Vec<f32>, selected: usize, can_add: bool, node: NodeId },
+    GradientBar {
+        target: layer_ui::GradientDestination,
+        positions: Vec<f32>,
+        selected: usize,
+        can_add: bool,
+        node: NodeId,
+        tap_color: Option<(u64, Box<layer_core::GradientDefinition>)>,
+    },
     ColorWheelStage {
         stage_size: f32, wheel: Rect,
         shape: ColorShape, hdr_range: Option<[f32; 2]>, hdr_sensitive: bool, context: Option<layer_ui::ColorEditContext>,
     },
     TileGrip { group: u32, panel: Panel, tx: TransformId },
+    BarReorderGrip { id: u64, index: usize, row_top: f32, pitch: f32, count: usize, node: accesskit::NodeId },
 }
 impl PanelPart {
     pub(crate) fn is_button(&self) -> bool { self.button_action().is_some() || matches!(self, Self::ToolbarTile { .. } | Self::LocalButton { .. } | Self::PaletteSwatch { .. } | Self::PaletteName { .. } | Self::PaletteChoice(_) | Self::ProofMode { .. } | Self::LayerBlendButton { .. } | Self::LayerFooterMore { .. }) }
@@ -160,6 +168,7 @@ impl PanelPart {
             Self::ColorWheelStage { context, .. } => K::ColorWheelStage(*context),
             Self::NavigatorOverview => K::NavigatorOverview,
             Self::TileGrip { group, panel, .. } => K::TileGrip(*group, *panel),
+            Self::BarReorderGrip { id, .. } => K::BarReorderGrip(*id),
         }
     }
 }
@@ -429,7 +438,11 @@ pub(crate) fn bind_context_menu(
     let node = ctx.button_node(&PanelPartKey::Menu(key)).unwrap();
     let mut key = crate::popup::PanelMenuKey::new(key, ctx.panel, ctx.snapshot);
     key.popup = popup;
-    let part = PanelPart::Menu { key, model: Arc::new(model), node };
+    let part = PanelPart::Menu {
+        key,
+        source: crate::popup::MenuSource::Frozen(crate::popup::AppPopupKey::PanelContext(key), Arc::new(model)),
+        node,
+    };
     bind_button_target(ctx, rect, part, node, label, PanelButtonOptions { has_popup: true, ..Default::default() });
 }
 
@@ -441,10 +454,9 @@ pub(crate) fn handle_menu_pointer(
 }
 
 pub(crate) fn menu_part_update(part: &PanelPart, anchor: Rect, mount: MountId, snapshot: &UiSnapshot) -> Option<Update<AppIntent>> {
-    let PanelPart::Menu { key, model, node } = part else { return None };
+    let PanelPart::Menu { key, source, node } = part else { return None };
     if !key.is_live(snapshot) { return Some(Update::ignored()); }
-    let menu = crate::popup::MenuSource::Frozen(crate::popup::AppPopupKey::PanelContext(*key), model.clone());
-    Some(Update::intent(menu.open(anchor, Some((mount, Some(*node))))).with_focus(*node))
+    Some(Update::intent(source.clone().open(anchor, Some((mount, Some(*node))))).with_focus(*node))
 }
 
 pub fn dispatch_standard_panel_event(
@@ -578,11 +590,11 @@ macro_rules! panel_control {
 }
 
 impl PanelBody {
-    fn new(panel: Panel, sk: ScrollAreaKey, secondary: Option<MountId>) -> Self {
+    fn new(panel: Panel, sk: ScrollAreaKey, secondary: Option<MountId>, slot: PanelSlot) -> Self {
         match panel {
             Panel::Layers => Self::Layers(Box::new(LayersPanel::new(sk, secondary))),
             Panel::Brushes | Panel::Tools | Panel::BrushSets | Panel::SculptSets => Self::ToolSet(ToolSetPanel::new(panel, sk)),
-            Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk, secondary))),
+            Panel::ToolSettings => Self::ToolSettings(Box::new(ToolSettingsPanel::new(sk, secondary, slot))),
             Panel::Sizes | Panel::FilterTypes | Panel::Stats | Panel::Histogram | Panel::Waveform => Self::Standard(StandardPanel::new(panel, sk)),
             Panel::Color => Self::Color(ColorPanel::new()),
             Panel::Palettes => Self::Palettes(Box::new(PalettesPanel::new(sk))),
@@ -647,13 +659,13 @@ impl PanelRegistry {
     pub(crate) fn invalidate_brush_context(&mut self) -> bool {
         self.instances.iter_mut().fold(false, |changed, (&mount, instance)| changed | match &mut instance.body {
             PanelBody::Toolbar(toolbar) => toolbar.invalidate_brush_context(),
-            PanelBody::ToolSettings(settings) => settings.dismiss_dynamics(mount, None),
+            PanelBody::ToolSettings(settings) => settings.dismiss_popovers(mount, None).0,
             _ => false,
         })
     }
     pub(crate) fn transient_opener(&self, snapshot: Option<&UiSnapshot>) -> Option<NodeId> {
         self.instances.iter().find_map(|(&mount, i)| match &i.body {
-            PanelBody::ToolSettings(settings) => settings.dynamics_opener(mount, i.is_primary),
+            PanelBody::ToolSettings(settings) => settings.popover_opener(mount, i.is_primary),
             PanelBody::Layers(_) => {
                 let doc = &snapshot?.document;
                 (doc.layer_tools.opacity_surface == ctk::hash_key(mount)).then_some(())?;
@@ -665,11 +677,30 @@ impl PanelRegistry {
     pub(crate) fn dismiss_toolbar_preview(&mut self, mount: MountId) -> bool {
         match self.instances.get_mut(&mount).map(|i| &mut i.body) { Some(PanelBody::Toolbar(toolbar)) => toolbar.dismiss_preview(), _ => false }
     }
-    pub(crate) fn dismiss_transient(&mut self, generation: Option<u64>) -> bool {
-        self.instances.iter_mut().fold(false, |changed, (&mount, instance)| changed | match &mut instance.body {
+    pub(crate) fn dismiss_transient(&mut self, generation: Option<u64>) -> (bool, bool) {
+        let mut bar_closed = false;
+        let changed = self.instances.iter_mut().fold(false, |changed, (&mount, instance)| changed | match &mut instance.body {
             PanelBody::Toolbar(toolbar) if generation.is_none_or(|g| g == toolbar.preview_generation(mount)) => toolbar.dismiss_preview(),
-            PanelBody::ToolSettings(settings) => settings.dismiss_dynamics(mount, generation),
+            PanelBody::ToolSettings(settings) => {
+                let (closed, bar) = settings.dismiss_popovers(mount, generation);
+                bar_closed |= bar && instance.slot == PanelSlot::SettingsBar;
+                closed
+            }
             _ => false,
+        });
+        (changed, bar_closed)
+    }
+    pub(crate) fn cancel_settings_bar_popover(&mut self, mount: MountId) -> Update<AppIntent> {
+        match self.instances.get_mut(&mount).map(|i| &mut i.body) {
+            Some(PanelBody::ToolSettings(settings)) => settings.cancel_bar_interaction(),
+            _ => Update::ignored(),
+        }
+    }
+    pub(crate) fn settings_bar_editor_generation(&self, bar_key: Option<&str>) -> Option<u64> {
+        let key = bar_key?;
+        self.instances.iter().find_map(|(&mount, i)| match &i.body {
+            PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => settings.bar_editor_generation(mount, key),
+            _ => None,
         })
     }
 
@@ -755,13 +786,13 @@ impl PanelRegistry {
             let ComponentKey::Panel(slot, panel) = key else { continue };
             let Some(mount) = mounts.get(&key) else { continue };
             if self.instances.contains_key(&mount) { continue; }
-            let docked = !matches!(slot, PanelSlot::Bubble(_));
+            let docked = !matches!(slot, PanelSlot::Bubble(_)) && !slot.is_settings_bar();
             let current = self.primary_mount(panel);
             let handed = current.filter(|old| docked && !created.contains(old));
             let inherited = handed.and_then(|old| self.rescope(old, false));
             new_mounts.extend(handed);
             let is_primary = docked && (current.is_none() || handed.is_some());
-            let mut body = PanelBody::new(panel, instance_scroll_key(panel, mount, is_primary), (!is_primary).then_some(mount));
+            let mut body = PanelBody::new(panel, instance_scroll_key(panel, mount, is_primary), (!is_primary).then_some(mount), slot);
             if let (Some(offset), Some(scroll)) = (inherited, body.scroll_mut()) { scroll.sync_offset(offset, None); }
             if let PanelSlot::Bubble(id) = slot && panel == Panel::Layers
                 && let Some(anchor) = self.bubble_scroll_anchor.take().filter(|a| a.target.0 == id)
@@ -844,7 +875,7 @@ impl PanelRegistry {
     }
 
     fn newest_docked(&self, panel: Panel) -> Option<MountId> {
-        self.instances.iter().filter(|(_, i)| i.panel == panel && !matches!(i.slot, PanelSlot::Bubble(_)))
+        self.instances.iter().filter(|(_, i)| i.panel == panel && !matches!(i.slot, PanelSlot::Bubble(_)) && !i.slot.is_settings_bar())
             .max_by_key(|(_, i)| i.order).map(|(&m, _)| m)
     }
 
@@ -852,7 +883,7 @@ impl PanelRegistry {
         let instance = self.instances.get_mut(&mount)?;
         let offset = instance.body.scroll().map(ScrollView::offset_y);
         instance.is_primary = primary;
-        instance.body = PanelBody::new(instance.panel, instance_scroll_key(instance.panel, mount, primary), (!primary).then_some(mount));
+        instance.body = PanelBody::new(instance.panel, instance_scroll_key(instance.panel, mount, primary), (!primary).then_some(mount), instance.slot);
         if let (Some(offset), Some(scroll)) = (offset, instance.body.scroll_mut()) { scroll.sync_offset(offset, None); }
         offset
     }
@@ -861,6 +892,7 @@ impl PanelRegistry {
         self.instances.values().filter(|i| i.panel == panel).map(|i| match i.slot {
             PanelSlot::Group(id) => ComponentKey::Group(id), PanelSlot::Drawer(id) => ComponentKey::Drawer(id),
             PanelSlot::Bubble(id) => ComponentKey::Bubble(id),
+            PanelSlot::SettingsBar | PanelSlot::SettingsBarPopover => ComponentKey::Panel(PanelSlot::SettingsBar, i.panel),
         }).collect()
     }
     pub(crate) fn mount_for(&self, slot: PanelSlot, panel: Panel) -> Option<MountId> {
@@ -874,6 +906,20 @@ impl PanelRegistry {
     }
     pub(crate) fn slot_for(&self, mount: MountId) -> Option<PanelSlot> {
         self.instances.get(&mount).map(|i| i.slot)
+    }
+    pub(crate) fn captured_bar_context(&self, mount: MountId) -> Option<layer_ui::CanvasBarContext> {
+        match &self.instances.get(&mount)?.body { PanelBody::ToolSettings(p) => p.captured_bar_context(), _ => None }
+    }
+    pub(crate) fn sync_settings_bar_capture(&mut self, mount: MountId, presented: Option<layer_ui::CanvasBarContext>) {
+        if let Some(PanelBody::ToolSettings(p)) = self.instances.get_mut(&mount).map(|i| &mut i.body) {
+            p.sync_bar_capture(presented);
+        }
+    }
+    pub(crate) fn step_settings_bar_page(&mut self, mount: MountId, bar: &layer_ui::CanvasBarView, fit: &layer_ui::SettingsBarFit, delta: isize) -> bool {
+        match self.instances.get_mut(&mount).map(|i| &mut i.body) {
+            Some(PanelBody::ToolSettings(p)) => p.step_bar_page(bar, fit, delta),
+            _ => false,
+        }
     }
     pub(crate) fn is_primary(&self, mount: MountId) -> bool {
         self.instances.get(&mount).is_none_or(|i| i.is_primary)

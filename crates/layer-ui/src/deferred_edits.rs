@@ -123,9 +123,9 @@ fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
     }
 }
 
-fn configures_brush(action: &UiAction) -> bool {
+pub(super) fn configures_brush(action: &UiAction) -> bool {
     match action {
-        UiAction::ToolbarEdit { action, .. } => configures_brush(action),
+        UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => configures_brush(action),
         UiAction::SetBrushSize { .. } | UiAction::SetBrushOpacity { .. } | UiAction::SetBrushStrength { .. }
             | UiAction::SetColor { .. } | UiAction::Color { .. } | UiAction::ColorEdit { .. } | UiAction::ColorContact { .. } | UiAction::ScopedColorContact { .. }
             | UiAction::SetToolSetting { .. } | UiAction::StepToolSetting { .. } | UiAction::ToolSettingContact { .. }

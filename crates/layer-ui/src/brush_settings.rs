@@ -226,6 +226,7 @@ pub(crate) struct BrushSettingsSession {
     pub search_return_source: Option<crate::brush_library::LibrarySource>,
     pub browsing_tool: crate::Tool,
     pub family: Option<crate::brush_library::BrushSetFamily>,
+    pub picker: Option<crate::DrawerPicker>,
     pub anchored: bool,
     pub renaming_set: Option<crate::brush_library::SetKey>,
     pub highlight_brush: Option<u32>,
@@ -1427,6 +1428,8 @@ pub struct BrushSettingsView {
     pub about: Vec<crate::brush_library::AboutBrushField>,
     pub highlighted_brush: Option<u32>,
     pub library: Option<Arc<crate::brush_library::BrushLibraryView>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawer_picker: Option<Arc<crate::DrawerPickerView>>,
     pub edit_last_stroke: Option<EditLastStrokeBar>,
 }
 
@@ -1760,6 +1763,7 @@ pub(crate) fn unavailable_view(
         about: Vec::new(),
         highlighted_brush: None,
         library: None,
+        drawer_picker: None,
         edit_last_stroke: None,
     }
 }
@@ -2603,6 +2607,7 @@ pub(crate) fn view(
         about: about_fields,
         highlighted_brush: session.highlight_brush,
         library: None,
+        drawer_picker: None,
         edit_last_stroke: None,
     }
 }

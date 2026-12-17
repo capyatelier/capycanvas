@@ -72,6 +72,14 @@ pub(crate) enum PanelSlot {
     Group(u32),
     Drawer(DrawerId),
     Bubble(u32),
+    SettingsBar,
+    SettingsBarPopover,
+}
+
+impl PanelSlot {
+    pub(crate) fn is_settings_bar(self) -> bool {
+        matches!(self, Self::SettingsBar | Self::SettingsBarPopover)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

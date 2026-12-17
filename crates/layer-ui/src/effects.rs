@@ -1038,8 +1038,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.backend_mut().set_paper_overlay(overlay);
         }
     }
+    pub(super) fn cancel_tool_gradient_contact(&mut self) -> bool {
+        let Some(original) = self.layer_interaction.gradient_before.take() else { return false };
+        self.layer_interaction.gradient = original;
+        self.refresh_document();
+        true
+    }
     pub(super) fn cancel_effect_gesture(&mut self) -> Result<bool, String> {
-        if let Some(original)=self.layer_interaction.gradient_before.take() {self.layer_interaction.gradient=original;self.refresh_document();return Ok(true);}
+        if self.cancel_tool_gradient_contact() { return Ok(true); }
         if let Some((_, old)) = self.selection_masks.quick_property_gesture.take() {
             self.selection_masks.quick_properties = old;
             self.refresh_document();

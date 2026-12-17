@@ -625,6 +625,7 @@ fn complete_layout(english:&Localizer)->DockLayout {
     layout["bubbles"]=json!({"show_sliders":false,"bubbles":bubbles,"rings":rings,"kept":[]});
     layout["brush_settings_position"]=json!([280.,72.]);
     layout["settings_presentation"]=json!("fixed_bar");
+    layout["bar_settings"]=json!({"fill":[{"id":"tolerance","visible":true}]});
     layout["next_id"]=json!(next);layout["next_tile_id"]=json!(tile);
     let layout:DockLayout=serde_json::from_value(layout).unwrap();
     layout.validate().unwrap();

@@ -174,6 +174,8 @@ pub struct UiSnapshot {
     pub preferences: Arc<Option<PreferencesView>>,
     pub progress: Option<Arc<RequestProgress>>,
     pub canvas_bar: Arc<Option<CanvasBarView>>,
+    pub settings_bar: Arc<Option<CanvasBarView>>,
+    pub settings_bar_fit: Arc<Option<crate::SettingsBarFit>>,
     pub histograms: Arc<HistogramSnapshot>,
     pub pressure_calibration: Arc<Option<PressureCalibrationView>>,
     pub tilt_calibration: Arc<Option<TiltCalibrationView>>,
@@ -227,6 +229,7 @@ pub struct UiSnapshot {
     pub color_menu_context: Option<crate::ColorMenuContext>,
     pub color_hold: Option<(crate::ColorContactScope, crate::ColorHold)>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
+    settings_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
     pub gallery: Arc<crate::gallery::GalleryView>,
 }
 
@@ -281,19 +284,42 @@ impl UiSnapshot {
         Some(WaveformRequest { revision: hash.finish(), samples: self.histograms.clone(), colors })
     }
 
-    fn presented_canvas_bar(&self) -> Option<(&crate::CanvasBarView, crate::CanvasBarLayout)> {
-        let bar = self.canvas_bar.as_ref().as_ref()?;
-        let presentation = self.workspace_update.canvas_bar.filter(|p| p.context == bar.context)?;
+    pub fn bar_view(&self, slot: crate::CanvasBarSlot) -> Option<&crate::CanvasBarView> {
+        match slot {
+            crate::CanvasBarSlot::Command => self.canvas_bar.as_ref().as_ref(),
+            crate::CanvasBarSlot::Settings => self.settings_bar.as_ref().as_ref(),
+        }
+    }
+
+    pub fn bar_presentation(&self, slot: crate::CanvasBarSlot) -> Option<crate::CanvasBarPresentation> {
+        match slot {
+            crate::CanvasBarSlot::Command => self.workspace_update.canvas_bar,
+            crate::CanvasBarSlot::Settings => self.workspace_update.settings_bar,
+        }
+    }
+
+    pub fn presented_canvas_bar(&self, context: crate::CanvasBarContext) -> Option<(&crate::CanvasBarView, crate::CanvasBarLayout)> {
+        let slot = context.kind.slot();
+        let bar = self.bar_view(slot).filter(|bar| bar.context == context)?;
+        let presentation = self.bar_presentation(slot).filter(|p| p.context == bar.context)?;
         Some((bar, presentation.layout?))
     }
 
     pub fn canvas_bar_action(&self, context: crate::CanvasBarContext, action: &crate::UiAction) -> Option<crate::CanvasBarActionState<'_>> {
-        let (bar, layout) = self.presented_canvas_bar().filter(|(bar, _)| bar.context == context)?;
+        let (bar, layout) = self.presented_canvas_bar(context)?;
         bar.action(layout.items, action)
     }
 
     pub fn canvas_bar_menu(&self, context: crate::CanvasBarContext, id: crate::CanvasBarMenuId) -> Option<&crate::ContextMenu> {
-        self.presented_canvas_bar().filter(|(bar, _)| bar.context == context)?;
+        if context.kind.is_settings() {
+            let bar = self.bar_view(crate::CanvasBarSlot::Settings).filter(|bar| bar.context == context)?;
+            if self.bar_presentation(crate::CanvasBarSlot::Settings).is_some_and(|p| p.suppressed) {
+                return None;
+            }
+            let _ = bar;
+            return self.settings_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu));
+        }
+        self.presented_canvas_bar(context)?;
         self.canvas_bar_menus.iter().find_map(|(key, menu)| (*key == id).then_some(menu))
     }
 
@@ -475,6 +501,8 @@ impl UiSnapshot {
             preferences: Arc::new(None),
             progress: None,
             canvas_bar: Arc::new(state.canvas_bar.clone()),
+            settings_bar: Arc::new(state.settings_bar.clone()),
+            settings_bar_fit: Arc::new(None),
             histograms: Arc::new(HistogramSnapshot {
                 histogram: state.histogram.clone(),
                 waveform: state.waveform.clone(),
@@ -523,6 +551,7 @@ impl UiSnapshot {
             color_menu_context: None,
             color_hold: None,
             canvas_bar_menus: Arc::from([]),
+            settings_bar_menus: Arc::from([]),
             gallery: Arc::new(crate::gallery::GalleryView::default()),
         }
     }
@@ -682,6 +711,12 @@ impl UiSnapshot {
             } else {
                 Arc::clone(&self.canvas_bar)
             },
+            settings_bar: if has(regions::SETTINGS_BAR) {
+                Arc::new(state.settings_bar.clone())
+            } else {
+                Arc::clone(&self.settings_bar)
+            },
+            settings_bar_fit: Arc::clone(&self.settings_bar_fit),
             histograms: if has(regions::HISTOGRAM) {
                 Arc::new(HistogramSnapshot {
                     histogram: state.histogram.clone(),
@@ -752,6 +787,7 @@ impl UiSnapshot {
             color_menu_context: self.color_menu_context,
             color_hold: self.color_hold,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
+            settings_bar_menus: self.settings_bar_menus.clone(),
             gallery: self.gallery.clone(),
         }
     }
@@ -794,7 +830,7 @@ impl UiSnapshot {
             layout.workspace_switcher = next_ws_switcher.to_vec();
         }
         let drag_active = self.workspace_update.drag.is_some();
-        if (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::CANVAS_BAR | regions::CANVAS_BAR_GEOMETRY)) != 0
+        if (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::CANVAS_BAR | regions::SETTINGS_BAR | regions::CANVAS_BAR_GEOMETRY)) != 0
             || drag_active
         {
             next.workspace_update = Arc::new(session.workspace_update());
@@ -908,12 +944,18 @@ impl UiSnapshot {
         if mask & (regions::HOST | regions::DOCUMENT) != 0 {
             next.paper_picker = session.paper_picker_view().map(Arc::new);
         }
+        let next_fit = session.settings_bar_fit();
+        if self.settings_bar_fit.as_ref().as_ref() != next_fit {
+            next.settings_bar_fit = Arc::new(next_fit.cloned());
+        }
         let shown = |snap: &Self| snap.workspace_update.canvas_bar.and_then(|p| p.layout).map(|l| l.items);
         if !Arc::ptr_eq(&self.canvas_bar, &next.canvas_bar)
             || shown(self) != shown(&next)
             || (mask & (regions::CANVAS_BAR | regions::COMMANDS | regions::SETTINGS)) != 0
         {
-            if let Some((bar, layout)) = next.presented_canvas_bar() {
+            if let Some(bar) = next.canvas_bar.as_ref().as_ref()
+                && let Some((_, layout)) = next.presented_canvas_bar(bar.context)
+            {
                 let shown = layout.items;
                 let mut menus: Vec<_> = bar.items.iter().take(shown).chain(&bar.completion)
                     .filter_map(|item| {
@@ -924,6 +966,33 @@ impl UiSnapshot {
                 next.canvas_bar_menus = menus.into();
             } else if !next.canvas_bar_menus.is_empty() {
                 next.canvas_bar_menus = Arc::from([]);
+            }
+        }
+        if !Arc::ptr_eq(&self.settings_bar, &next.settings_bar)
+            || (mask & (regions::SETTINGS_BAR | regions::COMMANDS | regions::SETTINGS)) != 0
+        {
+            fn choices(b: &crate::CanvasBarView) -> impl Iterator<Item = &crate::CanvasBarItem> {
+                b.items.iter()
+                    .chain(b.entries.iter().filter(|e| !e.visible).filter_map(|e| e.item.as_ref()))
+                    .chain(&b.completion)
+                    .filter(|item| item.dropdown_in(true).is_some())
+            }
+            if let Some(bar) = next.settings_bar.as_ref().as_ref() {
+                let unchanged = (mask & regions::SETTINGS) == 0
+                    && self.settings_bar.as_ref().as_ref().is_some_and(|prev| {
+                        prev.context == bar.context && choices(prev).eq(choices(bar))
+                    });
+                if !unchanged {
+                    let menus: Vec<_> = choices(bar)
+                        .filter_map(|item| {
+                            let dropdown = item.dropdown_in(true).filter(|d| d.enabled)?;
+                            Some((dropdown.menu, session.canvas_bar_item_menu(bar.context, item)?))
+                        })
+                        .collect();
+                    next.settings_bar_menus = menus.into();
+                }
+            } else if !next.settings_bar_menus.is_empty() {
+                next.settings_bar_menus = Arc::from([]);
             }
         }
         next

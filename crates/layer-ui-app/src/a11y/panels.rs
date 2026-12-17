@@ -65,8 +65,10 @@ pub(crate) fn action_panel(
 ) -> Option<Update<AppIntent>> {
     use {A11yBinding as B, LayerA11yKind as K};
     let mount = ctx.state().panels.mount_for(slot, panel)?;
+    let bar_ctx = slot.is_settings_bar()
+        .then(|| crate::panels::tool_settings::settings_bar_edit_context(ctx.state(), ctx.layout(), mount)).flatten();
     let binding = ctx.parts().a11y_binding(mount, req.target_node)?;
-    match binding {
+    let update = match binding {
         B::Action(act) if req.action == Action::Click => Some(action_update(act)),
         B::HdrIntensity(context) => {
             let snap = ctx.state().snapshot.as_deref()?;
@@ -94,6 +96,21 @@ pub(crate) fn action_panel(
                 Action::Click => ctx.activate_panel_hit(hit),
                 Action::Expand if menu => ctx.activate_panel_hit(hit),
                 Action::ShowContextMenu if !menu => ctx.show_context_hit(hit, req.target_node),
+                Action::CustomAction => {
+                    let Some(ActionData::CustomAction(action_id)) = req.data else { return None };
+                    let delta = match action_id {
+                        crate::panels::tool_settings::BAR_A11Y_MOVE_UP => -1,
+                        crate::panels::tool_settings::BAR_A11Y_MOVE_DOWN => 1,
+                        _ => return None,
+                    };
+                    let id = ctx.parts().with_panel(hit, |_, part| match part {
+                        crate::panels::PanelPart::BarReorderGrip { id, .. } => Some(*id),
+                        _ => None,
+                    }).flatten()?;
+                    let bar = ctx.state().snapshot.as_deref()?.bar_view(layer_ui::CanvasBarSlot::Settings)?;
+                    let action = crate::panels::tool_settings::step_bar_entry(bar, id, delta)?;
+                    Some(action_update(action).with_focus(req.target_node))
+                }
                 _ => None,
             }
         },
@@ -161,7 +178,8 @@ pub(crate) fn action_panel(
             }
         }
         _ => None,
-    }
+    };
+    update.map(|u| crate::panels::tool_settings::wrap_settings_bar_update(bar_ctx, u))
 }
 
 fn live_layer(

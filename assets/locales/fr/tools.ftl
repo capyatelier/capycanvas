@@ -284,7 +284,16 @@ tool-figures-polygon = Polygone
 tool-figures-star = Étoile
 tool-control-corner-radius = Rayon des angles
 tool-control-corners = Côtés
+tool-control-corners-count = { $count ->
+    [one] { $count } côté
+   *[other] { $count } côtés
+}
 tool-control-points = Branches
+tool-control-points-count = { $count ->
+    [one] { $count } branche
+   *[other] { $count } branches
+}
+tool-control-outline-or-fill = Contour ou remplissage
 tool-control-inner-radius = Rayon intérieur
 brush-preset-soft-blender = Mélangeur doux
 brush-preset-blur = Flou
@@ -587,6 +596,8 @@ tool-group-drawing = Dessin
 brush-library-title = Pinceaux
 brush-library-blenders-title = Estompeurs
 brush-library-erasers-title = Gommes
+brush-library-fill-and-shape-title = Remplissage et forme
+tool-picker-set-shape = Forme
 brush-library-recent = Récents
 brush-library-search = Rechercher des pinceaux
 brush-library-new-set = Nouvel ensemble
@@ -625,6 +636,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } sur 
 brush-library-import-skipped-one = 1 référence de pinceau ou d’ensemble indisponible ignorée
 brush-library-import-skipped-many = { $count } références de pinceau ou d’ensemble indisponibles ignorées
 brush-library-no-matches = Aucun pinceau correspondant
+tool-picker-no-matches = Aucun outil correspondant
 brush-library-recent-empty = Les pinceaux avec lesquels vous peignez apparaissent ici
 brush-library-new-or-manage = Nouvel ensemble ou gérer les pinceaux
 brush-library-tip-load-failed = Impossible de charger la pointe de ce pinceau

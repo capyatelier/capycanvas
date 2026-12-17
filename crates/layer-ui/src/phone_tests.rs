@@ -847,7 +847,7 @@ fn phone_tool_drawers_adapt_sets_and_keep_their_origin_when_a_set_changes() {
                 } else {
                     crate::BrushSetFamily::Drawing
                 };
-                assert_eq!(drawer.brush_family, Some(expected_family), "{viewport:?}/{control:?}");
+                assert_eq!(drawer.brush_family(), Some(expected_family), "{viewport:?}/{control:?}");
                 assert!(drawer.columns.is_empty());
                 let bs = s.state.brush_settings.as_ref().unwrap();
                 assert!(bs.anchored && bs.narrow && bs.phone);
@@ -933,7 +933,13 @@ fn phone_choice_only_and_leaf_drawers_publish_choices_as_subtools() {
             s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
             let drawer = s.state.customization.drawer.as_ref().unwrap();
             assert_eq!(drawer.anchor, anchor);
-            assert_eq!(drawer.columns, [vec![if matches!(control, ToolbarControl::Command { .. } | ToolbarControl::ToolSlot { slot: ToolSlotId::Fill | ToolSlotId::Bucket }) { Panel::Tools } else { Panel::Brushes }]]);
+            if matches!(control, ToolbarControl::ToolSlot { slot: ToolSlotId::Fill | ToolSlotId::Bucket }) {
+                assert_eq!(drawer.picker, Some(crate::DrawerPicker::FillAndShape));
+                assert!(drawer.columns.is_empty());
+                assert!(s.state.brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()).is_some());
+                continue;
+            }
+            assert_eq!(drawer.columns, [vec![if matches!(control, ToolbarControl::Command { .. }) { Panel::Tools } else { Panel::Brushes }]]);
             assert!(!drawer.sets_column);
             assert!(serde_json::to_value(drawer).unwrap().get("sets_column").is_none());
             if let ToolbarControl::ToolSlot { slot } = control {

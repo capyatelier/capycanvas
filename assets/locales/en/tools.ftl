@@ -285,7 +285,16 @@ tool-figures-polygon = Polygon
 tool-figures-star = Star
 tool-control-corner-radius = Corner radius
 tool-control-corners = Corners
+tool-control-corners-count = { $count ->
+    [one] { $count } corner
+   *[other] { $count } corners
+}
 tool-control-points = Points
+tool-control-points-count = { $count ->
+    [one] { $count } point
+   *[other] { $count } points
+}
+tool-control-outline-or-fill = Outline or fill
 tool-control-inner-radius = Inner radius
 brush-preset-soft-blender = Soft Blender
 brush-preset-blur = Blur
@@ -588,6 +597,8 @@ tool-group-drawing = Drawing
 brush-library-title = Brushes
 brush-library-blenders-title = Blenders
 brush-library-erasers-title = Erasers
+brush-library-fill-and-shape-title = Fill & Shape
+tool-picker-set-shape = Shape
 brush-library-recent = Recent
 brush-library-search = Search brushes
 brush-library-new-set = New Set
@@ -626,6 +637,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $position } of {
 brush-library-import-skipped-one = Skipped 1 unavailable brush or set reference
 brush-library-import-skipped-many = Skipped { $count } unavailable brush or set references
 brush-library-no-matches = No brushes match
+tool-picker-no-matches = No tools match
 brush-library-recent-empty = Brushes you paint with appear here
 brush-library-new-or-manage = New set or manage brushes
 brush-library-tip-load-failed = Couldn't load this brush's tip

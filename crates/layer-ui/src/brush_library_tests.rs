@@ -1555,7 +1555,7 @@ fn sketch_brush_and_sculpt_drawers_use_full_window_height_across_sets_and_pages(
 
     s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
     let drawer = s.state.customization.drawer.clone().expect("brush drawer");
-    assert_eq!(drawer.brush_family, Some(BrushSetFamily::Drawing));
+    assert_eq!(drawer.brush_family(), Some(BrushSetFamily::Drawing));
     assert!(drawer.columns.is_empty());
     let bs = s.state.brush_settings.as_ref().expect("anchored brush view");
     assert!(bs.anchored);
@@ -1602,7 +1602,7 @@ fn sketch_brush_and_sculpt_drawers_use_full_window_height_across_sets_and_pages(
         s.dispatch(UiAction::ActivateHeaderItem { id: sculpt_id }).unwrap();
     }
     let sculpt_drawer = s.state.customization.drawer.clone().expect("sculpt drawer");
-    assert_eq!(sculpt_drawer.brush_family, Some(BrushSetFamily::Sculpt));
+    assert_eq!(sculpt_drawer.brush_family(), Some(BrushSetFamily::Sculpt));
     let sculpt_lib = library_view(&s);
     assert_eq!(sculpt_lib.sets.iter().map(|r| r.label.as_ref()).collect::<Vec<_>>(), ["Blend", "Paint mixing", "Effects", "Liquify", "Retouch"]);
     brush_library(&mut s, BrushLibraryAction::SelectRecent).unwrap();
@@ -1817,7 +1817,7 @@ fn phone_brush_drawer_uses_narrow_sheet_in_portrait_and_landscape_and_keeps_draw
             s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
         }
         let drawer = s.state.customization.drawer.clone().expect("phone brush drawer");
-        assert_eq!(drawer.brush_family, Some(BrushSetFamily::Drawing));
+        assert_eq!(drawer.brush_family(), Some(BrushSetFamily::Drawing));
         let bs = s.state.brush_settings.as_ref().expect("phone brush view");
         assert!(bs.anchored && bs.narrow && bs.phone);
         let placed = drawer.placement_in(&s.layout_resolve_input(), [viewport[0] as f32, viewport[1] as f32], &[], None).unwrap().bounds;
@@ -2417,7 +2417,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
         ],
     }).unwrap();
     sketch.dispatch(UiAction::ActivateHeaderItem { id: brush_hdr }).unwrap();
-    assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Drawing));
+    assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Drawing));
     assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Brushes");
 
     brush_library(&mut sketch, BrushLibraryAction::CommitImportPack {
@@ -2428,7 +2428,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
         }],
         skipped: Vec::new(),
     }).unwrap();
-    assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Sculpt));
+    assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Sculpt));
     let liquify_set = library_view(&sketch).active_set().expect("imported liquify set stays selected");
     assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Blenders");
     assert_eq!(library_view(&sketch).add_menu(sketch.localization()).title, "Blenders");
@@ -2451,7 +2451,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
         }],
         skipped: Vec::new(),
     }).unwrap();
-    assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.brush_family), Some(crate::BrushSetFamily::Eraser));
+    assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(crate::BrushSetFamily::Eraser));
     assert!(sketch.state.brush_settings.as_ref().unwrap().anchored);
     assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Erasers");
     assert!(library_view(&sketch).active_set().is_some_and(|k| k.is_own()));
@@ -2482,7 +2482,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
     if phone.state.customization.drawer.is_none() {
         phone.dispatch(UiAction::Phone { action: crate::PhoneAction::Tool { tile: phone_brush_tile } }).unwrap();
     }
-    assert_eq!(phone.state.customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Drawing));
+    assert_eq!(phone.state.customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Drawing));
     brush_library(&mut phone, BrushLibraryAction::CommitImportPack {
         files: vec![ImportPackFilePlan {
             source_name: "phone-sculpt.capybrushes".into(),
@@ -2491,7 +2491,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
         }],
         skipped: Vec::new(),
     }).unwrap();
-    assert_eq!(phone.state.customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Sculpt));
+    assert_eq!(phone.state.customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Sculpt));
     let phone_set = library_view(&phone).active_set().expect("phone imported set selected");
     assert!(phone_set.is_own());
     let phone_notice = phone.state.notice.clone().expect("phone import notice");
@@ -2813,7 +2813,7 @@ fn retyping_brush_keeps_set_family_and_sculpt_always_opens() {
     assert!(resolved.set_in_family(opened_set, BrushSetFamily::Sculpt));
     assert!(s.command(CommandId::Sculpt).selected);
     s.dispatch(UiAction::ActivateHeaderItem { id: sculpt_id }).unwrap();
-    assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.brush_family), Some(BrushSetFamily::Sculpt));
+    assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Sculpt));
 
     s.dispatch(UiAction::SelectBrush { id: blender }).unwrap();
     brush_settings(&mut s, BrushSettingsAction::Open).unwrap();

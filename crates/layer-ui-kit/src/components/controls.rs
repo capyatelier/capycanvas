@@ -974,18 +974,31 @@ pub struct GradientBarGeometry {
     pub rect: Rect,
     pub hit_rect: Rect,
     pub track: layer_ui::GradientTrack,
+    pub inset_stops: bool,
 }
 
 const GRADIENT_BAR_HEIGHT: f32 = 28.0;
+const GRADIENT_BAR_INSET_STRIP_H: f32 = 14.0;
+const GRADIENT_BAR_INSET_HANDLE: f32 = 12.0;
 
 impl GradientBarGeometry {
     pub fn new(rect: Rect) -> Self {
         use layer_ui::GradientTrack as Track;
-        Self { rect, hit_rect: Rect::new(rect.x, rect.y, rect.width, rect.height + Track::INSET + Track::HIT_RADIUS), track: Track::new(rect.width) }
+        Self { rect, hit_rect: Rect::new(rect.x, rect.y, rect.width, rect.height + Track::INSET + Track::HIT_RADIUS), track: Track::new(rect.width), inset_stops: false }
+    }
+    pub fn inset(rect: Rect) -> Self {
+        let inset = layer_ui::GradientTrack::INSET;
+        let strip_h = GRADIENT_BAR_INSET_STRIP_H.min(rect.height);
+        let strip = Rect::new(rect.x + inset, rect.y + 1.0, (rect.width - inset * 2.0).max(1.0), strip_h);
+        Self { rect: strip, hit_rect: rect, track: layer_ui::GradientTrack::new(rect.width), inset_stops: true }
     }
     pub fn stop_rect(self, position: f32) -> Rect {
         use layer_ui::GradientTrack as Track;
-        let x = self.rect.x + self.track.x(position);
+        let x = self.hit_rect.x + self.track.x(position);
+        if self.inset_stops {
+            let y = (self.hit_rect.max_y() - GRADIENT_BAR_INSET_HANDLE - 1.5).max(self.hit_rect.y);
+            return Rect::new(x - GRADIENT_BAR_INSET_HANDLE * 0.5, y, GRADIENT_BAR_INSET_HANDLE, GRADIENT_BAR_INSET_HANDLE);
+        }
         let y = self.rect.max_y() + Track::INSET;
         Rect::new(x - Track::HIT_RADIUS, y - Track::HIT_RADIUS, 2. * Track::HIT_RADIUS, 2. * Track::HIT_RADIUS)
     }
@@ -1038,6 +1051,19 @@ pub fn paint_gradient_bar<T, O>(
     selected_stop: Option<usize>,
     interaction: Interaction,
 ) {
+    paint_gradient_bar_geometry(ctx, theme, GradientBarGeometry::new(rect), radii, gradient, selected_stop, interaction);
+}
+
+pub fn paint_gradient_bar_geometry<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    geometry: GradientBarGeometry,
+    radii: Radii,
+    gradient: &GradientDefinition,
+    selected_stop: Option<usize>,
+    interaction: Interaction,
+) {
+    let rect = geometry.rect;
     let stops: Vec<GradientBarStop> = gradient
         .stops
         .iter()
@@ -1052,9 +1078,10 @@ pub fn paint_gradient_bar<T, O>(
         ColorMixSpace::LinearRgb | ColorMixSpace::Paint => GradientInterpolation::LinearRgb,
         ColorMixSpace::Classic => GradientInterpolation::Classic,
     };
+    let strip_radii = if geometry.inset_stops { Radii::uniform(radii.0[0].min(4.0)) } else { radii };
     ctx.push_cmd(gradient_bar_cmd(GradientBarDraw {
         rect,
-        radii,
+        radii: strip_radii,
         stops: &stops,
         interpolation,
         checker_cell: TRANSPARENCY_CHECKER_CELL,
@@ -1063,16 +1090,34 @@ pub fn paint_gradient_bar<T, O>(
         effect: ctx.effect,
     }));
     let focus = interaction.is_focus_visible().then_some(ctk::FocusRing { color: if theme.high_contrast { theme.palette.text } else { theme.palette.accent }, width: theme.metrics.border.thumb, offset: theme.metrics.border.thumb });
-    ctx.declare(rect).radius(radii.0[0]).border(theme.std_border(theme.palette.border)).focus_ring(focus).finish();
+    ctx.declare(rect).radius(strip_radii.0[0]).border(theme.std_border(theme.palette.border)).focus_ring(focus).finish();
     if let Some(selected) = selected_stop {
-        let geometry = GradientBarGeometry::new(rect);
-        for (i, stop) in stops.iter().enumerate() {
-            let stop_r = geometry.stop_rect(stop.position);
-            let (cx, cy) = (stop_r.x + stop_r.width * 0.5, stop_r.y + stop_r.height * 0.5);
-            let rad = if i == selected { 4.0 } else { 2.5 };
-            let fill = if i == selected { theme.palette.accent } else { theme.palette.text };
-            let r = Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0);
-            ctx.declare(r).circle().fill(fill).finish();
+        if geometry.inset_stops {
+            let order = (0..stops.len()).filter(|&i| i != selected).chain((selected < stops.len()).then_some(selected));
+            for i in order {
+                let stop = &gradient.stops[i];
+                let r = geometry.stop_rect(stops[i].position);
+                let fill = Color(crate::theme::srgb_from_rgb_color(stop.color))
+                    .with_alpha(stop.color.rgba[3].clamp(0.0, 1.0));
+                let is_sel = i == selected;
+                let outline = if is_sel {
+                    if theme.high_contrast { theme.palette.text } else { theme.palette.accent }
+                } else {
+                    theme.palette.marker_inner_ring
+                };
+                let border = ctk::Border::new(outline, if is_sel { theme.metrics.border.thumb } else { theme.metrics.border.emphasis });
+                let shadow = ctk::Shadow { color: theme.palette.marker_outer_ring, offset: [0.0, 1.0], blur_radius: 2.0 };
+                ctx.declare(r).radius(theme.metrics.radius.sm).fill(fill).border(border).shadow(shadow).finish();
+            }
+        } else {
+            for (i, stop) in stops.iter().enumerate() {
+                let stop_r = geometry.stop_rect(stop.position);
+                let (cx, cy) = (stop_r.x + stop_r.width * 0.5, stop_r.y + stop_r.height * 0.5);
+                let rad = if i == selected { 4.0 } else { 2.5 };
+                let fill = if i == selected { theme.palette.accent } else { theme.palette.text };
+                let r = Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0);
+                ctx.declare(r).circle().fill(fill).finish();
+            }
         }
     }
 }
@@ -1386,7 +1431,7 @@ impl<'a> ToolChoices<'a> {
 
 #[derive(Clone, Copy)]
 pub enum ToolNumberStyle {
-    Panel, Inline, Compact { vertical: bool, icon: &'static str }, Toolbar { icon: Option<&'static str> },
+    Panel, Inline, Compact { vertical: bool, icon: &'static str }, Toolbar { icon: Option<&'static str> }, Bar { icon: Option<&'static str> },
 }
 
 pub enum ToolField<'a> {
@@ -2488,5 +2533,45 @@ mod tests {
 
         let (_, reduced_motion, _) = run(Interaction::CONTACT, true);
         assert!(reduced_motion.declared_scales().is_empty());
+    }
+
+    #[test]
+    fn gradient_bar_inset_geometry_keeps_handles_inside_26px_and_paints_stop_colors() {
+        let box_rect = Rect::new(10.0, 20.0, 120.0, 26.0);
+        let inset = GradientBarGeometry::inset(box_rect);
+        assert!(inset.inset_stops);
+        assert_eq!(inset.hit_rect, box_rect);
+        assert_eq!(inset.rect.height, 14.0);
+        assert_eq!(inset.rect.x, box_rect.x + layer_ui::GradientTrack::INSET);
+        assert_eq!(inset.rect.max_x(), box_rect.max_x() - layer_ui::GradientTrack::INSET);
+        for pos in [0.0, 0.5, 1.0] {
+            let h = inset.stop_rect(pos);
+            assert_eq!((h.width, h.height), (12.0, 12.0));
+            assert!(h.x >= box_rect.x && h.max_x() <= box_rect.max_x(), "handle {pos} stays horizontally inside 26px box: {h:?}");
+            assert!(h.y >= box_rect.y && h.max_y() <= box_rect.max_y(), "handle {pos} stays vertically inside 26px box: {h:?}");
+            assert!(h.max_y() > inset.rect.max_y(), "handle hangs below 14px strip");
+        }
+        let panel = GradientBarGeometry::new(Rect::new(10.0, 20.0, 120.0, 28.0));
+        assert!(!panel.inset_stops);
+
+        let rgb = |rgba| layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, rgba).unwrap();
+        let grad = layer_core::GradientDefinition::new(vec![
+            layer_core::GradientStop { position: 0.0, color: rgb([1.0, 0.0, 0.0, 1.0]) },
+            layer_core::GradientStop { position: 0.5, color: rgb([0.0, 1.0, 0.0, 1.0]) },
+            layer_core::GradientStop { position: 1.0, color: rgb([0.0, 0.0, 1.0, 1.0]) },
+        ]);
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let (_, cmds) = capture([160.0, 60.0], |ctx| {
+                paint_gradient_bar_geometry(ctx, &theme, inset, Radii::uniform(4.0), &grad, Some(1), Interaction::NONE);
+            });
+            for stop in &grad.stops {
+                let enc = stop.color.encoded_in(RgbSpace::Srgb).unwrap();
+                let expected = Color::rgba(enc[0], enc[1], enc[2], stop.color.rgba[3]).0;
+                assert!(
+                    cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, fill, .. } if rect.width == 12.0 && rect.height == 12.0 && *fill == expected)),
+                    "missing 12px colored stop handle for {:?}", stop.color
+                );
+            }
+        }
     }
 }

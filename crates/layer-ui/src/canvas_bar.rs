@@ -1,10 +1,14 @@
 //! The canvas action bar: the next steps for the object being edited, shown beside it.
+#[path = "canvas_bar/settings.rs"]
+mod settings;
+pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, FittedBarRect, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_settings_bar, resolve_bar_entries};
+
 use super::*;
 use layer_core::authored::SourceTarget;
 use layer_core::{Point, Rect};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CanvasBarKind {
     Picker,
@@ -21,12 +25,31 @@ pub enum CanvasBarKind {
     VectorPaths,
     VectorPoints,
     VectorSnap,
+    Settings,
 }
 impl CanvasBarKind {
     /// Kinds that keep their completion at the bottom edge while the bar is turned off.
     fn essential(self) -> bool {
         matches!(self, Self::Placement | Self::Transform | Self::Polygon | Self::Crop | Self::Picker)
     }
+    pub fn is_settings(self) -> bool {
+        self == Self::Settings
+    }
+    pub fn slot(self) -> CanvasBarSlot {
+        if self.is_settings() { CanvasBarSlot::Settings } else { CanvasBarSlot::Command }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CanvasBarSlot {
+    Command,
+    Settings,
+}
+
+impl CanvasBarSlot {
+    pub const ALL: [Self; 2] = [Self::Command, Self::Settings];
+    pub fn is_settings(self) -> bool { self == Self::Settings }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +60,7 @@ pub enum CanvasBarPlacement {
 }
 
 /// Identifies one bar presentation; edits from an older one are rejected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CanvasBarContext {
     pub generation: u64,
     pub kind: CanvasBarKind,
@@ -125,6 +148,8 @@ pub struct CanvasBarItem {
     pub icon_only: bool,
     /// A divider precedes the item.
     pub separated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setting: Option<CanvasBarSetting>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -144,7 +169,32 @@ pub struct CanvasBarDropdown<'a> {
 }
 
 impl CanvasBarItem {
+    pub(crate) fn plain(option: ToolOption, label: std::sync::Arc<str>) -> Self {
+        Self { option, label, accent: false, menu: None, icon: None, icon_only: false, separated: false, setting: None }
+    }
+
+    pub(crate) fn with_setting(mut self, id: &str, face: CanvasBarFace, row: CanvasBarRow) -> Self {
+        self.setting = Some(CanvasBarSetting { id: id.into(), face, row });
+        self
+    }
+
+    pub(crate) fn from_item(id: &'static str, item: ToolSetItem, icon_only: bool, accent: bool) -> Self {
+        let icon = (!item.icon.is_empty()).then_some(item.icon);
+        Self {
+            label: if icon_only { "".into() } else { item.label.clone() },
+            option: ToolOption::Choice {
+                id, label: item.label.clone(), segmented: true, labeled: false,
+                columns: None, beside: None, before: None, heading: None, items: vec![item],
+            },
+            accent, menu: None, icon, icon_only, separated: false, setting: None,
+        }
+    }
+
     pub fn dropdown(&self) -> Option<CanvasBarDropdown<'_>> {
+        self.dropdown_in(false)
+    }
+
+    pub fn dropdown_in(&self, include_segmented: bool) -> Option<CanvasBarDropdown<'_>> {
         if let Some(menu) = self.menu {
             let (enabled, tooltip) = match &self.option {
                 ToolOption::Action { state, .. } => (state.enabled, state.disabled_reason.as_deref().unwrap_or(&self.label)),
@@ -155,23 +205,36 @@ impl CanvasBarItem {
                 icon: self.icon.or_else(|| menu.icon()), enabled,
             });
         }
-        let ToolOption::Choice { id, label, segmented: false, items, .. } = &self.option else { return None };
-        let selected = items.iter().find(|item| item.selected);
-        Some(CanvasBarDropdown {
-            menu: CanvasBarMenuId::Choice(id), label, tooltip: label,
-            caption: selected.map_or("", |item| item.label.as_ref()),
-            icon: selected.map(|item| item.icon).filter(|icon| !icon.is_empty()).or(self.icon),
-            enabled: items.iter().any(|item| item.enabled),
-        })
+        match &self.option {
+            ToolOption::Choice { id, label, segmented, items, .. } if include_segmented || !segmented => {
+                let selected = items.iter().find(|item| item.selected);
+                let word_only = !segmented && self.setting.as_ref().is_some_and(|s| s.face == CanvasBarFace::ChoiceWord);
+                Some(CanvasBarDropdown {
+                    menu: CanvasBarMenuId::Choice(id), label, tooltip: label,
+                    caption: selected.map_or("", |item| item.label.as_ref()),
+                    icon: if word_only { None } else { selected.map(|item| item.icon).filter(|icon| !icon.is_empty()).or(self.icon) },
+                    enabled: items.iter().any(|item| item.enabled),
+                })
+            }
+            ToolOption::Checklist { id, label, items } => Some(CanvasBarDropdown {
+                menu: CanvasBarMenuId::Choice(id), label, caption: label, tooltip: label,
+                icon: self.icon, enabled: items.iter().any(|item| item.enabled),
+            }),
+            _ => None,
+        }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CanvasBarView {
     pub context: CanvasBarContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<std::sync::Arc<str>>,
     pub label: Option<String>,
     /// Priority order; trailing items overflow into More.
     pub items: Vec<CanvasBarItem>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<SettingsBarEntry>,
     /// Apply, Cancel and similar exits, shown after More and never overflowed.
     pub completion: Vec<CanvasBarItem>,
     pub placement: CanvasBarPlacement,
@@ -184,16 +247,22 @@ pub struct CanvasBarActionState<'a> {
     pub tooltip: &'a str,
 }
 
-impl CanvasBarView {
-    pub(crate) fn action(&self, shown: usize, action: &UiAction) -> Option<CanvasBarActionState<'_>> {
-        self.items.iter().take(shown).chain(&self.completion).find_map(|item| match &item.option {
+impl CanvasBarItem {
+    pub(crate) fn action_state(&self, action: &UiAction) -> Option<CanvasBarActionState<'_>> {
+        match &self.option {
             ToolOption::Action { state, .. } if matches!(action, UiAction::Invoke { command } if *command == state.id) =>
                 Some(CanvasBarActionState { enabled: state.enabled, tooltip: state.disabled_reason.as_deref().unwrap_or(&state.tooltip) }),
             ToolOption::Choice { items, .. } | ToolOption::Checklist { items, .. } => items.iter()
                 .find(|choice| &choice.action == action)
                 .map(|choice| CanvasBarActionState { enabled: choice.enabled, tooltip: choice.disabled_reason.as_deref().unwrap_or(&choice.label) }),
             _ => None,
-        })
+        }
+    }
+}
+
+impl CanvasBarView {
+    pub(crate) fn action(&self, shown: usize, action: &UiAction) -> Option<CanvasBarActionState<'_>> {
+        self.items.iter().take(shown).chain(&self.completion).find_map(|item| item.action_state(action))
     }
 }
 
@@ -297,24 +366,92 @@ pub(super) struct CanvasBarKey {
     flags: Vec<(CommandId, bool, bool, Option<std::sync::Arc<str>>)>,
 }
 
+#[derive(Clone, PartialEq)]
+struct SettingsBarKey {
+    key: &'static str,
+    language: UiLanguage,
+    toolbar: ToolbarContext,
+    visible: Vec<CanvasBarSetting>,
+    measure_hash: u64,
+}
+
+fn settings_measure_hash<'a>(items: impl IntoIterator<Item = &'a CanvasBarItem>) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    for item in items {
+        (&item.setting, &item.label, item.icon, item.icon_only, item.separated).hash(&mut hash);
+        match &item.option {
+            ToolOption::Numeric(f) => {
+                (f.id, &f.label, f.numeric.min.to_bits(), f.numeric.max.to_bits(), f.numeric.digits, f.numeric.scale.to_bits(), &f.numeric.unit, &f.numeric.endpoint_labels).hash(&mut hash);
+            }
+            ToolOption::Range { id, label, bounds } => {
+                (id, label).hash(&mut hash);
+                for f in bounds {
+                    (f.id, f.numeric.min.to_bits(), f.numeric.max.to_bits(), f.numeric.digits, f.numeric.scale.to_bits(), &f.numeric.unit, &f.numeric.endpoint_labels).hash(&mut hash);
+                }
+            }
+            ToolOption::Choice { id, label, segmented, items, .. } => {
+                (id, label, segmented, items.len()).hash(&mut hash);
+                for choice in items {
+                    (&choice.label, choice.icon).hash(&mut hash);
+                }
+            }
+            ToolOption::Checklist { id, label, .. } => (id, label).hash(&mut hash),
+            ToolOption::Action { state, checkable } => (state.id, &state.label, state.icon, checkable).hash(&mut hash),
+            ToolOption::Gradient(control) => (&control.key, &control.label).hash(&mut hash),
+        }
+    }
+    hash.finish()
+}
+
 #[derive(Default)]
-pub(super) struct CanvasBarState {
-    key: Option<CanvasBarKey>,
+pub(super) struct CanvasBarSlotState {
     generation: u64,
-    selection: Option<(layer_core::Selection, Option<[f32; 4]>)>,
-    tool: Option<LayerCanvasTool>,
-    armed: bool,
-    history: bool,
     hides: u32,
     measure: Option<CanvasBarMeasure>,
     geometry: Option<CanvasBarGeometry>,
     presentation: Option<CanvasBarPresentation>,
-    hold: Option<u32>,
+    fit: Option<SettingsBarFit>,
     suppressed: bool,
 }
-impl CanvasBarState {
+impl CanvasBarSlotState {
     pub(super) fn measured_when_ready<T>(&self, prepare: impl FnOnce(&CanvasBarMeasure) -> T) -> Option<T> {
         if self.suppressed { None } else { self.measure.as_ref().map(prepare) }
+    }
+
+    fn hold(&self) -> Option<u32> {
+        self.presentation.map(|p| p.hold)
+    }
+
+    fn clear(&mut self) -> bool {
+        let had = self.presentation.is_some();
+        self.measure = None;
+        self.geometry = None;
+        self.presentation = None;
+        self.fit = None;
+        self.suppressed = false;
+        had
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CanvasBarState {
+    pub(super) command: CanvasBarSlotState,
+    pub(super) settings: CanvasBarSlotState,
+    key: Option<CanvasBarKey>,
+    settings_key: Option<SettingsBarKey>,
+    selection: Option<(layer_core::Selection, Option<[f32; 4]>)>,
+    tool: Option<LayerCanvasTool>,
+    armed: bool,
+    history: bool,
+}
+impl CanvasBarState {
+    pub(super) fn slot(&self, slot: CanvasBarSlot) -> &CanvasBarSlotState {
+        match slot { CanvasBarSlot::Command => &self.command, CanvasBarSlot::Settings => &self.settings }
+    }
+
+    pub(super) fn slot_mut(&mut self, slot: CanvasBarSlot) -> &mut CanvasBarSlotState {
+        match slot { CanvasBarSlot::Command => &mut self.command, CanvasBarSlot::Settings => &mut self.settings }
     }
 
     pub(super) fn history_step(&mut self) {
@@ -755,7 +892,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::QuickMask
             | CanvasBarKind::SelectionLayer
             | CanvasBarKind::LayerMask
-            | CanvasBarKind::Crop => None,
+            | CanvasBarKind::Crop
+            | CanvasBarKind::Settings => None,
             CanvasBarKind::Selection => self.canvas_bar.selection.as_ref().and_then(|s| s.1),
             CanvasBarKind::Guide => {
                 let handles = self.guide_handles();
@@ -852,12 +990,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if previous.is_none_or(|p| {
             p.kind != key.kind || p.toolbar != key.toolbar || p.transaction != key.transaction || p.guide != key.guide || p.narrow != key.narrow
         }) {
-            self.canvas_bar.generation += 1;
+            self.canvas_bar.command.generation += 1;
         }
         let mut items: Vec<CanvasBarItem> = Vec::new();
         if plan.kind == CanvasBarKind::Picker && visible {
             for option in self.state.tool_options().into_iter().filter(|option| matches!(option, ToolOption::Choice { id: "sample-size", .. })) {
-                items.push(CanvasBarItem { option, label: self.localization().text(MessageId::TOOLBAR_SAMPLE_SIZE), accent: false, menu: None, icon: None, icon_only: false, separated: false });
+                items.push(CanvasBarItem::plain(option, self.localization().text(MessageId::TOOLBAR_SAMPLE_SIZE)));
             }
         }
         let mut separated = false;
@@ -880,22 +1018,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                     items.push(state.choice_item(self.bar_label(id)));
                 }
                 (Some(group), _) => items.push(CanvasBarItem {
-                    option: ToolOption::Choice {
-                        id: group.id(),
-                        label: group.localized_label(self.localization()),
-                        segmented: group.segmented() && !key.narrow,
-                        labeled: false,
-                        columns: None,
-                        beside: None,
-                        before: None, heading: None,
-                        items: vec![state.choice_item(self.bar_label(id))],
-                    },
-                    label: group.localized_label(self.localization()),
-                    accent: false,
-                    menu: None,
-                    icon: None,
-                    icon_only: false,
                     separated: std::mem::take(&mut separated),
+                    ..CanvasBarItem::plain(
+                        ToolOption::Choice {
+                            id: group.id(),
+                            label: group.localized_label(self.localization()),
+                            segmented: group.segmented() && !key.narrow,
+                            labeled: false,
+                            columns: None,
+                            beside: None,
+                            before: None, heading: None,
+                            items: vec![state.choice_item(self.bar_label(id))],
+                        },
+                        group.localized_label(self.localization()),
+                    )
                 }),
                 (None, _) => items.push(CanvasBarItem { separated: std::mem::take(&mut separated), ..self.canvas_bar_item(entry) }),
             }
@@ -906,11 +1042,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.state.canvas_bar = Some(CanvasBarView {
             context: CanvasBarContext {
-                generation: self.canvas_bar.generation,
+                generation: self.canvas_bar.command.generation,
                 kind: plan.kind,
             },
+            key: None,
             label: plan.label.as_ref().map(|caption| caption.resolve(self.localization())),
             items,
+            entries: Vec::new(),
             completion,
             placement: plan.placement.unwrap_or(if visible {
                 CanvasBarPlacement::NearObject
@@ -920,6 +1058,83 @@ impl<R: CanvasRenderer> UiSession<R> {
             anchor: key.anchor,
         });
         true
+    }
+
+    pub(super) fn update_settings_bar(&mut self) -> u32 {
+        if self.canvas_bar_contact() || self.operation.dragging() {
+            return 0;
+        }
+        let suppressed = !self.state.workspace.layout.fixed_settings()
+            || self.state.workspace.zen_mode
+            || self.state.phone.hidden
+            || self.operation.active()
+            || self.cropping()
+            || self.content_bounds.baking()
+            || self.targeted_curve.is_some()
+            || self.eyedropper.calibration.is_some()
+            || self.state.canvas_bar.as_ref().is_some_and(|bar| bar.context.kind == CanvasBarKind::Guide);
+        let Some((mut key, mut entries)) = (!suppressed).then(|| self.state.settings_bar_items()).flatten() else {
+            let retired = if self.canvas_bar.settings_key.take().is_some() {
+                self.cancel_held_tool_contacts()
+            } else {
+                0
+            };
+            return retired | if self.state.settings_bar.take().is_some() { regions::SETTINGS_BAR } else { 0 };
+        };
+        let language = self.localization().language();
+        let toolbar = ToolbarContext { generation: 0, ..self.state.toolbar_context() };
+        let measure_hash = settings_measure_hash(entries.iter().filter(|e| e.visible).filter_map(|e| e.item.as_ref()));
+        let key_same = self.canvas_bar.settings_key.as_ref().is_some_and(|prev| {
+            prev.key == key
+                && prev.language == language
+                && prev.toolbar == toolbar
+                && prev.measure_hash == measure_hash
+                && prev.visible.iter().eq(entries.iter().filter(|e| e.visible).filter_map(|e| e.item.as_ref()?.setting.as_ref()))
+        });
+        let mut retired = 0;
+        if !key_same {
+            if self.canvas_bar.settings_key.is_some() {
+                retired = self.cancel_held_tool_contacts();
+                if retired != 0 && let Some((next_key, next_entries)) = self.state.settings_bar_items() {
+                    key = next_key;
+                    entries = next_entries;
+                }
+            }
+            let visible = || entries.iter().filter(|e| e.visible).filter_map(|e| e.item.as_ref());
+            self.canvas_bar.settings_key = Some(SettingsBarKey {
+                key,
+                language,
+                toolbar,
+                visible: visible().filter_map(|item| item.setting.clone()).collect(),
+                measure_hash: settings_measure_hash(visible()),
+            });
+            self.canvas_bar.settings.generation += 1;
+        }
+        let context = CanvasBarContext {
+            generation: self.canvas_bar.settings.generation,
+            kind: CanvasBarKind::Settings,
+        };
+        let label = self.state.settings_bar_title(key);
+        if self.state.settings_bar.as_ref().is_some_and(|bar| {
+            bar.context == context
+                && bar.key.as_deref() == Some(key)
+                && bar.label.as_deref() == Some(label.as_str())
+                && bar.entries == entries
+        }) {
+            return retired;
+        }
+        let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
+        self.state.settings_bar = Some(CanvasBarView {
+            context,
+            key: Some(key.into()),
+            label: Some(label),
+            items,
+            entries,
+            completion: Vec::new(),
+            placement: CanvasBarPlacement::BottomEdge,
+            anchor: None,
+        });
+        retired | regions::SETTINGS_BAR
     }
 
     fn bar_label(&self, id: CommandId) -> std::sync::Arc<str> {
@@ -932,7 +1147,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// Mode choices collapse into a dropdown where the work area is narrow.
     fn canvas_bar_narrow(&self, kind: CanvasBarKind) -> bool {
-        if self.canvas_bar.suppressed || self.canvas_bar.hold.is_some_and(|hold| hold != self.canvas_bar_hold()) {
+        if self.canvas_bar.command.suppressed || self.canvas_bar.command.hold().is_some_and(|hold| hold != self.canvas_bar_hold()) {
             return self.canvas_bar.key.as_ref().is_some_and(|key| key.narrow);
         }
         matches!(kind, CanvasBarKind::Transform | CanvasBarKind::Placement)
@@ -951,43 +1166,40 @@ impl<R: CanvasRenderer> UiSession<R> {
             state.icon = None;
         }
         CanvasBarItem {
-            option: ToolOption::Action {
-                checkable: state.checkable && matches!(item, PlanItem::Command(_)),
-                state,
-            },
             accent: matches!(
                 id,
                 CommandId::ApplyTransform | CommandId::CompleteSelection | CommandId::FinishPath | CommandId::ReturnToArtwork | CommandId::EditLayerContent
             ) || matches!(item, PlanItem::Button(CommandId::Move, MessageId::COMMON_DONE)),
-            menu: None,
             icon: matches!(item, PlanItem::Button(_, MessageId::TOOLBAR_CANCEL)).then_some("close"),
             icon_only: label.is_empty(),
-            separated: false,
-            label,
+            ..CanvasBarItem::plain(
+                ToolOption::Action { checkable: state.checkable && matches!(item, PlanItem::Command(_)), state },
+                label,
+            )
         }
     }
 
     fn canvas_bar_menu_item(&self, menu: CanvasBarMenu) -> CanvasBarItem {
         let current = menu.shown().iter().find(|&&id| self.published_command(id).selected).map(|&id| self.bar_label(id));
         CanvasBarItem {
-            option: match menu.primary() {
-                Some(id) => self.canvas_bar_item(PlanItem::Command(id)).option,
-                None => ToolOption::Choice {
-                    id: menu.id(),
-                    label: menu.label(self.localization()),
-                    segmented: false, labeled: false,
-                    columns: None,
-                    beside: None,
-                    before: None, heading: None,
-                    items: Vec::new(),
-                },
-            },
             icon_only: current.is_none() && menu.icon().is_some(),
-            label: current.unwrap_or_else(|| menu.label(self.localization())),
-            accent: false,
             menu: Some(menu),
             icon: menu.icon(),
-            separated: false,
+            ..CanvasBarItem::plain(
+                match menu.primary() {
+                    Some(id) => self.canvas_bar_item(PlanItem::Command(id)).option,
+                    None => ToolOption::Choice {
+                        id: menu.id(),
+                        label: menu.label(self.localization()),
+                        segmented: false, labeled: false,
+                        columns: None,
+                        beside: None,
+                        before: None, heading: None,
+                        items: Vec::new(),
+                    },
+                },
+                current.unwrap_or_else(|| menu.label(self.localization())),
+            )
         }
     }
 
@@ -997,7 +1209,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn canvas_bar_camera_moved(&mut self) {
         if self.near_object_bar() {
-            self.canvas_bar.hides = self.canvas_bar.hides.wrapping_add(1);
+            self.canvas_bar.command.hides = self.canvas_bar.command.hides.wrapping_add(1);
         }
     }
 
@@ -1007,10 +1219,62 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn canvas_bar_hold(&self) -> u32 {
         let contact = self.canvas_bar_contact() && (self.state.canvas_bar.is_none() || self.near_object_bar());
         let floating = self.workspace_drag.as_ref().is_some_and(|drag| drag.floating.is_some());
-        self.canvas_bar.hides.wrapping_mul(2) | u32::from(contact || floating)
+        self.canvas_bar.command.hides.wrapping_mul(2) | u32::from(contact || floating)
+    }
+
+    pub fn settings_bar_hold(&self) -> u32 {
+        let floating = self.workspace_drag.as_ref().is_some_and(|drag| drag.floating.is_some());
+        self.canvas_bar.settings.hides.wrapping_mul(2) | u32::from(floating)
+    }
+
+    fn bar_hold_for(&self, slot: CanvasBarSlot) -> u32 {
+        match slot { CanvasBarSlot::Command => self.canvas_bar_hold(), CanvasBarSlot::Settings => self.settings_bar_hold() }
+    }
+
+    pub fn bar_view(&self, slot: CanvasBarSlot) -> Option<&CanvasBarView> {
+        match slot { CanvasBarSlot::Command => self.state.canvas_bar.as_ref(), CanvasBarSlot::Settings => self.state.settings_bar.as_ref() }
+    }
+
+    pub fn bar_presentation(&self, slot: CanvasBarSlot) -> Option<&CanvasBarPresentation> {
+        self.canvas_bar.slot(slot).presentation.as_ref()
+    }
+
+    pub fn settings_bar_presentation(&self) -> Option<&CanvasBarPresentation> {
+        self.canvas_bar.settings.presentation.as_ref()
+    }
+
+    pub fn settings_bar_fit(&self) -> Option<&SettingsBarFit> {
+        self.canvas_bar.settings.fit.as_ref()
+    }
+
+    pub(super) fn canvas_bar_holds_changed(&self) -> bool {
+        CanvasBarSlot::ALL.into_iter().any(|slot| {
+            self.bar_presentation(slot).map(|value| value.hold) != self.bar_view(slot).map(|_| self.bar_hold_for(slot))
+        })
     }
 
     pub(super) fn canvas_bar_edit(&mut self, context: CanvasBarContext, action: UiAction) -> Result<UiChange, String> {
+        if context.kind.is_settings() {
+            let allowed = self.state.settings_bar.as_ref().is_some_and(|bar| {
+                bar.context == context
+                    && bar.entries.iter().filter_map(|e| e.item.as_ref()).any(|item| item.accepts_action(&action))
+            });
+            if !allowed {
+                let inner = match &action {
+                    UiAction::ToolbarEdit { action, .. } => action.as_ref(),
+                    other => other,
+                };
+                if let Some(change) = self.retire_stale_tool_setting_cancel(inner) {
+                    return Ok(change);
+                }
+                return Err(self.localization().text(MessageId::TOOLBAR_STALE_ACTION).to_string());
+            }
+            let forwarded = match action {
+                a @ UiAction::ToolbarEdit { .. } => a,
+                other => UiAction::ToolbarEdit { context: self.state.toolbar_context(), action: Box::new(other) },
+            };
+            return self.dispatch(forwarded);
+        }
         let current = self.state.canvas_bar.as_ref();
         let allowed = current.is_some_and(|bar| {
             bar.context == context
@@ -1094,7 +1358,9 @@ pub struct CanvasBarMeasure {
 struct CanvasBarGeometry {
     viewport: [f32; 2],
     area: Bounds,
+    widened: bool,
     obstacles: Vec<Bounds>,
+    settings_rect: Option<Bounds>,
     protected: Vec<[f32; 2]>,
     placement: CanvasBarPlacement,
     measure: CanvasBarMeasure,
@@ -1105,6 +1371,8 @@ pub struct CanvasBarPresentation {
     pub context: CanvasBarContext,
     pub hold: u32,
     pub layout: Option<CanvasBarLayout>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub suppressed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -1193,13 +1461,13 @@ fn bar_width(measure: &CanvasBarMeasure, shown: usize) -> f32 {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
-    fn canvas_bar_area(&self, layout: &ResolvedLayout, viewport: [f32; 2], width: f32) -> Bounds {
+    fn canvas_bar_area(&self, layout: &ResolvedLayout, viewport: [f32; 2], widen_to: Option<f32>) -> Bounds {
         let mut area = layout.work_area;
         let status = layout.status;
         if status.height > 0. && status.y < area.y + area.height {
             area.height = (status.y - area.y).max(0.);
         }
-        if area.width < width + 2. * CANVAS_BAR_MARGIN {
+        if let Some(width) = widen_to && area.width < width + 2. * CANVAS_BAR_MARGIN {
             area.x = 0.;
             area.width = viewport[0];
         }
@@ -1217,7 +1485,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::QuickMask
             | CanvasBarKind::SelectionLayer
             | CanvasBarKind::LayerMask
-            | CanvasBarKind::Crop => Vec::new(),
+            | CanvasBarKind::Crop
+            | CanvasBarKind::Settings => Vec::new(),
             CanvasBarKind::Guide => {
                 let to_logical = self.document_to_logical();
                 self.guide_handles().into_iter().map(to_logical).collect()
@@ -1252,100 +1521,188 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn canvas_bar_viewport_changed(&self) -> bool {
-        self.canvas_bar.measure.is_some() && self.canvas_bar.geometry.as_ref().map(|geometry| geometry.viewport) != self.logical_viewport
+        CanvasBarSlot::ALL.into_iter().any(|slot| {
+            let state = self.canvas_bar.slot(slot);
+            state.measure.is_some() && state.geometry.as_ref().map(|geometry| geometry.viewport) != self.logical_viewport
+        })
     }
 
     pub fn canvas_bar_presentation(&self) -> Option<&CanvasBarPresentation> {
-        self.canvas_bar.presentation.as_ref()
+        self.canvas_bar.command.presentation.as_ref()
     }
 
-    pub(super) fn refresh_canvas_bar_presentation(&mut self, resolved: Option<&ResolvedLayout>) -> bool {
-        let previous = self.canvas_bar.presentation;
-        let Some(bar) = self.state.canvas_bar.as_ref() else {
-            self.canvas_bar.measure = None;
-            self.canvas_bar.geometry = None;
-            self.canvas_bar.presentation = None;
-            self.canvas_bar.hold = None;
-            self.canvas_bar.suppressed = false;
-            return previous.is_some();
+    fn refresh_slot(
+        &mut self,
+        slot: CanvasBarSlot,
+        resolved: Option<&ResolvedLayout>,
+        computed: &mut Option<ResolvedLayout>,
+        settings_rect: Option<Bounds>,
+        layout_changed: bool,
+    ) -> bool {
+        let previous = self.canvas_bar.slot(slot).presentation;
+        let Some((context, placement, item_len, completion_len)) = self
+            .bar_view(slot)
+            .map(|bar| (bar.context, bar.placement, bar.items.len(), bar.completion.len()))
+        else {
+            return self.canvas_bar.slot_mut(slot).clear();
         };
-        let context = bar.context;
-        let placement = bar.placement;
-        let mut hold = self.canvas_bar_hold();
+        let mut hold = self.bar_hold_for(slot);
         if previous.is_some_and(|old| old.context == context && old.hold % 2 == 1) && hold.is_multiple_of(2) {
-            self.canvas_bar.hides = self.canvas_bar.hides.wrapping_add(1);
-            hold = self.canvas_bar_hold();
+            self.canvas_bar.slot_mut(slot).hides = self.canvas_bar.slot(slot).hides.wrapping_add(1);
+            hold = self.bar_hold_for(slot);
         }
-        if self.canvas_bar.hold.is_some_and(|old| old != hold) || hold % 2 == 1 {
-            self.canvas_bar.suppressed = true;
+        let state = self.canvas_bar.slot_mut(slot);
+        if state.hold().is_some_and(|old| old != hold) || hold % 2 == 1 {
+            state.suppressed = true;
         }
-        self.canvas_bar.hold = Some(hold);
-        if previous.is_some_and(|old| old.context != context)
-            || self.canvas_bar.measure.as_ref().is_some_and(|measure| measure.items.len() != bar.items.len() || measure.completion.len() != bar.completion.len()) {
-            self.canvas_bar.measure = None;
-            self.canvas_bar.geometry = None;
+        if state.measure.as_ref().is_some_and(|m| m.context != context || m.items.len() != item_len || m.completion.len() != completion_len) {
+            state.measure = None;
         }
-        let geometry = self.canvas_bar.measured_when_ready(|measure| {
+        if previous.is_some_and(|old| old.context != context) || state.measure.is_none() {
+            state.geometry = None;
+            state.fit = None;
+        }
+        let ready_measure = self.canvas_bar.slot(slot).measured_when_ready(Clone::clone);
+        let geometry = ready_measure.and_then(|measure| {
             let viewport = self.logical_viewport?;
-            let computed;
-            let resolved = match resolved { Some(layout) => layout, None => { computed = self.layout(viewport); &computed } };
-            let area = self.canvas_bar_area(resolved, viewport, bar_width(measure, measure.items.len().min(1)));
+            let (area, widened, obstacles) = if !layout_changed
+                && resolved.is_none()
+                && previous.and_then(|value| value.layout).is_some()
+                && let Some(prev) = self
+                    .canvas_bar
+                    .slot(slot)
+                    .geometry
+                    .as_ref()
+                    .filter(|prev| prev.viewport == viewport && prev.measure == measure)
+            {
+                (prev.area, prev.widened, prev.obstacles.clone())
+            } else {
+                let resolved = match resolved {
+                    Some(layout) => layout,
+                    None => computed.get_or_insert_with(|| self.layout(viewport)),
+                };
+                let widen_to = (!slot.is_settings()).then(|| bar_width(&measure, measure.items.len().min(1)));
+                let area = self.canvas_bar_area(resolved, viewport, widen_to);
+                let widened = !slot.is_settings() && area.width > resolved.work_area.width;
+                let obstacles = resolved.groups.iter().filter(|g| g.floating).map(|g| g.bounds).collect();
+                (area, widened, obstacles)
+            };
             Some(CanvasBarGeometry {
                 viewport,
                 area,
-                obstacles: resolved.groups.iter().filter(|g| g.floating).map(|g| g.bounds).collect(),
-                protected: if placement == CanvasBarPlacement::NearObject { self.canvas_bar_protected_points(context.kind) } else { Vec::new() },
-                placement: if area.width > resolved.work_area.width { CanvasBarPlacement::BottomEdge } else { placement },
-                measure: measure.clone(),
+                widened,
+                obstacles,
+                settings_rect: (!slot.is_settings()).then_some(settings_rect).flatten(),
+                protected: if !slot.is_settings() && placement == CanvasBarPlacement::NearObject {
+                    self.canvas_bar_protected_points(context.kind)
+                } else {
+                    Vec::new()
+                },
+                placement: if !slot.is_settings() && widened {
+                    CanvasBarPlacement::BottomEdge
+                } else {
+                    placement
+                },
+                measure,
             })
-        }).flatten();
-        let layout = geometry.and_then(|geometry| {
-            if self.canvas_bar.geometry.as_ref() == Some(&geometry) {
-                return previous.and_then(|value| value.layout);
-            }
-            let measure = &geometry.measure;
-            let shown = fitted_items(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);
-            let (bounds, side) = place_canvas_bar(geometry.area, &geometry.obstacles,
-                Self::canvas_bar_protected_bounds(&geometry.protected), [bar_width(measure, shown), measure.height], geometry.placement);
-            self.canvas_bar.geometry = Some(geometry);
-            Some(CanvasBarLayout { bounds, items: shown, side })
         });
-        self.canvas_bar.presentation = Some(CanvasBarPresentation { context, hold, layout });
-        self.canvas_bar.presentation != previous
+        let layout = match geometry {
+            None => {
+                if self.canvas_bar.slot(slot).suppressed {
+                    self.canvas_bar.slot_mut(slot).fit = None;
+                }
+                None
+            }
+            Some(geometry) if self.canvas_bar.slot(slot).geometry.as_ref() == Some(&geometry) => {
+                previous.and_then(|value| value.layout)
+            }
+            Some(geometry) => {
+                let (bounds, shown, side, next_fit) = if slot.is_settings() {
+                    let bar = self.state.settings_bar.as_ref().unwrap();
+                    let resolved_ref = resolved.or(computed.as_ref()).unwrap();
+                    let (layout, fit) = place_settings_bar(bar, &geometry.measure, resolved_ref);
+                    (layout.bounds, layout.items, layout.side, Some(fit))
+                } else {
+                    let measure = &geometry.measure;
+                    let shown = fitted_items(measure, geometry.area.width - 2. * CANVAS_BAR_MARGIN);
+                    let mut obstacles = geometry.obstacles.clone();
+                    obstacles.extend(geometry.settings_rect);
+                    let (mut bounds, side) = place_canvas_bar(
+                        geometry.area,
+                        &obstacles,
+                        Self::canvas_bar_protected_bounds(&geometry.protected),
+                        [bar_width(measure, shown), measure.height],
+                        geometry.placement,
+                    );
+                    if side == CanvasBarSide::BottomEdge
+                        && let Some(settings) = geometry.settings_rect
+                        && intersect(bounds, settings).is_some()
+                    {
+                        bounds.y = (settings.y - CANVAS_BAR_MARGIN - bounds.height).max(geometry.area.y + CANVAS_BAR_MARGIN);
+                    }
+                    (bounds, shown, side, None)
+                };
+                let state = self.canvas_bar.slot_mut(slot);
+                state.geometry = Some(geometry);
+                state.fit = next_fit;
+                Some(CanvasBarLayout { bounds, items: shown, side })
+            }
+        };
+        let state = self.canvas_bar.slot_mut(slot);
+        let suppressed = state.suppressed;
+        state.presentation = Some(CanvasBarPresentation { context, hold, layout, suppressed });
+        state.presentation != previous
+    }
+
+    pub(super) fn refresh_canvas_bar_presentation(&mut self, resolved: Option<&ResolvedLayout>, layout_changed: bool) -> bool {
+        let mut computed = None;
+        let previous_settings_rect = self.canvas_bar.settings.presentation.and_then(|p| p.layout).map(|l| l.bounds);
+        let settings_changed = self.refresh_slot(CanvasBarSlot::Settings, resolved, &mut computed, None, layout_changed);
+        let settings_rect = self.canvas_bar.settings.presentation
+            .filter(|p| !p.suppressed)
+            .and_then(|p| p.layout.map(|l| l.bounds).or(previous_settings_rect));
+        let command_changed = self.refresh_slot(CanvasBarSlot::Command, resolved, &mut computed, settings_rect, layout_changed);
+        settings_changed || command_changed
     }
 
     pub(super) fn measure_canvas_bar(&mut self, measure: CanvasBarMeasure) -> Result<UiChange, String> {
         if !measure.items.iter().chain(&measure.completion).copied().chain([measure.label, measure.more, measure.height, measure.gap, measure.padding]).all(|value| value.is_finite() && value >= 0.) {
             return Err("Invalid canvas bar measurement".into());
         }
-        if self.state.canvas_bar.as_ref().is_none_or(|bar| bar.context != measure.context
+        let slot = measure.context.kind.slot();
+        if self.bar_view(slot).is_none_or(|bar| bar.context != measure.context
             || bar.items.len() != measure.items.len() || bar.completion.len() != measure.completion.len()) {
             return Ok(self.changed(0, false));
         }
-        if self.canvas_bar.measure.as_ref() == Some(&measure) {
+        if self.canvas_bar.slot(slot).measure.as_ref() == Some(&measure) {
             return Ok(self.changed(0, false));
         }
-        self.canvas_bar.measure = Some(measure);
+        self.canvas_bar.slot_mut(slot).measure = Some(measure);
         Ok(self.changed(regions::CANVAS_BAR_GEOMETRY, false))
     }
 
     pub(super) fn reveal_canvas_bar(&mut self, context: CanvasBarContext, hold: u32) -> Result<UiChange, String> {
-        if hold % 2 == 1 || hold != self.canvas_bar_hold() || self.state.canvas_bar.as_ref().is_none_or(|bar| bar.context != context)
-            || !self.canvas_bar.suppressed {
+        let slot = context.kind.slot();
+        if hold % 2 == 1 || hold != self.bar_hold_for(slot) || self.bar_view(slot).is_none_or(|bar| bar.context != context)
+            || !self.canvas_bar.slot(slot).suppressed {
             return Ok(self.changed(0, false));
         }
-        self.canvas_bar.suppressed = false;
-        self.canvas_bar.geometry = None;
+        let state = self.canvas_bar.slot_mut(slot);
+        state.suppressed = false;
+        state.geometry = None;
         let resolved = self.logical_viewport.map(|viewport| self.layout(viewport));
         Ok(self.changed_with_canvas_bar_layout(regions::CANVAS_BAR_GEOMETRY, false, resolved))
     }
 
     /// The menu of a bar choice or bar menu shown as a dropdown.
     pub fn canvas_bar_choice_menu(&self, context: CanvasBarContext, id: &str) -> Option<ContextMenu> {
-        let bar = self.state.canvas_bar.as_ref().filter(|bar| bar.context == context)?;
-        let item = bar.items.iter().chain(&bar.completion).find(|item| match item.menu {
+        let bar = self.bar_view(context.kind.slot()).filter(|bar| bar.context == context)?;
+        let item = bar.items.iter()
+            .chain(bar.entries.iter().filter(|e| !e.visible).filter_map(|e| e.item.as_ref()))
+            .chain(&bar.completion)
+            .find(|item| match item.menu {
             Some(menu) => menu.id() == id,
-            None => matches!(&item.option, ToolOption::Choice { id: choice, .. } if *choice == id),
+            None => matches!(&item.option, ToolOption::Choice { id: choice, .. } | ToolOption::Checklist { id: choice, .. } if *choice == id),
         })?;
         self.canvas_bar_item_menu(context, item)
     }
@@ -1358,12 +1715,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 sections: wrap_sections(self.canvas_bar_menu_sections(menu), &wrap),
             });
         }
-        let ToolOption::Choice { label, items, .. } = &item.option else { return None };
-        Some(ContextMenu { title: label.to_string(), sections: vec![choice_items(items, true, &wrap)] })
+        match &item.option {
+            ToolOption::Choice { label, items, .. } => {
+                Some(ContextMenu { title: label.to_string(), sections: vec![choice_items(items, true, &wrap)] })
+            }
+            ToolOption::Checklist { label, items, .. } => {
+                Some(ContextMenu { title: label.to_string(), sections: vec![choice_items(items, false, &wrap)] })
+            }
+            _ => None,
+        }
     }
 
     /// The More menu: items that did not fit, then the context's own menu.
     pub fn canvas_bar_menu(&self, context: CanvasBarContext, shown: usize) -> Option<ContextMenu> {
+        if context.kind.is_settings() {
+            return None;
+        }
         let bar = self.state.canvas_bar.as_ref().filter(|bar| bar.context == context)?;
         let wrap = |action: UiAction| UiAction::CanvasBarEdit { context, action: Box::new(action) };
         let overflow = bar.items.iter().skip(shown).flat_map(|item| match (&item.option, item.menu) {
@@ -1403,7 +1770,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CanvasBarKind::CloneSource
             | CanvasBarKind::VectorPaths
             | CanvasBarKind::VectorPoints
-            | CanvasBarKind::VectorSnap => Vec::new(),
+            | CanvasBarKind::VectorSnap
+            | CanvasBarKind::Settings => Vec::new(),
         };
         let menus: Vec<_> = bar.items.iter().filter_map(|item| item.menu).map(|menu| self.canvas_bar_menu_sections(menu)).collect();
         let offered: Vec<&UiAction> = menus.iter().flat_map(|sections| menu_actions(sections)).chain(menu_actions(&extras)).collect();

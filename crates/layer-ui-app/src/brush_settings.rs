@@ -564,10 +564,13 @@ fn paint_panel(
         }
         (PanelHost::Embedded { .. }, None) => layer_ui_kit::bounds_to_rect(view.bounds),
     };
-    if view.page == LibraryPage::Library && let Some(lib) = view.library.as_ref() {
+    let library_header = (view.page == LibraryPage::Library).then(|| {
+        view.library.as_deref().map(|l| (l.eyebrow.as_ref(), loc.text(layer_ui::MessageId::BRUSH_LIBRARY_SEARCH), true))
+            .or_else(|| view.drawer_picker.as_deref().map(|p| (p.title.as_ref(), loc.text(layer_ui::MessageId::WORKSPACE_PICKER_SEARCH_HINT), false)))
+    }).flatten();
+    if let Some((title, lib_search, show_add)) = library_header {
         let compact = view.narrow || view.phone;
         let add_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_ADD_MENU);
-        let lib_search = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_SEARCH);
         let search_open = state.brush_settings.library.search_open;
         let search_clear = search_open.then(|| tool(
             BrushItem::SearchToggle,
@@ -579,7 +582,9 @@ fn paint_panel(
         if !search_open {
             tools.push(tool(BrushItem::SearchToggle, lib_search.as_ref(), "system-search-symbolic", true));
         }
-        tools.push(tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true));
+        if show_add {
+            tools.push(tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true));
+        }
         if view.tile_scale.is_none() {
             tools.push(close);
         }
@@ -589,7 +594,7 @@ fn paint_panel(
             modal: view.dialog.modal,
             start: None,
             eyebrow: "",
-            title: lib.eyebrow.as_ref(),
+            title,
             title_tooltip: "",
             title_part: None,
             name: None,

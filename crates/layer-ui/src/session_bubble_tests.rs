@@ -3409,7 +3409,7 @@ fn pulling_bubble_from_full_height_brush_drawer_clears_stale_drawer_bounds_and_s
         s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
     }
     let drawer = s.state.customization.drawer.as_ref().expect("brush drawer open").clone();
-    assert_eq!(drawer.brush_family, Some(BrushSetFamily::Drawing));
+    assert_eq!(drawer.brush_family(), Some(BrushSetFamily::Drawing));
     assert!(s.state.brush_settings.as_ref().is_some_and(|b| b.anchored));
     let placement = s.state.customization.drawer_placement(&drawer, &s.layout_resolve_input(), VIEW, &[]).expect("placement");
     s.interaction.facts.content_drawer = Some(placement.bounds);

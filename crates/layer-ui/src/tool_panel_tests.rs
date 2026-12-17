@@ -123,3 +123,39 @@ fn tool_panel_dots_settings_changed_from_the_brush_default_except_working_settin
     assert_eq!(number(&s, setting.id), Some(None), "the dot resets the setting");
     assert_eq!(mixing(&s), Some(None), "the dot resets the choice");
 }
+
+#[test]
+fn tool_setting_options_groups_published_modes_gradient_reverse_and_single_bar_item() {
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Outline } } }).unwrap();
+    let rect_opts = s.state.tool_setting_options();
+    assert!(rect_opts.iter().any(|o| matches!(o, ToolOption::Choice { id: "figure-mode", segmented: true, items, .. } if items.len() == 3)));
+    assert!(rect_opts.iter().any(|o| matches!(o, ToolOption::Numeric(f) if f.id == "size")));
+    assert!(rect_opts.iter().any(|o| matches!(o, ToolOption::Numeric(f) if f.id == "figure_corner_radius")));
+
+    s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Figure { shape: FigureShape::Line, paint: FigurePaint::Outline } } }).unwrap();
+    let line_opts = s.state.tool_setting_options();
+    assert!(!line_opts.iter().any(|o| matches!(o, ToolOption::Choice { id: "figure-mode", .. })));
+
+    invoke(&mut s, CommandId::NewVectorLayer);
+    invoke(&mut s, CommandId::Eraser);
+    let eraser_opts = s.state.tool_setting_options();
+    assert!(eraser_opts.iter().any(|o| matches!(o, ToolOption::Choice { id: "vector-eraser-mode", segmented: true, items, .. } if items.len() == 3)));
+
+    invoke(&mut s, CommandId::Gradient);
+    let grad_opts = s.state.tool_setting_options();
+    let controls = grad_opts.iter().find_map(|o| match o { ToolOption::Gradient(p) => p.gradient.as_ref(), _ => None }).expect("gradient control");
+    let reverse = controls.reverse_item(true);
+    assert_eq!(reverse.icon, "flip-horizontal");
+    assert_eq!(reverse.label.as_ref(), controls.reverse_label);
+    let item = CanvasBarItem::from_item("gradient-reverse", reverse.clone(), true, false);
+    assert!(item.dropdown().is_none());
+    let view = CanvasBarView {
+        context: CanvasBarContext { generation: 1, kind: CanvasBarKind::Picker },
+        key: None, label: None, items: vec![item], entries: Vec::new(), completion: Vec::new(),
+        placement: CanvasBarPlacement::BottomEdge, anchor: None,
+    };
+    let state = view.action(1, &reverse.action).expect("single ToolSetItem action resolves");
+    assert!(state.enabled);
+    assert_eq!(state.tooltip, controls.reverse_label);
+}

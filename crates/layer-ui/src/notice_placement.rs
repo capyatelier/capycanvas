@@ -38,7 +38,7 @@ impl NoticePlacement {
             (span_x + span_w * 0.5, floor - Self::MARGIN, room)
         };
         let max_width = room.clamp(0., Self::MAX_WIDTH);
-        Self { x, y, max_width, min_text_width: max_width, window, bar_floor: if window { viewport[1] } else { floor - Self::BAR_REACH } }
+        Self { x, y, max_width, min_text_width: max_width, window, bar_floor: (if window { viewport[1] } else { floor }) - Self::BAR_REACH }
     }
 
     pub fn within(area: Bounds, avoid: &[Bounds]) -> Self {
@@ -61,6 +61,19 @@ impl NoticePlacement {
             Some(bar) if bar.y + bar.height > self.bar_floor => Self { y: self.y.min(bar.y - Self::MARGIN), ..self },
             _ => self,
         }
+    }
+
+    pub fn above_bars(self, bars: &[Bounds]) -> Self {
+        let mut ordered: Vec<Bounds> = bars.iter().copied().filter(|b| b.width > 0. && b.height > 0.).collect();
+        ordered.sort_by(|a, b| (b.y + b.height).total_cmp(&(a.y + a.height)));
+        ordered.into_iter().fold(self, |placement, bar| {
+            let lifted = placement.above(Some(bar));
+            if bar.y + bar.height > placement.bar_floor {
+                Self { bar_floor: placement.bar_floor.min(bar.y - Self::BAR_REACH), ..lifted }
+            } else {
+                lifted
+            }
+        })
     }
 
     pub fn above_notice(self, notice: Option<Bounds>) -> Self {
@@ -210,5 +223,26 @@ mod tests {
         let phone_lifted = NoticePlacement::within(phone_work, &[phone_sheet]);
         assert!(phone_lifted.window);
         assert_eq!(phone_lifted.y, phone_work.y + phone_work.height - NoticePlacement::MARGIN);
+    }
+
+    #[test]
+    fn above_bars_advances_floor_for_stacked_bars_on_canvas_and_window_notices() {
+        let two_row_settings = Bounds { x: 400., y: 806., width: 320., height: 82. };
+        let upper_command = Bounds { x: 440., y: 758., width: 240., height: 36. };
+        let high_near_object = Bounds { x: 400., y: 120., width: 240., height: 36. };
+
+        let canvas = NoticePlacement::resolve([1600., 900.], Bounds { x: 0., y: 48., width: 1600., height: 852. }, Bounds::default(), &[])
+            .above_bars(&[upper_command, two_row_settings, high_near_object]);
+        assert!(!canvas.window);
+        assert_eq!(canvas.y, upper_command.y - NoticePlacement::MARGIN);
+
+        let window = NoticePlacement::resolve([1100., 900.], Bounds { x: 450., y: 48., width: 150., height: 852. }, Bounds::default(), &[])
+            .above_bars(&[upper_command, two_row_settings, high_near_object]);
+        assert!(window.window);
+        assert_eq!(window.y, upper_command.y - NoticePlacement::MARGIN);
+
+        let high_only = NoticePlacement::resolve([1100., 900.], Bounds { x: 450., y: 48., width: 150., height: 852. }, Bounds::default(), &[])
+            .above_bars(&[high_near_object]);
+        assert_eq!(high_only.y, 900. - NoticePlacement::MARGIN);
     }
 }

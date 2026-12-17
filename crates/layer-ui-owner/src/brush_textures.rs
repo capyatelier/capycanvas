@@ -228,20 +228,24 @@ mod tests {
     fn bundled_brush_uploads_match_every_shipped_theme_image_pixel_for_pixel() {
         let (owner, rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
         let mut uploads = BrushTextureUploads::new(crate::test_job_lane(), owner);
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brush-previews");
-        for id in layer_ui::brush_ids() {
+        let brush_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/brush-previews");
+        let tool_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/tool-previews");
+        let items = layer_ui::brush_ids()
+            .map(|id| (id, brush_dir.clone(), id.to_string()))
+            .chain(layer_ui::tool_preview_ids().map(|(id, name)| (id, tool_dir.clone(), name.to_string())));
+        for (id, directory, stem) in items {
             uploads.queue_bundled_swatch(id, None);
             let OwnerMsg::BrushPixelsReady(receipt) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else { panic!("pixel receipt") };
-            let Some(CompMsg::UploadTexture { key, pool, width, height, rgba }) = uploads.accept(receipt) else { panic!("preset {id}") };
+            let Some(CompMsg::UploadTexture { key, pool, width, height, rgba }) = uploads.accept(receipt) else { panic!("preset {stem} ({id})") };
             assert_eq!(key.id, u64::from(id));
             assert_eq!(pool, brush_swatch_pool());
             assert_eq!([width, height], BrushSwatchTexture::BUNDLED_SIZE);
             let stride = width as usize * 4;
             assert_eq!(rgba.len(), height as usize * stride);
             for (name, first_row) in [("light", 0), ("dark", height - SWATCH_FRAME[1])] {
-                let webp = std::fs::read(directory.join(format!("{id}-{name}.webp"))).unwrap();
+                let webp = std::fs::read(directory.join(format!("{stem}-{name}.webp"))).unwrap();
                 let (size, expected) = layer_color::photo::decode_rgba8_webp(&webp).unwrap();
-                assert_eq!(size, SWATCH_FRAME, "preset {id}/{name}");
+                assert_eq!(size, SWATCH_FRAME, "preset {stem}/{name}");
                 let start = first_row as usize * stride;
                 let pixels = &rgba[start..start + expected.len()];
                 let (pixels, remainder) = pixels.as_chunks::<4>();
@@ -249,7 +253,7 @@ mod tests {
                 for (i, (actual, pixel)) in pixels.iter().zip(expected.as_chunks::<4>().0).enumerate() {
                     let alpha = f32::from(pixel[3]) / 255.;
                     let premul = |value| (f32::from(value) * alpha).round() as u8;
-                    assert_eq!(*actual, [premul(pixel[0]), premul(pixel[1]), premul(pixel[2]), pixel[3]], "preset {id}/{name} pixel {i}");
+                    assert_eq!(*actual, [premul(pixel[0]), premul(pixel[1]), premul(pixel[2]), pixel[3]], "preset {stem}/{name} pixel {i}");
                 }
             }
             let seam = height as usize / 2 * stride;

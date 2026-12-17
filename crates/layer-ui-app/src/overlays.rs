@@ -63,10 +63,24 @@ fn notice_avoid_rects(ctx: &CapyCtx<'_>) -> Vec<Bounds> {
     avoid
 }
 
+fn presented_bar_bounds(ctx: &CapyCtx<'_>) -> Vec<Bounds> {
+    let mut bounds = Vec::with_capacity(2);
+    if let Some(snap) = ctx.frame().snapshot
+        && let Some(bar) = snap.bar_view(layer_ui::CanvasBarSlot::Command)
+        && let Some(layout) = snap.bar_presentation(layer_ui::CanvasBarSlot::Command).filter(|p| p.context == bar.context).and_then(|p| p.layout)
+    {
+        bounds.push(layout.bounds);
+    }
+    if !ctx.frame().zen_hidden && let Some((rect, _)) = ctx.frame().settings_bar {
+        bounds.push(layer_ui_kit::rect_to_bounds(rect));
+    }
+    bounds
+}
+
 fn resolved_notice_placement(ctx: &CapyCtx<'_>) -> NoticePlacement {
     let f = ctx.frame();
     let avoid = notice_avoid_rects(ctx);
-    match f.resolved {
+    let base = match f.resolved {
         Some(r) if r.phone.is_some() => NoticePlacement::within(r.work_area, &avoid),
         Some(r) => NoticePlacement::resolve(f.viewport, r.work_area, r.status, &avoid),
         None => NoticePlacement::resolve(
@@ -75,7 +89,8 @@ fn resolved_notice_placement(ctx: &CapyCtx<'_>) -> NoticePlacement {
             Bounds::default(),
             &avoid,
         ),
-    }
+    };
+    base.above_bars(&presented_bar_bounds(ctx))
 }
 
 fn notice_in_popups(ctx: &CapyCtx<'_>) -> bool {
@@ -635,8 +650,11 @@ fn menu_is_live(
         AppPopupKey::CanvasBarMenu { context, id } => {
             same_document()
                 && snap.canvas_bar_menu(*context, *id).is_some()
-                && (!check_hits || state.layout.hits.iter().any(|(_, h)| state.layout.parts.with_overlay(*h, |p| matches!(p,
-                    OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)))
+                && (!check_hits || state.layout.hits.iter().any(|(_, h)|
+                    state.layout.parts.with_overlay(*h, |p| matches!(p,
+                        OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)
+                    || state.layout.parts.with_panel(*h, |_, p| matches!(p,
+                        PanelPart::Menu { key, .. } if key.canvas_bar == Some((*context, *id)))) == Some(true)))
         }
         AppPopupKey::BrushSettings { preset, .. } => snap.brush_settings.as_ref().is_some_and(|view| {
             view.page == layer_ui::LibraryPage::Library || (view.available && view.preset == *preset)

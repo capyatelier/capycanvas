@@ -308,7 +308,7 @@ fn menu_cases(rig: &ClaimRig, audit: &mut Audit) -> Vec<MenuCase> {
             }
             P::LayerBlendButton { .. } => cases.push(MenuCase { row: "layer blend button".into(), gtk: "layers.rs:505".into(), scene: Workspace, rect, device: Mouse, gesture: Tap,
                 key: "LayerBlend".into(), model: snap.document.layer_tools.blend_menu.clone() }),
-            P::Menu { model, .. } if panel == Panel::Layers || panel == Panel::Properties => cases.push(MenuCase { row: format!("{panel:?} menu button {}", model.title), gtk: if panel == Panel::Layers { "layers.rs:1286".into() } else { "effects.rs:335".into() },
+            P::Menu { source: crate::popup::MenuSource::Frozen(_, model), .. } if panel == Panel::Layers || panel == Panel::Properties => cases.push(MenuCase { row: format!("{panel:?} menu button {}", model.title), gtk: if panel == Panel::Layers { "layers.rs:1286".into() } else { "effects.rs:335".into() },
                 scene: Workspace, rect, device: Mouse, gesture: Tap, key: "PanelContext".into(), model: Some((*model).clone()) }),
             _ => {}
         }
@@ -453,7 +453,7 @@ fn tool_cases(rig: &mut ClaimRig, audit: &mut Audit, cases: &mut Vec<MenuCase>) 
     rig.scenes.push((scene, snap.clone(), viewport));
     let host = rig.host(scene);
     audit.rows += 1;
-    match panel_parts(&host).into_iter().find(|(panel, part, _)| *panel == Panel::ToolSettings && matches!(part, crate::panels::PanelPart::Menu { model, .. } if Some(&model.title) == selection.as_ref().map(|menu| &menu.title))) {
+    match panel_parts(&host).into_iter().find(|(panel, part, _)| *panel == Panel::ToolSettings && matches!(part, crate::panels::PanelPart::Menu { source: crate::popup::MenuSource::Frozen(_, model), .. } if Some(&model.title) == selection.as_ref().map(|menu| &menu.title))) {
         Some((_, _, rect)) => cases.push(MenuCase { row: "Selection panel Select button".into(), gtk: "tool_panels.rs:462".into(), scene, rect, device: Mouse, gesture: Tap, key: "PanelContext".into(), model: selection }),
         None => audit.fail("Selection panel Select button", "tool_panels.rs:462", "ctk mounts no Select menu button in the tool settings with a selection tool active"),
     }

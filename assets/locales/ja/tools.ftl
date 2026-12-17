@@ -284,7 +284,14 @@ tool-figures-polygon = 多角形
 tool-figures-star = 星形
 tool-control-corner-radius = 角の丸み
 tool-control-corners = 角の数
+tool-control-corners-count = { $count ->
+   *[other] { $count } 角
+}
 tool-control-points = 頂点の数
+tool-control-points-count = { $count ->
+   *[other] { $count } 頂点
+}
+tool-control-outline-or-fill = 輪郭または塗りつぶし
 tool-control-inner-radius = 内側の半径
 brush-preset-soft-blender = ソフト混色
 brush-preset-blur = ぼかし
@@ -587,6 +594,8 @@ tool-group-drawing = 描画
 brush-library-title = ブラシ
 brush-library-blenders-title = ブレンダー
 brush-library-erasers-title = 消しゴム
+brush-library-fill-and-shape-title = 塗りつぶしと図形
+tool-picker-set-shape = 図形
 brush-library-recent = 最近使ったブラシ
 brush-library-search = ブラシを検索
 brush-library-new-set = 新しいセット
@@ -625,6 +634,7 @@ brush-library-a11y-brush = { $name }、{ $tool } › { $set }、{ $total } 件�
 brush-library-import-skipped-one = 利用できないブラシまたはセットの参照 1 件をスキップしました
 brush-library-import-skipped-many = 利用できないブラシまたはセットの参照 { $count } 件をスキップしました
 brush-library-no-matches = 一致するブラシがありません
+tool-picker-no-matches = 一致するツールがありません
 brush-library-recent-empty = 描画に使ったブラシがここに表示されます
 brush-library-new-or-manage = 新しいセットまたはブラシ管理
 brush-library-tip-load-failed = このブラシの先端を読み込めませんでした

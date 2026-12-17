@@ -284,7 +284,14 @@ tool-figures-polygon = 다각형
 tool-figures-star = 별
 tool-control-corner-radius = 모서리 둥글기
 tool-control-corners = 꼭짓점 수
+tool-control-corners-count = { $count ->
+   *[other] 꼭짓점 { $count }개
+}
 tool-control-points = 별 꼭짓점 수
+tool-control-points-count = { $count ->
+   *[other] 별 꼭짓점 { $count }개
+}
+tool-control-outline-or-fill = 윤곽 또는 채우기
 tool-control-inner-radius = 안쪽 반지름
 brush-preset-soft-blender = 부드러운 혼색
 brush-preset-blur = 흐리기
@@ -587,6 +594,8 @@ tool-group-drawing = 그리기
 brush-library-title = 브러시
 brush-library-blenders-title = 블렌더
 brush-library-erasers-title = 지우개
+brush-library-fill-and-shape-title = 채우기 및 도형
+tool-picker-set-shape = 도형
 brush-library-recent = 최근 사용
 brush-library-search = 브러시 검색
 brush-library-new-set = 새 세트
@@ -625,6 +634,7 @@ brush-library-a11y-brush = { $name }, { $tool } › { $set }, { $total }개 중 
 brush-library-import-skipped-one = 사용할 수 없는 브러시 또는 세트 참조 1개를 건너뛰었습니다
 brush-library-import-skipped-many = 사용할 수 없는 브러시 또는 세트 참조 { $count }개를 건너뛰었습니다
 brush-library-no-matches = 일치하는 브러시가 없습니다
+tool-picker-no-matches = 일치하는 도구가 없습니다
 brush-library-recent-empty = 그리기에 사용한 브러시가 여기에 표시됩니다
 brush-library-new-or-manage = 새 세트 또는 브러시 관리
 brush-library-tip-load-failed = 이 브러시의 팁을 불러올 수 없습니다

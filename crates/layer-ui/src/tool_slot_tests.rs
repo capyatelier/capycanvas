@@ -1235,7 +1235,7 @@ fn sketch_fill_header_remembers_its_tool_opens_tools_and_takes_a_bubble() {
             activate_slot(&mut s, anchor);
             assert!(s.command(command).selected);
             activate_slot(&mut s, anchor);
-            assert_eq!(s.state().customization.drawer.as_ref().unwrap().columns, [vec![Panel::Tools], vec![Panel::ToolSettings]]);
+            assert_eq!(s.state().customization.drawer.as_ref().unwrap().picker, Some(crate::DrawerPicker::FillAndShape));
             activate_slot(&mut s, anchor);
         }
         for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
@@ -1254,4 +1254,154 @@ fn sketch_fill_header_remembers_its_tool_opens_tools_and_takes_a_bubble() {
         }
         assert!((s.region_tools.texture_strength - 1.5).abs() < 0.01);
     }
+}
+
+#[test]
+fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
+    use crate::{BrushLibraryAction, DrawerPicker, DrawerPickerSource, EditingState, FigureShape, LibraryPage, Localizer, RulerKind, ToolSlotMemory, UiLanguage};
+    use layer_core::GradientShape;
+
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1200., 900.], [1200, 900]).unwrap();
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    let fill_id = s.state().workspace.layout.header.entries().find_map(|e| match e.item {
+        HeaderItem::Tool { control: ToolbarControl::ToolSlot { slot: ToolSlotId::Fill } } => Some(e.id),
+        _ => None,
+    }).expect("Sketch header Fill button");
+    s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
+        id: fill_id, bounds: Bounds { x: 800., y: 0., width: 48., height: 48. },
+    }] }).unwrap();
+    let anchor = DrawerAnchor::Header { id: fill_id };
+    let header_item = |s: &UiSession<Recorder>| s.header_view().items.into_iter().find(|i| i.id == fill_id).unwrap();
+
+    assert!(!header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "fill");
+    activate_slot(&mut s, anchor);
+    assert!(header_item(&s).selected);
+    assert!(s.state().customization.drawer.is_none());
+
+    activate_slot(&mut s, anchor);
+    let drawer = s.state().customization.drawer.as_ref().expect("second tap opens Fill & Shape");
+    assert_eq!(drawer.picker, Some(DrawerPicker::FillAndShape));
+    let bs = s.state().brush_settings.as_ref().expect("picker view");
+    assert!(bs.anchored && bs.page == LibraryPage::Library && bs.library.is_none());
+    let tp = bs.drawer_picker.as_ref().expect("drawer_picker");
+    assert_eq!(tp.title.as_ref(), "Fill & Shape");
+    assert_eq!(
+        tp.sets.iter().map(|s| (s.slot, s.label.as_ref(), s.count)).collect::<Vec<_>>(),
+        vec![
+            (ToolSlotId::Fill, "Fill", 4),
+            (ToolSlotId::Gradient, "Gradient", 3),
+            (ToolSlotId::Figure, "Shape", 6),
+            (ToolSlotId::Ruler, "Ruler", 3),
+        ],
+    );
+    assert_eq!(tp.rows.len(), 4);
+
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { slot: ToolSlotId::Figure } }).unwrap();
+    let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
+    assert_eq!(tp.source, DrawerPickerSource::Set { slot: ToolSlotId::Figure });
+    assert_eq!(tp.rows.len(), 6);
+
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query: "radia".into() } }).unwrap();
+    let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
+    assert_eq!(tp.source, DrawerPickerSource::Search);
+    assert_eq!(
+        tp.rows.iter().map(|r| (r.variant, r.location.as_deref())).collect::<Vec<_>>(),
+        vec![
+            (ToolVariant::Gradient { shape: GradientShape::Radial }, Some("Gradient")),
+            (ToolVariant::Ruler { kind: RulerKind::Radial }, Some("Ruler")),
+        ],
+    );
+
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query: String::new() } }).unwrap();
+    let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
+    assert_eq!(tp.source, DrawerPickerSource::Set { slot: ToolSlotId::Figure });
+    assert_eq!(tp.rows.len(), 6);
+
+    assert!(s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Command { command: CommandId::Hand } }).is_err());
+
+    let rect_variant = ToolVariant::Figure { shape: FigureShape::Rectangle };
+    s.dispatch(UiAction::ChooseToolVariant { anchor, variant: rect_variant }).unwrap();
+    assert_eq!(header_item(&s).icon, "rectangle");
+    assert!(header_item(&s).selected);
+    assert_eq!(s.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::FillAndShape));
+
+    activate_slot(&mut s, anchor);
+    assert!(s.state().customization.drawer.is_none());
+
+    invoke(&mut s, CommandId::DrawingBrush);
+    assert!(!header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "rectangle");
+
+    activate_slot(&mut s, anchor);
+    assert!(header_item(&s).selected);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: s.layer_interaction.figure.1 });
+
+    let ruler_variant = ToolVariant::Ruler { kind: RulerKind::Straight };
+    s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ruler_variant }).unwrap();
+    assert!(header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "ruler");
+    activate_slot(&mut s, anchor);
+    assert_eq!(s.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::FillAndShape));
+
+    invoke(&mut s, CommandId::DrawingBrush);
+    assert!(!header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "rectangle");
+    assert_eq!(s.state().tool_slots.fill_and_shape, Some(rect_variant));
+
+    let mask_layer = occurrence_token(s.engine.document().working.occurrence.unwrap());
+    layer(&mut s, LayerAction::AddMask { id: mask_layer, replace: false });
+    assert!(s.command_disabled_reason(CommandId::EncloseFill).is_some());
+    assert!(s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Command { command: CommandId::EncloseFill } }).is_err());
+    invoke(&mut s, CommandId::EditLayerContent);
+
+    let english = Localizer::shared(UiLanguage::English);
+    let legacy_json = serde_json::json!({
+        "tool_slots": { "choices": { "fill": { "type": "command", "command": "lasso_fill" } } }
+    }).to_string();
+    let restored = EditingState::restore(&legacy_json, &english);
+    assert_eq!(restored.tool_slots.fill_and_shape, None);
+    assert_eq!(restored.tool_slots.choices.get(&ToolSlotId::Fill), Some(&ToolVariant::Command { command: CommandId::LassoFill }));
+    let mut s_legacy = session(Platform::Gtk);
+    s_legacy.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    s_legacy.restore_editing(restored).unwrap();
+    let legacy_fill = s_legacy.header_view().items.into_iter().find(|i| i.icon == "lasso-fill");
+    assert!(legacy_fill.is_some());
+
+    let bad: ToolSlotMemory = serde_json::from_str(r#"{"choices":{},"fill_and_shape":"corrupt"}"#).unwrap();
+    assert_eq!(bad.fill_and_shape, None);
+    let ruler_saved: ToolSlotMemory = serde_json::from_str(r#"{"choices":{},"fill_and_shape":{"type":"ruler","kind":"straight"}}"#).unwrap();
+    assert_eq!(ruler_saved.fill_and_shape_choice(), ToolVariant::Command { command: CommandId::Fill });
+
+    let mut paint = session(Platform::Gtk);
+    paint.set_viewport([1400., 900.], [1400, 900]).unwrap();
+    paint.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
+    let paint_fill_tile = paint.state().workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
+        .find(|t| t.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Fill }).unwrap().id;
+    let paint_anchor = DrawerAnchor::Tile { panel: Panel::Toolbar, tile: paint_fill_tile };
+    activate_slot(&mut paint, paint_anchor);
+    activate_slot(&mut paint, paint_anchor);
+    assert_eq!(paint.state().customization.drawer.as_ref().unwrap().picker, None);
+}
+
+#[test]
+fn sketch_phone_bucket_opens_fill_and_shape_picker_while_paint_keeps_bucket() {
+    let mut sketch = session(Platform::Android);
+    sketch.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Android), ..WorkspaceState::default() }) }).unwrap();
+    let bucket_id = sketch.state().workspace.layout.phone.as_ref().unwrap().iter()
+        .find(|t| t.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }).unwrap().id;
+    sketch.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: bucket_id } }).unwrap();
+    assert!(sketch.state().customization.drawer.is_none());
+    sketch.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: bucket_id } }).unwrap();
+    assert_eq!(sketch.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(crate::DrawerPicker::FillAndShape));
+    assert!(sketch.state().brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()).is_some());
+
+    let mut paint = session(Platform::Android);
+    paint.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Android), ..WorkspaceState::default() }) }).unwrap();
+    let paint_bucket = paint.state().workspace.layout.phone.as_ref().unwrap().iter()
+        .find(|t| t.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }).unwrap().id;
+    paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_bucket } }).unwrap();
+    paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_bucket } }).unwrap();
+    assert_eq!(paint.state().customization.drawer.as_ref().and_then(|d| d.picker), None);
 }
