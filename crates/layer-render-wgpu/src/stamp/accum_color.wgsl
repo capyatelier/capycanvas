@@ -21,39 +21,39 @@ fn eval_color_grain(
     return apply_grain_mode(tip, g, extra.params.z, grain_mode);
 }
 
-fn step_color(rule: u32, blend_code: u32, state: vec4<f32>, color: vec3<f32>, w_in: f32, cap: f32) -> vec4<f32> {
+fn step_color(
+    rule: u32, blend_code: u32, state: vec4<f32>, color: vec3<f32>, w_in: f32, cap: f32, ordered: bool,
+) -> vec4<f32> {
     let w = clamp(w_in, 0.0, 1.0);
-    if w <= 0.0 {
-        return state;
-    }
+    if w <= 0.0 { return state; }
     let a = state.a;
     switch rule {
         case 1u: {
-            if cap <= a {
-                return state;
-            }
+            if cap <= a { return state; }
             let sa = clamp(w * ((cap - a) / (1.0 - a)), 0.0, 1.0);
             let a_next = select(min(cap, a + w * (cap - a)), cap, w >= 1.0);
             return vec4<f32>(state.rgb * (1.0 - sa) + color * sa, a_next);
         }
         case 2u: {
-            if w > a {
-                return vec4<f32>(state.rgb + color * (w - a), w);
-            }
+            if ordered { return max(state, vec4<f32>(color * w, w)); }
+            if w > a { return vec4<f32>(state.rgb + color * (w - a), w); }
             return state;
         }
         case 3u: {
             let rem = 1.0 - a;
             let sa = clamp(w * rem, 0.0, 1.0);
-            let a_next = clamp(a + sa * rem, 0.0, 1.0);
-            return vec4<f32>(state.rgb * (1.0 - sa) + color * sa, a_next);
+            return vec4<f32>(state.rgb * (1.0 - sa) + color * sa, clamp(a + sa * rem, 0.0, 1.0));
+        }
+        case 4u: {
+            if cap <= a { return state; }
+            let u = clamp(w * ((cap - a) / max(1.0 - a, 1e-6)), 0.0, 1.0);
+            return vec4<f32>(color * u, u) + state * (1.0 - u);
         }
         default: {
             if ACCUM_FAST {
                 if (blend_code & 255u) == 1u {
                     let a_next = w + a * (1.0 - w);
-                    let rgb_next = state.rgb * (1.0 - w + w * color) + color * (w * (1.0 - a));
-                    return vec4<f32>(rgb_next, a_next);
+                    return vec4<f32>(state.rgb * (1.0 - w + w * color) + color * (w * (1.0 - a)), a_next);
                 }
             } else if blend_mode(blend_code) != 0u {
                 return blend_composite(vec4<f32>(color * w, w), state, blend_code);
@@ -62,6 +62,61 @@ fn step_color(rule: u32, blend_code: u32, state: vec4<f32>, color: vec3<f32>, w_
             return vec4<f32>(state.rgb * (1.0 - w) + color * w, a_next);
         }
     }
+}
+
+fn step_direct(
+    state: vec4<f32>, color: vec3<f32>, raw: f32, sel: f32,
+    gx: u32, gy: u32, center: vec2<f32>, hit_id: u32, flags: u32,
+) -> vec4<f32> {
+    let sep = (flags & FLAG_DIRECT_SEPARATE) != 0u;
+    let held = state.y;
+    let u = clamp(raw * (1.0 - held), 0.0, 1.0);
+    let held_next = clamp(held + u * (1.0 - held), 0.0, 1.0);
+    let cur = unpack_direct_rgba(state.x, state.w);
+    let p = vec4<f32>(color, 1.0);
+    var shown_next = state.z;
+    var res = cur;
+    if sep {
+        shown_next = clamp(state.z + u * (1.0 - state.z), 0.0, 1.0);
+        let k = select(0.0, clamp(u / shown_next, 0.0, 1.0), shown_next > 0.0);
+        res = mix(cur, p, k);
+    } else {
+        res = mix(cur, p, u);
+        if (flags & FLAG_ALPHA_LOCKED) != 0u { res *= cur.a / max(res.a, 1e-6); }
+        res = mix(cur, res, sel);
+    }
+    let dv = abs(vec2<i32>(i32(gx), i32(gy)) - vec2<i32>(floor(center)));
+    let d = direct_dither(u32(min(dv.x, dv.y)), u32(max(dv.x, dv.y)), 0x9e3779b9u * hit_id);
+    let q = quantize_rgba8_c15(res + vec4<f32>(d));
+    return vec4<f32>(pack_direct_rgb(q.rgb), held_next, shown_next, 256.0 + f32(q.w));
+}
+
+fn accum_hit_pixel(
+    gx: u32, gy: u32, world: vec2<f32>, center: vec2<f32>, ax: vec2<f32>, ay: vec2<f32>,
+    extra: DabExtra, canvas_g: f32, sel: f32, rule: u32, blend_code: u32, flags: u32, grain_mode: u32,
+    pidx: u32, loaded: ptr<function, bool>, state: ptr<function, vec4<f32>>, dirty: ptr<function, bool>,
+) {
+    let direct = !ACCUM_FAST && (flags & FLAG_DIRECT_FEEDBACK) != 0u;
+    let ordered = (flags & FLAG_ORDERED_TIP) != 0u;
+    if direct && (flags & FLAG_DIRECT_SEPARATE) == 0u && sel <= 0.0 { return; }
+    let d = world - center;
+    let loc = tip_local(world, center, ax, ay);
+    var tip = eval_tip_flags(loc, extra.params.x, extra.params.y, flags);
+    if !ordered && (flags & FLAG_TILT_FADE) != 0u { tip *= tilt_fade(d, extra.fade_grain_lod.xy); }
+    if direct && tip * clamp(extra.params.w, 0.0, 1.0) <= 0.0 { return; }
+    let moving_grain = !ACCUM_FAST && (flags & FLAG_MOVING_GRAIN) != 0u;
+    var m = eval_color_grain(tip, d, canvas_g, extra, (flags & FLAG_HAS_GRAIN) != 0u, moving_grain, flags, grain_mode);
+    if ordered && m > 0.0 { m = post_ordered_mask(loc.y, m, extra.params.x, extra.fade_grain_lod.w, extra.post, direct); }
+    if !direct && ordered { m *= sel; }
+    if !direct && m <= 0.0 { return; }
+    if !(*loaded) { *state = load_color_state(pidx); *loaded = true; }
+    if direct {
+        let raw = clamp(m * extra.params.w, 0.0, 1.0);
+        *state = step_direct(*state, extra.color.rgb, raw, sel, gx, gy, center, extra.hit_id, flags);
+    } else {
+        *state = step_color(rule, blend_code, *state, extra.color.rgb, extra.params.w * m, extra.color.w, ordered);
+    }
+    *dirty = true;
 }
 
 @compute @workgroup_size(8, 8)
@@ -91,8 +146,6 @@ fn main(
     let fresh = (job.flags & 1u) != 0u;
     let has_grain = (flags & FLAG_HAS_GRAIN) != 0u;
     let moving_grain = !ACCUM_FAST && (flags & FLAG_MOVING_GRAIN) != 0u;
-    let ordered = (flags & FLAG_ORDERED_TIP) != 0u;
-    let tilted = !ordered && (flags & FLAG_TILT_FADE) != 0u;
 
     let wy = f32(gy) + 0.5;
     let wx0 = f32(gx0) + 0.5;
@@ -100,9 +153,13 @@ fn main(
     var grain1 = 1.0;
     if has_grain && !moving_grain {
         grain0 = sample_color_grain_canvas(vec2<f32>(wx0, wy), flags);
-        if has_p1 {
-            grain1 = sample_color_grain_canvas(vec2<f32>(wx0 + 1.0, wy), flags);
-        }
+        if has_p1 { grain1 = sample_color_grain_canvas(vec2<f32>(wx0 + 1.0, wy), flags); }
+    }
+    var sel0 = 1.0;
+    var sel1 = 1.0;
+    if !ACCUM_FAST && (flags & FLAG_ORDERED_TIP) != 0u && (flags & FLAG_DIRECT_SEPARATE) == 0u {
+        sel0 = brush_selection_at(vec2<f32>(wx0, wy));
+        if has_p1 { sel1 = brush_selection_at(vec2<f32>(wx0 + 1.0, wy)); }
     }
 
     var loaded0 = fresh;
@@ -114,51 +171,23 @@ fn main(
 
     let end = job.dab_start + job.dab_count;
     for (var i = job.dab_start; i < end; i += 1u) {
-        let cd = compact_dabs[i];
+        let cd = load_compact_dab(i);
         let ax = cd.c_ax.zw;
         let ay = vec2<f32>(bitcast<f32>(cd.ay_packed.x), bitcast<f32>(cd.ay_packed.y));
-        let extra = dab_extras[cd.ay_packed.w];
+        let extra = load_dab_extra(cd.ay_packed.w);
         let center = cd.c_ax.xy;
-        let d0 = vec2<f32>(wx0, wy) - center;
-        let loc0 = tip_local(vec2<f32>(wx0, wy), center, ax, ay);
-        var tip0 = eval_tip_flags(loc0, extra.params.x, extra.params.y, flags);
-        if tilted {
-            tip0 *= tilt_fade(d0, extra.fade_grain_lod.xy);
-        }
-        var m0 = eval_color_grain(tip0, d0, grain0, extra, has_grain, moving_grain, flags, grain_mode);
-        if ordered && m0 > 0.0 { m0 = post_ordered_mask(loc0.y, m0, extra.params.x, extra.fade_grain_lod.w, extra.post); }
-        if m0 > 0.0 {
-            if !loaded0 {
-                state0 = load_color_state(pidx0);
-                loaded0 = true;
-            }
-            state0 = step_color(rule, blend_code, state0, extra.color.rgb, extra.params.w * m0, extra.color.w);
-            dirty0 = true;
-        }
+        accum_hit_pixel(
+            gx0, gy, vec2<f32>(wx0, wy), center, ax, ay, extra, grain0, sel0,
+            rule, blend_code, flags, grain_mode, pidx0, &loaded0, &state0, &dirty0,
+        );
         if has_p1 {
-            let loc1 = tip_local(vec2<f32>(wx0 + 1.0, wy), center, ax, ay);
-            var tip1 = eval_tip_flags(loc1, extra.params.x, extra.params.y, flags);
-            let d1 = d0 + vec2<f32>(1.0, 0.0);
-            if tilted {
-                tip1 *= tilt_fade(d1, extra.fade_grain_lod.xy);
-            }
-            var m1 = eval_color_grain(tip1, d1, grain1, extra, has_grain, moving_grain, flags, grain_mode);
-            if ordered && m1 > 0.0 { m1 = post_ordered_mask(loc1.y, m1, extra.params.x, extra.fade_grain_lod.w, extra.post); }
-            if m1 > 0.0 {
-                if !loaded1 {
-                    state1 = load_color_state(pidx0 + 1u);
-                    loaded1 = true;
-                }
-                state1 = step_color(rule, blend_code, state1, extra.color.rgb, extra.params.w * m1, extra.color.w);
-                dirty1 = true;
-            }
+            accum_hit_pixel(
+                gx0 + 1u, gy, vec2<f32>(wx0 + 1.0, wy), center, ax, ay, extra, grain1, sel1,
+                rule, blend_code, flags, grain_mode, pidx0 + 1u, &loaded1, &state1, &dirty1,
+            );
         }
     }
 
-    if dirty0 {
-        store_color_state(pidx0, state0);
-    }
-    if dirty1 {
-        store_color_state(pidx0 + 1u, state1);
-    }
+    if dirty0 { store_color_state(pidx0, state0); }
+    if dirty1 { store_color_state(pidx0 + 1u, state1); }
 }

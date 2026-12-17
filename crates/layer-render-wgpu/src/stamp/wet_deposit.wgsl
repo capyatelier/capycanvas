@@ -8,7 +8,8 @@ struct DabExtra {
     params: vec4<f32>,
     grain_xform: vec4<f32>,
     fade_grain_lod: vec4<f32>,
-    post: vec4<f32>,
+    post: vec3<f32>,
+    hit_id: u32,
 }
 
 struct TileJob {

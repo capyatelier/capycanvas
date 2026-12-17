@@ -1616,6 +1616,8 @@ fn clip_studio_random_rotation_turns_a_quarter_either_way_at_half_strength() {
     assert_eq!((quarter(2), quarter(3), read.manifest.brushes[4].settings["angle"].abs() < 1e-6), (true, true, true));
 }
 
+mod procreate_edges;
+
 #[test]
 fn clip_studio_fixed_spray_particle_angles_turn_the_tip() {
     let rows = [(1, 3, 1, 1), (2, 0x81, 1, 1), (3, 3, 0, 1), (4, 3, 1, 0)];

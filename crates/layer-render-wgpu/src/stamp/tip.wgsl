@@ -84,6 +84,11 @@ fn step_rule(rule: u32, s: f32, w_in: f32, cap: f32) -> f32 {
             let rem = 1.0 - s;
             return s + w * rem * rem;
         }
+        case 4u: {
+            if cap <= s { return s; }
+            let u = clamp(w * ((cap - s) / max(1.0 - s, 1e-6)), 0.0, 1.0);
+            return clamp(u + s * (1.0 - u), 0.0, 1.0);
+        }
         default: { return select(s + (1.0 - s) * w, 1.0, w >= 1.0); }
     }
 }

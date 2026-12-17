@@ -47,7 +47,7 @@ fn main(
     var dirty = false;
     let end = job.dab_start + job.dab_count;
     for (var i = job.dab_start; i < end; i += 1u) {
-        let cd = compact_dabs[i];
+        let cd = load_compact_dab(i);
         let ax = cd.c_ax.zw;
         let ay = vec2<f32>(bitcast<f32>(cd.ay_packed.x), bitcast<f32>(cd.ay_packed.y));
         let fc = unpack2x16unorm(cd.ay_packed.z);

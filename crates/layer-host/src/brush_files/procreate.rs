@@ -274,34 +274,16 @@ fn load_responses(
     Ok(())
 }
 
-const PROCREATE_BRUSH_BLENDS: [(i64, BrushBlendMode); 26] = [
-    (0, BrushBlendMode::Normal),
-    (1, BrushBlendMode::Multiply),
-    (2, BrushBlendMode::Screen),
-    (3, BrushBlendMode::Add),
-    (4, BrushBlendMode::Lighten),
-    (5, BrushBlendMode::Exclusion),
-    (6, BrushBlendMode::Difference),
-    (7, BrushBlendMode::Subtract),
-    (8, BrushBlendMode::LinearBurn),
-    (9, BrushBlendMode::ColorDodge),
-    (10, BrushBlendMode::ColorBurn),
-    (11, BrushBlendMode::Overlay),
-    (12, BrushBlendMode::HardLight),
-    (13, BrushBlendMode::Color),
-    (14, BrushBlendMode::Luminosity),
-    (15, BrushBlendMode::Hue),
-    (16, BrushBlendMode::Saturation),
-    (17, BrushBlendMode::SoftLight),
-    (18, BrushBlendMode::Behind),
-    (19, BrushBlendMode::Darken),
-    (20, BrushBlendMode::HardMix),
-    (21, BrushBlendMode::VividLight),
-    (22, BrushBlendMode::LinearLight),
-    (23, BrushBlendMode::PinLight),
-    (26, BrushBlendMode::Divide),
-    (34, BrushBlendMode::Darken),
-];
+const PROCREATE_BRUSH_BLENDS: [(i64, BrushBlendMode); 28] = {
+    use BrushBlendMode::*;
+    [
+        (0, Normal), (1, Multiply), (2, Screen), (3, Add), (4, Lighten), (5, Exclusion), (6, Difference),
+        (7, Subtract), (8, LinearBurn), (9, ColorDodge), (10, ColorBurn), (11, Overlay), (12, HardLight),
+        (13, Color), (14, Luminosity), (15, Hue), (16, Saturation), (17, SoftLight), (18, Behind), (19, Shade),
+        (20, HardMix), (21, VividLight), (22, LinearLight), (23, PinLight), (24, LighterColor), (25, DarkerColor),
+        (26, Divide), (34, Darken),
+    ]
+};
 
 const PROCREATE_GRAIN_BLENDS: [(i64, GrainBlendMode); 29] = {
     use GrainBlendMode::*;
@@ -811,9 +793,14 @@ fn import_brush_in<R: Read + Seek>(
     settings.insert("overlap".into(), overlap as u8 as f32);
 
     let saved_blend = number("extendedBlend2").or_else(|| number("extendedBlend")).or_else(|| number("blendMode"));
-    if let Some(mode) = saved_blend.and_then(|id| procreate_blend(&PROCREATE_BRUSH_BLENDS, id)) {
+    if let Some(id) = saved_blend {
+        let mode = procreate_blend(&PROCREATE_BRUSH_BLENDS, id).unwrap_or(BrushBlendMode::Normal);
         settings.insert("blend_mode".into(), mode as u8 as f32);
     }
+    let burnt_edge_blend = number("burntEdgesBlendModeExtended")
+        .or_else(|| number("burntEdgesBlendMode"))
+        .map(|id| procreate_blend(&PROCREATE_BRUSH_BLENDS, id).unwrap_or(BrushBlendMode::Normal));
+    let gamma_blend = switched_on("blendGammaCorrect");
     let shape_filter_raw = number("shapeFilter");
     let shape_sharp = shape_filter_raw.is_some_and(|v| v < 0.5);
     let classic_tip_lod = !shape_sharp && shape_filter_raw.is_some() && switched_on("shapeFilterMode");
@@ -1121,6 +1108,8 @@ fn import_brush_in<R: Read + Seek>(
         bleed: ["dynamicsPressureBleed", "dynamicsTiltBleed"].map(|k| {
             number(k).map_or(0.0, |v| (v.max(0.0).powf(1.0 / 2.2) as f32).clamp(0.0, 1.0).powf(2.2))
         }),
+        burnt_edge_blend,
+        gamma_blend,
     };
 
     let brush = PackBrush {

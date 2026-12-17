@@ -864,7 +864,7 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         applicable: BrushSnapshot::is_stamp,
         options: blend_options,
         get: |b| b.rendering.blend_mode as u8,
-        set: |b, v| BRUSH_BLEND_MODES.into_iter().find(|mode| *mode as u8 == v).map(|mode| b.rendering.blend_mode = mode).is_some(),
+        set: |b, v| BrushBlendMode::from_u8(v).map(|mode| b.rendering.blend_mode = mode).is_some(),
     },
     ChoiceSetting {
         id: "overlap",
@@ -1289,6 +1289,7 @@ pub(crate) fn is_stored_setting(id: &str) -> bool {
 pub(crate) fn is_v4_setting(id: &str, value: f32) -> bool {
     V4_COMMON.contains(&id) || V4_STAMP.contains(&id)
         || (id == "overlap" && value == f32::from(BrushAccumulation::Capped as u8))
+        || (id == "blend_mode" && value >= 25.0)
         || (id == "grain_mode" && value >= 11.0) || (id == "grain_scale" && value < 0.05)
         || (dynamic(id).is_some() && value < 0.0)
 }
@@ -2012,6 +2013,8 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
         let offered = |option: u8| if choice.toggle { option <= 1 } else {
             (choice.options)().iter().any(|(v, _)| *v == option)
                 || (choice.id == "overlap" && option == BrushAccumulation::Capped as u8)
+                || (choice.id == "blend_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
+                    && BrushBlendMode::from_u8(option).is_some())
                 || (choice.id == "grain_mode" && brush.shape.amplitude_law == layer_core::AmplitudeLaw::OneSided
                     && GrainBlendMode::from_u8(option).is_some())
         };

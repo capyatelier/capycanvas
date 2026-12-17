@@ -136,6 +136,9 @@ fn capy_blend_to_abr(mode: BrushBlendMode) -> &'static str {
         BrushBlendMode::Hue => "H   ",
         BrushBlendMode::Saturation => "Strt",
         BrushBlendMode::Luminosity => "Lmns",
+        BrushBlendMode::DarkerColor => "dkCl",
+        BrushBlendMode::LighterColor => "lgCl",
+        BrushBlendMode::Shade => "Nrml",
     }
 }
 

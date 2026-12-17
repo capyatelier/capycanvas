@@ -14,17 +14,19 @@ use crate::{
     page_coordinates, page_rect, paper, residency, resident, submission,
 };
 use binning::{
-    AccumUniform, BinnedBatch, CompactDab, CopyParams, DabExtra, FLAG_CLASSIC_LOD, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN,
-    FLAG_INVERT_GRAIN, FLAG_MOVING_GRAIN, FLAG_NO_AA, FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, PodBytes,
-    PreviewDab, PreviewParams, PromoteParams, StripLitParams, PromoteReducedParams, PromoteReducedSlot,
-    RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES, RESOLVE_BEHIND, RESOLVE_ERASE, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN,
-    RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4,
-    RESOLVE_REDUCE_PERCEPTUAL, RESOLVE_SHARP_GRAIN, RESOLVE_WET_HOLDS_ALPHA, RESOLVE_WET_MIX, ResolveParams,
-    TileJob, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes, bin_dabs, bin_dabs_shifted,
-    classify_batch_dabs, classify_storage, classify_storage_for, dab_flow_cap, dab_is_fed,
-    dab_moving_grain_xform, dab_pixel_bounds, encode_dab_geom, encode_dab_rgb, grain_lod, grain_mode_code, hairline, hairlines, dab_tilt_fade,
-    moving_grain_lod,
-    native_quant_params, needs_per_dab_blend, pack2x16unorm, rule_code, stamp_wet_dab_factors, WET_STEP_DIAMETERS,
+    AccumUniform, BinnedBatch, CompactDab, CopyParams, DabExtra, FLAG_ALPHA_LOCKED, FLAG_CLASSIC_LOD,
+    FLAG_DIRECT_FEEDBACK, FLAG_DIRECT_SEPARATE, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN, FLAG_INVERT_GRAIN, FLAG_MOVING_GRAIN,
+    FLAG_NO_AA, FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, PodBytes, PreviewDab, PreviewParams,
+    PromoteParams, PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES,
+    RESOLVE_BEHIND, RESOLVE_DIRECT_FEEDBACK, RESOLVE_DIRECT_SEPARATE, RESOLVE_ERASE, RESOLVE_GAMMA_BLEND,
+    RESOLVE_HARD_CUT, RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_ORDERED,
+    RESOLVE_PER_STROKE_GRAIN, RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_RECURSIVE, RESOLVE_REDUCE_PERCEPTUAL,
+    RESOLVE_SHARP_GRAIN, RESOLVE_WET_HOLDS_ALPHA, RESOLVE_WET_MIX, ResolveParams,
+    StripLitParams, TileJob, WET_STEP_DIAMETERS, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes, bin_dabs,
+    bin_dabs_shifted, classify_batch_dabs, classify_storage, classify_storage_for, dab_flow_cap, dab_is_fed,
+    dab_moving_grain_xform, dab_pixel_bounds, dab_tilt_fade, encode_dab_geom, encode_dab_rgb, grain_lod,
+    grain_mode_code, hairline, hairlines, moving_grain_lod, native_quant_params, needs_per_dab_blend, pack2x16unorm,
+    rule_code, stamp_wet_dab_factors,
     stroke_grain_transform, stroke_grain_transform_shifted,
 };
 use layer_core::{
@@ -189,7 +191,17 @@ fn is_fast_resolve_style(
     has_base: Option<bool>,
     blend_code: u32,
 ) -> bool {
+    let ordered_ok = !style.ordered_stamp
+        || (!style.gamma_blend
+            && style.rendering.wet_edge <= 0.0
+            && style.rendering.burnt_edge <= 0.0
+            && style.rendering.alpha_cutoff_mode != layer_core::AlphaCutoffMode::Hard
+            && (style.mode == DabMode::Erase
+                || style.rendering.blend_mode == BrushBlendMode::Normal));
     !is_mask
+        && ordered_ok
+        && !style.stamp_direct_feedback(is_mask)
+        && !style.stamp_wet_mix()
         && second_field(style, is_mask).is_none()
         && color_mode == LayerColorMode::FullColor
         && style.selection.is_none()
@@ -1243,11 +1255,20 @@ fn edge_radius_of(style: &DabStyle) -> u32 {
     layer_render::stamp_edge_radius(style)
 }
 
-fn resolve_blend_code(style: &DabStyle, color: DocumentColor) -> u32 {
-    let mode = LayerBlend::from(style.rendering.blend_mode).code();
+fn brush_blend_code(mode: BrushBlendMode, style: &DabStyle, color: DocumentColor) -> u32 {
+    let code = match mode {
+        BrushBlendMode::Shade => 29,
+        BrushBlendMode::Behind if style.ordered_stamp => 30,
+        other => LayerBlend::from(other).code(),
+    };
     let perceptual = if style.blend_space == BlendSpace::Perceptual { 256 } else { 0 };
-    let float_flag = if color.depth.is_float() { 512 } else { 0 };
-    mode | perceptual | float_flag
+    let float_flag = if color.depth.is_float() && !style.ordered_stamp { 512 } else { 0 };
+    let ordered = if style.ordered_stamp { 1024 } else { 0 };
+    code | perceptual | float_flag | ordered
+}
+
+fn resolve_blend_code(style: &DabStyle, color: DocumentColor) -> u32 {
+    brush_blend_code(style.rendering.blend_mode, style, color)
 }
 
 #[derive(Default)]
@@ -2621,6 +2642,17 @@ impl StampEngine {
         if reduced_cert.is_some_and(|c| c.pitch == 4) {
             mode_flags |= RESOLVE_PITCH_4;
         }
+        let direct = stroke.style.stamp_direct_feedback(stroke.is_mask);
+        if direct {
+            mode_flags |= RESOLVE_DIRECT_FEEDBACK;
+            if stroke.style.stamp_direct_separate() { mode_flags |= RESOLVE_DIRECT_SEPARATE; }
+        }
+        if stroke.style.ordered_stamp && !wet_mix && !direct { mode_flags |= RESOLVE_ORDERED; }
+        if stroke.style.rendering.alpha_cutoff_mode == layer_core::AlphaCutoffMode::Hard {
+            mode_flags |= RESOLVE_HARD_CUT;
+        }
+        if stroke.style.recursive_mixing { mode_flags |= RESOLVE_RECURSIVE; }
+        if stroke.style.gamma_blend { mode_flags |= RESOLVE_GAMMA_BLEND; }
         if wet_mix {
             mode_flags |= RESOLVE_WET_MIX;
             if stroke.style.wet_mix.transparency != layer_core::WetTransparency::Fill {
@@ -2654,6 +2686,7 @@ impl StampEngine {
             grain_tone_mode(&stroke.style, post_grain_mult);
         let half_out = !mask_out && output.texture().format() == wgpu::TextureFormat::Rgba16Float;
         let fast = !wet_mix
+            && !direct
             && matches!(storage, StorageMode::Scalar | StorageMode::ColorSdr)
             && ((native_quant[3] & 2) == 0 || (native_quant[0] > 0 && (native_quant[3] & 1) != 0))
             && is_fast_resolve_style(
@@ -2710,6 +2743,8 @@ impl StampEngine {
         let preview_slots =
             second.map_or(preview_slots, |second| second_role(second, stroke.style.diameter, stroke.light));
         let (grain_sharp, grain_lod) = sharp_grain_host(&stroke.grain_view, stroke.style.sharp_grain, stroke.grain_lod);
+        let edge_code = brush_blend_code(stroke.style.burnt_edge_blend, &stroke.style, doc_color);
+        let conv = if stroke.is_mask { 0 } else { convert_mode };
         let params = ResolveParams {
             page_origin_extent: [page[0] * PAGE_SIZE, page[1] * PAGE_SIZE, stroke.extent[0], stroke.extent[1]],
             constant_color,
@@ -2722,7 +2757,7 @@ impl StampEngine {
             grain_tone: [grain_brightness, grain_contrast, grain_sharp[0] as f32, grain_sharp[1] as f32],
             threshold_color_mode: [rendering.alpha_threshold.clamp(0.0, 1.0), cm_code, cm_thresh, grain_lod],
             flags: [
-                blend_code, mode_flags, if stroke.is_mask { 0 } else { convert_mode },
+                blend_code, mode_flags, conv | (edge_code << 8),
                 u32::from(region.slot_mask) | (grain_mode << 16),
             ],
             native_quant,
@@ -3201,14 +3236,20 @@ impl WgpuRasterizer {
                 flags: u32::from(fresh),
             });
         }
-        let accum_flags = accum_flags(style, binned);
+        let mut accum_flags = accum_flags(style, binned);
+        if style.stamp_direct_feedback(is_mask) {
+            accum_flags |= FLAG_DIRECT_FEEDBACK;
+            if style.stamp_direct_separate() { accum_flags |= FLAG_DIRECT_SEPARATE; }
+            if style.alpha_locked { accum_flags |= FLAG_ALPHA_LOCKED; }
+        }
         let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
         let blend_code = if needs_per_dab_blend(style, is_mask) {
             resolve_blend_code(style, self.document_color)
         } else {
             0
         };
-        let (grain_sharp, grain_lod) = sharp_grain_host(grain_view, style.sharp_grain, grain_lod);
+        let (mut grain_sharp, grain_lod) = sharp_grain_host(grain_view, style.sharp_grain, grain_lod);
+        grain_sharp[3] = (binned.dabs.len() * 2) as u32;
         let uniform = AccumUniform {
             extent_rule_flags: [extent[0], extent[1], rule_code(style.rendering.accumulation), accum_flags],
             grain_tile,
@@ -3217,37 +3258,19 @@ impl WgpuRasterizer {
             blend_params: [blend_code, grain_mode, pitch, 0],
             grain_sharp,
         };
-        let pool_buf = if dst_preview {
-            self.stamp.preview_pools[storage.index()]
-                .as_ref()
-                .expect("stamp preview pool exists")
-                .buffer()
-        } else {
-            self.stamp.pools[storage.index()]
-                .as_ref()
-                .expect("stamp pool exists")
-                .buffer()
-        };
+        let pools = if dst_preview { &self.stamp.preview_pools } else { &self.stamp.pools };
+        let pool_buf = pools[storage.index()].as_ref().expect("stamp pool exists").buffer();
         let jobs_buf = init_buf(&self.device, "stamp tile jobs", &binned.jobs, wgpu::BufferUsages::STORAGE);
-        let dabs_buf = init_buf(&self.device, "stamp compact dabs", &binned.dabs, wgpu::BufferUsages::STORAGE);
-        let extras_buf = init_buf(&self.device, "stamp dab extras", &binned.extras, wgpu::BufferUsages::STORAGE);
+        let dab_bytes = [as_bytes(&binned.dabs), as_bytes(&binned.extras)].concat();
+        let dabs_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("stamp dab stream"), contents: &dab_bytes, usage: wgpu::BufferUsages::STORAGE,
+        });
         let uniform_buf = init_buf(
-            &self.device,
-            "stamp accum uniform",
-            std::slice::from_ref(&uniform),
-            wgpu::BufferUsages::UNIFORM,
+            &self.device, "stamp accum uniform", std::slice::from_ref(&uniform), wgpu::BufferUsages::UNIFORM,
         );
-        let data_group = bindings::group(
-            &self.device,
-            "stamp accum data",
-            &self.pipelines.stamp.accum_data_layout,
-            [
-                pool_buf.as_entire_binding(),
-                jobs_buf.as_entire_binding(),
-                dabs_buf.as_entire_binding(),
-                extras_buf.as_entire_binding(),
-            ],
-        );
+        let data_group = bindings::group(&self.device, "stamp accum data", &self.pipelines.stamp.accum_data_layout, [
+            pool_buf.as_entire_binding(), jobs_buf.as_entire_binding(), dabs_buf.as_entire_binding(),
+        ]);
         let tex_group = bindings::group(
             &self.device,
             "stamp accum textures",
@@ -3261,6 +3284,7 @@ impl WgpuRasterizer {
             ],
         );
         let use_fast_color = storage == StorageMode::ColorSdr
+            && !(style.ordered_stamp && style.selection.is_some())
             && (blend_code & 0xff) <= 1
             && (accum_flags & FLAG_MOVING_GRAIN) == 0
             && ((accum_flags & FLAG_HAS_GRAIN) == 0
@@ -3280,11 +3304,77 @@ impl WgpuRasterizer {
         } else {
             self.pipelines.stamp.accum_pipeline(storage)
         };
+        let sel_group = &self.stamp.active.as_ref().expect("active stamp").selection_bind_group;
         let pass = encoder.compute_pass();
         pass.set_pipeline(accum_pipeline);
         pass.set_bind_group(0, &data_group, &[]);
         pass.set_bind_group(1, &tex_group, &[]);
+        pass.set_bind_group(2, sel_group, &[0]);
         pass.dispatch_workgroups(binned.jobs.len() as u32, wg_y, 1);
+    }
+
+    fn collect_seed_page_views(
+        &mut self, target: SourceTarget, coords: &[[u32; 2]], receipt: &submission::Submission,
+    ) -> Result<IdMap<[u32; 2], Option<wgpu::TextureView>>, GpuRasterError> {
+        let pages: BTreeSet<[u32; 2]> = coords.iter().map(|c| [c[0] / 4, c[1] / 4]).collect();
+        let mut views = IdMap::default();
+        let plane = layer_core::raster::RasterPlane::Color;
+        for page in pages {
+            let view = self.paint_layers.iter().find(|l| l.id == target)
+                .and_then(|l| l.pages.iter().find(|p| p.coordinate == page))
+                .and_then(|p| self.read_color_page(target, p, false, Some(receipt)).ok())
+                .map(|read| read.value().view.clone());
+            if view.is_none()
+                && self.raster.is_some()
+                && !self.raster_intent(target, plane, page).ok()
+                    .is_some_and(|i| self.empty_page(target, plane, page, i.version()))
+            {
+                return Err(GpuRasterError::NotReady);
+            }
+            views.insert(page, view);
+        }
+        Ok(views)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_seed_color_slots(
+        &self, encoder: &mut submission::CommandEncoder, storage: StorageMode, dst_preview: bool, seed_mode: u32,
+        page_views: &IdMap<[u32; 2], Option<wgpu::TextureView>>, seeded_by_page: IdMap<[u32; 2], Vec<[u32; 4]>>,
+        clear_empty: &mut Vec<[u32; 2]>,
+    ) {
+        let mut page_seeds = Vec::new();
+        for (page, entries) in seeded_by_page {
+            if let Some(Some(base_view)) = page_views.get(&page) {
+                page_seeds.push((base_view.clone(), page, entries));
+            } else {
+                clear_empty.extend(entries.into_iter().map(|e| [u32::MAX, e[2]]));
+            }
+        }
+        if page_seeds.is_empty() { return; }
+        let limits = self.device.limits();
+        let mut u_arena = PackedArena::new(limits.min_uniform_buffer_offset_alignment);
+        let mut s_arena = PackedArena::new(limits.min_storage_buffer_offset_alignment);
+        let seed_slices: Vec<_> = page_seeds.iter().map(|(base_view, page, entries)| (
+            base_view, entries.len() as u32,
+            u_arena.push_pod(&[[page[0], page[1], entries.len() as u32, seed_mode]]), s_arena.push_pod(entries),
+        )).collect();
+        let params_buf = u_arena.into_buffer(&self.device, "stamp seed params", wgpu::BufferUsages::UNIFORM);
+        let slots_buf = s_arena.into_buffer(&self.device, "stamp seed slots", wgpu::BufferUsages::STORAGE);
+        let pools = if dst_preview { &self.stamp.preview_pools } else { &self.stamp.pools };
+        let pool_buf = pools[storage.index()].as_ref().expect("stamp seed pool").buffer();
+        let pass = encoder.compute_pass();
+        pass.set_pipeline(&self.pipelines.stamp.wet_seed[usize::from(storage == StorageMode::ColorF32)]);
+        for (base_view, count, p, s) in seed_slices {
+            let bind = |buffer, (offset, size)| wgpu::BindingResource::Buffer(
+                wgpu::BufferBinding { buffer, offset, size: Some(size) },
+            );
+            let bg = bindings::group(&self.device, "stamp seed", &self.pipelines.stamp.wet_seed_layout, [
+                pool_buf.as_entire_binding(), bind(&params_buf, p), bind(&slots_buf, s),
+                wgpu::BindingResource::TextureView(base_view),
+            ]);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(8, 8, count);
+        }
     }
 
     fn dispatch_slot_ops(
@@ -3390,6 +3480,7 @@ impl WgpuRasterizer {
             grain_extent,
             None,
             display_shift,
+            0,
         );
         if binned.sub_tiles.is_empty() {
             if self.stamp.active.as_ref().is_some_and(|a| {
@@ -4064,6 +4155,8 @@ impl WgpuRasterizer {
             .flatten();
         let slots_per_dab = ((style.diameter.max(1.0) / SLOT_SIDE as f32).ceil() as usize + 1).pow(2);
         let max_dry_dabs = (MAX_DRY_STAMP_SUBTILES_PER_DISPATCH / slots_per_dab.max(1)).max(1);
+        let direct = style.stamp_direct_feedback(is_mask);
+        let needs_seed = direct && !style.stamp_direct_separate();
         let hairlined = hairlines(slice, &style, 0);
         let mut damage = PixelRect::EMPTY;
         let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
@@ -4071,20 +4164,16 @@ impl WgpuRasterizer {
         let mut batch_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
         let mut updated_active = false;
         let mut promoted = false;
+        let (raw_chunks_src, hl_chunks_src): (&[Dab], &[Dab]) =
+            if direct { (raw_slice, raw_slice) } else { (slice, &hairlined) };
 
-        for (raw_chunk, hl_chunk) in slice.chunks(max_dry_dabs).zip(hairlined.chunks(max_dry_dabs)) {
-            let mut binned = bin_dabs(
-                &style,
-                hl_chunk,
-                extent,
-                tip.metrics(),
-                space,
-                planned_storage,
-                relief,
-                grain_tile,
-                grain_axes,
-                grain_extent,
-                reduced_pitch,
+        for (chunk_idx, (raw_chunk, hl_chunk)) in
+            raw_chunks_src.chunks(max_dry_dabs).zip(hl_chunks_src.chunks(max_dry_dabs)).enumerate()
+        {
+            let first_hit = batch.first_stroke_dab.saturating_add((chunk_idx * max_dry_dabs) as u64);
+            let mut binned = bin_dabs_shifted(
+                &style, hl_chunk, extent, tip.metrics(), space, planned_storage,
+                relief, grain_tile, grain_axes, grain_extent, reduced_pitch, 0, first_hit,
             );
             if binned.sub_tiles.is_empty() {
                 continue;
@@ -4131,6 +4220,22 @@ impl WgpuRasterizer {
                     })
                     .collect()
             };
+            let seed_views = if needs_seed {
+                let seed_coords: Vec<[u32; 2]> = {
+                    let active = self.stamp.active.as_ref().unwrap();
+                    missing_coords.iter().copied()
+                        .filter(|c| !preview || !active.committed_slots.contains_key(c)).collect()
+                };
+                match self.collect_seed_page_views(batch.target, &seed_coords, &encoder.submission()) {
+                    Ok(views) => views,
+                    Err(GpuRasterError::NotReady) if preview => {
+                        self.stamp.clear_preview();
+                        if need_new { self.stamp.active = None; }
+                        return Ok(PixelRect::EMPTY);
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else { IdMap::default() };
             let allocated_slots = if preview {
                 let Some(slots) = self.stamp.try_alloc_preview_slots(
                     &self.device,
@@ -4158,6 +4263,7 @@ impl WgpuRasterizer {
 
             let mut slot_fresh: IdMap<[u32; 2], (u32, bool)> = IdMap::default();
             let mut copy_pairs: Vec<[u32; 2]> = Vec::new();
+            let mut seeded_by_page: IdMap<[u32; 2], Vec<[u32; 4]>> = IdMap::default();
             for &slot_coord in &binned.touched_slots {
                 if preview {
                     if let Some(&existing) = active.preview_slots.get(&slot_coord) {
@@ -4168,14 +4274,13 @@ impl WgpuRasterizer {
                 }
             }
             for (slot_coord, slot) in missing_coords.into_iter().zip(allocated_slots) {
-                let fresh = if preview {
-                    if let Some(&committed) = active.committed_slots.get(&slot_coord) {
-                        copy_pairs.push([committed, slot]);
-                        false
-                    } else {
-                        copy_pairs.push([u32::MAX, slot]);
-                        true
-                    }
+                let page = [slot_coord[0] / 4, slot_coord[1] / 4];
+                let fresh = if preview && let Some(&committed) = active.committed_slots.get(&slot_coord) {
+                    copy_pairs.push([committed, slot]);
+                    false
+                } else if needs_seed && seed_views.get(&page).is_some_and(Option::is_some) {
+                    seeded_by_page.entry(page).or_default().push([slot_coord[0] % 4, slot_coord[1] % 4, slot, 0]);
+                    false
                 } else {
                     copy_pairs.push([u32::MAX, slot]);
                     true
@@ -4194,6 +4299,7 @@ impl WgpuRasterizer {
             };
             let halo = active.edge_radius.max(pitch);
             for dab in raw_chunk {
+                if !dab_is_fed(style.rendering.accumulation, dab) { continue; }
                 if let Some((min_x, min_y, max_x, max_y)) =
                     layer_render::stamp_dab_pixel_bounds_for_style(dab, &batch.style, extent, 0)
                 {
@@ -4224,6 +4330,10 @@ impl WgpuRasterizer {
                 active.is_mask,
             );
 
+            let seed_mode = if style.blend_space == BlendSpace::Perceptual { 2 } else { 1 };
+            self.dispatch_seed_color_slots(
+                encoder, storage, preview, seed_mode, &seed_views, seeded_by_page, &mut copy_pairs,
+            );
             self.dispatch_slot_ops(encoder, storage, preview, &copy_pairs);
             self.dispatch_binned_accum(
                 encoder,
@@ -4828,62 +4938,29 @@ impl WgpuRasterizer {
                 binned_chunks.push((chunk, binned));
             }
         }
-        let mut missing_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
-        for &coord in &missing_set {
-            missing_pages.insert([coord[0] / 4, coord[1] / 4]);
-        }
-        let mut page_views: IdMap<[u32; 2], Option<wgpu::TextureView>> = IdMap::default();
-        for page in missing_pages {
-            let view = self.paint_layers.iter().find(|l| l.id == target)
-                .and_then(|l| l.pages.iter().find(|p| p.coordinate == page))
-                .and_then(|p| self.read_color_page(target, p, false, Some(&receipt)).ok())
-                .map(|read| read.value().view.clone());
-            if view.is_none() {
-                let known_empty = self.raster.is_none()
-                    || self
-                        .raster_intent(target, layer_core::raster::RasterPlane::Color, page)
-                        .ok()
-                        .is_some_and(|i| {
-                            self.empty_page(
-                                target,
-                                layer_core::raster::RasterPlane::Color,
-                                page,
-                                i.version(),
-                            )
-                        });
-                if !known_empty {
-                    if let Some(wet) = self.stamp.active.as_mut().and_then(|a| a.wet_mix.as_mut()) {
-                        queue.extend(remainder);
-                        wet.pending_dabs = queue;
-                    }
-                    return Err(GpuRasterError::NotReady);
-                }
-            }
-            page_views.insert(page, view);
-        }
-
         let missing_coords: Vec<[u32; 2]> = missing_set.into_iter().collect();
+        let page_views = self.collect_seed_page_views(target, &missing_coords, &receipt);
+        let setup = page_views.and_then(|views| {
+            if missing_coords.is_empty() { return Ok((views, Vec::new(), Vec::new())); }
+            let a = self.stamp.alloc_real_slots(
+                &self.device, &self.raster_tiers.paint, encoder, storage, missing_coords.len(),
+            )?;
+            let b = self.stamp.alloc_real_slots(
+                &self.device, &self.raster_tiers.paint, encoder, StorageMode::Scalar, missing_coords.len(),
+            )?;
+            Ok((views, a, b))
+        });
+        let (page_views, allocated, allocated_amounts) = match setup {
+            Ok(v) => v,
+            Err(err) => {
+                if let Some(wet) = self.stamp.active.as_mut().and_then(|a| a.wet_mix.as_mut()) {
+                    queue.extend(remainder);
+                    wet.pending_dabs = queue;
+                }
+                return Err(err);
+            }
+        };
         if !missing_coords.is_empty() {
-            let allocated = match self.stamp.alloc_real_slots(&self.device, &self.raster_tiers.paint, encoder, storage, missing_coords.len()) {
-                Ok(slots) => slots,
-                Err(err) => {
-                    if let Some(wet) = self.stamp.active.as_mut().and_then(|a| a.wet_mix.as_mut()) {
-                        queue.extend(remainder);
-                        wet.pending_dabs = queue;
-                    }
-                    return Err(err);
-                }
-            };
-            let allocated_amounts = match self.stamp.alloc_real_slots(&self.device, &self.raster_tiers.paint, encoder, StorageMode::Scalar, missing_coords.len()) {
-                Ok(slots) => slots,
-                Err(err) => {
-                    if let Some(wet) = self.stamp.active.as_mut().and_then(|a| a.wet_mix.as_mut()) {
-                        queue.extend(remainder);
-                        wet.pending_dabs = queue;
-                    }
-                    return Err(err);
-                }
-            };
             let mut seeded_by_page: IdMap<[u32; 2], Vec<[u32; 4]>> = IdMap::default();
             let mut clear_empty: Vec<[u32; 2]> = Vec::new();
             let mut clear_amounts: Vec<[u32; 2]> = Vec::with_capacity(allocated_amounts.len());
@@ -4900,57 +4977,9 @@ impl WgpuRasterizer {
             if !clear_amounts.is_empty() {
                 self.dispatch_slot_ops(encoder, StorageMode::Scalar, false, &clear_amounts);
             }
-            let mut page_seeds = Vec::new();
-            for (page, entries) in seeded_by_page {
-                if let Some(Some(base_view)) = page_views.get(&page) {
-                    page_seeds.push((base_view.clone(), page, entries));
-                } else {
-                    clear_empty.extend(entries.into_iter().map(|e| [u32::MAX, e[2]]));
-                }
-            }
+            self.dispatch_seed_color_slots(encoder, storage, false, 0, &page_views, seeded_by_page, &mut clear_empty);
             if !clear_empty.is_empty() {
                 self.dispatch_slot_ops(encoder, storage, false, &clear_empty);
-            }
-            if !page_seeds.is_empty() {
-                let limits = self.device.limits();
-                let mut u_arena = PackedArena::new(limits.min_uniform_buffer_offset_alignment);
-                let mut s_arena = PackedArena::new(limits.min_storage_buffer_offset_alignment);
-                let seed_slices: Vec<_> = page_seeds
-                    .iter()
-                    .map(|(base_view, page, entries)| {
-                        let p = u_arena.push_pod(&[[page[0], page[1], entries.len() as u32, 0]]);
-                        let s = s_arena.push_pod(entries);
-                        (base_view, entries.len() as u32, p, s)
-                    })
-                    .collect();
-                let params_buf = u_arena.into_buffer(&self.device, "stamp wet seed params", wgpu::BufferUsages::UNIFORM);
-                let slots_buf = s_arena.into_buffer(&self.device, "stamp wet seed slots", wgpu::BufferUsages::STORAGE);
-                let pool_buf = self.stamp.pools[storage.index()].as_ref().expect("stamp wet pool").buffer();
-                let pass = encoder.compute_pass();
-                pass.set_pipeline(&self.pipelines.stamp.wet_seed[usize::from(is_f32)]);
-                for (base_view, count, p, s) in seed_slices {
-                    let bg = bindings::group(
-                        &self.device,
-                        "stamp wet seed",
-                        &self.pipelines.stamp.wet_seed_layout,
-                        [
-                            pool_buf.as_entire_binding(),
-                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &params_buf,
-                                offset: p.0,
-                                size: Some(p.1),
-                            }),
-                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &slots_buf,
-                                offset: s.0,
-                                size: Some(s.1),
-                            }),
-                            wgpu::BindingResource::TextureView(base_view),
-                        ],
-                    );
-                    pass.set_bind_group(0, &bg, &[]);
-                    pass.dispatch_workgroups(8, 8, count);
-                }
             }
         }
 

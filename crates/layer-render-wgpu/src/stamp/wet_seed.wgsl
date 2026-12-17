@@ -15,6 +15,11 @@ fn main(
     let ly = wg.y * 8u + lid.y;
     let px = entry.x * 64u + lx;
     let py = entry.y * 64u + ly;
-    let val = textureLoad(base_tex, vec2<i32>(i32(px), i32(py)), 0);
+    var val = textureLoad(base_tex, vec2<i32>(i32(px), i32(py)), 0);
+    if seed_params.w != 0u {
+        if seed_params.w == 2u { val = working_encode(val); }
+        let q = quantize_rgba8_c15(val);
+        val = vec4<f32>(pack_direct_rgb(q.rgb), 0.0, 0.0, f32(q.w));
+    }
     store_color_state(entry.z * 4096u + ly * 64u + lx, val);
 }

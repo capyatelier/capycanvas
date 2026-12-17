@@ -369,6 +369,8 @@ pub struct BrushOptions {
     #[serde(default, skip_serializing_if = "is_zero_f32")] pub grain_movement: f32,
     #[serde(default, skip_serializing_if = "is_zero_f32")] pub grain_zoom: f32,
     #[serde(default, skip_serializing_if = "is_zero_arr")] pub bleed: [f32; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub burnt_edge_blend: Option<crate::BrushBlendMode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub gamma_blend: bool,
 }
 
 impl Default for BrushOptions {
@@ -381,7 +383,7 @@ impl Default for BrushOptions {
             tilt_compression: 1.0, tilt_roundness_max: 1.0, tilt_roundness_amount: 0.0,
             pressure_roundness_amount: 0.0, size_tilt: 0.0, oriented: false, roll_relative: false,
             run_out: 0.0, darkness_jitter: [0.0; 2], grain_depth_min: 0.0, grain_depth_jitter: 0.0,
-            grain_movement: 0.0, grain_zoom: 0.0, bleed: [0.0; 2],
+            grain_movement: 0.0, grain_zoom: 0.0, bleed: [0.0; 2], burnt_edge_blend: None, gamma_blend: false,
         }
     }
 }

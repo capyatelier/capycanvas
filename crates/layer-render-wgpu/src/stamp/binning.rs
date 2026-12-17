@@ -15,6 +15,9 @@ pub(crate) const FLAG_TILT_FADE: u32 = 32;
 pub(crate) const FLAG_ORDERED_TIP: u32 = 64;
 pub(crate) const FLAG_CLASSIC_LOD: u32 = 128;
 pub(crate) const FLAG_SHARP_GRAIN: u32 = 256;
+pub(crate) const FLAG_DIRECT_FEEDBACK: u32 = 512;
+pub(crate) const FLAG_DIRECT_SEPARATE: u32 = 1024;
+pub(crate) const FLAG_ALPHA_LOCKED: u32 = 2048;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -30,13 +33,14 @@ pub(crate) struct DabExtra {
     pub params: [f32; 4],
     pub grain_xform: [f32; 4],
     pub fade_grain_lod: [f32; 4],
-    pub post: [f32; 4],
+    pub post: [f32; 3],
+    pub hit_id: u32,
 }
 
 impl DabExtra {
     pub(crate) const EMPTY: Self = Self {
         color: [0.0; 4], params: [0.0; 4], grain_xform: [0.0; 4],
-        fade_grain_lod: [0.0; 4], post: [0.0, 1.0, 0.0, 0.0],
+        fade_grain_lod: [0.0; 4], post: [0.0, 1.0, 0.0], hit_id: 0,
     };
 }
 
@@ -96,6 +100,12 @@ pub(crate) const RESOLVE_PITCH_4: u32 = 2048;
 pub(crate) const RESOLVE_WET_MIX: u32 = 4096;
 pub(crate) const RESOLVE_WET_HOLDS_ALPHA: u32 = 8192;
 pub(crate) const RESOLVE_SHARP_GRAIN: u32 = 16384;
+pub(crate) const RESOLVE_DIRECT_FEEDBACK: u32 = 32768;
+pub(crate) const RESOLVE_DIRECT_SEPARATE: u32 = 65536;
+pub(crate) const RESOLVE_ORDERED: u32 = 131072;
+pub(crate) const RESOLVE_HARD_CUT: u32 = 262144;
+pub(crate) const RESOLVE_RECURSIVE: u32 = 524288;
+pub(crate) const RESOLVE_GAMMA_BLEND: u32 = 1048576;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -307,8 +317,9 @@ pub(crate) fn rule_code(acc: BrushAccumulation) -> u32 {
     match acc {
         BrushAccumulation::Flow => 0,
         BrushAccumulation::Uniform => 1,
-        BrushAccumulation::Max | BrushAccumulation::Capped => 2,
+        BrushAccumulation::Max => 2,
         BrushAccumulation::Gradual => 3,
+        BrushAccumulation::Capped => 4,
     }
 }
 
@@ -719,11 +730,12 @@ pub(crate) fn classify_color_range(
 
 pub(crate) fn needs_per_dab_blend(style: &DabStyle, is_mask: bool) -> bool {
     !is_mask
+        && !style.ordered_stamp
         && style.mode == DabMode::Paint
         && style.rendering.accumulation == BrushAccumulation::Flow
         && !matches!(
             style.rendering.blend_mode,
-            BrushBlendMode::Normal | BrushBlendMode::Behind
+            BrushBlendMode::Normal | BrushBlendMode::Behind | BrushBlendMode::Shade
         )
 }
 
@@ -744,6 +756,11 @@ pub(crate) fn blend_mode_may_exceed_unit(mode: BrushBlendMode) -> bool {
     )
 }
 
+fn needs_f32_storage(style: &DabStyle, is_mask: bool) -> bool {
+    style.stamp_direct_feedback(is_mask)
+        || (style.ordered_stamp && style.rendering.alpha_cutoff_mode == layer_core::AlphaCutoffMode::Hard)
+}
+
 pub(crate) fn classify_storage_for(
     style: &DabStyle,
     dabs: &[Dab],
@@ -752,9 +769,8 @@ pub(crate) fn classify_storage_for(
     depth: SampleDepth,
     existing: Option<(StorageMode, [f32; 3])>,
 ) -> StorageMode {
-    if dabs.is_empty() {
-        return existing.map_or(StorageMode::Scalar, |(m, _)| m);
-    }
+    if needs_f32_storage(style, is_mask) { return StorageMode::ColorF32; }
+    if dabs.is_empty() { return existing.map_or(StorageMode::Scalar, |(m, _)| m); }
     let rule = style.rendering.accumulation;
     let Some(first_fed) = dabs.iter().find(|d| dab_is_fed(rule, d)) else {
         return existing.map_or(StorageMode::Scalar, |(m, _)| m);
@@ -866,10 +882,8 @@ pub(crate) fn classify_batch_dabs(
 ) -> BatchDecision {
     let active_dabs = filter_active_dabs(style, dabs, extent);
     if active_dabs.is_empty() {
-        return BatchDecision {
-            storage: existing.map_or(StorageMode::Scalar, |(m, _)| m),
-            first_rgb: None,
-        };
+        let fallback = if needs_f32_storage(style, is_mask) { StorageMode::ColorF32 } else { StorageMode::Scalar };
+        return BatchDecision { storage: existing.map_or(fallback, |(m, _)| m), first_rgb: None };
     }
     let storage = classify_storage_for(style, &active_dabs, is_mask, space, depth, existing);
     let first_rgb = Some(encode_dab_rgb(
@@ -939,7 +953,7 @@ pub(crate) fn bin_dabs(
 ) -> BinnedBatch {
     bin_dabs_shifted(
         style, dabs, extent, tip, space, storage, relief,
-        grain_tile, grain_axes, grain_extent, reduced_pitch, 0,
+        grain_tile, grain_axes, grain_extent, reduced_pitch, 0, 0,
     )
 }
 
@@ -947,25 +961,25 @@ pub(crate) fn bin_dabs(
 pub(crate) fn bin_dabs_shifted(
     style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
     storage: StorageMode, relief: f32, grain_tile: [f32; 4], grain_axes: [f32; 4],
-    grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32,
+    grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32, first_stroke_dab: u64,
 ) -> BinnedBatch {
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
     let rule = style.rendering.accumulation;
+    let direct = storage == StorageMode::ColorF32 && style.stamp_direct_feedback(false);
     let tile_size = if reduced_pitch.is_some() {
         SLOT_SIDE
     } else {
         choose_tile_size(style, dabs, extent, display_shift)
     };
     let mut active_with_bounds = Vec::with_capacity(dabs.len());
-    for dab in dabs {
-        if !dab_is_fed(rule, dab) {
-            continue;
-        }
+    for (raw_idx, dab) in dabs.iter().enumerate() {
+        if !dab_is_fed(rule, dab) { continue; }
         if let Some(b) = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift) {
-            active_with_bounds.push((*dab, b));
+            let hit_id = first_stroke_dab.saturating_add(raw_idx as u64 + 1).min(u64::from(u32::MAX)) as u32;
+            active_with_bounds.push((*dab, b, hit_id));
         }
     }
-    let active_only: Vec<Dab> = active_with_bounds.iter().map(|(d, _)| *d).collect();
+    let active_only: Vec<Dab> = active_with_bounds.iter().map(|(d, _, _)| *d).collect();
     let (has_grain, moving_grain, has_extra) =
         classify_packing_for(style, &active_only, storage, relief, reduced_pitch);
     let tilt_fade = reduced_pitch.is_none() && active_only.iter().any(dab_has_tilt_fade);
@@ -980,7 +994,7 @@ pub(crate) fn bin_dabs_shifted(
     let pad = reduced_pitch.unwrap_or(0);
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
 
-    for (dab, (min_x, min_y, max_x, max_y)) in &active_with_bounds {
+    for (dab, (min_x, min_y, max_x, max_y), hit_id) in &active_with_bounds {
         let min_x = min_x.saturating_sub(pad);
         let min_y = min_y.saturating_sub(pad);
         let max_x = max_x.saturating_add(pad).min(extent[0]);
@@ -992,7 +1006,8 @@ pub(crate) fn bin_dabs_shifted(
             dab.color_rgba_linear[3] *= tip.coverage_of(&dab);
         }
         let dab = &dab;
-        let (eff_flow, cap) = dab_flow_cap(rule, dab);
+        let (mut eff_flow, cap) = dab_flow_cap(rule, dab);
+        if direct { eff_flow = (eff_flow * style.opacity.clamp(0.0, 1.0)).clamp(0.0, 1.0); }
         let word7 = if has_extra {
             let rgb = encode_dab_rgb(
                 [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2]],
@@ -1015,10 +1030,10 @@ pub(crate) fn bin_dabs_shifted(
                 let bb = 8.0 * fin(dab.material[3]).clamp(0.0, 2.0);
                 let bp = fin(dab.contact[3]).clamp(0.0, 1.0);
                 let bsub = if bb > 0.0 { bb / (bb * bp).max(1e-4).sqrt() } else { 0.0 };
-                ([goff[0], goff[1], glod, gk], [gh, 1.0 + bb, bsub, 0.0])
+                ([goff[0], goff[1], glod, gk], [gh, 1.0 + bb, bsub])
             } else {
                 let [fx, fy] = dab_tilt_fade(dab, display_shift);
-                ([fx, fy, glod, 0.0], [0.0, 1.0, 0.0, 0.0])
+                ([fx, fy, glod, 0.0], [0.0, 1.0, 0.0])
             };
             extras.push(DabExtra {
                 color: [rgb[0], rgb[1], rgb[2], cap],
@@ -1026,6 +1041,7 @@ pub(crate) fn bin_dabs_shifted(
                 grain_xform,
                 fade_grain_lod: fade,
                 post,
+                hit_id: *hit_id,
             });
             extra_idx
         } else {

@@ -334,6 +334,9 @@ pub struct DabStyle {
     pub ordered_stamp: bool,
     pub classic_tip_lod: bool,
     pub sharp_grain: bool,
+    pub recursive_mixing: bool,
+    pub burnt_edge_blend: layer_core::BrushBlendMode,
+    pub gamma_blend: bool,
 }
 impl DabStyle {
     pub fn is_stamp(&self) -> bool {
@@ -342,6 +345,22 @@ impl DabStyle {
 
     pub fn stamp_wet_mix(&self) -> bool {
         self.is_stamp() && self.mode == DabMode::Paint && self.wet_mix.is_active()
+    }
+
+    pub fn stamp_direct_feedback(&self, is_mask: bool) -> bool {
+        !is_mask && self.is_stamp() && self.ordered_stamp && self.recursive_mixing
+            && self.mode == DabMode::Paint && !self.stamp_wet_mix()
+            && self.rendering.accumulation == layer_core::BrushAccumulation::Gradual
+            && self.rendering.blend_mode == layer_core::BrushBlendMode::Normal
+            && stamp_second_field(self, is_mask).is_none()
+    }
+
+    pub fn stamp_direct_separate(&self) -> bool {
+        self.rendering.wet_edge > 0.0 || self.rendering.burnt_edge > 0.0
+            || self.grain.as_ref().is_some_and(|g| {
+                g.placement == layer_core::GrainPlacement::PerStroke
+                    && (g.texture.is_some() || self.paper.is_some())
+            })
     }
 
     pub fn wet_substeps(&self) -> usize {
@@ -411,6 +430,13 @@ impl DabStyle {
             ordered_stamp: brush.stabilization.filter == layer_core::InputFilter::Ordered,
             classic_tip_lod: brush.options.as_deref().is_some_and(|o| o.classic_tip_lod),
             sharp_grain: brush.options.as_deref().is_some_and(|o| o.sharp_grain),
+            recursive_mixing: brush.options.as_deref().is_some_and(|o| o.recursive_mixing),
+            burnt_edge_blend: brush
+                .options
+                .as_deref()
+                .and_then(|o| o.burnt_edge_blend)
+                .unwrap_or(layer_core::BrushBlendMode::Multiply),
+            gamma_blend: brush.options.as_deref().is_some_and(|o| o.gamma_blend),
         }
     }
 }
@@ -538,7 +564,7 @@ pub const STAMP_SLOT_SIDE: u32 = 64;
 
 pub fn stamp_edge_radius(style: &DabStyle) -> u32 {
     let r = style.rendering;
-    if r.wet_edge > 0.0 || r.burnt_edge > 0.0 {
+    if !style.ordered_stamp && (r.wet_edge > 0.0 || r.burnt_edge > 0.0) {
         r.edge_width.clamp(1.0, 16.0).ceil() as u32
     } else {
         0
@@ -546,8 +572,8 @@ pub fn stamp_edge_radius(style: &DabStyle) -> u32 {
 }
 
 pub fn stamp_dab_flow_cap(rule: layer_core::BrushAccumulation, dab: &Dab) -> (f32, f32) {
-    let pa = dab.color_rgba_linear[3].clamp(0.0, 1.0);
-    let flow = dab.flow.clamp(0.0, 1.0);
+    if !dab.flow.is_finite() || !dab.color_rgba_linear.into_iter().all(f32::is_finite) { return (0.0, 0.0); }
+    let (pa, flow) = (dab.color_rgba_linear[3].clamp(0.0, 1.0), dab.flow.clamp(0.0, 1.0));
     match rule {
         layer_core::BrushAccumulation::Uniform | layer_core::BrushAccumulation::Capped => (flow, pa),
         layer_core::BrushAccumulation::Flow
@@ -634,14 +660,15 @@ pub fn ordered_dab_geom(dab: &Dab, style: &DabStyle, display_shift: u32) -> Orde
         (dab.radii[1] / dab.radii[0]).clamp(0.05, 20.0)
     } else { 1.0 };
     let rim = std::f32::consts::FRAC_1_SQRT_2;
+    let direct = style.stamp_direct_feedback(false);
     if analytic {
         let grown = ordered_analytic_radius(dab.radii[0], 1.0, dab.hardness, no_aa);
-        let r = ((grown + 0.5) * inv_scale - 0.5).max(0.0).max(0.25);
+        let r = ((grown + 0.5) * inv_scale - 0.5).max(if direct { 0.5 } else { 0.25 });
         let (hx, hy) = (r, (r * aspect).max(0.001));
         let pad = |h: f32| if no_aa { 1.0 } else { (h * (1.0 / 0.797 - 1.0) + rim).max(1.0) };
         OrderedDabGeom { r, hx, hy, pad_x: pad(hx), pad_y: pad(hy), cos, sin }
     } else {
-        let r = ((dab.radii[0].max(0.0) + rim) * inv_scale - rim).max(0.0).max(0.01);
+        let r = ((dab.radii[0].max(0.0) + rim) * inv_scale - rim).max(if direct { 0.5 } else { 0.01 });
         let (hx, hy) = (r + rim, (r * aspect).max(0.001) + rim);
         OrderedDabGeom { r, hx, hy, pad_x: 1.0, pad_y: 1.0, cos, sin }
     }
@@ -666,7 +693,7 @@ pub fn stamp_dab_pixel_bounds_for_style(
         return stamp_dab_pixel_bounds_shifted(dab, analytic, extent, display_shift);
     }
     if ![dab.center.x, dab.center.y, dab.radii[0], dab.radii[1], dab.flow, dab.color_rgba_linear[3]]
-        .into_iter().all(f32::is_finite)
+        .into_iter().all(f32::is_finite) || dab.radii[0] <= 0.0 || dab.radii[1] <= 0.0
     { return None; }
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
     let g = ordered_dab_geom(dab, style, display_shift);

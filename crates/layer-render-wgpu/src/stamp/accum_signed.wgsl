@@ -22,7 +22,7 @@ fn main(
     var hit = vec4<f32>(0.0);
     let end = job.dab_start + job.dab_count;
     for (var i = job.dab_start; i < end; i += 1u) {
-        let cd = compact_dabs[i];
+        let cd = load_compact_dab(i);
         let ay = vec2<f32>(bitcast<f32>(cd.ay_packed.x), bitcast<f32>(cd.ay_packed.y));
         let le = unpack2x16float(cd.ay_packed.w);
         for (var p = 0u; p < valid_n; p += 1u) {

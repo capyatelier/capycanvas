@@ -331,6 +331,9 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
         ordered_stamp: false,
         classic_tip_lod: false,
         sharp_grain: false,
+        recursive_mixing: false,
+        burnt_edge_blend: layer_core::BrushBlendMode::Multiply,
+        gamma_blend: false,
     }
 }
 

@@ -146,6 +146,9 @@ fn stamp_style(
         ordered_stamp: false,
         classic_tip_lod: false,
         sharp_grain: false,
+        recursive_mixing: false,
+        burnt_edge_blend: BrushBlendMode::Multiply,
+        gamma_blend: false,
     }
 }
 
@@ -1038,6 +1041,8 @@ fn grain_repeats_beyond_tile_boundary_and_honors_zero_base_depth_mapped_material
     assert_eq!(pixel_at(&px, extent[0], 128, 32)[3], 0.0);
 }
 
+mod ordered_accumulation;
+
 #[test]
 fn slot_pool_respects_max_slots_without_overflow_or_leak() {
     let r = WgpuRasterizer::new_native_headless(DocumentColor::default()).unwrap();
@@ -1098,6 +1103,8 @@ fn sparse_diagonal_skips_off_diagonal_pages_and_stamp_frame_skips_legacy_dab_upl
     assert!(!layer.pages.iter().any(|p| p.coordinate == [2, 0]));
     assert!(!layer.pages.iter().any(|p| p.coordinate == [0, 2]));
 }
+
+mod ordered_edges;
 
 #[test]
 fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotion() {
@@ -13017,4 +13024,246 @@ fn moving_grain_lods_follow_each_dab_grain_transform() {
         assert!((lod - shader_rule(extra.grain_xform, [2048, 512], [1.0, 1.0])).abs() < 1e-6);
     }
     assert!(lods.iter().all(|&lod| lod > 0.0) && lods[0] > lods[2], "{lods:?}");
+}
+
+#[test]
+fn direct_feedback_seeds_backdrop_honors_lock_selection_and_separate_fixed_grain() {
+    let extent = [64, 64];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let make_direct = || {
+        let mut b = layer_core::BrushSnapshot {
+            curve_evaluator: layer_core::CurveEvaluator::NaturalTable,
+            options: Some(Arc::new(layer_core::BrushOptions {
+                recursive_mixing: true, spacing_caps_size: true, ..Default::default()
+            })),
+            ..Default::default()
+        };
+        b.stabilization.filter = layer_core::InputFilter::Ordered;
+        b.rendering.accumulation = BrushAccumulation::Gradual;
+        b.rendering.blend_mode = BrushBlendMode::Normal;
+        b.opacity = 1.0;
+        let mut s = DabStyle::for_brush(&b, StrokeTool::Brush);
+        s.blend_space = BlendSpace::Linear;
+        s
+    };
+    let run = |style: DabStyle, grain_asset: Option<(&AssetId, &[u8])>| -> Vec<[f32; 4]> {
+        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        if let Some((id, bytes)) = grain_asset {
+            r.prepare_asset(id, HostImage { width: 16, height: 16, stride: 16, format: PixelFormat::R8Unorm, bytes }).unwrap();
+        }
+        let id = target(&doc);
+        let base_dab = make_dab([32.5; 2], 16.0, [0.0, 0.0, 1.0, 1.0], 0.25, 1.0);
+        let base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        submit_settled(&mut r, FramePacket {
+            dabs: &[base_dab],
+            dab_batches: &[make_batch(id, 1, DabBatchKind::Persistent, true, true, 0, 1, base_style, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        let hit = make_dab([32.5; 2], 6.0, [1.0; 4], 0.5, 1.0);
+        submit_settled(&mut r, FramePacket {
+            dabs: &[hit],
+            dab_batches: &[make_batch(id, 2, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        canonical_pixels(&mut r)
+    };
+    let unlocked = run(make_direct(), None);
+    let c = pixel_at(&unlocked, 64, 32, 32);
+    let untouched = pixel_at(&unlocked, 64, 22, 32);
+    assert!((c[0] - 0.5).abs() < 0.01 && (c[2] - 0.6255).abs() < 0.01 && (c[3] - 0.6255).abs() < 0.01, "{c:?}");
+    assert!((untouched[2] - 0.25).abs() < 1e-5 && (untouched[3] - 0.25).abs() < 1e-5, "{untouched:?}");
+
+    let mut locked_style = make_direct();
+    locked_style.alpha_locked = true;
+    let locked = run(locked_style, None);
+    let lc = pixel_at(&locked, 64, 32, 32);
+    assert!((lc[3] - 64.0 / 255.0).abs() < 0.006 && (lc[0] - 0.2007).abs() < 0.01, "{lc:?}");
+
+    let mut sel_bytes = vec![0u8; 64 * 64];
+    for y in 0..64 {
+        for x in 0..33 { sel_bytes[y * 64 + x] = 128; }
+    }
+    let words: Vec<u32> = sel_bytes.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+    let mask = layer_core::SelectionPixels::bytes([64, 64], [0, 0, 64, 64], words).unwrap();
+    let mut sel_style = make_direct();
+    sel_style.selection = Some(Arc::new(Selection::pixels(Arc::new(mask))));
+    let selected = run(sel_style, None);
+    let sc = pixel_at(&selected, 64, 32, 32);
+    let outside = pixel_at(&selected, 64, 33, 32);
+    assert!((sc[0] - 0.251).abs() < 0.01 && (sc[3] - 0.438).abs() < 0.01, "{sc:?}");
+    assert!((outside[0]).abs() < 1e-5 && (outside[2] - 0.25).abs() < 1e-5 && (outside[3] - 0.25).abs() < 1e-5, "{outside:?}");
+
+    let gid = AssetId::from("test:c1-sep-grain");
+    let gbytes = vec![128u8; 16 * 16];
+    let mut sep_style = make_direct();
+    sep_style.grain = Some(layer_core::BrushGrain {
+        texture: Some(gid.clone()),
+        depth: 1.0,
+        placement: layer_core::GrainPlacement::PerStroke,
+        mode: layer_core::GrainBlendMode::Multiply,
+        ..Default::default()
+    });
+    let sep = run(sep_style, Some((&gid, &gbytes)));
+    let fc = pixel_at(&sep, 64, 32, 32);
+    let fu = pixel_at(&sep, 64, 22, 32);
+    assert!((fc[0] - 0.251).abs() < 0.01 && (fc[3] - 0.438).abs() < 0.01, "{fc:?}");
+    assert!((fu[2] - 0.25).abs() < 1e-5 && (fu[3] - 0.25).abs() < 1e-5, "{fu:?}");
+}
+
+#[test]
+fn ordered_modes_gamma_burn_and_separate_direct_edges() {
+    let extent = [64, 64];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let one = |w: f32, rgb: [f32; 3]| make_dab([32.5; 2], 16.0, [rgb[0], rgb[1], rgb[2], 1.0], w, 1.0);
+    let run = |mut style: DabStyle, back: Option<Dab>, paint: Dab, grain: Option<(&AssetId, &[u8])>| -> [f32; 4] {
+        let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        if let Some((id, bytes)) = grain {
+            r.prepare_asset(id, HostImage { width: 16, height: 16, stride: 16, format: PixelFormat::R8Unorm, bytes }).unwrap();
+        }
+        style.blend_space = BlendSpace::Linear;
+        let id = target(&doc);
+        if let Some(bg) = back {
+            let bs = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+            submit_settled(&mut r, FramePacket {
+                dabs: &[bg], dab_batches: &[make_batch(id, 1, DabBatchKind::Persistent, true, true, 0, 1, bs, extent)],
+                ..packet(doc.scene(), extent)
+            });
+        }
+        submit_settled(&mut r, FramePacket {
+            dabs: &[paint], dab_batches: &[make_batch(id, 2, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        });
+        pixel_at(&canonical_pixels(&mut r), 64, 32, 32)
+    };
+    let near = |a: [f32; 4], b: [f32; 4], tol: f32| {
+        for (x, y) in a.into_iter().zip(b) {
+            assert!((x - y).abs() < tol, "{a:?} vs {b:?}");
+        }
+    };
+    let ord = |acc: BrushAccumulation, recursive: bool| {
+        let mut b = layer_core::BrushSnapshot {
+            curve_evaluator: layer_core::CurveEvaluator::NaturalTable,
+            options: Some(Arc::new(layer_core::BrushOptions {
+                recursive_mixing: recursive, spacing_caps_size: true, ..Default::default()
+            })),
+            ..Default::default()
+        };
+        b.stabilization.filter = layer_core::InputFilter::Ordered;
+        b.rendering.accumulation = acc;
+        b.opacity = 1.0;
+        DabStyle::for_brush(&b, StrokeTool::Brush)
+    };
+
+    let mut shade = ord(BrushAccumulation::Flow, false);
+    shade.rendering.blend_mode = BrushBlendMode::Shade;
+    near(run(shade.clone(), Some(one(0.5, [0.4, 0.8, 0.2])), one(0.5, [0.0, 1.0, 0.0]), None), [0.1, 0.4, 0.05, 0.5], 0.002);
+    near(run(shade.clone(), None, one(0.5, [1.0; 3]), None), [0.0; 4], 0.002);
+
+    let mut darker = ord(BrushAccumulation::Flow, false);
+    darker.rendering.blend_mode = BrushBlendMode::DarkerColor;
+    near(run(darker, Some(one(1.0, [0.0, 0.5, 0.0])), one(1.0, [1.0, 0.0, 0.0]), None), [0.0, 0.5, 0.0, 1.0], 0.002);
+    let mut lighter = ord(BrushAccumulation::Flow, false);
+    lighter.rendering.blend_mode = BrushBlendMode::LighterColor;
+    near(run(lighter, Some(one(1.0, [0.0, 0.5, 0.0])), one(1.0, [1.0, 0.0, 0.0]), None), [1.0, 0.0, 0.0, 1.0], 0.002);
+
+    let mut gamma = ord(BrushAccumulation::Flow, false);
+    gamma.gamma_blend = true;
+    near(run(gamma.clone(), Some(one(1.0, [1.0, 0.0, 0.0])), one(0.5, [0.0, 1.0, 0.0]), None), [0.5_f32.sqrt(), 0.5_f32.sqrt(), 0.0, 1.0], 0.002);
+    let mut gamma_behind = gamma.clone();
+    gamma_behind.rendering.blend_mode = BrushBlendMode::Behind;
+    near(run(gamma_behind, Some(one(0.5, [0.0, 0.0, 1.0])), one(0.5, [1.0, 0.0, 0.0]), None), [0.25, 0.0, 0.5, 0.75], 0.002);
+
+    let mut iso_burn = ord(BrushAccumulation::Flow, false);
+    iso_burn.rendering.burnt_edge = 1.0;
+    near(run(iso_burn.clone(), Some(one(1.0, [0.75; 3])), one(0.5, [0.5; 3]), None), [0.546875, 0.546875, 0.546875, 1.0], 0.002);
+    iso_burn.burnt_edge_blend = BrushBlendMode::Screen;
+    near(run(iso_burn, Some(one(1.0, [0.75; 3])), one(0.5, [0.5; 3]), None), [0.765625, 0.765625, 0.765625, 1.0], 0.002);
+
+    let mut sep_pool = ord(BrushAccumulation::Gradual, true);
+    sep_pool.rendering.wet_edge = 1.0;
+    let pooled = 1.0 - (2.25_f32.sin() / 2.25_f32).abs();
+    near(run(sep_pool, None, one(0.5, [1.0; 3]), None), [pooled; 4], 0.006);
+
+    let mut sep_burn = ord(BrushAccumulation::Gradual, true);
+    sep_burn.rendering.burnt_edge = 1.0;
+    near(run(sep_burn.clone(), Some(one(1.0, [1.0, 0.0, 0.0])), one(0.5, [1.0; 3]), None), [1.0, 0.25, 0.25, 1.0], 0.006);
+    sep_burn.burnt_edge_blend = BrushBlendMode::Screen;
+    near(run(sep_burn, Some(one(1.0, [1.0, 0.0, 0.0])), one(0.5, [1.0; 3]), None), [1.0, 0.5, 0.5, 1.0], 0.006);
+
+    let gid = AssetId::from("test:c2-sep-edge-grain");
+    let gbytes = vec![128u8; 16 * 16];
+    let mut sep_all = ord(BrushAccumulation::Gradual, true);
+    sep_all.rendering.wet_edge = 1.0;
+    sep_all.rendering.burnt_edge = 1.0;
+    sep_all.grain = Some(layer_core::BrushGrain {
+        texture: Some(gid.clone()), depth: 1.0, placement: layer_core::GrainPlacement::PerStroke,
+        mode: layer_core::GrainBlendMode::Multiply, ..Default::default()
+    });
+    let a = pooled * (128.0 / 255.0);
+    let g_exp = (1.0 - (0.5 - a).abs()) * a;
+    near(run(sep_all, Some(one(1.0, [1.0, 0.0, 0.0])), one(0.5, [1.0; 3]), Some((&gid, &gbytes))), [1.0, g_exp, g_exp, 1.0], 0.006);
+}
+
+#[test]
+fn ordered_fast_resolve_gates_match_semantics() {
+    let doc_color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let full = LayerColorMode::FullColor;
+    let base = || {
+        let mut s = ordered_tip::ordered(BrushAccumulation::Flow);
+        s.rendering.blend_mode = BrushBlendMode::Normal;
+        s.rendering.alpha_cutoff_mode = layer_core::AlphaCutoffMode::Smooth;
+        s.rendering.alpha_threshold = 0.0;
+        s.rendering.wet_edge = 0.0;
+        s.rendering.burnt_edge = 0.0;
+        s.grain = None;
+        s
+    };
+    let fast = |s: &DabStyle, has_base: Option<bool>| {
+        let code = resolve_blend_code(s, doc_color);
+        is_fast_resolve_style(s, false, full, doc_color, false, false, has_base, code)
+    };
+    assert!(fast(&base(), Some(true)));
+    assert!(fast(&base(), Some(false)));
+    let mut erase = base();
+    erase.mode = DabMode::Erase;
+    assert!(fast(&erase, Some(true)));
+    assert!(!fast(&erase, Some(false)));
+
+    let mut gamma = base();
+    gamma.gamma_blend = true;
+    assert!(!fast(&gamma, Some(true)));
+    assert!(!fast(&gamma, Some(false)));
+
+    let mut wet = base();
+    wet.rendering.wet_edge = 0.25;
+    assert_eq!(edge_radius_of(&wet), 0);
+    assert!(!fast(&wet, Some(true)));
+
+    let mut burnt = base();
+    burnt.rendering.burnt_edge = 0.25;
+    assert_eq!(edge_radius_of(&burnt), 0);
+    assert!(!fast(&burnt, Some(true)));
+
+    let mut hard_zero = base();
+    hard_zero.rendering.alpha_cutoff_mode = layer_core::AlphaCutoffMode::Hard;
+    hard_zero.rendering.alpha_threshold = 0.0;
+    assert!(!fast(&hard_zero, Some(true)));
+
+    for mode in [BrushBlendMode::Shade, BrushBlendMode::Multiply, BrushBlendMode::Behind] {
+        let mut s = base();
+        s.rendering.blend_mode = mode;
+        assert!(!fast(&s, Some(true)), "{mode:?} with base");
+        assert!(!fast(&s, Some(false)), "{mode:?} on clear");
+    }
+
+    let mut direct = base();
+    direct.rendering.accumulation = BrushAccumulation::Gradual;
+    direct.recursive_mixing = true;
+    assert!(!fast(&direct, Some(true)));
+
+    let mut wet_mix = base();
+    wet_mix.wet_mix.dilution = 0.5;
+    assert!(!fast(&wet_mix, Some(true)));
 }

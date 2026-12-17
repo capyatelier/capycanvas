@@ -374,6 +374,9 @@ impl BrushBlendMode {
             Self::Hue => LayerBlend::Hue,
             Self::Saturation => LayerBlend::Saturation,
             Self::Luminosity => LayerBlend::Luminosity,
+            Self::Shade => return None,
+            Self::DarkerColor => LayerBlend::DarkerColor,
+            Self::LighterColor => LayerBlend::LighterColor,
         })
     }
 }

@@ -499,6 +499,23 @@ fn read_stroke_sample(local_p: vec2<i32>, world: vec2<f32>, mode_flags: u32) -> 
 }
 "#;
 
+const DIRECT_PACK_WGSL: &str = r#"
+fn quantize_rgba8_c15(v: vec4<f32>) -> vec4<u32> {
+    return vec4<u32>(floor(clamp(v, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5));
+}
+fn pack_direct_rgb(q: vec3<u32>) -> f32 { return f32(q.x | (q.y << 8u) | (q.z << 16u)); }
+fn unpack_direct_rgba(rgb_f: f32, a_f: f32) -> vec4<f32> {
+    let c = u32(rgb_f);
+    return vec4<f32>(f32(c & 255u), f32((c >> 8u) & 255u), f32((c >> 16u) & 255u), f32(u32(a_f) & 255u)) / 255.0;
+}
+fn direct_dither(a: u32, b: u32, c: u32) -> f32 {
+    var h = a * 747796405u + b * 2891336453u + c * 277803737u;
+    h = ((h ^ (h >> 16u)) * 2246822519u);
+    h = ((h ^ (h >> 13u)) * 3266489917u);
+    return (f32((h ^ (h >> 16u)) >> 8u) * (1.0 / 16777216.0) - 0.5) * (1.0 / 255.0);
+}
+"#;
+
 const ACCUM_GRAIN_SAMPLE: &str = r#"
 fn sample_grain_canvas(world: vec2<f32>, flags: u32) -> f32 {
     let p = world + frame.grain_tile.zw;
@@ -566,6 +583,7 @@ fn compose_resolve(space: layer_core::color::RgbSpace, sampling: &str, out_kind:
         include_str!("../blend_modes.wgsl"),
         include_str!("../selection_clip.wgsl"),
         include_str!("grain.wgsl"),
+        DIRECT_PACK_WGSL,
         out,
     ];
     parts.extend_from_slice(storage);
@@ -574,27 +592,19 @@ fn compose_resolve(space: layer_core::color::RgbSpace, sampling: &str, out_kind:
 }
 
 fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
+    let sel_g2 = include_str!("../selection_clip.wgsl").replace("@group(1)", "@group(2)");
+    let common = [include_str!("accum_common.wgsl"), include_str!("tip.wgsl")];
     match mode {
         StorageMode::Scalar => compose_wgsl(&[
-            include_str!("accum_common.wgsl"),
-            include_str!("tip.wgsl"),
-            include_str!("grain.wgsl"),
-            ACCUM_GRAIN_SAMPLE,
+            &sel_g2, common[0], common[1], include_str!("grain.wgsl"), ACCUM_GRAIN_SAMPLE,
             include_str!("accum_scalar.wgsl"),
-        ])
-        .into_owned(),
-        StorageMode::ReducedSingle => compose_wgsl(&[
-            include_str!("accum_common.wgsl"),
-            include_str!("tip.wgsl"),
-            include_str!("accum_reduced_single.wgsl"),
-        ])
-        .into_owned(),
-        StorageMode::ReducedAnchor4 => compose_wgsl(&[
-            include_str!("accum_common.wgsl"),
-            include_str!("tip.wgsl"),
-            include_str!("accum_reduced_anchor4.wgsl"),
-        ])
-        .into_owned(),
+        ]).into_owned(),
+        StorageMode::ReducedSingle => {
+            compose_wgsl(&[common[0], common[1], include_str!("accum_reduced_single.wgsl")]).into_owned()
+        }
+        StorageMode::ReducedAnchor4 => {
+            compose_wgsl(&[common[0], common[1], include_str!("accum_reduced_anchor4.wgsl")]).into_owned()
+        }
         StorageMode::ColorSdr | StorageMode::ColorHdr16 | StorageMode::ColorF32 => {
             let io = match mode {
                 StorageMode::ColorSdr => ACCUM_COLOR_SDR_IO,
@@ -602,17 +612,10 @@ fn accum_wgsl(space: layer_core::color::RgbSpace, mode: StorageMode) -> String {
                 _ => ACCUM_COLOR_F32_IO,
             };
             compose_wgsl(&[
-                &working_color::source(space),
-                include_str!("../blend_codes.wgsl"),
-                include_str!("../blend_modes.wgsl"),
-                io,
-                include_str!("accum_common.wgsl"),
-                include_str!("tip.wgsl"),
-                include_str!("grain.wgsl"),
-                ACCUM_GRAIN_SAMPLE,
-                include_str!("accum_color.wgsl"),
-            ])
-            .into_owned()
+                &working_color::source(space), include_str!("../blend_codes.wgsl"),
+                include_str!("../blend_modes.wgsl"), &sel_g2, io, common[0], common[1],
+                include_str!("grain.wgsl"), DIRECT_PACK_WGSL, ACCUM_GRAIN_SAMPLE, include_str!("accum_color.wgsl"),
+            ]).into_owned()
         }
     }
 }
@@ -684,8 +687,10 @@ fn preview_wgsl(second: bool) -> String {
     compose_wgsl(&parts).into_owned()
 }
 
-fn wet_seed_wgsl(is_f32: bool) -> String {
+fn wet_seed_wgsl(space: layer_core::color::RgbSpace, is_f32: bool) -> String {
     compose_wgsl(&[
+        &working_color::source(space),
+        DIRECT_PACK_WGSL,
         if is_f32 { ACCUM_COLOR_F32_IO } else { ACCUM_COLOR_HDR16_IO },
         include_str!("wet_seed.wgsl"),
     ])
@@ -848,7 +853,6 @@ impl StampPipelines {
                 bindings::buffer(0, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
                 bindings::buffer(1, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
                 bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
-                bindings::buffer(3, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
             ],
         );
         let accum_tex_layout = bindings::layout(
@@ -990,7 +994,7 @@ impl StampPipelines {
 
         let accum_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("stamp accum layout"),
-            bind_group_layouts: &[Some(&accum_data_layout), Some(&accum_tex_layout)],
+            bind_group_layouts: &[Some(&accum_data_layout), Some(&accum_tex_layout), Some(target_layout)],
             immediate_size: 0,
         });
         let resolve_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1151,7 +1155,7 @@ impl StampPipelines {
         let copy_shader = Deferred::wgsl(device, "stamp copy slots", include_str!("copy_slots.wgsl"));
         let copy_slots = Deferred::compute(device, "stamp copy slots", &copy_slots_pl_layout, &copy_shader, "main");
         let wet_seed = [false, true].map(|is_f32| {
-            let shader = Deferred::wgsl(device, "stamp wet seed", wet_seed_wgsl(is_f32));
+            let shader = Deferred::wgsl(device, "stamp wet seed", wet_seed_wgsl(space, is_f32));
             Deferred::compute(device, "stamp wet seed", &wet_seed_pl_layout, &shader, "main")
         });
         let wet_pickup_shaders = std::array::from_fn::<_, 8, _>(|i| Deferred::wgsl(device, "stamp wet pickup", wet_pickup_wgsl(space, i)));
@@ -1276,6 +1280,7 @@ impl StampPipelines {
         [
             Some(self.accum_pipeline(mode)),
             Some(self.resolve_pipeline(mode)),
+            (mode == StorageMode::ColorF32).then_some(&self.wet_seed[1]),
             (mode == StorageMode::ColorSdr).then_some(&self.accum_color_fast),
             fast.then(|| self.resolve_fast_pipeline(mode)),
             include_half.then(|| self.resolve_half_pipeline(mode)),
@@ -1355,8 +1360,8 @@ mod tests {
                 promote_wgsl(),
                 promote_reduced_wgsl(),
                 include_str!("copy_slots.wgsl").to_owned(),
-                wet_seed_wgsl(false),
-                wet_seed_wgsl(true),
+                wet_seed_wgsl(layer_core::color::RgbSpace::Srgb, false),
+                wet_seed_wgsl(layer_core::color::RgbSpace::Srgb, true),
                 wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, 0),
                 wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, 7),
                 wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 0),

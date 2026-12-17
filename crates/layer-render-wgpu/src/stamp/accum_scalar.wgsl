@@ -2,14 +2,14 @@
 
 fn scalar_mask(
     d: vec2<f32>, ax: vec2<f32>, ay: vec2<f32>, lod: f32, edge: f32,
-    fade: vec4<f32>, post: vec4<f32>, gr: f32, gd: f32, flags: u32, grain_mode: u32,
+    fade: vec4<f32>, post: vec3<f32>, gr: f32, gd: f32, flags: u32, grain_mode: u32,
 ) -> f32 {
     let loc = vec2<f32>(dot(d, ax), dot(d, ay));
     var t = eval_tip_flags(loc, lod, edge, flags);
     let ordered = (flags & FLAG_ORDERED_TIP) != 0u;
     if !ordered && (flags & FLAG_TILT_FADE) != 0u { t *= tilt_fade(d, fade.xy); }
     var m = select(t, apply_grain_mode(t, gr, gd, grain_mode), (flags & FLAG_HAS_GRAIN) != 0u);
-    if ordered && m > 0.0 { m = post_ordered_mask(loc.y, m, lod, fade.w, post); }
+    if ordered && m > 0.0 { m = post_ordered_mask(loc.y, m, lod, fade.w, post, false); }
     return m;
 }
 
@@ -37,7 +37,7 @@ fn main(
     let flags = frame.extent_rule_flags.w;
     let grain_mode = frame.blend_params.y;
     let fresh = (job.flags & 1u) != 0u;
-    let eager_load = !fresh && (rule == 1u || rule == 3u);
+    let eager_load = !fresh && (rule == 1u || rule == 3u || rule == 4u);
 
     var s0 = 0.0;
     var s1 = 0.0;
@@ -70,11 +70,18 @@ fn main(
         gc2 = sample_grain_canvas(vec2<f32>(wx0 + 2.0, wy), flags);
         gc3 = sample_grain_canvas(vec2<f32>(wx0 + 3.0, wy), flags);
     }
+    var sel = vec4<f32>(1.0);
+    if ordered {
+        sel = vec4<f32>(
+            brush_selection_at(vec2<f32>(wx0, wy)), brush_selection_at(vec2<f32>(wx0 + 1.0, wy)),
+            brush_selection_at(vec2<f32>(wx0 + 2.0, wy)), brush_selection_at(vec2<f32>(wx0 + 3.0, wy)),
+        );
+    }
 
     var dirty = false;
     let end = job.dab_start + job.dab_count;
     for (var i = job.dab_start; i < end; i += 1u) {
-        let cd = compact_dabs[i];
+        let cd = load_compact_dab(i);
         let ax = cd.c_ax.zw;
         let ay = vec2<f32>(bitcast<f32>(cd.ay_packed.x), bitcast<f32>(cd.ay_packed.y));
         let fc = unpack2x16unorm(cd.ay_packed.z);
@@ -85,9 +92,9 @@ fn main(
         var gd = frame.grain_params.x;
         var gxform = vec4<f32>(0.0);
         var fade = vec4<f32>(0.0);
-        var post = vec4<f32>(0.0, 1.0, 0.0, 0.0);
+        var post = vec3<f32>(0.0, 1.0, 0.0);
         if has_extra {
-            let extra = dab_extras[cd.ay_packed.w];
+            let extra = load_dab_extra(cd.ay_packed.w);
             eff_flow = extra.params.w;
             cap = extra.color.w;
             lod = extra.params.x;
@@ -115,14 +122,15 @@ fn main(
             gr3 = sample_grain_moving(d0 + vec2<f32>(3.0, 0.0), gxform, goff, fade.z, flags);
         }
 
+        let f0 = eff_flow * sel.x;
         let m0 = scalar_mask(d0, ax, ay, lod, edge, fade, post, gr0, gd, flags, grain_mode);
-        if m0 > 0.0 { s0 = step_rule(rule, s0, eff_flow * m0, cap); dirty = true; }
+        if m0 * sel.x > 0.0 { s0 = step_rule(rule, s0, f0 * m0, cap); dirty = true; }
         let m1 = scalar_mask(d0 + vec2<f32>(1.0, 0.0), ax, ay, lod, edge, fade, post, gr1, gd, flags, grain_mode);
-        if m1 > 0.0 && valid_n > 1u { s1 = step_rule(rule, s1, eff_flow * m1, cap); dirty = true; }
+        if m1 * sel.y > 0.0 && valid_n > 1u { s1 = step_rule(rule, s1, eff_flow * sel.y * m1, cap); dirty = true; }
         let m2 = scalar_mask(d0 + vec2<f32>(2.0, 0.0), ax, ay, lod, edge, fade, post, gr2, gd, flags, grain_mode);
-        if m2 > 0.0 && valid_n > 2u { s2 = step_rule(rule, s2, eff_flow * m2, cap); dirty = true; }
+        if m2 * sel.z > 0.0 && valid_n > 2u { s2 = step_rule(rule, s2, eff_flow * sel.z * m2, cap); dirty = true; }
         let m3 = scalar_mask(d0 + vec2<f32>(3.0, 0.0), ax, ay, lod, edge, fade, post, gr3, gd, flags, grain_mode);
-        if m3 > 0.0 && valid_n > 3u { s3 = step_rule(rule, s3, eff_flow * m3, cap); dirty = true; }
+        if m3 * sel.w > 0.0 && valid_n > 3u { s3 = step_rule(rule, s3, eff_flow * sel.w * m3, cap); dirty = true; }
     }
 
     if dirty {

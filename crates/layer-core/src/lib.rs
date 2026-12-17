@@ -678,6 +678,20 @@ pub enum BrushBlendMode {
     Hue = 22,
     Saturation = 23,
     Luminosity = 24,
+    Shade = 25,
+    DarkerColor = 26,
+    LighterColor = 27,
+}
+impl BrushBlendMode {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        [
+            Self::Normal, Self::Multiply, Self::Screen, Self::Add, Self::Subtract, Self::Darken, Self::Lighten,
+            Self::Overlay, Self::Behind, Self::SoftLight, Self::Color, Self::ColorBurn, Self::LinearBurn,
+            Self::ColorDodge, Self::HardLight, Self::VividLight, Self::LinearLight, Self::PinLight, Self::HardMix,
+            Self::Difference, Self::Exclusion, Self::Divide, Self::Hue, Self::Saturation, Self::Luminosity,
+            Self::Shade, Self::DarkerColor, Self::LighterColor,
+        ].get(usize::from(v)).copied()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
