@@ -292,6 +292,7 @@ impl ToolClicks {
 }
 
 pub struct ToolbarButton {
+    pub key: u64,
     pub rect: Rect,
     pub style: layer_ui::TilePresentation,
     pub state: Interaction,
@@ -304,15 +305,17 @@ impl ToolbarButton {
         colors: ColorPair, mut record: impl FnMut(super::ElementKind, Rect, Option<&str>),
     ) {
         use super::ElementKind;
-        paint_tile_surface(ctx, theme, self.rect, self.style.tile_corner_radius, self.state, self.drawer_source);
-        if choice.control == ToolbarControl::Color {
-            let pair = colors.paint(ctx, theme, self.rect, self.style.tile_icon_size as f32, self.state);
-            record(ElementKind::Button, self.rect, Some("color"));
-            record(ElementKind::CustomDrawing, pair, None);
-            return;
-        }
-        record(ElementKind::Button, self.rect, Some(&choice.label));
-        self.paint_icon(ctx, theme, choice.icon, &choice.label, choice.control.has_variants(), record);
+        ctx.press_surface(("toolbar-tile", self.key), self.rect, self.state, theme.press(), |ctx, state| {
+            paint_tile_surface(ctx, theme, self.rect, self.style.tile_corner_radius, state, self.drawer_source);
+            if choice.control == ToolbarControl::Color {
+                let pair = colors.paint(ctx, theme, self.rect, self.style.tile_icon_size as f32, state);
+                record(ElementKind::Button, self.rect, Some("color"));
+                record(ElementKind::CustomDrawing, pair, None);
+                return;
+            }
+            record(ElementKind::Button, self.rect, Some(&choice.label));
+            self.paint_icon(ctx, theme, choice.icon, &choice.label, choice.control.has_variants(), record);
+        });
     }
 
     fn paint_icon<T, O>(
@@ -2031,7 +2034,7 @@ mod tests {
 
         let paint_pair = |background_active: bool, foreground: [f32; 4], headroom: f32| {
             capture([100.0, 100.0], |ctx| {
-                let pair = ToolbarButton { rect: Rect::new(4.0, 4.0, 36.0, 36.0),
+                let pair = ToolbarButton { key: 0, rect: Rect::new(4.0, 4.0, 36.0, 36.0),
                     style: layer_ui::TileStyle::Small.into(), state: Interaction::NONE, drawer_source: None };
                 let mut colors = layer_ui::ColorState::default();
                 colors.foreground = layer_core::color::RgbColor::new(RgbSpace::Srgb, foreground).unwrap();
@@ -2258,7 +2261,7 @@ mod tests {
                     choice.label = label.into();
                     let (_, commands) = capture_at_scale([width, height], scale, |ctx| {
                         ToolbarButton {
-                            rect: Rect::new(0., 0., width, height), style: style.into(),
+                            key: 0, rect: Rect::new(0., 0., width, height), style: style.into(),
                             state: Interaction::NONE, drawer_source: None,
                         }.paint(ctx, &theme, &choice, colors, |_, _, _| {});
                     });
@@ -2285,7 +2288,7 @@ mod tests {
             for scale in [1., 2.] {
                 let (_, cmds) = capture_at_scale([w, h], scale, |ctx| {
                     let tile = ToolbarButton {
-                        rect: Rect::new(0., 0., w, h), style: style.into(),
+                        key: 0, rect: Rect::new(0., 0., w, h), style: style.into(),
                         state: Interaction::NONE, drawer_source: None,
                     };
                     tile.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
@@ -2321,7 +2324,7 @@ mod tests {
     fn toolbar_tile_drawer_open_labeled_disabled_divider_and_action_dot_match_gtk() {
         let theme = CapyTheme::dark_default();
         let (_, tile_cmds) = capture([200.0, 100.0], |ctx| {
-            let button = ToolbarButton { rect: Rect::new(0.0, 0.0, 108.0, 54.0),
+            let button = ToolbarButton { key: 0, rect: Rect::new(0.0, 0.0, 108.0, 54.0),
                 style: layer_ui::TilePresentation { tile_corner_radius: 27.0, tile_icon_size: 20,
                     tile_label_bold: true, tile_label_lines: 1, ..layer_ui::TileStyle::Labeled.into() },
                 state: Interaction::DISABLED, drawer_source: Some(layer_ui::DrawerSource { direction: layer_ui::Edge::Right, anchor: layer_ui::Bounds { x: 0., y: 0., width: 108., height: 54. } }) };
@@ -2338,7 +2341,7 @@ mod tests {
         assert!(tile_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(_))));
 
         let (_, redo) = capture([54., 54.], |ctx| {
-            let button = ToolbarButton { rect: Rect::new(0., 0., 54., 54.), style: layer_ui::TileStyle::Large.into(),
+            let button = ToolbarButton { key: 0, rect: Rect::new(0., 0., 54., 54.), style: layer_ui::TileStyle::Large.into(),
                 state: Interaction::DISABLED, drawer_source: None };
             let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Redo });
             button.paint(ctx, &theme, &choice, ColorPair::new(&Default::default(), 0., Default::default()), |_, _, _| {});
@@ -2416,5 +2419,74 @@ mod tests {
         let almost_gone = scroll_top_fade_opacity(top_row, vp, 40.0);
         assert!(half_out < 0.5 && half_out > almost_gone && almost_gone > 0.0);
         assert_eq!(scroll_top_fade_opacity(mid_row, vp, 26.0), 1.0);
+    }
+
+    #[test]
+    fn toolbar_button_shrinks_on_contact_respects_disabled_and_reduced_motion() {
+        use ctk::{BuildInputs, Component, Components, CompositorMotionState, PodDamageTracker};
+        let theme = CapyTheme::dark_default();
+        let choice = layer_ui::canonical_tool_choice(ToolbarControl::Command { command: CommandId::Brush });
+        let colors = ColorPair::new(&Default::default(), 0.0, Default::default());
+        let tile = Rect::new(20.0, 20.0, 54.0, 54.0);
+
+        struct Probe<'a> {
+            theme: &'a CapyTheme,
+            choice: &'a layer_ui::ToolChoice,
+            colors: ColorPair,
+            tile: Rect,
+            recorded: std::cell::RefCell<Vec<Rect>>,
+        }
+        impl Component for Probe<'_> {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = Interaction;
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 0 }
+            fn can_reuse(&self) -> bool { false }
+            fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, u8, u8>) {
+                let state = inputs.read(|&s| s);
+                self.recorded.borrow_mut().clear();
+                ToolbarButton {
+                    key: 42,
+                    rect: self.tile,
+                    style: layer_ui::TileStyle::Large.into(),
+                    state,
+                    drawer_source: None,
+                }
+                .paint(ctx, self.theme, self.choice, self.colors, |kind, r, _| {
+                    if kind == crate::components::ElementKind::Button { self.recorded.borrow_mut().push(r); }
+                });
+            }
+        }
+
+        let run = |state: Interaction, reduced: bool| {
+            let mut comps = Components::new();
+            comps.set_reduced_motion(reduced);
+            comps.push(Probe { theme: &theme, choice: &choice, colors, tile, recorded: Default::default() });
+            let mut asm = SceneAssembly::new(TransformTree::new(), [120.0, 120.0], 1.0, 0.0);
+            comps.build_selected(&state, ([120.0, 120.0], 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
+            let mut motion = CompositorMotionState::new();
+            let (scene, _) = asm.finalize([120.0, 120.0], 1, true, 10_000_000, &mut PodDamageTracker::new(), &mut motion);
+            let recorded = comps.get(&0).unwrap().recorded.borrow().clone();
+            (scene, motion, recorded)
+        };
+
+        let (_, rest_motion, _) = run(Interaction::NONE, false);
+        assert!(rest_motion.declared_scales().is_empty());
+
+        let (pressed, pressed_motion, recorded) = run(Interaction::CONTACT, false);
+        assert_eq!(pressed_motion.declared_scales().len(), 1);
+        let decl = pressed_motion.declared_scales()[0];
+        assert!((decl.target - 0.97).abs() < 1e-5);
+        assert_eq!(pressed.transforms.world_scale(decl.transform), [0.97, 0.97]);
+        assert!(pressed.display_list.commands.iter().all(|c| c.transform() == decl.transform));
+        assert_eq!(recorded, vec![tile]);
+
+        let (_, disabled_motion, _) = run(Interaction::CONTACT | Interaction::DISABLED, false);
+        assert!(disabled_motion.declared_scales().is_empty());
+
+        let (_, reduced_motion, _) = run(Interaction::CONTACT, true);
+        assert!(reduced_motion.declared_scales().is_empty());
     }
 }

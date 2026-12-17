@@ -142,7 +142,7 @@ impl PanelModule for ToolbarPanel {
             let state = ctx.interaction_for(&part, Some(tile_node))
                 .with(Interaction::SELECTED, view.choice.selected)
                 .with(Interaction::DISABLED, !view.enabled);
-            let button = ToolbarButton { rect: r, style: pres, state, drawer_source };
+            let button = ToolbarButton { key: ctk::hash_key((group.active, tile.id)), rect: r, style: pres, state, drawer_source };
             ctx.with_inventory(|paint, theme, record| button.paint(paint, theme, &view.choice, colors, record));
             bind_toolbar_tile(ctx, group.active, r, tile.id, view);
         }
@@ -1286,6 +1286,42 @@ mod tests {
         }
         assert_eq!(illus.state().brush.diameter, origin_panel);
         assert!(!illus.engine().live_edit_settle_pending());
+    }
+
+    #[test]
+    fn toolbar_tile_shrinks_on_press_returns_on_release_and_activates_tool() {
+        let vp = [1440.0_f32, 900.0_f32];
+        let mut session = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], layer_ui::WorkspacePreset::Illustrator);
+        let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        let snap = UiSnapshot::from_state(session.state(), all, 0).publish_session(&mut session, all, 0);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(Arc::new(snap), 0);
+        let rest = host.build_scene(vp, 1.0, Some(true), 0);
+        assert!(rest.motion.declared_scales().is_empty());
+
+        let tile_rect = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            matches!(
+                host.latest_layout().parts.panel(*hit),
+                Some((_, PanelPart::ToolbarTile { control: ToolbarControl::Command { command: CommandId::Eraser }, .. }))
+            )
+            .then_some(*rect)
+        }).expect("illustrator toolbar mounts Eraser tile");
+        let pt = [tile_rect.x + tile_rect.width * 0.5, tile_rect.y + tile_rect.height * 0.5];
+
+        let down_t = 100_000_000u64;
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, vp, down_t));
+        assert!(down.needs_rebuild);
+        let pressed = host.build_scene(vp, 1.0, Some(true), down_t);
+        assert_eq!(pressed.motion.declared_scales().len(), 1);
+        assert!((pressed.motion.declared_scales()[0].target - 0.97).abs() < 1e-5);
+
+        let up_t = down_t + 60_000_000;
+        let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, vp, up_t));
+        assert!(up.needs_rebuild);
+        assert!(up.into_ui_actions().any(|a| matches!(a, UiAction::ActivateTile { .. })));
+        let returning = host.build_scene(vp, 1.0, Some(true), up_t);
+        assert_eq!(returning.motion.declared_scales().len(), 1);
+        assert_eq!(returning.motion.declared_scales()[0].target, 1.0);
     }
 
     #[derive(Default)]

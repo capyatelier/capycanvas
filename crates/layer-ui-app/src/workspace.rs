@@ -1069,7 +1069,7 @@ pub(crate) fn build_drop_hint(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
             Some((style, snap.toolbar_tile(panel, tile, control)?, crate::panels::color::color_pair(snap, frame.optimistic_sdr)))
         });
         ctk::PickupGhost { rect, removing: false }.paint(out, &theme, |out, rect| if let Some((style, view, colors)) = tile {
-            ToolbarButton { rect, style, state: ctk::Interaction::NONE, drawer_source: None }.paint(out, &theme, &view.choice, colors, |_, _, _| {});
+            ToolbarButton { key: 0, rect, style, state: ctk::Interaction::NONE, drawer_source: None }.paint(out, &theme, &view.choice, colors, |_, _, _| {});
         });
     }
     out.set_base_rect(ghost.map_or(Rect::ZERO, |g| g.2).union(hint.unwrap_or(Rect::ZERO)), false);

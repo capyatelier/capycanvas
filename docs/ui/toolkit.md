@@ -34,7 +34,9 @@ application on one shell each.
 
 - **Behaviour, state, validation and text:** `layer-ui`, then a headless test.
 - **A control that other screens could use, its states and motion:** `ctk`, with
-  its theme tokens in `layer-ui-kit`.
+  its theme tokens in `layer-ui-kit`. To make an element shrink while it is
+  pressed, wrap its painting in `PaintCtx::press_surface` with a stable key and
+  `CapyTheme::press()`. Under reduced motion it shows the pressed tint instead.
 - **What a screen contains and how it reacts:** `layer-ui-app`.
 - **Pointer, touch and pen routing and gesture claims:** `ctk` and
   `ctk-runtime`, never a per-screen branch on the device or phase. A control

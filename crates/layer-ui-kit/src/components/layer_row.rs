@@ -614,37 +614,39 @@ fn tile_frame<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
 pub fn paint_layer_thumbnail<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: &LayerThumbSpec<'_>,
 ) {
-    let c = &theme.palette;
-    let dr = theme.metrics.drawer;
-    if let Some(icon) = spec.fallback_icon && spec.texture_id.is_none() && spec.fill_color.is_none() {
-        tile_state(ctx, theme, spec.rect, spec.ring, spec.state);
-        ctx.declare(spec.rect).icon_id(IconId::intern(icon), c.text, Some(theme.metrics.icon.xl)).finish();
-    } else {
-        tile_background(ctx, theme, spec.rect, None);
-        tile_state(ctx, theme, spec.rect, spec.ring, spec.state);
-        tile_content(ctx, theme, spec.rect, spec.texture_id, Color::WHITE, spec.fill_color.map(|rgba| rgba_from_slice(c.text, rgba)));
-    }
-    tile_frame(ctx, theme, spec.rect, spec.ring, spec.editing, spec.state);
-    for (icon, x, ink) in [
-        (spec.type_badge_icon, spec.rect.max_x() - dr.layer_type_badge_size, c.text),
-        (spec.pass_through_icon, spec.rect.x, c.accent),
-    ] {
-        let Some(icon) = icon else { continue };
-        let badge = Rect::new(x, spec.rect.max_y() - dr.layer_type_badge_size, dr.layer_type_badge_size, dr.layer_type_badge_size);
-        ctx.declare(badge).fill(c.text_input_fill).radii(Radii::uniform(2.0)).finish();
-        ctx.declare(badge.inset(Edges::all(1.0))).icon_id(IconId::intern(icon), ink, Some(dr.layer_type_badge_icon)).finish();
-    }
-    if spec.import_note {
-        let badge = layer_import_note_badge_rect_sized(spec.rect, dr.layer_import_note_badge_size);
-        let ink = if c.dark { c.panel_opaque } else { c.accent_fg };
-        ctx.declare(badge)
-            .fill(c.warning)
-            .circle()
-            .finish();
-        ctx.declare(badge)
-            .text("!", ctk::TypeStyle { size: 9.0, line_height: 9.0, weight: 700.0 }, ink, TextAlign::Center)
-            .finish();
-    }
+    ctx.press_surface(("layer-thumb", spec.ring), spec.rect, spec.state, theme.press(), |ctx, state| {
+        let c = &theme.palette;
+        let dr = theme.metrics.drawer;
+        if let Some(icon) = spec.fallback_icon && spec.texture_id.is_none() && spec.fill_color.is_none() {
+            tile_state(ctx, theme, spec.rect, spec.ring, state);
+            ctx.declare(spec.rect).icon_id(IconId::intern(icon), c.text, Some(theme.metrics.icon.xl)).finish();
+        } else {
+            tile_background(ctx, theme, spec.rect, None);
+            tile_state(ctx, theme, spec.rect, spec.ring, state);
+            tile_content(ctx, theme, spec.rect, spec.texture_id, Color::WHITE, spec.fill_color.map(|rgba| rgba_from_slice(c.text, rgba)));
+        }
+        tile_frame(ctx, theme, spec.rect, spec.ring, spec.editing, state);
+        for (icon, x, ink) in [
+            (spec.type_badge_icon, spec.rect.max_x() - dr.layer_type_badge_size, c.text),
+            (spec.pass_through_icon, spec.rect.x, c.accent),
+        ] {
+            let Some(icon) = icon else { continue };
+            let badge = Rect::new(x, spec.rect.max_y() - dr.layer_type_badge_size, dr.layer_type_badge_size, dr.layer_type_badge_size);
+            ctx.declare(badge).fill(c.text_input_fill).radii(Radii::uniform(2.0)).finish();
+            ctx.declare(badge.inset(Edges::all(1.0))).icon_id(IconId::intern(icon), ink, Some(dr.layer_type_badge_icon)).finish();
+        }
+        if spec.import_note {
+            let badge = layer_import_note_badge_rect_sized(spec.rect, dr.layer_import_note_badge_size);
+            let ink = if c.dark { c.panel_opaque } else { c.accent_fg };
+            ctx.declare(badge)
+                .fill(c.warning)
+                .circle()
+                .finish();
+            ctx.declare(badge)
+                .text("!", ctk::TypeStyle { size: 9.0, line_height: 9.0, weight: 700.0 }, ink, TextAlign::Center)
+                .finish();
+        }
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -652,31 +654,35 @@ pub fn paint_layer_mask_thumbnail<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, texture_id: Option<u64>,
     ring: impl Hash, editing: bool, disabled: bool, state: Interaction,
 ) {
-    let c = &theme.palette;
-    tile_background(ctx, theme, rect, None);
-    tile_state(ctx, theme, rect, &ring, state);
-    let tint = if disabled { Color::WHITE.with_alpha(0.45) } else { Color::WHITE };
-    let fill = if disabled { c.surface_strip.with_alpha(0.45) } else { c.text.with_alpha(0.72) };
-    tile_content(ctx, theme, rect, texture_id, tint, Some(fill));
-    if disabled {
-        ctx.declare(rect).icon("layer-close-symbolic", c.error.with_alpha(0.85), Some(theme.metrics.drawer.layer_type_badge_icon)).finish();
-    }
-    tile_frame(ctx, theme, rect, ring, editing, state);
+    ctx.press_surface(("layer-mask", &ring), rect, state, theme.press(), |ctx, state| {
+        let c = &theme.palette;
+        tile_background(ctx, theme, rect, None);
+        tile_state(ctx, theme, rect, &ring, state);
+        let tint = if disabled { Color::WHITE.with_alpha(0.45) } else { Color::WHITE };
+        let fill = if disabled { c.surface_strip.with_alpha(0.45) } else { c.text.with_alpha(0.72) };
+        tile_content(ctx, theme, rect, texture_id, tint, Some(fill));
+        if disabled {
+            ctx.declare(rect).icon("layer-close-symbolic", c.error.with_alpha(0.85), Some(theme.metrics.drawer.layer_type_badge_icon)).finish();
+        }
+        tile_frame(ctx, theme, rect, &ring, editing, state);
+    });
 }
 
 pub fn paint_paper_tile<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, texture_id: Option<u64>,
     ring: impl Hash, editing: bool, state: Interaction,
 ) {
-    let c = &theme.palette;
-    tile_background(ctx, theme, rect, Some(mix(c.panel_opaque, c.text, 0.14)));
-    tile_state(ctx, theme, rect, &ring, state);
-    if texture_id.is_some() {
-        tile_content(ctx, theme, rect, texture_id, Color::WHITE, None);
-    } else {
-        ctx.declare(rect).icon("layer-paper-symbolic", c.secondary_text, Some(theme.metrics.icon.sm)).finish();
-    }
-    tile_frame(ctx, theme, rect, ring, editing, state);
+    ctx.press_surface(("layer-paper", &ring), rect, state, theme.press(), |ctx, state| {
+        let c = &theme.palette;
+        tile_background(ctx, theme, rect, Some(mix(c.panel_opaque, c.text, 0.14)));
+        tile_state(ctx, theme, rect, &ring, state);
+        if texture_id.is_some() {
+            tile_content(ctx, theme, rect, texture_id, Color::WHITE, None);
+        } else {
+            ctx.declare(rect).icon("layer-paper-symbolic", c.secondary_text, Some(theme.metrics.icon.sm)).finish();
+        }
+        tile_frame(ctx, theme, rect, &ring, editing, state);
+    });
 }
 
 pub fn paint_add_paper_row<T, O>(
@@ -1252,5 +1258,46 @@ mod tests {
                 DrawCmd::TextRun(run) if run.text.as_ref() == "!" && run.rect == badge
             )));
         }
+    }
+
+    #[test]
+    fn layer_thumbnails_masks_and_paper_tiles_shrink_on_contact_and_skip_disabled_and_reduced_motion() {
+        use ctk::{CompositorMotionState, PodDamageTracker};
+        let theme = CapyTheme::dark_default();
+        let r0 = Rect::new(10.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
+        let r1 = Rect::new(60.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
+        let r2 = Rect::new(110.0, 4.0, lm::THUMB_SIZE, lm::THUMB_SIZE);
+
+        let run = |state: Interaction, reduced: bool| {
+            let mut comps = Components::new();
+            comps.set_reduced_motion(reduced);
+            comps.push(TestComp(Some(move |ctx: &mut PaintCtx<'_, (), u8>, t: &CapyTheme| {
+                paint_layer_thumbnail(ctx, t, &LayerThumbSpec {
+                    rect: r0, texture_id: Some(7), fill_color: None, fallback_icon: None,
+                    editing: false, ring: (1, LayerRowControl::Content), type_badge_icon: None,
+                    pass_through_icon: None, import_note: false, state,
+                });
+                paint_layer_mask_thumbnail(ctx, t, r1, Some(8), (1, LayerRowControl::Mask), false, false, state);
+                paint_paper_tile(ctx, t, r2, None, (1, LayerRowControl::Paper), false, state);
+            })));
+            let mut asm = SceneAssembly::new(TransformTree::new(), [200.0, 80.0], 1.0, 0.0);
+            comps.build_selected(&theme, ([200.0, 80.0], 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
+            let mut motion = CompositorMotionState::new();
+            let (scene, _) = asm.finalize([200.0, 80.0], 1, true, 10_000_000, &mut PodDamageTracker::new(), &mut motion);
+            (scene, motion)
+        };
+
+        let (scene, motion) = run(Interaction::CONTACT, false);
+        assert_eq!(motion.declared_scales().len(), 3);
+        assert!(motion.declared_scales().iter().all(|d| (d.target - 0.97).abs() < 1e-5));
+        for decl in motion.declared_scales() {
+            assert_eq!(scene.transforms.world_scale(decl.transform), [0.97, 0.97]);
+        }
+
+        let (_, disabled) = run(Interaction::CONTACT | Interaction::DISABLED, false);
+        assert!(disabled.declared_scales().is_empty());
+
+        let (_, reduced) = run(Interaction::CONTACT, true);
+        assert!(reduced.declared_scales().is_empty());
     }
 }

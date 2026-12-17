@@ -612,18 +612,24 @@ impl PaletteCell<'_> {
     pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
         display: (f32, SdrRendition), state: Interaction,
     ) {
-        let (color, selected) = match self {
+        let (key, color, selected) = match self {
             Self::Expand { expanded } => {
                 paint_flat_icon_button(ctx, theme, rect, self.icon().unwrap(), theme.metrics.icon.sm, state.with(Interaction::SELECTED, expanded));
                 return;
             }
             Self::Add { .. } => return paint_palette_add_tile(ctx, theme, rect, state),
-            Self::History { color, .. } => (Some(color), false),
-            Self::Saved { value, selected, .. } => (Some(value.color), selected),
-            Self::Empty => (None, false),
+            Self::History { index, color } => (Some(ctk::hash_key(("palette-history", index))), Some(color), false),
+            Self::Saved { palette, value, selected, .. } => (Some(ctk::hash_key(("palette-swatch", palette, value.id))), Some(value.color), selected),
+            Self::Empty => (None, None, false),
         };
-        paint_palette_swatch_tile(ctx, theme, rect, color.map(crate::theme::linear_srgb_from_rgb_color), display.0, display.1,
-            selected, state.with(Interaction::SELECTED, selected));
+        let paint_swatch = |ctx: &mut PaintCtx<'_, T, O>, state: Interaction| {
+            paint_palette_swatch_tile(ctx, theme, rect, color.map(crate::theme::linear_srgb_from_rgb_color), display.0, display.1,
+                selected, state.with(Interaction::SELECTED, selected));
+        };
+        match key {
+            Some(key) => ctx.press_surface(key, rect, state, theme.press(), paint_swatch),
+            None => paint_swatch(ctx, state),
+        }
     }
 }
 
@@ -3086,5 +3092,81 @@ mod tests {
                     && *radii == Radii::uniform(layer_ui::squircle_radius(theme.metrics.radius.control * layer_ui::CORNER_FIT + PALETTE_ADD_RADIUS_EXTRA))
         )));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, rect, .. } if icon.as_str() == "list-add-symbolic" && rect.width == 14.)));
+    }
+
+    #[test]
+    fn palette_saved_and_history_swatches_shrink_on_contact_while_empty_and_add_stay_fixed() {
+        use ctk::{BuildInputs, Component, Components, CompositorMotionState, PodDamageTracker};
+        let theme = CapyTheme::dark_default();
+        let saved = layer_ui::SavedColor {
+            id: 99,
+            name: "Coral".into(),
+            color: layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [0.9, 0.3, 0.2, 1.0]).unwrap(),
+        };
+        let display = (1.0, SdrRendition::default());
+        let scroll_id = ctk_scene::ScrollTree::new().push(ctk_scene::ScrollNode {
+            offset: ctk_scene::SyncedScrollOffset::default(),
+            content_size: ctk_scene::Size::new(200.0, 200.0),
+            viewport_size: ctk_scene::Size::new(200.0, 200.0),
+            transform: ctk_scene::TransformId::ROOT,
+        });
+        let geometry = PaletteSwatchGeometry {
+            viewport: Rect::new(0.0, 0.0, 200.0, 200.0),
+            grid: PaletteGridLayout::new(200),
+            scroll_id,
+            built_offset: 0.0,
+            swatch_count: 1,
+        };
+
+        struct Probe<'a> {
+            theme: &'a CapyTheme,
+            saved: &'a layer_ui::SavedColor,
+            display: (f32, SdrRendition),
+            geometry: PaletteSwatchGeometry,
+        }
+        impl Component for Probe<'_> {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = Interaction;
+            type EventCtx<'a> = ();
+            fn key(&self) -> u8 { 0 }
+            fn can_reuse(&self) -> bool { false }
+            fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, u8, u8>) {
+                let state = inputs.read(|&s| s);
+                let cells = [
+                    PaletteCell::Saved { palette: 7, value: self.saved, selected: false, geometry: self.geometry },
+                    PaletteCell::History { index: 2, color: self.saved.color },
+                    PaletteCell::Empty,
+                    PaletteCell::Add { palette: 7 },
+                    PaletteCell::Expand { expanded: false },
+                ];
+                for (i, cell) in cells.into_iter().enumerate() {
+                    cell.paint(ctx, self.theme, Rect::new(i as f32 * 40.0, 0.0, 34.0, 34.0), self.display, state);
+                }
+            }
+        }
+
+        let run = |state: Interaction, reduced: bool| {
+            let mut comps = Components::new();
+            comps.set_reduced_motion(reduced);
+            comps.push(Probe { theme: &theme, saved: &saved, display, geometry });
+            let mut asm = SceneAssembly::new(TransformTree::new(), [240.0, 60.0], 1.0, 0.0);
+            comps.build_selected(&state, ([240.0, 60.0], 1.0), 10_000_000, &mut asm.splice_target(), |_| true, |_, _, _| {});
+            let mut motion = CompositorMotionState::new();
+            let (scene, _) = asm.finalize([240.0, 60.0], 1, true, 10_000_000, &mut PodDamageTracker::new(), &mut motion);
+            (scene, motion)
+        };
+
+        let (scene, motion) = run(Interaction::CONTACT, false);
+        assert_eq!(motion.declared_scales().len(), 2, "only Saved and History swatches shrink");
+        assert!(motion.declared_scales().iter().all(|d| (d.target - 0.97).abs() < 1e-5));
+        assert!(scene.display_list.commands.iter().any(|c| c.transform() == ctk_scene::TransformId::ROOT));
+
+        let (_, disabled) = run(Interaction::CONTACT | Interaction::DISABLED, false);
+        assert!(disabled.declared_scales().is_empty());
+
+        let (_, reduced) = run(Interaction::CONTACT, true);
+        assert!(reduced.declared_scales().is_empty());
     }
 }

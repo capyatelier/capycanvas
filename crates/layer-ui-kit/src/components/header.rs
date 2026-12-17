@@ -1467,7 +1467,7 @@ mod tests {
                 let colors = ColorPair::new(&Default::default(), 1., Default::default());
                 for (y, state) in [(48., Interaction::SELECTED), (90., Interaction::DISABLED)] {
                     let rect = Rect::new(6., y, 36., 36.);
-                    let tile = ToolbarButton { rect, style: layer_ui::TileStyle::Small.into(), state, drawer_source: None };
+                    let tile = ToolbarButton { key: 0, rect, style: layer_ui::TileStyle::Small.into(), state, drawer_source: None };
                     tile.paint(ctx, &theme, &choice, colors, |_, r, name| {
                         if name == Some("layer-tool-group-symbolic") { inventory.push(r); }
                     });
