@@ -260,7 +260,7 @@ impl ToolSlotId {
     pub fn member_in_library(self, variant: ToolVariant, tools: &ToolMemory, resolved: &crate::brush_library::ResolvedLibrary) -> Option<ToolVariant> {
         self.member_for_resolved(
             variant,
-            |id| tools.exists(id).then(|| Some((tools.base_id(id), resolved.set_of(id)?, tools.operation_tool(id).ok()?))).flatten(),
+            |id| tools.exists(id).then(|| Some((tools.base_id(id), tools.effective_set(resolved, id)?, tools.operation_tool(id).ok()?))).flatten(),
             |set| resolved.tools_of_set(set),
         )
     }
@@ -268,7 +268,8 @@ impl ToolSlotId {
         self.member_for_resolved(
             variant,
             |id| faces.brush_face(id).map(|f| (f.base, f.set, f.tool)).or_else(|| {
-                (id < tools::OWN_BRUSH_FIRST && preset(id).is_ok()).then(|| (id, crate::brush_library::SetKey::Builtin(tools::group(id)), tools::tool(id)))
+                let base = faces.fallback_brush(id)?;
+                Some((base, crate::brush_library::SetKey::Builtin(tools::group(base)), tools::tool(base)))
             }),
             |set| faces.resolved.tools_of_set(set),
         )

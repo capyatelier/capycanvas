@@ -116,6 +116,18 @@ fn stock_presets_keep_their_dabs() {
         (DefaultBrushPreset::LiftingBrush, 103, 0xef1f948426592f67u64),
         (DefaultBrushPreset::Filbert, 91, 0x89c234ec481fb2a6u64),
         (DefaultBrushPreset::Charger, 117, 0x3613e23342199faau64),
+        (DefaultBrushPreset::GrainPencil, 101, 0xae0a767f1198e137u64),
+        (DefaultBrushPreset::Woodless, 173, 0x51fe2ebfc0a4c822u64),
+        (DefaultBrushPreset::Mechanical, 37, 0x5c120c57157b29bdu64),
+        (DefaultBrushPreset::ColorLead, 154, 0xdc4b73feadeba16du64),
+        (DefaultBrushPreset::DeepCharcoal, 159, 0x6d73d91ac1b52036u64),
+        (DefaultBrushPreset::LightCharcoal, 159, 0x330dcfd0e05f2dc3u64),
+        (DefaultBrushPreset::MaruPen, 36, 0xd748a0a1acd6434eu64),
+        (DefaultBrushPreset::KaburaPen, 69, 0x2dd883de24c07c3fu64),
+        (DefaultBrushPreset::FountainPen, 68, 0x53971c2517462e36u64),
+        (DefaultBrushPreset::Fude, 93, 0xe7eaa89a689fa030u64),
+        (DefaultBrushPreset::FlyingWhite, 85, 0x55f850011d35fe1au64),
+        (DefaultBrushPreset::InkWash, 36, 0x888f2974b8c2163bu64),
     ];
     assert_eq!(expected.map(|x|x.0), DefaultBrushPreset::ALL);
     for (preset, count, hash) in expected {

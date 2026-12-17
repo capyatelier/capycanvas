@@ -489,7 +489,7 @@ pub fn hold_target(id: &str) -> Option<String> {
 fn holdable(target: &str) -> bool {
     let command = |id: &str| CommandId::ALL.into_iter().find(|c| c.shortcut_id() == id);
     target == "color.transparent"
-        || target.strip_prefix("brush.").is_some_and(|id| brush_catalog().any(|b| b.id.to_string() == id))
+        || target.strip_prefix("brush.").is_some_and(|id| id.parse::<u32>().ok().is_some_and(|id| preset(id).is_ok()))
         || command(target).is_some_and(|c| CommandId::TOOLS.contains(&c) || MOMENTARY_COMMANDS.contains(&c))
 }
 #[derive(Clone, Debug, PartialEq)]

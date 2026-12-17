@@ -118,8 +118,10 @@ macro_rules! tool_groups {
 }
 
 tool_groups! {
-    Pen: Pen, TOOL_GROUP_PEN, "pen";
     Pencil: Pencil, TOOL_GROUP_PENCIL, "pencil";
+    Pen: Pen, TOOL_GROUP_PEN, "pen";
+    Ink: Pen, TOOL_GROUP_INK, "ink";
+    Charcoal: Pencil, TOOL_GROUP_CHARCOAL, "charcoal";
     Pastel: Pencil, TOOL_GROUP_PASTEL, "pastel";
     Watercolor: Brush, TOOL_GROUP_WATERCOLOR, "watercolor";
     Paint: Brush, TOOL_GROUP_PAINT, "paint";
@@ -134,7 +136,11 @@ tool_groups! {
 }
 impl ToolGroup {
     fn default_preset(self) -> u32 {
-        PRESETS.iter().find(|p| p.2 == self).unwrap().0 as u32
+        PRESETS
+            .iter()
+            .find(|p| p.2 == self && !is_retired_preset(p.0))
+            .unwrap()
+            .0 as u32
     }
     #[cfg(test)]
     pub(crate) fn holds(self, tool: Tool) -> bool {
@@ -142,13 +148,46 @@ impl ToolGroup {
     }
 }
 
-// Each preset has exactly one owning tool/group. Stable numeric preset IDs are
-// also the keys of the GPU preview cache and saved brush assets.
+const RETIRED_PRESETS: [DefaultBrushPreset; 7] = [
+    DefaultBrushPreset::ShadingPencil,
+    DefaultBrushPreset::RealisticPen,
+    DefaultBrushPreset::BrushedInk,
+    DefaultBrushPreset::TransparentGlaze,
+    DefaultBrushPreset::MultiplyGlaze,
+    DefaultBrushPreset::DualTexture,
+    DefaultBrushPreset::WetRound,
+];
+
+fn is_retired_preset(preset: DefaultBrushPreset) -> bool {
+    RETIRED_PRESETS.contains(&preset)
+}
+
+pub(crate) fn is_retired(id: u32) -> bool {
+    preset(id).is_ok_and(is_retired_preset)
+}
+
 const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
+    (DefaultBrushPreset::Pencil, MessageId::BRUSH_PRESET_PENCIL, ToolGroup::Pencil),
+    (DefaultBrushPreset::GrainPencil, MessageId::BRUSH_PRESET_GRAIN_PENCIL, ToolGroup::Pencil),
+    (DefaultBrushPreset::Woodless, MessageId::BRUSH_PRESET_WOODLESS, ToolGroup::Pencil),
+    (DefaultBrushPreset::Mechanical, MessageId::BRUSH_PRESET_MECHANICAL, ToolGroup::Pencil),
+    (DefaultBrushPreset::ColorLead, MessageId::BRUSH_PRESET_COLOR_LEAD, ToolGroup::Pencil),
+    (
+        DefaultBrushPreset::PointyPencil,
+        MessageId::BRUSH_PRESET_POINTY_PENCIL,
+        ToolGroup::Pencil,
+    ),
+    (
+        DefaultBrushPreset::ShadingPencil,
+        MessageId::BRUSH_PRESET_SHADING_PENCIL,
+        ToolGroup::Pencil,
+    ),
     (DefaultBrushPreset::GPen, MessageId::BRUSH_PRESET_GPEN, ToolGroup::Pen),
-    (DefaultBrushPreset::Monoline, MessageId::BRUSH_PRESET_MONOLINE, ToolGroup::Pen),
+    (DefaultBrushPreset::MaruPen, MessageId::BRUSH_PRESET_MARU_PEN, ToolGroup::Pen),
+    (DefaultBrushPreset::KaburaPen, MessageId::BRUSH_PRESET_KABURA_PEN, ToolGroup::Pen),
     (DefaultBrushPreset::RoughGPen, MessageId::BRUSH_PRESET_ROUGH_GPEN, ToolGroup::Pen),
-    (DefaultBrushPreset::BlottyInk, MessageId::BRUSH_PRESET_BLOTTY_INK, ToolGroup::Pen),
+    (DefaultBrushPreset::Monoline, MessageId::BRUSH_PRESET_MONOLINE, ToolGroup::Pen),
+    (DefaultBrushPreset::FountainPen, MessageId::BRUSH_PRESET_FOUNTAIN_PEN, ToolGroup::Pen),
     (
         DefaultBrushPreset::CalligraphyPen,
         MessageId::BRUSH_PRESET_CALLIGRAPHY_PEN,
@@ -164,32 +203,47 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         MessageId::BRUSH_PRESET_REALISTIC_PEN,
         ToolGroup::Pen,
     ),
-    (DefaultBrushPreset::WetInk, MessageId::BRUSH_PRESET_WET_INK, ToolGroup::Pen),
     (
         DefaultBrushPreset::BrushedInk,
         MessageId::BRUSH_PRESET_BRUSHED_INK,
         ToolGroup::Pen,
     ),
     (DefaultBrushPreset::Marker, MessageId::BRUSH_PRESET_MARKER, ToolGroup::Pen),
-    (DefaultBrushPreset::Pencil, MessageId::BRUSH_PRESET_PENCIL, ToolGroup::Pencil),
-    (
-        DefaultBrushPreset::PointyPencil,
-        MessageId::BRUSH_PRESET_POINTY_PENCIL,
-        ToolGroup::Pencil,
-    ),
-    (
-        DefaultBrushPreset::ShadingPencil,
-        MessageId::BRUSH_PRESET_SHADING_PENCIL,
-        ToolGroup::Pencil,
-    ),
-    (DefaultBrushPreset::Charcoal, MessageId::BRUSH_PRESET_CHARCOAL, ToolGroup::Pastel),
-    (DefaultBrushPreset::Crayon, MessageId::BRUSH_PRESET_CRAYON, ToolGroup::Pastel),
-    (DefaultBrushPreset::Chalk, MessageId::BRUSH_PRESET_CHALK, ToolGroup::Pastel),
+    (DefaultBrushPreset::Fude, MessageId::BRUSH_PRESET_FUDE, ToolGroup::Ink),
+    (DefaultBrushPreset::FlyingWhite, MessageId::BRUSH_PRESET_FLYING_WHITE, ToolGroup::Ink),
+    (DefaultBrushPreset::InkWash, MessageId::BRUSH_PRESET_INK_WASH, ToolGroup::Ink),
+    (DefaultBrushPreset::WetInk, MessageId::BRUSH_PRESET_WET_INK, ToolGroup::Ink),
+    (DefaultBrushPreset::BlottyInk, MessageId::BRUSH_PRESET_BLOTTY_INK, ToolGroup::Ink),
+    (DefaultBrushPreset::Charcoal, MessageId::BRUSH_PRESET_CHARCOAL, ToolGroup::Charcoal),
+    (DefaultBrushPreset::DeepCharcoal, MessageId::BRUSH_PRESET_DEEP_CHARCOAL, ToolGroup::Charcoal),
+    (DefaultBrushPreset::LightCharcoal, MessageId::BRUSH_PRESET_LIGHT_CHARCOAL, ToolGroup::Charcoal),
     (
         DefaultBrushPreset::PastelBlock,
         MessageId::BRUSH_PRESET_PASTEL_BLOCK,
         ToolGroup::Pastel,
     ),
+    (DefaultBrushPreset::Chalk, MessageId::BRUSH_PRESET_CHALK, ToolGroup::Pastel),
+    (DefaultBrushPreset::Crayon, MessageId::BRUSH_PRESET_CRAYON, ToolGroup::Pastel),
+    (
+        DefaultBrushPreset::WatercolorWash,
+        MessageId::BRUSH_PRESET_WATERCOLOR_WASH,
+        ToolGroup::Watercolor,
+    ),
+    (DefaultBrushPreset::FlatWash, MessageId::BRUSH_PRESET_FLAT_WASH, ToolGroup::Watercolor),
+    (
+        DefaultBrushPreset::WetWatercolor,
+        MessageId::BRUSH_PRESET_WET_WATERCOLOR,
+        ToolGroup::Watercolor,
+    ),
+    (DefaultBrushPreset::Mop, MessageId::BRUSH_PRESET_MOP, ToolGroup::Watercolor),
+    (DefaultBrushPreset::WatercolorDetail, MessageId::BRUSH_PRESET_WATERCOLOR_DETAIL, ToolGroup::Watercolor),
+    (DefaultBrushPreset::WatercolorGlaze, MessageId::BRUSH_PRESET_WATERCOLOR_GLAZE, ToolGroup::Watercolor),
+    (DefaultBrushPreset::DryBrush, MessageId::BRUSH_PRESET_DRY_BRUSH, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Rigger, MessageId::BRUSH_PRESET_RIGGER, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Filbert, MessageId::BRUSH_PRESET_FILBERT, ToolGroup::Watercolor),
+    (DefaultBrushPreset::Charger, MessageId::BRUSH_PRESET_CHARGER, ToolGroup::Watercolor),
+    (DefaultBrushPreset::ClearWater, MessageId::BRUSH_PRESET_CLEAR_WATER, ToolGroup::Watercolor),
+    (DefaultBrushPreset::LiftingBrush, MessageId::BRUSH_PRESET_LIFTING_BRUSH, ToolGroup::Watercolor),
     (
         DefaultBrushPreset::Paintbrush,
         MessageId::BRUSH_PRESET_PAINTBRUSH,
@@ -222,25 +276,10 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         ToolGroup::Paint,
     ),
     (
-        DefaultBrushPreset::WatercolorWash,
-        MessageId::BRUSH_PRESET_WATERCOLOR_WASH,
-        ToolGroup::Watercolor,
+        DefaultBrushPreset::DualTexture,
+        MessageId::BRUSH_PRESET_DUAL_TEXTURE,
+        ToolGroup::Paint,
     ),
-    (DefaultBrushPreset::Mop, MessageId::BRUSH_PRESET_MOP, ToolGroup::Watercolor),
-    (DefaultBrushPreset::WatercolorDetail, MessageId::BRUSH_PRESET_WATERCOLOR_DETAIL, ToolGroup::Watercolor),
-    (
-        DefaultBrushPreset::WetWatercolor,
-        MessageId::BRUSH_PRESET_WET_WATERCOLOR,
-        ToolGroup::Watercolor,
-    ),
-    (DefaultBrushPreset::FlatWash, MessageId::BRUSH_PRESET_FLAT_WASH, ToolGroup::Watercolor),
-    (DefaultBrushPreset::WatercolorGlaze, MessageId::BRUSH_PRESET_WATERCOLOR_GLAZE, ToolGroup::Watercolor),
-    (DefaultBrushPreset::DryBrush, MessageId::BRUSH_PRESET_DRY_BRUSH, ToolGroup::Watercolor),
-    (DefaultBrushPreset::Rigger, MessageId::BRUSH_PRESET_RIGGER, ToolGroup::Watercolor),
-    (DefaultBrushPreset::ClearWater, MessageId::BRUSH_PRESET_CLEAR_WATER, ToolGroup::Watercolor),
-    (DefaultBrushPreset::LiftingBrush, MessageId::BRUSH_PRESET_LIFTING_BRUSH, ToolGroup::Watercolor),
-    (DefaultBrushPreset::Filbert, MessageId::BRUSH_PRESET_FILBERT, ToolGroup::Watercolor),
-    (DefaultBrushPreset::Charger, MessageId::BRUSH_PRESET_CHARGER, ToolGroup::Watercolor),
     (DefaultBrushPreset::LoadedOil, MessageId::BRUSH_PRESET_LOADED_OIL, ToolGroup::Oil),
     (
         DefaultBrushPreset::PaletteKnife,
@@ -258,11 +297,6 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
         ToolGroup::Airbrush,
     ),
     (DefaultBrushPreset::Spray, MessageId::BRUSH_PRESET_SPRAY, ToolGroup::Airbrush),
-    (
-        DefaultBrushPreset::DualTexture,
-        MessageId::BRUSH_PRESET_DUAL_TEXTURE,
-        ToolGroup::Paint,
-    ),
     (DefaultBrushPreset::Smudge, MessageId::BRUSH_PRESET_SMUDGE, ToolGroup::Blend),
     (DefaultBrushPreset::SoftBlender, MessageId::BRUSH_PRESET_SOFT_BLENDER, ToolGroup::Blend),
     (DefaultBrushPreset::Blur, MessageId::BRUSH_PRESET_BLUR, ToolGroup::Blend),
@@ -367,15 +401,24 @@ const RETOUCHING: [(DefaultBrushPreset, Tool); 3] = [
 fn brush_choice(preset: DefaultBrushPreset, label: MessageId, group: ToolGroup, localizer: &Localizer) -> BrushChoice {
     BrushChoice { id: preset as u32, label: localizer.text(label), category: group.localized_label(localizer), group, icon: icon(preset as u32) }
 }
+fn active_presets() -> impl Iterator<Item = &'static (DefaultBrushPreset, MessageId, ToolGroup)> {
+    PRESETS.iter().filter(|preset| !is_retired_preset(preset.0))
+}
 pub fn brush_ids() -> impl Iterator<Item = u32> {
-    PRESETS.iter().map(|preset| preset.0 as u32)
+    active_presets().map(|preset| preset.0 as u32)
 }
 pub fn brush_catalog() -> impl Iterator<Item = BrushChoice> {
     let english = Localizer::shared(UiLanguage::English);
-    PRESETS.iter().map(move |&(preset, label, group)| brush_choice(preset, label, group, &english))
+    active_presets().map(move |&(preset, label, group)| brush_choice(preset, label, group, &english))
 }
 pub fn brush_catalog_localized(localizer: &Localizer) -> impl Iterator<Item = BrushChoice> + '_ {
-    PRESETS.iter().map(move |&(preset, label, group)| brush_choice(preset, label, group, localizer))
+    active_presets().map(move |&(preset, label, group)| brush_choice(preset, label, group, localizer))
+}
+pub(crate) fn brush_choice_localized(id: u32, localizer: &Localizer) -> Option<BrushChoice> {
+    PRESETS
+        .iter()
+        .find(|preset| preset.0 as u32 == id)
+        .map(|&(preset, label, group)| brush_choice(preset, label, group, localizer))
 }
 pub const OWN_BRUSH_FIRST: u32 = 1 << 24;
 const BRUSH_NAME_LIMIT: usize = 60;
@@ -388,7 +431,7 @@ pub fn brush_label_localized(id: u32, localizer: &Localizer) -> Option<Arc<str>>
 fn brush_category(group: ToolGroup, localizer: &Localizer) -> BrushCategory {
     BrushCategory {
         id: group, label: group.localized_label(localizer), icon: group.icon(),
-        brushes: PRESETS.iter().filter(|preset| preset.2 == group)
+        brushes: active_presets().filter(|preset| preset.2 == group)
             .map(|&(preset, label, group)| brush_choice(preset, label, group, localizer)).collect(),
     }
 }
@@ -416,7 +459,7 @@ pub(crate) fn defaults(preset: DefaultBrushPreset) -> BrushSnapshot {
     brush
 }
 pub(crate) fn group_presets(group: ToolGroup) -> impl Iterator<Item = u32> {
-    PRESETS.iter().filter(move |preset| preset.2 == group).map(|preset| preset.0 as u32)
+    active_presets().filter(move |preset| preset.2 == group).map(|preset| preset.0 as u32)
 }
 pub(crate) fn group(id: u32) -> ToolGroup {
     PRESETS
@@ -1582,7 +1625,7 @@ impl ToolMemory {
             }
         }
         for (&saved_group, &id) in &self.groups {
-            let set = resolved.set_of(id).ok_or("Invalid remembered tool group")?;
+            let set = self.effective_set(&resolved, id).ok_or("Invalid remembered tool group")?;
             if set != crate::brush_library::SetKey::Builtin(saved_group) && group(self.base(id)? as u32) != saved_group {
                 return Err("Invalid remembered tool group".into());
             }
@@ -1774,7 +1817,7 @@ impl ToolMemory {
         self.tools = tools_map;
         let mut groups_map = std::mem::take(&mut self.groups);
         groups_map.retain(|&saved_group, &mut id| {
-            resolved.set_of(id) == Some(crate::brush_library::SetKey::Builtin(saved_group))
+            self.effective_set(&resolved, id) == Some(crate::brush_library::SetKey::Builtin(saved_group))
                 || self.base(id).ok().is_some_and(|b| group(b as u32) == saved_group)
         });
         self.groups = groups_map;
@@ -1782,6 +1825,11 @@ impl ToolMemory {
         self.sculpt = self.sculpt.filter(|&id| resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Sculpt));
         self.refresh_all_compiled_curves();
         self.prune_eraser_state(false);
+    }
+    pub(crate) fn effective_set(&self, resolved: &crate::brush_library::ResolvedLibrary, id: u32) -> Option<crate::brush_library::SetKey> {
+        resolved.set_of(id).or_else(|| {
+            (id < OWN_BRUSH_FIRST && preset(id).is_ok()).then(|| crate::brush_library::SetKey::Builtin(group(id)))
+        })
     }
     pub fn exists(&self, id: u32) -> bool {
         preset(id).is_ok() || self.brushes.contains_key(&id)
@@ -1807,8 +1855,8 @@ impl ToolMemory {
             "/tools/sculpt" => resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Sculpt),
             "/tools/eraser" => self.can_erase(id),
             p if let Some(k) = p.strip_prefix("/tools/tools/") => serde_json::from_value::<Tool>(k.into()).is_ok_and(|t| self.valid_tool_brush_in(resolved, t, id)),
-            p if let Some(k) = p.strip_prefix("/tools/groups/") => serde_json::from_value::<ToolGroup>(k.into()).is_ok_and(|g| resolved.set_of(id) == Some(crate::brush_library::SetKey::Builtin(g))),
-            p if let Some(k) = p.strip_prefix("/tools/remembered_sets/") => k.replace("~1", "/").replace("~0", "~").parse().is_ok_and(|s| resolved.set_of(id) == Some(s)),
+            p if let Some(k) = p.strip_prefix("/tools/groups/") => serde_json::from_value::<ToolGroup>(k.into()).is_ok_and(|g| self.effective_set(resolved, id) == Some(crate::brush_library::SetKey::Builtin(g))),
+            p if let Some(k) = p.strip_prefix("/tools/remembered_sets/") => k.replace("~1", "/").replace("~0", "~").parse().is_ok_and(|s| self.effective_set(resolved, id) == Some(s)),
             _ => true,
         }
     }
@@ -2144,7 +2192,8 @@ impl ToolMemory {
         Ok(brush)
     }
     pub(crate) fn preview_of(&self, id: u32) -> Result<crate::BrushPreview, String> {
-        let fallback = crate::BrushPreview::for_diameter(self.defaults(id)?.diameter);
+        let base = self.base(id)?;
+        let fallback = crate::BrushPreview::for_preset(base, self.defaults(id)?.diameter);
         Ok(self.brushes.get(&id).map_or(fallback, |own| crate::BrushPreview::read(&own.settings, fallback)))
     }
     pub(crate) fn path_blocker(&self, id: u32) -> Option<&str> {
@@ -2394,20 +2443,22 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 77);
-        assert_eq!(ToolGroup::ALL.len(), 13);
+        assert_eq!(PRESETS.len(), 89);
+        assert_eq!(ToolGroup::ALL.len(), 15);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {
             assert!(ids.insert(preset as u32));
             assert!(group.holds(tool(preset as u32)));
         }
         for group in ToolGroup::ALL {
-            assert!(ids.contains(&group.default_preset()));
+            let default_id = group.default_preset();
+            assert!(ids.contains(&default_id));
+            assert!(!is_retired(default_id));
         }
         for tool in Tool::ALL {
             assert_eq!(self::tool(tool.default_preset()), tool);
         }
-        let expected_ids = [20, 71, 67, 21, 70, 68, 76, 73, 69, 75, 72, 74];
+        let expected_ids = [20, 70, 21, 71, 67, 68, 76, 73, 72, 74, 69, 75];
         let actual_ids: Vec<u32> = group_presets(ToolGroup::Watercolor).collect();
         assert_eq!(actual_ids, expected_ids);
         let english = Localizer::shared(UiLanguage::English);
@@ -2415,20 +2466,126 @@ mod tests {
         assert_eq!(
             actual_labels,
             [
-                "Round Wash",
+                "Round Watercolor",
+                "Flat Watercolor",
+                "Wet-in-Wet Round",
                 "Broad Wash",
                 "Detail Round",
-                "Wet-in-Wet Round",
-                "Flat Wash",
                 "Glaze",
                 "Dry Brush",
                 "Rigger",
-                "Clear Water",
-                "Lifting Brush",
                 "Filbert",
                 "Charger",
+                "Clear Water",
+                "Lifting Brush",
             ]
         );
         assert_eq!(ToolGroup::Watercolor.default_preset(), DefaultBrushPreset::WatercolorWash as u32);
+    }
+
+    #[test]
+    fn new_sets_order_and_retired_brushes_keep_saved_compatibility() {
+        let english = Localizer::shared(UiLanguage::English);
+        assert_eq!(
+            group_presets(ToolGroup::Pencil).collect::<Vec<_>>(),
+            [
+                DefaultBrushPreset::Pencil,
+                DefaultBrushPreset::GrainPencil,
+                DefaultBrushPreset::Woodless,
+                DefaultBrushPreset::Mechanical,
+                DefaultBrushPreset::ColorLead,
+                DefaultBrushPreset::PointyPencil,
+            ]
+            .map(|p| p as u32)
+        );
+        assert_eq!(
+            group_presets(ToolGroup::Pen).collect::<Vec<_>>(),
+            [
+                DefaultBrushPreset::GPen,
+                DefaultBrushPreset::MaruPen,
+                DefaultBrushPreset::KaburaPen,
+                DefaultBrushPreset::RoughGPen,
+                DefaultBrushPreset::Monoline,
+                DefaultBrushPreset::FountainPen,
+                DefaultBrushPreset::CalligraphyPen,
+                DefaultBrushPreset::AntiquePen,
+                DefaultBrushPreset::Marker,
+            ]
+            .map(|p| p as u32)
+        );
+        assert_eq!(
+            group_presets(ToolGroup::Ink).collect::<Vec<_>>(),
+            [
+                DefaultBrushPreset::Fude,
+                DefaultBrushPreset::FlyingWhite,
+                DefaultBrushPreset::InkWash,
+                DefaultBrushPreset::WetInk,
+                DefaultBrushPreset::BlottyInk,
+            ]
+            .map(|p| p as u32)
+        );
+        assert_eq!(
+            group_presets(ToolGroup::Charcoal).collect::<Vec<_>>(),
+            [
+                DefaultBrushPreset::Charcoal,
+                DefaultBrushPreset::DeepCharcoal,
+                DefaultBrushPreset::LightCharcoal,
+            ]
+            .map(|p| p as u32)
+        );
+        assert_eq!(
+            group_presets(ToolGroup::Pastel).collect::<Vec<_>>(),
+            [
+                DefaultBrushPreset::PastelBlock,
+                DefaultBrushPreset::Chalk,
+                DefaultBrushPreset::Crayon,
+            ]
+            .map(|p| p as u32)
+        );
+        assert_eq!(
+            defaults(DefaultBrushPreset::InkWash).execution,
+            layer_core::BrushExecution::Watercolor
+        );
+
+        let memory = ToolMemory::default();
+        let resolved = crate::brush_library::ResolvedLibrary::of(&memory);
+        let catalog_ids: std::collections::BTreeSet<u32> = brush_catalog().map(|c| c.id).collect();
+        let category_ids: std::collections::BTreeSet<u32> =
+            brush_categories().flat_map(|c| c.brushes.into_iter().map(|b| b.id)).collect();
+        assert_eq!(catalog_ids, category_ids);
+        for retired in RETIRED_PRESETS {
+            let id = retired as u32;
+            assert!(!catalog_ids.contains(&id), "{retired:?} hidden from catalog");
+            assert_eq!(resolved.set_of(id), None, "{retired:?} hidden from resolved library");
+            assert_eq!(preset(id), Ok(retired));
+            assert!(is_valid_brush_id(id));
+            assert!(brush_label_localized(id, &english).is_some());
+            assert!(brush_choice_localized(id, &english).is_some());
+            assert!(crate::brush_previews::bundled_brush_preview(id, crate::Theme::Light).is_some());
+            assert!(crate::brush_previews::bundled_brush_preview(id, crate::Theme::Dark).is_some());
+            let tile = crate::ToolbarControl::Brush { id };
+            assert_eq!(tile.icon(), icon(id));
+        }
+
+        let mut own_memory = ToolMemory::default();
+        let own_set = crate::brush_library::SetKey::Own(1);
+        own_memory.sets.insert(1, crate::brush_library::OwnSet {
+            id: 1,
+            name: "Favourites".into(),
+            tool: Tool::Brush,
+            origin: None,
+            uid: None,
+            generation: 0,
+        });
+        let shading = DefaultBrushPreset::ShadingPencil as u32;
+        own_memory.members.insert(own_set, vec![shading, DefaultBrushPreset::Pencil as u32]);
+        own_memory.members.insert(
+            crate::brush_library::SetKey::Builtin(ToolGroup::Pencil),
+            vec![shading, DefaultBrushPreset::PointyPencil as u32],
+        );
+        let own_resolved = crate::brush_library::ResolvedLibrary::of(&own_memory);
+        assert!(own_resolved.brushes_of(own_set).contains(&shading));
+        assert_eq!(own_resolved.set_of(shading), Some(own_set));
+        assert!(!own_resolved.brushes_of(crate::brush_library::SetKey::Builtin(ToolGroup::Pencil)).contains(&shading));
     }
 }

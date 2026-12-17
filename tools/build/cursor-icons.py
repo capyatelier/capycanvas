@@ -15,11 +15,13 @@ ICONS = (
     "selection-brush", "tonal-select", "lasso-fill", "hand", "eyedropper",
     "fill", "gradient", "gradient-radial", "gradient-reflected", "line",
     "rectangle", "ellipse", "path", "ruler", "ruler-parallel", "ruler-radial",
+    "ink", "charcoal",
 )
 SIZE = 64
 EXTENT = 20
 HOTSPOTS = {
     "pen": (1.15, 14.85), "marker": (1.5, 14.5), "pencil": (2, 14),
+    "ink": (2.5, 14.0), "charcoal": (4.4, 12.6),
     "pastel": (4.15, 12.6), "paint": (11.28, 3.87), "watercolor": (1, 14.2),
     "oil-paint": (5.53, 11.69), "eraser": (5, 14), "airbrush": (10, 8),
     "spray": (8, 8), "blend": (2.6, 11.7), "clone": (8, 14.25),

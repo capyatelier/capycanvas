@@ -1027,9 +1027,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let share_preferred = self.share_preferred();
         let total = brush_ids.len();
         let brushes: Vec<LibraryBrushRow> = brush_ids.into_iter().enumerate().filter_map(|(index, id)| {
-            let (label, set) = (self.tools.label(id, l)?, resolved.set_of(id)?);
+            let (label, set) = (self.tools.label(id, l)?, resolved.set_of(id));
             let tool = self.tools.tool_of(id).unwrap_or_else(|| tools::tool(self.tools.base_id(id)));
-            let (set_name, tool_name) = (resolved.set_label(&self.tools, set, l), library_tool_label(tool, l));
+            let (set_name, tool_name) = (resolved.set_label(&self.tools, self.tools.effective_set(resolved, id)?, l), library_tool_label(tool, l));
             let own = self.tools.brushes.contains_key(&id);
             let pinned = self.tools.pins.contains(&id);
             let mut args = fluent_bundle::FluentArgs::new();
@@ -1040,7 +1040,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             args.set("total", total);
             let accessible_name = l.format(MessageId::BRUSH_LIBRARY_A11Y_BRUSH, &args);
             let swipe_actions = if is_recent {
-                BrushSwipePolicy::recent_brush_actions(id, pinned, l)
+                BrushSwipePolicy::recent_brush_actions(id, pinned, set.is_some(), l)
             } else {
                 BrushSwipePolicy::brush_actions(id, own, share_preferred, l)
             };

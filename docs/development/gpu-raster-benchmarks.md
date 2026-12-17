@@ -188,7 +188,7 @@ coral/indigo/gold/teal palette over localized color swatches:
 | Pastel Block | advanced dry build-up with dense paper grain |
 | Transparent Glaze | stroke-uniform coverage |
 | Opaque Gouache | mixing stamp |
-| Round Wash (20) | wash injection, flow and paced layer writes |
+| Round Watercolor (20) | wash injection, flow and paced layer writes |
 | Wet-in-Wet Round (21) | wetter wash injection, flow and paced layer writes |
 | Loaded Oil Mixer | spatial reservoir |
 | Palette Knife | spatial reservoir |

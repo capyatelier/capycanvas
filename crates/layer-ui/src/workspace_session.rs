@@ -115,10 +115,10 @@ impl EditingState {
         retain_map(&mut tools_map, |t, id| fallback(id, tools).filter(|&b| tools.valid_tool_brush_in(&resolved, t, b)));
         tools.tools = tools_map;
         let mut groups_map = std::mem::take(&mut tools.groups);
-        retain_map(&mut groups_map, |g, id| fallback(id, tools).filter(|&b| resolved.set_of(b) == Some(crate::brush_library::SetKey::Builtin(g))));
+        retain_map(&mut groups_map, |g, id| fallback(id, tools).filter(|&b| tools.effective_set(&resolved, b) == Some(crate::brush_library::SetKey::Builtin(g))));
         tools.groups = groups_map;
         let mut sets_map = std::mem::take(&mut tools.remembered_sets);
-        retain_map(&mut sets_map, |s, id| fallback(id, tools).filter(|&b| resolved.set_of(b) == Some(s)));
+        retain_map(&mut sets_map, |s, id| fallback(id, tools).filter(|&b| tools.effective_set(&resolved, b) == Some(s)));
         tools.remembered_sets = sets_map;
         tools.drawing = tools.drawing.and_then(|id| fallback(id, tools)).filter(|&id| resolved.brush_family(tools, id) == Some(crate::BrushSetFamily::Drawing));
         tools.sculpt = tools.sculpt.and_then(|id| fallback(id, tools)).filter(|&id| resolved.brush_family(tools, id) == Some(crate::BrushSetFamily::Sculpt));

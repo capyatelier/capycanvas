@@ -12,7 +12,8 @@ macro_rules! previews {
         previews!($preset, $theme; 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
             19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
             41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 60, 61, 62,
-            63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 201, 202)
+            63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83,
+            84, 85, 86, 87, 88, 201, 202)
     };
 }
 
@@ -133,6 +134,19 @@ impl BrushPreview {
 
     pub fn for_diameter(diameter: f32) -> Self {
         Self::at_size(diameter.clamp(DEFAULT_SIZES[0], DEFAULT_SIZES[1]))
+    }
+
+    pub fn for_preset(preset: layer_core::DefaultBrushPreset, diameter: f32) -> Self {
+        match preset {
+            layer_core::DefaultBrushPreset::InkWash => Self {
+                size: diameter,
+                pressure_min: 0.40,
+                pressure_scale: 0.60,
+                ..Self::at_size(diameter)
+            }
+            .clamped(),
+            _ => Self::for_diameter(diameter),
+        }
     }
 
     pub fn clamped(self) -> Self {

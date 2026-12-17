@@ -1078,7 +1078,7 @@ fn the_media_ring_shows_a_mediums_brushes_and_a_choice_closes_it() {
     let id = take_control(&mut s, ToolbarControl::Command { command: CommandId::DrawingBrush }, [480., 520.]);
     open_ring(&mut s, id);
     let open = view(&s, id);
-    let other = items(&open, ChooserKind::Medium).into_iter().find(|m| !m.shown && m.enabled && several_brushes(&s, m)).unwrap();
+    let other = items(&open, ChooserKind::Medium).into_iter().find(|m| !m.shown && m.enabled && m.center[0].abs() > 1. && several_brushes(&s, m)).unwrap();
     choose(&mut s, id, ContactPhase::Down, other.center);
     assert!(items(&view(&s, id), ChooserKind::Medium).iter().any(|m| m.shown && m.label == other.label), "a press shows the medium");
     choose(&mut s, id, ContactPhase::Cancel, other.center);
@@ -3088,7 +3088,7 @@ fn scoped_panel_replacement_retires_old_bubble_color_continuations() {
 
 #[test]
 fn short_work_area_wraps_all_twelve_watercolor_presets_inside_bounds_and_hits_each_in_order() {
-    let expected = [20u32, 71, 67, 21, 70, 68, 76, 73, 69, 75, 72, 74];
+    let expected = [20u32, 70, 21, 71, 67, 68, 76, 73, 72, 74, 69, 75];
     let overlap = |a: [f32; 2], sa: [f32; 2], b: [f32; 2], sb: [f32; 2]| {
         (a[0] - b[0]).abs() < (sa[0] + sb[0]) * 0.5 - 0.5 && (a[1] - b[1]).abs() < (sa[1] + sb[1]) * 0.5 - 0.5
     };
@@ -3212,22 +3212,22 @@ fn short_work_area_wraps_all_twelve_watercolor_presets_inside_bounds_and_hits_ea
 fn phone_anchored_chooser_paginates_all_watercolor_presets_and_selects_the_last() {
     let expected: Vec<u32> = [
         DefaultBrushPreset::WatercolorWash,
+        DefaultBrushPreset::FlatWash,
+        DefaultBrushPreset::WetWatercolor,
         DefaultBrushPreset::Mop,
         DefaultBrushPreset::WatercolorDetail,
-        DefaultBrushPreset::WetWatercolor,
-        DefaultBrushPreset::FlatWash,
         DefaultBrushPreset::WatercolorGlaze,
         DefaultBrushPreset::DryBrush,
         DefaultBrushPreset::Rigger,
-        DefaultBrushPreset::ClearWater,
-        DefaultBrushPreset::LiftingBrush,
         DefaultBrushPreset::Filbert,
         DefaultBrushPreset::Charger,
+        DefaultBrushPreset::ClearWater,
+        DefaultBrushPreset::LiftingBrush,
     ]
     .into_iter()
     .map(|p| p as u32)
     .collect();
-    let last = DefaultBrushPreset::Charger as u32;
+    let last = DefaultBrushPreset::LiftingBrush as u32;
     let overlap = |a: [f32; 2], sa: [f32; 2], b: [f32; 2], sb: [f32; 2]| {
         (a[0] - b[0]).abs() < (sa[0] + sb[0]) * 0.5 - 0.5 && (a[1] - b[1]).abs() < (sa[1] + sb[1]) * 0.5 - 0.5
     };

@@ -107,12 +107,24 @@ pub enum DefaultBrushPreset {
     Charger = 74,
     LiftingBrush = 75,
     DryBrush = 76,
+    GrainPencil = 77,
+    Woodless = 78,
+    Mechanical = 79,
+    ColorLead = 80,
+    DeepCharcoal = 81,
+    LightCharcoal = 82,
+    MaruPen = 83,
+    KaburaPen = 84,
+    FountainPen = 85,
+    Fude = 86,
+    FlyingWhite = 87,
+    InkWash = 88,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 77] = [
+    pub const ALL: [Self; 89] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -128,6 +140,8 @@ impl DefaultBrushPreset {
         Self::LiquifyEdge, Self::LiquifyReconstruct, Self::BlendingStump, Self::Tissue,
         Self::Mop, Self::WatercolorDetail, Self::WetWatercolor, Self::FlatWash, Self::WatercolorGlaze,
         Self::DryBrush, Self::Rigger, Self::ClearWater, Self::LiftingBrush, Self::Filbert, Self::Charger,
+        Self::GrainPencil, Self::Woodless, Self::Mechanical, Self::ColorLead, Self::DeepCharcoal, Self::LightCharcoal,
+        Self::MaruPen, Self::KaburaPen, Self::FountainPen, Self::Fude, Self::FlyingWhite, Self::InkWash,
     ];
 }
 
@@ -137,15 +151,22 @@ impl DefaultBrushPreset {
 pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
     match preset {
         DefaultBrushPreset::Pencil | DefaultBrushPreset::PointyPencil | DefaultBrushPreset::ShadingPencil
-        | DefaultBrushPreset::Charcoal | DefaultBrushPreset::Chalk | DefaultBrushPreset::PastelBlock
+        | DefaultBrushPreset::GrainPencil | DefaultBrushPreset::Woodless | DefaultBrushPreset::Mechanical
+        | DefaultBrushPreset::ColorLead | DefaultBrushPreset::Charcoal | DefaultBrushPreset::DeepCharcoal
+        | DefaultBrushPreset::LightCharcoal | DefaultBrushPreset::Chalk | DefaultBrushPreset::PastelBlock
         | DefaultBrushPreset::Crayon => crate::contact_presets::dry_brush(preset),
         DefaultBrushPreset::BristlePaintbrush => crate::contact_presets::bristle_paintbrush(),
         DefaultBrushPreset::GPen
+        | DefaultBrushPreset::MaruPen
+        | DefaultBrushPreset::KaburaPen
         | DefaultBrushPreset::Monoline
         | DefaultBrushPreset::RoughGPen
+        | DefaultBrushPreset::FountainPen
         | DefaultBrushPreset::CalligraphyPen
         | DefaultBrushPreset::AntiquePen
         | DefaultBrushPreset::RealisticPen
+        | DefaultBrushPreset::Fude
+        | DefaultBrushPreset::FlyingWhite
         | DefaultBrushPreset::WetInk
         | DefaultBrushPreset::BlottyInk
         | DefaultBrushPreset::BrushedInk => crate::contact_presets::contact_brush(preset),
@@ -648,6 +669,24 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             hair_drag: 1.0,
             conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
         }),
+        DefaultBrushPreset::InkWash => BrushSnapshot {
+            color_rgba_linear: [0.022, 0.022, 0.028, 1.0],
+            ..watercolor_brush(WatercolorBrushSpec {
+                tip: WatercolorTip::Mop,
+                diameter: 210.0,
+                follow_direction: 1.0,
+                hardness: 0.12,
+                water_load: 0.50,
+                strength: 0.34,
+                capacity: 3.0,
+                pull: 0.0,
+                pull_scale: 0.35,
+                character: 0.0,
+                ridge: 0.0,
+                hair_drag: 0.0,
+                conductance: WATERCOLOR_TRANSPORT_LONG_BROAD_ASSET,
+            })
+        },
         DefaultBrushPreset::LoadedOil => painter_brush(PainterBrushSpec {
             diameter: 480.0,
             aspect: 0.56,
@@ -1049,12 +1088,12 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 77);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 89);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 77);
+        assert_eq!(unique.len(), 89);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
-        let expected: [Row; 12] = [
+        let expected: [Row; 13] = [
             (DefaultBrushPreset::WatercolorWash, 20, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.8, 0.5, 1.8, 1.0, 1.0, 1.0, 1.0),
             (DefaultBrushPreset::Mop, 71, WatercolorTip::Mop, 160.0, 1.0, 1.5, 0.55, 0.45, 3.0, 0.8, 0.5, 0.3, 0.5),
             (DefaultBrushPreset::WatercolorDetail, 67, WatercolorTip::Round, 20.0, 1.0, 4.0, 0.7, 0.85, 1.5, 1.0, 0.5, 0.5, 0.5),
@@ -1067,6 +1106,7 @@ mod tests {
             (DefaultBrushPreset::LiftingBrush, 75, WatercolorTip::Round, 64.0, 1.0, 4.0, 0.12, 0.0, 1.0, 1.5, 1.0, 0.0, 1.0),
             (DefaultBrushPreset::Filbert, 72, WatercolorTip::Filbert, 72.0, 0.0, 2.5, 0.75, 0.63, 1.0, 1.0, 0.8, 0.8, 1.0),
             (DefaultBrushPreset::Charger, 74, WatercolorTip::Round, 56.0, 1.0, 4.0, 1.0, 0.85, 3.0, 0.5, 0.5, 0.3, 0.5),
+            (DefaultBrushPreset::InkWash, 88, WatercolorTip::Mop, 210.0, 1.0, 1.8, 0.50, 0.34, 3.0, 0.21, 0.0, 0.0, 0.0),
         ];
 
         let actual_order: Vec<u32> = DefaultBrushPreset::ALL

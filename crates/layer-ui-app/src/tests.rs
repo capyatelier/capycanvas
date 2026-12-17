@@ -2528,7 +2528,7 @@ fn paint_brush_captions_use_the_native_label_allocation() {
     for dark in [false, true] {
         let (frame, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
         let elements = &inv.panels["Brushes"].elements;
-        for (label, row_y) in [("G-Pen", 92.), ("Monoline", 148.), ("Rough G-Pen", 204.), ("Blotty Ink", 260.)] {
+        for (label, row_y) in [("G-Pen", 131.), ("Mapping Pen", 187.), ("Turnip Pen", 243.)] {
             let row = elements.iter().find(|e| e.kind == ElementKind::ListRow && e.text.as_deref() == Some(label)).unwrap().rect;
             assert_eq!([row[1], row[3]], [row_y, 54.], "{label}");
             let stroke = [row[0] + pad, row[1] + pad_y, row[2] - 2. * pad, row[3] - 2. * pad_y];
@@ -2559,12 +2559,12 @@ fn brush_preview_rows_use_their_natural_height_in_a_fitted_drawer_and_minimum_in
         }
         let panel = &inv.panels["Brushes"];
         let rows: Vec<_> = panel.elements.iter().filter(|row| row.kind == ElementKind::ListRow).collect();
-        let (first_y, row_height) = if drawer { (159., 66.) } else { (92., 54.) };
+        let (first_y, row_height) = if drawer { (159., 66.) } else { (131., 54.) };
         assert_eq!(rows[0].text.as_deref(), Some("G-Pen"));
         assert_eq!([rows[0].rect[1], rows[0].rect[3], rows[1].rect[1]], [first_y, row_height, first_y + row_height + 2.]);
         if drawer {
-            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 807.]);
-            assert_eq!(rows.len(), 11);
+            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 739.]);
+            assert_eq!(rows.len(), 10);
             assert_eq!(rows.last().unwrap().text.as_deref(), Some("New vector layer"));
             assert_eq!(rows.last().unwrap().rect[3], 44.);
             assert_eq!(rows.last().unwrap().rect[1] + rows.last().unwrap().rect[3] + layer_ui::PANEL_CONTENT_INSET, panel.rect[1] + panel.rect[3]);

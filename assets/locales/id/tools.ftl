@@ -78,7 +78,7 @@ brush-preset-textured-flat = Kuas Pipih Bertekstur
 
 brush-preset-transparent-glaze = Sapuan Tipis Transparan
 
-brush-preset-watercolor-wash = Kuas Bulat Sapuan
+brush-preset-watercolor-wash = Kuas Bulat Cat Air
 
 brush-preset-wet-ink = Tinta Basah
 
@@ -88,7 +88,7 @@ brush-preset-wet-watercolor = Kuas Bulat Basah di Atas Basah
 brush-preset-watercolor-detail = Kuas Bulat Detail
 brush-preset-watercolor-glaze = Sapuan Tipis
 brush-preset-clear-water = Air Jernih
-brush-preset-flat-wash = Kuas Pipih Sapuan
+brush-preset-flat-wash = Kuas Pipih Cat Air
 brush-preset-mop = Kuas Sapuan Lebar
 brush-preset-filbert = Kuas Filbert
 brush-preset-rigger = Kuas Rigger
@@ -899,3 +899,17 @@ brush-library-export-action = Ekspor
 brush-library-pin-short = Favorit
 brush-library-unpin-short = Hapus
 brush-library-show-short = Tampilkan
+tool-group-ink = Tinta
+tool-group-charcoal = Arang
+brush-preset-grain-pencil = Pensil Kasar
+brush-preset-woodless = Pensil Gelap
+brush-preset-mechanical = Pensil Mekanik
+brush-preset-color-lead = Pensil Warna
+brush-preset-deep-charcoal = Arang Pekat
+brush-preset-light-charcoal = Arang Ringan
+brush-preset-maru-pen = Pena Maru
+brush-preset-kabura-pen = Pena Kabura
+brush-preset-fountain-pen = Pena Tinta
+brush-preset-fude = Pena Kuas
+brush-preset-flying-white = Tinta Kering
+brush-preset-ink-wash = Tinta Encer

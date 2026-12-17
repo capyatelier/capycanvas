@@ -37,23 +37,34 @@ const MATERIALS: [DefaultBrushPreset; 3] = [
     DefaultBrushPreset::TransparentGlaze,
 ];
 
-const DRY: [DefaultBrushPreset; 7] = [
+const DRY: [DefaultBrushPreset; 13] = [
     DefaultBrushPreset::Pencil,
+    DefaultBrushPreset::GrainPencil,
+    DefaultBrushPreset::Woodless,
+    DefaultBrushPreset::Mechanical,
+    DefaultBrushPreset::ColorLead,
     DefaultBrushPreset::PointyPencil,
     DefaultBrushPreset::ShadingPencil,
     DefaultBrushPreset::Charcoal,
+    DefaultBrushPreset::DeepCharcoal,
+    DefaultBrushPreset::LightCharcoal,
     DefaultBrushPreset::Crayon,
     DefaultBrushPreset::Chalk,
     DefaultBrushPreset::PastelBlock,
 ];
 
-const INK: [DefaultBrushPreset; 9] = [
+const INK: [DefaultBrushPreset; 14] = [
     DefaultBrushPreset::GPen,
+    DefaultBrushPreset::MaruPen,
+    DefaultBrushPreset::KaburaPen,
     DefaultBrushPreset::Monoline,
+    DefaultBrushPreset::FountainPen,
     DefaultBrushPreset::RoughGPen,
     DefaultBrushPreset::CalligraphyPen,
     DefaultBrushPreset::AntiquePen,
     DefaultBrushPreset::RealisticPen,
+    DefaultBrushPreset::Fude,
+    DefaultBrushPreset::FlyingWhite,
     DefaultBrushPreset::WetInk,
     DefaultBrushPreset::BlottyInk,
     DefaultBrushPreset::BrushedInk,

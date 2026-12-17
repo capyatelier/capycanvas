@@ -2218,7 +2218,7 @@ mod tests {
             assert_eq!(cutout_for(1201), Some(true), "unbundled mask eraser uses cutout");
         }
 
-        let charcoal_set = lib.sets.iter().find(|s| s.key == SetKey::Builtin(ToolGroup::Pastel)).unwrap().key;
+        let charcoal_set = lib.sets.iter().find(|s| s.key == SetKey::Builtin(ToolGroup::Charcoal)).unwrap().key;
         session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectSet { set: charcoal_set } }).unwrap();
         snap = apply_host_measurements(&mut session, viewport, 1.0, 4);
         host.update_snapshot(snap.clone(), 1_000_000_000);

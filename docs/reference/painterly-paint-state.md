@@ -266,7 +266,7 @@ WebGPU read/write rules; each page kernel writes its whole inactive page.
 ## Painter presets and benchmark proof
 
 Preset IDs 15–24 cover Textured Flat, Dry Scumble, Pastel Block, Transparent
-Glaze, Opaque Gouache, Round Wash, Wet-in-Wet Round, Loaded Oil, Palette
+Glaze, Opaque Gouache, Round Watercolor, Wet-in-Wet Round, Loaded Oil, Palette
 Knife, and Natural Blender. Every sample uses four medium/large,
 pressure-varying strokes in a shared coral/indigo/gold/teal palette over
 localized swatches.

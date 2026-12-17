@@ -61,8 +61,10 @@ impl BrushSetFamily {
     pub fn default_builtins(self) -> &'static [ToolGroup] {
         match self {
             Self::Drawing => &[
-                ToolGroup::Pen,
                 ToolGroup::Pencil,
+                ToolGroup::Pen,
+                ToolGroup::Ink,
+                ToolGroup::Charcoal,
                 ToolGroup::Pastel,
                 ToolGroup::Watercolor,
                 ToolGroup::Paint,
@@ -261,15 +263,15 @@ impl BrushSwipePolicy {
         }
         actions
     }
-    pub fn recent_brush_actions(id: u32, pinned: bool, l: &Localizer) -> Vec<BrushSwipeAction> {
+    pub fn recent_brush_actions(id: u32, pinned: bool, in_set: bool, l: &Localizer) -> Vec<BrushSwipeAction> {
         let lib = |action| UiAction::BrushLibrary { action };
         let pin = if pinned {
             swipe_action("unpin", l.text(MessageId::BRUSH_LIBRARY_UNPIN_SHORT), "layer-star-symbolic", BrushSwipeTone::Standard, lib(BrushLibraryAction::UnpinBrush { id }))
         } else {
             swipe_action("pin", l.text(MessageId::BRUSH_LIBRARY_PIN_SHORT), "layer-star-fill-symbolic", BrushSwipeTone::Standard, lib(BrushLibraryAction::PinBrush { id }))
         };
-        let show = swipe_action("show", l.text(MessageId::BRUSH_LIBRARY_SHOW_SHORT), "layer-folder-open-symbolic", BrushSwipeTone::Standard, lib(BrushLibraryAction::ShowInLibrary { id }));
-        vec![pin, show]
+        let show = in_set.then(|| swipe_action("show", l.text(MessageId::BRUSH_LIBRARY_SHOW_SHORT), "layer-folder-open-symbolic", BrushSwipeTone::Standard, lib(BrushLibraryAction::ShowInLibrary { id })));
+        std::iter::once(pin).chain(show).collect()
     }
     pub fn set_actions(set: SetKey, l: &Localizer) -> Vec<BrushSwipeAction> {
         let lib = |action| UiAction::BrushLibrary { action };
@@ -517,7 +519,7 @@ impl ResolvedLibrary {
             let Some(custom) = memory.members.get(&set) else { continue };
             let list = resolved.set_brushes.entry(set).or_default();
             for &brush_id in custom {
-                if memory.exists(brush_id) && assigned.insert(brush_id) {
+                if memory.exists(brush_id) && (matches!(set, SetKey::Own(_)) || !tools::is_retired(brush_id)) && assigned.insert(brush_id) {
                     list.push(brush_id);
                     resolved.brush_set.insert(brush_id, set);
                 }
@@ -642,7 +644,7 @@ impl ResolvedLibrary {
         self.primary_family_of_set(set)
     }
     pub fn brush_family(&self, memory: &ToolMemory, id: u32) -> Option<BrushSetFamily> {
-        let set = self.set_of(id)?;
+        let set = memory.effective_set(self, id)?;
         let base_tool = memory.operation_tool(id).ok()?;
         self.brush_family_for(set, base_tool)
     }
@@ -656,7 +658,7 @@ impl ResolvedLibrary {
         self.primary_tool_of_set(set)
     }
     pub fn brush_memory_tool(&self, memory: &ToolMemory, id: u32) -> Option<Tool> {
-        let set = self.set_of(id)?;
+        let set = memory.effective_set(self, id)?;
         let base_tool = memory.operation_tool(id).ok()?;
         self.brush_memory_tool_for(set, base_tool)
     }
@@ -667,22 +669,23 @@ impl ResolvedLibrary {
         let erasing = family == Some(BrushSetFamily::Eraser);
         let fallback_native = erasing && memory.eraser_recent.is_empty();
         let recents = if erasing && !memory.eraser_recent.is_empty() { &memory.eraser_recent } else { &memory.recent };
-        let accepts = |id: u32, is_recent: bool| {
-            if erasing {
-                self.can_erase(id) && (!is_recent || !fallback_native || memory.is_native_eraser(id))
+        let accepts = |id: u32, pinned: bool| {
+            let known = if pinned { memory.effective_set(self, id).is_some() } else { self.brush_set.contains_key(&id) };
+            known && if erasing {
+                memory.can_erase(id) && (pinned || !fallback_native || memory.is_native_eraser(id))
             } else {
-                self.brush_set.contains_key(&id) && family.is_none_or(|f| self.brush_family(memory, id) == Some(f))
+                family.is_none_or(|f| self.brush_family(memory, id) == Some(f))
             }
         };
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         for &id in &memory.pins {
-            if accepts(id, false) && seen.insert(id) { out.push((id, true)); }
+            if accepts(id, true) && seen.insert(id) { out.push((id, true)); }
         }
         let mut unpinned = 0usize;
         for &id in recents {
             if unpinned >= MAX_RECENT_BRUSHES { break; }
-            if accepts(id, true) && seen.insert(id) {
+            if accepts(id, false) && seen.insert(id) {
                 out.push((id, false));
                 unpinned += 1;
             }
@@ -2432,7 +2435,7 @@ pub struct LibrarySetRow {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct LibraryBrushRow {
-    pub id: u32, pub set: SetKey, pub tool: Tool, pub label: Arc<str>, pub location: Option<String>,
+    pub id: u32, pub set: Option<SetKey>, pub tool: Tool, pub label: Arc<str>, pub location: Option<String>,
     pub icon: &'static str, pub own: bool, pub changed: bool, pub pinned: bool,
     pub active: bool, pub highlighted: bool, pub source_file: Option<String>,
     pub accessible_name: String, pub swipe_actions: Vec<BrushSwipeAction>,
@@ -2501,7 +2504,7 @@ impl BrushLibraryView {
         let label = loc.text(MessageId::BRUSH_LIBRARY_MOVE_TO);
         let shared_ids: Arc<[u32]> = Arc::from(ids);
         let single_source_set = (ids.len() == 1)
-            .then(|| self.brushes.iter().find(|r| r.id == ids[0]).map(|r| r.set)).flatten();
+            .then(|| self.brushes.iter().find(|r| r.id == ids[0])?.set).flatten();
         let make_item = |key: SetKey, dest_label: &str| {
             let mut item = crate::ContextMenuItem::command(
                 dest_label.to_string(),
@@ -2535,7 +2538,7 @@ impl BrushLibraryView {
             crate::CommandId::EditBrush.localized_label(loc).to_string(),
             lib_action(open_action),
         )];
-        if in_set.is_none() {
+        if in_set.is_none() && row.set.is_some() {
             top.push(crate::ContextMenuItem::command(
                 loc.text(MessageId::BRUSH_LIBRARY_SHOW_IN_SET).to_string(),
                 lib_action(BrushLibraryAction::ShowInLibrary { id }),
@@ -2559,7 +2562,7 @@ impl BrushLibraryView {
                 UiAction::BrushSettings { action: crate::BrushSettingsAction::Menu { id, action: crate::brush_settings::BrushMenuAction::Rename } },
             ));
         }
-        org.push(self.destination_submenu(&[id], loc));
+        if row.set.is_some() { org.push(self.destination_submenu(&[id], loc)); }
         sections.push(org);
 
         let export_msg = if self.share_preferred { MessageId::BRUSH_LIBRARY_SHARE_BRUSH } else { MessageId::BRUSH_LIBRARY_EXPORT_BRUSH };
@@ -2939,8 +2942,12 @@ impl ToolMemory {
         let mut tools_map = std::mem::take(&mut self.tools);
         tools_map.retain(|&t, &mut id| self.valid_tool_brush_in(&resolved, t, id));
         self.tools = tools_map;
-        self.groups.retain(|&g, &mut id| resolved.set_of(id) == Some(SetKey::Builtin(g)));
-        self.remembered_sets.retain(|&s, &mut id| resolved.set_of(id) == Some(s));
+        let mut groups_map = std::mem::take(&mut self.groups);
+        groups_map.retain(|&g, &mut id| self.effective_set(&resolved, id) == Some(SetKey::Builtin(g)));
+        self.groups = groups_map;
+        let mut sets_map = std::mem::take(&mut self.remembered_sets);
+        sets_map.retain(|&s, &mut id| self.effective_set(&resolved, id) == Some(s));
+        self.remembered_sets = sets_map;
         self.drawing = self.drawing.filter(|&id| resolved.brush_family(self, id) == Some(BrushSetFamily::Drawing));
         self.sculpt = self.sculpt.filter(|&id| resolved.brush_family(self, id) == Some(BrushSetFamily::Sculpt));
         self.prune_eraser_state(false);
@@ -2969,7 +2976,9 @@ impl LibraryFaces {
         self.brushes.get(&id).or_else(|| self.deleted_bases.get(&id).and_then(|base| self.brushes.get(base)))
     }
     pub fn fallback_brush(&self, id: u32) -> Option<u32> {
-        self.brushes.contains_key(&id).then_some(id).or_else(|| self.deleted_bases.get(&id).copied())
+        self.brushes.contains_key(&id).then_some(id)
+            .or_else(|| self.deleted_bases.get(&id).copied())
+            .or_else(|| tools::preset(id).is_ok().then_some(id))
     }
     pub fn brush_family(&self, id: u32, fallback_tool: Tool) -> Option<BrushSetFamily> {
         match self.brush_face(id) {
@@ -2985,7 +2994,7 @@ impl LibraryFaces {
     }
     pub fn build(tools: &ToolMemory, active_brush: u32, l: &Localizer, prev: &Self) -> Self {
         let resolved = ResolvedLibrary::of(tools);
-        let active_set = resolved.set_of(active_brush);
+        let active_set = tools.effective_set(&resolved, active_brush);
         let deleted_bases = tools.deleted.clone();
         let brushes: BTreeMap<_, _> = resolved.brush_set.iter().map(|(&id, &set)| {
             let base = tools.base_id(id);

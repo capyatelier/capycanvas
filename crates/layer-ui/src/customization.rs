@@ -1589,7 +1589,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
             )
         },
         ToolbarControl::Brush { id } => {
-            let choice = crate::tools::brush_catalog_localized(localization).find(|b| b.id == id);
+            let choice = crate::tools::brush_choice_localized(id, localization);
             (
                 choice.as_ref().map(|b| b.label.to_string()).unwrap_or_else(|| localization.text(MessageId::WORKSPACE_TOOL_UNKNOWN_BRUSH).to_string()),
                 customization_text(localization, MessageId::WORKSPACE_TOOL_BRUSH_PRESET, &[("category", choice.as_ref().map(|b| b.category.to_string()).unwrap_or_else(|| localization.text(MessageId::WORKSPACE_TOOL_BRUSH_CATEGORY).to_string()))]),

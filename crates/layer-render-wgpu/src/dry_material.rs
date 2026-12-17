@@ -388,6 +388,36 @@ pub(super) fn output_binding(device:&PipelineDevice,style_buffer:&wgpu::Buffer,l
     )
 }
 
+fn preset_contact_flags() -> std::collections::BTreeSet<u32> {
+    let retouching = [
+        layer_core::DefaultBrushPreset::CloneStamp,
+        layer_core::DefaultBrushPreset::HealingBrush,
+        layer_core::DefaultBrushPreset::SpotHealingBrush,
+    ];
+    layer_core::CONTACT_BRUSH_PRESETS
+        .into_iter()
+        .chain(retouching)
+        .map(|p| contact_flags(layer_core::default_brush(p).contact))
+        .collect()
+}
+
+fn variant_flags() -> std::collections::BTreeSet<u32> {
+    let mut flags = preset_contact_flags();
+    for paper in [0, 2] {
+        for quartic in [0, 2048] {
+            for corner in [0, 4096] {
+                flags.insert(1 | 64 | paper | quartic | corner);
+            }
+        }
+    }
+    flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 4096 == 0).map(|f| f | 32768));
+    flags.extend(flags.clone().into_iter().map(|flags| flags | 128));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | AGGREGATE));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && f & 128 == 0).map(|f| f | COMPLETION));
+    flags.extend(flags.clone().into_iter().filter(|f| f & 64 != 0 && (f & 4096 == 0 || f & COMPLETION != 0)).map(|f| f | FINE_TIP));
+    flags
+}
+
 impl Pipelines {
     /// `shared` holds the target, material source and texture layouts;
     /// `outputs` the write-only output layouts.
@@ -431,25 +461,7 @@ impl Pipelines {
         let copy = std::array::from_fn(|coverage| Deferred::compute(device, "dry unchanged pixels", &pipeline_layouts[coverage], &pages, "copy_color"));
         let gather = Deferred::compute(device, "dry display inputs", &pipeline_layout(&gather_layout), &pages, "gather_display");
         let kernels = make_kernels(u32::MAX, false);
-        let retouching = [
-            layer_core::DefaultBrushPreset::CloneStamp,
-            layer_core::DefaultBrushPreset::HealingBrush,
-            layer_core::DefaultBrushPreset::SpotHealingBrush,
-        ];
-        let mut flags = layer_core::CONTACT_BRUSH_PRESETS
-            .into_iter()
-            .chain(retouching)
-            .map(|p| contact_flags(layer_core::default_brush(p).contact))
-            .collect::<std::collections::BTreeSet<_>>();
-        for paper in [0,2] {for quartic in [0,2048] {for corner in [0,4096] {
-            flags.insert(1|64|paper|quartic|corner);
-        }}}
-        flags.extend(flags.clone().into_iter().filter(|f|f&64!=0 && f&4096==0).map(|f|f|32768));
-        flags.extend(flags.clone().into_iter().map(|flags| flags | 128));
-        flags.extend(flags.clone().into_iter().filter(|f|f&64!=0 && f&128==0).map(|f|f|AGGREGATE));
-        flags.extend(flags.clone().into_iter().filter(|f|f&64!=0 && f&128==0).map(|f|f|COMPLETION));
-        flags.extend(flags.clone().into_iter().filter(|f|f&64!=0 && (f&4096==0 || f&COMPLETION!=0)).map(|f|f|FINE_TIP));
-        let variants = flags.into_iter().map(|f| (f, make_kernels(f, false))).collect();
+        let variants = variant_flags().into_iter().map(|f| (f, make_kernels(f, false))).collect();
         let blended = make_kernels(u32::MAX, true);
         Self { in_place, layouts, gather_layout, kernels, copy, gather, variants, blended }
     }
@@ -1532,5 +1544,14 @@ mod tests {
                 assert_eq!(gap_cols, 0, "{preset:?} {acc:?} {label} dropped {gap_cols}/900 columns");
             }
         }
+    }
+
+    #[test]
+    fn contact_presets_keep_the_specialized_variant_set_bounded() {
+        assert_eq!(
+            preset_contact_flags().into_iter().collect::<Vec<_>>(),
+            vec![0x1, 0x5, 0xf, 0x15, 0x2b, 0x2d, 0x101, 0x203, 0x843, 0x1043, 0x8843]
+        );
+        assert_eq!(variant_flags().len(), 124);
     }
 }

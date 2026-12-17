@@ -3891,27 +3891,29 @@ fn brush_list_follows_vector_layer_and_expands_folded_brushes() {
     let fold_label = s.localization().text(MessageId::TOOL_OTHER_BRUSHES);
     let fold_tip = s.localization().text(MessageId::TOOL_OTHER_BRUSHES_PAINT_ON_PAINT_LAYER);
     let collapsed = &s.state.tool_set.subtools;
-    assert_eq!(collapsed.len(), 3, "G-Pen, Monoline, and one folded row: {:?}", collapsed.iter().map(|i| &i.label).collect::<Vec<_>>());
+    assert_eq!(collapsed.len(), 5, "vector pens and one folded row: {:?}", collapsed.iter().map(|i| &i.label).collect::<Vec<_>>());
     assert_eq!(collapsed[0].action, UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
-    assert_eq!(collapsed[1].action, UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 });
-    assert_eq!(collapsed[2].action, UiAction::ToggleOtherBrushes);
-    assert_eq!(collapsed[2].label, fold_label);
-    assert_eq!(collapsed[2].tooltip.as_deref(), Some(fold_tip.as_ref()));
-    assert_eq!(collapsed[2].icon, "go-next");
+    assert_eq!(collapsed[1].action, UiAction::SelectBrush { id: DefaultBrushPreset::MaruPen as u32 });
+    assert_eq!(collapsed[2].action, UiAction::SelectBrush { id: DefaultBrushPreset::KaburaPen as u32 });
+    assert_eq!(collapsed[3].action, UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 });
+    assert_eq!(collapsed[4].action, UiAction::ToggleOtherBrushes);
+    assert_eq!(collapsed[4].label, fold_label);
+    assert_eq!(collapsed[4].tooltip.as_deref(), Some(fold_tip.as_ref()));
+    assert_eq!(collapsed[4].icon, "go-next");
     assert!(s.state.tool_set.groups.is_empty(), "dimmed brush group chips stay folded while collapsed");
 
     s.dispatch(UiAction::ToggleOtherBrushes).unwrap();
     let expanded = &s.state.tool_set.subtools;
-    assert!(expanded.len() > 3);
-    assert_eq!(expanded[2].action, UiAction::ToggleOtherBrushes);
-    assert_eq!(expanded[2].icon, "chevron-down");
+    assert!(expanded.len() > 5);
+    assert_eq!(expanded[4].action, UiAction::ToggleOtherBrushes);
+    assert_eq!(expanded[4].icon, "chevron-down");
     let rough = expanded.iter().find(|i| i.action == UiAction::SelectBrush { id: DefaultBrushPreset::RoughGPen as u32 }).expect("folded brush revealed");
     assert!(rough.disabled_reason.is_some());
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::RoughGPen as u32 }).unwrap();
     assert_eq!(s.state.notice.as_ref().map(|n| n.actions[0].id), Some(NoticeActionId::UseVectorPen), "picking a folded brush keeps the refusal notice");
 
     s.dispatch(UiAction::ToggleOtherBrushes).unwrap();
-    assert_eq!(s.state.tool_set.subtools.len(), 3, "toggling again folds back");
+    assert_eq!(s.state.tool_set.subtools.len(), 5, "toggling again folds back");
 
     layer(&mut s, LayerAction::Select { id: occurrence_token(paint), mask: false });
     invoke(&mut s, CommandId::Pen);

@@ -6161,7 +6161,7 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
             DockNode::Split { first, second, .. } => [docked_panels(first), docked_panels(second)].concat(),
         }
     }
-    const INKING: [&str; 3] = ["Monoline", "Rough G-Pen", "Blotty Ink"];
+    const INKING: [&str; 3] = ["Mapping Pen", "Turnip Pen", "Rough G-Pen"];
     let settings_view = |h: &HeadlessApp| h.app().shared.model.snapshot.load().as_ref().as_ref().and_then(|s| s.brush_settings.clone());
     let drawer_theme = |view: &layer_ui::BrushSettingsView| {
         layer_ui_kit::CapyTheme::light_default().for_drawer(view.tile_scale.map(DrawerScale::from_factor))
@@ -6420,7 +6420,7 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
             if let Some(dir) = &shots {
                 write_window_png(&headless, &dir.join(format!("library-small-{tag}.png")));
             }
-            strip_case(DefaultBrushPreset::WatercolorWash, "Round Wash", "small-drawer", false);
+            strip_case(DefaultBrushPreset::WatercolorWash, "Round Watercolor", "small-drawer", false);
             strip_case(DefaultBrushPreset::GPen, "G-Pen", "small-drawer", true);
             headless.pointer_click(brush_pt);
             headless.wait_settled(timeout).unwrap();
@@ -6470,7 +6470,7 @@ fn brush_preview_layout_across_drawer_widths_and_bubble_chooser_light_and_dark()
             if let Some(dir) = &shots {
                 write_window_png(&headless, &dir.join(format!("library-large-{tag}.png")));
             }
-            strip_case(DefaultBrushPreset::WatercolorWash, "Round Wash", "large-drawer", false);
+            strip_case(DefaultBrushPreset::WatercolorWash, "Round Watercolor", "large-drawer", false);
             strip_case(DefaultBrushPreset::GPen, "G-Pen", "large-drawer", true);
             headless.pointer_click(click_pt);
             headless.wait_settled(timeout).unwrap();

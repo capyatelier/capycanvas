@@ -858,7 +858,7 @@ fn phone_tool_drawers_adapt_sets_and_keep_their_origin_when_a_set_changes() {
                 if expected_family == crate::BrushSetFamily::Sculpt {
                     assert_eq!(labels.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), ["Blend", "Paint mixing", "Effects", "Liquify", "Retouch"]);
                 } else {
-                    assert_eq!(labels.len(), 7);
+                    assert_eq!(labels.len(), 9);
                 }
                 let next_set = lib.sets.iter().find(|s| !s.selected).unwrap().key;
                 s.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::SelectSet { set: next_set } }).unwrap();

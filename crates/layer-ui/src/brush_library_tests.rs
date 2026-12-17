@@ -212,6 +212,41 @@ fn recent_favorites_and_command_search_follow_library_rules() {
 }
 
 #[test]
+fn saved_pins_keep_a_retired_brush_until_it_is_unpinned() {
+    use crate::{BrushLibraryAction, BrushSetFamily, BrushSettingsAction, ResolvedLibrary};
+    let english = Localizer::shared(UiLanguage::English);
+    let pencil = DefaultBrushPreset::Pencil as u32;
+    let retired: Vec<u32> = DefaultBrushPreset::ALL.into_iter().map(|preset| preset as u32).filter(|&id| tools::is_retired(id)).collect();
+    let pins: Vec<u32> = [pencil].into_iter().chain(retired.iter().copied()).collect();
+    let saved = serde_json::json!({ "version": 4, "preset": pencil, "tools": { "recent": [pencil], "pins": pins } }).to_string();
+    let mut s = session(Platform::Gtk);
+    s.restore_editing(EditingState::restore(&saved, &english)).unwrap();
+    let erasers = ResolvedLibrary::of(&s.tools).recent_brushes_in(&s.tools, Some(BrushSetFamily::Eraser));
+    assert_eq!(erasers.into_iter().filter(|&(_, pinned)| pinned).map(|(id, _)| id).collect::<Vec<_>>(),
+        pins.iter().copied().filter(|&id| s.tools.can_erase(id)).collect::<Vec<_>>());
+
+    for id in retired {
+        s.dispatch(UiAction::SelectBrush { id }).unwrap();
+        brush_library(&mut s, BrushLibraryAction::OpenLibrary).unwrap();
+        brush_library(&mut s, BrushLibraryAction::SelectRecent).unwrap();
+        let shown = |s: &UiSession<Recorder>| library_view(s).brushes.into_iter().find(|row| row.id == id);
+        let row = shown(&s).unwrap_or_else(|| panic!("{id} left Pinned"));
+        assert!(row.pinned && row.active, "{id}");
+        assert_eq!(row.swipe_actions.iter().map(|action| action.id).collect::<Vec<_>>(), ["unpin"]);
+        let menu = serde_json::to_string(&library_view(&s).brush_menu(id, &english).unwrap()).unwrap();
+        assert!(menu.contains("unpin_brush") && !menu.contains("show_in_library") && !menu.contains("move_brushes"), "{menu}");
+
+        brush_library(&mut s, BrushLibraryAction::UnpinBrush { id }).unwrap();
+        assert!(shown(&s).is_none());
+        brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+        assert_eq!(s.tools.pins, pins);
+        assert!(shown(&s).is_some());
+    }
+    let reopened = EditingState::restore(&serde_json::to_string(&s.editing_state()).unwrap(), &english);
+    assert_eq!(reopened.tools.pins, pins);
+}
+
+#[test]
 fn ctrl_z_under_selection_tool_undoes_brush_library_and_painting_returns_focus_to_document() {
     use crate::BrushLibraryAction;
     let mut s = open_brush_library(DefaultBrushPreset::GPen);
@@ -1563,7 +1598,7 @@ fn sketch_brush_and_sculpt_drawers_use_full_window_height_across_sets_and_pages(
     assert_eq!(bs.family, Some(BrushSetFamily::Drawing));
     let lib = bs.library.as_ref().expect("library page");
     assert_eq!(lib.family, Some(BrushSetFamily::Drawing));
-    assert_eq!(lib.sets.len(), 7);
+    assert_eq!(lib.sets.len(), 9);
     let expected_width = crate::DrawerScale::from_tile_height(crate::HeaderSize::Medium.tile()).brush_drawer_width();
     let initial_bounds = drawer.placement_in(&s.layout_resolve_input(), viewport, &[], None).unwrap().bounds;
     assert_eq!(initial_bounds.width, expected_width);
@@ -1966,7 +2001,7 @@ fn legacy_sculpt_order_survives_drawing_reorder_save_and_reload() {
 
     brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
     assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Sculpt)[..3], expected_sculpt);
-    assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing)[0], SetKey::Builtin(ToolGroup::Pen));
+    assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing)[0], SetKey::Builtin(ToolGroup::Pencil));
 }
 
 #[test]
@@ -1989,12 +2024,12 @@ fn undo_set_reorder_restores_all_displaced_sets() {
     let initial = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing).to_vec();
     assert_eq!(
         &initial[..3],
-        &[SetKey::Builtin(ToolGroup::Pen), SetKey::Builtin(ToolGroup::Pencil), SetKey::Builtin(ToolGroup::Pastel)]
+        &[SetKey::Builtin(ToolGroup::Pencil), SetKey::Builtin(ToolGroup::Pen), SetKey::Builtin(ToolGroup::Ink)]
     );
     brush_library(&mut s, BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Paint), to_index: 0 }).unwrap();
     let after_first = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing).to_vec();
     assert_eq!(after_first[0], SetKey::Builtin(ToolGroup::Paint));
-    assert_eq!(after_first[1], SetKey::Builtin(ToolGroup::Pen));
+    assert_eq!(after_first[1], SetKey::Builtin(ToolGroup::Pencil));
     brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
     assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing), initial.as_slice());
     brush_settings(&mut s, BrushSettingsAction::Redo).unwrap();

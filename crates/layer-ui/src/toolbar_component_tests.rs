@@ -1513,12 +1513,14 @@ fn slider_stamp_plan_uses_completed_writing_contact_and_tool_strength() {
 #[test]
 fn slider_stamp_plan_accepts_every_builtin_tool_context() {
     let mut s=session(Platform::Gtk);
+    let english=Localizer::shared(UiLanguage::English);
     let choices=brush_catalog().collect::<Vec<_>>();
     let mut actual=choices.iter().map(|choice|choice.id).collect::<Vec<_>>();
-    let mut expected=DefaultBrushPreset::ALL.map(|preset|preset as u32).to_vec();
+    let mut expected=DefaultBrushPreset::ALL.into_iter().map(|preset|preset as u32).filter(|&id|!crate::tools::is_retired(id)).collect::<Vec<_>>();
     actual.sort_unstable();expected.sort_unstable();
     assert_eq!(actual,expected);
-    for choice in choices {
+    for preset in DefaultBrushPreset::ALL {
+        let choice=crate::tools::brush_choice_localized(preset as u32,&english).unwrap();
         s.dispatch(UiAction::SelectBrush{id:choice.id}).unwrap();
         assert_eq!((s.state().toolbar_context().brush,s.state().brush.tool),(choice.id,crate::tools::tool(choice.id)));
         let brush=s.engine.configured_brush();brush.validate().unwrap();

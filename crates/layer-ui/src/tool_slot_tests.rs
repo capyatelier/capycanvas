@@ -64,8 +64,9 @@ fn selection_group_commands<'a>(items: impl IntoIterator<Item = &'a ToolSetItem>
 fn tool_group_commands_publish_medium_choices_and_remember_dynamic_icons() {
     for platform in Platform::ALL {
         for (command, groups) in [
-            (CommandId::Pencil, &[ToolGroup::Pencil, ToolGroup::Pastel][..]),
-            (CommandId::Brush, &[ToolGroup::Watercolor, ToolGroup::Paint, ToolGroup::Oil]),
+            (CommandId::Pencil, &[ToolGroup::Pencil, ToolGroup::Charcoal, ToolGroup::Pastel][..]),
+            (CommandId::Pen, &[ToolGroup::Pen, ToolGroup::Ink][..]),
+            (CommandId::Brush, &[ToolGroup::Watercolor, ToolGroup::Paint, ToolGroup::Oil][..]),
         ] {
             let control = ToolbarControl::Command { command };
             assert!(control.has_variants());
@@ -283,14 +284,14 @@ fn paint_groups_keep_all_blenders_at_their_origin() {
 
 #[test]
 fn tool_group_presets_leave_pinned_brushes_as_leaf_controls() {
-    for command in [CommandId::Pen, CommandId::Airbrush, CommandId::Liquify, CommandId::Eraser] {
+    for command in [CommandId::Airbrush, CommandId::Liquify, CommandId::Eraser] {
         assert!((ToolVariant::Command { command }).opens_set());
         let control = ToolbarControl::Command { command };
         assert!(control.has_variants());
         let (mut s, panel, ids) = group_fixture(Platform::Gtk, &[control]);
         let anchor = DrawerAnchor::Tile { panel, tile: ids[0] };
         let menu = slot_menu(&s, anchor);
-        let count = match command { CommandId::Pen => 10, CommandId::Airbrush => 2, _ => tools::brush_ids().filter(|&id| tools::tool(id).command() == command).count() };
+        let count = match command { CommandId::Airbrush => 2, _ => tools::brush_ids().filter(|&id| tools::tool(id).command() == command).count() };
         assert_eq!(menu.len(), count);
         for item in menu {
             let Some(UiAction::ChooseToolVariant { variant: ToolVariant::BrushPreset { id }, .. }) = item.action else { panic!("single-medium groups publish brush presets") };
@@ -1160,7 +1161,6 @@ fn preset_icons_follow_catalog_rows_remembered_tiles_and_canvas_cursors() {
         for (preset, icon) in [
             (DefaultBrushPreset::Marker, "marker"),
             (DefaultBrushPreset::Spray, "spray"),
-            (DefaultBrushPreset::DualTexture, "decoration"),
         ] {
             let (mut s, panel, ids) = slot_fixture(platform, &[ToolSlotId::Drawing]);
             let anchor = DrawerAnchor::Tile { panel, tile: ids[0] };
@@ -1186,6 +1186,21 @@ fn preset_icons_follow_catalog_rows_remembered_tiles_and_canvas_cursors() {
             assert_eq!(s.canvas_cursor().unwrap().segments[0].marker,
                 layer_render::tool_cursor_marker(icon).unwrap());
         }
+        let (mut s, panel, ids) = slot_fixture(platform, &[ToolSlotId::Drawing]);
+        let anchor = DrawerAnchor::Tile { panel, tile: ids[0] };
+        s.state.settings.cursor_shape = CursorShape::Tool;
+        s.state.settings.brush_outline = BrushOutline::Never;
+        let retired = DefaultBrushPreset::DualTexture as u32;
+        assert!(tools::brush_catalog().all(|item| item.id != retired));
+        s.dispatch(UiAction::SelectBrush { id: retired }).unwrap();
+        s.cursor_input(Some(event(&s, 1, PenPhase::Hover, 0.)));
+        assert_eq!(s.canvas_cursor().unwrap().segments[0].marker,
+            layer_render::tool_cursor_marker("decoration").unwrap());
+        invoke(&mut s, CommandId::Eraser);
+        let tile = s.panel_view(panel).unwrap().tiles.into_iter().find(|item| item.id == Some(ids[0])).unwrap();
+        assert_eq!(tile.choice.icon, "decoration");
+        activate_slot(&mut s, anchor);
+        assert_eq!(s.state().brush.preset, retired);
     }
 }
 
@@ -1404,4 +1419,53 @@ fn sketch_phone_bucket_opens_fill_and_shape_picker_while_paint_keeps_bucket() {
     paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_bucket } }).unwrap();
     paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_bucket } }).unwrap();
     assert_eq!(paint.state().customization.drawer.as_ref().and_then(|d| d.picker), None);
+}
+
+#[test]
+fn saved_toolbars_and_sets_open_retired_brushes_and_show_current_names() {
+    let english = Localizer::shared(UiLanguage::English);
+    let round_watercolor = DefaultBrushPreset::WatercolorWash as u32;
+    let retired: Vec<u32> = DefaultBrushPreset::ALL.into_iter().map(|preset| preset as u32).filter(|&id| tools::is_retired(id)).collect();
+    let mut editing = session(Platform::Gtk).editing_state();
+    let set = editing.tools.new_set(Tool::Brush, &english).unwrap();
+    editing.tools.members.insert(set, retired.clone());
+    let own = editing.tools.duplicate(round_watercolor, &english).unwrap();
+    editing.tools.rename(own, "Round Wash", &english).unwrap();
+    let editing = serde_json::to_string(&editing).unwrap();
+    let saved: Vec<u32> = retired.iter().copied().chain([round_watercolor, own]).collect();
+    let controls: Vec<_> = saved.iter().map(|&id| ToolbarControl::Brush { id }).collect();
+    let (s, panel, tiles) = group_fixture(Platform::Gtk, &controls);
+    let workspace = serde_json::to_string(&s.state().workspace).unwrap();
+
+    let mut restored = session(Platform::Gtk);
+    restored.restore_editing(EditingState::restore(&editing, &english)).unwrap();
+    restored.dispatch(UiAction::RestoreWorkspace { workspace: serde_json::from_str(&workspace).unwrap() }).unwrap();
+    assert_eq!(crate::brush_library::ResolvedLibrary::of(&restored.tools).brushes_of(set), retired);
+    let names = [round_watercolor, own].map(|id| crate::customization::tile_copy(restored.state(), ToolbarControl::Brush { id }).0.label);
+    assert_eq!(names, ["Round Watercolor", "Round Wash"]);
+    for (id, tile) in saved.into_iter().zip(tiles) {
+        activate_slot(&mut restored, DrawerAnchor::Tile { panel, tile });
+        assert_eq!(restored.state().brush.preset, id);
+    }
+}
+
+#[test]
+fn tool_slots_return_to_a_retired_brush() {
+    let retired: Vec<u32> = DefaultBrushPreset::ALL.into_iter().map(|preset| preset as u32).filter(|&id| tools::is_retired(id)).collect();
+    let controls: Vec<_> = ToolSlotId::ALL.into_iter().map(|slot| ToolbarControl::ToolSlot { slot })
+        .chain(retired.iter().map(|&id| ToolbarControl::Brush { id })).collect();
+    let (mut s, panel, tiles) = group_fixture(Platform::Gtk, &controls);
+    let mut returned = 0;
+    for (id, brush_tile) in retired.into_iter().zip(&tiles[ToolSlotId::ALL.len()..]) {
+        s.dispatch(UiAction::SelectBrush { id }).unwrap();
+        for (slot, &tile) in ToolSlotId::ALL.into_iter().zip(&tiles) {
+            if s.state().tool_slots.choices.get(&slot) != Some(&ToolVariant::BrushPreset { id }) { continue; }
+            invoke(&mut s, CommandId::Hand);
+            activate_slot(&mut s, DrawerAnchor::Tile { panel, tile });
+            assert_eq!(s.state().brush.preset, id, "{slot:?}");
+            assert!(s.panel_view(panel).unwrap().tiles.iter().find(|item| item.id == Some(*brush_tile)).unwrap().choice.selected, "{id}");
+            returned += 1;
+        }
+    }
+    assert!(returned > 0);
 }

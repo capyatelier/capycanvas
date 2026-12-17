@@ -33,8 +33,8 @@ CAN-25|canvas|image drop onto a layer row or canvas|drag:0,0|imports or places t
 TLB-01|toolbar|tool tile (Pen, Pencil, Paint Brush, Eraser, Airbrush, Blend, Liquify, Clone Stamp)|tap|invokes the tool's command and selects the tool|toolbar_components.rs:611|workspace|id:tile-toolbar-34|*
 TLB-02|toolbar|tool tile (Lasso, Auto select, Fill, Gradient, Transform, Line, Straight, Hand, Zoom, Eyedropper)|tap|invokes the tool's command and selects the tool|toolbar_components.rs:611|workspace|id:tile-toolbar-43|*
 TLB-03|toolbar|toolbar toggle tile (checkable command)|tap|toggles the command|toolbar_components.rs:643|-:the default toolbars hold no checkable command tile|-|-
-TLB-04|toolbar|tool tile|hold|touch or pen hold opens the tile's tool menu|tool_panels.rs:133|workspace|id:tile-toolbar-34|M & O:id:menu-monoline
-TLB-05|toolbar|tool tile|secondary|opens the tile's tool menu|tool_panels.rs:126|workspace|id:tile-toolbar-34|M & O:id:menu-monoline
+TLB-04|toolbar|tool tile|hold|touch or pen hold opens the tile's tool menu|tool_panels.rs:133|workspace|id:tile-toolbar-34|M & O:id:menu-ink
+TLB-05|toolbar|tool tile|secondary|opens the tile's tool menu|tool_panels.rs:126|workspace|id:tile-toolbar-34|M & O:id:menu-ink
 TLB-06|toolbar|Brush color tile|tap|selects the tool tile for the colour well|toolbar_components.rs:611|workspace|id:tile-toolbar-54|*
 TLB-07|toolbar|brush size slider tile bookmark button|tap|opens the slider's value preview|toolbar_components.rs:1262/1031|workspace>tap@id:tile-toolbar:21-55|id:slider-bookmark|A:ToggleSliderBookmark
 TLB-08|toolbar|brush size toolbar slider|drag:30,0|sets the brush size by dragging|toolbar_components.rs:802/1196/1215/1232|workspace|id:toolbar-size-55-slider|*
@@ -116,7 +116,7 @@ COL-15|colour|colour slot menu from toolbar|hold|opens the colour slot menu|work
 COL-16|colour|palette selector button|tap|opens the palette chooser|color_library.rs:253|workspace>tap@id:panel-tab-palettes|id:palette-chooser|O:id:palette-choice-2
 COL-17|colour|palette search field|type:Pixel|filters the palette list|color_library.rs:258|workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser|label:Find a palette|X:id:palette-choice-37
 COL-18|colour|palette list row|tap|opens the palette|color_library.rs:263|workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser|id:palette-choice-20|*
-COL-19|colour|colour name button|tap|starts renaming the selected colour|color_library.rs:281/304|workspace>tap@id:panel-tab-palettes|button:Charcoal|O:input:Charcoal
+COL-19|colour|colour name button|tap|starts renaming the selected colour|color_library.rs:281/304|workspace>tap@id:panel-tab-palettes|button:Charcoal@1|O:input:Charcoal
 COL-20|colour|Add current colour to palette button|tap|adds the current colour|color_library.rs:286|workspace>tap@id:panel-tab-palettes|label:Add current color to this palette|*
 COL-21|colour|palette tile|tap|uses the colour|color_library.rs:547|workspace>tap@id:panel-tab-palettes|label:Deep Water|*
 COL-22|colour|palette tile|secondary|opens the tile menu|color_library.rs:684|workspace>tap@id:panel-tab-palettes|label:Deep Water|M & O:id:menu-rename-color
@@ -190,11 +190,11 @@ CUS-04|customise|toolbar name field|type:Mine|names the toolbar|workspace_custom
 CUS-05|customise|tool picker name field|type:pen|names the tool picker draft|workspace_customization.rs:561|toolpicker|input:Search tools|A:Customize
 CUS-06|customise|tool picker search field|type:pen|searches the catalogue|workspace_customization.rs:584|newtoolbar|input:Search tools|O:label:Pen* & X:label:Sculpt*
 CUS-07|customise|control visibility check|tap|shows or hides the control|workspace_customization.rs:791|workspace>secondary@id:panel-tab-tool_settings>tap@id:menu-configure-tool-panel|id:panel-visible-ToolSettings|A:SetControlVisible
-CUS-08|customise|toolbar item radio check|tap|chooses the toolbar item|workspace_customization.rs:825|workspace>secondary@id:tile-toolbar-34|id:menu-monoline|A:ChooseToolVariant
+CUS-08|customise|toolbar item radio check|tap|chooses the toolbar item|workspace_customization.rs:825|workspace>secondary@id:tile-toolbar-34|id:menu-ink|A:ChooseToolVariant
 CUS-09|customise|picker select check|tap|selects the control for the toolbar|workspace_customization.rs:1216|toolpicker|label:Pen pressure*|A:Customize
 CUS-10|customise|brush size editor in the customise preview|type:50|sets the brush size|workspace_customization.rs:1378/1381|workspace|id:tool-setting-size|A:"size", value: 50
 CUS-11|customise|opacity editor in the customise preview|type:40|sets the brush opacity|workspace_customization.rs:1396/1399|workspace|id:tool-setting-flow|A:"flow", value: 0.4
-CUS-12|customise|brush dropdown in the customise preview|tap|selects the brush|workspace_customization.rs:1421|workspace>secondary@id:tile-toolbar-34|id:menu-monoline|A:ChooseToolVariant
+CUS-12|customise|brush dropdown in the customise preview|tap|selects the brush|workspace_customization.rs:1421|workspace>secondary@id:tile-toolbar-34|id:menu-ink|A:ChooseToolVariant
 CUS-13|customise|layer dropdown in the customise preview|tap|selects the layer|workspace_customization.rs:1436|workspace|id:layer-row-4|A:SelectRow
 CUS-14|customise|layer opacity editor in the customise preview|type:50|sets the layer opacity|workspace_customization.rs:1460|workspace|id:layer-opacity|A:Opacity
 WSM-01|workspaces|workspace switcher row|tap|switches to the workspace|workspace_switcher.rs:370;workspace_switcher_dialog.rs:213/260|-:eeds the workspace store and owner jobs of layer-ui-owner; the host session here reports workspace management as not connected|-|-
@@ -453,6 +453,6 @@ MNU-08|menu bar|Window menu item (Customize Workspace UI)|tap|runs the command a
 PNL-14|panels|panel tab menu item (Hide Layers panel)|tap|runs the panel menu action and closes the menu|workspace_customization.rs:1954|workspace>secondary@id:panel-tab-layers|id:menu-hide-layers-panel|*
 PNL-15|panels|group grip menu item (Icons only)|tap|runs the group menu action and closes the menu|workspace_customization.rs:1954|workspace>secondary@id:group-grip-16|id:menu-icons-only|*
 PNL-16|panels|collapsed column icon menu item (Auto-hide)|tap|runs the column menu action and closes the menu|workspace_customization.rs:1954|workspace>secondary@id:column-icon-layers|id:menu-auto-hide|*
-TLB-15|toolbar|tool tile menu item (Monoline brush)|tap|selects that brush and closes the menu|workspace_customization.rs:1954|workspace>secondary@id:tile-toolbar-34|id:menu-monoline|*
+TLB-15|toolbar|tool tile menu item (Ink set)|tap|selects that variant and closes the menu|workspace_customization.rs:1954|workspace>secondary@id:tile-toolbar-34|id:menu-ink|*
 LAY-35|layers|blend mode menu item (Multiply)|tap|sets the layer blend mode and closes the menu|workspace_customization.rs:1954|document>tap@id:layer-blend|id:menu-multiply|*
 COL-27|colour|colour swatch menu item (Swap)|tap|runs the swatch menu action and closes the menu|workspace_customization.rs:1954|workspace>secondary@label:Foreground color|id:color-swatch-swap|*
