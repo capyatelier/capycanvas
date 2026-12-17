@@ -76,7 +76,7 @@ fn sample_reservoir(slot: u32, loc: vec2<f32>) -> Held {
     let r10 = reservoir_buf[base + p0.y * 64u + p1.x];
     let r01 = reservoir_buf[base + p1.y * 64u + p0.x];
     let r11 = reservoir_buf[base + p1.y * 64u + p1.x];
-    let held = vec4<f32>(vec4<u32>(r00.y, r10.y, r01.y, r11.y) >> vec4<u32>(16u) & vec4<u32>(1u));
+    let held = vec4<f32>((vec4<u32>(r00.y, r10.y, r01.y, r11.y) >> vec4<u32>(16u)) & vec4<u32>(1u));
     let weight = mix(mix(held.x, held.y, t.x), mix(held.z, held.w, t.x), t.y);
     let paint = mix(mix(unpack_res(r00), unpack_res(r10), t.x), mix(unpack_res(r01), unpack_res(r11), t.x), t.y);
     return Held(paint / max(weight, 1e-6), weight > 0.0);

@@ -54,6 +54,7 @@ second tab adopts none, and both restore again after a relaunch;
 Chromium and checks that a worker encoded its tiles and that Transform shows it
 at 50% zoom, opens on it and applies a flip;
 `node apps/layer-web-gpu/smoke/watercolor-shader-smoke.mjs` validates the composed Watercolor WGSL module at 4 px and 8 px in WebGPU/Tint;
+`cargo test -p layer-render-wgpu --lib wgsl_parenthesizes` checks every renderer WGSL file for shifts and bitwise operators that browsers require in parentheses and native wgpu accepts without;
 `node apps/layer-web-gpu/smoke/watercolor-wet-flow-smoke.mjs` (`--site=DIR` reuses a built site) lifts a moving Watercolor stroke and checks that wet flow keeps scheduling frames and presenting without cursor input;
 `node apps/layer-web-gpu/smoke/menu-smoke.mjs` opens the File menu by press and
 closes it with Escape, a press on its owner and a press outside, and checks that

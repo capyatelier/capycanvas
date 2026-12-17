@@ -52,6 +52,8 @@ mod paper;
 mod bristle_table;
 #[cfg(test)]
 mod kernel_spirv;
+#[cfg(test)]
+mod wgsl_source_tests;
 mod color_sample;
 mod source_access;
 pub use source_access::pending_rasters;
