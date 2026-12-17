@@ -3193,7 +3193,8 @@ impl OwnerRuntime {
             navigator_resize_pending: self.navigator.deadline().is_some(),
             workspace_save_pending: self.workspaces.as_ref().is_some_and(WorkspaceController::save_pending),
             ui_snapshot_deferred: self.deferred_ui_snapshot,
-            thumbnails_pending: !self.thumbnails.deferred.is_empty() || !self.thumbnails.pending.is_empty() || !self.thumbnails.deferred_uploads.is_empty(),
+            thumbnails_pending: !self.thumbnails.deferred.is_empty() || !self.thumbnails.pending.is_empty() || !self.thumbnails.deferred_uploads.is_empty()
+                || !self.pending_brush_swatches.is_empty() || self.brush_textures.pending(),
             pending_document_edits: engine.has_pending_input() || engine.has_pending_document_edits(),
             document_revision: state.document_file.revision,
             camera_revision: state.camera.revision,
