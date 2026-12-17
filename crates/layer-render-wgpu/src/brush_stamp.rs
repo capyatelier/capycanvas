@@ -4,7 +4,7 @@ use layer_render::{BrushStampRequest, MAX_BRUSH_PAD_DABS, MAX_BRUSH_STAMP_SIDE};
 use std::collections::VecDeque;
 use wgpu::util::DeviceExt;
 
-const MAX_PAIRS_PER_SUBMISSION: u64 = 1<<20;
+pub(crate) const MAX_PAIRS_PER_SUBMISSION: u64 = 1<<20;
 
 pub(super) struct BrushStamps {
     layout: wgpu::BindGroupLayout,
@@ -91,7 +91,9 @@ impl BrushStamps {
     fn request(&mut self,r:&mut WgpuRasterizer,id:u64,request:&BrushStampRequest)->Result<bool,GpuRasterError> {
         if self.pending.is_some() {return Ok(false);}
         let [width,height]=request.size;
-        if request.dabs.len()>MAX_BRUSH_PAD_DABS || request.bounds.is_empty() || width%4!=0 || !(4..=MAX_BRUSH_STAMP_SIDE).contains(&width) || !(1..=MAX_BRUSH_STAMP_SIDE).contains(&height)
+        if (request.dabs.len() > MAX_BRUSH_PAD_DABS && !request.is_ordered_swatch_preview())
+            || request.bounds.is_empty() || width % 4 != 0
+            || !(4..=MAX_BRUSH_STAMP_SIDE).contains(&width) || !(1..=MAX_BRUSH_STAMP_SIDE).contains(&height)
             || [request.bounds.min.x,request.bounds.min.y,request.bounds.max.x,request.bounds.max.y]
                 .iter().any(|v|!v.is_finite())
             || request.shape_strength.is_some_and(|v|!(0.0..=1.0).contains(&v)) {return Err(GpuRasterError::InvalidImage);}

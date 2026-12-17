@@ -1616,6 +1616,7 @@ impl DabGenerator {
 
     fn ordered_context(&self) -> layer_core::OrderedStrokeContext { self.path.ctx.unwrap_or_default() }
     fn stroke_turn(&self, brush: &BrushSnapshot) -> f32 {
+        if self.ordered_context().steady { return 0.0; }
         brush.mappings.iter().take(MAX_BRUSH_MAPPINGS)
             .find(|m| m.target == BrushTarget::Rotation && m.sensor == BrushSensor::StrokeRandom)
             .map_or(0.0, |m| m.output_scale.max(0.0) * half_open_unit(hash32(self.stroke_seed ^ 0x517c_c1b7)))

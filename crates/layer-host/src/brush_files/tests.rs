@@ -1,3 +1,5 @@
+#[cfg(not(target_arch = "wasm32"))]
+mod procreate_preview;
 use super::sqlite::{Value as SqlValue, test_database};
 use super::*;
 use layer_core::authored::PortableId;
@@ -1273,21 +1275,16 @@ fn procreate_wet_mix_lays_paint_unless_the_brush_is_only_water() {
 fn procreate_preview_size_pressure_and_tilt_become_the_brush_preview() {
     let preview = |fields: Vec<(&'static str, f64)>| {
         let brush = procreate_brush(fields);
-        (layer_ui::BrushPreview::read(&brush.settings, layer_ui::BrushPreview::at_size(1.0)), brush.settings.get("size@tilt").copied())
+        (brush.options.as_ref().and_then(|o| o.preview).unwrap(), brush.settings.get("size@tilt").copied())
     };
-    let (unit, canvas) = (256.0 * 0.8157, layer_ui::PREVIEW_CANVAS[1] as f32 / layer_ui::PROCREATE_PREVIEW_CANVAS[1]);
-    let round = |v: f32| (v * 100.0).round() / 100.0;
     let (oil, _) = preview(vec![("maxSize", 3.004), ("minSize", 0.0493), ("previewSize", 0.096), ("previewPressureMinimum", 0.324), ("previewPressureScale", 0.679), ("previewTiltEnabled", 1.0), ("previewTiltAngleOffset", 0.524)]);
-    let share = 0.096 / (3.004 / 2.0) + 0.02 * 9.5;
-    assert_eq!(round(oil.size), round((0.0493 * unit + (3.004 - 0.0493) * unit * share) * canvas));
-    assert_eq!((oil.pressure_min, oil.pressure_scale, oil.tilt_angle), (0.324, 0.679, Some(0.524)));
-    let (pencil, _) = preview(vec![("maxSize", 0.041), ("minSize", 0.011), ("previewSize", 1.0)]);
-    assert_eq!(round(pencil.size), round(0.041 * unit * canvas), "a small brush previews at its largest size");
+    assert!((oil.size - 0.096).abs() < 1e-6 && (oil.pressure_min - 0.324).abs() < 1e-6);
+    assert!((oil.pressure_scale - 0.679 * 0.5).abs() < 1e-6 && oil.tilt_enabled && (oil.tilt_offset - 0.524).abs() < 1e-6);
     let (plain, _) = preview(vec![]);
-    assert_eq!((round(plain.size), plain.pressure_min, plain.pressure_scale, plain.tilt_angle), (round(unit * 0.49 * canvas), 0.0, 1.0, None));
+    assert_eq!((plain.size, plain.pressure_min, plain.pressure_scale, plain.tilt_enabled), (0.3, 0.0, 0.5, false));
     let (leaning, tilt) = preview(vec![("maxSize", 0.25), ("dynamicsTiltSize", 1.0), ("previewSize", 0.5)]);
     assert_eq!(tilt, None);
-    assert_eq!(round(leaning.size), round(0.25 * unit * 0.69 * canvas), "an upright pen previews at Procreate's size");
+    assert_eq!(leaning.size, 0.5);
 }
 
 #[test]
@@ -3064,13 +3061,10 @@ fn procreate_imports_edges_pressure_smoothing_and_preview_fields() {
     assert_eq!(snap.stabilization.pressure_smoothing, 0.15);
     assert_eq!(brush.settings.get("opacity@pressure"), Some(&0.8));
     assert_eq!([snap.bounds.minimum_opacity, snap.bounds.maximum_opacity], [1.0, 1.0]);
-    let preview = layer_ui::BrushPreview::read(&brush.settings, layer_ui::BrushPreview::at_size(1.0));
-    assert_eq!(preview.tilt_angle, Some(-0.675));
+    let preview = snap.options.as_deref().and_then(|o| o.preview).unwrap();
+    assert!(preview.tilt_enabled && (preview.tilt_offset + 0.675).abs() < 1e-6);
     assert!(!preview.wet_mix);
-    let share = (0.3_f32 * 0.8 + 0.02 * 9.5 + 0.3).clamp(0.0, 1.0);
-    let canvas = layer_ui::PREVIEW_CANVAS[1] as f32 / layer_ui::PROCREATE_PREVIEW_CANVAS[1];
-    let expected_size = (0.1 * unit + (2.0 - 0.1) * unit * share) * canvas;
-    assert!((preview.size - expected_size).abs() < 0.1, "preview size {} vs {}", preview.size, expected_size);
+    assert!((preview.size - 0.3).abs() < 1e-6);
 }
 
 #[test]

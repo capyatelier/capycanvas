@@ -320,41 +320,102 @@ pub const SWATCH_FRAME: [u32; 2] = [400, 80];
 const PAD_TEXT_GAP: f32 = 2.;
 const SWATCH_FIT_ATTEMPTS: u32 = 4;
 
+fn swatch_pen_event(
+    [i, last]: [u32; 2], micros: u64, [x, y]: [f32; 2], pressure: f32,
+    tilt_radians: [f32; 2], tool: layer_engine::ToolKind, flags: layer_engine::SampleFlags,
+) -> layer_engine::PenEvent {
+    let phase = if i == 0 {
+        layer_engine::PenPhase::Down
+    } else if i == last {
+        layer_engine::PenPhase::Up
+    } else {
+        layer_engine::PenPhase::Move
+    };
+    layer_engine::PenEvent {
+        device_id: 1, sequence: u64::from(i), timestamp_ns: micros * 1_000, view_revision: 0,
+        surface_position: Point { x, y }, pressure, tilt_radians, twist_radians: 0.0, distance: 0.0,
+        phase, tool, flags,
+    }
+}
+
 pub fn swatch_stroke(preview: &crate::BrushPreview, brush: &mut BrushSnapshot, canvas: [f32; 2]) -> Vec<layer_engine::PenEvent> {
     let lean = brush.contact.is_some_and(|c| c.dry.is_some()).then_some(std::f32::consts::FRAC_PI_4);
     brush.diameter = preview.diameter(canvas);
     if !preview.wet_mix {
-        brush.wet_mix.dilution = 0.0;
+        brush.wet_mix = Default::default();
+        brush.transport = None;
     }
     brush.bounds.minimum_size = brush.bounds.minimum_size.min(brush.diameter).max(0.01);
     brush.bounds.maximum_size = brush.bounds.maximum_size.max(brush.diameter).max(brush.bounds.minimum_size);
     brush.stabilization.strength = 0.;
     brush.stabilization.pressure_smoothing = 0.;
     let samples: Vec<_> = preview.samples(canvas).collect();
-    let last = samples.len().saturating_sub(1);
-    samples.into_iter().enumerate().map(|(i, sample)| {
-        let tilt = lean.map(|lean| [lean, 0.0]).or(sample.tilt);
+    let last = samples.len().saturating_sub(1) as u32;
+    samples.into_iter().enumerate().map(|(i, s)| {
+        let tilt = lean.map(|lean| [lean, 0.0]).or(s.tilt);
         let mut flags = layer_engine::SampleFlags::PRIMARY;
-        if tilt.is_some() {
-            flags.0 |= layer_engine::SampleFlags::MEASURED_TILT.0;
-        }
-        layer_engine::PenEvent {
-            device_id: 1,
-            sequence: i as u64,
-            timestamp_ns: sample.micros * 1_000,
-            view_revision: 0,
-            surface_position: Point { x: sample.position[0], y: sample.position[1] },
-            pressure: sample.pressure,
-            tilt_radians: tilt.unwrap_or_default(),
-            twist_radians: 0.0,
-            distance: 0.0,
-            phase: if i == 0 { layer_engine::PenPhase::Down } else if i == last { layer_engine::PenPhase::Up } else { layer_engine::PenPhase::Move },
-            tool: layer_engine::ToolKind::Mouse,
-            flags,
-        }
+        if tilt.is_some() { flags.0 |= layer_engine::SampleFlags::MEASURED_TILT.0; }
+        swatch_pen_event(
+            [i as u32, last], s.micros, s.position, s.pressure, tilt.unwrap_or_default(),
+            layer_engine::ToolKind::Mouse, flags,
+        )
     }).collect()
 }
 
+fn authored_swatch_events(params: layer_core::StrokePreviewParams) -> Vec<layer_engine::PenEvent> {
+    let scale = params.pressure_scale.clamp(-1.0, 1.0);
+    let base_az = params.tilt_offset.clamp(-1.0, 1.0) * std::f32::consts::FRAC_PI_2;
+    (0..=35u32).map(|i| {
+        let t = i as f32 / 35.0;
+        let pressure = (params.pressure_min + 2.04 * scale * crate::brush_previews::preview_pressure_response(t))
+            .clamp(0.0, 1.0);
+        let az = base_az + if i == 0 { 0.0 } else { 0.053_382 };
+        let tilt = if az != 0.0 { [1e-3 * az.cos(), 1e-3 * az.sin()] } else { [0.0; 2] };
+        swatch_pen_event(
+            [i, 35], (u64::from(i) * 1_000_000 + 120) / 240,
+            crate::brush_previews::path(t, crate::PROCREATE_PREVIEW_CANVAS),
+            pressure, tilt, layer_engine::ToolKind::Pen, layer_engine::SampleFlags::PRIMARY,
+        )
+    }).collect()
+}
+
+fn prepare_authored_preview(
+    brush: &mut BrushSnapshot, p: layer_core::StrokePreviewParams, canvas: [f32; 2],
+) -> Option<layer_render::Dab> {
+    brush.stabilization.strength = 0.;
+    brush.stabilization.pressure_smoothing = 0.;
+    brush.color_rgba_linear = [1.0; 4];
+    brush.opacity = 1.0;
+    brush.rendering.burnt_edge = 0.0;
+    if !p.wet_mix {
+        brush.wet_mix = Default::default();
+        brush.transport = None;
+    }
+    let (lower, upper) = brush.resolved_size_bounds();
+    let scale = canvas[1] / crate::PROCREATE_PREVIEW_CANVAS[1];
+    if p.stamp {
+        let lo = lower.clamp(0.0, upper);
+        let d = ((lo + (upper - lo) * p.size.clamp(0.0, 1.0)) * scale).max(1.0);
+        brush.diameter = d;
+        let gd = brush.grain.as_ref().map_or(0.0, |g| g.depth);
+        return Some(layer_render::Dab {
+            center: Point { x: 0.5 * canvas[0], y: 0.5 * canvas[1] }, radii: [0.5 * d; 2], rotation: [1.0, 0.0],
+            motion: [0.0; 2], color_rgba_linear: [1.0; 4], flow: 1.0, hardness: brush.hardness,
+            texture_sign: [1.0; 2], material: [gd, 0.0, 0.0, 0.0], previous: [0.0; 4],
+            contact: [1.0, 0.0, 0.0, 0.0], previous_contact: [0.0, 0.0, 0.0, 1.0],
+        });
+    }
+    let u = upper / layer_core::tip_unit_px(matches!(brush.tip, layer_core::BrushTip::AnalyticEllipse));
+    let h = if u < 4.0 { 9.5 * (0.1 - u.min(0.08)) } else { 0.0 };
+    let speed = brush.mappings.iter().find(|m| {
+        m.sensor == layer_core::BrushSensor::Speed && m.target == layer_core::BrushTarget::Diameter
+    }).map_or(0.0, |m| m.output_scale.abs());
+    let raw_s = 0.3 * speed + h + p.size / (u * 0.5).max(1.0);
+    let s = if raw_s.is_finite() { raw_s.clamp(0.0, 1.0) } else { 0.0 };
+    let lo = lower.min(upper);
+    brush.diameter = ((lo + (upper - lo) * s) * scale).max(0.5);
+    None
+}
 pub(crate) fn shape_only(tool: Tool, brush: &BrushSnapshot) -> bool {
     tool == Tool::Eraser || brush.moves_paint_only() || crate::tools::is_retouching(tool)
 }
@@ -377,7 +438,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         let purpose = if self.ring_previews_taper() { StampPurpose::Taper } else { StampPurpose::Dab };
         self.preview_key_with(purpose, self.shown_brush(), None)
     }
-    pub(crate) fn preview_key_with(&self, purpose: StampPurpose, brush: BrushSnapshot, geometry: Option<StampGeometry>) -> PreviewKey {
+    pub(crate) fn preview_key_with(
+        &self, purpose: StampPurpose, mut brush: BrushSnapshot, mut geometry: Option<StampGeometry>,
+    ) -> PreviewKey {
+        if matches!(purpose, StampPurpose::Swatch(_)) && brush.options.as_deref().and_then(|o| o.preview).is_some() {
+            brush.diameter = 1.0;
+            brush.opacity = 1.0;
+            brush.color_rgba_linear = [1.0; 4];
+            if let Some(opts) = brush.options.as_mut() {
+                let o = std::sync::Arc::make_mut(opts);
+                o.tool_pairs = [None; 3];
+                o.finger_pressure = [1.0; 3];
+            }
+            if let Some(g) = geometry.as_mut() { g.preview = crate::BrushPreview::at_size(16.); }
+        }
         let document = self.engine().document();
         let paper = brush.grain.is_some().then(|| std::sync::Arc::new(document.paper(document.working.target)));
         (purpose, brush, paper, geometry)
@@ -431,10 +505,27 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             StampPurpose::Swatch(_) | StampPurpose::Pad => {
                 let Some(swatch) = geometry else { return Err("The preview has no size".into()) };
+                let authored = brush.options.as_deref().and_then(|o| o.preview);
                 swatch_frame = (swatch.bounds(), swatch.frame);
                 let stroke = |mut brush: BrushSnapshot, [scale, lift]: [f32; 2]| {
-                    let mut events = swatch_stroke(&swatch.preview, &mut brush, [swatch.canvas[0], swatch.canvas[1] * scale]);
-                    events.iter_mut().for_each(|event| event.surface_position.y += lift);
+                    let canvas = [swatch.canvas[0], swatch.canvas[1] * scale];
+                    let events = if let Some(p) = authored {
+                        if let Some(mut dab) = prepare_authored_preview(&mut brush, p, canvas) {
+                            dab.center.y += lift;
+                            return Ok::<_, String>((brush, Vec::new(), vec![dab]));
+                        }
+                        let mut ev = authored_swatch_events(p);
+                        let [sx, sy] = [canvas[0] / crate::PROCREATE_PREVIEW_CANVAS[0], canvas[1] / 324.0];
+                        for e in &mut ev {
+                            e.surface_position.x *= sx;
+                            e.surface_position.y = e.surface_position.y * sy + lift;
+                        }
+                        ev
+                    } else {
+                        let mut ev = swatch_stroke(&swatch.preview, &mut brush, canvas);
+                        ev.iter_mut().for_each(|event| event.surface_position.y += lift);
+                        ev
+                    };
                     let target_dabs = (MAX_BRUSH_PAD_DABS * 7 / 8) as f32;
                     let mut attempts = 1;
                     loop {
@@ -442,8 +533,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                             .engine()
                             .resolve_preview_stroke(&brush, &events, [1., 0., 0., 1., 0., 0.], 1., false)
                             .map_err(|e| e.to_string())?;
-                        if dabs.len() <= MAX_BRUSH_PAD_DABS || attempts == SWATCH_FIT_ATTEMPTS {
-                            dabs.truncate(MAX_BRUSH_PAD_DABS);
+                        let shape_strength = shape_only(tool, &resolved).then(|| {
+                            if matches!(purpose, StampPurpose::Swatch(_)) { 1. }
+                            else { ToolbarNumericBinding::BrushStrength.field(self.state()).map_or(1., |f| f.value) }
+                        });
+                        let colored_ground = matches!(purpose, StampPurpose::Pad)
+                            && shape_strength.is_none() && resolved.previews_in_color();
+                        let can_unbounded = authored.is_some() && BrushStampRequest::ordered_swatch_eligible(
+                            &DabStyle::for_brush(&resolved, StrokeTool::Brush),
+                            swatch.bounds(), swatch.frame, shape_strength, colored_ground,
+                        );
+                        if can_unbounded || dabs.len() <= MAX_BRUSH_PAD_DABS || attempts == SWATCH_FIT_ATTEMPTS {
+                            if !can_unbounded { dabs.truncate(MAX_BRUSH_PAD_DABS); }
                             return Ok::<_, String>((resolved, points, dabs));
                         }
                         brush.spacing = (brush.spacing * dabs.len() as f32 / target_dabs).clamp(0.005, 10.0);
@@ -567,5 +668,43 @@ impl<R: CanvasRenderer> UiSession<R> {
             .map(|(_, _, stamp)| stamp.clone());
         Ok(delivered.or(fallback)
             .map(|mut stamp| { stamp.pending = !current; stamp.view_scale = self.document_scale(); stamp }))
+    }
+}
+
+#[cfg(test)]
+pub(crate) use tests::swatch_events;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn swatch_events(preview: &crate::BrushPreview, lean: Option<f32>) -> Vec<layer_engine::PenEvent> {
+        let mut events = swatch_stroke(preview, &mut BrushSnapshot::default(), crate::PROCREATE_PREVIEW_CANVAS);
+        if let Some(l) = lean {
+            for e in &mut events { e.tilt_radians = [l, 0.0]; e.flags.0 |= layer_engine::SampleFlags::MEASURED_TILT.0; }
+        }
+        events
+    }
+
+    #[test]
+    fn v1_signed_pressure_interior_samples() {
+        let mut worst = 0_f32;
+        for (minimum, scale, expected) in [
+            (0.1_f32, 0.4_f32, [0.18643472_f32, 0.64246535, 0.91856503]),
+            (0.9, -0.4, [0.81356525, 0.35753462, 0.08143499]),
+        ] {
+            let events = authored_swatch_events(layer_core::StrokePreviewParams {
+                pressure_min: minimum, pressure_scale: scale, ..Default::default()
+            });
+            assert_eq!(events.len(), 36);
+            for (i, want) in [0usize, 10, 17].into_iter().zip(expected) {
+                for j in [i, 35 - i] {
+                    let actual = events[j].pressure;
+                    eprintln!("scale {scale}, sample {j}, expected {want}, got {actual}");
+                    worst = worst.max((actual - want).abs());
+                }
+            }
+        }
+        assert!(worst < 0.000002, "{worst}");
     }
 }

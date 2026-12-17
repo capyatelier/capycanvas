@@ -92,3 +92,14 @@ fn step_rule(rule: u32, s: f32, w_in: f32, cap: f32) -> f32 {
         default: { return select(s + (1.0 - s) * w, 1.0, w >= 1.0); }
     }
 }
+
+fn post_ordered_mask(loc_y: f32, m_in: f32, lod: f32, grad_k: f32, post: vec3<f32>, direct: bool) -> f32 {
+    var m = m_in;
+    if !direct && grad_k > 0.0 {
+        let g = 1.0 - grad_k * (1.0 - clamp(loc_y * post.x + 0.5, 0.0, 1.0));
+        m *= g * g * g;
+    }
+    if post.y > 1.0 { m = clamp(post.y * m - post.z, 0.0, 1.0); }
+    if !direct && lod < 0.0 { let s = min(-2.0 * lod, 1.0); m *= s * s; }
+    return m;
+}

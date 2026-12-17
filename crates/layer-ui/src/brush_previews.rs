@@ -32,12 +32,12 @@ pub const PREVIEW_WET_MIX: &str = "preview_wet_mix";
 pub(crate) const PREVIEW_SETTINGS: [&str; 5] = [PREVIEW_SIZE, PREVIEW_PRESSURE_MIN, PREVIEW_PRESSURE_SCALE, PREVIEW_TILT_ANGLE, PREVIEW_WET_MIX];
 
 pub const PROCREATE_PREVIEW_CANVAS: [f32; 2] = [1060.0, 324.0];
-const PATH_START: [f32; 2] = [122.07, 133.71];
+const PATH_START: [f32; 2] = [122.06892, 133.71185];
 const PATH_LENGTH: f32 = 810.0;
-const PATH_SLOPE_DEGREES: f32 = 6.0;
-const SWING: f32 = 60.0;
+const PATH_SLOPE_DEGREES: f32 = 6.000014;
+const SWING: f32 = 60.00541;
 const SWING_PHASE: f32 = FRAC_PI_3;
-const SWING_TURN: f32 = 3.759;
+const SWING_TURN: f32 = 3.7591707;
 const SWELL_WIDTH: f32 = 1.0 / 3.0;
 const PRESSURE_GAIN: f32 = 1.02;
 const SAMPLES: u32 = 35;
@@ -46,6 +46,11 @@ const DEFAULT_SIZES: [f32; 2] = [16.0, 100.0];
 const TURNED_PEN_LEAN: f32 = 0.05;
 const SIZE_LIMIT: [f32; 2] = [0.5, 2048.0];
 const TILT_ANGLE_LIMIT: f32 = 4.0;
+const SWATCH_PRESSURE_HALF: [f32; 18] = [
+    0.1059249, 0.1359825, 0.172023, 0.2144414, 0.2634203, 0.3188661,
+    0.3803522, 0.4470768, 0.5178415, 0.591058, 0.664786, 0.7368043,
+    0.8047129, 0.8660606, 0.9184895, 0.9598836, 0.9885111, 1.0031434,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BrushPreview {
@@ -129,13 +134,21 @@ impl BrushPreview {
     }
 }
 
-fn path(along: f32, [width, height]: [f32; 2]) -> [f32; 2] {
+pub(crate) fn preview_pressure_response(along: f32) -> f32 {
+    let j = 35.0 * along.clamp(0.0, 1.0);
+    let i = (j.trunc() as usize).min(34);
+    let at = |k: usize| SWATCH_PRESSURE_HALF[if k < 18 { k } else { 35 - k }];
+    let a = at(i);
+    a + (at(i + 1) - a) * (j - i as f32)
+}
+
+pub(crate) fn path(along: f32, [width, height]: [f32; 2]) -> [f32; 2] {
     let (sin, cos) = PATH_SLOPE_DEGREES.to_radians().sin_cos();
     let forward = PATH_LENGTH * along;
     let across = SWING * (SWING_PHASE + SWING_TURN * along).sin();
     [
-        (PATH_START[0] + cos * forward - sin * across) * width / PROCREATE_PREVIEW_CANVAS[0],
-        (PATH_START[1] + sin * forward + cos * across) * height / PROCREATE_PREVIEW_CANVAS[1],
+        (PATH_START[0] + cos * forward - sin * across) * (width / PROCREATE_PREVIEW_CANVAS[0]),
+        (PATH_START[1] + sin * forward + cos * across) * (height / PROCREATE_PREVIEW_CANVAS[1]),
     ]
 }
 

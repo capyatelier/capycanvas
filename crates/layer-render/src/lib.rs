@@ -1051,6 +1051,28 @@ pub struct BrushStampRequest {
     pub colored_ground: bool,
 }
 
+impl BrushStampRequest {
+    pub fn ordered_swatch_eligible(
+        style: &DabStyle,
+        bounds: layer_core::Rect,
+        size: [u32; 2],
+        shape_strength: Option<f32>,
+        colored_ground: bool,
+    ) -> bool {
+        let bw = (bounds.max.x - bounds.min.x).abs();
+        let bh = (bounds.max.y - bounds.min.y).abs();
+        let has_second = stamp_second_field(style, false).is_some_and(|s| !s.mode.shades() || colored_ground);
+        style.is_stamp() && style.ordered_stamp && !style.stamp_wet_mix()
+            && shape_strength.is_none() && !has_second
+            && bounds.min.x == 0.0 && bounds.min.y == 0.0
+            && bw >= size[0] as f32 && bh >= size[1] as f32 && bw <= 2048.0 && bh <= 1024.0
+    }
+
+    pub fn is_ordered_swatch_preview(&self) -> bool {
+        Self::ordered_swatch_eligible(&self.style, self.bounds, self.size, self.shape_strength, self.colored_ground)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct VectorPreview { pub owner: OccurrenceHandle, pub path: std::sync::Arc<layer_core::authored::vector::PathItem>, pub revision: u64 }
 /// Selected paths of a vector layer shown moved by `transform`, a document

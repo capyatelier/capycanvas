@@ -4180,7 +4180,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return Ok((brush.clone(), Vec::new(), Vec::new()));
         };
         let resolved = Self::resolve_brush_for_input(brush, &first, Some(input_scale)).into_owned();
-        let ordered_context = self.resolve_ordered_context(&first, StrokeTool::Brush, &resolved, input_scale, true);
+        let mut ordered_context = self.resolve_ordered_context(&first, StrokeTool::Brush, &resolved, input_scale, true);
+        if !apply_calibration {
+            ordered_context.tilt_measured = first.flags.contains(SampleFlags::MEASURED_TILT);
+            ordered_context.steady = true;
+        }
         let transform = ViewTransform { revision: 0, surface_to_document };
         let (pressure_curve, tilt_curve) = if apply_calibration {
             (self.settings.pressure.clone(), self.settings.tilt.clone())

@@ -1,0 +1,105 @@
+use layer_core::SourceTarget;
+use layer_render::{CanvasRenderer, FramePacket, HostImage, WetStatus, BrushStampRequest};
+type Field = (&'static str,f64);
+
+fn source(fields: &[Field]) -> Vec<Field> {
+    let mut values = vec![
+        ("minSize", 0.), ("maxSize", 0.25), ("paintSize", 1.), ("paintOpacity", 1.),
+        ("plotSpacingVersion", 1.), ("plotSpacing", 0.1), ("dynamicsPressureSize", 0.),
+        ("dynamicsPressureOpacity", 0.), ("plotSmoothing", 0.), ("shapeRoundness", 1.),
+        ("shapeOrientation", 1.),
+    ];
+    values.retain(|(name, _)| !fields.iter().any(|f| f.0 == *name));
+    values.extend_from_slice(fields);
+    values
+}
+
+#[derive(Default)]
+struct Trace {
+    card: Option<BrushStampRequest>,
+}
+
+impl CanvasRenderer for Trace {
+    type Error = std::convert::Infallible;
+    fn wet_status(&mut self) -> WetStatus { WetStatus::default() }
+    fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+    fn set_display_rate(&mut self, _: u32) {}
+    fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+    fn prepare_asset(&mut self, _: &layer_core::AssetId, _: HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+    fn release_asset(&mut self, _: &layer_core::AssetId) {}
+    fn request_brush_stamp(&mut self, _: u64, request: &layer_render::BrushStampRequest) -> Result<bool, Self::Error> {
+        self.card = Some(request.clone());
+        Ok(true)
+    }
+    fn submit(&mut self, _:FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+}
+
+fn document() -> layer_core::Document {
+    layer_core::Document::new(layer_core::authored::PortableId::random(), 512, 256,
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() })
+}
+
+fn swatch(fields: &[Field], files: &[(&str, &[u8])]) -> BrushStampRequest {
+    use layer_ui::{BrushLibraryOp, Localizer, Platform, ToolMemory, ToolSlotMemory, UiLanguage, UiSession};
+    use layer_ui::brush_pack::ImportPackFilePlan;
+    use super::{BrushJobBudget, build_procreate_archive, build_zip, read_brush_file};
+    use std::{io::Cursor, sync::atomic::AtomicBool};
+    let archive = build_procreate_archive(|b| {
+        let mut args: Vec<_> = source(fields).into_iter().map(|(k,v)| (k, super::super::plist::Value::Real(v))).collect();
+        args.push(("name", b.string("Preview")));
+        args
+    }, 100_000);
+    let members: Vec<_> = [("Brush.archive",archive.as_slice())].into_iter().chain(files.iter().copied())
+        .map(|(k,v)| (k,v,0,v.len() as u64)).collect();
+    let raw = build_zip(&members);
+    let manifest = read_brush_file(&mut Cursor::new(&raw), "Card.brush", None,
+        &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest;
+    let mut memory = ToolMemory::default();
+    let mut slots = ToolSlotMemory::default();
+    let localizer = Localizer::shared(UiLanguage::English);
+    let files = vec![ImportPackFilePlan { manifest, source_name: "Card.brush".into(), notes: vec![] }];
+    BrushLibraryOp::ImportPack { files, skipped: vec![] }.apply(&mut memory, &mut slots, &localizer).unwrap();
+    let id = memory.own_brush_uids().next().unwrap().0;
+    let mut session = UiSession::new(Trace::default(), document(), [512,256], Platform::Gtk).unwrap();
+    session.apply_tools_reload(memory, slots).unwrap();
+    assert!(session.brush_swatch(id,None).unwrap().is_none());
+    let request = session.renderer_mut().card.take().unwrap();
+    assert!(session.brush_swatch(id,None).unwrap().is_none());
+    assert!(session.renderer_mut().card.is_none(), "identical pending request resubmitted");
+    request
+}
+
+#[test]
+fn dense_imported_card_reaches_the_renderer() {
+    use std::time::{Duration,Instant};
+    let mut failures = Vec::new();
+    for (i,(wet,mix,spacing)) in [
+        (false,0.,0.05), (false,0.45,0.5), (true,0.45,0.5),
+        (false,0.45,0.05), (true,0.45,0.05),
+    ].into_iter().enumerate() {
+        let mut gpu = layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let b = swatch(&[("maxSize",0.0625),("previewSize",0.3),("plotSpacing",spacing),
+            ("shapeCount",0.2),("dynamicsMix",mix),("dynamicsWetAccumulation",0.6),
+            ("previewWetMixEnabled",f64::from(wet))], &[]);
+        let deadline = Instant::now()+Duration::from_secs(45);
+        let answer = loop {
+            match gpu.request_brush_stamp(500+i as u64,&b) {
+                Ok(false) => { assert!(Instant::now()<deadline); std::thread::yield_now(); },
+                other => break other,
+            }
+        };
+        let active = b.style.stamp_wet_mix();
+        eprintln!("case {i} wet={wet} mix={mix} active={active} dabs={} spacing={} pull={} dilution={} submit={answer:?}",
+            b.dabs.len(),b.style.spacing,b.style.wet_mix.pull,b.style.wet_mix.dilution);
+        if answer.is_err() { failures.push(i); }
+    }
+    assert!(failures.is_empty(),"rejected imported preview cases {failures:?}");
+}
+
+#[test]
+fn preview_transport_off_is_dry_even_with_pull() {
+    let b = swatch(&[("maxSize",0.0625),("previewSize",0.3),("plotSpacing",0.5),
+        ("shapeCount",0.2),("dynamicsMix",0.45),("dynamicsWetAccumulation",0.6),
+        ("previewWetMixEnabled",0.)], &[]);
+    assert!(!b.style.stamp_wet_mix(),"active {:?}",b.style.wet_mix);
+}

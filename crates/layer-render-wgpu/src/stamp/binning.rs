@@ -252,6 +252,17 @@ pub(crate) struct PreviewDab {
     pub extra: [f32; 4],
     pub grain_xform: [f32; 4],
     pub grain_lod: [f32; 4],
+    pub post: [f32; 4],
+}
+
+pub(crate) fn ordered_post_params(dab: &Dab, analytic: bool, hy: f32) -> (f32, [f32; 3]) {
+    let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let gk = fin(dab.previous_contact[0]).max(0.0).sqrt().min(1.0);
+    let gh = if analytic { 0.5 * hy / (hy + std::f32::consts::FRAC_1_SQRT_2) } else { 0.5 };
+    let bb = 8.0 * fin(dab.material[3]).clamp(0.0, 2.0);
+    let bp = fin(dab.contact[3]).clamp(0.0, 1.0);
+    let bsub = if bb > 0.0 { bb / (bb * bp).max(1e-4).sqrt() } else { 0.0 };
+    (gk, [gh, 1.0 + bb, bsub])
 }
 
 pub(crate) fn native_quant_params(
@@ -363,15 +374,6 @@ pub(crate) fn hairlines<'a>(dabs: &'a [Dab], style: &DabStyle, display_shift: u3
 pub(crate) fn dab_is_fed(rule: BrushAccumulation, dab: &Dab) -> bool {
     let (eff_flow, cap) = dab_flow_cap(rule, dab);
     eff_flow > 0.0 && cap > 0.0
-}
-
-pub(crate) fn encode_dab_geom(
-    dab: &Dab,
-    tip_side: u32,
-    style: &DabStyle,
-) -> ([f32; 2], [f32; 2], f32, f32) {
-    let (ax, ay, lod, edge, _) = encode_dab_geom_shifted(dab, tip_side, style, 0);
-    (ax, ay, lod, edge)
 }
 
 pub(crate) fn encode_dab_geom_shifted(
@@ -1023,14 +1025,8 @@ pub(crate) fn bin_dabs_shifted(
             };
             let extra_idx = extras.len() as u32;
             let (fade, post) = if style.ordered_stamp {
-                let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
-                let gk = fin(dab.previous_contact[0]).max(0.0).sqrt().min(1.0);
-                let hy = signed_radii[1].abs();
-                let gh = if analytic { 0.5 * hy / (hy + std::f32::consts::FRAC_1_SQRT_2) } else { 0.5 };
-                let bb = 8.0 * fin(dab.material[3]).clamp(0.0, 2.0);
-                let bp = fin(dab.contact[3]).clamp(0.0, 1.0);
-                let bsub = if bb > 0.0 { bb / (bb * bp).max(1e-4).sqrt() } else { 0.0 };
-                ([goff[0], goff[1], glod, gk], [gh, 1.0 + bb, bsub])
+                let (gk, post) = ordered_post_params(dab, analytic, signed_radii[1].abs());
+                ([goff[0], goff[1], glod, gk], post)
             } else {
                 let [fx, fy] = dab_tilt_fade(dab, display_shift);
                 ([fx, fy, glod, 0.0], [0.0, 1.0, 0.0])

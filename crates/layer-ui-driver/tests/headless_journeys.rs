@@ -5953,7 +5953,21 @@ fn write_test_procreate_brushset(path: &std::path::Path) -> String {
             tip_pixels[y * 32 + x] = ((1.0 - (d / 14.0)).clamp(0.0, 1.0) * 255.0) as u8;
         }
     }
-    let tip_id = layer_core::tip_masks::tip_identity(32, 32, &tip_pixels);
+    let mut resampled = Vec::with_capacity(256 * 256);
+    for y in 0..256usize {
+        let sy = ((y as f32 + 0.5) * 32.0 / 256.0 - 0.5).clamp(0.0, 31.0);
+        let (y0, ty) = (sy.floor() as usize, sy - sy.floor());
+        let y1 = (y0 + 1).min(31);
+        for x in 0..256usize {
+            let sx = ((x as f32 + 0.5) * 32.0 / 256.0 - 0.5).clamp(0.0, 31.0);
+            let (x0, tx) = (sx.floor() as usize, sx - sx.floor());
+            let x1 = (x0 + 1).min(31);
+            let a = f32::from(tip_pixels[y0 * 32 + x0]) + (f32::from(tip_pixels[y0 * 32 + x1]) - f32::from(tip_pixels[y0 * 32 + x0])) * tx;
+            let b = f32::from(tip_pixels[y1 * 32 + x0]) + (f32::from(tip_pixels[y1 * 32 + x1]) - f32::from(tip_pixels[y1 * 32 + x0])) * tx;
+            resampled.push((a + (b - a) * ty).clamp(0.0, 255.0).round() as u8);
+        }
+    }
+    let tip_id = layer_core::tip_masks::tip_identity(256, 256, &resampled);
     let tip_png = layer_core::tip_masks::encode_tip_png(32, 32, &tip_pixels).unwrap();
     let oil_archive = synthetic_procreate_archive("Oil Wash", "Studio Capy", None, Some("Stock/Canvas-Weave.png"), true);
     let bristle_archive = synthetic_procreate_archive("Bristle Dry", "Studio Capy", Some("Stock/Bristle-Fan.png"), None, false);
@@ -6041,7 +6055,11 @@ fn procreate_brushset_drop_import_sheet_and_library_journey() {
                         && l.brushes.iter().any(|b| b.label.as_ref() == "Bristle Dry")
                 })
         }), "{theme:?}: Procreate .brushset did not appear in Brushes");
-        assert!(roots.papers().join("brush-assets").join(format!("tip-{tip_id}.png")).is_file());
+        let tip_path = roots.papers().join("brush-assets").join(format!("tip-{tip_id}.png"));
+        assert!(tip_path.is_file());
+        let tip_bytes = std::fs::read(&tip_path).unwrap();
+        let (tw, th, _) = layer_core::tip_masks::decode_tip_png(&tip_bytes).unwrap();
+        assert_eq!((tw, th), (256, 256));
 
         headless.close();
         let _ = std::fs::remove_dir_all(dir);

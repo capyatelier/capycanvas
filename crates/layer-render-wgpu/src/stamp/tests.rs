@@ -1387,6 +1387,8 @@ fn oracle_matches_gpu_across_rules_spaces_modes_selection_edges_and_hdr_promotio
     assert!((p_f32[0] - 100000.0).abs() < 1.0);
 }
 
+mod ordered_preview;
+
 #[test]
 fn live_resolve_equals_merged_exactly_across_depths_color_modes_and_masks() {
     let extent = [128, 128];
@@ -10300,6 +10302,21 @@ fn an_aliased_one_pixel_wet_tap_picks_up_the_pixel_it_paints() {
     );
 }
 
+fn stamp_preview_readback(r: &mut WgpuRasterizer, request: BrushStampRequest, id: u64) -> layer_render::ReadbackImage {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !r.request_brush_stamp(id, &request).unwrap() {
+        assert!(Instant::now() < deadline, "preview request timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    loop {
+        if let Some(result) = r.take_brush_stamp() {
+            break result.unwrap();
+        }
+        assert!(Instant::now() < deadline, "preview readback timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn stamp_preview_alpha(r: &mut WgpuRasterizer, style: DabStyle, dabs: Vec<Dab>, id: u64) -> Vec<u8> {
     let request = layer_render::BrushStampRequest {
         style,
@@ -10309,18 +10326,7 @@ fn stamp_preview_alpha(r: &mut WgpuRasterizer, style: DabStyle, dabs: Vec<Dab>, 
         size: [64, 64],
         colored_ground: false,
     };
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !r.request_brush_stamp(id, &request).unwrap() {
-        assert!(Instant::now() < deadline, "preview request timed out");
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let image = loop {
-        if let Some(result) = r.take_brush_stamp() {
-            break result.unwrap();
-        }
-        assert!(Instant::now() < deadline, "preview readback timed out");
-        std::thread::sleep(Duration::from_millis(1));
-    };
+    let image = stamp_preview_readback(r, request, id);
     let channels = (image.stride / image.width).max(1) as usize;
     (0..image.height as usize)
         .flat_map(|y| (0..image.width as usize).map(move |x| (y, x)))

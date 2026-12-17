@@ -13,6 +13,7 @@ struct PreviewDab {
     extra: vec4<f32>,
     grain_xform: vec4<f32>,
     grain_lod: vec4<f32>,
+    post: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> params: PreviewParams;
@@ -38,11 +39,7 @@ fn eval_preview_grain(world: vec2<f32>, invert: bool) -> f32 {
     return adjust_grain(raw, params.grain_tone.x, params.grain_tone.y, invert);
 }
 
-fn eval_preview_moving_grain(dp: vec2<f32>, xform: vec4<f32>, lod: f32, invert: bool) -> f32 {
-    let off = vec2<f32>(
-        dot(params.grain_axes.xz, params.grain_tile.zw),
-        dot(params.grain_axes.yw, params.grain_tile.zw),
-    ) / params.grain_tile.xy;
+fn eval_preview_moving_grain(dp: vec2<f32>, xform: vec4<f32>, off: vec2<f32>, lod: f32, invert: bool) -> f32 {
     let uv = vec2<f32>(dot(dp, xform.xy), dot(dp, xform.zw)) + off;
     let raw = textureSampleLevel(grain_tex, grain_sampler, uv, lod).r;
     return adjust_grain(raw, params.grain_tone.x, params.grain_tone.y, invert);
@@ -69,6 +66,7 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
     let strength = params.params_f.x;
     let stroke_opacity = params.params_f.z;
     let stroke_grain_depth = params.params_f.w;
+    let ordered = (tip_flags & 64u) != 0u;
 
     var packed = 0u;
     for (var sample = 0u; sample < 4u; sample += 1u) {
@@ -94,7 +92,8 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
             let d = world - dab.c_ax.xy;
             let loc = vec2<f32>(dot(d, ax), dot(d, ay));
             let fade = vec2<f32>(dab.extra.w, bitcast<f32>(dab.ay_packed.w));
-            let tip = eval_tip_flags(loc, dab.extra.x, dab.extra.y, tip_flags) * clamp(1.0 - dot(d, fade), 0.0, 1.0);
+            var tip = eval_tip_flags(loc, dab.extra.x, dab.extra.y, tip_flags);
+            if !ordered { tip *= clamp(1.0 - dot(d, fade), 0.0, 1.0); }
             if tip <= 0.0 {
                 continue;
             }
@@ -108,8 +107,16 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
             } else {
                 var m = tip;
                 if has_grain {
-                    let g = select(grain_canvas, eval_preview_moving_grain(d, dab.grain_xform, dab.grain_lod.x, invert_grain), moving_grain);
+                    var g = grain_canvas;
+                    if moving_grain {
+                        g = eval_preview_moving_grain(
+                            d, dab.grain_xform, dab.grain_lod.yz, dab.grain_lod.x, invert_grain,
+                        );
+                    }
                     m = apply_grain_mode(tip, g, dab.extra.z, grain_mode);
+                }
+                if ordered && m > 0.0 {
+                    m = post_ordered_mask(loc.y, m, dab.extra.x, dab.grain_lod.w, dab.post.xyz, false);
                 }
                 let fc = unpack2x16unorm(dab.ay_packed.z);
                 alpha = step_rule(rule, alpha, fc.x * m, fc.y);

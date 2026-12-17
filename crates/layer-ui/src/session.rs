@@ -9359,6 +9359,196 @@ mod tests {
     include!("brush_settings_tests.rs");
     include!("edit_last_stroke_tests.rs");
     include!("own_brushes_tests.rs");
+    mod preview_planning {
+        use super::*;
+        use crate::toolbar_preview::{StampGeometry, StampPurpose};
+        use layer_core::{BrushOptions, BrushSnapshot, StrokePreviewParams};
+        use std::sync::Arc;
+
+        fn brush(stamp: bool) -> BrushSnapshot {
+            let mut b = BrushSnapshot {
+                tip: layer_core::BrushTip::Mask(layer_core::ROUGH_BLOB_TIP_ASSET.into()),
+                mappings: Arc::from([]),
+                color_rgba_linear: [0.2, 0.3, 0.4, 1.],
+                opacity: 0.2,
+                flow: 1.,
+                spacing: 0.15,
+                diameter: 32.,
+                curve_evaluator: layer_core::CurveEvaluator::NaturalTable,
+                options: Some(Arc::new(BrushOptions {
+                    spacing_caps_size: true,
+                    preview: Some(StrokePreviewParams {
+                        stamp, size: 0.3, pressure_min: 0.1, pressure_scale: 0.5, ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            b.stabilization.filter = layer_core::InputFilter::Ordered;
+            b.bounds.minimum_size = 0.;
+            b.bounds.maximum_size = 256.;
+            b
+        }
+
+        fn ask(s: &mut UiSession<StampRecorder>, b: BrushSnapshot, known: Option<u64>) -> Option<crate::BrushStamp> {
+            let geometry = StampGeometry {
+                canvas: crate::PROCREATE_PREVIEW_CANVAS,
+                ..StampGeometry::swatch(crate::BrushPreview::at_size(13.))
+            };
+            let key = s.preview_key_with(StampPurpose::Swatch(1001), b, Some(geometry));
+            s.stamp_for(s.state().toolbar_context(), key, known, crate::Tool::Brush).unwrap()
+        }
+
+        fn capture(b: BrushSnapshot) -> layer_render::BrushStampRequest {
+            let mut s = session_with(StampRecorder::default(), Platform::Gtk);
+            assert!(ask(&mut s, b, None).is_none());
+            s.renderer_mut().requests.pop().unwrap().1
+        }
+
+        fn near(actual: f32, expected: f32) {
+            assert!((actual - expected).abs() < 0.002, "{actual} vs {expected}");
+        }
+
+        #[test]
+        fn authored_preview_pressure_peaks_mid_stroke() {
+            let mut b = brush(false);
+            b.mappings = [layer_core::BrushMapping::pressure_size()].into();
+            let options = Arc::make_mut(b.options.as_mut().unwrap());
+            options.lane_response = [1.; 5];
+            options.motion = [0.5; 3];
+            let dabs = capture(b).dabs;
+            let middle = 0.5 * (dabs[0].center.x + dabs.last().unwrap().center.x);
+            let width = |along: f32| dabs.iter().min_by(|a, b| {
+                let off = |dab: &layer_render::Dab| (dab.center.x - middle - along).abs();
+                off(a).total_cmp(&off(b))
+            }).unwrap().radii[0];
+            for along in [100., 200., 300.] {
+                assert!((width(-along) - width(along)).abs() < 0.05 * width(0.), "{along}: {} vs {}", width(-along), width(along));
+            }
+            assert!(width(0.) > 1.3 * width(300.), "{} vs {}", width(0.), width(300.));
+        }
+
+        #[test]
+        fn authored_previews_leave_out_the_random_turn_of_each_stroke() {
+            let mut plain = brush(false);
+            plain.shape.angle_law = layer_core::AngleLaw::Simultaneous;
+            let mut turned = plain.clone();
+            turned.mappings = [layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::StrokeRandom, target: layer_core::BrushTarget::Rotation,
+                output_scale: std::f32::consts::TAU, ..layer_core::BrushMapping::pressure_size()
+            }].into();
+            let rotations = |b| capture(b).dabs.iter().map(|dab| dab.rotation).collect::<Vec<_>>();
+            assert_eq!(rotations(turned), rotations(plain));
+        }
+
+        #[test]
+        fn v1_dense_authored_request_keeps_tail() {
+            let mut b = brush(false);
+            b.bounds.maximum_size = 16.;
+            b.spacing = 0.05;
+            b.shape.count = 4;
+            let req = capture(b);
+            let last = req.dabs.last().unwrap();
+            eprintln!("generated {} dabs, diameter {}, spacing {}, last {:?}",
+                req.dabs.len(), req.style.diameter, req.style.spacing, last.center);
+            assert!(req.style.ordered_stamp && req.style.is_stamp());
+            assert!(req.dabs.len() > layer_render::MAX_BRUSH_PAD_DABS);
+            near(req.style.spacing, 0.05);
+            assert!(last.center.x > 900.);
+        }
+
+        #[test]
+        fn stamp_flag_bypasses_copy_count_and_pose() {
+            let mut b = brush(true);
+            b.shape.count = 8;
+            b.angle_radians = 0.7;
+            b.flow = 0.4;
+            let req = capture(b);
+            assert_eq!(req.dabs.len(), 1);
+            let d = req.dabs[0];
+            near(d.center.x, 530.);
+            near(d.center.y, 162.);
+            near(d.radii[0], 38.4);
+            near(d.radii[1], 38.4);
+            assert_eq!(d.rotation, [1., 0.]);
+            near(d.flow * d.color_rgba_linear[3], 1.);
+        }
+
+        #[test]
+        fn sample_uses_normalized_preview_and_steady_start() {
+            let req = capture(brush(false));
+            assert_eq!(req.size, crate::SWATCH_FRAME);
+            assert_eq!(req.bounds, layer_core::Rect::from_extent([1060, 324]));
+            let d = req.dabs[0];
+            near(d.center.x, 116.63696);
+            near(d.center.y, 185.39339);
+            near(d.radii[0], 62.72);
+            near(req.style.spacing, 0.15);
+            near(req.style.opacity, 1.);
+            assert!(!req.style.alpha_locked);
+            assert_eq!(d.color_rgba_linear, [1.; 4]);
+        }
+
+        #[test]
+        fn first_pressure_uses_preview_controls() {
+            let mut b = brush(false);
+            b.mappings = Arc::from([layer_core::BrushMapping {
+                output_scale: 1., output_bias: 0., ..layer_core::BrushMapping::pressure_size()
+            }]);
+            let req = capture(b);
+            let pressure = req.dabs[0].radii[0] * 2. / req.style.diameter;
+            near(pressure, 0.2080434);
+        }
+
+        #[test]
+        fn preview_disables_wet_transfer_and_burn() {
+            let mut b = brush(false);
+            b.wet_mix.dilution = 0.75;
+            b.wet_mix.pull = 0.6;
+            b.rendering.wet_edge = 0.5;
+            b.rendering.burnt_edge = 0.7;
+            let req = capture(b);
+            assert!(!req.style.stamp_wet_mix());
+            near(req.style.wet_mix.dilution, 0.);
+            near(req.style.wet_mix.pull, 0.);
+            near(req.style.rendering.wet_edge, 0.5);
+            near(req.style.rendering.burnt_edge, 0.);
+        }
+
+        #[test]
+        fn preview_is_independent_of_paint_sliders_and_seed_replay() {
+            let b = brush(false);
+            let mut changed = b.clone();
+            changed.diameter = 90.;
+            changed.opacity = 0.95;
+            let a = capture(b.clone());
+            let other = capture(changed.clone());
+            assert_eq!(a.dabs, other.dabs);
+            let mut s = session_with(StampRecorder::default(), Platform::Gtk);
+            assert!(ask(&mut s, b, None).is_none());
+            let id = s.renderer_mut().requests.last().unwrap().0;
+            s.renderer_mut().complete(id, 200);
+            let delivered = ask(&mut s, changed.clone(), Some(id)).unwrap();
+            assert!(!delivered.pending);
+            assert_eq!(s.renderer_mut().requests.len(), 1);
+            changed.spacing = 0.2;
+            let _ = ask(&mut s, changed, Some(id));
+            assert_eq!(s.renderer_mut().requests.len(), 2);
+        }
+
+        #[test]
+        fn clock_and_neutral_pose() {
+            let events = crate::toolbar_preview::swatch_events(&crate::BrushPreview::at_size(32.), None);
+            assert_eq!(events.len(), 36);
+            for (i, e) in events.iter().enumerate() {
+                let ticks = i as f64 * 1e9 / 240.;
+                assert!((e.timestamp_ns as f64 - ticks).abs() < 501.);
+                assert_eq!(e.twist_radians, 0.);
+                assert_eq!(e.tilt_radians, [0.; 2]);
+            }
+        }
+    }
+
     include!("brush_library_tests.rs");
     include!("second_tip_settings_tests.rs");
     include!("setting_curve_tests.rs");
@@ -21263,6 +21453,57 @@ mod tests {
         s.dispatch(UiAction::ResetToolSetting { id: "drying_time".into() }).unwrap();
         assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::default());
         assert_eq!(s.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits), Some(1.0f32.to_bits()));
+    }
+
+    #[test]
+    fn authored_swatch_keeps_azimuth_for_pen_rotation_without_triggering_tilt_reach() {
+        use crate::toolbar_preview::{StampGeometry, StampPurpose};
+        let mut brush = layer_core::BrushSnapshot {
+            tip: layer_core::BrushTip::Mask(layer_core::ROUGH_BLOB_TIP_ASSET.into()),
+            mappings: std::sync::Arc::from([]),
+            opacity: 1.0,
+            flow: 1.0,
+            spacing: 0.25,
+            diameter: 64.0,
+            curve_evaluator: layer_core::CurveEvaluator::NaturalTable,
+            options: Some(std::sync::Arc::new(layer_core::BrushOptions {
+                spacing_caps_size: true,
+                size_tilt: 1.0,
+                tilt_roundness_amount: 0.5,
+                tilt_roundness_max: 1.0,
+                preview: Some(layer_core::StrokePreviewParams {
+                    stamp: false,
+                    size: 0.3,
+                    pressure_min: 0.5,
+                    pressure_scale: 0.5,
+                    tilt_enabled: false,
+                    tilt_offset: 0.5,
+                    wet_mix: false,
+                }),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        brush.stabilization.filter = layer_core::InputFilter::Ordered;
+        brush.shape.angle_law = layer_core::AngleLaw::Simultaneous;
+        brush.shape.follow_tilt = 1.0;
+        brush.bounds.minimum_size = 0.0;
+        brush.bounds.maximum_size = 256.0;
+        let mut s = session_with(StampRecorder::default(), Platform::Gtk);
+        let key = s.preview_key_with(StampPurpose::Swatch(1002), brush, Some(StampGeometry::swatch(crate::BrushPreview::at_size(13.))));
+        assert!(s.stamp_for(s.state().toolbar_context(), key, None, crate::Tool::Brush).unwrap().is_none());
+        let req = s.renderer_mut().requests.pop().unwrap().1;
+        assert!(req.dabs.len() > 2);
+        let base_az = 0.5 * std::f32::consts::FRAC_PI_2;
+        let got0 = req.dabs[0].rotation[1].atan2(req.dabs[0].rotation[0]);
+        let want0 = base_az - std::f32::consts::FRAC_PI_2;
+        assert!((got0 - want0).abs() < 1e-3, "first dab angle {got0} vs {want0}");
+        let last = req.dabs.last().unwrap();
+        let got_last = last.rotation[1].atan2(last.rotation[0]);
+        let want_last = base_az + 0.053_382 - std::f32::consts::FRAC_PI_2;
+        assert!((got_last - want_last).abs() < 1e-3, "later dab angle {got_last} vs {want_last}");
+        assert!((req.dabs[0].radii[0] - req.style.diameter * 0.5).abs() < 1e-3, "size_tilt must stay inactive");
+        assert!((req.dabs[0].radii[1] - req.dabs[0].radii[0]).abs() < 1e-3, "tilt roundness must stay inactive");
     }
     mod filter_drawer_tests {
         use super::*;

@@ -40,7 +40,6 @@ const MAX_SET_PLIST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BRUSHES_PER_FILE: usize = 256;
 const MAX_BRUSH_NAME_LEN: usize = 120;
-const SMALL_PREVIEW_UNITS: f32 = 4.0;
 const PROCREATE_JITTER_BIAS: f32 = 0.5;
 
 fn sat_f32(v: f64) -> f32 {
@@ -984,21 +983,6 @@ fn import_brush_in<R: Read + Seek>(
             settings.insert(dst.into(), v);
         }
     }
-
-    let max_size_preview = raw_max_size.unwrap_or(1.0).clamp(0.01, 16.0);
-    let least = raw_min_size.unwrap_or(0.0).clamp(0.0, max_size_preview) * unit;
-    let small = if max_size_preview < SMALL_PREVIEW_UNITS { (0.1 - max_size_preview.min(0.08)) * 9.5 } else { 0.0 };
-    let speed_size = 0.3 * number("dynamicsSpeedSize").unwrap_or(0.0).abs() as f32;
-    let share = (speed_size + small + preview_size / (max_size_preview / 2.0).max(1.0)).clamp(0.0, 1.0);
-    let canvas_scale = layer_ui::PREVIEW_CANVAS[1] as f32 / layer_ui::PROCREATE_PREVIEW_CANVAS[1];
-    let preview = layer_ui::BrushPreview {
-        size: (least + (max_size_preview * unit - least) * share) * canvas_scale,
-        pressure_min: number("previewPressureMinimum").unwrap_or(0.0) as f32,
-        pressure_scale: number("previewPressureScale").unwrap_or(1.0) as f32,
-        tilt_angle: switched_on("previewTiltEnabled").then(|| number("previewTiltAngleOffset").unwrap_or(0.0) as f32),
-        wet_mix: number("previewWetMixEnabled").is_none_or(|v| v >= 0.5),
-    };
-    settings.extend(preview.clamped().settings().map(|(key, value)| (key.to_owned(), value)));
 
     let taper_start = number("pencilTaperStartLength")
         .or_else(|| number("taperStartLength"))

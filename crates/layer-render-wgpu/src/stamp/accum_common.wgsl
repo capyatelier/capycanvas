@@ -65,17 +65,6 @@ const FLAG_DIRECT_FEEDBACK: u32 = 512u;
 const FLAG_DIRECT_SEPARATE: u32 = 1024u;
 const FLAG_ALPHA_LOCKED: u32 = 2048u;
 
-fn post_ordered_mask(loc_y: f32, m_in: f32, lod: f32, grad_k: f32, post: vec3<f32>, direct: bool) -> f32 {
-    var m = m_in;
-    if !direct && grad_k > 0.0 {
-        let g = 1.0 - grad_k * (1.0 - clamp(loc_y * post.x + 0.5, 0.0, 1.0));
-        m *= g * g * g;
-    }
-    if post.y > 1.0 { m = clamp(post.y * m - post.z, 0.0, 1.0); }
-    if !direct && lod < 0.0 { let s = min(-2.0 * lod, 1.0); m *= s * s; }
-    return m;
-}
-
 fn tilt_fade(d: vec2<f32>, fade: vec2<f32>) -> f32 {
     return clamp(1.0 - dot(d, fade), 0.0, 1.0);
 }
