@@ -1064,7 +1064,7 @@ impl CommandId {
             Self::ResetTransform => "reset",
             Self::RemoveSelectionPoint => "back",
             Self::MaskSelection => "mask",
-            Self::TransformFree => "transform",
+            Self::TransformFree => "scale",
             Self::TransformUniform => "link",
             Self::TransformDistort => "distort",
             Self::TransformPerspective => "perspective",

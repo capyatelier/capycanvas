@@ -16,7 +16,7 @@ pub const TOOL_CURSOR_ICONS: &[(&str, &str)] = &[
     ("heal", "768ffcde415aca7ec24edb503f6436b32581f3393c56e06b4231e2c3ec443b2e"),
     ("spot-heal", "09f944a4722a7bf6047a97191170e1ed22002b0fa3a44746724bb64b6632859d"),
     ("move", "5c548c38d2f97598d382890e99d0b394511c99f9a3123af917ea50553a6107ea"),
-    ("transform", "5c27906aa92c60fc396f3ced05e02b439c9faa7c75990bc2913ecad6021cabd4"),
+    ("transform", "1b7035c3f2db7be61c2a687650da6c1dd0d3b8a46568f77e7fd886401b34b429"),
     ("edit-points", "536463709211ac677b37a1bbd675e85ac8cb7c0b67c0be714a55bc7846c459d5"),
     ("crop", "5fdd8ee68a1eebd4cd1aea0f6c7502f75975bf058216bd406f6206ab49e29957"),
     ("lasso", "d8355d5132e886eff3b400567c3fd665c27fd389b8c7768b64433c101c4265de"),
