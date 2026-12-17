@@ -1646,6 +1646,23 @@ mod tests {
         let again = host.toolbar_stamp(None, Some(stamp.request_id)).unwrap().unwrap();
         assert!(!again.pending && again.alpha.is_empty() && again.request_id == stamp.request_id, "the open preview receives the stamp's pixels once");
         assert_eq!(presented.serve(&mut host, &clock, deadline, std::time::Duration::from_millis(300)), 0);
+        host.dispatch(UiAction::BrushSettings {
+            action: layer_ui::BrushSettingsAction::SelectTextureImage {
+                asset: Some(layer_core::paper::paper_asset_id("bristol")),
+            },
+        }).unwrap();
+        let bristol = loop {
+            if let Some(next) = host.toolbar_stamp(None, Some(stamp.request_id)).unwrap()
+                .filter(|next| !next.alpha.is_empty() && next.request_id != stamp.request_id)
+            {
+                break next;
+            }
+            host.session.renderer_mut().0.as_mut().unwrap().wait_idle().unwrap();
+            let frames = presented.serve(&mut host, &clock, deadline, std::time::Duration::from_millis(300));
+            assert!(frames <= 8, "picking a brush paper on an idle canvas kept presenting: {frames} frames");
+            assert!(std::time::Instant::now() < deadline, "the preview card for a brush with its own paper never appeared on an idle canvas");
+        };
+        assert!(!bristol.pending && !bristol.alpha.is_empty());
     }
 
     #[test]

@@ -120,7 +120,7 @@ fn visible_paper_slope_prepares_while_optional_work_is_parked() {
         if r.paper_shade().is_some() { return Ok(()); }
         Err(r.poll_startup().unwrap())
     });
-    assert!(!r.paper_shade_work_pending());
+    assert!(r.paper_work_outstanding().is_none());
 }
 
 #[test]

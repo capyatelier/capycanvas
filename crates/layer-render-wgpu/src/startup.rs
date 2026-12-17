@@ -496,8 +496,12 @@ impl WgpuRasterizer {
         let startup = self.startup.as_ref().filter(|s| s.brush.is_some() && !s.finished)?;
         let finishable = startup.brush_ready && startup.compiler.pending() == 0;
         if finishable && startup.host_catalog_pending { return None; }
-        Some(if finishable || startup.papers.iter().any(|(_, id)| self.papers.work_pending(id, self.image_decode_waiting())) { frame_demand::Outstanding::Runnable }
-            else { frame_demand::Outstanding::Blocked(frame_demand::Input::Compile) })
+        if finishable { return Some(frame_demand::Outstanding::Runnable); }
+        let mut state = None;
+        for (_, id) in &startup.papers {
+            state = frame_demand::Outstanding::either(state, self.papers.outstanding_for(id, self.image_decode_waiting()));
+        }
+        Some(state.unwrap_or(frame_demand::Outstanding::Blocked(frame_demand::Input::Compile)))
     }
     fn scene_scale_pipelines(&self,scene:SceneView<'_>)->impl Iterator<Item=&Deferred<wgpu::ComputePipeline>> {
         self.scene_pipelines.scale_pipelines(self.display_precision(scene).format())
@@ -654,8 +658,12 @@ impl WgpuRasterizer {
         startup.papers.clear();
         for style in &styles {
             startup.masks.style(&startup.compiler, style, BRUSH);
-            if let Some(binding) = &style.paper {
-                startup.papers.push((binding.clone(),self.papers.require(&self.device, Some(&startup.compiler), binding, BRUSH)?));
+            let doc_paper = (style.execution == BrushExecution::Watercolor).then(|| style.paper.clone()).flatten();
+            for binding in doc_paper.into_iter().chain(Self::grain_paper_binding(style)) {
+                let id = self.papers.require(&self.device, Some(&startup.compiler), &binding, BRUSH)?;
+                if !startup.papers.iter().any(|(_, existing)| *existing == id) {
+                    startup.papers.push((binding, id));
+                }
             }
         }
         // Live transforms do not change document revision or brush settings.
@@ -799,8 +807,7 @@ impl WgpuRasterizer {
             for (id, (width, height, pixels)) in masks {
                 self.upload_mask(&id, width, height, width, &pixels)?;
             }
-            let held = self.paper_overlay.as_ref().filter(|overlay| overlay.moving && paper::PaperTile::new(&overlay.paper.surface)
-                .is_ok_and(|tile| self.papers.nearest_slope(&overlay.paper.surface, &tile).is_some())).map(|overlay| overlay.paper.surface.texture.clone());
+            let held = self.held_paper_texture();
             self.advance_papers(false, held)?;
         }
         if self.startup.is_some() {
@@ -2148,6 +2155,46 @@ mod gpu_tests {
         assert!(r.poll_startup().unwrap().brush_ready,"committing the selection needs no new brush compilation");
         assert_eq!(r.startup.as_ref().unwrap().compiler.pending(),0);
         drop(r);drop(reference);finish_shader_compiler_shutdown();
+    }
+
+    #[test]
+    fn brush_with_own_paper_has_no_held_frame_on_first_stroke() {
+        let color = Default::default();
+        let reference = WgpuRasterizer::new_native_headless(color).unwrap();
+        let mut r = crate::test_support::staged_renderer(&reference, color);
+        let doc = Document::new(layer_core::authored::PortableId::random(), 128, 128, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+        brush.grain = Some(layer_core::BrushGrain {
+            texture: Some(AssetId::from(layer_core::paper::paper_asset_id("rough").as_str())),
+            depth: 0.4, scale: 1.0,
+            ..layer_core::BrushGrain::default()
+        });
+        let paint_style = brush_style(&doc, &brush, StrokeTool::Brush);
+        let erase_style = brush_style(&doc, &brush, StrokeTool::Eraser);
+        let grain_id = paper::PaperTile::id_for(&WgpuRasterizer::grain_paper_binding(&paint_style).expect("brush owns a grain paper")).unwrap();
+        assert_eq!(paper::PaperTile::id_for(&WgpuRasterizer::grain_paper_binding(&erase_style).unwrap()).unwrap(), grain_id);
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        r.prepare_startup(&doc, &brush, false).unwrap();
+        assert!(r.startup.as_ref().unwrap().papers.iter().any(|(_, id)| *id == grain_id), "brush grain paper enters startup.papers");
+        crate::test_support::wait_startup(&mut r, deadline, |p| p.brush_ready, format_args!("brush with own paper startup"));
+        assert!(r.papers.view(&grain_id).is_some(), "brush grain paper is baked before pen-down");
+        let (mut producer, consumer) = layer_engine::input_queue(16);
+        let mut engine = layer_engine::CanvasEngine::new(r, doc, consumer, crate::test_support::view([128, 128]), layer_engine::ViewTransform::IDENTITY).unwrap();
+        engine.set_brush(brush);
+        for (i, (x, ts, phase)) in [(24., 1_000_000, layer_engine::PenPhase::Down), (88., 9_000_000, layer_engine::PenPhase::Move), (96., 17_000_000, layer_engine::PenPhase::Up)].into_iter().enumerate() {
+            producer.push(layer_engine::PenEvent {
+                device_id: 1, sequence: i as u64 + 1, timestamp_ns: ts, view_revision: 0,
+                phase, tool: layer_engine::ToolKind::Pen, surface_position: layer_core::Point { x, y: 64. },
+                pressure: 0.8, tilt_radians: [0.; 2], twist_radians: 0., distance: 0.,
+                flags: layer_engine::SampleFlags::PRIMARY,
+            }).unwrap();
+        }
+        let before = engine.backend().metrics().submissions;
+        engine.render_frame_at(17_000_000).unwrap();
+        assert!(engine.backend().held_frame.is_none(), "first stroke with brush paper must not hold a frame");
+        assert!(engine.backend().metrics().submissions > before, "first stroke submits immediately");
+        assert!(engine.backend_mut().missing_brush_texture(&erase_style).is_none(), "eraser style shares the prepared grain paper");
+        drop(engine); drop(reference); finish_shader_compiler_shutdown();
     }
 
     #[test]

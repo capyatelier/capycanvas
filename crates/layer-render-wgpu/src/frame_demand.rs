@@ -343,7 +343,7 @@ impl WgpuRasterizer {
             emit("objects", if self.moving_layer.is_none() { scene_objects() } else { None })?;
             emit("display", self.scale_display.as_ref().and_then(|cache| cache.outstanding(self)))?;
             emit("display retention", display_retention())?;
-            emit("paper shade", self.paper_shade_work_pending().then_some(Runnable))?;
+            emit("paper shade", self.paper_work_outstanding())?;
             emit("startup", self.startup_outstanding())?;
             emit("regions", self.regions_outstanding())?;
             emit("pen-down tiles", self.pen_down_warm_due().then_some(Runnable))?;
@@ -385,7 +385,7 @@ impl WgpuRasterizer {
         self.preparation_can_wake() && (input != Input::Gpu || self.gpu_awaited()) && (input != Input::Compile || self.compilation.check().is_ok())
     }
     fn gpu_awaited(&self) -> bool {
-        self.gpu_results_pending() || self.restore_awaits_gpu() || self.fill_edges_preflight.as_ref().is_some_and(scene::fill_edges::FillEdgesPreflight::awaits_gpu)
+        self.gpu_results_pending() || self.papers.awaits_gpu() || self.restore_awaits_gpu() || self.fill_edges_preflight.as_ref().is_some_and(scene::fill_edges::FillEdgesPreflight::awaits_gpu)
     }
     pub(crate) fn frame_slot_blocked(&self) -> bool { !self.can_submit() && self.wakes(Input::FrameSlot) }
     fn term_counts(&self, decodes: bool, term: &'static str) -> bool { decodes || !matches!(term, "held decode results" | "decodes") }

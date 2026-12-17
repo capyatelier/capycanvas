@@ -1,11 +1,12 @@
 use super::*;
 use layer_core::{TextureSource, paper::{PaperBinding, PaperSurface}};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use web_time::Instant;
 use crate::residency::Wake;
 
 const PROBE_SIZE: u32 = 256;
 const PAGE_SIZE: u32 = 256;
-const PAGES_PER_STEP: u32 = 4;
+const STEP_MS: std::ops::RangeInclusive<f64> = 12.0..=24.;
 const MAX_TEXELS: u32 = 4096;
 const CACHED_BAKES: usize = 6;
 const REFERENCE_RELIEF_UM: f32 = 100.;
@@ -385,6 +386,7 @@ pub(super) struct Papers {
     bakes: Vec<Bake>,
     clock: u64,
     submitted: Arc<AtomicBool>,
+    pages_per_step: Arc<AtomicU32>,
 }
 
 impl std::ops::Deref for Papers {
@@ -418,7 +420,7 @@ impl Recipes {
 }
 impl Papers {
     pub fn from_recipes(recipes: Arc<Recipes>) -> Self {
-        Self { recipes, programs: Vec::new(), slope_programs: None, bakes: Vec::new(), clock: 0, submitted: Arc::new(AtomicBool::new(true)) }
+        Self { recipes, programs: Vec::new(), slope_programs: None, bakes: Vec::new(), clock: 0, submitted: Arc::new(AtomicBool::new(true)), pages_per_step: Arc::new(AtomicU32::new(1)) }
     }
     pub fn has_pending(&self) -> bool { self.bakes.iter().any(|bake| !bake.complete()) }
     fn image_complete(bake:&Bake)->bool {
@@ -569,20 +571,47 @@ impl Papers {
         self.bakes.iter().find(|b| b.id == *id)?.slope.as_ref()
     }
 
+    fn eligible(bake: &Bake, held: Option<&TextureSource>) -> bool {
+        !bake.complete() && (matches!(bake.stage, Stage::Ready { .. }) || held != Some(&bake.surface.texture))
+    }
+
+    pub fn awaits_gpu(&self) -> bool {
+        (self.has_pending() && !self.submitted.load(Ordering::Acquire))
+            || self.bakes.iter().any(|b| matches!(&b.stage, Stage::Probing { state, .. } if state.load(Ordering::Acquire) == MAPPING))
+    }
+
+    fn bake_outstanding(&self, bake: &Bake, decoding: bool) -> Option<frame_demand::Outstanding> {
+        use frame_demand::{Input, Outstanding::{Blocked, Runnable}};
+        if bake.complete() { return None; }
+        if !self.submitted.load(Ordering::Acquire) { return Some(Blocked(Input::Gpu)); }
+        match &bake.stage {
+            Stage::Waiting if !Self::image_complete(bake) => Some(if decoding { Blocked(Input::Decode) } else { Runnable }),
+            Stage::Probing { state, .. } if state.load(Ordering::Acquire) == MAPPING => Some(Blocked(Input::Gpu)),
+            _ => Some(if self.ready_to_step(bake) { Runnable } else { Blocked(Input::Compile) }),
+        }
+    }
+
+    pub fn outstanding_for(&self, id: &AssetId, decoding: bool) -> Option<frame_demand::Outstanding> {
+        self.bakes.iter().find(|b| b.id == *id).and_then(|b| self.bake_outstanding(b, decoding))
+    }
+
+    pub fn any_outstanding(&self, held: Option<&TextureSource>, decoding: bool) -> Option<frame_demand::Outstanding> {
+        self.bakes.iter().filter(|b| Self::eligible(b, held))
+            .fold(None, |acc, b| frame_demand::Outstanding::either(acc, self.bake_outstanding(b, decoding)))
+    }
+
     pub fn work_pending(&self, id: &AssetId, decoding: bool) -> bool {
-        self.bakes.iter().any(|bake| bake.id == *id && !bake.complete() && (self.ready_to_step(bake)
-            || matches!(bake.stage,Stage::Waiting) && !Self::image_complete(bake) && !decoding))
+        self.outstanding_for(id, decoding) == Some(frame_demand::Outstanding::Runnable)
     }
 
     fn ready_to_step(&self, bake: &Bake) -> bool {
-        if matches!(bake.stage,Stage::Waiting) && !Self::image_complete(bake) {return false;}
+        if matches!(bake.stage, Stage::Waiting) && !Self::image_complete(bake) { return false; }
+        if matches!(&bake.stage, Stage::Probing { state, .. } if state.load(Ordering::Acquire) == MAPPING) { return false; }
         if matches!(bake.stage, Stage::Ready { .. }) {
-            bake.wants_slope && bake.slope.is_none() && self.slope_programs.as_ref().is_some_and(|programs| programs.ready())
+            bake.wants_slope && bake.slope.is_none() && self.slope_programs.as_ref().is_some_and(|p| p.ready())
         } else {
-            let program = self.programs.iter().find(|program| program.id == bake.program).expect("prepared paper program");
-            program.probe.ready()
-                && program.bake.ready()
-                && self.slope_programs.as_ref().is_some_and(|p| p.height_mip.ready())
+            let program = self.programs.iter().find(|p| p.id == bake.program).expect("prepared paper program");
+            program.probe.ready() && program.bake.ready() && self.slope_programs.as_ref().is_some_and(|p| p.height_mip.ready())
         }
     }
 
@@ -620,18 +649,23 @@ impl Papers {
         }
         loop {
             let Some(index) = self.bakes.iter().enumerate()
-                .filter(|(_, b)| !b.complete() && (matches!(b.stage, Stage::Ready { .. }) || held != Some(&b.surface.texture)))
-                .filter(|(_,b)|!matches!(b.stage,Stage::Waiting) || Self::image_complete(b))
+                .filter(|(_, b)| Self::eligible(b, held) && (!matches!(b.stage, Stage::Waiting) || Self::image_complete(b)))
+                .filter(|(_, b)| wait || self.ready_to_step(b))
                 .min_by_key(|(_, b)| (b.priority, matches!(b.stage, Stage::Waiting), std::cmp::Reverse(b.used))).map(|(i, _)| i) else {
                 return Ok(());
             };
+            let baking = matches!(self.bakes[index].stage, Stage::Baking { .. });
             let progressed = self.step(index, device, queue, wait, wake)?;
             if !wait {
                 if progressed {
                     let submitted = Arc::new(AtomicBool::new(false));
                     let signal = crate::CompletionFlag(submitted.clone());
-                    let wake = wake.cloned();
-                    device.on_queue_done(queue,move || {drop(signal);if let Some(wake)=wake {wake();}});
+                    let (wake, pages, started) = (wake.cloned(), self.pages_per_step.clone(), Instant::now());
+                    device.on_queue_done(queue, move || {
+                        if baking { pages.store(paced_pages(pages.load(Ordering::Acquire), started.elapsed().as_secs_f64() * 1000.), Ordering::Release); }
+                        drop(signal);
+                        if let Some(wake) = wake { wake(); }
+                    });
                     self.submitted = submitted;
                     device.request_poll();
                 }
@@ -743,7 +777,7 @@ impl Papers {
             Stage::Baking { texture, group, next, relief } => {
                 let columns = bake.tile.texels[0].div_ceil(PAGE_SIZE);
                 let total = columns * bake.tile.texels[1].div_ceil(PAGE_SIZE);
-                let end = if wait { total } else { (*next + PAGES_PER_STEP).min(total) };
+                let end = if wait { total } else { next.saturating_add(self.pages_per_step.load(Ordering::Acquire)).min(total) };
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("paper bake") });
                 {
                     let view = texture.create_view(&wgpu::TextureViewDescriptor {
@@ -806,6 +840,10 @@ impl Papers {
             multiview_mask: None,
         })
     }
+}
+
+fn paced_pages(pages: u32, ms: f64) -> u32 {
+    if ms < *STEP_MS.start() { pages.saturating_mul(2) } else if ms > *STEP_MS.end() { (pages / 2).max(1) } else { pages }
 }
 
 struct MappingCompletion(Arc<AtomicU8>);
@@ -928,22 +966,9 @@ mod tests {
             std::thread::yield_now();
         }
         let bake = renderer.papers.bakes.iter().find(|b| b.id == id).unwrap();
-        let Stage::Ready { view, relief } = &bake.stage else { panic!("unfinished bake") };
-        let texture = view.texture();
-        let [width, height] = bake.tile.texels;
-        let row = width.div_ceil(256) * 256;
-        let readback = renderer.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(row * height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
-        let mut encoder = renderer.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(texture.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &readback,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } },
-            wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
-        renderer.queue.submit([encoder.finish()]);
-        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
-        renderer.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let data = readback.slice(..).get_mapped_range().unwrap();
-        let pixels = data.chunks(row as usize).flat_map(|r| r[..width as usize].to_vec()).collect();
-        (pixels, [width, height], *relief)
+        let Stage::Ready { relief, .. } = &bake.stage else { panic!("unfinished bake") };
+        let (extent, relief) = (bake.tile.texels, *relief);
+        (read_baked_heights(renderer, &id), extent, relief)
     }
 
     fn scaled(texture: &TextureSource, scale: f64, flip: bool) -> PaperBinding {
@@ -975,6 +1000,64 @@ mod tests {
         assert!(renderer.papers.bakes.iter().all(|b| matches!(b.stage, Stage::Ready { .. })));
     }
 
+    fn read_baked_heights(renderer: &WgpuRasterizer, id: &AssetId) -> Vec<u8> {
+        let bake = renderer.papers.bakes.iter().find(|b| b.id == *id).unwrap();
+        let Stage::Ready { view, .. } = &bake.stage else { panic!("unfinished bake") };
+        let [width, height] = bake.tile.texels;
+        let row = width.div_ceil(256) * 256;
+        let readback = renderer.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: u64::from(row * height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        encoder.copy_texture_to_buffer(view.texture().as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &readback,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: Some(height) } },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 });
+        renderer.queue.submit([encoder.finish()]);
+        readback.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        renderer.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        data.chunks(row as usize).flat_map(|r| r[..width as usize].to_vec()).collect()
+    }
+
+    #[test]
+    fn a_paper_step_stays_short_on_a_slow_gpu_and_finishes_in_few_steps_on_a_fast_one() {
+        let steps = |page_ms: f64| {
+            let (mut pages, mut left, mut steps) = (1u32, 144u32, Vec::new());
+            while left > 0 {
+                let baked = pages.min(left);
+                left -= baked;
+                steps.push(f64::from(baked) * page_ms);
+                pages = paced_pages(pages, f64::from(baked) * page_ms);
+            }
+            steps
+        };
+        for page_ms in [0.02, 0.2, 2., 8., 17.] {
+            assert!(steps(page_ms).iter().all(|ms| *ms <= 24.), "a page taking {page_ms} ms gave steps of {:?} ms", steps(page_ms));
+        }
+        assert!(steps(0.02).len() <= 8, "a fast GPU took {} steps", steps(0.02).len());
+        assert_eq!(paced_pages(8, 100.), 4);
+        assert_eq!(paced_pages(1, 100.), 1);
+    }
+
+    #[test]
+    fn a_brush_paper_baked_in_steps_matches_one_baked_at_once() {
+        let mut renderer = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let rough = layer_core::paper::built_in_paper("rough").unwrap().texture.clone().unwrap();
+        bake_binding(&mut renderer, scaled(&rough, 1., false));
+        let binding = scaled(&rough, 3., false);
+        let (expected, _, _) = bake_binding(&mut renderer, binding.clone());
+        renderer.papers.bakes.clear();
+        let id = renderer.papers.require(&renderer.device, None, &binding, startup::BRUSH).unwrap();
+        let mut steps = 0;
+        while renderer.papers.view(&id).is_none() {
+            renderer.advance_papers(false, None).unwrap();
+            crate::test_support::complete(&renderer);
+            steps += 1;
+            assert!(steps < 200, "the paper did not finish");
+        }
+        assert!(steps > 2, "the whole paper went out in one submission");
+        assert_eq!(read_baked_heights(&renderer, &id), expected);
+    }
+
     #[test]
     fn a_bake_step_waits_until_the_previous_submission_completes() {
         let mut renderer = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
@@ -987,11 +1070,13 @@ mod tests {
         assert!(!renderer.papers.submitted.load(Ordering::Acquire), "the probe is still in flight");
         crate::test_support::complete(&renderer);
         assert!(renderer.papers.submitted.load(Ordering::Acquire));
-        while stage(&renderer.papers) < 2 + PAGES_PER_STEP {
+        while stage(&renderer.papers) < 2 {
             renderer.advance_papers(false,None).unwrap();
             crate::test_support::complete(&renderer);
         }
-        assert_eq!(stage(&renderer.papers), 2 + PAGES_PER_STEP, "one step of pages per completed submission");
+        let pages = renderer.papers.pages_per_step.load(Ordering::Acquire);
+        renderer.advance_papers(false,None).unwrap();
+        assert_eq!(stage(&renderer.papers), 2 + pages, "one step of pages per completed submission");
     }
 
     #[test]

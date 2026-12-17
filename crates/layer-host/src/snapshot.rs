@@ -709,13 +709,13 @@ mod tests {
         assert_eq!(cold["brush_ready"],false);
         let reference=layer_render_wgpu::WgpuRasterizer::new_native_headless(Default::default()).unwrap();
         let context=crate::GpuContext::of(&reference);
-        let renderer=context.rasterizer(Default::default(),&crate::RendererOptions::default(),false).unwrap();
-        outgoing.replace_renderer(crate::Renderer(Some(renderer))).unwrap();
+        let unprepared=||crate::Renderer(Some(context.rasterizer(Default::default(),&crate::RendererOptions::default(),false).unwrap()));
+        outgoing.replace_renderer(unprepared()).unwrap();
         outgoing.startup.canvas_ready=true;
         let warming=decoded(outgoing.take_update_bytes().unwrap()).unwrap();
         assert_eq!(warming["canvas_notice"],"brush");
         assert_eq!(warming["brush_ready"],false);
-        let warming_renderer=outgoing.replace_renderer(crate::Renderer(Some(Box::new(reference)))).unwrap();
+        outgoing.replace_renderer(crate::Renderer(Some(Box::new(reference)))).unwrap();
         crate::test_support::frames_until(&mut outgoing, |_| true);
         let settings=outgoing.session.state().requests.iter().filter(|request|
             matches!(request.kind,layer_ui::HostRequestKind::SaveSettings {..})).map(|request|request.id).collect::<Vec<_>>();
@@ -733,7 +733,7 @@ mod tests {
         assert_eq!(activating["gpu_ready"],false);
         assert_eq!(activating["brush_ready"],false);
         outgoing.session.cancel_document_park().unwrap();
-        outgoing.replace_renderer(warming_renderer).unwrap();
+        outgoing.replace_renderer(unprepared()).unwrap();
         let cancelled=decoded(outgoing.take_update_bytes().unwrap()).unwrap();
         assert_eq!(cancelled["canvas_notice"],"brush");
         assert_eq!(cancelled["brush_ready"],false);
@@ -741,8 +741,8 @@ mod tests {
         incoming.startup.canvas_ready=true;
         incoming.session.frame(0,0).unwrap();
         assert!(incoming.session.paint_ready());
-        let warming_renderer=outgoing.replace_renderer(crate::Renderer::default()).unwrap();
-        incoming.replace_renderer(warming_renderer).unwrap();
+        outgoing.replace_renderer(crate::Renderer::default()).unwrap();
+        incoming.replace_renderer(unprepared()).unwrap();
         let resumed=decoded(incoming.take_update_bytes().unwrap()).unwrap();
         assert_eq!(resumed["canvas_notice"],"brush");
         assert_eq!(resumed["brush_ready"],false);

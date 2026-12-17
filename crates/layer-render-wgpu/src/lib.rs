@@ -2260,9 +2260,14 @@ impl WgpuRasterizer {
         self.papers.advance(&self.device, &self.queue, wait, held.as_ref(), self.preparation_wake.as_ref())
     }
 
-    fn paper_shade_work_pending(&self) -> bool {
-        self.paper_lighting.as_ref().map(|lit| &lit.binding).or(self.paper_overlay.as_ref().map(|o| &o.paper))
-            .and_then(paper::PaperTile::id_for).is_some_and(|id| self.papers.work_pending(&id, self.image_decode_waiting()))
+    pub(crate) fn held_paper_texture(&self) -> Option<layer_core::TextureSource> {
+        self.paper_overlay.as_ref().filter(|overlay| overlay.moving && paper::PaperTile::new(&overlay.paper.surface)
+            .is_ok_and(|tile| self.papers.nearest_slope(&overlay.paper.surface, &tile).is_some()))
+            .map(|overlay| overlay.paper.surface.texture.clone())
+    }
+
+    pub(crate) fn paper_work_outstanding(&self) -> Option<frame_demand::Outstanding> {
+        self.papers.any_outstanding(self.held_paper_texture().as_ref(), self.image_decode_waiting())
     }
 
     fn texture_view(&self, id: &AssetId) -> Result<&wgpu::TextureView, GpuRasterError> {
