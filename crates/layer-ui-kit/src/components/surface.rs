@@ -85,7 +85,7 @@ fn dock_tab_bar<'a, S, I>(
         class: CapyTabBar::Dock,
         rect: dock_tab_strip_rect(frame.rect, m), radii: frame.radii, top_radius: m.radius.surface, foot_radius: TAB_FOOT_RADIUS,
         grip_size: [m.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height], grip_icon: TAB_GRIP_ICON,
-        grip_color: Some(tab_grip_color(theme)), glass_mode: Some(frame.glass),
+        grip_color: Some(tab_grip_color(theme)), glass_mode: frame.glass,
         dragging: frame.dragging, scroll_offset, items, focus_nodes,
     }
 }
@@ -228,17 +228,12 @@ pub fn dock_panel_shell<T, O>(
     let body_rect = Rect::new(rect.x, rect.y + tab_bar_height, rect.width, (rect.height - tab_bar_height).max(0.));
     ctx.record_damage(rect);
     let body_radii = Radii::new(0.0, 0.0, radii.0[2], radii.0[3]);
-    let contrast = ContrastFill::over_canvas(style.contrast, mode);
-    let glass_rect = match contrast {
-        Some(_) if !body_rect.is_empty() => Rect::new(body_rect.x, body_rect.y - GLASS_SEAM_OVERLAP, body_rect.width, body_rect.height + GLASS_SEAM_OVERLAP),
-        _ => body_rect,
-    };
     if style.shadow.blur_radius > 0.0 && style.shadow.color.0[3] > 0.0 {
         let shadow = ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).shadow(style.shadow);
         cutouts.iter().fold(shadow, |d, c| d.shadow_cutout(*c)).finish();
     }
     if !body_rect.is_empty() {
-        ctx.declare(glass_rect)
+        ctx.declare(Rect::new(body_rect.x, body_rect.y - GLASS_SEAM_OVERLAP, body_rect.width, body_rect.height + GLASS_SEAM_OVERLAP))
             .radii(body_radii)
             .shape(ShapeKind::Squircle)
             .glass_or_contrast(style.tint, style.contrast, mode)
