@@ -1808,13 +1808,20 @@ impl WorkspaceHost {
                 .is_some_and(|mount| self.state.panels.has_toolbar_brush_contact(mount))
             || (matches!(captured, Some(ComponentKey::BrushSettings)) && self.state.brush_settings.has_brush_contact())
         );
-        let settings_bar_ctx = |snap: &UiSnapshot| {
-            snap.bar_view(layer_ui::CanvasBarSlot::Settings)
-                .filter(|_| !snap.bar_presentation(layer_ui::CanvasBarSlot::Settings).is_some_and(|p| p.suppressed))
+        let active_bar_ctx = |snap: &UiSnapshot, command: bool| {
+            let slot = if command { layer_ui::CanvasBarSlot::Command } else { layer_ui::CanvasBarSlot::Settings };
+            snap.bar_view(slot)
+                .filter(|_| !snap.bar_presentation(slot).is_some_and(|p| p.suppressed))
                 .map(|b| b.context)
         };
+        let command_editor = self.state.snapshot.as_deref().is_some_and(|snap| {
+            matches!(
+                self.state.panels.bar_editor_target(snap),
+                Some((_, crate::panels::tool_settings::BarPopoverTarget::CommandGroup { .. }))
+            )
+        });
         let cancel_settings_bar = matches!(captured, Some(ComponentKey::Panel(slot, Panel::ToolSettings)) if slot.is_settings_bar())
-            && self.state.snapshot.as_deref().map(settings_bar_ctx) != Some(settings_bar_ctx(&next));
+            && self.state.snapshot.as_deref().map(|s| active_bar_ctx(s, command_editor)) != Some(active_bar_ctx(&next, command_editor));
         let mut toolbar_changed = false;
         if cancel_workspace || cancel_toolbar || cancel_settings_bar {
             let mut canceled = WindowOutcome::default();
@@ -2098,6 +2105,11 @@ impl WorkspaceHost {
                         }
                         out.needs_rebuild = true;
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action })));
+                    }
+                    AppIntent::Session(crate::SessionCommand::Ui(UiAction::OpenCanvasBarEditor { context, group })) => {
+                        if self.state.panels.open_command_bar_editor(context, group) {
+                            out.needs_rebuild = true;
+                        }
                     }
                     AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
                     AppIntent::Copy { text, target } => {

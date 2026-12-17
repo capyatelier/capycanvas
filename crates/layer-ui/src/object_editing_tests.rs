@@ -19,7 +19,7 @@ fn image_transform_tools_stay_active_and_toggle_their_drawer() {
             let mut s=session_for(platform);
             let (layer,_)=add(&mut s,"Photo",None,translate(100.,100.),0);
             activate(&mut s,layer);
-            let mut layout=WorkspacePreset::Painter.layout(platform);
+            let mut layout=WorkspacePreset::Illustrator.layout(platform);
             let (action,anchor)=if viewport[0].min(viewport[1])<480 {
                 layout.insert_phone_tools(None, &[control]).unwrap();
                 let tile=layout.phone.as_ref().unwrap().iter().find(|tile|tile.control==control).unwrap().id;

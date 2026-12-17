@@ -682,3 +682,175 @@ fn editing_pending_layer_bake_supersedes_its_frozen_pixels() {
         assert!(s.operation.active());
     }
 }
+
+#[test]
+fn sketch_transform_button_toggles_remembers_mode_and_skips_untouched_warp_and_distort() {
+    let setup_sketch = |s: &mut UiSession<Recorder>| -> (u32, u32) {
+        let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        s.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let transform_id = s.state.workspace.layout.header.entries().find_map(|e| match e.item {
+            HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::ScaleRotate } } => Some(e.id),
+            _ => None,
+        }).unwrap();
+        let select_id = s.state.workspace.layout.header.entries().find_map(|e| match e.item {
+            HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Select } } => Some(e.id),
+            _ => None,
+        }).unwrap();
+        s.dispatch(UiAction::MeasureHeader {
+            height: 60.,
+            items: vec![
+                HeaderItemBounds { id: select_id, bounds: Bounds { x: 350., y: 6., width: 48., height: 48. } },
+                HeaderItemBounds { id: transform_id, bounds: Bounds { x: 410., y: 6., width: 48., height: 48. } },
+            ],
+        }).unwrap();
+        (transform_id, select_id)
+    };
+
+    let mut s = bake_session(true);
+    let (transform_id, _) = setup_sketch(&mut s);
+    let header_item = |s: &UiSession<Recorder>, id: u32| s.header_view().items.into_iter().find(|i| i.id == id).unwrap();
+    let initial = header_item(&s, transform_id);
+    assert!(!initial.has_variants);
+    assert_eq!(initial.icon, "transform");
+    assert!(!ToolbarControl::Command { command: CommandId::ScaleRotate }.has_drawer_in(true));
+    assert!(ToolbarControl::Command { command: CommandId::ScaleRotate }.has_drawer_in(false));
+    assert!(ContentDrawer::for_header(&s.state.workspace.layout, transform_id).is_err());
+
+    let before_doc = s.engine.document().clone();
+    let before_undo = s.engine.undo_len();
+    s.dispatch(UiAction::ActivateHeaderItem { id: transform_id }).unwrap();
+    if s.content_bounds.busy() { reply_bounds(&mut s, [0., 0., 16., 8.]); }
+    assert!(s.operation.transforming());
+    assert!(s.state.customization.drawer.is_none());
+    assert_eq!(s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Free));
+    assert!(header_item(&s, transform_id).selected);
+    assert_eq!(header_item(&s, transform_id).icon, "transform");
+
+    invoke(&mut s, CommandId::TransformDistort);
+    invoke(&mut s, CommandId::TransformPerspective);
+    assert_eq!(s.tools.transform_mode, Some(operation::TransformMode::Distort));
+    s.dispatch(UiAction::ActivateHeaderItem { id: transform_id }).unwrap();
+    assert!(!s.operation.active());
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint);
+    assert_eq!(s.engine.undo_len(), before_undo);
+    assert_live_artwork_eq(s.engine.document(), &before_doc);
+
+    s.dispatch(UiAction::ActivateHeaderItem { id: transform_id }).unwrap();
+    if s.content_bounds.busy() { reply_bounds(&mut s, [0., 0., 16., 8.]); }
+    assert_eq!(s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Distort));
+
+    invoke(&mut s, CommandId::TransformWarp);
+    invoke(&mut s, CommandId::WarpGridFour);
+    assert_eq!(s.tools.transform_mode, Some(operation::TransformMode::Warp));
+    s.dispatch(UiAction::ActivateHeaderItem { id: transform_id }).unwrap();
+    assert!(!s.operation.active());
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Paint);
+    assert_eq!(s.engine.undo_len(), before_undo);
+    assert_live_artwork_eq(s.engine.document(), &before_doc);
+
+    let saved = s.editing_state();
+    let json = serde_json::to_value(&saved).unwrap();
+    assert_eq!(json["tools"]["transform_mode"], "warp");
+    let mut restored = bake_session(true);
+    let (r_transform, _) = setup_sketch(&mut restored);
+    restored.restore_editing(serde_json::from_value(json.clone()).unwrap()).unwrap();
+    restored.dispatch(UiAction::ActivateHeaderItem { id: r_transform }).unwrap();
+    if restored.content_bounds.busy() { reply_bounds(&mut restored, [0., 0., 16., 8.]); }
+    assert_eq!(restored.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Warp));
+    restored.dispatch(UiAction::ActivateHeaderItem { id: r_transform }).unwrap();
+    assert_eq!(restored.engine.undo_len(), 0);
+
+    let mut bad_json = json;
+    bad_json["tools"]["transform_mode"] = serde_json::json!("unknown_future_mode");
+    let bad_state: EditingState = serde_json::from_value(bad_json).unwrap();
+    assert_eq!(bad_state.tools.transform_mode, None);
+
+    let mut sel_s = filled_selection_session();
+    let (sel_t, _) = setup_sketch(&mut sel_s);
+    sel_s.mutate_session(|m| m.tools.transform_mode = Some(operation::TransformMode::Warp)).unwrap();
+    let sel_undo = sel_s.engine.undo_len();
+    sel_s.dispatch(UiAction::ActivateHeaderItem { id: sel_t }).unwrap();
+    if sel_s.content_bounds.busy() { reply_bounds(&mut sel_s, [100., 100., 300., 300.]); }
+    assert_eq!(sel_s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Warp));
+    invoke(&mut sel_s, CommandId::WarpGridFive);
+    sel_s.dispatch(UiAction::ActivateHeaderItem { id: sel_t }).unwrap();
+    assert!(!sel_s.operation.active());
+    assert_eq!(sel_s.engine.undo_len(), sel_undo);
+
+    invoke(&mut sel_s, CommandId::TransformSelectionOutline);
+    assert_eq!(sel_s.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Free));
+    assert_eq!(sel_s.tools.transform_mode, Some(operation::TransformMode::Warp));
+    sel_s.dispatch(UiAction::ActivateHeaderItem { id: sel_t }).unwrap();
+    assert!(!sel_s.operation.active());
+    assert_eq!(sel_s.tools.transform_mode, Some(operation::TransformMode::Warp));
+
+    let mut placed = bake_session(true);
+    setup_sketch(&mut placed);
+    placed.mutate_session(|m| m.tools.transform_mode = Some(operation::TransformMode::Warp)).unwrap();
+    placed.begin_move_transform(Point { x: 8., y: 4. }, false).unwrap();
+    assert_eq!(placed.transform_mode().map(|(m, _)| m), Some(operation::TransformMode::Free));
+    assert_eq!(placed.tools.transform_mode, Some(operation::TransformMode::Warp));
+    placed.cancel_transform().unwrap();
+
+    let mut baking = bake_session(true);
+    let (bake_t, _) = setup_sketch(&mut baking);
+    baking.dispatch(UiAction::ActivateHeaderItem { id: bake_t }).unwrap();
+    if baking.content_bounds.busy() { reply_bounds(&mut baking, [0., 0., 16., 8.]); }
+    invoke(&mut baking, CommandId::TransformRotateRight);
+    baking.dispatch(UiAction::ActivateHeaderItem { id: bake_t }).unwrap();
+    assert!(baking.content_bounds.baking());
+    let reqs = baking.engine.backend().snapshot_requests.len();
+    assert!(!baking.command(CommandId::ScaleRotate).enabled);
+    assert!(baking.dispatch(UiAction::ActivateHeaderItem { id: bake_t }).is_err());
+    assert_eq!(baking.engine.backend().snapshot_requests.len(), reqs);
+    let output = completed_bake(&frozen_plan(&baking));
+    bake_reply(&mut baking, Ok(layer_render::SnapshotResult::TransformPixels(output)));
+    assert!(!baking.operation.active());
+    assert_eq!(baking.layer_interaction.tool, LayerCanvasTool::Paint);
+    assert_eq!(baking.engine.undo_len(), 1);
+
+    let mut vec_s = session(Platform::Gtk);
+    let (vt, vs) = setup_sketch(&mut vec_s);
+    invoke(&mut vec_s, CommandId::NewVectorLayer);
+    let vec_layer = vec_s.engine.document().working.occurrence.unwrap();
+    let paint_layer = vec_s.engine.document().scene().children(None).iter().copied()
+        .find(|&h| h != vec_layer).unwrap();
+    vec_s.dispatch(UiAction::ActivateHeaderItem { id: vt }).unwrap();
+    assert_eq!(vec_s.layer_interaction.tool, LayerCanvasTool::Move);
+    assert!(header_item(&vec_s, vt).selected);
+    assert!(!header_item(&vec_s, vs).selected);
+    vec_s.dispatch(UiAction::ActivateHeaderItem { id: vt }).unwrap();
+    assert_eq!(vec_s.layer_interaction.tool, LayerCanvasTool::Paint);
+    assert!(!header_item(&vec_s, vt).selected);
+    assert!(!header_item(&vec_s, vs).selected);
+
+    invoke(&mut vec_s, CommandId::Move);
+    assert!(!header_item(&vec_s, vt).selected);
+    assert!(header_item(&vec_s, vs).selected);
+    invoke(&mut vec_s, CommandId::EditPoints);
+    assert!(!header_item(&vec_s, vt).selected);
+    assert!(header_item(&vec_s, vs).selected);
+
+    invoke(&mut vec_s, CommandId::DrawingBrush);
+    vec_s.dispatch(UiAction::ActivateHeaderItem { id: vt }).unwrap();
+    assert!(header_item(&vec_s, vt).selected && !header_item(&vec_s, vs).selected);
+    layer(&mut vec_s, LayerAction::Select { id: occurrence_token(paint_layer), mask: false });
+    assert!(!header_item(&vec_s, vt).selected);
+    layer(&mut vec_s, LayerAction::Select { id: occurrence_token(vec_layer), mask: false });
+    assert!(!header_item(&vec_s, vt).selected);
+    assert!(header_item(&vec_s, vs).selected);
+
+    for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut classic = bake_session(true);
+        classic.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout: preset.layout(Platform::Gtk), ..WorkspaceState::default() }),
+        }).unwrap();
+        assert!(ContentDrawer::for_control_in(
+            ToolbarControl::Command { command: CommandId::ScaleRotate },
+            DrawerAnchor::Tile { panel: Panel::Toolbar, tile: 1 },
+            classic.state.workspace.layout.fixed_settings(),
+        ).is_ok());
+    }
+}

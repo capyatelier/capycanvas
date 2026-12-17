@@ -1511,11 +1511,13 @@ impl BrushSettingsChoice {
 
 impl crate::ToolSetView {
     pub fn tap(&self, action: &crate::UiAction) -> crate::UiAction {
-        let selected = self.subtools.iter().any(|item| item.selected && item.action == *action);
-        match &self.edit {
-            Some(edit) if selected && matches!(action, crate::UiAction::SelectBrush { .. }) => edit.clone(),
-            _ => action.clone(),
+        if self.edit.is_none() {
+            return action.clone();
         }
+        self.subtools
+            .iter()
+            .find(|item| item.selected && item.action == *action)
+            .map_or_else(|| action.clone(), |item| item.tap_action().clone())
     }
 }
 

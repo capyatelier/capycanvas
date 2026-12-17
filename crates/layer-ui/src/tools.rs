@@ -586,12 +586,15 @@ impl ToolSetItem {
             _ => None,
         }
     }
-    pub fn brush_menu(&self, localization: &Localizer) -> Option<crate::ContextMenu> {
-        let id = match self.action {
+    pub fn brush_preset_id(&self) -> Option<u32> {
+        match self.action {
             UiAction::SelectBrush { id }
-            | UiAction::ChooseToolVariant { variant: crate::ToolVariant::BrushPreset { id }, .. } => id,
-            _ => return None,
-        };
+            | UiAction::ChooseToolVariant { variant: crate::ToolVariant::BrushPreset { id }, .. } => Some(id),
+            _ => None,
+        }
+    }
+    pub fn brush_menu(&self, localization: &Localizer) -> Option<crate::ContextMenu> {
+        let id = self.brush_preset_id()?;
         Some(brush_menu(id, &self.label, id >= OWN_BRUSH_FIRST, self.changed, localization))
     }
 }
@@ -914,6 +917,8 @@ pub struct ToolMemory {
     pub(crate) sculpt: Option<u32>,
     #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
     pub(crate) eraser: Option<u32>,
+    #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
+    pub(crate) transform_mode: Option<crate::session::operation::TransformMode>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::lenient::nested_map")]
     pub overrides: BTreeMap<u32, BTreeMap<String, f32>>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::lenient::nested_map", skip_serializing_if = "BTreeMap::is_empty")]

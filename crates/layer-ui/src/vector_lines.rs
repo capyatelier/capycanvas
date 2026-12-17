@@ -191,7 +191,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut other = Vec::new();
         for item in std::mem::take(&mut view.subtools) {
             let keep_visible = item.disabled_reason.is_none()
-                || (item.selected && matches!(item.action, UiAction::SelectBrush { id } if self.tools.path_blocker(id).is_some()));
+                || (item.selected && item.brush_preset_id().is_some_and(|id| self.tools.path_blocker(id).is_some()));
             if keep_visible || !is_brush_choice(&item.action) {
                 usable.push(item);
             } else {

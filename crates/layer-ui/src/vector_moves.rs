@@ -58,7 +58,7 @@ impl VectorMoves {
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
-    fn single_vector_layer(&self) -> Option<OccurrenceHandle> {
+    pub(super) fn single_vector_layer(&self) -> Option<OccurrenceHandle> {
         self.editing_vector_layer().filter(|_| self.engine.document().layer_roots(self.selected_layers()).len() <= 1)
     }
     fn vector_move_layer(&self) -> Option<OccurrenceHandle> {
@@ -373,8 +373,16 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn vector_command_selected(&self, id: CommandId) -> bool {
         match id {
-            CommandId::ScaleRotate => self.single_vector_layer().is_some()
-                && matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints),
+            CommandId::ScaleRotate => {
+                if self.state.workspace.layout.fixed_settings() {
+                    self.layer_interaction.vector_transform_return.is_some()
+                        && self.single_vector_layer().is_some()
+                        && self.layer_interaction.tool == LayerCanvasTool::Move
+                } else {
+                    self.single_vector_layer().is_some()
+                        && matches!(self.layer_interaction.tool, LayerCanvasTool::Move | LayerCanvasTool::EditPoints)
+                }
+            }
             CommandId::SmoothPoints => self.vector_point_anchor_kinds().is_some_and(|(smooth, _)| smooth),
             CommandId::CornerPoints => self.vector_point_anchor_kinds().is_some_and(|(_, corner)| corner),
             _ => false,
@@ -446,13 +454,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             (CommandId::Deselect, _) => self.deselect_vector_items(),
             (CommandId::ScaleRotate, _) => (|| {
+                if self.state.workspace.layout.fixed_settings()
+                    && let Some((orig, prev)) = self.layer_interaction.vector_transform_return.take()
+                    && orig == layer
+                    && self.layer_interaction.tool == LayerCanvasTool::Move
+                {
+                    return self.layer_action(LayerAction::Tool { tool: prev });
+                }
+                let previous = self.layer_interaction.tool;
                 if self.selected_vector_items().is_none() {
                     let all = self.pickable_vector_items(layer);
                     if !all.is_empty() {
                         self.select_vector_items(layer, all)?;
                     }
                 }
-                self.object_tool(LayerCanvasTool::Move)
+                self.object_tool(LayerCanvasTool::Move)?;
+                if self.state.workspace.layout.fixed_settings() && previous != LayerCanvasTool::Move {
+                    self.layer_interaction.vector_transform_return = Some((layer, previous));
+                    self.refresh_tools();
+                }
+                Ok(())
             })(),
             (CommandId::DuplicateVectorPaths, _) => (|| {
                 let items = self.selected_vector_items().ok_or("Select paths first")?.items.clone();

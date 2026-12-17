@@ -142,9 +142,11 @@ impl LayerCanvasTool {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct LayersView {
     pub tool: LayerCanvasTool,
+    pub selection_tool: SelectionTool,
     pub has_selection: bool,
     pub quick_mask: bool,
     pub vector_editing: bool,
+    pub vector_transform_active: bool,
     pub mask_editing: Option<MaskEditingView>,
     pub selection_resize: Option<super::selection_refine::SelectionRefineView>,
     pub canvas_size: Option<super::canvas_size::CanvasSizeView>,
@@ -515,6 +517,7 @@ pub(super) struct LayerInteraction {
     pub gradient_before: Option<GradientToolSettings>,
     pub gradient_stop: usize,
     pub figure: (FigureShape, FigurePaint),
+    pub vector_transform_return: Option<(OccurrenceHandle, LayerCanvasTool)>,
 }
 impl LayerInteraction {
     pub fn depth(&self, doc: &Document, id: OccurrenceHandle) -> u32 {
@@ -1197,6 +1200,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Err("Invalid geometric selection tool".into());
                 }
                 self.objects.layer_move = false;
+                self.layer_interaction.vector_transform_return = None;
                 if matches!(tool, LayerCanvasTool::Transform | LayerCanvasTool::Move) && self.object_target_for(tool).is_some() {
                     self.cancel_layer_gesture()?;
                     return self.object_tool(tool);
@@ -1446,6 +1450,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         layer.alpha_locked = if let LayerAction::AlphaLock { value, .. } = lock { value } else { !layer.alpha_locked };
                     }
                     LayerAction::AddMask { replace, .. } => {
+                        let _ = self.cancel_active_tool_slider();
                         self.layer_interaction.tool = LayerCanvasTool::Paint; self.state.layer_tools.tool = LayerCanvasTool::Paint; self.refresh_tools();
                         if let Some(mask) = &layer.mask && !replace {
                             let mut working = self.engine.document().working.clone();
@@ -2093,6 +2098,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn cancel_layer_gesture(&mut self) -> Result<bool, String> {
+        let tool_slider = self.cancel_active_tool_slider();
         if self.cancel_selection_contact() { return Ok(true); }
         let tonal=self.cancel_tonal();
         let effect = self.cancel_effect_gesture()?;
@@ -2105,7 +2111,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.restore_fill_cancel();
         self.layer_interaction.fill_texture = None;
         if self.layer_interaction.path.is_empty() {
-            return Ok(tonal || selection || region || transform || effect || sdr);
+            return Ok(tool_slider || tonal || selection || region || transform || effect || sdr);
         }
         if let Some((id, original)) = self.layer_interaction.original.take() {
             self.engine

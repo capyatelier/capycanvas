@@ -21,13 +21,25 @@ pub(super) struct Phone {
 impl Phone {
     pub fn new(viewport: [f32; 2], insets: ctk::WindowInsets) -> Self { Self::on(Platform::Gtk, 1., viewport, insets) }
 
+    pub fn paint(viewport: [f32; 2], insets: ctk::WindowInsets) -> Self {
+        Self::on_preset(Platform::Gtk, 1., viewport, insets, WorkspacePreset::Illustrator)
+    }
+
     pub fn note10() -> Self {
+        Self::note10_preset(WorkspacePreset::Painter)
+    }
+
+    pub fn note10_preset(preset: WorkspacePreset) -> Self {
         let insets = ctk::WindowInsets { safe_area: ctk::EdgeInsets { top: 30., bottom: 48., ..Default::default() }, ..Default::default() };
-        Self::on(Platform::Android, 2.625, [1080. / 2.625, 2280. / 2.625], insets)
+        Self::on_preset(Platform::Android, 2.625, [1080. / 2.625, 2280. / 2.625], insets, preset)
     }
 
     pub fn on(platform: Platform, scale: f32, viewport: [f32; 2], insets: ctk::WindowInsets) -> Self {
-        let mut session = test_session_with_preset(platform, viewport.map(|v| (v * scale) as u32), WorkspacePreset::Painter);
+        Self::on_preset(platform, scale, viewport, insets, WorkspacePreset::Painter)
+    }
+
+    pub fn on_preset(platform: Platform, scale: f32, viewport: [f32; 2], insets: ctk::WindowInsets, preset: WorkspacePreset) -> Self {
+        let mut session = test_session_with_preset(platform, viewport.map(|v| (v * scale) as u32), preset);
         let snap = apply_host_measurements(&mut session, viewport, scale, 1);
         let mut host = WorkspaceHost::new();
         let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
@@ -111,7 +123,7 @@ fn to_bounds(rect: ctk_scene::Rect) -> Bounds { Bounds { x: rect.x, y: rect.y, w
 #[test]
 fn phone_bars_mount_the_shared_layout_inside_shell_insets_and_tap_through_shared_actions() {
     for viewport in PHONES {
-        let mut phone = Phone::new(viewport, iphone_portrait());
+        let mut phone = Phone::paint(viewport, iphone_portrait());
         assert_eq!(phone.session.state().phone.insets, [0., 47., 0., 0.], "{viewport:?}: the bars clear only the camera side");
         assert_eq!(phone.session.state().phone.safe_area, [0., 47., 0., 34.], "{viewport:?}: pages keep the whole safe area");
         let layout = phone.layout();
@@ -150,6 +162,15 @@ fn phone_bars_mount_the_shared_layout_inside_shell_insets_and_tap_through_shared
         assert!(!phone.session.state().phone.menu);
         let actions = phone.tap(center(layout.settings));
         assert_eq!(actions, [UiAction::Phone { action: PhoneAction::ToolSettings }]);
+
+        let sketch = Phone::new(viewport, iphone_portrait());
+        assert_eq!(sketch.part_rect(PhonePart::Settings), None);
+        let stree = sketch.host.latest_layout();
+        let mut sketch_bar: Vec<String> = stree.hits.iter().filter(|(rect, _)| sketch.layout().bars[1].contains(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5))
+            .filter_map(|(_, hit)| stree.parts.phone(*hit)).map(|part| format!("{part:?}")).collect();
+        sketch_bar.sort();
+        sketch_bar.dedup();
+        assert_eq!(sketch_bar, ["Bar(1)", "Capy", "Slider(0)", "Slider(1)"]);
     }
 }
 
@@ -254,7 +275,7 @@ fn phone_drawers_open_from_their_tile_along_the_bar() {
 fn a_quick_drag_from_a_phone_tile_capy_or_settings_moves_the_window_and_a_tap_still_activates() {
     use ctk::{PressAuthority, PressGrant};
     use crate::AppOutputOp;
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+    let mut phone = Phone::paint(PHONES[0], ctk::WindowInsets::default());
     let layout = phone.layout();
     for (index, start) in [center(layout.tools[1]), center(layout.capy), center(layout.settings)].into_iter().enumerate() {
         let serial = 20 + index as u32;
@@ -611,7 +632,7 @@ fn presses_inside_open_phone_transients_keep_them_open() {
         }, |p| p.session.state().customization.drawer.is_some()),
     ];
     for (name, open, still_open) in cases {
-        let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+        let mut phone = Phone::paint(PHONES[0], ctk::WindowInsets::default());
         let at = open(&mut phone).unwrap_or_else(|| panic!("{name} opens"));
         let dynamics = name.contains("pen dynamics");
         if dynamics { assert!(drawer(&phone) && popover(&mut phone), "{name}: the popover opens over its drawer"); }
@@ -623,7 +644,7 @@ fn presses_inside_open_phone_transients_keep_them_open() {
 
 #[test]
 fn a_tile_opened_layers_drawer_switches_to_layer_properties_through_its_footer() {
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+    let mut phone = Phone::paint(PHONES[0], ctk::WindowInsets::default());
     phone.host.set_accessibility_active(true);
     let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
     let layers = tiles.iter().position(|t| t.control == layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Layers }).unwrap();
@@ -701,7 +722,7 @@ fn inp_r5_a_finger_drives_the_menu_tool_settings_tiles_and_drawers_at_the_note_1
     swiped.extend(phone.deliver(out));
     assert_eq!(swiped, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "a swipe goes back a page");
     phone.apply(swiped);
-    let mut phone = Phone::note10();
+    let mut phone = Phone::note10_preset(WorkspacePreset::Illustrator);
     let actions = phone.tap(center(phone.layout().settings));
     phone.apply(actions);
     assert!(phone.session.state().customization.drawer.is_some(), "a tap on the settings tile opens tool settings");
@@ -1060,7 +1081,7 @@ fn typed_brush_size_above_slider_max_works_on_phone_drawer_and_brush_settings() 
     use crate::brush_settings::BrushItem as B;
     use crate::dialogs::DialogItem;
     use layer_ui_kit::components::form::FormTarget as T;
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
+    let mut phone = Phone::paint(PHONES[0], ctk::WindowInsets::default());
     phone.host.set_accessibility_active(true);
     let layout = phone.layout();
     let open = phone.tap(center(layout.settings));

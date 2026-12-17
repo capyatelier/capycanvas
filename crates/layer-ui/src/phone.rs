@@ -335,7 +335,7 @@ impl PhoneLayout {
         let list = if vertical {
             Bounds { x: if strip.x == 0. { separator.x + separator.width } else { 0. }, y: 0., width: width - extent - Self::MENU_GAP, height }
         } else { Bounds { x: 0., y: 0., width, height: separator.y } };
-        let reversed = !vertical && self.capy.x > self.settings.x;
+        let reversed = !vertical && self.capy.x > self.size.x;
         let buttons = std::array::from_fn(|index| {
             let along = Self::MENU_MARGIN + index as f32 * (tile + Self::MENU_TILE_GAP);
             if vertical { Bounds { x: strip.x + Self::MENU_MARGIN, y: along, width: tile, height: tile } }
@@ -347,7 +347,7 @@ impl PhoneLayout {
     pub fn anchor(&self, layout: &DockLayout, anchor: crate::PhoneDrawerAnchor) -> Option<Bounds> {
         match anchor {
             crate::PhoneDrawerAnchor::Capy => Some(self.capy),
-            crate::PhoneDrawerAnchor::ToolSettings => Some(self.settings),
+            crate::PhoneDrawerAnchor::ToolSettings => (!layout.fixed_settings()).then_some(self.settings),
             crate::PhoneDrawerAnchor::Tool(id) => layout.phone.as_ref()?.iter().position(|t| t.id == id).map(|i| self.tools[i]),
         }
     }
@@ -507,15 +507,19 @@ impl PhoneLayout {
             0.
         };
         let mut capy = point(other, capy_start, tile);
-        let slider = (length - capy_start - 2. * tile - 6.).max(2.) / 2.;
+        let has_settings = !layout.fixed_settings();
+        let reserved = tile * if has_settings { 2. } else { 1. } + if has_settings { 6. } else { 4. };
+        let slider = (length - capy_start - reserved).max(2.) / 2.;
         let mut size = point(other, capy_start + tile + 2., slider);
         let mut strength = point(other, capy_start + tile + 4. + slider, slider);
-        let mut settings = point(other, length - tile, tile);
+        let mut settings = if has_settings { point(other, length - tile, tile) } else { Bounds::default() };
         let mut chips = [if count > 0 { point(edge, tool_start, along - tool_start - Self::TOOL_GAP) } else { Bounds::default() },
             point(other, capy_start, length - capy_start)];
         if !vertical && swapped {
             for b in [&mut capy, &mut size, &mut strength, &mut settings, &mut chips[1]] {
-                b.x = available.x + available.width - (b.x - available.x) - b.width;
+                if b.width > 0. {
+                    b.x = available.x + available.width - (b.x - available.x) - b.width;
+                }
             }
         }
         let bars = [point(edge, 0., length), point(other, 0., length)];
@@ -547,7 +551,8 @@ mod tests {
     use super::*;
     #[test]
     fn phone_bar_contacts_keep_sliders_buttons_and_holds_out_of_window_movement() {
-        let layout = crate::WorkspacePreset::Painter.layout(crate::Platform::Gtk);
+        let layout = crate::WorkspacePreset::Illustrator.layout(crate::Platform::Gtk);
+        let sketch = crate::WorkspacePreset::Painter.layout(crate::Platform::Gtk);
         for viewport in [[320., 568.], [412., 891.], [891., 412.]] {
             for swapped in [false, true] {
                 let p = PhoneLayout::resolve(&layout, viewport, [0.; 4], [0., 48.], [0, 1], swapped, false).unwrap();
@@ -569,6 +574,12 @@ mod tests {
                 assert!(p.chips[1].contains(p.capy.x, p.capy.y));
                 let length = if p.edge == Edge::Top { p.size.width } else { p.size.height };
                 assert!(length >= 90., "the fixed settings tile preserves a usable slider at {viewport:?}");
+                let s = PhoneLayout::resolve(&sketch, viewport, [0.; 4], [0., 48.], [0, 1], swapped, false).unwrap();
+                assert_eq!(s.settings, Bounds::default());
+                assert_eq!(s.settings_hit, Bounds::default());
+                assert_eq!(s.anchor(&sketch, crate::PhoneDrawerAnchor::ToolSettings), None);
+                let sketch_length = if s.edge == Edge::Top { s.size.width } else { s.size.height };
+                assert!(sketch_length > length);
             }
         }
     }

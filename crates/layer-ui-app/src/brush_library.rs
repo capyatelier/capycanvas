@@ -22,9 +22,10 @@ use layer_ui::{
 };
 use layer_ui_kit::components::brush_library::{
     LibraryDesktopLayout, LibraryEmptyLayout, LibraryMainLayout, LibraryNarrowLayout,
-    default_row_width, default_set_width, library_narrow_rename_field_rect,
-    library_set_rename_field_rect, narrow_chip_width, paint_library_button,
-    paint_library_drag_overlay, paint_library_error_pill, paint_library_set_row,
+    SingleColumnPickerLayout, default_row_width, default_set_width,
+    library_narrow_rename_field_rect, library_set_rename_field_rect, narrow_chip_width,
+    paint_library_button, paint_library_drag_overlay, paint_library_error_pill,
+    paint_library_set_row,
 };
 use layer_ui_kit::components::controls::{
     BrushLibraryRowSpec, BrushPreviewRowSpec, brush_library_row_height, paint_brush_preview_row,
@@ -272,7 +273,12 @@ impl BrushLibraryHost {
         if let Some(tp) = view.drawer_picker.as_deref() {
             let reveal = self.open_picker != Some(Some(tp.picker));
             self.open_picker = Some(Some(tp.picker));
-            self.sync_search_state(&tp.search_query, reveal, focused, font_size, scale);
+            if tp.picker.has_search() {
+                self.sync_search_state(&tp.search_query, reveal, focused, font_size, scale);
+            } else {
+                self.search_open = false;
+                self.search.close();
+            }
             self.rename.close();
             self.renaming_set = None;
             self.drag = None;
@@ -373,8 +379,18 @@ impl BrushLibraryHost {
 
     pub(crate) fn initial_focus_node(view: &BrushSettingsView) -> Option<NodeId> {
         if let Some(tp) = view.drawer_picker.as_deref() {
-            return tp.rows.iter().find(|r| r.item.selected).and_then(|r| item_node(LibraryItem::ToolRow(r.variant), FormTarget::Activate))
-                .or_else(|| tp.sets.iter().find(|s| s.selected).and_then(|s| item_node(LibraryItem::ToolSet(s.slot), FormTarget::Activate)));
+            return tp
+                .rows
+                .iter()
+                .find(|r| r.item.selected)
+                .or_else(|| tp.rows.first())
+                .and_then(|r| item_node(LibraryItem::ToolRow(r.variant), FormTarget::Activate))
+                .or_else(|| {
+                    tp.sets
+                        .iter()
+                        .find(|s| s.selected)
+                        .and_then(|s| item_node(LibraryItem::ToolSet(s.slot), FormTarget::Activate))
+                });
         }
         let lib = view.library.as_deref()?;
         if let Some(row) = lib.brushes.iter().find(|r| r.highlighted || r.active) {
@@ -407,6 +423,10 @@ impl BrushLibraryHost {
             (l.main, None, Some(l.sets_viewport))
         };
         if let Some(tp) = view.drawer_picker.as_deref() {
+            if tp.picker.is_single_column() {
+                self.paint_single_column_picker(frame_ctx, out, mount, rect, tp, theme);
+                return;
+            }
             if let Some(vp) = strip_vp {
                 let items: Vec<_> = tp.sets.iter().map(|s| ChipSpec {
                     key: hash_key(s.slot), item: LibraryItem::ToolSet(s.slot),
@@ -452,6 +472,68 @@ impl BrushLibraryHost {
             if !reqs.contains(&id) { reqs.push(id); }
         }
         state.panels.shared.brush_swatch(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_single_column_picker(
+        &self,
+        frame_ctx: &CapyCtx<'_>,
+        out: &mut CapyPaintCtx<'_>,
+        mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
+        vp: Rect,
+        tp: &DrawerPickerView,
+        theme: &CapyTheme,
+    ) {
+        self.list_bounds.set(vp);
+        self.pending_chip_reveal.set(false);
+        self.pending_set_reveal.set(None);
+        let (owner, dialog) = (mount.owner(), mount.dialog());
+        let list_node = ctk::a11y::keyed_node(FloatingPanelId::BrushSettings.node().0, "brush-library-list");
+        if out.declares_a11y() {
+            out.a11y_owned(Some(dialog), list_node, owner, || {
+                container_node(Role::List, "brush-library-list", tp.title.as_ref(), ak_rect(vp), Vec::new())
+            });
+        }
+        let layout = SingleColumnPickerLayout::compute(&tp.rows, &theme.metrics);
+        let target = tp
+            .rows
+            .iter()
+            .position(|r| r.item.selected)
+            .and_then(|idx| layout.row_y.get(idx).map(|&y| (y, layout.row_height)));
+        let offset_y = reveal_scroll(
+            self.pending_row_reveal.replace(false),
+            &self.revealed_row_offset,
+            self.rows_scroll.offset_y(),
+            vp.height,
+            layout.content_height,
+            target,
+        );
+        let area = scroll_area(frame_ctx, OverlayScroll::BrushLibraryRows, vp, layout.content_height);
+        let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibraryRows.key()));
+        let pad = theme.metrics.drawer.padding;
+        let row_w = (vp.width - pad * 2.0).max(0.0);
+        self.rows_scroll.paint_at(out, theme, area, offset_y, scroll_hit, |out, _| {
+            for (idx, row) in tp.rows.iter().enumerate() {
+                let r = Rect::new(vp.x + pad, vp.y + layout.row_y[idx], row_w, layout.row_height);
+                let visible = in_scroll_hit_range(r.translate(0.0, -offset_y), vp);
+                if !visible {
+                    if out.declares_a11y()
+                        && let Some(node) = item_node(LibraryItem::ToolRow(row.variant), FormTarget::Activate)
+                    {
+                        out.a11y_owned_scrolled(Some(list_node), node, owner, r, vp, || picker_row_a11y(row, idx, r));
+                    }
+                    continue;
+                }
+                let tip = row.item.disabled_reason.as_deref().unwrap_or(&row.item.label);
+                let (hit, node) = mount.form_hit(form_part(LibraryItem::ToolRow(row.variant), FormTarget::Activate), tip);
+                let st = MountedButton { hit, node, enabled: row.item.enabled }
+                    .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, r))
+                    .with(Interaction::SELECTED, row.item.selected);
+                with_scroll_top_fade(out, r, vp, offset_y, |out| {
+                    paint_library_set_row(out, theme, r, row.item.icon, &row.item.label, None, st, false, false, false);
+                });
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1604,7 +1686,9 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppInten
     let snap = latest_snap(ctx).cloned();
     let Some(view) = snap.as_ref().and_then(|s| s.brush_settings.as_deref()) else { return Update::ignored() };
     let lib = view.library.as_deref();
-    let search_query = lib.map(|l| l.search_query.as_str()).or_else(|| view.drawer_picker.as_deref().map(|p| p.search_query.as_str()));
+    let picker = view.drawer_picker.as_deref();
+    let has_search = lib.is_some() || picker.is_some_and(|p| p.picker.has_search());
+    let search_query = lib.map(|l| l.search_query.as_str()).or_else(|| picker.map(|p| p.search_query.as_str()));
     let Some(search_query) = search_query else { return Update::ignored() };
 
     if key.keysym == KEYSYM_ESCAPE {
@@ -1643,7 +1727,9 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppInten
         let upd = ctx.state_mut().brush_settings.library.field_mut(item).key(key);
         return upd.flat_map(|e| text_event_to_update(item, e, view));
     }
-    if key.modifiers.primary_chord() && matches!(key.keysym, 0x46 | 0x66)
+    if has_search
+        && key.modifiers.primary_chord()
+        && matches!(key.keysym, 0x46 | 0x66)
         && let Some(search) = item_node(LibraryItem::Search, FormTarget::Field)
     {
         let scale = ctx.layout().scale.max(0.5);
@@ -1657,6 +1743,12 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppInten
             .with_focus(search)
             .with_rebuild()
             .with_ime_changed();
+    }
+    if crate::panels::activation_key(key)
+        && let Some(node) = focused
+        && let Some(upd) = click_node(ctx, node).or_else(|| crate::brush_settings::click(ctx, node))
+    {
+        return upd;
     }
     let Some(lib) = lib else { return Update::ignored() };
     if context_menu_key(key) && let Some(node) = focused
@@ -1700,11 +1792,6 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppInten
             .with_focus(search)
             .with_rebuild()
             .with_ime_changed();
-    }
-    if crate::panels::activation_key(key) && let Some(node) = focused
-        && let Some(upd) = click_node(ctx, node).or_else(|| crate::brush_settings::click(ctx, node))
-    {
-        return upd;
     }
     Update::ignored()
 }
@@ -2391,6 +2478,31 @@ mod tests {
         assert!(click_rect.ui_actions().any(|a| matches!(a, UiAction::ChooseToolVariant { variant: ToolVariant::Figure { shape: FigureShape::Rectangle }, .. })));
         for a in click_rect.into_ui_actions() { session.dispatch(a).unwrap(); }
 
+        for (keysym, utf8, shape, t) in [
+            (ctk::text_edit::KEYSYM_RETURN, "\r", FigureShape::Ellipse, 1_420_000_000u64),
+            (0x20, " ", FigureShape::Polygon, 1_450_000_000),
+        ] {
+            let row_node = OverlayPart::Form(FormPart {
+                item: DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Figure { shape }))),
+                target: FormTarget::Activate,
+            }).node().unwrap();
+            let _ = host.apply_accessibility_action(accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: row_node,
+                data: None,
+            }, t);
+            let key_out = host.key_press(
+                &ctk::KeyPress { keysym, utf8: utf8.into(), modifiers: ctk::KeyModifiers::default() },
+                ctk::KeyPhase::Down(None),
+                t + 10_000_000,
+            );
+            assert!(key_out.ui_actions().any(|a| matches!(
+                a,
+                UiAction::ChooseToolVariant { variant: ToolVariant::Figure { shape: picked }, .. } if *picked == shape
+            )));
+        }
+
         let open_search = host.pointer_click([((search_b.x0 + search_b.x1) * 0.5) as f32, ((search_b.y0 + search_b.y1) * 0.5) as f32], viewport, 1_500_000_000);
         for a in open_search.into_ui_actions() { session.dispatch(a).unwrap(); }
         let ime_out = host.ime_event(&ImeEvent { commit: Some("rad".into()), ..ImeEvent::default() }, 1_600_000_000);
@@ -2434,5 +2546,181 @@ mod tests {
         assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::NewSet)), FormTarget::Activate).is_none());
         let pruler = node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolSet(ToolSlotId::Ruler))), FormTarget::Activate);
         assert!(pruler.is_some(), "all phone chips emit a11y nodes including tail sets");
+    }
+
+    #[test]
+    fn select_drawer_renders_single_column_with_section_gaps_without_search_or_plus() {
+        use crate::brush_settings::BrushItem;
+        use crate::dialogs::DialogItem;
+        use ctk::text_edit::KEYSYM_RETURN;
+        use layer_ui::{DrawerPicker, HeaderItem, PhoneAction, Theme, ToolSlotId, ToolVariant, ToolbarControl, WorkspaceState};
+        use layer_ui_kit::components::brush_library::picker_drawer_height;
+        use layer_ui_kit::components::form::FormPart;
+
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1200.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 900], WorkspacePreset::Painter);
+        let select_id = session.state().workspace.layout.header.entries().find_map(|e| match e.item {
+            HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Select } } => Some(e.id),
+            _ => None,
+        }).unwrap();
+        let _ = apply_host_measurements(&mut session, viewport, 1.0, 0);
+        session.dispatch(UiAction::ActivateHeaderItem { id: select_id }).unwrap();
+        session.dispatch(UiAction::ActivateHeaderItem { id: select_id }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        assert_eq!(snap.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Select));
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let node_bounds = |tree: &accesskit::TreeUpdate, item: DialogItem, target: FormTarget| {
+            let nid = OverlayPart::Form(FormPart { item, target }).node()?;
+            tree.nodes.iter().find(|(id, _)| *id == nid).and_then(|(_, n)| n.bounds())
+        };
+
+        for (theme_pref, dark, t) in [(Theme::Light, false, 0u64), (Theme::Dark, true, 1_500_000_000)] {
+            session.dispatch(UiAction::SetTheme { theme: Some(theme_pref) }).unwrap();
+            snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+            host.update_snapshot(snap.clone(), t);
+            let built = host.build_scene(viewport, 1.0, Some(dark), t + 1_000_000_000);
+            let tree = host.build_accessibility_tree();
+
+            assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::SearchToggle), FormTarget::Activate).is_none());
+            assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::Add), FormTarget::Activate).is_none());
+            assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::Search)), FormTarget::Field).is_none());
+            assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::Recent)), FormTarget::Activate).is_none());
+            assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::NewSet)), FormTarget::Activate).is_none());
+            assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolSet(ToolSlotId::Fill))), FormTarget::Activate).is_none());
+
+            let lasso_b = node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Lasso }))), FormTarget::Activate).expect("Lasso row");
+            let poly_b = node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::PolygonSelect }))), FormTarget::Activate).expect("Polygon row");
+            let auto_b = node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::AutoSelect }))), FormTarget::Activate).expect("Auto row");
+            let crop_b = node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Crop }))), FormTarget::Activate).expect("Crop row");
+            assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::EditPoints }))), FormTarget::Activate).is_none());
+            assert!((lasso_b.x0 - crop_b.x0).abs() < 1.0);
+            assert!((lasso_b.x1 - crop_b.x1).abs() < 1.0);
+
+            let drawer_rect = host.target_rect(crate::TargetQuery::Drawer).expect("Select drawer rect");
+            let scale = layer_ui::DrawerScale::from_tile_height(48.0);
+            let scaled_m = layer_ui_kit::CAPY_METRICS.for_drawer(scale);
+            let picker_rows = &snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().rows;
+            let expected_h = picker_drawer_height(picker_rows, &scaled_m);
+            assert!((drawer_rect.height - expected_h).abs() < 1.5, "got {} expected {expected_h}", drawer_rect.height);
+            assert!((drawer_rect.width - scale.select_drawer_width()).abs() < 1.5);
+            let section_gap = (scaled_m.drawer.set_row_height * 0.5).round();
+            assert!(((auto_b.y0 - poly_b.y1) as f32 - section_gap).abs() < 1.5);
+
+            let title_x = built.scene.display_list.commands.iter().find_map(|c| match c {
+                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == "Select" && run.rect.x >= drawer_rect.x => Some(run.rect.x),
+                _ => None,
+            }).expect("Select title");
+            assert!((title_x - (drawer_rect.x + 2.0 * scaled_m.drawer.padding)).abs() < 1.5);
+
+            let palette = if dark { layer_ui_kit::CapyTheme::dark_default().palette } else { layer_ui_kit::CapyTheme::light_default().palette };
+            let divider_count = built.scene.display_list.commands.iter().filter(|c| matches!(
+                c,
+                ctk_scene::DrawCmd::QuadSdf { rect, fill, .. }
+                    if (rect.height - 1.0).abs() < 0.1
+                        && rect.width > 120.0
+                        && rect.x >= drawer_rect.x
+                        && rect.max_x() <= drawer_rect.max_x() + 1.0
+                        && rect.y >= lasso_b.y0 as f32
+                        && rect.y <= crop_b.y1 as f32
+                        && *fill == palette.border.0
+            )).count();
+            assert_eq!(divider_count, 0, "section breaks use a gap alone with no lines");
+        }
+
+        let ctrl_f = host.key_press(
+            &ctk::KeyPress {
+                keysym: 0x66,
+                utf8: "f".into(),
+                modifiers: ctk::KeyModifiers { ctrl: true, ..Default::default() },
+            },
+            ctk::KeyPhase::Down(None),
+            2_600_000_000,
+        );
+        assert!(ctrl_f.ui_actions().next().is_none());
+        let tree = host.build_accessibility_tree();
+        assert!(node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::Search)), FormTarget::Field).is_none());
+
+        let rect_b = node_bounds(&tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::RectangleSelect }))), FormTarget::Activate).expect("Rectangle row");
+        let click_rect = host.pointer_click([((rect_b.x0 + rect_b.x1) * 0.5) as f32, ((rect_b.y0 + rect_b.y1) * 0.5) as f32], viewport, 2_700_000_000);
+        for a in click_rect.into_ui_actions() { session.dispatch(a).unwrap(); }
+        assert_eq!(session.state().layer_tools.tool, layer_ui::LayerCanvasTool::Selection { kind: layer_ui::SelectionTool::Rectangle });
+
+        for (keysym, utf8, cmd, t) in [
+            (KEYSYM_RETURN, "\r", CommandId::PolygonSelect, 2_750_000_000u64),
+            (0x20, " ", CommandId::EllipseSelect, 2_820_000_000),
+        ] {
+            let row_node = OverlayPart::Form(FormPart {
+                item: DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: cmd }))),
+                target: FormTarget::Activate,
+            }).node().unwrap();
+            let _ = host.apply_accessibility_action(accesskit::ActionRequest {
+                action: accesskit::Action::Focus,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node: row_node,
+                data: None,
+            }, t);
+            let key_out = host.key_press(
+                &ctk::KeyPress { keysym, utf8: utf8.into(), modifiers: ctk::KeyModifiers::default() },
+                ctk::KeyPhase::Down(None),
+                t + 20_000_000,
+            );
+            assert!(key_out.ui_actions().any(|a| matches!(
+                a,
+                UiAction::ChooseToolVariant { variant: ToolVariant::Command { command }, .. } if *command == cmd
+            )));
+        }
+
+        session.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+        host.update_snapshot(snap.clone(), 2_900_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 3_900_000_000);
+        let vec_tree = host.build_accessibility_tree();
+        let paths_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Move }))), FormTarget::Activate).expect("Select paths row");
+        let edit_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::EditPoints }))), FormTarget::Activate).expect("Edit points row");
+        let vec_lasso_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Lasso }))), FormTarget::Activate).expect("Lasso row");
+        let vec_paint_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::SelectionBrush }))), FormTarget::Activate).expect("Paint selection row");
+        let vec_crop_b = node_bounds(&vec_tree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Crop }))), FormTarget::Activate).expect("Crop row");
+        let section_gap = (layer_ui_kit::CAPY_METRICS.for_drawer(layer_ui::DrawerScale::from_tile_height(48.0)).drawer.set_row_height * 0.5).round();
+        assert!(paths_b.y1 <= edit_b.y0 + 3.0);
+        assert!(((vec_lasso_b.y0 - edit_b.y1) as f32 - section_gap).abs() < 1.5);
+        assert!(((vec_crop_b.y0 - vec_paint_b.y1) as f32 - section_gap).abs() < 1.5);
+
+        let phone_vp = [390.0_f32, 844.0_f32];
+        let mut phone_session = test_session_with_preset(Platform::Android, [390, 844], WorkspacePreset::Painter);
+        let mut phone_layout = WorkspacePreset::Painter.layout(Platform::Android);
+        phone_layout.phone = Some(Vec::new());
+        phone_layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::Select }]).unwrap();
+        phone_session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout: phone_layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let phone_tile = phone_session.state().workspace.layout.phone.as_ref().unwrap()[0].id;
+        let _ = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 0);
+        phone_session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_tile } }).unwrap();
+        phone_session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_tile } }).unwrap();
+        let phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 1);
+        let mut phone_host = WorkspaceHost::with_platform(Platform::Android);
+        phone_host.set_accessibility_active(true);
+        phone_host.update_snapshot(phone_snap.clone(), 0);
+        let _ = phone_host.build_scene(phone_vp, 1.0, Some(false), 2_000_000_000);
+        let ptree = phone_host.build_accessibility_tree();
+        assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::SearchToggle), FormTarget::Activate).is_none());
+        assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Add), FormTarget::Activate).is_none());
+        assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Lasso }))), FormTarget::Activate).is_some());
+        assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Crop }))), FormTarget::Activate).is_some());
+        let portrait_rect = phone_host.target_rect(crate::TargetQuery::Drawer).expect("phone portrait Select drawer");
+        let phone_rows = &phone_snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().rows;
+        assert!((portrait_rect.height - picker_drawer_height(phone_rows, &layer_ui_kit::CAPY_METRICS)).abs() < 1.5);
+
+        let land_vp = [844.0_f32, 390.0_f32];
+        phone_session.set_viewport(land_vp, [844, 390]).unwrap();
+        phone_session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_tile } }).unwrap();
+        let land_snap = apply_host_measurements(&mut phone_session, land_vp, 1.0, 2);
+        phone_host.update_snapshot(land_snap, 2_100_000_000);
+        let _ = phone_host.build_scene(land_vp, 1.0, Some(false), 3_500_000_000);
+        let land_rect = phone_host.target_rect(crate::TargetQuery::Drawer).expect("phone landscape Select drawer");
+        assert!((land_rect.width - layer_ui::SELECT_DRAWER_WIDTH).abs() < 1.5);
     }
 }

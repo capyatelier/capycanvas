@@ -1271,8 +1271,15 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         if !enabled {
             return Err("This tool is unavailable".into());
         }
+        let fixed_settings = self.state().workspace.layout.fixed_settings();
+        if fixed_settings
+            && control == (ToolbarControl::Command { command: CommandId::ScaleRotate })
+            && self.transforming_or_placing()
+        {
+            return Ok(self.dispatch(UiAction::Invoke { command: CommandId::ApplyTransform })?);
+        }
         let open = self.state().customization.drawer.as_ref().map(|d| d.anchor);
-        let has_drawer = control.has_drawer();
+        let has_drawer = control.has_drawer_in(fixed_settings);
         let activate = control.selectable() && !selected;
         let switching = match anchor {
             DrawerAnchor::Header { id } => {

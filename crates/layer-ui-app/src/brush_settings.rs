@@ -565,13 +565,23 @@ fn paint_panel(
         (PanelHost::Embedded { .. }, None) => layer_ui_kit::bounds_to_rect(view.bounds),
     };
     let library_header = (view.page == LibraryPage::Library).then(|| {
-        view.library.as_deref().map(|l| (l.eyebrow.as_ref(), loc.text(layer_ui::MessageId::BRUSH_LIBRARY_SEARCH), true))
-            .or_else(|| view.drawer_picker.as_deref().map(|p| (p.title.as_ref(), loc.text(layer_ui::MessageId::WORKSPACE_PICKER_SEARCH_HINT), false)))
+        view.library
+            .as_deref()
+            .map(|l| (l.eyebrow.as_ref(), Some(loc.text(layer_ui::MessageId::BRUSH_LIBRARY_SEARCH)), true))
+            .or_else(|| {
+                view.drawer_picker.as_deref().map(|p| {
+                    (
+                        p.title.as_ref(),
+                        p.picker.has_search().then(|| loc.text(layer_ui::MessageId::WORKSPACE_PICKER_SEARCH_HINT)),
+                        false,
+                    )
+                })
+            })
     }).flatten();
     if let Some((title, lib_search, show_add)) = library_header {
         let compact = view.narrow || view.phone;
         let add_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_ADD_MENU);
-        let search_open = state.brush_settings.library.search_open;
+        let search_open = lib_search.is_some() && state.brush_settings.library.search_open;
         let search_clear = search_open.then(|| tool(
             BrushItem::SearchToggle,
             view.close_tooltip.as_ref(),
@@ -579,8 +589,8 @@ fn paint_panel(
             true,
         ));
         let mut tools = Vec::with_capacity(3);
-        if !search_open {
-            tools.push(tool(BrushItem::SearchToggle, lib_search.as_ref(), "system-search-symbolic", true));
+        if let Some(hint) = lib_search.as_deref().filter(|_| !search_open) {
+            tools.push(tool(BrushItem::SearchToggle, hint, "system-search-symbolic", true));
         }
         if show_add {
             tools.push(tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true));
@@ -600,11 +610,15 @@ fn paint_panel(
             name: None,
             name_error: None,
             rename: None,
-            search: search_open.then(|| (
-                crate::brush_library::form_part(LibraryItem::Search, FormTarget::Field),
-                state.brush_settings.library.search_field(),
-                lib_search.as_ref(),
-            )),
+            search: search_open
+                .then(|| {
+                    lib_search.as_deref().map(|hint| (
+                        crate::brush_library::form_part(LibraryItem::Search, FormTarget::Field),
+                        state.brush_settings.library.search_field(),
+                        hint,
+                    ))
+                })
+                .flatten(),
             search_clear,
             grip: part(BrushItem::Grip, FormTarget::Activate),
             tools,

@@ -696,12 +696,17 @@ impl PanelRegistry {
             _ => Update::ignored(),
         }
     }
-    pub(crate) fn settings_bar_editor_generation(&self, bar_key: Option<&str>) -> Option<u64> {
-        let key = bar_key?;
+    pub(crate) fn bar_editor_target(&self, snap: &layer_ui::UiSnapshot) -> Option<(u64, tool_settings::BarPopoverTarget)> {
         self.instances.iter().find_map(|(&mount, i)| match &i.body {
-            PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => settings.bar_editor_generation(mount, key),
+            PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => settings.bar_editor_target(mount, snap),
             _ => None,
         })
+    }
+    pub(crate) fn open_command_bar_editor(&mut self, context: layer_ui::CanvasBarContext, group: layer_ui::CanvasBarEditorGroup) -> bool {
+        self.instances.values_mut().find_map(|i| match &mut i.body {
+            PanelBody::ToolSettings(settings) if i.slot == PanelSlot::SettingsBar => Some(settings.open_command_bar_editor(context, group)),
+            _ => None,
+        }).unwrap_or(false)
     }
 
     fn layers(&self, mount: MountId) -> Option<&LayersPanel> {

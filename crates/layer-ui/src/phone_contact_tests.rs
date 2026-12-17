@@ -103,7 +103,7 @@ fn phone_tile_contact_distinguishes_tap_quick_drag_and_hold_release() {
 
 #[test]
 fn phone_hold_opens_once_and_preserves_the_contact_for_reordering() {
-    let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    let layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
     let tiles = layout.phone.as_ref().unwrap();
     let phone = PhoneState { platform: Some(Platform::Gtk), movable: true, ..Default::default() }.resolve(&layout, [891.,412.]).unwrap();
     let point = center(phone.tools[0]);
@@ -209,7 +209,7 @@ fn held_phone_contacts_cancel_after_rotation_resize_or_toolbar_identity_change()
 
 #[test]
 fn empty_bar_opens_toolbar_menu_while_capy_and_settings_keep_their_native_actions() {
-    let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
     for tile in layout.phone.clone().unwrap().into_iter().skip(3) { layout.remove_phone_tool(tile.id).unwrap(); }
     let tiles = layout.phone.as_ref().unwrap();
     for viewport in VIEWPORTS {

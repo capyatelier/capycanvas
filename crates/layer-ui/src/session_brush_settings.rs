@@ -1447,7 +1447,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && let Some(placed) = self.state.customization.drawer_placement(drawer, &self.layout_resolve_input(), viewport, &[])
                 {
                     let phone = self.state.phone_presentation(viewport).is_some();
-                    let narrow = phone || placed.bounds.width < brush_settings::BRUSH_SETTINGS_MIN_WIDTH;
+                    let narrow = phone
+                        || (!drawer.picker.is_some_and(DrawerPicker::is_single_column)
+                            && placed.bounds.width < brush_settings::BRUSH_SETTINGS_MIN_WIDTH);
                     tile_scale = (!phone).then_some(placed.tile_scale).flatten();
                     let session = self.brush_settings.as_mut().unwrap();
                     session.frame.bounds = Some(placed.bounds);
@@ -1489,7 +1491,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             view.preset = self.state.brush.preset;
             view.page = crate::brush_library::LibraryPage::Library;
             view.can_back = false;
-            if let Some(picker) = session_ref.picker.filter(|&p| p == DrawerPicker::FillAndShape)
+            if let Some(picker) = session_ref.picker.filter(|p| p.is_tool_picker())
                 && let Some(drawer) = self.state.customization.drawer.as_ref()
             {
                 let tp = self.build_drawer_picker_view(picker, drawer.anchor);
@@ -1623,7 +1625,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .unwrap_or_else(|| tools::group(self.state.brush.base).localized_label(&self.state.localization));
         let actions = if self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.state.tool_actions.iter()
-                .filter(|action| action.group().is_none() && !matches!(action.command, CommandId::EditBrush | CommandId::ResetBrush | CommandId::EditLastStroke))
+                .filter(|action| action.group() != Some(ToolActionGroup::ColorMixing) && !matches!(action.command, CommandId::EditBrush | CommandId::ResetBrush | CommandId::EditLastStroke))
                 .map(|action| {
                     let (enabled, selected) = self.command_flags(action.command);
                     let description = if enabled {

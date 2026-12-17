@@ -232,6 +232,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let previous = self.layer_interaction.tool;
         self.cancel_layer_gesture()?;
         let canvas = self.engine.document().composition().size;
+        self.operation.serial = self.operation.serial.wrapping_add(1);
         self.operation.crop = Some(CropSession {
             frame: CropFrame::canvas(canvas),
             portrait: canvas[1] > canvas[0],

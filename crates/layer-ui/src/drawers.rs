@@ -77,9 +77,29 @@ pub enum DrawerDismissal {
     Explicit,
 }
 
+pub const SELECT_DRAWER_WIDTH: f32 = 224.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DrawerPicker { Brush { family: crate::BrushSetFamily }, FillAndShape }
+pub enum DrawerPicker {
+    Brush { family: crate::BrushSetFamily },
+    FillAndShape,
+    Select,
+}
+
+impl DrawerPicker {
+    pub const fn is_single_column(self) -> bool {
+        matches!(self, Self::Select)
+    }
+
+    pub const fn is_tool_picker(self) -> bool {
+        matches!(self, Self::FillAndShape | Self::Select)
+    }
+
+    pub const fn has_search(self) -> bool {
+        !self.is_single_column()
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ContentDrawer {
@@ -166,6 +186,10 @@ impl DrawerScale {
         crate::BRUSH_SETTINGS_WIDTH
             + (self.brush_sidebar_width() - crate::BRUSH_SETTINGS_SIDEBAR_WIDTH)
             + 2.0 * (self.padding() - 8.0)
+    }
+
+    pub fn select_drawer_width(self) -> f32 {
+        SELECT_DRAWER_WIDTH + (self.icon_size() - 16.0) + 3.0 * (self.padding() - 8.0)
     }
 
     pub fn layer_row_height(self) -> f32 {
@@ -693,17 +717,25 @@ impl ToolbarControl {
             Self::Command { command: CommandId::Sculpt } => Some(DrawerPicker::Brush { family: crate::BrushSetFamily::Sculpt }),
             Self::Command { command: CommandId::Eraser } if fixed_settings => Some(DrawerPicker::Brush { family: crate::BrushSetFamily::Eraser }),
             Self::ToolSlot { slot: ToolSlotId::Fill | ToolSlotId::Bucket } if fixed_settings => Some(DrawerPicker::FillAndShape),
+            Self::Command { command: CommandId::Select | CommandId::Lasso } if fixed_settings => Some(DrawerPicker::Select),
             _ => None,
         }
     }
     pub(crate) fn drawer_brush_family_in(self, fixed_settings: bool) -> Option<crate::BrushSetFamily> {
         match self.drawer_picker_in(fixed_settings) { Some(DrawerPicker::Brush { family }) => Some(family), _ => None }
     }
-    pub(crate) fn drawer_brush_family(self) -> Option<crate::BrushSetFamily> {
-        self.drawer_brush_family_in(false)
+    pub(crate) fn has_drawer_in(self, fixed_settings: bool) -> bool {
+        self.drawer_picker_in(fixed_settings).is_some() || self.drawer_columns_in(fixed_settings).is_some()
     }
+    #[cfg(test)]
     pub(crate) fn has_drawer(self) -> bool {
-        self.drawer_brush_family().is_some() || self.drawer_columns().is_some()
+        self.has_drawer_in(false)
+    }
+    pub(crate) fn drawer_columns_in(self, fixed_settings: bool) -> Option<Vec<Vec<Panel>>> {
+        if fixed_settings && matches!(self, Self::Command { command: CommandId::ScaleRotate }) {
+            return None;
+        }
+        self.drawer_columns()
     }
     pub(crate) fn drawer_columns(self) -> Option<Vec<Vec<Panel>>> {
         match self {
@@ -773,9 +805,13 @@ impl ContentDrawer {
             0.0
         }
     }
-    pub(crate) fn presented_columns(anchor: DrawerAnchor, mut columns: Vec<Vec<Panel>>) -> Vec<Vec<Panel>> {
-        if matches!(anchor, DrawerAnchor::Phone { .. }) && columns.iter().flatten().any(|panel| *panel != Panel::ToolSettings) {
-            for column in &mut columns { column.retain(|panel| *panel != Panel::ToolSettings); }
+    pub(crate) fn presented_columns_in(anchor: DrawerAnchor, mut columns: Vec<Vec<Panel>>, fixed_settings: bool) -> Vec<Vec<Panel>> {
+        if (matches!(anchor, DrawerAnchor::Phone { .. }) || fixed_settings)
+            && columns.iter().flatten().any(|panel| *panel != Panel::ToolSettings)
+        {
+            for column in &mut columns {
+                column.retain(|panel| *panel != Panel::ToolSettings);
+            }
             columns.retain(|column| !column.is_empty());
         }
         columns
@@ -837,12 +873,12 @@ impl ContentDrawer {
         }
         let columns = if matches!(anchor, DrawerAnchor::Phone { .. }) && matches!(control, ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color }) {
             vec![vec![Panel::Color], vec![Panel::Palettes]]
-        } else { control.drawer_columns().ok_or("This item has no tool drawer")? };
+        } else { control.drawer_columns_in(fixed_settings).ok_or("This item has no tool drawer")? };
         Ok(Self {
             picker: None,
             layer_properties: matches!(control, ToolbarControl::Panel {panel:Panel::Layers}).then_some(false),
             anchor,
-            columns: Self::presented_columns(anchor, columns),
+            columns: Self::presented_columns_in(anchor, columns, fixed_settings),
             dismissal: DrawerDismissal::OutsideContact,
             tabs: None, compact: false, tool_set: None, sets_column: false,
         })
@@ -932,8 +968,13 @@ impl ContentDrawer {
         }
     }
     fn column_widths_scaled(&self, viewport_width: f32, scale: Option<DrawerScale>) -> Vec<f32> {
-        if self.is_picker() {
-            return vec![scale.map_or(crate::BRUSH_SETTINGS_WIDTH, DrawerScale::brush_drawer_width)];
+        if let Some(picker) = self.picker {
+            let width = if picker.is_single_column() {
+                scale.map_or(SELECT_DRAWER_WIDTH, DrawerScale::select_drawer_width)
+            } else {
+                scale.map_or(crate::BRUSH_SETTINGS_WIDTH, DrawerScale::brush_drawer_width)
+            };
+            return vec![width];
         }
         if self.compact {
             return self.columns.iter().map(|panels| {
@@ -1007,10 +1048,13 @@ impl ContentDrawer {
             let phone = phone?;
             let portrait = phone.edge == Edge::Top;
             let available = if portrait { phone.bars[0].width } else { phone.work_area.width };
-            if self.is_picker() {
+            if let Some(picker) = self.picker {
                 let area = phone.drawer_area(viewport);
+                let single = picker.is_single_column();
                 let width = if portrait {
                     available
+                } else if single {
+                    SELECT_DRAWER_WIDTH.min(available)
                 } else {
                     (available * 0.5).clamp(280.0_f32.min(available), (crate::BRUSH_SETTINGS_MIN_WIDTH - 1.0).min(available))
                 };
@@ -1028,7 +1072,7 @@ impl ContentDrawer {
                     available: phone.work_area,
                     viewport_height: viewport[1],
                     options: false,
-                    fits_content: false,
+                    fits_content: single,
                     full_height: true,
                     layer_properties: false,
                     color: None,
@@ -1198,6 +1242,7 @@ impl ContentDrawer {
                 })
                 .collect()
         };
+        let single_picker = self.picker.is_some_and(DrawerPicker::is_single_column);
         Some(DrawerMeasure {
             placement:DrawerPlacement {
                 bounds, anchor, direction, columns,
@@ -1206,7 +1251,7 @@ impl ContentDrawer {
             },
             color: self.columns.iter().position(|panels| panels.contains(&Panel::Color)),
             phone: None, available, viewport_height:viewport[1], options:options.is_some(),
-            fits_content:self.compact || self.layer_properties.is_some(),
+            fits_content:self.compact || self.layer_properties.is_some() || single_picker,
             full_height: self.is_picker(),
             layer_properties:self.layer_properties.is_some(),
         })
@@ -1254,7 +1299,7 @@ impl DrawerMeasure {
         )
     }
     pub fn placement(&self, heights:&[f32])->Option<DrawerPlacement> {
-        if self.full_height {
+        if self.full_height && (!self.fits_content || heights.is_empty()) {
             if self.phone.is_some() {
                 return Some(self.placement.clone());
             }

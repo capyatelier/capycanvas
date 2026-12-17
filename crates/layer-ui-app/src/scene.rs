@@ -200,9 +200,11 @@ impl Component for CapyComponent {
             let single = match part {
                 P::NumericLabel { .. } => G::TAP,
                 P::ScrollArea { max_scroll_y, .. } => if *max_scroll_y > 0. && ctk::allows_drag_scroll(ev.source) { G::scroll(ctk::GestureAxis::Vertical) } else { G::NONE },
-                P::Slider { id, vertical, surface: crate::panels::SliderSurface::Track, .. } if direct_touch => {
-                    let paged = matches!(id, crate::SliderId::ToolSetting(name)
-                        if is_paged_bar_slider(ctx.state(), layout, hit.mount, name));
+                P::Slider { vertical, surface: crate::panels::SliderSurface::Track, .. }
+                | P::NumericRange { vertical, .. }
+                    if direct_touch =>
+                {
+                    let paged = paged_bar_surface(ctx, hit.mount, ev.pos).is_some();
                     G::TAP | if paged { G::DRAG } else { axis(*vertical) }
                 }
                 P::NumericReadout { .. } if direct_touch => G::TAP | G::VERTICAL,
@@ -266,7 +268,11 @@ impl Component for CapyComponent {
             Self::BrushSettings => chrome(crate::brush_settings::floating_visible(ctx)),
             Self::Calibration => chrome(crate::calibration::visible(ctx)),
             Self::Popups => live(popups_overlay_visible(ctx)),
-            Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => chrome(ctx.frame().settings_bar.is_some() && !ctx.frame().zen_hidden),
+            Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => chrome(
+                (ctx.frame().settings_bar.is_some()
+                    || ctx.frame().snapshot.is_some_and(|snap| ctx.state().panels.bar_editor_target(snap).is_some()))
+                    && !ctx.frame().zen_hidden,
+            ),
             Self::Panel(_, _) => ctk::Presence::Hidden,
             Self::Gallery(_) => ctx.frame().gallery,
             Self::TransitionHero => live(crate::gallery::hero_visible(ctx)),
@@ -1394,23 +1400,42 @@ pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
     vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
 }
 
-fn is_paged_bar_slider(state: &HostState, layout: &crate::host::LayoutTree, mount: ctk::MountId, name: &str) -> bool {
-    state.panels.slot_for(mount) == Some(PanelSlot::SettingsBar)
-        && layout.snapshot.as_deref().and_then(|s| s.settings_bar_fit.as_ref().as_ref())
-            .or_else(|| state.reports.settings_bar_pending.as_ref().map(|(_, (_, fit))| fit))
-            .is_some_and(|fit| fit.paged_sliders.len() >= 2 && fit.paged_sliders.iter().any(|s| s == name))
+fn paged_bar_surface(
+    ctx: &CapyEventCtx<'_>,
+    mount: ctk::MountId,
+    pos: [f32; 2],
+) -> Option<LocalHit> {
+    let (state, layout) = (ctx.state(), ctx.layout());
+    if state.panels.slot_for(mount) != Some(PanelSlot::SettingsBar) {
+        return None;
+    }
+    let surface = layout.parts.panel_hit(
+        mount,
+        &crate::panels::PanelPartKey::Local(crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY),
+    )?;
+    let bar_rect = ctx.rect_of(surface)?;
+    let fit = layout
+        .snapshot
+        .as_deref()
+        .and_then(|s| s.settings_bar_fit.as_ref().as_ref())
+        .or_else(|| state.reports.settings_bar_pending.as_ref().map(|(_, (_, fit))| fit))?;
+    if fit.paged_sliders.len() < 2 {
+        return None;
+    }
+    let in_paged_slot = fit.items.iter().any(|slot| {
+        fit.paged_sliders.iter().any(|s| s == &slot.id)
+            && layer_ui_kit::bounds_to_rect(slot.bounds)
+                .translate(bar_rect.x, bar_rect.y)
+                .contains(pos)
+    });
+    in_paged_slot.then_some(surface)
 }
 
 fn settings_bar_page_claim(
     ctx: &CapyEventCtx<'_>, leaf: &RoutedHit<LocalHit, ComponentKey>, rect: Rect, ev: &ctk::PointerEvent,
 ) -> Option<ctk::DirectionalClaim<CapyComponent>> {
     if leaf.owner != ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) { return None; }
-    let name = match ctx.parts().panel_for_mount(leaf.target.mount, leaf.target)? {
-        PanelPart::Slider { id: crate::SliderId::ToolSetting(n), .. } | PanelPart::NumericReadout { id: crate::SliderId::ToolSetting(n), .. } => n,
-        _ => return None,
-    };
-    if !is_paged_bar_slider(ctx.state(), ctx.layout(), leaf.target.mount, name) { return None; }
-    let surface = ctx.parts().panel_hit(leaf.target.mount, &crate::panels::PanelPartKey::Local(crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY))?;
+    let surface = paged_bar_surface(ctx, leaf.target.mount, ev.pos)?;
     let (origin_y, owner, mount) = (ev.pos[1], leaf.owner, leaf.target.mount);
     Some(ctk::DirectionalClaim { track: Box::new(move |ctx, ev, axis| {
         if axis != ctk::GestureAxis::Vertical { return ctk::ClaimProgress::Declined; }
@@ -1427,29 +1452,43 @@ fn settings_bar_page_claim(
 
 fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
     let (s, f) = (ctx.state(), ctx.frame());
-    let (Some(snap), Some((rect, fit))) = (f.snapshot, f.settings_bar) else { return };
-    if rect.is_empty() { return; }
+    let Some(snap) = f.snapshot else { return };
     let key = ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings);
-    out.set_base_rect(rect, false);
-    layer_ui_kit::components::header::paint_canvas_bar_surface(out, &f.theme, rect);
-    let label = snap.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
-    out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
-        ctk::a11y::labeled_node(accesskit::Role::Toolbar, "settings-bar", label.as_ref(), Some(rect))
-    });
     let mut output = PanelRenderOutput::default();
-    crate::panel_ctx::paint_mounted_panel(
-        s, f, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
-        rect, a11y::SETTINGS_BAR_NODE_ID, snap, None, None, &mut output,
-    );
-    let bar_key = snap.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|b| b.key.as_deref());
-    if let Some(generation) = s.panels.settings_bar_editor_generation(bar_key) {
-        let more_r = layer_ui_kit::bounds_to_rect(fit.more).translate(rect.x, rect.y);
-        let scope = out.begin_overlay();
+    if let Some((rect, _)) = f.settings_bar && !rect.is_empty() {
+        out.set_base_rect(rect, false);
+        layer_ui_kit::components::header::paint_canvas_bar_surface(out, &f.theme, rect);
+        let label = snap.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
+        out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
+            ctk::a11y::labeled_node(accesskit::Role::Toolbar, "settings-bar", label.as_ref(), Some(rect))
+        });
         crate::panel_ctx::paint_mounted_panel(
-            s, f, &f.theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
-            more_r, a11y::SETTINGS_BAR_NODE_ID, snap, None, None, &mut output,
+            s, f, &f.theme, out, PanelSlot::SettingsBar, Panel::ToolSettings,
+            rect, a11y::SETTINGS_BAR_NODE_ID, snap, None, None, &mut output,
         );
-        out.end_surface_overlay(scope, generation);
+    }
+    if let Some((generation, target)) = s.panels.bar_editor_target(snap) {
+        let opener = match target {
+            crate::panels::tool_settings::BarPopoverTarget::Settings(_) => {
+                f.settings_bar.map(|(rect, fit)| layer_ui_kit::bounds_to_rect(fit.more).translate(rect.x, rect.y))
+            }
+            crate::panels::tool_settings::BarPopoverTarget::CommandGroup { context, .. } => {
+                let bar = snap.bar_presentation(layer_ui::CanvasBarSlot::Command)
+                    .filter(|p| p.context == context)
+                    .and_then(|p| p.layout)
+                    .map(|layout| layer_ui_kit::bounds_to_rect(layout.bounds));
+                Some(layer_ui_kit::components::header::canvas_bar_editor_opener(bar, f.viewport))
+            }
+        };
+        if let Some(opener) = opener && !opener.is_empty() {
+            let a11y_parent = if f.settings_bar.is_some() { a11y::SETTINGS_BAR_NODE_ID } else { a11y::WORKSPACE_CONTAINER_NODE_ID };
+            let scope = out.begin_overlay();
+            crate::panel_ctx::paint_mounted_panel(
+                s, f, &f.theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
+                opener, a11y_parent, snap, None, None, &mut output,
+            );
+            out.end_surface_overlay(scope, generation);
+        }
     }
 }
 
@@ -1467,11 +1506,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
     keys.push(ComponentKey::Canvas);
     keys.push(ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings));
-    let bar_open = snap.bar_view(layer_ui::CanvasBarSlot::Settings)
-        .filter(|_| !snap.bar_presentation(layer_ui::CanvasBarSlot::Settings).is_some_and(|p| p.suppressed))
-        .and_then(|b| b.key.as_deref())
-        .is_some_and(|key| state.panels.settings_bar_editor_generation(Some(key)).is_some());
-    if bar_open {
+    if state.panels.bar_editor_target(snap).is_some() {
         keys.push(ComponentKey::Panel(PanelSlot::SettingsBarPopover, Panel::ToolSettings));
     }
     let retiring = state.drawer_transitions.iter().filter_map(|(&id, t)| {

@@ -526,6 +526,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             entry.set = active_set;
                         }
                     }
+                    crate::DrawerPicker::Select => {}
                 }
                 if let Some(prev) = prev {
                     session.open_inputs = prev.open_inputs;
@@ -694,6 +695,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     {
                         self.drawer_pickers.entry(crate::DrawerPicker::FillAndShape).or_default().query = query;
                     }
+                    BrushLibraryAction::SetSearch { .. }
+                        if self.brush_settings.as_ref().and_then(|s| s.picker) == Some(crate::DrawerPicker::Select) => {}
                     BrushLibraryAction::SetSearch { query } => {
                         let resolved = &self.state.library_faces.resolved;
                         let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;

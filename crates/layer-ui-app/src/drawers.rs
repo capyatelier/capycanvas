@@ -35,6 +35,7 @@ pub(crate) fn content_measure(snap: &UiSnapshot) -> DrawerContentMeasure<'_> {
     DrawerContentMeasure {
         properties: Some(&snap.document.layer_properties),
         palette_cells: Some(snap.brush.color_library.active_palette().swatches.len() + 1),
+        drawer_picker: snap.brush_settings.as_deref().and_then(|v| v.drawer_picker.as_deref()),
     }
 }
 pub(crate) fn panel_body(drawers: &[PresentedDrawer], snap: &UiSnapshot, id: DrawerId, panel: Panel) -> Option<ctk_scene::Rect> {

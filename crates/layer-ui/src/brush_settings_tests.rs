@@ -1919,8 +1919,11 @@ fn floating_brush_settings_places_drags_persists_per_workspace_and_adapts_to_nar
     assert!((phone.bounds.height / phone_area.height - crate::BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION).abs() < 0.03);
     assert!(phone.bounds.y > phone_area.y + phone_area.height * 0.45, "canvas remains drawable above the phone sheet");
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
-    s.dispatch(UiAction::Phone { action: PhoneAction::ToolSettings }).unwrap();
-    assert!(s.state.customization.drawer.is_some(), "phone Tool Settings opens its drawer");
+    let layers_tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
+        .find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers })
+        .unwrap().id;
+    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: layers_tile } }).unwrap();
+    assert!(s.state.customization.drawer.is_some(), "phone Layers tile opens its drawer");
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     assert!(s.state.customization.drawer.is_none(), "opening Brush Settings on a phone dismisses an open drawer");
 }

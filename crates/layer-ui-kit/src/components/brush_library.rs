@@ -6,6 +6,36 @@ use crate::components::layer_row::paint_layer_drag_ghost;
 use crate::metrics::brush_library as bl;
 use crate::{CapyButton, CapyTheme};
 
+pub struct SingleColumnPickerLayout {
+    pub row_y: Vec<f32>,
+    pub row_height: f32,
+    pub content_height: f32,
+}
+
+impl SingleColumnPickerLayout {
+    pub fn compute(rows: &[layer_ui::DrawerPickerRow], m: &crate::CapyMetrics) -> Self {
+        let pad = m.drawer.padding;
+        let row_h = m.drawer.set_row_height;
+        let row_gap = m.drawer.set_row_gap;
+        let section_gap = (row_h * 0.5).round();
+        let mut row_y = Vec::with_capacity(rows.len());
+        let mut y = pad;
+        for (i, row) in rows.iter().enumerate() {
+            if i > 0 {
+                y += if row.section != rows[i - 1].section { section_gap } else { row_gap };
+            }
+            row_y.push(y);
+            y += row_h;
+        }
+        let content_height = if rows.is_empty() { pad * 2.0 } else { y + pad };
+        Self { row_y, row_height: row_h, content_height }
+    }
+}
+
+pub fn picker_drawer_height(rows: &[layer_ui::DrawerPickerRow], m: &crate::CapyMetrics) -> f32 {
+    super::header::overlays::brush_header_height_for(m) + SingleColumnPickerLayout::compute(rows, m).content_height
+}
+
 pub fn default_row_width() -> f32 {
     280.0
 }

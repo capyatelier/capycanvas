@@ -939,6 +939,14 @@ fn phone_choice_only_and_leaf_drawers_publish_choices_as_subtools() {
                 assert!(s.state.brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()).is_some());
                 continue;
             }
+            if control == (ToolbarControl::Command { command: CommandId::Select }) {
+                assert_eq!(drawer.picker, Some(crate::DrawerPicker::Select));
+                assert!(drawer.columns.is_empty());
+                let picker = s.state.brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()).expect("Select drawer picker view");
+                assert_eq!(picker.source, crate::DrawerPickerSource::List);
+                assert!(picker.sets.is_empty());
+                continue;
+            }
             assert_eq!(drawer.columns, [vec![if matches!(control, ToolbarControl::Command { .. }) { Panel::Tools } else { Panel::Brushes }]]);
             assert!(!drawer.sets_column);
             assert!(serde_json::to_value(drawer).unwrap().get("sets_column").is_none());
@@ -1050,9 +1058,11 @@ fn open_phone_layers_follow_edits_and_visible_rows_up_to_the_bar() {
 #[test]
 fn phone_tool_settings_uses_its_fixed_tile_and_releases_multi_column_drawers() {
     let mut s = phone_session([412, 891]);
-    s.try_mutate_session(|m| {
-        m.workspace.layout.phone.as_mut().unwrap().pop();
-        m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }, ToolbarControl::Command { command: CommandId::Select }])
+    s.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(WorkspaceState {
+            layout: WorkspacePreset::Illustrator.layout(Platform::Gtk),
+            ..WorkspaceState::default()
+        }),
     }).unwrap();
     let view = s.state.phone_settings();
     assert_eq!(view.id, None);
@@ -1474,6 +1484,7 @@ fn phone_drawer_opener_contacts_keep_extended_hits_until_release() {
         for swapped in [false, true] {
             for opener in 0..3 {
                 let mut s = phone_session(viewport);
+                s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
                 s.dispatch(UiAction::Phone { action: PhoneAction::Metrics { safe_area: [0.; 4], keyboard: 0., native: [0.; 2], native_counts: [0; 2],
                     insets: [62., 62., 34., 34.], corners: [0.; 4], movable: false } }).unwrap();
                 if swapped { s.dispatch(UiAction::Phone { action: PhoneAction::SwapSides }).unwrap(); }
@@ -1602,6 +1613,7 @@ fn keyboard_viewport_changes_keep_the_phone_class_and_its_drawer() {
     let keyboard = |keyboard| UiAction::Phone { action: PhoneAction::Metrics { safe_area: [0.; 4], keyboard, native: [0.; 2], native_counts: [0; 2], insets: [0.; 4], corners: [0.; 4], movable: false } };
     let transition = regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BUBBLES | regions::BRUSH;
     let mut s = phone_session([891, 308]);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
     let saved = s.capture_workspace().unwrap();
     s.dispatch(UiAction::Phone { action: PhoneAction::ToolSettings }).unwrap();
     s.dispatch(keyboard(196.)).unwrap();

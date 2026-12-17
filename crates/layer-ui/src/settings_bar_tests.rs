@@ -212,7 +212,7 @@ fn settings_bar_slot_policy_zen_view_switch_guide_and_polygon_stacking() {
     invoke(&mut s, CommandId::ZenMode);
     assert!(s.state.settings_bar.is_some());
 
-    invoke(&mut s, CommandId::Lasso);
+    invoke(&mut s, CommandId::DrawingBrush);
     assert!(s.state.settings_bar.is_none());
 
     invoke(&mut s, CommandId::Ruler);
@@ -674,8 +674,8 @@ fn settings_bar_publishes_hidden_entries_menus_custom_actions_and_reserves_wides
 }
 
 #[test]
-fn sketch_selection_tools_still_reach_every_setting_on_desktop_and_phone_until_m3() {
-    let mut desktop = sketch_session();
+fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_box_and_phone_button() {
+    let desktop = sketch_session();
     assert!(desktop.state.workspace.layout.fixed_settings());
     let fill_id = desktop.state.workspace.layout.header.entries()
         .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::ToolSlot { slot: ToolSlotId::Fill } })
@@ -688,85 +688,467 @@ fn sketch_selection_tools_still_reach_every_setting_on_desktop_and_phone_until_m
         .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Select } })
         .unwrap().id;
     let select_drawer = ContentDrawer::for_header(&desktop.state.workspace.layout, select_id).unwrap();
-    assert!(select_drawer.panels().any(|p| p == Panel::ToolSettings));
+    assert_eq!(select_drawer.picker, Some(DrawerPicker::Select));
+    assert!(select_drawer.columns.is_empty());
 
-    let assert_every_setting_in_panel = |s: &UiSession<Recorder>, label: &str| {
-        let panel = s.state.tool_settings_panel();
+    for control in [
+        ToolbarControl::ToolSlot { slot: ToolSlotId::Drawing },
+        ToolbarControl::ToolSlot { slot: ToolSlotId::Marquee },
+    ] {
+        let drawer = ContentDrawer::for_control_in(control, DrawerAnchor::Header { id: 1 }, true).unwrap();
+        assert!(!drawer.panels().any(|p| p == Panel::ToolSettings), "{control:?} drops ToolSettings in fixed layouts");
+    }
+    assert!(ContentDrawer::for_control_in(ToolbarControl::Command { command: CommandId::ScaleRotate }, DrawerAnchor::Header { id: 1 }, true).is_err());
+    let eyedropper = ContentDrawer::for_control_in(ToolbarControl::ColorPicker, DrawerAnchor::Header { id: 1 }, true).unwrap();
+    assert_eq!(eyedropper.columns, vec![vec![Panel::ToolSettings]]);
+
+    let collect_menu_actions = |sections: &[Vec<ContextMenuItem>]| -> Vec<UiAction> {
+        fn visit(items: &[ContextMenuItem], out: &mut Vec<UiAction>) {
+            for item in items {
+                if let Some(action) = &item.action {
+                    out.push(action.clone());
+                }
+                for section in &item.sections {
+                    visit(section, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for section in sections {
+            visit(section, &mut out);
+        }
+        out
+    };
+
+    let assert_options_reachable = |s: &mut UiSession<Recorder>, tag: &str, brush_drawer: bool| {
+        let mut bar_numeric: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+        let mut bar_choices: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+        let mut bar_ranges: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+        let mut bar_checklists: std::collections::BTreeSet<&'static str> = std::collections::BTreeSet::new();
+        let mut bar_commands: std::collections::HashSet<CommandId> = std::collections::HashSet::new();
+        let mut drawer_tools: Vec<LayerCanvasTool> = Vec::new();
+        let mut has_gradient = false;
+
+        let phone = s.phone_layout().is_some();
+        let fill_drawer_openable = if phone {
+            s.state.workspace.layout.phone.as_ref().is_some_and(|tiles| {
+                tiles.iter().any(|t| t.control.drawer_picker_in(true) == Some(DrawerPicker::FillAndShape))
+            })
+        } else {
+            s.state.workspace.layout.header.entries().any(|e| match e.item {
+                HeaderItem::Tool { control } => control.drawer_picker_in(true) == Some(DrawerPicker::FillAndShape),
+                _ => false,
+            })
+        };
+        if fill_drawer_openable {
+            for slot in [ToolSlotId::Fill, ToolSlotId::Gradient, ToolSlotId::Figure, ToolSlotId::Ruler] {
+                for &variant in slot.variants() {
+                    if let UiAction::Layer { action: LayerAction::Tool { tool } } = s.variant_action(variant) {
+                        drawer_tools.push(tool);
+                    }
+                }
+            }
+        }
+
+        let mut record_option = |opt: &ToolOption| match opt {
+            ToolOption::Numeric(f) => { bar_numeric.insert(f.id); }
+            ToolOption::Range { id, bounds, .. } => {
+                bar_ranges.insert(id);
+                bar_numeric.insert(bounds[0].id);
+                bar_numeric.insert(bounds[1].id);
+            }
+            ToolOption::Choice { id, items, .. } => {
+                bar_choices.insert(id);
+                for item in items {
+                    if let UiAction::Invoke { command } = item.action {
+                        bar_commands.insert(command);
+                    }
+                }
+            }
+            ToolOption::Checklist { id, .. } => { bar_checklists.insert(id); }
+            ToolOption::Gradient(_) => { has_gradient = true; }
+            ToolOption::Action { state, .. } => { bar_commands.insert(state.id); }
+        };
+
+        if let Some(bar) = &s.state.settings_bar {
+            for entry in &bar.entries {
+                if let Some(item) = &entry.item {
+                    record_option(&item.option);
+                }
+            }
+        }
+        if let Some(bar) = s.state.canvas_bar.clone() {
+            for item in bar.items.iter().chain(&bar.completion) {
+                record_option(&item.option);
+            }
+            drop(record_option);
+            for item in bar.items.iter().chain(&bar.completion) {
+                if let Some(menu) = s.canvas_bar_item_menu(bar.context, item) {
+                    for action in collect_menu_actions(&menu.sections) {
+                        let inner = match action {
+                            UiAction::CanvasBarEdit { action, .. } => *action,
+                            other => other,
+                        };
+                        if let UiAction::Invoke { command } = inner {
+                            bar_commands.insert(command);
+                        }
+                    }
+                }
+            }
+            if let Some(more) = s.canvas_bar_menu(bar.context, bar.items.len()) {
+                for action in collect_menu_actions(&more.sections) {
+                    match action {
+                        UiAction::Invoke { command } => { bar_commands.insert(command); }
+                        UiAction::OpenCanvasBarEditor { group, .. } => {
+                            for &id in group.setting_ids() {
+                                bar_numeric.insert(id);
+                            }
+                            if group == CanvasBarEditorGroup::TransformPosition {
+                                bar_choices.insert("transform-reference");
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if brush_drawer {
+            let phone = s.phone_layout().is_some();
+            if phone {
+                let tiles = s.state.workspace.layout.phone.as_ref().unwrap().clone();
+                let open_control = if s.is_erasing() {
+                    ToolbarControl::Command { command: CommandId::Eraser }
+                } else if crate::BrushSetFamily::of_tool(s.state.brush.tool) == Some(crate::BrushSetFamily::Sculpt) {
+                    ToolbarControl::Command { command: CommandId::Sculpt }
+                } else if s.state.brush.tool == Tool::Pen {
+                    ToolbarControl::Command { command: CommandId::Pen }
+                } else if s.state.brush.tool == Tool::Pencil {
+                    ToolbarControl::Command { command: CommandId::Pencil }
+                } else {
+                    ToolbarControl::ToolSlot { slot: ToolSlotId::Paint }
+                };
+                let tile = tiles.iter().find(|t| t.control == open_control)
+                    .unwrap_or_else(|| panic!("{tag}: phone Sketch missing {open_control:?}"))
+                    .id;
+                s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+                if s.state.customization.drawer.is_none() {
+                    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+                }
+                let drawer = s.state.customization.drawer.as_ref().unwrap_or_else(|| panic!("{tag}: phone brush drawer failed to open"));
+                let pres = s.state.tool_panel_presentation(Panel::Brushes, Some(drawer));
+                let edit = UiAction::Invoke { command: CommandId::EditBrush };
+                assert!(
+                    drawer.brush_family().is_some()
+                        || (pres.edit == Some(&edit)
+                            && pres.subtools.iter().any(|item| item.selected && item.tap_action.as_ref() == Some(&edit))),
+                    "{tag}: phone brush drawer cannot reach EditBrush"
+                );
+            } else {
+                let cmd = if s.is_erasing() {
+                    CommandId::Eraser
+                } else if crate::BrushSetFamily::of_tool(s.state.brush.tool) == Some(crate::BrushSetFamily::Sculpt) {
+                    CommandId::Sculpt
+                } else {
+                    CommandId::DrawingBrush
+                };
+                let anchor = s.state.workspace.layout.header.entries().find_map(|e| {
+                    (e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: cmd } })
+                        .then_some(DrawerAnchor::Header { id: e.id })
+                }).unwrap_or_else(|| panic!("{tag}: desktop Sketch header missing {cmd:?}"));
+                let drawer = ContentDrawer::for_control_in(ToolbarControl::Command { command: cmd }, anchor, true).unwrap();
+                assert!(drawer.brush_family().is_some(), "{tag}: desktop {cmd:?} opens brush drawer");
+            }
+            if s.brush_editable() {
+                if s.state.brush_settings.as_ref().is_none_or(|v| v.page != crate::LibraryPage::Brush) {
+                    invoke(s, CommandId::EditBrush);
+                }
+                let view = s.state.brush_settings.as_ref().unwrap_or_else(|| panic!("{tag}: BrushSettings failed to open"));
+                assert_eq!(view.page, crate::LibraryPage::Brush, "{tag}: EditBrush opens editor page");
+                bar_commands.insert(CommandId::EditBrush);
+                bar_commands.insert(CommandId::ResetBrush);
+                bar_commands.insert(CommandId::EditLastStroke);
+                for group in &view.sections {
+                    for row in &group.rows {
+                        bar_numeric.insert(row.setting.id);
+                    }
+                    for choice in &group.choices {
+                        if let ToolOption::Choice { id, items, .. } = &choice.option {
+                            bar_choices.insert(id);
+                            for item in items {
+                                if let UiAction::Invoke { command } = item.action {
+                                    bar_commands.insert(command);
+                                }
+                            }
+                        }
+                    }
+                    for action in &group.actions {
+                        bar_commands.insert(action.command);
+                    }
+                }
+                if s.state.brush_settings.is_some() {
+                    invoke(s, CommandId::EditBrush);
+                }
+            }
+        }
+
         for opt in s.state.tool_setting_options() {
             match opt {
                 ToolOption::Numeric(field) => {
-                    assert!(panel.numbers().any(|n| n.setting.id == field.id), "{label}: missing numeric {}", field.id);
+                    assert!(bar_numeric.contains(field.id), "{tag}: unreachable numeric {}", field.id);
                 }
+                ToolOption::Action { state, .. }
+                    if matches!(state.id, CommandId::RemoveSelectionPoint | CommandId::CompleteSelection | CommandId::CancelSelection)
+                        && !state.enabled => {}
                 ToolOption::Action { state, .. } => {
-                    let found = panel.rows.iter().any(|row| match row {
-                        ToolPanelRow::Check(cmd) | ToolPanelRow::Button(cmd) => cmd.command == state.id,
-                        ToolPanelRow::Modes { items, .. } | ToolPanelRow::Segmented { items, .. } | ToolPanelRow::Buttons { items, .. } => {
-                            items.iter().any(|cmd| cmd.command == state.id)
-                        }
-                        _ => false,
-                    });
-                    assert!(found, "{label}: missing action {:?}", state.id);
+                    assert!(bar_commands.contains(&state.id), "{tag}: unreachable action {:?}", state.id);
                 }
                 ToolOption::Choice { id, items, .. } => {
-                    fn unwrap(action: &UiAction) -> &UiAction {
-                        match action {
-                            UiAction::ToolbarEdit { action, .. } => action.as_ref(),
-                            other => other,
-                        }
-                    }
-                    let found = items.iter().all(|choice| panel.rows.iter().any(|row| match row {
-                        ToolPanelRow::Modes { items, .. } | ToolPanelRow::Segmented { items, .. } | ToolPanelRow::Buttons { items, .. } | ToolPanelRow::Dropdown { items, .. } => {
-                            items.iter().any(|cmd| unwrap(&cmd.action) == &choice.action)
-                        }
-                        ToolPanelRow::Option(ToolOption::Choice { items, .. }, _)
-                        | ToolPanelRow::Grid { choice: ToolOption::Choice { items, .. }, .. } => {
-                            items.iter().any(|c| unwrap(&c.action) == &choice.action)
-                        }
-                        _ => false,
-                    }));
-                    assert!(found, "{label}: missing choice {id} in tool panel");
+                    let all_items_reachable = !items.is_empty()
+                        && items.iter().all(|item| match &item.action {
+                            UiAction::Invoke { command } => bar_commands.contains(command),
+                            UiAction::Layer { action: LayerAction::Tool { tool } } => drawer_tools.contains(tool),
+                            _ => false,
+                        });
+                    assert!(
+                        bar_choices.contains(id) || all_items_reachable,
+                        "{tag}: unreachable choice {id}",
+                    );
                 }
-                ToolOption::Range { bounds, .. } => {
-                    assert!(bounds.iter().all(|b| panel.numbers().any(|n| n.setting.id == b.id)), "{label}: missing range");
+                ToolOption::Range { id, .. } => {
+                    assert!(bar_ranges.contains(id), "{tag}: unreachable range {id}");
                 }
-                ToolOption::Checklist { .. } | ToolOption::Gradient(_) => {}
+                ToolOption::Checklist { id, .. } => {
+                    assert!(bar_checklists.contains(id), "{tag}: unreachable checklist {id}");
+                }
+                ToolOption::Gradient(_) => {
+                    assert!(has_gradient, "{tag}: unreachable gradient");
+                }
             }
         }
     };
 
-    desktop.dispatch(UiAction::MeasureHeader {
-        height: 60.,
-        items: vec![HeaderItemBounds { id: select_id, bounds: Bounds { x: 400., y: 0., width: 48., height: 48. } }],
-    }).unwrap();
-    for (name, cmd, expected_setting) in [
-        ("auto-select", CommandId::AutoSelect, "tolerance"),
-        ("lasso", CommandId::Lasso, "selection_feather"),
-    ] {
-        invoke(&mut desktop, cmd);
-        assert!(desktop.state.settings_bar.is_none());
-        desktop.dispatch(UiAction::Customize { action: CustomizationAction::ToggleHeaderDrawer { id: select_id } }).unwrap();
-        let open = desktop.state.customization.drawer.as_ref().expect("desktop Select drawer opens");
-        assert!(open.panels().any(|p| p == Panel::ToolSettings), "{name}: desktop drawer includes ToolSettings");
-        assert!(desktop.state.tool_settings_panel().numbers().any(|n| n.setting.id == expected_setting), "{name}: desktop exposes {expected_setting}");
-        assert_every_setting_in_panel(&desktop, &format!("desktop/{name}"));
-        desktop.dispatch(UiAction::Customize { action: CustomizationAction::ToggleHeaderDrawer { id: select_id } }).unwrap();
-    }
+    let make_sketch = |phone: bool, vector: bool| -> UiSession<Recorder> {
+        let mut s = session(Platform::Gtk);
+        s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
+        if phone {
+            s.set_viewport([412., 891.], [412, 891]).unwrap();
+        } else {
+            s.set_viewport([1280., 800.], [1280, 800]).unwrap();
+        }
+        if vector {
+            invoke(&mut s, CommandId::NewVectorLayer);
+            let a = surface_at(&s, [200., 200.]);
+            let b = surface_at(&s, [420., 260.]);
+            press(&mut s, 1, &[a, b]);
+        }
+        s
+    };
 
-    let mut phone = session(Platform::Gtk);
-    phone.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
-    phone.set_viewport([412., 891.], [412, 891]).unwrap();
-    assert!(phone.phone_layout().unwrap().settings.width > 0., "Sketch phone keeps settings button until M3");
-    for (name, cmd, expected_setting) in [
-        ("auto-select", CommandId::AutoSelect, "tolerance"),
-        ("lasso", CommandId::Lasso, "selection_feather"),
-    ] {
-        invoke(&mut phone, cmd);
-        phone.dispatch(UiAction::Phone { action: PhoneAction::ToolSettings }).unwrap();
-        let open = phone.state.customization.drawer.as_ref().expect("phone ToolSettings drawer opens");
-        assert_eq!(open.columns, vec![vec![Panel::ToolSettings]]);
-        assert!(phone.state.tool_settings_panel().numbers().any(|n| n.setting.id == expected_setting), "{name}: phone exposes {expected_setting}");
-        assert_every_setting_in_panel(&phone, &format!("phone/{name}"));
-        phone.dispatch(UiAction::Phone { action: PhoneAction::ToolSettings }).unwrap();
+    let all_tools = [
+        LayerCanvasTool::Paint,
+        LayerCanvasTool::Move,
+        LayerCanvasTool::EditPoints,
+        LayerCanvasTool::Transform,
+        LayerCanvasTool::Crop,
+        LayerCanvasTool::Select,
+        LayerCanvasTool::Selection { kind: SelectionTool::Rectangle },
+        LayerCanvasTool::Selection { kind: SelectionTool::Ellipse },
+        LayerCanvasTool::Selection { kind: SelectionTool::Polygon },
+        LayerCanvasTool::Selection { kind: SelectionTool::Tonal },
+        LayerCanvasTool::Selection { kind: SelectionTool::Brush },
+        LayerCanvasTool::SelectColor { source: RegionSource::Auto },
+        LayerCanvasTool::LassoFill,
+        LayerCanvasTool::EncloseFill { source: RegionSource::Auto },
+        LayerCanvasTool::PaintUnfilled { source: RegionSource::Auto },
+        LayerCanvasTool::Hand,
+        LayerCanvasTool::Zoom,
+        LayerCanvasTool::RotateView,
+        LayerCanvasTool::PickVisible,
+        LayerCanvasTool::PickLayer,
+        LayerCanvasTool::Region { fill: true, source: RegionSource::Auto },
+        LayerCanvasTool::Region { fill: false, source: RegionSource::Auto },
+        LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear },
+        LayerCanvasTool::Figure { shape: FigureShape::Line, paint: FigurePaint::Outline },
+        LayerCanvasTool::Figure { shape: FigureShape::Rectangle, paint: FigurePaint::Outline },
+        LayerCanvasTool::Figure { shape: FigureShape::Ellipse, paint: FigurePaint::Outline },
+        LayerCanvasTool::Figure { shape: FigureShape::Polygon, paint: FigurePaint::Outline },
+        LayerCanvasTool::Figure { shape: FigureShape::Star, paint: FigurePaint::Outline },
+        LayerCanvasTool::Figure { shape: FigureShape::Path, paint: FigurePaint::Outline },
+        LayerCanvasTool::Ruler { kind: RulerKind::Straight },
+    ];
+
+    for phone in [false, true] {
+        let host_tag = if phone { "phone" } else { "desktop" };
+        if phone {
+            let mut s = make_sketch(true, false);
+            let p = s.phone_layout().unwrap();
+            assert_eq!(p.settings, Bounds::default());
+            assert_eq!(p.settings_hit, Bounds::default());
+            assert!(s.dispatch(UiAction::Phone { action: PhoneAction::ToolSettings }).is_err());
+        }
+        for vector in [false, true] {
+            let layer_tag = if vector { "vector" } else { "paint" };
+            for tool in all_tools {
+                let tag = format!("{host_tag}/{layer_tag}/{tool:?}");
+                match tool {
+                    LayerCanvasTool::Paint => {
+                        let brushes: Vec<(&str, UiAction)> = if vector {
+                            vec![
+                                ("Pen", UiAction::Invoke { command: CommandId::Pen }),
+                                ("Eraser", UiAction::Invoke { command: CommandId::Eraser }),
+                            ]
+                        } else {
+                            vec![
+                                ("Pen", UiAction::Invoke { command: CommandId::Pen }),
+                                ("Acrylic", UiAction::SelectBrush { id: DefaultBrushPreset::AcrylicRound as u32 }),
+                                ("Watercolor", UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }),
+                                ("Blend", UiAction::Invoke { command: CommandId::Blend }),
+                                ("Eraser", UiAction::Invoke { command: CommandId::Eraser }),
+                                ("Clone", UiAction::Invoke { command: CommandId::Clone }),
+                                ("SpotHeal", UiAction::Invoke { command: CommandId::SpotHeal }),
+                            ]
+                        };
+                        for (name, action) in brushes {
+                            let mut s = make_sketch(phone, vector);
+                            s.dispatch(action).unwrap();
+                            let vector_eraser = vector && name == "Eraser";
+                            assert_options_reachable(&mut s, &format!("{tag}/{name}"), !vector_eraser);
+                        }
+                    }
+                    LayerCanvasTool::Move => {
+                        let mut s = make_sketch(phone, vector);
+                        invoke(&mut s, CommandId::Move);
+                        assert_options_reachable(&mut s, &format!("{tag}/idle"), false);
+                        if vector {
+                            invoke(&mut s, CommandId::SelectAll);
+                            let mut s2 = make_sketch(phone, true);
+                            invoke(&mut s2, CommandId::Move);
+                            let p = surface_at(&s2, [310., 230.]);
+                            press(&mut s2, 10, &[p, p]);
+                            assert_eq!(s2.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::VectorPaths), "{tag}/selected");
+                            assert_options_reachable(&mut s2, &format!("{tag}/vector-paths"), false);
+                        } else {
+                            invoke(&mut s, CommandId::SelectAll);
+                            assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Selection), "{tag}/selection");
+                            assert_options_reachable(&mut s, &format!("{tag}/selection"), false);
+                        }
+                        let mut g = make_sketch(phone, vector);
+                        g.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Straight } } }).unwrap();
+                        let a = surface_at(&g, [200., 200.]);
+                        let b = surface_at(&g, [420., 200.]);
+                        press(&mut g, 20, &[a, b]);
+                        invoke(&mut g, CommandId::Move);
+                        assert_eq!(g.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Guide), "{tag}/guide");
+                        assert_options_reachable(&mut g, &format!("{tag}/guide"), false);
+                    }
+                    LayerCanvasTool::EditPoints => {
+                        let mut s = make_sketch(phone, vector);
+                        let _ = s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } });
+                        assert_options_reachable(&mut s, &format!("{tag}/idle"), false);
+                        if vector {
+                            invoke(&mut s, CommandId::Move);
+                            let p = surface_at(&s, [310., 230.]);
+                            press(&mut s, 30, &[p, p]);
+                            invoke(&mut s, CommandId::EditPoints);
+                            assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::VectorPoints), "{tag}/points");
+                            assert_options_reachable(&mut s, &format!("{tag}/points"), false);
+                        }
+                    }
+                    LayerCanvasTool::Transform => {
+                        if !vector {
+                            for mode_cmd in [CommandId::TransformFree, CommandId::TransformDistort, CommandId::TransformWarp] {
+                                let mut s = make_sketch(phone, false);
+                                let p = surface_at(&s, [200., 200.]);
+                                let q = surface_at(&s, [260., 260.]);
+                                press(&mut s, 40, &[p, q]);
+                                invoke(&mut s, CommandId::ScaleRotate);
+                                invoke(&mut s, mode_cmd);
+                                assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Transform), "{tag}/{mode_cmd:?}");
+                                assert_options_reachable(&mut s, &format!("{tag}/{mode_cmd:?}"), false);
+                            }
+                            let mut s = make_sketch(phone, false);
+                            invoke(&mut s, CommandId::SelectAll);
+                            invoke(&mut s, CommandId::TransformSelectionOutline);
+                            assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Transform), "{tag}/outline");
+                            assert_options_reachable(&mut s, &format!("{tag}/outline"), false);
+                        } else {
+                            let mut s = make_sketch(phone, true);
+                            invoke(&mut s, CommandId::ScaleRotate);
+                            assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move, "{tag}: vector uses Move");
+                            assert_options_reachable(&mut s, &format!("{tag}/vector"), false);
+                        }
+                    }
+                    LayerCanvasTool::Crop => {
+                        let mut s = make_sketch(phone, vector);
+                        invoke(&mut s, CommandId::Crop);
+                        assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Crop), "{tag}");
+                        assert_options_reachable(&mut s, &tag, false);
+                    }
+                    LayerCanvasTool::Select
+                    | LayerCanvasTool::Selection { .. }
+                    | LayerCanvasTool::SelectColor { .. }
+                    | LayerCanvasTool::Region { fill: false, .. } => {
+                        let mut s = make_sketch(phone, vector);
+                        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
+                        assert!(s.state.settings_bar.is_some(), "{tag}: missing settings bar");
+                        assert_options_reachable(&mut s, &tag, false);
+                        if matches!(tool, LayerCanvasTool::Selection { kind: SelectionTool::Polygon }) {
+                            let p = surface_at(&s, [250., 250.]);
+                            press(&mut s, 50, &[p, p]);
+                            assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Polygon), "{tag}/draft");
+                            assert_options_reachable(&mut s, &format!("{tag}/draft"), false);
+                        }
+                        if matches!(tool, LayerCanvasTool::Selection { kind: SelectionTool::Tonal }) {
+                            s.dispatch(UiAction::Tonal { action: TonalAction::Preset { index: 7 } }).unwrap();
+                            assert_options_reachable(&mut s, &format!("{tag}/custom"), false);
+                        }
+                    }
+                    LayerCanvasTool::LassoFill
+                    | LayerCanvasTool::EncloseFill { .. }
+                    | LayerCanvasTool::PaintUnfilled { .. }
+                    | LayerCanvasTool::Region { fill: true, .. }
+                    | LayerCanvasTool::Gradient { .. }
+                    | LayerCanvasTool::Figure { .. } => {
+                        let mut s = make_sketch(phone, vector);
+                        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
+                        assert!(s.state.settings_bar.is_some(), "{tag}: missing settings bar");
+                        assert_options_reachable(&mut s, &tag, false);
+                    }
+                    LayerCanvasTool::Ruler { .. } => {
+                        let mut s = make_sketch(phone, vector);
+                        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
+                        assert!(s.state.settings_bar.is_some(), "{tag}/idle: missing settings bar");
+                        assert_options_reachable(&mut s, &format!("{tag}/idle"), false);
+                        let a = surface_at(&s, [200., 200.]);
+                        let b = surface_at(&s, [420., 200.]);
+                        press(&mut s, 60, &[a, b]);
+                        assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Guide), "{tag}/guide");
+                        assert_options_reachable(&mut s, &format!("{tag}/guide"), false);
+                    }
+                    LayerCanvasTool::Hand | LayerCanvasTool::RotateView => {
+                        let mut s = make_sketch(phone, vector);
+                        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
+                        assert!(s.state.tool_setting_options().is_empty(), "{tag}: expected empty options");
+                    }
+                    LayerCanvasTool::Zoom => {
+                        let mut s = make_sketch(phone, vector);
+                        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
+                        assert_eq!(s.state.settings_bar.as_ref().and_then(|b| b.key.as_deref()), Some("zoom"), "{tag}");
+                        assert_options_reachable(&mut s, &tag, false);
+                    }
+                    LayerCanvasTool::PickVisible | LayerCanvasTool::PickLayer => {
+                        let mut s = make_sketch(phone, vector);
+                        s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool } }).unwrap();
+                        assert!(s.state.tool_setting_options().is_empty(), "{tag}: expected empty tool_setting_options");
+                        if !phone {
+                            let drawer = ContentDrawer::for_control_in(ToolbarControl::ColorPicker, DrawerAnchor::Header { id: 1 }, true).unwrap();
+                            assert_eq!(drawer.columns, vec![vec![Panel::ToolSettings]], "{tag}: desktop ColorPicker keeps ToolSettings drawer");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
@@ -775,6 +1157,12 @@ fn sketch_selection_tools_still_reach_every_setting_on_desktop_and_phone_until_m
         assert!(!s.state.workspace.layout.fixed_settings());
         invoke(&mut s, CommandId::Fill);
         assert!(s.state.settings_bar.is_none());
+        invoke(&mut s, CommandId::Lasso);
+        assert!(s.state.settings_bar.is_none());
+        s.set_viewport([412., 891.], [412, 891]).unwrap();
+        assert!(s.phone_layout().unwrap().settings.width > 0.);
+        s.dispatch(UiAction::Phone { action: PhoneAction::ToolSettings }).unwrap();
+        assert_eq!(s.state.customization.drawer.as_ref().map(|d| d.columns.clone()), Some(vec![vec![Panel::ToolSettings]]));
     }
 }
 
@@ -921,6 +1309,35 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
     invoke(&mut s, CommandId::NewVectorLayer);
     invoke(&mut s, CommandId::Eraser);
     check_state(&s, "vector_eraser", "vector_eraser/default");
+
+    for (cmd, key) in [
+        (CommandId::Lasso, "select/lasso"),
+        (CommandId::RectangleSelect, "select/rectangle"),
+        (CommandId::EllipseSelect, "select/ellipse"),
+        (CommandId::PolygonSelect, "select/polygon"),
+        (CommandId::AutoSelect, "select/auto"),
+        (CommandId::ColorSelect, "select/color"),
+        (CommandId::TonalSelect, "select/tonal"),
+        (CommandId::SelectionBrush, "select/brush"),
+    ] {
+        invoke(&mut s, cmd);
+        check_state(&s, key, &format!("{key}/default"));
+    }
+    invoke(&mut s, CommandId::RectangleSelect);
+    invoke(&mut s, CommandId::SelectionFixedRatio);
+    check_state(&s, "select/rectangle", "select/rectangle/ratio");
+    invoke(&mut s, CommandId::SelectionFixedSize);
+    check_state(&s, "select/rectangle", "select/rectangle/size");
+    invoke(&mut s, CommandId::SelectionFixedSize);
+    invoke(&mut s, CommandId::AutoSelect);
+    invoke(&mut s, CommandId::EdgesGrowShrink);
+    invoke(&mut s, CommandId::SelectionReference);
+    check_state(&s, "select/auto", "select/auto/grow-reference");
+    invoke(&mut s, CommandId::EdgesExact);
+    invoke(&mut s, CommandId::SelectionEditing);
+    invoke(&mut s, CommandId::TonalSelect);
+    s.dispatch(UiAction::Tonal { action: TonalAction::Preset { index: 7 } }).unwrap();
+    check_state(&s, "select/tonal", "select/tonal/custom");
 
     let en = Localizer::shared(UiLanguage::English);
     assert_eq!(format_bar_count("figure_corners", 1.0, &en).as_deref(), Some("1 corner"));
@@ -1205,11 +1622,37 @@ fn settings_bar_drags_never_retire_their_bar_and_match_tool_panel() {
         ("ruler", "ruler", vec![
             UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Ruler { kind: RulerKind::Straight } } },
         ]),
+        ("move", "move", vec![UiAction::Invoke { command: CommandId::Move }]),
+        ("zoom", "zoom", vec![UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Zoom } }]),
         ("vector_eraser", "vector_eraser", vec![
             UiAction::Invoke { command: CommandId::NewVectorLayer },
             UiAction::Invoke { command: CommandId::Eraser },
             UiAction::Invoke { command: CommandId::EraseTouchedPart },
         ]),
+        ("select/lasso", "select/lasso", vec![UiAction::Invoke { command: CommandId::Lasso }]),
+        ("select/rectangle/ratio", "select/rectangle", vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+            UiAction::Invoke { command: CommandId::SelectionFixedRatio },
+        ]),
+        ("select/rectangle/size", "select/rectangle", vec![
+            UiAction::Invoke { command: CommandId::RectangleSelect },
+            UiAction::Invoke { command: CommandId::SelectionFixedSize },
+        ]),
+        ("select/ellipse", "select/ellipse", vec![UiAction::Invoke { command: CommandId::EllipseSelect }]),
+        ("select/polygon", "select/polygon", vec![UiAction::Invoke { command: CommandId::PolygonSelect }]),
+        ("select/auto", "select/auto", vec![
+            UiAction::Invoke { command: CommandId::AutoSelect },
+            UiAction::Invoke { command: CommandId::EdgesGrowShrink },
+        ]),
+        ("select/color", "select/color", vec![
+            UiAction::Invoke { command: CommandId::ColorSelect },
+            UiAction::Invoke { command: CommandId::EdgesGrowShrink },
+        ]),
+        ("select/tonal", "select/tonal", vec![
+            UiAction::Invoke { command: CommandId::TonalSelect },
+            UiAction::Tonal { action: TonalAction::Preset { index: 7 } },
+        ]),
+        ("select/brush", "select/brush", vec![UiAction::Invoke { command: CommandId::SelectionBrush }]),
     ];
 
     for (label, expected_key, setup) in cases {
@@ -1239,7 +1682,11 @@ fn settings_bar_drags_never_retire_their_bar_and_match_tool_panel() {
         for (id, numeric, visible) in fields {
             gesture_id += 1;
             let gid = gesture_id;
-            let steps = drag_steps(&numeric);
+            let steps = match id.as_str() {
+                "tonal_lower" => vec![-6.0_f32, -4.5, -3.0, -2.0],
+                "tonal_upper" => vec![-1.0_f32, 0.0, 1.5, 3.0],
+                _ => drag_steps(&numeric),
+            };
             let ctx = bar_s.state.settings_bar.as_ref().unwrap().context;
             let bar_undo_before = bar_s.engine.undo_len();
             let panel_undo_before = panel_s.engine.undo_len();
@@ -1371,10 +1818,422 @@ fn settings_bar_drags_never_retire_their_bar_and_match_tool_panel() {
         visited_keys.into_iter().collect::<Vec<_>>(),
         vec![
             "enclose_fill", "figure/ellipse", "figure/line", "figure/path", "figure/polygon",
-            "figure/rectangle", "figure/star", "fill", "gradient", "lasso_fill", "paint_unfilled",
-            "ruler", "vector_eraser",
+            "figure/rectangle", "figure/star", "fill", "gradient", "lasso_fill", "move", "paint_unfilled",
+            "ruler", "select/auto", "select/brush", "select/color", "select/ellipse",
+            "select/lasso", "select/polygon", "select/rectangle", "select/tonal", "vector_eraser", "zoom",
         ]
     );
+}
+
+#[test]
+fn selection_settings_bar_defaults_and_two_bars_after_selecting() {
+    let mut s = sketch_session();
+    let visible_ids = |s: &UiSession<Recorder>| -> Vec<String> {
+        s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id().map(str::to_owned)).collect()
+    };
+    let hidden_ids = |s: &UiSession<Recorder>| -> Vec<String> {
+        s.state.settings_bar.as_ref().unwrap().entries.iter().filter(|e| !e.visible && e.item.is_some()).map(|e| e.id.clone()).collect()
+    };
+
+    for (cmd, expected_vis, expected_hid) in [
+        (CommandId::Lasso, vec!["selection-mode"], vec!["selection_feather", "selection_antialias"]),
+        (CommandId::RectangleSelect, vec!["selection-mode"], vec!["selection_feather", "selection_antialias", "selection_fixed_ratio", "selection_fixed_size", "selection_from_center"]),
+        (CommandId::EllipseSelect, vec!["selection-mode"], vec!["selection_feather", "selection_antialias", "selection_fixed_ratio", "selection_fixed_size", "selection_from_center"]),
+        (CommandId::PolygonSelect, vec!["selection-mode"], vec!["selection_feather", "selection_antialias", "selection_constrain_angles"]),
+        (CommandId::AutoSelect, vec!["selection-mode", "tolerance", "close-gaps"], vec!["selection-source", "selection_feather", "selection_antialias", "region-edges"]),
+        (CommandId::ColorSelect, vec!["selection-mode", "tolerance"], vec!["selection-source", "selection_feather", "selection_antialias", "region-edges"]),
+        (CommandId::TonalSelect, vec!["selection-mode", "tonal-tones", "tonal_softness"], vec!["selection_feather"]),
+        (CommandId::SelectionBrush, vec!["selection-mode", "selection_brush_size", "selection_brush_hardness"], vec!["selection_brush_opacity", "selection_brush_pressure"]),
+    ] {
+        invoke(&mut s, cmd);
+        assert_eq!(visible_ids(&s), expected_vis, "{cmd:?} visible");
+        assert_eq!(hidden_ids(&s), expected_hid, "{cmd:?} hidden");
+    }
+
+    invoke(&mut s, CommandId::TonalSelect);
+    let tonal_bar = s.state.settings_bar.as_ref().unwrap().clone();
+    let tonal_ctx = tonal_bar.context;
+    let tones_item = tonal_bar.items.iter().find(|i| i.setting_id() == Some("tonal-tones")).unwrap();
+    assert_eq!(tones_item.setting.as_ref().map(|x| x.face), Some(CanvasBarFace::ToneStrip));
+    assert_eq!(tones_item.dropdown_in(true).unwrap().caption, tones_item.label.as_ref());
+    let ToolOption::Choice { items: sdr_tones, .. } = &tones_item.option else { panic!("tonal-tones choice") };
+    assert_eq!(sdr_tones.len(), 6);
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: tonal_ctx,
+        action: Box::new(UiAction::Invoke { command: CommandId::SelectionAdd }),
+    }).unwrap();
+    assert_eq!(s.state.settings_bar.as_ref().unwrap().context, tonal_ctx);
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: tonal_ctx,
+        action: Box::new(UiAction::Tonal { action: TonalAction::Preset { index: 2 } }),
+    }).unwrap();
+    assert_eq!(s.state.settings_bar.as_ref().unwrap().context, tonal_ctx);
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: tonal_ctx,
+        action: Box::new(UiAction::Tonal { action: TonalAction::Preset { index: 7 } }),
+    }).unwrap();
+    assert!(s.state.settings_bar.as_ref().unwrap().entries.iter().any(|e| e.id == "tonal" && !e.visible && e.item.is_some()));
+
+    let mut hdr_doc = Document::new(layer_core::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+    hdr_doc.artwork.compositions.get_mut(hdr_doc.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
+    let mut hdr = UiSession::new(Recorder { color: hdr_doc.composition().color, ..Default::default() }, hdr_doc, [1000, 1000], Platform::Gtk).unwrap();
+    hdr = launched(hdr);
+    hdr.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
+    invoke(&mut hdr, CommandId::TonalSelect);
+    let ToolOption::Choice { items: hdr_tones, .. } = &hdr.state.settings_bar.as_ref().unwrap().items[1].option else { panic!("hdr tones") };
+    assert_eq!(hdr_tones.len(), 7);
+
+    let mut s = sketch_session();
+    invoke(&mut s, CommandId::AutoSelect);
+    admit_settings_bar(&mut s, 96.);
+    let before_bar = s.state.settings_bar.as_ref().unwrap().clone();
+    let before_layout = s.settings_bar_presentation().unwrap().layout.unwrap().bounds;
+    let before_items: Vec<_> = before_bar.items.iter().filter_map(|i| i.setting_id().map(str::to_owned)).collect();
+
+    let set_sel = |s: &mut UiSession<Recorder>, rect: [f32; 4], inverted: bool| {
+        let [x0, y0, x1, y1] = rect;
+        let mut sel = layer_core::Selection::polygon(vec![
+            Point { x: x0, y: y0 },
+            Point { x: x1, y: y0 },
+            Point { x: x1, y: y1 },
+            Point { x: x0, y: y1 },
+        ])
+        .unwrap();
+        sel.inverted = inverted;
+        let mut working = s.engine.document().working.clone();
+        working.selection = Some(sel);
+        s.layer_edit(layer_core::Edit::Working(working)).unwrap();
+        s.changed(regions::DOCUMENT, false);
+    };
+    let assert_unchanged = |s: &UiSession<Recorder>, tag: &str| {
+        let cur = s.state.settings_bar.as_ref().unwrap_or_else(|| panic!("{tag}: settings bar vanished"));
+        assert_eq!(cur.context, before_bar.context, "{tag}: settings bar context changed");
+        let cur_items: Vec<_> = cur.items.iter().filter_map(|i| i.setting_id().map(str::to_owned)).collect();
+        assert_eq!(cur_items, before_items, "{tag}: settings bar items changed");
+        assert_eq!(s.settings_bar_presentation().unwrap().layout.unwrap().bounds, before_layout, "{tag}: settings bar moved or resized");
+    };
+
+    set_sel(&mut s, [100., 100., 300., 300.], false);
+    assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Selection));
+    assert_unchanged(&s, "normal selection");
+
+    set_sel(&mut s, [120., 120., 420., 420.], false);
+    assert_unchanged(&s, "changed selection");
+
+    set_sel(&mut s, [120., 120., 420., 420.], true);
+    assert_unchanged(&s, "inverted selection");
+
+    set_sel(&mut s, [0., 0., 1000., 1000.], false);
+    admit_canvas_bar(&mut s);
+    assert_unchanged(&s, "full canvas selection");
+    let sel_layout = s.canvas_bar_presentation().unwrap().layout.unwrap();
+    assert_eq!(sel_layout.side, CanvasBarSide::BottomEdge);
+    assert!(sel_layout.bounds.y + sel_layout.bounds.height <= before_layout.y - super::canvas_bar::CANVAS_BAR_MARGIN + 0.5);
+
+    invoke(&mut s, CommandId::Deselect);
+    assert!(s.state.canvas_bar.is_none());
+    assert_unchanged(&s, "cleared selection");
+
+    invoke(&mut s, CommandId::SelectionBrush);
+    admit_settings_bar(&mut s, 96.);
+    let brush_ctx = s.state.settings_bar.as_ref().unwrap().context;
+    let brush_bounds = s.settings_bar_presentation().unwrap().layout.unwrap().bounds;
+    set_sel(&mut s, [50., 50., 250., 250.], false);
+    assert_eq!(s.state.settings_bar.as_ref().unwrap().context, brush_ctx);
+    assert_eq!(s.settings_bar_presentation().unwrap().layout.unwrap().bounds, brush_bounds);
+    assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Selection));
+
+    let gid = 701_u64;
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: brush_ctx,
+        action: Box::new(UiAction::ToolSettingContact { id: "selection_brush_size".into(), value: Some(96.), phase: ContactPhase::Down, gesture_id: gid }),
+    }).unwrap();
+    invoke(&mut s, CommandId::DrawingBrush);
+    assert!(s.state.settings_bar.is_none());
+    assert!(s.dispatch(UiAction::CanvasBarEdit {
+        context: brush_ctx,
+        action: Box::new(UiAction::ToolSettingContact { id: "selection_brush_size".into(), value: Some(120.), phase: ContactPhase::Move, gesture_id: gid }),
+    }).is_err());
+
+    invoke(&mut s, CommandId::PolygonSelect);
+    admit_settings_bar(&mut s, 96.);
+    let poly_settings = s.settings_bar_presentation().unwrap().layout.unwrap().bounds;
+    let pt = surface_at(&s, [250., 250.]);
+    press(&mut s, 50, &[pt, pt]);
+    assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Polygon));
+    admit_canvas_bar(&mut s);
+    let poly_bar = s.canvas_bar_presentation().unwrap().layout.unwrap().bounds;
+    assert!(poly_bar.y + poly_bar.height <= poly_settings.y - super::canvas_bar::CANVAS_BAR_MARGIN + 0.5);
+}
+
+#[test]
+fn m34_kept_bar_more_editor_groups_and_stale_context() {
+    let editor_groups_in_more = |s: &UiSession<Recorder>| -> Vec<CanvasBarEditorGroup> {
+        let bar = s.state.canvas_bar.as_ref().expect("canvas bar");
+        let more = s.canvas_bar_menu(bar.context, bar.items.len()).expect("More menu");
+        more.sections
+            .iter()
+            .flatten()
+            .filter_map(|item| match item.action {
+                Some(UiAction::OpenCanvasBarEditor { group, .. }) => Some(group),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let mut s = sketch_session();
+    let a = surface_at(&s, [200., 200.]);
+    let b = surface_at(&s, [300., 300.]);
+    press(&mut s, 1, &[a, b]);
+    invoke(&mut s, CommandId::ScaleRotate);
+    let tx_ctx = s.state.canvas_bar.as_ref().unwrap().context;
+    assert_eq!(tx_ctx.kind, CanvasBarKind::Transform);
+    assert_eq!(
+        editor_groups_in_more(&s),
+        vec![
+            CanvasBarEditorGroup::TransformPosition,
+            CanvasBarEditorGroup::TransformScale,
+            CanvasBarEditorGroup::TransformRotation,
+            CanvasBarEditorGroup::TransformSkew,
+        ]
+    );
+    let more = s.canvas_bar_menu(tx_ctx, s.state.canvas_bar.as_ref().unwrap().items.len()).unwrap();
+    assert_eq!(
+        more.sections.last().and_then(|sec| sec.last()).and_then(|item| item.action.as_ref()),
+        Some(&UiAction::Invoke { command: CommandId::ShowCanvasActionBar })
+    );
+    for group in [
+        CanvasBarEditorGroup::TransformPosition,
+        CanvasBarEditorGroup::TransformScale,
+        CanvasBarEditorGroup::TransformRotation,
+        CanvasBarEditorGroup::TransformSkew,
+    ] {
+        s.dispatch(UiAction::OpenCanvasBarEditor { context: tx_ctx, group }).unwrap();
+    }
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: tx_ctx,
+        action: Box::new(UiAction::TransformReference { reference: CanvasAnchor::TopLeft }),
+    }).unwrap();
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: tx_ctx,
+        action: Box::new(UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.25 }),
+    }).unwrap();
+    assert!((s.state.tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value - 0.25).abs() < 1e-4);
+
+    invoke(&mut s, CommandId::TransformWarp);
+    assert!(editor_groups_in_more(&s).is_empty(), "Warp has no numeric transform groups");
+    assert!(s.dispatch(UiAction::OpenCanvasBarEditor { context: tx_ctx, group: CanvasBarEditorGroup::TransformRotation }).is_err());
+
+    invoke(&mut s, CommandId::CancelTransform);
+    assert!(s.dispatch(UiAction::OpenCanvasBarEditor { context: tx_ctx, group: CanvasBarEditorGroup::TransformPosition }).is_err());
+    assert!(s.dispatch(UiAction::CanvasBarEdit {
+        context: tx_ctx,
+        action: Box::new(UiAction::SetToolSetting { id: "transform_angle".into(), value: 0.4 }),
+    }).is_err());
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: tx_ctx,
+        action: Box::new(UiAction::ToolSettingContact {
+            id: "transform_angle".into(),
+            phase: ContactPhase::Cancel,
+            value: Some(0.0),
+            gesture_id: 901,
+        }),
+    }).unwrap();
+
+    invoke(&mut s, CommandId::Crop);
+    let crop_ctx = s.state.canvas_bar.as_ref().unwrap().context;
+    assert_eq!(crop_ctx.kind, CanvasBarKind::Crop);
+    assert_eq!(
+        editor_groups_in_more(&s),
+        vec![CanvasBarEditorGroup::CropSize, CanvasBarEditorGroup::CropAngle]
+    );
+    s.dispatch(UiAction::OpenCanvasBarEditor { context: crop_ctx, group: CanvasBarEditorGroup::CropAngle }).unwrap();
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: crop_ctx,
+        action: Box::new(UiAction::SetToolSetting { id: "crop_angle".into(), value: 0.12 }),
+    }).unwrap();
+    assert!((s.state.tool_settings.iter().find(|f| f.id == "crop_angle").unwrap().value - 0.12).abs() < 1e-4);
+    invoke(&mut s, CommandId::CancelTransform);
+    invoke(&mut s, CommandId::Crop);
+    assert_ne!(s.state.canvas_bar.as_ref().unwrap().context, crop_ctx, "restarting Crop bumps context generation");
+    assert!(s.dispatch(UiAction::OpenCanvasBarEditor { context: crop_ctx, group: CanvasBarEditorGroup::CropAngle }).is_err());
+    invoke(&mut s, CommandId::CancelTransform);
+
+    for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut p = session(Platform::Gtk);
+        p.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Gtk)).unwrap();
+        let a = surface_at(&p, [200., 200.]);
+        let b = surface_at(&p, [300., 300.]);
+        press(&mut p, 2, &[a, b]);
+        invoke(&mut p, CommandId::ScaleRotate);
+        assert!(editor_groups_in_more(&p).is_empty(), "{preset:?} Transform More unchanged");
+        invoke(&mut p, CommandId::CancelTransform);
+        invoke(&mut p, CommandId::Crop);
+        assert!(editor_groups_in_more(&p).is_empty(), "{preset:?} Crop More unchanged");
+    }
+
+    for (sketch, preset) in [(false, WorkspacePreset::Illustrator), (true, WorkspacePreset::Painter)] {
+        let mut p = UiSession::new(
+            Recorder { tiled_sources: true, ..Default::default() },
+            Document::new(
+                layer_core::authored::PortableId::random(),
+                200,
+                150,
+                layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() },
+            ),
+            [800, 600],
+            Platform::Gtk,
+        ).unwrap();
+        p.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Gtk)).unwrap();
+        let photo = layer_core::color::source::rgba8_source([20, 10], |_, _| [255; 4]);
+        p.place_layer_source("Picture", std::sync::Arc::unwrap_or_clone(photo), None).unwrap();
+        p.set_viewport([1600., 1000.], [1600, 1000]).unwrap();
+        p.frame(0, 0).unwrap();
+        assert!(p.objects.placing());
+        assert_eq!(p.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Placement));
+        assert!(p.state.tool_setting_options().is_empty(), "sketch={sketch}: object placement has no Tool panel controls");
+        assert!(editor_groups_in_more(&p).is_empty(), "sketch={sketch}: object placement More has no editor groups");
+        let bar = p.state.canvas_bar.as_ref().unwrap();
+        let more = p.canvas_bar_menu(bar.context, bar.items.len()).unwrap();
+        let mut actions = Vec::new();
+        for item in more.sections.iter().flatten() {
+            if let Some(a) = &item.action {
+                actions.push(a.clone());
+            }
+            for sub in item.sections.iter().flatten() {
+                if let Some(a) = &sub.action {
+                    actions.push(a.clone());
+                }
+            }
+        }
+        for cmd in [
+            CommandId::TransformFlipVertical,
+            CommandId::TransformRotateLeft,
+            CommandId::TransformRotateRight,
+            CommandId::TransformNearest,
+            CommandId::TransformBilinear,
+        ] {
+            assert!(actions.contains(&UiAction::Invoke { command: cmd }), "sketch={sketch}: placement More keeps {cmd:?}");
+        }
+    }
+}
+
+#[test]
+fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_reverts_angle() {
+    let set_sel = |s: &mut UiSession<Recorder>, rect: Option<[f32; 4]>| {
+        let sel = rect.map(|[x0, y0, x1, y1]| {
+            layer_core::Selection::polygon(vec![
+                Point { x: x0, y: y0 },
+                Point { x: x1, y: y0 },
+                Point { x: x1, y: y1 },
+                Point { x: x0, y: y1 },
+            ]).unwrap()
+        });
+        let mut working = s.engine.document().working.clone();
+        working.selection = sel;
+        s.layer_edit(layer_core::Edit::Working(working)).unwrap();
+        s.changed(regions::DOCUMENT, false);
+    };
+
+    for (sketch, cmd, id, mid, end_val) in [
+        (true, CommandId::AutoSelect, "tolerance", 0.25_f32, 0.45_f32),
+        (false, CommandId::AutoSelect, "tolerance", 0.25_f32, 0.45_f32),
+        (true, CommandId::TonalSelect, "tonal_softness", 0.5_f32, 1.4_f32),
+        (false, CommandId::TonalSelect, "tonal_softness", 0.5_f32, 1.4_f32),
+    ] {
+        let mut s = if sketch { sketch_session() } else { session(Platform::Gtk) };
+        invoke(&mut s, cmd);
+        let start_val = s.state.tool_settings.iter().find(|f| f.id == id).unwrap().value;
+        let gid = 4001_u64;
+        let send = |s: &mut UiSession<Recorder>, phase: ContactPhase, value: f32| {
+            let contact = UiAction::ToolSettingContact { id: id.into(), phase, value: Some(value), gesture_id: gid };
+            let action = if sketch {
+                UiAction::CanvasBarEdit { context: s.state.settings_bar.as_ref().unwrap().context, action: Box::new(contact) }
+            } else {
+                contact
+            };
+            s.dispatch(action).unwrap();
+        };
+
+        send(&mut s, ContactPhase::Down, start_val);
+        send(&mut s, ContactPhase::Move, mid);
+        assert!((s.state.tool_settings.iter().find(|f| f.id == id).unwrap().value - mid).abs() < 1e-3);
+
+        set_sel(&mut s, Some([80., 80., 220., 220.]));
+        assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Selection));
+        set_sel(&mut s, Some([120., 120., 360., 360.]));
+        invoke(&mut s, CommandId::ShowCanvasActionBar);
+        assert!(s.state.canvas_bar.is_none());
+        invoke(&mut s, CommandId::ShowCanvasActionBar);
+        assert_eq!(s.state.canvas_bar.as_ref().map(|b| b.context.kind), Some(CanvasBarKind::Selection));
+        set_sel(&mut s, None);
+        assert!(s.state.canvas_bar.is_none());
+
+        assert!(s.edit_last_stroke.active_tool_slider.is_some(), "sketch={sketch} {id}: drag stayed live through selection bar changes");
+        assert!(!s.edit_last_stroke.is_retired(gid), "sketch={sketch} {id}: gesture was not retired");
+        send(&mut s, ContactPhase::Move, end_val);
+        send(&mut s, ContactPhase::Up, end_val);
+        assert!((s.state.tool_settings.iter().find(|f| f.id == id).unwrap().value - end_val).abs() < 1e-3);
+        assert!(s.edit_last_stroke.active_tool_slider.is_none());
+    }
+
+    let mut sw = sketch_session();
+    invoke(&mut sw, CommandId::AutoSelect);
+    let initial_tol = sw.state.tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
+    let ctx = sw.state.settings_bar.as_ref().unwrap().context;
+    sw.dispatch(UiAction::CanvasBarEdit {
+        context: ctx,
+        action: Box::new(UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Down, value: Some(initial_tol), gesture_id: 4050 }),
+    }).unwrap();
+    sw.dispatch(UiAction::CanvasBarEdit {
+        context: ctx,
+        action: Box::new(UiAction::ToolSettingContact { id: "tolerance".into(), phase: ContactPhase::Move, value: Some(0.6), gesture_id: 4050 }),
+    }).unwrap();
+    invoke(&mut sw, CommandId::Pen);
+    assert!(sw.edit_last_stroke.active_tool_slider.is_none());
+    assert!(sw.edit_last_stroke.is_retired(4050));
+    assert!((sw.region_tools.tolerance - initial_tol).abs() < 1e-3, "tool switch restores held tolerance via cancel_layer_gesture");
+
+    let finish_modes = ["transform-button", "escape", "undo"];
+    for mode in finish_modes {
+        let mut s = sketch_session();
+        let a = surface_at(&s, [200., 200.]);
+        let b = surface_at(&s, [300., 300.]);
+        press(&mut s, 1, &[a, b]);
+        let undo_before = s.engine.undo_len();
+        invoke(&mut s, CommandId::ScaleRotate);
+        let tx_ctx = s.state.canvas_bar.as_ref().unwrap().context;
+        let gid = 5001_u64;
+        s.dispatch(UiAction::CanvasBarEdit {
+            context: tx_ctx,
+            action: Box::new(UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Down, value: Some(0.0), gesture_id: gid }),
+        }).unwrap();
+        s.dispatch(UiAction::CanvasBarEdit {
+            context: tx_ctx,
+            action: Box::new(UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Move, value: Some(0.45), gesture_id: gid }),
+        }).unwrap();
+        assert!((s.state.tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value - 0.45).abs() < 1e-3);
+
+        match mode {
+            "transform-button" => {
+                let id = s.state.workspace.layout.header.entries().find_map(|e| {
+                    (e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::ScaleRotate } }).then_some(e.id)
+                }).unwrap();
+                s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
+            }
+            "escape" => { invoke(&mut s, CommandId::CancelTransform); }
+            "undo" => { invoke(&mut s, CommandId::Undo); }
+            _ => unreachable!(),
+        }
+        assert!(!s.operation.active(), "{mode}: transform ended");
+        assert!(s.edit_last_stroke.active_tool_slider.is_none(), "{mode}: nothing left held");
+        assert!(s.edit_last_stroke.is_retired(gid), "{mode}: gesture retired");
+        assert_eq!(s.engine.undo_len(), undo_before, "{mode}: held angle reverted before finishing so no transform committed");
+        s.dispatch(UiAction::CanvasBarEdit {
+            context: tx_ctx,
+            action: Box::new(UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Cancel, value: Some(0.0), gesture_id: gid }),
+        }).unwrap();
+    }
 }
 
 

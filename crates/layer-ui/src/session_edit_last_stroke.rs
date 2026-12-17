@@ -34,10 +34,18 @@ pub(super) struct LastStrokeOutline {
     pub deadline_ns: u64,
 }
 
+pub(super) struct ToolSliderContact {
+    pub gesture_id: u64,
+    pub legacy_zero: bool,
+    pub id: String,
+    pub before_value: f32,
+}
+
 #[derive(Default)]
 pub(super) struct EditLastStrokeSession {
     pub enabled: bool,
     pub active_gesture: Option<LiveSliderGesture>,
+    pub active_tool_slider: Option<ToolSliderContact>,
     pub active_curve_gesture: Option<u64>,
     pub phone_slider_gesture: u64,
     pub retired_gestures: std::collections::VecDeque<u64>,
@@ -631,6 +639,86 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
 
+    pub(super) fn cancel_active_tool_slider(&mut self) -> bool {
+        let Some(contact) = self.edit_last_stroke.active_tool_slider.take() else {
+            return false;
+        };
+        if !contact.legacy_zero {
+            self.edit_last_stroke.retire_gesture(contact.gesture_id);
+        }
+        let _ = self.apply_tool_setting(contact.id, contact.before_value, false);
+        true
+    }
+
+    fn handle_tool_slider_contact(
+        &mut self,
+        id: String,
+        phase: ContactPhase,
+        value: Option<f32>,
+        gesture_id: u64,
+    ) -> GateResult<UiChange> {
+        let matches_contact = |c: &ToolSliderContact| {
+            c.id == id && if gesture_id == 0 { c.legacy_zero } else { !c.legacy_zero && c.gesture_id == gesture_id }
+        };
+        match phase {
+            ContactPhase::Down => {
+                self.cancel_active_live_slider();
+                if self.edit_last_stroke.active_tool_slider.as_ref().is_some_and(|c| !matches_contact(c)) {
+                    self.cancel_active_tool_slider();
+                }
+                let before_value = self.state.tool_settings.iter().find(|s| s.id == id).map(|s| s.value);
+                let change = match value {
+                    Some(value) => self.dispatch(UiAction::SetToolSetting { id: id.clone(), value })?,
+                    None => {
+                        if !self.tool_setting_offered(&id) {
+                            return Err("This setting is not used by the selected tool".into());
+                        }
+                        UiChange::default()
+                    }
+                };
+                if let Some(before_value) = before_value {
+                    self.edit_last_stroke.active_tool_slider = Some(ToolSliderContact {
+                        gesture_id,
+                        legacy_zero: gesture_id == 0,
+                        id,
+                        before_value,
+                    });
+                }
+                Ok(change)
+            }
+            ContactPhase::Move => match value {
+                Some(value) => Ok(self.dispatch(UiAction::SetToolSetting { id, value })?),
+                None => Ok(UiChange::default()),
+            },
+            ContactPhase::Up => {
+                if self.edit_last_stroke.active_tool_slider.as_ref().is_some_and(matches_contact) {
+                    self.edit_last_stroke.active_tool_slider = None;
+                }
+                match value {
+                    Some(value) => Ok(self.dispatch(UiAction::SetToolSetting { id, value })?),
+                    None => Ok(UiChange::default()),
+                }
+            }
+            ContactPhase::Cancel => {
+                if gesture_id != 0 {
+                    self.edit_last_stroke.retire_gesture(gesture_id);
+                }
+                if gesture_id == 0 || self.edit_last_stroke.phone_slider_gesture == gesture_id {
+                    self.state.phone.slider = None;
+                    self.edit_last_stroke.phone_slider_gesture = 0;
+                }
+                if let Some(contact) = self.edit_last_stroke.active_tool_slider.take_if(|c| matches_contact(c)) {
+                    let (regions, wake, _) = self.apply_tool_setting(contact.id, contact.before_value, false)?;
+                    return Ok(self.changed(regions, wake));
+                }
+                match value {
+                    Some(value) => Ok(self.dispatch(UiAction::SetToolSetting { id, value })?),
+                    None => Ok(UiChange::default()),
+                }
+            }
+        }
+    }
+
     pub(super) fn handle_live_tool_setting_contact(
         &mut self,
         id: String,
@@ -647,6 +735,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             || id.starts_with("figure_")
             || id.starts_with("crop_")
             || (self.layer_interaction.tool.region().is_some() && id != "opacity");
+        if non_brush {
+            return self.handle_tool_slider_contact(id, phase, value, gesture_id);
+        }
         if !self.edit_last_stroke.enabled || !self.brush_editable() {
             self.cancel_active_live_slider();
             if phase == ContactPhase::Cancel {
@@ -658,7 +749,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.edit_last_stroke.phone_slider_gesture = 0;
                 }
             }
-            if non_brush || !self.brush_editable() {
+            if !self.brush_editable() {
                 return if let Some(value) = value {
                     Ok(self.dispatch(UiAction::SetToolSetting { id, value })?)
                 } else {
@@ -681,13 +772,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                     regions |= regions::COMMANDS;
                 }
                 Ok(self.changed(regions, false))
-            } else {
-                Ok(UiChange::default())
-            };
-        }
-        if non_brush {
-            return if let Some(value) = value {
-                Ok(self.dispatch(UiAction::SetToolSetting { id, value })?)
             } else {
                 Ok(UiChange::default())
             };

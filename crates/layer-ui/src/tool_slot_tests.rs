@@ -1469,3 +1469,251 @@ fn tool_slots_return_to_a_retired_brush() {
     }
     assert!(returned > 0);
 }
+
+#[test]
+fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1400., 900.], [1400, 900]).unwrap();
+    s.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(WorkspaceState {
+            layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+            ..WorkspaceState::default()
+        }),
+    })
+    .unwrap();
+    let select_id = s
+        .state()
+        .workspace
+        .layout
+        .header
+        .entries()
+        .find_map(|e| match e.item {
+            HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Select } } => Some(e.id),
+            _ => None,
+        })
+        .unwrap();
+    let anchor = DrawerAnchor::Header { id: select_id };
+    s.dispatch(UiAction::MeasureHeader {
+        height: 60.,
+        items: vec![HeaderItemBounds {
+            id: select_id,
+            bounds: Bounds { x: 400., y: 6., width: 48., height: 48. },
+        }],
+    })
+    .unwrap();
+    let header_item = |s: &UiSession<Recorder>| {
+        s.header_view().items.into_iter().find(|i| i.id == select_id).unwrap()
+    };
+
+    assert!(!header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "lasso");
+    activate_slot(&mut s, anchor);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Select);
+    assert!(header_item(&s).selected);
+    assert!(s.state().customization.drawer.is_none());
+
+    activate_slot(&mut s, anchor);
+    assert_eq!(s.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Select));
+    let tp = s.state().brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()).unwrap();
+    assert_eq!(tp.picker, DrawerPicker::Select);
+    assert_eq!(tp.source, DrawerPickerSource::List);
+    assert!(tp.sets.is_empty());
+    assert!(tp.search_query.is_empty());
+    assert_eq!(tp.title.as_ref(), "Select");
+    let paint_rows: Vec<_> = tp.rows.iter().map(|r| (r.section, r.variant, r.item.label.as_ref())).collect();
+    assert_eq!(
+        paint_rows,
+        vec![
+            (0, ToolVariant::Command { command: CommandId::Lasso }, "Lasso selection"),
+            (0, ToolVariant::Command { command: CommandId::RectangleSelect }, "Rectangle select"),
+            (0, ToolVariant::Command { command: CommandId::EllipseSelect }, "Ellipse select"),
+            (0, ToolVariant::Command { command: CommandId::PolygonSelect }, "Polygonal lasso"),
+            (1, ToolVariant::Command { command: CommandId::AutoSelect }, "Auto select"),
+            (1, ToolVariant::Command { command: CommandId::ColorSelect }, "Select by color"),
+            (1, ToolVariant::Command { command: CommandId::TonalSelect }, "Tonal range"),
+            (2, ToolVariant::Command { command: CommandId::SelectionBrush }, "Paint selection"),
+            (3, ToolVariant::Command { command: CommandId::Move }, "Move"),
+            (3, ToolVariant::Command { command: CommandId::Crop }, "Crop"),
+        ]
+    );
+
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query: "crop".into() } }).unwrap();
+    assert!(s.state().brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()).unwrap().search_query.is_empty());
+
+    activate_slot(&mut s, anchor);
+    assert!(s.state().customization.drawer.is_none());
+
+    activate_slot(&mut s, anchor);
+    let rect = ToolVariant::Command { command: CommandId::RectangleSelect };
+    s.dispatch(UiAction::ChooseToolVariant { anchor, variant: rect }).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Selection { kind: SelectionTool::Rectangle });
+    assert_eq!(header_item(&s).icon, "rectangle-select");
+
+    invoke(&mut s, CommandId::DrawingBrush);
+    assert!(!header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "rectangle-select");
+    activate_slot(&mut s, anchor);
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Selection { kind: SelectionTool::Rectangle });
+    assert!(s.state().customization.drawer.is_none());
+
+    activate_slot(&mut s, anchor);
+    s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Command { command: CommandId::Move } }).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Move);
+    assert!(header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "move");
+    let paint_layer = occurrence_token(s.engine.document().working.occurrence.unwrap());
+    activate_slot(&mut s, anchor);
+    assert!(s.state().customization.drawer.is_none());
+    layer(&mut s, LayerAction::Lock { id: paint_layer, value: true });
+    assert!(header_item(&s).enabled);
+    activate_slot(&mut s, anchor);
+    assert_eq!(s.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Select));
+    let locked_rows = &s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap().rows;
+    assert!(locked_rows.iter().find(|r| r.variant == ToolVariant::Command { command: CommandId::Lasso }).unwrap().item.enabled);
+    assert!(locked_rows.iter().find(|r| r.variant == ToolVariant::Command { command: CommandId::Crop }).unwrap().item.enabled);
+    assert!(s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Command { command: CommandId::EditPoints } }).is_err());
+    layer(&mut s, LayerAction::Lock { id: paint_layer, value: false });
+
+    invoke(&mut s, CommandId::DrawingBrush);
+    assert!(!header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "rectangle-select");
+
+    activate_slot(&mut s, anchor);
+    activate_slot(&mut s, anchor);
+    s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Command { command: CommandId::Crop } }).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Crop);
+    assert!(header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "crop");
+    let image_menu = s.application_menu(ApplicationMenu::Image);
+    assert!(image_menu.sections.iter().flatten().any(|i| i.action == Some(UiAction::Invoke { command: CommandId::Crop })));
+    activate_slot(&mut s, anchor);
+    assert!(s.state().customization.drawer.is_none());
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Crop);
+    activate_slot(&mut s, anchor);
+    assert_eq!(s.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Select));
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::Crop);
+    invoke(&mut s, CommandId::CancelTransform);
+    invoke(&mut s, CommandId::DrawingBrush);
+    assert_eq!(header_item(&s).icon, "rectangle-select");
+
+    let saved = s.editing_state();
+    let mut restored = session(Platform::Gtk);
+    restored
+        .dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState {
+                layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+                ..WorkspaceState::default()
+            }),
+        })
+        .unwrap();
+    restored.restore_editing(saved).unwrap();
+    assert_eq!(restored.header_view().items.into_iter().find(|i| i.id == select_id).unwrap().icon, "rectangle-select");
+
+    activate_slot(&mut s, anchor);
+    activate_slot(&mut s, anchor);
+    invoke(&mut s, CommandId::NewVectorLayer);
+    let vec_tp = s.state().brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()).unwrap();
+    let vec_rows: Vec<_> = vec_tp.rows.iter().map(|r| (r.section, r.variant, r.item.label.as_ref())).collect();
+    assert_eq!(
+        vec_rows,
+        vec![
+            (0, ToolVariant::Command { command: CommandId::Move }, "Select paths"),
+            (0, ToolVariant::Command { command: CommandId::EditPoints }, "Edit points"),
+            (1, ToolVariant::Command { command: CommandId::Lasso }, "Lasso selection"),
+            (1, ToolVariant::Command { command: CommandId::RectangleSelect }, "Rectangle select"),
+            (1, ToolVariant::Command { command: CommandId::EllipseSelect }, "Ellipse select"),
+            (1, ToolVariant::Command { command: CommandId::PolygonSelect }, "Polygonal lasso"),
+            (2, ToolVariant::Command { command: CommandId::AutoSelect }, "Auto select"),
+            (2, ToolVariant::Command { command: CommandId::ColorSelect }, "Select by color"),
+            (2, ToolVariant::Command { command: CommandId::TonalSelect }, "Tonal range"),
+            (3, ToolVariant::Command { command: CommandId::SelectionBrush }, "Paint selection"),
+            (4, ToolVariant::Command { command: CommandId::Crop }, "Crop"),
+        ]
+    );
+    s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Command { command: CommandId::EditPoints } }).unwrap();
+    assert_eq!(s.layer_interaction.tool, LayerCanvasTool::EditPoints);
+    assert!(header_item(&s).selected);
+    assert_eq!(header_item(&s).icon, "edit-points");
+    invoke(&mut s, CommandId::DrawingBrush);
+    assert_eq!(header_item(&s).icon, "rectangle-select");
+
+    let mut legacy = session(Platform::Gtk);
+    let mut legacy_layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    legacy_layout.header.replace_tool(CommandId::Select, CommandId::Lasso);
+    legacy
+        .dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout: legacy_layout, ..WorkspaceState::default() }),
+        })
+        .unwrap();
+    let lasso_id = legacy
+        .state()
+        .workspace
+        .layout
+        .header
+        .entries()
+        .find_map(|e| match e.item {
+            HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Lasso } } => Some(e.id),
+            _ => None,
+        })
+        .unwrap();
+    let lasso_anchor = DrawerAnchor::Header { id: lasso_id };
+    legacy.dispatch(UiAction::MeasureHeader {
+        height: 60.,
+        items: vec![HeaderItemBounds {
+            id: lasso_id,
+            bounds: Bounds { x: 400., y: 6., width: 48., height: 48. },
+        }],
+    }).unwrap();
+    activate_slot(&mut legacy, lasso_anchor);
+    activate_slot(&mut legacy, lasso_anchor);
+    assert_eq!(legacy.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Select));
+    let menu = legacy.tool_variants_menu(lasso_anchor).unwrap();
+    assert_eq!(menu.sections.len(), 4);
+
+    let mut phone = session(Platform::Android);
+    phone
+        .dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState {
+                layout: WorkspacePreset::Painter.layout(Platform::Android),
+                ..WorkspaceState::default()
+            }),
+        })
+        .unwrap();
+    phone
+        .try_mutate_session(|m| {
+            m.workspace.layout.phone = Some(Vec::new());
+            m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::Select }])
+        })
+        .unwrap();
+    let phone_tile = phone.state().workspace.layout.phone.as_ref().unwrap()[0].id;
+    phone.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_tile } }).unwrap();
+    assert_eq!(phone.layer_interaction.tool, LayerCanvasTool::Select);
+    assert!(phone.state().customization.drawer.is_none());
+    phone.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_tile } }).unwrap();
+    assert_eq!(phone.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Select));
+    phone.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_tile } }).unwrap();
+    assert!(phone.state().customization.drawer.is_none());
+
+    for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut classic = session(Platform::Gtk);
+        classic.set_viewport([1400., 900.], [1400, 900]).unwrap();
+        classic
+            .dispatch(UiAction::RestoreWorkspace {
+                workspace: Box::new(WorkspaceState {
+                    layout: preset.layout(Platform::Gtk),
+                    ..WorkspaceState::default()
+                }),
+            })
+            .unwrap();
+        let control = ToolbarControl::Command { command: CommandId::Select };
+        assert_eq!(control.drawer_picker_in(classic.state().workspace.layout.fixed_settings()), None);
+        let drawer = ContentDrawer::for_control_in(
+            control,
+            DrawerAnchor::Tile { panel: Panel::Toolbar, tile: 1 },
+            classic.state().workspace.layout.fixed_settings(),
+        )
+        .unwrap();
+        assert_eq!(drawer.picker, None);
+        assert_eq!(drawer.columns, vec![vec![Panel::Tools], vec![Panel::ToolSettings]]);
+    }
+}

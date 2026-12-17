@@ -183,7 +183,7 @@ mod panel_bridges;
 pub use panel_bridges::{PackedContourCommand, PanelBridge, PanelBridgeReceiver, PanelBridgeMeasure, PanelColumnMeasure, PanelBridgeFrame, PanelBridgePath, PanelColumnGeometry, PanelVectorSurface, PanelVectorCache};
 pub use drawers::{
     ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor, PhoneDrawerAnchor, DrawerConnection, DrawerDismissal,
-    DrawerFrameQuery, DrawerFrame, DrawerColorMeasure, DrawerMenuMeasurement, DrawerMeasure, DrawerPicker, DrawerPlacement, DrawerScale, DrawerSource, DrawerTabs, DrawerTileMeasurement, TileAnchor, drawer_frame,
+    DrawerFrameQuery, DrawerFrame, DrawerColorMeasure, DrawerMenuMeasurement, DrawerMeasure, DrawerPicker, DrawerPlacement, DrawerScale, DrawerSource, DrawerTabs, DrawerTileMeasurement, SELECT_DRAWER_WIDTH, TileAnchor, drawer_frame,
 };
 mod interaction;
 mod layout;
@@ -201,7 +201,7 @@ pub use session_gate::Gated;
 mod layer_relationships;
 pub use layer_relationships::{LayerAttachmentControl, LayerConnection, LayerRelation, LayerRelationKind};
 pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSet, DrawerPickerRow, DrawerPickerView, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
-pub use session::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, FittedBarRect, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, resolve_bar_entries, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
+pub use session::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, FittedBarRect, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, resolve_bar_entries, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
 pub mod keymaps;
 mod settings;
 mod saved_state;
@@ -2096,6 +2096,10 @@ pub enum UiAction {
     CanvasBarEdit {
         context: CanvasBarContext,
         action: Box<UiAction>,
+    },
+    OpenCanvasBarEditor {
+        context: CanvasBarContext,
+        group: CanvasBarEditorGroup,
     },
     /// Accept runs the notice's action; decline dismisses it. A notice that
     /// was replaced or cleared is rejected.

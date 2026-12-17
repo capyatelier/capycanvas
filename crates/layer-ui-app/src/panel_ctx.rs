@@ -109,6 +109,9 @@ pub(crate) fn paint_mounted_panel<'a>(
     let panel_key = ComponentKey::Panel(slot, panel);
     let Some(panel_mount) = out.mount_id(&panel_key) else { return };
     let mut mounted = crate::targets::MountedParts::take_panel(&s.parts_builder, panel_mount);
+    let bar_editor = (slot == PanelSlot::SettingsBarPopover)
+        .then(|| s.panels.bar_editor_target(snapshot))
+        .flatten();
     {
         let mut pctx = PanelContentContext {
             paint: out.reborrow(), parts: &mut mounted.hits, a11y_bindings: &mut mounted.a11y,
@@ -121,8 +124,11 @@ pub(crate) fn paint_mounted_panel<'a>(
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
             document_stand_in_texture: f.document_stand_in_texture,
             settings_bar_fit: slot.is_settings_bar().then(|| f.settings_bar.map(|(_, fit)| fit)).flatten(),
-            bar_editor_generation: (slot == PanelSlot::SettingsBarPopover)
-                .then(|| s.panels.settings_bar_editor_generation(snapshot.bar_view(layer_ui::CanvasBarSlot::Settings).and_then(|b| b.key.as_deref()))).flatten(),
+            bar_editor_generation: bar_editor.map(|(generation, _)| generation),
+            bar_editor_group: bar_editor.and_then(|(_, target)| match target {
+                crate::panels::tool_settings::BarPopoverTarget::CommandGroup { context, group } => Some((context, group)),
+                crate::panels::tool_settings::BarPopoverTarget::Settings(_) => None,
+            }),
         };
         let card = pctx.layer_card().map(|card| {
             let layout = BubbleCardLayout::for_disclosure(
@@ -226,6 +232,7 @@ pub struct PanelContentContext<'a> {
     pub(crate) document_stand_in_texture: Option<u64>,
     pub(crate) settings_bar_fit: Option<&'a layer_ui::SettingsBarFit>,
     pub(crate) bar_editor_generation: Option<u64>,
+    pub(crate) bar_editor_group: Option<(layer_ui::CanvasBarContext, layer_ui::CanvasBarEditorGroup)>,
 }
 
 pub(crate) use ctk::paint::MountedFocus;

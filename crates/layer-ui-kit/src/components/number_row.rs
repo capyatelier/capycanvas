@@ -426,6 +426,38 @@ impl PanelPopover {
         p.content = p.content.expand(-12.);
         p
     }
+
+    pub fn titled_width(viewport: Rect) -> (f32, f32) {
+        let width = 284.0_f32.min((viewport.width - 24.0).max(220.0));
+        (width, (width - 20.0).max(160.0))
+    }
+
+    pub fn titled<T, O>(
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &CapyTheme,
+        opener: Rect,
+        viewport: Rect,
+        title: &str,
+        width: f32,
+        body_height: f32,
+    ) -> (Self, Rect) {
+        let m = &theme.metrics;
+        let header_h = m.typography.header.line_height.max(m.control_height);
+        let max_body = (viewport.height - 120.0).max(m.control_height * 2.0);
+        let clamped = body_height.min(max_body).max(m.control_height);
+        let width = width.min((viewport.width - 24.0).max(220.0));
+        let surface = Self::paint(ctx, theme, opener, viewport, width, 10.0 + header_h + m.spacing.md + clamped + 10.0);
+        let c = surface.content;
+        let heading = Rect::new(
+            c.x + 10.0,
+            c.y + 10.0 + (header_h - m.typography.header.line_height) * 0.5,
+            (c.width - 20.0).max(0.0),
+            m.typography.header.line_height,
+        );
+        paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
+        let body = Rect::new(c.x + 10.0, c.y + 10.0 + header_h + m.spacing.md, (c.width - 20.0).max(0.0), clamped);
+        (surface, body)
+    }
 }
 
 pub struct PenDynamicsPopover {

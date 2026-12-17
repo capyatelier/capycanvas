@@ -325,6 +325,7 @@ fn complete_editing(english:&Localizer)->EditingState {
         mask_colors:complete_colors(),
         ..Default::default()
     };
+    editing.tools.transform_mode = Some(crate::session::operation::TransformMode::Distort);
     let color=editing.colors.foreground;
     for id in brush_ids() {
         let defaults=layer_core::default_brush(preset(id).unwrap());

@@ -20,7 +20,7 @@ use layer_ui_kit::components::form::{
 };
 use layer_ui_kit::components::header::{
     CanvasBarButtonDraw, canvas_bar_control_rect, canvas_bar_count_rects, canvas_bar_tile_rect,
-    paint_bar_page_dots, paint_canvas_bar_button,
+    canvas_bar_tone_rects, paint_bar_page_dots, paint_canvas_bar_button, paint_canvas_bar_tone_swatch,
 };
 use layer_ui_kit::components::number_row::{
     NumberRow, NumberRowLayout, NumberRowMode, SettingsBarPopover, paint_numeric_readout_aligned,
@@ -111,11 +111,26 @@ fn bar_item_name(item: &CanvasBarItem) -> &str {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BarPopoverTarget {
+    Settings(u64),
+    CommandGroup {
+        context: layer_ui::CanvasBarContext,
+        group: layer_ui::CanvasBarEditorGroup,
+    },
+}
+
+impl Default for BarPopoverTarget {
+    fn default() -> Self {
+        Self::Settings(0)
+    }
+}
+
 pub struct ToolSettingsPanel {
     slot: crate::hit::PanelSlot,
     bar_context: Option<layer_ui::CanvasBarContext>,
     captured_context: Option<layer_ui::CanvasBarContext>,
-    bar_editor: ctk::Popover<u64>,
+    bar_editor: ctk::Popover<BarPopoverTarget>,
     bar_drag: Option<(u64, OrderedListDrag)>,
     active_pages: HashMap<u64, String>,
     dynamics: ctk::Popover<&'static str>,
@@ -128,7 +143,12 @@ pub struct ToolSettingsPanel {
 pub(crate) fn settings_bar_edit_context(state: &crate::host::HostState, layout: &crate::host::LayoutTree, mount: ctk::MountId) -> Option<layer_ui::CanvasBarContext> {
     state.panels.slot_for(mount).is_some_and(crate::hit::PanelSlot::is_settings_bar).then(|| {
         state.panels.captured_bar_context(mount)
-            .or_else(|| layout.snapshot.as_deref().and_then(|s| s.bar_view(CanvasBarSlot::Settings)).map(|b| b.context))
+            .or_else(|| {
+                layout.snapshot.as_deref().and_then(|snap| match state.panels.bar_editor_target(snap) {
+                    Some((_, BarPopoverTarget::CommandGroup { context, .. })) => Some(context),
+                    _ => snap.bar_view(CanvasBarSlot::Settings).map(|b| b.context),
+                })
+            })
     }).flatten()
 }
 
@@ -169,8 +189,24 @@ impl ToolSettingsPanel {
     }
 
     pub(super) fn captured_bar_context(&self) -> Option<layer_ui::CanvasBarContext> { self.captured_context }
-    pub(super) fn bar_editor_generation(&self, mount: ctk::MountId, key: &str) -> Option<u64> {
-        (self.bar_editor.open_key() == Some(hash_key(key))).then(|| self.bar_editor.generation(mount))
+    pub(super) fn bar_editor_target(&self, mount: ctk::MountId, snap: &layer_ui::UiSnapshot) -> Option<(u64, BarPopoverTarget)> {
+        let target = self.bar_editor.open_key()?;
+        let live = match target {
+            BarPopoverTarget::Settings(hash) => snap.bar_view(CanvasBarSlot::Settings)
+                .filter(|_| !snap.bar_presentation(CanvasBarSlot::Settings).is_some_and(|p| p.suppressed))
+                .and_then(|b| b.key.as_deref())
+                .is_some_and(|k| hash_key(k) == hash),
+            BarPopoverTarget::CommandGroup { context, group } => snap.bar_view(CanvasBarSlot::Command)
+                .filter(|_| !snap.bar_presentation(CanvasBarSlot::Command).is_some_and(|p| p.suppressed))
+                .is_some_and(|b| b.context == context && group.offered_in_panel(&snap.tool_panel)),
+        };
+        live.then(|| (self.bar_editor.generation(mount), target))
+    }
+    pub(super) fn open_command_bar_editor(&mut self, context: layer_ui::CanvasBarContext, group: layer_ui::CanvasBarEditorGroup) -> bool {
+        let target = BarPopoverTarget::CommandGroup { context, group };
+        let _ = self.bar_editor.close();
+        self.bar_editor.open(target);
+        true
     }
     pub(super) fn sync_bar_capture(&mut self, presented: Option<layer_ui::CanvasBarContext>) {
         let active = self.sliders.has_active() || self.controls.state.has_active_drag() || self.controls.state.editing_id().is_some()
@@ -235,7 +271,7 @@ impl ToolSettingsPanel {
         if !more_r.is_empty() {
             let state = ctx.interaction_for_part(&PanelPartKey::Local(SETTINGS_BAR_MORE_KEY), None);
             let mut draw = CanvasBarButtonDraw::bar("", Some("layer-more-symbolic"), true, hash_key((ctx.panel_mount, SETTINGS_BAR_MORE_KEY)));
-            draw.selected = bar.key.as_deref().is_some_and(|k| self.bar_editor.open_key() == Some(hash_key(k)));
+            draw.selected = bar.key.as_deref().is_some_and(|k| self.bar_editor.open_key() == Some(BarPopoverTarget::Settings(hash_key(k))));
             paint_canvas_bar_button(&mut ctx.paint, ctx.theme, more_r, Radii::uniform(more_r.height * 0.5), draw, state);
             let label = ctx.snapshot.settings.localization.text(layer_ui::MessageId::TOOLBAR_MORE);
             super::bind_panel_button(ctx, more_r, SETTINGS_BAR_MORE_KEY, None, &label, super::PanelButtonOptions {
@@ -248,6 +284,28 @@ impl ToolSettingsPanel {
                 self.paint_bar_entry(ctx, bar.context, slot_rect, entry.compact, item, fit.items.len() + idx);
             }
         }
+    }
+
+    fn paint_command_bar_group_popover(&self, ctx: &mut PanelContentContext<'_>, opener: Rect, group: layer_ui::CanvasBarEditorGroup) {
+        let rows: Vec<_> = ctx.snapshot.tool_panel.rows.iter().filter(|row| group.matches_row(row)).cloned().collect();
+        if rows.is_empty() { return; }
+        ctx.panel_clip = Rect::from_size(ctx.viewport);
+        let vp = Rect::from_size(ctx.viewport);
+        let m = ctx.theme.metrics;
+        let (width, content_width) = layer_ui_kit::components::number_row::PanelPopover::titled_width(vp);
+        let list = ToolSettingsList::new(&rows, content_width, m.spacing.sm);
+        let title = group.label(&ctx.snapshot.settings.localization);
+        let (surface, body) = layer_ui_kit::components::number_row::PanelPopover::titled(
+            &mut ctx.paint, ctx.theme, opener, vp, &title, width, list.height(),
+        );
+        if let Some(generation) = ctx.bar_editor_generation {
+            ctx.bind_popover(surface.outline, opener, generation, BAR_EDITOR_SURFACE_KEY);
+        }
+        ctx.with_scroll(body, list.height(), |ctx, scope| {
+            list.fields(body, scope.offset_y, &m, |idx, r, field| {
+                self.controls.paint_field(ctx, None, idx, r, field, None);
+            });
+        });
     }
 
     fn paint_settings_bar_popover(&self, ctx: &mut PanelContentContext<'_>, opener: Rect) {
@@ -488,6 +546,27 @@ impl ToolSettingsPanel {
             (_, ToolOption::Gradient(control)) => {
                 self.gradient.paint_strip(ctx, GradientBarGeometry::inset(canvas_bar_control_rect(slot_rect, ctx.theme)), control, !control.disabled);
             }
+            (Some(CanvasBarFace::ToneStrip), ToolOption::Choice { items: choices, .. }) if !compact && choices.len() > 1 => {
+                let rects = canvas_bar_tone_rects(slot_rect, choices.len(), ctx.theme);
+                for (i, (choice, r)) in choices.iter().zip(rects).enumerate() {
+                    let key = hash_key(("settings-bar-tone", entry_id, i));
+                    let author = format!("settings-bar-{entry_id}-{i}");
+                    let state = ctx.action_state(key, choice.enabled).with(Interaction::SELECTED, choice.selected);
+                    paint_canvas_bar_tone_swatch(&mut ctx.paint, ctx.theme, r, choice.icon, state);
+                    let action = UiAction::CanvasBarEdit { context, action: Box::new(choice.action.clone()) };
+                    super::bind_panel_button(
+                        ctx, r, key, action, &choice.label,
+                        super::PanelButtonOptions {
+                            enabled: choice.enabled,
+                            role: accesskit::Role::RadioButton,
+                            selected: Some(choice.selected),
+                            toggled: Some(choice.selected),
+                            author_id: Some(&author),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
             (Some(CanvasBarFace::ChoiceMode), ToolOption::Choice { items: choices, .. }) if !compact && choices.len() > 1 => {
                 for (i, choice) in choices.iter().enumerate() {
                     let r = canvas_bar_tile_rect(slot_rect, i);
@@ -558,7 +637,7 @@ impl ToolSettingsPanel {
     pub(super) fn popover_opener(&self, mount: ctk::MountId, primary: bool) -> Option<accesskit::NodeId> {
         let key = if let Some(id) = self.dynamics.open_key() {
             PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(id))))
-        } else if self.bar_editor.open_key().is_some() {
+        } else if matches!(self.bar_editor.open_key(), Some(BarPopoverTarget::Settings(_))) {
             PanelPartKey::Local(SETTINGS_BAR_MORE_KEY)
         } else { return None };
         let node = crate::panel_ctx::panel_button_base_node(Panel::ToolSettings, &key)?;
@@ -610,7 +689,14 @@ impl PanelModule for ToolSettingsPanel {
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         match ctx.slot {
             crate::hit::PanelSlot::SettingsBar => { self.paint_settings_bar(ctx, body); return; }
-            crate::hit::PanelSlot::SettingsBarPopover => { self.paint_settings_bar_popover(ctx, body); return; }
+            crate::hit::PanelSlot::SettingsBarPopover => {
+                if let Some((_, group)) = ctx.bar_editor_group {
+                    self.paint_command_bar_group_popover(ctx, body, group);
+                } else {
+                    self.paint_settings_bar_popover(ctx, body);
+                }
+                return;
+            }
             _ => {}
         }
         let Some(viewport) = ToolSettingsList::viewport(body) else { return };
@@ -656,20 +742,31 @@ impl PanelModule for ToolSettingsPanel {
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         if let PanelEvent::Reconcile { snapshot, .. } = &event {
             if self.slot.is_settings_bar() {
-                let bar = snapshot.bar_view(CanvasBarSlot::Settings)
+                let settings_bar = snapshot.bar_view(CanvasBarSlot::Settings)
                     .filter(|_| !snapshot.bar_presentation(CanvasBarSlot::Settings).is_some_and(|p| p.suppressed));
-                let next = bar.map(|b| b.context);
+                let command_bar = snapshot.bar_view(CanvasBarSlot::Command)
+                    .filter(|_| !snapshot.bar_presentation(CanvasBarSlot::Command).is_some_and(|p| p.suppressed));
+                let next = match self.bar_editor.open_key() {
+                    Some(BarPopoverTarget::CommandGroup { .. }) => command_bar.map(|b| b.context),
+                    _ => settings_bar.map(|b| b.context).or_else(|| command_bar.map(|b| b.context)),
+                };
                 if self.bar_context != next {
                     if self.bar_context.is_some() {
                         let _ = self.cancel_bar_interaction();
                     }
                     self.bar_context = next;
                 }
-                if self.slot == crate::hit::PanelSlot::SettingsBar
-                    && (self.bar_editor.open_key() != bar.and_then(|b| b.key.as_deref()).map(hash_key)
-                        || crate::overlays::modal_open(snapshot))
-                {
-                    let _ = self.bar_editor.close();
+                if self.slot == crate::hit::PanelSlot::SettingsBar {
+                    let close = crate::overlays::modal_open(snapshot) || match self.bar_editor.open_key() {
+                        Some(BarPopoverTarget::Settings(hash)) => settings_bar.and_then(|b| b.key.as_deref()).map(hash_key) != Some(hash),
+                        Some(BarPopoverTarget::CommandGroup { context, group }) => {
+                            !command_bar.is_some_and(|b| b.context == context && group.offered_in_panel(&snapshot.tool_panel))
+                        }
+                        None => false,
+                    };
+                    if close {
+                        let _ = self.bar_editor.close();
+                    }
                 }
             }
             if self.dynamics.open_key().is_some_and(|id|
@@ -734,10 +831,10 @@ impl PanelModule for ToolSettingsPanel {
         if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event {
             if *key == SETTINGS_BAR_MORE_KEY && let Some(tool_key) = ctx.snapshot
                 .and_then(|s| s.bar_view(CanvasBarSlot::Settings)).and_then(|b| b.key.as_deref()) {
-                let hash = hash_key(tool_key);
-                let same = self.bar_editor.open_key() == Some(hash);
+                let target = BarPopoverTarget::Settings(hash_key(tool_key));
+                let same = self.bar_editor.open_key() == Some(target);
                 let _ = self.bar_editor.close();
-                if !same { self.bar_editor.open(hash); }
+                if !same { self.bar_editor.open(target); }
                 return Update::consumed().with_rebuild();
             }
             if let Some(bar) = ctx.snapshot.and_then(|s| s.bar_view(CanvasBarSlot::Settings))
@@ -2649,5 +2746,322 @@ mod tests {
             action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear } },
         }]);
         assert_eq!(grad_stops(&s).unwrap(), before_stops, "cancelled gradient stop restores original stops");
+    }
+
+    #[test]
+    fn tonal_settings_bar_mounts_tone_strip_and_pages_away_from_range_on_phone() {
+        let viewport = [1280.0, 800.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, [UiAction::Invoke { command: CommandId::TonalSelect }]);
+
+        let tone2 = a11y_bounds(&mut host, "settings-bar-tonal-tones-2").expect("midtones swatch mounted");
+        let click_tone = |host: &mut WorkspaceHost, r: Rect, vp: [f32; 2], t: u64| -> Vec<UiAction> {
+            let p = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+            let mut out: Vec<_> = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, p, vp, t)).into_ui_actions().collect();
+            out.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, p, vp, t + 10)).into_ui_actions());
+            out
+        };
+        let pick_mid = click_tone(&mut host, tone2.1, viewport, 100);
+        assert!(pick_mid.iter().any(|a| matches!(
+            a,
+            UiAction::CanvasBarEdit { action, .. } if matches!(action.as_ref(), UiAction::Tonal { action: layer_ui::TonalAction::Preset { index: 2 } })
+        )));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, pick_mid);
+
+        let custom = a11y_bounds(&mut host, "settings-bar-tonal-tones-5").expect("custom swatch mounted");
+        let pick_custom = click_tone(&mut host, custom.1, viewport, 140);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, viewport, pick_custom);
+
+        let phone_vp = [390.0, 844.0];
+        s.set_viewport(phone_vp, [390, 844]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, phone_vp, [
+            UiAction::Customize {
+                action: CustomizationAction::SetBarSettings {
+                    key: "select/tonal".into(),
+                    entries: vec![
+                        BarEntry { id: "selection-mode".into(), visible: true },
+                        BarEntry { id: "tonal-tones".into(), visible: true },
+                        BarEntry { id: "tonal".into(), visible: true },
+                        BarEntry { id: "tonal_softness".into(), visible: true },
+                        BarEntry { id: "selection_feather".into(), visible: false },
+                    ],
+                },
+            },
+        ]);
+        let fit = snap.settings_bar_fit.as_ref().as_ref().expect("phone tonal fit");
+        assert!(fit.paged_sliders.len() >= 2, "phone pages tonal range and softness: {fit:?}");
+        assert!(fit.items.iter().any(|i| i.id == "tonal-tones" && i.compact), "narrow phone collapses tone strip to compact dropdown");
+        let range_rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| {
+                matches!(part, PanelPart::NumericRange { .. }).then_some(*r)
+            }).flatten()
+        }).expect("tonal range mounted on first page");
+        let cx = range_rect.x + range_rect.width * 0.5;
+        let cy = range_rect.y + range_rect.height * 0.5;
+        let _ = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, [cx, cy], phone_vp, 200));
+        let _ = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [cx, cy - 30.0], phone_vp, 216));
+        let _ = host.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [cx, cy - 36.0], phone_vp, 232));
+        rev += 1;
+        let _ = host.build_scene(phone_vp, 1.0, Some(true), rev);
+        assert!(host.latest_layout().hits.iter().any(|(_, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |_, part| {
+                matches!(part, PanelPart::Slider { id: SliderId::ToolSetting("tonal_softness"), .. })
+            }).unwrap_or(false)
+        }), "vertical swipe on tonal range pages to tonal_softness");
+    }
+
+    #[test]
+    fn m34_command_bar_more_editors_and_held_drag_interruption() {
+        #[derive(Default)]
+        struct BoundsRenderer {
+            bounds: Option<layer_core::Rect>,
+            region: Option<layer_render::RegionOutput>,
+        }
+        impl layer_render::CanvasRenderer for BoundsRenderer {
+            type Error = std::io::Error;
+            fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+            fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+            fn set_display_rate(&mut self, _: u32) {}
+            fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+            fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn release_asset(&mut self, _: &layer_core::AssetId) {}
+            fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn request_content_bounds(&mut self, _: layer_core::ContentBoundsRequest) -> Result<bool, Self::Error> {
+                self.bounds = Some(layer_core::Rect { min: layer_core::Point { x: 100.0, y: 100.0 }, max: layer_core::Point { x: 400.0, y: 400.0 } });
+                Ok(true)
+            }
+            fn take_content_bounds(&mut self) -> Option<Result<layer_core::Rect, Self::Error>> {
+                self.bounds.take().map(Ok)
+            }
+            fn request_region(&mut self, request: layer_render::RegionTask) -> Result<bool, Self::Error> {
+                let request_id = match request {
+                    layer_render::RegionTask::Mask(r)
+                    | layer_render::RegionTask::Fill { request: r, .. }
+                    | layer_render::RegionTask::FlatAreas(r) => r.request_id,
+                };
+                let pixels = std::sync::Arc::new(
+                    layer_core::SelectionPixels::bytes([4, 1], [0, 0, 4, 1], vec![0xff804020]).unwrap(),
+                );
+                self.region = Some(layer_render::RegionOutput::Mask(layer_render::RegionResult {
+                    translucent_seed: false,
+                    colour_on_solid: false,
+                    gaps: None,
+                    request_id,
+                    tonal_sample: None,
+                    pixels,
+                    underfill: None,
+                    placement: layer_core::Affine::IDENTITY,
+                }));
+                Ok(true)
+            }
+            fn take_region(&mut self) -> Option<Result<layer_render::RegionOutput, Self::Error>> {
+                self.region.take().map(Ok)
+            }
+            fn cancel_region(&mut self) {
+                self.region = None;
+            }
+        }
+        let viewport = [1440.0, 1200.0];
+        let sync_bounds = |s: &mut UiSession<BoundsRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64, actions: Vec<UiAction>| {
+            for action in actions {
+                *rev += 1;
+                let mut change = s.dispatch(action).unwrap();
+                for tick in 1..=3 {
+                    let frame = s.frame(tick, tick).unwrap();
+                    change.regions |= frame.regions;
+                }
+                *snap = Arc::new(snap.publish_session(s, change, *rev));
+            }
+            host.update_snapshot(snap.clone(), *rev);
+            for _ in 0..3 {
+                *rev += 1;
+                let built = host.build_scene(viewport, 1.0, Some(true), *rev);
+                let mut follow = built.actions;
+                if let Some(p) = s.canvas_bar_presentation().copied().filter(|p| p.layout.is_none() && p.suppressed) {
+                    follow.push(UiAction::RevealCanvasBar { context: p.context, hold: p.hold });
+                }
+                if follow.is_empty() {
+                    break;
+                }
+                for action in follow {
+                    *rev += 1;
+                    let change = s.dispatch(action).unwrap();
+                    *snap = Arc::new(snap.publish_session(s, change, *rev));
+                }
+                host.update_snapshot(snap.clone(), *rev);
+            }
+        };
+        let open_more_editor = |s: &mut UiSession<BoundsRenderer>, host: &mut WorkspaceHost, rev: &mut u64, group: layer_ui::CanvasBarEditorGroup| {
+            let (more_id, _) = a11y_bounds(host, "canvas-bar-more").expect("canvas bar More button");
+            let open = host.apply_accessibility_action(
+                accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: more_id, data: None },
+                *rev + 1,
+            );
+            assert!(open.popup_changed, "More button opens menu");
+            *rev += 2;
+            let _ = host.build_scene(viewport, 1.0, Some(true), *rev);
+            let label = group.label(s.localization());
+            let tree = host.build_accessibility_tree();
+            let (item_id, _) = tree.nodes.iter().find(|(_, n)| {
+                n.role() == accesskit::Role::MenuItem && n.label() == Some(label.as_ref())
+            }).unwrap_or_else(|| panic!("More menu missing {label}"));
+            let click = host.apply_accessibility_action(
+                accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *item_id, data: None },
+                *rev + 1,
+            );
+            assert!(click.needs_rebuild, "clicking {label} opens editor popover");
+            *rev += 2;
+            let _ = host.build_scene(viewport, 1.0, Some(true), *rev);
+        };
+        let bounds_host = |preset: layer_ui::WorkspacePreset| {
+            let mut s = UiSession::blank_localized(
+                BoundsRenderer::default(),
+                viewport.map(|v| v as u32),
+                Platform::Gtk,
+                Localizer::shared(UiLanguage::English),
+            ).unwrap();
+            let layout = preset.layout(Platform::Gtk);
+            let capture = layer_ui::WorkspaceCapture::from_template(&layout).unwrap();
+            s.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
+            let _ = s.finish_workspace_startup();
+            s.set_viewport(viewport, viewport.map(|v| v as u32)).unwrap();
+            s.set_host_attention(true);
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_accessibility_active(true);
+            let snap = Arc::new(UiSnapshot::from_state(s.state(), UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() }, 0));
+            host.update_snapshot(snap.clone(), 1);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 1);
+            (s, host, snap, 10_u64)
+        };
+        let fill_layer = vec![
+            UiAction::Invoke { command: CommandId::SelectAll },
+            UiAction::Invoke { command: CommandId::FillSelection },
+            UiAction::Invoke { command: CommandId::Deselect },
+        ];
+
+        let (mut s, mut host, mut snap, mut rev) = bounds_host(layer_ui::WorkspacePreset::Painter);
+        sync_bounds(&mut s, &mut host, &mut snap, &mut rev, fill_layer.clone());
+        sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::ScaleRotate }]);
+        assert!(snap.bar_view(CanvasBarSlot::Command).is_some());
+        assert!(snap.bar_view(CanvasBarSlot::Settings).is_none());
+
+        open_more_editor(&mut s, &mut host, &mut rev, layer_ui::CanvasBarEditorGroup::TransformPosition);
+        assert!(a11y_bounds(&mut host, "tool-setting-transform_x").is_some(), "Position editor mounts X field");
+        assert!(a11y_bounds(&mut host, "tool-setting-transform_y").is_some(), "Position editor mounts Y field");
+        let esc = host.key_event(&key_press(KEYSYM_ESCAPE, ""), 100);
+        assert!(esc.consumed, "Escape closes Position popover first");
+        assert!(esc.ui_actions().next().is_none(), "Escape does not cancel Transform while closing popover");
+        rev += 1;
+        let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert!(a11y_bounds(&mut host, "tool-setting-transform_x").is_none(), "Position popover closed");
+        assert!(snap.bar_view(CanvasBarSlot::Command).is_some(), "Transform stays active");
+
+        for finish in ["transform-button", "escape", "undo"] {
+            let (mut s, mut host, mut snap, mut rev) = bounds_host(layer_ui::WorkspacePreset::Painter);
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, fill_layer.clone());
+            let undo_before = s.command(CommandId::Undo).label.clone();
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::ScaleRotate }]);
+            open_more_editor(&mut s, &mut host, &mut rev, layer_ui::CanvasBarEditorGroup::TransformRotation);
+            let angle_slider = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::Slider { id: SliderId::ToolSetting("transform_angle"), .. } => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("Rotation editor mounts transform_angle slider");
+            let sy = angle_slider.y + angle_slider.height * 0.5;
+            let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [angle_slider.x + angle_slider.width * 0.5, sy], viewport, 100));
+            let mv = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [angle_slider.x + angle_slider.width * 0.8, sy], viewport, 116));
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, down.into_ui_actions().chain(mv.into_ui_actions()).collect());
+            assert!(host.has_active_drag(), "{finish}: drag active");
+            assert!(s.state().tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() > 0.05);
+
+            match finish {
+                "transform-button" => {
+                    let id = s.state().workspace.layout.header.entries().find_map(|e| {
+                        (e.item == layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command { command: CommandId::ScaleRotate } }).then_some(e.id)
+                    }).unwrap();
+                    sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::ActivateHeaderItem { id }]);
+                }
+                "escape" => {
+                    let esc = host.key_event(&key_press(KEYSYM_ESCAPE, ""), 130);
+                    sync_bounds(&mut s, &mut host, &mut snap, &mut rev, esc.into_ui_actions().collect());
+                    assert!(s.state().tool_settings.iter().find(|f| f.id == "transform_angle").unwrap().value.abs() < 1e-3, "Escape puts angle back first");
+                    assert!(!host.has_active_drag());
+                    sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::CancelTransform }]);
+                }
+                "undo" => {
+                    sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::Undo }]);
+                }
+                _ => unreachable!(),
+            }
+            assert!(!host.has_active_drag() && !host.has_pointer_capture(), "{finish}: nothing left held");
+            assert!(snap.bar_view(CanvasBarSlot::Command).is_none(), "{finish}: Transform closed");
+            assert_eq!(s.command(CommandId::Undo).label, undo_before, "{finish}: no transform step committed");
+        }
+
+        let (mut s, mut host, mut snap, mut rev) = bounds_host(layer_ui::WorkspacePreset::Painter);
+        sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::Crop }]);
+        open_more_editor(&mut s, &mut host, &mut rev, layer_ui::CanvasBarEditorGroup::CropSize);
+        assert!(a11y_bounds(&mut host, "tool-setting-crop_width").is_some(), "Crop Size editor mounts width");
+        assert!(a11y_bounds(&mut host, "tool-setting-crop_height").is_some(), "Crop Size editor mounts height");
+        let esc = host.key_event(&key_press(KEYSYM_ESCAPE, ""), 200);
+        assert!(esc.consumed && esc.ui_actions().next().is_none());
+        rev += 1;
+        let _ = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert!(a11y_bounds(&mut host, "tool-setting-crop_width").is_none());
+        assert!(snap.bar_view(CanvasBarSlot::Command).is_some(), "Crop stays active after closing popover");
+
+        for (sketch, cmd, id) in [
+            (true, CommandId::AutoSelect, "tolerance"),
+            (false, CommandId::AutoSelect, "tolerance"),
+            (true, CommandId::TonalSelect, "tonal_softness"),
+            (false, CommandId::TonalSelect, "tonal_softness"),
+        ] {
+            let preset = if sketch { layer_ui::WorkspacePreset::Painter } else { layer_ui::WorkspacePreset::Illustrator };
+            let (mut s, mut host, mut snap, mut rev) = bounds_host(preset);
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: cmd }]);
+            let slider = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, part| match part {
+                    PanelPart::Slider { id: SliderId::ToolSetting(sid), .. } if *sid == id => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).unwrap_or_else(|| panic!("sketch={sketch} {id}: missing slider"));
+            let sy = slider.y + slider.height * 0.5;
+            let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [slider.x + slider.width * 0.25, sy], viewport, 100));
+            let mv1 = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [slider.x + slider.width * 0.55, sy], viewport, 116));
+            let start_actions: Vec<_> = down.into_ui_actions().chain(mv1.into_ui_actions()).collect();
+            assert!(start_actions.iter().any(|a| match a {
+                UiAction::CanvasBarEdit { action, .. } | UiAction::ToolbarEdit { action, .. } => matches!(action.as_ref(), UiAction::ToolSettingContact { id: sid, .. } if sid == id),
+                UiAction::ToolSettingContact { id: sid, .. } => sid == id,
+                _ => false,
+            }), "sketch={sketch} {id}: pointer down+move started slider contact: {start_actions:?}");
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, start_actions);
+            assert!(host.has_active_drag(), "sketch={sketch} {id}: drag started");
+
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::SelectAll }]);
+            assert!(host.has_active_drag(), "sketch={sketch} {id}: selection appear keeps drag live");
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::ShowCanvasActionBar }]);
+            assert!(host.has_active_drag(), "sketch={sketch} {id}: selection bar hide keeps drag live");
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::ShowCanvasActionBar }]);
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::Invoke { command: CommandId::Deselect }]);
+            assert!(host.has_active_drag(), "sketch={sketch} {id}: selection go keeps drag live");
+
+            let mv2 = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [slider.x + slider.width * 0.85, sy], viewport, 132));
+            let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [slider.x + slider.width * 0.85, sy], viewport, 148));
+            let actions: Vec<_> = mv2.into_ui_actions().chain(up.into_ui_actions()).collect();
+            let last = actions.iter().filter_map(|a| {
+                let inner = match a {
+                    UiAction::CanvasBarEdit { action, .. } | UiAction::ToolbarEdit { action, .. } => action.as_ref(),
+                    other => other,
+                };
+                match inner {
+                    UiAction::ToolSettingContact { id: sid, value: Some(v), .. } if sid == id => Some(*v),
+                    _ => None,
+                }
+            }).next_back().expect("final drag value");
+            sync_bounds(&mut s, &mut host, &mut snap, &mut rev, actions);
+            assert!(!host.has_active_drag(), "sketch={sketch} {id}: drag ended cleanly");
+            assert!((s.state().tool_settings.iter().find(|f| f.id == id).unwrap().value - last).abs() < 1e-2, "sketch={sketch} {id}: landed on last value");
+        }
     }
 }

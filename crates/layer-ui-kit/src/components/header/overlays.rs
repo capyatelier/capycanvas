@@ -579,6 +579,14 @@ pub struct FloatingPad<'a> {
     pub hint: &'a str,
 }
 
+pub fn brush_header_height_for(m: &crate::CapyMetrics) -> f32 {
+    if m.drawer.tile_scale.is_some() {
+        return m.drawer.header_height;
+    }
+    let [top, _, bottom, _] = m.form.panel_header_pad;
+    (top + (m.display.eyebrow.line_height + m.display.brush_name.line_height).max(m.control_height) + bottom).max(55.0)
+}
+
 impl<I, K> FloatingPanel<'_, I, K> {
     fn header_height(theme: &CapyTheme) -> f32 {
         let m = &theme.metrics;
@@ -586,12 +594,7 @@ impl<I, K> FloatingPanel<'_, I, K> {
     }
 
     pub fn brush_header_height(theme: &CapyTheme) -> f32 {
-        let m = &theme.metrics;
-        if m.drawer.tile_scale.is_some() {
-            return m.drawer.header_height;
-        }
-        let [top, _, bottom, _] = m.form.panel_header_pad;
-        (top + (m.display.eyebrow.line_height + m.display.brush_name.line_height).max(m.control_height) + bottom).max(55.0)
+        brush_header_height_for(&theme.metrics)
     }
 
     fn frame(theme: &CapyTheme, bounds: Rect, full_bleed: bool) -> DialogFrame {

@@ -467,6 +467,7 @@ pub fn drawer_surface_clipped<T, O>(
 pub struct DrawerContentMeasure<'a> {
     pub properties: Option<&'a layer_ui::LayerPropertiesView>,
     pub palette_cells: Option<usize>,
+    pub drawer_picker: Option<&'a layer_ui::DrawerPickerView>,
 }
 
 fn drawer_body_height(
@@ -646,7 +647,16 @@ pub fn resolve_drawer_placement(
     metrics: &CapyMetrics,
     content: DrawerContentMeasure<'_>,
 ) -> Option<DrawerPlacement> {
-    if drawer.is_picker() {
+    if let Some(picker) = drawer.picker {
+        if picker.is_single_column()
+            && let Some(view) = content.drawer_picker.filter(|v| v.picker == picker)
+        {
+            let layout: &DockLayout = input;
+            let scale = drawer.tile_scale(layout, viewport);
+            let scaled = metrics.for_drawer_opt(scale);
+            let height = super::brush_library::picker_drawer_height(&view.rows, &scaled);
+            return drawer.placement_in(input, viewport, &[height], None);
+        }
         return drawer.placement_in(input, viewport, &[], None);
     }
     let layout: &DockLayout = input;
@@ -1201,7 +1211,7 @@ mod tests {
             tab_widths: Default::default(),
         }];
         let input = layer_ui::LayoutResolveInput::from(layout);
-        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18) };
+        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), drawer_picker: None };
         let placement = resolve_drawer_placement(&drawer, &input, [1600.0, 1200.0], false, &crate::CAPY_METRICS, content)
             .expect("Large Color drawer placement");
         let scale = layer_ui::DrawerScale::from_tile_height(72.0);
@@ -1233,7 +1243,7 @@ mod tests {
             compact: false,
         };
         let layout = DockLayout::default();
-        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18) };
+        let content = DrawerContentMeasure { properties: None, palette_cells: Some(18), drawer_picker: None };
         let scale = layer_ui::DrawerScale::from_tile_height(72.0);
         let scaled_m = crate::CAPY_METRICS.for_drawer(scale);
         for height in [280.0_f32, 300.0, 304.0, 324.0, 348.0, 400.0, 460.0] {
@@ -1276,5 +1286,120 @@ mod tests {
                 assert!(rects.scroll_vp.height > 0.0 && browser.viewport.height > 0.0, "height={height}: matches main's non-zero viewports");
             }
         }
+    }
+
+    #[test]
+    fn single_column_select_drawer_fits_content_and_scales_with_tile() {
+        use crate::components::brush_library::{SingleColumnPickerLayout, picker_drawer_height};
+        let row = |command: layer_ui::CommandId, section: u8| layer_ui::DrawerPickerRow {
+            variant: layer_ui::ToolVariant::Command { command },
+            location: None,
+            section,
+            item: layer_ui::ToolSetItem {
+                enabled: true,
+                disabled_reason: None,
+                tooltip: None,
+                label: "Tool".into(),
+                icon: "lasso",
+                action: layer_ui::UiAction::Invoke { command },
+                tap_action: None,
+                selected: false,
+                preview: None,
+                changed: false,
+            },
+        };
+        let paint_rows = vec![
+            row(layer_ui::CommandId::Lasso, 0),
+            row(layer_ui::CommandId::RectangleSelect, 0),
+            row(layer_ui::CommandId::EllipseSelect, 0),
+            row(layer_ui::CommandId::PolygonSelect, 0),
+            row(layer_ui::CommandId::AutoSelect, 1),
+            row(layer_ui::CommandId::ColorSelect, 1),
+            row(layer_ui::CommandId::TonalSelect, 1),
+            row(layer_ui::CommandId::SelectionBrush, 2),
+            row(layer_ui::CommandId::Move, 3),
+            row(layer_ui::CommandId::Crop, 3),
+        ];
+        let picker_view = layer_ui::DrawerPickerView {
+            picker: layer_ui::DrawerPicker::Select,
+            title: "Select".into(),
+            source: layer_ui::DrawerPickerSource::List,
+            set_title: "Select".into(),
+            sets: Vec::new(),
+            rows: paint_rows.clone(),
+            search_query: String::new(),
+        };
+
+        let small_layout = SingleColumnPickerLayout::compute(&paint_rows, &crate::CAPY_METRICS);
+        assert_eq!(small_layout.row_y.len(), 10);
+        let section_gap = (small_layout.row_height * 0.5).round();
+        assert!((small_layout.row_y[4] - (small_layout.row_y[3] + small_layout.row_height) - section_gap).abs() < 0.01);
+        assert!((small_layout.row_y[7] - (small_layout.row_y[6] + small_layout.row_height) - section_gap).abs() < 0.01);
+        assert!((small_layout.row_y[8] - (small_layout.row_y[7] + small_layout.row_height) - section_gap).abs() < 0.01);
+
+        let mut layout = layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Gtk);
+        let select_id = layout
+            .header
+            .entries()
+            .find(|e| {
+                e.item
+                    == layer_ui::HeaderItem::Tool {
+                        control: layer_ui::ToolbarControl::Command {
+                            command: layer_ui::CommandId::Select,
+                        },
+                    }
+            })
+            .unwrap()
+            .id;
+        layout.header_presentation = layer_ui::HeaderPresentation {
+            height: 60.0,
+            items: vec![layer_ui::HeaderItemBounds {
+                id: select_id,
+                bounds: Bounds { x: 400.0, y: 6.0, width: 48.0, height: 48.0 },
+            }],
+        };
+        let drawer = ContentDrawer {
+            picker: Some(layer_ui::DrawerPicker::Select),
+            layer_properties: None,
+            tool_set: None,
+            sets_column: false,
+            anchor: DrawerAnchor::Header { id: select_id },
+            columns: Vec::new(),
+            dismissal: layer_ui::DrawerDismissal::OutsideContact,
+            tabs: None,
+            compact: false,
+        };
+        let content = DrawerContentMeasure {
+            drawer_picker: Some(&picker_view),
+            ..Default::default()
+        };
+        let input = layer_ui::LayoutResolveInput::from(layout.clone());
+        let medium = resolve_drawer_placement(&drawer, &input, [1440.0, 900.0], false, &crate::CAPY_METRICS, content)
+            .expect("Sketch Medium Select placement");
+        let scale = layer_ui::DrawerScale::from_tile_height(48.0);
+        let scaled_m = crate::CAPY_METRICS.for_drawer(scale);
+        let expected_h = picker_drawer_height(&paint_rows, &scaled_m);
+        assert!((medium.bounds.width - scale.select_drawer_width()).abs() < 0.5);
+        assert!((medium.bounds.height - expected_h).abs() < 0.5);
+        assert!(medium.bounds.height < 800.0);
+
+        let short = resolve_drawer_placement(&drawer, &input, [1440.0, 360.0], false, &crate::CAPY_METRICS, content)
+            .expect("short viewport clamps Select drawer");
+        assert!(short.bounds.height < expected_h);
+
+        let mut small_hdr = layout.clone();
+        small_hdr.header.size = layer_ui::HeaderSize::Small;
+        small_hdr.header_presentation = layer_ui::HeaderPresentation {
+            height: 48.0,
+            items: vec![layer_ui::HeaderItemBounds {
+                id: select_id,
+                bounds: Bounds { x: 400.0, y: 6.0, width: 36.0, height: 36.0 },
+            }],
+        };
+        let small_input = layer_ui::LayoutResolveInput::from(small_hdr);
+        let small = resolve_drawer_placement(&drawer, &small_input, [1440.0, 900.0], false, &crate::CAPY_METRICS, content)
+            .expect("Small Select placement");
+        assert!((small.bounds.width - layer_ui::SELECT_DRAWER_WIDTH).abs() < 0.5);
+        assert!((small.bounds.height - picker_drawer_height(&paint_rows, &crate::CAPY_METRICS.for_drawer(layer_ui::DrawerScale::ONE))).abs() < 0.5);
     }
 }

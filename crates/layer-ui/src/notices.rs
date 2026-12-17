@@ -411,6 +411,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let edit = layer_core::Edit::Batch(vec![layer_core::Edit::Coverage(coverage),
             layer_core::Edit::Occurrence(layer_core::RecordChange::replace(&doc.artwork.occurrences, layer, Some(owner))?), layer_core::Edit::Working(working)]);
         self.layer_edit(edit)?;
+        let _ = self.cancel_active_tool_slider();
         self.layer_interaction.tool = LayerCanvasTool::Paint;
         self.state.layer_tools.tool = LayerCanvasTool::Paint;
         self.refresh_tools();

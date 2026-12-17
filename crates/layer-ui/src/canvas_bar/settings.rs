@@ -15,6 +15,7 @@ pub enum CanvasBarFace {
     ChoiceIcon,
     ChoiceWord,
     ChoiceMode,
+    ToneStrip,
     ScalarGlyph,
     ScalarName,
     Count,
@@ -90,12 +91,13 @@ pub fn fit_settings_bar_in(
                 sliders_kept += 1;
             }
             let (min, compact_w) = match setting.face {
-                CanvasBarFace::ScalarGlyph => ((natural * 0.65).max(68.).min(natural), None),
-                CanvasBarFace::ScalarName => ((natural * 0.62).max(84.).min(natural), None),
+                CanvasBarFace::ScalarGlyph => ((natural * 0.65).clamp(68., 120.).min(natural), None),
+                CanvasBarFace::ScalarName => ((natural * 0.62).clamp(84., 120.).min(natural), None),
                 CanvasBarFace::GradientStrip => (76.0_f32.min(natural), None),
                 CanvasBarFace::ChoiceWord | CanvasBarFace::Checklist => ((natural * 0.72).max(56.).min(natural), None),
                 CanvasBarFace::Count => ((bottom_height * 2. + 2. * gap + 32.).min(natural), None),
                 CanvasBarFace::ChoiceMode => (natural, Some(bottom_height)),
+                CanvasBarFace::ToneStrip => ((natural * 0.72).max(112.).min(natural), Some(bottom_height)),
                 CanvasBarFace::Action | CanvasBarFace::Toggle | CanvasBarFace::ChoiceIcon => (natural, None),
             };
             slots.push(Slot { id: setting.id.as_str(), face: setting.face, natural, min, compact_w, width: natural, compact: false });
@@ -290,7 +292,81 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
         ("figure_inner_radius", false), ("opacity", false),
     ]),
     ("ruler", &[("show_rulers", true), ("snap_rulers", true), ("delete_ruler", true)]),
+    ("move", &[("move_leave_copy", true), ("transform_snapping", true)]),
+    ("zoom", &[("zoom-click", true), ("zoom-drag", true), ("center_zoom_clicks", false)]),
     ("vector_eraser", &[("vector-eraser-mode", true)]),
+    ("select/lasso", &[
+        ("selection-mode", true),
+        ("selection_feather", false),
+        ("selection_antialias", false),
+    ]),
+    ("select/rectangle", &[
+        ("selection-mode", true),
+        ("selection_feather", false),
+        ("selection_antialias", false),
+        ("selection_fixed_ratio", false),
+        ("selection_fixed_size", false),
+        ("selection_from_center", false),
+        ("selection_ratio_width", false),
+        ("selection_ratio_height", false),
+        ("selection_width", false),
+        ("selection_height", false),
+    ]),
+    ("select/ellipse", &[
+        ("selection-mode", true),
+        ("selection_feather", false),
+        ("selection_antialias", false),
+        ("selection_fixed_ratio", false),
+        ("selection_fixed_size", false),
+        ("selection_from_center", false),
+        ("selection_ratio_width", false),
+        ("selection_ratio_height", false),
+        ("selection_width", false),
+        ("selection_height", false),
+    ]),
+    ("select/polygon", &[
+        ("selection-mode", true),
+        ("selection_feather", false),
+        ("selection_antialias", false),
+        ("selection_constrain_angles", false),
+    ]),
+    ("select/auto", &[
+        ("selection-mode", true),
+        ("tolerance", true),
+        ("close-gaps", true),
+        ("selection-source", false),
+        ("selection_feather", false),
+        ("selection_antialias", false),
+        ("region-edges", false),
+        ("edge_offset", false),
+        ("reference-layers", false),
+        ("stop_at_colors", false),
+    ]),
+    ("select/color", &[
+        ("selection-mode", true),
+        ("tolerance", true),
+        ("selection-source", false),
+        ("selection_feather", false),
+        ("selection_antialias", false),
+        ("region-edges", false),
+        ("edge_offset", false),
+        ("reference-layers", false),
+        ("stop_at_colors", false),
+    ]),
+    ("select/tonal", &[
+        ("selection-mode", true),
+        ("tonal-tones", true),
+        ("tonal_softness", true),
+        ("tonal", false),
+        ("selection_feather", false),
+    ]),
+    ("select/brush", &[
+        ("selection-mode", true),
+        ("selection_brush_size", true),
+        ("selection_brush_hardness", true),
+        ("selection_brush_opacity", false),
+        ("selection_brush_pressure", false),
+    ]),
 ];
 
 pub fn is_settings_bar_key(key: &str) -> bool {
@@ -324,6 +400,15 @@ fn command_setting_id(command: CommandId) -> Option<&'static str> {
         CommandId::ShowRulers => "show_rulers",
         CommandId::SnapRulers => "snap_rulers",
         CommandId::DeleteRuler => "delete_ruler",
+        CommandId::SelectionAntialias => "selection_antialias",
+        CommandId::SelectionFixedRatio => "selection_fixed_ratio",
+        CommandId::SelectionFixedSize => "selection_fixed_size",
+        CommandId::SelectionFromCenter => "selection_from_center",
+        CommandId::SelectionConstrainAngles => "selection_constrain_angles",
+        CommandId::SelectionBrushPressure => "selection_brush_pressure",
+        CommandId::MoveLeaveCopy => "move_leave_copy",
+        CommandId::TransformSnapping => "transform_snapping",
+        CommandId::CenterZoomClicks => "center_zoom_clicks",
         _ => return None,
     })
 }
@@ -333,8 +418,11 @@ fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
         "selection-source" => CanvasBarFace::ChoiceIcon,
         "close-gaps" => CanvasBarFace::Toggle,
         "fill-areas" | "region-edges" | "fill-scope" | "gradient-interpolation" => CanvasBarFace::ChoiceWord,
-        "figure-mode" | "vector-eraser-mode" => CanvasBarFace::ChoiceMode,
-        "size" | "unfilled_size" | "figure_corner_radius" | "opacity" => CanvasBarFace::ScalarGlyph,
+        "figure-mode" | "vector-eraser-mode" | "selection-mode" => CanvasBarFace::ChoiceMode,
+        "tonal-tones" => CanvasBarFace::ToneStrip,
+        "size" | "unfilled_size" | "figure_corner_radius" | "opacity" | "selection_brush_size" | "selection_brush_opacity" => {
+            CanvasBarFace::ScalarGlyph
+        }
         "figure_corners" | "figure_points" => CanvasBarFace::Count,
         _ => match option {
             ToolOption::Numeric(_) | ToolOption::Range { .. } => CanvasBarFace::ScalarName,
@@ -464,6 +552,12 @@ fn bind_setting_item(options: &mut Vec<ToolOption>, id: &str, localizer: &Locali
             }
             let icon = if id == "close-gaps" {
                 Some("close-gap")
+            } else if id == "tonal-tones" {
+                items
+                    .iter()
+                    .find(|c| c.selected && !c.icon.is_empty())
+                    .map(|c| c.icon)
+                    .or(Some("tonal-select"))
             } else {
                 items
                     .iter()
@@ -471,7 +565,10 @@ fn bind_setting_item(options: &mut Vec<ToolOption>, id: &str, localizer: &Locali
                     .or_else(|| items.iter().find(|c| !c.icon.is_empty()))
                     .map(|c| c.icon)
             };
-            let icon_only = matches!(face, CanvasBarFace::ChoiceIcon | CanvasBarFace::ChoiceMode | CanvasBarFace::Toggle);
+            let icon_only = matches!(
+                face,
+                CanvasBarFace::ChoiceIcon | CanvasBarFace::ChoiceMode | CanvasBarFace::ToneStrip | CanvasBarFace::Toggle
+            );
             (icon, icon_only, label.clone())
         }
         ToolOption::Numeric(field) => (Some(tool_setting_icon(field.id)), false, field.label.clone()),
@@ -497,6 +594,18 @@ impl UiState {
             LayerCanvasTool::Figure { shape: FigureShape::Polygon, .. } => "figure/polygon",
             LayerCanvasTool::Figure { shape: FigureShape::Star, .. } => "figure/star",
             LayerCanvasTool::Ruler { .. } => "ruler",
+            LayerCanvasTool::Move => "move",
+            LayerCanvasTool::Zoom => "zoom",
+            tool if tool.selection_tool().is_some() => match tool.selection_tool().unwrap() {
+                SelectionTool::Lasso => "select/lasso",
+                SelectionTool::Rectangle => "select/rectangle",
+                SelectionTool::Ellipse => "select/ellipse",
+                SelectionTool::Polygon => "select/polygon",
+                SelectionTool::Wand => "select/auto",
+                SelectionTool::Color => "select/color",
+                SelectionTool::Tonal => "select/tonal",
+                SelectionTool::Brush => "select/brush",
+            },
             LayerCanvasTool::Paint if self.tool_set.subtools.iter().any(|item| matches!(
                 item.action,
                 UiAction::Invoke {
@@ -510,6 +619,9 @@ impl UiState {
     pub(crate) fn settings_bar_title(&self, key: &str) -> String {
         if key == "vector_eraser" {
             return CommandId::Eraser.localized_label(&self.localization).to_string();
+        }
+        if key == "zoom" {
+            return CommandId::Zoom.localized_label(&self.localization).to_string();
         }
         ToolVariant::active(self)
             .map(|variant| variant.label_in(self))

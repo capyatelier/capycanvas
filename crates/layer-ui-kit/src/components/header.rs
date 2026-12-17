@@ -996,13 +996,24 @@ pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Locali
                 }
             }
         }
-        ToolOption::Range { label, .. } => (text_w(label) + m.spacing.md + num_w("-10.0..10.0") + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(132.0).ceil(),
+        ToolOption::Range { bounds: [lo, hi], .. } => {
+            let end_w = |field: &layer_ui::ToolSetting| {
+                field.numeric.width_samples(false).iter().map(|s| num_w(s)).fold(0.0_f32, f32::max)
+            };
+            let range_w = end_w(lo) + num_w(" – ") + end_w(hi);
+            let base = (range_w + m.spacing.md * 4.0 + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(132.0);
+            if lone_slider { base.max(240.0).ceil() } else { base.ceil() }
+        }
         ToolOption::Gradient(_) => (150.0 + CANVAS_BAR_CLEARANCE * 2.0).ceil(),
         ToolOption::Checklist { label, .. } => {
             let icon_w = if item.icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
             (text_w(label) + icon_w + m.icon.chevron + m.spacing.sm + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
         }
         ToolOption::Choice { segmented, items, .. } => {
+            if face == Some(layer_ui::CanvasBarFace::ToneStrip) {
+                let count = items.len().max(1);
+                return (count as f32 * m.control_height + count.saturating_sub(1) as f32 * TONE_SWATCH_GAP + CANVAS_BAR_CLEARANCE * 2.0).ceil();
+            }
             let icon = item.icon.or_else(|| items.first().and_then(|c| (!c.icon.is_empty()).then_some(c.icon)));
             if item.icon_only && icon.is_some() {
                 let count = if *segmented { items.len().max(1) } else { 1 };
@@ -1052,6 +1063,18 @@ pub fn measure_canvas_action_bar(theme: &CapyTheme, caption: Option<&str>, items
     [width.ceil(), CANVAS_BAR_HEIGHT]
 }
 
+pub fn canvas_bar_editor_opener(bar: Option<Rect>, viewport: [f32; 2]) -> Rect {
+    bar.map_or_else(
+        || Rect::new(
+            (viewport[0] * 0.5 - CANVAS_BAR_HEIGHT * 0.5).max(0.0),
+            (viewport[1] - CANVAS_BAR_HEIGHT - 12.0).max(0.0),
+            CANVAS_BAR_HEIGHT,
+            CANVAS_BAR_HEIGHT,
+        ),
+        |r| Rect::new((r.max_x() - r.height).max(r.x), r.y, r.height.min(r.width), r.height),
+    )
+}
+
 pub fn paint_canvas_bar_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
     let style = theme.surface_style(CapySurface::Overlay, ctx.tone);
     ctx.glass_surface(rect, Radii::uniform(theme.metrics.radius.surface), ShapeKind::Squircle, style, GlassMode::CanvasBlur);
@@ -1070,6 +1093,53 @@ pub fn canvas_bar_count_rects(slot: Rect, theme: &CapyTheme) -> (Rect, Rect, Rec
     let inc = Rect::new(slot.max_x() - side, slot.y, side, side);
     let readout = Rect::new(dec.max_x() + CANVAS_BAR_GAP, slot.y + (slot.height - h) * 0.5, (inc.x - dec.max_x() - CANVAS_BAR_GAP * 2.0).max(0.0), h);
     (dec, readout, inc)
+}
+
+pub const TONE_SWATCH_GAP: f32 = 2.0;
+
+pub fn canvas_bar_tone_rects(slot: Rect, count: usize, theme: &CapyTheme) -> Vec<Rect> {
+    let bar = canvas_bar_control_rect(slot, theme);
+    let count = count.max(1);
+    let total_gap = TONE_SWATCH_GAP * (count - 1) as f32;
+    let side = ((bar.width - total_gap) / count as f32).min(bar.height).max(1.0);
+    let used = side * count as f32 + total_gap;
+    let start_x = bar.x + ((bar.width - used) * 0.5).max(0.0);
+    let y = bar.y + (bar.height - side) * 0.5;
+    (0..count)
+        .map(|i| Rect::new(start_x + i as f32 * (side + TONE_SWATCH_GAP), y, side, side))
+        .collect()
+}
+
+pub fn paint_canvas_bar_tone_swatch<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    icon: &'static str,
+    state: Interaction,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let (fill, glyph) = c.tonal_swatch(icon);
+    let radii = Radii::uniform(m.radius.control.min(rect.height * 0.35));
+    let border = if state.is_selected() {
+        Border::new(c.accent, m.border.emphasis)
+    } else if state.is_focus_visible() {
+        Border::new(c.accent, m.border.selected)
+    } else if state.is_hovered() || state.is_pressed() {
+        Border::new(c.text.with_alpha(0.45), m.border.standard)
+    } else {
+        Border::new(c.text.with_alpha(0.18), m.border.standard)
+    };
+    ctx.declare(rect).radii(radii).fill(fill).border(border).finish();
+    if let Some(ink) = glyph {
+        let sz = m.icon.sm.min((rect.width - 6.0).max(8.0));
+        let icon_r = Rect::new(
+            rect.x + ((rect.width - sz) * 0.5).round(),
+            rect.y + ((rect.height - sz) * 0.5).round(),
+            sz,
+            sz,
+        );
+        ctx.declare(icon_r).icon(icon, ink, Some(sz)).finish();
+    }
 }
 
 pub fn paint_bar_page_dots<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, active: usize, count: usize) {
@@ -1834,6 +1904,113 @@ mod tests {
             assert_eq!(one.max_lines, 1);
             assert!(two.max_lines >= 2);
             assert!(two.text_rect.height >= 2.0 * line - 0.5, "{} < two lines of {line}", two.text_rect.height);
+        }
+    }
+
+    #[test]
+    fn tone_strip_and_range_settings_bar_measurement_and_painting() {
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let mut ctrls = layer_ui::TonalOptions { tone: 7, ..Default::default() }.controls(&loc);
+        ctrls.truncate(2);
+        let base_bounds: [layer_ui::ToolSetting; 2] = ctrls.try_into().unwrap();
+        let mk_bounds = |min: f64, max: f64, unit: &'static str| {
+            let mut b = base_bounds.clone();
+            for field in &mut b {
+                field.numeric = layer_ui::NumericControl::number(min, max, 0.1, 1).unit(unit);
+            }
+            b
+        };
+        let mk_item = |id: &str, face, option, label: &str| CanvasBarItem {
+            option,
+            label: label.into(),
+            accent: false,
+            menu: None,
+            icon: None,
+            icon_only: matches!(face, layer_ui::CanvasBarFace::ToneStrip),
+            separated: false,
+            setting: Some(layer_ui::CanvasBarSetting {
+                id: id.into(),
+                face,
+                row: layer_ui::CanvasBarRow::Bottom,
+            }),
+        };
+        let short_range = mk_item(
+            "tonal",
+            layer_ui::CanvasBarFace::ScalarName,
+            layer_ui::ToolOption::Range {
+                id: "tonal",
+                label: "Range".into(),
+                bounds: mk_bounds(0.0, 1.0, ""),
+            },
+            "Range",
+        );
+        let wide_range = mk_item(
+            "tonal",
+            layer_ui::CanvasBarFace::ScalarName,
+            layer_ui::ToolOption::Range {
+                id: "tonal",
+                label: "Range".into(),
+                bounds: mk_bounds(-12.0, 12.0, " stops"),
+            },
+            "Range",
+        );
+
+        let icons = ["tonal-shadows", "tonal-mid-shadows", "tonal-midtones", "tonal-mid-highlights", "tonal-highlights", "tonal-bright-hdr", "tonal-custom"];
+        let mk_tones = |count: usize| {
+            let items = icons[..count].iter().enumerate().map(|(i, &icon)| layer_ui::ToolSetItem {
+                label: icon.into(),
+                icon,
+                selected: i == 2,
+                enabled: true,
+                disabled_reason: None,
+                tooltip: None,
+                action: layer_ui::UiAction::Invoke { command: CommandId::TonalSelect },
+                tap_action: None,
+                preview: None,
+                changed: false,
+            }).collect();
+            mk_item(
+                "tonal-tones",
+                layer_ui::CanvasBarFace::ToneStrip,
+                layer_ui::ToolOption::Choice {
+                    id: "tonal-tones",
+                    label: "Tones".into(),
+                    segmented: true,
+                    labeled: true,
+                    columns: None,
+                    beside: None,
+                    before: None,
+                    heading: None,
+                    items,
+                },
+                "Tones",
+            )
+        };
+
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let narrow_w = settings_item_width(&short_range, &theme, &loc, false);
+            let wide_w = settings_item_width(&wide_range, &theme, &loc, false);
+            assert!(wide_w > narrow_w, "range width follows width_samples(false): {wide_w} <= {narrow_w}");
+
+            let w6 = settings_item_width(&mk_tones(6), &theme, &loc, false);
+            let w7 = settings_item_width(&mk_tones(7), &theme, &loc, false);
+            assert!(w7 > w6, "HDR 7-tone strip is wider than SDR 6-tone strip");
+
+            let slot = Rect::new(20.0, 20.0, w7, CANVAS_BAR_HEIGHT);
+            let rects = canvas_bar_tone_rects(slot, 7, &theme);
+            assert_eq!(rects.len(), 7);
+            for pair in rects.windows(2) {
+                assert!(pair[1].x >= pair[0].max_x() + TONE_SWATCH_GAP - 0.01);
+            }
+            let cmds = capture_cmds([400.0, 80.0], |ctx| {
+                for (i, (&icon, rect)) in icons.iter().zip(&rects).enumerate() {
+                    let state = Interaction::default().with(Interaction::SELECTED, i == 2);
+                    paint_canvas_bar_tone_swatch(ctx, &theme, *rect, icon, state);
+                }
+            });
+            assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "tonal-bright-hdr")));
+            assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "tonal-custom")));
+            assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { border_width, border_color, .. } if *border_width == theme.metrics.border.emphasis && *border_color == theme.palette.accent.0)));
         }
     }
 }

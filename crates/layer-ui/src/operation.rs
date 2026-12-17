@@ -72,8 +72,9 @@ pub(super) const OUTLINE_AFFINE: MessageId = MessageId::COMMANDS_REFUSAL_OPERATI
 pub(super) const OUTLINE_PIXELS: MessageId = MessageId::COMMANDS_REFUSAL_OPERATION_TRANSFORM_OUTLINE_MOVES_NO_PIXELS;
 /// Skew is presented as an angle; its tangent is the pose shear.
 const MAX_SKEW: f32 = 85. * std::f32::consts::PI / 180.;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TransformMode {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TransformMode {
     Free,
     Distort,
     Warp,
@@ -173,7 +174,7 @@ pub(super) struct Operation {
     /// An open crop is a canvas operation too, so idle checks wait on it.
     pub crop: Option<super::crop::CropSession>,
     pub crop_options: super::crop::CropOptions,
-    serial: u64,
+    pub(super) serial: u64,
     pub aspect: bool,
     interpolation: Option<Interpolation>,
     pub snapping: bool,
@@ -428,6 +429,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.layer_tools.tool = LayerCanvasTool::Transform;
         self.layer_interaction.changed = true;
         self.update_transform()?;
+        if let Some(mode) = self.tools.transform_mode.filter(|&m| m != TransformMode::Free)
+            && self.set_transform_mode(mode).is_err()
+        {
+            let _ = self.set_transform_mode(TransformMode::Free);
+        }
         Ok(())
     }
     /// Why a Move drag cannot move the active layer, or with a selection its
@@ -551,6 +557,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if apply && self.content_bounds.baking() {
             return Err(self.localization().text(MessageId::COMMANDS_APPLYING_THE_TRANSFORM).to_string());
         }
+        let _ = self.cancel_active_tool_slider();
         if self.cropping() {
             return self.finish_crop(apply);
         }
@@ -570,6 +577,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         if apply {
+            if self.operation.current.as_ref().and_then(Transaction::map)
+                .is_some_and(|map| map.outer.as_affine() == Some(Affine::IDENTITY) && map.mesh.as_ref().is_none_or(|mesh| mesh.is_identity()))
+            {
+                self.cancel_transform()?;
+                return Ok(());
+            }
             if self.queue_transform_selection() {
                 return Ok(());
             }
@@ -1175,14 +1188,15 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn set_transform_mode(&mut self, mode: TransformMode) -> Result<(), String> {
         self.require_idle()?;
-        let t = self.operation.current.as_mut().ok_or("Start a transform first")?;
+        let t = self.operation.current.as_ref().ok_or("Start a transform first")?;
         if mode != TransformMode::Free && t.outline.is_some() {
             return Err(self.localization().text(OUTLINE_AFFINE).to_string());
         }
         if mode == TransformMode::Warp && t.placement.as_ref().is_some_and(|p| !p.single_leaf()) {
             return Err(self.localization().text(MessageId::COMMANDS_TRANSFORM_SINGLE_WARP).to_string());
         }
-        t.set_mode(mode);
+        let _ = self.cancel_active_tool_slider();
+        self.operation.current.as_mut().expect("transform").set_mode(mode);
         self.update_transform()
     }
     pub(super) fn toggle_transform_aspect(&mut self) -> Result<(), String> {
@@ -1521,8 +1535,7 @@ impl Transaction {
         self.mapped_mesh().map_or(self.bounds, |mesh| mesh.bounds())
     }
     fn mapped_mesh(&self) -> Option<&Arc<MeshMap>> {
-        self.geometry.mesh.as_ref().filter(|mesh| !(self.start.mesh.is_none() && mesh.cells() == MeshMap::PRESETS[0]
-            && mesh.can_refine(MeshMap::PRESETS[0]) && mesh.is_identity()))
+        self.geometry.mesh.as_ref().filter(|mesh| !(self.start.mesh.is_none() && mesh.cells() == MeshMap::PRESETS[0] && mesh.is_identity()))
     }
     fn outer(&self) -> Option<Projective> { self.geometry.outer() }
     fn map(&self) -> Option<LayerPlacement> {

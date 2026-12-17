@@ -178,7 +178,7 @@ pub use object_editing::{object_handle, object_token};
 pub use source_edit::SourceUse;
 pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip};
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
-pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, FittedBarRect, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, resolve_bar_entries};
+pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, FittedBarRect, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, resolve_bar_entries};
 pub use art_layers::{
     GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
 };
@@ -1258,7 +1258,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .panel(anchor.panel)
                 .is_ok_and(|panel| {
                     panel.tiles().iter().any(|tile| {
-                        tile.id == anchor.tile && tile.control.has_drawer()
+                        tile.id == anchor.tile && tile.control.has_drawer_in(self.state.workspace.layout.fixed_settings())
                     })
                 })
     }
@@ -1558,12 +1558,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .iter()
                         .find(|m| m.bounds.contains(position[0], position[1]))
                         .and_then(|m| self.state.workspace.layout.header.entry(m.id).ok());
+                    let fixed_settings = self.state.workspace.layout.fixed_settings();
                     let switches_header = matches!(drawer.anchor, DrawerAnchor::Header { .. })
-                        && header_item.is_some_and(|e| matches!(e.item, HeaderItem::Tool { control } if control.selectable() && control.has_drawer()));
+                        && header_item.is_some_and(|e| matches!(e.item, HeaderItem::Tool { control } if control.selectable() && control.has_drawer_in(fixed_settings)));
                     let switches_phone = matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) | PhoneDrawerAnchor::ToolSettings })
                         && self.phone_layout().and_then(|phone| phone.anchor_at(&self.state.workspace.layout, position))
                             .and_then(|anchor| self.state.workspace.layout.anchor_control(DrawerAnchor::Phone { anchor }))
-                            .is_some_and(|control| control.has_drawer());
+                            .is_some_and(|control| control.has_drawer_in(fixed_settings));
                     if !switches_header
                         && !switches_phone
                         && !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor))
@@ -3030,7 +3031,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (self.require_raster_snapshot().is_ok() || self.can_snapshot_after_mode()) && !self.state.document_file.busy
             }
             CommandId::CloseDocument => (self.require_document_snapshot_idle().is_ok() || self.can_snapshot_after_mode()) && !self.opening_drawing(),
-            CommandId::ScaleRotate => idle && (self.can_transform() || self.object_target_for(LayerCanvasTool::Transform).is_some_and(|layer| document.objects_editable(layer))),
+            CommandId::ScaleRotate => {
+                if self.state.workspace.layout.fixed_settings()
+                    && (self.operation.transforming() || self.objects.placing())
+                {
+                    idle && !self.region_tools.applying_transform() && !self.content_bounds.baking()
+                } else {
+                    idle && !self.content_bounds.baking()
+                        && (self.can_transform()
+                            || self.object_target_for(LayerCanvasTool::Transform)
+                                .is_some_and(|layer| document.objects_editable(layer)))
+                }
+            }
             CommandId::TransformAgain => self.require_document_idle().is_ok() && self.transform_again_refusal().is_none(),
             CommandId::TransformSnapping => idle && (self.operation.transforming() || self.layer_interaction.tool == LayerCanvasTool::Move),
             CommandId::Crop => {
@@ -3489,6 +3501,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.cancel_active_live_slider() {
             regions |= regions::BRUSH;
         }
+        if self.cancel_active_tool_slider() {
+            regions |= regions::BRUSH | regions::DOCUMENT;
+        }
         if self.cancel_vector_width_scrub() {
             regions |= regions::BRUSH | regions::DOCUMENT;
         }
@@ -3514,6 +3529,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if self.edit_last_stroke.active_gesture.as_ref().is_some_and(|g| !g.legacy_zero && g.gesture_id == *gesture_id) {
                         if self.cancel_active_live_slider() {
                             regions |= regions::BRUSH;
+                        }
+                    } else if self.edit_last_stroke.active_tool_slider.as_ref().is_some_and(|c| !c.legacy_zero && c.gesture_id == *gesture_id) {
+                        if self.cancel_active_tool_slider() {
+                            regions |= regions::BRUSH | regions::DOCUMENT;
                         }
                     } else {
                         self.edit_last_stroke.retire_gesture(*gesture_id);
@@ -3558,6 +3577,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let UiAction::CanvasBarEdit { context, action } = action {
             self.replace_gated_action((*action).clone());
             return Ok(self.canvas_bar_edit(context, *action)?);
+        }
+        if let UiAction::OpenCanvasBarEditor { context, group } = action {
+            self.validate_canvas_bar_editor(context, group)?;
+            return Ok(UiChange::default());
         }
         if let UiAction::ColorEdit { context, action } = action {
             let current = if matches!(&action, ColorAction::PickWheel { .. }) { self.color_wheel_context() } else { self.color_edit_context() };
@@ -3646,7 +3669,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         let configuring_picker = self.eyedropper.picking.previous.is_some()
             && matches!(&action, UiAction::ColorPicker { .. });
         let choosing_selection = self.layer_interaction.tool.selection_tool().is_some()
-            && self.state.customization.drawer.as_ref().is_some_and(|drawer| drawer.columns == ContentDrawer::presented_columns(drawer.anchor, vec![vec![Panel::Tools], vec![Panel::ToolSettings]]))
+            && self.state.customization.drawer.as_ref().is_some_and(|drawer| {
+                drawer.columns
+                    == ContentDrawer::presented_columns_in(
+                        drawer.anchor,
+                        vec![vec![Panel::Tools], vec![Panel::ToolSettings]],
+                        self.state.workspace.layout.fixed_settings(),
+                    )
+            })
             && matches!(&action, UiAction::Invoke { command } if SelectionTool::ALL.iter().any(|tool| tool.command() == *command)
                 || matches!(command, CommandId::SelectionVisible | CommandId::SelectionEditing | CommandId::SelectionReference));
         let explicit_color = matches!(action, UiAction::Color { .. } | UiAction::SetColor { .. });
@@ -3836,7 +3866,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                         });
                         self.state.customization.drawer = None;
                     }
-                    PhoneAction::ToolSettings => return self.activate_tool(PhoneLayout::SETTINGS, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::ToolSettings }),
+                    PhoneAction::ToolSettings => {
+                        if self.state.workspace.layout.fixed_settings() {
+                            return Err(self
+                                .localization()
+                                .text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)
+                                .to_string()
+                                .into());
+                        }
+                        return self.activate_tool(PhoneLayout::SETTINGS, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::ToolSettings });
+                    }
                     PhoneAction::CapyHold => {
                         self.state.phone.capy_drag = self.phone_layout().is_some();
                         return Ok(UiChange::default());
@@ -3979,7 +4018,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::Histogram { action } => { self.histogram_action(action)?; (HISTOGRAM, true) }
             UiAction::CommandSearch { .. } | UiAction::PenInput{..} => unreachable!("handled above"),
-            UiAction::MeasureCanvasBar { .. } | UiAction::RevealCanvasBar { .. } | UiAction::ToolbarEdit { .. } | UiAction::CanvasBarEdit { .. } | UiAction::ColorEdit { .. } | UiAction::ScopedColorContact { .. } | UiAction::Notice { .. } => {
+            UiAction::MeasureCanvasBar { .. } | UiAction::RevealCanvasBar { .. } | UiAction::ToolbarEdit { .. } | UiAction::CanvasBarEdit { .. } | UiAction::OpenCanvasBarEditor { .. } | UiAction::ColorEdit { .. } | UiAction::ScopedColorContact { .. } | UiAction::Notice { .. } => {
                 unreachable!("validated before dispatch")
             }
             UiAction::ToggleSliderBookmark { control } => {
@@ -5580,6 +5619,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if layer_tool || erasing || drawing {
             if event.phase == PenPhase::Down {
                 self.cancel_active_live_slider();
+                self.cancel_active_tool_slider();
                 self.cancel_active_live_curve();
                 self.engine.invalidate_live_edit();
             }
@@ -5598,6 +5638,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Err(event);
             }
             self.cancel_active_live_slider();
+            self.cancel_active_tool_slider();
             self.cancel_active_live_curve();
             self.sync_live_contact_metadata();
             if let Some(session) = self.brush_settings.as_mut() {
@@ -6117,6 +6158,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let after = self.engine.document().revision;
         (before != after).then_some([before, after])
     }
+    pub(crate) fn transforming_or_placing(&self) -> bool {
+        self.operation.transforming() || self.objects.placing()
+    }
     fn invoke(&mut self, command: CommandId) -> GateResult<(u32, bool)> {
         use regions::*;
         if let Some(result) = self.object_command(command) {
@@ -6345,7 +6389,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             | CommandId::WarpGridFour
             | CommandId::WarpGridFive => {
                 match transform_choice(command).expect("a transform choice") {
-                    TransformChoice::Mode(mode) => self.set_transform_mode(mode)?,
+                    TransformChoice::Mode(mode) => {
+                        self.set_transform_mode(mode)?;
+                        self.mutate_session(|m| m.tools.transform_mode = Some(mode))?;
+                    }
                     TransformChoice::Interpolation(interpolation) => self.set_transform_interpolation(interpolation)?,
                     TransformChoice::Cells(cells) => self.set_warp_cells(cells)?,
                 }
@@ -7506,6 +7553,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
+    pub(crate) fn attach_brush_edit(&self, view: &mut ToolSetView) {
+        view.edit = (self.brush_editable()
+            && view.subtools.iter().any(|item| item.brush_preset_id().is_some()))
+            .then_some(UiAction::Invoke { command: CommandId::EditBrush });
+        if let Some(edit) = view.edit.clone() {
+            for item in &mut view.subtools {
+                if item.selected && item.brush_preset_id().is_some() {
+                    item.tap_action = Some(edit.clone());
+                }
+            }
+        }
+    }
+
     fn refresh_tool_set(&mut self) -> bool {
         let mut view = self.current_tool_set();
         if self.layer_interaction.tool.picks_color() {
@@ -7518,16 +7578,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 action: UiAction::ColorPicker { action: ColorPickerAction::Style { style } }, tap_action: None, preview: None, changed: false,
             }).collect();
         }
-        view.edit = (self.brush_editable()
-            && view.subtools.iter().any(|item| matches!(item.action, UiAction::SelectBrush { .. })))
-            .then_some(UiAction::Invoke { command: CommandId::EditBrush });
-        if let Some(edit) = view.edit.clone() {
-            for item in &mut view.subtools {
-                if item.selected && matches!(item.action, UiAction::SelectBrush { .. }) {
-                    item.tap_action = Some(edit.clone());
-                }
-            }
-        }
+        self.attach_brush_edit(&mut view);
         let panels = ToolPanels {
             brush_sets: ToolSetView {
                 edit: None,
@@ -7683,6 +7734,15 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn refresh_tools(&mut self) {
         self.refresh_library_faces();
+        self.state.layer_tools.selection_tool = self.selection_tools.options.tool;
+        if self.layer_interaction.vector_transform_return.is_some_and(|(layer, _)| {
+            !self.state.workspace.layout.fixed_settings()
+                || self.single_vector_layer() != Some(layer)
+                || self.layer_interaction.tool != LayerCanvasTool::Move
+        }) {
+            self.layer_interaction.vector_transform_return = None;
+        }
+        self.state.layer_tools.vector_transform_active = self.layer_interaction.vector_transform_return.is_some();
         self.selection_tools.options.tonal.adapt_to_document(self.engine.document().composition().color.depth.is_float());
         self.state.tool_actions = if self.content_bounds.baking() {
             vec![ToolSettingAction { command: CommandId::CancelTransform, checkable: false }]
@@ -7936,7 +7996,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 labeled: false, columns: None, beside: None, before, heading: None, items,
             });
         }
-        if !self.brush_settings.as_ref().is_some_and(|s| s.picker == Some(DrawerPicker::FillAndShape)) {
+        if !self.brush_settings.as_ref().is_some_and(|s| s.picker.is_some_and(DrawerPicker::is_tool_picker)) {
             self.refresh_brush_settings();
         }
     }
@@ -8096,7 +8156,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if regions & (regions::CUSTOMIZATION | regions::LAYOUT | regions::BRUSH) != 0 {
             regions |= self.sync_brush_drawer();
         }
-        let picker_open = self.brush_settings.as_ref().is_some_and(|s| s.picker == Some(DrawerPicker::FillAndShape));
+        let picker_open = self.brush_settings.as_ref().is_some_and(|s| s.picker.is_some_and(DrawerPicker::is_tool_picker));
         if (regions & regions::COMMANDS != 0 || (picker_open && regions & (regions::DOCUMENT | regions::BRUSH) != 0))
             && (regions & regions::BRUSH == 0 || picker_open)
             && self.brush_settings.is_some()

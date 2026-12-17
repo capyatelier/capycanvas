@@ -28,13 +28,23 @@ const FILL_AND_SHAPE_REMEMBERED: [ToolSlotId; 3] = [ToolSlotId::Fill, ToolSlotId
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DrawerPickerSource { Set { slot: ToolSlotId }, Search }
+pub enum DrawerPickerSource {
+    Set { slot: ToolSlotId },
+    Search,
+    List,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DrawerPickerSet { pub slot: ToolSlotId, pub label: Arc<str>, pub icon: &'static str, pub count: usize, pub selected: bool }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct DrawerPickerRow { pub variant: ToolVariant, pub location: Option<String>, pub item: ToolSetItem }
+pub struct DrawerPickerRow {
+    pub variant: ToolVariant,
+    pub location: Option<String>,
+    #[serde(default)]
+    pub section: u8,
+    pub item: ToolSetItem,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DrawerPickerView {
@@ -52,16 +62,63 @@ impl Default for DrawerPickerState {
 pub(crate) enum ToolControlGroup {
     Slot(ToolSlotId),
     FillAndShape,
+    Select,
     Brush(Tool),
     Drawing,
     Sculpt,
     Selection,
     Navigation,
 }
+
+fn select_sections(vector_editing: bool) -> &'static [&'static [CommandId]] {
+    if vector_editing {
+        &[
+            &[CommandId::Move, CommandId::EditPoints],
+            &[
+                CommandId::Lasso,
+                CommandId::RectangleSelect,
+                CommandId::EllipseSelect,
+                CommandId::PolygonSelect,
+            ],
+            &[
+                CommandId::AutoSelect,
+                CommandId::ColorSelect,
+                CommandId::TonalSelect,
+            ],
+            &[CommandId::SelectionBrush],
+            &[CommandId::Crop],
+        ]
+    } else {
+        &[
+            &[
+                CommandId::Lasso,
+                CommandId::RectangleSelect,
+                CommandId::EllipseSelect,
+                CommandId::PolygonSelect,
+            ],
+            &[
+                CommandId::AutoSelect,
+                CommandId::ColorSelect,
+                CommandId::TonalSelect,
+            ],
+            &[CommandId::SelectionBrush],
+            &[CommandId::Move, CommandId::Crop],
+        ]
+    }
+}
+
 impl ToolbarControl {
     pub(crate) fn tool_group_in(self, fixed_settings: bool) -> Option<ToolControlGroup> {
-        if fixed_settings && matches!(self, Self::ToolSlot { slot: ToolSlotId::Fill | ToolSlotId::Bucket }) {
-            return Some(ToolControlGroup::FillAndShape);
+        if fixed_settings {
+            match self {
+                Self::ToolSlot { slot: ToolSlotId::Fill | ToolSlotId::Bucket } => {
+                    return Some(ToolControlGroup::FillAndShape);
+                }
+                Self::Command { command: CommandId::Select | CommandId::Lasso } => {
+                    return Some(ToolControlGroup::Select);
+                }
+                _ => {}
+            }
         }
         self.tool_group()
     }
@@ -162,6 +219,11 @@ impl ToolControlGroup {
             Self::Drawing => resolved.sets_of_family(BrushSetFamily::Drawing).iter().copied().filter(|&s| visible_set(s)).map(set_variant).collect(),
             Self::Sculpt => resolved.sets_of_family(BrushSetFamily::Sculpt).iter().copied().filter(|&s| visible_set(s)).map(set_variant).collect(),
             Self::FillAndShape => FILL_AND_SHAPE_SETS.into_iter().flat_map(|s| s.variants().iter().copied()).collect(),
+            Self::Select => select_sections(true)
+                .iter()
+                .flat_map(|section| section.iter().copied())
+                .map(command)
+                .collect(),
         }
     }
     fn contains_in(self, variant: ToolVariant, faces: &crate::brush_library::LibraryFaces) -> bool {
@@ -174,6 +236,12 @@ impl ToolControlGroup {
         match self {
             Self::Slot(slot) => slot.member_in(variant, faces).is_some(),
             Self::FillAndShape => FILL_AND_SHAPE_SETS.iter().any(|s| s.variants().contains(&variant)),
+            Self::Select => matches!(
+                variant,
+                ToolVariant::Command { command }
+                    if SelectionTool::ALL.iter().any(|t| t.command() == command)
+                        || matches!(command, CommandId::Move | CommandId::EditPoints | CommandId::Crop)
+            ),
             Self::Navigation => matches!(variant, ToolVariant::Command { command: CommandId::Hand | CommandId::RotateView }),
             Self::Selection => matches!(variant, ToolVariant::Command { command } if SelectionTool::ALL.iter().any(|t| t.command() == command)),
             Self::Brush(tool) => if self.uses_sets_in(&faces.resolved) {
@@ -193,6 +261,12 @@ impl ToolControlGroup {
         match self {
             Self::Slot(slot) => slot.active(state).is_some(),
             Self::FillAndShape => FILL_AND_SHAPE_SETS.iter().any(|s| s.active(state).is_some()),
+            Self::Select => state.layer_tools.tool.selection_tool().is_some()
+                || (state.layer_tools.tool == LayerCanvasTool::Move && !state.layer_tools.vector_transform_active)
+                || matches!(
+                    state.layer_tools.tool,
+                    LayerCanvasTool::EditPoints | LayerCanvasTool::Crop
+                ),
             Self::Navigation => matches!(state.layer_tools.tool, LayerCanvasTool::Hand | LayerCanvasTool::RotateView),
             Self::Selection => state.layer_tools.tool.selection_tool().is_some(),
             Self::Brush(tool) => state.layer_tools.tool == LayerCanvasTool::Paint
@@ -662,7 +736,9 @@ impl DockLayout {
     }
     pub(crate) fn anchor_control(&self, anchor: DrawerAnchor) -> Option<ToolbarControl> {
         match anchor {
-            DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::ToolSettings } => self.phone.as_ref().map(|_| crate::PhoneLayout::SETTINGS),
+            DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::ToolSettings } => {
+                (self.phone.is_some() && !self.fixed_settings()).then_some(crate::PhoneLayout::SETTINGS)
+            }
             DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) } => self.phone.as_ref()?.iter().find(|t| t.id == id).map(|t| t.control),
             DrawerAnchor::Tile { panel, tile } => self
                 .panel(panel)
@@ -757,12 +833,33 @@ impl UiState {
     pub(crate) fn fill_and_shape_variant(&self) -> ToolVariant {
         FILL_AND_SHAPE_SETS.iter().find_map(|s| s.active(self)).unwrap_or_else(|| self.tool_slots.fill_and_shape_choice())
     }
+    pub(crate) fn select_group_variant(&self) -> ToolVariant {
+        match self.layer_tools.tool {
+            LayerCanvasTool::Move if !self.layer_tools.vector_transform_active => command(CommandId::Move),
+            LayerCanvasTool::EditPoints => command(CommandId::EditPoints),
+            LayerCanvasTool::Crop => command(CommandId::Crop),
+            tool => command(tool.selection_tool().unwrap_or(self.layer_tools.selection_tool).command()),
+        }
+    }
     pub(crate) fn resolve_group(&self, control: ToolbarControl) -> Option<(ToolChoice, bool, String, ToolbarControl)> {
         let (mut choice, enabled, tooltip, resolved) = match control.tool_group_in(self.workspace.layout.fixed_settings())? {
             ToolControlGroup::Slot(slot) => self.resolve_slot(slot),
             ToolControlGroup::FillAndShape => {
                 let variant = self.fill_and_shape_variant();
                 self.finish_slot_choice(variant, variant.control(), ToolControlGroup::FillAndShape.active(self), &self.localization.text(MessageId::BRUSH_LIBRARY_FILL_AND_SHAPE_TITLE))
+            }
+            ToolControlGroup::Select => {
+                let variant = self.select_group_variant();
+                let (choice, mut enabled, tooltip, resolved) = self.finish_slot_choice(
+                    variant,
+                    variant.control(),
+                    ToolControlGroup::Select.active(self),
+                    &self.localization.text(MessageId::COMMAND_SELECT),
+                );
+                if choice.selected && !enabled {
+                    enabled = tool_state(self, ToolbarControl::Command { command: CommandId::Select }).0;
+                }
+                (choice, enabled, tooltip, resolved)
             }
             ToolControlGroup::Navigation => {
                 let variant = ToolVariant::active(self)
@@ -783,27 +880,42 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn group_choices(&self, group: ToolControlGroup, anchor: Option<DrawerAnchor>) -> Vec<(ToolVariant, ToolSetItem)> {
         self.group_choices_from(group, anchor, |id| std::borrow::Cow::Owned(self.command(id)))
     }
+    fn choice_item<'s>(
+        &'s self,
+        variant: ToolVariant,
+        anchor: Option<DrawerAnchor>,
+        command: &impl Fn(CommandId) -> std::borrow::Cow<'s, CommandState>,
+    ) -> ToolSetItem {
+        let command = command(variant.command_in(&self.state.library_faces));
+        let disabled_reason = if command.enabled {
+            self.path_brush_refusal(&self.variant_action(variant))
+        } else {
+            command.disabled_reason.clone()
+        };
+        ToolSetItem {
+            enabled: command.enabled,
+            disabled_reason,
+            tooltip: None,
+            label: variant.label_in(&self.state).into(),
+            icon: variant.icon_in(&self.state),
+            action: anchor.map_or_else(
+                || self.variant_action(variant),
+                |anchor| UiAction::ChooseToolVariant { anchor, variant },
+            ),
+            tap_action: None,
+            selected: variant.is_active(&self.state),
+            preview: if let ToolVariant::BrushPreset { id } = variant { Some(id) } else { None },
+            changed: matches!(variant, ToolVariant::BrushPreset { id } if self.tools.has_changes(id)),
+        }
+    }
     fn group_choices_from<'s>(&'s self, group: ToolControlGroup, anchor: Option<DrawerAnchor>,
         command: impl Fn(CommandId) -> std::borrow::Cow<'s, CommandState>) -> Vec<(ToolVariant, ToolSetItem)> {
         group
             .variants_in(&self.state.library_faces)
             .into_iter()
             .filter(|v| v.command_in(&self.state.library_faces).available_on(self.state.platform))
-            .map(|variant| {
-                let command = command(variant.command_in(&self.state.library_faces));
-                let disabled_reason = if command.enabled { self.path_brush_refusal(&self.variant_action(variant)) } else { command.disabled_reason.clone() };
-                (variant, ToolSetItem {
-                enabled: command.enabled,
-                disabled_reason,
-                tooltip: None,
-                label: variant.label_in(&self.state).into(),
-                icon: variant.icon_in(&self.state),
-                action: anchor.map_or_else(|| self.variant_action(variant), |anchor| UiAction::ChooseToolVariant { anchor, variant }),
-                tap_action: None,
-                selected: variant.is_active(&self.state),
-                preview: if let ToolVariant::BrushPreset { id } = variant { Some(id) } else { None },
-                changed: matches!(variant, ToolVariant::BrushPreset { id } if self.tools.has_changes(id)),
-            })}).collect()
+            .map(|variant| (variant, self.choice_item(variant, anchor, &command)))
+            .collect()
     }
 
     fn active_tool_group(&self) -> Option<(ToolControlGroup, Option<DrawerAnchor>)> {
@@ -851,6 +963,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.localization(),
         ));
         if view.groups.len() == 1 { view.groups.clear(); }
+        if group == ToolControlGroup::Select {
+            return self.group_tool_set(ToolControlGroup::Selection, anchor);
+        }
         if matches!(group, ToolControlGroup::Drawing | ToolControlGroup::Sculpt | ToolControlGroup::FillAndShape) { return view; }
         let choices_with_variants = self.group_choices(group, anchor);
         let opens_set = choices_with_variants.iter().any(|(variant, _)| variant.opens_set());
@@ -894,7 +1009,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                 }
             },
-            ToolControlGroup::Drawing | ToolControlGroup::Sculpt | ToolControlGroup::FillAndShape => (),
+            ToolControlGroup::Drawing | ToolControlGroup::Sculpt | ToolControlGroup::FillAndShape | ToolControlGroup::Select => (),
         }
         view
     }
@@ -942,7 +1057,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let mut view = self.group_tool_set(group, anchor);
         self.fold_path_brushes(&mut view);
-        if group == ToolControlGroup::Selection { view.subtools.splice(0..0, self.vector_path_tools()); }
+        if matches!(group, ToolControlGroup::Selection | ToolControlGroup::Select) {
+            view.subtools.splice(0..0, self.vector_path_tools());
+        }
         view.subtools.splice(0..0, self.vector_eraser_modes());
         view.subtools.extend(self.paint_pen_vector_row());
         view
@@ -984,28 +1101,59 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         if control.opens_menu() { return Ok(self.one_finger_drag_menu()); }
         let fixed = self.state.workspace.layout.fixed_settings();
-        let Some(group) = control.tool_group_in(fixed).filter(|_| control.has_variants()) else { return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string()); };
+        let Some(group) = control
+            .tool_group_in(fixed)
+            .filter(|group| matches!(group, ToolControlGroup::Select) || control.has_variants())
+        else {
+            return Err(self
+                .localization()
+                .text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)
+                .to_string());
+        };
         let remembered = self.group_variant(group);
-        let items = self.group_choices_from(group, Some(anchor), |id| self.published_command(id)).into_iter()
-            .map(|(variant, choice)| {
-                let mut item = ContextMenuItem::command(
-                    choice.label.to_string(), choice.action,
-                ).radio(remembered == variant);
-                item.icon = Some(choice.icon.into());
-                item.enabled = choice.enabled;
-                if let Some(reason) = choice.disabled_reason {
-                    item.hint = reason.to_string();
-                }
-                item
-            })
-            .collect();
+        let menu_item = |variant: ToolVariant, choice: ToolSetItem| {
+            let mut item = ContextMenuItem::command(choice.label.to_string(), choice.action)
+                .radio(remembered == variant);
+            item.icon = Some(choice.icon.into());
+            item.enabled = choice.enabled;
+            if let Some(reason) = choice.disabled_reason {
+                item.hint = reason.to_string();
+            }
+            item
+        };
+        let sections = if group == ToolControlGroup::Select {
+            select_sections(self.editing_vector_layer().is_some())
+                .iter()
+                .map(|section| {
+                    section
+                        .iter()
+                        .copied()
+                        .filter(|id| id.available_on(self.state.platform))
+                        .map(|id| {
+                            let variant = command(id);
+                            let choice = self.choice_item(variant, Some(anchor), &|id| self.published_command(id));
+                            menu_item(variant, choice)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|section| !section.is_empty())
+                .collect()
+        } else {
+            vec![
+                self.group_choices_from(group, Some(anchor), |id| self.published_command(id))
+                    .into_iter()
+                    .map(|(variant, choice)| menu_item(variant, choice))
+                    .collect(),
+            ]
+        };
         Ok(ContextMenu {
             title: match group {
                 ToolControlGroup::Slot(slot) => slot.label(self.localization()),
                 ToolControlGroup::FillAndShape => self.localization().text(MessageId::BRUSH_LIBRARY_FILL_AND_SHAPE_TITLE).to_string(),
+                ToolControlGroup::Select => self.localization().text(MessageId::COMMAND_SELECT).to_string(),
                 _ => tool_choice_localized(control, self.localization()).label,
             },
-            sections: vec![items],
+            sections,
         })
     }
     pub(super) fn group_variant(&self, group: ToolControlGroup) -> ToolVariant {
@@ -1013,6 +1161,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let id = match group {
             ToolControlGroup::Slot(slot) => return self.state.slot_variant(slot),
             ToolControlGroup::FillAndShape => return self.state.fill_and_shape_variant(),
+            ToolControlGroup::Select => return self.state.select_group_variant(),
             ToolControlGroup::Navigation => return ToolVariant::active(&self.state).filter(|v| group.contains_in(*v, &self.state.library_faces)).unwrap_or(command(CommandId::Hand)),
             ToolControlGroup::Selection => return command(self.selection_tools.options.tool.command()),
             ToolControlGroup::Brush(Tool::Eraser) if self.uses_eraser_library() => return command(CommandId::Eraser),
@@ -1067,6 +1216,34 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn is_fill_and_shape_set(slot: ToolSlotId) -> bool { FILL_AND_SHAPE_SETS.contains(&slot) }
     pub(super) fn build_drawer_picker_view(&self, picker: DrawerPicker, anchor: DrawerAnchor) -> DrawerPickerView {
         let l = &self.state.localization;
+        if picker == DrawerPicker::Select {
+            let mut rows = Vec::new();
+            for (section, commands) in select_sections(self.editing_vector_layer().is_some()).iter().enumerate() {
+                for &id in *commands {
+                    if !id.available_on(self.state.platform) {
+                        continue;
+                    }
+                    let variant = command(id);
+                    let item = self.choice_item(variant, Some(anchor), &|id| std::borrow::Cow::Owned(self.command(id)));
+                    rows.push(DrawerPickerRow {
+                        variant,
+                        location: None,
+                        section: section as u8,
+                        item,
+                    });
+                }
+            }
+            let title = l.text(MessageId::COMMAND_SELECT);
+            return DrawerPickerView {
+                picker,
+                title: title.clone(),
+                source: DrawerPickerSource::List,
+                set_title: title,
+                sets: Vec::new(),
+                rows,
+                search_query: String::new(),
+            };
+        }
         let state = self.drawer_pickers.get(&picker);
         let active_set = state.map_or_else(|| self.fill_and_shape_active_set(), |s| s.set);
         let query = state.map_or("", |s| s.query.as_str());
@@ -1097,6 +1274,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         rows.push(DrawerPickerRow {
                             variant,
                             location: searching.then(|| label.to_string()),
+                            section: 0,
                             item,
                         });
                     }
@@ -1175,10 +1353,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 return false;
             }
+            let mut view = self.group_tool_set(ToolControlGroup::Slot(slot), Some(origin));
+            self.attach_brush_edit(&mut view);
             (
                 Some(ToolControlGroup::Slot(slot)),
                 ToolbarControl::ToolSlot { slot }.drawer_columns().unwrap(),
-                Some(self.group_tool_set(ToolControlGroup::Slot(slot), Some(origin))),
+                Some(view),
             )
         } else {
             let control = if self.state.layer_tools.tool.picks_color() {
@@ -1188,7 +1368,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else {
                 return false;
             };
-            let Some(columns) = control.drawer_columns() else {
+            let Some(columns) = control.drawer_columns_in(self.state.workspace.layout.fixed_settings()) else {
                 return false;
             };
             (control.tool_group(), columns, None)
@@ -1206,7 +1386,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn phone_tool_drawer(&self, anchor: DrawerAnchor, group: Option<ToolControlGroup>, columns: Vec<Vec<Panel>>,
         tool_set: Option<ToolSetView>) -> (Vec<Vec<Panel>>, Option<ToolSetView>, bool) {
-        let columns = ContentDrawer::presented_columns(anchor, columns);
+        let columns = ContentDrawer::presented_columns_in(anchor, columns, self.state.workspace.layout.fixed_settings());
         let Some(phone) = self.phone_layout().filter(|_| matches!(anchor, DrawerAnchor::Phone { .. })) else {
             return (columns, tool_set, false);
         };
@@ -1233,7 +1413,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn show_tool_slot_drawer(&mut self, previous: DrawerAnchor, anchor: DrawerAnchor) {
         let Some(control) = self.state.workspace.layout.anchor_control(anchor) else { return; };
-        if !control.has_drawer() { return; }
+        if !control.has_drawer_in(self.state.workspace.layout.fixed_settings()) { return; }
         let anchor = if matches!(
             self.state.workspace.layout.anchor_control(previous),
             Some(ToolbarControl::ToolOptions { .. })
@@ -1286,7 +1466,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .to_string()
                 .into());
         };
-        if !group.contains_in(variant, &self.state.library_faces) {
+        let valid = if group == ToolControlGroup::Select {
+            select_sections(self.editing_vector_layer().is_some())
+                .iter()
+                .flat_map(|section| section.iter().copied())
+                .any(|id| command(id) == variant)
+        } else {
+            group.contains_in(variant, &self.state.library_faces)
+        };
+        if !valid {
             return Err(self
                 .localization()
                 .text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)
@@ -1366,15 +1554,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let variant = self.group_variant(group);
         let activation = self.group_activation(group);
-        let command = activation.command_in(&self.state.library_faces);
+        let selected = match group {
+            ToolControlGroup::Slot(slot) => slot.active(&self.state) == Some(variant),
+            ToolControlGroup::FillAndShape | ToolControlGroup::Select => group.active(&self.state),
+            _ => variant.is_active(&self.state),
+        };
+        let command = if selected && group == ToolControlGroup::Select {
+            CommandId::Select
+        } else {
+            activation.command_in(&self.state.library_faces)
+        };
         if let Some(reason) = self.command_disabled_reason(command) {
             return Err(reason.into());
         }
-        let selected = match group {
-            ToolControlGroup::Slot(slot) => slot.active(&self.state) == Some(variant),
-            ToolControlGroup::FillAndShape => group.active(&self.state),
-            _ => variant.is_active(&self.state),
-        };
         let open = self.state.customization.drawer.as_ref().map(|d| d.anchor);
         if !selected {
             return self.choose_tool_variant(anchor, activation);

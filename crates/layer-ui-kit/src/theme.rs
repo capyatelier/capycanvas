@@ -211,6 +211,15 @@ const HEADER_ZONE: Color = Color::rgba(0.4, 0.65, 0.9, 1.0);
 const PROOF_ARCS: [Color; 2] = [Color::rgba(0.55, 0.55, 0.55, 1.0), Color::rgba(0.15, 0.55, 0.85, 1.0)];
 const BRUSH_INK: [Color; 2] = [Color::rgba(0.141, 0.122, 0.192, 1.0), Color::rgba(0.965, 0.961, 0.957, 1.0)];
 const ERASER_BAND: [Color; 2] = [Color::rgba(0.549, 0.549, 0.549, 1.0), Color::rgba(0.635, 0.635, 0.635, 1.0)];
+const TONAL_SWATCHES: [Color; 6] = [
+    Color::rgba(0.11, 0.11, 0.12, 1.0),
+    Color::rgba(0.30, 0.30, 0.32, 1.0),
+    Color::rgba(0.51, 0.51, 0.54, 1.0),
+    Color::rgba(0.74, 0.74, 0.76, 1.0),
+    Color::rgba(0.95, 0.95, 0.97, 1.0),
+    Color::rgba(1.0, 1.0, 1.0, 1.0),
+];
+const TONAL_HDR_GLYPH: Color = Color::rgba(0.12, 0.12, 0.14, 0.55);
 const PICKUP_SHADOW: Shadow = Shadow { color: Color::rgba(0.0, 0.0, 0.0, 0.35), offset: [0.0, 3.0], blur_radius: 8.0 };
 
 pub fn color_from_hex(hex: layer_color::HexColor, alpha: f32) -> Color {
@@ -618,6 +627,18 @@ impl CapyPalette {
             divider: self.divider,
             shadow: self.shadow,
             expanded_shadow: self.expanded_shadow,
+        }
+    }
+
+    pub fn tonal_swatch(&self, icon: &str) -> (Color, Option<Color>) {
+        match icon {
+            "tonal-shadows" => (TONAL_SWATCHES[0], None),
+            "tonal-mid-shadows" => (TONAL_SWATCHES[1], None),
+            "tonal-midtones" => (TONAL_SWATCHES[2], None),
+            "tonal-mid-highlights" => (TONAL_SWATCHES[3], None),
+            "tonal-highlights" => (TONAL_SWATCHES[4], None),
+            "tonal-bright-hdr" => (TONAL_SWATCHES[5], Some(TONAL_HDR_GLYPH)),
+            _ => (self.control_fill, Some(self.text)),
         }
     }
 

@@ -200,6 +200,7 @@ fn multi_paint_and_group_transform_previews_all_members_and_commits_in_one_step(
 
     invoke(&mut s, CommandId::ScaleRotate);
     reply_all_bounds(&mut s, &bounds_map);
+    invoke(&mut s, CommandId::TransformFree);
     s.set_transform_control("transform_width", 1.1).unwrap();
     invoke(&mut s, CommandId::ApplyTransform);
     let affine_plan = match s.engine.backend().snapshot_requests.last().unwrap() {
