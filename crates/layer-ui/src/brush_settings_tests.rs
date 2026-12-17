@@ -83,7 +83,7 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
 fn tapping_the_selected_brush_opens_brush_settings_on_every_platform() {
     for platform in Platform::ALL {
         let mut s = session(platform);
-        let (spray, eraser) = (UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }, UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 });
+        let (spray, eraser) = (UiAction::SelectBrush { id: DefaultBrushPreset::SprayCan as u32 }, UiAction::SelectBrush { id: DefaultBrushPreset::Eraser as u32 });
         s.dispatch(spray.clone()).unwrap();
         assert!(s.state.tool_set.subtools.iter().all(|item| matches!(item.action, UiAction::SelectBrush { .. })));
         assert_eq!(s.state.tool_set.tap(&eraser), eraser, "tapping another brush chooses it");
@@ -101,7 +101,7 @@ fn tapping_the_selected_brush_opens_brush_settings_on_every_platform() {
         assert!(!shrunk.available);
         assert_eq!(shrunk.empty_message.as_ref(), "Choose a brush to edit");
         assert!(shrunk.sections.is_empty());
-        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Spray as u32 }).unwrap();
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::SprayCan as u32 }).unwrap();
         assert!(s.state.brush_settings.as_ref().unwrap().available);
     }
 }
@@ -142,8 +142,8 @@ fn pen_dynamics_amounts_edit_the_brush_mappings_and_reset_with_their_setting() {
 #[test]
 fn working_size_flow_and_strength_edits_do_not_count_as_brush_changes() {
     use crate::BrushSettingsAction;
-    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let mut s = open_brush_settings(DefaultBrushPreset::Bright);
+    let pb = DefaultBrushPreset::Bright as u32;
     let reset_enabled = |s: &UiSession<Recorder>| {
         s.state.commands.iter().find(|c| c.id == CommandId::ResetBrush).unwrap().enabled
     };
@@ -208,7 +208,7 @@ fn working_size_flow_and_strength_edits_do_not_count_as_brush_changes() {
     s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
     assert!((s.engine.configured_brush().diameter - 48.0).abs() < 1e-4);
     assert!((s.engine.configured_brush().flow - 0.45).abs() < 1e-4);
-    assert!((s.engine.configured_brush().spacing - layer_core::default_brush(DefaultBrushPreset::Paintbrush).spacing).abs() < 1e-4);
+    assert!((s.engine.configured_brush().spacing - layer_core::default_brush(DefaultBrushPreset::Bright).spacing).abs() < 1e-4);
     assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, 0);
 
     s.dispatch(UiAction::SetToolSetting { id: "smoothing_strength".into(), value: 0.4 }).unwrap();
@@ -429,7 +429,7 @@ fn the_tool_panel_shows_key_settings_and_brush_settings_turns_others_on_for_that
 #[test]
 fn reset_brush_ends_the_tool_panel_and_resets_with_brush_settings_closed() {
     let mut s = session(Platform::Gtk);
-    let spray = DefaultBrushPreset::Spray as u32;
+    let spray = DefaultBrushPreset::SprayCan as u32;
     s.dispatch(UiAction::SelectBrush { id: spray }).unwrap();
     let reset = |s: &UiSession<Recorder>| {
         let commands = s.state.tool_actions.iter().map(|action| action.command).collect::<Vec<_>>();
@@ -729,8 +729,8 @@ fn the_liquify_pad_follows_the_stroke() {
 #[test]
 fn editor_controls_color_section_more_flags_and_tool_panel_items_work_end_to_end() {
     use crate::{BrushSettingsAction, BrushSettingsSection, PenInput};
-    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let mut s = open_brush_settings(DefaultBrushPreset::Bright);
+    let pb = DefaultBrushPreset::Bright as u32;
     let view = s.state.brush_settings.clone().unwrap();
 
     assert!(view.group(BrushSettingsSection::Tip).unwrap().rows.iter().any(|r| r.setting.id == "roundness" && r.basic && r.in_use));
@@ -889,7 +889,7 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     let pb = DefaultBrushPreset::Paintbrush as u32;
     let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().expect("stamp brush has tip well");
     assert_eq!(tip.shape, BrushTipShape::Round);
-    assert_eq!(tip.tiles.len(), 7);
+    assert_eq!(tip.tiles.len(), layer_core::tip_masks::BUILTIN_TIPS.len());
     assert!(tip.order.is_none());
     assert!(tip.import.is_some());
     assert!(!tip.changed);
@@ -1283,7 +1283,7 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                                 .filter(|v| (*v - current).abs() > 0.5),
                             _ => None,
                         })
-                        .expect("choice has alternative option")
+                        .unwrap_or_else(|| panic!("{preset:?} choice {id} has no alternative option"))
                 }
                 _ => unreachable!(),
             };
@@ -1639,7 +1639,7 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
                 ToolOption::Choice { items, .. } => items
                     .iter()
                     .find(|item| !item.selected)
-                    .expect("choice has unselected option")
+                    .unwrap_or_else(|| panic!("{preset:?} choice {id} has no unselected option"))
                     .action
                     .clone(),
                 _ => unreachable!(),
@@ -2349,7 +2349,7 @@ fn short_multiwindow_viewport_fits_brush_settings_inside_work_area() {
 fn tool_set_exposes_shared_tap_action_and_tip_leading_rows() {
     use crate::BrushSettingsAction;
     let mut s = session(Platform::Gtk);
-    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let pb = DefaultBrushPreset::Bright as u32;
     s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
     let selected = s.state.tool_set.subtools.iter().find(|item| item.selected).unwrap();
     assert_eq!(selected.tap_action, Some(UiAction::Invoke { command: CommandId::EditBrush }));
@@ -2751,7 +2751,7 @@ fn brush_settings_search_empty_state_reports_no_match_and_covers_wells_and_pen()
 #[test]
 fn brush_name_check_validates_blank_long_and_taken_names() {
     use crate::BrushSettingsAction;
-    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
+    let mut s = open_brush_settings(DefaultBrushPreset::Bright);
     assert!(s.state.brush_settings.as_ref().unwrap().name_check.is_none());
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
     let view = s.state.brush_settings.as_ref().unwrap();
@@ -2759,8 +2759,8 @@ fn brush_name_check_validates_blank_long_and_taken_names() {
     assert!(check.error("").is_some());
     assert!(check.error("   ").is_some());
     assert!(check.error(&"a".repeat(61)).is_some());
-    assert!(check.error("Paintbrush").is_some());
-    assert!(check.error("paintbrush").is_some());
+    assert!(check.error("Brightling").is_some());
+    assert!(check.error("brightling").is_some());
     assert!(check.error(&view.title).is_none());
     assert!(check.error("Fresh Custom Brush").is_none());
 }

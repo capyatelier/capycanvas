@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) type Pixels = (u32, u32, Vec<u8>);
-type Generate = fn() -> Result<Pixels, GpuRasterError>;
+type Generate = fn(&'static str) -> Result<Pixels, GpuRasterError>;
 
 type PreparedPixels = std::sync::Mutex<Option<Result<Pixels, GpuRasterError>>>;
 struct Mask {
@@ -15,11 +15,10 @@ impl Masks {
     pub fn new() -> Self {
         Self(
             builtin_masks()
-                .into_iter()
                 .filter(|(id, _)| *id != WHITE_MASK_ASSET)
                 .map(|(id, generate)| Mask {
                     id: AssetId::from(id),
-                    pixels: Deferred::new(move || std::sync::Mutex::new(Some(generate()))),
+                    pixels: Deferred::new(move || std::sync::Mutex::new(Some(generate(id)))),
                     requested: false,
                     uploaded: false,
                 })
@@ -68,22 +67,14 @@ impl Masks {
 
 // Recipes are cheap to enumerate. Procedural textures are generated only when
 // selected by the startup dependency queue (or immediately by eager hosts).
-pub(super) fn builtin_masks() -> [(&'static str, Generate); 10] {
-    fn tip(asset: &'static str) -> Result<Pixels, GpuRasterError> {
-        Ok(layer_core::tip_masks::builtin_tip_pixels(asset).expect("built-in tip"))
-    }
-    [
-        (WHITE_MASK_ASSET, || Ok((1, 1, vec![255]))),
-        (bristle_table::HAIRS_ASSET, || Ok(bristle_table::hairs())),
-        (bristle_table::FIELD_ASSET, || Ok(bristle_table::field())),
-        (layer_core::ROUGH_BLOB_TIP_ASSET, || tip(layer_core::ROUGH_BLOB_TIP_ASSET)),
-        (layer_core::SPLATTER_TIP_ASSET, || tip(layer_core::SPLATTER_TIP_ASSET)),
-        (layer_core::BRISTLE_LINES_TIP_ASSET, || tip(layer_core::BRISTLE_LINES_TIP_ASSET)),
-        (layer_core::NARROW_ELLIPSE_TIP_ASSET, || tip(layer_core::NARROW_ELLIPSE_TIP_ASSET)),
-        (layer_core::LEAF_TIP_ASSET, || tip(layer_core::LEAF_TIP_ASSET)),
-        (layer_core::SCATTERED_DOTS_TIP_ASSET, || tip(layer_core::SCATTERED_DOTS_TIP_ASSET)),
-        (WATERCOLOR_TIP_TEXTURE_ASSET, || tip(WATERCOLOR_TIP_TEXTURE_ASSET)),
-    ]
+pub(super) fn builtin_masks() -> impl Iterator<Item = (&'static str, Generate)> {
+    let tables: [(&'static str, Generate); 3] = [
+        (WHITE_MASK_ASSET, |_| Ok((1, 1, vec![255]))),
+        (bristle_table::HAIRS_ASSET, |_| Ok(bristle_table::hairs())),
+        (bristle_table::FIELD_ASSET, |_| Ok(bristle_table::field())),
+    ];
+    let tip: Generate = |asset| Ok(layer_core::tip_masks::builtin_tip_pixels(asset).expect("built-in tip"));
+    tables.into_iter().chain(layer_core::tip_masks::BUILTIN_TIPS.map(|asset| (asset, tip)))
 }
 
 #[cfg(test)]

@@ -1709,8 +1709,8 @@ fn dab_settings_change_the_brush_stamp_wherever_a_brush_has_them() {
         layer_render::DabStyle { spacing: b.style.spacing, ..a.style.clone() } == b.style && a.dabs == b.dabs && a.shape_strength == b.shape_strength;
     let mut s = session(Platform::Gtk);
     let mut seen = std::collections::BTreeSet::new();
-    for choice in brush_catalog().collect::<Vec<_>>() {
-        s.dispatch(UiAction::SelectBrush { id: choice.id }).unwrap();
+    for id in DefaultBrushPreset::ALL.map(|preset| preset as u32) {
+        s.dispatch(UiAction::SelectBrush { id }).unwrap();
         let (before, _) = s.stamp_request().unwrap();
         for control in s.state().tool_settings.clone() {
             let n = &control.numeric;
@@ -1719,7 +1719,7 @@ fn dab_settings_change_the_brush_stamp_wherever_a_brush_has_them() {
             let changed = !same(&before, &s.stamp_request().unwrap().0);
             s.dispatch(UiAction::SetToolSetting { id: control.id.into(), value: control.value }).unwrap();
             if crate::tool_settings::shapes_dab(control.id) && control.id != "angle" {
-                assert!(changed, "{} changes the stamp of brush {}", control.id, choice.id);
+                assert!(changed, "{} changes the stamp of brush {}", control.id, id);
             }
             if crate::tool_settings::shapes_dab(control.id) && changed {
                 seen.insert(control.id);
@@ -1935,7 +1935,7 @@ fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
         })
         .unwrap();
 
-        for preset in [P::GPen, P::Paintbrush, P::Spray] {
+        for preset in [P::GPen, P::Bright, P::Spray] {
             s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
 
             let options_before = s.state().toolbar_component(ToolbarControl::TOOL_OPTIONS).unwrap();
@@ -1992,7 +1992,7 @@ fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
     }
 
     let mut gtk = session(Platform::Gtk);
-    gtk.dispatch(UiAction::SelectBrush { id: P::Paintbrush as u32 }).unwrap();
+    gtk.dispatch(UiAction::SelectBrush { id: P::Airbrush as u32 }).unwrap();
     let size = gtk.state().tool_settings.iter().find(|setting| setting.id == "size").unwrap();
     assert_eq!(size.details.inputs, [crate::PenInput::Pressure]);
     assert_eq!(size.details.pen_tooltip.as_ref(), "Pressure");

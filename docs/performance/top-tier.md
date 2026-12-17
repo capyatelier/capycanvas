@@ -45,6 +45,21 @@ which waits 8 s for its shaders on both builds.
   and Molesworth pay for. Both now miss the p99 gap, and Molesworth falls just
   short of the rate.
 
+Wet brushes, measured 2026-12-17, the stamp engine of `8c17b1e35` → the current one
+with the same brushes: a photo at 25%, four-second pen strokes at 8,000 canvas px/s,
+the worst contact after an app switch. A contact right after one in the same build
+starts slower on both.
+
+| Row | Fresh input updates/s, before → after | Fresh input p99 gap ms |
+| --- | ---: | ---: |
+| Oil Paint | 188.7 → 195.1 | 20.6 → 19.5 |
+| Acrylic Round | 194.3 → 197.8 | 19.2 → 20.3 |
+| Spott | 185.5 → 199.2 | 19.0 → 22.0 |
+| G-Pen | 184.5 → 180.1 | 43.4 → 41.3 |
+
+- Oil Paint and Painting Knife keep up at 512 px, 55 ms behind the pen on both
+  builds.
+
 ## Stroke patches at 100%
 
 Measured 2026-11-18 against `b8f470bb4`: benchmark APKs in ABBA order, candidate

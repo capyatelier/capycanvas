@@ -65,7 +65,7 @@ fn tool_group_commands_publish_medium_choices_and_remember_dynamic_icons() {
     for platform in Platform::ALL {
         for (command, groups) in [
             (CommandId::Pencil, &[ToolGroup::Pencil, ToolGroup::Charcoal, ToolGroup::Pastel][..]),
-            (CommandId::Pen, &[ToolGroup::Pen, ToolGroup::Ink][..]),
+            (CommandId::Pen, &[ToolGroup::Pen, ToolGroup::Ink, ToolGroup::Marker][..]),
             (CommandId::Brush, &[ToolGroup::Watercolor, ToolGroup::Paint, ToolGroup::Oil][..]),
         ] {
             let control = ToolbarControl::Command { command };
@@ -237,7 +237,7 @@ fn paint_groups_keep_all_blenders_at_their_origin() {
     let tile = tiles.iter().find(|tile| tile.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }).unwrap().id;
     let anchor = DrawerAnchor::Tile { panel: Panel::Toolbar, tile };
     s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }) }).unwrap();
-    let groups = [(ToolGroup::Blend, 8), (ToolGroup::WetPaint, 5), (ToolGroup::Effects, 7)];
+    let groups = [(ToolGroup::Blend, 10), (ToolGroup::WetPaint, 5), (ToolGroup::Effects, 7)];
     let variants = groups.map(|(group, _)| ToolVariant::BrushGroup { group });
     assert_eq!(slot_menu(&s, anchor).into_iter().map(|item| item.action.unwrap()).collect::<Vec<_>>(),
         variants.map(|variant| UiAction::ChooseToolVariant { anchor, variant }));
@@ -291,7 +291,7 @@ fn tool_group_presets_leave_pinned_brushes_as_leaf_controls() {
         let (mut s, panel, ids) = group_fixture(Platform::Gtk, &[control]);
         let anchor = DrawerAnchor::Tile { panel, tile: ids[0] };
         let menu = slot_menu(&s, anchor);
-        let count = match command { CommandId::Airbrush => 2, _ => tools::brush_ids().filter(|&id| tools::tool(id).command() == command).count() };
+        let count = match command { CommandId::Airbrush => 3, _ => tools::brush_ids().filter(|&id| tools::tool(id).command() == command).count() };
         assert_eq!(menu.len(), count);
         for item in menu {
             let Some(UiAction::ChooseToolVariant { variant: ToolVariant::BrushPreset { id }, .. }) = item.action else { panic!("single-medium groups publish brush presets") };
@@ -1159,8 +1159,8 @@ fn window_workspace_inheritance_replaces_slot_memory_and_keeps_document_tool_sta
 fn preset_icons_follow_catalog_rows_remembered_tiles_and_canvas_cursors() {
     for platform in Platform::ALL {
         for (preset, icon) in [
-            (DefaultBrushPreset::Marker, "marker"),
-            (DefaultBrushPreset::Spray, "spray"),
+            (DefaultBrushPreset::Chisel, "marker"),
+            (DefaultBrushPreset::SprayCan, "spray"),
         ] {
             let (mut s, panel, ids) = slot_fixture(platform, &[ToolSlotId::Drawing]);
             let anchor = DrawerAnchor::Tile { panel, tile: ids[0] };

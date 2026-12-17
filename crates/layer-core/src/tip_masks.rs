@@ -12,7 +12,40 @@ pub const MAX_TIP_SIDE: u32 = 512;
 pub const MAX_STORED_TIP_SIDE: u32 = 1024;
 pub const TIP_ASSET_PREFIX: &str = "tip://";
 
-pub const BUILTIN_TIPS: [&str; 7] = [
+macro_rules! image_tips {
+    ($($asset:ident = $name:literal;)+) => {
+        $(pub const $asset: &str = concat!("builtin:brush-tip/", $name, "-v1");)+
+        const IMAGE_TIPS: &[(&str, &[u8])] =
+            &[$(($asset, include_bytes!(concat!("../../../assets/brushes/tips/", $name, ".png")))),+];
+    };
+}
+
+image_tips! {
+    SPLIT_LEAD_TIP_ASSET = "split-lead";
+    CHISEL_FELT_TIP_ASSET = "chisel-felt";
+    BULLET_FELT_TIP_ASSET = "bullet-felt";
+    INK_HAIRS_TIP_ASSET = "ink-hairs";
+    PAINT_FELT_TIP_ASSET = "paint-felt";
+    SOOT_TIP_ASSET = "soot";
+    POWDER_CAKE_TIP_ASSET = "powder-cake";
+    WAX_STICK_TIP_ASSET = "wax-stick";
+    SCUMBLE_RAG_TIP_ASSET = "scumble-rag";
+    SPRAY_MIST_TIP_ASSET = "spray-mist";
+    PAINT_DROPS_TIP_ASSET = "paint-drops";
+    BRIGHT_BRISTLES_TIP_ASSET = "bright-bristles";
+    GOUACHE_FLAT_TIP_ASSET = "gouache-flat";
+    HOG_BRISTLES_TIP_ASSET = "hog-bristles";
+    SOFT_FLAT_TIP_ASSET = "soft-flat";
+    ROUND_BRISTLES_TIP_ASSET = "round-bristles";
+    KNIFE_EDGE_TIP_ASSET = "knife-edge";
+    SMALL_DAB_TIP_ASSET = "small-dab";
+    CLOTH_PAD_TIP_ASSET = "cloth-pad";
+    DRY_BRISTLES_TIP_ASSET = "dry-bristles";
+    LOADED_BRISTLES_TIP_ASSET = "loaded-bristles";
+    SMEAR_COMB_TIP_ASSET = "smear-comb";
+}
+
+pub const BUILTIN_TIPS: [&str; 29] = [
     ROUGH_BLOB_TIP_ASSET,
     SPLATTER_TIP_ASSET,
     BRISTLE_LINES_TIP_ASSET,
@@ -20,6 +53,28 @@ pub const BUILTIN_TIPS: [&str; 7] = [
     LEAF_TIP_ASSET,
     SCATTERED_DOTS_TIP_ASSET,
     WATERCOLOR_TIP_TEXTURE_ASSET,
+    SPLIT_LEAD_TIP_ASSET,
+    CHISEL_FELT_TIP_ASSET,
+    BULLET_FELT_TIP_ASSET,
+    INK_HAIRS_TIP_ASSET,
+    PAINT_FELT_TIP_ASSET,
+    SOOT_TIP_ASSET,
+    POWDER_CAKE_TIP_ASSET,
+    WAX_STICK_TIP_ASSET,
+    SCUMBLE_RAG_TIP_ASSET,
+    SPRAY_MIST_TIP_ASSET,
+    PAINT_DROPS_TIP_ASSET,
+    BRIGHT_BRISTLES_TIP_ASSET,
+    GOUACHE_FLAT_TIP_ASSET,
+    HOG_BRISTLES_TIP_ASSET,
+    SOFT_FLAT_TIP_ASSET,
+    ROUND_BRISTLES_TIP_ASSET,
+    KNIFE_EDGE_TIP_ASSET,
+    SMALL_DAB_TIP_ASSET,
+    CLOTH_PAD_TIP_ASSET,
+    DRY_BRISTLES_TIP_ASSET,
+    LOADED_BRISTLES_TIP_ASSET,
+    SMEAR_COMB_TIP_ASSET,
 ];
 
 const BUILTIN_TIP_PREVIEWS: &[u8] = include_bytes!("../../../assets/brushes/tip_previews.gray");
@@ -54,7 +109,10 @@ pub fn builtin_tip_pixels(asset: &str) -> Option<(u32, u32, Vec<u8>)> {
         LEAF_TIP_ASSET => procedural_leaf(),
         SCATTERED_DOTS_TIP_ASSET => procedural_scattered_dots(),
         WATERCOLOR_TIP_TEXTURE_ASSET => procedural_watercolor_tip(),
-        _ => return None,
+        _ => {
+            let (_, png) = IMAGE_TIPS.iter().find(|(id, _)| *id == asset)?;
+            return Some(decode_tip_png(png).expect("built-in tip image"));
+        }
     };
     Some((TIP_MASK_SIZE, TIP_MASK_SIZE, pixels))
 }
@@ -530,7 +588,7 @@ mod tests {
         let mut hashes = std::collections::BTreeSet::new();
         for asset in BUILTIN_TIPS {
             let (w, h, pixels) = builtin_tip_pixels(asset).expect("built-in tip pixels");
-            assert_eq!((w, h), (TIP_MASK_SIZE, TIP_MASK_SIZE));
+            assert!(w == h && (TIP_MASK_SIZE..=MAX_TIP_SIDE).contains(&w), "{asset} is {w} by {h}");
             assert_eq!(pixels.len(), (w * h) as usize);
             assert!(pixels.iter().copied().max().unwrap_or(0) >= 200, "{asset} has strong coverage");
             assert!(pixels.iter().copied().min().unwrap_or(255) == 0, "{asset} has transparent margin");

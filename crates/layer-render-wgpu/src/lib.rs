@@ -35,7 +35,7 @@ use layer_core::{
     AssetId, BrushAccumulation, BrushBlendMode, BrushExecution,
     BrushTip,
     LiquifyMode,
-    StrokeId, WATERCOLOR_TIP_TEXTURE_ASSET,
+    StrokeId,
 };
 use layer_core::authored::{OccurrenceHandle, OccurrenceContent, SourceTarget, EvaluationContext};
 use layer_core::{SceneView, SceneSnapshot, SceneScope};
@@ -1865,7 +1865,7 @@ impl WgpuRasterizer {
     #[cfg(not(target_arch="wasm32"))]
     fn install_builtin_masks(&mut self) -> Result<(), GpuRasterError> {
         for (id, generate) in builtin_masks::builtin_masks() {
-            let (width, height, pixels) = generate()?;
+            let (width, height, pixels) = generate(id)?;
             self.upload_mask(&AssetId::from(id), width, height, width, &pixels)?;
         }
         Ok(())

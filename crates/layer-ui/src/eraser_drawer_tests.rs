@@ -343,9 +343,12 @@ fn eraser_drawer_borrowed_eraser_keeps_eraser_icon_and_leaves_drawing_button_and
 fn eraser_drawer_rejects_wet_and_watercolor_brushes_and_preserves_holds_and_transparency() {
     let charcoal = DefaultBrushPreset::Charcoal as u32;
     let mut s = session(Platform::Gtk);
-    for group in [ToolGroup::Watercolor, ToolGroup::Oil, ToolGroup::Blend, ToolGroup::Liquify, ToolGroup::Retouch] {
+    for group in [ToolGroup::Watercolor, ToolGroup::Blend, ToolGroup::Liquify, ToolGroup::Retouch] {
         let ineligible = first_ineligible_brush(&s, group);
         assert!(s.dispatch(UiAction::SelectEraserBrush { id: ineligible }).is_err());
+    }
+    for id in tools::brush_ids().filter(|&id| tools::group(id) == ToolGroup::Blend) {
+        assert!(!s.tools.can_erase(id), "{id}");
     }
 
     s.dispatch(UiAction::SelectBrush { id: charcoal }).unwrap();
@@ -406,7 +409,7 @@ fn eraser_drawer_library_projection_and_mixed_set_reordering_preserve_hidden_mem
     assert_eq!(lib.eyebrow.as_ref(), "Erasers");
     assert_eq!(lib.sets[0].key, SetKey::Builtin(ToolGroup::Eraser));
     assert!(!lib.sets.iter().any(|r| r.key == SetKey::Builtin(ToolGroup::Watercolor)));
-    assert!(!lib.sets.iter().any(|r| r.key == SetKey::Builtin(ToolGroup::Oil)));
+    assert!(!lib.sets.iter().any(|r| r.key == SetKey::Builtin(ToolGroup::Blend)));
     assert!(!lib.sets.iter().any(|r| r.key == SetKey::Builtin(ToolGroup::Liquify)));
     assert!(lib.sets.len() >= 3);
     let second_set = lib.sets[1].key;

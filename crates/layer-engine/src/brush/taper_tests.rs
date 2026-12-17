@@ -20,7 +20,7 @@ fn mapped_fixed_zones_and_bounded_preview_chain() {
     assert!(kept.len() < 32 && kept.windows(2).all(|ij| ij[1] - ij[0] <= 32));
 }
 
-const STAMPS: [DefaultBrushPreset; 8] = [
+const STAMPS: [DefaultBrushPreset; 25] = [
     DefaultBrushPreset::Eraser,
     DefaultBrushPreset::SoftEraser,
     DefaultBrushPreset::Paintbrush,
@@ -29,6 +29,23 @@ const STAMPS: [DefaultBrushPreset; 8] = [
     DefaultBrushPreset::Spray,
     DefaultBrushPreset::DualTexture,
     DefaultBrushPreset::OpaqueGouache,
+    DefaultBrushPreset::Sketcher,
+    DefaultBrushPreset::PaintMarker,
+    DefaultBrushPreset::Smoky,
+    DefaultBrushPreset::PowderPastel,
+    DefaultBrushPreset::OilStick,
+    DefaultBrushPreset::Scumble,
+    DefaultBrushPreset::Bright,
+    DefaultBrushPreset::SprayCan,
+    DefaultBrushPreset::Spatter,
+    DefaultBrushPreset::GouacheFlat,
+    DefaultBrushPreset::AcrylicRound,
+    DefaultBrushPreset::Scrub,
+    DefaultBrushPreset::Spotter,
+    DefaultBrushPreset::AllaPrima,
+    DefaultBrushPreset::HogFlat,
+    DefaultBrushPreset::Mongoose,
+    DefaultBrushPreset::PaintingKnife,
 ];
 
 const MATERIALS: [DefaultBrushPreset; 3] = [

@@ -64,6 +64,7 @@ impl BrushSetFamily {
                 ToolGroup::Pencil,
                 ToolGroup::Pen,
                 ToolGroup::Ink,
+                ToolGroup::Marker,
                 ToolGroup::Charcoal,
                 ToolGroup::Pastel,
                 ToolGroup::Watercolor,

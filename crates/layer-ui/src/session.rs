@@ -12399,7 +12399,7 @@ mod tests {
             );
             let lib = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
             let sets: Vec<_> = lib.sets.iter().map(|set| (set.key, set.label.clone())).collect();
-            assert_eq!(sets.len(), 9);
+            assert_eq!(sets.len(), 10);
             assert!(sets.iter().all(|(_, label)| !matches!(label.as_ref(), "Eraser" | "Blend" | "Liquify")));
             let mut remembered = Vec::new();
             for (set, _) in sets {

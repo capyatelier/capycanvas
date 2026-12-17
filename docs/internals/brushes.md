@@ -20,7 +20,7 @@ captured for a stroke. It includes the tip, spacing, sensor mappings, color and
 rendering behavior. Built-in definitions live in
 [`presets.rs`](../../crates/layer-core/src/presets.rs); shared tool controls expose
 the editable settings.
-Preset constructors share liquify settings, painter mappings and paper grain. Grain brushes read the drawing's [Paper](../development/paper.md); a preset sets only how strongly it catches the tooth. Deep Charcoal, Light Charcoal, Chalk and the Grainy Blender are the exceptions: their grain is their look, so each names a built-in paper with `fixed_paper_grain`.
+Preset constructors share liquify settings, painter mappings and paper grain. Grain brushes read the drawing's [Paper](../development/paper.md); a preset sets only how strongly it catches the tooth. Deep Charcoal, Light Charcoal, Chalk and the Grainy Blender are the exceptions: their grain is their look, so each names a built-in paper with `fixed_paper_grain`. The image-tip brushes in [`stamp_presets.rs`](../../crates/layer-core/src/stamp_presets.rs) that catch a tooth name one too, except Design Pencil and Paint Marker, which read the drawing's.
 
 Strength is the primary application control: pigment transfer for drawing,
 removal for erasing, mixing for smudging and deformation for Liquify. Painting
@@ -224,9 +224,10 @@ layer and lays no color of its own. They come in three sets:
   the Blending Stump, which pushes pigment into the paper's tooth and deepens
   the tone without dragging it, the Tissue, which spreads it softly over the
   peaks and lifts some away, the Grainy Blender, which puts the paper tooth
-  back, the Texture-Keeping Blender, which keeps fine brush texture over the
-  blended color, and the Hue Blender, which blends hue and saturation but keeps
-  every pixel's lightness.
+  back, the Textured Blender, which drags paint with a rough cloth, Hessle,
+  which drags it through a canvas weave, Slaidburn, which drags it with separate
+  bristles, and the Hue Blender, which blends hue and saturation but keeps every
+  pixel's lightness.
 - **Paint mixing**, which moves paint as a brush or knife does: the Natural
   Blender, the Wet Blender, which carries what each part of the tip picked up
   and runs dry, the Color Mixer, which carries one color averaged over the tip,
@@ -314,7 +315,8 @@ Color pickup controls the pulling of paint along the stroke.
 | Grainy Blender | Spread, Texture strength | Color pickup, Streaks |
 | Bristle Blender | Color pickup, Streaks, Spread | Texture strength |
 | Blending Knife | Color pickup, Streaks | Texture strength |
-| Texture-Keeping Blender | Texture kept, Detail size, Spread | Color pickup |
+| Textured Blender, Slaidburn | Color pickup | — |
+| Hessle | Color pickup, Texture strength | — |
 | Hue Blender | Blend lightness, Spread | Color pickup |
 | Wet Blender | Color pickup, Dilution, Average pickup | Paint load, Pressure refill, Persistence |
 | Color Mixer | Color pickup, Average pickup, Persistence | Paint load, Dilution, Pressure refill |

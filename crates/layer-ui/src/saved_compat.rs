@@ -367,7 +367,7 @@ fn complete_editing(english:&Localizer)->EditingState {
     editing.tools.record_eraser_recent(charcoal);
     editing.preset = DefaultBrushPreset::Eraser as u32;
     editing.eraser_active = Some(charcoal);
-    let own = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
+    let own = editing.tools.duplicate(DefaultBrushPreset::Scumble as u32,english).unwrap();
     editing.tools.ensure_brush_uid(own);
     editing.tools.set_brush_type(own, crate::BrushType::WetPaint).unwrap();
     editing.tools.update_default(own).unwrap();
@@ -376,7 +376,7 @@ fn complete_editing(english:&Localizer)->EditingState {
         brush.meta = Some(crate::BrushMeta {
             maker: Some("Coverage".into()),
             pack: Some("Coverage Pack".into()),
-            original_name: Some("Paintbrush".into()),
+            original_name: Some("Scumble".into()),
             source_file: Some("coverage.capybrushes".into()),
             source_uid: Some(PortableId::random()),
         });
@@ -407,8 +407,8 @@ fn complete_editing(english:&Localizer)->EditingState {
         options.tilt_gates.insert(layer_core::TiltGateChannel::ScatterAcross, layer_core::TiltGate { enabled: true, angle: Some(0.3) });
         brush.options = Some(options);
     }
-    let own2 = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
-    let own3 = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
+    let own2 = editing.tools.duplicate(DefaultBrushPreset::Scumble as u32,english).unwrap();
+    let own3 = editing.tools.duplicate(DefaultBrushPreset::Scumble as u32,english).unwrap();
     editing.tools.ensure_brush_uid(own3);
     editing.tools.delete(own3).unwrap();
     let own_set = editing.tools.new_set(Tool::Brush, english).unwrap();

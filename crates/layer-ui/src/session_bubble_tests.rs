@@ -2897,7 +2897,7 @@ fn blender_profiles() -> Vec<(DefaultBrushPreset, &'static [&'static str])> {
         (SoftBlender, &["pull", "spread"]), (BlendingStump, &["pull", "spread"]), (Tissue, &["pull", "spread"]),
         (Blur, &["spread"]), (GrainyBlender, &["spread", "grain_depth"]),
         (BristleBlender, &["pull", "streaks", "spread"]), (BlendingKnife, &["pull", "streaks"]),
-        (TextureBlender, &["texture_kept", "detail_size", "spread"]), (HueBlender, &["blend_lightness", "spread"]),
+        (TexturedSmear, &["pull"]), (CanvasSmear, &["pull", "grain_depth"]), (StreakySmear, &["pull"]), (HueBlender, &["blend_lightness", "spread"]),
         (WetBlender, &["pull", "dilution", "average_pickup"]), (ColorMixer, &["pull", "average_pickup", "persistence"]),
         (PainterlyBlender, &["spread", "stretch"]), (CombBlender, &["edge_keeping", "spread"]),
         (ScatterBlender, &["spread", "scatter_cell_size", "grit"]), (Sharpen, &["sharpness", "spread"]),

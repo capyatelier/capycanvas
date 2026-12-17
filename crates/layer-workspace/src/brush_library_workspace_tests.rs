@@ -374,13 +374,13 @@ fn run_undo_independent_remote_refusal_and_neighbors_suite<S: RawStoreInspect>(
 ) {
     let gpen = DefaultBrushPreset::GPen as u32;
     let monoline = DefaultBrushPreset::Monoline as u32;
-    let spray = DefaultBrushPreset::Spray as u32;
+    let airbrush = DefaultBrushPreset::Airbrush as u32;
     let pencil = DefaultBrushPreset::Pencil as u32;
     let mut a = ControllerWindow::open(store.clone(), platform, 1_000);
     let mut b = ControllerWindow::open(store.clone(), platform, 2_000);
 
-    a.dispatch(UiAction::SelectBrush { id: spray });
-    b.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
+    b.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     b.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
     let orig_hardness = a.host.session.engine().brush().hardness;
@@ -391,7 +391,7 @@ fn run_undo_independent_remote_refusal_and_neighbors_suite<S: RawStoreInspect>(
     b.flush_save();
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
     assert!((a.host.session.engine().brush().hardness - orig_hardness).abs() < 1e-3);
-    assert!((a.editing().tools.overrides[&spray]["spacing"] - 0.88).abs() < 1e-3);
+    assert!((a.editing().tools.overrides[&airbrush]["spacing"] - 0.88).abs() < 1e-3);
 
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let copy_a = a.editing().preset;
@@ -405,7 +405,7 @@ fn run_undo_independent_remote_refusal_and_neighbors_suite<S: RawStoreInspect>(
     assert!(a.editing().tools.has_own_brush(copy_a));
     assert!((a.editing().tools.overrides[&copy_a]["hardness"] - 0.15).abs() < 1e-3);
 
-    a.dispatch(UiAction::SelectBrush { id: spray });
+    a.dispatch(UiAction::SelectBrush { id: airbrush });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate });
     let copy_slot = a.editing().preset;
     a.dispatch(UiAction::SelectBrush { id: copy_slot });
@@ -416,20 +416,20 @@ fn run_undo_independent_remote_refusal_and_neighbors_suite<S: RawStoreInspect>(
     a.dispatch_without_pump(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
     a.pump();
     assert!(!a.editing().tools.has_own_brush(copy_slot));
-    assert_eq!(a.editing().tools.deleted.get(&copy_slot), Some(&spray));
+    assert_eq!(a.editing().tools.deleted.get(&copy_slot), Some(&airbrush));
     assert_ne!(a.editing().tool_slots.choices.get(&ToolSlotId::Paint), Some(&ToolVariant::BrushPreset { id: copy_slot }));
 
     a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PinBrush { id: gpen } });
     a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PinBrush { id: monoline } });
-    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PinBrush { id: spray } });
+    a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PinBrush { id: airbrush } });
     a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::UnpinBrush { id: monoline } });
     b.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::PinBrush { id: pencil } });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
-    assert_eq!(pinned_ids(&a.editing().tools), vec![gpen, monoline, spray, pencil]);
+    assert_eq!(pinned_ids(&a.editing().tools), vec![gpen, monoline, airbrush, pencil]);
 
     a.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::UnpinBrush { id: monoline } });
     b.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::UnpinBrush { id: gpen } });
-    b.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::UnpinBrush { id: spray } });
+    b.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::UnpinBrush { id: airbrush } });
     a.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo });
     assert_eq!(pinned_ids(&a.editing().tools), vec![pencil, monoline]);
     assert_eq!(store.pending_count(), 0);

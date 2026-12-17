@@ -93,6 +93,24 @@ which waits 13 s for its shaders on both builds.
   and Molesworth pay for. Molesworth and Anemone miss the rate on both builds,
   and Eddystone the p99 gap.
 
+### Wet stamp brushes
+
+Measured 2026-12-17 on the XP-Pen Magic Note Pad, the stamp engine of `8c17b1e35`
+→ the current one with the same brushes: a photo at 25%, four-second pen strokes at
+8,000 canvas px/s, two contacts per build, thermal status 0. Lag runs from a pen
+sample to the GPU finishing its paint.
+
+| Row | Fresh input updates/s, before → after | Fresh input p99 gap ms | Median lag ms |
+| --- | ---: | ---: | ---: |
+| Oil Paint | 144.1 → 155.5 | 19.2 → 16.5 | 21.1 → 19.5 |
+| Acrylic Round | 131.0 → 151.5 | 19.3 → 18.5 | 23.1 → 20.1 |
+| Spott | 122.2 → 134.1 | 16.6 → 19.9 | 29.0 → 23.4 |
+| Textured Blender | 112.5 → 125.1 | 28.5 → 23.1 | 25.7 → 24.1 |
+| G-Pen | 153.4 → 156.2 | 14.4 → 14.4 | 16.4 → 16.1 |
+
+- At 512 px the GPU is full on both builds and paint falls behind. After ten
+  seconds Oil Paint lags 1.00 → 0.73 s and Painting Knife 2.03 → 1.94 s.
+
 ## Stroke patches at 100%
 
 Measured 2026-11-18 against `b8f470bb4`: benchmark APKs in ABBA order, candidate

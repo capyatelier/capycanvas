@@ -119,12 +119,35 @@ pub enum DefaultBrushPreset {
     Fude = 86,
     FlyingWhite = 87,
     InkWash = 88,
+    Sketcher = 89,
+    Chisel = 90,
+    BulletTip = 91,
+    BrushNib = 92,
+    PaintMarker = 93,
+    Smoky = 94,
+    PowderPastel = 95,
+    OilStick = 96,
+    Scumble = 97,
+    Bright = 98,
+    SprayCan = 99,
+    Spatter = 100,
+    TexturedSmear = 101,
+    CanvasSmear = 102,
+    StreakySmear = 103,
+    GouacheFlat = 104,
+    AcrylicRound = 105,
+    Scrub = 106,
+    Spotter = 107,
+    AllaPrima = 108,
+    HogFlat = 109,
+    Mongoose = 110,
+    PaintingKnife = 111,
     HardEraser = 201,
     SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 89] = [
+    pub const ALL: [Self; 112] = [
         Self::GPen, Self::Pencil, Self::Eraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
@@ -142,6 +165,10 @@ impl DefaultBrushPreset {
         Self::DryBrush, Self::Rigger, Self::ClearWater, Self::LiftingBrush, Self::Filbert, Self::Charger,
         Self::GrainPencil, Self::Woodless, Self::Mechanical, Self::ColorLead, Self::DeepCharcoal, Self::LightCharcoal,
         Self::MaruPen, Self::KaburaPen, Self::FountainPen, Self::Fude, Self::FlyingWhite, Self::InkWash,
+        Self::Sketcher, Self::Chisel, Self::BulletTip, Self::BrushNib, Self::PaintMarker, Self::Smoky,
+        Self::PowderPastel, Self::OilStick, Self::Scumble, Self::Bright, Self::SprayCan, Self::Spatter,
+        Self::TexturedSmear, Self::CanvasSmear, Self::StreakySmear, Self::GouacheFlat, Self::AcrylicRound,
+        Self::Scrub, Self::Spotter, Self::AllaPrima, Self::HogFlat, Self::Mongoose, Self::PaintingKnife,
     ];
 }
 
@@ -170,6 +197,14 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         | DefaultBrushPreset::WetInk
         | DefaultBrushPreset::BlottyInk
         | DefaultBrushPreset::BrushedInk => crate::contact_presets::contact_brush(preset),
+        DefaultBrushPreset::Sketcher | DefaultBrushPreset::Chisel | DefaultBrushPreset::BulletTip
+        | DefaultBrushPreset::BrushNib | DefaultBrushPreset::PaintMarker | DefaultBrushPreset::Smoky
+        | DefaultBrushPreset::PowderPastel | DefaultBrushPreset::OilStick | DefaultBrushPreset::Scumble
+        | DefaultBrushPreset::Bright | DefaultBrushPreset::SprayCan | DefaultBrushPreset::Spatter
+        | DefaultBrushPreset::TexturedSmear | DefaultBrushPreset::CanvasSmear | DefaultBrushPreset::StreakySmear
+        | DefaultBrushPreset::GouacheFlat | DefaultBrushPreset::AcrylicRound | DefaultBrushPreset::Scrub
+        | DefaultBrushPreset::Spotter | DefaultBrushPreset::AllaPrima | DefaultBrushPreset::HogFlat
+        | DefaultBrushPreset::Mongoose | DefaultBrushPreset::PaintingKnife => crate::stamp_presets::stamp_brush(preset),
         DefaultBrushPreset::Eraser => BrushSnapshot {
             color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
             diameter: 180.0,
@@ -1096,9 +1131,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 89);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 112);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 89);
+        assert_eq!(unique.len(), 112);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 13] = [
@@ -1224,6 +1259,19 @@ mod tests {
             P::BristleBlender,
             P::PainterlyBlender,
             P::CombBlender,
+            P::OilStick,
+            P::Bright,
+            P::TexturedSmear,
+            P::CanvasSmear,
+            P::StreakySmear,
+            P::GouacheFlat,
+            P::AcrylicRound,
+            P::Scrub,
+            P::Spotter,
+            P::AllaPrima,
+            P::HogFlat,
+            P::Mongoose,
+            P::PaintingKnife,
             P::SoftBlender,
             P::GrainyBlender,
             P::BlendingKnife,

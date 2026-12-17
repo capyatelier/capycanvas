@@ -401,7 +401,7 @@ mod tests {
                     style,
                     dabs: dabs.clone(),
                     bounds,
-                    shape_strength: (preset == DefaultBrushPreset::Eraser).then_some(1.0),
+                    shape_strength: (preset == DefaultBrushPreset::Eraser || brush.moves_paint_only()).then_some(1.0),
                     size: [width, height],
                     colored_ground: false,
                 };

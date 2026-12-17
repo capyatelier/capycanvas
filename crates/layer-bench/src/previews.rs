@@ -154,16 +154,20 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
                 lens(canvas, Preset::Charcoal, charcoal, 26.0, rise, 14.0, 386.0)?;
             }
         }
-        Preset::BlendingKnife => {
+        Preset::BlendingKnife | Preset::TexturedSmear | Preset::CanvasSmear | Preset::StreakySmear => {
             let blocks = if tones.strong[0] > 0.5 { [0x9a9a9a, 0xe4e4e4, 0x6a6a6a, 0xbdbdbd] } else { [0xb0b0b0, 0x353535, 0x7a7a7a, 0x505050] };
             for (k, color) in blocks.map(srgb).into_iter().enumerate() {
                 let from = 14.0 + k as f32 * 93.0;
                 let points: Vec<_> = (0..=40).map(|i| { let x = from + 93.0 * i as f32 / 40.0; (x, centre(x), swell(x).max(0.05)) }).collect();
                 paint(canvas, Preset::GPen, color, 64.0, &points)?;
             }
-            let mut points = vec![];
-            for k in 0..4 { let x = 120.0 + k as f32 * 66.0; points.extend([(x, centre(x) - 24.0 + k as f32 * 3.0), (x + 56.0, centre(x + 56.0) + 24.0 - k as f32 * 3.0)]); }
-            path = blend_study::pressured(blend_study::polyline(&points, 2.0), 0.9);
+            path = if preset == Preset::BlendingKnife {
+                let mut points = vec![];
+                for k in 0..4 { let x = 120.0 + k as f32 * 66.0; points.extend([(x, centre(x) - 24.0 + k as f32 * 3.0), (x + 56.0, centre(x + 56.0) + 24.0 - k as f32 * 3.0)]); }
+                blend_study::pressured(blend_study::polyline(&points, 2.0), 0.9)
+            } else {
+                even(&(25..=190).map(|i| { let x = 2.0 * i as f32; (x, centre(x)) }).collect::<Vec<_>>(), 1.0)
+            };
         }
         Preset::CombBlender => {
             for k in 0..11 {

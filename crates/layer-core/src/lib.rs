@@ -29,6 +29,7 @@ mod contact;
 pub use contact::{BrushBristles, BrushContact, BrushDryMedia, BrushDryPose};
 mod contact_presets;
 pub use contact_presets::CONTACT_BRUSH_PRESETS;
+mod stamp_presets;
 mod effect_catalog;
 mod effects;
 pub mod paper;

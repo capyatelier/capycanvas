@@ -864,7 +864,7 @@ impl SavedBrushTip {
     }
 }
 
-pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 7] = [
+pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 29] = [
     (layer_core::ROUGH_BLOB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUGH_BLOB),
     (layer_core::SPLATTER_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLATTER),
     (layer_core::BRISTLE_LINES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRISTLE_LINES),
@@ -872,6 +872,28 @@ pub(crate) const BUILTIN_TIP_CATALOG: [(&str, MessageId); 7] = [
     (layer_core::LEAF_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_LEAF),
     (layer_core::SCATTERED_DOTS_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SCATTERED_DOTS),
     (layer_core::WATERCOLOR_TIP_TEXTURE_ASSET, MessageId::BRUSH_SETTINGS_TIP_WATERCOLOR),
+    (layer_core::tip_masks::SPLIT_LEAD_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPLIT_LEAD),
+    (layer_core::tip_masks::CHISEL_FELT_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CHISEL_FELT),
+    (layer_core::tip_masks::BULLET_FELT_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BULLET_FELT),
+    (layer_core::tip_masks::INK_HAIRS_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_INK_HAIRS),
+    (layer_core::tip_masks::PAINT_FELT_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_PAINT_FELT),
+    (layer_core::tip_masks::SOOT_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SOOT),
+    (layer_core::tip_masks::POWDER_CAKE_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_POWDER_CAKE),
+    (layer_core::tip_masks::WAX_STICK_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_WAX_STICK),
+    (layer_core::tip_masks::SCUMBLE_RAG_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SCUMBLE_RAG),
+    (layer_core::tip_masks::SPRAY_MIST_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SPRAY_MIST),
+    (layer_core::tip_masks::PAINT_DROPS_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_PAINT_DROPS),
+    (layer_core::tip_masks::BRIGHT_BRISTLES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_BRIGHT_BRISTLES),
+    (layer_core::tip_masks::GOUACHE_FLAT_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_GOUACHE_FLAT),
+    (layer_core::tip_masks::HOG_BRISTLES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_HOG_BRISTLES),
+    (layer_core::tip_masks::SOFT_FLAT_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SOFT_FLAT),
+    (layer_core::tip_masks::ROUND_BRISTLES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_ROUND_BRISTLES),
+    (layer_core::tip_masks::KNIFE_EDGE_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_KNIFE_EDGE),
+    (layer_core::tip_masks::SMALL_DAB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SMALL_DAB),
+    (layer_core::tip_masks::CLOTH_PAD_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_CLOTH_PAD),
+    (layer_core::tip_masks::DRY_BRISTLES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_DRY_BRISTLES),
+    (layer_core::tip_masks::LOADED_BRISTLES_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_LOADED_BRISTLES),
+    (layer_core::tip_masks::SMEAR_COMB_TIP_ASSET, MessageId::BRUSH_SETTINGS_TIP_SMEAR_COMB),
 ];
 
 fn tip_order_label(order: layer_core::BrushTipOrder) -> MessageId {

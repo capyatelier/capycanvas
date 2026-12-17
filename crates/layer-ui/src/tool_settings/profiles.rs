@@ -48,6 +48,8 @@ pub(crate) const KNIFE: ControlProfile = ControlProfile(&[
 pub(crate) const TEXTURE: ControlProfile = ControlProfile(&[
     primary("texture_kept"), primary("detail_size"), primary("spread"), secondary("pull"),
 ]);
+pub(crate) const SMEAR: ControlProfile = ControlProfile(&[primary("pull")]);
+pub(crate) const WEAVE_SMEAR: ControlProfile = ControlProfile(&[primary("pull"), primary("grain_depth")]);
 pub(crate) const HUE: ControlProfile = ControlProfile(&[
     primary("blend_lightness"), primary("spread"), secondary("pull"),
 ]);

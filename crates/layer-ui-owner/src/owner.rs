@@ -10104,13 +10104,13 @@ mod tests {
         let oil_height = measured_brushes(&owner);
         assert!(oil_height > 0.0, "open drawer measured Oil set: {oil_height}");
 
-        owner.dispatch(UiAction::SelectBrushSet { group: ToolGroup::Paint });
+        owner.dispatch(UiAction::SelectBrushSet { group: ToolGroup::Watercolor });
         assert!(settle_until(&mut owner, |o| o.runtime().session.state().brush.preset != oil_preset));
         owner.turn();
-        let paint_height = measured_brushes(&owner);
+        let watercolor_height = measured_brushes(&owner);
         assert!(
-            paint_height > oil_height + 40.0,
-            "switching from Oil ({oil_height}) to Paint ({paint_height}) in open drawer must re-measure Panel::Brushes",
+            watercolor_height > oil_height + 40.0,
+            "switching from Oil ({oil_height}) to Watercolor ({watercolor_height}) in open drawer must re-measure Panel::Brushes",
         );
     }
 

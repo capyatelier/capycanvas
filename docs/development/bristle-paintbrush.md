@@ -1,7 +1,7 @@
 # Bristle Paintbrush
 
-Preset 35 appears immediately after the existing Paintbrush (4), which is
-unchanged. It models a flat brush: one fan of hairs swept across the paper,
+Preset 35 is no longer in the brush library; toolbars that already have it keep
+it. It models a flat brush: one fan of hairs swept across the paper,
 with the paint each hair carries looked up per pixel.
 
 ## Contact

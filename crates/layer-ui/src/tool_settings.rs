@@ -586,7 +586,7 @@ pub(crate) fn second_tip_shows(preset: u32, id: &str, brush: &BrushSnapshot) -> 
     let Some(control) = id.strip_prefix("second_") else { return true };
     let mode = shown_second_tip_mode(preset, brush, StrokeUse::default());
     match control {
-        "mode" => brush.is_stamp(),
+        "mode" => brush.is_stamp() && !brush.moves_paint_only(),
         "strength" => mode != SecondTipMode::Off,
         _ => mode.follows_path(),
     }
@@ -1397,7 +1397,7 @@ pub(crate) fn color_mixing_available(brush: &BrushSnapshot) -> bool {
 }
 
 pub(crate) fn color_mixing_available_for(base_preset: u32, brush: &BrushSnapshot) -> bool {
-    color_mixing_available(brush) && (!brush.is_stamp() || paints_color_for(base_preset, brush))
+    color_mixing_available(brush) && (!brush.is_stamp() || paints_color_for(base_preset, brush) || brush.moves_paint_only())
 }
 
 pub(crate) fn color_mixing_in_settings(brush: &BrushSnapshot) -> bool {
@@ -1405,7 +1405,7 @@ pub(crate) fn color_mixing_in_settings(brush: &BrushSnapshot) -> bool {
 }
 
 pub(crate) fn color_mixing_in_settings_for(base_preset: u32, brush: &BrushSnapshot) -> bool {
-    color_mixing_in_settings(brush) && (!brush.is_stamp() || paints_color_for(base_preset, brush))
+    color_mixing_in_settings(brush) && (!brush.is_stamp() || paints_color_for(base_preset, brush) || brush.moves_paint_only())
 }
 
 pub(crate) fn color_mixing_visible(brush: &BrushSnapshot) -> bool {
@@ -1943,7 +1943,8 @@ fn settings(preset: u32, brush: &BrushSnapshot, localizer: &Localizer, panel: bo
         .filter_map(|(index, d)| {
             if !d.applicable(brush) || panel && d.panel_hidden(brush) || !second_tip_shows(preset, d.id, brush) { return None; }
             if is_color_setting(d.id) && !paints_color_for(preset, brush) { return None; }
-            if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush) { return None; }
+            if brush.is_stamp() && is_stamp_mixing_setting(d.id) && !paints_color_for(preset, brush)
+                && !(d.id == "pull" && brush.moves_paint_only()) { return None; }
             let value = d.get(brush)?;
             let placement = profile.and_then(|profile| profile.placement(d.id));
             let rank = match d.id {
@@ -2170,7 +2171,7 @@ mod tests {
                 assert_eq!(value(&brush, TAPER).is_some(), shown, "{}", choice.label);
             }
         }
-        assert_eq!(tapering, 33);
+        assert_eq!(tapering, 44);
     }
 
     #[test]
@@ -2357,15 +2358,6 @@ mod tests {
         let restored: BrushSnapshot =
             serde_json::from_str(&serde_json::to_string(&resized).unwrap()).unwrap();
         assert_eq!(resized, restored);
-        let catalog = crate::brush_catalog().collect::<Vec<_>>();
-        let index = catalog
-            .iter()
-            .position(|p| p.id == DefaultBrushPreset::Paintbrush as u32)
-            .unwrap();
-        assert_eq!(
-            catalog[index + 1].id,
-            DefaultBrushPreset::BristlePaintbrush as u32
-        );
         assert!(
             controls(DefaultBrushPreset::Paintbrush as u32, &default_brush(DefaultBrushPreset::Paintbrush), &Localizer::shared(UiLanguage::English))
                 .iter()

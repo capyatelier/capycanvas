@@ -1676,7 +1676,7 @@ impl PresentedList {
 
     fn brushes(pen: bool, offset: f32) -> Self {
         let mut session = test_session();
-        let _ = session.dispatch(UiAction::SelectBrush { id: 1 });
+        let _ = session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::WatercolorWash as u32 });
         let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Brushes, visible: true } });
         let mut host = WorkspaceHost::new();
         host.update_snapshot(snap_from(&mut session, None, 0), 0);
@@ -2528,7 +2528,7 @@ fn paint_brush_captions_use_the_native_label_allocation() {
     for dark in [false, true] {
         let (frame, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(dark), 0);
         let elements = &inv.panels["Brushes"].elements;
-        for (label, row_y) in [("G-Pen", 131.), ("Mapping Pen", 187.), ("Turnip Pen", 243.)] {
+        for (label, row_y) in [("G-Pen", 159.), ("Mapping Pen", 215.), ("Turnip Pen", 271.)] {
             let row = elements.iter().find(|e| e.kind == ElementKind::ListRow && e.text.as_deref() == Some(label)).unwrap().rect;
             assert_eq!([row[1], row[3]], [row_y, 54.], "{label}");
             let stroke = [row[0] + pad, row[1] + pad_y, row[2] - 2. * pad, row[3] - 2. * pad_y];
@@ -2559,17 +2559,18 @@ fn brush_preview_rows_use_their_natural_height_in_a_fitted_drawer_and_minimum_in
         }
         let panel = &inv.panels["Brushes"];
         let rows: Vec<_> = panel.elements.iter().filter(|row| row.kind == ElementKind::ListRow).collect();
-        let (first_y, row_height) = if drawer { (159., 66.) } else { (131., 54.) };
+        let first_y = 159.;
+        let row_height = if drawer { 66. } else { 54. };
         assert_eq!(rows[0].text.as_deref(), Some("G-Pen"));
         assert_eq!([rows[0].rect[1], rows[0].rect[3], rows[1].rect[1]], [first_y, row_height, first_y + row_height + 2.]);
         if drawer {
-            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 739.]);
-            assert_eq!(rows.len(), 10);
+            assert_eq!([panel.rect[1], panel.rect[2], panel.rect[3]], [84., 242., 671.]);
+            assert_eq!(rows.len(), 9);
             assert_eq!(rows.last().unwrap().text.as_deref(), Some("New vector layer"));
             assert_eq!(rows.last().unwrap().rect[3], 44.);
             assert_eq!(rows.last().unwrap().rect[1] + rows.last().unwrap().rect[3] + layer_ui::PANEL_CONTENT_INSET, panel.rect[1] + panel.rect[3]);
 
-            let short = [viewport[0], 700.];
+            let short = [viewport[0], 640.];
             let snapshot = apply_host_measurements(&mut session, short, 1., 1);
             host.update_snapshot(snapshot, 400_000_001);
             let (_, resized) = host.build_scene_with_inventory(short, 1., Some(false), 800_000_000);
@@ -16912,9 +16913,9 @@ fn brush_settings_p6_numeric_edit_row_menu_stylus_hold_and_rename_validation() {
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, hold_due + 400_000);
     assert!(session.state().brush_settings.as_ref().unwrap().name_check.is_some());
     let name_node = node(B::Name, T::Field);
-    let _ = a11y_action(&mut host, accesskit::Action::SetValue, name_node, Some(accesskit::ActionData::Value("Paintbrush".into())), hold_due + 500_000);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, name_node, Some(accesskit::ActionData::Value("Brightling".into())), hold_due + 500_000);
     let built = host.build_scene(viewport, 1.0, Some(true), hold_due + 510_000);
-    let expected_err = session.state().brush_settings.as_ref().unwrap().name_check.as_ref().unwrap().error("Paintbrush").unwrap().to_owned();
+    let expected_err = session.state().brush_settings.as_ref().unwrap().name_check.as_ref().unwrap().error("Brightling").unwrap().to_owned();
     assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == expected_err)));
     let enter_invalid = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: "\r".into(), modifiers: ctk::KeyModifiers::default() }, hold_due + 520_000);
     assert!(!enter_invalid.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Rename { .. } } | UiAction::ToolbarEdit { .. })));
@@ -17033,7 +17034,7 @@ fn tool_set_reveals_newly_duplicated_offscreen_brush() {
     if let Some(group) = session.state().workspace.layout.panel_group(Panel::Brushes) {
         let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Brushes });
     }
-    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Bright as u32 }).unwrap();
     let mut host = WorkspaceHost::new();
     let mut snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
@@ -17964,10 +17965,12 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
         session.dispatch(a).unwrap();
     }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectSet { set: layer_ui::SetKey::Builtin(layer_ui::ToolGroup::Charcoal) } }).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_050_000);
 
     let lib = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().clone();
     let set_key = lib.active_set().unwrap();
-    assert!(lib.brushes.len() >= 3);
+    assert!((3..=6).contains(&lib.brushes.len()), "the set must fit on screen without scrolling: {}", lib.brushes.len());
     let initial_order: Vec<u32> = lib.brushes.iter().map(|b| b.id).collect();
     let a_id = initial_order[0];
     let b_id = initial_order[1];
@@ -19308,7 +19311,7 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
         let target_set = last_set.expect("created last set");
         session.dispatch(UiAction::BrushLibrary {
             action: BrushLibraryAction::CopyBrushes {
-                ids: [layer_core::DefaultBrushPreset::Paintbrush as u32].into(),
+                ids: [layer_core::DefaultBrushPreset::Bright as u32].into(),
                 destination: target_set,
                 index: None,
             },
@@ -21814,7 +21817,7 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let dry_pt = host.menu_row_center(dry.rect);
     let touch_t = menu_tip_due + 100_000_000;
     let _ = host.popup_touch(77, ctk::PointerPhase::Down, dry_pt, touch_t);
-    let hold_due = host.next_timer_ns().expect("menu touch-hold timer armed");
+    let hold_due = touch_t + ctk::LONG_PRESS_NS;
     let _ = host.tick_timers(hold_due);
     let hold_tip = host.active_tooltip_popup().expect("touch-hold shows Dry media tooltip");
     let ctk::PopupKind::Tooltip(dry_content) = &hold_tip.kind else { panic!("expected tooltip") };

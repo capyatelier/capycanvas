@@ -340,8 +340,8 @@ fn listed(s: &UiSession<Recorder>) -> Vec<u32> {
 #[test]
 fn duplicating_names_the_copy_in_place_beside_its_original_and_undo_removes_it() {
     use crate::BrushSettingsAction as A;
-    let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
-    let paintbrush = DefaultBrushPreset::Paintbrush as u32;
+    let mut s = open_brush_settings(DefaultBrushPreset::Bright);
+    let bright = DefaultBrushPreset::Bright as u32;
     let original = spacing(&s);
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: original * 2. }).unwrap();
     brush_settings(&mut s, A::Duplicate).unwrap();
@@ -349,7 +349,7 @@ fn duplicating_names_the_copy_in_place_beside_its_original_and_undo_removes_it()
     let view = s.state.brush_settings.clone().unwrap();
     assert!(view.naming && view.can_undo && !view.can_redo, "the copy's name opens in place and Undo can take the copy back");
     let after = |s: &UiSession<Recorder>, id: u32| listed(s).iter().position(|listed| *listed == id).map(|index| listed(s)[index + 1]);
-    assert_eq!(after(&s, paintbrush), Some(first), "the copy follows its original in the Tool Set");
+    assert_eq!(after(&s, bright), Some(first), "the copy follows its original in the Tool Set");
     assert!(s.state.tool_set.subtools.iter().any(|item| item.selected && item.action == UiAction::SelectBrush { id: first }));
 
     brush_settings(&mut s, A::Rename { id: first, name: "Wide".into() }).unwrap();
@@ -357,32 +357,32 @@ fn duplicating_names_the_copy_in_place_beside_its_original_and_undo_removes_it()
     brush_settings(&mut s, A::Duplicate).unwrap();
     let copy_of_copy = s.state.brush.preset;
     assert_eq!(after(&s, first), Some(copy_of_copy), "a copy of a copy follows that copy");
-    s.dispatch(UiAction::SelectBrush { id: paintbrush }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: bright }).unwrap();
     brush_settings(&mut s, A::Duplicate).unwrap();
     let newest = s.state.brush.preset;
-    assert_eq!(listed(&s).iter().skip_while(|id| **id != paintbrush).take(4).copied().collect::<Vec<_>>(), [paintbrush, newest, first, copy_of_copy]);
+    assert_eq!(listed(&s).iter().skip_while(|id| **id != bright).take(4).copied().collect::<Vec<_>>(), [bright, newest, first, copy_of_copy]);
 
     brush_settings(&mut s, A::Undo).unwrap();
-    assert_eq!(s.state.brush.preset, paintbrush, "Undo removes the copy and returns to its original");
+    assert_eq!(s.state.brush.preset, bright, "Undo removes the copy and returns to its original");
     assert!(!s.tools.brushes.contains_key(&newest) && !listed(&s).contains(&newest));
     assert_eq!(spacing(&s), original * 2., "the original keeps its changes");
     assert!(s.state.brush_settings.as_ref().unwrap().can_redo);
 
     brush_settings(&mut s, A::SaveAsNew).unwrap();
     let saved = s.state.brush.preset;
-    assert_eq!((s.state.brush_settings.as_ref().unwrap().naming, after(&s, paintbrush)), (true, Some(saved)));
-    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.2 }).unwrap();
+    assert_eq!((s.state.brush_settings.as_ref().unwrap().naming, after(&s, bright)), (true, Some(saved)));
+    s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.8 }).unwrap();
     brush_settings(&mut s, A::Undo).unwrap();
     assert_eq!(s.state.brush.preset, saved, "Undo first steps back through the copy's own edits");
     brush_settings(&mut s, A::Undo).unwrap();
-    assert_eq!((s.state.brush.preset, spacing(&s)), (paintbrush, original * 2.), "undoing Save Changes as New Brush gives the original its changes back");
+    assert_eq!((s.state.brush.preset, spacing(&s)), (bright, original * 2.), "undoing Save Changes as New Brush gives the original its changes back");
     assert!(!s.tools.brushes.contains_key(&saved));
-    assert_eq!(s.tools.tool(Tool::Brush), paintbrush, "the tool remembers the original again");
+    assert_eq!(s.tools.tool(Tool::Brush), bright, "the tool remembers the original again");
 
     let saved = serde_json::to_string(&s.editing_state()).unwrap();
     let mut restored = session(Platform::Gtk);
     restored.restore_editing(EditingState::restore(&saved, &Localizer::shared(UiLanguage::English))).unwrap();
-    restored.dispatch(UiAction::SelectBrush { id: paintbrush }).unwrap();
+    restored.dispatch(UiAction::SelectBrush { id: bright }).unwrap();
     assert_eq!(listed(&restored), listed(&s), "copies keep their place after a restart");
 }
 

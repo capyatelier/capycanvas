@@ -66,19 +66,19 @@ fn set_key_serde_and_resolved_library_enforces_invariants_without_mutating() {
 #[test]
 fn moving_brushes_across_sets_keeps_identity_tool_and_settings() {
     use crate::{BrushLibraryAction, SetKey};
-    let mut s = open_brush_library(DefaultBrushPreset::Paintbrush);
-    let paintbrush = DefaultBrushPreset::Paintbrush as u32;
+    let mut s = open_brush_library(DefaultBrushPreset::Bright);
+    let bright = DefaultBrushPreset::Bright as u32;
     let eraser = DefaultBrushPreset::Eraser as u32;
     let edited_spacing = spacing(&s) * 2.0;
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: edited_spacing }).unwrap();
 
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: [paintbrush].into(),
+        ids: [bright].into(),
         destination: SetKey::Builtin(ToolGroup::Pen),
         index: None,
     }).unwrap();
-    assert_eq!(s.state.brush.preset, paintbrush);
-    assert_eq!(s.state.brush.base, paintbrush);
+    assert_eq!(s.state.brush.preset, bright);
+    assert_eq!(s.state.brush.base, bright);
     assert_eq!(s.state.brush.tool, Tool::Brush);
     assert!((spacing(&s) - edited_spacing).abs() < 1e-4);
 
@@ -90,11 +90,11 @@ fn moving_brushes_across_sets_keeps_identity_tool_and_settings() {
     s.dispatch(UiAction::SelectBrush { id: eraser }).unwrap();
     assert_eq!(s.state.brush.tool, Tool::Eraser);
 
-    s.dispatch(UiAction::SelectBrush { id: paintbrush }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: bright }).unwrap();
     let saved = serde_json::to_string(&s.editing_state()).unwrap();
     let mut restored = session(Platform::Gtk);
     restored.restore_editing(EditingState::restore(&saved, &Localizer::shared(UiLanguage::English))).unwrap();
-    assert_eq!(restored.state.brush.preset, paintbrush);
+    assert_eq!(restored.state.brush.preset, bright);
     assert_eq!(restored.state.brush.tool, Tool::Brush);
     assert!((spacing(&restored) - edited_spacing).abs() < 1e-4);
 
@@ -416,9 +416,9 @@ fn resolved_library_appends_new_builtins_places_unlisted_own_and_checks_moves() 
 #[test]
 fn entry_points_handle_deletion_fallback_and_all_search_commands() {
     use crate::{BrushLibraryAction, BrushMenuAction, BrushSettingsAction, BubbleGrab, CommandSearchAction};
-    let mut s = open_brush_library(DefaultBrushPreset::Spray);
+    let mut s = open_brush_library(DefaultBrushPreset::SprayCan);
     s.set_viewport([1200.0, 900.0], [1200, 900]).unwrap();
-    let spray = DefaultBrushPreset::Spray as u32;
+    let spray = DefaultBrushPreset::SprayCan as u32;
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
     let own = s.state.brush.preset;
     brush_settings(&mut s, BrushSettingsAction::Rename { id: own, name: "Mist Pro".into() }).unwrap();
@@ -686,8 +686,8 @@ fn same_brush_curve_drag_with_delayed_tip_import_preserves_independent_undo_on_c
 #[test]
 fn own_paint_set_first_orders_slot_drawer_slot_bubble_recalls_exact_brush_and_parked_drawing_rebuilds() {
     use crate::{BrushLibraryAction, BrushSettingsAction, BubbleSource, SetKey, ToolSlotId, ToolVariant};
-    let mut s = open_brush_library(DefaultBrushPreset::Paintbrush);
-    let paintbrush = DefaultBrushPreset::Paintbrush as u32;
+    let mut s = open_brush_library(DefaultBrushPreset::Bright);
+    let bright = DefaultBrushPreset::Bright as u32;
     brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
     let own = s.state.brush.preset;
     brush_library(&mut s, BrushLibraryAction::BackToLibrary).unwrap();
@@ -726,19 +726,19 @@ fn own_paint_set_first_orders_slot_drawer_slot_bubble_recalls_exact_brush_and_pa
 
     let mut parked = session(Platform::Gtk);
     parked.inherit_window_state(&s).unwrap();
-    parked.dispatch(UiAction::SelectBrush { id: paintbrush }).unwrap();
-    let hardness_before = parked.engine.brush().hardness;
-    s.dispatch(UiAction::SelectBrush { id: paintbrush }).unwrap();
-    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: (hardness_before - 0.4).clamp(0.05, 0.95) }).unwrap();
-    let hardness_after = s.engine.brush().hardness;
-    assert!((hardness_after - hardness_before).abs() > 0.1);
+    parked.dispatch(UiAction::SelectBrush { id: bright }).unwrap();
+    let pull_before = parked.engine.brush().wet_mix.pull;
+    s.dispatch(UiAction::SelectBrush { id: bright }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: pull_before + 0.4 }).unwrap();
+    let pull_after = s.engine.brush().wet_mix.pull;
+    assert!((pull_after - pull_before).abs() > 0.1);
     brush_library(&mut s, BrushLibraryAction::MoveBrushes {
-        ids: [paintbrush].into(),
+        ids: [bright].into(),
         destination: SetKey::Builtin(ToolGroup::Pen),
         index: None,
     }).unwrap();
     parked.inherit_window_state(&s).unwrap();
-    assert!((parked.engine.brush().hardness - hardness_after).abs() < 1e-4);
+    assert!((parked.engine.brush().wet_mix.pull - pull_after).abs() < 1e-4);
     assert_eq!(parked.state.brush.tool, Tool::Brush);
 }
 
@@ -1598,7 +1598,7 @@ fn sketch_brush_and_sculpt_drawers_use_full_window_height_across_sets_and_pages(
     assert_eq!(bs.family, Some(BrushSetFamily::Drawing));
     let lib = bs.library.as_ref().expect("library page");
     assert_eq!(lib.family, Some(BrushSetFamily::Drawing));
-    assert_eq!(lib.sets.len(), 9);
+    assert_eq!(lib.sets.len(), 10);
     let expected_width = crate::DrawerScale::from_tile_height(crate::HeaderSize::Medium.tile()).brush_drawer_width();
     let initial_bounds = drawer.placement_in(&s.layout_resolve_input(), viewport, &[], None).unwrap().bounds;
     assert_eq!(initial_bounds.width, expected_width);
@@ -2574,7 +2574,7 @@ fn viewed_set_reconciles_after_move_type_change_undo_and_redo() {
 
     brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
     let single_set = ResolvedLibrary::of(&s.tools).all_sets().iter().copied().find(|&k| k.is_own() && k != mixed).unwrap();
-    let pb = DefaultBrushPreset::Paintbrush as u32;
+    let pb = DefaultBrushPreset::Bright as u32;
     brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [pb].into(), destination: single_set, index: None }).unwrap();
     brush_library(&mut s, BrushLibraryAction::SelectSet { set: single_set }).unwrap();
     s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
