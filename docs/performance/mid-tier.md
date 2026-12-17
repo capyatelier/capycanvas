@@ -110,6 +110,10 @@ sample to the GPU finishing its paint.
 
 - At 512 px the GPU is full on both builds and paint falls behind. After ten
   seconds Oil Paint lags 1.00 → 0.73 s and Painting Knife 2.03 → 1.94 s.
+- Skipping the tiles a tip image can't reach (same day, `96f6f0d74a` → the next
+  commit, ten-second strokes at 512 px): after ten seconds Oil Paint lags
+  1.03 → 0.12 s and Painting Knife 2.16 → 0.72 s. Median GPU paint per frame
+  goes 70.3 → 25.9 ms and 84.3 → 67.8 ms. Painting Knife still falls behind.
 
 ## Stroke patches at 100%
 

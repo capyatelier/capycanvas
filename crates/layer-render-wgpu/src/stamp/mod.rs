@@ -2392,7 +2392,8 @@ impl StampEngine {
         };
         let committed_empty = active.committed_slots.is_empty()
             && active.committed_pages.is_empty()
-            && active.second_slots.is_empty();
+            && active.second_slots.is_empty()
+            && !active.wet_mix.as_ref().is_some_and(|w| w.initialized);
         if !committed_empty
             && active.preview_slots.is_empty()
             && active.second_preview_slots.is_empty()
@@ -2776,6 +2777,7 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
             l_tip_euc: f32::INFINITY,
             rim_max: 1.0,
             coverage: vec![1.0],
+            bounds: Vec::new(),
         }),
         [id] => {
             let mask = r.mask(id)?;
@@ -2787,10 +2789,11 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
                 l_tip_euc: mask.l_tip_euc,
                 rim_max: mask.rim_max,
                 coverage: vec![mask.coverage],
+                bounds: vec![mask.bounds],
             })
         }
         many => {
-            let (view, side, identity) = r.resolve_tip_array(many)?;
+            let (view, side, identity, bounds) = r.resolve_tip_array(many)?;
             let coverage = many.iter().map(|id| r.mask(id).map(|mask| mask.coverage)).collect::<Result<Vec<_>, _>>()?;
             Ok(TipSource {
                 view,
@@ -2800,6 +2803,7 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
                 l_tip_euc: f32::INFINITY,
                 rim_max: 1.0,
                 coverage,
+                bounds,
             })
         }
     }
@@ -3534,12 +3538,9 @@ impl WgpuRasterizer {
         if !self.frame_pace.allow_stamp_preview() || self.stamp.merging.is_some() {
             return StampPreviewPreflight::Deferred;
         }
-        if self
-            .stamp
-            .active
-            .as_ref()
-            .is_some_and(|active| !active.committed_slots.is_empty())
-        {
+        if self.stamp.active.as_ref().is_some_and(|active| {
+            !active.committed_slots.is_empty() || active.wet_mix.as_ref().is_some_and(|w| w.initialized)
+        }) {
             return StampPreviewPreflight::Deferred;
         }
         let is_mask = matches!(batch.target, SourceTarget::Coverage(_));
@@ -4350,11 +4351,12 @@ impl WgpuRasterizer {
             Err(err) => return Err(err),
         };
         let dabs: Vec<Dab> = hits.iter().map(second_hit_dab).collect();
+        let tip_metrics = if signed { binning::TipMetrics { bounds: &[], ..tip.metrics() } } else { tip.metrics() };
         let mut binned = bin_dabs(
             &style,
             &hairlines(&dabs, &style, 0),
             extent,
-            tip.metrics(),
+            tip_metrics,
             self.device.working_space(),
             StorageMode::Scalar,
             0.0,
@@ -4551,7 +4553,7 @@ impl WgpuRasterizer {
                 let pu_slice = uniform_arena.push_pod(std::slice::from_ref(&pu));
                 let wd_slice = uniform_arena.push_pod(std::slice::from_ref(&deposit_dabs));
                 let sg_slice = storage_arena.push_pod(&chunk.slot_grid);
-                let jobs_slice = storage_arena.push_pod(&chunk.jobs);
+                let jobs_slice = (!chunk.jobs.is_empty()).then(|| storage_arena.push_pod(&chunk.jobs));
                 let tex_idx = if let Some(idx) = tex_slices.iter().position(|(f, _)| *f == chunk.accum_flags) {
                     idx
                 } else {
@@ -4642,31 +4644,33 @@ impl WgpuRasterizer {
                     pass.set_bind_group(1, selection, &[0]);
                     pass.dispatch_workgroups(8, 8, k);
                 }
-                let data_bg = bindings::group(
-                    &self.device,
-                    "stamp wet deposit data",
-                    &self.pipelines.stamp.wet_deposit_data_layout,
-                    [
-                        pool_buf.as_entire_binding(),
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &storage_buf,
-                            offset: jobs_slice.0,
-                            size: Some(jobs_slice.1),
-                        }),
-                        reservoir_buf.as_entire_binding(),
-                        amount_buf.as_entire_binding(),
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &uniform_buf,
-                            offset: wd_slice.0,
-                            size: Some(wd_slice.1),
-                        }),
-                        wgpu::BindingResource::TextureView(second_view),
-                    ],
-                );
-                pass.set_pipeline(&self.pipelines.stamp.wet_deposit[wet_idx]);
-                pass.set_bind_group(0, &data_bg, &[]);
-                pass.set_bind_group(1, &tex_bgs[tex_idx], &[]);
-                pass.dispatch_workgroups(job_count, blocks_per_tile, 1);
+                if let Some(jobs_slice) = jobs_slice {
+                    let data_bg = bindings::group(
+                        &self.device,
+                        "stamp wet deposit data",
+                        &self.pipelines.stamp.wet_deposit_data_layout,
+                        [
+                            pool_buf.as_entire_binding(),
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &storage_buf,
+                                offset: jobs_slice.0,
+                                size: Some(jobs_slice.1),
+                            }),
+                            reservoir_buf.as_entire_binding(),
+                            amount_buf.as_entire_binding(),
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &uniform_buf,
+                                offset: wd_slice.0,
+                                size: Some(wd_slice.1),
+                            }),
+                            wgpu::BindingResource::TextureView(second_view),
+                        ],
+                    );
+                    pass.set_pipeline(&self.pipelines.stamp.wet_deposit[wet_idx]);
+                    pass.set_bind_group(0, &data_bg, &[]);
+                    pass.set_bind_group(1, &tex_bgs[tex_idx], &[]);
+                    pass.dispatch_workgroups(job_count, blocks_per_tile, 1);
+                }
             }
         }
     }
@@ -4712,7 +4716,7 @@ impl WgpuRasterizer {
             for chunk in layer_render::stamp_wet_groups(&valid, microbatch_k, exchanged) {
                 let binned = bin_dabs(&style, chunk, extent, tip.metrics(), space, storage, relief,
                     grain_tile, grain_axes, grain_extent, None);
-                if binned.sub_tiles.is_empty() { continue; }
+                if binned.radii.is_empty() { continue; }
                 for &coord in &binned.touched_slots {
                     if !active.committed_slots.contains_key(&coord) {
                         missing_set.insert(coord);
@@ -4769,24 +4773,29 @@ impl WgpuRasterizer {
                 else {
                     continue;
                 };
-                let (mut min_sx, mut min_sy, mut max_sx, mut max_sy) = (u32::MAX, u32::MAX, 0u32, 0u32);
-                for &[sx, sy] in &binned.touched_slots {
-                    min_sx = min_sx.min(sx); min_sy = min_sy.min(sy); max_sx = max_sx.max(sx); max_sy = max_sy.max(sy);
-                }
-                let (gw, gh) = ((max_sx - min_sx + 1) as usize, (max_sy - min_sy + 1) as usize);
-                let mut slot_grid = vec![-1i32; gw * gh];
-                for sy in min_sy..=max_sy {
-                    for sx in min_sx..=max_sx {
-                        if let Some(&slot) = slots.get(&[sx, sy]) {
-                            slot_grid[(sy - min_sy) as usize * gw + (sx - min_sx) as usize] = slot as i32;
+                let (grid_origin_dims, slot_grid) = if binned.touched_slots.is_empty() {
+                    ([0, 0, 1, 1], vec![-1i32])
+                } else {
+                    let (mut min_sx, mut min_sy, mut max_sx, mut max_sy) = (u32::MAX, u32::MAX, 0u32, 0u32);
+                    for &[sx, sy] in &binned.touched_slots {
+                        min_sx = min_sx.min(sx); min_sy = min_sy.min(sy); max_sx = max_sx.max(sx); max_sy = max_sy.max(sy);
+                    }
+                    let (gw, gh) = ((max_sx - min_sx + 1) as usize, (max_sy - min_sy + 1) as usize);
+                    let mut slot_grid = vec![-1i32; gw * gh];
+                    for sy in min_sy..=max_sy {
+                        for sx in min_sx..=max_sx {
+                            if let Some(&slot) = slots.get(&[sx, sy]) {
+                                slot_grid[(sy - min_sy) as usize * gw + (sx - min_sx) as usize] = slot as i32;
+                            }
                         }
                     }
-                }
+                    ([min_sx as i32, min_sy as i32, gw as i32, gh as i32], slot_grid)
+                };
                 let accum_flags = accum_flags(&style, &binned);
                 prepared_chunks.push(PreparedWetMicrobatch {
                     pickup_dabs,
                     initialized,
-                    grid_origin_dims: [min_sx as i32, min_sy as i32, gw as i32, gh as i32],
+                    grid_origin_dims,
                     slot_grid,
                     jobs: binned.jobs,
                     tile_size: binned.tile_size,
@@ -4814,15 +4823,20 @@ impl WgpuRasterizer {
             wet.cursor = cursor;
         }
         if !prepared_chunks.is_empty() {
-            let pool_buf = self.stamp.pools[storage.index()].as_ref().expect("stamp wet pool").buffer().clone();
-            let amount_buf = self.stamp.pools[StorageMode::Scalar.index()].as_ref().expect("stamp wet amount pool").buffer().clone();
+            let empty_pool = || self.preview_buf("stamp wet empty pool", 16, wgpu::BufferUsages::STORAGE);
+            let pool_buf = self.stamp.pools[storage.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
+            let amount_buf = self.stamp.pools[StorageMode::Scalar.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
             self.dispatch_wet_microbatches(
                 encoder, &style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, &tip.view, second_view.as_ref(), &selection,
                 &pool_buf, &amount_buf, &reservoir_buf, &prepared_chunks,
             );
         }
         if total_damage.is_empty() {
-            if need_new { self.stamp.active = None; }
+            if prepared_chunks.is_empty() && need_new {
+                self.stamp.active = None;
+            } else if let Some(active) = self.stamp.active.as_mut() {
+                active.last_submission = Some(receipt);
+            }
             return Ok(PixelRect::EMPTY);
         }
         batch_pages.extend(batch_page_rects.keys().copied());
@@ -5642,7 +5656,7 @@ impl WgpuRasterizer {
         for chunk in layer_render::stamp_wet_groups(&scaled, style.wet_microbatch_k(), 0) {
             let mut binned = bin_dabs(&style, chunk, [width, height], tip.metrics(), space,
                 StorageMode::ColorHdr16, relief, grain_tile, grain_axes, grain_extent, None);
-            if binned.sub_tiles.is_empty() { continue; }
+            if binned.radii.is_empty() { continue; }
             let Some((pickup_dabs, deposit_dabs)) = prepare_wet_microbatch(
                 &style, chunk, [width, height], &mut cursor, &mut binned, |c| c[1] * nx + c[0], |c| c[1] * nx + c[0],
             ) else { continue; };

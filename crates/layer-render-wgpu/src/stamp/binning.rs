@@ -348,12 +348,22 @@ pub(crate) use layer_render::{
 pub(crate) struct TipMetrics<'a> {
     pub side: u32,
     pub coverage: &'a [f32],
+    pub bounds: &'a [super::qualify::TipBounds],
 }
 
 impl TipMetrics<'_> {
     pub(crate) fn coverage_of(&self, dab: &Dab) -> f32 {
         let layer = (dab.previous[3].max(0.0) + 0.5) as usize;
         self.coverage.get(layer.min(self.coverage.len().saturating_sub(1))).copied().unwrap_or(1.0)
+    }
+
+    pub(crate) fn local_rect(
+        &self, style: &DabStyle, lod: f32, edge: f32, has_extra: bool, reduced: bool,
+    ) -> Option<[f32; 4]> {
+        let bounds = self.bounds[((edge.max(0.0) + 0.5) as usize).min(self.bounds.len() - 1)];
+        let gpu_lod = if reduced || (style.ordered_stamp && !style.rendering.anti_aliasing && lod >= 0.0) { 0.0 }
+            else if has_extra { lod } else { layer_core::color::f16::from_f32(lod).to_f32() };
+        bounds.local_rect(gpu_lod)
     }
 }
 
@@ -990,6 +1000,8 @@ pub(crate) fn bin_dabs_shifted(
         let max_y = max_y.saturating_add(pad).min(extent[1]);
         let (ax, ay, lod, edge, signed_radii) = encode_dab_geom_shifted(dab, tip.side, style, display_shift);
         radii.push(signed_radii);
+        let clip = (!tip.bounds.is_empty() && lod >= 0.0 && [ax[0], ax[1], ay[0], ay[1]].into_iter().all(f32::is_finite))
+            .then(|| tip.local_rect(style, lod, edge, has_extra, reduced_pitch.is_some()));
         let mut dab = *dab;
         if !analytic && lod < 0.0 {
             dab.color_rgba_linear[3] *= tip.coverage_of(&dab);
@@ -1045,12 +1057,17 @@ pub(crate) fn bin_dabs_shifted(
             let g = layer_render::ordered_dab_geom(dab, style, display_shift);
             (g.hx + g.pad_x).max(g.hy + g.pad_y).powi(2) / (g.cos * g.cos + g.sin * g.sin)
         } else { f32::INFINITY };
-        bounds.push((
-            min_x / tile_size,
-            min_y / tile_size,
-            max_x.div_ceil(tile_size).min(tx_max),
-            max_y.div_ceil(tile_size).min(ty_max), radius2,
-        ));
+        match clip {
+            Some(None) => bounds.push((0, 0, 0, 0, f32::INFINITY, None)),
+            other => bounds.push((
+                min_x / tile_size,
+                min_y / tile_size,
+                max_x.div_ceil(tile_size).min(tx_max),
+                max_y.div_ceil(tile_size).min(ty_max),
+                radius2,
+                other.flatten(),
+            )),
+        }
     }
 
     if extras.is_empty() {
@@ -1058,9 +1075,12 @@ pub(crate) fn bin_dabs_shifted(
     }
 
     let tiles = |idx: usize| {
-        let (x0, y0, x1, y1, radius2) = bounds[idx];
-        let [cx, cy, _, _] = encoded[idx].c_ax;
+        let (x0, y0, x1, y1, radius2, oriented_rect) = bounds[idx];
+        let [cx, cy, ax0, ax1] = encoded[idx].c_ax;
+        let ay0 = f32::from_bits(encoded[idx].ay_packed[0]);
+        let ay1 = f32::from_bits(encoded[idx].ay_packed[1]);
         let side = tile_size as f32;
+        let pad_f = pad as f32;
         (y0..y1).flat_map(move |ty| {
             let mut row = x0..x1;
             if radius2.is_finite() {
@@ -1069,7 +1089,17 @@ pub(crate) fn bin_dabs_shifted(
                 row.start = x0.max((cx - dx).floor() as u32 / tile_size);
                 row.end = x1.min(((cx + dx).ceil() as u32).div_ceil(tile_size));
             }
-            row.map(move |tx| [tx, ty])
+            let (py0, py1) = (ty * tile_size, ((ty + 1) * tile_size).min(extent[1]));
+            let (my, hy) = (0.5 * (py0 + py1) as f32 - cy, 0.5 * (py1 - py0) as f32 + pad_f);
+            row.filter(move |&tx| {
+                let Some([lx0, ly0, lx1, ly1]) = oriented_rect else { return true; };
+                let (px0, px1) = (tx * tile_size, ((tx + 1) * tile_size).min(extent[0]));
+                let (mx, hx) = (0.5 * (px0 + px1) as f32 - cx, 0.5 * (px1 - px0) as f32 + pad_f);
+                let (mid_u, rad_u) = (mx * ax0 + my * ax1, hx * ax0.abs() + hy * ax1.abs());
+                let (mid_v, rad_v) = (mx * ay0 + my * ay1, hx * ay0.abs() + hy * ay1.abs());
+                mid_u + rad_u >= lx0 && mid_u - rad_u <= lx1 && mid_v + rad_v >= ly0 && mid_v - rad_v <= ly1
+            })
+            .map(move |tx| [tx, ty])
         })
     };
     let mut tile_counts: IdMap<[u32; 2], u32> = IdMap::default();

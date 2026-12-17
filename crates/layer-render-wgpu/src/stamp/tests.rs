@@ -3896,7 +3896,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &small_particles,
         extent,
-        TipMetrics { side: 1, coverage: &[1.0] },
+        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -3913,7 +3913,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &mixed,
         extent,
-        TipMetrics { side: 1, coverage: &[1.0] },
+        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -3929,7 +3929,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &big,
         [512, 512],
-        TipMetrics { side: 1, coverage: &[1.0] },
+        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -3948,7 +3948,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &unfed,
         extent,
-        TipMetrics { side: 1, coverage: &[1.0] },
+        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -10748,7 +10748,7 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
     let mut dab = make_dab([32.25, 32.5], 1.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
     dab.material = [0.0, 0.5, 1.0, 0.0];
     let expanded = layer_render::stamp_expand_wet_dabs(&style, &[dab], &mut None);
-    let mut binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    let mut binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
     let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [64, 64], &mut WetCursor::default(), &mut binned, |_| 0, |_| 0).unwrap();
     let [_, _, rx, ry] = pickup[0].center_radii;
     let [_, _, ax, _] = binned.dabs[0].c_ax;
@@ -10928,7 +10928,7 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     };
     let last_exchange = |dabs: &[Dab]| {
         let expanded = layer_render::stamp_expand_wet_dabs(&style, dabs, &mut None);
-        let mut binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+        let mut binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0], bounds: &[] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
         let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [128, 64], &mut WetCursor::default(), &mut binned, |_| 0, |_| 0).unwrap();
         pickup.last().unwrap().rot_fresh_carry
     };
@@ -13376,7 +13376,7 @@ fn moving_grain_lods_follow_each_dab_grain_transform() {
         &style,
         &dabs,
         [512, 256],
-        TipMetrics { side: 1, coverage: &[1.0] },
+        TipMetrics { side: 1, coverage: &[1.0], bounds: &[] },
         RgbSpace::Srgb,
         StorageMode::ColorHdr16,
         1.0,
@@ -13678,7 +13678,7 @@ fn ordered_scalar_max_omits_only_empty_corners_at_native_and_preview_scale() {
     let mut dab = make_dab([1024.; 2], 512., [1.; 4], 1., 0.75);
     dab.rotation = [0.48, 0.64];
     for shift in [0, 1] {
-        let b = bin_dabs_shifted(&style, &[dab], [2048 >> shift; 2], TipMetrics { side: 1, coverage: &[1.] },
+        let b = bin_dabs_shifted(&style, &[dab], [2048 >> shift; 2], TipMetrics { side: 1, coverage: &[1.], bounds: &[] },
             RgbSpace::Srgb, StorageMode::Scalar, 0., [0.; 4], [0.; 4], [1; 2], None, shift, 0);
         let g = layer_render::ordered_dab_geom(&dab, &style, shift);
         let center = 1024 >> shift;
@@ -13796,4 +13796,295 @@ fn ordered_styles_never_require_general_resolve() {
         .collect();
     assert!(control_ids.contains(&p.resolve[StorageMode::Scalar.index()].identity()));
     assert!(control_ids.contains(&p.resolve_half[StorageMode::Scalar.index()].identity()));
+}
+
+#[test]
+fn tip_bounds_culls_empty_tiles_for_wet_and_dry_image_tips() {
+    use super::qualify::TipBounds;
+
+    let mut strip = vec![0u8; 512 * 512];
+    for y in 119..410 {
+        for x in 4..507 {
+            strip[y * 512 + x] = 200;
+        }
+    }
+    let oil_bounds = TipBounds::of_bytes(&strip, 512, 512);
+    assert_eq!(oil_bounds, TipBounds { extent: [512, 512], min: [4, 119], max: [507, 410] });
+    let knife_bounds = TipBounds { extent: [512, 512], min: [13, 120], max: [499, 392] };
+
+    let mut rim = vec![0u8; 512 * 512];
+    rim[256 * 512] = 1;
+    let rim_bounds = TipBounds::of_bytes(&rim, 512, 512);
+    assert_eq!(rim_bounds, TipBounds { extent: [512, 512], min: [0, 256], max: [1, 257] });
+    let rim_rect = rim_bounds.local_rect(0.0).unwrap();
+    assert_eq!(rim_rect[0], -1.0);
+    assert!(rim_rect[2] < -0.98);
+
+    let zero_bounds = TipBounds::of_bytes(&vec![0u8; 64 * 64], 64, 64);
+    assert_eq!(zero_bounds.local_rect(0.0), None);
+    assert_eq!(zero_bounds.local_rect(-1.0), Some([-1.0, -1.0, 1.0, 1.0]));
+    assert_eq!(oil_bounds.local_rect(f32::NAN), Some([-1.0, -1.0, 1.0, 1.0]));
+    assert_eq!(TipBounds::of_bytes(&[], 0, 0).local_rect(0.0), Some([-1.0, -1.0, 1.0, 1.0]));
+
+    let lod0 = oil_bounds.local_rect(0.0).unwrap();
+    let lod15 = oil_bounds.local_rect(1.5).unwrap();
+    let lod3 = oil_bounds.local_rect(3.0).unwrap();
+    let lod9 = oil_bounds.local_rect(9.0).unwrap();
+    assert!(lod15[0] <= lod0[0] && lod15[1] <= lod0[1] && lod15[2] >= lod0[2] && lod15[3] >= lod0[3]);
+    assert!(lod3[1] > -0.7 && lod3[3] < 0.7);
+    assert_eq!(lod9, [-1.0, -1.0, 1.0, 1.0]);
+
+    let extent = [4096u32, 4096u32];
+    let mut wet_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    wet_brush.tip = BrushTip::Mask(AssetId::from("test:oil"));
+    wet_brush.wet_mix = layer_core::BrushWetMix { pull: 0.3, charge_depletion: 0.015, ..Default::default() };
+    let wet_style = DabStyle::for_brush(&wet_brush, StrokeTool::Brush);
+    let d = 537.6f32;
+    let r = d * 0.5;
+    let stride = 16.128f32;
+    let measure_qa = |style: &DabStyle, storage: StorageMode, bounds: &[TipBounds], count: usize, rot: [f32; 2]| -> (u32, f64) {
+        let mut q = 0u64;
+        let mut tile_size = 0u32;
+        for phase in 0..8 {
+            let x0 = 600.0 + phase as f32 * 8.0;
+            let dabs: Vec<Dab> = (0..count).map(|i| {
+                let mut dab = make_dab([x0 + i as f32 * stride, 2352.0], r, [1.0, 0.2, 0.1, 1.0], 1.0, 1.0);
+                dab.rotation = rot;
+                dab
+            }).collect();
+            for chunk in dabs.chunks(3) {
+                let binned = bin_dabs(
+                    style, chunk, extent, TipMetrics { side: 512, coverage: &[0.3], bounds },
+                    RgbSpace::Srgb, storage, 0.0, [0.0; 4], [0.0; 4], [1, 1], None,
+                );
+                tile_size = binned.tile_size;
+                let visits: u64 = binned.sub_tiles.iter().map(|(_, _, range)| u64::from(range.end - range.start)).sum();
+                q += visits * u64::from(binned.tile_size).pow(2);
+            }
+        }
+        (tile_size, q as f64 / (8.0 * count as f64 * f64::from(d) * f64::from(d)))
+    };
+
+    let (ts_full, qa_full) = measure_qa(&wet_style, StorageMode::ColorHdr16, &[], 48, [0.0, 1.0]);
+    let (ts_oil, qa_oil) = measure_qa(&wet_style, StorageMode::ColorHdr16, &[oil_bounds], 48, [0.0, 1.0]);
+    let (ts_knife, qa_knife) = measure_qa(&wet_style, StorageMode::ColorHdr16, &[knife_bounds], 42, [0.0, 1.0]);
+    assert_eq!((ts_full, ts_oil, ts_knife), (64, 64, 64));
+    assert!((qa_full - 1.203).abs() < 0.02, "full Q/A={qa_full:.4}");
+    assert!((qa_oil - 0.745).abs() < 0.015, "oil Q/A={qa_oil:.4}");
+    assert!((qa_knife - 0.705).abs() < 0.015, "knife Q/A={qa_knife:.4}");
+
+    let rot45 = [std::f32::consts::FRAC_1_SQRT_2; 2];
+    let (_, qa_oil45_full) = measure_qa(&wet_style, StorageMode::ColorHdr16, &[], 12, rot45);
+    let (_, qa_oil45_tight) = measure_qa(&wet_style, StorageMode::ColorHdr16, &[oil_bounds], 12, rot45);
+    assert!(qa_oil45_tight < qa_oil45_full * 0.55, "45 deg full={qa_oil45_full:.4} tight={qa_oil45_tight:.4}");
+
+    let mut dry_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    dry_style.tip = BrushTip::Mask(AssetId::from("test:oil"));
+    let (_, dry_full) = measure_qa(&dry_style, StorageMode::Scalar, &[], 12, [0.0, 1.0]);
+    let (_, dry_tight) = measure_qa(&dry_style, StorageMode::Scalar, &[oil_bounds], 12, [0.0, 1.0]);
+    assert!((dry_tight - 0.745).abs() < 0.02 && dry_tight < dry_full * 0.65, "dry full={dry_full:.4} tight={dry_tight:.4}");
+
+    let mut ordered_style = ordered_tip::ordered(BrushAccumulation::Flow);
+    ordered_style.tip = BrushTip::Mask(AssetId::from("test:oil"));
+    let (_, ord_full) = measure_qa(&ordered_style, StorageMode::ColorSdr, &[], 12, [0.0, 1.0]);
+    let (_, ord_tight) = measure_qa(&ordered_style, StorageMode::ColorSdr, &[oil_bounds], 12, [0.0, 1.0]);
+    assert!(ord_tight < ord_full * 0.68, "ordered dry full={ord_full:.4} tight={ord_tight:.4}");
+
+    let mut d0 = make_dab([512.0, 512.0], 200.0, [1.0; 4], 1.0, 1.0);
+    let mut d1 = d0;
+    d0.previous[3] = 0.0;
+    d1.previous[3] = 1.0;
+    let multi_bounds = [knife_bounds, TipBounds { extent: [512, 512], min: [0, 0], max: [512, 512] }];
+    let b0 = bin_dabs(&dry_style, &[d0], extent, TipMetrics { side: 512, coverage: &[0.4, 1.0], bounds: &multi_bounds }, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    let b1 = bin_dabs(&dry_style, &[d1], extent, TipMetrics { side: 512, coverage: &[0.4, 1.0], bounds: &multi_bounds }, RgbSpace::Srgb, StorageMode::Scalar, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    assert!(b0.sub_tiles.len() < b1.sub_tiles.len());
+
+    let edge_dab = make_dab([5.0, 200.0], 100.0, [1.0; 4], 1.0, 1.0);
+    let right_only = TipBounds { extent: [256, 256], min: [200, 100], max: [250, 150] };
+    let b_zero = bin_dabs(&wet_style, &[edge_dab], [512, 512], TipMetrics { side: 64, coverage: &[0.0], bounds: &[zero_bounds] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    assert!(b_zero.sub_tiles.is_empty() && b_zero.radii.len() == 1 && b_zero.extras.len() == 1);
+    let mut left_flipped = edge_dab;
+    left_flipped.texture_sign = [-1.0, 1.0];
+    let b_off = bin_dabs(&wet_style, &[left_flipped], [512, 512], TipMetrics { side: 256, coverage: &[0.1], bounds: &[right_only] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], [1, 1], None);
+    assert!(b_off.sub_tiles.is_empty() && b_off.radii.len() == 1 && b_off.extras.len() == 1);
+}
+
+#[test]
+fn tip_bounds_gpu_handles_zero_tip_off_canvas_reload_rim_flip_mip_and_split_frames() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushWetMix, ColorMixSpace};
+
+    let extent = [256u32, 256u32];
+    let mut doc = paint_document(extent, "tip-bounds-gpu");
+    let base = rgba8_source(extent, |x, y| {
+        if x < 128 { [220, 40, 30, 255] } else if y < 128 { [30, 60, 220, 255] } else { [0, 0, 0, 0] }
+    });
+    paint_mut(&mut doc).base = Some(PaintBase::new(base.into()));
+    let tid = target(&doc);
+
+    let zero_id = AssetId::from("test:tb-zero");
+    let mut r_zero = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    r_zero.upload_mask(&zero_id, 64, 64, 64, &vec![0u8; 64 * 64]).unwrap();
+    let mut zero_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    zero_brush.tip = BrushTip::Mask(zero_id);
+    zero_brush.wet_mix = BrushWetMix { pull: 0.5, charge: 1.0, attack: 1.0, dilution: 0.5, ..Default::default() };
+    let zero_dab = Dab { contact: [1.0, 0.0, 0.0, 1.0], ..make_dab([128.0, 128.0], 48.0, [0.0, 1.0, 0.0, 1.0], 1.0, 1.0) };
+    submit_settled(&mut r_zero, FramePacket {
+        reset_layers: true,
+        dabs: &[zero_dab],
+        dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&zero_brush, StrokeTool::Brush), extent)],
+        ..packet(doc.scene(), extent)
+    });
+    let mut r_base = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(&mut r_base, FramePacket { reset_layers: true, ..packet(doc.scene(), extent) });
+    let base_px = canonical_pixels(&mut r_base);
+    assert_eq!(canonical_pixels(&mut r_zero), base_px, "zero-tip wet stroke must leave canvas bit-identical");
+
+    let asym_id = AssetId::from("test:tb-asym");
+    let mut asym = vec![0u8; 256 * 256];
+    for y in 108..148 {
+        for x in 192..248 {
+            asym[y * 256 + x] = 255;
+        }
+    }
+    let run_reload = |split: bool| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        r.upload_mask(&asym_id, 256, 256, 256, &asym).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.tip = BrushTip::Mask(asym_id.clone());
+        brush.wet_mix = BrushWetMix {
+            pull: 0.4, charge: 1.0, attack: 1.0, dilution: 0.5, charge_depletion: 0.2,
+            blur: 0.25, mix_space: ColorMixSpace::Paint, ..Default::default()
+        };
+        let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+        let d0 = Dab {
+            texture_sign: [-1.0, 1.0],
+            contact: [1.0, 0.0, 0.0, 1.0],
+            ..make_dab([20.0, 128.0], 80.0, [0.95, 0.9, 0.1, 1.0], 1.0, 1.0)
+        };
+        let d1 = Dab {
+            texture_sign: [-1.0, 1.0],
+            rotation: [0.6, 0.8],
+            contact: [1.0, 0.0, 0.5, 1.0],
+            ..make_dab([150.25, 128.75], 60.0, [0.95, 0.9, 0.1, 1.0], 1.0, 1.0)
+        };
+        let d2 = Dab {
+            texture_sign: [1.0, -1.0],
+            rotation: [-0.8, 0.6],
+            contact: [1.0, 0.0, 1.0, 1.0],
+            ..make_dab([140.5, 110.5], 12.0, [0.1, 0.9, 0.2, 1.0], 1.0, 1.0)
+        };
+        if split {
+            submit_ready(&mut r, FramePacket {
+                reset_layers: true,
+                dabs: &[d0],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            });
+            submit_ready(&mut r, FramePacket {
+                dabs: &[d1],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            });
+            submit_settled(&mut r, FramePacket {
+                dabs: &[d2],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, style, extent)],
+                ..packet(doc.scene(), extent)
+            });
+        } else {
+            submit_settled(&mut r, FramePacket {
+                reset_layers: true,
+                dabs: &[d0, d1, d2],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 3, style, extent)],
+                ..packet(doc.scene(), extent)
+            });
+        }
+        canonical_pixels(&mut r)
+    };
+    let single = run_reload(false);
+    let split = run_reload(true);
+    assert_eq!(single, split, "split-frame wet stroke with off-canvas painted strip must match single batch bit-for-bit");
+    assert_ne!(single, base_px);
+
+    let doc_rim = paint_document(extent, "tip-bounds-rim");
+    let rim_tid = target(&doc_rim);
+    let rim_id = AssetId::from("test:tb-rim");
+    let mut rim = vec![0u8; 256 * 256];
+    rim[128 * 256] = 255;
+    rim[128 * 256 + 255] = 255;
+    let mut r_rim = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    r_rim.upload_mask(&rim_id, 256, 256, 256, &rim).unwrap();
+    let mut dry_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    dry_style.tip = BrushTip::Mask(rim_id);
+    let rim_mip0 = Dab { rotation: [0.0, 1.0], ..make_dab([128.5, 128.5], 128.0, [0.0, 1.0, 0.0, 1.0], 1.0, 1.0) };
+    let rim_mip1 = Dab { rotation: [0.0, 1.0], ..make_dab([128.5, 128.5], 64.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0) };
+    submit_settled(&mut r_rim, FramePacket {
+        reset_layers: true,
+        dabs: &[rim_mip0, rim_mip1],
+        dab_batches: &[make_batch(rim_tid, 1, DabBatchKind::Persistent, true, true, 0, 2, dry_style, extent)],
+        ..packet(doc_rim.scene(), extent)
+    });
+    let rim_px = canonical_pixels(&mut r_rim);
+    assert!((rim_px[256 + 128][1] - 0.25).abs() < 0.02 && (rim_px[255 * 256 + 128][1] - 0.25).abs() < 0.02, "mip-0 one-texel rim pixels must paint");
+    assert!((rim_px[65 * 256 + 128][2] - 16.0 / 255.0).abs() < 0.01 && (rim_px[191 * 256 + 128][2] - 16.0 / 255.0).abs() < 0.01, "mip-1 one-texel rim pixels must paint");
+
+    use layer_engine::{CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+    let mut undo_doc = doc.clone();
+    undo_doc.working.occurrence = Some(crate::layer_tests::placement::occurrence_id(&undo_doc));
+    undo_doc.working.target = Some(target(&undo_doc));
+    let mut undo_r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    undo_r.upload_mask(&asym_id, 256, 256, 256, &asym).unwrap();
+    let (mut producer, consumer) = input_queue(64);
+    let mut engine = CanvasEngine::new(undo_r, undo_doc, consumer, crate::test_support::view(extent), ViewTransform::IDENTITY).unwrap();
+    engine.set_instant_feedback(InstantFeedbackConfig { enabled: false, ..Default::default() }).unwrap();
+    let mut undo_brush = default_brush(DefaultBrushPreset::Paintbrush);
+    undo_brush.tip = BrushTip::Mask(asym_id);
+    undo_brush.diameter = 120.0;
+    undo_brush.spacing = 0.1;
+    undo_brush.stabilization.strength = 0.0;
+    undo_brush.color_rgba_linear = [0.95, 0.9, 0.1, 1.0];
+    undo_brush.wet_mix = BrushWetMix { pull: 0.4, charge: 1.0, attack: 1.0, dilution: 0.5, blur: 0.15, mix_space: ColorMixSpace::Paint, ..Default::default() };
+    engine.set_brush(undo_brush).unwrap();
+    let mut ts = 1_000_000u64;
+    let settle_engine = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        for _ in 0..200 {
+            engine.backend_mut().poll_startup().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            engine.render_frame_at(*ts).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            *ts += 16_000_000;
+            if engine.backend().artwork_frame.is_some()
+                && !engine.has_active_stroke()
+                && !engine.has_pending_input()
+                && !engine.has_pending_document_edits()
+                && !engine.raster_backing_pending()
+                && !engine.backend().has_pending_submission()
+                && !engine.backend().stamp.merge_pending()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        engine.backend_mut().wait_idle().unwrap();
+    };
+    settle_engine(&mut engine, &mut ts);
+    let before_undo = canonical_pixels(engine.backend_mut());
+    for (seq, (phase, x, y)) in [(1u64, (PenPhase::Down, 40.0, 128.0)), (2, (PenPhase::Move, 140.0, 128.0)), (3, (PenPhase::Up, 200.0, 128.0))] {
+        producer.push(PenEvent {
+            device_id: 1, sequence: seq, timestamp_ns: ts, view_revision: 0,
+            surface_position: Point { x, y }, pressure: if matches!(phase, PenPhase::Up) { 0.0 } else { 1.0 },
+            tilt_radians: [0.0, 0.0], twist_radians: 0.0, distance: 0.0, phase, tool: ToolKind::Pen, flags: SampleFlags::PRIMARY,
+        }).unwrap();
+        ts += 8_000_000;
+    }
+    settle_engine(&mut engine, &mut ts);
+    let after_stroke = canonical_pixels(engine.backend_mut());
+    assert_ne!(after_stroke, before_undo);
+    assert!(engine.undo().unwrap());
+    settle_engine(&mut engine, &mut ts);
+    assert_eq!(canonical_pixels(engine.backend_mut()), before_undo, "undo must restore exact pre-stroke bytes");
+    assert!(engine.redo().unwrap());
+    settle_engine(&mut engine, &mut ts);
+    assert_eq!(canonical_pixels(engine.backend_mut()), after_stroke, "redo must restore exact post-stroke bytes");
 }
