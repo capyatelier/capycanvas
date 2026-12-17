@@ -538,17 +538,41 @@ pub enum BrushSwatchTexture { Bundled(u64), Mask(u64) }
 impl BrushSwatchTexture {
     pub const BUNDLED_SIZE: [u32; 2] = [layer_ui::SWATCH_FRAME[0], 2 * (layer_ui::SWATCH_FRAME[1] + 1)];
 
-    pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, alpha: f32) {
-        let (texture, uv, tint) = match self {
+    fn texture_and_uv(self, theme: &CapyTheme) -> (u64, [f32; 4], Color) {
+        match self {
             Self::Bundled(texture) => {
                 let span = layer_ui::SWATCH_FRAME[1] as f32 / Self::BUNDLED_SIZE[1] as f32;
                 let uv = if theme.palette.dark { [0., 1. - span, 1., 1.] } else { [0., 0., 1., span] };
                 (texture, uv, Color::WHITE)
             }
             Self::Mask(texture) => (texture, [0., 0., 1., 1.], theme.palette.brush_ink),
-        };
+        }
+    }
+
+    pub fn paint<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, alpha: f32) {
+        let (texture, uv, tint) = self.texture_and_uv(theme);
         ctx.declare(rect).image(texture, uv, tint.with_alpha(alpha)).finish();
     }
+
+    pub fn paint_cutout<T, O>(self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, alpha: f32) {
+        let (texture, uv, _) = self.texture_and_uv(theme);
+        paint_eraser_cutout_band(ctx, theme, rect, uv, [(rect.width * 0.035).round(), (rect.height * 0.12).round()], texture, alpha);
+    }
+}
+
+pub(crate) fn paint_eraser_cutout_band<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, uv: [f32; 4], inset: [f32; 2], texture: u64, alpha: f32,
+) {
+    if rect.width <= 0.0 || rect.height <= 0.0 { return; }
+    let [u0, v0, u1, v1] = uv;
+    let band = Rect::new(rect.x + inset[0], rect.y + inset[1], (rect.width - inset[0] * 2.0).max(1.0), (rect.height - inset[1] * 2.0).max(1.0));
+    let band_uv = [
+        u0 + (u1 - u0) * ((band.x - rect.x) / rect.width),
+        v0 + (v1 - v0) * ((band.y - rect.y) / rect.height),
+        u0 + (u1 - u0) * ((band.max_x() - rect.x) / rect.width),
+        v0 + (v1 - v0) * ((band.max_y() - rect.y) / rect.height),
+    ];
+    ctx.declare(band).radius(band.height * 0.5).image_cutout(texture, band_uv, theme.palette.eraser_band.with_alpha(alpha)).finish();
 }
 
 pub(crate) fn fit_swatch_rect(container: Rect) -> Rect {
@@ -587,6 +611,7 @@ pub struct BrushPreviewRowSpec<'a> {
     pub icon: &'a str,
     pub label: &'a str,
     pub swatch: Option<BrushSwatchTexture>,
+    pub erase_cutout: bool,
     pub changed: bool,
     pub unavailable: bool,
     pub state: Interaction,
@@ -645,7 +670,11 @@ pub fn paint_brush_preview_row<T, O>(
         let preview_w = (row_rect.width - pad_x * 2.0).max(16.0);
         let preview_rect = Rect::new(row_rect.x + pad_x, row_rect.y + pad_y, preview_w, (row_rect.height - pad_y * 2.0).max(8.0));
         if let Some(swatch) = spec.swatch {
-            swatch.paint(ctx, theme, preview_rect, content_alpha);
+            if spec.erase_cutout {
+                swatch.paint_cutout(ctx, theme, preview_rect, content_alpha);
+            } else {
+                swatch.paint(ctx, theme, preview_rect, content_alpha);
+            }
         }
         let label_band_h = name_style.line_height.min(preview_rect.height * 0.42);
         let label_band_y = preview_rect.max_y() - label_band_h;
@@ -1258,7 +1287,7 @@ impl ToolSetChoice<'_> {
             Some(true) => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, 2, unavailable, item.changed)),
             Some(false) => (E::Button, paint_brush_group_chip(ctx, theme, rect, icon, label, state, unavailable)),
             None if item.preview.is_some() => {
-                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: self.key(), rect, icon, label, swatch, changed: item.changed, unavailable, state, library: None });
+                let row = paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec { key: self.key(), rect, icon, label, swatch, erase_cutout: false, changed: item.changed, unavailable, state, library: None });
                 (E::ListRow, (row.icon_rect, row.label_rect))
             }
             None => (E::ListRow, paint_tool_set_row_styled(ctx, theme, rect, icon, label, state, if rect.height >= 40.0 { 2 } else { 1 }, unavailable, item.changed)),
@@ -2040,6 +2069,7 @@ mod tests {
                     icon: "brush",
                     label: "Ink Pen",
                     swatch: Some(BrushSwatchTexture::Bundled(9001)),
+                    erase_cutout: false,
                     changed: true,
                     unavailable: false,
                     state: Interaction::SELECTED,
@@ -2081,6 +2111,7 @@ mod tests {
                                 icon: "brush",
                                 label: "Round Wash",
                                 swatch: Some(BrushSwatchTexture::Bundled(42)),
+                                erase_cutout: false,
                                 changed: active,
                                 unavailable: false,
                                 state: if active { Interaction::SELECTED } else { Interaction::NONE },
@@ -2146,7 +2177,7 @@ mod tests {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let paint = |swatch| capture([300., 100.], |ctx| paint_brush_preview_row(ctx, &theme, BrushPreviewRowSpec {
                 key: 0, rect: Rect::new(0., 0., 226., 54.), icon: "brush", label: "Monoline",
-                swatch, changed: false, unavailable: false, state: Interaction::DISABLED, library: None,
+                swatch, erase_cutout: false, changed: false, unavailable: false, state: Interaction::DISABLED, library: None,
             }));
             let (unloaded, pending) = paint(None);
             for swatch in [BrushSwatchTexture::Bundled(9), BrushSwatchTexture::Mask(9)] {
@@ -2165,6 +2196,31 @@ mod tests {
                 };
                 assert!(uv.iter().zip(expected_uv).all(|(a, b)| (a - b).abs() < 1e-6));
                 assert_eq!(tint, ink.with_alpha(0.45).0);
+            }
+        }
+    }
+
+    #[test]
+    fn brush_preview_row_erase_cutout_draws_rounded_band_with_remapped_uv_in_both_themes() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for swatch in [BrushSwatchTexture::Bundled(9), BrushSwatchTexture::Mask(9)] {
+                let (layout, commands) = capture([300., 100.], |ctx| paint_brush_preview_row(ctx, &theme, BrushPreviewRowSpec {
+                    key: 0, rect: Rect::new(0., 0., 226., 54.), icon: "eraser", label: "Charcoal",
+                    swatch: Some(swatch), erase_cutout: true, changed: false, unavailable: false,
+                    state: Interaction::SELECTED, library: None,
+                }));
+                let (rect, uv, tint, radii, cutout) = commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::Image { texture_id: 9, rect, uv, tint, radii, cutout, .. } => {
+                        Some((*rect, *uv, *tint, *radii, *cutout))
+                    }
+                    _ => None,
+                }).expect("cutout row swatch");
+                assert!(cutout);
+                assert_eq!(tint, theme.palette.eraser_band.0);
+                assert!(rect.x > layout.preview_rect.x && rect.max_x() < layout.preview_rect.max_x());
+                assert!(rect.y > layout.preview_rect.y && rect.max_y() < layout.preview_rect.max_y());
+                assert!((radii.0[0] - rect.height * 0.5).abs() < 0.01);
+                assert!(uv[0] > 0.0 && uv[2] < 1.0);
             }
         }
     }

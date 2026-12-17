@@ -20,6 +20,7 @@ pub(super) fn selects_tool(action: &UiAction) -> bool {
             action: LayerAction::Tool { .. },
         }
         | UiAction::SelectBrush { .. }
+        | UiAction::SelectEraserBrush { .. }
         | UiAction::SelectToolGroup { .. }
         | UiAction::SelectBrushSet { .. }
         | UiAction::SelectLibrarySet { .. }
@@ -71,7 +72,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Some(Restore::Toggle(*command, self.command(*command).selected))
             }
             UiAction::Color { action: ColorAction::ToggleTransparent } => Some(Restore::Slot(self.state.colors.slot)),
-            action if selects_tool(action) => Some(Restore::Tool(self.layer_interaction.tool, self.state.brush.preset)),
+            action if selects_tool(action) => Some(Restore::Tool(self.current_tool_choice())),
             _ => None,
         }
     }
@@ -103,9 +104,10 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn commit_spring_memory(&mut self) -> GateResult<UiChange> {
         let preset = self.state.brush.preset;
+        let erasing = self.is_erasing();
         let is_paint = self.layer_interaction.tool == LayerCanvasTool::Paint;
         let brush_changed = if is_paint {
-            self.mutate_session(|m| m.tools.remember(preset))?
+            self.mutate_session(|m| if erasing { m.tools.remember_eraser(preset) } else { m.tools.remember(preset) })?
         } else {
             false
         };
@@ -273,7 +275,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn binding_category(&self) -> ToolCategory {
         match self.interaction.hold_base {
-            Some((tool, preset)) => Self::tool_category(tool, self.tools.tool_of(preset).unwrap_or(self.state.brush.tool)),
+            Some(choice) => Self::tool_category(choice.canvas, if choice.erasing { Tool::Eraser } else { self.tools.tool_of(choice.preset).unwrap_or(self.state.brush.tool) }),
             None => Self::tool_category(self.layer_interaction.tool, self.state.brush.tool),
         }
     }
@@ -318,20 +320,21 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn restore(&mut self, restore: Restore) -> Result<UiChange, String> {
         match restore {
-            Restore::Tool(tool, preset) if (self.layer_interaction.tool, self.state.brush.preset) != (tool, preset) => {
-                if tool != LayerCanvasTool::Paint && self.state.brush.preset != preset {
-                    match self.select_brush(preset) {
+            Restore::Tool(choice) if self.current_tool_choice() != choice => {
+                let brush_action = tools::select_brush_action(choice.preset, choice.erasing);
+                if choice.canvas != LayerCanvasTool::Paint && (self.state.brush.preset != choice.preset || self.is_erasing() != choice.erasing) {
+                    match self.select_brush_preserving_recent(choice.preset, choice.erasing) {
                         Ok(()) => {}
                         Err(GateError::Deferred) => {
-                            self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::Action(UiAction::SelectBrush { id: preset }));
+                            self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::Action(brush_action.clone()));
                         }
                         Err(GateError::Failed(error)) => return Err(error),
                     }
                 }
-                self.dispatch(if tool == LayerCanvasTool::Paint {
-                    UiAction::SelectBrush { id: preset }
+                self.dispatch(if choice.canvas == LayerCanvasTool::Paint {
+                    brush_action
                 } else {
-                    UiAction::Layer { action: LayerAction::Tool { tool } }
+                    UiAction::Layer { action: LayerAction::Tool { tool: choice.canvas } }
                 })
             }
             Restore::Toggle(command, selected) if self.command(command).selected != selected => {
@@ -345,7 +348,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn note_tool(&mut self) {
-        let tool = Some((self.layer_interaction.tool, self.state.brush.preset));
+        let tool = Some(self.current_tool_choice());
         if self.interaction.hold_base.is_none() && self.interaction.tools[0] != tool {
             self.interaction.tools = [tool, self.interaction.tools[0]];
         }
@@ -401,14 +404,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     true,
                 );
             }
-            if let Some((tool, preset)) = self.interaction.hold_base {
-                change = change.merged(self.restore(Restore::Tool(tool, preset))?);
+            if let Some(choice) = self.interaction.hold_base {
+                change = change.merged(self.restore(Restore::Tool(choice))?);
             }
         }
         match target {
             Some(action) => {
                 if self.interaction.hold_base.is_none() {
-                    self.interaction.hold_base = Some((self.layer_interaction.tool, self.state.brush.preset));
+                    self.interaction.hold_base = Some(self.current_tool_choice());
                 }
                 change = change.merged(self.dispatch(action.clone())?);
                 self.interaction.held_tool = Some(action);

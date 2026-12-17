@@ -42,6 +42,8 @@ fn stock_presets_keep_their_dabs() {
         (DefaultBrushPreset::GPen, 40, 0x2cfed9d5bffddf8au64),
         (DefaultBrushPreset::Pencil, 95, 0x73fcfd46a3d0235cu64),
         (DefaultBrushPreset::Eraser, 16, 0xf12178ccdd7e624cu64),
+        (DefaultBrushPreset::HardEraser, 23, 0x322f7989ec312288u64),
+        (DefaultBrushPreset::SoftEraser, 19, 0xa0e4d0832581a792u64),
         (DefaultBrushPreset::Paintbrush, 12, 0xf6b50a67813e8c73u64),
         (DefaultBrushPreset::Airbrush, 13, 0x420d17b5e50cabfdu64),
         (DefaultBrushPreset::Chalk, 61, 0xd46c9ec282a31a29u64),

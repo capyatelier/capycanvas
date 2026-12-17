@@ -1085,7 +1085,7 @@ pub struct Element<'p, 'a, T = (), O = ()> {
     shadow_cutouts: Vec<ShadowCutout>,
     glass: Option<(Color, GlassMode)>,
     contrast: Option<GlassContrast>,
-    image: Option<(u64, [f32; 4], Color)>,
+    image: Option<(u64, [f32; 4], Color, bool)>,
     text: Option<(Arc<str>, TypeStyle, Color, TextAlign)>,
     atlas_rotation: ctk_scene::Rotation,
     text_baseline: Option<f32>,
@@ -1146,7 +1146,11 @@ impl<T, O> Element<'_, '_, T, O> {
         }
     }
     pub fn image(mut self, texture_id: u64, uv: [f32; 4], tint: Color) -> Self {
-        self.image = Some((texture_id, uv, tint));
+        self.image = Some((texture_id, uv, tint, false));
+        self
+    }
+    pub fn image_cutout(mut self, texture_id: u64, uv: [f32; 4], tint: Color) -> Self {
+        self.image = Some((texture_id, uv, tint, true));
         self
     }
     pub fn icon(mut self, name: &'static str, tint: Color, size: Option<f32>) -> Self {
@@ -1277,9 +1281,9 @@ impl<T, O> Element<'_, '_, T, O> {
                 transform: tx, clip, effect,
             });
         }
-        if let Some((texture_id, uv, tint)) = self.image {
+        if let Some((texture_id, uv, tint, cutout)) = self.image {
             list.push(DrawCmd::Image {
-                rect: world, rotation: self.atlas_rotation, uv, texture_id, tint: tint.0, radii: self.radii,
+                rect: world, rotation: self.atlas_rotation, uv, texture_id, tint: tint.0, radii: self.radii, cutout,
                 transform: tx, clip, effect,
             });
         }

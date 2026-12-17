@@ -2362,9 +2362,9 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
         }],
         skipped: Vec::new(),
     }).unwrap();
-    assert!(sketch.state.customization.drawer.is_none());
-    assert!(!sketch.state.brush_settings.as_ref().unwrap().anchored);
-    assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Brushes");
+    assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.brush_family), Some(crate::BrushSetFamily::Eraser));
+    assert!(sketch.state.brush_settings.as_ref().unwrap().anchored);
+    assert_eq!(library_view(&sketch).eyebrow.as_ref(), "Erasers");
     assert!(library_view(&sketch).active_set().is_some_and(|k| k.is_own()));
 
     let mut closed = session(Platform::Gtk);

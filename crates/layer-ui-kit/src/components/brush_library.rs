@@ -52,23 +52,50 @@ impl LibraryNarrowLayout {
 pub struct LibraryMainLayout {
     pub rename_bar: Option<Rect>,
     pub divider: Option<Rect>,
+    pub vector_modes_bar: Option<Rect>,
+    pub vector_modes_divider: Option<Rect>,
     pub list_viewport: Rect,
 }
 
 impl LibraryMainLayout {
-    pub fn compute(rect: Rect, theme: &CapyTheme, show_rename_bar: bool) -> Self {
-        if show_rename_bar {
+    pub fn compute(rect: Rect, theme: &CapyTheme, show_rename_bar: bool, vector_mode_count: usize) -> Self {
+        let mut y = rect.y;
+        let (rename_bar, divider) = if show_rename_bar {
             let bar_h = theme.metrics.control_height + theme.metrics.spacing.sm * 2.0;
-            let bar = Rect::new(rect.x, rect.y, rect.width, bar_h);
-            let divider = Rect::new(rect.x, bar.max_y(), rect.width, 1.0);
-            let list_viewport = Rect::new(rect.x, divider.max_y(), rect.width, (rect.max_y() - divider.max_y()).max(0.0));
-            return Self { rename_bar: Some(bar), divider: Some(divider), list_viewport };
-        }
-        Self { rename_bar: None, divider: None, list_viewport: rect }
+            let bar = Rect::new(rect.x, y, rect.width, bar_h);
+            let div = Rect::new(rect.x, bar.max_y(), rect.width, 1.0);
+            y = div.max_y();
+            (Some(bar), Some(div))
+        } else {
+            (None, None)
+        };
+        let (vector_modes_bar, vector_modes_divider) = if vector_mode_count > 0 {
+            let dr = &theme.metrics.drawer;
+            let bar_h = dr.padding * 2.0
+                + vector_mode_count as f32 * dr.set_row_height
+                + vector_mode_count.saturating_sub(1) as f32 * dr.set_row_gap;
+            let bar = Rect::new(rect.x, y, rect.width, bar_h);
+            let div = Rect::new(rect.x, bar.max_y(), rect.width, 1.0);
+            y = div.max_y();
+            (Some(bar), Some(div))
+        } else {
+            (None, None)
+        };
+        let list_viewport = Rect::new(rect.x, y, rect.width, (rect.max_y() - y).max(0.0));
+        Self { rename_bar, divider, vector_modes_bar, vector_modes_divider, list_viewport }
+    }
+
+    pub fn vector_mode_rect(bar: Rect, theme: &CapyTheme, index: usize) -> Rect {
+        let dr = &theme.metrics.drawer;
+        let stride = dr.set_row_height + dr.set_row_gap;
+        Rect::new(bar.x + dr.padding, bar.y + dr.padding + index as f32 * stride, (bar.width - dr.padding * 2.0).max(0.0), dr.set_row_height)
     }
 
     pub fn paint_divider<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) {
         if let Some(divider) = self.divider {
+            out.declare(divider).fill(theme.palette.sidebar_border).finish();
+        }
+        if let Some(divider) = self.vector_modes_divider {
             out.declare(divider).fill(theme.palette.sidebar_border).finish();
         }
     }

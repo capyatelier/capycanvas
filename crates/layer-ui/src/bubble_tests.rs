@@ -717,7 +717,8 @@ fn every_paint_tool_command_is_a_valid_bubble_source_without_requiring_variants(
         assert_eq!(restored, source);
         restored.validate().unwrap();
     }
-    for command in [CommandId::Eraser, CommandId::Clone, CommandId::Heal, CommandId::SpotHeal] {
+    assert!(ToolbarControl::Command { command: CommandId::Eraser }.has_variants());
+    for command in [CommandId::Clone, CommandId::Heal, CommandId::SpotHeal] {
         assert!(!ToolbarControl::Command { command }.has_variants());
     }
 }

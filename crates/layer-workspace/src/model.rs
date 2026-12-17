@@ -543,6 +543,11 @@ pub(crate) fn resolve_gallery(workspace: &str, layout: &mut DockLayout) -> Resul
     }
     Ok(())
 }
+pub(crate) fn resolve_settings_presentation(workspace: &str, layout: &mut DockLayout) {
+    if let Some((_, preset)) = DEFAULT_WORKSPACES.iter().find(|(key, _)| *key == workspace) {
+        layout.resolve_settings_defaults(*preset);
+    }
+}
 fn phone_preset(id: &str) -> layer_ui::WorkspacePreset {
     DEFAULT_WORKSPACES
         .iter()
@@ -593,6 +598,7 @@ impl Entity {
         let mut resolved = entity.clone();
         resolved.resolve_phone()?;
         resolved.resolve_gallery()?;
+        resolved.resolve_settings_presentation();
         Ok(entity)
     }
     pub(crate) fn resolve_phone(&mut self) -> Result<(), StoreError> {
@@ -614,6 +620,15 @@ impl Entity {
             }
         }
         Ok(())
+    }
+    pub(crate) fn resolve_settings_presentation(&mut self) {
+        if let ItemContent::Workspace { history, baseline } = &mut self.content {
+            for layout in std::iter::once(baseline.as_mut())
+                .chain(history.revisions.values_mut().map(|r| &mut r.layout))
+            {
+                resolve_settings_presentation(&self.id, layout);
+            }
+        }
     }
     /// The same platform-specific definition seeds and repairs included workspaces.
     pub(crate) fn included_workspace(
@@ -700,6 +715,13 @@ impl EntityHead {
             }
         }
         Ok(())
+    }
+    pub(crate) fn resolve_settings_presentation(&mut self) {
+        if let HeadContent::Workspace { head, baseline } = &mut self.content {
+            for layout in [baseline.as_mut(), &mut head.current.layout] {
+                resolve_settings_presentation(&self.id, layout);
+            }
+        }
     }
     pub fn layout(&self) -> Result<&DockLayout, StoreError> {
         match &self.content {

@@ -178,6 +178,21 @@ fn with_read_defaults(mut entity: Entity) -> Entity {
             }
         }
     }
+    let before_settings = entity.clone();
+    entity.resolve_settings_presentation();
+    if let (ItemContent::Workspace { history: before, baseline: first }, ItemContent::Workspace { history: after, baseline: next }) = (&before_settings.content, &entity.content) {
+        let shipped = DEFAULT_WORKSPACES.iter().find(|(id, _)| *id == entity.id).map(|(_, preset)| *preset);
+        let old = std::iter::once(first.as_ref()).chain(before.revisions.values().map(|revision| &revision.layout));
+        let new = std::iter::once(next.as_ref()).chain(after.revisions.values().map(|revision| &revision.layout));
+        for (old, new) in old.zip(new) {
+            match shipped {
+                Some(preset) if old.settings_presentation.is_none() => {
+                    assert_eq!(new.settings_presentation, Some(preset.settings_presentation()));
+                }
+                _ => assert_eq!(old, new),
+            }
+        }
+    }
     entity
 }
 

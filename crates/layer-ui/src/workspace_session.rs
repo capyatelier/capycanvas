@@ -37,6 +37,9 @@ impl EditingState {
         if let Some(overrides) = value.pointer_mut("/tools/overrides").and_then(serde_json::Value::as_object_mut) {
             overrides.values_mut().for_each(readable);
         }
+        if let Some(eraser_values) = value.pointer_mut("/tools/eraser_values").and_then(serde_json::Value::as_object_mut) {
+            eraser_values.values_mut().for_each(readable);
+        }
         if let Some(brushes) = value.pointer_mut("/tools/brushes").and_then(serde_json::Value::as_object_mut) {
             brushes.values_mut().filter_map(|brush| brush.get_mut("settings")).for_each(readable);
         }
@@ -70,9 +73,12 @@ impl EditingState {
                 memory.set_order = order;
             }
             let mut preset = value.get("preset").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok());
+            let mut eraser_active = value.get("eraser_active").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok());
             let mut slots = value.get("tool_slots").and_then(|v| serde_json::from_value::<ToolSlotMemory>(v.clone()).ok());
-            Self::repair_dependent_parts(&mut memory, &mut preset, slots.as_mut());
+            Self::repair_dependent_parts(&mut memory, &mut preset, &mut eraser_active, slots.as_mut());
             if let Some(p) = preset { value["preset"] = p.into(); }
+            if let Some(id) = eraser_active { value["eraser_active"] = id.into(); }
+            else if let Some(obj) = value.as_object_mut() { obj.remove("eraser_active"); }
             if let Some(s) = slots { value["tool_slots"] = serde_json::to_value(s).unwrap(); }
             value["tools"] = serde_json::to_value(memory).unwrap();
         }
@@ -83,7 +89,7 @@ impl EditingState {
     }
     pub fn repair_dependent_choices(&mut self) {
         let mut preset = Some(self.preset);
-        Self::repair_dependent_parts(&mut self.tools, &mut preset, Some(&mut self.tool_slots));
+        Self::repair_dependent_parts(&mut self.tools, &mut preset, &mut self.eraser_active, Some(&mut self.tool_slots));
         if let Some(p) = preset { self.preset = p; }
     }
     pub(crate) fn repair_tool_slots(slots: &mut ToolSlotMemory, tools: &ToolMemory, resolved: &crate::brush_library::ResolvedLibrary) {
@@ -97,7 +103,7 @@ impl EditingState {
         }
         slots.choices.retain(|slot, v| slot.member_in_library(*v, tools, resolved).is_some());
     }
-    fn repair_dependent_parts(tools: &mut ToolMemory, preset: &mut Option<u32>, tool_slots: Option<&mut ToolSlotMemory>) {
+    fn repair_dependent_parts(tools: &mut ToolMemory, preset: &mut Option<u32>, eraser_active: &mut Option<u32>, tool_slots: Option<&mut ToolSlotMemory>) {
         let resolved = crate::brush_library::ResolvedLibrary::of(tools);
         let fallback = |id: u32, tools: &ToolMemory| tools.exists(id).then_some(id).or_else(|| tools.deleted.get(&id).copied().filter(|&b| tools.exists(b)));
         fn retain_map<K: Copy + Ord>(map: &mut std::collections::BTreeMap<K, u32>, mut map_id: impl FnMut(K, u32) -> Option<u32>) {
@@ -116,6 +122,12 @@ impl EditingState {
         tools.remembered_sets = sets_map;
         tools.drawing = tools.drawing.and_then(|id| fallback(id, tools)).filter(|&id| resolved.brush_family(tools, id) == Some(crate::BrushSetFamily::Drawing));
         tools.sculpt = tools.sculpt.and_then(|id| fallback(id, tools)).filter(|&id| resolved.brush_family(tools, id) == Some(crate::BrushSetFamily::Sculpt));
+        tools.prune_eraser_state(true);
+        *eraser_active = if *preset == Some(layer_core::DefaultBrushPreset::Eraser as u32) {
+            eraser_active.and_then(|id| fallback(id, tools)).filter(|&id| tools.can_erase(id))
+        } else {
+            None
+        };
         if let Some(p) = preset && !tools.exists(*p) {
             *p = fallback(*p, tools).or_else(|| Some(tools.tool_in(&resolved, Tool::Pencil)).filter(|&id| tools.exists(id))).unwrap_or(layer_core::DefaultBrushPreset::Pencil as u32);
         }
@@ -129,6 +141,7 @@ impl EditingState {
         Self {
             version: 4,
             preset: layer_core::DefaultBrushPreset::Pencil as u32,
+            eraser_active: None,
             tools: ToolMemory::default(),
             tool_slots: ToolSlotMemory::default(),
             colors: ColorState::default(),
@@ -166,6 +179,11 @@ impl EditingState {
         self.colors.validate()?;
         self.mask_colors.validate()?;
         self.color_library.validate()?;
+        if let Some(id) = self.eraser_active
+            && (self.preset != layer_core::DefaultBrushPreset::Eraser as u32 || !self.tools.can_erase(id))
+        {
+            return Err("Invalid active eraser".into());
+        }
         let mut brush = self.tools.brush(self.preset)?;
         self.colors.load_paint(&mut brush, layer_core::color::RgbSpace::Srgb)?;
         brush.validate().map_err(error)?;
@@ -335,20 +353,30 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn editing_state(&self) -> EditingState {
         let restore_tool = |restore: crate::interaction::Restore| match restore {
-            crate::interaction::Restore::Tool(tool, preset) => Some((tool, preset)),
+            crate::interaction::Restore::Tool(choice) => Some(choice),
             _ => None,
         };
         let base = self.interaction.hold_base
             .or_else(|| self.interaction.spring.as_ref().and_then(|spring| restore_tool(spring.restore)))
             .or_else(|| self.interaction.restores.iter().rev().find_map(|restore| restore_tool(*restore)));
-        let (canvas_tool, preset) = base.unwrap_or((self.eyedropper.picking.previous
-            .or(self.operation.crop.as_ref().map(|crop| crop.previous()))
-            .unwrap_or(self.layer_interaction.tool), self.state.brush.preset));
+        let choice = base.unwrap_or_else(|| crate::interaction::ToolChoice {
+            canvas: self.eyedropper.picking.previous
+                .or(self.operation.crop.as_ref().map(|crop| crop.previous()))
+                .unwrap_or(self.layer_interaction.tool),
+            preset: self.state.brush.preset,
+            erasing: self.is_erasing(),
+        });
+        let (canvas_tool, preset, erasing) = (choice.canvas, choice.preset, choice.erasing);
         let mut tools = self.tools.clone();
-        if base.is_some() { tools.remember(preset); }
+        if base.is_some() {
+            if erasing { tools.remember_eraser(preset); } else { tools.remember(preset); }
+        }
+        let needs_fallback = erasing && (tools.is_borrowed_eraser(preset) || !tools.legacy_readable_eraser(preset));
+        let saved_preset = if needs_fallback { layer_core::DefaultBrushPreset::Eraser as u32 } else { preset };
         EditingState {
             version: 4,
-            preset,
+            preset: saved_preset,
+            eraser_active: needs_fallback.then_some(preset),
             tools,
             tool_slots: self.state.tool_slots.clone(),
             colors: self.state.colors.clone(),
@@ -402,11 +430,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         let space = self.engine.document().composition().color.space;
         let prev_preset = self.state.brush.preset;
         let prev_tool = self.state.brush.tool;
-        let prev_brush = self.tools.brush_in(prev_preset, space).ok();
-        let mut brush = state.tools.brush_in(state.preset, space)?;
+        let prev_brush = self.tools.brush_in_for(prev_preset, space, prev_tool == Tool::Eraser).ok();
+        let resolved_lib = crate::brush_library::ResolvedLibrary::of(&state.tools);
+        let (active_preset, active_erasing) = if let Some(id) = state.eraser_active
+            && state.preset == layer_core::DefaultBrushPreset::Eraser as u32
+        {
+            let resolved_id = if state.tools.can_erase(id) {
+                id
+            } else {
+                state.tools.native_eraser_in(&resolved_lib).unwrap_or(layer_core::DefaultBrushPreset::Eraser as u32)
+            };
+            (resolved_id, true)
+        } else {
+            (state.preset, state.tools.is_native_eraser(state.preset))
+        };
+        let mut brush = state.tools.brush_in_for(active_preset, space, active_erasing)?;
         let next_brush = Some(brush.clone());
-        let base = state.tools.base_id(state.preset);
-        let resolved_tool = state.tools.tool_of(state.preset).unwrap_or_else(|| tools::tool(base));
+        let base = state.tools.base_id(active_preset);
+        let resolved_tool = if active_erasing {
+            Tool::Eraser
+        } else {
+            state.tools.tool_of(active_preset).unwrap_or_else(|| tools::tool(base))
+        };
         let tool = stroke_paint(resolved_tool, &state.colors, space, &mut brush)?;
         let mut region = self.region_tools_of(&state)?;
         region.last_fill = self.region_tools.last_fill;
@@ -414,11 +459,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.prepare_brush_tips(&mut brush, true)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.engine.set_paint_color(state.colors.definition());
-        self.state.brush = BrushState { preset: state.preset, base, tool: resolved_tool,
+        self.state.brush = BrushState { preset: active_preset, base, tool: resolved_tool,
             diameter: brush.diameter, opacity: brush.opacity, color: state.colors.preview(state.colors.definition()) };
         self.tool_origin = None;
         self.sync_restore_editing(state.tools, state.tool_slots);
-        if prev_preset != state.preset || prev_tool != resolved_tool || prev_brush != next_brush {
+        if prev_preset != active_preset || prev_tool != resolved_tool || prev_brush != next_brush {
             self.on_live_brush_switched();
         }
         self.state.colors = state.colors;
@@ -471,7 +516,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let mut tools = self.tools.snapshot();
         tools.clear_all_changes();
-        let mut brush = tools.brush_in(self.state.brush.preset, self.engine.document().composition().color.space)?;
+        let mut brush = tools.brush_in_for(self.state.brush.preset, self.engine.document().composition().color.space, self.is_erasing())?;
         self.state.colors.load_paint(&mut brush, self.engine.document().composition().color.space)?;
         let requests_before = self.state.requests.len();
         self.prepare_brush_tips(&mut brush, true)?;
@@ -526,19 +571,54 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn acknowledge_workspace_layouts(&mut self, revisions: &[String]) {
         self.sync_acknowledge_layouts(revisions);
     }
+    fn prior_eraser_library(&self) -> Option<bool> {
+        self.workspace_history.generation().map(|_| {
+            self.workspace_preview
+                .as_ref()
+                .unwrap_or(&self.state.workspace)
+                .layout
+                .fixed_settings()
+        })
+    }
+    pub(super) fn reconcile_eraser_for_layout(&mut self, prior_library: Option<bool>) -> Result<bool, String> {
+        let has_library = self.uses_eraser_library();
+        if !has_library && self.state.is_borrowed_eraser() {
+            let native = self.tools
+                .native_eraser_in(&crate::brush_library::ResolvedLibrary::of(&self.tools))
+                .unwrap_or(layer_core::DefaultBrushPreset::Eraser as u32);
+            self.activate_brush_keeping_memory(native, true)?;
+            if self.brush_settings.as_ref().is_some_and(|s| s.family == Some(crate::BrushSetFamily::Eraser)) {
+                self.brush_settings = None;
+            }
+            return Ok(true);
+        }
+        if prior_library == Some(false)
+            && has_library
+            && self.is_erasing()
+            && let Some(remembered) = self.tools.eraser
+            && remembered != self.state.brush.preset
+            && self.tools.can_erase(remembered)
+        {
+            self.activate_brush_keeping_memory(remembered, true)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     pub fn restore_workspace_layout(&mut self, layout: &DockLayout, description: LayoutChange) -> Result<UiChange, String> {
         self.require_workspace_idle()?;
         layout.validate()?;
+        let prior_library = self.prior_eraser_library();
         let preview_original = self.workspace_preview.take();
         let mut next = durable_layout(layout);
         next.open_default_columns(self.state.platform);
         next.adopt_runtime(&self.state.workspace.layout);
         self.sync_restore_workspace_layout(preview_original, next, description);
         self.state.customization = CustomizationState::default();
+        let brush_changed = self.reconcile_eraser_for_layout(prior_library)?;
         self.sync_work_area();
         self.refresh_commands();
         Ok(self.changed(
-            regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS,
+            regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | if brush_changed { regions::BRUSH } else { 0 },
             false,
         ))
     }
@@ -589,6 +669,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn adopt_workspace(&mut self, prepared: PreparedWorkspace) -> Result<UiChange, String> {
         self.require_workspace_idle()?;
+        let prior_library = self.prior_eraser_library();
         self.workspace_preview = None;
         let PreparedWorkspace { capture } = prepared;
         let working = capture.working;
@@ -614,6 +695,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(session) = self.brush_settings.as_mut() {
             session.frame.bounds = None;
         }
+        if self.brush_settings.as_ref().is_some_and(|s| s.anchored) {
+            self.brush_settings = None;
+        }
+        self.reconcile_eraser_for_layout(prior_library)?;
         self.refresh_tools();
         let (_, followed) = self.sync_work_area();
         self.refresh_commands();

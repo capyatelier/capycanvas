@@ -253,7 +253,7 @@ pub use layout::{
     EDGE_GRAB_DISTANCE, FloatingGroup, FloatingResizeHandle,
     FloatingToolbarLayout, GroupPlacement, PANEL_CONFIGURATION_WIDTH, PANEL_EXPANSION_MS, Panel,
     NoticePlacement, PanelExpansion, PanelMeasurement, PanelScrollMeasurement, ResizeEdge, ResolvedLayout,
-    WorkspacePreset,
+    SettingsPresentation, WorkspacePreset,
 };
 pub use layout::{
     DropHint, COLUMN_MAX_WIDTH, BRUSH_SETS_MIN_WIDTH, LAYERS_MIN_WIDTH, LAYER_EDGE_INSET, PANEL_CONTENT_INSET,
@@ -2011,6 +2011,9 @@ pub enum UiAction {
         enabled: bool,
     },
     SelectBrush {
+        id: u32,
+    },
+    SelectEraserBrush {
         id: u32,
     },
     BrushSettings {

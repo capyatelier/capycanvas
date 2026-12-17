@@ -22,6 +22,8 @@ brush-preset-dry-scumble = Sapuan Kering
 brush-preset-dual-texture = Tekstur Ganda
 
 brush-preset-eraser = Penghapus
+brush-preset-hard-eraser = Penghapus Keras
+brush-preset-soft-eraser = Penghapus Lembut
 
 brush-preset-gpen = Pena G
 brush-preset-monoline = Monoline
@@ -746,6 +748,7 @@ tool-figures-polyline = Garis patah
 tool-group-drawing = Menggambar
 brush-library-title = Kuas
 brush-library-blenders-title = Pembaur
+brush-library-erasers-title = Penghapus
 brush-library-recent = Terbaru
 brush-library-search = Cari kuas
 brush-library-new-set = Set Baru

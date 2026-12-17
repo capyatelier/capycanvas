@@ -697,7 +697,12 @@ fn paint_panel(
         pool: &state.allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::BrushSettings.key()), slider_key: PropertyTarget::FormSlider,
         scrollbars: frame.scrollbars,
         pad: (view.available && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active)))
-            .then_some(FloatingPad { texture: state.brush_settings.pad, in_color: view.pad_in_color, hint: &view.pad_hint }),
+            .then_some(FloatingPad {
+                texture: state.brush_settings.pad,
+                in_color: view.pad_in_color,
+                erase_cutout: frame.snapshot.is_some_and(|s| s.brush.brush.tool == layer_ui::Tool::Eraser),
+                hint: &view.pad_hint,
+            }),
         toggle_bar: view.edit_last_stroke.as_ref().map(|bar| FloatingToggleBar {
             toggle: part(BrushItem::EditLastStroke, FormTarget::Activate),
             label: &bar.label,

@@ -78,6 +78,7 @@ fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
         action if held_actions::selects_tool(action) => true,
         UiAction::BrushLibrary {
             action: BrushLibraryAction::OpenBrush { .. }
+                | BrushLibraryAction::OpenEraserBrush { .. }
                 | BrushLibraryAction::DeleteSet { .. }
                 | BrushLibraryAction::ConfirmRestoreBackupSheet
                 | BrushLibraryAction::CommitRestoreBackup { .. },

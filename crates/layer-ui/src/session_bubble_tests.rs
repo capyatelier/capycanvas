@@ -1105,6 +1105,10 @@ fn a_medium_with_one_brush_still_fans_it() {
     for platform in Platform::ALL {
         let mut s = session(platform);
         s.set_viewport(VIEW, [1200, 900]).unwrap();
+        let extra_set = s.try_mutate_session(|m| m.tools.new_set(Tool::Eraser, m.localization)).unwrap();
+        let move_ids = [DefaultBrushPreset::HardEraser as u32, DefaultBrushPreset::SoftEraser as u32];
+        s.try_mutate_session(|m| m.tools.move_brushes(&move_ids, extra_set, None, m.localization)).unwrap();
+        s.refresh_tools();
         let id = take_source(&mut s, BubbleSource::Medium { group: ToolGroup::Eraser });
         open_ring(&mut s, id);
         let brushes = items(&view(&s, id), ChooserKind::Brush);

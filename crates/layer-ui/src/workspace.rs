@@ -472,6 +472,8 @@ impl WorkspaceHistory {
 pub struct EditingState {
     pub version: u32,
     pub preset: u32,
+    #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
+    pub eraser_active: Option<u32>,
     pub tools: crate::ToolMemory,
     pub tool_slots: crate::ToolSlotMemory,
     pub colors: crate::ColorState,

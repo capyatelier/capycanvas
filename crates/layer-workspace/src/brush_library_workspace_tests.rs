@@ -1963,3 +1963,78 @@ fn sqlite_store_reader_loads_beta_brush_library_without_modifying_bytes() {
     assert_eq!(mutable.new_set(Tool::Brush, &loc).unwrap(), SetKey::Own(next_set));
     assert_eq!(store.raw_editing_json().as_deref(), Some(before.as_str()));
 }
+
+#[test]
+fn two_windows_on_one_store_reconcile_remembered_eraser_across_sketch_paint_photo_sketch() {
+    let eraser = DefaultBrushPreset::Eraser as u32;
+    let soft = DefaultBrushPreset::SoftEraser as u32;
+    let charcoal = DefaultBrushPreset::Charcoal as u32;
+    let painter = model::DEFAULT_WORKSPACES[0].0;
+    let illustrator = model::DEFAULT_WORKSPACES[1].0;
+    let photographer = model::DEFAULT_WORKSPACES[2].0;
+
+    let store = SqliteTestStore::new("eraser-two-windows-switch");
+    let mut b = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
+    let mut a = ControllerWindow::open(store.clone(), Platform::Gtk, 2_000);
+    assert_eq!(b.controller.manager.active_id().as_deref(), Some(illustrator));
+    assert_eq!(a.controller.manager.active_id().as_deref(), Some(painter));
+
+    let switch = |w: &mut ControllerWindow<SqliteTestStore>, id: &str| {
+        let _ = w.controller.input(&mut w.host.session, WorkspaceInput::Switch { id: id.into() }, w.now).unwrap();
+        w.pump();
+        assert_eq!(w.controller.manager.active_id().as_deref(), Some(id));
+    };
+    let focus = |w: &mut ControllerWindow<SqliteTestStore>| {
+        let _ = w.controller.input(&mut w.host.session, WorkspaceInput::Focus, w.now).unwrap();
+        for _ in 0..300 {
+            w.controller.tick(&mut w.host.session, w.now);
+            if !w.controller.view.switcher_busy && w.controller.idle() {
+                break;
+            }
+            let _ = w.wake_rx.recv_timeout(std::time::Duration::from_millis(5));
+        }
+        w.pump();
+    };
+
+    a.dispatch(UiAction::SelectEraserBrush { id: charcoal });
+    a.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 96.0 });
+    a.dispatch(UiAction::SetToolSetting { id: "flow".into(), value: 0.42 });
+    a.flush_save();
+
+    focus(&mut b);
+    assert_eq!(b.host.session.state().brush.preset, eraser);
+    assert_eq!(b.host.session.state().brush.tool, Tool::Eraser);
+    assert_eq!(serde_json::to_value(&b.editing().tools).unwrap()["eraser"], serde_json::json!(charcoal));
+
+    switch(&mut a, photographer);
+    assert_eq!(a.host.session.state().brush.preset, eraser);
+    assert_eq!(a.host.session.state().brush.tool, Tool::Eraser);
+    a.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 180.0 });
+    a.flush_save();
+
+    switch(&mut b, painter);
+    assert_eq!(b.host.session.state().brush.preset, charcoal);
+    assert_eq!(b.host.session.state().brush.tool, Tool::Eraser);
+    assert!((b.host.session.state().brush.diameter - 96.0).abs() < 1e-3);
+    assert!((b.host.session.engine().configured_brush().flow - 0.42).abs() < 1e-3);
+
+    switch(&mut b, illustrator);
+    assert_eq!(b.host.session.state().brush.preset, eraser);
+    assert_eq!(b.host.session.state().brush.tool, Tool::Eraser);
+
+    switch(&mut a, painter);
+    assert_eq!(a.host.session.state().brush.preset, charcoal);
+    assert_eq!(a.host.session.state().brush.tool, Tool::Eraser);
+    assert!((a.host.session.state().brush.diameter - 96.0).abs() < 1e-3);
+    assert!((a.host.session.engine().configured_brush().flow - 0.42).abs() < 1e-3);
+
+    b.dispatch(UiAction::SelectBrush { id: soft });
+    b.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 72.0 });
+    b.flush_save();
+
+    switch(&mut a, photographer);
+    switch(&mut b, painter);
+    assert_eq!(b.host.session.state().brush.preset, soft);
+    assert_eq!(b.host.session.state().brush.tool, Tool::Eraser);
+    assert!((b.host.session.state().brush.diameter - 72.0).abs() < 1e-3);
+}

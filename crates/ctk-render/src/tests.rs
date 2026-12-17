@@ -2972,7 +2972,7 @@ fn atlas_rotation_preserves_asymmetric_glyph_symbol_and_rounded_image_ink_and_da
         list.push(DrawCmd::Icon { rect: boxes[1], rotation, icon: IconId::from_static("corner"),
             tint: [1.; 4], transform, clip: None, effect: EffectId::ROOT });
         list.push(DrawCmd::Image { rect: boxes[2], rotation, uv: [0., 0., 1., 1.], texture_id: ctk_scene::WHITE_TEXTURE,
-            tint: [1.; 4], radii: Radii([18., 0., 0., 0.]), transform, clip: None, effect: EffectId::ROOT });
+            tint: [1.; 4], radii: Radii([18., 0., 0., 0.]), cutout: false, transform, clip: None, effect: EffectId::ROOT });
         let bounds: Vec<_> = list.commands.iter().map(|cmd| cmd.world_bounds(&scene.transforms)).collect();
         driver.render(&device, &queue, &view, extent, 0, Some(&scene));
         (readback_rgba8(&device, &queue, &texture, extent), bounds)
@@ -4036,4 +4036,51 @@ fn glass_fallbacks_collects_still_contrast_glass_path_triangles() {
             color: [0.8, 0.8, 0.8, 1.0],
         }]
     );
+}
+
+#[test]
+fn image_cutout_cuts_alpha_mask_out_of_rounded_tint_band() {
+    let (device, queue) = headless_device();
+    let extent = [120, 40];
+    let (texture, view) = create_target(&device, extent);
+    let mask = filled_texture(
+        &device,
+        &queue,
+        extent,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        |x, _| {
+            let a = if x < 40 { 0 } else if x < 80 { 128 } else { 255 };
+            [a, a, a, a]
+        },
+    );
+    let mask_view = mask.create_view(&Default::default());
+    let mut renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    renderer.register_texture(&device, 4242, &mask_view);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let mut scene = SceneTransaction::empty(Size::new(extent[0] as f32, extent[1] as f32), 1.);
+    Arc::make_mut(&mut scene.display_list).push(DrawCmd::Image {
+        rect: Rect::new(0., 0., extent[0] as f32, extent[1] as f32),
+        rotation: ctk_scene::Rotation::IDENTITY,
+        uv: [0., 0., 1., 1.],
+        texture_id: 4242,
+        tint: [0.6, 0.6, 0.6, 1.0],
+        radii: Radii::uniform(20.0),
+        cutout: true,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    driver.render(&device, &queue, &view, extent, 0, Some(&scene));
+    let pixels = readback_rgba8(&device, &queue, &texture, extent);
+    let corner = px_at(&pixels, extent[0], 1, 1);
+    let intact = px_at(&pixels, extent[0], 24, 20);
+    let half = px_at(&pixels, extent[0], 60, 20);
+    let erased = px_at(&pixels, extent[0], 96, 20);
+    assert_eq!(corner[3], 0, "rounded end clips outside corner: {corner:?}");
+    assert_eq!(intact[3], 255, "transparent mask leaves full tint band: {intact:?}");
+    assert!(intact[0].abs_diff(153) <= 2, "intact band matches tint color: {intact:?}");
+    assert!((118..=138).contains(&half[3]), "half mask yields half alpha: {half:?}");
+    assert!(half[0].abs_diff(76) <= 4, "half mask stays premultiplied: {half:?}");
+    assert_eq!(erased[3], 0, "opaque mask cuts band cleanly to transparent: {erased:?}");
 }

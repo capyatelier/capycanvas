@@ -283,7 +283,7 @@ fn paint_groups_keep_all_blenders_at_their_origin() {
 
 #[test]
 fn tool_group_presets_leave_pinned_brushes_as_leaf_controls() {
-    for command in [CommandId::Pen, CommandId::Airbrush, CommandId::Liquify] {
+    for command in [CommandId::Pen, CommandId::Airbrush, CommandId::Liquify, CommandId::Eraser] {
         assert!((ToolVariant::Command { command }).opens_set());
         let control = ToolbarControl::Command { command };
         assert!(control.has_variants());
@@ -302,7 +302,7 @@ fn tool_group_presets_leave_pinned_brushes_as_leaf_controls() {
             assert!(s.state().tool_set.groups.is_empty());
         }
     }
-    for control in [ToolbarControl::Brush { id: Tool::Pen.default_preset() }, ToolbarControl::Command { command: CommandId::Eraser }, ToolbarControl::Command { command: CommandId::Clone }, ToolbarControl::Command { command: CommandId::Heal }, ToolbarControl::Command { command: CommandId::SpotHeal }, ToolbarControl::Command { command: CommandId::Eyedropper }, ToolbarControl::Command { command: CommandId::Zoom }] {
+    for control in [ToolbarControl::Brush { id: Tool::Pen.default_preset() }, ToolbarControl::Command { command: CommandId::Clone }, ToolbarControl::Command { command: CommandId::Heal }, ToolbarControl::Command { command: CommandId::SpotHeal }, ToolbarControl::Command { command: CommandId::Eyedropper }, ToolbarControl::Command { command: CommandId::Zoom }] {
         assert!(!control.has_variants());
         let (mut s, panel, ids) = group_fixture(Platform::Gtk, &[control]);
         let anchor = DrawerAnchor::Tile { panel, tile: ids[0] };
@@ -330,7 +330,7 @@ fn tool_group_presets_leave_pinned_brushes_as_leaf_controls() {
 #[test]
 fn single_leaf_tools_open_settings_without_duplicate_variations() {
     for platform in Platform::ALL {
-        for command in [CommandId::Eraser, CommandId::Clone, CommandId::Heal, CommandId::SpotHeal] {
+        for command in [CommandId::Clone, CommandId::Heal, CommandId::SpotHeal] {
             assert!(!(ToolVariant::Command { command }).opens_set());
             let control = ToolbarControl::Command { command };
             let (mut s, panel, ids) = group_fixture(platform, &[control]);

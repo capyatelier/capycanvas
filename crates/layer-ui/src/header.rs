@@ -1231,11 +1231,14 @@ pub fn tool_state(state: &UiState, control: ToolbarControl) -> (bool, bool) {
         ToolbarControl::Brush { id } => (
             true,
             state.library_faces.fallback_brush(id) == Some(state.brush.preset)
-                && state.layer_tools.tool == LayerCanvasTool::Paint,
+                && state.layer_tools.tool == LayerCanvasTool::Paint
+                && !state.is_borrowed_eraser(),
         ),
         ToolbarControl::BrushSet { set } => (
             true,
-            state.library_faces.active_set == Some(set) && state.layer_tools.tool == LayerCanvasTool::Paint,
+            state.library_faces.active_set == Some(set)
+                && state.layer_tools.tool == LayerCanvasTool::Paint
+                && !state.is_borrowed_eraser(),
         ),
         ToolbarControl::Size { tenths } => {
             (true, (state.brush.diameter - tenths as f32 / 10.).abs() < 0.01)

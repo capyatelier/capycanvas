@@ -164,35 +164,33 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let preset = self.state.brush.preset;
                 if id == "secondary_color" {
                     if self.try_mutate_session(|m| m.tools.reset_color(preset, &id))? {
-                        self.select_brush(preset)?;
+                        self.select_brush_preserving_use(preset)?;
                         self.on_live_brush_secondary_color_edited();
                     }
                 } else if let Some((target, order)) = brush_settings::TipTarget::for_setting(&id) {
                     if !order {
                         if self.mutate_session(|m| m.tools.reset_tip(preset, target))? {
                             self.brush_history.break_coalescing();
-                            self.select_brush(preset)?;
+                            self.select_brush_preserving_use(preset)?;
                             self.on_live_brush_tip_edited(target);
                         }
                     } else if let brush_settings::SavedBrushTip::Images { assets, .. } = self.tools.tip_of(preset, target)? {
                         let order = self.tools.own_tip(preset, target).and_then(brush_settings::SavedBrushTip::order).unwrap_or_default();
                         self.try_mutate_session(|m| m.tools.set_tip(preset, target, brush_settings::SavedBrushTip::Images { assets, order }))?;
                         self.brush_history.break_coalescing();
-                        self.select_brush(preset)?;
+                        self.select_brush_preserving_use(preset)?;
                         self.on_live_brush_tip_edited(target);
                     }
                 } else if id == "texture" {
                     if self.mutate_session(|m| m.tools.reset_texture(preset))? {
                         self.brush_history.break_coalescing();
-                        self.select_brush(preset)?;
+                        self.select_brush_preserving_use(preset)?;
                         self.on_live_brush_texture_edited();
                     }
                 } else if id == "brush_type" {
                     if self.try_mutate_session(|m| m.tools.reset_brush_type(preset))? {
                         self.brush_history.break_coalescing();
-                        self.reconcile_library_session_after_mutation(None, None);
-                        self.select_brush(preset)?;
-                        self.on_live_brush_replaced();
+                        self.finish_brush_definition_edit(preset)?;
                     }
                 } else {
                     let defaults = self.tools.type_defaults(preset)?;
@@ -226,7 +224,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     if curves_reset {
                         self.brush_history.break_coalescing();
-                        if edits.is_empty() { self.select_brush(preset)?; }
+                        if edits.is_empty() { self.select_brush_preserving_use(preset)?; }
                     }
                     self.edit_brush_with_curve_reset(
                         edits,
@@ -265,9 +263,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if self.mutate_session(|m| m.tools.clear_changes(preset))? {
                     let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_RESET, preset);
                     self.record_brush_values_edit(preset, before, label);
-                    self.reconcile_library_session_after_mutation(None, None);
-                    self.select_brush(preset)?;
-                    self.on_live_brush_replaced();
+                    self.finish_brush_definition_edit(preset)?;
                 }
             }
             BrushSettingsAction::Duplicate | BrushSettingsAction::SaveAsNew => {
@@ -302,11 +298,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if self.mutate_session(|m| m.tools.clear_changes(id))? {
                             let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_RESET, id);
                             self.record_brush_values_edit(id, before, label);
-                            self.reconcile_library_session_after_mutation(None, None);
                             if id == self.state.brush.preset {
-                                self.select_brush(id)?;
-                                self.on_live_brush_replaced();
+                                self.finish_brush_definition_edit(id)?;
                             } else {
+                                self.reconcile_library_session_after_mutation(None, None);
                                 self.refresh_tools();
                             }
                         }
@@ -318,7 +313,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if matches!(action, brush_settings::BrushMenuAction::Duplicate | brush_settings::BrushMenuAction::SaveAsNew) {
                             self.check_session_gate()?;
                         }
-                        if id != self.state.brush.preset || self.layer_interaction.tool != LayerCanvasTool::Paint { self.select_brush(id)?; }
+                        let erasing = self.brush_settings.as_ref().is_some_and(|s| s.family == Some(crate::BrushSetFamily::Eraser))
+                            || self.tools.is_native_eraser(id);
+                        if id != self.state.brush.preset || self.is_erasing() != erasing || self.layer_interaction.tool != LayerCanvasTool::Paint {
+                            self.select_brush_preserving_recent(id, erasing)?;
+                        }
                         let opened = self.brush_settings_action(Open)?;
                         self.defer_publication(opened);
                         let next = match action {
@@ -335,7 +334,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let preset = self.state.brush.preset;
                 self.try_mutate_session(|m| m.tools.set_color(preset, &id, color))?;
                 self.observe_brush_values(preset);
-                self.select_brush(preset)?;
+                self.select_brush_preserving_use(preset)?;
                 self.on_live_brush_secondary_color_edited();
             }
             BrushSettingsAction::SetPenCurve { key, points } => {
@@ -350,7 +349,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     session.expanded_inputs.insert(input);
                     session.curve_epoch = session.curve_epoch.wrapping_add(1);
                 }
-                self.select_brush(preset)?;
+                self.select_brush_preserving_use(preset)?;
                 self.on_live_brush_curve_edited(key, next_points, false, 0);
             }
             BrushSettingsAction::SetPenAmount { setting, input, amount } => {
@@ -447,7 +446,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if changed {
                     self.brush_history.break_coalescing();
                     self.observe_brush_values(preset);
-                    self.select_brush(preset)?;
+                    self.select_brush_preserving_use(preset)?;
                     self.on_live_brush_curves_reset(vec![key]);
                 }
             }
@@ -527,7 +526,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.try_mutate_session(|m| m.tools.set_texture(preset, brush_settings::SavedBrushTexture::from_asset(asset)))?;
                 self.brush_history.break_coalescing();
                 self.observe_brush_values(preset);
-                self.select_brush(preset)?;
+                self.select_brush_preserving_use(preset)?;
                 self.on_live_brush_texture_edited();
             }
             BrushSettingsAction::ImportTexture => {
@@ -543,17 +542,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             BrushSettingsAction::SetType { brush_type } => {
                 self.check_session_gate()?;
                 let preset = self.state.brush.preset;
+                let base = self.state.brush.base;
                 let before = self.engine.configured_brush().clone();
                 if brush_settings::BrushType::of(&before) != Some(brush_type) {
                     self.try_mutate_session(|m| m.tools.set_brush_type(preset, brush_type))?;
                     self.brush_history.break_coalescing();
                     self.observe_brush_values(preset);
-                    self.reconcile_library_session_after_mutation(None, None);
-                    self.select_brush(preset)?;
-                    self.on_live_brush_replaced();
-                    let after = self.engine.configured_brush().clone();
+                    let after = self.tools.brush_in_for(preset, self.engine.document().composition().color.space, self.is_erasing() && self.tools.can_erase(preset))?;
+                    self.finish_brush_definition_edit(preset)?;
                     let dropped = brush_settings::dropped_settings_for_type(
-                        self.state.brush.base,
+                        base,
                         &before,
                         &after,
                         &self.state.localization,
@@ -570,6 +568,23 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if refresh { self.refresh_brush_settings(); }
         Ok(self.changed(crate::regions::BRUSH | extra_regions, self.edit_last_stroke.enabled))
+    }
+
+    fn finish_brush_definition_edit(&mut self, preset: u32) -> GateResult<()> {
+        if self.is_erasing() && !self.tools.can_erase(preset) {
+            let fallback = self.tools.fallback_brush_for(preset, self.state.brush.tool, true);
+            self.select_brush_preserving_recent(fallback, true)?;
+            if let Some(session) = self.brush_settings.as_mut() {
+                session.page = crate::brush_library::LibraryPage::Library;
+            }
+            self.reconcile_library_session_after_mutation(None, None);
+            self.on_live_brush_replaced();
+        } else {
+            self.reconcile_library_session_after_mutation(None, None);
+            self.select_brush_preserving_use(preset)?;
+            self.on_live_brush_replaced();
+        }
+        Ok(())
     }
 
     pub fn check_brush_name(&self, id: u32, name: &str) -> Result<(), String> {
@@ -980,7 +995,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.try_mutate_session(|m| m.tools.set_tip(preset, target, tip))?;
         self.brush_history.break_coalescing();
         self.observe_brush_values(preset);
-        self.select_brush(preset)?;
+        self.select_brush_preserving_use(preset)?;
         self.on_live_brush_tip_edited(target);
         Ok(())
     }
@@ -1228,7 +1243,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.edit_last_stroke.active_curve_gesture = None;
             if self.mutate_session(|m| m.tools.reset_curve(preset, key))? {
                 self.observe_brush_values(preset);
-                self.select_brush(preset)?;
+                self.select_brush_preserving_use(preset)?;
                 self.on_live_brush_curves_reset(vec![key]);
             } else {
                 self.reconfigure_active_brush()?;
@@ -1242,7 +1257,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let live_points = next_points.clone();
             self.try_mutate_session(|m| m.tools.set_curve(preset, key, next_points))?;
             self.observe_brush_values(preset);
-            self.select_brush(preset)?;
+            self.select_brush_preserving_use(preset)?;
             self.on_live_brush_curve_edited(key, live_points, false, 0);
         } else if transient_changed {
             self.reconfigure_active_brush()?;
@@ -1626,7 +1641,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             own: self.tools.brushes.contains_key(&preset),
             share_preferred: self.share_preferred(),
             space,
-            paints_color: self.state.brush.tool != Tool::Eraser,
+            paints_color: !self.is_erasing(),
             stroke: self.stroke_use(self.state.brush.tool, &self.state.colors),
             overrides: self.tools.overrides.get(&preset),
             has_changes: self.tools.has_changes(preset),

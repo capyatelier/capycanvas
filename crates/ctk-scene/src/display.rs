@@ -672,6 +672,7 @@ pub enum DrawCmd {
         texture_id: u64,
         tint: [f32; 4],
         radii: Radii,
+        cutout: bool,
         transform: TransformId,
         clip: Option<ClipId>,
         effect: EffectId,

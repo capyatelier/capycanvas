@@ -361,7 +361,12 @@ fn complete_editing(english:&Localizer)->EditingState {
         editing.tools.panel.insert(id,controls.iter().map(|control| control.id.to_owned()).rev().take(1).collect());
         editing.tools.remember(id);
     }
-    editing.preset=brush_ids().last().unwrap();
+    let charcoal = DefaultBrushPreset::Charcoal as u32;
+    editing.tools.set_override_for(charcoal, "size", 90.0, true, english).unwrap();
+    editing.tools.remember_eraser(charcoal);
+    editing.tools.record_eraser_recent(charcoal);
+    editing.preset = DefaultBrushPreset::Eraser as u32;
+    editing.eraser_active = Some(charcoal);
     let own = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
     editing.tools.ensure_brush_uid(own);
     editing.tools.set_brush_type(own, crate::BrushType::WetPaint).unwrap();
@@ -619,6 +624,7 @@ fn complete_layout(english:&Localizer)->DockLayout {
     let rings:Vec<_>=brush_ids().map_while(|brush|{let ring:Vec<_>=settings.by_ref().take(crate::MAX_RING_SETTINGS).collect();(!ring.is_empty()).then(||json!({"brush":brush,"settings":ring}))}).collect();
     layout["bubbles"]=json!({"show_sliders":false,"bubbles":bubbles,"rings":rings,"kept":[]});
     layout["brush_settings_position"]=json!([280.,72.]);
+    layout["settings_presentation"]=json!("fixed_bar");
     layout["next_id"]=json!(next);layout["next_tile_id"]=json!(tile);
     let layout:DockLayout=serde_json::from_value(layout).unwrap();
     layout.validate().unwrap();

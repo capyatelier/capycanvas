@@ -226,6 +226,66 @@ fn first_second_tip_saves_from_two_windows_keep_both_brushes() {
 }
 
 #[test]
+fn eraser_values_merge_by_setting_without_bumping_brush_generation_and_refuse_tombstones() {
+    let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let mut state = layer_ui::EditingState::new_localized(&loc);
+    let own = state.tools.duplicate(layer_core::DefaultBrushPreset::Charcoal as u32, &loc).unwrap();
+    let own_key = own.to_string();
+    let base = serde_json::to_value(&state).unwrap();
+    let mut stored = base.to_string();
+
+    let mut win_a = base.clone();
+    win_a["tools"]["eraser_values"] = serde_json::json!({&own_key: {"size": 110.0}});
+    let mut batch_a = CommitBatch::prepare(Owner::fresh(), vec![]).unwrap();
+    batch_a.editing_fields = Some(crate::store_rules::changed_editing_paths(&base, &win_a));
+    batch_a.editing_json = Some(win_a.to_string());
+    stored = crate::store_rules::merge_editing(Some(&stored), &batch_a).unwrap().unwrap().0;
+
+    let mut win_b = base.clone();
+    win_b["tools"]["eraser_values"] = serde_json::json!({&own_key: {"flow": 0.45}});
+    let mut batch_b = CommitBatch::prepare(Owner::fresh(), vec![]).unwrap();
+    batch_b.editing_fields = Some(crate::store_rules::changed_editing_paths(&base, &win_b));
+    batch_b.editing_json = Some(win_b.to_string());
+    stored = crate::store_rules::merge_editing(Some(&stored), &batch_b).unwrap().unwrap().0;
+
+    let merged: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(merged["tools"]["eraser_values"][&own_key]["size"].as_f64(), Some(110.0));
+    assert_eq!(merged["tools"]["eraser_values"][&own_key]["flow"].as_f64(), Some(0.45));
+    assert!(merged["tools"]["brushes"][&own_key].get("generation").is_none());
+
+    state.tools.delete(own).unwrap();
+    let deleted_json = serde_json::to_string(&state).unwrap();
+    let err = crate::store_rules::merge_editing(Some(&deleted_json), &batch_a).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Conflict);
+
+    let mut stale_eraser = base.clone();
+    stale_eraser["tools"]["eraser"] = serde_json::json!(own);
+    let mut batch_ref = CommitBatch::prepare(Owner::fresh(), vec![]).unwrap();
+    batch_ref.editing_fields = Some(vec!["/tools/eraser".into()]);
+    batch_ref.editing_json = Some(stale_eraser.to_string());
+    let err = crate::store_rules::merge_editing(Some(&deleted_json), &batch_ref).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Conflict);
+}
+
+#[test]
+fn eraser_values_save_checks_only_its_own_brush_not_unrelated_entries() {
+    let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let state = layer_ui::EditingState::new_localized(&loc);
+    let mut stored = serde_json::to_value(&state).unwrap();
+    stored["tools"]["eraser"] = serde_json::json!(layer_core::DefaultBrushPreset::WatercolorWash as u32);
+    let base = stored.clone();
+    let mut incoming = stored.clone();
+    let charcoal = (layer_core::DefaultBrushPreset::Charcoal as u32).to_string();
+    incoming["tools"]["eraser_values"] = serde_json::json!({&charcoal: {"size": 95.0}});
+    let mut batch = CommitBatch::prepare(Owner::fresh(), vec![]).unwrap();
+    batch.editing_fields = Some(crate::store_rules::changed_editing_paths(&base, &incoming));
+    batch.editing_json = Some(incoming.to_string());
+    let merged = crate::store_rules::merge_editing(Some(&stored.to_string()), &batch).unwrap().unwrap().0;
+    let merged: serde_json::Value = serde_json::from_str(&merged).unwrap();
+    assert_eq!(merged["tools"]["eraser_values"][&charcoal]["size"].as_f64(), Some(95.0));
+}
+
+#[test]
 fn a_stale_window_choosing_another_tip_image_saves_the_whole_tip() {
     let brush = (layer_core::DefaultBrushPreset::Spray as u32).to_string();
     let empty = serde_json::to_value(layer_ui::EditingState::default()).unwrap();

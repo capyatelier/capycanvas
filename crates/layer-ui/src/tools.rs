@@ -250,6 +250,8 @@ const PRESETS: &[(DefaultBrushPreset, MessageId, ToolGroup)] = &[
     (DefaultBrushPreset::WetRound, MessageId::BRUSH_PRESET_WET_ROUND, ToolGroup::Oil),
     (DefaultBrushPreset::MixingBrush, MessageId::BRUSH_PRESET_MIXING_BRUSH, ToolGroup::Oil),
     (DefaultBrushPreset::Eraser, MessageId::BRUSH_PRESET_ERASER, ToolGroup::Eraser),
+    (DefaultBrushPreset::HardEraser, MessageId::BRUSH_PRESET_HARD_ERASER, ToolGroup::Eraser),
+    (DefaultBrushPreset::SoftEraser, MessageId::BRUSH_PRESET_SOFT_ERASER, ToolGroup::Eraser),
     (
         DefaultBrushPreset::Airbrush,
         MessageId::BRUSH_PRESET_AIRBRUSH,
@@ -533,6 +535,10 @@ pub fn tool_set_plus_menu(tool: Tool, localization: &Localizer) -> crate::Contex
     }
 }
 
+pub(crate) fn select_brush_action(id: u32, erasing: bool) -> UiAction {
+    if erasing { UiAction::SelectEraserBrush { id } } else { UiAction::SelectBrush { id } }
+}
+
 pub fn brush_menu(id: u32, title: &str, own: bool, changed: bool, localization: &Localizer) -> crate::ContextMenu {
     use crate::brush_settings::BrushMenuAction as A;
     let item = |label: Arc<str>, action| crate::ContextMenuItem::command(label.to_string(), UiAction::BrushSettings { action: crate::BrushSettingsAction::Menu { id, action } });
@@ -636,6 +642,13 @@ impl ToolSetPresentationMetrics {
 }
 
 impl crate::UiState {
+    pub(crate) fn is_erasing(&self) -> bool {
+        self.brush.tool == Tool::Eraser
+    }
+    pub(crate) fn is_borrowed_eraser(&self) -> bool {
+        self.is_erasing()
+            && !self.library_faces.brush_face(self.brush.preset).is_some_and(|f| f.tool == Tool::Eraser)
+    }
     pub fn tool_panel_presentation<'a>(&'a self, panel: Panel, drawer: Option<&'a ContentDrawer>) -> ToolSetPresentation<'a> {
         drawer.and_then(|drawer| drawer.tool_set.as_ref()).unwrap_or_else(|| self.tool_panel(panel))
             .presentation(panel, drawer.is_some_and(|drawer| drawer.sets_column))
@@ -817,8 +830,12 @@ pub struct ToolMemory {
     pub(crate) drawing: Option<u32>,
     #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
     pub(crate) sculpt: Option<u32>,
+    #[serde(default, deserialize_with = "crate::lenient::or_default", skip_serializing_if = "Option::is_none")]
+    pub(crate) eraser: Option<u32>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::lenient::nested_map")]
     pub overrides: BTreeMap<u32, BTreeMap<String, f32>>,
+    #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::lenient::nested_map", skip_serializing_if = "BTreeMap::is_empty")]
+    pub eraser_values: BTreeMap<u32, BTreeMap<String, f32>>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::lenient::nested_map", skip_serializing_if = "BTreeMap::is_empty")]
     pub colors: BTreeMap<u32, BTreeMap<String, layer_core::color::RgbColor>>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::lenient::nested_map", skip_serializing_if = "BTreeMap::is_empty")]
@@ -849,6 +866,8 @@ pub struct ToolMemory {
     pub(crate) pins: Vec<u32>,
     #[serde(default, deserialize_with = "crate::lenient::vec", skip_serializing_if = "Vec::is_empty")]
     pub(crate) recent: Vec<u32>,
+    #[serde(default, deserialize_with = "crate::lenient::vec", skip_serializing_if = "Vec::is_empty")]
+    pub(crate) eraser_recent: Vec<u32>,
     #[serde(default, deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) remembered_sets: BTreeMap<crate::brush_library::SetKey, u32>,
     #[serde(default, serialize_with = "crate::lenient::u32_map_ser", deserialize_with = "crate::lenient::map", skip_serializing_if = "BTreeMap::is_empty")]
@@ -997,11 +1016,77 @@ impl ToolMemory {
     ) -> Option<u32> {
         let remembered = self.command_preset(resolved, command)?;
         let active = canvas_tool == LayerCanvasTool::Paint && match command {
-            CommandId::DrawingBrush => resolved.brush_family(self, brush.preset) == Some(crate::BrushSetFamily::Drawing),
-            CommandId::Sculpt => resolved.brush_family(self, brush.preset) == Some(crate::BrushSetFamily::Sculpt),
-            _ => command.paint_tool().is_some_and(|t| resolved.brush_memory_tool(self, brush.preset).unwrap_or(brush.tool) == t),
+            CommandId::Eraser => brush.tool == Tool::Eraser,
+            CommandId::DrawingBrush => brush.tool != Tool::Eraser && resolved.brush_family(self, brush.preset) == Some(crate::BrushSetFamily::Drawing),
+            CommandId::Sculpt => brush.tool != Tool::Eraser && resolved.brush_family(self, brush.preset) == Some(crate::BrushSetFamily::Sculpt),
+            _ => brush.tool != Tool::Eraser && command.paint_tool().is_some_and(|t| resolved.brush_memory_tool(self, brush.preset).unwrap_or(brush.tool) == t),
         };
         Some(if active { brush.preset } else { remembered })
+    }
+    pub fn can_erase(&self, id: u32) -> bool {
+        if !self.exists(id) { return false; }
+        match self.brush_types.get(&id).copied().or_else(|| self.brushes.get(&id).and_then(|own| own.brush_type)) {
+            Some(t) => matches!(t, crate::BrushType::Stamp | crate::BrushType::DryMedia | crate::BrushType::Ink | crate::BrushType::Bristle),
+            None => self.base(id).ok().is_some_and(|base| layer_core::default_brush(base).execution == layer_core::BrushExecution::Dry),
+        }
+    }
+    pub(crate) fn is_native_eraser(&self, id: u32) -> bool { self.operation_tool(id).ok() == Some(Tool::Eraser) }
+    pub(crate) fn is_borrowed_eraser(&self, id: u32) -> bool { self.exists(id) && !self.is_native_eraser(id) }
+    pub(crate) fn legacy_readable_eraser(&self, id: u32) -> bool { self.base_id(id) == DefaultBrushPreset::Eraser as u32 }
+    pub(crate) fn is_eraser_working_setting(setting: &str) -> bool { matches!(setting, "size" | "flow") }
+    pub fn validate_eraser_values(&self, id: u32) -> Result<(), String> {
+        if !self.can_erase(id) || self.is_native_eraser(id) { return Err("Invalid eraser working values".into()); }
+        if let Some(values) = self.eraser_values.get(&id) {
+            let defaults = self.type_defaults(id)?;
+            for (setting, &value) in values {
+                if !Self::is_eraser_working_setting(setting) { return Err("Invalid eraser working setting".into()); }
+                crate::tool_settings::edit_value(&defaults, setting, value).map_err(crate::WorkspaceValidationError::diagnostic)?;
+            }
+        }
+        self.brush_in_for(id, layer_core::color::RgbSpace::Srgb, true)?;
+        Ok(())
+    }
+    pub(crate) fn fallback_brush_for(&self, id: u32, tool: Tool, erasing: bool) -> u32 {
+        if erasing { self.eraser_in(&crate::brush_library::ResolvedLibrary::of(self)) }
+        else { self.deleted.get(&id).copied().filter(|&b| self.exists(b)).unwrap_or_else(|| self.tool(tool)) }
+    }
+    pub(crate) fn prune_eraser_state(&mut self, follow_deleted: bool) {
+        self.eraser = self.eraser
+            .and_then(|id| if follow_deleted && !self.exists(id) { self.deleted.get(&id).copied().filter(|&b| self.exists(b)) } else { Some(id) })
+            .filter(|&id| self.can_erase(id));
+        let mut seen = std::collections::BTreeSet::new();
+        let recent: Vec<u32> = self.eraser_recent.iter().copied()
+            .filter(|&id| self.can_erase(id) && seen.insert(id))
+            .take(crate::brush_library::MAX_RECENT_BRUSHES).collect();
+        self.eraser_recent = recent;
+        let invalid: Vec<u32> = self.eraser_values.keys().copied().filter(|&id| !self.can_erase(id) || self.is_native_eraser(id)).collect();
+        for id in invalid { self.eraser_values.remove(&id); }
+    }
+    pub(crate) fn eraser_in(&self, resolved: &crate::brush_library::ResolvedLibrary) -> u32 {
+        self.eraser.filter(|&id| self.can_erase(id)).or_else(|| self.native_eraser_in(resolved)).unwrap_or_else(|| Tool::Eraser.default_preset())
+    }
+    pub(crate) fn native_eraser_in(&self, resolved: &crate::brush_library::ResolvedLibrary) -> Option<u32> {
+        let valid = |id: u32| self.valid_tool_brush_in(resolved, Tool::Eraser, id) && self.can_erase(id);
+        self.tools.get(&Tool::Eraser).copied().filter(|&id| valid(id))
+            .or_else(|| Some(DefaultBrushPreset::Eraser as u32).filter(|&id| valid(id)))
+            .or_else(|| group_presets(ToolGroup::Eraser).find(|&id| valid(id)))
+            .or_else(|| resolved.brushes_of(crate::brush_library::SetKey::Builtin(ToolGroup::Eraser)).iter().copied().find(|&id| self.can_erase(id)))
+            .or_else(|| Some(self.tool_in(resolved, Tool::Eraser)).filter(|&id| self.can_erase(id)))
+    }
+    pub(crate) fn remember_eraser(&mut self, id: u32) -> bool {
+        if !self.can_erase(id) { return false; }
+        let mut changed = self.eraser != Some(id);
+        self.eraser = Some(id);
+        if self.is_native_eraser(id) { changed |= self.remember(id); }
+        changed
+    }
+    pub fn record_eraser_recent(&mut self, id: u32) -> bool {
+        if !self.can_erase(id) { return false; }
+        let before = self.eraser_recent.clone();
+        self.eraser_recent.retain(|&e| e != id);
+        self.eraser_recent.insert(0, id);
+        self.eraser_recent.truncate(crate::brush_library::MAX_RECENT_BRUSHES);
+        self.eraser_recent != before
     }
     pub(crate) fn tooltip_label(
         &self,
@@ -1013,6 +1098,7 @@ impl ToolMemory {
         localizer: &Localizer,
     ) -> String {
         if command == CommandId::CenterZoomClicks { return localizer.text(MessageId::ZOOM_TOOL_CENTER_ON_CLICK_TOOLTIP).to_string(); }
+        if command == CommandId::Eraser { return label.to_string(); }
         let Some(preset) = self.command_preset_in(resolved, command, brush, canvas_tool) else { return label.to_string(); };
         let medium = group(self.base_id(preset)).localized_label(localizer);
         if medium.as_ref() == label { label.to_string() } else { format!("{medium} · {label}") }
@@ -1024,6 +1110,10 @@ impl ToolMemory {
         let mut changed = false;
         if let Some(mem_tool) = resolved.brush_memory_tool(self, id) {
             changed |= self.tools.insert(mem_tool, id) != Some(id);
+            if mem_tool == Tool::Eraser && self.can_erase(id) {
+                changed |= self.eraser != Some(id);
+                self.eraser = Some(id);
+            }
         }
         changed |= self.remembered_sets.insert(set, id) != Some(id);
         if let crate::brush_library::SetKey::Builtin(g) = set {
@@ -1038,7 +1128,7 @@ impl ToolMemory {
                 changed |= self.sculpt != Some(id);
                 self.sculpt = Some(id);
             }
-            None => {}
+            Some(crate::BrushSetFamily::Eraser) | None => {}
         }
         changed
     }
@@ -1053,23 +1143,20 @@ impl ToolMemory {
         }
     }
     pub fn set_override(&mut self, id: u32, setting: &str, value: f32, localizer: &Localizer) -> Result<(), String> {
+        self.set_override_for(id, setting, value, false, localizer)
+    }
+    pub(crate) fn set_override_for(&mut self, id: u32, setting: &str, value: f32, erasing: bool, localizer: &Localizer) -> Result<(), String> {
         let defaults = self.type_defaults(id)?;
         let edited = crate::tool_settings::edit(&defaults, setting, value, localizer)?;
         let default = crate::tool_settings::value(&defaults, setting).ok_or("Unknown tool setting")?;
-        let before = self.overrides.get(&id).cloned();
-        let values = self.overrides.entry(id).or_default();
-        if let Some(superseded) = crate::tool_settings::supersedes(setting) {
-            values.remove(superseded);
-        }
-        if edited == defaults || value == default {
-            values.remove(setting);
-        } else {
-            values.insert(setting.into(), value);
-        }
-        if values.is_empty() {
-            self.overrides.remove(&id);
-        }
-        if !crate::tool_settings::is_working_setting(setting) && self.overrides.get(&id) != before.as_ref() {
+        let use_eraser = erasing && self.is_borrowed_eraser(id) && Self::is_eraser_working_setting(setting);
+        let before = (!use_eraser).then(|| self.overrides.get(&id).cloned());
+        let map = if use_eraser { &mut self.eraser_values } else { &mut self.overrides };
+        let values = map.entry(id).or_default();
+        if !use_eraser && let Some(superseded) = crate::tool_settings::supersedes(setting) { values.remove(superseded); }
+        if edited == defaults || value == default { values.remove(setting); } else { values.insert(setting.into(), value); }
+        if values.is_empty() { map.remove(&id); }
+        if let Some(before) = before && !crate::tool_settings::is_working_setting(setting) && self.overrides.get(&id) != before.as_ref() {
             self.bump_brush_generation(id);
         }
         if setting == "curve_evaluator" {
@@ -1088,6 +1175,7 @@ impl ToolMemory {
     }
     pub(crate) fn has_any_changes(&self) -> bool {
         self.overrides.values().any(|v| !v.is_empty())
+            || self.eraser_values.values().any(|v| !v.is_empty())
             || self.colors.values().any(|v| !v.is_empty())
             || self.curves.values().any(|v| !v.is_empty())
             || !self.tips.is_empty()
@@ -1119,6 +1207,7 @@ impl ToolMemory {
     }
     pub(crate) fn clear_all_changes(&mut self) {
         self.overrides.clear();
+        self.eraser_values.clear();
         self.colors.clear();
         self.curves.clear();
         self.tips.clear();
@@ -1132,6 +1221,14 @@ impl ToolMemory {
             values.retain(|key, _| crate::tool_settings::supports(target, key) || crate::tool_settings::supports_stored(target, key));
             if values.is_empty() {
                 self.overrides.remove(&id);
+            }
+        }
+        if target.execution != layer_core::BrushExecution::Dry {
+            self.eraser_values.remove(&id);
+        } else if let Some(values) = self.eraser_values.get_mut(&id) {
+            values.retain(|key, _| Self::is_eraser_working_setting(key) && crate::tool_settings::supports(target, key));
+            if values.is_empty() {
+                self.eraser_values.remove(&id);
             }
         }
         if !target.is_stamp() {
@@ -1457,6 +1554,27 @@ impl ToolMemory {
                 if resolved.brush_family(self, id) != Some(expected) { return Err("Invalid remembered tool class".into()); }
             }
         }
+        if let Some(id) = self.eraser && !self.can_erase(id) {
+            return Err("Invalid remembered eraser".into());
+        }
+        for (&id, values) in &self.eraser_values {
+            if !self.can_erase(id) || self.is_native_eraser(id) {
+                return Err("Invalid eraser working values".into());
+            }
+            let defaults = self.type_defaults(id)?;
+            for (setting, &value) in values {
+                if !Self::is_eraser_working_setting(setting) {
+                    return Err("Invalid eraser working setting".into());
+                }
+                crate::tool_settings::edit_value(&defaults, setting, value)
+                    .map_err(crate::WorkspaceValidationError::diagnostic)?;
+            }
+        }
+        for &id in &self.eraser_recent {
+            if !self.can_erase(id) {
+                return Err("Invalid recent eraser".into());
+            }
+        }
         for (&saved_tool, &id) in &self.tools {
             self.base(id)?;
             if !self.valid_tool_brush_in(&resolved, saved_tool, id) {
@@ -1582,6 +1700,20 @@ impl ToolMemory {
             !values.is_empty()
         });
         self.overrides = overrides;
+        let mut eraser_values = std::mem::take(&mut self.eraser_values);
+        eraser_values.retain(|&id, values| {
+            if !self.can_erase(id) || self.is_native_eraser(id) {
+                return false;
+            }
+            let Ok(defaults) = self.type_defaults(id) else { return false };
+            values.retain(|setting, &mut value| {
+                Self::is_eraser_working_setting(setting)
+                    && crate::tool_settings::supports(&defaults, setting)
+                    && crate::tool_settings::edit_value(&defaults, setting, value).is_ok()
+            });
+            !values.is_empty()
+        });
+        self.eraser_values = eraser_values;
         let brushes = &self.brushes;
         let known = |id: &u32| preset(*id).is_ok() || brushes.contains_key(id);
         for colors in self.colors.values_mut() {
@@ -1649,6 +1781,7 @@ impl ToolMemory {
         self.drawing = self.drawing.filter(|&id| resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Drawing));
         self.sculpt = self.sculpt.filter(|&id| resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Sculpt));
         self.refresh_all_compiled_curves();
+        self.prune_eraser_state(false);
     }
     pub fn exists(&self, id: u32) -> bool {
         preset(id).is_ok() || self.brushes.contains_key(&id)
@@ -1665,10 +1798,14 @@ impl ToolMemory {
         if path == "/tools/recent" {
             return value.as_array().is_some_and(|arr| arr.iter().all(|v| parse_id(v).is_some_and(|id| self.exists(id))));
         }
+        if path == "/tools/eraser_recent" {
+            return value.as_array().is_some_and(|arr| arr.iter().all(|v| parse_id(v).is_some_and(|id| self.can_erase(id))));
+        }
         let Some(id) = parse_id(value).filter(|&id| self.exists(id)) else { return false };
         match path {
             "/tools/drawing" => resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Drawing),
             "/tools/sculpt" => resolved.brush_family(self, id) == Some(crate::BrushSetFamily::Sculpt),
+            "/tools/eraser" => self.can_erase(id),
             p if let Some(k) = p.strip_prefix("/tools/tools/") => serde_json::from_value::<Tool>(k.into()).is_ok_and(|t| self.valid_tool_brush_in(resolved, t, id)),
             p if let Some(k) = p.strip_prefix("/tools/groups/") => serde_json::from_value::<ToolGroup>(k.into()).is_ok_and(|g| resolved.set_of(id) == Some(crate::brush_library::SetKey::Builtin(g))),
             p if let Some(k) = p.strip_prefix("/tools/remembered_sets/") => k.replace("~1", "/").replace("~0", "~").parse().is_ok_and(|s| resolved.set_of(id) == Some(s)),
@@ -1892,6 +2029,7 @@ impl ToolMemory {
     }
     pub(crate) fn clear_brush_overrides(&mut self, id: u32) {
         self.overrides.remove(&id);
+        self.eraser_values.remove(&id);
         self.colors.remove(&id);
         self.curves.remove(&id);
         self.tips.remove(&id);
@@ -1910,10 +2048,14 @@ impl ToolMemory {
         self.panel.remove(&id);
         self.pins.retain(|&entry| entry != id);
         self.recent.retain(|&entry| entry != id);
+        self.eraser_recent.retain(|&entry| entry != id);
         for members in self.members.values_mut() { members.retain(|&entry| entry != id); }
         if let Some(set) = source_set { self.bump_set_generation(set); }
         for remembered in self.tools.values_mut().chain(self.groups.values_mut()).chain(self.remembered_sets.values_mut()).chain(self.drawing.iter_mut()).chain(self.sculpt.iter_mut()) {
             if *remembered == id { *remembered = into; }
+        }
+        if self.eraser == Some(id) {
+            self.eraser = self.can_erase(into).then_some(into);
         }
         true
     }
@@ -1983,6 +2125,20 @@ impl ToolMemory {
             .or_else(|| self.brushes.get(&id).and_then(|own| own.colors.get("secondary_color")));
         if let Some(color) = saved_secondary {
             brush.color_dynamics.secondary_color_rgba_linear = color.linear_in(space)?;
+        }
+        Ok(brush)
+    }
+    pub(crate) fn brush_in_for(&self, id: u32, space: layer_core::color::RgbSpace, erasing: bool) -> Result<BrushSnapshot, String> {
+        let mut brush = self.brush_in(id, space)?;
+        if erasing && self.is_borrowed_eraser(id) {
+            let defaults = self.type_defaults_in(id, space)?;
+            (brush.diameter, brush.flow) = (defaults.diameter, defaults.flow);
+            for (setting, &value) in self.eraser_values.get(&id).into_iter().flatten() {
+                if Self::is_eraser_working_setting(setting) && crate::tool_settings::supports(&brush, setting) {
+                    brush = crate::tool_settings::edit_value(&brush, setting, value).map_err(crate::WorkspaceValidationError::diagnostic)?;
+                }
+            }
+            brush = crate::tool_settings::settled(self.base_id(id), brush);
         }
         Ok(brush)
     }
@@ -2237,7 +2393,7 @@ mod tests {
 
     #[test]
     fn every_brush_has_one_tool_and_group_and_every_group_is_populated() {
-        assert_eq!(PRESETS.len(), 75);
+        assert_eq!(PRESETS.len(), 77);
         assert_eq!(ToolGroup::ALL.len(), 13);
         let mut ids = std::collections::BTreeSet::new();
         for &(preset, _, group) in PRESETS {

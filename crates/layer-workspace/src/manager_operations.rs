@@ -10,6 +10,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
     ) -> Result<StoredEntity> {
         self.flush().await?;
         source.resolve_phone()?;
+        source.resolve_settings_presentation();
         let (ItemContent::Workspace { history, baseline }, Some(working)) = (source.content, source.working) else {
             return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::ChooseAWorkspace));
         };

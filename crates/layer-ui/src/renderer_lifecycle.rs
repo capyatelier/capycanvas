@@ -341,8 +341,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.region_tools.last_fill = previous.region_tools.last_fill.or(self.region_tools.last_fill);
         let active_preset = self.state.brush.preset;
         let active_tool = self.state.brush.tool;
+        let erasing = active_tool == Tool::Eraser;
         let color_space = self.engine.document().composition().color.space;
-        let before_brush = self.tools.brush_in(active_preset, color_space).ok();
+        let before_brush = self.tools.brush_in_for(active_preset, color_space, erasing).ok();
         self.sync_inherit_from(previous);
         self.brush_history = previous.brush_history.clone();
         self.brush_settings = previous.brush_settings.clone();
@@ -365,19 +366,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.inherit_notice_ids(previous);
         self.papers.inherit(&previous.papers);
         self.reupload_cached_tips();
-        if !self.tools.exists(active_preset) {
-            let fallback = self
-                .tools
-                .deleted
-                .get(&active_preset)
-                .copied()
-                .unwrap_or_else(|| self.tools.tool(active_tool));
-            let _ = self.activate_brush_keeping_memory(fallback);
+        if !self.tools.exists(active_preset) || (erasing && !self.tools.can_erase(active_preset)) {
+            let fallback = self.tools.fallback_brush_for(active_preset, active_tool, erasing);
+            let _ = self.activate_brush_keeping_memory(fallback, erasing);
         } else {
-            let after_brush = self.tools.brush_in(active_preset, color_space).ok();
-            let after_tool = self.tools.tool_of(active_preset);
+            let after_brush = self.tools.brush_in_for(active_preset, color_space, erasing).ok();
+            let after_tool = if erasing { Some(Tool::Eraser) } else { self.tools.tool_of(active_preset) };
             let _ = if after_brush != before_brush || after_tool.is_some_and(|t| t != active_tool) {
-                self.activate_brush_keeping_memory(active_preset)
+                self.activate_brush_keeping_memory(active_preset, erasing)
             } else {
                 self.reconfigure_active_brush()
             };

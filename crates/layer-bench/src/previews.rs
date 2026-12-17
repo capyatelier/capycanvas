@@ -25,7 +25,7 @@ pub fn generate(directory: &Path) -> Result<(), Box<dyn Error>> {
                 _ if choice.group.tool() == layer_ui::Tool::Blend => staged(|canvas| blender(canvas, preset, &tones))?,
                 layer_ui::ToolGroup::Liquify => staged(|canvas| liquify(canvas, preset, &tones))?,
                 layer_ui::ToolGroup::Retouch => staged(|canvas| retouch(canvas, preset, &tones))?,
-                _ if preset == Preset::Eraser => staged(|canvas| eraser(canvas, &tones))?,
+                layer_ui::ToolGroup::Eraser => staged(|canvas| eraser(canvas, preset, &tones))?,
                 _ if matches!(preset, Preset::ClearWater | Preset::LiftingBrush) => staged(|canvas| clear_water(canvas, preset, &tones))?,
                 _ => sample_stroke(preset, &tones)?,
             };
@@ -201,9 +201,9 @@ fn blender(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), Str
     canvas.wait_idle()
 }
 
-fn eraser(canvas: &mut Canvas, tones: &Tones) -> Result<(), String> {
+fn eraser(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), String> {
     lens(canvas, Preset::GPen, Shades::of(tones).mid, 64.0, 0.0, 14.0, 386.0)?;
-    paint(canvas, Preset::Eraser, tones.strong, 22.0, &tapered(&wave(PI, 0.0, 20.0, 70.0, 340.0)))
+    paint(canvas, preset, tones.strong, 22.0, &tapered(&wave(PI, 0.0, 20.0, 70.0, 340.0)))
 }
 
 fn clear_water(canvas: &mut Canvas, preset: Preset, tones: &Tones) -> Result<(), String> {

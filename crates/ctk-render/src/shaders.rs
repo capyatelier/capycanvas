@@ -960,7 +960,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
     let quad = inst.bounds + vec4<f32>(-grow, -grow, 2.0 * grow, 2.0 * grow);
     let pixel = atlas_pixel(quad, c, inst.rotation.xy);
     let upright = quad.xy + c * quad.zw;
-    let flags = select(0u, 1u, has_radii) | select(0u, 2u, inst.clip_rect.z >= 0.0) | select(0u, 4u, raw_output);
+    let cutout = inst.rotation.z > 0.5;
+    let flags = select(0u, 1u, has_radii) | select(0u, 2u, inst.clip_rect.z >= 0.0)
+        | select(0u, 4u, raw_output) | select(0u, 8u, cutout);
     let tint = vec4<f32>(inst.tint.rgb * inst.tint.a, inst.tint.a);
     return VertexOut(
         pixel_to_ndc(pixel),
@@ -981,6 +983,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let tint = unpack_vec4_f16(in.tint_and_flags.xy);
     let sample = textureSampleLevel(image_tex, image_sampler, in.uv, 0.0);
     if (flags & 4u) != 0u { return sample * (tint.a * cov); }
+    if (flags & 8u) != 0u { return ui_premul_to_output(tint * (1.0 - sample.a)) * cov; }
     return ui_premul_to_output(vec4<f32>(sample.rgb * tint.rgb, sample.a * tint.a)) * cov;
 }
 "#;

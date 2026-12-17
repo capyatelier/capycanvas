@@ -1178,12 +1178,22 @@ impl PanelMeasurement {
 #[path = "floating_drop_tests.rs"]
 mod floating_drop_tests;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsPresentation {
+    #[default]
+    Panels,
+    FixedBar,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DockLayout {
     #[serde(default, deserialize_with = "crate::lenient::optional_vec")]
     pub phone: Option<Vec<ToolbarTile>>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gallery_placed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::or_default")]
+    pub settings_presentation: Option<SettingsPresentation>,
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
     pub header: crate::HeaderLayout,
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
@@ -2059,6 +2069,7 @@ impl Default for DockLayout {
             panels: PanelConfig::defaults(),
             phone: None,
             gallery_placed: false,
+            settings_presentation: None,
             header: Default::default(),
             canvas_info: Default::default(),
             canvas_bar: true,
@@ -2149,7 +2160,19 @@ impl DockLayout {
             tile.id = 0;
         }
         normalized.header.clear_ids();
+        normalized.settings_presentation = Some(normalized.settings_presentation());
         normalized
+    }
+    pub fn settings_presentation(&self) -> SettingsPresentation {
+        self.settings_presentation.unwrap_or(SettingsPresentation::Panels)
+    }
+    pub fn fixed_settings(&self) -> bool {
+        self.settings_presentation() == SettingsPresentation::FixedBar
+    }
+    pub fn resolve_settings_defaults(&mut self, preset: crate::WorkspacePreset) {
+        if self.settings_presentation.is_none() {
+            self.settings_presentation = Some(preset.settings_presentation());
+        }
     }
     pub fn resolve_phone_defaults(&mut self, preset: crate::WorkspacePreset) -> Result<(), String> {
         if self.phone.is_some() {

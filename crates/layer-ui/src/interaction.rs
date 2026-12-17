@@ -281,12 +281,19 @@ pub(crate) struct PointerContact {
     pub navigation: Option<NavigationContact>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ToolChoice {
+    pub canvas: crate::LayerCanvasTool,
+    pub preset: u32,
+    pub erasing: bool,
+}
+
 /// What a momentary binding replaced, restored on release.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Restore {
     Toggle(crate::CommandId, bool),
     Slot(crate::ColorSlot),
-    Tool(crate::LayerCanvasTool, u32),
+    Tool(ToolChoice),
 }
 
 /// A tool or mode key held down: releasing it after use returns to `restore`.
@@ -323,9 +330,9 @@ pub(crate) struct Interaction {
     /// Modifier keys an explicit tool choice ended, ignored until released.
     pub suppressed: Vec<String>,
     pub spring: Option<Spring>,
-    pub hold_base: Option<(crate::LayerCanvasTool, u32)>,
+    pub hold_base: Option<ToolChoice>,
     /// The current and previous tools the artist chose, ignoring holds.
-    pub tools: [Option<(crate::LayerCanvasTool, u32)>; 2],
+    pub tools: [Option<ToolChoice>; 2],
     pub applying_hold: bool,
     pub gesture_camera: Option<crate::Camera>,
     pub touch_policy: TouchPolicy,

@@ -2767,6 +2767,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn command_icon(&self, id: CommandId) -> Option<&'static str> {
         match id {
             CommandId::Select => self.selection_tools.options.tool.command().icon(),
+            CommandId::Eraser => id.icon(),
             CommandId::ZenMode => Some(self.state.settings.zen_icon.icon()),
             CommandId::Fullscreen if self.state.fullscreen => Some("fullscreen-exit"),
             _ => self.tools.command_preset_in(&self.state.library_faces.resolved, id, &self.state.brush, self.layer_interaction.tool).map(|preset| tools::icon(self.tools.base_id(preset))).or_else(||id.icon()),
@@ -2896,7 +2897,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn toggle_phone_drawer(&mut self, control: ToolbarControl, anchor: DrawerAnchor) -> Result<UiChange, String> {
         self.state.customization.drawer = if self.state.customization.drawer.as_ref().is_some_and(|d| d.anchor == anchor) {
             None
-        } else { Some(ContentDrawer::for_control(control, anchor)?) };
+        } else { Some(ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings())?) };
         Ok(self.changed(regions::CUSTOMIZATION, false))
     }
     pub fn capy_action(&self) -> UiAction {
@@ -3286,9 +3287,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | (CommandId::SelectionEditing, Some((_, RegionSource::Editing, _)))
                 | (CommandId::SelectionReference, Some((_, RegionSource::Reference, _))))
             || (self.layer_interaction.tool == LayerCanvasTool::Paint
-            && ((id == CommandId::DrawingBrush && self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool) == Some(crate::BrushSetFamily::Drawing))
-                || (id == CommandId::Sculpt && self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool) == Some(crate::BrushSetFamily::Sculpt))
-                || id.paint_tool().is_some_and(|t| self.state.library_faces.brush_memory_tool(self.state.brush.preset, self.state.brush.tool) == t)))
+                && if self.is_erasing() {
+                    id == CommandId::Eraser
+                } else {
+                    (id == CommandId::DrawingBrush && self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool) == Some(crate::BrushSetFamily::Drawing))
+                        || (id == CommandId::Sculpt && self.state.library_faces.brush_family(self.state.brush.preset, self.state.brush.tool) == Some(crate::BrushSetFamily::Sculpt))
+                        || id.paint_tool().is_some_and(|t| self.state.library_faces.brush_memory_tool(self.state.brush.preset, self.state.brush.tool) == t)
+                })
             || matches!(
                 (id, self.layer_interaction.tool),
                 (CommandId::Lasso, LayerCanvasTool::Select)
@@ -4510,13 +4515,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 save_settings |= self.state.settings != settings;
                 (changed | if menu { LAYOUT | CUSTOMIZATION } else { 0 }, wake)
             }
-            UiAction::SelectBrush { id } => {
-                let resolved_id = if self.tools.exists(id) {
-                    id
-                } else {
-                    self.state.library_faces.fallback_brush(id).unwrap_or(id)
-                };
-                self.select_brush_for_painting(resolved_id)?;
+            action @ (UiAction::SelectBrush { id } | UiAction::SelectEraserBrush { id }) => {
+                let resolved_id = if self.tools.exists(id) { id } else { self.state.library_faces.fallback_brush(id).unwrap_or(id) };
+                self.select_brush_for_painting(resolved_id, matches!(action, UiAction::SelectEraserBrush { .. }))?;
                 let closed = self.close_phone_tool_drawer();
                 (BRUSH | if closed { CUSTOMIZATION } else { 0 }, false)
             }
@@ -4590,7 +4591,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::SetBrushSize { value } => {
                 NumericControl::brush_size().validate(value, MessageId::TOOL_SETTING_SIZE).map_err(|reason| reason.message(&self.state.localization))?;
                 let preset = self.state.brush.preset;
-                self.try_mutate_session(|m| m.tools.set_override(preset, "size", value, m.localization))?;
+                let erasing = self.is_erasing();
+                self.try_mutate_session(|m| m.tools.set_override_for(preset, "size", value, erasing, m.localization))?;
                 self.state.brush.diameter = value;
                 self.apply_brush()?;
                 if self.edit_last_stroke.enabled {
@@ -6625,10 +6627,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.select_brush(id)?;
                 Ok((BRUSH, false))
             }
+            CommandId::Eraser => {
+                if self.uses_eraser_library() {
+                    let id = self.tools.eraser_in(&self.state.library_faces.resolved);
+                    self.select_brush_preserving_recent(id, true)?;
+                } else {
+                    let id = self.tools
+                        .native_eraser_in(&self.state.library_faces.resolved)
+                        .unwrap_or(DefaultBrushPreset::Eraser as u32);
+                    self.select_brush(id)?;
+                }
+                Ok((BRUSH, false))
+            }
             CommandId::Pen
             | CommandId::Pencil
             | CommandId::Brush
-            | CommandId::Eraser
             | CommandId::Airbrush
             | CommandId::Blend
             | CommandId::Liquify
@@ -7116,9 +7129,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.tool_settings.insert(at, setting);
     }
 
+    pub(super) fn is_erasing(&self) -> bool {
+        self.state.is_erasing()
+    }
+
+    pub(super) fn current_tool_choice(&self) -> crate::interaction::ToolChoice {
+        crate::interaction::ToolChoice {
+            canvas: self.layer_interaction.tool,
+            preset: self.state.brush.preset,
+            erasing: self.is_erasing(),
+        }
+    }
+
+    pub(super) fn uses_eraser_library(&self) -> bool {
+        self.state.workspace.layout.fixed_settings()
+    }
+
     pub(super) fn reconfigure_active_brush(&mut self) -> Result<(), String> {
         let id = self.state.brush.preset;
-        let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
+        let erasing = self.is_erasing();
+        let mut brush = self.tools.brush_in_for(id, self.engine.document().composition().color.space, erasing)?;
         if let Some(drag) = self.brush_settings.as_ref().and_then(|s| s.curve_drag.as_ref()).filter(|d| d.preset == id) {
             let compiled = crate::tools::preview_curve_edit(&mut brush, drag.key, &drag.live_points);
             if !brush.mappings.is_empty() {
@@ -7162,22 +7192,39 @@ impl<R: CanvasRenderer> UiSession<R> {
         closes
     }
 
-    pub(super) fn select_brush_for_painting(&mut self, id: u32) -> GateResult<()> {
-        self.select_brush_preserving_recent(id)?;
+    pub(super) fn select_brush_for_painting(&mut self, id: u32, erasing: bool) -> GateResult<()> {
+        self.select_brush_preserving_recent(id, erasing)?;
         if !self.temporary_tool() {
-            self.mutate_session(|m| m.tools.record_recent(id))?;
+            self.mutate_session(|m| {
+                if erasing { m.tools.record_eraser_recent(id) } else { m.tools.record_recent(id) }
+            })?;
         }
         Ok(())
     }
 
-    pub(super) fn activate_brush_keeping_memory(&mut self, id: u32) -> Result<(), String> {
-        let switched = self.state.brush.preset != id;
-        let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
+    fn load_active_brush(&mut self, id: u32, erasing: bool, cancel_gesture: bool) -> Result<(), String> {
+        let effective_erasing = erasing || self.tools.is_native_eraser(id);
+        if effective_erasing && !self.tools.can_erase(id) {
+            return Err("This brush cannot be used as an eraser".into());
+        }
+        let switched = self.state.brush.preset != id || self.is_erasing() != effective_erasing;
+        let mut brush = self.tools.brush_in_for(id, self.engine.document().composition().color.space, effective_erasing)?;
         self.prepare_brush_tips(&mut brush, true)?;
+        if cancel_gesture {
+            self.cancel_layer_gesture()?;
+        }
         self.engine.set_brush(brush.clone()).map_err(error)?;
+        if cancel_gesture {
+            self.layer_interaction.tool = LayerCanvasTool::Paint;
+            self.state.layer_tools.tool = LayerCanvasTool::Paint;
+        }
         self.state.brush.preset = id;
         self.state.brush.base = self.tools.base_id(id);
-        self.state.brush.tool = self.tools.tool_of(id).unwrap_or_else(|| tools::tool(self.state.brush.base));
+        self.state.brush.tool = if effective_erasing {
+            Tool::Eraser
+        } else {
+            self.tools.tool_of(id).unwrap_or_else(|| tools::tool(self.state.brush.base))
+        };
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
         if switched {
@@ -7195,49 +7242,36 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         }
         self.dismiss_other_brush_refusal(id);
+        Ok(())
+    }
+
+    pub(super) fn activate_brush_keeping_memory(&mut self, id: u32, erasing: bool) -> Result<(), String> {
+        self.load_active_brush(id, erasing, false)?;
         self.apply_brush_inner(false)?;
         Ok(())
     }
 
-    pub(super) fn select_brush_preserving_recent(&mut self, id: u32) -> GateResult<()> {
+    pub(super) fn select_brush_preserving_recent(&mut self, id: u32, erasing: bool) -> GateResult<()> {
         self.check_session_gate()?;
-        let switched = self.state.brush.preset != id;
-        let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
-        self.prepare_brush_tips(&mut brush, true)?;
-        self.cancel_layer_gesture()?;
-        self.engine.set_brush(brush.clone()).map_err(error)?;
-        self.layer_interaction.tool = LayerCanvasTool::Paint;
-        self.state.layer_tools.tool = LayerCanvasTool::Paint;
-        self.state.brush.preset = id;
-        self.state.brush.base = self.tools.base_id(id);
-        self.state.brush.tool = self.tools.tool_of(id).unwrap_or_else(|| tools::tool(self.state.brush.base));
-        self.state.brush.diameter = brush.diameter;
-        self.state.brush.opacity = brush.opacity;
-        if switched {
-            self.on_live_brush_switched();
-            self.brush_history.seed(id, &self.tools.values(id));
-            if let Some(session) = self.brush_settings.as_mut() {
-                session.naming = false;
-                session.more.clear();
-                session.open_inputs.clear();
-                session.expanded_inputs.clear();
-                session.curve_selected.clear();
-                session.curve_choice.clear();
-                session.curve_drag = None;
-                session.curve_epoch = session.curve_epoch.wrapping_add(1);
-            }
-        }
-        self.dismiss_other_brush_refusal(id);
+        self.load_active_brush(id, erasing, true)?;
         if !self.temporary_tool() {
-            self.mutate_session(|m| m.tools.remember(id))?;
+            self.mutate_session(|m| {
+                if erasing { m.tools.remember_eraser(id) } else { m.tools.remember(id) }
+            })?;
         }
         self.apply_brush()?;
-        self.remember_vector_pen(id);
+        if !erasing {
+            self.remember_vector_pen(id);
+        }
         Ok(())
     }
 
+    pub(super) fn select_brush_preserving_use(&mut self, id: u32) -> GateResult<()> {
+        self.select_brush_preserving_recent(id, self.is_erasing())
+    }
+
     fn select_brush(&mut self, id: u32) -> GateResult<()> {
-        self.select_brush_preserving_recent(id)
+        self.select_brush_preserving_recent(id, false)
     }
 
     fn bound_brush_settings(&self) -> Vec<ToolSetting> {
@@ -7348,6 +7382,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     ) -> GateResult<()> {
         self.check_session_gate()?;
         let preset = self.state.brush.preset;
+        let erasing = self.is_erasing();
         let space = self.engine.document().composition().color.space;
         let live_enabled = self.edit_last_stroke.enabled;
         let mut applied = Vec::new();
@@ -7355,8 +7390,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         for (id, value) in edits {
             let id = tool_settings::stored(id, self.engine.configured_brush()).to_owned();
             tool_settings::edit(self.engine.configured_brush(), &id, value, &self.state.localization)?;
-            self.try_mutate_session(|m| m.tools.set_override(preset, &id, value, m.localization))?;
-            let mut brush = self.tools.brush_in(preset, space)?;
+            self.try_mutate_session(|m| m.tools.set_override_for(preset, &id, value, erasing, m.localization))?;
+            let mut brush = self.tools.brush_in_for(preset, space, erasing)?;
             self.prepare_brush_tips(&mut brush, true)?;
             self.state.brush.diameter = brush.diameter;
             self.state.brush.opacity = brush.opacity;
@@ -7467,7 +7502,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .tools
             .resolve_set_activation_in(&self.state.library_faces.resolved, set, &self.state.localization)
             .ok_or("This brush set has no available brushes")?;
-        self.select_brush_for_painting(id)?;
+        self.select_brush_for_painting(id, false)?;
         let mut changed = regions::BRUSH;
         if let Some(reason) = notice {
             self.notify(reason);
@@ -7478,7 +7513,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn library_set_items(&self, drawing: bool) -> Vec<ToolSetItem> {
         let resolved = &self.state.library_faces.resolved;
-        let active_set = (self.layer_interaction.tool == LayerCanvasTool::Paint)
+        let active_set = (self.layer_interaction.tool == LayerCanvasTool::Paint && !self.is_erasing())
             .then_some(self.state.library_faces.active_set)
             .flatten();
         let family = if drawing { crate::BrushSetFamily::Drawing } else { crate::BrushSetFamily::Sculpt };
@@ -7544,7 +7579,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn paint_setting_applies(&self, id: &str) -> bool {
         (id != "smoothing_strength" || self.smoothing_available())
-            && (self.state.brush.tool != Tool::Eraser || !tool_settings::is_color_setting(id))
+            && (!self.is_erasing() || !tool_settings::is_color_setting(id))
             && self.second_tip_setting_applies(id)
             && self.applies_to_paths(id)
     }
@@ -9550,6 +9585,7 @@ mod tests {
     }
 
     include!("brush_library_tests.rs");
+    include!("eraser_drawer_tests.rs");
     include!("second_tip_settings_tests.rs");
     include!("setting_curve_tests.rs");
     include!("blending_tests.rs");
@@ -12376,8 +12412,8 @@ mod tests {
                 id: eraser, bounds: Bounds { x: 850., y: 0., width: 40., height: 60. }
             }] }).unwrap();
             s.dispatch(UiAction::ActivateHeaderItem { id: eraser }).unwrap();
-            assert_eq!(s.state.customization.drawer.as_ref().unwrap().columns,
-                [vec![Panel::ToolSettings]]);
+            assert_eq!(s.state.customization.drawer.as_ref().unwrap().brush_family, Some(crate::BrushSetFamily::Eraser));
+            assert_eq!(s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap().eyebrow.as_ref(), "Erasers");
             let capture = s.capture_workspace().unwrap();
             let json = serde_json::to_string(&capture).unwrap();
             let mut restored = session(platform);
@@ -19174,7 +19210,7 @@ mod tests {
                             &vec![400.; previous.columns.len()],
                         )
                         .unwrap();
-                    let mut next = ContentDrawer::for_tile(
+                    let next = ContentDrawer::for_tile(
                         &s.state.workspace.layout,
                         TileAnchor {
                             panel: Panel::Toolbar,
@@ -19182,7 +19218,6 @@ mod tests {
                         },
                     )
                     .unwrap();
-                    if tile == eraser { next.columns = vec![vec![Panel::ToolSettings]]; }
                     let target = next
                         .placement(
                             &s.state.workspace.layout,

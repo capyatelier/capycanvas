@@ -46,11 +46,19 @@ impl WorkspacePreset {
         }
     }
 
+    pub const fn settings_presentation(self) -> SettingsPresentation {
+        match self {
+            Self::Painter => SettingsPresentation::FixedBar,
+            Self::Illustrator | Self::Photographer => SettingsPresentation::Panels,
+        }
+    }
+
     pub fn layout(self, platform: crate::Platform) -> DockLayout {
         let mut layout = match self {
             Self::Painter => {
                 let mut layout = Self::painter_layout(platform);
                 layout.gallery_placed = true;
+                layout.resolve_settings_defaults(self);
                 layout.resolve_phone_defaults(self).expect("phone toolbar defaults");
                 return layout;
             },
@@ -120,6 +128,7 @@ impl WorkspacePreset {
             fit_right_column(&mut layout);
         }
         layout.gallery_placed = true;
+        layout.resolve_settings_defaults(self);
         layout.resolve_phone_defaults(self).expect("phone toolbar defaults");
         layout
     }
@@ -184,6 +193,7 @@ impl WorkspacePreset {
         let command = |command| ToolbarControl::Command { command };
         let drawer = |panel| ToolbarControl::Panel { panel };
         let mut layout = DockLayout::editor_default();
+        layout.settings_presentation = Some(SettingsPresentation::FixedBar);
         layout.header = HeaderLayout::painter_for_platform(platform);
         layout.bands.clear();
         layout.canvas_info.visible = false;

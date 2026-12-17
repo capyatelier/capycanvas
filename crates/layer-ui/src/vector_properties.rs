@@ -312,7 +312,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn restyling_vector_paths(&self) -> Option<(OccurrenceHandle, Arc<BTreeSet<ItemId>>)> {
         let layer = self.editing_vector_layer()?;
         let tool = if self.layer_interaction.tool.picks_color() {
-            self.interaction.hold_base.map(|(tool, _)| tool).unwrap_or(self.layer_interaction.tool)
+            self.interaction.hold_base.map(|choice| choice.canvas).unwrap_or(self.layer_interaction.tool)
         } else {
             self.layer_interaction.tool
         };

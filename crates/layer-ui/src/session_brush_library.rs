@@ -25,6 +25,13 @@ pub fn import_capacity_error(
     }
 }
 
+fn browsing_tool_for(family: Option<BrushSetFamily>, tool: Tool) -> Tool {
+    match family {
+        Some(f) if BrushSetFamily::of_tool(tool) != Some(f) => f.default_tool(),
+        _ => library_tool(tool),
+    }
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn share_preferred(&self) -> bool {
         matches!(self.state.platform, Platform::Android | Platform::Ios)
@@ -114,22 +121,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         notify_dropped: bool,
     ) -> Result<(), String> {
         let active_after = self.state.brush.preset;
-        if !self.tools.exists(active_after) {
-            let fallback = self.tools.deleted.get(&active_after).copied()
-                .filter(|&id| self.tools.exists(id))
-                .unwrap_or_else(|| self.tools.tool(active_tool_before));
-            match self.select_brush_preserving_recent(fallback) {
+        let erasing = active_tool_before == Tool::Eraser;
+        if !self.tools.exists(active_after) || (erasing && !self.tools.can_erase(active_after)) {
+            let fallback = self.tools.fallback_brush_for(active_after, active_tool_before, erasing);
+            match self.select_brush_preserving_recent(fallback, erasing) {
                 Ok(()) => {}
                 Err(GateError::Deferred) => {
-                    self.queue_brush_input_if_pending(QueuedBrushInput::Action(UiAction::SelectBrush { id: fallback }));
+                    self.queue_brush_input_if_pending(QueuedBrushInput::Action(tools::select_brush_action(fallback, erasing)));
                 }
                 Err(GateError::Failed(error)) => return Err(error),
             }
         } else if active_after == active_before {
-            let brush_after = self.tools.brush_in(active_after, self.engine.document().composition().color.space).ok();
-            let tool_after = self.tools.tool_of(active_after);
+            let brush_after = self.tools.brush_in_for(active_after, self.engine.document().composition().color.space, erasing).ok();
+            let tool_after = if erasing { Some(Tool::Eraser) } else { self.tools.tool_of(active_after) };
             if brush_after != brush_before || tool_after.is_some_and(|t| t != active_tool_before) {
-                self.activate_brush_keeping_memory(active_after)?;
+                self.activate_brush_keeping_memory(active_after, erasing)?;
                 if notify_dropped {
                     self.on_live_brush_switched();
                 }
@@ -154,7 +160,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         receipt: BrushLibraryReceipt,
     ) -> Result<UiChange, String> {
         let (active_before, active_tool_before) = (self.state.brush.preset, self.state.brush.tool);
-        let brush_before = self.tools.brush_in(active_before, self.engine.document().composition().color.space).ok();
+        let brush_before = self.tools.brush_in_for(active_before, self.engine.document().composition().color.space, active_tool_before == Tool::Eraser).ok();
         self.sync_accept_brush_op(tools, tool_slots, &receipt);
         let publish_regions = self.publish_brush_op(receipt).unwrap_or(0);
         let _ = self.finish_tools_sync(active_before, active_tool_before, brush_before, false);
@@ -164,7 +170,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn apply_tools_reload(&mut self, tools: ToolMemory, tool_slots: ToolSlotMemory) -> Result<UiChange, String> {
         let (active, active_tool) = (self.state.brush.preset, self.state.brush.tool);
-        let before_brush = self.tools.brush_in(active, self.engine.document().composition().color.space).ok();
+        let before_brush = self.tools.brush_in_for(active, self.engine.document().composition().color.space, active_tool == Tool::Eraser).ok();
         self.sync_reload_tools(tools, tool_slots);
         self.finish_tools_sync(active, active_tool, before_brush, true)?;
         Ok(self.changed(crate::regions::BRUSH | crate::regions::COMMANDS | crate::regions::HOST, false))
@@ -192,11 +198,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let BrushOpEffect::RestoredBackup { notice } = receipt.effect {
             let before_active = self.state.brush.preset;
+            let erasing = self.is_erasing();
             if let Some(s) = self.brush_settings.as_mut() { s.library_sheet = None; }
-            if !self.tools.exists(before_active) {
-                self.select_brush_preserving_recent(self.tools.tool(self.state.brush.tool))?;
+            if !self.tools.exists(before_active) || (erasing && !self.tools.can_erase(before_active)) {
+                let fallback = self.tools.fallback_brush_for(before_active, self.state.brush.tool, erasing);
+                self.select_brush_preserving_recent(fallback, erasing)?;
             } else {
-                self.activate_brush_keeping_memory(before_active)?;
+                self.activate_brush_keeping_memory(before_active, erasing)?;
                 self.on_live_brush_switched();
             }
             self.reconcile_library_session_after_mutation(None, None);
@@ -244,29 +252,37 @@ impl<R: CanvasRenderer> UiSession<R> {
 
             if let Some(preset) = applied_values {
                 if preset == self.state.brush.preset {
-                    self.activate_brush_keeping_memory(preset)?;
-                    self.on_live_brush_values_step(values_delta.as_ref());
+                    let erasing = self.is_erasing();
+                    if erasing && !self.tools.can_erase(preset) {
+                        let fallback = self.tools.fallback_brush_for(preset, self.state.brush.tool, true);
+                        self.select_brush_preserving_recent(fallback, true)?;
+                    } else {
+                        self.activate_brush_keeping_memory(preset, erasing)?;
+                        self.on_live_brush_values_step(values_delta.as_ref());
+                    }
                 } else {
                     self.refresh_tools();
                 }
                 self.reconcile_library_session_after_mutation(None, history_set);
             } else {
                 let current = self.state.brush.preset;
-                let removed_current = !self.tools.exists(current);
+                let erasing = self.is_erasing();
+                let removed_current = !self.tools.exists(current) || (erasing && !self.tools.can_erase(current));
+                let valid = |id: u32| self.tools.exists(id) && (!erasing || self.tools.can_erase(id));
                 let next = if removed_current {
                     (if redo { fallback_active } else { before_active })
-                        .filter(|id| self.tools.exists(*id))
-                        .or_else(|| receipt.target_brush.filter(|id| self.tools.exists(*id)))
-                        .unwrap_or_else(|| self.tools.tool(self.state.brush.tool))
-                } else if !redo && fallback_active == Some(current) && let Some(prev) = before_active.filter(|id| self.tools.exists(*id)) {
+                        .filter(|id| valid(*id))
+                        .or_else(|| receipt.target_brush.filter(|id| valid(*id)))
+                        .unwrap_or_else(|| self.tools.fallback_brush_for(current, self.state.brush.tool, erasing))
+                } else if !redo && fallback_active == Some(current) && let Some(prev) = before_active.filter(|id| valid(*id)) {
                     prev
                 } else {
                     current
                 };
                 if removed_current && next != current {
-                    self.select_brush_preserving_recent(next)?;
+                    self.select_brush_preserving_recent(next, erasing)?;
                 } else {
-                    self.activate_brush_keeping_memory(next)?;
+                    self.activate_brush_keeping_memory(next, erasing)?;
                 }
                 self.reconcile_library_session_after_mutation(None, history_set);
                 self.refresh_tools();
@@ -312,34 +328,38 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             BrushOpEffect::UpdatedDefault(id) => {
                 if id == self.state.brush.preset {
-                    self.activate_brush_keeping_memory(id)?;
+                    self.activate_brush_keeping_memory(id, self.is_erasing())?;
                 } else {
                     self.sync_active_brush_tool_after_library_change()?;
                 }
             }
             BrushOpEffect::DuplicatedBrush(copy) => {
-                if self.tools.exists(copy) {
-                    self.select_brush_preserving_recent(copy)?;
+                let erasing = self.is_erasing();
+                if self.tools.exists(copy) && (!erasing || self.tools.can_erase(copy)) {
+                    self.select_brush_preserving_recent(copy, erasing)?;
                     if let Some(s) = self.brush_settings.as_mut() {
                         s.page = LibraryPage::Brush;
                         s.naming = true;
                     }
                 } else {
-                    let fallback = self.tools.deleted.get(&copy).copied()
-                        .filter(|&id| self.tools.exists(id))
-                        .unwrap_or_else(|| self.tools.tool(self.state.brush.tool));
-                    self.select_brush_preserving_recent(fallback)?;
+                    let fallback = self.tools.fallback_brush_for(copy, self.state.brush.tool, erasing);
+                    self.select_brush_preserving_recent(fallback, erasing)?;
                     self.reconcile_library_session_after_mutation(None, None);
                 }
             }
             BrushOpEffect::Deleted { brushes, source_tool, notice } => {
+                let erasing = self.is_erasing();
                 for &(id, _) in &brushes {
                     if let Some(bm) = self.forget_bookmarks(id)? { deleted_bookmarks.push((id, bm)); }
                 }
                 if let Some(&(_, base)) = brushes.iter().find(|(id, _)| *id == before_active) {
-                    let fallback = source_tool.map(|t| self.tools.tool(t)).unwrap_or(base);
+                    let fallback = if erasing {
+                        self.tools.fallback_brush_for(before_active, self.state.brush.tool, true)
+                    } else {
+                        source_tool.map(|t| self.tools.tool(t)).unwrap_or(base)
+                    };
                     fallback_active = Some(fallback);
-                    self.select_brush_preserving_recent(fallback)?;
+                    self.select_brush_preserving_recent(fallback, erasing)?;
                 } else {
                     self.sync_active_brush_tool_after_library_change()?;
                 }
@@ -378,24 +398,25 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn matching_brush_drawer_for(&self, anchor: &crate::DrawerAnchor, family: BrushSetFamily) -> Option<crate::ContentDrawer> {
         let layout = &self.state.workspace.layout;
+        let fixed = layout.fixed_settings();
         match anchor {
             crate::DrawerAnchor::Header { .. } => layout.header.entries().find_map(|entry| {
                 let crate::HeaderItem::Tool { control } = entry.item else { return None };
                 let control = self.state.resolve_group(control).map_or(control, |(_, _, _, resolved)| resolved);
-                (control.drawer_brush_family() == Some(family))
-                    .then(|| crate::ContentDrawer::for_control(control, crate::DrawerAnchor::Header { id: entry.id }).ok())
+                (control.drawer_brush_family_in(fixed) == Some(family))
+                    .then(|| crate::ContentDrawer::for_control_in(control, crate::DrawerAnchor::Header { id: entry.id }, fixed).ok())
                     .flatten()
             }),
             crate::DrawerAnchor::Phone { .. } => layout.phone.as_deref().and_then(|tiles| tiles.iter().find_map(|tile| {
                 let control = self.state.resolve_group(tile.control).map_or(tile.control, |(_, _, _, resolved)| resolved);
-                (control.drawer_brush_family() == Some(family))
-                    .then(|| crate::ContentDrawer::for_control(control, crate::DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile.id) }).ok())
+                (control.drawer_brush_family_in(fixed) == Some(family))
+                    .then(|| crate::ContentDrawer::for_control_in(control, crate::DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile.id) }, fixed).ok())
                     .flatten()
             })),
             crate::DrawerAnchor::Tile { panel, .. } => layout.panel(*panel).ok().and_then(|p| p.tiles().iter().find_map(|tile| {
                 let control = self.state.resolve_group(tile.control).map_or(tile.control, |(_, _, _, resolved)| resolved);
-                (control.drawer_brush_family() == Some(family))
-                    .then(|| crate::ContentDrawer::for_control(control, crate::DrawerAnchor::Tile { panel: *panel, tile: tile.id }).ok())
+                (control.drawer_brush_family_in(fixed) == Some(family))
+                    .then(|| crate::ContentDrawer::for_control_in(control, crate::DrawerAnchor::Tile { panel: *panel, tile: tile.id }, fixed).ok())
                     .flatten()
             })),
             crate::DrawerAnchor::Column { .. } => None,
@@ -413,6 +434,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let target_family = current_family
             .filter(|&f| resolved.set_in_family(set, f))
             .or_else(|| BrushSetFamily::of_tool(target_tool).filter(|&f| resolved.set_in_family(set, f)))
+            .or_else(|| (target_tool == Tool::Eraser && self.uses_eraser_library()).then_some(BrushSetFamily::Eraser))
             .or_else(|| resolved.primary_family_of_set(set));
 
         let mut extra = 0u32;
@@ -440,10 +462,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
 
         let s = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
-        let browsing_tool = match target_family {
-            Some(f) if BrushSetFamily::of_tool(target_tool) != Some(f) => f.default_tool(),
-            _ => target_tool,
-        };
+        let browsing_tool = browsing_tool_for(target_family, target_tool);
         s.anchored = anchored;
         s.page = LibraryPage::Library;
         s.family = target_family;
@@ -476,7 +495,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             let needs_open = self.brush_settings.as_ref().is_none_or(|s| !s.anchored || s.family != Some(family));
             if needs_open {
                 let resolved = &self.state.library_faces.resolved;
-                let active_set = resolved.set_of(self.state.brush.preset)
+                let active_set = (family != BrushSetFamily::Eraser || self.is_erasing())
+                    .then(|| resolved.set_of(self.state.brush.preset))
+                    .flatten()
                     .filter(|&set| resolved.set_in_family(set, family))
                     .or_else(|| resolved.first_set_of_family(family))
                     .unwrap_or_else(|| family.default_set());
@@ -528,6 +549,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             action,
             BrushLibraryAction::RequestImport | BrushLibraryAction::RequestExport { .. }
         );
+        let session_family = self.brush_settings.as_ref().and_then(|s| s.family);
         let scoped_op = match &action {
             BrushLibraryAction::ReorderSet { set, to_index } => {
                 let (family, tool) = match self.brush_settings.as_ref() {
@@ -542,6 +564,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                     None => (None, Some(library_tool(self.state.brush.tool))),
                 };
                 Some(BrushLibraryOp::StepSet { set: *set, delta: *delta, family, tool })
+            }
+            BrushLibraryAction::ReorderBrush { id, set, to_index } => {
+                Some(BrushLibraryOp::ReorderBrush { id: *id, set: *set, to_index: *to_index, family: session_family })
+            }
+            BrushLibraryAction::StepBrushes { ids, set, delta } => {
+                Some(BrushLibraryOp::StepBrushes { ids: ids.clone(), set: *set, delta: *delta, family: session_family })
+            }
+            BrushLibraryAction::MoveBrushes { ids, destination, index } => {
+                let index = self.state.library_faces.resolved.translate_drop(*destination, *index, session_family);
+                Some(BrushLibraryOp::MoveBrushes { ids: ids.to_vec(), destination: *destination, index })
+            }
+            BrushLibraryAction::CopyBrushes { ids, destination, index } => {
+                let index = self.state.library_faces.resolved.translate_drop(*destination, *index, session_family);
+                Some(BrushLibraryOp::CopyBrushes { ids: ids.to_vec(), destination: *destination, index })
             }
             BrushLibraryAction::NewBrushFromCurrent => {
                 if !self.tools.exists(self.state.brush.preset) {
@@ -575,16 +611,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.refresh_commands();
                         extra_regions |= crate::regions::COMMANDS;
                     }
-                    BrushLibraryAction::OpenBrush { id } => {
+                    BrushLibraryAction::OpenBrush { id } | BrushLibraryAction::OpenEraserBrush { id } => {
+                        let erasing = matches!(action, BrushLibraryAction::OpenEraserBrush { .. });
                         if !self.tools.exists(id) { return Err("Unknown brush".into()); }
+                        if erasing && !self.tools.can_erase(id) { return Err("This brush cannot be used as an eraser".into()); }
                         let (tool, set) = self.brush_location(id);
-                        self.select_brush_for_painting(id)?;
+                        self.select_brush_for_painting(id, erasing)?;
                         let was_open = self.brush_settings.is_some();
+                        let initial_family = if erasing {
+                            self.uses_eraser_library().then_some(BrushSetFamily::Eraser)
+                        } else {
+                            self.state.library_faces.brush_family(id, self.state.brush.tool)
+                        };
                         let s = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
                         let anchored = s.anchored;
                         if !was_open {
-                            let family = self.state.library_faces.brush_family(id, self.state.brush.tool);
-                            (s.browsing_tool, s.family, s.source) = (tool, family, LibrarySource::Set { set });
+                            (s.browsing_tool, s.family, s.source) = (if erasing { Tool::Eraser } else { tool }, initial_family, LibrarySource::Set { set });
                         }
                         (s.page, s.focused, s.undo_focus, s.naming, s.renaming_set, s.highlight_brush, s.highlight_set) =
                             (LibraryPage::Brush, true, true, false, None, None, None);
@@ -610,10 +652,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let resolved = &self.state.library_faces.resolved;
                         let tool = resolved.primary_tool_of_set(set).ok_or("Unknown brush set")?;
                         let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;
-                        let browsing_tool = match s.family {
-                            Some(f) if BrushSetFamily::of_tool(tool) != Some(f) => f.default_tool(),
-                            _ => tool,
-                        };
+                        if s.family.is_some_and(|f| !resolved.set_in_family(set, f)) {
+                            return Err("Unknown brush set".into());
+                        }
+                        let browsing_tool = browsing_tool_for(s.family, tool);
                         (s.browsing_tool, s.source, s.search_return_source, s.renaming_set, s.highlight_brush, s.highlight_set) =
                             (browsing_tool, LibrarySource::Set { set }, None, None, None, None);
                     }
@@ -640,10 +682,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                                     if let LibrarySource::Set { set } = src
                                         && let Some(tool) = resolved.primary_tool_of_set(set)
                                     {
-                                        s.browsing_tool = match s.family {
-                                            Some(f) if BrushSetFamily::of_tool(tool) != Some(f) => f.default_tool(),
-                                            _ => tool,
-                                        };
+                                        s.browsing_tool = browsing_tool_for(s.family, tool);
                                     }
                                     s.source = src;
                                 } else if let Some(family) = s.family {
@@ -670,10 +709,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let resolved = &self.state.library_faces.resolved;
                         let tool = resolved.primary_tool_of_set(set).ok_or("Unknown brush set")?;
                         let s = self.brush_settings.as_mut().ok_or("Brushes is closed")?;
-                        s.browsing_tool = match s.family {
-                            Some(f) if BrushSetFamily::of_tool(tool) != Some(f) => f.default_tool(),
-                            _ => tool,
-                        };
+                        s.browsing_tool = browsing_tool_for(s.family, tool);
                         s.source = LibrarySource::Set { set };
                         s.search_return_source = None;
                         s.highlight_brush = None;
@@ -752,7 +788,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn sync_active_brush_tool_after_library_change(&mut self) -> Result<(), String> {
-        if let Some(next_tool) = self.tools.tool_of(self.state.brush.preset) && self.state.brush.tool != next_tool {
+        if self.state.brush.tool != Tool::Eraser
+            && let Some(next_tool) = self.tools.tool_of(self.state.brush.preset)
+            && self.state.brush.tool != next_tool
+        {
             self.state.brush.tool = next_tool;
             self.apply_brush()?;
         }
@@ -766,10 +805,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             .or(fallback_tool)
             .unwrap_or(Tool::Brush);
         if let Some(s) = self.brush_settings.as_mut() {
-            let browsing_tool = match s.family {
-                Some(f) if BrushSetFamily::of_tool(s.browsing_tool) != Some(f) => f.default_tool(),
-                _ => library_tool(s.browsing_tool),
-            };
+            let browsing_tool = browsing_tool_for(s.family, s.browsing_tool);
             let visible = |set: SetKey| match s.family {
                 Some(family) => resolved.set_in_family(set, family),
                 None => resolved.sets_of(browsing_tool).contains(&set),
@@ -825,6 +861,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn apply_external_editing_state(&mut self, editing: EditingState) -> Result<UiChange, String> {
         let mut change = self.restore_editing(editing)?;
+        self.reconcile_eraser_for_layout(None)?;
         let dropped = self.brush_history.revalidate(&self.tools, &self.state.localization);
         self.retire_brush_notice_unless(self.brush_history.latest_step_id().unwrap_or(0));
         self.reconcile_library_session_after_mutation(None, None);
@@ -847,7 +884,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         for &set in sets {
             let set_hit = resolved.set_label(&self.tools, set, &self.state.localization).to_lowercase().contains(&needle);
-            for &id in resolved.brushes_of(set) {
+            for id in resolved.brushes_of_in_family(set, family) {
                 if set_hit || self.tools.label(id, &self.state.localization).unwrap_or_default().to_lowercase().contains(&needle) {
                     results.push(id);
                 }
@@ -922,10 +959,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn build_brush_library_view(&self, session: &BrushSettingsSession) -> BrushLibraryView {
         let l = &self.state.localization;
         let resolved = &self.state.library_faces.resolved;
-        let browsing_tool = match session.family {
-            Some(f) if BrushSetFamily::of_tool(session.browsing_tool) != Some(f) => f.default_tool(),
-            _ => library_tool(session.browsing_tool),
-        };
+        let browsing_tool = browsing_tool_for(session.family, session.browsing_tool);
         let set_keys = match session.family {
             Some(family) => resolved.sets_of_family(family),
             None => resolved.sets_of(browsing_tool),
@@ -945,7 +979,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 tool: row_tool,
                 label,
                 icon: resolved.set_icon(&self.tools, key),
-                count: resolved.brushes_of(key).len(),
+                count: resolved.brush_count_in_family(key, session.family),
                 own: key.is_own(),
                 selected: matches!(session.source, LibrarySource::Set { set } if set == key),
                 highlighted: session.highlight_set == Some(key),
@@ -955,7 +989,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).collect();
 
         let (set_title, brush_ids, show_location, search_query) = match &session.source {
-            LibrarySource::Set { set } => (resolved.set_label(&self.tools, *set, l), resolved.brushes_of(*set).to_vec(), false, String::new()),
+            LibrarySource::Set { set } => (resolved.set_label(&self.tools, *set, l), resolved.brushes_of_in_family(*set, session.family), false, String::new()),
             LibrarySource::Recent => (l.text(MessageId::BRUSH_LIBRARY_RECENT), resolved.recent_brushes_in(&self.tools, session.family).into_iter().map(|(id, _)| id).collect(), true, String::new()),
             LibrarySource::Search { query } => (l.text(MessageId::BRUSH_LIBRARY_SEARCH), self.search_library_brushes(query, session.family), true, query.clone()),
         };
@@ -990,7 +1024,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 own,
                 changed: self.tools.has_changes(id),
                 pinned,
-                active: id == self.state.brush.preset,
+                active: id == self.state.brush.preset && match session.family {
+                    Some(BrushSetFamily::Eraser) => self.is_erasing(),
+                    Some(_) => !self.is_erasing(),
+                    None => true,
+                },
                 highlighted: session.highlight_brush == Some(id),
                 source_file: self.tools.brushes.get(&id).and_then(|o| o.meta.as_ref()?.source_file.clone()),
                 accessible_name,
@@ -999,10 +1037,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).collect();
         let destinations = self.state.library_faces.destinations.clone();
         let sheet = session.library_sheet.as_ref().and_then(|s| self.build_library_sheet_view(s));
-        let eyebrow = if session.anchored && session.family == Some(BrushSetFamily::Sculpt) {
-            BrushSetFamily::Sculpt.title(l)
+        let eyebrow = if session.anchored {
+            session.family.map_or_else(|| l.text(MessageId::BRUSH_LIBRARY_TITLE), |f| f.title(l))
         } else {
             l.text(MessageId::BRUSH_LIBRARY_TITLE)
+        };
+        let vector_modes = if session.family == Some(BrushSetFamily::Eraser) {
+            self.vector_eraser_modes()
+        } else {
+            Vec::new()
         };
         BrushLibraryView {
             eyebrow,
@@ -1022,6 +1065,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             share_preferred,
             destinations,
             sheet,
+            vector_modes,
         }
     }
 }

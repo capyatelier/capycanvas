@@ -143,6 +143,8 @@ impl ToolControlGroup {
             Self::Selection => matches!(variant, ToolVariant::Command { command } if SelectionTool::ALL.iter().any(|t| t.command() == command)),
             Self::Brush(tool) => if self.uses_sets_in(&faces.resolved) {
                 variant_set.is_some_and(|s| faces.resolved.set_has_tool(s, tool))
+            } else if tool == Tool::Eraser && variant == command(CommandId::Eraser) {
+                true
             } else if let ToolVariant::BrushPreset { id } = variant {
                 faces.brush_face(id).is_some_and(|f| if tools::is_retouching(tool) { f.tool == tool } else { library_tool(f.tool) == library_tool(tool) })
             } else {
@@ -158,10 +160,16 @@ impl ToolControlGroup {
             Self::Navigation => matches!(state.layer_tools.tool, LayerCanvasTool::Hand | LayerCanvasTool::RotateView),
             Self::Selection => state.layer_tools.tool.selection_tool().is_some(),
             Self::Brush(tool) => state.layer_tools.tool == LayerCanvasTool::Paint
-                && state.library_faces.brush_memory_tool(state.brush.preset, state.brush.tool) == tool,
+                && if state.is_erasing() {
+                    tool == Tool::Eraser
+                } else {
+                    state.library_faces.brush_memory_tool(state.brush.preset, state.brush.tool) == tool
+                },
             Self::Drawing => state.layer_tools.tool == LayerCanvasTool::Paint
+                && !state.is_erasing()
                 && state.library_faces.brush_family(state.brush.preset, state.brush.tool) == Some(crate::BrushSetFamily::Drawing),
             Self::Sculpt => state.layer_tools.tool == LayerCanvasTool::Paint
+                && !state.is_erasing()
                 && state.library_faces.brush_family(state.brush.preset, state.brush.tool) == Some(crate::BrushSetFamily::Sculpt),
         }
     }
@@ -235,7 +243,7 @@ impl ToolSlotId {
             .copied()
             .find(|variant| variant.is_active(state) && self.member_in(*variant, &state.library_faces).is_some())
             .or_else(|| {
-                (state.layer_tools.tool == LayerCanvasTool::Paint)
+                (state.layer_tools.tool == LayerCanvasTool::Paint && !state.is_erasing())
                     .then(|| self.member_in(ToolVariant::BrushPreset { id: state.brush.preset }, &state.library_faces))
                     .flatten()
             })
@@ -546,18 +554,26 @@ impl ToolVariant {
         })
     }
     fn is_active(self, state: &UiState) -> bool {
+        let borrowed_eraser = state.is_borrowed_eraser();
         match self {
             Self::BrushGroup { group } => {
                 state.layer_tools.tool == LayerCanvasTool::Paint
+                    && !borrowed_eraser
                     && state.library_faces.active_set.map_or_else(
                         || tools::group(state.brush.base) == group,
                         |set| set == crate::brush_library::SetKey::Builtin(group),
                     )
             }
             Self::BrushSet { set } => {
-                state.layer_tools.tool == LayerCanvasTool::Paint && state.library_faces.active_set == Some(set)
+                state.layer_tools.tool == LayerCanvasTool::Paint
+                    && !borrowed_eraser
+                    && state.library_faces.active_set == Some(set)
             }
-            Self::BrushPreset { id } => state.layer_tools.tool == LayerCanvasTool::Paint && state.brush.preset == id,
+            Self::BrushPreset { id } => {
+                state.layer_tools.tool == LayerCanvasTool::Paint
+                    && !borrowed_eraser
+                    && state.brush.preset == id
+            }
             _ => Self::active(state) == Some(self),
         }
     }
@@ -925,6 +941,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ToolControlGroup::Slot(slot) => return self.state.slot_variant(slot),
             ToolControlGroup::Navigation => return ToolVariant::active(&self.state).filter(|v| group.contains_in(*v, &self.state.library_faces)).unwrap_or(command(CommandId::Hand)),
             ToolControlGroup::Selection => return command(self.selection_tools.options.tool.command()),
+            ToolControlGroup::Brush(Tool::Eraser) if self.uses_eraser_library() => return command(CommandId::Eraser),
             ToolControlGroup::Brush(tool) => self.tools.command_preset_in(resolved, tool.command(), &self.state.brush, self.layer_interaction.tool).unwrap(),
             ToolControlGroup::Drawing => self.tools.command_preset_in(resolved, CommandId::DrawingBrush, &self.state.brush, self.layer_interaction.tool).unwrap(),
             ToolControlGroup::Sculpt => self.tools.command_preset_in(resolved, CommandId::Sculpt, &self.state.brush, self.layer_interaction.tool).unwrap(),
@@ -987,7 +1004,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         return false;
                     }
-                    if let Some(family) = control.drawer_brush_family() {
+                    if let Some(family) = control.drawer_brush_family_in(self.state.workspace.layout.fixed_settings()) {
                         let drawer = self.state.customization.drawer.as_mut().unwrap();
                         if drawer.brush_family != Some(family) || !drawer.columns.is_empty() || drawer.tool_set.is_some() || drawer.sets_column {
                             drawer.brush_family = Some(family);
@@ -1093,7 +1110,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             anchor
         };
-        let Ok(drawer) = ContentDrawer::for_control(control, anchor) else { return; };
+        let Ok(drawer) = ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings()) else { return; };
         self.state.customization.drawer = Some(drawer);
         if self.layer_interaction.tool.selection_tool().is_some() { self.refresh_tools(); }
         self.update_slot_drawer();
@@ -1231,7 +1248,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.tool_origin = Some((anchor, group));
         self.refresh_tools();
         if matches!(anchor, DrawerAnchor::Phone { .. }) {
-            self.state.customization.drawer = if open == Some(anchor) { None } else { Some(ContentDrawer::for_control(self.state.workspace.layout.anchor_control(anchor).ok_or("Not a tool origin")?, anchor)?) };
+            let fixed = self.state.workspace.layout.fixed_settings();
+            self.state.customization.drawer = if open == Some(anchor) { None } else { Some(ContentDrawer::for_control_in(self.state.workspace.layout.anchor_control(anchor).ok_or("Not a tool origin")?, anchor, fixed)?) };
             self.update_slot_drawer();
             return Ok(self.changed(regions::BRUSH | regions::CUSTOMIZATION, false));
         }

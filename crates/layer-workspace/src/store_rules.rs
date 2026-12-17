@@ -94,7 +94,7 @@ pub(crate) fn update_preference(
 pub(crate) const OP_RESULT_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) const OP_RESULT_MAX_COUNT: usize = 4096;
 
-pub(crate) const LEAF_BRUSH_SECTIONS: &[&str] = &["overrides", "colors", "curves", "tips", "second_tips", "textures", "brush_types", "panel"];
+pub(crate) const LEAF_BRUSH_SECTIONS: &[&str] = &["overrides", "eraser_values", "colors", "curves", "tips", "second_tips", "textures", "brush_types", "panel"];
 const STRUCTURAL_COLLECTION_KEYS: &[&str] = &[
     "brushes", "sets", "layouts", "members", "hidden_sets", "hidden_brushes",
     "pins", "deleted", "deletion_epochs", "deleted_brush_uids", "deleted_set_uids",
@@ -111,7 +111,7 @@ fn is_tagged_brush_value(path: &str) -> bool {
 
 fn is_nested_leaf_tools_map(path: &str) -> bool {
     let mut parts = path.split('/').skip(1);
-    parts.next() == Some("tools") && matches!(parts.next(), Some("overrides" | "colors" | "curves"))
+    parts.next() == Some("tools") && matches!(parts.next(), Some("overrides" | "eraser_values" | "colors" | "curves"))
         && parts.next().is_some() && parts.next().is_none()
 }
 
@@ -214,6 +214,7 @@ fn parse_leaf_brush_target(path: &str) -> Option<(u32, &'static str, Option<&str
 
 fn leaf_edit_bumps_generation(base: &serde_json::Value, incoming: &serde_json::Value, path: &str, section: &str, key: Option<&str>) -> bool {
     if base.pointer(path) == incoming.pointer(path) { return false; }
+    if section == "eraser_values" { return false; }
     if section != "overrides" { return true; }
     if let Some(setting) = key { return !layer_ui::is_working_setting(setting); }
     let (bp, ip) = (base.pointer(path), incoming.pointer(path));
@@ -223,7 +224,7 @@ fn leaf_edit_bumps_generation(base: &serde_json::Value, incoming: &serde_json::V
 }
 
 fn validate_touched_editing_dependents(merged: &serde_json::Value, expanded: &[String]) -> Result<()> {
-    if !expanded.iter().any(|p| p == "/preset" || p == "/tool_slots" || p.starts_with("/tool_slots/") || p.starts_with("/tools/")) {
+    if !expanded.iter().any(|p| p == "/preset" || p == "/eraser_active" || p == "/tool_slots" || p.starts_with("/tool_slots/") || p.starts_with("/tools/")) {
         return Ok(());
     }
     let tools: layer_ui::ToolMemory = match merged.get("tools") {
@@ -236,6 +237,12 @@ fn validate_touched_editing_dependents(merged: &serde_json::Value, expanded: &[S
             let preset = merged.get("preset").and_then(serde_json::Value::as_u64).and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| StoreError::invalid("Invalid active brush."))?;
             if !tools.exists(preset) { return Err(tombstoned_brush_refused()); }
+        } else if path == "/eraser_active" {
+            if let Some(val) = merged.get("eraser_active") && !val.is_null() {
+                let id = val.as_u64().and_then(|v| u32::try_from(v).ok())
+                    .ok_or_else(|| StoreError::invalid("Invalid active eraser."))?;
+                if !tools.can_erase(id) { return Err(tombstoned_brush_refused()); }
+            }
         } else if path == "/tool_slots" || path == "/tool_slots/choices" {
             if let Some(v) = merged.get("tool_slots") {
                 let slots: layer_ui::ToolSlotMemory = serde_json::from_value(v.clone()).map_err(|_| StoreError::invalid("Invalid tool slot memory."))?;
@@ -249,13 +256,17 @@ fn validate_touched_editing_dependents(merged: &serde_json::Value, expanded: &[S
                 let variant: layer_ui::ToolVariant = serde_json::from_value(val.clone()).map_err(|_| StoreError::invalid("Invalid tool variant."))?;
                 if slot.member_in_library(variant, &tools, &resolved).is_none() { return Err(tombstoned_brush_refused()); }
             }
-        } else if let Some((id, _, _)) = parse_leaf_brush_target(path) {
+        } else if let Some((id, section, _)) = parse_leaf_brush_target(path) {
             if merged.pointer(path).is_some() {
                 if !tools.exists(id) { return Err(tombstoned_brush_refused()); }
-                tools.brush(id).map_err(StoreError::invalid)?;
+                if section == "eraser_values" {
+                    tools.validate_eraser_values(id).map_err(StoreError::invalid)?;
+                } else {
+                    tools.brush(id).map_err(StoreError::invalid)?;
+                }
             }
         } else if (path.starts_with("/tools/tools/") || path.starts_with("/tools/groups/")
-            || path.starts_with("/tools/remembered_sets/") || matches!(path.as_str(), "/tools/drawing" | "/tools/sculpt" | "/tools/recent"))
+            || path.starts_with("/tools/remembered_sets/") || matches!(path.as_str(), "/tools/drawing" | "/tools/sculpt" | "/tools/eraser" | "/tools/recent" | "/tools/eraser_recent"))
             && let Some(val) = merged.pointer(path)
             && !tools.accepts_remembered_path(&resolved, path, val)
         {

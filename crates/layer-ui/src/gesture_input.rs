@@ -191,7 +191,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.note_tool();
         let restore = match (action, self.interaction.tools[1]) {
             (StylusAction::SwitchEraser, _) if !self.command(CommandId::Eraser).selected => Restore::Toggle(CommandId::Eraser, true),
-            (_, Some((tool, preset))) => Restore::Tool(tool, preset),
+            (_, Some(choice)) => Restore::Tool(choice),
             (_, None) => return Ok(()),
         };
         reply.handled = true;

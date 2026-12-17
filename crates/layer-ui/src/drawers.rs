@@ -683,12 +683,16 @@ impl ResolvedLayout {
 }
 
 impl ToolbarControl {
-    pub(crate) fn drawer_brush_family(self) -> Option<crate::BrushSetFamily> {
+    pub(crate) fn drawer_brush_family_in(self, fixed_settings: bool) -> Option<crate::BrushSetFamily> {
         match self {
             Self::Command { command: CommandId::DrawingBrush } => Some(crate::BrushSetFamily::Drawing),
             Self::Command { command: CommandId::Sculpt } => Some(crate::BrushSetFamily::Sculpt),
+            Self::Command { command: CommandId::Eraser } if fixed_settings => Some(crate::BrushSetFamily::Eraser),
             _ => None,
         }
+    }
+    pub(crate) fn drawer_brush_family(self) -> Option<crate::BrushSetFamily> {
+        self.drawer_brush_family_in(false)
     }
     pub(crate) fn has_drawer(self) -> bool {
         self.drawer_brush_family().is_some() || self.drawer_columns().is_some()
@@ -805,7 +809,10 @@ impl ContentDrawer {
             .flatten()
     }
     pub(crate) fn for_control(control: ToolbarControl, anchor: DrawerAnchor) -> Result<Self, String> {
-        if let Some(family) = control.drawer_brush_family() {
+        Self::for_control_in(control, anchor, false)
+    }
+    pub(crate) fn for_control_in(control: ToolbarControl, anchor: DrawerAnchor, fixed_settings: bool) -> Result<Self, String> {
+        if let Some(family) = control.drawer_brush_family_in(fixed_settings) {
             return Ok(Self {
                 brush_family: Some(family),
                 layer_properties: None,
@@ -834,7 +841,7 @@ impl ContentDrawer {
         let HeaderItem::Tool { control } = layout.header.entry(id)?.item else {
             return Err("This item has no tool drawer".into());
         };
-        Self::for_control(control, DrawerAnchor::Header {id})
+        Self::for_control_in(control, DrawerAnchor::Header { id }, layout.fixed_settings())
     }
     pub(crate) fn for_tile(layout: &DockLayout, anchor: TileAnchor) -> Result<Self, String> {
         let control = layout
@@ -844,7 +851,7 @@ impl ContentDrawer {
             .find(|t| t.id == anchor.tile)
             .ok_or("The tool no longer exists")?
             .control;
-        Self::for_control(control, anchor.into())
+        Self::for_control_in(control, anchor.into(), layout.fixed_settings())
     }
 
     pub(crate) fn for_column(

@@ -575,6 +575,7 @@ pub struct PanelFooter<'a, I> {
 pub struct FloatingPad<'a> {
     pub texture: Option<u64>,
     pub in_color: bool,
+    pub erase_cutout: bool,
     pub hint: &'a str,
 }
 
@@ -1312,8 +1313,13 @@ fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme,
     let radii = ctk_scene::Radii::uniform(m.form.pad_radius);
     ctx.declare(area).radii(radii).fill(theme.palette.brush_pad_fill).finish();
     if let Some(texture) = pad.texture && area.width > 0.0 && area.height > 0.0 {
-        let ink = if pad.in_color { ctk_scene::Color::WHITE } else { theme.palette.brush_ink };
-        ctx.declare(area).radii(radii).image(texture, [0.0, 0.0, 1.0, 1.0], ink).finish();
+        if pad.erase_cutout {
+            let inset = [(area.width * 0.04).round().max(PAD_OVERLAY_INSET_X), (area.height * 0.22).round()];
+            crate::components::controls::paint_eraser_cutout_band(ctx, theme, area, [0.0, 0.0, 1.0, 1.0], inset, texture, 1.0);
+        } else {
+            let ink = if pad.in_color { ctk_scene::Color::WHITE } else { theme.palette.brush_ink };
+            ctx.declare(area).radii(radii).image(texture, [0.0, 0.0, 1.0, 1.0], ink).finish();
+        }
     }
     if !pad.hint.is_empty() {
         let style = m.typography.caption;

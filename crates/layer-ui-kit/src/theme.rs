@@ -210,6 +210,7 @@ const CALIBRATION_CURVE: Color = Color::rgba(0.16, 0.52, 0.95, 1.0);
 const HEADER_ZONE: Color = Color::rgba(0.4, 0.65, 0.9, 1.0);
 const PROOF_ARCS: [Color; 2] = [Color::rgba(0.55, 0.55, 0.55, 1.0), Color::rgba(0.15, 0.55, 0.85, 1.0)];
 const BRUSH_INK: [Color; 2] = [Color::rgba(0.141, 0.122, 0.192, 1.0), Color::rgba(0.965, 0.961, 0.957, 1.0)];
+const ERASER_BAND: [Color; 2] = [Color::rgba(0.549, 0.549, 0.549, 1.0), Color::rgba(0.635, 0.635, 0.635, 1.0)];
 const PICKUP_SHADOW: Shadow = Shadow { color: Color::rgba(0.0, 0.0, 0.0, 0.35), offset: [0.0, 3.0], blur_radius: 8.0 };
 
 pub fn color_from_hex(hex: layer_color::HexColor, alpha: f32) -> Color {
@@ -370,6 +371,7 @@ pub struct CapyPalette {
     pub paper_tile_fill: Color,
     pub brush_pad_fill: Color,
     pub brush_ink: Color,
+    pub eraser_band: Color,
     pub pickup_accent: Color,
     pub pickup_removal: Color,
     pub calibration_curve: Color,
@@ -477,6 +479,7 @@ impl CapyPalette {
             paper_tile_fill: card,
             brush_pad_fill: BRUSH_PAD_TINT[dark as usize],
             brush_ink: BRUSH_INK[dark as usize],
+            eraser_band: ERASER_BAND[dark as usize],
             pickup_accent: PICKUP_ACCENT,
             pickup_removal: PICKUP_REMOVAL,
             calibration_curve: CALIBRATION_CURVE,
@@ -566,6 +569,7 @@ impl CapyPalette {
             paper_tile_fill: c.surface,
             brush_pad_fill: BRUSH_PAD_TINT[c.dark as usize],
             brush_ink: BRUSH_INK[c.dark as usize],
+            eraser_band: ERASER_BAND[c.dark as usize],
             pickup_accent: PICKUP_ACCENT,
             pickup_removal: PICKUP_REMOVAL,
             calibration_curve: CALIBRATION_CURVE,
@@ -632,7 +636,7 @@ impl CapyPalette {
             self.checker_light, self.checker_dark, self.swipe_destructive_fill,
             self.settings, self.sidebar, self.sidebar_backdrop, self.sidebar_border, self.card_shade, self.card_ring,
             self.card_shadow, self.card_far_shadow, self.dialog_highlight,
-            self.brush_ink, self.brush_pad_fill, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
+            self.brush_ink, self.eraser_band, self.brush_pad_fill, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
             self.proof_arcs[0], self.proof_arcs[1],
         ];
         hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits)), self.header_glass.map(|glass| glass.key())))

@@ -51,8 +51,17 @@ const A11Y_MOVE_DOWN: i32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LibraryItem {
-    Back, Search, Recent, Set(SetKey), SetRename, NewSet,
+    Back, Search, Recent, Set(SetKey), SetRename, NewSet, VectorMode(u8),
     Brush(u32), BrushChevron(u32), BrushSwipeAction(u32, u8), SetSwipeAction(SetKey, u8),
+}
+
+fn is_eraser_library(lib: &layer_ui::BrushLibraryView) -> bool { lib.family == Some(layer_ui::BrushSetFamily::Eraser) }
+fn fixed_set_prefix(lib: &layer_ui::BrushLibraryView) -> usize { usize::from(is_eraser_library(lib) && !lib.sets.is_empty()) }
+fn select_brush_action(lib: &layer_ui::BrushLibraryView, id: u32) -> UiAction {
+    if is_eraser_library(lib) { UiAction::SelectEraserBrush { id } } else { UiAction::SelectBrush { id } }
+}
+fn open_brush_action(lib: &layer_ui::BrushLibraryView, id: u32) -> UiAction {
+    lib_action(if is_eraser_library(lib) { BrushLibraryAction::OpenEraserBrush { id } } else { BrushLibraryAction::OpenBrush { id } })
 }
 
 pub(crate) fn form_part(item: LibraryItem, target: FormTarget) -> FormPart<DialogItem> {
@@ -99,7 +108,7 @@ enum LibraryDrag {
 }
 
 #[derive(Clone, Debug)]
-struct NarrowChipCache { key: u64, recent_w: f32, spans: Vec<(f32, f32)>, plus_x: f32, total_width: f32 }
+struct NarrowChipCache { key: u64, recent_x: f32, recent_w: f32, spans: Vec<(f32, f32)>, plus_x: f32, total_width: f32 }
 
 pub(crate) struct BrushLibraryHost {
     pub(crate) sets_scroll: ScrollView,
@@ -352,10 +361,13 @@ impl BrushLibraryHost {
         let row_h = m.drawer.set_row_height;
         let row_gap = m.drawer.set_row_gap;
         let stride = row_h + row_gap;
-        let sets_list = VirtualList::new(lib.sets.len(), stride, row_h);
+        let fixed = fixed_set_prefix(lib);
+        let tail_len = lib.sets.len().saturating_sub(fixed);
+        let sets_list = VirtualList::new(tail_len, stride, row_h);
         let top_pad = m.drawer.padding;
-        let sets_rel_y = top_pad + stride;
-        let new_rel_y = sets_rel_y + lib.sets.len() as f32 * stride + row_gap;
+        let recent_rel_y = top_pad + fixed as f32 * stride;
+        let sets_rel_y = top_pad + (fixed + 1) as f32 * stride;
+        let new_rel_y = top_pad + (lib.sets.len() + 1) as f32 * stride + row_gap;
         let content_h = new_rel_y + row_h + m.drawer.padding;
         let mut offset_y = self.sets_scroll.offset_y();
         self.pending_chip_reveal.set(false);
@@ -364,7 +376,8 @@ impl BrushLibraryHost {
             && let Some(idx) = lib.sets.iter().position(|s| s.key == target)
         {
             let max = (content_h - vp.height).max(0.0);
-            let y = sets_rel_y + idx as f32 * stride;
+            let slot = if idx < fixed { idx } else { idx + 1 };
+            let y = top_pad + slot as f32 * stride;
             let delta = ctk::widget::reveal_delta(y, row_h, offset_y, vp.height);
             offset_y = (offset_y + delta).clamp(0.0, max);
             self.revealed_set_offset.set(Some((offset_y, max)));
@@ -381,7 +394,8 @@ impl BrushLibraryHost {
         let row_cursor = self.drag_cursor_default();
         self.sets_scroll.paint_at(out, theme, area, offset_y, scroll_hit, |out, _| {
             let row_w = (vp.width - pad_x * 2.0).max(0.0);
-            let recent_r = Rect::new(vp.x + pad_x, vp.y + top_pad, row_w, row_h);
+            let row_y = |idx: usize| vp.y + top_pad + (idx + usize::from(idx >= fixed)) as f32 * stride;
+            let recent_r = Rect::new(vp.x + pad_x, vp.y + recent_rel_y, row_w, row_h);
             let recent_selected = matches!(lib.source, LibrarySource::Recent);
             if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::Recent, &recent_label, recent_r, vp, in_scroll_hit_range(recent_r.translate(0.0, -offset_y), vp), recent_selected, || recent_a11y(&recent_label, recent_r, recent_selected)) {
                 with_scroll_top_fade(out, recent_r, vp, offset_y, |out| {
@@ -390,9 +404,16 @@ impl BrushLibraryHost {
             }
 
             let visible = sets_list.rows(sets_rel_y - offset_y, vp.height);
-            for idx in visible.clone() {
+            let fixed_vis = fixed > 0 && in_scroll_hit_range(Rect::new(vp.x + pad_x, row_y(0), row_w, row_h).translate(0.0, -offset_y), vp);
+            if fixed > 0 && !fixed_vis && out.declares_a11y() {
+                let r = Rect::new(vp.x + pad_x, row_y(0), row_w, row_h);
+                if let Some(node) = item_node(LibraryItem::Set(lib.sets[0].key), FormTarget::Activate) {
+                    out.a11y_owned_scrolled(Some(dialog), node, owner, r, vp, || set_row_a11y(&lib.sets[0], 0, lib.sets.len(), fixed, r, loc));
+                }
+            }
+            for idx in (0..usize::from(fixed_vis)).chain(visible.clone().map(|rel| rel + fixed)) {
                 let set = &lib.sets[idx];
-                let row_r = sets_list.row(row_w, idx).translate(vp.x + pad_x, vp.y + sets_rel_y);
+                let row_r = Rect::new(vp.x + pad_x, row_y(idx), row_w, row_h);
                 if let Some((world, _)) = out.resolve_hit_rect(row_r) { self.set_rects.borrow_mut().push((idx, set.key, world)); }
                 if lib.renaming_set == Some(set.key) && self.rename.is_open() {
                     let st = Interaction::NONE.with(Interaction::SELECTED, set.selected);
@@ -412,7 +433,7 @@ impl BrushLibraryHost {
                 let lifted = matches!(&self.drag, Some(LibraryDrag::SetReorder { reorder, .. }) if *reorder.source() == set.key);
                 let drop_into = matches!(&self.drag, Some(LibraryDrag::BrushReorder { drop: Some(LibraryDrop::IntoSet { set: s }), .. }) if *s == set.key);
                 let (hit, node) = mount.form_hit(form_part(LibraryItem::Set(set.key), FormTarget::Activate), &set.label);
-                let st = bind_interactive_row(out, owner, dialog, hit, node, shifted, vp, row_cursor, || set_row_a11y(set, idx, lib.sets.len(), shifted, loc))
+                let st = bind_interactive_row(out, owner, dialog, hit, node, shifted, vp, row_cursor, || set_row_a11y(set, idx, lib.sets.len(), fixed, shifted, loc))
                     .with(Interaction::SELECTED, set.selected);
                 with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
                     let paint_inner = |out: &mut CapyPaintCtx<'_>| {
@@ -424,10 +445,11 @@ impl BrushLibraryHost {
                     paint_layer_drop_hint(out, theme, row_r, row_r, drop_position(slot.after));
                 }
             }
-            emit_offscreen_a11y(out, owner, dialog, vp, lib.sets.len(), &visible, |idx| {
+            emit_offscreen_a11y(out, owner, dialog, vp, tail_len, &visible, |rel| {
+                let idx = rel + fixed;
                 let set = &lib.sets[idx];
-                let r = sets_list.row(row_w, idx).translate(vp.x + pad_x, vp.y + sets_rel_y);
-                (item_node(LibraryItem::Set(set.key), FormTarget::Activate), r, set_row_a11y(set, idx, lib.sets.len(), r, loc))
+                let r = Rect::new(vp.x + pad_x, row_y(idx), row_w, row_h);
+                (item_node(LibraryItem::Set(set.key), FormTarget::Activate), r, set_row_a11y(set, idx, lib.sets.len(), fixed, r, loc))
             });
 
             let new_r = Rect::new(vp.x + pad_x, vp.y + new_rel_y, row_w, row_h);
@@ -466,8 +488,10 @@ impl BrushLibraryHost {
 
     fn narrow_chip_metrics(&self, out: &CapyPaintCtx<'_>, theme: &CapyTheme, recent_label: &str, lib: &layer_ui::BrushLibraryView) -> NarrowChipCache {
         let dr = &theme.metrics.drawer;
+        let fixed = fixed_set_prefix(lib);
         let mut key = hash_key((
             recent_label,
+            fixed,
             lib.sets.len(),
             theme.metrics.typography.body.size.to_bits(),
             dr.chip_strip_height.to_bits(),
@@ -477,15 +501,22 @@ impl BrushLibraryHost {
         ));
         for set in &lib.sets { key = hash_key((key, set.key, set.label.as_ref())); }
         if let Some(cached) = self.narrow_chips.borrow().as_ref().filter(|c| c.key == key) { return cached.clone(); }
-        let recent_w = narrow_chip_width(out, theme, recent_label);
-        let mut x = recent_w + dr.chip_gap;
+        let mut x = 0.0;
         let mut spans = Vec::with_capacity(lib.sets.len());
-        for set in &lib.sets {
+        for set in &lib.sets[..fixed] {
             let w = narrow_chip_width(out, theme, &set.label);
             spans.push((x, w));
             x += w + dr.chip_gap;
         }
-        let built = NarrowChipCache { key, recent_w, spans, plus_x: x, total_width: (x + dr.plus_chip_width).max(0.0) };
+        let recent_x = x;
+        let recent_w = narrow_chip_width(out, theme, recent_label);
+        x += recent_w + dr.chip_gap;
+        for set in &lib.sets[fixed..] {
+            let w = narrow_chip_width(out, theme, &set.label);
+            spans.push((x, w));
+            x += w + dr.chip_gap;
+        }
+        let built = NarrowChipCache { key, recent_x, recent_w, spans, plus_x: x, total_width: (x + dr.plus_chip_width).max(0.0) };
         *self.narrow_chips.borrow_mut() = Some(built.clone());
         built
     }
@@ -497,13 +528,14 @@ impl BrushLibraryHost {
         vp: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme,
     ) {
         let dr = &theme.metrics.drawer;
+        let fixed = fixed_set_prefix(lib);
         let (recent_label, new_set_label) = (loc.text(MessageId::BRUSH_LIBRARY_RECENT), loc.text(MessageId::BRUSH_LIBRARY_NEW_SET));
         let chips = self.narrow_chip_metrics(out, theme, &recent_label, lib);
         let mut offset_x = self.chips_scroll.offset_y();
         self.pending_set_reveal.set(None);
         if self.pending_chip_reveal.replace(false) && vp.width > 0.0 {
             let target = if matches!(lib.source, LibrarySource::Recent) {
-                Some((0.0, chips.recent_w))
+                Some((chips.recent_x, chips.recent_w))
             } else {
                 lib.sets.iter().position(|s| s.selected).and_then(|idx| chips.spans.get(idx).copied())
             };
@@ -525,9 +557,9 @@ impl BrushLibraryHost {
             |_, _| scroll_hit,
         );
         let (owner, dialog) = (mount.owner(), mount.dialog());
-        let recent_r = Rect::new(vp.x, vp.y, chips.recent_w, vp.height);
+        let recent_r = Rect::new(vp.x + chips.recent_x, vp.y, chips.recent_w, vp.height);
         let recent_selected = matches!(lib.source, LibrarySource::Recent);
-        if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::Recent, &recent_label, recent_r, vp, chips.recent_w >= vis_min && 0.0 <= vis_max, recent_selected, || recent_a11y(&recent_label, recent_r, recent_selected)) {
+        if let Some(st) = bind_scrolled_button(out, mount, LibraryItem::Recent, &recent_label, recent_r, vp, chips.recent_x + chips.recent_w >= vis_min && chips.recent_x <= vis_max, recent_selected, || recent_a11y(&recent_label, recent_r, recent_selected)) {
             paint_library_button(out, theme, CapyButton::Chip, recent_r, Some(&recent_label), None, st);
         }
 
@@ -540,14 +572,14 @@ impl BrushLibraryHost {
             let r = Rect::new(vp.x + sx, vp.y, sw, vp.height);
             if let Some((world, _)) = out.resolve_hit_rect(r) { self.set_rects.borrow_mut().push((idx, set.key, world)); }
             let (hit, node) = mount.form_hit(form_part(LibraryItem::Set(set.key), FormTarget::Activate), &set.label);
-            let st = bind_interactive_row(out, owner, dialog, hit, node, r, vp, self.drag_cursor_default(), || set_row_a11y(set, idx, lib.sets.len(), r, loc))
+            let st = bind_interactive_row(out, owner, dialog, hit, node, r, vp, self.drag_cursor_default(), || set_row_a11y(set, idx, lib.sets.len(), fixed, r, loc))
                 .with(Interaction::SELECTED, set.selected);
             paint_library_button(out, theme, CapyButton::Chip, r, Some(&set.label), None, st);
         }
         emit_offscreen_a11y(out, owner, dialog, vp, lib.sets.len(), &(first..vis_end), |idx| {
             let ((sx, sw), set) = (chips.spans[idx], &lib.sets[idx]);
             let r = Rect::new(vp.x + sx, vp.y, sw, vp.height);
-            (item_node(LibraryItem::Set(set.key), FormTarget::Activate), r, set_row_a11y(set, idx, lib.sets.len(), r, loc))
+            (item_node(LibraryItem::Set(set.key), FormTarget::Activate), r, set_row_a11y(set, idx, lib.sets.len(), fixed, r, loc))
         });
 
         let plus_r = Rect::new(vp.x + chips.plus_x, vp.y, dr.plus_chip_width, vp.height);
@@ -563,12 +595,32 @@ impl BrushLibraryHost {
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
         rect: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme, narrow: bool,
     ) {
-        let layout = LibraryMainLayout::compute(rect, theme, narrow && lib.renaming_set.is_some() && self.rename.is_open());
+        let layout = LibraryMainLayout::compute(
+            rect,
+            theme,
+            narrow && lib.renaming_set.is_some() && self.rename.is_open(),
+            lib.vector_modes.len(),
+        );
         if let Some(bar_r) = layout.rename_bar {
             let field_r = library_narrow_rename_field_rect(theme, bar_r);
             self.paint_rename_field(out, mount, field_r, bar_r, lib, loc, theme);
-            layout.paint_divider(out, theme);
         }
+        if let Some(bar_r) = layout.vector_modes_bar {
+            let (owner, dialog) = (mount.owner(), mount.dialog());
+            for (idx, mode) in lib.vector_modes.iter().enumerate() {
+                let r = LibraryMainLayout::vector_mode_rect(bar_r, theme, idx);
+                let (hit, node) = mount.form_hit(form_part(LibraryItem::VectorMode(idx as u8), FormTarget::Activate), &mode.label);
+                let st = MountedButton { hit, node, enabled: mode.enabled }
+                    .bind(out, owner, r, ButtonParent::Node(dialog), || {
+                        let mut n = ctk::a11y::action_button(mode.label.as_ref(), r);
+                        if mode.selected { n.set_selected(true); }
+                        n
+                    })
+                    .with(Interaction::SELECTED, mode.selected);
+                paint_library_set_row(out, theme, r, mode.icon, &mode.label, None, st, false, false, false);
+            }
+        }
+        layout.paint_divider(out, theme);
         self.paint_brush_list(frame_ctx, out, mount, layout.list_viewport, lib, loc, theme);
     }
 
@@ -645,10 +697,13 @@ impl BrushLibraryHost {
                 let (chev_hit, chev_node) = mount.form_hit(form_part(LibraryItem::BrushChevron(row.id), FormTarget::Activate), &edit_tip);
                 let chev_st = out.interaction_for_owned(&owner, &chev_hit, Some(chev_node));
                 let lifted = matches!(&self.drag, Some(LibraryDrag::BrushReorder { reorder, .. }) if *reorder.source() == row.id);
+                let swatch = state.panels.shared.brush_swatch(row.id);
+                let erase_cutout = is_eraser_library(lib)
+                    && !matches!(swatch, Some(layer_ui_kit::components::controls::BrushSwatchTexture::Bundled(_)) if row.tool == layer_ui::Tool::Eraser);
                 let layout = with_scroll_top_fade(out, row_r, vp, offset_y, |out| {
                     paint_brush_preview_row(out, theme, BrushPreviewRowSpec {
                         key: hash_key(("brush-library-row", row.id)), rect: row_r, icon: row.icon, label: &row.label,
-                        swatch: state.panels.shared.brush_swatch(row.id), changed: row.changed, unavailable: false, state: row_st,
+                        swatch, erase_cutout, changed: row.changed, unavailable: false, state: row_st,
                         library: Some(BrushLibraryRowSpec {
                             subtitle: row.location.as_deref().unwrap_or(""), own: row.own, pinned: row.pinned,
                             accent_ring: row.highlighted,
@@ -771,10 +826,12 @@ fn add_reorder_a11y(n: &mut accesskit::Node, index: usize, total: usize, loc: &L
     }
 }
 
-fn set_row_a11y(set: &layer_ui::LibrarySetRow, index: usize, total: usize, rect: Rect, loc: &Localizer) -> accesskit::Node {
+fn set_row_a11y(set: &layer_ui::LibrarySetRow, index: usize, total: usize, fixed: usize, rect: Rect, loc: &Localizer) -> accesskit::Node {
     let mut n = labeled_node(Role::Button, format!("brush-library-set-{}", set.key), &set.accessible_name, Some(rect));
     n.add_action(Action::ShowContextMenu);
-    add_reorder_a11y(&mut n, index, total, loc);
+    if index >= fixed {
+        add_reorder_a11y(&mut n, index - fixed, total - fixed, loc);
+    }
     if set.selected { n.set_selected(true); }
     n
 }
@@ -887,10 +944,13 @@ pub(crate) fn toggle_search(ctx: &mut CapyEventCtx<'_>, _snap: &UiSnapshot, view
 pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
     let FormPart { item: DialogItem::Brush(BrushItem::Library(item)), target: FormTarget::Activate } = part else { return None };
     let view = presented_snap(ctx)?.brush_settings.as_deref()?;
-    let _lib = view.library.as_deref()?;
+    let lib = view.library.as_deref()?;
+    let set_fixed = |set| lib.sets.iter().position(|s| s.key == set).is_some_and(|i| i < fixed_set_prefix(lib));
     match item {
         LibraryItem::Brush(_) if !allows_drag_scroll(ev.source) => Some(GestureOffers::TAP | GestureOffers::DRAG),
         LibraryItem::Brush(_) => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL | GestureOffers::HOLD_DRAG),
+        LibraryItem::Set(set) if set_fixed(set) && allows_drag_scroll(ev.source) && !(view.narrow || view.phone) => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL),
+        LibraryItem::Set(set) if set_fixed(set) => Some(GestureOffers::TAP),
         LibraryItem::Set(_) if !allows_drag_scroll(ev.source) => Some(GestureOffers::TAP | GestureOffers::DRAG),
         LibraryItem::Set(_) if view.narrow || view.phone => Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG),
         LibraryItem::Set(_) => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL | GestureOffers::HOLD_DRAG),
@@ -922,9 +982,14 @@ pub(crate) fn activate_item(
             }
         }
         LibraryItem::NewSet => act(BrushLibraryAction::NewSet { tool: view.library.as_deref()?.tool }),
+        LibraryItem::VectorMode(idx) => {
+            let mode = view.library.as_deref()?.vector_modes.get(idx as usize)?;
+            Some(Update::intent(AppIntent::from(mode.action.clone())))
+        }
         LibraryItem::BrushChevron(id) => {
+            let action = open_brush_action(view.library.as_deref()?, id);
             ctx.state_mut().brush_settings.library.save_scroll_for_brush();
-            act(BrushLibraryAction::OpenBrush { id })
+            Some(Update::intent(AppIntent::from(action)))
         }
         LibraryItem::BrushSwipeAction(id, index) => {
             let action = view.library.as_deref()?.brushes.iter().find(|r| r.id == id)?.swipe_actions.get(index as usize)?.action.clone();
@@ -940,10 +1005,11 @@ pub(crate) fn activate_item(
             let lib = view.library.as_deref()?;
             let row = lib.brushes.iter().find(|r| r.id == id)?;
             if row.active {
+                let action = open_brush_action(lib, id);
                 ctx.state_mut().brush_settings.library.save_scroll_for_brush();
-                return act(BrushLibraryAction::OpenBrush { id });
+                return Some(Update::intent(AppIntent::from(action)));
             }
-            Some(Update::intent(AppIntent::from(UiAction::SelectBrush { id })))
+            Some(Update::intent(AppIntent::from(select_brush_action(lib, id))))
         }
         LibraryItem::Search | LibraryItem::SetRename => None,
     }
@@ -965,6 +1031,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, item: LibraryItem, loc: &Localiz
         LibraryItem::Search => Some(loc.text(MessageId::BRUSH_LIBRARY_SEARCH).to_string()),
         LibraryItem::Recent => Some(loc.text(MessageId::BRUSH_LIBRARY_RECENT).to_string()),
         LibraryItem::NewSet => Some(loc.text(MessageId::BRUSH_LIBRARY_NEW_SET).to_string()),
+        LibraryItem::VectorMode(idx) => lib.and_then(|l| l.vector_modes.get(idx as usize)).map(|m| m.label.to_string()),
         LibraryItem::Brush(id) => lib.and_then(|l| l.brushes.iter().find(|r| r.id == id)).map(|r| {
             r.source_file.as_deref().map_or_else(|| r.label.to_string(), |f| format!("{} · {f}", r.label))
         }),
@@ -1137,6 +1204,9 @@ fn begin_set_drag(ctx: &mut CapyEventCtx<'_>, set: SetKey, ev: &PointerEvent) ->
         return Update::consumed().with_capture();
     }
     host.set_swipe.close();
+    if from_index < fixed_set_prefix(lib) {
+        return Update::consumed();
+    }
     host.drag = Some(LibraryDrag::SetReorder {
         reorder: ReorderDrag::pickup(set, ev, set_rect), from_index, label: row.label.to_string(),
         horizontal: view.narrow || view.phone, drop: None,
@@ -1297,8 +1367,9 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
             };
             *drop = None;
             {
+                let fixed = fixed_set_prefix(lib);
                 let sets = ctx.state().brush_settings.library.set_rects.borrow();
-                if let Some(slot) = drop_slot(sets.iter().map(|&(idx, _, r)| (idx, r)), ev.pos, *horizontal)
+                if let Some(slot) = drop_slot(sets.iter().filter(|(idx, _, _)| *idx >= fixed).map(|&(idx, _, r)| (idx, r)), ev.pos, *horizontal)
                     && let Some(target) = sets.iter().find(|(idx, _, _)| *idx == slot.item).map(|(_, key, _)| *key)
                 {
                     *drop = Some(LibraryDrop::SetSlot { target, slot });
@@ -1329,9 +1400,9 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
 fn handle_brush_row_click(ctx: &mut CapyEventCtx<'_>, lib: &layer_ui::BrushLibraryView, id: u32, ev: &PointerEvent) -> Update<AppIntent> {
     if ev.is_double_click() || lib.brushes.iter().any(|r| r.id == id && r.active) {
         ctx.state_mut().brush_settings.library.save_scroll_for_brush();
-        return Update::intent(AppIntent::from(lib_action(BrushLibraryAction::OpenBrush { id })));
+        return Update::intent(AppIntent::from(open_brush_action(lib, id)));
     }
-    Update::intent(AppIntent::from(UiAction::SelectBrush { id }))
+    Update::intent(AppIntent::from(select_brush_action(lib, id)))
 }
 
 pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppIntent> {
@@ -1405,7 +1476,9 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &KeyPress) -> Update<AppInten
         {
             return Update::intent(AppIntent::from(lib_action(BrushLibraryAction::StepBrushes { ids: vec![row.id], set, delta })));
         }
-        if let Some(set) = lib.sets.iter().find(|s| item_node(LibraryItem::Set(s.key), FormTarget::Activate) == Some(node)) {
+        if let Some((idx, set)) = lib.sets.iter().enumerate().find(|(_, s)| item_node(LibraryItem::Set(s.key), FormTarget::Activate) == Some(node))
+            && idx >= fixed_set_prefix(lib)
+        {
             return Update::intent(AppIntent::from(lib_action(BrushLibraryAction::StepSet { set: set.key, delta })));
         }
     }
@@ -1485,7 +1558,9 @@ pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionReque
             {
                 return Some(Update::intent(AppIntent::from(lib_action(BrushLibraryAction::StepBrushes { ids: vec![row.id], set, delta }))).with_focus(req.target_node));
             }
-            if let Some(set) = lib.sets.iter().find(|s| item_node(LibraryItem::Set(s.key), FormTarget::Activate) == Some(req.target_node)) {
+            if let Some((idx, set)) = lib.sets.iter().enumerate().find(|(_, s)| item_node(LibraryItem::Set(s.key), FormTarget::Activate) == Some(req.target_node))
+                && idx >= fixed_set_prefix(lib)
+            {
                 return Some(Update::intent(AppIntent::from(lib_action(BrushLibraryAction::StepSet { set: set.key, delta }))).with_focus(req.target_node));
             }
             None
@@ -1870,5 +1945,141 @@ mod tests {
             rename_b.y0 as f32 >= sidebar_vp.y - 0.5 && rename_b.y1 as f32 <= sidebar_vp.max_y() + 0.5,
             "floating rename field ({rename_b:?}) must sit inside visible sidebar ({sidebar_vp:?})"
         );
+    }
+
+    #[test]
+    fn erasers_drawer_orders_eraser_before_recent_emits_cutout_only_for_non_staged_and_switches_vector_modes() {
+        use ctk_scene::DrawCmd;
+        use layer_core::DefaultBrushPreset;
+        use layer_ui::{BrushSetFamily, SetKey, ToolGroup, ToolbarControl};
+
+        let viewport = [1200.0_f32, 800.0_f32];
+        let charcoal = DefaultBrushPreset::Charcoal as u32;
+        let eraser = DefaultBrushPreset::Eraser as u32;
+
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Painter);
+        session.set_viewport(viewport, [1200, 800]).unwrap();
+        session.dispatch(UiAction::SelectBrush { id: eraser }).unwrap();
+        session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Duplicate }).unwrap();
+        let own_eraser = session.state().brush.preset;
+        session.dispatch(UiAction::SelectBrush { id: charcoal }).unwrap();
+        let mut snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap.clone(), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 0);
+
+        let opener = host.target_rect(crate::TargetQuery::HeaderTool(
+            ToolbarControl::Command { command: CommandId::Eraser },
+        )).unwrap();
+        let pt = [opener.x + opener.width * 0.5, opener.y + opener.height * 0.5];
+        for a in host.pointer_click(pt, viewport, 50_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 2);
+        host.update_snapshot(snap.clone(), 60_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 70_000_000);
+        for a in host.pointer_click(pt, viewport, 100_000_000).into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 3);
+
+        let lib = snap.brush_settings.as_deref().unwrap().library.as_deref().unwrap();
+        assert_eq!(lib.family, Some(BrushSetFamily::Eraser));
+        assert_eq!(lib.sets[0].key, SetKey::Builtin(ToolGroup::Eraser));
+
+        host.set_brush_swatch(eraser, 1, 1003, 160, 40);
+        host.set_brush_swatch(own_eraser, 1, 1201, 160, 40);
+        host.set_brush_swatch(charcoal, 1, 1027, 160, 40);
+        host.update_snapshot(snap.clone(), 120_000_000);
+
+        for (idx, dark) in [true, false].into_iter().enumerate() {
+            let built = host.build_scene(viewport, 1.0, Some(dark), 800_000_000 + idx as u64 * 50_000_000);
+            let tree = host.build_accessibility_tree();
+            let bounds_of = |item: LibraryItem| {
+                let nid = item_node(item, FormTarget::Activate).unwrap();
+                tree.nodes.iter().find(|(id, _)| *id == nid).and_then(|(_, n)| n.bounds()).expect("node bounds")
+            };
+            let eraser_set_b = bounds_of(LibraryItem::Set(SetKey::Builtin(ToolGroup::Eraser)));
+            let recent_b = bounds_of(LibraryItem::Recent);
+            let second_set_b = bounds_of(LibraryItem::Set(lib.sets[1].key));
+            assert!(eraser_set_b.y1 <= recent_b.y0 + 0.5 && recent_b.y1 <= second_set_b.y0 + 0.5);
+
+            let eraser_node_id = item_node(LibraryItem::Set(SetKey::Builtin(ToolGroup::Eraser)), FormTarget::Activate).unwrap();
+            let eraser_node = &tree.nodes.iter().find(|(id, _)| *id == eraser_node_id).unwrap().1;
+            assert!(eraser_node.custom_actions().is_empty());
+            let second_node_id = item_node(LibraryItem::Set(lib.sets[1].key), FormTarget::Activate).unwrap();
+            let second_node = &tree.nodes.iter().find(|(id, _)| *id == second_node_id).unwrap().1;
+            assert!(!second_node.custom_actions().iter().any(|a| a.id == super::A11Y_MOVE_UP));
+
+            let cutout_for = |tex: u64| {
+                built.scene.display_list.commands.iter().find_map(|c| match c {
+                    DrawCmd::Image { texture_id, cutout, .. } if *texture_id == tex => Some(*cutout),
+                    _ => None,
+                })
+            };
+            assert_eq!(cutout_for(1003), Some(false), "staged native eraser must not be double-cut");
+            assert_eq!(cutout_for(1201), Some(true), "unbundled mask eraser uses cutout");
+        }
+
+        let charcoal_set = lib.sets.iter().find(|s| s.key == SetKey::Builtin(ToolGroup::Pastel)).unwrap().key;
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectSet { set: charcoal_set } }).unwrap();
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 4);
+        host.update_snapshot(snap.clone(), 1_000_000_000);
+        let built = host.build_scene(viewport, 1.0, Some(true), 1_100_000_000);
+        let charcoal_cutout = built.scene.display_list.commands.iter().find_map(|c| match c {
+            DrawCmd::Image { texture_id: 1027, cutout, .. } => Some(*cutout),
+            _ => None,
+        });
+        assert_eq!(charcoal_cutout, Some(true), "borrowed built-in brush in Erasers uses cutout");
+
+        let tree = host.build_accessibility_tree();
+        let charcoal_nid = item_node(LibraryItem::Brush(charcoal), FormTarget::Activate).unwrap();
+        let b = tree.nodes.iter().find(|(id, _)| *id == charcoal_nid).and_then(|(_, n)| n.bounds()).unwrap();
+        let pick_out = host.pointer_click([((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32], viewport, 1_500_000_000);
+        assert!(pick_out.ui_actions().any(|a| matches!(a, UiAction::SelectEraserBrush { id } if *id == charcoal)));
+        for a in pick_out.into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 5);
+        host.update_snapshot(snap.clone(), 1_600_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_700_000_000);
+
+        let open_out = host.pointer_click([((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32], viewport, 2_500_000_000);
+        assert!(open_out.ui_actions().any(|a| matches!(
+            a,
+            UiAction::BrushLibrary { action: BrushLibraryAction::OpenEraserBrush { id } } if *id == charcoal
+        )));
+        for a in open_out.into_ui_actions() { session.dispatch(a).unwrap(); }
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 6);
+        host.set_brush_pad(Some(9988));
+        host.update_snapshot(snap.clone(), 2_600_000_000);
+        let pad_built = host.build_scene(viewport, 1.0, Some(false), 3_200_000_000);
+        assert!(pad_built.scene.display_list.commands.iter().any(|c| matches!(
+            c, DrawCmd::Image { texture_id: 9988, cutout: true, .. }
+        )), "editor pad uses cutout when erasing");
+
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::NewVectorLayer }).unwrap();
+        snap = apply_host_measurements(&mut session, viewport, 1.0, 7);
+        host.update_snapshot(snap.clone(), 3_500_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 4_100_000_000);
+        let vtree = host.build_accessibility_tree();
+        let mode1_nid = item_node(LibraryItem::VectorMode(1), FormTarget::Activate).unwrap();
+        let mb = vtree.nodes.iter().find(|(id, _)| *id == mode1_nid).and_then(|(_, n)| n.bounds()).unwrap();
+        let mode_out = host.pointer_click([((mb.x0 + mb.x1) * 0.5) as f32, ((mb.y0 + mb.y1) * 0.5) as f32], viewport, 4_500_000_000);
+        assert!(mode_out.ui_actions().any(|a| matches!(a, UiAction::Invoke { command: CommandId::EraseWholePaths })));
+
+        let body_style = layer_ui_kit::CAPY_METRICS.typography.body;
+        let narrow_row_text_w = 340.0 - layer_ui_kit::CAPY_METRICS.drawer.padding * 4.0
+            - layer_ui_kit::CAPY_METRICS.icon.md
+            - layer_ui_kit::CAPY_METRICS.spacing.sm;
+        for lang in layer_ui::UiLanguage::ALL {
+            let loc = layer_ui::Localizer::shared(lang);
+            for cmd in [CommandId::EraseTouchedPart, CommandId::EraseWholePaths, CommandId::EraseToIntersection] {
+                let label = cmd.localized_label(&loc);
+                let w = ctk::with_shared_measurer(|m| {
+                    m.measure(ctk_scene::TextMeasureRequest::new(&label, body_style.into())).width.ceil()
+                });
+                assert!(
+                    w <= narrow_row_text_w,
+                    "vector eraser mode {cmd:?} ({label:?}, {w}px) exceeds narrow drawer row text width ({narrow_row_text_w}px) in {lang:?}",
+                );
+            }
+        }
     }
 }

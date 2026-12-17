@@ -2789,6 +2789,7 @@ impl UiRenderer {
                     texture_id,
                     tint,
                     radii,
+                    cutout,
                     transform,
                     clip,
                     effect,
@@ -2818,7 +2819,7 @@ impl UiRenderer {
                     let [cos_delta, sin] = rotation.shader_basis();
                     let start = self.images.len() as u32;
                     self.images.push(ImageInstance {
-                        rotation: [cos_delta, sin, 0., 0.],
+                        rotation: [cos_delta, sin, if *cutout { 1. } else { 0. }, 0.],
                         bounds: px_bounds.to_array(),
                         uv: *uv,
                         tint: [tint[0], tint[1], tint[2], tint[3] * opacity],

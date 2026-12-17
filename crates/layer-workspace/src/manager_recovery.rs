@@ -183,6 +183,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         };
         let source = (write.id.clone(), entity.metadata.clone());
         entity.resolve_phone()?;
+        entity.resolve_settings_presentation();
         entity.id = new_id();
         entity.metadata.name = message(&self.localization(), layer_ui::MessageId::WORKSPACE_RECOVERED_NAME,
             &[("name", self.display_name(&write.id, &entity.metadata).chars().take(90).collect())])

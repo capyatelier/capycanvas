@@ -107,11 +107,13 @@ pub enum DefaultBrushPreset {
     Charger = 74,
     LiftingBrush = 75,
     DryBrush = 76,
+    HardEraser = 201,
+    SoftEraser = 202,
 }
 
 impl DefaultBrushPreset {
-    pub const ALL: [Self; 75] = [
-        Self::GPen, Self::Pencil, Self::Eraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
+    pub const ALL: [Self; 77] = [
+        Self::GPen, Self::Pencil, Self::Eraser, Self::HardEraser, Self::SoftEraser, Self::Paintbrush, Self::Airbrush, Self::Chalk, Self::Marker,
         Self::Spray, Self::DualTexture, Self::Smudge, Self::WetRound, Self::LiquifyPush, Self::LiquifyTwirl,
         Self::MultiplyGlaze, Self::TexturedFlat, Self::DryScumble, Self::PastelBlock, Self::TransparentGlaze,
         Self::OpaqueGouache, Self::WatercolorWash, Self::LoadedOil, Self::PaletteKnife,
@@ -155,6 +157,28 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             flow: 1.0,
             spacing: 0.08,
             seed: 0x4552_4153,
+            ..BrushSnapshot::default()
+        },
+        DefaultBrushPreset::HardEraser => BrushSnapshot {
+            color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
+            diameter: 140.0,
+            opacity: 1.0,
+            hardness: 1.0,
+            flow: 1.0,
+            spacing: 0.06,
+            seed: 0x4845_5241,
+            mappings: Arc::from([]),
+            ..BrushSnapshot::default()
+        },
+        DefaultBrushPreset::SoftEraser => BrushSnapshot {
+            color_rgba_linear: [0.0, 0.0, 0.0, 1.0],
+            diameter: 200.0,
+            opacity: 1.0,
+            hardness: 0.05,
+            flow: 0.28,
+            spacing: 0.06,
+            seed: 0x5345_5241,
+            mappings: Arc::from([BrushMapping::pressure_size(), pressure_flow(0.08, 0.65)]),
             ..BrushSnapshot::default()
         },
         DefaultBrushPreset::Paintbrush => BrushSnapshot {
@@ -1025,9 +1049,9 @@ mod tests {
     #[test]
     fn watercolor_presets_match_table_order_and_resolved_a14_values() {
         use std::collections::BTreeSet;
-        assert_eq!(DefaultBrushPreset::ALL.len(), 75);
+        assert_eq!(DefaultBrushPreset::ALL.len(), 77);
         let unique: BTreeSet<u32> = DefaultBrushPreset::ALL.into_iter().map(|p| p as u32).collect();
-        assert_eq!(unique.len(), 75);
+        assert_eq!(unique.len(), 77);
 
         type Row = (DefaultBrushPreset, u32, WatercolorTip, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
         let expected: [Row; 12] = [
@@ -1179,5 +1203,33 @@ mod tests {
             };
             assert_eq!(brush.wet_mix.mix_space, expected, "{preset:?}");
         }
+    }
+
+    #[test]
+    fn hard_eraser_keeps_full_width_across_pressure_while_eraser_varies() {
+        let diameter_at = |brush: &BrushSnapshot, pressure: f32| {
+            let mut diameter = brush.diameter;
+            for mapping in brush.mappings.iter().filter(|m| {
+                m.sensor == BrushSensor::Pressure && m.target == BrushTarget::Diameter
+            }) {
+                let span = (mapping.input_max - mapping.input_min).max(f32::EPSILON);
+                let input = ((pressure - mapping.input_min) / span).clamp(0.0, 1.0);
+                let out = mapping.curve.sample(input) * mapping.output_scale + mapping.output_bias;
+                diameter = match mapping.combine {
+                    BrushCombine::Replace => out,
+                    BrushCombine::Add => diameter + out,
+                    BrushCombine::Multiply => diameter * out,
+                };
+            }
+            diameter
+        };
+        let hard = default_brush(DefaultBrushPreset::HardEraser);
+        assert!(hard.mappings.is_empty());
+        assert_eq!((hard.hardness, hard.flow), (1.0, 1.0));
+        assert_eq!(diameter_at(&hard, 0.15), hard.diameter);
+        assert_eq!(diameter_at(&hard, 1.0), hard.diameter);
+
+        let eraser = default_brush(DefaultBrushPreset::Eraser);
+        assert!(diameter_at(&eraser, 0.15) < diameter_at(&eraser, 1.0));
     }
 }
