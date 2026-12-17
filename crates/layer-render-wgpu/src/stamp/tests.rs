@@ -12947,6 +12947,16 @@ fn wet_stamp_tight_spacing_bounds_wet_work_per_submission_in_strokes_previews_an
 }
 
 #[test]
+fn stamp_resolve_keeps_full_size_and_reduced_pixels_on_separate_paths() {
+    let (_, main) = include_str!("resolve.wgsl").split_once("\nfn main(").unwrap();
+    let (full_size, reduced) = main.split_once("if reduce_shift == 0u {").unwrap();
+    assert!(!full_size.contains("resolve_pixel("));
+    let (full_size, reduced) = reduced.split_once("\n    }\n").unwrap();
+    assert_eq!([full_size, reduced].map(|path| path.matches("resolve_pixel(").count()), [1, 1]);
+    assert!(!reduced.contains("reduce_shift == 0u"));
+}
+
+#[test]
 fn stamp_grain_samples_take_their_lod_from_uniform_or_dab_data() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/stamp");
     let mut samples = 0;
