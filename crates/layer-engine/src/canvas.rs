@@ -3610,7 +3610,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             return;
         };
         let real = self.builder.real_points();
-        let geometry = if active.feedback.enabled { finalized_count_at(real, self.finalized_real_points, silence_micros) } else { real.len() };
+        let geometry = if active.feedback.enabled && !(active.style.stamp_wet_mix() && !active.target.is_coverage()) {
+            finalized_count_at(real, self.finalized_real_points, silence_micros)
+        } else {
+            real.len()
+        };
         let count = if self.estimates.live.is_empty() {
             geometry
         } else {
@@ -4884,6 +4888,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let Some(active) = self.active_stroke.as_mut() else {
             return;
         };
+        if active.style.stamp_wet_mix() && !active.target.is_coverage() {
+            return;
+        }
         let start = self.dabs.len();
         if matches!(active.style.execution, BrushExecution::Smudge | BrushExecution::Liquify) {
             self.dabs.extend_from_slice(&self.pending_chunk_dabs);
@@ -13320,6 +13327,84 @@ mod tests {
             );
             assert!(!e8.has_pending_input() && e8.pending_frame.is_none(), "8192 px wet brush fell behind on frame {frame}");
         }
+    }
+
+    #[test]
+    fn wet_stamp_commits_without_finalization_hold_or_preview_batch() {
+        let period_ns = 16_666_667u64;
+        let sample_ns = 4_166_667u64;
+        let run = |feedback: bool, with_estimate: bool| {
+            let brush = default_brush(DefaultBrushPreset::OpaqueGouache);
+            let doc = Document::new(
+                layer_core::authored::PortableId::random(),
+                4096,
+                512,
+                layer_core::DocumentNames { paint: "WetNoHold".into(), paper: "Paper".into() },
+            );
+            let (mut producer, mut engine) = engine_with(RecordingRenderer::default(), doc, view(4096, 512), TRANSFORM);
+            engine
+                .set_instant_feedback(InstantFeedbackConfig { enabled: feedback, ..Default::default() })
+                .unwrap();
+            engine.set_brush(brush).unwrap();
+            engine.render_frame_at(1).unwrap();
+            let mut seq = 1u64;
+            let mut idx = 0u64;
+            let mut max_pending_points = 0usize;
+            let mut preview_dabs = 0usize;
+            for frame in 0..6u64 {
+                for sub in 0..4u64 {
+                    let t_ns = (frame + 1) * period_ns + sub * sample_ns;
+                    let x = 200.0 + idx as f32 * (8000.0 / 240.0);
+                    let mut sample = event(seq, if idx == 0 { PenPhase::Down } else { PenPhase::Move }, x);
+                    sample.surface_position.y = 256.0;
+                    sample.timestamp_ns = t_ns;
+                    sample.pressure = 0.75;
+                    if with_estimate && frame == 5 && sub == 3 {
+                        sample.flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+                    }
+                    producer.push(sample).unwrap();
+                    seq += 1;
+                    idx += 1;
+                }
+                let frame_t = (frame + 1) * period_ns + 4 * sample_ns;
+                engine.render_frame_at(frame_t).unwrap();
+                let pending = engine.builder.real_points().len() - engine.finalized_real_points;
+                if !with_estimate {
+                    max_pending_points = max_pending_points.max(pending);
+                }
+                preview_dabs += engine.backend().preview.len();
+            }
+            let end_pending = engine.builder.real_points().len() - engine.finalized_real_points;
+            let last_x = engine.backend().persistent.last().map_or(0.0, |d| d.center.x);
+            if with_estimate {
+                let mut fix = event(seq - 1, PenPhase::Move, 200.0 + (idx - 1) as f32 * (8000.0 / 240.0));
+                fix.surface_position.y = 256.0;
+                fix.timestamp_ns = 6 * period_ns + 3 * sample_ns;
+                fix.pressure = 0.75;
+                fix.flags = SampleFlags::CORRECTION;
+                producer.push(fix).unwrap();
+            }
+            let mut up = event(seq, PenPhase::Up, 200.0 + idx as f32 * (8000.0 / 240.0));
+            up.surface_position.y = 256.0;
+            up.timestamp_ns = 7 * period_ns;
+            up.pressure = 0.0;
+            producer.push(up).unwrap();
+            engine.render_frame_at(7 * period_ns + sample_ns).unwrap();
+            (max_pending_points, end_pending, preview_dabs, last_x, engine.backend().persistent.clone())
+        };
+
+        let (max_pending_on, _, preview_on, last_x_on, committed_on) = run(true, false);
+        let (_, _, preview_off, last_x_off, committed_off) = run(false, false);
+        let (_, est_pending, est_preview, _, committed_est) = run(true, true);
+
+        assert_eq!(preview_on, 0, "wet-pickup stamps must not emit preview dabs");
+        assert_eq!(preview_off, 0);
+        assert_eq!(est_preview, 0);
+        assert_eq!(max_pending_on, 0, "wet-pickup stamps without preview must not hold back 8 ms of real input");
+        assert_eq!(last_x_on, last_x_off, "wet-pickup committed front must match feedback-off");
+        assert_eq!(committed_on, committed_off, "committed wet-pickup stroke must be identical");
+        assert_eq!(est_pending, 1, "unresolved estimated samples must still wait for correction");
+        assert_eq!(committed_est, committed_off);
     }
 
     #[test]
