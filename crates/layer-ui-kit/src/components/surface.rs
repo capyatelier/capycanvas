@@ -813,6 +813,7 @@ pub struct CollapsedRailFrame<'a> {
     pub open_drawer: Option<(u32, Panel, layer_ui::DrawerSource)>,
     pub cutouts: &'a [ShadowCutout],
     pub interactive: bool,
+    pub elevated: bool,
 }
 pub struct RailIconBinding<T> {
     pub hit: T, pub node: NodeId, pub label: String, pub icon: &'static str,
@@ -824,7 +825,8 @@ pub fn paint_collapsed_rail<T: PartialEq + std::hash::Hash, O: Clone + Eq + std:
     mut record_divider: impl FnMut(Rect),
 ) {
     let (body_hit, grip_hit) = hits;
-    dock_panel_shell(ctx, theme, CapySurface::CollapsedColumn, (frame.rect, frame.radii), GlassMode::CanvasBlur, false, frame.cutouts);
+    let (class, glass) = if frame.elevated { (CapySurface::PanelElevated, GlassMode::ElevatedBlur) } else { (CapySurface::CollapsedColumn, GlassMode::CanvasBlur) };
+    dock_panel_shell(ctx, theme, class, (frame.rect, frame.radii), glass, false, frame.cutouts);
     bind_panel_shell(ctx, frame.rect, frame.radii, body_hit, owner.clone(), None);
     ctx.with_clip(frame.content, frame.radii, |ctx| {
         for group in frame.groups {

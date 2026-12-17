@@ -314,6 +314,19 @@ impl WorkspaceController {
         let drag_pres = self.drag_presentation(snap);
         resolved.groups.iter().find(|g| is_group_dragged(g.id, drag_pres, self.drag.as_ref())).map(|g| g.id)
     }
+    pub(crate) fn dragged_column(&self, resolved: &ResolvedLayout) -> Option<u32> {
+        resolved.collapsed.iter().map(|c| c.id).find(|&id| self.column_drag(id).is_some())
+    }
+    fn column_drag(&self, column: u32) -> Option<[f32; 2]> {
+        let drag = self.drag.as_ref()?;
+        match drag.payload.contact {
+            WorkspaceDragKind::WorkspaceItem { item: DockItem::Column { column: id }, origin_bounds, .. } if id == column => {
+                let delta = drag.delta();
+                Some([origin_bounds.x + delta[0], origin_bounds.y + delta[1]])
+            }
+            _ => None,
+        }
+    }
     pub(crate) fn ordered_group_ids<'a>(
         &'a self, resolved: &'a ResolvedLayout, drag_pres: Option<&'a WorkspaceDragPresentation>,
     ) -> impl Iterator<Item = u32> + 'a {
@@ -689,11 +702,7 @@ fn collapsed_column<'a>(ctx: &'a CapyCtx<'_>, id: u32) -> Option<&'a CollapsedCo
     ctx.frame().resolved?.collapsed.iter().find(|c| c.id == id)
 }
 fn collapsed_translation(workspace: &WorkspaceController, column: &CollapsedColumnPlacement) -> [f32; 2] {
-    let Some(drag) = workspace.drag.as_ref() else { return [0.0, 0.0] };
-    let WorkspaceDragKind::WorkspaceItem { item: DockItem::Column { column: id }, origin_bounds, .. } = drag.payload.contact else { return [0.0, 0.0] };
-    if id != column.id { return [0.0, 0.0]; }
-    let delta = drag.delta();
-    [origin_bounds.x + delta[0] - column.bounds.x, origin_bounds.y + delta[1] - column.bounds.y]
+    workspace.column_drag(column.id).map_or([0.0, 0.0], |[x, y]| [x - column.bounds.x, y - column.bounds.y])
 }
 pub(crate) fn collapsed_column_translation(id: u32, ctx: &CapyCtx<'_>) -> [f32; 2] {
     collapsed_column(ctx, id).map_or([0.0, 0.0], |column| collapsed_translation(&ctx.state().workspace, column))
@@ -705,7 +714,7 @@ pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>, dividers: &mut Vec<Rect>) {
     dividers.clear();
     use WorkspacePart as P;
-    let Some((rect, radii, zen_mode, open_drawer, cutouts, content, grip, groups, open)) = inputs.read(move |ctx| {
+    let Some((rect, radii, zen_mode, open_drawer, cutouts, content, grip, groups, open, elevated)) = inputs.read(move |ctx| {
         let f = ctx.frame();
         let column = collapsed_column(ctx, id)?;
         let rect = bounds_to_rect(column.bounds);
@@ -718,7 +727,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
             radii = radii.squared(source.corners(column.bounds));
         }
         Some((rect, radii, f.zen_hidden, open_drawer, f.bridges.column_cutouts(id),
-            column.content, column.grip, column.groups.clone(), column.open.is_some()))
+            column.content, column.grip, column.groups.clone(), column.open.is_some(), ctx.state().workspace.column_drag(id).is_some()))
     }) else { return };
     let cid = id;
     let want_inventory = inputs.read(|ctx| ctx.frame().want_inventory);
@@ -734,7 +743,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
     out.set_root_transform(tx);
     out.with_transform(tx, |out| out.with_effect(effect, |out| paint_collapsed_rail(out, theme,
         CollapsedRailFrame { rect, radii, content: bounds_to_rect(content), grip: bounds_to_rect(grip),
-            groups: &groups, open, open_drawer, cutouts: &cutouts, interactive: !zen_mode },
+            groups: &groups, open, open_drawer, cutouts: &cutouts, interactive: !zen_mode, elevated },
         (ComponentKey::Workspace, a11y::WORKSPACE_CONTAINER_NODE_ID), (body_hit, grip_hit),
         |group, panel| {
             let (label, icon) = inputs.read(move |ctx| {
@@ -745,7 +754,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
                 node: a11y::column_icon_node_id(cid, group, panel), label, icon }
         }, |line| { if want_inventory { dividers.push(line); } })));
     inputs.publish((mount, table), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Workspace(parts)));
-    out.set_base_rect(rect, false);
+    out.set_base_rect(rect, elevated);
 }
 
 pub(crate) fn presented_bridges(workspace: &WorkspaceController, snapshot: &UiSnapshot, mut layout: ResolvedLayout,

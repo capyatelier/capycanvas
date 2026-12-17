@@ -638,6 +638,53 @@ fn collapsed_icon_and_grip_keep_the_held_contact_for_drag() {
 }
 
 #[test]
+fn a_dragged_collapsed_column_floats_in_front_of_every_panel() {
+    use ctk::{MouseButton, PointerSource};
+    use ctk_scene::GlassMode;
+
+    let mut session = test_session();
+    let group = collapse_layers_column(&mut session);
+    let column = session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+    let vp = [1600., 1000.];
+    let source = PointerSource::Mouse { button: MouseButton::Primary };
+    let mut host = WorkspaceHost::new();
+    let mut snapshot = snap_from(&mut session, None, 1);
+    host.update_snapshot(snapshot.clone(), 0);
+    let column_glass = |host: &mut WorkspaceHost, now: u64| {
+        let placed = host.resolved_layout().unwrap().collapsed.iter().find(|c| c.id == column).unwrap().bounds;
+        let scene = host.build_scene(vp, 1., Some(true), now).scene;
+        let panels: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::GlassPanel { rect, mode, .. } => Some((*rect == layer_ui_kit::bounds_to_rect(placed), *mode, cmd.world_bounds(&scene.transforms))),
+            _ => None,
+        }).collect();
+        let at = panels.iter().position(|p| p.0).expect("collapsed column glass");
+        (panels[at].1, panels[at].2, at + 1 == panels.len())
+    };
+    host.build_scene(vp, 1., Some(true), 0);
+    let (mode, resting, _) = column_glass(&mut host, 1);
+    assert_eq!(mode, GlassMode::CanvasBlur);
+
+    let grip = layer_ui_kit::bounds_to_rect(host.resolved_layout().unwrap().collapsed.iter().find(|c| c.id == column).unwrap().grip);
+    let origin = [grip.x + grip.width * 0.5, grip.y + grip.height * 0.5];
+    let point = [origin[0] - 240.0, origin[1] + 12.0];
+    let mut seq = 1;
+    for (phase, at, now) in [(ContactPhase::Down, origin, 10_000_000), (ContactPhase::Move, point, 30_000_000)] {
+        for action in host.contact(source, phase, at, vp, now).into_ui_actions() { session.dispatch(action).unwrap(); }
+        seq += 1;
+        snapshot = snap_from(&mut session, Some(&snapshot), seq);
+        host.update_snapshot(snapshot.clone(), now);
+    }
+    let (mode, dragged, last) = column_glass(&mut host, 30_000_000);
+    assert_eq!([dragged.x - resting.x, dragged.y - resting.y], [-240.0, 12.0]);
+    assert!(last, "the dragged column is drawn after every other panel");
+    assert_eq!(mode, GlassMode::ElevatedBlur, "the dragged column blurs the panels beneath it");
+
+    for action in host.contact(source, ContactPhase::Cancel, point, vp, 40_000_000).into_ui_actions() { session.dispatch(action).unwrap(); }
+    host.update_snapshot(snap_from(&mut session, Some(&snapshot), seq + 1), 40_000_000);
+    assert_eq!(column_glass(&mut host, 5_000_000_000).0, GlassMode::CanvasBlur);
+}
+
+#[test]
 fn collapsed_rail_context_follows_the_column_panel_and_workspace() {
     use layer_ui::ContextTarget;
 

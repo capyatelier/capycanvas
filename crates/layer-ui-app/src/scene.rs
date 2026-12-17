@@ -1324,7 +1324,8 @@ pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
 
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
     let mut keys = vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Phone, ComponentKey::Bridges];
-    keys.extend(res.collapsed.iter().map(|c| ComponentKey::CollapsedColumn(c.id)));
+    let dragged_column = state.workspace.dragged_column(res);
+    keys.extend(res.collapsed.iter().filter(|c| Some(c.id) != dragged_column).map(|c| ComponentKey::CollapsedColumn(c.id)));
     let raised = state.expansion.panel().and_then(|panel| snap.layout.workspace.layout.panel_group(panel)).filter(|id| res.groups.iter().any(|g| g.id == *id));
     let dragged = state.workspace.dragged_group_id(res, snap).filter(|id| Some(*id) != raised);
     let ordered = state.workspace.ordered_group_ids(res, state.workspace.drag_presentation(snap));
@@ -1340,6 +1341,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     let drawers = all_drawers(snap).chain(retiring);
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
     keys.extend(dragged.map(ComponentKey::Group));
+    keys.extend(dragged_column.map(ComponentKey::CollapsedColumn));
     keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups]);
     keys.extend(res.groups.iter().map(|g| ComponentKey::Panel(PanelSlot::Group(g.id), g.active)));
     for drawer in drawers {
