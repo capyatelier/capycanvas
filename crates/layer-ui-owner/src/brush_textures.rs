@@ -79,7 +79,6 @@ impl BrushTextureUploads {
 
     pub fn swatch_pending(&self, id: u32) -> bool { self.swatches.contains_key(&id) }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn pending(&self) -> bool {
         !self.swatches.is_empty() || self.previews.iter().any(|slot| slot.inflight.is_some() || slot.waiting.is_some())
     }
