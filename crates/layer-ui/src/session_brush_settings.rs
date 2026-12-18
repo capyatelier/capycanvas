@@ -1573,7 +1573,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             choices.push(if choice.toggle {
                 ToolOption::Checklist { id: choice.id, label: std::sync::Arc::from(""), items: vec![item(choice.id, choice.label, u8::from(current == 0), current == 1)] }
             } else {
-                dropdown(choice.id, localization.text(choice.label), (choice.options)().into_iter()
+                dropdown(choice.id, localization.text(choice.label), choice.options_for(brush).into_iter()
                     .filter(|(value, _)| !second_mode || tool_settings::second_tip_modes(self.state.brush.base, brush, stroke).iter().any(|mode| *mode as u8 == *value))
                     .map(|(value, label)| crate::ToolSetItem {
                         enabled: !(second_mode && value == current && f32::from(value) != authored_mode),

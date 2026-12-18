@@ -91,7 +91,7 @@ impl BrushSettingsSection {
     fn of_setting(id: &str, group_id: &str) -> Self {
         match id {
             "size" | "hardness" | "roundness" | "squash_direction" | "angle" | "angle_follow"
-            | "watercolor_tip" | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "initial_direction" | "tilt_gradation" => return Self::Tip,
+            | "watercolor_tip" | "size_jitter" | "rotation_jitter" | "flip_x" | "flip_y" | "tilt_gradation" => return Self::Tip,
             "flow" | "strength" | "watercolor_strength" | "spacing" | "spacing_jitter" | "count" | "count_jitter"
             | "scatter_along" | "scatter_across" | "scatter_radial" | "scatter_bias" | "timed_emission" => return Self::Stroke,
             "secondary_color" | "stamp_hue_jitter" | "stamp_saturation_jitter" | "stamp_lightness_jitter"

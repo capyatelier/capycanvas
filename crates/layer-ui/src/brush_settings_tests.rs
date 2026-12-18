@@ -57,7 +57,6 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     let view = s.state.brush_settings.clone().unwrap();
     assert_eq!(shown(&s), [BrushSettingsSection::Tip, BrushSettingsSection::Stroke, BrushSettingsSection::Color, BrushSettingsSection::Mixing]);
     assert_eq!(view.shown[0].rows.iter().map(|row| row.setting.id).collect::<Vec<_>>(), ["size_jitter", "rotation_jitter"]);
-    assert!(view.group(BrushSettingsSection::Tip).unwrap().choices.iter().any(|choice| matches!(choice.option, ToolOption::Checklist { id: "initial_direction", .. })));
     assert!(view.shown[0].choices.is_empty(), "a search lists only the settings it matches");
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "glaze".into() } }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
@@ -376,7 +375,7 @@ fn stamp_texture_tip_and_blending_settings_edit_the_brush_only_where_they_apply(
     assert_eq!(edited.rendering.accumulation, layer_core::BrushAccumulation::Max);
     let edited = edit_value(&edited, "blend_mode", 8.).unwrap();
     assert_eq!(edited.rendering.blend_mode, layer_core::BrushBlendMode::Behind);
-    let edited = edit_value(&edited, "initial_direction", 1.).unwrap();
+    let edited = edit_value(&edited, "angle_follow", 4.).unwrap();
     assert!(edited.shape.initial_direction);
     let edited = edit_value(&edited, "anti_aliasing", 0.).unwrap();
     assert!(!edited.rendering.anti_aliasing);
@@ -521,8 +520,8 @@ fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
     let localization = s.state.localization.clone();
     let more = s.state.brush_settings.as_ref().unwrap().more.clone().unwrap();
     assert_eq!((more.label.as_ref(), more.tooltip.as_ref(), more.open, &more.action),
-        ("More settings (5)", "Size variation, Flip horizontal, Flip vertical, Tilt gradation, Angle from first direction", false, &A::More { section: S::Tip }),
-        "the row counts the hidden rows and its tooltip names them in page order, switches last");
+        ("More settings (4)", "Size variation, Flip horizontal, Flip vertical, Tilt gradation", false, &A::More { section: S::Tip }),
+        "the row counts the hidden rows and its tooltip names them in page order");
     s.dispatch(UiAction::BrushSettings { action: more.action.clone() }).unwrap();
     let fewer = s.state.brush_settings.as_ref().unwrap().more.clone().unwrap();
     assert_eq!((fewer.label.as_ref(), fewer.open), ("Fewer settings", true));
@@ -1260,9 +1259,6 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
                     setup.path.jitter_along = 2.0;
                     setup.path.jitter_across = 2.0;
                 }
-                "initial_direction" => {
-                    setup.shape.follow_direction = 1.0;
-                }
                 tool_settings::TAPER => {
                     setup.taper.fixed_widths = [8.0, 8.0];
                     setup.taper.proportional_shares = [0.25, 0.25];
@@ -1621,15 +1617,9 @@ fn pad_matches_canvas_stroke_dabs_for_every_shown_row_across_all_presets() {
         for choice in choices {
             let id = choice.id().unwrap();
             reset_preset(&mut s);
-            match id {
-                "scatter_radial" => {
-                    s.dispatch(UiAction::SetToolSetting { id: "scatter_along".into(), value: 2.0 }).unwrap();
-                    s.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 2.0 }).unwrap();
-                }
-                "initial_direction" => {
-                    s.dispatch(UiAction::SetToolSetting { id: "angle_follow".into(), value: 1.0 }).unwrap();
-                }
-                _ => {}
+            if id == "scatter_radial" {
+                s.dispatch(UiAction::SetToolSetting { id: "scatter_along".into(), value: 2.0 }).unwrap();
+                s.dispatch(UiAction::SetToolSetting { id: "scatter_across".into(), value: 2.0 }).unwrap();
             }
             let before_brush = s.engine.configured_brush().clone();
             let before_pad = pad_request(&mut s);
@@ -3208,4 +3198,39 @@ fn taper_eye_and_panel_defaults_preserve_ring_defaults_and_saved_panel_lists() {
     assert!(keys.contains(&"hardness"));
     assert!(!keys.contains(&tool_settings::TAPER), "explicit saved panel list is preserved without re-injecting defaults");
     assert_eq!(restored.tools.panel, before_panel, "reading saved panel list never rewrites it");
+}
+
+#[test]
+fn angle_follows_alone_decides_what_turns_the_tip() {
+    use crate::BrushSettingsSection;
+    let mut s = open_brush_settings(DefaultBrushPreset::HogFlat);
+    s.dispatch(UiAction::SetToolSetting { id: "angle_follow".into(), value: 1.0 }).unwrap();
+    assert!(!s.engine.configured_brush().shape.initial_direction, "Stroke direction turns Oil Paint with the stroke");
+    let items = |s: &UiSession<Recorder>| {
+        s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Tip).unwrap().choices.iter().find_map(|choice| match &choice.option {
+            ToolOption::Choice { id: "angle_follow", items, .. } => Some(items.iter().map(|item| (item.label.to_string(), item.selected)).collect::<Vec<_>>()),
+            _ => None,
+        }).unwrap()
+    };
+    let labels = |items: Vec<(String, bool)>| items.into_iter().map(|(label, _)| label).collect::<Vec<_>>();
+    assert_eq!(labels(items(&s)), ["Fixed", "Stroke direction", "Stroke start", "Pen tilt", "Pen twist"]);
+    for (value, label) in [(4u8, "Stroke start"), (0, "Fixed"), (2, "Pen tilt"), (3, "Pen twist"), (1, "Stroke direction")] {
+        s.dispatch(UiAction::SetToolSetting { id: "angle_follow".into(), value: f32::from(value) }).unwrap();
+        let brush = s.engine.configured_brush();
+        assert_eq!(tool_settings::value(brush, "angle_follow"), Some(f32::from(value)), "{label}");
+        assert_eq!(brush.shape.initial_direction, value == 4, "{label}");
+        assert_eq!(items(&s).into_iter().filter(|(_, selected)| *selected).map(|(shown, _)| shown).collect::<Vec<_>>(), [label]);
+    }
+    let follows = tool_settings::choice("angle_follow").unwrap();
+    for preset in DefaultBrushPreset::ALL {
+        let brush = layer_core::default_brush(preset);
+        if !follows.applies(&brush) { continue; }
+        let offered = follows.options_for(&brush).iter().any(|(value, _)| *value == 4);
+        assert_eq!(offered, brush.is_stamp(), "{preset:?}");
+        let edited = tool_settings::edit_value(&brush, "angle_follow", 4.).unwrap();
+        assert_eq!((edited.shape.follow_direction, edited.shape.initial_direction), (1., offered), "{preset:?}");
+    }
+    let mut ordered = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+    ordered.stabilization.filter = layer_core::InputFilter::Ordered;
+    assert!(!follows.options_for(&ordered).iter().any(|(value, _)| *value == 4), "the ordered stamp engine keeps turning the tip");
 }

@@ -388,10 +388,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 match ac {
                     0 => {}
                     6 => { settings.insert("angle_follow".into(), 1.0); }
-                    7 => {
-                        settings.insert("angle_follow".into(), 1.0);
-                        settings.insert("initial_direction".into(), 1.0);
-                    }
+                    7 => { settings.insert("angle_follow".into(), 4.0); }
                     4 => { settings.insert("angle_follow".into(), 2.0); }
                     5 => { settings.insert("angle_follow".into(), 3.0); }
                     c => apply_control(&mut settings, "angle", c, 1.0, af, &mut notes),

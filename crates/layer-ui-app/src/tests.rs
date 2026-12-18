@@ -12866,9 +12866,7 @@ fn brush_settings_tip_switches_follow_the_second_tip_sliders() {
     host.scroll_event([area.x + area.width * 0.75, area.y + area.height * 0.7], [0.0, 5000.0], t);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), t + 500_000_000);
     let top = |item, target| node_bounds(&host, node(item, target)).y;
-    let switch = top(B::Choice("initial_direction"), T::Activate);
-    assert!(switch > top(B::Setting("second_angle"), T::Slider), "the Tip switches come after the second tip sliders");
-    assert!(top(B::Choice("second_follow"), T::Activate) > switch);
+    assert!(top(B::Choice("second_follow"), T::Activate) > top(B::Setting("second_angle"), T::Slider), "the Tip switches come after the second tip sliders");
 }
 
 #[test]

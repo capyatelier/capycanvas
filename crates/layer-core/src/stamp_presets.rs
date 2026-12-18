@@ -40,7 +40,7 @@ fn tumbling() -> BrushShape {
 }
 
 fn along_stroke(rotation_jitter: f32) -> BrushShape {
-    BrushShape { follow_direction: 1., initial_direction: true, rotation_jitter, ..Default::default() }
+    BrushShape { follow_direction: 1., rotation_jitter, ..Default::default() }
 }
 
 fn marker_ink() -> BrushRendering {

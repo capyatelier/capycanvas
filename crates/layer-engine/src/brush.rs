@@ -4575,6 +4575,22 @@ mod tests {
     }
 
     #[test]
+    fn oil_paint_turns_its_tip_through_a_quarter_turn_stroke() {
+        let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::HogFlat);
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(93), &brush);
+        let mut dabs = Vec::new();
+        let across = (0..=10).map(|i| (100.0 + 20.0 * i as f32, 100.0));
+        let down = (1..=10).map(|i| (300.0, 100.0 + 20.0 * i as f32));
+        for (i, (x, y)) in across.chain(down).enumerate() {
+            generator.append(crate::test_support::point(x, y, 0.8, i as u32 * 10_000), &brush, &mut dabs);
+        }
+        let (first, last) = (dabs.first().expect("dabs along the stroke"), dabs.last().unwrap());
+        let turn = (rotation_degrees(last) - rotation_degrees(first) + 540.0).rem_euclid(360.0) - 180.0;
+        assert!((turn - 90.0).abs() < 5.0, "the tip turned {turn} degrees on a quarter-turn stroke");
+    }
+
+    #[test]
     fn a_direction_following_stamp_shows_its_pen_down_imprint_and_lays_it_along_its_first_movement() {
         let brush = heading_brush(1.0);
         let mut generator = DabGenerator::new(RgbSpace::Srgb);

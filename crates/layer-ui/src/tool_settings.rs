@@ -504,6 +504,13 @@ pub(crate) struct ChoiceSetting {
 impl ChoiceSetting {
     pub fn applies(&self, brush: &BrushSnapshot) -> bool { (self.applicable)(brush) }
     pub fn value(&self, brush: &BrushSnapshot) -> u8 { (self.get)(brush) }
+    pub fn options_for(&self, brush: &BrushSnapshot) -> Vec<(u8, MessageId)> {
+        let mut options = (self.options)();
+        if self.id == "angle_follow" && !offers_stroke_start(brush) {
+            options.retain(|(value, _)| *value != STROKE_START);
+        }
+        options
+    }
 }
 
 pub const WORKING_SETTINGS: [&str; 4] = ["size", "flow", "strength", "watercolor_strength"];
@@ -727,35 +734,41 @@ pub(crate) fn is_color_setting(id: &str) -> bool {
     )
 }
 
+const STROKE_START: u8 = 4;
+
+fn offers_stroke_start(brush: &BrushSnapshot) -> bool {
+    brush.is_stamp() && brush.stabilization.filter != layer_core::InputFilter::Ordered
+}
+
 fn get_angle_follow(brush: &BrushSnapshot) -> u8 {
     if brush.shape.follow_twist > 0.5 {
         3
     } else if brush.shape.follow_tilt > 0.5 {
         2
     } else if brush.shape.follow_direction > 0.5 {
-        1
+        if brush.shape.initial_direction && offers_stroke_start(brush) { STROKE_START } else { 1 }
     } else {
         0
     }
 }
 
 fn set_angle_follow(brush: &mut BrushSnapshot, value: u8) -> bool {
-    if value > 3 {
+    if value > STROKE_START {
         return false;
     }
-    if value == get_angle_follow(brush) {
-        return true;
+    let turner = |follow: u8| if follow == STROKE_START { 1 } else { follow };
+    if turner(value) != turner(get_angle_follow(brush)) {
+        brush.shape.follow_direction = 0.0;
+        brush.shape.follow_tilt = 0.0;
+        brush.shape.follow_twist = 0.0;
+        match turner(value) {
+            1 => brush.shape.follow_direction = 1.0,
+            2 => brush.shape.follow_tilt = 1.0,
+            3 => brush.shape.follow_twist = 1.0,
+            _ => {}
+        }
     }
-    brush.shape.follow_direction = 0.0;
-    brush.shape.follow_tilt = 0.0;
-    brush.shape.follow_twist = 0.0;
-    match value {
-        0 => {}
-        1 => brush.shape.follow_direction = 1.0,
-        2 => brush.shape.follow_tilt = 1.0,
-        3 => brush.shape.follow_twist = 1.0,
-        _ => return false,
-    }
+    brush.shape.initial_direction = value == STROKE_START && offers_stroke_start(brush);
     true
 }
 
@@ -840,9 +853,10 @@ const SQUASH_DIRECTIONS: [(u8, MessageId); 2] = [
     (1, MessageId::BRUSH_SETTINGS_SQUASH_ALONG),
 ];
 
-const ANGLE_FOLLOWS: [(u8, MessageId); 4] = [
+const ANGLE_FOLLOWS: [(u8, MessageId); 5] = [
     (0, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_FIXED),
     (1, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_STROKE),
+    (STROKE_START, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_START),
     (2, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_TILT),
     (3, MessageId::BRUSH_SETTINGS_ANGLE_FOLLOW_TWIST),
 ];
@@ -966,16 +980,6 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         options: || ANGLE_FOLLOWS.to_vec(),
         get: get_angle_follow,
         set: set_angle_follow,
-    },
-    ChoiceSetting {
-        id: "initial_direction",
-        label: MessageId::BRUSH_SETTINGS_INITIAL_DIRECTION,
-        group: MessageId::TOOL_SETTING_GROUP_TIP,
-        toggle: true,
-        applicable: BrushSnapshot::is_stamp,
-        options: Vec::new,
-        get: |b| u8::from(b.shape.initial_direction),
-        set: |b, v| { b.shape.initial_direction = v == 1; true },
     },
     ChoiceSetting {
         id: "scatter_radial",
@@ -1224,7 +1228,6 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "anti_aliasing" => MessageId::TOOL_SETTING_ABOUT_ANTI_ALIASING,
         "squash_direction" => MessageId::TOOL_SETTING_ABOUT_SQUASH_DIRECTION,
         "angle_follow" => MessageId::TOOL_SETTING_ABOUT_ANGLE_FOLLOW,
-        "initial_direction" => MessageId::TOOL_SETTING_ABOUT_INITIAL_DIRECTION,
         "scatter_radial" => MessageId::TOOL_SETTING_ABOUT_SCATTER_RADIAL,
         "grain_placement" => MessageId::TOOL_SETTING_ABOUT_GRAIN_PLACEMENT,
         "grain_mode" => MessageId::TOOL_SETTING_ABOUT_GRAIN_MODE,

@@ -139,7 +139,7 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   inputs and the Pen page's actions carry their own tooltips.
 - **Stamp brushes.** Brushes on the stamp engine add Texture (Apply texture to,
   Texture mode, scale, rotation, brightness, contrast, how it grows and turns,
-  and three switches), Tip gradation and Angle from first direction, and
+  and three switches), Tip gradation, Stroke start in Angle follows, and
   Blending's blend mode, Overlap (Build up, Glaze, Maximum, Gradual), Threshold
   and Smooth edges. Choices and switches are stored as their option's number
   with the brush's other settings.
