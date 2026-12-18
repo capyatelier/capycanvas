@@ -5693,10 +5693,7 @@ mod tests {
 
     #[test]
     fn workspace_controller_preserves_collapsed_right_column_across_switches() {
-        let base = std::env::var_os("TMPDIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|| std::path::PathBuf::from("/mnt/localssd/capycanvas9-gpu-ui/tmp"));
-        let dir = base.join(format!("ws-ctrl-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ws-ctrl-test-{}", layer_core::PortableId::random()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
