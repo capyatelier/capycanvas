@@ -1814,7 +1814,7 @@ impl OwnerRuntime {
     }
 
     fn publish_acked_session(&mut self, mut change: UiChange, include_proof: bool) -> UiSnapshot {
-        change.regions |= std::mem::take(&mut self.batch_regions);
+        change.regions |= if include_proof { std::mem::take(&mut self.batch_regions) } else { self.batch_regions };
         let ack = self.sync_acked_seq();
         if include_proof {
             let proof = self.proof.revision(self.session.engine().backend().proof_owner);
@@ -2243,13 +2243,13 @@ impl OwnerRuntime {
                         self.needs_present = true;
                     }
                 }
+                self.batch_regions |= change.regions;
+                self.batch_force_notify = true;
+                self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
                 self.observe_workspace_regions(change.regions);
                 if (change.regions & layer_ui::regions::HOST) != 0 {
                     self.tick_workspaces();
                 }
-                self.batch_regions |= change.regions;
-                self.batch_force_notify = true;
-                self.batch_accepted_ns = self.batch_accepted_ns.max(accepted_ns);
                 if self.session.state().document_file.close_ready || self.has_queued_requests() {
                     self.flush_batch_snapshot();
                     self.service_document_close();
@@ -2801,15 +2801,16 @@ impl OwnerRuntime {
         changed.regions |= external_regions;
         self.needs_present =
             post_frame_needs_present(&changed, self.session.frame_demand(), launch_wake);
-        self.observe_workspace_regions(changed.regions);
-        if (changed.regions & layer_ui::regions::HOST) != 0 {
-            self.tick_workspaces();
-        }
         self.poll_brush_swatches();
         self.poll_layer_thumbnails();
         let now_ns = self.now_ns();
         self.pump_deferred_thumbnails(now_ns);
+        let regions = changed.regions;
         self.publish_snapshot(changed, SnapshotSource::CanvasFrame { external_regions });
+        self.observe_workspace_regions(regions);
+        if (regions & layer_ui::regions::HOST) != 0 {
+            self.tick_workspaces();
+        }
         self.flush_deferred_ui_snapshot(view_due);
         if view_due && self.navigating_now(now_ns) {
             self.view_ui_ns = now_ns;
@@ -3848,11 +3849,12 @@ impl OwnerLoopState {
                                 self.rt.needs_present = true;
                             }
                         }
-                        self.rt.observe_workspace_regions(change.regions);
-                        if (change.regions & layer_ui::regions::HOST) != 0 {
+                        let regions = change.regions;
+                        self.rt.publish_snapshot(change, SnapshotSource::Action);
+                        self.rt.observe_workspace_regions(regions);
+                        if (regions & layer_ui::regions::HOST) != 0 {
                             self.rt.tick_workspaces();
                         }
-                        self.rt.publish_snapshot(change, SnapshotSource::Action);
                         self.rt.service_document_close();
                         self.rt.drain_queued_requests();
                         Ok(())
@@ -6717,6 +6719,74 @@ mod tests {
 
     fn saved_theme(roots: &layer_host::StorageRoots) -> Option<layer_ui::Theme> {
         layer_ui::Settings::restore(&layer_host::storage::read_saved_settings(&roots.settings()).unwrap()).theme
+    }
+
+    #[test]
+    fn settings_change_reaches_the_snapshot_when_a_workspace_tick_follows() {
+        let language_choice = |lang: layer_ui::UiLanguage| {
+            layer_ui::UiLanguage::ALL.iter().position(|shipped| *shipped == lang).unwrap() as u32 + 1
+        };
+        let edit_language = |lang: layer_ui::UiLanguage| UiAction::Preferences {
+            action: layer_ui::PreferenceAction::Edit {
+                id: layer_ui::PreferenceId::Language,
+                value: layer_ui::PreferenceValue::Choice(language_choice(lang)),
+            },
+        };
+        for sync_dispatch in [false, true] {
+            let dir = std::env::temp_dir().join(format!("capy-owner-lang-ws-{}", layer_core::PortableId::random()));
+            let roots = layer_host::StorageRoots::within(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut owner = super::fixture::OwnerFixture::released(Platform::Gtk, roots);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while owner.runtime().workspaces.as_ref().is_some_and(WorkspaceController::regaining_ownership) {
+                assert!(Instant::now() < deadline, "workspace startup never finished");
+                owner.turn();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            owner.settle(16);
+            owner.finish_host_requests(|_| {});
+            owner.hold_storage(true);
+            owner.dispatch(edit_language(layer_ui::UiLanguage::German));
+            while owner.runtime().snapshot.settings.localization.language() != layer_ui::UiLanguage::German {
+                assert!(Instant::now() < deadline, "sync={sync_dispatch}: German localization never published");
+                owner.deliver();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let _ = owner.ui_messages();
+
+            let french = edit_language(layer_ui::UiLanguage::French);
+            if sync_dispatch {
+                let (tx, rx) = mpsc::channel();
+                owner.send(OwnerMsg::Dispatch(french, tx));
+                owner.turn();
+                assert_eq!(rx.try_recv().unwrap(), Ok(()));
+            } else {
+                owner.dispatch(french);
+                owner.turn();
+            }
+
+            let snapshots: Vec<_> = owner.ui_messages().into_iter().filter_map(|msg| match msg {
+                UiMsg::Snapshot(snap) => Some(snap),
+                _ => None,
+            }).collect();
+            assert!(!snapshots.is_empty(), "sync={sync_dispatch}: expected a published snapshot");
+            for snap in &snapshots {
+                assert_eq!(
+                    snap.settings.settings.language,
+                    layer_ui::LanguagePreference::Explicit(layer_ui::UiLanguage::French),
+                    "sync={sync_dispatch}: published snapshot must not carry stale language",
+                );
+            }
+            assert!(
+                snapshots.iter().any(|snap| (snap.change.regions & layer_ui::regions::SETTINGS) != 0),
+                "sync={sync_dispatch}: published snapshot must carry regions::SETTINGS",
+            );
+            assert!(
+                snapshots.iter().any(|snap| (snap.change.regions & layer_ui::regions::COMMANDS) != 0),
+                "sync={sync_dispatch}: workspace tick must have fired during dispatch",
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
