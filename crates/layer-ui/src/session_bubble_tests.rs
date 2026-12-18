@@ -679,7 +679,7 @@ fn bubble_color_continuations_cannot_edit_an_unavailable_owner() {
             send(&mut s, ContactPhase::Down).unwrap();
             match unavailable {
                 "renderer" => { s.park_document().unwrap(); }
-                "read_only" => s.workspace_read_only = true,
+                "read_only" => s.workspace_access = crate::WorkspaceAccess::OwnerLost,
                 "transition" => s.workspace_transition = true,
                 _ => unreachable!(),
             }

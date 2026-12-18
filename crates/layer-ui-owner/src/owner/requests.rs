@@ -1750,7 +1750,7 @@ impl HostRequests {
                 let Some(_) = self.retire(&id) else { return Ok(None) };
                 let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
                 let change = match result {
-                    Ok((files, skipped)) => match session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CommitImportPack { files, skipped } }) {
+                    Ok((files, skipped)) => match session.dispatch_workspace_completion(UiAction::BrushLibrary { action: BrushLibraryAction::CommitImportPack { files, skipped } }) {
                         Ok(applied) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
                             .map(|done| applied.merged(done))?,
                         Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) })?,
@@ -1760,7 +1760,7 @@ impl HostRequests {
                 return Ok(selected.then_some(change));
             }
             return match result {
-                Ok((files, skipped)) => active.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CommitImportPack { files, skipped } }).map(Some),
+                Ok((files, skipped)) => active.dispatch_workspace_completion(UiAction::BrushLibrary { action: BrushLibraryAction::CommitImportPack { files, skipped } }).map(Some),
                 Err(error) => Err(error),
             };
         }
@@ -1983,18 +1983,21 @@ impl HostRequests {
             ResultKind::Failed(error) if session.document_request(id.request).is_ok() => session.complete_document_request(id.request, Err(error)),
             ResultKind::Cancelled if session.document_request(id.request).is_ok() => session.complete_document_request(id.request, Ok(false)),
             ResultKind::Dropped(..) => session.complete_document_request(id.request, Ok(false)),
-            ResultKind::Keymap(Ok(Some(text))) => session.dispatch(UiAction::Preferences { action: layer_ui::PreferenceAction::ImportKeymap { text } })
-                .and_then(|imported| session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
-                    .map(|done| UiChange { regions: imported.regions | done.regions, ..done })),
+            ResultKind::Keymap(Ok(Some(text))) => match session.dispatch_workspace_completion(UiAction::Preferences { action: layer_ui::PreferenceAction::ImportKeymap { text } }) {
+                Ok(imported) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
+                    .map(|done| UiChange { regions: imported.regions | done.regions, ..done }),
+                Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
+            },
             ResultKind::Keymap(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
             ResultKind::Cancelled => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }),
             ResultKind::Failed(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
             ResultKind::Action(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
             ResultKind::Preview(..) | ResultKind::Preset(_) | ResultKind::Color(color::ColorResult::Compared(..)) | ResultKind::Profiles(_) => unreachable!("handled before retiring the job"),
-            ResultKind::Palette(Ok(Some(action))) => {
-                let imported = session.dispatch(UiAction::Color { action: ColorAction::Library { action } });
-                session.dispatch(UiAction::CompleteRequest { id: id.request, error: imported.err() })
-            }
+            ResultKind::Palette(Ok(Some(action))) => match session.dispatch_workspace_completion(UiAction::Color { action: ColorAction::Library { action } }) {
+                Ok(imported) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
+                    .map(|done| imported.merged(done)),
+                Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
+            },
             ResultKind::Palette(result) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() }),
             ResultKind::Then(Ok(choice), then) => {
                 self.running.insert(id, job);
@@ -2033,7 +2036,7 @@ impl HostRequests {
                 Ok(_) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }),
                 Err(e) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(e.into()) }),
             },
-            ResultKind::BrushAssetsAdmitted(Ok(action)) => match session.dispatch(UiAction::BrushLibrary { action }) {
+            ResultKind::BrushAssetsAdmitted(Ok(action)) => match session.dispatch_workspace_completion(UiAction::BrushLibrary { action }) {
                 Ok(applied) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
                     .map(|done| applied.merged(done)),
                 Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),

@@ -1120,9 +1120,9 @@ fn grouped_slot_drawer_availability_tracks_workspace_and_renderer_state() {
         flags
     };
     assert!(available(&s).iter().all(|enabled| *enabled));
-    s.set_workspace_read_only(true);
+    s.set_workspace_access(crate::WorkspaceAccess::Loading);
     assert!(available(&s).iter().all(|enabled| !enabled));
-    s.set_workspace_read_only(false);
+    s.set_workspace_access(crate::WorkspaceAccess::Writable);
     assert!(available(&s).iter().all(|enabled| *enabled));
     s.suspend_renderer().unwrap();
     assert!(available(&s).iter().all(|enabled| !enabled));

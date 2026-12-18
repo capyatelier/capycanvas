@@ -1083,12 +1083,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(reason) = self.object_disabled_reason(command).or_else(|| self.vector_disabled_reason(command)) {
             return reason;
         }
-        if self.workspace_read_only && !matches!(command, C::ApplyTransform | C::CancelTransform) {
-            return if self.managed_workspace.is_none() {
-                l.text(MessageId::COMMANDS_THE_WORKSPACE_IS_STILL_LOADING)
+        if self.workspace_read_only() && !matches!(command, C::ApplyTransform | C::CancelTransform) {
+            return l.text(if self.workspace_access == crate::WorkspaceAccess::OwnerLost {
+                MessageId::COMMANDS_WORKSPACE_OWNERSHIP_NEEDS_RECOVERY
             } else {
-                l.text(MessageId::COMMANDS_WORKSPACE_OWNERSHIP_NEEDS_RECOVERY)
-            };
+                MessageId::COMMANDS_THE_WORKSPACE_IS_STILL_LOADING
+            });
         }
         if self.rendering_suspended && !Self::command_without_renderer(command) {
             return l.text(MessageId::COMMANDS_PAINTING_IS_UNAVAILABLE_SAVE_THE_DRAWING_AND_REOPEN_IT);

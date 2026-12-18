@@ -222,7 +222,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let eligible = !self.rendering_suspended
             && !self.workspace_transition
-            && !self.workspace_read_only
+            && !self.workspace_read_only()
             && !self.state.settings_open;
         let gesture = self.color_history.touches.contact(id, phase.into(), Some(position), time_ns, self.interaction.touch_policy.into(), eligible);
         let mut change = UiChange::default();

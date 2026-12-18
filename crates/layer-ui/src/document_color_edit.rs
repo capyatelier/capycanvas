@@ -109,7 +109,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else if self.sdr_gesture.is_none() {
             return Ok(self.changed(0, false));
         }
-        if phase == ContactPhase::Cancel || self.workspace_read_only || self.workspace_transition || self.rendering_suspended {
+        if phase == ContactPhase::Cancel || self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {
             self.cancel_sdr_gesture()?;
         } else {
             if recipe.validate().is_err() {

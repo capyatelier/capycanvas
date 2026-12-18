@@ -4492,7 +4492,7 @@ mod tests {
         let (reference, mut host) = gpu_host(layer_ui::Platform::Windows, [256, 192]);
         let renderer = GpuContext::of(&reference).rasterizer(Default::default(), &RendererOptions::default(), false).unwrap();
         host.replace_renderer(Renderer(Some(renderer))).unwrap();
-        host.session.set_workspace_read_only(true);
+        host.session.set_workspace_access(layer_ui::WorkspaceAccess::Loading);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let clock = std::cell::Cell::new(0);
         let frame = |host: &mut NativeHost, busy: bool| {
@@ -4511,7 +4511,7 @@ mod tests {
             frame(&mut host, true);
             brush_frames += usize::from(host.session.paint_ready());
             if brush_frames == 3 {
-                host.session.set_workspace_read_only(false);
+                host.session.set_workspace_access(layer_ui::WorkspaceAccess::Writable);
             }
         }
         assert!(!published(&mut host).1, "the host catalog is still pending");

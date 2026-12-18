@@ -70,7 +70,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(crate) fn edge_contact_input(&mut self, input: UiInput) -> Result<InputReply, String> {
         let mut reply = InputReply::default();
-        if self.workspace_transition || self.workspace_read_only {
+        if self.workspace_transition || self.workspace_read_only() {
             reply.change = self.cancel_edge_contact()?;
             return Ok(reply);
         }

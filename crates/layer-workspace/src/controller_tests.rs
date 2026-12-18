@@ -3025,3 +3025,100 @@ fn a_pending_switch_admits_only_host_reports_and_the_end_of_held_gestures_and_co
     assert!(refused.iter().all(|action| f.controller.admits(action, now)));
     assert!(f.controller.admits(&ContactPhase::Down, now));
 }
+
+#[test]
+fn brush_pack_import_arriving_while_resume_revalidates_applies_on_success_and_refuses_on_takeover() {
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::brush_library::BrushLibraryAction;
+    use layer_ui::brush_pack::{BrushArchiveKind, BrushArchiveManifest, ImportPackFilePlan, PackBrush, PortableBrushRef};
+    use layer_ui::{ResolvedLibrary, WorkspaceAccess};
+
+    let make_pack = |set_name: &str, brush_name: &str| {
+        let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        manifest.name = Some(set_name.into());
+        manifest.brushes.push(PackBrush {
+            uid: layer_core::PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
+            name: brush_name.into(),
+            set: None,
+            settings: Default::default(),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: None,
+            second_tip: None,
+            texture: None,
+            brush_type: None,
+            options: None,
+            meta: None,
+        });
+        UiAction::BrushLibrary {
+            action: BrushLibraryAction::CommitImportPack {
+                files: vec![ImportPackFilePlan { source_name: format!("{set_name}.capybrushes"), manifest, notes: Vec::new() }],
+                skipped: Vec::new(),
+            },
+        }
+    };
+    let set_count = |f: &Fixture, label: &str| {
+        let tools = &f.host.session.editing_state().tools;
+        let resolved = ResolvedLibrary::of(tools);
+        resolved.all_sets().iter().filter(|&&s| s.is_own() && resolved.set_label(tools, s, f.host.session.localization()).as_ref() == label).count()
+    };
+
+    let mut f = Fixture::new();
+    let id = f.controller.view.id.clone().unwrap();
+    let now = f.backend.now.get();
+    f.controller.input(&mut f.host.session, WorkspaceInput::Suspend, now).unwrap();
+    f.pump();
+    assert!(f.controller.suspend_settled());
+    assert_eq!(f.host.session.workspace_access(), WorkspaceAccess::Checking);
+    assert_eq!(
+        f.host.session.dispatch(UiAction::SetBrushSize { value: 42.0 }).unwrap_err(),
+        "The workspace is still loading. Try again when it is ready."
+    );
+
+    let (release_renew, claim_gate) = async_channel::bounded(1);
+    *f.backend.claim_gate.borrow_mut() = Some(claim_gate);
+    f.controller.input(&mut f.host.session, WorkspaceInput::Resume, now + 100).unwrap();
+    let _ = f.controller.tick(&mut f.host.session, now + 100);
+    assert_eq!(f.host.session.workspace_access(), WorkspaceAccess::Checking);
+    assert!(!f.controller.view.owner_lost);
+
+    let _ = f.host.session.dispatch_workspace_completion(make_pack("Resumed Pack", "Swift Ink")).unwrap();
+    assert_eq!(set_count(&f, "Resumed Pack"), 0);
+    assert!(f.host.session.state().notice.is_none());
+
+    release_renew.try_send(()).unwrap();
+    f.pump();
+    assert_eq!(f.host.session.workspace_access(), WorkspaceAccess::Writable);
+    assert_eq!(set_count(&f, "Resumed Pack"), 1);
+    assert!(f.host.session.state().notice.as_ref().is_none_or(|n| !n.text.contains("ownership")));
+
+    let t2 = now + 200;
+    f.backend.now.set(t2);
+    f.controller.input(&mut f.host.session, WorkspaceInput::Suspend, t2).unwrap();
+    f.pump();
+    assert!(f.controller.suspend_settled());
+
+    let other = WorkspaceManager::new(Store(f.backend.clone()), Platform::Android);
+    let taken = pollster::block_on(other.prepare_switch(&id, t2 + 10)).unwrap();
+    other.activate(taken);
+
+    let (release_fail, fail_gate) = async_channel::bounded(1);
+    *f.backend.claim_gate.borrow_mut() = Some(fail_gate);
+    f.backend.now.set(t2 + 20);
+    f.controller.input(&mut f.host.session, WorkspaceInput::Resume, t2 + 20).unwrap();
+    let _ = f.controller.tick(&mut f.host.session, t2 + 20);
+    assert_eq!(f.host.session.workspace_access(), WorkspaceAccess::Checking);
+    assert!(!f.controller.view.owner_lost);
+
+    let _ = f.host.session.dispatch_workspace_completion(make_pack("Blocked Pack", "Lost Ink")).unwrap();
+    assert_eq!(set_count(&f, "Blocked Pack"), 0);
+
+    release_fail.try_send(()).unwrap();
+    f.pump();
+    assert!(f.controller.view.owner_lost);
+    assert_eq!(f.host.session.workspace_access(), WorkspaceAccess::OwnerLost);
+    assert_eq!(set_count(&f, "Blocked Pack"), 0);
+    let notice = f.host.session.state().notice.as_ref().expect("owner loss notifies for dropped import");
+    assert_eq!(notice.text, "Workspace ownership needs recovery. Use Save as New Workspace or export a backup.");
+}

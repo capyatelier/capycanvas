@@ -125,7 +125,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     } else if self.finger_drawing() && self.interaction.pointer.is_none()
                         && !self.uses_fill_gesture() && self.navigation_mode().is_none()
                         && !self.zen_peek.swiping()
-                        && !self.workspace_transition && !self.workspace_read_only && !self.state.settings_open
+                        && !self.workspace_transition && !self.workspace_read_only() && !self.state.settings_open
                         && !self.interaction.facts.popup_open && self.state.command_search.is_none()
                         && self.eyedropper.picking.previous.is_none()
                         && !self.touch.contacts.active() {

@@ -180,14 +180,14 @@ fn blocked_workspace_samples_cancel_pending_and_active_edges() {
                 s.frame(200_000_000, 0).unwrap();
                 assert_ne!(crate::durable_layout(&s.state.workspace.layout), before);
             }
-            if transition { s.workspace_transition = true; } else { s.set_workspace_read_only(true); }
+            if transition { s.workspace_transition = true; } else { s.set_workspace_access(crate::WorkspaceAccess::OwnerLost); }
             let reply = edge(&mut s, 7, ContactPhase::Move, PointerKind::Touch, [start[0] - 80., start[1]], 300);
             assert!(!reply.handled && !reply.edge_pending && reply.edge_cursor.is_none());
             assert!(s.edge_contacts.active.is_none() && s.edge_contacts.pending.is_none());
             assert_eq!(crate::durable_layout(&s.state.workspace.layout), before);
             assert!(!edge(&mut s, 7, ContactPhase::Down, PointerKind::Touch, start, 310).edge_pending);
             s.workspace_transition = false;
-            s.set_workspace_read_only(false);
+            s.set_workspace_access(crate::WorkspaceAccess::Writable);
             assert!(!edge(&mut s, 7, ContactPhase::Move, PointerKind::Touch, [start[0] - 20., start[1]], 320).handled);
             assert!(edge(&mut s, 7, ContactPhase::Down, PointerKind::Touch, start, 330).edge_pending);
         }

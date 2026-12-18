@@ -41,7 +41,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.interaction.gesture_camera = Some(self.state.camera.clone());
                 }
                 let eligible = !self.workspace_transition
-                    && !self.workspace_read_only
+                    && !self.workspace_read_only()
                     && !self.state.settings_open
                     && !self.interaction.facts.popup_open
                     && self.state.command_search.is_none()
@@ -127,7 +127,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn advance_touch_gestures(&mut self, now_ns: u64) -> Result<UiChange, String> {
         if self.state.settings_open || self.interaction.facts.popup_open || self.state.command_search.is_some()
-            || self.workspace_transition || self.workspace_read_only || (!self.touch_canvas_idle() && !self.finger.recognizing()) {
+            || self.workspace_transition || self.workspace_read_only() || (!self.touch_canvas_idle() && !self.finger.recognizing()) {
             self.touch.contacts.cancel();
         }
         let mut reply = InputReply::default();

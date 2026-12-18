@@ -145,13 +145,39 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn pop_queued_brush_input(&mut self) -> Option<QueuedBrushInput> {
-        (!self.brush_op_queue.pending)
+        (!self.brush_op_queue.pending
+            && matches!(self.workspace_access, crate::WorkspaceAccess::Writable | crate::WorkspaceAccess::Closed))
             .then(|| self.brush_op_queue.queued.pop_front())
             .flatten()
     }
 
+    pub(crate) fn discard_queued_brush_inputs(&mut self) -> bool {
+        let had = !self.brush_op_queue.queued.is_empty();
+        self.brush_op_queue.queued.clear();
+        had
+    }
+
+    pub fn dispatch_workspace_completion(&mut self, action: UiAction) -> Result<UiChange, String> {
+        if self.workspace_access == crate::WorkspaceAccess::Checking {
+            self.brush_op_queue.queued.push_back(QueuedBrushInput::Action(action));
+            return Ok(UiChange::default());
+        }
+        self.dispatch(action)
+    }
+
+    pub(crate) fn queue_or_check_workspace_input(&mut self, input: QueuedBrushInput) -> Result<bool, String> {
+        if self.workspace_access == crate::WorkspaceAccess::Checking {
+            self.brush_op_queue.queued.push_back(input);
+            Ok(true)
+        } else if self.workspace_read_only() {
+            Err(self.workspace_read_only_error().into())
+        } else {
+            Ok(self.queue_brush_input_if_pending(input))
+        }
+    }
+
     pub(crate) fn queue_brush_input_if_pending(&mut self, input: QueuedBrushInput) -> bool {
-        if !self.workspace_read_only && self.brush_op_queue.pending {
+        if !self.workspace_read_only() && self.brush_op_queue.pending {
             self.brush_op_queue.queued.push_back(input);
             true
         } else {
@@ -173,7 +199,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let outer = self.brush_op_queue.active_action.is_none();
         if outer {
             self.brush_op_queue.deferred = false;
-            if !self.workspace_read_only && self.brush_op_queue.pending {
+            if !self.workspace_read_only() && self.brush_op_queue.pending {
                 self.brush_op_queue.active_action = Some(action.clone());
             }
         }
@@ -192,7 +218,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn enter_gate(&mut self) -> GateResult<()> {
-        if !self.workspace_read_only && self.brush_op_queue.pending {
+        if !self.workspace_read_only() && self.brush_op_queue.pending {
             if let Some(action) = self.brush_op_queue.active_action.take() {
                 self.brush_op_queue
                     .queued

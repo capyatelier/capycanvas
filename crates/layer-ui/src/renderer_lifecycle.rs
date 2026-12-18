@@ -154,7 +154,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn launch_state(&self, readiness: LaunchReadiness) -> LaunchView {
         let blocked = readiness.failed || self.launch_blocked();
-        let workspace = self.state.workspace_ready && !self.workspace_read_only;
+        let workspace = self.state.workspace_ready && !self.workspace_read_only();
         let canvas = readiness.canvas && self.engine.backend().showing_drawing();
         let ready = workspace && canvas && readiness.brush && readiness.chrome;
         let identity = [self.engine.document().owner, self.state.document_file.epoch,
@@ -347,7 +347,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.sync_inherit_from(previous);
         self.brush_history = previous.brush_history.clone();
         self.brush_settings = previous.brush_settings.clone();
-        self.workspace_read_only = previous.workspace_read_only;
+        self.workspace_access = previous.workspace_access;
         self.managed_workspace = previous.managed_workspace.clone();
         self.state.fullscreen = previous.state.fullscreen;
         self.state.gallery_available = previous.state.gallery_available;
@@ -609,7 +609,7 @@ mod tests {
             let mut app = launching();
             let mut readiness = LAUNCH_READY;
             match missing {
-                0 => { app.set_workspace_read_only(true); }
+                0 => { app.set_workspace_access(WorkspaceAccess::Loading); }
                 1 => readiness.canvas = false,
                 2 => readiness.brush = false,
                 _ => readiness.chrome = false,
@@ -618,7 +618,7 @@ mod tests {
             assert!(pending.visible && !pending.finished);
             assert_eq!(pending.frame, None);
             assert!(serde_json::to_value(pending).unwrap().get("notice").is_none());
-            app.set_workspace_read_only(false);
+            app.set_workspace_access(WorkspaceAccess::Writable);
             let ready = app.launch_state(LAUNCH_READY);
             assert!(ready.visible && !ready.finished);
             assert!(ready.frame.is_some());
@@ -639,9 +639,9 @@ mod tests {
         let current = app.launch_state(LAUNCH_READY).frame.unwrap();
         assert_eq!(old, current);
         assert!(!app.launch_finished);
-        app.set_workspace_read_only(true);
+        app.set_workspace_access(WorkspaceAccess::Loading);
         assert!(!app.launch_presented(current, LAUNCH_READY));
-        app.set_workspace_read_only(false);
+        app.set_workspace_access(WorkspaceAccess::Writable);
         let current = app.launch_state(LAUNCH_READY).frame.unwrap();
         assert!(app.launch_presented(current, LAUNCH_READY));
     }
@@ -691,10 +691,10 @@ mod tests {
         app.renderer_mut().showing_drawing = true;
         assert!(!app.state.workspace_ready);
         assert_eq!(app.launch_state(LAUNCH_READY).frame, None);
-        app.set_workspace_read_only(true);
+        app.set_workspace_access(WorkspaceAccess::Loading);
         app.finish_workspace_startup();
         assert_eq!(app.launch_state(LAUNCH_READY).frame, None);
-        app.set_workspace_read_only(false);
+        app.set_workspace_access(WorkspaceAccess::Writable);
         assert!(app.launch_state(LAUNCH_READY).frame.is_some());
     }
 

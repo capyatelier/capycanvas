@@ -196,7 +196,7 @@ pub mod session_destination;
 #[path = "workspace_session.rs"]
 mod workspace_session;
 pub use application_menu::{ApplicationLink, ApplicationMenu, MenuPageId, ZoomMenu, NAVIGATOR_COMMANDS};
-pub use workspace_session::PreparedWorkspace;
+pub use workspace_session::{PreparedWorkspace, WorkspaceAccess};
 #[path = "effects.rs"]
 pub(crate) mod effects;
 #[path = "filter_previews.rs"]
@@ -421,7 +421,7 @@ pub struct UiSession<R: CanvasRenderer> {
     workspace_content_revision: u64,
     pub(crate) workspace_history: crate::Gated<workspace::WorkspaceHistory>,
     workspace_transition: bool,
-    pub(crate) workspace_read_only: bool,
+    pub(crate) workspace_access: WorkspaceAccess,
     workspace_preview: Option<WorkspaceState>,
     pub(crate) managed_workspace: Option<ManagedWorkspace>,
     interaction: Interaction,
@@ -738,7 +738,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             workspace_content_revision: 0,
             workspace_history,
             workspace_transition: false,
-            workspace_read_only: false,
+            workspace_access: WorkspaceAccess::Writable,
             workspace_preview: None,
             managed_workspace: None,
             interaction: Interaction::default(),
@@ -1358,7 +1358,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             reply.handled = true;
             return Ok(reply);
         }
-        if self.workspace_read_only
+        if self.workspace_read_only()
             && matches!(
                 &input,
                 UiInput::Key { pressed: true, .. }
@@ -2925,7 +2925,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn command_flags(&self, id: CommandId) -> (bool, bool) {
         if id == CommandId::CustomizeWorkspaceUi && self.phone_layout().is_some() { return (false, false); }
-        if self.workspace_read_only
+        if self.workspace_read_only()
             && !matches!(id, CommandId::ApplyTransform | CommandId::CancelTransform)
         {
             return (false, false);
@@ -3492,7 +3492,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let transforming = self.operation.active() || self.objects.placing();
         let cropping = self.cropping();
         let revision = self.engine.document().revision;
-        if !self.rendering_suspended && !self.workspace_read_only && !self.workspace_transition && self.applies_open_mode(&action) { self.prepare_document_action()?; }
+        if !self.rendering_suspended && !self.workspace_read_only() && !self.workspace_transition && self.applies_open_mode(&action) { self.prepare_document_action()?; }
         if self.defer_document_action(&action) { return Ok(self.changed(regions::BRUSH | regions::COMMANDS, true)); }
         self.dispatch_admitted_action(action, transforming, cropping, revision)
     }
@@ -3612,12 +3612,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.rendering_suspended && !continuing_effect_gesture && !Self::action_without_renderer(&action) {
             return Err(renderer_lifecycle::PAINTING_UNAVAILABLE.into());
         }
-        if self.workspace_read_only && !continuing_effect_gesture && !action.admitted_while_workspace_busy() {
-            return Err(if self.managed_workspace.is_none() {
-                "The workspace is still loading. Try again when it is ready."
-            } else {
-                "Workspace ownership needs recovery. Use Save as New Workspace or export a backup."
-            }.into());
+        if self.workspace_read_only() && !continuing_effect_gesture && !action.admitted_while_workspace_busy() {
+            return Err(self.workspace_read_only_error().into());
         }
         let canceling_workspace_gesture = matches!(&action,
             UiAction::DragWorkspace { phase: ContactPhase::Cancel, .. }
@@ -5559,7 +5555,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.rendering_suspended
             || self.content_bounds.baking()
             || self.workspace_transition
-            || (self.workspace_read_only && event.phase == PenPhase::Down)
+            || (self.workspace_read_only() && event.phase == PenPhase::Down)
         {
             self.retire_paint_contact_if_held(&event);
             return Ok(());
@@ -5832,7 +5828,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn fit_initial_view(&mut self) -> bool {
         if !self.initial_fit || self.logical_viewport.is_none()
-            || self.workspace_read_only && !self.state.workspace_ready { return false; }
+            || self.workspace_read_only() && !self.state.workspace_ready { return false; }
         self.initial_fit = false;
         let fit = self.canvas_fit();
         self.state.camera.fit_document(self.engine.document().composition().size, fit);
@@ -10456,7 +10452,7 @@ mod tests {
     fn read_only_workspace_rejects_new_contacts_and_keys_but_finishes_existing_ink() {
         let mut s = session(Platform::Gtk);
         let before = s.engine.document().clone();
-        s.set_workspace_read_only(true);
+        s.set_workspace_access(WorkspaceAccess::Loading);
         s.pen(event(&s, 1, PenPhase::Down, 1.));
         s.pen(event(&s, 2, PenPhase::Move, 1.));
         s.pen(event(&s, 3, PenPhase::Up, 1.));
@@ -10474,15 +10470,15 @@ mod tests {
             })
             .unwrap();
         assert!(reply.handled && s.interaction.keys.is_empty());
-        s.set_workspace_read_only(false);
+        s.set_workspace_access(WorkspaceAccess::Writable);
         s.pen(event(&s, 5, PenPhase::Down, 1.));
         s.frame(6, 6).unwrap();
-        s.set_workspace_read_only(true);
+        s.set_workspace_access(WorkspaceAccess::OwnerLost);
         s.pen(event(&s, 7, PenPhase::Up, 1.));
         s.frame(8, 8).unwrap();
         assert_ne!(s.engine.document(), &before);
         s.require_workspace_idle().unwrap();
-        s.set_workspace_read_only(false);
+        s.set_workspace_access(WorkspaceAccess::Writable);
         invoke(&mut s, CommandId::Undo);
         assert_live_artwork_eq(s.engine.document(), &before);
     }
@@ -10491,7 +10487,7 @@ mod tests {
     fn read_only_workspace_disables_commands_until_it_is_ready() {
         let mut s = session(Platform::Android);
         assert!(s.command_flags(CommandId::OpenDocument).0);
-        s.set_workspace_read_only(true);
+        s.set_workspace_access(WorkspaceAccess::Loading);
         assert!(!s.command_flags(CommandId::OpenDocument).0);
         assert!(!s.state.commands.iter().find(|c| c.id == CommandId::OpenDocument).unwrap().enabled);
         assert_eq!(s.disabled_reason_unchecked(CommandId::OpenDocument).as_ref(), "The workspace is still loading");
@@ -10499,9 +10495,158 @@ mod tests {
             s.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap_err(),
             "The workspace is still loading. Try again when it is ready."
         );
-        s.set_workspace_read_only(false);
+        s.set_workspace_access(WorkspaceAccess::Writable);
         assert!(s.command_flags(CommandId::OpenDocument).0);
         assert!(s.state.commands.iter().find(|c| c.id == CommandId::OpenDocument).unwrap().enabled);
+    }
+
+    #[test]
+    fn workspace_completions_wait_while_checking_and_refuse_on_owner_lost() {
+        use crate::brush_library::BrushLibraryAction;
+        use crate::brush_pack::{BrushArchiveKind, BrushArchiveManifest, PackBrush, PortableBrushRef, RestoreBackupMode};
+        use crate::paper_library::{PaperEntry, PaperRequest};
+        use crate::saved_profiles::ProfileTarget;
+        use crate::{BrushSettingsAction, ColorAction, ColorLibraryAction, ExportDialogCapabilities, ExportDialogContext, ExportFormat, ExportPresets, ExportProfile, PreferenceAction, TipTarget};
+        use layer_core::color::{RgbColor, RgbSpace};
+        use layer_core::DefaultBrushPreset;
+
+        let mut s = session(Platform::Android);
+        s.configure_workspace_manager(ManagedWorkspace {
+            id: "ws-1".into(),
+            name: "Painting".into(),
+            baseline: durable_layout(&s.state.workspace.layout),
+            switcher: Vec::new(),
+            choices: Vec::new(),
+        }).unwrap();
+
+        let _ = s.set_workspace_access(WorkspaceAccess::Checking);
+        assert_eq!(s.disabled_reason_unchecked(CommandId::OpenDocument).as_ref(), "The workspace is still loading");
+        assert_eq!(
+            s.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap_err(),
+            "The workspace is still loading. Try again when it is ready."
+        );
+        let _ = s.set_workspace_access(WorkspaceAccess::OwnerLost);
+        assert_eq!(s.disabled_reason_unchecked(CommandId::OpenDocument).as_ref(), "Workspace ownership needs recovery");
+        assert_eq!(
+            s.dispatch(UiAction::Invoke { command: CommandId::OpenDocument }).unwrap_err(),
+            "Workspace ownership needs recovery. Use Save as New Workspace or export a backup."
+        );
+        let _ = s.set_workspace_access(WorkspaceAccess::Writable);
+
+        let exported_keymap = crate::keymaps::export(&s.state.settings);
+        s.dispatch(UiAction::Invoke { command: CommandId::Settings }).unwrap();
+        s.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+        let export_id = s.state.requests.last().unwrap().id;
+        let source = s.capture_project_export(export_id).unwrap();
+        let context = ExportDialogContext::new(source, ExportDialogCapabilities { formats: vec![ExportFormat::Png], profile_import: true }, Vec::new());
+        s.begin_export_dialog(export_id, context, ExportPresets::default()).unwrap();
+
+        let stamp_preset = DefaultBrushPreset::Paintbrush as u32;
+        s.dispatch(UiAction::SelectBrush { id: stamp_preset }).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: TipTarget::Primary } }).unwrap();
+        let tip_req = s.state.requests.iter().rev()
+            .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id)).unwrap();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTexture }).unwrap();
+        let tex_req = s.state.requests.iter().rev()
+            .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::Import { layer: None } }).then_some(r.id)).unwrap();
+
+        let tip_pixels = vec![200u8; 32 * 32];
+        let tip_id = layer_core::tip_masks::tip_identity(32, 32, &tip_pixels);
+        let tip_entry = PaperEntry {
+            id: tip_id.clone(),
+            name: "Tip".into(),
+            bytes: 512,
+            preview: layer_core::tip_masks::tip_preview_pixels(32, 32, &tip_pixels).into(),
+        };
+        let mut tex_builder = layer_core::color::source::SourceBuilder::new(
+            [16, 16],
+            layer_core::color::source::SourceInterpretation {
+                channels: layer_core::color::source::SourceChannels::Gray,
+                depth: layer_core::color::SampleDepth::U8,
+                profile: Default::default(),
+                profile_assumed: false,
+            },
+            1 << 20,
+        ).unwrap();
+        for _ in 0..16 { tex_builder.push_row(&[90u8; 16]).unwrap(); }
+        let tex_source = tex_builder.finish().unwrap();
+        let tex_id = crate::paper_library::paper_identity(&tex_source).unwrap();
+        let tex_mask = crate::paper_library::texture_mask(&tex_source);
+        let tex_entry = PaperEntry {
+            id: tex_id.clone(),
+            name: "Grain".into(),
+            bytes: 256,
+            preview: vec![90; layer_core::paper::PREVIEW_SIZE * layer_core::paper::PREVIEW_SIZE].into(),
+        };
+        let mut backup = BrushArchiveManifest::empty(BrushArchiveKind::Backup);
+        backup.brushes.push(PackBrush {
+            uid: layer_core::PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Pencil),
+            name: "Backup Pencil".into(),
+            set: None,
+            settings: Default::default(),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: None,
+            second_tip: None,
+            texture: None,
+            brush_type: None,
+            options: None,
+            meta: None,
+        });
+
+        let palettes_before = s.state.color_library.palettes.len();
+        let tip_before = s.tools.tip_of(stamp_preset, TipTarget::Primary).unwrap();
+        let tex_before = s.tools.textures.get(&stamp_preset).cloned();
+
+        let _ = s.set_workspace_access(WorkspaceAccess::Checking);
+        s.dispatch_workspace_completion(UiAction::Color {
+            action: ColorAction::Library {
+                action: ColorLibraryAction::Import { name: "Queued Palette".into(), swatches: vec![("Red".into(), RgbColor::new(RgbSpace::Srgb, [1.0, 0.0, 0.0, 1.0]).unwrap())] },
+            },
+        }).unwrap();
+        s.dispatch_workspace_completion(UiAction::Preferences { action: PreferenceAction::ImportKeymap { text: exported_keymap } }).unwrap();
+        s.adopt_saved_profile(ProfileTarget::Export { id: export_id }, Ok(ExportProfile::builtin(RgbSpace::DisplayP3))).unwrap();
+        s.tip_imported(Some(tip_req), vec![tip_entry.clone()], &tip_id, 32, 32, tip_pixels.clone().into()).unwrap();
+        s.paper_imported(Some(tex_req), None, vec![tex_entry.clone()], &tex_id, tex_source.clone(), tex_mask.clone()).unwrap();
+        s.dispatch_workspace_completion(UiAction::BrushLibrary {
+            action: BrushLibraryAction::CommitRestoreBackup { manifest: Box::new(backup), mode: RestoreBackupMode::Merge },
+        }).unwrap();
+
+        assert_eq!(s.state.color_library.palettes.len(), palettes_before);
+        assert!(s.preferences().unwrap().keymap.import.is_none());
+        assert_eq!(s.export_dialog_recipe(export_id).unwrap().profile, ExportProfile::builtin(RgbSpace::Srgb));
+        assert_eq!(s.tools.tip_of(stamp_preset, TipTarget::Primary).unwrap(), tip_before);
+        assert_eq!(s.tools.textures.get(&stamp_preset).cloned(), tex_before);
+
+        s.managed_workspace = None;
+        let _ = s.set_workspace_access(WorkspaceAccess::Writable);
+        assert!(s.state.color_library.palettes.iter().any(|p| p.name == "Queued Palette"));
+        assert!(s.preferences().unwrap().keymap.import.is_some());
+        assert_eq!(s.export_dialog_recipe(export_id).unwrap().profile, ExportProfile::builtin(RgbSpace::DisplayP3));
+        assert_ne!(s.tools.tip_of(stamp_preset, TipTarget::Primary).unwrap(), tip_before);
+        assert_ne!(s.tools.textures.get(&stamp_preset).cloned(), tex_before);
+        assert!(s.tools.brushes.values().any(|b| b.name == "Backup Pencil"));
+
+        let palettes_after = s.state.color_library.palettes.len();
+        s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: TipTarget::Primary } }).unwrap();
+        let tip_req2 = s.state.requests.iter().rev()
+            .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id)).unwrap();
+        let _ = s.set_workspace_access(WorkspaceAccess::Checking);
+        s.dispatch_workspace_completion(UiAction::Color {
+            action: ColorAction::Library {
+                action: ColorLibraryAction::Import { name: "Dropped Palette".into(), swatches: vec![("Blue".into(), RgbColor::new(RgbSpace::Srgb, [0.0, 0.0, 1.0, 1.0]).unwrap())] },
+            },
+        }).unwrap();
+        let _ = s.set_workspace_access(WorkspaceAccess::OwnerLost);
+        assert_eq!(s.state.color_library.palettes.len(), palettes_after);
+        assert_eq!(
+            s.state.notice.as_ref().unwrap().text,
+            "Workspace ownership needs recovery. Use Save as New Workspace or export a backup."
+        );
+        let tip_err = s.tip_imported(Some(tip_req2), vec![tip_entry], &tip_id, 32, 32, tip_pixels.into()).unwrap_err();
+        assert_eq!(tip_err, "Workspace ownership needs recovery. Use Save as New Workspace or export a backup.");
+        s.dispatch(UiAction::CompleteRequest { id: tip_req2, error: None }).unwrap();
     }
 
     #[test]
@@ -10617,7 +10762,7 @@ mod tests {
     fn host_acknowledgements_finish_during_workspace_transition_and_ownership_recovery() {
         let mut s = session(Platform::Gtk);
         for read_only in [false, true] {
-            s.set_workspace_read_only(false);
+            s.set_workspace_access(WorkspaceAccess::Writable);
             s.dispatch(UiAction::SetTheme {
                 theme: Some(Theme::Dark),
             })
@@ -10631,7 +10776,7 @@ mod tests {
                 .id;
             let artwork = s.engine.document().clone();
             if read_only {
-                s.set_workspace_read_only(true);
+                s.set_workspace_access(WorkspaceAccess::OwnerLost);
             } else {
                 s.begin_workspace_transition().unwrap();
             }
@@ -14520,7 +14665,7 @@ mod tests {
                     s.state.settings.zen_show_capy = show;
                     s.state.settings_open = settings;
                     s.state.customization.toolbar_manager = customization.then(Default::default);
-                    s.workspace_read_only = read_only;
+                    s.workspace_access = if read_only { WorkspaceAccess::OwnerLost } else { WorkspaceAccess::Writable };
                     s.workspace_transition = transitioning;
                     s.interaction.keep_chrome_until_contact = until_contact;
                     s.interaction.facts = facts;
@@ -14683,7 +14828,7 @@ mod tests {
             for navigate in [false, true] {
                 let mut s = UiSession::blank_on_screen(Recorder::default(), [1, 1], platform,
                     Localizer::shared(UiLanguage::English), Some(crate::ScreenInfo { extent: [1206, 2622], ppi: None })).unwrap();
-                s.set_workspace_read_only(true);
+                s.set_workspace_access(WorkspaceAccess::Loading);
                 let stamp = s.session_stamp();
                 s.set_viewport([402., 874.], [1206, 2622]).unwrap();
                 assert!(s.initial_fit);
@@ -18081,10 +18226,10 @@ mod tests {
                         .unwrap();
                     }
                     "readonly" => {
-                        app.set_workspace_read_only(true);
+                        app.set_workspace_access(WorkspaceAccess::OwnerLost);
                         app.dispatch(gesture(ContactPhase::Up, 0.65, app.state.layer_properties.epoch)).unwrap();
                         assert!(app.dispatch(gesture(ContactPhase::Down, 0.5, app.state.layer_properties.epoch)).is_err());
-                        app.set_workspace_read_only(false);
+                        app.set_workspace_access(WorkspaceAccess::Writable);
                     }
                     "invalid" => {
                         assert!(app.dispatch(gesture(ContactPhase::Move, f32::NAN, app.state.layer_properties.epoch)).is_err());
@@ -21361,9 +21506,9 @@ mod tests {
             let enabled = |app: &UiSession<Recorder>| app.state.layer_tools.footer.iter()
                 .find(|slot| slot.button == LayerFooterButton::NewLayer).unwrap().item.enabled;
             assert!(enabled(&app));
-            app.set_workspace_read_only(true);
+            app.set_workspace_access(WorkspaceAccess::OwnerLost);
             assert!(!enabled(&app), "{platform:?}: a locked workspace disables the footer");
-            app.set_workspace_read_only(false);
+            app.set_workspace_access(WorkspaceAccess::Writable);
             assert!(enabled(&app), "{platform:?}: unlocking restores the footer");
             let command_buttons = |app: &UiSession<Recorder>| app.state.layer_tools.footer.iter()
                 .filter(|slot| matches!(slot.button, LayerFooterButton::NewLayer | LayerFooterButton::NewVectorLayer

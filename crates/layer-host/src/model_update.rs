@@ -544,8 +544,8 @@ mod tests {
         let mut retained: Value = serde_json::from_slice(
             &host.take_model_update_bytes().unwrap().unwrap(),
         ).unwrap();
-        for (read_only, enabled) in [(true, false), (false, true)] {
-            host.session.set_workspace_read_only(read_only);
+        for (access, enabled) in [(layer_ui::WorkspaceAccess::Loading, false), (layer_ui::WorkspaceAccess::Writable, true)] {
+            host.session.set_workspace_access(access);
             let patch: Value = serde_json::from_slice(
                 &host.take_model_update_bytes().unwrap().unwrap(),
             ).unwrap();

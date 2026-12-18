@@ -10,7 +10,7 @@ pub use saved_data::*;
 use layer_render::CanvasRenderer;
 use layer_ui::{
     CustomizationAction, DockLayout, HostRequestKind, LayoutChange, LayoutRead, LayoutRevision, Panel, PanelConfig, Platform,
-    PreparedWorkspace, UiAction, UiChange, UiSession, WorkspaceAdmission, WorkspaceCommand, regions,
+    PreparedWorkspace, UiAction, UiChange, UiSession, WorkspaceAccess, WorkspaceAdmission, WorkspaceCommand, regions,
 };
 use std::{
     collections::VecDeque,
@@ -521,6 +521,16 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
     pub fn observe<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64) {
         self.observe_state(session, now, false);
     }
+    fn set_access<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, access: WorkspaceAccess, now: u64) -> UiChange {
+        let had_queued = access == WorkspaceAccess::Writable && session.has_queued_brush_input();
+        let mut change = session.set_workspace_access(access);
+        if had_queued {
+            self.route_requests(session, now);
+            merge(&mut change, std::mem::take(&mut self.routed));
+            self.observe_state(session, now, true);
+        }
+        change
+    }
     fn observe_state<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, now: u64, allow_closing: bool) {
         if !self.view.ready || self.transition || self.discard || (self.suspended && !(allow_closing && self.terminating)) {
             return;
@@ -989,7 +999,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     merge(&mut change, self.reject_queued_brush_ops(session));
                 }
                 self.suspended = true;
-                merge(&mut change, session.set_workspace_read_only(true));
+                let access = if matches!(input, WorkspaceInput::Suspend) { WorkspaceAccess::Checking } else { WorkspaceAccess::Closed };
+                merge(&mut change, session.set_workspace_access(access));
                 self.close_after_task = true;
             }
             WorkspaceInput::Resume => {
@@ -1002,7 +1013,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     merge(&mut change, session.reset_document_close());
                 }
                 self.suspended = false;
-                merge(&mut change, session.set_workspace_read_only(true));
+                merge(&mut change, session.set_workspace_access(WorkspaceAccess::Checking));
                 self.close_after_task = false;
                 self.last_renew = 0;
                 self.refresh_preferences = true;
@@ -1652,7 +1663,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         let mut change = std::mem::take(&mut self.routed);
         let mut presentation_changed = false;
         if !self.view.ready {
-            merge(&mut change, session.set_workspace_read_only(true));
+            merge(&mut change, session.set_workspace_access(WorkspaceAccess::Loading));
         }
         // App preferences run independently of layout previews and workspace
         // publication. Their acknowledgement must not select/reload a row.
@@ -1787,7 +1798,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                             self.close_after_task = false;
                             if self.terminating {
                                 self.view.closed = true;
-                                merge(&mut change, session.set_workspace_read_only(true));
+                                merge(&mut change, session.set_workspace_access(WorkspaceAccess::Closed));
                             }
                         }
                         Outcome::Install(install) => self.install = Some(install),
@@ -2003,8 +2014,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     self.view.query.clear();
                     self.close_prompt();
                     self.generation = session.workspace_layout_generation();
-                    merge(&mut change, session.set_workspace_read_only(self.suspended));
                     self.end_transition(session);
+                    let access = if self.suspended { WorkspaceAccess::Checking } else { WorkspaceAccess::Writable };
+                    merge(&mut change, self.set_access(session, access, now));
                     if keep_manager && let Err(error) = self.start_transition(session) { self.set_error(error); }
                     self.pending_binding = self.manager.binding();
                 }
@@ -2053,7 +2065,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 Ok(interrupted) => {
                     self.interrupted = interrupted;
                     self.view.owner_lost = false;
-                    merge(&mut change, session.set_workspace_read_only(self.suspended));
+                    let access = if self.suspended { WorkspaceAccess::Checking } else { WorkspaceAccess::Writable };
+                    merge(&mut change, self.set_access(session, access, now));
                     if let Some(error) = self.renew_error.take()
                         && self.error.as_ref() == Some(&error)
                     {
@@ -2065,7 +2078,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         || !self.manager.lease_valid(now)
                     {
                         self.view.owner_lost = true;
-                        merge(&mut change, session.set_workspace_read_only(true));
+                        merge(&mut change, session.set_workspace_access(WorkspaceAccess::OwnerLost));
+                    } else if !self.suspended {
+                        merge(&mut change, self.set_access(session, WorkspaceAccess::Writable, now));
                     }
                     self.renew_error = Some(e.clone());
                     self.set_error(e);
@@ -2082,8 +2097,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             self.last_renew = now;
             let m = self.manager.clone();
             if !m.lease_valid(now) {
-                self.view.owner_lost = true;
-                merge(&mut change, session.set_workspace_read_only(true));
+                merge(&mut change, session.set_workspace_access(WorkspaceAccess::Checking));
             }
             self.renew = self.spawn(async move {
                 m.revalidate_owner(now).await?;

@@ -65,7 +65,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let UiInput::LayerTouch { ref mut row, .. } = input {
             *row = row.filter(|id| self.state.layers.iter().any(|layer| layer.id == *id));
         }
-        let eligible = !self.workspace_transition && !self.workspace_read_only && !self.state.settings_open && self.require_idle().is_ok();
+        let eligible = !self.workspace_transition && !self.workspace_read_only() && !self.state.settings_open && self.require_idle().is_ok();
         let (handled, action) = self.layer_interaction.touches.contact(&input, self.state.document_file.epoch, self.interaction.touch_policy);
         let mut change = UiChange::default();
         if !eligible { self.layer_interaction.touches.cancel(); }
@@ -75,14 +75,14 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn advance_layer_touches(&mut self, now_ns: u64) -> Result<u32, String> {
         if self.state.document_file.epoch != self.layer_interaction.touches.epoch || self.workspace_transition
-            || self.workspace_read_only || self.state.settings_open || self.require_idle().is_err() {
+            || self.workspace_read_only() || self.state.settings_open || self.require_idle().is_err() {
             self.layer_interaction.touches.cancel();
         }
         let Some(action) = self.layer_interaction.touches.advance(now_ns) else { return Ok(0); };
         Ok(self.perform_layer_gesture(self.layer_interaction.touches.epoch, self.layer_interaction.touches.contacts.scope(), action)?.regions)
     }
     pub(super) fn perform_layer_gesture(&mut self, document_epoch: u64, surface: u64, gesture: LayerGesture) -> Result<UiChange, String> {
-        if self.state.document_file.epoch != document_epoch || self.workspace_transition || self.workspace_read_only
+        if self.state.document_file.epoch != document_epoch || self.workspace_transition || self.workspace_read_only()
             || self.state.settings_open || self.require_idle().is_err() { return Ok(UiChange::default()); }
         let exists = |id| self.state.layers.iter().any(|row| row.id == id);
         let live = match gesture {

@@ -180,7 +180,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn adopt_saved_profile(&mut self, target: ProfileTarget, result: Result<ExportProfile, ColorFeatureError>) -> Result<UiChange, String> {
         match target {
-            ProfileTarget::Export { id } => self.dispatch(UiAction::ExportDialog { id, action: crate::ExportDialogAction::Profile { result } }),
+            ProfileTarget::Export { id } => self.dispatch_workspace_completion(UiAction::ExportDialog { id, action: crate::ExportDialogAction::Profile { result } }),
             ProfileTarget::Interpret { id } => {
                 let regions = match result {
                     Ok(profile) => self.interpret_with(id, profile)?,

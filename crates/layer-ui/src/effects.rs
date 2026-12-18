@@ -1077,7 +1077,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if matches!(&action,EffectAction::Gradient {target:GradientDestination::Tool {..},..}) {
             if phase==ContactPhase::Down {self.require_idle()?;self.layer_interaction.gradient_before=Some(self.layer_interaction.gradient.clone());}
             else if self.layer_interaction.gradient_before.is_none() {return Ok(());}
-            if phase==ContactPhase::Cancel || self.workspace_read_only || self.workspace_transition || self.rendering_suspended {self.cancel_effect_gesture()?;return Ok(());}
+            if phase==ContactPhase::Cancel || self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {self.cancel_effect_gesture()?;return Ok(());}
             if let Err(reason)=self.effect_action_ungated(action) {self.cancel_effect_gesture()?;return Err(reason);}
             if phase==ContactPhase::Up {self.layer_interaction.gradient_before=None;}
             return Ok(());
@@ -1105,7 +1105,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             } else if self.selection_masks.quick_property_gesture.as_ref().is_none_or(|(k, _)| *k != key) {
                 return Ok(());
             }
-            if phase == ContactPhase::Cancel || self.workspace_read_only || self.workspace_transition || self.rendering_suspended {
+            if phase == ContactPhase::Cancel || self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {
                 self.cancel_effect_gesture()?;
                 return Ok(());
             }
@@ -1147,7 +1147,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         if phase == ContactPhase::Cancel
-            || self.workspace_read_only
+            || self.workspace_read_only()
             || self.workspace_transition
             || self.rendering_suspended
         {
@@ -1353,7 +1353,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             None => match self.papers.take_texture_import(request) {
                 crate::paper_library::BrushImportTarget::Apply(preset) => {
                     let asset = layer_core::paper::paper_asset_id(id);
-                    if !self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::TextureImported { preset, asset: asset.clone() }) {
+                    if !self.queue_or_check_workspace_input(crate::brush_library::QueuedBrushInput::TextureImported { preset, asset: asset.clone() })? {
                         match self.apply_imported_texture_to_brush(preset, asset.clone()) {
                             Ok(()) => {}
                             Err(GateError::Deferred) => {

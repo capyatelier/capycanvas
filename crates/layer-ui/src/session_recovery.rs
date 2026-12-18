@@ -246,7 +246,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             system_theme:_,system_accent:_,platform_prediction_available:_,gallery_shown:_,logical_viewport:_,initial_fit:_,restored_view:_,preparation_context:_,toolbar_brushes:_,
             automatic_camera_revision:_,workspace_view_revision:_,divider_drag:_,edge_contacts:_,floating_resize:_,floating_auto_fit:_,workspace_drag:_,workspace_tab_drag:_,
             workspace_drag_tabs:_,workspace_model_revision:_,workspace_content_revision:_,workspace_history:_,
-            workspace_transition:_,workspace_read_only:_,workspace_preview:_,managed_workspace:_,interaction:_,
+            workspace_transition:_,workspace_access:_,workspace_preview:_,managed_workspace:_,interaction:_,
             cursor:_,next_request:_,layer_interaction:_,layer_preview_revisions:_,effect_catalog:_,
             tilt_calibration:_,tilt_meter_changed:_,tools:_,tool_origin:_,pending_tool_drawer:_,new_drawing:_,color_editor:_,palette_prompt:_,paper_picker:_,new_drawing_order:_,canvas_transition:_,profiles:_,brush_op_queue:_,pending_brush_export:_,edit_last_stroke:_,drawer_pickers:_}=self;
         self.require_session_capture()?;

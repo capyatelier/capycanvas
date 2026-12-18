@@ -208,6 +208,16 @@ impl WorkspaceCapture {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceAccess {
+    #[default]
+    Writable,
+    Loading,
+    Checking,
+    OwnerLost,
+    Closed,
+}
+
 pub struct PreparedWorkspace {
     capture: WorkspaceCapture,
 }
@@ -326,17 +336,46 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.workspace_transition = true;
         Ok(())
     }
-    pub fn set_workspace_read_only(&mut self, read_only: bool) -> UiChange {
-        if self.workspace_read_only == read_only {
+    pub fn set_workspace_access(&mut self, access: WorkspaceAccess) -> UiChange {
+        let previous = self.workspace_access;
+        if previous == access {
             return UiChange::default();
         }
-        self.workspace_read_only = read_only;
+        self.workspace_access = access;
         self.refresh_commands();
-        self.changed(regions::COMMANDS, false)
+        let mut change = self.changed(regions::COMMANDS, false);
+        match access {
+            WorkspaceAccess::Writable => {
+                change = change.merged(self.drain_queued_brush_actions());
+            }
+            WorkspaceAccess::OwnerLost => {
+                if self.discard_queued_brush_inputs() {
+                    self.notify(self.workspace_read_only_error());
+                    change = change.merged(self.changed(regions::BRUSH | regions::HOST, false));
+                }
+            }
+            WorkspaceAccess::Closed => {
+                if previous != WorkspaceAccess::Writable {
+                    self.discard_queued_brush_inputs();
+                }
+            }
+            WorkspaceAccess::Loading | WorkspaceAccess::Checking => {}
+        }
+        change
     }
-    /// Whether canvas contacts are refused, as while a stored workspace loads.
+    pub fn workspace_access(&self) -> WorkspaceAccess {
+        self.workspace_access
+    }
     pub fn workspace_read_only(&self) -> bool {
-        self.workspace_read_only
+        self.workspace_access != WorkspaceAccess::Writable
+    }
+    pub(crate) fn workspace_read_only_error(&self) -> &'static str {
+        match self.workspace_access {
+            WorkspaceAccess::OwnerLost => "Workspace ownership needs recovery. Use Save as New Workspace or export a backup.",
+            WorkspaceAccess::Writable | WorkspaceAccess::Loading | WorkspaceAccess::Checking | WorkspaceAccess::Closed => {
+                "The workspace is still loading. Try again when it is ready."
+            }
+        }
     }
     pub fn end_workspace_transition(&mut self) {
         self.workspace_transition = false;

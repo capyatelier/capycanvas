@@ -102,7 +102,7 @@ fn calls(expression: &str, name: &str) -> bool {
 #[test]
 fn production_code_never_discards_a_session_change_with_let_underscore() {
     let methods = change_returning_methods();
-    assert!(methods.contains("dispatch") && methods.contains("set_workspace_read_only") && methods.contains("reset_document_close"));
+    assert!(methods.contains("dispatch") && methods.contains("set_workspace_access") && methods.contains("reset_document_close"));
     let mut violations = Vec::new();
     for krate in PRODUCTION_CRATES {
         let mut files = Vec::new();
@@ -120,9 +120,9 @@ fn production_code_never_discards_a_session_change_with_let_underscore() {
 
 #[test]
 fn the_guard_recognises_a_discarded_change() {
-    let sample = "fn f() { let _ = session.set_workspace_read_only(true); let _unused = 1; let x = session.dispatch(a); }";
+    let sample = "fn f() { let _ = session.set_workspace_access(a); let _unused = 1; let x = session.dispatch(a); }";
     let found = discarded_statements(sample);
     assert_eq!(found.len(), 1);
-    assert!(calls(&found[0], "set_workspace_read_only"));
+    assert!(calls(&found[0], "set_workspace_access"));
     assert!(!calls("self.dispatch_with(a)", "dispatch"));
 }

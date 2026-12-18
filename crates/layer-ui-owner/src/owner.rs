@@ -6617,6 +6617,70 @@ mod tests {
     }
 
     #[test]
+    fn android_brush_pack_picker_returning_while_hidden_imports_once_after_resume() {
+        use ctk_runtime::lifecycle::Lifecycle;
+        use ctk_runtime::services::{FileChoice, FileHandle};
+        use layer_core::DefaultBrushPreset;
+        use layer_ui::brush_library::BrushLibraryAction;
+        use layer_ui::brush_pack::{BrushArchiveKind, BrushArchiveManifest, PackBrush, PortableBrushRef};
+        use layer_ui::ResolvedLibrary;
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-android-brush-import-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        manifest.name = Some("Android Picker Pack".into());
+        manifest.brushes.push(PackBrush {
+            uid: layer_core::PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
+            name: "Picker Ink".into(),
+            set: None,
+            settings: Default::default(),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: None,
+            second_tip: None,
+            texture: None,
+            brush_type: None,
+            options: None,
+            meta: None,
+        });
+        let mut pack_bytes = Vec::new();
+        layer_host::brush_files::write_capybrushes(&mut pack_bytes, &manifest, |_, _| Err(layer_ui::BrushImportRefusal::MissingAsset)).unwrap();
+        let pack_path = dir.join("picker.capybrushes");
+        std::fs::write(&pack_path, &pack_bytes).unwrap();
+
+        let chooser = Arc::new(HeldChooser::default());
+        let mut owner = super::fixture::OwnerFixture::released_with(Platform::Android, layer_host::StorageRoots::within(&dir), chooser.clone());
+        assert!(settle_until(&mut owner, |o| !o.runtime().session.workspace_read_only()));
+
+        owner.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport });
+        assert!(settle_until(&mut owner, |_| !chooser.held.lock().unwrap().is_empty()));
+
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden)));
+        assert!(settle_until(&mut owner, |o| o.runtime().workspaces.as_ref().is_some_and(WorkspaceController::suspend_settled)));
+        assert_eq!(owner.runtime().session.workspace_access(), layer_ui::WorkspaceAccess::Checking);
+
+        let choose = chooser.held.lock().unwrap().remove(0);
+        choose(Ok(FileChoice::Selected(vec![FileHandle::local(pack_path)])));
+        assert!(settle_until(&mut owner, |o| o.runtime().session.has_queued_brush_input() && o.pending_requests() == 0));
+        assert!(owner.runtime().session.state().notice.is_none());
+
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Active)));
+        let pack_count = |o: &super::fixture::OwnerFixture| {
+            let tools = &o.runtime().session.editing_state().tools;
+            let resolved = ResolvedLibrary::of(tools);
+            resolved.all_sets().iter().filter(|&&s| s.is_own() && resolved.set_label(tools, s, o.runtime().session.localization()).as_ref() == "Android Picker Pack").count()
+        };
+        assert!(settle_until(&mut owner, |o| !o.runtime().session.workspace_read_only() && pack_count(o) == 1));
+        assert_eq!(pack_count(&owner), 1);
+        assert_eq!(owner.pending_requests(), 0);
+        assert!(owner.runtime().session.state().notice.as_ref().is_none_or(|n| !n.text.contains("ownership")));
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn cancelling_an_open_in_progress_closes_it_without_an_error() {
         use layer_ui::CommandId;
         let dir = std::env::temp_dir().join(format!("capy-owner-open-cancel-{}", layer_core::PortableId::random()));

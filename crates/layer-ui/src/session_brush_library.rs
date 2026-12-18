@@ -75,14 +75,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.publish_brush_op(receipt)
     }
 
-    fn drain_queued_brush_actions(&mut self) -> UiChange {
+    pub(crate) fn drain_queued_brush_actions(&mut self) -> UiChange {
         let mut combined = UiChange::default();
         while let Some(input) = self.pop_queued_brush_input() {
             let res: GateResult<UiChange> = match input {
                 QueuedBrushInput::Action(action) => {
-                    let was_read_only = std::mem::replace(&mut self.workspace_read_only, false);
+                    let closing = self.workspace_access == crate::WorkspaceAccess::Closed;
+                    if closing { self.workspace_access = crate::WorkspaceAccess::Writable; }
                     let result = self.dispatch(action).map_err(GateError::Failed);
-                    self.workspace_read_only = was_read_only;
+                    if closing { self.workspace_access = crate::WorkspaceAccess::Closed; }
                     result
                 }
                 QueuedBrushInput::TipImported { preset, target, asset, replace_first } => self
@@ -107,7 +108,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             match res {
                 Ok(change) => combined = combined.merged(change),
                 Err(GateError::Deferred) => {}
-                Err(GateError::Failed(error)) => { self.notify(error); combined = combined.merged(self.changed(crate::regions::BRUSH, false)); }
+                Err(GateError::Failed(error)) => { self.notify(error); combined = combined.merged(self.changed(crate::regions::BRUSH | crate::regions::HOST, false)); }
             }
         }
         combined

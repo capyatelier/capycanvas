@@ -979,7 +979,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_stamps.invalidate();
         let asset = layer_core::tip_masks::tip_asset_id(id);
         if let Some((preset, target, replace_first)) = self.papers.take_tip_import(request)
-            && !self.queue_brush_input_if_pending(crate::brush_library::QueuedBrushInput::TipImported { preset, target, asset: asset.clone(), replace_first })
+            && !self.queue_or_check_workspace_input(crate::brush_library::QueuedBrushInput::TipImported { preset, target, asset: asset.clone(), replace_first })?
         {
             match self.apply_imported_tip_to_brush(preset, target, asset.clone(), replace_first) {
                 Ok(()) => {}

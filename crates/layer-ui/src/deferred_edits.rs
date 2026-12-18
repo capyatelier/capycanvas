@@ -650,7 +650,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::WorkspaceManager { command }
                 if self.managed_workspace.as_ref().is_some_and(|w| w.waits_for_idle(command))
         );
-        !(self.rendering_suspended || self.workspace_read_only || self.workspace_transition
+        !(self.rendering_suspended || self.workspace_read_only() || self.workspace_transition
             || (self.deferred_contact().unwrap_or(self.pen_contact) && !configures_brush
                 && !(self.deferred_contact() == Some(true) && held_actions::selects_tool(action))
                 && !edits_layers(action))
