@@ -1449,7 +1449,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         let yields_to_content = slot_open && self.configure.pending.is_none();
         let content_due = yields_to_content && self.shared.canvas_geometry.content_frame_due();
         let period_ns = self.shared.compositor.ui_clock.refresh().unwrap_or(FALLBACK_UI_PERIOD_NS);
-        let content_hidden = render_frame.is_some_and(|frame| frame.hides_content);
+        let content_hidden = render_frame.is_some_and(|frame| frame.hides_content || frame.covers_canvas);
         if let Some(until_ns) = self.content_yield.until(content_due, content_hidden, now_ns, period_ns) {
             return Some(until_ns);
         }
@@ -1712,6 +1712,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         drop(elevated_views);
         drop(target_view);
         self.active_elevated = elevated_layers.len();
+        let covers_canvas = cross_fade.is_none() && render_frame.is_some_and(|frame| frame.covers_canvas);
         self.shared.composed_chrome.publish(
             &target_texture,
             elevated_layers,
@@ -1725,6 +1726,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             coverage,
             fallbacks,
             published_backdrop,
+            covers_canvas,
         );
         self.platform.flush_main_commit();
 

@@ -36,6 +36,7 @@ pub struct ComposedFrame {
     pub coverage: Vec<[u32; 4]>,
     pub glass_fallbacks: Vec<(layer_render_wgpu::BackdropRegion, [f32; 4])>,
     pub chrome: Option<Arc<ComposedChromeState>>,
+    pub covers_canvas: bool,
     pub feedback: u64,
     pub lease: Option<Arc<dyn FrameLease>>,
 }

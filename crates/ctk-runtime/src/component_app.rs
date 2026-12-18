@@ -125,6 +125,7 @@ where
             animating: self.components.has_active_transitions(),
             glass_still: None,
             hides_content: false,
+            covers_canvas: false,
             ime_active: false,
             a11y_changed: false,
         }

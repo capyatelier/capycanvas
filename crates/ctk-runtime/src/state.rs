@@ -913,6 +913,7 @@ pub struct Frame {
     pub chrome_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
     pub glass_still: Option<Arc<ctk_scene::GlassStill>>,
     pub hides_content: bool,
+    pub covers_canvas: bool,
     pub scene: SceneTransaction,
     pub direct_scroll_targets: Vec<DirectScrollTarget>,
 }

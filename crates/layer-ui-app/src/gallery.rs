@@ -1908,6 +1908,7 @@ mod tests {
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        assert!(!host.is_gallery_settled());
 
         let close_start = 2_000_000_000u64;
         view.screen = ScreenMode::Gallery;
@@ -1923,10 +1924,12 @@ mod tests {
             );
             previous = s;
             assert!(s.hide_live_canvas, "close at {ms}ms must keep live canvas hidden: {s:?}");
+            assert_eq!(host.is_gallery_settled(), !s.active, "close at {ms}ms covers canvas only once landed");
             if ms < 500 {
                 assert!(s.hero_rect.is_some(), "close at {ms}ms must target real tile hero: {s:?}");
             }
         }
+        assert!(host.is_gallery_settled());
 
         let open_start = 3_000_000_000u64;
         let mut closed_item = sample_drawing("Alpha", false, false);
@@ -1956,6 +1959,7 @@ mod tests {
                 s.hide_live_canvas,
                 "open at {ms}ms must keep live canvas hidden until CanvasReady: {s:?}"
             );
+            assert!(!host.is_gallery_settled(), "open at {ms}ms must lose settled coverage immediately");
         }
         let ready_t = open_start + 5_000_000_000;
         assert!(host.note_canvas_ready(ready_t));
@@ -1964,6 +1968,7 @@ mod tests {
         let built = host.build_scene(viewport, 1.0, Some(true), fade_t);
         let fade = switch_sample(&host, fade_t);
         assert!(!fade.hide_live_canvas, "late CanvasReady uncovers live canvas during cross-fade");
+        assert!(!host.is_gallery_settled(), "reveal cross-fade never claims settled Gallery coverage");
         assert!(fade.hero_opacity > 0.0 && fade.hero_opacity < 1.0);
         assert_eq!(hero_backings(&built, fade.hero_rect.expect("fading preview")), 0,
             "a dissolving preview fades as one image over the canvas, never over its own paper");
@@ -2003,6 +2008,7 @@ mod tests {
                     let t = start + ms * 1_000_000;
                     let scene = host.build_scene(viewport, 1.0, Some(true), t).scene;
                     let shown = switch_sample(&host, t);
+                    assert!(!host.is_gallery_settled(), "zen={zen} {screen:?} +{ms}ms: in-flight frames never cover canvas");
                     let commands = &scene.display_list.commands;
                     let picture = commands.iter()
                         .rposition(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, .. } if Some(*rect) == shown.hero_rect))
@@ -2013,6 +2019,7 @@ mod tests {
                         "zen={zen} {screen:?} +{ms}ms: {} controls reach {brightest} while the flight fades them to {}", controls.len(), shown.primary_chrome_opacity);
                 }
                 let _ = host.build_scene(viewport, 1.0, Some(true), start + 1_500_000_000);
+                assert_eq!(host.is_gallery_settled(), screen == ScreenMode::Gallery);
             }
         }
     }
@@ -2062,6 +2069,7 @@ mod tests {
             let _ = host.build_scene(viewport, 1.0, Some(true), t);
             let s = switch_sample(&host, t);
             assert!(s.active && s.hero_rect.is_none() && !s.hide_live_canvas && !s.show_secondary, "{ms}ms: the canvas stays put until its picture is ready: {s:?}");
+            assert!(!host.is_gallery_settled(), "{ms}ms: close wait keeps live canvas uncovered");
         }
 
         let ready = close_start + 40_000_000;
@@ -2073,6 +2081,7 @@ mod tests {
             let s = switch_sample(&host, t);
             let hero = s.hero_rect.expect("the drawing flies home");
             assert!(s.hide_live_canvas, "{ms}ms: {s:?}");
+            assert!(!host.is_gallery_settled(), "{ms}ms: closing flight keeps live canvas uncovered");
             let images = hero_images(&built, hero);
             assert!(
                 !images.is_empty() && images.iter().all(|&id| id == whole_slot),
@@ -3401,15 +3410,18 @@ mod tests {
             host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
             host.set_gallery_thumb(alpha_key, 1, alpha_thumb, [1920, 1080]);
             let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+            assert!(host.is_gallery_settled());
             let tile = gallery_part_rect(&host, GalleryPart::Item(0));
             let out = host.pointer_click(rect_center(tile), viewport, tap_at);
             assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::OpenDrawing { target: alpha.clone() }]);
             assert_eq!(host.screen_switch().hero_key(), Some(alpha_key), "the tap starts the flight");
             assert_eq!(host.transition_hero_whole(), Some(alpha_thumb), "the flight carries the tile's picture");
+            assert!(!host.is_gallery_settled(), "UI-first tap loses Gallery coverage before owner answers");
             let mut width = tile.width;
             for ms in [8u64, 16, 24, 32, 40] {
                 let built = host.build_scene(viewport, 1.0, Some(true), frame(ms));
                 assert!(built.hides_live_canvas, "{ms}ms: the flight's frames tell the compositor the live canvas is hidden");
+                assert!(!host.is_gallery_settled(), "{ms}ms: open flight before owner answer never covers canvas");
                 let s = switch_sample(&host, frame(ms));
                 let rect = s.hero_rect.expect("the tapped drawing flies");
                 assert!(rect.width > width, "frame at {ms}ms must grow toward the canvas before the owner answers: {width} -> {rect:?}");
@@ -3455,13 +3467,16 @@ mod tests {
         let landed = host.build_scene(viewport, 1.0, Some(true), frame(1_500));
         assert!(!host.screen_switch().is_animating(), "the opened drawing lands");
         assert!(!landed.hides_live_canvas, "the landed canvas is shown again");
+        assert!(!host.is_gallery_settled());
 
         let (mut host, tile) = tap();
         unsnapped(&mut host, gallery.clone(), frame(48));
         assert_eq!(host.screen_switch().target(), ctk::ScreenTarget::Secondary, "a refused open flies home");
+        assert!(!host.is_gallery_settled());
         let mut width = f32::MAX;
         for ms in [72u64, 120, 160, 200] {
             let _ = host.build_scene(viewport, 1.0, Some(true), frame(ms));
+            assert!(!host.is_gallery_settled(), "reversal at {ms}ms must not cover canvas until landed");
             let rect = switch_sample(&host, frame(ms)).hero_rect.expect("the refused drawing flies home");
             assert!(rect.width < width, "frame at {ms}ms must shrink toward the tile: {width} -> {rect:?}");
             width = rect.width;

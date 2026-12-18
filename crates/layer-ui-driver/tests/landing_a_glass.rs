@@ -367,6 +367,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
                 })),
                 glass_still: None,
                 hides_content: false,
+                covers_canvas: false,
                 effects: Vec::new(),
                 ime_active: false,
                 a11y_changed: false,

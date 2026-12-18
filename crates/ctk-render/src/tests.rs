@@ -3448,9 +3448,9 @@ fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
     chrome.set_textures(&device, [chrome_texture.clone(), chrome_texture.clone()]);
     assert!(chrome.latest().is_none());
     let hover = ctk_scene::PixelRect { x: 20, y: 4, width: 8, height: 8 };
-    chrome.publish(&chrome_texture, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None);
+    chrome.publish(&chrome_texture, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), None, false);
     assert_eq!(chrome.damage_since(0, 1, [48, 32], 0).base, vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }], "a new UI texture damages all of it");
-    chrome.publish(&chrome_texture, Vec::new(), 2, [48, 32], 1.0, 0.0, None, &[hover], &[], Vec::new(), Vec::new(), None);
+    chrome.publish(&chrome_texture, Vec::new(), 2, [48, 32], 1.0, 0.0, None, &[hover], &[], Vec::new(), Vec::new(), None, false);
     assert_eq!(chrome.damage_since(1, 2, [48, 32], 0).base, vec![hover], "later UI frames damage only what they redrew");
     assert!(chrome.damage_since(2, 2, [48, 32], 0).base.is_empty());
     let frame = chrome.latest().unwrap();
@@ -3512,12 +3512,12 @@ fn the_ui_renders_beside_the_frame_the_canvas_holds_and_waits_while_both_are_tak
 
     let (first, age) = chrome.acquire().unwrap();
     assert_eq!(age, 0);
-    chrome.publish(&first, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], canvas_screen.clone(), Vec::new(), None);
+    chrome.publish(&first, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &[], &[], canvas_screen.clone(), Vec::new(), None, false);
     let held = chrome.latest().unwrap();
     let (second, age) = chrome.acquire().unwrap();
     assert!(second != held.texture, "the UI renders its next frame beside the one the canvas is compositing");
     assert_eq!(age, 0);
-    chrome.publish(&second, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &flight, &[], flight.clone(), Vec::new(), None);
+    chrome.publish(&second, Vec::new(), 1, [48, 32], 1.0, 0.0, None, &flight, &[], flight.clone(), Vec::new(), None, false);
     assert!(held.texture == first && held.coverage == canvas_screen, "the held frame keeps its own image and coverage");
     assert_eq!(chrome.damage_since(held.revision, held.revision + 1, [48, 32], 0).base, flight);
 
@@ -3981,7 +3981,7 @@ fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
         elevated: Vec::new(),
         still: None,
     });
-    chrome.publish(&tex0, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(Arc::clone(&backdrop1)));
+    chrome.publish(&tex0, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(Arc::clone(&backdrop1)), false);
     let held = chrome.latest().expect("published chrome frame");
     assert_eq!(held.geometry, 3);
     assert_eq!(held.backdrop.as_ref().map(|b| b.revision), Some(17));
@@ -3993,7 +3993,7 @@ fn composed_chrome_carries_strong_backdrop_across_many_publishes() {
             blur_levels: 3, blur_offset: 2.9, regions: Vec::new(), elevated: Vec::new(),
             still: None,
         });
-        chrome.publish(&tex1, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(next));
+        chrome.publish(&tex1, Vec::new(), 3, [32, 32], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), Some(next), false);
     }
     assert_eq!(held.backdrop.as_ref().map(|b| b.revision), Some(17), "held frame must retain its own strong backdrop after 35+ newer publishes");
     assert_eq!(held.backdrop.as_ref().unwrap().regions.len(), 1);

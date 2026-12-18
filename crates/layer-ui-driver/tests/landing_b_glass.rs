@@ -350,6 +350,7 @@ impl ComposedRig {
             base_cov,
             Vec::new(),
             None,
+            false,
         );
         let frame = self.chrome.latest().unwrap();
         let dmg = self
@@ -732,7 +733,7 @@ fn elevated_drawer_blurs_ordered_lower_stack_survives_delayed_frame_and_updates_
     let bv0 = base0.create_view(&Default::default());
     let ev0 = [elev0[0].create_view(&Default::default())];
     driver.render_layers(device, queue, slot0, &bv0, &ev0, extent, age0, Some(&s_red));
-    chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None);
+    chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None, false);
     let leased_n = chrome.latest().unwrap();
     let before_n = readback_rgba8(device, queue, &leased_n.elevated[0].texture, extent);
 
@@ -742,7 +743,7 @@ fn elevated_drawer_blurs_ordered_lower_stack_survives_delayed_frame_and_updates_
     let bv1 = base1.create_view(&Default::default());
     let ev1 = [elev1[0].create_view(&Default::default())];
     driver.render_layers(device, queue, slot1, &bv1, &ev1, extent, age1, Some(&s_blue));
-    chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None);
+    chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None, false);
     let after_n = readback_rgba8(device, queue, &leased_n.elevated[0].texture, extent);
     assert_eq!(before_n, after_n, "publishing frame N+1 must never mutate leased frame N's elevated pixels");
     assert!(chrome.acquire_layers(device, 1).is_none(), "slot pairing must block third write while frame N is leased");
@@ -1170,6 +1171,7 @@ fn active_split_keeps_docked_label_and_command_count_edits_incremental() {
             vec![PixelRect::full(extent)],
             Vec::new(),
             None,
+            false,
         );
         (out, base, elev[0].clone())
     };
@@ -1293,19 +1295,19 @@ fn closed_drawer_evicts_elevated_textures_and_backdrops_to_zero_without_extra_in
     ]);
     assert_eq!(chrome.elevated_bytes(), 0);
     let (slot0, base0, elev0, _) = chrome.acquire_layers(device, 1).unwrap();
-    chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None);
+    chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
     let (slot1, base1, elev1, _) = chrome.acquire_layers(device, 1).unwrap();
     assert_ne!(slot0, slot1);
-    chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None);
+    chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
     assert_eq!(chrome.elevated_bytes(), 2 * 2560 * 1600 * 4);
     for _ in 0..7 {
         let (_, b, e, _) = chrome.acquire_layers(device, 0).unwrap();
         assert!(e.is_empty());
-        chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None);
+        chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
         assert_eq!(chrome.elevated_bytes(), 2 * 2560 * 1600 * 4);
     }
     let (_, b, _, _) = chrome.acquire_layers(device, 0).unwrap();
-    chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None);
+    chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
     assert_eq!(chrome.elevated_bytes(), 0, "8 idle frames must evict elevated chrome textures to 0 bytes");
 
     let mut presenter = ViewportPresenter::for_renderer(&r, wgpu::TextureFormat::Rgba8Unorm);

@@ -2214,6 +2214,7 @@ mod tests {
             configure_generation: 1,
             glass_still: None,
             hides_content: false,
+            covers_canvas: false,
             scene,
             direct_scroll_targets: Vec::new(),
             chrome_backdrop: None,

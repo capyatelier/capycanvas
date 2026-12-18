@@ -46,6 +46,7 @@ pub struct BuiltAppScene<A> {
     pub animating: bool,
     pub glass_still: Option<Arc<ctk_scene::GlassStill>>,
     pub hides_content: bool,
+    pub covers_canvas: bool,
     pub ime_active: bool,
     pub a11y_changed: bool,
 }
@@ -1232,6 +1233,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                     chrome_backdrop: built.chrome_backdrop,
                     glass_still: built.glass_still,
                     hides_content: built.hides_content,
+                    covers_canvas: built.covers_canvas,
                     scene: built.scene,
                     platform,
                     direct_scroll_targets: built.direct_scroll_targets,
@@ -1928,6 +1930,7 @@ pub(crate) mod tests {
                 animating: self.animating,
                 glass_still: None,
                 hides_content: false,
+                covers_canvas: false,
                 ime_active: self.ime_enabled,
                 a11y_changed: false,
             }

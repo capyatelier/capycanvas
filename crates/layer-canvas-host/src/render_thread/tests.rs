@@ -3012,6 +3012,7 @@ const COMPOSED_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHME
 #[derive(Default)]
 struct PublishedLayer {
     idle: AtomicBool,
+    hidden: AtomicBool,
     fallbacks: std::sync::Mutex<Vec<(layer_render_wgpu::BackdropRegion, [f32; 4])>>,
     chrome: std::sync::Mutex<Option<Arc<crate::composed::ComposedChromeState>>>,
     frame: std::sync::Mutex<Option<ComposedFrame>>,
@@ -3025,11 +3026,15 @@ impl PublishedLayer {
     }
 
     fn publish_extent(&self, texture: &wgpu::Texture, geometry: u64, physical: [u32; 2], scale: f64) {
+        self.publish_covered(texture, geometry, physical, scale, false);
+    }
+
+    fn publish_covered(&self, texture: &wgpu::Texture, geometry: u64, physical: [u32; 2], scale: f64, covers_canvas: bool) {
         {
             let mut frame = self.frame.lock().unwrap();
             let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
             let glass_fallbacks = self.fallbacks.lock().unwrap().clone();
-            *frame = Some(ComposedFrame { texture: texture.clone(), elevated: Vec::new(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), glass_fallbacks, chrome: self.chrome.lock().unwrap().clone(), feedback: 0, lease: None });
+            *frame = Some(ComposedFrame { texture: texture.clone(), elevated: Vec::new(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), glass_fallbacks, chrome: self.chrome.lock().unwrap().clone(), covers_canvas, feedback: 0, lease: None });
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
@@ -3047,6 +3052,7 @@ impl ComposedOverlay for UncoveredOverlay {
 impl ComposedLayer for PublishedLayer {
     fn composes(&self) -> bool { true }
     fn canvas_idle(&self) -> bool { self.idle.load(Ordering::Acquire) }
+    fn canvas_hidden(&self) -> bool { self.hidden.load(Ordering::Acquire) }
     fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
     fn damage_since(&self, _: u64, _: &ComposedFrame) -> ComposedDamage { ComposedDamage::default() }
     fn commit(&self, _: &ComposedFrame, physical: [u32; 2]) { self.committed.lock().unwrap().push(physical); }
@@ -3082,6 +3088,91 @@ fn a_composed_canvas_starts_and_presents_each_ui_frame_over_its_own_pixels() {
     chrome.idle.store(true, Ordering::Release);
     chrome.publish_extent(&texture, 2, [96, 64], 1.0);
     assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "idle canvas presents resized UI alone instead of stalling");
+    harness.stop();
+}
+
+#[test]
+fn composed_present_selector_routes_covered_gallery_to_ui_alone_and_preserves_flights_and_pending_work() {
+    let view = ViewState { width_px: 128, height_px: 128, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    assert_eq!(select_composed_present(true, false, false, false, Some(view), true), ComposedPresent::Ui { draw_held: false });
+    assert_eq!(select_composed_present(false, true, true, true, Some(view), true), ComposedPresent::Ui { draw_held: false });
+    assert_eq!(select_composed_present(false, true, true, true, Some(view), false), ComposedPresent::Ui { draw_held: false });
+    assert_eq!(select_composed_present(false, true, false, true, Some(view), true), ComposedPresent::Canvas(view));
+    assert_eq!(select_composed_present(false, true, false, true, Some(view), false), ComposedPresent::Wait);
+    assert_eq!(select_composed_present(false, false, true, true, Some(view), true), ComposedPresent::Canvas(view));
+    assert_eq!(select_composed_present(false, false, true, true, Some(view), false), ComposedPresent::Wait);
+    assert_eq!(select_composed_present(false, true, true, false, Some(view), true), ComposedPresent::Canvas(view));
+    assert_eq!(select_composed_present(false, true, true, false, Some(view), false), ComposedPresent::Wait);
+    assert_eq!(select_composed_present(false, true, false, true, None, true), ComposedPresent::Ui { draw_held: true });
+    assert_eq!(select_composed_present(false, false, true, true, None, true), ComposedPresent::Ui { draw_held: true });
+    assert_eq!(select_composed_present(false, true, true, false, None, true), ComposedPresent::Ui { draw_held: true });
+}
+
+#[test]
+fn a_covered_gallery_frame_presents_ui_alone_while_uncovered_and_pending_work_present_canvas() {
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance))).unwrap();
+    let make_tex = |w: u32, h: u32| gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed chrome"), size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let full = make_tex(128, 128);
+    let small = make_tex(96, 64);
+    let chrome = Arc::new(PublishedLayer::default());
+    chrome.publish(&full, 0);
+    let mut harness = QuietWorker::start_with_first_present([128, 128], [128, 128], false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
+    while harness.presented_rx.try_recv().is_ok() {}
+
+    let read_inside = |harness: &QuietWorker| {
+        let samples = harness.texels.lock().unwrap().take().unwrap();
+        samples.last().copied().expect("presented frame texel")[1]
+    };
+    let drawing_picture = |[r, g, b, _]: [u8; 4]| r > 150 && g < 100 && b < 100;
+
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    chrome.publish_covered(&full, 0, [128, 128], 1.0, false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok());
+    let uncovered = read_inside(&harness);
+    assert!(drawing_picture(uncovered), "uncovered frame draws the live canvas: {uncovered:?}");
+
+    chrome.hidden.store(true, Ordering::Release);
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    chrome.publish_covered(&full, 0, [128, 128], 1.0, true);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok());
+    assert_eq!(read_inside(&harness), [0, 0, 0, 255], "covered Gallery frame skips the drawing underlay at equal size");
+
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    chrome.publish_covered(&small, 1, [96, 64], 1.0, true);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "covered Gallery presents resized UI alone over retained 128x128 view");
+    assert_eq!(read_inside(&harness), [0, 0, 0, 255]);
+
+    chrome.publish_covered(&small, 1, [96, 64], 1.0, false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_err(), "uncovering restores geometry waiting on mismatched extent");
+
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    chrome.publish_covered(&full, 0, [128, 128], 1.0, false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok());
+    let restored = read_inside(&harness);
+    assert!(drawing_picture(restored), "uncovering restores the first matching canvas: {restored:?}");
+
+    chrome.hidden.store(false, Ordering::Release);
+    chrome.publish_covered(&small, 1, [96, 64], 1.0, true);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_err(), "owner switching to Canvas vetoes covered UI-alone shortcut");
+
+    chrome.hidden.store(true, Ordering::Release);
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    chrome.publish_covered(&full, 0, [128, 128], 1.0, true);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok());
+    assert_eq!(read_inside(&harness), [0, 0, 0, 255]);
+
+    *harness.texels.lock().unwrap() = Some(Vec::new());
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "pending drawing submission still presents behind covered Gallery");
+    let pending = read_inside(&harness);
+    assert!(drawing_picture(pending), "pending drawing work draws live canvas: {pending:?}");
+
     harness.stop();
 }
 
@@ -3821,6 +3912,7 @@ fn composed_chrome_frame_never_uses_another_revisions_still_backdrops() {
                     coverage: Vec::new(),
                     glass_fallbacks: Vec::new(),
                     chrome: Some(chrome),
+                    covers_canvas: false,
                     feedback: 0,
                     lease: None,
                 });
@@ -3971,6 +4063,7 @@ fn startup_chrome_grants_visibility_and_moving_masks_do_not_wake_owner() {
                     coverage: Vec::new(),
                     glass_fallbacks: Vec::new(),
                     chrome: Some(chrome),
+                    covers_canvas: false,
                     feedback: 0,
                     lease: None,
                 });
@@ -4070,7 +4163,7 @@ fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
                 *slot = Some(ComposedFrame {
                     texture: texture.clone(), elevated: Vec::new(), geometry, physical: [texture.width(), texture.height()],
                     scale: 1.0, corner_radius: 0.0, revision, coverage: Vec::new(), glass_fallbacks: Vec::new(),
-                    chrome: Some(chrome), feedback: 0, lease: None,
+                    chrome: Some(chrome), covers_canvas: false, feedback: 0, lease: None,
                 });
             }
             if let Some(present) = self.present.lock().unwrap().clone() { present(); }
@@ -4175,7 +4268,7 @@ fn composed_same_size_document_switch_refreshes_glass_without_stale_previous_doc
                 *slot = Some(ComposedFrame {
                     texture: texture.clone(), elevated: Vec::new(), geometry, physical: [texture.width(), texture.height()],
                     scale: 1.0, corner_radius: 0.0, revision, coverage: Vec::new(), glass_fallbacks: Vec::new(),
-                    chrome: Some(chrome), feedback: 0, lease: None,
+                    chrome: Some(chrome), covers_canvas: false, feedback: 0, lease: None,
                 });
             }
             if let Some(present) = self.present.lock().unwrap().clone() { present(); }

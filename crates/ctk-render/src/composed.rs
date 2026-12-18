@@ -102,6 +102,7 @@ pub struct ChromeFrame {
     pub coverage: Vec<PixelRect>,
     pub glass_fallbacks: Vec<GlassFallback>,
     pub backdrop: Option<Arc<ChromeBackdrop>>,
+    pub covers_canvas: bool,
     pub feedback: u64,
     lease: Option<Arc<ChromeLease>>,
 }
@@ -475,6 +476,7 @@ impl ComposedChrome {
         coverage: Vec<PixelRect>,
         glass_fallbacks: Vec<GlassFallback>,
         backdrop: Option<Arc<ChromeBackdrop>>,
+        covers_canvas: bool,
     ) {
         {
             if let Some(next) = configure { self.queue_configure(next); }
@@ -498,6 +500,7 @@ impl ComposedChrome {
                     coverage,
                     glass_fallbacks,
                     backdrop,
+                    covers_canvas,
                     feedback,
                     lease: None,
                 },

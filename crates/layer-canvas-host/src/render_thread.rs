@@ -154,6 +154,31 @@ impl ChromeStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ComposedPresent {
+    Canvas(ViewState),
+    Ui { draw_held: bool },
+    Wait,
+}
+
+fn select_composed_present(
+    canvas_idle: bool,
+    canvas_hidden: bool,
+    covers_canvas: bool,
+    ui_only: bool,
+    ready_view: Option<ViewState>,
+    shows_over: bool,
+) -> ComposedPresent {
+    if canvas_idle || (covers_canvas && canvas_hidden && ui_only) {
+        return ComposedPresent::Ui { draw_held: false };
+    }
+    match ready_view {
+        Some(view) if shows_over => ComposedPresent::Canvas(view),
+        Some(_) => ComposedPresent::Wait,
+        None => ComposedPresent::Ui { draw_held: true },
+    }
+}
+
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 enum FirstChrome {
     #[default]
@@ -3946,13 +3971,29 @@ impl Worker {
         Duration::from_nanos(2 * period)
     }
 
-    fn canvas_ready_for_composed(&self, chrome: &dyn ComposedLayer) -> bool {
-        !chrome.canvas_idle()
-            && self.last_view.is_some()
-            && self.chrome.can_present()
-            && self.presenter.pipelines_ready(&self.renderer)
-            && self.presenter.chrome_ready()
-            && self.renderer.has_presentable_frame()
+    fn composed_present(&self, chrome: &dyn ComposedLayer, frame: &ComposedFrame) -> ComposedPresent {
+        let ui_only = self.chrome.first == FirstChrome::Visible
+            && !self.pending_present
+            && !self.launch_frame.waiting()
+            && !self.chrome.needs_publication();
+        let ready_view = self.last_view.filter(|_| {
+            self.chrome.can_present()
+                && self.presenter.pipelines_ready(&self.renderer)
+                && self.presenter.chrome_ready()
+                && self.renderer.has_presentable_frame()
+        });
+        let shows_over = frame.shows_over(
+            self.geometry.map_or(0, |geometry| geometry.epoch),
+            self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px]),
+        );
+        select_composed_present(
+            chrome.canvas_idle(),
+            chrome.canvas_hidden(),
+            frame.covers_canvas,
+            ui_only,
+            ready_view,
+            shows_over,
+        )
     }
 
     fn chrome_quiet_deadline(&self, stamp: Stamp) -> Option<u64> {
@@ -3966,8 +4007,7 @@ impl Worker {
         let Some(chrome) = self.composed_chrome() else { return false; };
         let Some(frame) = chrome.latest() else { return false; };
         frame.revision != self.shown_chrome
-            && (!self.canvas_ready_for_composed(chrome.as_ref())
-                || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px])))
+            && !matches!(self.composed_present(chrome.as_ref(), &frame), ComposedPresent::Wait)
     }
 
     fn canvas_shown(&self) -> bool {
@@ -4146,13 +4186,15 @@ impl Worker {
                 self.pending_present = false;
                 return Ok(());
             };
-            match self.last_view.filter(|_| self.canvas_ready_for_composed(chrome.as_ref())) {
-                Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), [view.width_px, view.height_px]) => {
+            match self.composed_present(chrome.as_ref(), &frame) {
+                ComposedPresent::Canvas(view) => {
                     self.present_to_surface(view, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                 }
-                Some(_) => self.pending_present = false,
-                None if frame.revision != self.shown_chrome => self.present_ui_alone(&chrome, &frame)?,
-                None => (),
+                ComposedPresent::Wait => self.pending_present = false,
+                ComposedPresent::Ui { draw_held } if frame.revision != self.shown_chrome => {
+                    self.present_ui_alone(&chrome, &frame, draw_held)?;
+                }
+                ComposedPresent::Ui { .. } => (),
             }
             return Ok(());
         }
@@ -4163,7 +4205,7 @@ impl Worker {
         Ok(())
     }
 
-    fn present_ui_alone(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame) -> Result<(), String> {
+    fn present_ui_alone(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame, draw_held: bool) -> Result<(), String> {
         if !frame.glass_fallbacks.is_empty() && !self.presenter.glass_fallbacks_ready(&self.renderer) { return Ok(()); }
         let view = ViewState { width_px: frame.physical[0].max(1), height_px: frame.physical[1].max(1), document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let present_mode = self.presentation.ui_mode(self.canvas_shown());
@@ -4176,7 +4218,7 @@ impl Worker {
         }
         let scale = OutputScale::new(frame.scale);
         self.presenter.set_corner_radius(frame.corner_radius * scale.factor());
-        self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, !chrome.canvas_idle(), &frame.glass_fallbacks).map_err(error)?;
+        self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, draw_held, &frame.glass_fallbacks).map_err(error)?;
         self.renderer.submit_commands([encoder.finish()]);
         drop(target_view);
         self.child.geometry(Geometry { epoch: frame.geometry, position: [0, 0], scale, corner_radius: frame.corner_radius });

@@ -538,6 +538,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
                 elevated,
                 glass_fallbacks: frame.glass_fallbacks.iter().map(|f| (mask_shape_to_region(f.shape), f.color)).collect(),
                 chrome,
+                covers_canvas: frame.covers_canvas,
                 texture: frame.texture.clone(),
                 geometry: frame.geometry,
                 physical: frame.physical,
@@ -1614,6 +1615,7 @@ impl CtkApp for CapyCtkApp {
             animating: built.animating,
             glass_still: built.glass_still,
             hides_content: built.hides_live_canvas,
+            covers_canvas: self.host.is_gallery_settled(),
             ime_active: self.host.text_input_active(),
             a11y_changed: built.a11y_changed,
         }
@@ -4928,7 +4930,7 @@ mod tests {
             },
         ];
         composed.publish(
-            &tex0, Vec::new(), 1, [128, 64], 1.0, 0.0, None, &[], &[], Vec::new(), fallbacks, backdrop1,
+            &tex0, Vec::new(), 1, [128, 64], 1.0, 0.0, None, &[], &[], Vec::new(), fallbacks, backdrop1, false,
         );
 
         let mut last_backdrop = None;
@@ -4951,7 +4953,7 @@ mod tests {
         assert_eq!(held_state.backdrops.len(), 2, "frame 1 keeps both triangle bridge and rounded panel masks");
         assert_eq!(held.glass_fallbacks.len(), 2, "ComposedUi maps both rounded and triangle fallbacks");
 
-        composed.publish(&tex1, Vec::new(), 1, [128, 64], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), last_backdrop);
+        composed.publish(&tex1, Vec::new(), 1, [128, 64], 1.0, 0.0, None, &[], &[], Vec::new(), Vec::new(), last_backdrop, false);
         let newest = adapter.latest().expect("latest frame after publishing rev 37");
         let newest_state = newest.chrome.as_ref().unwrap();
         assert_eq!(newest_state.revision, 37);
