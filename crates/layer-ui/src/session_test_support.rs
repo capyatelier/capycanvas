@@ -210,6 +210,9 @@ impl CanvasRenderer for Recorder {
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.live_edit_outcomes.pop_front()
     }
+    fn has_live_edit_outcomes(&self) -> bool {
+        !self.live_edit_outcomes.is_empty()
+    }
     fn set_transform_preview(
         &mut self,
         preview: Option<&layer_render::TransformPreview>,
@@ -393,17 +396,13 @@ impl CanvasRenderer for Recorder {
                 layer_render::LiveEditFrameMode::Preview => {
                     if packet.dab_batches.iter().any(|b| b.kind == layer_render::DabBatchKind::Preview) {
                         self.live_preview_submits += 1;
-                        self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Rendered {
-                            attempt: live.attempt,
-                            candidate: live.candidate,
-                        });
+                        if packet.commit_rasters {
+                            self.live_edit_outcomes.push_back(live.outcome(layer_render::LiveEditOutcomeKind::Rendered));
+                        }
                     }
                 }
                 layer_render::LiveEditFrameMode::IntentionalEmpty => {
-                    self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::IntentionalEmpty {
-                        attempt: live.attempt,
-                        candidate: live.candidate,
-                    });
+                    self.live_edit_outcomes.push_back(live.outcome(layer_render::LiveEditOutcomeKind::IntentionalEmpty));
                 }
                 layer_render::LiveEditFrameMode::Settle => {
                     if packet.dab_batches.iter().any(|b| b.kind == layer_render::DabBatchKind::Persistent) {

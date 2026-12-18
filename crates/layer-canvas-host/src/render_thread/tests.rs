@@ -29,6 +29,17 @@ use super::*;
 use crate::composed::{ComposedDamage, PresentLayer};
 use crate::surface::OutputScale;
 
+struct InvalidateOnWake(Arc<FrameReport>, AtomicU64);
+impl WakeHost for InvalidateOnWake {
+    fn wake_canvas(&self) {
+        let attempt = self.1.swap(0, Ordering::AcqRel);
+        if attempt != 0 { self.0.invalidated_live_attempt.fetch_max(attempt, Ordering::AcqRel); }
+    }
+    fn chrome_ready(&self, _: u64) {}
+    fn brush_stamp(&self, _: u64) {}
+    fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+}
+
 pub(super) struct NoopWake;
 impl WakeHost for NoopWake {
     fn wake_canvas(&self) {}
@@ -1215,8 +1226,8 @@ fn a_frame_refused_for_memory_drops_its_contact_and_the_worker_paints_the_next()
         let draw = |renderer: &mut Refusing, pending: &mut VecDeque<Box<Frame>>| loop {
             let frame = match commands.try_recv() { Ok(Command::Frame(frame, _)) => Some(frame), Ok(_) => continue, Err(_) => None };
             let last = frame.is_none();
-            let admitted = admit_frame(frame, pending, |frame| if frame.withdraw_refused(&report) { Ok(true) } else {
-                match submit_frame(renderer, frame, &report) {
+            let admitted = admit_frame(frame, pending, |frame| if frame.withdraw_refused(&report, None) { Ok(true) } else {
+                match submit_frame(renderer, frame, &report, &mut Default::default()) {
                     std::task::Poll::Pending => Ok(false),
                     std::task::Poll::Ready(result) => result.map(|_| true),
                 }
@@ -1383,8 +1394,8 @@ fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_s
     let draw = |renderer: &mut Refusing, pending: &mut VecDeque<Box<Frame>>| loop {
         let frame = match commands.try_recv() { Ok(Command::Frame(frame, _)) => Some(frame), Ok(_) => continue, Err(_) => None };
         let last = frame.is_none();
-        let admitted = admit_frame(frame, pending, |frame| if frame.withdraw_refused(&report) { Ok(true) } else {
-            match submit_frame(renderer, frame, &report) {
+        let admitted = admit_frame(frame, pending, |frame| if frame.withdraw_refused(&report, None) { Ok(true) } else {
+            match submit_frame(renderer, frame, &report, &mut Default::default()) {
                 std::task::Poll::Pending => Ok(false),
                 std::task::Poll::Ready(result) => result.map(|_| true),
             }
@@ -1511,7 +1522,7 @@ fn first_preview_at_the_gpu_worker_boundary(pattern: bool, fit: bool) {
         previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};
     let style=layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),layer_core::StrokeTool::Brush);
     for kind in [layer_render::DabBatchKind::Preview,layer_render::DabBatchKind::Persistent] {
-        let mut frame=next_frame(false);frame.dabs=vec![dab];
+        let mut frame=next_frame(false);frame.dabs=vec![dab].into();
         frame.batches=vec![DabBatch {preview_end:None,stroke_id:layer_core::StrokeId(1),target,kind,
             stroke_start:true,stroke_end:true,first_dab:0,dab_count:1,first_stroke_dab:0,style:style.clone(),damage:dab.bounds()}];
         execute(&mut renderer,frame);
@@ -4672,4 +4683,460 @@ fn browser_composed_chrome_defers_spent_serial_without_spinning_when_visible_or_
     assert_eq!(push_chrome(&mut w, &s), (Some(s.now + BROWSER_PERIOD_NS), 0), "hidden spent serial must pace deferred chrome by one period");
     assert_eq!(s.render_next(&mut w, true).1, 1);
     w.stop();
+}
+
+#[test]
+fn chrome_presents_continue_while_worker_processes_split_wet_preview() {
+    use crate::composed::ComposedChromeState;
+    struct SliderChrome {
+        frame: std::sync::Mutex<Option<ComposedFrame>>,
+        present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
+    }
+    impl SliderChrome {
+        fn new() -> Self {
+            Self { frame: std::sync::Mutex::new(None), present: std::sync::Mutex::new(None) }
+        }
+        fn publish(&self, tex: &wgpu::Texture, rev: u64) {
+            *self.frame.lock().unwrap() = Some(ComposedFrame {
+                texture: tex.clone(),
+                elevated: Vec::new(),
+                geometry: 0,
+                physical: [tex.width(), tex.height()],
+                scale: 1.,
+                corner_radius: 0.,
+                revision: rev,
+                coverage: Vec::new(),
+                glass_fallbacks: Vec::new(),
+                chrome: Some(Arc::new(ComposedChromeState {
+                    revision: rev,
+                    surround: [0., 0., 0., 1.],
+                    backdrops: Vec::new(),
+                    elevated_backdrops: Vec::new(),
+                    style: Default::default(),
+                    still: None,
+                })),
+                covers_canvas: false,
+                feedback: 0,
+                lease: None,
+            });
+            if let Some(p) = self.present.lock().unwrap().clone() {
+                p();
+            }
+        }
+    }
+    impl ComposedLayer for SliderChrome {
+        fn composes(&self) -> bool { true }
+        fn owns_chrome(&self) -> bool { true }
+        fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
+        fn damage_since(&self, _: u64, _: &ComposedFrame) -> ComposedDamage { ComposedDamage::default() }
+        fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
+        fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> {
+            Box::new(UncoveredOverlay)
+        }
+        fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
+        fn canvas_gpu_failed(&self, _: &str) {}
+    }
+
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(),
+        &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    )).unwrap();
+    let tex = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("slider chrome"),
+        size: wgpu::Extent3d { width: 256, height: 256, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+    });
+    gpu.factory.queue().write_texture(
+        tex.as_image_copy(), &vec![0u8; 256 * 256 * 4],
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256 * 4), rows_per_image: None }, tex.size(),
+    );
+    let chrome = Arc::new(SliderChrome::new());
+    chrome.publish(&tex, 1);
+    let mut harness = QuietWorker::start_with_first_present([256, 256], [256, 256], false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
+    while harness.presented_rx.try_recv().is_ok() {}
+
+    let mut oil = layer_core::default_brush(layer_core::DefaultBrushPreset::HogFlat);
+    oil.diameter = 120.0;
+    oil.stabilization.strength = 0.0;
+    let points: Vec<_> = (0..=12).map(|i| layer_core::StrokePoint {
+        position: layer_core::Point { x: 40. + i as f32 * 14., y: 128. },
+        pressure: 0.85, tilt: [0.; 2], twist: 0., elapsed_micros: i * 8_000,
+    }).collect();
+    let stroke = layer_core::Stroke::new(layer_core::StrokeId::transient(10), harness.target, layer_core::StrokeTool::Brush, oil.clone(), Arc::from(points)).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, harness.document.composition().color.space, &mut dabs);
+    let shared: Arc<[Dab]> = Arc::from(dabs.as_slice());
+    let style = layer_render::DabStyle::for_brush(&oil, layer_core::StrokeTool::Brush);
+    let total = shared.len();
+    assert!(total >= 6);
+    let chunk_size = (total / 3).max(1);
+    let mut chrome_rev = 2u64;
+    let mut chrome_presents = 0usize;
+    let mut start = 0usize;
+    while start < total {
+        let end = (start + chunk_size).min(total);
+        let commit = end == total;
+        harness.worker.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+            attempt: layer_core::StrokeId::transient(10),
+            candidate: 1, scene: 0, ordinal: 0, carried_before: false,
+            target: harness.target,
+            mode: layer_render::LiveEditFrameMode::Preview,
+            sub_range: None,
+            tile_size: None,
+            step_work: 0,
+        }));
+        harness.worker.set_shared_dabs(Some(Arc::clone(&shared)));
+        let batch = DabBatch {
+            preview_end: None,
+            stroke_id: layer_core::StrokeId::transient(10),
+            target: harness.target,
+            kind: layer_render::DabBatchKind::Preview,
+            stroke_start: start == 0,
+            stroke_end: commit,
+            first_dab: start as u32,
+            dab_count: (end - start) as u32,
+            first_stroke_dab: start as u64,
+            style: style.clone(),
+            damage: layer_core::Rect::from_extent([256, 256]),
+        };
+        harness.worker.submit(FramePacket {
+            time_seconds: 0.,
+            view: harness.view,
+            document_extent: harness.extent,
+            scene: harness.document.scene(),
+            inspect_mask: None,
+            selection_overlays: None,
+            dabs: &shared,
+            dab_batches: &[batch],
+            restore_rasters: &[],
+            stamp_publication: None,
+            reset_layers: false,
+            commit_rasters: commit,
+            composite_all: false,
+            blend_space: Default::default(),
+        }).unwrap();
+        for _ in 0..3 {
+            chrome.publish(&tex, chrome_rev);
+            chrome_rev += 1;
+            if harness.presented_rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+                chrome_presents += 1;
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !harness.worker.can_submit() {
+            assert!(std::time::Instant::now() < deadline);
+            let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+        }
+        start = end;
+    }
+    assert!(chrome_presents >= 6, "chrome presents must continue during split wet preview chunks: {chrome_presents}");
+    harness.stop();
+}
+
+#[test]
+fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
+    struct GateChrome {
+        frame: std::sync::Mutex<Option<ComposedFrame>>,
+        present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
+    }
+    impl GateChrome {
+        fn new() -> Self { Self { frame: std::sync::Mutex::new(None), present: std::sync::Mutex::new(None) } }
+        fn clear(&self) { *self.frame.lock().unwrap() = None; }
+        fn publish(&self, tex: &wgpu::Texture, revision: u64) {
+            *self.frame.lock().unwrap() = Some(ComposedFrame {
+                texture: tex.clone(),
+                elevated: Vec::new(),
+                geometry: 0,
+                physical: [tex.width(), tex.height()],
+                scale: 1.,
+                corner_radius: 0.,
+                revision,
+                coverage: Vec::new(),
+                glass_fallbacks: Vec::new(),
+                chrome: Some(Arc::new(crate::composed::ComposedChromeState {
+                    revision,
+                    surround: [0., 0., 0., 1.],
+                    backdrops: Vec::new(),
+                    elevated_backdrops: Vec::new(),
+                    style: Default::default(),
+                    still: None,
+                })),
+                covers_canvas: false,
+                feedback: 0,
+                lease: None,
+            });
+            if let Some(p) = self.present.lock().unwrap().clone() { p(); }
+        }
+    }
+    impl ComposedLayer for GateChrome {
+        fn composes(&self) -> bool { true }
+        fn owns_chrome(&self) -> bool { true }
+        fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
+        fn damage_since(&self, _: u64, _: &ComposedFrame) -> ComposedDamage { ComposedDamage::default() }
+        fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
+        fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> {
+            Box::new(UncoveredOverlay)
+        }
+        fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
+        fn canvas_gpu_failed(&self, _: &str) {}
+    }
+
+    let document = layer_ui::new_drawing(128, 128, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let target = document.working.target.unwrap();
+    let before_rev = document.target_raster(target).unwrap().clone();
+    let color = document.composition().color;
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let (presented_tx, presented_rx) = mpsc::channel();
+    let parent = QuietParent(presented_tx, Arc::default(), Arc::default(), true, Arc::default(), Arc::default());
+    let chrome = Arc::new(GateChrome::new());
+    let (mut owner, commands, _chrome_rx, _reply) = channels(color);
+    let report = owner.report.clone();
+    let wake = Arc::new(InvalidateOnWake(report.clone(), AtomicU64::new(0)));
+    let host = WorkerHost {
+        platform: CanvasPlatform::test(),
+        parent: Box::new(parent),
+        transition: None,
+        chrome: Some(chrome.clone()),
+        runtime: Arc::new(crate::platform::test_now_ns as fn() -> u64),
+    };
+    let mut worker = pollster::block_on(Worker::new(
+        host, wake.clone(), Arc::default(), Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: report.clone(), ..WorkerSlots::default() }, color, &localization,
+    )).unwrap();
+    let preparation = Arc::new(PreparationSignal::new(test_waker()));
+    worker.bind_preparation(preparation);
+    let tex = worker.renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("r3-gate-chrome"),
+        size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+    });
+    worker.renderer.queue().write_texture(
+        tex.as_image_copy(), &vec![0u8; 128 * 128 * 4],
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(128 * 4), rows_per_image: None }, tex.size(),
+    );
+    let view = ViewState { width_px: 128, height_px: 128, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    worker.set_view(view, Geometry { epoch: 0, position: [0, 0], scale: OutputScale::new(1.), corner_radius: 0. }).unwrap();
+    worker.chrome.first = FirstChrome::Visible;
+    chrome.publish(&tex, 1);
+
+    owner.geometry = Some(Geometry { epoch: 0, position: [0; 2], scale: OutputScale::ONE, corner_radius: 0. });
+    let startup = layer_render_wgpu::StartupProgress::COMPLETE;
+    let mut timing = crate::timing::Timing::new(worker.renderer.device(), Arc::default(), CanvasPlatform::test());
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+    brush.tip = layer_core::BrushTip::AnalyticEllipse;
+    brush.grain = None;
+    brush.diameter = 48.0;
+    brush.color_rgba_linear = [0.0, 1.0, 0.0, 1.0];
+    let style = layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush);
+    let green_dab = Dab {
+        center: layer_core::Point { x: 64.0, y: 64.0 },
+        radii: [24.0, 24.0],
+        rotation: [1.0, 0.0],
+        motion: [0.0; 2],
+        color_rgba_linear: [0.0, 1.0, 0.0, 1.0],
+        flow: 1.0,
+        hardness: 1.0,
+        texture_sign: [1.0, 1.0],
+        material: [0.0; 4],
+        previous: [0.0; 4],
+        contact: [1.0, 0.0, 0.0, 0.0],
+        previous_contact: [0.0; 4],
+    };
+
+    owner.submit(FramePacket {
+        time_seconds: 0.0, view, document_extent: [128, 128], scene: document.scene(),
+        inspect_mask: None, selection_overlays: None, dabs: &[], dab_batches: &[],
+        restore_rasters: &[], stamp_publication: None, reset_layers: true,
+        commit_rasters: true, composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let mut init_pending = VecDeque::from([queued_frame(&commands)]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while admit_frame(None, &mut init_pending, |f| worker.draw_ready_frame(f, &startup, &report, &mut timing)).unwrap() == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    while !worker.presenter.pipelines_ready(&worker.renderer) || !worker.presenter.chrome_ready() {
+        assert!(std::time::Instant::now() < deadline);
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    owner.in_flight.store(0, Ordering::Release);
+    while presented_rx.try_recv().is_ok() {}
+    let submissions_before_b1 = worker.renderer.metrics().submissions;
+
+    let attempt_b1 = layer_core::StrokeId::transient(10);
+    let startup_blocked = layer_render_wgpu::StartupProgress { canvas_ready: true, brush_ready: false, ..Default::default() };
+    owner.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+        attempt: attempt_b1, candidate: 10, scene: 0, ordinal: 0, carried_before: false, target,
+        mode: layer_render::LiveEditFrameMode::Preview, sub_range: None, tile_size: None, step_work: 4096,
+    }));
+    let batch_b1 = DabBatch {
+        preview_end: None, stroke_id: attempt_b1, target, kind: layer_render::DabBatchKind::Preview,
+        stroke_start: true, stroke_end: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+        style: style.clone(), damage: layer_core::Rect::from_extent([128, 128]),
+    };
+    owner.submit(FramePacket {
+        time_seconds: 0.0, view, document_extent: [128, 128], scene: document.scene(),
+        inspect_mask: None, selection_overlays: None, dabs: &[green_dab], dab_batches: &[batch_b1],
+        restore_rasters: &[(target, before_rev.clone())], stamp_publication: None, reset_layers: false,
+        commit_rasters: true, composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let mut b1_pending = VecDeque::from([queued_frame(&commands)]);
+    assert_eq!(admit_frame(None, &mut b1_pending, |f| worker.draw_ready_frame(f, &startup_blocked, &report, &mut timing)).unwrap(), 0);
+    assert_eq!(b1_pending.len(), 1);
+    owner.cancel_active_stamp(target, attempt_b1);
+    assert!(matches!(commands.try_recv(), Ok(Command::CancelActiveStamp(_, id)) if id == attempt_b1));
+    worker.live_candidates.note_invalidated(attempt_b1.0);
+    assert!(b1_pending[0].live_preview_attempt() == Some(attempt_b1));
+    assert_eq!(admit_frame(None, &mut b1_pending, |f| worker.draw_ready_frame(f, &startup, &report, &mut timing)).unwrap(), 1);
+    owner.in_flight.store(0, Ordering::Release);
+    assert!(b1_pending.is_empty());
+    assert_eq!(worker.renderer.metrics().submissions, submissions_before_b1, "Escape at Barrier 1 must drop pending preview without restoring before or submitting");
+    assert!(presented_rx.try_recv().is_err(), "Escape at Barrier 1 must not present");
+    assert!(report.take_live_edit_outcome().is_none());
+
+    chrome.clear();
+    let attempt_b2 = layer_core::StrokeId::transient(20);
+    let mut b2_drawn = false;
+    let mut last_outcome = None;
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !b2_drawn && std::time::Instant::now() < deadline {
+        owner.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+            attempt: attempt_b2, candidate: 20, scene: 0, ordinal: 0, carried_before: false, target,
+            mode: layer_render::LiveEditFrameMode::Preview, sub_range: None, tile_size: None, step_work: 4096,
+        }));
+        let batch_b2 = DabBatch {
+            preview_end: None, stroke_id: attempt_b2, target, kind: layer_render::DabBatchKind::Preview,
+            stroke_start: true, stroke_end: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+            style: style.clone(), damage: layer_core::Rect::from_extent([128, 128]),
+        };
+        owner.submit(FramePacket {
+            time_seconds: 0.0, view, document_extent: [128, 128], scene: document.scene(),
+            inspect_mask: None, selection_overlays: None, dabs: &[green_dab], dab_batches: &[batch_b2],
+            restore_rasters: &[], stamp_publication: None, reset_layers: false,
+            commit_rasters: true, composite_all: true, blend_space: Default::default(),
+        }).unwrap();
+        let mut b2_pending = VecDeque::from([queued_frame(&commands)]);
+        while !b2_pending.is_empty() && std::time::Instant::now() < deadline {
+            worker.settle(true);
+            if admit_frame(None, &mut b2_pending, |f| worker.draw_ready_frame(f, &startup, &report, &mut timing)).unwrap() == 1 {
+                owner.in_flight.store(0, Ordering::Release);
+                break;
+            }
+            worker.renderer.drive_shader_compilation();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        last_outcome = report.take_live_edit_outcome();
+        if last_outcome.is_some_and(|o| o.kind == layer_render::LiveEditOutcomeKind::Rendered && o.receipt.attempt == attempt_b2) {
+            b2_drawn = true;
+        } else {
+            worker.settle(false);
+            worker.renderer.drive_shader_compilation();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert!(b2_drawn, "attempt 20 must finish drawing before testing publication barrier: last_outcome={last_outcome:?}");
+    assert_eq!(worker.rendered_live_preview, Some(attempt_b2));
+    assert!(presented_rx.try_recv().is_err());
+
+    owner.cancel_active_stamp(target, attempt_b2);
+    assert!(matches!(commands.try_recv(), Ok(Command::CancelActiveStamp(_, id)) if id == attempt_b2));
+    chrome.publish(&tex, 2);
+    worker.pending_present = true;
+    worker.publish_chrome(0).unwrap();
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_err(), "Escape at Barrier 2 must block publication even with pending chrome present");
+    assert!(!report.push_live_edit_outcomes(&mut worker.live_candidates, [layer_render::LiveEditOutcome { receipt: layer_render::LiveEditReceipt { attempt: attempt_b2, candidate: 20, ..Default::default() }, kind: layer_render::LiveEditOutcomeKind::Rendered }], true));
+    assert_eq!(worker.live_candidates.nonempty.presented, 0);
+    assert_eq!(worker.live_candidates.on_present(true), (None, None));
+
+    let attempt_restore = layer_core::StrokeId::transient(21);
+    owner.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+        attempt: attempt_restore, candidate: 0, scene: 0, ordinal: 0, carried_before: false, target,
+        mode: layer_render::LiveEditFrameMode::Restore, sub_range: None, tile_size: None, step_work: 0,
+    }));
+    owner.submit(FramePacket {
+        time_seconds: 0.0, view, document_extent: [128, 128], scene: document.scene(),
+        inspect_mask: None, selection_overlays: None, dabs: &[], dab_batches: &[],
+        restore_rasters: &[(target, before_rev.clone())], stamp_publication: None, reset_layers: false,
+        commit_rasters: true, composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let mut restore_pending = VecDeque::from([queued_frame(&commands)]);
+    assert_eq!(admit_frame(None, &mut restore_pending, |f| worker.draw_ready_frame(f, &startup, &report, &mut timing)).unwrap(), 1);
+    owner.in_flight.store(0, Ordering::Release);
+    assert!(presented_rx.try_recv().is_ok(), "Restore after Escape must present cleanly");
+    assert_eq!(worker.rendered_live_preview, None);
+
+    let attempt_discarded = layer_core::StrokeId::transient(25);
+    owner.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+        attempt: attempt_discarded, candidate: 25, scene: 0, ordinal: 0, carried_before: false, target,
+        mode: layer_render::LiveEditFrameMode::Preview, sub_range: None, tile_size: None, step_work: 4096,
+    }));
+    let batch_discarded = DabBatch {
+        preview_end: None, stroke_id: attempt_discarded, target, kind: layer_render::DabBatchKind::Preview,
+        stroke_start: true, stroke_end: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+        style: style.clone(), damage: layer_core::Rect::from_extent([128, 128]),
+    };
+    owner.submit(FramePacket {
+        time_seconds: 0.0, view, document_extent: [128, 128], scene: document.scene(),
+        inspect_mask: None, selection_overlays: None, dabs: &[green_dab], dab_batches: &[batch_discarded],
+        restore_rasters: &[], stamp_publication: None, reset_layers: false,
+        commit_rasters: true, composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    wake.1.store(attempt_discarded.0, Ordering::Release);
+    let mut discarded_pending = VecDeque::from([queued_frame(&commands)]);
+    assert_eq!(admit_frame(None, &mut discarded_pending, |f| worker.draw_ready_frame(f, &startup, &report, &mut timing)).unwrap(), 1);
+    owner.in_flight.store(0, Ordering::Release);
+    assert_eq!(wake.1.load(Ordering::Acquire), 0, "Escape must land between submit and the publication check");
+    assert_eq!(worker.rendered_live_preview, Some(attempt_discarded), "a discarded submit still owns the composite");
+    let _ = report.take_live_edit_outcome();
+    chrome.publish(&tex, 3);
+    worker.pending_present = true;
+    worker.publish_chrome(0).unwrap();
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert!(presented_rx.try_recv().is_err(), "a chrome present must not publish a discarded submit");
+    let attempt_restore = layer_core::StrokeId::transient(26);
+    owner.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+        attempt: attempt_restore, candidate: 0, scene: 0, ordinal: 0, carried_before: false, target,
+        mode: layer_render::LiveEditFrameMode::Restore, sub_range: None, tile_size: None, step_work: 0,
+    }));
+    owner.submit(FramePacket {
+        time_seconds: 0.0, view, document_extent: [128, 128], scene: document.scene(),
+        inspect_mask: None, selection_overlays: None, dabs: &[], dab_batches: &[],
+        restore_rasters: &[(target, before_rev.clone())], stamp_publication: None, reset_layers: false,
+        commit_rasters: true, composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let mut restore_pending = VecDeque::from([queued_frame(&commands)]);
+    assert_eq!(admit_frame(None, &mut restore_pending, |f| worker.draw_ready_frame(f, &startup, &report, &mut timing)).unwrap(), 1);
+    owner.in_flight.store(0, Ordering::Release);
+    assert!(presented_rx.try_recv().is_ok());
+
+    let attempt_valid = layer_core::StrokeId::transient(30);
+    owner.set_live_edit_frame(Some(layer_render::LiveEditFrame {
+        attempt: attempt_valid, candidate: 30, scene: 0, ordinal: 0, carried_before: false, target,
+        mode: layer_render::LiveEditFrameMode::Preview, sub_range: None, tile_size: None, step_work: 4096,
+    }));
+    let batch_valid = DabBatch {
+        preview_end: None, stroke_id: attempt_valid, target, kind: layer_render::DabBatchKind::Preview,
+        stroke_start: true, stroke_end: false, first_dab: 0, dab_count: 1, first_stroke_dab: 0,
+        style, damage: layer_core::Rect::from_extent([128, 128]),
+    };
+    owner.submit(FramePacket {
+        time_seconds: 0.0, view, document_extent: [128, 128], scene: document.scene(),
+        inspect_mask: None, selection_overlays: None, dabs: &[green_dab], dab_batches: &[batch_valid],
+        restore_rasters: &[], stamp_publication: None, reset_layers: false,
+        commit_rasters: true, composite_all: true, blend_space: Default::default(),
+    }).unwrap();
+    let mut valid_pending = VecDeque::from([queued_frame(&commands)]);
+    assert_eq!(admit_frame(None, &mut valid_pending, |f| worker.draw_ready_frame(f, &startup, &report, &mut timing)).unwrap(), 1);
+    assert!(presented_rx.try_recv().is_ok(), "valid uncancelled live preview must finish and present");
+    assert_eq!(worker.live_candidates.nonempty.presented, 1);
+    assert!(report.take_live_edit_outcome().is_some_and(|o| o.kind == layer_render::LiveEditOutcomeKind::Rendered
+        && (o.receipt.attempt, o.receipt.candidate) == (attempt_valid, 30)));
 }

@@ -44,7 +44,7 @@ impl Chunk {
     }
 }
 
-struct Chunks { kinds: [Chunk; 2], in_flight: [usize; 2], in_flight_frames: usize, last_gpu_ms: Option<f64>, last_paint: Option<(u64, f64)> }
+struct Chunks { kinds: [Chunk; 2], in_flight: [usize; 2], in_flight_frames: usize, last_gpu_ms: Option<f64>, last_paint: Option<(u64, f64, bool)> }
 impl Default for Chunks {
     fn default() -> Self { Self::new([MOVING_TAPS, IDLE_TAPS]) }
 }
@@ -93,7 +93,7 @@ impl FramePace {
         self.grant = Some(grant);
         grant.taps
     }
-    pub fn submitted(&mut self, encoder: &crate::submission::CommandEncoder, submitted: Instant, paint_cells: u64) {
+    pub fn submitted(&mut self, encoder: &crate::submission::CommandEncoder, submitted: Instant, paint_cells: u64, live_preview: bool) {
         let (Some(grant), Some((begun, earlier))) = (self.grant.take(), self.begun.clone()) else { return };
         let cpu_ms = milliseconds(submitted.saturating_duration_since(begun));
         let (chunks, interval_ms) = (self.chunks.clone(), self.interval_ms(grant.kind));
@@ -103,11 +103,11 @@ impl FramePace {
             let mut guard = chunks.lock().unwrap();
             guard.complete(grant, [cpu_ms, gpu_ms], interval_ms);
             if paint_cells > 0 {
-                guard.last_paint = Some((paint_cells, gpu_ms));
+                guard.last_paint = Some((paint_cells, gpu_ms, live_preview));
             }
         });
     }
-    pub fn take_paint_timing(&self) -> Option<(u64, f64)> {
+    pub fn take_paint_timing(&self) -> Option<(u64, f64, bool)> {
         self.chunks.lock().unwrap().last_paint.take()
     }
     pub fn allow_stamp_preview(&self) -> bool {

@@ -122,6 +122,17 @@ pub(crate) fn record_wet_microbatches(submission:crate::submission::Submission,c
     });
 }
 pub(crate) fn wet_microbatches_per_submission()->Vec<usize> {WET_SUBMISSIONS.with(|recorded|recorded.borrow().iter().map(|(_,count)|*count).collect())}
+std::thread_local! {static STAMP_SUBMISSION_PAIRS:std::cell::RefCell<Vec<(crate::submission::Submission,u64)>>=const {std::cell::RefCell::new(Vec::new())};}
+pub(crate) fn record_stamp_job_pairs(submission:crate::submission::Submission,jobs:&[crate::stamp::binning::TileJob],wet:bool) {
+    let pairs=jobs.iter().fold(0u64,|sum,j|sum.saturating_add(u64::from(if wet {j.dab_start.count_ones()} else {j.dab_count})*u64::from(j.tile_size)*u64::from(j.tile_size)));
+    STAMP_SUBMISSION_PAIRS.with(|recorded|{
+        let mut recorded=recorded.borrow_mut();
+        match recorded.iter_mut().find(|(seen,_)|seen.same(&submission)) {Some((_,total))=>*total=total.saturating_add(pairs),None=>recorded.push((submission,pairs))}
+    });
+}
+pub(crate) fn take_stamp_submission_pairs()->Vec<u64> {
+    STAMP_SUBMISSION_PAIRS.with(|recorded|std::mem::take(&mut *recorded.borrow_mut()).into_iter().map(|(_,pairs)|pairs).collect())
+}
 std::thread_local! {static BRUSH_STAMP_PAIRS:std::cell::RefCell<Vec<u64>>=const {std::cell::RefCell::new(Vec::new())};}
 pub(crate) fn record_brush_stamp_pairs(pairs:u64) {BRUSH_STAMP_PAIRS.with(|recorded|recorded.borrow_mut().push(pairs));}
 pub(crate) fn take_brush_stamp_pairs()->Vec<u64> {BRUSH_STAMP_PAIRS.with(|recorded|std::mem::take(&mut *recorded.borrow_mut()))}

@@ -33,6 +33,8 @@ mod color;
 pub use color::set_color_provider_hook;
 #[cfg(test)]
 mod tests;
+#[cfg(any(test, feature = "test-support"))]
+mod detached_test_support;
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -468,13 +470,16 @@ fn submit_ready_frame<R: CanvasRenderer>(
         Err((_, error)) => Err(error),
     })
 }
-fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, report: &FrameReport)
+fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, report: &FrameReport, candidates: &mut LiveCandidatePresentation)
     -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     loop {
         match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), frame.live_edit_frame, report) {
             std::task::Poll::Ready(Ok(Some(refusal))) => match frame.refuse(report, refusal) {
                 std::task::Poll::Ready(true) => {},
-                std::task::Poll::Ready(false) => return std::task::Poll::Ready(Ok(Some(refusal))),
+                std::task::Poll::Ready(false) => {
+                    if frame.live_preview_attempt() == Some(refusal.stroke) { candidates.failed = Some((refusal.stroke, true)); }
+                    return std::task::Poll::Ready(Ok(Some(refusal)));
+                }
                 std::task::Poll::Pending => return std::task::Poll::Pending,
             },
             submitted => return submitted,
@@ -633,7 +638,7 @@ struct Frame {
     live_edit_frame: Option<layer_render::LiveEditFrame>,
     scene_preview_active: bool,
     selection_overlays: Arc<layer_core::authored::SelectionOverlays>,
-    dabs: Vec<Dab>,
+    dabs: Arc<[Dab]>,
     batches: Vec<DabBatch>,
     restore_rasters: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
     stamp_publication: Option<(SourceTarget, layer_core::raster::RasterRevision)>,
@@ -688,12 +693,37 @@ fn frame_rasters(scene: layer_core::SceneView<'_>) -> Vec<(SourceTarget, layer_c
     outer.chain(layer_render_wgpu::pending_rasters(scene)).filter(|(_, raster)| raster.try_data().is_none()).collect()
 }
 impl Frame {
-    fn withdraw_refused(&mut self, report: &FrameReport) -> bool {
+    fn withdraw_stroke_dabs(&mut self, stroke: layer_core::StrokeId, drew: bool) -> bool {
+        if !self.batches.iter().any(|b| b.stroke_id == stroke) {
+            return false;
+        }
+        let mut dabs = self.dabs.to_vec();
+        let withdrew = layer_render::withdraw_stroke(&mut self.batches, &mut dabs, stroke, drew);
+        if withdrew {
+            self.dabs = Arc::from(dabs);
+        }
+        withdrew
+    }
+    fn live_preview_attempt(&self) -> Option<layer_core::StrokeId> {
+        self.live_edit_frame
+            .filter(|live| matches!(live.mode, layer_render::LiveEditFrameMode::Preview | layer_render::LiveEditFrameMode::IntentionalEmpty))
+            .map(|live| live.attempt)
+    }
+    fn withdraw_refused(&mut self, report: &FrameReport, failed: Option<(layer_core::StrokeId, bool)>) -> bool {
+        let repeat = !self.batches.iter().any(|b| b.kind == layer_render::DabBatchKind::Preview);
+        let failed = |a| failed.is_some_and(|(failed, whole)| failed == a && (whole || repeat));
+        if self.live_preview_attempt().is_some_and(|a| a.0 <= report.invalidated_live_attempt.load(Ordering::Acquire) || failed(a)) {
+            self.batches.clear();
+            self.dabs = Arc::from([]);
+            self.restore_rasters.clear();
+            self.live_edit_frame = None;
+            return true;
+        }
         let mut refusals = report.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         refusals.retain(|refusal| refusal.number > self.memory_refusals);
         let mut withdrew = false;
         for refusal in refusals.iter_mut().filter(|refusal| refusal.stroke.0 != 0 || refusal.steps) {
-            withdrew |= layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, refusal.stroke, refusal.drawn != 0);
+            withdrew |= self.withdraw_stroke_dabs(refusal.stroke, refusal.drawn != 0);
             refusal.steps &= !self.commit_rasters;
         }
         let abandoned = withdrew && self.batches.is_empty();
@@ -703,7 +733,7 @@ impl Frame {
         abandoned
     }
     fn refuse(&mut self, report: &FrameReport, refusal: layer_render::Refusal) -> std::task::Poll<bool> {
-        let trimmed = layer_render::withdraw_stroke(&mut self.batches, &mut self.dabs, refusal.stroke, refusal.drawn != 0);
+        let trimmed = self.withdraw_stroke_dabs(refusal.stroke, refusal.drawn != 0);
         if !trimmed && refusal.drawn != 0 && !self.batches.is_empty() { return std::task::Poll::Pending; }
         let retries = trimmed && !self.batches.is_empty();
         if !retries {
@@ -1017,73 +1047,56 @@ impl Command {
     }
 }
 #[derive(Default)]
+struct LiveCandidateSlot {
+    pending: Option<(layer_core::StrokeId, u64)>,
+    last_presented: u64,
+    presented: u64,
+}
+
+impl LiveCandidateSlot {
+    fn credit(&mut self) -> Option<u64> {
+        let (_, candidate) = self.pending.take().filter(|&(_, c)| c != 0 && c != self.last_presented)?;
+        self.last_presented = candidate;
+        self.presented = self.presented.saturating_add(1);
+        Some(self.presented)
+    }
+}
+
+#[derive(Default)]
 struct LiveCandidatePresentation {
-    pending_nonempty: Option<u64>,
-    last_presented_nonempty: u64,
-    presented_nonempty: u64,
-    pending_empty: Option<u64>,
-    last_presented_empty: u64,
-    presented_empty: u64,
+    nonempty: LiveCandidateSlot,
+    empty: LiveCandidateSlot,
+    invalidated: u64,
+    failed: Option<(layer_core::StrokeId, bool)>,
 }
 
 impl LiveCandidatePresentation {
+    fn note_invalidated(&mut self, attempt_id: u64) {
+        self.invalidated = self.invalidated.max(attempt_id);
+        self.nonempty.pending.take_if(|(a, _)| a.0 <= self.invalidated);
+        self.empty.pending.take_if(|(a, _)| a.0 <= self.invalidated);
+    }
+
     fn note_submitted_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
-        if !matches!(
-            frame.map(|live| live.mode),
-            Some(
-                layer_render::LiveEditFrameMode::Preview
-                    | layer_render::LiveEditFrameMode::IntentionalEmpty
-            )
-        ) {
-            self.pending_nonempty = None;
-            self.pending_empty = None;
+        if !matches!(frame.map(|l| l.mode), Some(layer_render::LiveEditFrameMode::Preview | layer_render::LiveEditFrameMode::IntentionalEmpty)) {
+            (self.nonempty.pending, self.empty.pending) = (None, None);
         }
     }
 
     fn note_outcome(&mut self, outcome: &layer_render::LiveEditOutcome) {
-        match *outcome {
-            layer_render::LiveEditOutcome::Rendered { candidate, .. } => {
-                self.pending_nonempty = Some(candidate);
-                self.pending_empty = None;
-            }
-            layer_render::LiveEditOutcome::IntentionalEmpty { candidate, .. } => {
-                self.pending_empty = Some(candidate);
-                self.pending_nonempty = None;
-            }
-            layer_render::LiveEditOutcome::Refused { candidate, .. } => {
-                if self.pending_nonempty == Some(candidate) {
-                    self.pending_nonempty = None;
-                }
-            }
-            layer_render::LiveEditOutcome::Deferred { .. } => {}
+        use layer_render::LiveEditOutcomeKind::{IntentionalEmpty, Refused, Rendered};
+        let key = (outcome.receipt.attempt, outcome.receipt.candidate);
+        match outcome.kind {
+            Rendered if key.0.0 > self.invalidated => (self.nonempty.pending, self.empty.pending) = (Some(key), None),
+            IntentionalEmpty if key.0.0 > self.invalidated => (self.empty.pending, self.nonempty.pending) = (Some(key), None),
+            Refused if self.nonempty.pending == Some(key) => self.nonempty.pending = None,
+            _ => {}
         }
     }
 
     fn on_present(&mut self, presented: bool) -> (Option<u64>, Option<u64>) {
-        if !presented {
-            return (None, None);
-        }
-        let nonempty = if let Some(candidate) = self.pending_nonempty.take()
-            && candidate != 0
-            && candidate != self.last_presented_nonempty
-        {
-            self.last_presented_nonempty = candidate;
-            self.presented_nonempty = self.presented_nonempty.saturating_add(1);
-            Some(self.presented_nonempty)
-        } else {
-            None
-        };
-        let empty = if let Some(candidate) = self.pending_empty.take()
-            && candidate != 0
-            && candidate != self.last_presented_empty
-        {
-            self.last_presented_empty = candidate;
-            self.presented_empty = self.presented_empty.saturating_add(1);
-            Some(self.presented_empty)
-        } else {
-            None
-        };
-        (nonempty, empty)
+        if !presented { return (None, None); }
+        (self.nonempty.credit(), self.empty.credit())
     }
 }
 
@@ -1114,9 +1127,10 @@ struct FrameReport {
     sent: AtomicU64,
     handled: AtomicU64,
     wet: std::sync::Mutex<layer_render::WetStatus>,
-    paint_timing: std::sync::Mutex<Option<(u64, f64)>>,
+    paint_timing: std::sync::Mutex<Option<(u64, f64, bool)>>,
     live_edit_outcomes: std::sync::Mutex<VecDeque<layer_render::LiveEditOutcome>>,
     has_live_edit_outcomes: AtomicBool,
+    invalidated_live_attempt: AtomicU64,
 }
 #[derive(Clone, Copy)]
 struct Refusal { number: u64, stroke: layer_core::StrokeId, drawn: u64, hits: u64, steps: bool }
@@ -1147,15 +1161,21 @@ impl FrameReport {
         &self,
         candidates: &mut LiveCandidatePresentation,
         outcomes: impl IntoIterator<Item = layer_render::LiveEditOutcome>,
+        commit_rasters: bool,
     ) -> bool {
+        let invalidated = self.invalidated_live_attempt.load(Ordering::Acquire);
+        candidates.note_invalidated(invalidated);
         let mut pushed = false;
         for live_outcome in outcomes {
+            let attempt = live_outcome.receipt.attempt;
+            if attempt.0 <= invalidated { continue; }
             candidates.note_outcome(&live_outcome);
-            let mut queue = self
-                .live_edit_outcomes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            queue.push_back(live_outcome);
+            if !live_outcome.drawn() {
+                candidates.failed = Some((attempt, !commit_rasters));
+            } else {
+                candidates.failed.take_if(|(failed, _)| *failed == attempt);
+            }
+            self.live_edit_outcomes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push_back(live_outcome);
             self.has_live_edit_outcomes.store(true, Ordering::Release);
             pushed = true;
         }
@@ -1215,6 +1235,7 @@ type PresentedSlot = Arc<std::sync::Mutex<Option<PresentedCanvas>>>;
 struct WorkerSlots {
     presented: PresentedSlot,
     navigator: NavigatorSlot,
+    report: Arc<FrameReport>,
 }
 
 /// Two in-flight paint frames, including the frame being presented. GTK never
@@ -1265,6 +1286,7 @@ pub struct RenderWorker {
     last_stamp_display: layer_render::StampDisplay,
     live_edit_frame: Option<layer_render::LiveEditFrame>,
     scene_preview_active: bool,
+    shared_dabs: Option<Arc<[Dab]>>,
     guarded_rasters: Vec<(layer_core::raster::RasterRevision, layer_core::StrokeId)>,
     settling_view: Option<Presentation>,
     memory_refusals: u64,
@@ -1503,6 +1525,7 @@ impl RenderWorker {
                 let slots = WorkerSlots {
                     presented: worker_presented,
                     navigator: worker_navigator,
+                    report: worker_report.clone(),
                 };
                 let opening = Worker::new(WorkerHost { platform, parent, transition, chrome: chrome.clone(), runtime: worker_wait.clock.clone() }, wake, worker_clock, worker_chrome, slots, color, &localization).await;
                 if let Some(chrome) = &chrome {
@@ -1551,7 +1574,7 @@ impl RenderWorker {
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
             startup_generation: 0, launch_requests: Vec::new(), pending_launch: None, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, held_contexts: None,
-            held_snapshots: None,
+            held_snapshots: None, publishes_backing: false, live_frames: None, held_live_outcomes: VecDeque::new(), held_frames: None,
         };
         (worker, detached)
     }
@@ -1608,6 +1631,7 @@ impl RenderWorker {
             last_stamp_display: layer_render::StampDisplay::default(),
             live_edit_frame: None,
             scene_preview_active: false,
+            shared_dabs: None,
             guarded_rasters: Vec::new(),
             settling_view: None,
             memory_refusals: 0,
@@ -1968,7 +1992,7 @@ impl CanvasRenderer for RenderWorker {
     fn memory_headroom(&self) -> Option<u64> {
         self.snapshot_gpu.as_ref().and_then(|gpu| gpu.memory_headroom())
     }
-    fn take_paint_timing(&self) -> Option<(u64, f64)> {
+    fn take_paint_timing(&self) -> Option<(u64, f64, bool)> {
         self.report
             .paint_timing
             .lock()
@@ -2033,6 +2057,9 @@ impl CanvasRenderer for RenderWorker {
         }
     }
     fn cancel_active_stamp(&mut self, target: SourceTarget, stroke_id: layer_core::StrokeId) {
+        if stroke_id.is_transient() {
+            self.report.invalidated_live_attempt.fetch_max(stroke_id.0, Ordering::AcqRel);
+        }
         let _ = self.send(Command::CancelActiveStamp(target, stroke_id));
     }
     fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
@@ -2041,8 +2068,14 @@ impl CanvasRenderer for RenderWorker {
     fn set_scene_preview_active(&mut self, active: bool) {
         self.scene_preview_active = active;
     }
+    fn set_shared_dabs(&mut self, dabs: Option<Arc<[Dab]>>) {
+        self.shared_dabs = dabs;
+    }
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.report.take_live_edit_outcome()
+    }
+    fn has_live_edit_outcomes(&self) -> bool {
+        self.report.has_live_edit_outcomes.load(Ordering::Acquire)
     }
     fn can_submit(&self) -> bool {
         let open = self.submit_open();
@@ -2062,6 +2095,7 @@ impl CanvasRenderer for RenderWorker {
             || !self.launch_presented.is_empty()
             || self.report.retouch_miss.load(Ordering::Acquire) != 0
             || self.report.has_live_edit_outcomes.load(Ordering::Acquire)
+            || self.report.memory_refusals.load(Ordering::Acquire) != self.memory_refusals
         {
             FrameDemand::Work
         } else {
@@ -2403,7 +2437,11 @@ impl CanvasRenderer for RenderWorker {
             selection_overlays: self.selection_overlays.clone(),
             pending_rasters,
             memory_refusals: self.memory_refusals,
-            dabs: packet.dabs.to_vec(),
+            dabs: self
+                .shared_dabs
+                .take()
+                .filter(|s| s.len() == packet.dabs.len())
+                .unwrap_or_else(|| Arc::from(packet.dabs)),
             batches: packet.dab_batches.to_vec(),
             restore_rasters: packet.restore_rasters.to_vec(),
             stamp_publication,
@@ -2468,6 +2506,10 @@ pub struct DetachedWorker {
     artwork_captures: usize,
     held_contexts: Option<Vec<ContextRequest>>,
     held_snapshots: Option<Vec<(layer_render::SnapshotRequest, SnapshotReply)>>,
+    publishes_backing: bool,
+    live_frames: Option<Vec<detached_test_support::LoggedPacket>>,
+    held_live_outcomes: VecDeque<layer_render::LiveEditOutcome>,
+    held_frames: Option<Vec<Frame>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -2498,11 +2540,10 @@ impl DetachedWorker {
                     self.launch_requests.push(request.as_ref().map(|request| request.frame));
                     self.pending_launch = request;
                 }
-                Command::Frame(..) => {
-                    self.in_flight.fetch_sub(1, Ordering::AcqRel);
-                    self.wake.canvas_frames_submitted(1);
-                    self.frames += 1;
-                }
+                Command::Frame(frame, _) => match &mut self.held_frames {
+                    Some(held) => held.push(*frame),
+                    None => self.finish_frame(*frame),
+                },
                 Command::HdrView(rendition) => self.hdr_views.push(rendition),
                 Command::Hidden(hidden) => self.hidden = hidden,
                 _ => {}
@@ -2676,7 +2717,9 @@ struct Worker {
     backing_publications: Vec<layer_core::raster::RasterRevision>,
     hidden: bool,
     carried: PendingRasters,
+    report: Arc<FrameReport>,
     live_candidates: LiveCandidatePresentation,
+    rendered_live_preview: Option<layer_core::StrokeId>,
 }
 impl Worker {
     async fn run(
@@ -3100,8 +3143,15 @@ impl Worker {
                 Command::Liquify(targets) => self.renderer.prepare_liquify(targets),
                 Command::DiscardWash(target) => self.renderer.discard_wash(target),
                 Command::CancelActiveStamp(target, stroke_id) => {
+                    if stroke_id.is_transient() {
+                        report.invalidated_live_attempt.fetch_max(stroke_id.0, Ordering::AcqRel);
+                        self.live_candidates.note_invalidated(stroke_id.0);
+                        self.drop_invalidated_live_preview();
+                    }
                     for frame in &mut pending_frames {
-                        layer_render::withdraw_stroke(&mut frame.batches, &mut frame.dabs, stroke_id, false);
+                        if frame.live_preview_attempt().is_none() {
+                            frame.withdraw_stroke_dabs(stroke_id, false);
+                        }
                     }
                     self.renderer.cancel_active_stamp(target, stroke_id);
                 }
@@ -3293,7 +3343,7 @@ impl Worker {
         wake: Arc<dyn WakeHost>,
         clock: Arc<FrameClock>,
         presented_chrome: Arc<ChromeStatus>,
-        WorkerSlots { presented, navigator }: WorkerSlots,
+        WorkerSlots { presented, navigator, report }: WorkerSlots,
         color: layer_core::color::DocumentColor,
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
@@ -3466,8 +3516,19 @@ impl Worker {
             backing_publications: Vec::new(),
             hidden: false,
             carried: PendingRasters::default(),
+            report,
             live_candidates: LiveCandidatePresentation::default(),
+            rendered_live_preview: None,
         })
+    }
+    fn live_preview_invalidated(&self) -> bool {
+        self.rendered_live_preview.is_some_and(|a| a.0 <= self.report.invalidated_live_attempt.load(Ordering::Acquire))
+    }
+    fn drop_invalidated_live_preview(&mut self) -> bool {
+        if !self.live_preview_invalidated() { return false; }
+        self.pending_present = false;
+        self.live_candidates.note_invalidated(self.report.invalidated_live_attempt.load(Ordering::Acquire));
+        true
     }
     fn check_backing_publications(&mut self) {
         let mut completed = false;
@@ -3490,6 +3551,9 @@ impl Worker {
         self.host_frame().is_some_and(|frame| !frame.active || self.presented_serial == Some(frame.serial))
     }
     fn present_owed(&self) -> bool {
+        if self.live_preview_invalidated() {
+            return false;
+        }
         self.pending_present && self.renderer.has_presentable_frame()
             || self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone())
             || self.chrome.needs_publication() && self.renderer.has_presentable_frame()
@@ -3684,7 +3748,7 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))] timing: &mut crate::timing::Timing,
     ) -> Result<bool, String> {
         let notices = self.preparation_notices();
-        let withdrew = frame.withdraw_refused(report);
+        let withdrew = frame.withdraw_refused(report, self.live_candidates.failed);
         let drawn = if withdrew {
             self.renderer.set_canvas_transition(frame.canvas_transition);
             self.carried.0.append(&mut frame.pending_rasters.0);
@@ -3913,12 +3977,9 @@ impl Worker {
         self.renderer.set_canvas_transition(frame.canvas_transition);
         self.renderer.set_live_edit_frame(frame.live_edit_frame);
         self.renderer.set_scene_preview_active(frame.scene_preview_active);
-        let outcome = submit_frame(&mut self.renderer, frame, report);
+        let outcome = submit_frame(&mut self.renderer, frame, report, &mut self.live_candidates);
         if frame.live_edit_frame.is_some()
-            && report.push_live_edit_outcomes(
-                &mut self.live_candidates,
-                std::iter::from_fn(|| self.renderer.take_live_edit_outcome()),
-            )
+            && report.push_live_edit_outcomes(&mut self.live_candidates, std::iter::from_fn(|| self.renderer.take_live_edit_outcome()), frame.commit_rasters)
         {
             wake_canvas(&self.wake, &self.presented_chrome);
         }
@@ -3933,6 +3994,17 @@ impl Worker {
                 wake_canvas(&self.wake, &self.presented_chrome);
                 return Ok(true);
             },
+        }
+        if let Some(attempt) = frame.live_preview_attempt() {
+            if frame.commit_rasters { self.rendered_live_preview = Some(attempt); }
+            if attempt.0 <= report.invalidated_live_attempt.load(Ordering::Acquire) {
+                self.live_candidates.note_invalidated(attempt.0);
+                self.renderer.cancel_active_stamp(frame.live_edit_frame.unwrap().target, attempt);
+                self.pending_present = false;
+                return Ok(true);
+            }
+        } else if frame.commit_rasters {
+            self.rendered_live_preview = None;
         }
         self.live_candidates.note_submitted_frame(frame.live_edit_frame);
         frame.restore_rasters.clear();
@@ -4178,7 +4250,7 @@ impl Worker {
                 self.presented_serial = self.presented_serial.max(native.presented_serial);
             }
         }
-        if self.host_present_spent() {
+        if self.host_present_spent() || self.drop_invalidated_live_preview() {
             return Ok(());
         }
         if let Some(chrome) = self.composed_chrome() {
@@ -4392,6 +4464,9 @@ impl Worker {
         if let Some(timing) = &timing {
             timing.mark(1);
         }
+        if self.drop_invalidated_live_preview() {
+            return Ok(());
+        }
         self.renderer.submit_commands([commands]);
         if let Ok(mut slot) = self.presented.lock() {
             *slot = self.presenter.presented_canvas_frame().map(|frame| PresentedCanvas {
@@ -4474,6 +4549,8 @@ impl Worker {
         let (credited_nonempty, credited_empty) = self.live_candidates.on_present(presented);
         if let Some(count) = credited_nonempty {
             layer_render_wgpu::performance_trace::counter(c"Capy live edit presented candidates", count);
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(timing) = &timing { timing.live_candidates(count); }
         }
         if let Some(count) = credited_empty {
             layer_render_wgpu::performance_trace::counter(c"Capy live edit presented empty", count);
@@ -4582,7 +4659,11 @@ type CaptureFlight = (Pin<Box<dyn Future<Output = Result<ReadbackImage, layer_re
 mod live_edit_presentation_tests {
     use super::LiveCandidatePresentation;
     use layer_core::StrokeId;
-    use layer_render::LiveEditOutcome;
+    use layer_render::{LiveEditOutcome, LiveEditOutcomeKind, LiveEditReceipt};
+
+    fn live_outcome(kind: LiveEditOutcomeKind, attempt: StrokeId, candidate: u64) -> LiveEditOutcome {
+        LiveEditOutcome { receipt: LiveEditReceipt { attempt, candidate, ..Default::default() }, kind }
+    }
 
     #[test]
     fn live_edit_presented_candidates_counts_each_presented_candidate_once_and_ignores_pans() {
@@ -4590,44 +4671,47 @@ mod live_edit_presentation_tests {
         let frame = |attempt: u64, candidate: u64, mode: layer_render::LiveEditFrameMode| {
             Some(layer_render::LiveEditFrame {
                 attempt: StrokeId::transient(attempt),
-                candidate,
+                candidate, scene: 0, ordinal: 0, carried_before: false,
                 target,
                 mode,
+                sub_range: None,
+                tile_size: None,
+                step_work: 0,
             })
         };
         let mut tracker = LiveCandidatePresentation::default();
-        tracker.note_outcome(&LiveEditOutcome::Deferred { attempt: StrokeId::transient(1), candidate: 1 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Deferred, StrokeId::transient(1), 1));
         tracker.note_submitted_frame(frame(1, 1, layer_render::LiveEditFrameMode::Preview));
         assert_eq!(tracker.on_present(true), (None, None));
 
-        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(2), candidate: 1 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(2), 1));
         tracker.note_submitted_frame(frame(2, 1, layer_render::LiveEditFrameMode::Preview));
         assert_eq!(tracker.on_present(false), (None, None));
         tracker.note_submitted_frame(frame(3, 0, layer_render::LiveEditFrameMode::Restore));
         assert_eq!(tracker.on_present(true), (None, None));
 
-        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(4), candidate: 2 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(4), 2));
         tracker.note_submitted_frame(frame(4, 2, layer_render::LiveEditFrameMode::Preview));
         assert_eq!(tracker.on_present(false), (None, None));
-        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(5), candidate: 3 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(5), 3));
         tracker.note_submitted_frame(frame(5, 3, layer_render::LiveEditFrameMode::Preview));
         assert_eq!(tracker.on_present(true), (Some(1), None));
         assert_eq!(tracker.on_present(true), (None, None));
 
-        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(6), candidate: 3 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(6), 3));
         tracker.note_submitted_frame(frame(6, 3, layer_render::LiveEditFrameMode::Preview));
         assert_eq!(tracker.on_present(true), (None, None));
 
-        tracker.note_outcome(&LiveEditOutcome::IntentionalEmpty { attempt: StrokeId::transient(7), candidate: 4 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::IntentionalEmpty, StrokeId::transient(7), 4));
         tracker.note_submitted_frame(frame(7, 4, layer_render::LiveEditFrameMode::IntentionalEmpty));
         assert_eq!(tracker.on_present(true), (None, Some(1)));
         assert_eq!(tracker.on_present(true), (None, None));
 
-        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(8), candidate: 5 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(8), 5));
         tracker.note_submitted_frame(frame(8, 5, layer_render::LiveEditFrameMode::Preview));
         assert_eq!(tracker.on_present(true), (Some(2), None));
 
-        tracker.note_outcome(&LiveEditOutcome::IntentionalEmpty { attempt: StrokeId::transient(9), candidate: 6 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::IntentionalEmpty, StrokeId::transient(9), 6));
         tracker.note_submitted_frame(frame(9, 6, layer_render::LiveEditFrameMode::IntentionalEmpty));
         assert_eq!(tracker.on_present(true), (None, Some(2)));
     }
@@ -4638,20 +4722,15 @@ mod live_edit_presentation_tests {
         let mut candidates = LiveCandidatePresentation::default();
         assert!(report.push_live_edit_outcomes(
             &mut candidates,
-            [LiveEditOutcome::Rendered {
-                attempt: StrokeId::transient(1),
-                candidate: 1,
-            }],
+            [live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(1), 1)],
+            true,
         ));
         let mut drained = Vec::new();
         let mut step = 0usize;
         let outcomes = std::iter::from_fn(|| {
             step += 1;
             match step {
-                1 => Some(LiveEditOutcome::Rendered {
-                    attempt: StrokeId::transient(2),
-                    candidate: 2,
-                }),
+                1 => Some(live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(2), 2)),
                 2 => {
                     while let Some(outcome) = report.take_live_edit_outcome() {
                         drained.push(outcome);
@@ -4661,7 +4740,7 @@ mod live_edit_presentation_tests {
                 _ => None,
             }
         });
-        assert!(report.push_live_edit_outcomes(&mut candidates, outcomes));
+        assert!(report.push_live_edit_outcomes(&mut candidates, outcomes, true));
         assert_eq!(drained.len(), 2);
         assert!(
             !report
@@ -4678,17 +4757,20 @@ mod live_edit_presentation_tests {
         let frame = |attempt: u64, candidate: u64, mode: layer_render::LiveEditFrameMode| {
             Some(layer_render::LiveEditFrame {
                 attempt: StrokeId::transient(attempt),
-                candidate,
+                candidate, scene: 0, ordinal: 0, carried_before: false,
                 target,
                 mode,
+                sub_range: None,
+                tile_size: None,
+                step_work: 0,
             })
         };
         let mut tracker = LiveCandidatePresentation::default();
-        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(1), candidate: 1 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(1), 1));
         tracker.note_submitted_frame(frame(1, 1, layer_render::LiveEditFrameMode::Preview));
         assert_eq!(tracker.on_present(false), (None, None));
 
-        tracker.note_outcome(&LiveEditOutcome::Deferred { attempt: StrokeId::transient(2), candidate: 2 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Deferred, StrokeId::transient(2), 2));
         tracker.note_submitted_frame(frame(2, 2, layer_render::LiveEditFrameMode::Preview));
         assert_eq!(
             tracker.on_present(true),
@@ -4696,7 +4778,7 @@ mod live_edit_presentation_tests {
             "presenting preserved candidate A after candidate B defers must still credit A"
         );
 
-        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(3), candidate: 3 });
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(3), 3));
         tracker.note_submitted_frame(frame(3, 3, layer_render::LiveEditFrameMode::Preview));
         assert_eq!(tracker.on_present(false), (None, None));
         assert_eq!(
@@ -4704,6 +4786,126 @@ mod live_edit_presentation_tests {
             (Some(2), None),
             "presenting preserved candidate after a Held frame must still credit it"
         );
+    }
+
+    #[test]
+    fn live_edit_invalidated_attempt_dropped_at_dequeue_and_never_presented() {
+        use super::*;
+        let target = layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0));
+        let make_live = |attempt: u64, candidate: u64, mode: layer_render::LiveEditFrameMode| {
+            layer_render::LiveEditFrame {
+                attempt: StrokeId::transient(attempt),
+                candidate, scene: 0, ordinal: 0, carried_before: false,
+                target,
+                mode,
+                sub_range: None,
+                tile_size: None,
+                step_work: 0,
+            }
+        };
+        let mut tracker = LiveCandidatePresentation::default();
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(4), 10));
+        tracker.note_invalidated(StrokeId::transient(4).0);
+        assert_eq!(tracker.on_present(true), (None, None));
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(4), 10));
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::IntentionalEmpty, StrokeId::transient(3), 9));
+        assert_eq!(tracker.on_present(true), (None, None));
+        tracker.note_outcome(&live_outcome(LiveEditOutcomeKind::Rendered, StrokeId::transient(5), 11));
+        assert_eq!(tracker.on_present(true), (Some(1), None));
+
+        let doc = layer_core::Document::new(
+            layer_core::authored::PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let style = layer_render::DabStyle::for_brush(
+            &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),
+            layer_core::StrokeTool::Brush,
+        );
+        let make_frame = |live: layer_render::LiveEditFrame| Frame {
+            overlays: Arc::default(),
+            time_seconds: 0.0,
+            view: ViewState { width_px: 64, height_px: 64, document_to_surface: [1., 0., 0., 1., 0., 0.] },
+            extent: [64, 64],
+            scene: Arc::new(doc.scene().snapshot()),
+            inspect_mask: None,
+            transform_preview: None,
+            fill_preview: None,
+            fill_reveal: None,
+            canvas_transition: layer_render::CanvasFade::default(),
+            live_edit_frame: Some(live),
+            scene_preview_active: false,
+            selection_overlays: Arc::default(),
+            dabs: Arc::from([]),
+            batches: vec![DabBatch {
+                preview_end: None,
+                stroke_id: live.attempt,
+                target,
+                kind: layer_render::DabBatchKind::Preview,
+                stroke_start: true,
+                stroke_end: true,
+                first_dab: 0,
+                dab_count: 0,
+                first_stroke_dab: 0,
+                style: style.clone(),
+                damage: layer_core::Rect::EMPTY,
+            }],
+            restore_rasters: Vec::new(),
+            stamp_publication: None,
+            reset: false,
+            input_order: 0,
+            composite: false,
+            commit_rasters: true,
+            blend_space: layer_core::BlendSpace::Linear,
+            present: true,
+            chrome: ChromePresentation {
+                revision: 0,
+                surround: [0.; 4],
+                backdrops: Vec::new(),
+                panels: Vec::new(),
+                style: Default::default(),
+                backdrop_hold: false,
+                overviews: Vec::new(),
+            },
+            aim: FrameAim::default(),
+            pending_rasters: PendingRasters::default(),
+            memory_refusals: 0,
+            held: layer_render_wgpu::HeadHold::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            queued_ns: 0,
+        };
+        let report = super::FrameReport::default();
+        report.invalidated_live_attempt.store(StrokeId::transient(4).0, Ordering::Release);
+        let mut stale = make_frame(make_live(4, 10, layer_render::LiveEditFrameMode::Preview));
+        assert!(stale.withdraw_refused(&report, None));
+        assert!(stale.batches.is_empty());
+        assert!(stale.live_edit_frame.is_none());
+
+        let mut fresh = make_frame(make_live(5, 11, layer_render::LiveEditFrameMode::Preview));
+        assert!(!fresh.withdraw_refused(&report, None));
+        assert_eq!(fresh.batches.len(), 1);
+        assert_eq!(fresh.live_edit_frame.unwrap().attempt, StrokeId::transient(5));
+
+        let mut candidates = LiveCandidatePresentation::default();
+        let (six, eight) = (StrokeId::transient(6), StrokeId::transient(8));
+        report.push_live_edit_outcomes(&mut candidates, [live_outcome(LiveEditOutcomeKind::Deferred, six, 12)], false);
+        let mut failed_sibling = make_frame(make_live(6, 12, layer_render::LiveEditFrameMode::Preview));
+        assert!(failed_sibling.withdraw_refused(&report, candidates.failed), "a slice after its attempt's failed slice never draws");
+        assert!(failed_sibling.batches.is_empty() && failed_sibling.live_edit_frame.is_none());
+        let mut retry = make_frame(make_live(7, 12, layer_render::LiveEditFrameMode::Preview));
+        assert!(!retry.withdraw_refused(&report, candidates.failed));
+
+        report.push_live_edit_outcomes(&mut candidates, [live_outcome(LiveEditOutcomeKind::Refused, eight, 13)], true);
+        let mut repeat = make_frame(make_live(8, 13, layer_render::LiveEditFrameMode::Preview));
+        repeat.batches.clear();
+        assert!(repeat.withdraw_refused(&report, candidates.failed), "a repeat of a failed final never draws");
+        let mut same_attempt_retry = make_frame(make_live(8, 13, layer_render::LiveEditFrameMode::Preview));
+        assert!(!same_attempt_retry.withdraw_refused(&report, candidates.failed));
+        report.push_live_edit_outcomes(&mut candidates, [live_outcome(LiveEditOutcomeKind::Rendered, eight, 13)], true);
+        let mut later_repeat = make_frame(make_live(8, 13, layer_render::LiveEditFrameMode::Preview));
+        later_repeat.batches.clear();
+        assert!(!later_repeat.withdraw_refused(&report, candidates.failed), "a drawn retry clears the failure");
     }
 }
 

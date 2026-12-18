@@ -8851,3 +8851,280 @@ fn switcher_keeps_surround_step_and_drops_step_over_paper_in_1px_steps() {
     }
     assert!(failures.is_empty(), "Switcher surround-step regressions:\n{}", failures.join("\n"));
 }
+
+#[test]
+fn edit_last_stroke_oil_paint_size_and_strength_in_both_themes() {
+    use ctk_headless::{MouseButton, PenPhase, PenTool};
+    use layer_core::DefaultBrushPreset;
+    let timeout = Duration::from_secs(30);
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let tag = match theme { Theme::Light => "light", Theme::Dark => "dark" };
+        let dir = unique_workspaces_dir(&format!("edit-last-oil-{tag}"));
+        let roots = layer_ui_owner::StorageRoots::within(&dir);
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_workspaces_dir(roots.workspaces())
+                .with_storage_roots(roots),
+        )
+        .expect("launch headless app");
+        headless.open_new_drawing_from_gallery(timeout).expect("new drawing ready");
+        let app = headless.app();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::HogFlat as u32 }).unwrap();
+        app.dispatch(UiAction::SetColor { rgba: [0.82, 0.14, 0.08, 1.0] }).unwrap();
+
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        assert!(
+            headless.wait_until(timeout, || {
+                headless.advance_frame();
+                headless.sync_shell();
+                app.query_owner().is_ok_and(|q| q.paint_ready)
+                    && snap().settings.theme == theme
+                    && snap().brush.brush.preset == DefaultBrushPreset::HogFlat as u32
+            }),
+            "{tag}: Oil Paint ready"
+        );
+
+        let blank_canvas = app.readback_canvas().unwrap().bytes;
+        let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+        let x0 = (area[0] + area[2] * 0.4).round() as f32;
+        let y0 = (area[1] + area[3] * 0.5).round() as f32;
+        let pen = |phase, pos| {
+            headless.inject(HeadlessEvent::Pen {
+                phase,
+                position_logical: pos,
+                pressure: 0.85,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                tool: PenTool::Pen,
+            });
+        };
+        pen(PenPhase::Down, [x0, y0]);
+        headless.advance_ms(16);
+        headless.sync_shell();
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            pen(PenPhase::Move, [x0 + 220.0 * t, y0 + 24.0 * (t * std::f32::consts::PI).sin()]);
+            headless.advance_ms(16);
+            headless.sync_shell();
+        }
+        pen(PenPhase::Up, [x0 + 220.0, y0]);
+        headless.wait_settled(timeout).unwrap();
+        let orig_canvas = app.readback_canvas().unwrap().bytes;
+        assert_ne!(orig_canvas, blank_canvas, "{tag}: Oil Paint stroke must draw onto canvas");
+
+        app.dispatch(UiAction::Invoke { command: CommandId::EditLastStroke }).unwrap();
+        let slider_rect = |author_id: &str| -> Option<([f32; 4], Option<String>)> {
+            let tree = headless.accessibility().latest_tree()?;
+            let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author_id))?;
+            let bounds = node.bounds()?;
+            Some((
+                [
+                    bounds.x0 as f32,
+                    bounds.y0 as f32,
+                    (bounds.x1 - bounds.x0) as f32,
+                    (bounds.y1 - bounds.y0) as f32,
+                ],
+                node.label().map(str::to_owned),
+            ))
+        };
+        assert!(
+            headless.wait_until(Duration::from_secs(10), || {
+                headless.advance_frame();
+                headless.sync_shell();
+                snap()
+                    .commands
+                    .iter()
+                    .any(|c| c.id == CommandId::EditLastStroke && c.selected)
+                    && slider_rect("tool-setting-size-slider").is_some()
+                    && slider_rect("tool-setting-flow-slider").is_some()
+            }),
+            "{tag}: Edit last stroke command selected with Brush size and Strength sliders"
+        );
+
+        let (size_rect, size_label) = slider_rect("tool-setting-size-slider").unwrap();
+        let (flow_rect, flow_label) = slider_rect("tool-setting-flow-slider").unwrap();
+        assert_eq!(size_label.as_deref(), Some("Brush size"), "{tag}: size slider label");
+        assert_eq!(flow_label.as_deref(), Some("Strength"), "{tag}: strength slider label");
+
+        let drag_slider_to = |rect: [f32; 4], fraction: f32| {
+            let mid_y = rect[1] + rect[3] * 0.5;
+            let start = [rect[0] + rect[2] * 0.5, mid_y];
+            let end = [rect[0] + rect[2] * fraction, mid_y];
+            headless.pointer_move(start);
+            headless.sync_shell();
+            headless.pointer_press(MouseButton::Primary, start);
+            headless.sync_shell();
+            for step in 1..=6 {
+                let t = step as f32 / 6.0;
+                headless.pointer_move([start[0] + (end[0] - start[0]) * t, mid_y]);
+                headless.advance_ms(16);
+                headless.sync_shell();
+            }
+            headless.pointer_release(MouseButton::Primary, end);
+            headless.advance_frame();
+            headless.sync_shell();
+        };
+
+        drag_slider_to(size_rect, 0.85);
+        headless.wait_settled(timeout).unwrap();
+        let mut after_size = Vec::new();
+        assert!(
+            headless.wait_until(timeout, || {
+                headless.advance_ms(16);
+                headless.sync_shell();
+                after_size = app.readback_canvas().unwrap().bytes;
+                after_size != orig_canvas
+            }),
+            "{tag}: canvas must follow Oil Paint Brush size edit"
+        );
+
+        drag_slider_to(flow_rect, 0.15);
+        headless.wait_settled(timeout).unwrap();
+        assert!(
+            headless.wait_until(timeout, || {
+                headless.advance_ms(16);
+                headless.sync_shell();
+                let after_strength = app.readback_canvas().unwrap().bytes;
+                after_strength != after_size && after_strength != orig_canvas
+            }),
+            "{tag}: canvas must follow Oil Paint Strength edit"
+        );
+
+        headless.close();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn edit_last_stroke_600_move_slider_drag_publication_parity() {
+    use ctk_headless::{MouseButton, PenPhase, PenTool};
+    use layer_core::DefaultBrushPreset;
+    let timeout = Duration::from_secs(30);
+
+    const PARENT_GPEN_CANVAS_SUBMISSIONS_ALONE: u64 = 315;
+    const PARENT_GPEN_CANVAS_SUBMISSIONS_IN_SUITE: u64 = 325;
+    let run_drag = |preset: DefaultBrushPreset, start_size: f32, tag: &str| -> (u64, u64, u64, u64) {
+        let dir = unique_workspaces_dir(&format!("edit-last-600-{tag}"));
+        let config = HeadlessAppConfig::default()
+            .with_initial_size([1400, 900])
+            .with_refresh_hz(60.0)
+            .with_presentation_mode(PresentationMode::Manual)
+            .with_stepped_loops()
+            .with_workspaces_dir(dir.clone());
+        let headless = HeadlessApp::launch(config).expect("launch headless app");
+        let ready = headless.wait_ready(timeout).expect("ready");
+        let mut vblank = headless.tick_vblank();
+        let app = headless.app();
+        app.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        app.dispatch(UiAction::SetBrushSize { value: start_size }).unwrap();
+        app.dispatch(UiAction::SetColor { rgba: [0.82, 0.14, 0.08, 1.0] }).unwrap();
+
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        let period = headless.clock().period_ns();
+        let step_vblank = |vblank: &mut u64| {
+            let target_ns = *vblank + period;
+            let now = headless.clock().now_ns();
+            if target_ns > now {
+                headless.advance_ns(target_ns - now);
+            }
+            headless.controller().advance_to_next_deadline();
+            *vblank = headless.tick_vblank_at(target_ns);
+            let _ = quiesce(&headless);
+        };
+        assert!(headless.wait_until(timeout, || {
+            step_vblank(&mut vblank);
+            app.query_owner().is_ok_and(|q| q.paint_ready) && snap().brush.brush.preset == preset as u32
+        }));
+
+        let area = ready.work_area_logical;
+        let x0 = (area[0] + area[2] * 0.4).round() as f32;
+        let y0 = (area[1] + area[3] * 0.5).round() as f32;
+        let pen = |phase, pos| {
+            headless.inject(HeadlessEvent::Pen {
+                phase,
+                position_logical: pos,
+                pressure: 0.85,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                tool: PenTool::Pen,
+            });
+        };
+        pen(PenPhase::Down, [x0, y0]);
+        step_vblank(&mut vblank);
+        for step in 1..=10 {
+            let t = step as f32 / 10.0;
+            pen(PenPhase::Move, [x0 + 240.0 * t, y0 + 20.0 * (t * std::f32::consts::PI).sin()]);
+            step_vblank(&mut vblank);
+        }
+        pen(PenPhase::Up, [x0 + 240.0, y0]);
+        for _ in 0..4 { step_vblank(&mut vblank); }
+
+        app.dispatch(UiAction::Invoke { command: CommandId::EditLastStroke }).unwrap();
+        let slider_rect = || -> Option<[f32; 4]> {
+            let tree = headless.accessibility().latest_tree()?;
+            let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("tool-setting-size-slider"))?;
+            let b = node.bounds()?;
+            Some([b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32])
+        };
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            step_vblank(&mut vblank);
+            snap().commands.iter().any(|c| c.id == CommandId::EditLastStroke && c.selected)
+                && slider_rect().is_some()
+        }));
+        let rect = slider_rect().unwrap();
+        let mid_y = rect[1] + rect[3] * 0.5;
+        let start = [rect[0] + rect[2] * 0.5, mid_y];
+        headless.pointer_move(start);
+        headless.pointer_press(MouseButton::Primary, start);
+        step_vblank(&mut vblank);
+        let before_q = quiesce(&headless);
+        let start_frames = before_q.frames_rendered;
+        let stats = before_q.stats;
+        let start_candidates = stats.lock().unwrap().presented_live_candidates;
+        let start_presents = headless.canvas().presents();
+        let start_ui = app.ui_presents();
+
+        for r in 0..300usize {
+            for sub in 0..2usize {
+                let i = r * 2 + sub + 1;
+                let phase = (i as f32 / 50.0) * std::f32::consts::PI;
+                let frac = 0.5 + 0.3 * phase.sin();
+                headless.pointer_move([rect[0] + rect[2] * frac, mid_y]);
+                if sub == 0 {
+                    headless.advance_ns(period / 2);
+                    headless.controller().advance_to_next_deadline();
+                    headless.sync_shell();
+                }
+            }
+            step_vblank(&mut vblank);
+        }
+        let drag_frames = app.query_owner().unwrap().frames_rendered.saturating_sub(start_frames);
+        let candidates = stats.lock().unwrap().presented_live_candidates.saturating_sub(start_candidates);
+        let ui_presents = app.ui_presents() - start_ui;
+        headless.pointer_release(MouseButton::Primary, start);
+        for _ in 0..8 { step_vblank(&mut vblank); }
+
+        let presents = headless.canvas().presents().saturating_sub(start_presents);
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+        (presents, drag_frames, candidates, ui_presents)
+    };
+
+    let mut gpen: Vec<(u64, u64, u64, u64)> = (0..3).map(|run| run_drag(DefaultBrushPreset::GPen, 32.0, &format!("gpen-{run}"))).collect();
+    gpen.sort_by_key(|&(_, frames, _, _)| frames);
+    let (oil_presents, oil_frames, oil_candidates, _) = run_drag(DefaultBrushPreset::HogFlat, 110.0, "oil");
+    eprintln!(
+        "600-move size drag: G-Pen (presents, canvas submissions, presented candidates, UI presents) {gpen:?}; Oil Paint presents={oil_presents} canvas submissions={oil_frames} presented candidates={oil_candidates}",
+    );
+    let alone = std::env::args().skip(1).any(|arg| !arg.starts_with('-'));
+    let parent = if alone { PARENT_GPEN_CANVAS_SUBMISSIONS_ALONE } else { PARENT_GPEN_CANVAS_SUBMISSIONS_IN_SUITE };
+    let (gpen_frames, allowed) = (gpen[1].1, (parent * 98).div_ceil(100)..=parent * 102 / 100);
+    assert!(allowed.contains(&gpen_frames), "G-Pen median canvas submissions {gpen_frames} outside {allowed:?} (alone: {alone})");
+    assert!(oil_candidates > 1, "Oil Paint previews must be presented during the drag, before release: {oil_candidates}");
+    assert!(oil_frames <= 600 && oil_presents <= 600, "Oil Paint published more frames than moves: frames={oil_frames} presents={oil_presents}");
+}

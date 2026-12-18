@@ -366,7 +366,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.wet.rewind_capable = false;
         self.wet.latest_up = None;
         self.wet.pen_down = None;
-        self.live_edit.pending_preview_outcomes.clear();
         let WetTargets { sent, contexts, reported, ended, handoffs, freezes, .. } = &mut self.wet;
         sent.clear();
         contexts.clear();

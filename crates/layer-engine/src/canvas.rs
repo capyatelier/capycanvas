@@ -38,6 +38,8 @@ struct PreparedFrame {
     time: f32,
     steps: Option<frame_steps::FrameSteps>,
     held: bool,
+    shared_dabs: Option<Arc<[Dab]>>,
+    live_work: u64,
 }
 
 const TRANSFORM_HISTORY: usize = 16;
@@ -290,6 +292,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     finalized_real_points: usize,
     active_stroke: Option<ActiveStroke>,
     paint_grant: frame_steps::PaintGrant,
+    live_preview_grant: frame_steps::PaintGrant,
     pending_up: Option<(PenEvent, u64)>,
     frame_clock_ns: Option<u64>,
     completed_stroke: Option<CompletedStroke>,
@@ -390,6 +393,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             finalized_real_points: 0,
             active_stroke: None,
             paint_grant: frame_steps::PaintGrant::default(),
+            live_preview_grant: frame_steps::PaintGrant::live_preview(),
             pending_up: None,
             frame_clock_ns: None,
             completed_stroke: None,
@@ -472,7 +476,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     pub fn capture_session(&self, session_generation: u64) -> Result<layer_core::package::session::EditorCapture, DocumentError> {
         let Self {editor,settings:_,used_colors:_,recording:_,backend:_,input:_,queued_contacts:_,contact_settings:_,
             view:_,transforms:_,clone_stroke:_,retouch_points:_,prepared_retouch:_,builder:_,dab_generator:_,
-            finalized_real_points:_,active_stroke:_,paint_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,completed_before:_,
+            finalized_real_points:_,active_stroke:_,paint_grant:_,live_preview_grant:_,pending_up:_,frame_clock_ns:_,completed_stroke:_,completed_publication:_,completed_extra_publications:_,completed_before:_,
             completed_dab_limit:_,stamp_journal:_,recently_published_stamp:_,stamp_failures:_,completed_clone_start:_,late_clone:_,restore_rasters:_,handed_rasters:_,admitted_samples:_,pending_frame:_,rebuild_completed:_,estimates:_,stroke_dabs:_,
             pending_chunk_dabs:_,dabs:_,batches:_,liquify_preview:_,transform_preview:_,transform_selection:_,selection_display:_,
             scene_preview:_,rebuild_all:_,composite_all:_,raster_dirty:_,animation_origin_ns:_,animation_time:_,
@@ -583,7 +587,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.selection_display = None;
         self.scene_preview = None;
         self.wet = wet::WetTargets::default();
-        self.live_edit = crate::live_edit::LiveEditState::default();
+        self.live_edit = self.live_edit.cleared();
         self.release_idle_buffers();
     }
 
@@ -763,10 +767,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     pub fn live_edit_work_pending(&self) -> bool {
         self.live_edit.has_work_to_submit()
+            || self.live_edit.split.is_some()
+            || (self.pending_frame.is_some() && self.live_edit.frame_tag.is_some())
     }
 
     pub fn live_edit_preview_active(&self) -> bool {
-        self.live_edit.active_preview.is_some()
+        self.live_edit.active_preview.is_some() || self.live_edit.split.is_some()
     }
 
     pub fn take_live_edit_notices(&mut self) -> Vec<crate::live_edit::LiveEditNotice> {
@@ -774,7 +780,24 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn take_live_edit_dab_job(&mut self) -> Option<crate::live_edit::LiveEditDabJob> {
+        if self.live_edit.split.as_ref().is_some_and(|split| split.final_sent && split.waiting.is_some()) {
+            self.poll_live_edit_outcomes();
+        }
         self.live_edit.pending_dab_job.take()
+    }
+
+    fn expand_live_edit_dabs(
+        &self, target: SourceTarget, style: &DabStyle, dabs: Vec<Dab>, bounds: Rect, max_dabs: usize,
+    ) -> Result<(Vec<Dab>, Rect), crate::live_edit::LiveEditNotice> {
+        if !style.stamp_wet_mix() || target.is_coverage() {
+            return Ok((dabs, bounds));
+        }
+        let expanded = frame_steps::WetPending::default().push(style, &dabs, self.editor.document().target_extent(target), true);
+        if expanded.len() > max_dabs {
+            return Err(crate::live_edit::LiveEditNotice::TooManyDabs);
+        }
+        let bounds = damage_for_dabs(&expanded);
+        Ok((expanded, bounds))
     }
 
     pub fn complete_live_edit_dab_job(
@@ -797,30 +820,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.live_edit.prepared_settle = Some((prep, crate::live_edit::LiveEditDabOutput(dabs_result)));
             return true;
         }
-        if self
-            .live_edit
-            .active_preview
-            .as_ref()
-            .is_some_and(|p| p.pending_job_id == Some(job_id))
-        {
-            let target_generation = self.live_edit.active_preview.as_ref().unwrap().target_generation;
-            let style = self
-                .live_edit
-                .active_preview
-                .as_mut()
-                .and_then(|p| {
-                    p.pending_job_id = None;
-                    p.pending_style.take()
-                });
-            let authorized = self
-                .live_edit
-                .editable
-                .as_ref()
-                .is_some_and(|e| is_authorized(&self.editor, e, target_generation));
-            let Some(style) = style.filter(|_| authorized) else {
+        if let Some(preview) = self.live_edit.active_preview.as_mut().filter(|p| p.pending_job_id == Some(job_id)) {
+            let (target_generation, style) = (preview.target_generation, preview.pending_style.take());
+            preview.pending_job_id = None;
+            let editable = self.live_edit.editable.as_ref().filter(|e| is_authorized(&self.editor, e, target_generation));
+            let Some((style, target)) = style.zip(editable.map(|e| e.target)) else {
                 self.cancel_live_edit_preview(None);
                 return true;
             };
+            let dabs_result = dabs_result.and_then(|(dabs, bounds)| {
+                self.expand_live_edit_dabs(target, &style, dabs, bounds, crate::live_edit::LIVE_PREVIEW_MAX_DABS)
+            });
             let fallback = match &dabs_result {
                 Err(LiveEditNotice::TooManyDabs) => true,
                 Err(_) => false,
@@ -835,18 +845,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             match dabs_result {
                 Ok((dabs, bounds)) => {
                     if let Some(preview) = self.live_edit.active_preview.as_mut() {
-                        preview.prepared = Some(Arc::new((style, dabs, bounds)));
-                        preview.visible_bounds = bounds;
-                        preview.needs_submit = true;
+                        (preview.prepared, preview.visible_bounds, preview.needs_submit) = (Some(Arc::new((style, dabs, bounds))), bounds, true);
                     }
-                    return true;
                 }
                 Err(notice) => {
                     self.live_edit.notices.push_back(notice);
                     self.cancel_live_edit_preview(None);
-                    return true;
                 }
             }
+            return true;
         }
         false
     }
@@ -858,8 +865,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn retire_previous_live_target(&mut self, before_generation: Option<u64>) {
-        if let Some(preview) = self.live_edit.active_preview.as_ref()
-            && before_generation.is_none_or(|gen_id| preview.target_generation < gen_id)
+        let previous = |generation: u64| before_generation.is_none_or(|gen_id| generation < gen_id);
+        if self.live_edit.active_preview.as_ref().is_some_and(|p| previous(p.target_generation))
+            || self.live_edit.split.as_ref().is_some_and(|split| previous(split.target_generation))
         {
             self.cancel_live_edit_preview(None);
         }
@@ -897,7 +905,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let target_gen = editable.target_generation;
             let had_transient = self.live_edit.transient_scene.take().is_some();
             let mut discarded_settle = false;
-            let mut submitted_settle = false;
+            let mut needs_restore = false;
             let mut withdrew_settle = false;
             if let Some(settle) = self.live_edit.active_settle.take() {
                 discarded_settle = true;
@@ -911,7 +919,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         "Live stroke edit invalidated".into(),
                     ),
                 );
-                submitted_settle = !withdrew_settle && settle.submitted;
+                if settle.stage != crate::live_edit::AttemptStage::Queued {
+                    self.backend.cancel_active_stamp(editable.target, settle.attempt);
+                    needs_restore = true;
+                } else {
+                    needs_restore |= settle.had_transient_before;
+                }
             }
             let prev_accepted = self.live_edit.accepted_settles.len();
             let had_prep = self.live_edit.in_flight_settle.as_ref().is_some_and(|(_, s)| s.target_generation == target_gen)
@@ -923,7 +936,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     .notices
                     .push_back(crate::live_edit::LiveEditNotice::CouldNotRedraw);
             }
-            if submitted_settle || (had_transient && !withdrew_settle) {
+            if needs_restore || (had_transient && !withdrew_settle) {
                 let attempt = self.live_edit.next_attempt_id();
                 self.live_edit.pending_restore =
                     Some((editable.target, editable.last_good_revision, attempt));
@@ -961,8 +974,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if self.batches.is_empty() && self.restore_rasters.is_empty() {
                 self.pending_frame = None;
             } else if self.pending_frame.is_some() {
-                let steps = self.plan_frame_steps();
-                self.pending_frame.as_mut().unwrap().steps = steps;
+                let (steps, live_work) = self.plan_frame_steps();
+                let frame = self.pending_frame.as_mut().unwrap();
+                frame.steps = steps;
+                frame.live_work = live_work;
             }
             true
         } else {
@@ -971,32 +986,40 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn cancel_live_edit_preview(&mut self, gesture_id: Option<u64>) {
-        let Some(preview) = self.live_edit.active_preview.as_ref() else {
-            return;
-        };
-        if gesture_id.is_some_and(|id| preview.gesture_id != id) {
+        let owned = |id: u64| gesture_id.is_none_or(|gesture| gesture == id);
+        let active = self.live_edit.active_preview.as_ref().filter(|p| owned(p.gesture_id)).map(|p| p.attempt);
+        let split = self.live_edit.split.as_ref().filter(|split| {
+            owned(split.gesture_id) || split.waiting.as_ref().is_some_and(|(_, id, _)| owned(*id))
+        });
+        if active.is_none() && split.is_none() {
             return;
         }
+        let shown = self.live_edit.transient_scene.as_ref().and_then(|t| t.shown.as_ref()).map(|shown| shown.frame);
+        let fence = [active, split.map(|split| split.frame.attempt), shown.map(|frame| frame.attempt)].into_iter().flatten().max();
+        let target = self.live_edit.editable.as_ref().map(|e| e.target).or(split.map(|split| split.frame.target)).or(shown.map(|frame| frame.target));
+        self.release_live_split();
         self.release_live_edit_preview();
+        if let Some((fence, target)) = fence.zip(target) {
+            self.backend.cancel_active_stamp(target, fence);
+        }
         if !self.live_edit.settle_pending() {
             self.live_edit.restore_last_good();
         }
+    }
+
+    fn release_live_split(&mut self) -> Option<crate::live_edit::SplitPreview> {
+        let split = self.live_edit.split.take()?;
+        self.withdraw_live_edit_attempt(split.frame.attempt, split.frame.target, None);
+        self.live_edit.repair_debt = true;
+        Some(split)
     }
 
     fn release_live_edit_preview(&mut self) {
         let Some(preview) = self.live_edit.active_preview.take() else {
             return;
         };
-        self.live_edit
-            .pending_dab_job
-            .take_if(|job| preview.pending_job_id == Some(job.id));
-        let target = self
-            .live_edit
-            .editable
-            .as_ref()
-            .map(|e| e.target)
-            .or_else(|| self.live_edit.frame_tag.map(|tag| tag.target));
-        if let Some(target) = target {
+        self.live_edit.pending_dab_job.take_if(|job| preview.pending_job_id == Some(job.id));
+        if let Some(target) = self.live_edit.editable.as_ref().map(|e| e.target).or_else(|| self.live_edit.frame_tag.map(|tag| tag.target)) {
             self.withdraw_live_edit_attempt(preview.attempt, target, None);
         }
         if self.live_edit.active_settle.is_none() {
@@ -1009,95 +1032,71 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         gesture_id: u64,
         edit: crate::live_edit::LiveBrushEdit,
     ) -> crate::live_edit::LiveEditSubmitResult {
-        use crate::live_edit::{
-            ActiveLivePreview, LIVE_PREVIEW_MAX_DABS, LiveEditDabJob, LiveEditNotice,
-            LiveEditSubmitResult, is_authorized, resolve_live_brush_and_style,
+        use crate::live_edit::{ActiveLivePreview, LiveEditNotice, LiveEditSubmitResult, is_authorized};
+        let blocked = self.live_edit.split.is_none()
+            && (self.stamp_journal.has_unpublished()
+                || self.editor.has_unpublished_rasters()
+                || self.live_edit.pending_original.is_some()
+                || self.live_edit.settle_pending()
+                || self.latest_provisional_contact().is_some());
+        let target_generation = if blocked {
+            self.live_edit.active_target_generation(self.latest_provisional_contact())
+        } else {
+            let split = self.live_edit.split.as_ref().map(|split| split.target_generation);
+            split.or(self.live_edit.editable.as_ref().map(|e| e.target_generation))
         };
-        if self.stamp_journal.has_unpublished()
-            || self.editor.has_unpublished_rasters()
-            || self.live_edit.pending_original.is_some()
-            || self.live_edit.settle_pending()
-            || self.latest_provisional_contact().is_some()
-        {
-            let Some(target_generation) = self
-                .live_edit
-                .active_target_generation(self.latest_provisional_contact())
-            else {
-                return LiveEditSubmitResult::NoTarget;
-            };
-            let attempt = self.live_edit.next_attempt_id();
-            let candidate = self.live_edit.next_candidate_id();
-            self.live_edit.active_preview = Some(ActiveLivePreview {
-                target_generation,
-                gesture_id,
-                attempt,
-                candidate,
-                pending_edit: Some(edit),
-                brush: None,
-                pending_job_id: None,
-                pending_style: None,
-                prepared: None,
-                visible_bounds: Rect::EMPTY,
-                needs_submit: true,
-                fallback_on_release: false,
-            });
-            return LiveEditSubmitResult::Accepted;
-        }
-        let Some(editable) = self.live_edit.editable.as_ref() else {
-            return if self.live_edit.too_long_generation(None).is_some() {
+        let Some(target_generation) = target_generation else {
+            return if !blocked && self.live_edit.too_long_generation(None).is_some() {
                 LiveEditSubmitResult::Declined(LiveEditNotice::TooLong)
             } else {
                 LiveEditSubmitResult::NoTarget
             };
         };
-        let target_generation = editable.target_generation;
-        if !is_authorized(&self.editor, editable, target_generation) {
+        if !blocked && !self.live_edit.editable.as_ref().is_some_and(|e| is_authorized(&self.editor, e, target_generation)) {
             self.invalidate_live_edit();
             return LiveEditSubmitResult::NoTarget;
         }
-        let Some(candidate_brush) = edit.apply(editable.accepted_brush()) else {
-            return LiveEditSubmitResult::Declined(LiveEditNotice::CouldNotRedraw);
+        if let Some(split) = self.live_edit.split.as_mut() {
+            split.waiting = Some((target_generation, gesture_id, edit));
+            return LiveEditSubmitResult::Accepted;
+        }
+        let visible_bounds = self.live_edit.editable.as_ref().filter(|_| !blocked).map_or(Rect::EMPTY, |e| e.current_visible_bounds);
+        let (pending_edit, brush, job) = if blocked {
+            (Some(edit), None, None)
+        } else {
+            let brush = self.live_edit.editable.as_ref().and_then(|e| edit.apply(e.accepted_brush()));
+            let Some((brush, job)) = brush.and_then(|brush| self.queue_live_preview_job(target_generation, &brush).map(|job| (brush, job))) else {
+                return LiveEditSubmitResult::Declined(LiveEditNotice::CouldNotRedraw);
+            };
+            self.release_live_edit_preview();
+            (None, Some(brush), Some(job))
         };
-        let Some((resolved_brush, style)) =
-            resolve_live_brush_and_style(self.editor.document(), editable, &candidate_brush)
-        else {
-            return LiveEditSubmitResult::Declined(LiveEditNotice::CouldNotRedraw);
-        };
-        let editable_bounds = editable.current_visible_bounds;
-        let stroke_seed = editable.seed_stroke_id;
-        let stroke_clone = Arc::clone(&editable.stroke);
-        let live_holds = Arc::clone(&editable.live_holds);
-        self.release_live_edit_preview();
-        let space = self.editor.document().composition().color.space;
-        let job_id = self.live_edit.next_dab_job_id();
-        let attempt = self.live_edit.next_attempt_id();
-        let candidate = self.live_edit.next_candidate_id();
+        let (attempt, candidate) = (self.live_edit.next_attempt_id(), self.live_edit.next_candidate_id());
         self.live_edit.active_preview = Some(ActiveLivePreview {
             target_generation,
             gesture_id,
             attempt,
             candidate,
-            pending_edit: None,
-            brush: Some(candidate_brush),
-            pending_job_id: Some(job_id),
-            pending_style: Some(style),
-            prepared: None,
-            visible_bounds: editable_bounds,
-            needs_submit: false,
-            fallback_on_release: false,
-        });
-        self.live_edit.pending_dab_job = Some(LiveEditDabJob {
-            id: job_id,
-            target_generation,
-            is_settle: false,
-            stroke: stroke_clone,
-            live_holds,
-            seed_stroke_id: stroke_seed,
-            brush: resolved_brush,
-            space,
-            max_dabs: LIVE_PREVIEW_MAX_DABS,
+            pending_edit,
+            brush,
+            pending_job_id: job.as_ref().map(|(id, _)| *id),
+            pending_style: job.map(|(_, style)| style),
+            visible_bounds,
+            needs_submit: blocked,
+            ..Default::default()
         });
         LiveEditSubmitResult::Accepted
+    }
+
+    fn queue_live_preview_job(&mut self, target_generation: u64, brush: &BrushSnapshot) -> Option<(u64, DabStyle)> {
+        let editable = self.live_edit.editable.as_ref()?;
+        let (brush, style) = crate::live_edit::resolve_live_brush_and_style(self.editor.document(), editable, brush)?;
+        let (stroke, live_holds, seed_stroke_id) = (Arc::clone(&editable.stroke), Arc::clone(&editable.live_holds), editable.seed_stroke_id);
+        let space = self.editor.document().composition().color.space;
+        let id = self.live_edit.next_dab_job_id();
+        let max_dabs = crate::live_edit::LIVE_PREVIEW_MAX_DABS;
+        self.live_edit.pending_dab_job = Some(crate::live_edit::LiveEditDabJob { id, target_generation, is_settle: false, stroke, live_holds, seed_stroke_id, brush, space, max_dabs });
+        Some((id, style))
     }
 
     pub fn settle_last_stroke(
@@ -1108,6 +1107,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             AcceptedLiveSettle, LiveEditNotice, LiveEditSubmitResult, MAX_ACCEPTED_SETTLES,
             is_authorized,
         };
+        if let Some(split) = self.release_live_split() {
+            self.backend.cancel_active_stamp(split.frame.target, split.frame.attempt);
+        }
         self.release_live_edit_preview();
         let latest_provisional = self.latest_provisional_contact();
         let Some(target_generation) = self.live_edit.active_target_generation(latest_provisional)
@@ -2737,20 +2739,67 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn poll_live_edit_outcomes(&mut self) {
-        if !self.live_edit.should_poll_outcomes() {
+        if !self.backend.has_live_edit_outcomes() {
             return;
         }
         while let Some(outcome) = self.backend.take_live_edit_outcome() {
-            self.live_edit.handle_outcome(outcome);
+            let Some(split) = self.live_edit.split.take_if(|split| split.owns(&outcome.receipt)) else {
+                self.live_edit.handle_outcome(outcome);
+                continue;
+            };
+            self.live_edit.confirm_base(&outcome);
+            if !outcome.drawn() {
+                self.abandon_live_split(split, outcome.kind);
+            } else if split.final_sent {
+                self.finish_live_split(split);
+            } else {
+                self.live_edit.split = Some(split);
+            }
+        }
+    }
+
+    fn finish_live_split(&mut self, split: crate::live_edit::SplitPreview) {
+        let frame = split.frame;
+        self.live_edit.active_preview = Some(split.single(frame.attempt, None));
+        if let Some(transient) = self.live_edit.transient_scene.as_mut().filter(|t| t.scene_id == frame.scene) {
+            transient.shown = Some(crate::live_edit::ShownLivePreview { frame, redraw: None });
+            self.live_edit.repair_debt = false;
+        }
+        if let Some((_, gesture_id, edit)) = split.waiting {
+            self.promote_waiting_live_value(gesture_id, edit);
+        }
+    }
+
+    fn abandon_live_split(&mut self, split: crate::live_edit::SplitPreview, kind: layer_render::LiveEditOutcomeKind) {
+        self.withdraw_live_edit_attempt(split.frame.attempt, split.frame.target, None);
+        self.backend.cancel_active_stamp(split.frame.target, split.frame.attempt);
+        self.live_edit.repair_debt = true;
+        if let Some((_, gesture_id, edit)) = split.waiting {
+            self.promote_waiting_live_value(gesture_id, edit);
+            return;
+        }
+        let attempt = self.live_edit.next_attempt_id();
+        self.live_edit.active_preview = Some(split.single(attempt, Some(Arc::clone(&split.dabs))));
+        if kind == layer_render::LiveEditOutcomeKind::Refused {
+            self.live_edit.fall_back_on_release();
+        }
+    }
+
+    fn promote_waiting_live_value(&mut self, gesture_id: u64, edit: crate::live_edit::LiveBrushEdit) {
+        if self.preview_last_stroke(gesture_id, edit) != crate::live_edit::LiveEditSubmitResult::Accepted
+            && self.live_edit.active_preview.is_none()
+        {
+            self.live_edit.restore_last_good();
         }
     }
 
     fn poll_live_edit_settle(&mut self) {
+        use crate::live_edit::AttemptStage;
         let Some(settle) = self.live_edit.active_settle.as_ref() else {
             return;
         };
         let failed = settle.publication.failed();
-        let backed = settle.submitted && settle.publication.host_backed();
+        let backed = settle.stage == AttemptStage::FinalSubmitted && settle.publication.host_backed();
         if !backed && !failed {
             return;
         }
@@ -2763,7 +2812,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let restore_rev = editable.last_good_revision.clone();
         if failed || !crate::live_edit::is_authorized(&self.editor, editable, settle.target_generation) {
             self.live_edit.transient_scene = None;
-            if settle.submitted || settle.had_transient_before {
+            if settle.stage != AttemptStage::Queued {
+                self.backend.cancel_active_stamp(target, settle.attempt);
+            }
+            if settle.stage != AttemptStage::Queued || settle.had_transient_before {
                 let attempt = self.live_edit.next_attempt_id();
                 self.live_edit.pending_restore = Some((target, restore_rev, attempt));
             }
@@ -2831,7 +2883,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             candidate_brush,
             style,
         } = prep;
-        let (dabs, bounds) = match output.0 {
+        let (dabs, bounds) = match output.0.and_then(|(dabs, bounds)| {
+            self.expand_live_edit_dabs(target, &style, dabs, bounds, crate::live_edit::MAX_LIVE_EDIT_DABS)
+        }) {
             Ok(pair) => pair,
             Err(notice) => {
                 self.live_edit.notices.push_back(notice);
@@ -2879,17 +2933,21 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let candidate = self.live_edit.next_candidate_id();
         let publication = layer_core::raster::RasterRevision::pending();
         publication.bound_pending_tiles(tile_bound);
-        let had_transient_before = self.live_edit.transient_scene.is_some();
+        let had_transient_before = self.live_edit.transient_scene.is_some() || self.live_edit.pending_restore.is_some() || self.live_edit.repair_debt;
+        let scene_id = self.live_edit.next_scene_id();
         let transient = build_transient_before_scene(
             self.editor.document(),
             target,
             &before,
             self.evaluation_context.clone(),
+            scene_id,
         );
         let Some(transient) = transient else {
             self.live_edit.notices.push_back(LiveEditNotice::CouldNotRedraw);
             return self.restore_live_transient_to_last_good(target, last_good);
         };
+        self.live_edit.pending_restore = None;
+        self.live_edit.repair_debt = false;
         self.live_edit.transient_scene = Some(transient);
         self.restore_rasters.retain(|(t, _)| *t != target);
         self.restore_rasters.push((target, before));
@@ -2913,19 +2971,14 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 damage: bounds,
             },
         );
-        self.live_edit.frame_tag = Some(layer_render::LiveEditFrame {
-            attempt,
-            candidate,
-            target,
-            mode: layer_render::LiveEditFrameMode::Settle,
-        });
+        self.live_edit.frame_tag = Some(layer_render::LiveEditFrame::new(attempt, candidate, target, layer_render::LiveEditFrameMode::Settle));
         self.live_edit.active_settle = Some(ActiveLiveSettle {
             target_generation,
             attempt,
             brush: candidate_brush,
             visible_bounds: bounds,
             publication,
-            submitted: false,
+            stage: crate::live_edit::AttemptStage::Queued,
             had_transient_before,
         });
         self.composite_all = true;
@@ -2945,80 +2998,33 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         {
             return;
         }
-        if let Some(pending_edit) = self
-            .live_edit
-            .active_preview
-            .as_mut()
-            .and_then(|p| p.pending_edit.take())
-        {
-            let resolved_brush = self
-                .live_edit
-                .editable
-                .as_ref()
-                .and_then(|e| pending_edit.apply(e.accepted_brush()));
+        if let Some(pending_edit) = self.live_edit.active_preview.as_mut().and_then(|p| p.pending_edit.take()) {
+            let brush = self.live_edit.editable.as_ref().and_then(|e| pending_edit.apply(e.accepted_brush()));
+            if brush.is_none() {
+                self.cancel_live_edit_preview(None);
+                return;
+            }
             if let Some(preview) = self.live_edit.active_preview.as_mut() {
-                if let Some(brush) = resolved_brush {
-                    preview.brush = Some(brush);
-                } else {
-                    self.cancel_live_edit_preview(None);
-                    return;
-                }
+                preview.brush = brush;
             }
         }
-        let Some((preview_target_gen, preview_brush)) = self
+        let Some((target_generation, brush)) = self
             .live_edit
             .active_preview
             .as_ref()
-            .filter(|p| {
-                p.needs_submit
-                    && !p.fallback_on_release
-                    && p.prepared.is_none()
-                    && p.pending_job_id.is_none()
-            })
+            .filter(|p| p.needs_submit && !p.fallback_on_release && p.prepared.is_none() && p.pending_job_id.is_none())
             .and_then(|p| Some((p.target_generation, p.brush.clone()?)))
         else {
             return;
         };
-        let resolved = self.live_edit.editable.as_ref().and_then(|editable| {
-            if !crate::live_edit::is_authorized(&self.editor, editable, preview_target_gen) {
-                return None;
-            }
-            let (resolved_brush, style) = crate::live_edit::resolve_live_brush_and_style(
-                self.editor.document(),
-                editable,
-                &preview_brush,
-            )?;
-            let space = self.editor.document().composition().color.space;
-            Some((
-                style,
-                Arc::clone(&editable.stroke),
-                Arc::clone(&editable.live_holds),
-                editable.seed_stroke_id,
-                resolved_brush,
-                space,
-            ))
-        });
-        let Some((style, stroke, live_holds, seed_stroke_id, resolved_brush, space)) = resolved else {
+        let authorized = self.live_edit.editable.as_ref().is_some_and(|e| crate::live_edit::is_authorized(&self.editor, e, target_generation));
+        let Some((id, style)) = authorized.then(|| self.queue_live_preview_job(target_generation, &brush)).flatten() else {
             self.cancel_live_edit_preview(None);
             return;
         };
-        let job_id = self.live_edit.next_dab_job_id();
         if let Some(preview) = self.live_edit.active_preview.as_mut() {
-            preview.pending_job_id = Some(job_id);
-            preview.pending_style = Some(style);
-            preview.needs_submit = false;
+            (preview.pending_job_id, preview.pending_style, preview.needs_submit) = (Some(id), Some(style), false);
         }
-        self.live_edit.pending_dab_job = Some(crate::live_edit::LiveEditDabJob {
-            id: job_id,
-            target_generation: preview_target_gen,
-            is_settle: false,
-            stroke,
-            live_holds,
-            seed_stroke_id,
-            brush: resolved_brush,
-            space,
-            max_dabs: crate::live_edit::LIVE_PREVIEW_MAX_DABS,
-        });
     }
 
     fn start_next_accepted_settle_job(&mut self) {
@@ -3091,7 +3097,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             });
             return;
         }
-        if self.live_edit.active_preview.is_none() {
+        if self.live_edit.active_preview.is_none() && self.live_edit.split.is_none() {
             self.live_edit.restore_last_good();
         }
     }
@@ -3136,7 +3142,16 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn repeat_shown_preview(&mut self) {
-        let Some(shown) = self.live_edit.transient_scene.as_ref().and_then(|t| t.shown.as_ref()) else {
+        if let Some(split) = self.live_edit.split.as_ref().filter(|split| split.final_sent) {
+            self.live_edit.frame_tag = Some(split.frame);
+            return;
+        }
+        let shown = self.live_edit.transient_scene.as_ref().map(|t| t.shown.as_ref());
+        if self.live_edit.repair_debt && self.live_edit.split.is_none() && shown.is_some_and(|shown| shown.is_none()) {
+            self.live_edit.restore_last_good();
+            return self.prepare_live_edit_frame();
+        }
+        let Some(shown) = shown.flatten() else {
             return;
         };
         self.live_edit.frame_tag = Some(shown.frame);
@@ -3186,35 +3201,41 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         };
         let (target, before) = (editable.target, editable.before.clone());
         let has_fed = dabs.0.opacity > 0.0 && dabs.1.iter().any(|d| live_dab_is_fed(&dabs.0, d));
-        let frame = layer_render::LiveEditFrame {
-            attempt: preview.attempt,
-            candidate: preview.candidate,
-            target,
-            mode: if has_fed {
-                layer_render::LiveEditFrameMode::Preview
-            } else {
-                layer_render::LiveEditFrameMode::IntentionalEmpty
-            },
-        };
+        let (attempt, candidate) = (preview.attempt, preview.candidate);
         if self.live_edit.transient_scene.is_none() {
+            let scene_id = self.live_edit.next_scene_id();
             let Some(transient) = build_transient_before_scene(
                 self.editor.document(),
                 target,
                 &before,
                 self.evaluation_context.clone(),
+                scene_id,
             ) else {
                 self.invalidate_live_edit();
                 return false;
             };
             self.live_edit.transient_scene = Some(transient);
         }
-        if !self.live_edit.shown_over_before() {
+        let carried_before = !self.live_edit.base_confirmed();
+        if carried_before {
             self.restore_rasters.retain(|(t, _)| *t != target);
             self.restore_rasters.push((target, before));
         }
+        let mode = if has_fed {
+            layer_render::LiveEditFrameMode::Preview
+        } else {
+            layer_render::LiveEditFrameMode::IntentionalEmpty
+        };
+        let frame = layer_render::LiveEditFrame {
+            scene: self.live_edit.transient_scene.as_ref().map_or(0, |t| t.scene_id),
+            ordinal: self.live_edit.next_ordinal(),
+            carried_before,
+            ..layer_render::LiveEditFrame::new(attempt, candidate, target, mode)
+        };
         if let Some(preview) = self.live_edit.active_preview.as_mut() {
             preview.visible_bounds = dabs.2;
             preview.needs_submit = false;
+            preview.ordinal = frame.ordinal;
         }
         if has_fed {
             self.push_live_preview_batch(frame, &dabs);
@@ -3222,6 +3243,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.live_edit.frame_tag = Some(frame);
         self.composite_all = true;
         true
+    }
+
+    fn split_live_preview(&mut self, frame: layer_render::LiveEditFrame) {
+        let Some(preview) = self.live_edit.active_preview.take_if(|p| p.attempt == frame.attempt && p.prepared.is_some()) else {
+            return;
+        };
+        if let Some(transient) = self.live_edit.transient_scene.as_mut() {
+            transient.shown = None;
+        }
+        self.live_edit.repair_debt = true;
+        let (target_generation, gesture_id, dabs) = (preview.target_generation, preview.gesture_id, preview.prepared.unwrap());
+        self.live_edit.split = Some(crate::live_edit::SplitPreview { target_generation, gesture_id, frame, dabs, final_sent: false, waiting: None });
     }
 
     fn render_frame_inner(
@@ -3244,8 +3277,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             },
             result => result.map_err(EngineError::Backend)?,
         }
-        if let Some((cells, gpu_ms)) = self.backend.take_paint_timing() {
-            self.paint_grant.observe(cells, gpu_ms);
+        if let Some((cells, gpu_ms, live_preview)) = self.backend.take_paint_timing() {
+            if live_preview {
+                self.live_preview_grant.target_ms = 250. / f64::from(self.display_rate().unwrap_or(60).max(1));
+                self.live_preview_grant.observe(cells, gpu_ms);
+            } else {
+                self.paint_grant.observe(cells, gpu_ms);
+            }
         }
         self.poll_wet().map_err(EngineError::Document)?;
         self.publish_ready_stamp_head()?;
@@ -3309,14 +3347,29 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let time = timestamp_ns.filter(|now| *now != 0).map_or(self.animation_time, |now| {
             self.animation_seed + now.saturating_sub(*self.animation_origin_ns.get_or_insert(now)) as f32 * 1e-9
         });
-        let steps = self.plan_frame_steps();
-        self.submit_prepared_frame(PreparedFrame { reset: rebuilt, time, steps, held: false })
+        let (steps, live_work) = self.plan_frame_steps();
+        self.submit_prepared_frame(PreparedFrame { reset: rebuilt, time, steps, held: false, shared_dabs: None, live_work })
     }
 
-    fn plan_frame_steps(&mut self) -> Option<frame_steps::FrameSteps> {
+    fn current_frame_grant(&self) -> u64 {
+        if self.live_edit.frame_tag.is_some_and(|tag| tag.mode == layer_render::LiveEditFrameMode::Preview)
+            && self.batches.iter().any(|b| b.kind == DabBatchKind::Preview && b.style.is_stamp())
+        {
+            self.live_preview_grant.cells
+        } else {
+            self.paint_grant.cells
+        }
+    }
+
+    fn plan_frame_steps(&mut self) -> (Option<frame_steps::FrameSteps>, u64) {
         self.number_stroke_dabs();
+        let pair_limit = self.live_edit.frame_tag.and_then(|tag| match tag.mode {
+            layer_render::LiveEditFrameMode::Preview => Some(layer_render::LIVE_EDIT_PREVIEW_PAIRS),
+            layer_render::LiveEditFrameMode::Settle => Some(layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION),
+            _ => None,
+        });
         frame_steps::FrameSteps::new(
-            self.editor.document(), &self.batches, &self.dabs, self.paint_grant.cells,
+            self.editor.document(), &self.batches, &self.dabs, self.current_frame_grant(), pair_limit,
         )
     }
 
@@ -3342,13 +3395,24 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         frame: PreparedFrame,
     ) -> Result<(), EngineError<B::Error>> {
         self.number_stroke_dabs();
-        let grant = self.paint_grant.cells;
+        let grant = self.current_frame_grant();
         let document = self.editor.document();
         let step = frame.steps.map(|steps| {
             steps.next(document, &self.batches, &self.dabs, grant)
         });
-        let commit_rasters = step.as_ref().is_none_or(|(_, next)| next.is_none());
-        let dab_batches: &[DabBatch] = step.as_ref().map_or(&self.batches, |(batches, _)| batches);
+        let shared_dabs = if frame.steps.is_some() && !self.dabs.is_empty() {
+            Some(frame.shared_dabs.clone().unwrap_or_else(|| Arc::from(self.dabs.as_slice())))
+        } else {
+            None
+        };
+        let commit_rasters = step.as_ref().is_none_or(|(_, _, next)| next.is_none());
+        let dab_batches: &[DabBatch] = step.as_ref().map_or(&self.batches, |(batches, _, _)| batches);
+        let live_tag = self.live_edit.frame_tag.map(|mut tag| {
+            let plan = step.as_ref().map(|(_, plan, _)| *plan);
+            (tag.sub_range, tag.tile_size) = (plan.and_then(|p| p.sub_range), plan.and_then(|p| p.tile_size));
+            tag.step_work = plan.map_or(frame.live_work, |p| p.cost.work);
+            tag
+        });
         let owned_stamp_publication = if commit_rasters {
             self.stamp_journal
                 .closed()
@@ -3402,8 +3466,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let selection = (!full_replace).then(|| self.display_selection().map(|s| s.into_owned())).flatten();
         self.backend.set_vector_selection(if full_replace { None } else { self.editor.document().working.vector_items.as_ref() });
         self.backend.set_working_layer(if full_replace { None } else { self.editor.document().working.occurrence });
-        self.backend.set_live_edit_frame(self.live_edit.frame_tag);
+        self.backend.set_live_edit_frame(live_tag);
         self.backend.set_scene_preview_active(self.scene_preview.is_some());
+        self.backend.set_shared_dabs(shared_dabs.clone());
         self.backend.prepare_liquify(self.liquify_targets());
         let result = self
             .backend
@@ -3415,7 +3480,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let operation = packet.operation();
         let result = match result.map(|()| self.backend.submission_turn(packet, self.transform_preview.as_ref())) {
             Ok(SubmissionTurn::Ready(ready)) => self.backend.submit_ready(ready, packet).map_err(|e| (None, e)),
-            Ok(SubmissionTurn::Held) => { self.pending_frame = Some(PreparedFrame { held: true, ..frame }); return Ok(()); }
+            Ok(SubmissionTurn::Held) => { self.pending_frame = Some(PreparedFrame { held: true, shared_dabs, ..frame }); return Ok(()); }
             Ok(SubmissionTurn::Refused(refusal, error)) => Err((Some(refusal), error)),
             Err(error) => Err((None, error)),
         };
@@ -3459,61 +3524,58 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.metrics.frames = self.metrics.frames.saturating_add(1);
         if result.is_ok() && !commit_rasters {
             self.restore_rasters.clear();
-            self.pending_frame = Some(PreparedFrame { reset: false, time: frame.time, steps: step.unwrap().1, held: false });
+            self.pending_frame = Some(PreparedFrame {
+                reset: false, time: frame.time, steps: step.unwrap().2, held: false, shared_dabs, live_work: 0,
+            });
+            if let Some(live) = self.live_edit.frame_tag {
+                if live.mode == layer_render::LiveEditFrameMode::Preview {
+                    self.split_live_preview(live);
+                } else if let Some(settle) = self.live_edit.active_settle.as_mut().filter(|s| s.attempt == live.attempt) {
+                    settle.stage = crate::live_edit::AttemptStage::Started;
+                }
+            }
             return Ok(());
         }
-        let submitted_preview_batch = packet
-            .dab_batches
-            .iter()
-            .any(|b| b.kind == DabBatchKind::Preview && b.dab_count > 0);
         if result.is_ok() { self.carry_stroke_dabs(); }
         self.dabs.clear();
         self.batches.clear();
         self.restore_rasters.clear();
+        let finished_tag = self.live_edit.frame_tag.take();
         if result.is_ok()
-            && let Some(live) = self.live_edit.frame_tag
+            && let Some(live) = finished_tag
         {
-            let target_gen = self
-                .live_edit
-                .active_preview
-                .as_ref()
-                .filter(|p| p.attempt == live.attempt)
-                .map(|p| p.target_generation)
-                .or_else(|| self.live_edit.editable.as_ref().map(|e| e.target_generation))
-                .unwrap_or(0);
-            match live.mode {
-                layer_render::LiveEditFrameMode::Preview
-                | layer_render::LiveEditFrameMode::IntentionalEmpty => {
-                    if submitted_preview_batch || live.mode == layer_render::LiveEditFrameMode::IntentionalEmpty {
-                        self.live_edit
-                            .pending_preview_outcomes
-                            .push((live.attempt, target_gen));
-                    }
-                    self.live_edit.note_shown_preview(live);
+            if matches!(
+                live.mode,
+                layer_render::LiveEditFrameMode::Preview | layer_render::LiveEditFrameMode::IntentionalEmpty
+            ) {
+                if let Some(split) = self.live_edit.split.as_mut().filter(|split| split.frame.attempt == live.attempt) {
+                    split.final_sent = true;
                 }
-                layer_render::LiveEditFrameMode::Settle => {
-                    if let Some(settle) = self.live_edit.active_settle.as_mut()
-                        && settle.attempt == live.attempt
-                    {
-                        settle.submitted = true;
-                    }
-                }
-                layer_render::LiveEditFrameMode::Restore => {}
+                self.live_edit.note_shown_preview(live);
+            } else if live.mode == layer_render::LiveEditFrameMode::Settle
+                && let Some(s) = self.live_edit.active_settle.as_mut().filter(|s| s.attempt == live.attempt)
+            {
+                s.stage = crate::live_edit::AttemptStage::FinalSubmitted;
+            } else if live.mode == layer_render::LiveEditFrameMode::Restore {
+                self.live_edit.repair_debt = false;
             }
         }
-        self.live_edit.frame_tag = None;
         if result.is_err() {
             self.rebuild_all = true;
-            if let Some((_, pub_rev)) = owned_stamp_publication {
+            if let Some(split) = self.live_edit.split.take_if(|split| finished_tag.is_some_and(|live| live.attempt == split.frame.attempt)) {
+                self.abandon_live_split(split, layer_render::LiveEditOutcomeKind::Refused);
+            }
+            let failed_pub = owned_stamp_publication.map(|(_, rev)| rev).or_else(|| {
+                finished_tag
+                    .filter(|live| live.mode == layer_render::LiveEditFrameMode::Settle)
+                    .and_then(|live| self.live_edit.active_settle.as_ref().filter(|s| s.attempt == live.attempt))
+                    .map(|s| s.publication.clone())
+            });
+            if let Some(pub_rev) = failed_pub {
                 if pub_rev.try_data().is_none() {
                     let _ = pub_rev.publish(Err("Stroke submission failed".into()));
                 }
-                if self
-                    .live_edit
-                    .active_settle
-                    .as_ref()
-                    .is_some_and(|s| s.publication.identity() == pub_rev.identity())
-                {
+                if self.live_edit.active_settle.as_ref().is_some_and(|s| s.publication.identity() == pub_rev.identity()) {
                     self.poll_live_edit_settle();
                 } else {
                     self.reject_stamp_head("Stroke submission failed".into());
@@ -3680,9 +3742,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn refuse_operation(&mut self, refusal: layer_render::Refusal) -> Result<(), EngineError<B::Error>> {
         self.metrics.stroke_memory_refusals = self.metrics.stroke_memory_refusals.saturating_add(1);
         if refusal.stroke.is_transient() {
-            self.live_edit
-                .pending_preview_outcomes
-                .retain(|(id, _)| *id != refusal.stroke);
             let target = self
                 .live_edit
                 .editable
@@ -3708,7 +3767,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 self.poll_live_edit_settle();
             } else {
                 self.poll_live_edit_outcomes();
-                self.live_edit.refuse_preview(refusal.stroke);
+                match self.live_edit.split.take_if(|split| split.frame.attempt == refusal.stroke) {
+                    Some(split) => self.abandon_live_split(split, layer_render::LiveEditOutcomeKind::Refused),
+                    None => self.live_edit.refuse_preview(refusal.stroke),
+                }
             }
             return Ok(());
         }
@@ -6292,7 +6354,7 @@ mod tests {
         assert!(engine.liquify_preview.is_empty());
         engine.batches.clear();
 
-        engine.pending_frame = Some(PreparedFrame { reset: false, time: 0., steps: None, held: false });
+        engine.pending_frame = Some(PreparedFrame { reset: false, time: 0., steps: None, held: false, shared_dabs: None, live_work: 0 });
         assert!(engine.preview_liquify(&slice, 0.4).is_err());
         assert!(engine.liquify_preview.is_empty());
         engine.pending_frame = None;
@@ -6812,7 +6874,8 @@ mod tests {
         mixed_stroke_end: bool,
         frame_cells: u64,
         timing_model: Option<(f64, f64)>,
-        last_paint_timing: std::cell::Cell<Option<(u64, f64)>>,
+        last_paint_timing: std::cell::Cell<Option<(u64, f64, bool)>>,
+        shared_dab_ptrs: Vec<usize>,
         operation_batches: Vec<(SourceTarget, u32, layer_core::Rect, bool)>,
         restored_rasters: Vec<(SourceTarget, u64)>,
         preview: Vec<Dab>,
@@ -6832,10 +6895,14 @@ mod tests {
         wet: layer_render::WetStatus,
         ended: Vec<(SourceTarget, u64)>,
         live_edit_frame: Option<layer_render::LiveEditFrame>,
+        packets: Vec<(Option<layer_render::LiveEditFrame>, bool, usize)>,
         live_edit_outcomes: std::collections::VecDeque<layer_render::LiveEditOutcome>,
         live_edit_outcome_polls: usize,
         defer_live_outcomes: bool,
         live_preview_submits: usize,
+        live_preview_frame_pairs: Vec<(StrokeId, u64, usize, bool)>,
+        live_settle_frame_costs: Vec<(StrokeId, u64, u64, usize, bool)>,
+        cancelled_stamps: Vec<(SourceTarget, StrokeId)>,
         submitted_live_frames: Vec<layer_render::LiveEditFrame>,
         display_rates: Vec<u32>,
         keep_pending_on_poll: bool,
@@ -6858,6 +6925,12 @@ mod tests {
             self.live_edit_outcome_polls += 1;
             self.live_edit_outcomes.pop_front()
         }
+        fn has_live_edit_outcomes(&self) -> bool {
+            !self.live_edit_outcomes.is_empty()
+        }
+        fn cancel_active_stamp(&mut self, target: SourceTarget, stroke_id: StrokeId) {
+            self.cancelled_stamps.push((target, stroke_id));
+        }
         type Error = BackendError;
         fn is_memory_refusal(error: &Self::Error) -> bool { error.0 == MEMORY_REFUSED }
         fn evaluation_context(&self) -> layer_core::authored::EvaluationContext {
@@ -6870,7 +6943,12 @@ mod tests {
         fn document_color(&self) -> layer_core::color::DocumentColor {
             self.color
         }
-        fn take_paint_timing(&self) -> Option<(u64, f64)> {
+        fn set_shared_dabs(&mut self, dabs: Option<Arc<[Dab]>>) {
+            if let Some(d) = dabs {
+                self.shared_dab_ptrs.push(d.as_ptr() as usize);
+            }
+        }
+        fn take_paint_timing(&self) -> Option<(u64, f64, bool)> {
             self.last_paint_timing.take()
         }
         fn adopt_prepared_color(&mut self, color: layer_core::color::DocumentColor) -> Result<bool, Self::Error> {
@@ -6981,6 +7059,8 @@ mod tests {
 
         fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
             if self.fail_submit { return Err(BackendError("submission failed")); }
+            let preview_dabs = packet.dab_batches.iter().filter(|b| b.kind == DabBatchKind::Preview).map(|b| b.dab_count as usize).sum();
+            self.packets.push((self.live_edit_frame, packet.commit_rasters, preview_dabs));
             self.restored_rasters = packet.restore_rasters.iter().map(|(target, raster)| (*target, raster.identity())).collect();
             self.time_seconds = packet.time_seconds;
             self.bake_members = packet.dab_batches.iter().filter_map(|batch| {
@@ -7028,17 +7108,24 @@ mod tests {
             }
             self.preview.clear();
             self.styles.clear();
-            let cells = layer_render::paint_work(
-                packet.dab_batches,
-                packet.dabs,
-                |target| packet.scene.target_extent(target),
-            );
+            let is_live_preview = self.live_edit_frame.is_some_and(|l| l.mode == layer_render::LiveEditFrameMode::Preview);
+            let cells = match self.live_edit_frame {
+                Some(live) if matches!(live.mode, layer_render::LiveEditFrameMode::Preview | layer_render::LiveEditFrameMode::Settle) => {
+                    live.step_work
+                }
+                _ => layer_render::paint_work(
+                    packet.dab_batches,
+                    packet.dabs,
+                    |target| packet.scene.target_extent(target),
+                ),
+            };
             self.frame_cells = cells;
             if cells > 0 && let Some((base_ms, ms_per_cell)) = self.timing_model {
-                self.last_paint_timing.set(Some((cells, base_ms + cells as f64 * ms_per_cell)));
+                self.last_paint_timing.set(Some((cells, base_ms + cells as f64 * ms_per_cell, is_live_preview)));
             }
             self.mixed_stroke_end |= packet.dab_batches.iter().any(|end| end.stroke_end
                 && packet.dab_batches.iter().any(|batch| batch.stroke_id != end.stroke_id));
+            let record_dabs = self.live_edit_frame.and_then(|l| l.sub_range).is_none_or(|r| r.is_first);
             for batch in packet.dab_batches {
                 self.styles.push(batch.style.clone());
                 let start = batch.first_dab as usize;
@@ -7047,8 +7134,10 @@ mod tests {
                 match batch.kind {
                     DabBatchKind::RasterOperation(_) => {}
                     DabBatchKind::Persistent => {
-                        self.persistent_dabs += dabs.len();
-                        self.persistent.extend_from_slice(dabs);
+                        if record_dabs {
+                            self.persistent_dabs += dabs.len();
+                            self.persistent.extend_from_slice(dabs);
+                        }
                         self.persistent_batches.push((
                             batch.stroke_id,
                             batch.stroke_start,
@@ -7056,7 +7145,8 @@ mod tests {
                             batch.dab_count,
                         ));
                     }
-                    DabBatchKind::Preview => self.preview.extend_from_slice(dabs),
+                    DabBatchKind::Preview if record_dabs => self.preview.extend_from_slice(dabs),
+                    DabBatchKind::Preview => {}
                 }
             }
             self.saw_reset |= packet.reset_layers;
@@ -7070,21 +7160,36 @@ mod tests {
                     layer_render::LiveEditFrameMode::Preview => {
                         if packet.dab_batches.iter().any(|b| b.kind == DabBatchKind::Preview) {
                             self.live_preview_submits += 1;
-                            if !self.defer_live_outcomes {
-                                self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Rendered {
-                                    attempt: live.attempt,
-                                    candidate: live.candidate,
-                                });
+                            let mut frame_pairs = 0u64;
+                            let mut frame_dabs = 0usize;
+                            for batch in packet.dab_batches.iter().filter(|b| b.kind == DabBatchKind::Preview) {
+                                frame_dabs += batch.dab_count as usize;
+                                if batch.style.is_stamp() {
+                                    let extent = packet.scene.target_extent(batch.target);
+                                    frame_pairs = frame_pairs.saturating_add(recorded_stamp_pairs(batch, packet.dabs, extent, live));
+                                }
                             }
+                            self.live_preview_frame_pairs.push((live.attempt, frame_pairs, frame_dabs, packet.commit_rasters));
+                            if !self.defer_live_outcomes && packet.commit_rasters {
+                                self.live_edit_outcomes.push_back(live.outcome(layer_render::LiveEditOutcomeKind::Rendered));
+                            }
+                        }
+                    }
+                    layer_render::LiveEditFrameMode::Settle => {
+                        let (mut pairs, mut dabs_n) = (0u64, 0usize);
+                        for batch in packet.dab_batches.iter().filter(|b| b.kind == DabBatchKind::Persistent && b.style.is_stamp()) {
+                            let extent = packet.scene.target_extent(batch.target);
+                            pairs = pairs.saturating_add(recorded_stamp_pairs(batch, packet.dabs, extent, live));
+                            dabs_n += batch.dab_count as usize;
+                        }
+                        if dabs_n > 0 {
+                            self.live_settle_frame_costs.push((live.attempt, pairs, live.step_work, dabs_n, packet.commit_rasters));
                         }
                     }
                     layer_render::LiveEditFrameMode::IntentionalEmpty
                         if !self.defer_live_outcomes =>
                     {
-                        self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::IntentionalEmpty {
-                            attempt: live.attempt,
-                            candidate: live.candidate,
-                        });
+                        self.live_edit_outcomes.push_back(live.outcome(layer_render::LiveEditOutcomeKind::IntentionalEmpty));
                     }
                     _ => {}
                 }
@@ -15156,7 +15261,7 @@ mod tests {
             brush: brush.clone(),
             visible_bounds: Rect::EMPTY,
             publication: bad_extent,
-            submitted: true,
+            stage: crate::live_edit::AttemptStage::FinalSubmitted,
             had_transient_before: false,
         });
         let last_good = engine
@@ -15185,7 +15290,7 @@ mod tests {
             brush,
             visible_bounds: Rect::EMPTY,
             publication: failed_capture,
-            submitted: true,
+            stage: crate::live_edit::AttemptStage::FinalSubmitted,
             had_transient_before: false,
         });
         engine.poll_live_edit_settle();
@@ -15458,7 +15563,7 @@ mod tests {
             crate::LiveEditSubmitResult::Accepted
         );
         render_live_frame(&mut engine, 20_000_000);
-        assert!(!engine.live_edit.shown_over_before());
+        assert!(!engine.live_edit.base_confirmed());
 
         engine.backend_mut().submitted_live_frames.clear();
         render_live_frame(&mut engine, 30_000_000);
@@ -15480,7 +15585,7 @@ mod tests {
 
     #[test]
     fn live_edit_lift_repeats_the_shown_preview_until_the_settled_stroke_replaces_it() {
-        use layer_render::{LiveEditFrameMode, LiveEditOutcome};
+        use layer_render::LiveEditFrameMode;
         for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::GPen] {
             let (mut producer, mut engine) = live_test_engine();
             let brush = default_brush(preset);
@@ -15506,16 +15611,17 @@ mod tests {
 
             engine.settle_last_stroke(crate::LiveBrushEdit::replace(larger.clone()));
             let job = engine.take_live_edit_dab_job().unwrap();
-            engine.backend_mut().live_edit_outcomes.push_back(LiveEditOutcome::Rendered {
-                attempt: shown.attempt,
-                candidate: shown.candidate,
-            });
-            assert_eq!(frame(&mut engine), [shown], "{preset:?}: a late reply keeps the preview");
-            assert_eq!(frame(&mut engine), [shown], "{preset:?}: waiting keeps the preview");
+            engine.backend_mut().live_edit_outcomes.push_back(shown.outcome(layer_render::LiveEditOutcomeKind::Rendered));
+            let same_preview = |frames: Vec<layer_render::LiveEditFrame>| {
+                frames.into_iter().map(|f| (f.attempt, f.candidate, f.target, f.mode)).collect::<Vec<_>>()
+            };
+            let shown_key = (shown.attempt, shown.candidate, shown.target, shown.mode);
+            assert_eq!(same_preview(frame(&mut engine)), [shown_key], "{preset:?}: a late reply keeps the preview");
+            assert_eq!(same_preview(frame(&mut engine)), [shown_key], "{preset:?}: waiting keeps the preview");
             engine.preview_last_stroke(2, crate::LiveBrushEdit::replace(larger));
-            assert_eq!(frame(&mut engine), [shown], "{preset:?}: the next drag keeps the preview");
+            assert_eq!(same_preview(frame(&mut engine)), [shown_key], "{preset:?}: the next drag keeps the preview");
             engine.cancel_live_edit_preview(Some(2));
-            assert_eq!(frame(&mut engine), [shown], "{preset:?}: cancelling the next drag keeps the preview");
+            assert_eq!(same_preview(frame(&mut engine)), [shown_key], "{preset:?}: cancelling the next drag keeps the preview");
             let id = job.id;
             engine.complete_live_edit_dab_job(id, job.run());
             let settled = frame(&mut engine);
@@ -15726,7 +15832,7 @@ mod tests {
         );
         render_live_frame(&mut engine, 50_000_000);
         let submitted_pub = engine.live_edit.active_settle.as_ref().unwrap().publication.clone();
-        assert!(engine.live_edit.active_settle.as_ref().unwrap().submitted);
+        assert_eq!(engine.live_edit.active_settle.as_ref().unwrap().stage, crate::live_edit::AttemptStage::FinalSubmitted);
 
         engine.invalidate_live_edit();
         assert!(submitted_pub.failed());
@@ -15820,21 +15926,6 @@ mod tests {
             polls_after_cancel,
             "ordinary frames after preview + pan + cancel must not keep polling live edit outcomes"
         );
-
-        engine.backend_mut().defer_live_outcomes = true;
-        let mut larger = brush;
-        larger.diameter = 48.0;
-        assert_eq!(
-            engine.preview_last_stroke(8, crate::LiveBrushEdit::replace(larger)),
-            crate::LiveEditSubmitResult::Accepted
-        );
-        render_live_frame(&mut engine, 100_000_000);
-        assert!(engine.live_edit.should_poll_outcomes());
-        engine.discard_unsubmitted_input();
-        assert!(
-            !engine.live_edit.should_poll_outcomes(),
-            "backend stop must retire pending live edit outcomes"
-        );
     }
 
     #[test]
@@ -15908,14 +15999,8 @@ mod tests {
         let frame_b = *engine.backend().submitted_live_frames.last().unwrap();
 
         engine.backend_mut().submitted_live_frames.clear();
-        engine.backend_mut().live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Rendered {
-            attempt: frame_a.attempt,
-            candidate: frame_a.candidate,
-        });
-        engine.backend_mut().live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Rendered {
-            attempt: frame_b.attempt,
-            candidate: frame_b.candidate,
-        });
+        engine.backend_mut().live_edit_outcomes.push_back(frame_a.outcome(layer_render::LiveEditOutcomeKind::Rendered));
+        engine.backend_mut().live_edit_outcomes.push_back(frame_b.outcome(layer_render::LiveEditOutcomeKind::Rendered));
         render_live_frame(&mut engine, 52_000_000);
 
         assert!(
@@ -15926,7 +16011,7 @@ mod tests {
                 .any(|f| f.mode == layer_render::LiveEditFrameMode::Restore),
             "superseded Rendered(A) followed by Rendered(B) must not schedule a restore over B"
         );
-        assert!(engine.live_edit.shown_over_before());
+        assert!(engine.live_edit.base_confirmed());
     }
 
     #[test]
@@ -16008,10 +16093,7 @@ mod tests {
                 .is_some_and(|p| p.prepared.is_some()),
             "prepared preview dabs must stay cached until Rendered/IntentionalEmpty/Refused"
         );
-        engine.backend_mut().live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Deferred {
-            attempt: frame.attempt,
-            candidate: frame.candidate,
-        });
+        engine.backend_mut().live_edit_outcomes.push_back(frame.outcome(layer_render::LiveEditOutcomeKind::Deferred));
         render_live_frame(&mut engine, 36_000_000);
         assert_eq!(engine.backend().live_preview_submits, 2);
         assert!(
@@ -16022,10 +16104,14 @@ mod tests {
                 .is_some_and(|p| p.prepared.is_some()),
             "Deferred retry must keep and reuse prepared preview dabs"
         );
-        engine.backend_mut().live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Rendered {
-            attempt: frame.attempt,
-            candidate: frame.candidate,
-        });
+        engine.backend_mut().live_edit_outcomes.push_back(frame.outcome(layer_render::LiveEditOutcomeKind::Rendered));
+        render_live_frame(&mut engine, 44_000_000);
+        assert!(
+            engine.live_edit.active_preview.as_ref().is_some_and(|p| p.prepared.is_some()),
+            "the deferred submission's late reply does not complete its retry"
+        );
+        let retry = *engine.backend().submitted_live_frames.last().unwrap();
+        engine.backend_mut().live_edit_outcomes.push_back(retry.outcome(layer_render::LiveEditOutcomeKind::Rendered));
         render_live_frame(&mut engine, 52_000_000);
         assert!(
             engine
@@ -16226,7 +16312,7 @@ mod tests {
         assert_eq!(engine.backend().live_preview_submits, 2);
         engine.cancel_live_edit_preview(Some(1));
         render_live_frame(&mut engine, 52_000_000);
-        assert!(!engine.live_edit.should_poll_outcomes());
+        assert!(engine.live_edit.active_preview.is_none() && engine.live_edit.split.is_none());
 
         let editable = engine.live_edit.editable.as_ref().unwrap();
         let base_saved = engine
@@ -16477,7 +16563,19 @@ mod tests {
             engine.settle_last_stroke(crate::LiveBrushEdit::replace(wet_paint)),
             crate::LiveEditSubmitResult::Accepted
         );
-        render_live_frame(&mut engine, 260_000_000);
+        for step in 0..4u64 {
+            render_live_frame(&mut engine, 240_000_000 + step * 16_000_000);
+            engine.poll_stamp_publication().unwrap();
+        }
+        assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+
+        let mut legacy_wet = dry.clone();
+        legacy_wet.execution = BrushExecution::Wet;
+        assert_eq!(
+            engine.settle_last_stroke(crate::LiveBrushEdit::replace(legacy_wet)),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        render_live_frame(&mut engine, 280_000_000);
         assert_eq!(engine.live_edit_status(), crate::LiveEditStatus::NoStroke);
 
         let mut inverted_occ = engine.document().artwork.occurrences.get(owner).unwrap().clone();
@@ -16534,5 +16632,1328 @@ mod tests {
                 "non-dry brush on layer mask must never become editable after mask normalization"
             );
         }
+    }
+
+    #[test]
+    fn live_edit_wet_burst_finishes_started_preview_bounds_all_pairs_and_drains_late_outcomes() {
+        let (mut producer, mut engine) = engine("wet-burst", 2048, 1024);
+        let make_oil = |diameter: f32, flow: f32| {
+            let mut b = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+            b.diameter = diameter;
+            b.flow = flow;
+            b.stabilization.strength = 0.0;
+            b
+        };
+        let initial = make_oil(260.0, 0.8);
+        engine.set_brush(initial.clone()).unwrap();
+        engine.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: DefaultBrushPreset::HogFlat as u32,
+            contact_generation: 1,
+            primary_color_linear: initial.color_rgba_linear,
+            secondary_color_linear: [0.0; 4],
+        }));
+        let mut ts = 10_000_000u64;
+        for i in 0..=16u64 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+            let mut ev = event(i + 1, phase, 700.0 + i as f32 * 30.0);
+            ev.surface_position.y = 512.0;
+            ev.pressure = 0.85;
+            ev.timestamp_ns = ts;
+            producer.push(ev).unwrap();
+            engine.capture_queued_contact(ev);
+            ts += 10_000_000;
+        }
+        for _ in 0..32 {
+            render_live_frame(&mut engine, ts);
+            let _ = engine.poll_stamp_publication().unwrap();
+            ts += 16_000_000;
+            if matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }) {
+                break;
+            }
+        }
+        assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+
+        engine.backend_mut().live_preview_frame_pairs.clear();
+        assert_eq!(
+            engine.preview_last_stroke(1, crate::LiveBrushEdit::replace(make_oil(340.0, 0.7))),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        pump_live_edit_dabs(&mut engine);
+        engine.render_frame_at(ts).unwrap();
+        ts += 16_000_000;
+        assert!(engine.live_edit_work_pending());
+        let first_attempt = engine.backend().live_preview_frame_pairs[0].0;
+
+        for &diameter in &[410.0f32, 470.0] {
+            assert_eq!(
+                engine.preview_last_stroke(1, crate::LiveBrushEdit::replace(make_oil(diameter, 0.7))),
+                crate::LiveEditSubmitResult::Accepted
+            );
+            engine.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+        }
+        let final_brush = make_oil(512.0, 0.55);
+        assert_eq!(
+            engine.preview_last_stroke(1, crate::LiveBrushEdit::replace(final_brush.clone())),
+            crate::LiveEditSubmitResult::Accepted
+        );
+
+        let mut steps = 0usize;
+        while engine.live_edit_work_pending() || engine.live_edit.pending_dab_job.is_some() {
+            pump_live_edit_dabs(&mut engine);
+            engine.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+            steps += 1;
+            assert!(steps < 512);
+        }
+        let mut seen_attempts = Vec::new();
+        for &(attempt, pairs, _, commit) in &engine.backend().live_preview_frame_pairs {
+            assert!(
+                pairs <= layer_render::LIVE_EDIT_PREVIEW_PAIRS,
+                "preview attempt {attempt:?} exceeded hard preview pair bound: {pairs}"
+            );
+            if seen_attempts.last().copied() != Some(attempt) {
+                seen_attempts.push(attempt);
+            }
+            if commit && attempt == first_attempt {
+                assert_eq!(seen_attempts.len(), 1);
+            }
+        }
+        assert_eq!(seen_attempts.len(), 2, "only started attempt and newest pending value should run: {seen_attempts:?}");
+        assert!(engine.backend().live_preview_frame_pairs.iter().any(|&(a, _, _, c)| a == first_attempt && c));
+        assert!(engine.backend().live_preview_frame_pairs.last().unwrap().3);
+
+        for &diameter in &[512.0f32, 640.0, 1024.0] {
+            engine.backend_mut().live_preview_frame_pairs.clear();
+            engine.backend_mut().live_settle_frame_costs.clear();
+            let brush = make_oil(diameter, 0.55);
+            assert_eq!(
+                engine.preview_last_stroke(2, crate::LiveBrushEdit::replace(brush.clone())),
+                crate::LiveEditSubmitResult::Accepted
+            );
+            let mut n = 0usize;
+            while engine.live_edit_work_pending() || engine.live_edit.pending_dab_job.is_some() {
+                pump_live_edit_dabs(&mut engine);
+                engine.render_frame_at(ts).unwrap();
+                ts += 16_000_000;
+                n += 1;
+                assert!(n < 1024);
+            }
+            for &(_, pairs, _, _) in &engine.backend().live_preview_frame_pairs {
+                assert!(pairs <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "{diameter}px preview pairs {pairs}");
+            }
+            assert_eq!(
+                engine.settle_last_stroke(crate::LiveBrushEdit::replace(brush)),
+                crate::LiveEditSubmitResult::Accepted
+            );
+            let mut sn = 0usize;
+            while engine.live_edit_settle_pending() || engine.live_edit_work_pending() || engine.live_edit.pending_dab_job.is_some() {
+                render_live_frame(&mut engine, ts);
+                ts += 16_000_000;
+                sn += 1;
+                assert!(sn < 1024);
+            }
+            assert!(!engine.backend().live_settle_frame_costs.is_empty());
+            for &(_, pairs, _, _, _) in &engine.backend().live_settle_frame_costs {
+                assert!(pairs <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "{diameter}px settle pairs {pairs}");
+            }
+        }
+
+        engine.backend_mut().defer_live_outcomes = true;
+        assert_eq!(
+            engine.preview_last_stroke(3, crate::LiveBrushEdit::replace(make_oil(440.0, 0.5))),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        pump_live_edit_dabs(&mut engine);
+        engine.render_frame_at(ts).unwrap();
+        ts += 16_000_000;
+        let withdrawn = engine.live_edit.frame_tag.unwrap();
+        engine.cancel_live_edit_preview(Some(3));
+        engine.backend_mut().live_edit_outcomes.push_back(withdrawn.outcome(layer_render::LiveEditOutcomeKind::Refused));
+        assert!(engine.backend().has_live_edit_outcomes());
+        engine.render_frame_at(ts).unwrap();
+        assert!(!engine.backend().has_live_edit_outcomes());
+    }
+
+    #[test]
+    fn live_edit_partial_settle_refusal_and_invalidation_cancel_and_restore() {
+        let setup = |name: &str| {
+            let (mut producer, mut engine) = engine(name, 2048, 1024);
+            let mut oil = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+            oil.diameter = 260.0;
+            oil.flow = 0.8;
+            oil.stabilization.strength = 0.0;
+            engine.set_brush(oil.clone()).unwrap();
+            engine.set_live_contact(Some(crate::LiveContactMetadata {
+                preset_id: DefaultBrushPreset::HogFlat as u32,
+                contact_generation: 1,
+                primary_color_linear: oil.color_rgba_linear,
+                secondary_color_linear: [0.0; 4],
+            }));
+            let mut ts = 10_000_000u64;
+            for i in 0..=16u64 {
+                let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+                let mut ev = event(i + 1, phase, 700.0 + i as f32 * 30.0);
+                ev.surface_position.y = 512.0;
+                ev.pressure = 0.85;
+                ev.timestamp_ns = ts;
+                producer.push(ev).unwrap();
+                engine.capture_queued_contact(ev);
+                ts += 10_000_000;
+            }
+            for _ in 0..32 {
+                render_live_frame(&mut engine, ts);
+                let _ = engine.poll_stamp_publication().unwrap();
+                ts += 16_000_000;
+                if matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }) {
+                    break;
+                }
+            }
+            assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+            (producer, engine, oil, ts)
+        };
+
+        let (_, control, oil_ctl, ts_ctl) = setup("settle-control");
+        let target = control.document().working.target.unwrap();
+        let control_rev = control.document().target_raster(target).unwrap().identity();
+
+        for &refuse_instead_of_invalidate in &[true, false] {
+            let (mut producer, mut engine, mut oil, mut ts) = setup("settle-abort");
+            let last_good = engine.document().target_raster(target).unwrap().identity();
+            oil.diameter = 512.0;
+            oil.flow = 0.55;
+            assert_eq!(engine.settle_last_stroke(crate::LiveBrushEdit::replace(oil.clone())), crate::LiveEditSubmitResult::Accepted);
+            pump_live_edit_dabs(&mut engine);
+            engine.backend_mut().cancelled_stamps.clear();
+            engine.backend_mut().submitted_live_frames.clear();
+            engine.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+            let settle_attempt = engine.live_edit.active_settle.as_ref().unwrap().attempt;
+            assert_eq!(engine.live_edit.active_settle.as_ref().unwrap().stage, crate::live_edit::AttemptStage::Started);
+
+            if refuse_instead_of_invalidate {
+                engine.backend_mut().refuse_memory = true;
+                engine.render_frame_at(ts).unwrap();
+                ts += 16_000_000;
+                engine.backend_mut().refuse_memory = false;
+            } else {
+                engine.invalidate_live_edit();
+            }
+            assert_eq!(engine.take_live_edit_notices(), vec![crate::LiveEditNotice::CouldNotRedraw]);
+            assert!(engine.backend().cancelled_stamps.contains(&(target, settle_attempt)));
+            assert!(engine.live_edit.pending_restore.is_some());
+            engine.backend_mut().submitted_live_frames.clear();
+            render_live_frame(&mut engine, ts);
+            ts += 16_000_000;
+            assert!(engine.backend().submitted_live_frames.iter().any(|f| f.mode == layer_render::LiveEditFrameMode::Restore));
+            assert_eq!(engine.document().target_raster(target).unwrap().identity(), last_good);
+
+            let mut next_brush = oil_ctl.clone();
+            next_brush.diameter = 64.0;
+            engine.set_brush(next_brush.clone()).unwrap();
+            for i in 0..=4u64 {
+                let phase = if i == 0 { PenPhase::Down } else if i == 4 { PenPhase::Up } else { PenPhase::Move };
+                let mut ev = event(100 + i, phase, 400.0 + i as f32 * 40.0);
+                ev.surface_position.y = 300.0;
+                ev.pressure = 0.8;
+                ev.timestamp_ns = ts;
+                producer.push(ev).unwrap();
+                ts += 10_000_000;
+            }
+            for _ in 0..16 {
+                render_live_frame(&mut engine, ts);
+                let _ = engine.poll_stamp_publication().unwrap();
+                ts += 16_000_000;
+            }
+            assert!(engine.can_undo());
+            engine.undo().unwrap();
+            assert_eq!(engine.document().target_raster(target).unwrap().identity(), last_good);
+            engine.redo().unwrap();
+            assert_ne!(engine.document().target_raster(target).unwrap().identity(), last_good);
+        }
+
+        let (_, mut cheap, mut oil, ts) = setup("settle-queued-cheap");
+        oil.diameter = 512.0;
+        assert_eq!(cheap.settle_last_stroke(crate::LiveBrushEdit::replace(oil)), crate::LiveEditSubmitResult::Accepted);
+        pump_live_edit_dabs(&mut cheap);
+        cheap.backend_mut().cancelled_stamps.clear();
+        cheap.invalidate_live_edit();
+        assert!(cheap.backend().cancelled_stamps.is_empty());
+        assert!(cheap.live_edit.pending_restore.is_none());
+        let _ = (control_rev, ts_ctl, ts);
+    }
+
+    #[test]
+    fn live_edit_late_outcome_from_earlier_attempt_cannot_corrupt_active_preview() {
+        let (mut producer, mut engine) = engine("late-outcome", 2048, 1024);
+        let mut oil = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+        oil.diameter = 260.0;
+        oil.stabilization.strength = 0.0;
+        engine.set_brush(oil.clone()).unwrap();
+        engine.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: DefaultBrushPreset::HogFlat as u32,
+            contact_generation: 1,
+            primary_color_linear: oil.color_rgba_linear,
+            secondary_color_linear: [0.0; 4],
+        }));
+        let mut ts = 10_000_000u64;
+        for i in 0..=12u64 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 12 { PenPhase::Up } else { PenPhase::Move };
+            let mut ev = event(i + 1, phase, 700.0 + i as f32 * 30.0);
+            ev.surface_position.y = 512.0;
+            ev.pressure = 0.85;
+            ev.timestamp_ns = ts;
+            producer.push(ev).unwrap();
+            engine.capture_queued_contact(ev);
+            ts += 10_000_000;
+        }
+        for _ in 0..32 {
+            render_live_frame(&mut engine, ts);
+            let _ = engine.poll_stamp_publication().unwrap();
+            ts += 16_000_000;
+            if matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }) {
+                break;
+            }
+        }
+        engine.backend_mut().defer_live_outcomes = true;
+        let mut oil_a = oil.clone();
+        oil_a.diameter = 280.0;
+        assert_eq!(engine.preview_last_stroke(1, crate::LiveBrushEdit::replace(oil_a)), crate::LiveEditSubmitResult::Accepted);
+        pump_live_edit_dabs(&mut engine);
+        engine.render_frame_at(ts).unwrap();
+        ts += 16_000_000;
+        let frame_a = *engine.backend().submitted_live_frames.last().unwrap();
+        engine.cancel_live_edit_preview(Some(1));
+        engine.render_frame_at(ts).unwrap();
+        ts += 16_000_000;
+
+        let mut oil_b = oil;
+        oil_b.diameter = 480.0;
+        assert_eq!(engine.preview_last_stroke(2, crate::LiveBrushEdit::replace(oil_b)), crate::LiveEditSubmitResult::Accepted);
+        pump_live_edit_dabs(&mut engine);
+        engine.render_frame_at(ts).unwrap();
+        let b_attempt = engine.live_edit.split.as_ref().unwrap().frame.attempt;
+        assert!(engine.live_edit.transient_scene.as_ref().unwrap().shown.is_none());
+
+        engine.backend_mut().live_edit_outcomes.push_back(frame_a.outcome(layer_render::LiveEditOutcomeKind::Rendered));
+        engine.poll_live_edit_outcomes();
+        let split = engine.live_edit.split.as_ref().unwrap();
+        assert_eq!((split.frame.attempt, split.final_sent), (b_attempt, false));
+        assert!(engine.live_edit.active_preview.is_none());
+        assert!(engine.live_edit.transient_scene.as_ref().unwrap().shown.is_none());
+    }
+
+    #[test]
+    fn live_edit_small_tips_coverage_masks_adaptive_grant_and_arc_dabs() {
+        let (mut producer, mut eng) = engine("small-tip", 2048, 1024);
+        let mut analytic = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+        analytic.tip = layer_core::BrushTip::AnalyticEllipse;
+        analytic.diameter = 20.0;
+        analytic.spacing = 0.03;
+        analytic.stabilization.strength = 0.0;
+        eng.set_brush(analytic.clone()).unwrap();
+        eng.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: DefaultBrushPreset::HogFlat as u32,
+            contact_generation: 1,
+            primary_color_linear: analytic.color_rgba_linear,
+            secondary_color_linear: [0.0; 4],
+        }));
+        let mut ts = 10_000_000u64;
+        for i in 0..=16u64 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+            let mut ev = event(i + 1, phase, 700.0 + i as f32 * 30.0);
+            ev.surface_position.y = 512.0;
+            ev.pressure = 0.85;
+            ev.timestamp_ns = ts;
+            producer.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+            ts += 10_000_000;
+        }
+        for _ in 0..32 {
+            render_live_frame(&mut eng, ts);
+            let _ = eng.poll_stamp_publication().unwrap();
+            ts += 16_000_000;
+            if matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }) { break; }
+        }
+        let mut tiny = analytic.clone();
+        tiny.diameter = 3.0;
+        eng.backend_mut().live_preview_frame_pairs.clear();
+        eng.backend_mut().shared_dab_ptrs.clear();
+        assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(tiny.clone())), crate::LiveEditSubmitResult::Accepted);
+        let mut n = 0usize;
+        while eng.live_edit_work_pending() || eng.live_edit.pending_dab_job.is_some() {
+            pump_live_edit_dabs(&mut eng);
+            eng.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+            n += 1;
+            assert!(n < 256);
+        }
+        assert!(eng.backend().live_preview_frame_pairs.len() > 1, "3px analytic tip must split preview");
+        for &(_, pairs, _, _) in &eng.backend().live_preview_frame_pairs {
+            assert!(pairs <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "3px analytic preview pairs {pairs}");
+        }
+        assert!(eng.backend().shared_dab_ptrs.len() > 1);
+        assert!(eng.backend().shared_dab_ptrs.windows(2).all(|w| w[0] == w[1]), "split steps must share one Arc<[Dab]>");
+
+        eng.backend_mut().live_settle_frame_costs.clear();
+        assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(tiny)), crate::LiveEditSubmitResult::Accepted);
+        for _ in 0..256 {
+            render_live_frame(&mut eng, ts);
+            ts += 16_000_000;
+            if !eng.live_edit_settle_pending() && !eng.live_edit_work_pending() { break; }
+        }
+        assert!(eng.backend().live_settle_frame_costs.len() > 1, "3px analytic tip must split settle");
+        for &(_, pairs, _, _, _) in &eng.backend().live_settle_frame_costs {
+            assert!(pairs <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "3px analytic settle pairs {pairs}");
+        }
+
+        let (mut wp, mut we) = engine("wide-1px", 16384, 1024);
+        let mut wide_oil = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+        wide_oil.diameter = 100.0;
+        wide_oil.stabilization.strength = 0.0;
+        we.set_brush(wide_oil.clone()).unwrap();
+        we.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: DefaultBrushPreset::HogFlat as u32,
+            contact_generation: 1,
+            primary_color_linear: wide_oil.color_rgba_linear,
+            secondary_color_linear: [0.0; 4],
+        }));
+        let mut wts = 10_000_000u64;
+        for i in 0..=16u64 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+            let mut ev = event(i + 1, phase, 200.0 + i as f32 * 1000.0);
+            ev.surface_position.y = 512.0;
+            ev.pressure = 0.85;
+            ev.timestamp_ns = wts;
+            wp.push(ev).unwrap();
+            we.capture_queued_contact(ev);
+            wts += 10_000_000;
+        }
+        for _ in 0..64 {
+            render_live_frame(&mut we, wts);
+            let _ = we.poll_stamp_publication().unwrap();
+            wts += 16_000_000;
+            if matches!(we.live_edit_status(), crate::LiveEditStatus::Ready { .. }) { break; }
+        }
+        let mut one_px = wide_oil;
+        one_px.diameter = 1.0;
+        we.paint_grant.cells = frame_steps::MAX_CELLS;
+        we.backend_mut().live_settle_frame_costs.clear();
+        assert_eq!(we.settle_last_stroke(crate::LiveBrushEdit::replace(one_px)), crate::LiveEditSubmitResult::Accepted);
+        pump_live_edit_dabs(&mut we);
+        we.render_frame_at(wts).unwrap();
+        let (_, pairs1, work1, dabs1, _) = we.backend().live_settle_frame_costs[0];
+        assert!(pairs1 <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION);
+        assert!(work1 <= frame_steps::MAX_CELLS, "1px settle packet 1 must obey paint grant: work={work1}, dabs={dabs1}");
+        assert!(dabs1 < 20_000, "1px settle packet 1 must not send 55k dabs: {dabs1}");
+
+        let (mut mp, mut me) = engine("mask-bounds", 2048, 1024);
+        let med = mask_edit(&mut me, [0; 2]);
+        me.apply_edit(med).unwrap();
+        me.apply_edit(mask_target_edit(me.document(), true)).unwrap();
+        let mut mask_oil = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+        mask_oil.diameter = 110.0;
+        mask_oil.stabilization.strength = 0.0;
+        me.set_brush(mask_oil.clone()).unwrap();
+        me.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: DefaultBrushPreset::HogFlat as u32,
+            contact_generation: 1,
+            primary_color_linear: mask_oil.color_rgba_linear,
+            secondary_color_linear: [0.0; 4],
+        }));
+        let mut mts = 10_000_000u64;
+        for i in 0..=16u64 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+            let mut ev = event(i + 1, phase, 700.0 + i as f32 * 30.0);
+            ev.surface_position.y = 512.0;
+            ev.pressure = 0.85;
+            ev.timestamp_ns = mts;
+            mp.push(ev).unwrap();
+            me.capture_queued_contact(ev);
+            mts += 10_000_000;
+        }
+        for _ in 0..32 {
+            render_live_frame(&mut me, mts);
+            let _ = me.poll_stamp_publication().unwrap();
+            mts += 16_000_000;
+            if matches!(me.live_edit_status(), crate::LiveEditStatus::Ready { .. }) { break; }
+        }
+        for &diameter in &[110.0f32, 512.0] {
+            let mut mb = mask_oil.clone();
+            mb.diameter = diameter;
+            me.backend_mut().live_preview_frame_pairs.clear();
+            me.backend_mut().live_settle_frame_costs.clear();
+            assert_eq!(me.preview_last_stroke(1, crate::LiveBrushEdit::replace(mb.clone())), crate::LiveEditSubmitResult::Accepted);
+            let mut k = 0usize;
+            while me.live_edit_work_pending() || me.live_edit.pending_dab_job.is_some() {
+                pump_live_edit_dabs(&mut me);
+                me.render_frame_at(mts).unwrap();
+                mts += 16_000_000;
+                k += 1;
+                assert!(k < 512);
+            }
+            assert!(me.backend().live_preview_frame_pairs.len() > 1, "{diameter}px mask preview must split");
+            for &(_, pairs, _, _) in &me.backend().live_preview_frame_pairs {
+                assert!(pairs <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "{diameter}px mask preview pairs {pairs}");
+            }
+            assert_eq!(me.settle_last_stroke(crate::LiveBrushEdit::replace(mb)), crate::LiveEditSubmitResult::Accepted);
+            let mut sk = 0usize;
+            while me.live_edit_settle_pending() || me.live_edit_work_pending() || me.live_edit.pending_dab_job.is_some() {
+                render_live_frame(&mut me, mts);
+                mts += 16_000_000;
+                sk += 1;
+                assert!(sk < 512);
+            }
+            assert!(me.backend().live_settle_frame_costs.len() > 1, "{diameter}px mask settle must split");
+            for &(_, pairs, _, _, _) in &me.backend().live_settle_frame_costs {
+                assert!(pairs <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "{diameter}px mask settle pairs {pairs}");
+            }
+        }
+
+        let initial_paint_grant = eng.paint_grant.cells;
+        eng.set_display_period(Some(1_000_000_000 / 90));
+        eng.backend_mut().timing_model = Some((0.0, 14e-6));
+        let mut slow_oil = analytic;
+        slow_oil.diameter = 320.0;
+        assert_eq!(eng.preview_last_stroke(9, crate::LiveBrushEdit::replace(slow_oil.clone())), crate::LiveEditSubmitResult::Accepted);
+        for _ in 0..64 {
+            pump_live_edit_dabs(&mut eng);
+            eng.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+            if !eng.live_edit_work_pending() && eng.live_edit.pending_dab_job.is_none() { break; }
+        }
+        assert!(eng.live_preview_grant.cells < 210_000, "Mali-G57 timing must shrink live_preview_grant: {}", eng.live_preview_grant.cells);
+        assert!(eng.live_preview_grant.cells >= frame_steps::LIVE_PREVIEW_MIN_CELLS);
+        assert_eq!(eng.paint_grant.cells, initial_paint_grant);
+
+        eng.set_display_period(Some(1_000_000_000 / 60));
+        eng.backend_mut().timing_model = Some((0.0, 0.5e-6));
+        assert_eq!(eng.preview_last_stroke(10, crate::LiveBrushEdit::replace(slow_oil)), crate::LiveEditSubmitResult::Accepted);
+        for _ in 0..64 {
+            pump_live_edit_dabs(&mut eng);
+            eng.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+            if !eng.live_edit_work_pending() && eng.live_edit.pending_dab_job.is_none() { break; }
+        }
+        assert_eq!(eng.live_preview_grant.cells, layer_render::LIVE_EDIT_PREVIEW_PAIRS);
+        assert_eq!(eng.paint_grant.cells, initial_paint_grant);
+    }
+
+    fn recorded_stamp_pairs(batch: &DabBatch, dabs: &[Dab], extent: [u32; 2], live: layer_render::LiveEditFrame) -> u64 {
+        let slice = &dabs[batch.first_dab as usize..][..batch.dab_count as usize];
+        let wet = batch.style.stamp_wet_mix() && !batch.target.is_coverage();
+        let second = layer_render::stamp_second_field(&batch.style, batch.target.is_coverage())
+            .filter(|_| !wet).map(|s| layer_render::stamp_second_style(&batch.style, s));
+        let clip = live.sub_range.map_or([0, 0, u32::MAX, u32::MAX], |r| r.tile_clip);
+        let groups: Vec<&[Dab]> = if wet && live.tile_size.is_none() {
+            layer_render::stamp_wet_groups(slice, batch.style.wet_microbatch_k(), batch.first_stroke_dab as u32).collect()
+        } else {
+            vec![slice]
+        };
+        let streams = groups.into_iter().flat_map(|g| [Some((g, None)), second.as_ref().map(|s| (g, Some(s)))].into_iter().flatten());
+        streams.map(|(group, hit_style)| {
+            let style = hit_style.unwrap_or(&batch.style);
+            let stream: Vec<Dab> = group.iter().filter(|d| d.is_second_tip() == hit_style.is_some())
+                .map(|d| layer_render::stamp_hairline(if hit_style.is_some() { layer_render::stamp_second_hit(d) } else { *d }, style, 0))
+                .collect();
+            if stream.is_empty() { return 0; }
+            let ts = live.tile_size.unwrap_or_else(|| layer_render::stamp_tile_size(style, &stream, extent, 0));
+            let [cx0, cy0, cx1, cy1] = [clip[0] / ts, clip[1] / ts, clip[2].div_ceil(ts), clip[3].div_ceil(ts)];
+            stream.iter().filter(|d| layer_render::stamp_dab_is_fed(style.rendering.accumulation, d))
+                .filter_map(|d| layer_render::stamp_dab_pixel_bounds_for_style(d, style, extent, 0))
+                .map(|(x0, y0, x1, y1)| {
+                    let w = x1.div_ceil(ts).min(cx1).saturating_sub((x0 / ts).max(cx0));
+                    let h = y1.div_ceil(ts).min(cy1).saturating_sub((y0 / ts).max(cy0));
+                    u64::from(w) * u64::from(h) * u64::from(ts * ts)
+                }).sum::<u64>()
+        }).sum()
+    }
+
+    #[test]
+    fn live_edit_r3_hard_cap_first_tile_and_every_processed_dab() {
+        let (mut producer, mut eng) = engine("r3-hard-cap", 2048, 1024);
+        let med = mask_edit(&mut eng, [0; 2]);
+        eng.apply_edit(med).unwrap();
+        eng.apply_edit(mask_target_edit(eng.document(), true)).unwrap();
+
+        let mut brush = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+        brush.wet_mix = Default::default();
+        brush.rendering = Default::default();
+        brush.grain = None;
+        brush.tip = layer_core::BrushTip::AnalyticEllipse;
+        brush.aspect = 1.0;
+        brush.angle_radians = 0.0;
+        brush.hardness = 1.0;
+        brush.opacity = 1.0;
+        brush.spacing = 0.005;
+        brush.diameter = 48.0;
+        brush.flow = 160.0 / 65535.0;
+        brush.stabilization.strength = 0.0;
+        brush.mappings = Arc::from([layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::Diameter,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.2,
+            input_max: 0.8,
+            output_scale: 0.96,
+            output_bias: 0.04,
+            curve: layer_core::BrushCurve::LINEAR,
+        }]);
+        eng.set_brush(brush.clone()).unwrap();
+        eng.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: DefaultBrushPreset::HogFlat as u32,
+            contact_generation: 1,
+            primary_color_linear: [1.0; 4],
+            secondary_color_linear: [0.0; 4],
+        }));
+
+        let mut ts = 10_000_000u64;
+        for i in 0..91u64 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 90 { PenPhase::Up } else { PenPhase::Move };
+            let x = if i <= 51 { 29.0 + 6.0 * (i % 2) as f32 } else { 133.0 + 6.0 * (i % 2) as f32 };
+            let mut ev = event(i + 1, phase, x);
+            ev.surface_position.y = 32.0;
+            ev.pressure = if i <= 50 { 1.0 } else { 0.1 };
+            ev.timestamp_ns = ts;
+            producer.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+            ts += 10_000_000;
+        }
+        for _ in 0..32 {
+            render_live_frame(&mut eng, ts);
+            let _ = eng.poll_stamp_publication().unwrap();
+            ts += 16_000_000;
+            if matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }) {
+                break;
+            }
+        }
+        assert!(matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+
+        eng.backend_mut().live_preview_frame_pairs.clear();
+        eng.backend_mut().live_settle_frame_costs.clear();
+        eng.backend_mut().submitted_live_frames.clear();
+        let initial_preview_grant = eng.live_preview_grant.cells;
+        assert_eq!(
+            eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(brush.clone())),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        let mut steps = 0usize;
+        while eng.live_edit_work_pending() || eng.live_edit.pending_dab_job.is_some() {
+            pump_live_edit_dabs(&mut eng);
+            eng.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+            steps += 1;
+            assert!(steps < 512);
+        }
+        let preview_frames: Vec<_> = eng.backend().submitted_live_frames.iter()
+            .filter(|f| f.mode == layer_render::LiveEditFrameMode::Preview).copied().collect();
+        assert!(preview_frames.len() > 1);
+        assert_eq!(preview_frames.len(), eng.backend().live_preview_frame_pairs.len());
+        for (&(attempt, pairs, _, _), frame) in eng.backend().live_preview_frame_pairs.iter().zip(&preview_frames) {
+            assert!(
+                pairs <= layer_render::LIVE_EDIT_PREVIEW_PAIRS && frame.step_work <= initial_preview_grant,
+                "preview {attempt:?} exceeded cap: pairs={pairs}, work={}, grant={initial_preview_grant}",
+                frame.step_work
+            );
+            assert!(frame.step_work > pairs, "every processed dab must be charged in preview work={} vs pairs={pairs}", frame.step_work);
+        }
+
+        let initial_settle_grant = eng.paint_grant.cells;
+        assert_eq!(
+            eng.settle_last_stroke(crate::LiveBrushEdit::replace(brush)),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        let mut s_steps = 0usize;
+        while eng.live_edit_settle_pending() || eng.live_edit_work_pending() || eng.live_edit.pending_dab_job.is_some() {
+            pump_live_edit_dabs(&mut eng);
+            eng.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+            s_steps += 1;
+            assert!(s_steps < 512);
+        }
+        assert!(!eng.backend().live_settle_frame_costs.is_empty());
+        for &(attempt, pairs, work, _, _) in &eng.backend().live_settle_frame_costs {
+            assert!(
+                pairs <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION && work <= initial_settle_grant,
+                "settle {attempt:?} exceeded cap: pairs={pairs}, work={work}, grant={initial_settle_grant}"
+            );
+            assert!(work > pairs, "every processed dab must be charged in settle work={work} vs pairs={pairs}");
+        }
+    }
+
+    #[test]
+    fn live_edit_r3_release_during_split_and_deferred_escape_restore_last_good() {
+        let make_wet_engine = || {
+            let (mut producer, mut eng) = engine("r3-high4", 2048, 1024);
+            let mut oil = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+            oil.diameter = 260.0;
+            oil.flow = 0.8;
+            oil.stabilization.strength = 0.0;
+            eng.set_brush(oil.clone()).unwrap();
+            eng.set_live_contact(Some(crate::LiveContactMetadata {
+                preset_id: DefaultBrushPreset::HogFlat as u32,
+                contact_generation: 1,
+                primary_color_linear: oil.color_rgba_linear,
+                secondary_color_linear: [0.0; 4],
+            }));
+            let mut ts = 10_000_000u64;
+            for i in 0..=16u64 {
+                let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+                let mut ev = event(i + 1, phase, 700.0 + i as f32 * 30.0);
+                ev.surface_position.y = 512.0;
+                ev.pressure = 0.85;
+                ev.timestamp_ns = ts;
+                producer.push(ev).unwrap();
+                eng.capture_queued_contact(ev);
+                ts += 10_000_000;
+            }
+            for _ in 0..32 {
+                render_live_frame(&mut eng, ts);
+                let _ = eng.poll_stamp_publication().unwrap();
+                ts += 16_000_000;
+                if matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }) {
+                    break;
+                }
+            }
+            assert!(matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+            (eng, oil, ts)
+        };
+
+        for with_prior_a in [true, false] {
+            let (mut eng, oil, mut ts) = make_wet_engine();
+            let last_good = eng.live_edit.editable.as_ref().unwrap().last_good_revision.identity();
+            let before = eng.live_edit.editable.as_ref().unwrap().before.identity();
+            assert_ne!(last_good, before);
+
+            if with_prior_a {
+                let mut oil_a = oil.clone();
+                oil_a.diameter = 110.0;
+                oil_a.flow = 0.55;
+                assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(oil_a)), crate::LiveEditSubmitResult::Accepted);
+                while eng.live_edit_work_pending() || eng.live_edit.pending_dab_job.is_some() {
+                    pump_live_edit_dabs(&mut eng);
+                    eng.render_frame_at(ts).unwrap();
+                    ts += 16_000_000;
+                }
+            }
+
+            let mut oil_b = oil.clone();
+            oil_b.diameter = 512.0;
+            oil_b.flow = 0.55;
+            assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(oil_b.clone())), crate::LiveEditSubmitResult::Accepted);
+            pump_live_edit_dabs(&mut eng);
+            eng.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+            assert!(eng.live_edit.split.as_ref().is_some_and(|split| !split.final_sent));
+
+            assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(oil_b)), crate::LiveEditSubmitResult::Accepted);
+            let held_job = eng.take_live_edit_dab_job().expect("settle dab job must be queued");
+            assert!(held_job.is_settle);
+
+            eng.backend_mut().submitted_live_frames.clear();
+            eng.backend_mut().restored_rasters.clear();
+            let mut panned = eng.view();
+            panned.document_to_surface[4] += 11.0;
+            eng.set_view(panned, ViewTransform::IDENTITY);
+            eng.render_frame_at(ts).unwrap();
+            assert_eq!(
+                eng.backend().submitted_live_frames.last().map(|f| f.mode),
+                Some(layer_render::LiveEditFrameMode::Restore),
+                "with_prior_a={with_prior_a}: pan while settle job held after cancelling split preview must restore last_good"
+            );
+            assert!(
+                eng.backend().restored_rasters.iter().any(|&(_, id)| id == last_good),
+                "with_prior_a={with_prior_a}: pan must restore accepted last_good raster, not before"
+            );
+            assert!(eng.live_edit.transient_scene.is_none());
+        }
+
+        let (mut eng, oil, mut ts) = make_wet_engine();
+        let last_good = eng.live_edit.editable.as_ref().unwrap().last_good_revision.identity();
+        eng.backend_mut().defer_live_outcomes = true;
+        let mut oil_b = oil;
+        oil_b.diameter = 512.0;
+        oil_b.flow = 0.55;
+        assert_eq!(eng.preview_last_stroke(7, crate::LiveBrushEdit::replace(oil_b)), crate::LiveEditSubmitResult::Accepted);
+        pump_live_edit_dabs(&mut eng);
+        eng.render_frame_at(ts).unwrap();
+        ts += 16_000_000;
+        let split = eng.live_edit.split.as_ref().unwrap().frame;
+        eng.backend_mut().live_edit_outcomes.push_back(split.outcome(layer_render::LiveEditOutcomeKind::Deferred));
+        eng.poll_live_edit_outcomes();
+        let retry = eng.live_edit.active_preview.as_ref().unwrap();
+        assert!(retry.needs_submit && retry.prepared.is_some() && retry.attempt > split.attempt);
+        assert!(eng.live_edit.repair_debt);
+
+        eng.backend_mut().restored_rasters.clear();
+        eng.backend_mut().submitted_live_frames.clear();
+        eng.cancel_live_edit_preview(Some(7));
+        assert!(eng.live_edit.pending_restore.is_some());
+        eng.render_frame_at(ts).unwrap();
+        assert_eq!(eng.backend().submitted_live_frames.last().map(|f| f.mode), Some(layer_render::LiveEditFrameMode::Restore));
+        assert!(eng.backend().restored_rasters.iter().any(|&(_, id)| id == last_good));
+    }
+
+    #[test]
+    fn live_edit_r3_refusal_promotes_newest_queued_preview() {
+        let (_producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+        eng.backend_mut().defer_live_outcomes = true;
+        let mut huge = oil.clone();
+        huge.diameter = 1024.0;
+        huge.flow = 0.55;
+        assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(huge)), crate::LiveEditSubmitResult::Accepted);
+        pump_live_edit_dabs(&mut eng);
+        eng.render_frame_at(ts).unwrap();
+        ts += 16_000_000;
+        let split_a = eng.live_edit.split.as_ref().unwrap().frame;
+        let mut small = oil;
+        small.diameter = 110.0;
+        small.flow = 0.55;
+        assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(small)), crate::LiveEditSubmitResult::Accepted);
+        assert!(eng.live_edit.split.as_ref().unwrap().waiting.is_some());
+
+        eng.backend_mut().live_edit_outcomes.push_back(split_a.outcome(layer_render::LiveEditOutcomeKind::Refused));
+        eng.render_frame_at(ts).unwrap();
+        ts += 16_000_000;
+        assert!(eng.live_edit.split.is_none());
+        let promoted_job = eng.take_live_edit_dab_job().expect("refusing A must promote queued 110px B");
+        assert!(!promoted_job.is_settle);
+        assert!(matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+        let id = promoted_job.id;
+        assert!(eng.complete_live_edit_dab_job(id, promoted_job.run()));
+        eng.backend_mut().defer_live_outcomes = false;
+        while eng.live_edit_work_pending() || eng.live_edit.pending_dab_job.is_some() {
+            pump_live_edit_dabs(&mut eng);
+            eng.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+        }
+        assert!(matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+        assert!(eng.live_edit.active_preview.as_ref().is_some_and(|p| !p.needs_submit && p.prepared.is_none()));
+    }
+
+    fn r4_wet_live_engine() -> (InputProducer<PenEvent>, CanvasEngine<RecordingRenderer>, BrushSnapshot, u64) {
+        let (mut producer, mut eng) = engine("r4-owner", 2048, 1024);
+        let mut oil = layer_core::default_brush(DefaultBrushPreset::HogFlat);
+        oil.diameter = 260.0;
+        oil.flow = 0.8;
+        oil.stabilization.strength = 0.0;
+        eng.set_brush(oil.clone()).unwrap();
+        eng.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: DefaultBrushPreset::HogFlat as u32,
+            contact_generation: 1,
+            primary_color_linear: oil.color_rgba_linear,
+            secondary_color_linear: [0.0; 4],
+        }));
+        let mut ts = 10_000_000u64;
+        for i in 0..=16u64 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 16 { PenPhase::Up } else { PenPhase::Move };
+            let mut ev = event(i + 1, phase, 700.0 + i as f32 * 30.0);
+            ev.surface_position.y = 512.0;
+            ev.pressure = 0.85;
+            ev.timestamp_ns = ts;
+            producer.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+            ts += 10_000_000;
+        }
+        for _ in 0..32 {
+            render_live_frame(&mut eng, ts);
+            let _ = eng.poll_stamp_publication().unwrap();
+            ts += 16_000_000;
+            if matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }) { break; }
+        }
+        assert!(matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+        (producer, eng, oil, ts)
+    }
+
+    fn r4_preview_until(eng: &mut CanvasEngine<RecordingRenderer>, brush: &BrushSnapshot, diameter: f32, ts: &mut u64, done: impl Fn(&crate::live_edit::LiveEditState) -> bool) -> StrokeId {
+        let mut edit = brush.clone();
+        edit.diameter = diameter;
+        assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(edit)), crate::LiveEditSubmitResult::Accepted);
+        for _ in 0..64 {
+            pump_live_edit_dabs(eng);
+            eng.render_frame_at(*ts).unwrap();
+            *ts += 16_000_000;
+            if done(&eng.live_edit) { break; }
+        }
+        assert!(done(&eng.live_edit));
+        eng.live_edit.split.as_ref().map(|split| split.frame.attempt).or(eng.live_edit.active_preview.as_ref().map(|p| p.attempt)).unwrap()
+    }
+
+    #[test]
+    fn live_edit_r4_escape_and_replacement_cancel_the_committed_preview_owner() {
+        use crate::live_edit::LiveEditState;
+        let final_submitted = |live: &LiveEditState| {
+            live.split.as_ref().is_some_and(|split| split.final_sent)
+                || live.active_preview.as_ref().is_some_and(|p| !p.needs_submit && p.prepared.is_some())
+        };
+        let complete = |live: &LiveEditState| live.active_preview.as_ref().is_some_and(|p| !p.needs_submit && p.prepared.is_none());
+
+        let (_producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+        let target = eng.live_edit.editable.as_ref().unwrap().target;
+        eng.backend_mut().defer_live_outcomes = true;
+        let attempt_a = r4_preview_until(&mut eng, &oil, 48.0, &mut ts, final_submitted);
+        let mut b = oil.clone();
+        b.diameter = 110.0;
+        assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(b)), crate::LiveEditSubmitResult::Accepted);
+        assert!(eng.live_edit.split.as_ref().is_some_and(|split| split.waiting.is_some()) && eng.live_edit.pending_dab_job.is_none());
+        eng.backend_mut().cancelled_stamps.clear();
+        eng.cancel_live_edit_preview(Some(1));
+        let newest = eng.backend().cancelled_stamps.iter().map(|(t, id)| { assert_eq!(*t, target); id.0 }).max();
+        assert!(newest >= Some(attempt_a.0), "Escape before A's reply cancels A");
+        assert!(eng.live_edit.split.is_none() && eng.live_edit.active_preview.is_none());
+        assert!(eng.live_edit.pending_restore.is_some());
+
+        for replace_document in [false, true] {
+            let (_producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+            let target = eng.live_edit.editable.as_ref().unwrap().target;
+            let attempt_a = r4_preview_until(&mut eng, &oil, 48.0, &mut ts, complete);
+            eng.backend_mut().cancelled_stamps.clear();
+            if replace_document { eng.invalidate_live_edit() } else { eng.cancel_live_edit_preview(Some(1)) }
+            assert_eq!(eng.backend().cancelled_stamps, vec![(target, attempt_a)], "a rendered, unpresented A loses its pixels (replace {replace_document})");
+        }
+
+        let (_producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+        let attempt_a = r4_preview_until(&mut eng, &oil, 48.0, &mut ts, complete);
+        let mut b = oil.clone();
+        b.diameter = 110.0;
+        assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(b)), crate::LiveEditSubmitResult::Accepted);
+        assert!(eng.live_edit.active_preview.as_ref().unwrap().pending_job_id.is_some());
+        eng.backend_mut().cancelled_stamps.clear();
+        eng.cancel_live_edit_preview(Some(1));
+        let newest = eng.backend().cancelled_stamps.iter().map(|(_, id)| id.0).max().unwrap();
+        assert!(newest >= attempt_a.0, "Escape while B builds still invalidates the displayed A");
+    }
+
+    #[test]
+    fn live_edit_slider_moves_over_a_submitted_dry_preview_draw_one_frame_per_value() {
+        let (mut producer, mut eng) = live_test_engine();
+        draw_simple_stamp_stroke(&mut producer, &mut eng, 1, 64.0);
+        render_live_frame(&mut eng, 10_000_000);
+        eng.poll_stamp_publication().unwrap();
+        assert!(matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+        eng.backend_mut().defer_live_outcomes = true;
+        let mut brush = eng.configured_brush().clone();
+        let (frames, previews, mut ts) = (eng.metrics().frames, eng.backend().live_preview_frame_pairs.len(), 20_000_000u64);
+        for value in 0..40u16 {
+            brush.diameter = 40.0 + f32::from(value);
+            assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(brush.clone())), crate::LiveEditSubmitResult::Accepted);
+            pump_live_edit_dabs(&mut eng);
+            if let Some(shown) = eng.backend().submitted_live_frames.last().copied() {
+                let outcome = shown.outcome(layer_render::LiveEditOutcomeKind::Rendered);
+                eng.backend_mut().live_edit_outcomes.push_back(outcome);
+            }
+            eng.render_frame_at(ts).unwrap();
+            ts += 16_000_000;
+        }
+        assert_eq!(eng.metrics().frames - frames, 40);
+        assert_eq!(eng.backend().live_preview_frame_pairs.len() - previews, 40, "each value reaches the canvas in the frame after it");
+    }
+
+    fn oil_value(eng: &mut CanvasEngine<RecordingRenderer>, oil: &BrushSnapshot, diameter: f32) {
+        let mut edit = oil.clone();
+        edit.diameter = diameter;
+        edit.flow = 0.7;
+        assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(edit)), crate::LiveEditSubmitResult::Accepted);
+    }
+
+    fn split_until_final_sent(eng: &mut CanvasEngine<RecordingRenderer>, ts: &mut u64, drawn: &mut Vec<f32>) -> layer_render::LiveEditFrame {
+        for _ in 0..256 {
+            if eng.live_edit.split.as_ref().is_some_and(|split| split.final_sent) { break; }
+            *ts += 16_000_000;
+            pump_live_edit_dabs(eng);
+            eng.render_frame_at(*ts).unwrap();
+            drawn.extend(eng.backend().styles.last().map(|style| style.diameter));
+        }
+        let split = eng.live_edit.split.as_ref().unwrap();
+        assert!(split.final_sent);
+        split.frame
+    }
+
+    #[test]
+    fn live_edit_value_made_over_a_submitted_split_replaces_the_waiting_value_in_every_reply_order() {
+        for order in ["reply before the pump", "reply after the pump", "reply before the newest value"] {
+            let (_producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+            eng.backend_mut().defer_live_outcomes = true;
+            let mut drawn = Vec::new();
+            oil_value(&mut eng, &oil, 340.0);
+            pump_live_edit_dabs(&mut eng);
+            eng.render_frame_at(ts).unwrap();
+            assert!(eng.live_edit.split.is_some(), "{order}: 340 px splits");
+            oil_value(&mut eng, &oil, 110.0);
+            assert!(eng.live_edit.pending_dab_job.is_none(), "{order}: 110 px only waits");
+            let split = split_until_final_sent(&mut eng, &mut ts, &mut drawn);
+            let done = split.outcome(layer_render::LiveEditOutcomeKind::Rendered);
+            if order == "reply before the newest value" {
+                eng.backend_mut().live_edit_outcomes.push_back(done);
+                ts += 16_000_000;
+                eng.render_frame_at(ts).unwrap();
+            }
+            oil_value(&mut eng, &oil, 180.0);
+            if order == "reply before the pump" { eng.backend_mut().live_edit_outcomes.push_back(done); }
+            pump_live_edit_dabs(&mut eng);
+            if order == "reply before the pump" {
+                assert!(eng.live_edit.split.is_none() && eng.live_edit.active_preview.as_ref().is_some_and(|p| p.needs_submit), "the reply hands 180 px its dab job in the same pump");
+            }
+            if order == "reply after the pump" { eng.backend_mut().live_edit_outcomes.push_back(done); }
+            eng.backend_mut().defer_live_outcomes = false;
+            for _ in 0..80 {
+                ts += 16_000_000;
+                render_live_frame(&mut eng, ts);
+                drawn.extend(eng.backend().styles.last().map(|style| style.diameter));
+            }
+            assert!(!drawn.contains(&110.0), "{order}: the replaced value is never drawn");
+            assert_eq!(drawn.last(), Some(&180.0), "{order}: the newest value is drawn last");
+            assert!(eng.live_edit.split.is_none() && !eng.live_edit_work_pending(), "{order}");
+        }
+    }
+
+    #[test]
+    fn live_edit_frames_over_a_final_slice_in_flight_repeat_its_tag_until_its_reply_ends_it() {
+        use layer_render::LiveEditOutcomeKind::{Refused, Rendered};
+        for ending in ["success", "refusal", "escape"] {
+            let (_producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+            let last_good = eng.live_edit.editable.as_ref().unwrap().last_good_revision.identity();
+            eng.backend_mut().defer_live_outcomes = true;
+            oil_value(&mut eng, &oil, 340.0);
+            let split = split_until_final_sent(&mut eng, &mut ts, &mut Vec::new());
+            eng.backend_mut().packets.clear();
+            let stale = layer_render::LiveEditOutcome { receipt: layer_render::LiveEditReceipt { ordinal: split.ordinal + 1, ..split.receipt() }, kind: Rendered };
+            eng.backend_mut().live_edit_outcomes.push_back(stale);
+            let mut panned = eng.view();
+            panned.document_to_surface[4] += 11.0;
+            eng.set_view(panned, ViewTransform::IDENTITY);
+            for _ in 0..3 {
+                ts += 16_000_000;
+                render_live_frame(&mut eng, ts);
+            }
+            let packets = std::mem::take(&mut eng.backend_mut().packets);
+            assert!(!packets.is_empty() && packets.iter().all(|&(live, _, dabs)| live == Some(split) && dabs == 0), "{ending}: packets over the final slice repeat its tag: {packets:?}");
+            assert!(eng.backend().restored_rasters.is_empty());
+            assert!(eng.live_edit.split.as_ref().is_some_and(|s| s.final_sent && s.frame == split), "{ending}: only the split's own reply ends it");
+            match ending {
+                "success" => eng.backend_mut().live_edit_outcomes.push_back(split.outcome(Rendered)),
+                "refusal" => eng.backend_mut().live_edit_outcomes.push_back(split.outcome(Refused)),
+                _ => eng.cancel_live_edit_preview(None),
+            }
+            panned.document_to_surface[4] += 11.0;
+            eng.set_view(panned, ViewTransform::IDENTITY);
+            ts += 16_000_000;
+            render_live_frame(&mut eng, ts);
+            let packets = std::mem::take(&mut eng.backend_mut().packets);
+            if ending == "success" {
+                assert!(eng.live_edit.split.is_none() && !eng.live_edit.repair_debt);
+                assert_eq!(eng.live_edit.active_preview.as_ref().map(|p| (p.attempt, p.needs_submit)), Some((split.attempt, false)));
+                assert!(packets.iter().all(|&(live, _, dabs)| live.map(|l| l.receipt()) == Some(split.receipt()) && dabs == 0), "the finished split repeats without redrawing: {packets:?}");
+            } else {
+                assert_eq!(packets.first().and_then(|p| p.0).map(|l| l.mode), Some(layer_render::LiveEditFrameMode::Restore), "{ending}: {packets:?}");
+                assert!(eng.live_edit.split.is_none() && eng.backend().restored_rasters.iter().any(|&(_, id)| id == last_good) == (packets.len() == 1));
+            }
+        }
+    }
+
+    #[test]
+    fn live_edit_failed_split_with_a_building_successor_shows_last_good_until_the_successor_draws() {
+        use layer_render::LiveEditOutcomeKind::{Deferred, Refused};
+        for (when, kind) in [("early", Deferred), ("early", Refused), ("final", Deferred), ("final", Refused)] {
+            let (_producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+            let last_good = eng.live_edit.editable.as_ref().unwrap().last_good_revision.identity();
+            eng.backend_mut().defer_live_outcomes = true;
+            oil_value(&mut eng, &oil, 512.0);
+            pump_live_edit_dabs(&mut eng);
+            eng.render_frame_at(ts).unwrap();
+            let split = if when == "final" { split_until_final_sent(&mut eng, &mut ts, &mut Vec::new()) } else { eng.live_edit.split.as_ref().unwrap().frame };
+            oil_value(&mut eng, &oil, 300.0);
+            eng.backend_mut().packets.clear();
+            eng.backend_mut().live_edit_outcomes.push_back(split.outcome(kind));
+            eng.backend_mut().defer_live_outcomes = false;
+            ts += 16_000_000;
+            eng.render_frame_at(ts).unwrap();
+            assert_eq!(eng.backend().packets.first().and_then(|p| p.0).map(|l| l.mode), Some(layer_render::LiveEditFrameMode::Restore), "{when} {kind:?}: {:?}", eng.backend().packets);
+            assert!(eng.backend().restored_rasters.iter().any(|&(_, id)| id == last_good));
+            let mut drawn = Vec::new();
+            for _ in 0..40 {
+                ts += 16_000_000;
+                render_live_frame(&mut eng, ts);
+                drawn.extend(eng.backend().styles.last().map(|style| style.diameter));
+            }
+            let first_preview = eng.backend().packets.iter().find_map(|p| p.0.filter(|l| l.mode == layer_render::LiveEditFrameMode::Preview));
+            assert!(first_preview.is_some_and(|l| l.carried_before && l.attempt > split.attempt), "{when} {kind:?}: the successor carries before again: {first_preview:?}");
+            assert_eq!(drawn.last(), Some(&300.0), "{when} {kind:?}");
+            assert!(eng.live_edit.split.is_none() && !eng.live_edit_work_pending());
+        }
+    }
+
+    #[test]
+    fn live_edit_split_slice_that_fails_to_submit_hands_over_to_the_waiting_value() {
+        let (_producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+        eng.backend_mut().defer_live_outcomes = true;
+        oil_value(&mut eng, &oil, 340.0);
+        pump_live_edit_dabs(&mut eng);
+        eng.render_frame_at(ts).unwrap();
+        assert!(eng.live_edit.split.is_some());
+        oil_value(&mut eng, &oil, 110.0);
+        eng.backend_mut().fail_submit = true;
+        ts += 16_000_000;
+        assert!(eng.render_frame_at(ts).is_err());
+        (eng.backend_mut().fail_submit, eng.backend_mut().defer_live_outcomes) = (false, false);
+        let mut drawn = Vec::new();
+        for _ in 0..40 {
+            ts += 16_000_000;
+            render_live_frame(&mut eng, ts);
+            drawn.extend(eng.backend().styles.last().map(|style| style.diameter));
+        }
+        assert_eq!(drawn.last(), Some(&110.0), "{drawn:?}");
+        assert!(eng.live_edit.split.is_none() && !eng.live_edit_work_pending());
+    }
+
+    #[test]
+    fn live_edit_dab_job_alone_is_not_canvas_work() {
+        let (mut producer, mut eng) = live_test_engine();
+        eng.set_brush(layer_core::default_brush(DefaultBrushPreset::Paintbrush)).unwrap();
+        draw_simple_stamp_stroke(&mut producer, &mut eng, 1, 64.0);
+        render_live_frame(&mut eng, 10_000_000);
+        eng.poll_stamp_publication().unwrap();
+        let mut brush = eng.configured_brush().clone();
+        brush.diameter = 20.0;
+        assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(brush)), crate::LiveEditSubmitResult::Accepted);
+        assert!(eng.live_edit.pending_dab_job.is_some() && !eng.live_edit.has_work_to_submit());
+        let job = eng.take_live_edit_dab_job().unwrap();
+        assert!(!eng.live_edit.has_work_to_submit());
+        let id = job.id;
+        let output = job.run();
+        eng.complete_live_edit_dab_job(id, output);
+        assert!(eng.live_edit.has_work_to_submit());
+    }
+
+    #[test]
+    fn live_edit_deferred_split_slice_withdraws_its_tail_and_restarts_from_the_first_slice() {
+        let (_producer, mut eng, oil, ts) = r4_wet_live_engine();
+        let target = eng.live_edit.editable.as_ref().unwrap().target;
+        eng.backend_mut().defer_live_outcomes = true;
+        oil_value(&mut eng, &oil, 512.0);
+        pump_live_edit_dabs(&mut eng);
+        eng.render_frame_at(ts).unwrap();
+        let split = eng.live_edit.split.as_ref().unwrap().frame;
+        assert!(eng.pending_frame.is_some());
+        eng.backend_mut().cancelled_stamps.clear();
+        eng.backend_mut().submitted_live_frames.clear();
+        eng.backend_mut().live_edit_outcomes.push_back(split.outcome(layer_render::LiveEditOutcomeKind::Deferred));
+        eng.render_frame_at(ts + 16_000_000).unwrap();
+        assert!(eng.backend().cancelled_stamps.contains(&(target, split.attempt)));
+        let frames = &eng.backend().submitted_live_frames;
+        assert!(!frames.is_empty() && frames.iter().all(|f| f.attempt > split.attempt && f.candidate == split.candidate));
+        assert!(frames[0].sub_range.is_none_or(|range| range.is_first), "the retry starts again from its first slice");
+        assert!(eng.live_edit.repair_debt);
+    }
+
+    #[test]
+    fn live_edit_settle_after_an_abandoned_split_restores_last_good_when_it_fails() {
+        let (_producer, mut eng, oil, ts) = r4_wet_live_engine();
+        let last_good = eng.live_edit.editable.as_ref().unwrap().last_good_revision.identity();
+        eng.backend_mut().defer_live_outcomes = true;
+        oil_value(&mut eng, &oil, 512.0);
+        pump_live_edit_dabs(&mut eng);
+        eng.render_frame_at(ts).unwrap();
+        let split = eng.live_edit.split.as_ref().unwrap().frame;
+        oil_value(&mut eng, &oil, 110.0);
+        eng.backend_mut().live_edit_outcomes.push_back(split.outcome(layer_render::LiveEditOutcomeKind::Deferred));
+        eng.poll_live_edit_outcomes();
+        assert!(eng.live_edit.repair_debt && eng.live_edit.pending_restore.is_none() && eng.live_edit.split.is_none());
+        let mut settled = oil.clone();
+        settled.diameter = 110.0;
+        assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(settled)), crate::LiveEditSubmitResult::Accepted);
+        pump_live_edit_dabs(&mut eng);
+        eng.backend_mut().fail_submit = true;
+        assert!(eng.render_frame_at(ts + 32_000_000).is_err());
+        eng.backend_mut().fail_submit = false;
+        eng.backend_mut().submitted_live_frames.clear();
+        eng.render_frame_at(ts + 48_000_000).unwrap();
+        assert_eq!(eng.backend().submitted_live_frames.last().map(|f| f.mode), Some(layer_render::LiveEditFrameMode::Restore));
+        assert!(eng.backend().restored_rasters.iter().any(|&(_, id)| id == last_good));
+    }
+
+    fn live_restores(eng: &CanvasEngine<RecordingRenderer>) -> usize {
+        eng.backend().packets.iter().filter(|p| p.0.is_some_and(|l| l.mode == layer_render::LiveEditFrameMode::Restore)).count()
+    }
+
+    #[test]
+    fn live_edit_unfed_release_over_a_split_restores_before_once() {
+        let (_producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+        oil_value(&mut eng, &oil, 340.0);
+        pump_live_edit_dabs(&mut eng);
+        eng.render_frame_at(ts).unwrap();
+        assert!(eng.live_edit.split.is_some());
+        let mut released = oil.clone();
+        (released.diameter, released.opacity) = (112.0, 0.0);
+        assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(released)), crate::LiveEditSubmitResult::Accepted);
+        pump_live_edit_dabs(&mut eng);
+        eng.backend_mut().packets.clear();
+        for _ in 0..16 {
+            ts += 16_000_000;
+            render_live_frame(&mut eng, ts);
+        }
+        assert!(matches!(eng.frame_demand(), layer_render::FrameDemand::Wait));
+        assert_eq!(live_restores(&eng), 1, "{:?}", eng.backend().packets);
+    }
+
+    #[test]
+    fn live_edit_repair_after_invalidation_leaves_the_next_contact_alone() {
+        let (mut producer, mut eng, oil, mut ts) = r4_wet_live_engine();
+        oil_value(&mut eng, &oil, 340.0);
+        pump_live_edit_dabs(&mut eng);
+        eng.render_frame_at(ts).unwrap();
+        let mut released = oil.clone();
+        released.diameter = 112.0;
+        assert_eq!(eng.settle_last_stroke(crate::LiveBrushEdit::replace(released)), crate::LiveEditSubmitResult::Accepted);
+        let job = eng.take_live_edit_dab_job().expect("the release builds off the canvas");
+        eng.invalidate_live_edit();
+        eng.backend_mut().packets.clear();
+        for _ in 0..8 {
+            ts += 16_000_000;
+            eng.render_frame_at(ts).unwrap();
+        }
+        assert_eq!(live_restores(&eng), 1, "the invalidated edit repairs last good: {:?}", eng.backend().packets);
+        let id = job.id;
+        eng.complete_live_edit_dab_job(id, job.run());
+        eng.backend_mut().packets.clear();
+        eng.set_live_contact(Some(crate::LiveContactMetadata {
+            preset_id: DefaultBrushPreset::HogFlat as u32,
+            contact_generation: 2,
+            primary_color_linear: oil.color_rgba_linear,
+            secondary_color_linear: [0.0; 4],
+        }));
+        for i in 0..=4u64 {
+            let phase = if i == 0 { PenPhase::Down } else if i == 4 { PenPhase::Up } else { PenPhase::Move };
+            let mut ev = event(100 + i, phase, 600.0 + i as f32 * 30.0);
+            ev.surface_position.y = 200.0;
+            ev.timestamp_ns = ts;
+            producer.push(ev).unwrap();
+            eng.capture_queued_contact(ev);
+            ts += 10_000_000;
+        }
+        for _ in 0..16 {
+            ts += 16_000_000;
+            render_live_frame(&mut eng, ts);
+            let _ = eng.poll_stamp_publication().unwrap();
+        }
+        assert!(!eng.backend().packets.is_empty());
+        assert_eq!(live_restores(&eng), 0, "{:?}", eng.backend().packets);
+    }
+
+    #[test]
+    fn live_edit_ids_stay_monotone_across_an_idle_document_replacement() {
+        let preview = |producer: &mut crate::InputProducer<PenEvent>, eng: &mut CanvasEngine<RecordingRenderer>, seq: u64, ts: u64| {
+            draw_simple_stamp_stroke(producer, eng, seq, 64.0);
+            render_live_frame(eng, ts);
+            eng.poll_stamp_publication().unwrap();
+            let mut brush = eng.configured_brush().clone();
+            brush.diameter = 40.0;
+            assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(brush)), crate::LiveEditSubmitResult::Accepted);
+            render_live_frame(eng, ts + 16_000_000);
+            *eng.backend().submitted_live_frames.last().unwrap()
+        };
+        let (mut producer, mut eng) = live_test_engine();
+        let first = preview(&mut producer, &mut eng, 1, 10_000_000);
+        let document = eng.document().clone();
+        eng.replace_document_idle(document);
+        let second = preview(&mut producer, &mut eng, 100, 100_000_000);
+        assert!(second.attempt > first.attempt && second.candidate > first.candidate && second.scene > first.scene, "{first:?} then {second:?}");
+    }
+
+    fn dry_edit_with_late_replies(preset: DefaultBrushPreset) -> (crate::InputProducer<PenEvent>, CanvasEngine<RecordingRenderer>) {
+        let (mut producer, mut eng) = live_test_engine();
+        eng.set_brush(layer_core::default_brush(preset)).unwrap();
+        draw_simple_stamp_stroke(&mut producer, &mut eng, 1, 64.0);
+        render_live_frame(&mut eng, 10_000_000);
+        eng.poll_stamp_publication().unwrap();
+        assert!(matches!(eng.live_edit_status(), crate::LiveEditStatus::Ready { .. }), "{preset:?}");
+        eng.backend_mut().defer_live_outcomes = true;
+        (producer, eng)
+    }
+
+    #[test]
+    fn live_edit_slider_moves_with_late_replies_draw_each_value_once_and_restore_the_base_only_until_its_first_reply() {
+        for preset in [DefaultBrushPreset::GPen, DefaultBrushPreset::Paintbrush] {
+            for lag in [1usize, 2] {
+                let (_producer, mut eng) = dry_edit_with_late_replies(preset);
+                let mut brush = eng.configured_brush().clone();
+                let (frames, previews, mut ts, mut restores) = (eng.metrics().frames, eng.backend().live_preview_frame_pairs.len(), 20_000_000u64, 0);
+                for value in 0..40u16 {
+                    brush.diameter = 19.0 + f32::from(value);
+                    assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(brush.clone())), crate::LiveEditSubmitResult::Accepted);
+                    pump_live_edit_dabs(&mut eng);
+                    let sent = &eng.backend().submitted_live_frames;
+                    if let Some(shown) = sent.len().checked_sub(lag).map(|i| sent[i]) {
+                        eng.backend_mut().live_edit_outcomes.push_back(shown.outcome(layer_render::LiveEditOutcomeKind::Rendered));
+                    }
+                    eng.render_frame_at(ts).unwrap();
+                    restores += usize::from(!eng.backend().restored_rasters.is_empty());
+                    ts += 16_000_000;
+                }
+                let shown: std::collections::BTreeSet<_> = eng.backend().live_preview_frame_pairs[previews..].iter().map(|p| p.0).collect();
+                assert_eq!(eng.metrics().frames - frames, 40, "{preset:?} lag {lag}");
+                assert_eq!(shown.len(), 40, "{preset:?} lag {lag}: each value reaches the canvas once, in the frame after it");
+                assert_eq!(restores, lag, "{preset:?} lag {lag}: before-stroke restores, as on main");
+            }
+        }
+    }
+
+    #[test]
+    fn live_edit_late_reply_confirms_only_a_base_it_carried_in_the_current_scene() {
+        let value = |eng: &mut CanvasEngine<RecordingRenderer>, diameter: f32| {
+            let mut brush = eng.configured_brush().clone();
+            brush.diameter = diameter;
+            assert_eq!(eng.preview_last_stroke(1, crate::LiveBrushEdit::replace(brush)), crate::LiveEditSubmitResult::Accepted);
+            pump_live_edit_dabs(eng);
+        };
+        let frame = |eng: &mut CanvasEngine<RecordingRenderer>, ts: u64| {
+            eng.render_frame_at(ts).unwrap();
+            !eng.backend().restored_rasters.is_empty()
+        };
+        for boundary in ["replacement", "uncarried", "escape", "refusal"] {
+            let (_producer, mut eng) = dry_edit_with_late_replies(DefaultBrushPreset::Paintbrush);
+            value(&mut eng, 30.0);
+            assert!(frame(&mut eng, 20_000_000), "{boundary}: the first value restores the base");
+            let base = *eng.backend().submitted_live_frames.last().unwrap();
+            value(&mut eng, 34.0);
+            assert!(frame(&mut eng, 36_000_000), "{boundary}: the base is not confirmed yet");
+            let latest = *eng.backend().submitted_live_frames.last().unwrap();
+            let mut reply = base.outcome(layer_render::LiveEditOutcomeKind::Rendered);
+            match boundary {
+                "uncarried" => reply.receipt.carried_before = false,
+                "escape" => eng.cancel_live_edit_preview(Some(1)),
+                "refusal" => eng.backend_mut().live_edit_outcomes.push_back(latest.outcome(layer_render::LiveEditOutcomeKind::Refused)),
+                _ => {}
+            }
+            if matches!(boundary, "escape" | "refusal") {
+                eng.poll_live_edit_outcomes();
+                frame(&mut eng, 52_000_000);
+                value(&mut eng, 38.0);
+                assert!(frame(&mut eng, 68_000_000), "{boundary}: the next value restores the base in a new scene");
+            }
+            eng.backend_mut().live_edit_outcomes.push_back(reply);
+            eng.poll_live_edit_outcomes();
+            if boundary == "replacement" {
+                assert!(eng.live_edit.base_confirmed(), "the base attempt's reply confirms the shared base");
+                assert!(eng.live_edit.active_preview.as_ref().unwrap().prepared.is_some(), "only its own reply completes the shown value");
+                continue;
+            }
+            assert!(!eng.live_edit.base_confirmed(), "{boundary}: the reply confirms nothing");
+            value(&mut eng, 42.0);
+            assert!(frame(&mut eng, 84_000_000), "{boundary}: the next value still restores the base");
+        }
+    }
+
+    #[test]
+    fn paint_grant_ordinary_keeps_underfilled_sample_guard() {
+        let mut ordinary = frame_steps::PaintGrant::default();
+        ordinary.cells = 16 << 20;
+        ordinary.observe(1 << 20, 120.0);
+        assert_eq!(ordinary.cells, 16 << 20);
+
+        let mut preview = frame_steps::PaintGrant::live_preview();
+        let before = preview.cells;
+        preview.observe(64 << 10, 12.0);
+        assert!(preview.cells < before);
     }
 }

@@ -11886,6 +11886,331 @@ mod tests {
         );
     }
 
+    fn editable_owner(preset: layer_core::DefaultBrushPreset, lane: Option<&ctk_runtime::platform::ThreadLoopHost>) -> super::fixture::OwnerFixture {
+        stroke_owner(preset, lane, [200.0, 40.0, 800.0])
+    }
+
+    fn stroke_owner(preset: layer_core::DefaultBrushPreset, lane: Option<&ctk_runtime::platform::ThreadLoopHost>, [down, step, up]: [f32; 3]) -> super::fixture::OwnerFixture {
+        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.worker.publish_backing();
+        owner.turn();
+        owner.dispatch(UiAction::SelectBrush { id: preset as u32 });
+        owner.settle(16);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
+        let pen_info = crate::capy_app::headless_pen_device_info(&device);
+        let mut normalizer = ContactNormalizer::new();
+        let moves = (0..16).map(|i| (PenPhase::Move, down + step * i as f32));
+        for (phase, x) in std::iter::once((PenPhase::Down, down)).chain(moves).chain([(PenPhase::Up, up)]) {
+            let now = owner.clock.now_ns();
+            let batches = normalizer.normalize_real(
+                BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, now),
+                &[Sample { position: [x, 400.0], pressure: 0.85, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase, estimate: None }],
+            );
+            for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+            owner.turn();
+        }
+        owner.settle(64);
+        assert!(matches!(owner.session().engine().live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
+        owner.app_mut().rt.live_edit_dabs.worker = lane.map(|host| host.worker_lane("test-live-edit").unwrap());
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke });
+        owner
+    }
+
+    fn live_edit_size(owner: &mut super::fixture::OwnerFixture, value: f32, phase: layer_ui::ContactPhase, gesture_id: u64) {
+        let context = owner.session().state().toolbar_context();
+        owner.dispatch(UiAction::ToolbarEdit {
+            context,
+            action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase, value: Some(value), gesture_id }),
+        });
+    }
+
+    fn live_edit_turn_trace(preset: layer_core::DefaultBrushPreset, stroke: [f32; 3], lag: usize) -> (String, Vec<(bool, bool)>) {
+        use layer_ui::ContactPhase::{Down, Move, Up};
+        let mut owner = stroke_owner(preset, None, stroke);
+        owner.worker.record_live_frames();
+        owner.turn();
+        owner.worker.take_live_frames();
+        let _ = owner.ui_messages();
+        let mut candidates = Vec::new();
+        let mut trace = String::new();
+        let mut previews = Vec::new();
+        let mut record = |owner: &mut super::fixture::OwnerFixture, trace: &mut String| {
+            owner.worker.reply_live(lag);
+            for packet in owner.worker.take_packets() {
+                let index = packet.live.map(|live| candidates.iter().position(|c| *c == live.candidate).unwrap_or_else(|| { candidates.push(live.candidate); candidates.len() - 1 }));
+                trace.push_str(&index.map_or("-".into(), |i| i.to_string()));
+                trace.push_str(&"R".repeat(packet.restores));
+                trace.push(',');
+                if packet.live.is_some_and(|live| live.mode == layer_render::LiveEditFrameMode::Preview) {
+                    previews.extend(packet.preview.map(|(stamp, _)| (stamp, packet.commit)));
+                }
+            }
+            let snapshots = owner.ui_messages().iter().filter(|message| matches!(message, UiMsg::Snapshot(_))).count();
+            trace.push_str(&format!("s{snapshots}{} ", if owner.frame_demand() == Demand::Wait { "" } else { "d" }));
+        };
+        for step in 0..30u16 {
+            for m in 0..1 + u16::from(step % 4 == 1) {
+                live_edit_size(&mut owner, 20.0 + f32::from(step * 2 + m), if step + m == 0 { Down } else { Move }, 9);
+            }
+            match (step % 5, step % 7) {
+                (3, _) => { owner.deliver(); }
+                (_, 5) => { owner.worker.hold_frames(true); owner.turn(); }
+                (_, 6) => { owner.turn(); owner.worker.hold_frames(false); }
+                _ => owner.turn(),
+            }
+            record(&mut owner, &mut trace);
+        }
+        live_edit_size(&mut owner, 80.0, Up, 9);
+        for _ in 0..8 {
+            owner.turn();
+            record(&mut owner, &mut trace);
+        }
+        (trace, previews)
+    }
+
+    #[test]
+    fn live_edit_slider_values_do_mains_work_per_turn_at_every_reply_lag() {
+        use layer_core::DefaultBrushPreset::{GPen, Paintbrush, Pencil};
+        let (long, short) = ([200.0, 40.0, 800.0], [600.0, 0.125, 602.0]);
+        let mut traces = Vec::new();
+        for (preset, stroke) in [(GPen, long), (Pencil, long), (Paintbrush, short)] {
+            for lag in 0..3 {
+                let (trace, previews) = live_edit_turn_trace(preset, stroke, lag);
+                if preset == Paintbrush {
+                    assert!(!previews.is_empty() && previews.iter().all(|&preview| preview == (true, true)), "the Paintbrush control draws each value as one final stamp step: {previews:?}");
+                }
+                traces.push(format!("{preset:?} lag {lag}: {trace}"));
+            }
+        }
+        let main_traces = [
+            "GPen lag 0: 0R,s2d 1,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "GPen lag 1: 0R,s2d 1R,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "GPen lag 2: 0R,s2d 1R,s2d 2R,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Pencil lag 0: 0R,s2d 1,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Pencil lag 1: 0R,s2d 1R,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Pencil lag 2: 0R,s2d 1R,s2d 2R,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Paintbrush lag 0: 0R,s2d 1,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Paintbrush lag 1: 0R,s2d 1R,s2d 2,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+            "Paintbrush lag 2: 0R,s2d 1R,s2d 2R,s2d s2d 3,s2d s2d 4,5,s2d 6,s2d s2d 7,s2d 8,s2d 9,s2d s2d s2d s2d s2 s2 s2 s2 s2 10,11,s2 12,s2d 13,s2d s2d 14,s2d 15,s2d s2d 16,17,s2d s2d 18,s2d 19R,s2d -,s1d -,s0 s0 s0 s0 s0 s0 ",
+        ];
+        assert_eq!(traces.len(), main_traces.len());
+        for (trace, main) in traces.iter().zip(main_traces) {
+            assert_eq!(trace, main, "frames (candidate, R = before restore), UI snapshots sent and demand per turn, against 2cec1ff19f");
+        }
+    }
+
+    #[test]
+    fn live_edit_work_made_while_drawing_finishes_without_new_input_with_and_without_a_lane() {
+        use layer_ui::ContactPhase::{Down, Move, Up};
+        use layer_core::DefaultBrushPreset::{GPen, HogFlat};
+        let host = ctk_runtime::platform::ThreadLoopHost::default();
+        type Steps = &'static [(f32, layer_ui::ContactPhase, u64)];
+        let cases: [(&str, layer_core::DefaultBrushPreset, Steps); 2] = [
+            ("second quick release", GPen, &[(30.0, Down, 7), (30.0, Up, 7), (44.0, Down, 8), (44.0, Up, 8)]),
+            ("value made while a split preview draws", HogFlat, &[(400.0, Down, 7), (300.0, Move, 7)]),
+        ];
+        let turn = |owner: &mut super::fixture::OwnerFixture, frames: &mut Vec<(u64, u64)>| {
+            let _ = owner.render_wake();
+            owner.worker.handle_commands();
+            owner.worker.reply_live(0);
+            frames.extend(owner.worker.take_live_frames().into_iter().filter_map(|(live, _)| live));
+            std::thread::sleep(Duration::from_millis(1));
+            if owner.app_mut().rt.live_edit_dabs.busy { owner.deliver(); }
+        };
+        for (case, preset, steps) in cases {
+            for lane in [None, Some(&host)] {
+                let mut owner = editable_owner(preset, lane);
+                owner.turn();
+                owner.worker.record_live_frames();
+                let mut frames = Vec::new();
+                for &(value, phase, gesture) in steps {
+                    live_edit_size(&mut owner, value, phase, gesture);
+                    owner.deliver();
+                    for _ in 0..200 {
+                        if preset == GPen || phase != Down || !frames.is_empty() { break; }
+                        turn(&mut owner, &mut frames);
+                    }
+                }
+                for _ in 0..400 {
+                    let engine = owner.session().engine();
+                    if !engine.live_edit_settle_pending() && !engine.live_edit_work_pending() && !owner.app_mut().rt.live_edit_dabs.busy { break; }
+                    turn(&mut owner, &mut frames);
+                }
+                let engine = owner.session().engine();
+                assert!(!engine.live_edit_settle_pending() && !engine.live_edit_work_pending(), "{case}, lane {}: finished", lane.is_some());
+                if steps.last().is_some_and(|s| s.1 == Up) {
+                    assert_eq!(engine.live_edit_accepted_brush().map(|b| b.diameter), Some(steps.last().unwrap().0), "{case}, lane {}", lane.is_some());
+                } else {
+                    let newest = frames.iter().map(|(_, candidate)| *candidate).max();
+                    assert!(frames.first() != frames.last() && frames.last().map(|(_, candidate)| *candidate) == newest, "{case}, lane {}: the newer value is drawn last", lane.is_some());
+                }
+            }
+        }
+    }
+
+    fn hold_last_slice(owner: &mut super::fixture::OwnerFixture) -> layer_render::LiveEditFrame {
+        let mut last = None;
+        for _ in 0..400 {
+            owner.turn();
+            let held = owner.worker.held();
+            if let Some(i) = held.iter().position(|p| p.commit && p.live.is_some_and(|l| l.mode == layer_render::LiveEditFrameMode::Preview)) {
+                owner.worker.release_held(i);
+                last = held[i].live;
+                break;
+            }
+            owner.worker.release_held(held.len());
+        }
+        last.expect("the preview reaches its last slice")
+    }
+
+    fn resize_canvas(owner: &mut super::fixture::OwnerFixture) {
+        owner.send(OwnerMsg::CanvasGeometry {
+            layout: Arc::new(ctk_runtime::state::ShellLayout {
+                geometry_epoch: 2,
+                size: ctk_runtime::state::SurfaceSize::Logical([1194, 834]),
+                scale: 1.0,
+                configured: true,
+                activated: true,
+                ..Default::default()
+            }),
+        });
+        owner.turn();
+    }
+
+    #[test]
+    fn live_edit_final_slice_in_flight_keeps_its_picture_through_a_resize() {
+        use layer_render::LiveEditFrameMode::Restore;
+        use layer_ui::ContactPhase::{Cancel, Down};
+        for ending in ["success", "refusal", "escape"] {
+            let mut owner = editable_owner(layer_core::DefaultBrushPreset::HogFlat, None);
+            owner.turn();
+            owner.worker.record_live_frames();
+            owner.worker.hold_frames(true);
+            live_edit_size(&mut owner, 400.0, Down, 7);
+            let last = hold_last_slice(&mut owner);
+            resize_canvas(&mut owner);
+            owner.worker.hold_frames(false);
+            match ending {
+                "success" => owner.worker.reply_live(0),
+                "refusal" => {
+                    for reply in owner.worker.take_held_replies() {
+                        owner.worker.send_live_outcome(layer_render::LiveEditOutcome { kind: layer_render::LiveEditOutcomeKind::Refused, ..reply });
+                    }
+                }
+                _ => {
+                    owner.worker.take_held_replies();
+                    live_edit_size(&mut owner, 400.0, Cancel, 7);
+                }
+            }
+            for _ in 0..8 {
+                owner.turn();
+                owner.worker.reply_live(0);
+            }
+            let packets = owner.worker.take_packets();
+            let first = packets.iter().position(|p| p.live.is_some()).unwrap();
+            let repair = packets.iter().position(|p| p.live.is_some_and(|l| l.mode == Restore)).unwrap_or(packets.len());
+            assert!(packets[first..repair].iter().all(|p| !p.commit || p.live.is_some()), "{ending}: no unowned commit over before: {packets:?}");
+            let final_slice = packets.iter().position(|p| p.commit && p.preview.is_some() && p.live.map(|l| l.receipt()) == Some(last.receipt())).unwrap();
+            let resize = packets[final_slice + 1];
+            assert!(resize.commit && resize.live.map(|l| l.receipt()) == Some(last.receipt()) && resize.preview.is_none() && resize.restores == 0, "{ending}: the resize repeats the last slice's tag: {resize:?}");
+            assert_eq!(repair < packets.len(), ending != "success", "{ending}: {packets:?}");
+        }
+    }
+
+    #[test]
+    fn live_edit_last_slice_refused_for_memory_hands_over_without_new_input() {
+        use layer_ui::ContactPhase::{Down, Move};
+        for (waiting, resize) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut owner = editable_owner(layer_core::DefaultBrushPreset::HogFlat, None);
+            owner.turn();
+            owner.worker.record_live_frames();
+            owner.worker.hold_frames(true);
+            live_edit_size(&mut owner, 400.0, Down, 7);
+            owner.turn();
+            if waiting {
+                live_edit_size(&mut owner, 300.0, Move, 7);
+            }
+            hold_last_slice(&mut owner);
+            if resize {
+                resize_canvas(&mut owner);
+            }
+            owner.worker.take_packets();
+            assert_eq!(owner.worker.refuse_held_for_memory(), usize::from(resize), "waiting {waiting}: the repeat behind the refused slice never draws");
+            owner.worker.hold_frames(false);
+            for _ in 0..200 {
+                owner.turn();
+                owner.worker.reply_live(0);
+            }
+            let packets = owner.worker.take_packets();
+            assert!(packets.iter().any(|p| p.live.is_some_and(|l| l.mode == layer_render::LiveEditFrameMode::Restore)), "waiting {waiting}: last good comes back: {packets:?}");
+            let drawn: Vec<f32> = packets.iter().filter_map(|p| p.preview.map(|(_, diameter)| diameter)).collect();
+            assert_eq!(drawn.is_empty(), !waiting, "waiting {waiting}: {packets:?}");
+            assert!(drawn.iter().all(|&d| d == 300.0), "waiting {waiting}: {drawn:?}");
+            assert!(!waiting || packets.iter().rev().find(|p| p.preview.is_some()).is_some_and(|p| p.commit), "the waiting value finishes");
+        }
+    }
+
+    #[test]
+    fn live_edit_failed_first_slice_with_a_waiting_value_shows_last_good_until_the_value_draws() {
+        use layer_render::LiveEditFrameMode::{Preview, Restore};
+        use layer_ui::ContactPhase::{Down, Move};
+        for kind in [layer_render::LiveEditOutcomeKind::Deferred, layer_render::LiveEditOutcomeKind::Refused] {
+            let mut owner = editable_owner(layer_core::DefaultBrushPreset::HogFlat, None);
+            owner.turn();
+            owner.worker.record_live_frames();
+            live_edit_size(&mut owner, 400.0, Down, 7);
+            owner.turn();
+            let first = owner.worker.take_packets().into_iter().find_map(|p| p.live.filter(|l| l.mode == Preview && !p.commit)).expect("400 px splits");
+            live_edit_size(&mut owner, 300.0, Move, 7);
+            owner.worker.send_live_outcome(first.outcome(kind));
+            for _ in 0..200 {
+                owner.turn();
+                owner.worker.reply_live(0);
+            }
+            let packets = owner.worker.take_packets();
+            let repair = packets.iter().position(|p| p.live.is_some_and(|l| l.mode == Restore)).expect("last good comes back");
+            assert!(packets[..repair].iter().all(|p| !p.commit || p.live.is_some()), "{kind:?}: {packets:?}");
+            let drawn: Vec<f32> = packets[repair..].iter().filter_map(|p| p.preview.map(|(_, diameter)| diameter)).collect();
+            assert!(!drawn.is_empty() && drawn.iter().all(|&d| d == 300.0), "{kind:?}: {drawn:?}");
+            assert!(packets.iter().rev().find(|p| p.preview.is_some()).is_some_and(|p| p.commit), "{kind:?}: the newest value finishes");
+        }
+    }
+
+    #[test]
+    fn live_edit_lane_starts_a_slider_value_at_message_delivery_while_the_canvas_is_blocked() {
+        let host = ctk_runtime::platform::ThreadLoopHost::default();
+        let mut owner = editable_owner(layer_core::DefaultBrushPreset::GPen, Some(&host));
+        live_edit_size(&mut owner, 18.0, layer_ui::ContactPhase::Down, 9);
+        for _ in 0..200 {
+            owner.turn();
+            if !owner.app_mut().rt.live_edit_dabs.busy && !owner.session().engine().live_edit_work_pending() { break; }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!owner.app_mut().rt.live_edit_dabs.busy);
+        owner.worker.frames_in_flight().store(usize::MAX / 2, Ordering::Release);
+        owner.app_mut().rt.waiting_for_worker = true;
+        for (value, phase) in [(33.0, "a new value"), (35.0, "the value after its reply")] {
+            live_edit_size(&mut owner, value, layer_ui::ContactPhase::Move, 9);
+            for _ in 0..2000 {
+                owner.deliver();
+                if owner.app_mut().rt.live_edit_dabs.busy && owner.app_mut().rt.live_edit_dabs.queued.is_none() { break; }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(owner.app_mut().rt.waiting_for_worker, "{phase}: the canvas is still blocked");
+            assert!(owner.app_mut().rt.live_edit_dabs.busy, "{phase} starts building its dabs as its message is delivered");
+            for _ in 0..2000 {
+                if !owner.app_mut().rt.live_edit_dabs.busy { break; }
+                owner.deliver();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        owner.worker.frames_in_flight().store(0, Ordering::Release);
+    }
+
     #[test]
     fn live_edit_dab_worker_runs_off_thread_and_drops_stale_epoch_replies() {
         let host = ctk_runtime::platform::ThreadLoopHost::default();
@@ -12192,5 +12517,31 @@ mod tests {
         owner.send(OwnerMsg::DrawingTabOrderHistory { redo: false });
         owner.turn();
         assert_eq!(owner.runtime().drawing_tabs.order(), initial_order.as_slice());
+    }
+
+    #[test]
+    fn skipped_unconfigured_frame_does_not_rewake_owner() {
+        struct CountingWaker(Arc<std::sync::atomic::AtomicUsize>);
+        impl LoopWaker for CountingWaker {
+            fn wake(&self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = owner.app_mut();
+        app.rt.signals = Arc::new(OwnerSignals {
+            waker: Arc::new(CountingWaker(wakes.clone())),
+            queued: Mutex::default(),
+            workspace: AtomicBool::new(false),
+        });
+        app.rt.configured_geometry = false;
+        app.rt.needs_present = true;
+        app.rt.waiting_for_worker = false;
+        let now_ns = app.now_ns();
+        let period_ns = app.period_ns();
+        assert!(app.render_if_due(now_ns, period_ns, Demand::Work).is_none());
+        assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 0);
     }
 }

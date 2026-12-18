@@ -1359,6 +1359,19 @@ impl StampPipelines {
         .flatten()
     }
 
+    pub fn wet_stroke_pipelines(&self, variant: usize, include_blur: bool, include_half: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
+        let mode = if variant & 1 != 0 { StorageMode::ColorF32 } else { StorageMode::ColorHdr16 };
+        self.wet_pipelines(variant, include_blur).chain([
+            Some(&self.copy_slots),
+            Some(self.color_resolve(mode, false, ResolveRoute::General)),
+            include_half.then(|| self.color_resolve(mode, true, ResolveRoute::General)),
+        ].into_iter().flatten())
+    }
+
+    pub fn wet_stroke_ready(&self, variant: usize, include_blur: bool, include_half: bool) -> bool {
+        self.wet_stroke_pipelines(variant, include_blur, include_half).all(Deferred::ready)
+    }
+
     pub fn preview_ready(&self, mode: StorageMode, variants: u16, include_half: bool, include_mask: bool) -> bool {
         self.copy_slots.ready()
             && self

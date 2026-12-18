@@ -62,7 +62,7 @@ impl CanvasRenderer for AttachedRenderer {
     fn memory_headroom(&self) -> Option<u64> {
         self.0.as_deref().and_then(CanvasRenderer::memory_headroom)
     }
-    fn take_paint_timing(&self) -> Option<(u64, f64)> {
+    fn take_paint_timing(&self) -> Option<(u64, f64, bool)> {
         self.0.as_deref().and_then(CanvasRenderer::take_paint_timing)
     }
     fn new_drawing_working_bytes(&self,viewport:[u32;2])->Option<u64> {
@@ -106,6 +106,9 @@ impl CanvasRenderer for AttachedRenderer {
     }
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.0.as_mut()?.take_live_edit_outcome()
+    }
+    fn has_live_edit_outcomes(&self) -> bool {
+        self.0.as_ref().is_some_and(|gpu| gpu.has_live_edit_outcomes())
     }
     fn expedite_pending_merge(&mut self) {
         if let Some(gpu) = self.0.as_mut() {

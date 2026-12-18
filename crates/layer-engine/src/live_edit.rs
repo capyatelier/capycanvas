@@ -5,7 +5,7 @@ use layer_core::{
     raster::{ContentStamp, MAX_CAPTURE_BYTES, RasterRevision, TILE_SIZE},
 };
 use layer_render::{
-    Dab, DabStyle, LiveEditFrame, LiveEditFrameMode, LiveEditOutcome, stamp_touched_pages,
+    Dab, DabStyle, LiveEditFrame, LiveEditFrameMode, LiveEditOutcome, LiveEditOutcomeKind, stamp_touched_pages,
 };
 use std::{collections::VecDeque, sync::Arc};
 
@@ -110,13 +110,21 @@ impl EditableStroke {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum AttemptStage {
+    #[default]
+    Queued,
+    Started,
+    FinalSubmitted,
+}
+
 pub(crate) struct ActiveLiveSettle {
     pub target_generation: u64,
     pub attempt: StrokeId,
     pub brush: BrushSnapshot,
     pub visible_bounds: Rect,
     pub publication: RasterRevision,
-    pub submitted: bool,
+    pub stage: AttemptStage,
     pub had_transient_before: bool,
 }
 
@@ -206,21 +214,24 @@ pub(crate) struct SettlePrep {
 pub(crate) type LiveDabs = (DabStyle, Vec<Dab>, Rect);
 
 pub(crate) struct TransientScene {
+    pub scene_id: u64,
     pub scene: Arc<layer_core::SceneSnapshot>,
     pub shown: Option<ShownLivePreview>,
+    pub base_confirmed: bool,
 }
 
 pub(crate) struct ShownLivePreview {
     pub frame: LiveEditFrame,
     pub redraw: Option<Arc<LiveDabs>>,
-    pub over_before: bool,
 }
 
+#[derive(Default)]
 pub(crate) struct ActiveLivePreview {
     pub target_generation: u64,
     pub gesture_id: u64,
     pub attempt: StrokeId,
     pub candidate: u64,
+    pub ordinal: u32,
     pub pending_edit: Option<LiveBrushEdit>,
     pub brush: Option<BrushSnapshot>,
     pub pending_job_id: Option<u64>,
@@ -231,12 +242,43 @@ pub(crate) struct ActiveLivePreview {
     pub fallback_on_release: bool,
 }
 
+pub(crate) struct SplitPreview {
+    pub target_generation: u64,
+    pub gesture_id: u64,
+    pub frame: LiveEditFrame,
+    pub dabs: Arc<LiveDabs>,
+    pub final_sent: bool,
+    pub waiting: Option<(u64, u64, LiveBrushEdit)>,
+}
+
+impl SplitPreview {
+    pub fn owns(&self, receipt: &layer_render::LiveEditReceipt) -> bool {
+        self.frame.receipt() == *receipt
+    }
+
+    pub fn single(&self, attempt: StrokeId, prepared: Option<Arc<LiveDabs>>) -> ActiveLivePreview {
+        ActiveLivePreview {
+            target_generation: self.target_generation,
+            gesture_id: self.gesture_id,
+            attempt,
+            candidate: self.frame.candidate,
+            ordinal: self.frame.ordinal,
+            needs_submit: prepared.is_some(),
+            prepared,
+            visible_bounds: self.dabs.2,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct LiveEditState {
     next_attempt_seq: u64,
     next_candidate_seq: u64,
     next_target_generation: u64,
     next_dab_job_seq: u64,
+    next_scene_seq: u64,
+    next_ordinal: u32,
     pub min_contact_generation: u64,
     pub pending_original: Option<PendingLiveStroke>,
     pub editable: Option<EditableStroke>,
@@ -246,11 +288,12 @@ pub(crate) struct LiveEditState {
     pub prepared_settle: Option<(SettlePrep, LiveEditDabOutput)>,
     pub accepted_settles: VecDeque<AcceptedLiveSettle>,
     pub active_preview: Option<ActiveLivePreview>,
+    pub split: Option<SplitPreview>,
     pub pending_dab_job: Option<LiveEditDabJob>,
     pub transient_scene: Option<TransientScene>,
     pub pending_restore: Option<(SourceTarget, RasterRevision, StrokeId)>,
+    pub repair_debt: bool,
     pub frame_tag: Option<LiveEditFrame>,
-    pub pending_preview_outcomes: Vec<(StrokeId, u64)>,
     pub notices: VecDeque<LiveEditNotice>,
 }
 
@@ -275,15 +318,26 @@ impl LiveEditState {
         self.next_dab_job_seq
     }
 
+    pub fn next_scene_id(&mut self) -> u64 {
+        self.next_scene_seq = self.next_scene_seq.wrapping_add(1).max(1);
+        self.next_scene_seq
+    }
+
+    pub fn next_ordinal(&mut self) -> u32 {
+        self.next_ordinal = self.next_ordinal.wrapping_add(1).max(1);
+        self.next_ordinal
+    }
+
+    pub fn cleared(&self) -> Self {
+        let Self { next_attempt_seq, next_candidate_seq, next_target_generation, next_dab_job_seq, next_scene_seq, next_ordinal, .. } = *self;
+        Self { next_attempt_seq, next_candidate_seq, next_target_generation, next_dab_job_seq, next_scene_seq, next_ordinal, ..Self::default() }
+    }
+
     pub fn settle_pending(&self) -> bool {
         self.active_settle.is_some()
             || self.in_flight_settle.is_some()
             || self.prepared_settle.is_some()
             || !self.accepted_settles.is_empty()
-    }
-
-    pub fn should_poll_outcomes(&self) -> bool {
-        !self.pending_preview_outcomes.is_empty()
     }
 
     pub fn has_settle_before(&self, target_generation: Option<u64>) -> bool {
@@ -304,7 +358,8 @@ impl LiveEditState {
 
     pub fn has_ready_settle(&self) -> bool {
         self.active_settle.as_ref().is_some_and(|settle| {
-            settle.publication.failed() || (settle.submitted && settle.publication.host_backed())
+            settle.publication.failed()
+                || (settle.stage == AttemptStage::FinalSubmitted && settle.publication.host_backed())
         })
     }
 
@@ -319,22 +374,12 @@ impl LiveEditState {
 
     pub fn has_work_to_submit(&self) -> bool {
         self.pending_restore.is_some()
-            || self.active_settle.as_ref().is_some_and(|settle| !settle.submitted)
+            || self.active_settle.as_ref().is_some_and(|s| s.stage == AttemptStage::Queued)
             || self.prepared_settle.is_some()
-            || (self.active_settle.is_none()
-                && self.in_flight_settle.is_none()
-                && !self.accepted_settles.is_empty()
-                && self.editable.is_some())
-            || (self.active_settle.is_none()
-                && self.in_flight_settle.is_none()
-                && self.prepared_settle.is_none()
-                && self.accepted_settles.is_empty()
+            || (self.active_settle.is_none() && self.in_flight_settle.is_none() && !self.accepted_settles.is_empty() && self.editable.is_some())
+            || (!self.settle_pending()
                 && self.editable.is_some()
-                && self.active_preview.as_ref().is_some_and(|preview| {
-                    preview.needs_submit
-                        && !preview.fallback_on_release
-                        && preview.pending_job_id.is_none()
-                }))
+                && self.active_preview.as_ref().is_some_and(|p| p.needs_submit && !p.fallback_on_release && p.pending_job_id.is_none()))
     }
 
     pub fn too_long_generation(&self, latest_provisional: Option<&ProvisionalLiveContact>) -> Option<u64> {
@@ -520,6 +565,9 @@ impl LiveEditState {
         {
             self.active_preview = None;
         }
+        if let Some(split) = self.split.as_mut().filter(|split| split.target_generation == target_generation) {
+            split.waiting = None;
+        }
         if self
             .pending_dab_job
             .as_ref()
@@ -534,18 +582,18 @@ impl LiveEditState {
 
     pub fn restore_last_good(&mut self) {
         let shown = self.transient_scene.take().is_some_and(|transient| transient.shown.is_some());
+        let repair = std::mem::take(&mut self.repair_debt) || shown;
         let last_good = self.editable.as_ref().map(|e| (e.target, e.last_good_revision.clone()));
-        if let Some((target, revision)) = last_good.filter(|_| shown) {
+        if let Some((target, revision)) = last_good.filter(|_| repair) {
             self.pending_restore = Some((target, revision, self.next_attempt_id()));
         }
     }
 
-    pub fn shown_over_before(&self) -> bool {
-        self.transient_scene.as_ref().and_then(|t| t.shown.as_ref()).is_some_and(|shown| shown.over_before)
+    pub fn base_confirmed(&self) -> bool {
+        self.transient_scene.as_ref().is_some_and(|t| t.base_confirmed)
     }
 
     pub fn note_shown_preview(&mut self, frame: LiveEditFrame) {
-        let over_before = self.shown_over_before();
         if let Some(preview) = self.active_preview.as_ref().filter(|p| p.attempt == frame.attempt)
             && let Some(transient) = self.transient_scene.as_mut()
         {
@@ -553,13 +601,13 @@ impl LiveEditState {
                 .prepared
                 .clone()
                 .filter(|dabs| !dabs.0.is_stamp() && frame.mode == LiveEditFrameMode::Preview);
-            transient.shown = Some(ShownLivePreview { frame, redraw, over_before });
+            transient.shown = Some(ShownLivePreview { frame, redraw });
         }
     }
 
     fn forget_undrawn_preview(&mut self) {
         if let Some(transient) = self.transient_scene.as_mut() {
-            transient.shown.take_if(|shown| !shown.over_before);
+            transient.shown.take_if(|_| !transient.base_confirmed);
         }
     }
 
@@ -579,49 +627,45 @@ impl LiveEditState {
         }
     }
 
+    pub fn confirm_base(&mut self, outcome: &LiveEditOutcome) {
+        if outcome.drawn()
+            && outcome.receipt.carried_before
+            && let Some(transient) = self.transient_scene.as_mut().filter(|t| t.scene_id == outcome.receipt.scene)
+        {
+            transient.base_confirmed = true;
+        }
+    }
+
     pub fn handle_outcome(&mut self, outcome: LiveEditOutcome) {
-        let (LiveEditOutcome::Rendered { attempt, .. }
-        | LiveEditOutcome::IntentionalEmpty { attempt, .. }
-        | LiveEditOutcome::Deferred { attempt, .. }
-        | LiveEditOutcome::Refused { attempt, .. }) = outcome;
-        let drawn_generation = self
-            .pending_preview_outcomes
-            .iter()
-            .position(|(pending_id, _)| *pending_id == attempt)
-            .map(|pos| self.pending_preview_outcomes.remove(pos).1);
-        let preview = self.active_preview.as_mut().filter(|p| p.attempt == attempt);
-        match outcome {
-            LiveEditOutcome::Rendered { .. } | LiveEditOutcome::IntentionalEmpty { .. } => {
-                if let Some(preview) = preview {
-                    preview.needs_submit = false;
-                    preview.prepared.take_if(|prepared| prepared.0.is_stamp());
-                }
-                if drawn_generation.is_some()
-                    && drawn_generation == self.editable.as_ref().map(|e| e.target_generation)
-                    && let Some(shown) = self.transient_scene.as_mut().and_then(|t| t.shown.as_mut())
-                {
-                    shown.over_before = true;
-                }
+        self.confirm_base(&outcome);
+        let receipt = outcome.receipt;
+        let current = self.transient_scene.as_ref().map(|t| t.scene_id);
+        let Some(preview) = self.active_preview.as_mut().filter(|p| {
+            (p.attempt, p.candidate, p.ordinal) == (receipt.attempt, receipt.candidate, receipt.ordinal) && current == Some(receipt.scene)
+        }) else {
+            return;
+        };
+        match outcome.kind {
+            LiveEditOutcomeKind::Rendered | LiveEditOutcomeKind::IntentionalEmpty => {
+                preview.needs_submit = false;
+                preview.prepared.take_if(|prepared| prepared.0.is_stamp());
             }
-            LiveEditOutcome::Deferred { .. } => {
-                if let Some(preview) = preview {
-                    preview.needs_submit = true;
-                    self.forget_undrawn_preview();
-                }
+            LiveEditOutcomeKind::Deferred => {
+                preview.needs_submit = true;
+                self.forget_undrawn_preview();
             }
-            LiveEditOutcome::Refused { .. } => self.refuse_preview(attempt),
+            LiveEditOutcomeKind::Refused => self.refuse_preview(receipt.attempt),
         }
     }
 }
 
 pub fn is_live_edit_eligible(
     brush: &BrushSnapshot,
-    tool: StrokeTool,
+    _tool: StrokeTool,
     target: Option<SourceTarget>,
 ) -> bool {
     matches!(target, Some(SourceTarget::Paint(_) | SourceTarget::Coverage(_)))
         && brush.execution_class() == BrushExecution::Dry
-        && !(tool == StrokeTool::Brush && brush.mixes_stamp_paint())
 }
 
 pub(crate) fn live_dab_is_fed(style: &DabStyle, dab: &Dab) -> bool {
@@ -1008,6 +1052,7 @@ pub(crate) fn build_transient_before_scene(
     target: SourceTarget,
     before: &RasterRevision,
     context: layer_core::authored::EvaluationContext,
+    scene_id: u64,
 ) -> Option<TransientScene> {
     let mut transient = doc.clone();
     transient
@@ -1018,7 +1063,7 @@ pub(crate) fn build_transient_before_scene(
         .ok()?;
     let mut ctx = context;
     ctx.retain_effects(&transient.artwork);
-    Some(TransientScene { scene: transient.snapshot_with_context(ctx), shown: None })
+    Some(TransientScene { scene_id, scene: transient.snapshot_with_context(ctx), shown: None, base_confirmed: false })
 }
 
 pub(crate) fn amend_error_notice(err: &layer_core::DocumentError) -> LiveEditNotice {
@@ -1032,12 +1077,7 @@ pub(crate) fn live_frame_for_restore(
     attempt: StrokeId,
     target: SourceTarget,
 ) -> LiveEditFrame {
-    LiveEditFrame {
-        attempt,
-        candidate: 0,
-        target,
-        mode: LiveEditFrameMode::Restore,
-    }
+    LiveEditFrame::new(attempt, 0, target, LiveEditFrameMode::Restore)
 }
 
 #[cfg(test)]
@@ -1385,5 +1425,62 @@ mod tests {
         let with_hold_dabs = timed_job.clone().run().0.unwrap().0.len();
         assert!(with_hold_dabs > no_hold_dabs + 5);
         assert_wire_matches_run("timed_airbrush_with_holds", timed_job);
+
+        for (label, preset, id, seed) in [
+            ("wet_oil_paint", DefaultBrushPreset::HogFlat, 9, 909),
+            ("smudge_textured_blender", DefaultBrushPreset::TexturedSmear, 10, 1010),
+        ] {
+            let mut brush = default_brush(preset);
+            brush.stabilization.strength = 0.0;
+            let stroke = rich_stroke(&brush, true, false, &[]);
+            assert_wire_matches_run(
+                label,
+                LiveEditDabJob {
+                    id,
+                    target_generation: id,
+                    is_settle: true,
+                    stroke,
+                    live_holds: Arc::from([]),
+                    seed_stroke_id: StrokeId(seed),
+                    brush,
+                    space: RgbSpace::Srgb,
+                    max_dabs: MAX_LIVE_EDIT_DABS,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn live_edit_eligibility_covers_every_stamp_preset_and_excludes_non_stamp_engines() {
+        use layer_core::{CoverageHandle, DefaultBrushPreset, PaintHandle, default_brush};
+        let paint = Some(SourceTarget::Paint(PaintHandle::from_index(1)));
+        let mask = Some(SourceTarget::Coverage(CoverageHandle::from_index(1)));
+        let mut stamp_wet_count = 0usize;
+        let mut non_stamp_count = 0usize;
+        for preset in DefaultBrushPreset::ALL {
+            let brush = default_brush(preset);
+            let expect = brush.execution_class() == BrushExecution::Dry;
+            if brush.is_stamp() && brush.mixes_stamp_paint() {
+                stamp_wet_count += 1;
+            }
+            if !expect {
+                non_stamp_count += 1;
+            }
+            for target in [paint, mask] {
+                assert_eq!(
+                    is_live_edit_eligible(&brush, StrokeTool::Brush, target),
+                    expect,
+                    "{preset:?} on {target:?}"
+                );
+            }
+            assert!(!is_live_edit_eligible(&brush, StrokeTool::Brush, None));
+        }
+        assert!(stamp_wet_count >= 14);
+        assert!(non_stamp_count >= 40);
+
+        let mut imported_wet = default_brush(DefaultBrushPreset::HogFlat);
+        imported_wet.wet_mix = default_brush(DefaultBrushPreset::TexturedSmear).wet_mix;
+        assert!(is_live_edit_eligible(&imported_wet, StrokeTool::Brush, paint));
+        assert!(is_live_edit_eligible(&imported_wet, StrokeTool::Brush, mask));
     }
 }

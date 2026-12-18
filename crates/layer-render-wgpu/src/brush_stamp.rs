@@ -1,10 +1,8 @@
 use super::*;
 use layer_core::Rect;
-use layer_render::{BrushStampRequest, MAX_BRUSH_PAD_DABS, MAX_BRUSH_STAMP_SIDE};
+use layer_render::{BrushStampRequest, MAX_BRUSH_PAD_DABS, MAX_BRUSH_STAMP_SIDE, MAX_STAMP_PAIRS_PER_SUBMISSION};
 use std::collections::VecDeque;
 use wgpu::util::DeviceExt;
-
-pub(crate) const MAX_PAIRS_PER_SUBMISSION: u64 = 1<<20;
 
 pub(super) struct BrushStamps {
     layout: wgpu::BindGroupLayout,
@@ -62,7 +60,7 @@ fn bands(bounds:Rect,[width,height]:[u32;2],extents:&[Rect])->Vec<([u32;2],Vec<u
     let mut start=0;
     while start<columns {
         let (mut end,mut count)=(start+1,cover[start]);
-        while end<columns && pairs(end+1-start,count+starts[end])<=MAX_PAIRS_PER_SUBMISSION {count+=starts[end];end+=1;}
+        while end<columns && pairs(end+1-start,count+starts[end])<=MAX_STAMP_PAIRS_PER_SUBMISSION {count+=starts[end];end+=1;}
         let dabs=spans.iter().enumerate().filter(|(_,span)|span.is_some_and(|[low,high]|low<end && high>=start)).map(|(index,_)|index as u32).collect();
         bands.push(([start as u32,end as u32],dabs));
         start=end;
@@ -256,7 +254,7 @@ impl WgpuRasterizer {
         if !stamp.step_done() {return stamp::StampPreview::Contact(stamp);}
         let mut encoder=submission::CommandEncoder::new(&self.device,&wgpu::CommandEncoderDescriptor {label:Some("brush stamp")});
         if let Some((group,columns,pairs))=stamp.bands.pop_front() {
-            debug_assert!(pairs<=MAX_PAIRS_PER_SUBMISSION || columns==1);
+            debug_assert!(pairs<=MAX_STAMP_PAIRS_PER_SUBMISSION || columns==1);
             #[cfg(test)] crate::test_support::record_brush_stamp_pairs(pairs);
             let mut pass=encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {label:Some("brush stamp"),timestamp_writes:None});
             pass.set_pipeline(&stamp.pipeline);
@@ -473,7 +471,7 @@ mod tests {
         };
         assert!(!request.style.is_stamp());
         let whole = u64::from(size[0] * size[1]) * (request.dabs.len() as u64 + 1);
-        assert!(whole > MAX_PAIRS_PER_SUBMISSION);
+        assert!(whole > MAX_STAMP_PAIRS_PER_SUBMISSION);
         crate::test_support::take_brush_stamp_pairs();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !r.request_brush_stamp(1, &request).unwrap() {
@@ -486,8 +484,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         };
         let pairs = crate::test_support::take_brush_stamp_pairs();
-        assert!(pairs.iter().all(|&band| band <= MAX_PAIRS_PER_SUBMISSION),
-            "a brush preview submission evaluated more than {MAX_PAIRS_PER_SUBMISSION} pixel-dab pairs: {pairs:?}");
+        assert!(pairs.iter().all(|&band| band <= MAX_STAMP_PAIRS_PER_SUBMISSION),
+            "a brush preview submission evaluated more than {MAX_STAMP_PAIRS_PER_SUBMISSION} pixel-dab pairs: {pairs:?}");
         assert!(pairs.iter().sum::<u64>() < whole, "the bands evaluated {} of {whole} pixel-dab pairs", pairs.iter().sum::<u64>());
         assert!(image.bytes.iter().filter(|&&alpha| alpha > 128).count() > (size[0] * size[1] / 20) as usize);
     }

@@ -4,6 +4,8 @@ use std::borrow::Cow;
 
 pub(super) const MIN_CELLS: u64 = 4 << 20;
 pub(super) const MAX_CELLS: u64 = 128 << 20;
+pub(super) const LIVE_PREVIEW_MIN_CELLS: u64 = 64 << 10;
+pub(super) const LIVE_PREVIEW_INITIAL_CELLS: u64 = 256 << 10;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct WetPending {
@@ -39,30 +41,57 @@ impl WetPending {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PaintGrant {
     pub cells: u64,
+    min_cells: u64,
+    max_cells: u64,
+    pub target_ms: f64,
+    adapt_underfilled: bool,
 }
 
 impl Default for PaintGrant {
     fn default() -> Self {
-        Self { cells: MIN_CELLS }
+        Self { cells: MIN_CELLS, min_cells: MIN_CELLS, max_cells: MAX_CELLS, target_ms: 100., adapt_underfilled: false }
     }
 }
 
 impl PaintGrant {
+    pub const fn live_preview() -> Self {
+        Self {
+            cells: LIVE_PREVIEW_INITIAL_CELLS,
+            min_cells: LIVE_PREVIEW_MIN_CELLS,
+            max_cells: layer_render::LIVE_EDIT_PREVIEW_PAIRS,
+            target_ms: 250. / 60.,
+            adapt_underfilled: true,
+        }
+    }
+
     pub fn observe(&mut self, cells: u64, gpu_ms: f64) {
-        if cells.saturating_mul(4) < self.cells.saturating_mul(3) {
+        let full = cells.saturating_mul(4) >= self.cells.saturating_mul(3);
+        if !full && !self.adapt_underfilled {
             return;
         }
-        if gpu_ms > 100. {
-            self.cells = (cells as f64 * 100. / gpu_ms) as u64;
-        } else if gpu_ms < 50. {
-            self.cells = self.cells.saturating_mul(2).min(MAX_CELLS);
+        if gpu_ms > self.target_ms && cells > 0 {
+            let scaled = (cells as f64 * self.target_ms / gpu_ms) as u64;
+            if full || scaled < self.cells {
+                self.cells = scaled;
+            }
+        } else if full && gpu_ms < self.target_ms * 0.5 {
+            self.cells = self.cells.saturating_mul(2).min(self.max_cells);
         }
-        self.cells = self.cells.max(MIN_CELLS);
+        self.cells = self.cells.clamp(self.min_cells, self.max_cells);
     }
 }
 
-fn is_wet_persistent(batch: &DabBatch) -> bool {
-    batch.kind == DabBatchKind::Persistent && batch.style.stamp_wet_mix() && !batch.target.is_coverage()
+fn is_wet_stamp(batch: &DabBatch) -> bool {
+    batch.style.stamp_wet_mix() && !batch.target.is_coverage()
+}
+
+fn is_split_stamp(batch: &DabBatch, pair_limit: Option<u64>) -> bool {
+    match pair_limit {
+        None => batch.kind == DabBatchKind::Persistent && is_wet_stamp(batch),
+        Some(_) => batch.dab_count > 0
+            && matches!(batch.kind, DabBatchKind::Persistent | DabBatchKind::Preview)
+            && batch.style.is_stamp(),
+    }
 }
 
 pub(super) fn paint_work(document: &Document, batches: &[DabBatch], dabs: &[Dab]) -> u64 {
@@ -96,18 +125,28 @@ impl WashInterval {
 pub(super) struct FrameSteps {
     batch: usize,
     dab_offset: u32,
-    cursor: Option<[u32; 2]>,
+    resume: Option<(u32, layer_render::StampCursor)>,
+    pair_limit: Option<u64>,
+    bake_cursor: Option<[u32; 2]>,
 }
 
 impl FrameSteps {
     const SIDE: u32 = 1024;
 
-    pub fn new(document: &Document, batches: &[DabBatch], dabs: &[Dab], grant: u64) -> Option<Self> {
+    pub fn new(
+        document: &Document,
+        batches: &[DabBatch],
+        dabs: &[Dab],
+        grant: u64,
+        pair_limit: Option<u64>,
+    ) -> (Option<Self>, u64) {
         let bake = dabs.is_empty() && batches.iter().any(|batch| Self::is_bake(document, batch) && (
             batch.damage.max.x - batch.damage.min.x > Self::SIDE as f32
                 || batch.damage.max.y - batch.damage.min.y > Self::SIDE as f32
         ));
-        (bake || paint_work(document, batches, dabs) > grant.saturating_mul(2)).then(Self::default)
+        let live = pair_limit.is_some() && batches.iter().any(|b| is_split_stamp(b, pair_limit));
+        let work = if live { 0 } else { paint_work(document, batches, dabs) };
+        ((bake || live || work > grant.saturating_mul(2)).then_some(Self { pair_limit, ..Self::default() }), work)
     }
 
     fn is_bake(document: &Document, batch: &DabBatch) -> bool {
@@ -117,8 +156,8 @@ impl FrameSteps {
                 RasterOperationKind::Bake { .. } | RasterOperationKind::FrequencyDetail { .. }))
     }
 
-    fn following(end: usize, batches: &[DabBatch]) -> Option<Self> {
-        (end < batches.len()).then_some(Self { batch: end, dab_offset: 0, cursor: None })
+    fn following(end: usize, batches: &[DabBatch], pair_limit: Option<u64>) -> Option<Self> {
+        (end < batches.len()).then_some(Self { batch: end, pair_limit, ..Self::default() })
     }
 
     pub fn next<'a>(
@@ -127,7 +166,7 @@ impl FrameSteps {
         batches: &'a [DabBatch],
         dabs: &[Dab],
         grant: u64,
-    ) -> (Cow<'a, [DabBatch]>, Option<Self>) {
+    ) -> (Cow<'a, [DabBatch]>, layer_render::StampStepPlan, Option<Self>) {
         let batch = &batches[self.batch];
         if Self::is_bake(document, batch) {
             let mut batch = batch.clone();
@@ -135,63 +174,69 @@ impl FrameSteps {
             let min = [batch.damage.min.x, batch.damage.min.y].map(|v| v.max(0.) as u32 / 256 * 256);
             let max = [batch.damage.max.x.ceil() as u32, batch.damage.max.y.ceil() as u32];
             let max = [max[0].div_ceil(256).saturating_mul(256).min(extent[0]), max[1].div_ceil(256).saturating_mul(256).min(extent[1])];
-            let [x, y] = self.cursor.unwrap_or(min);
+            let [x, y] = self.bake_cursor.unwrap_or(min);
             let end = [x.saturating_add(Self::SIDE).min(max[0]), y.saturating_add(Self::SIDE).min(max[1])];
             batch.damage = Rect { min: Point { x: x as f32, y: y as f32 }, max: Point { x: end[0] as f32, y: end[1] as f32 } };
             let next = if end[0] < max[0] {
-                Some(Self { cursor: Some([end[0], y]), ..self })
+                Some(Self { bake_cursor: Some([end[0], y]), ..self })
             } else if end[1] < max[1] {
-                Some(Self { cursor: Some([min[0], end[1]]), ..self })
+                Some(Self { bake_cursor: Some([min[0], end[1]]), ..self })
             } else {
-                Self::following(self.batch + 1, batches)
+                Self::following(self.batch + 1, batches, self.pair_limit)
             };
-            return (Cow::Owned(vec![batch]), next);
+            return (Cow::Owned(vec![batch]), Default::default(), next);
         }
         if matches!(batch.kind, DabBatchKind::RasterOperation(_)) {
             return (
                 Cow::Borrowed(&batches[self.batch..self.batch + 1]),
-                Self::following(self.batch + 1, batches),
+                Default::default(),
+                Self::following(self.batch + 1, batches, self.pair_limit),
             );
         }
-        if is_wet_persistent(batch) {
+        if is_split_stamp(batch, self.pair_limit) {
             let slice_start = batch.first_dab as usize + self.dab_offset as usize;
             let remaining = batch.dab_count.saturating_sub(self.dab_offset) as usize;
             let exchanged = batch.first_stroke_dab.saturating_add(u64::from(self.dab_offset)) as u32;
-            let (taken, _) = layer_render::stamp_wet_work(
-                &batch.style,
-                &dabs[slice_start..slice_start + remaining],
-                document.target_extent(batch.target),
-                exchanged,
-                Some(grant),
-            );
-            let end_offset = self.dab_offset.saturating_add(taken as u32);
+            let extent = document.target_extent(batch.target);
+            let slice = &dabs[slice_start..slice_start + remaining];
+            let plan = match self.pair_limit {
+                Some(max_pairs) => layer_render::stamp_step_plan(batch, slice, extent, exchanged, self.resume, grant, max_pairs),
+                None => {
+                    let (taken, work) = layer_render::stamp_wet_work(&batch.style, slice, extent, exchanged, Some(grant));
+                    layer_render::StampStepPlan { dabs: [0, taken], cost: layer_render::StampStepCost { pairs: 0, work }, ..Default::default() }
+                }
+            };
+            let [first, last] = plan.dabs.map(|i| self.dab_offset.saturating_add(i as u32));
+            let end_offset = if plan.next_cursor.is_some() { self.dab_offset } else { last };
             let sliced = DabBatch {
-                stroke_start: batch.stroke_start && self.dab_offset == 0,
-                stroke_end: batch.stroke_end && end_offset >= batch.dab_count,
-                first_dab: batch.first_dab.saturating_add(self.dab_offset),
-                dab_count: taken as u32,
-                first_stroke_dab: batch.first_stroke_dab.saturating_add(u64::from(self.dab_offset)),
-                damage: super::damage_for_dabs(&dabs[slice_start..slice_start + taken]),
+                stroke_start: batch.stroke_start && first == 0 && plan.sub_range.is_none_or(|r| r.is_first),
+                stroke_end: batch.stroke_end && end_offset >= batch.dab_count && plan.next_cursor.is_none(),
+                first_dab: batch.first_dab.saturating_add(first),
+                dab_count: last - first,
+                first_stroke_dab: batch.first_stroke_dab.saturating_add(u64::from(first)),
+                damage: super::damage_for_dabs(&slice[plan.dabs[0]..plan.dabs[1]]),
                 ..batch.clone()
             };
             let mut out = vec![sliced];
-            let next = if end_offset < batch.dab_count {
-                Some(Self { batch: self.batch, dab_offset: end_offset, cursor: None })
+            let next = if let Some(cursor) = plan.next_cursor {
+                Some(Self { resume: plan.tile_size.map(|ts| (ts, cursor)), ..self })
+            } else if end_offset < batch.dab_count {
+                Some(Self { batch: self.batch, dab_offset: end_offset, pair_limit: self.pair_limit, ..Self::default() })
             } else {
                 let rest = &batches[self.batch + 1..];
-                if !rest.is_empty() && rest.iter().all(|b| b.kind == DabBatchKind::Preview) {
+                if batch.kind == DabBatchKind::Persistent && !rest.is_empty() && rest.iter().all(|b| b.kind == DabBatchKind::Preview) {
                     out.extend_from_slice(rest);
                     None
                 } else {
-                    Self::following(self.batch + 1, batches)
+                    Self::following(self.batch + 1, batches, self.pair_limit)
                 }
             };
-            return (Cow::Owned(out), next);
+            return (Cow::Owned(out), plan, next);
         }
         let mut cells = 0u64;
         let mut end = self.batch;
         while let Some(next_batch) = batches.get(end).filter(|b| {
-            !matches!(b.kind, DabBatchKind::RasterOperation(_)) && !is_wet_persistent(b)
+            !matches!(b.kind, DabBatchKind::RasterOperation(_)) && !is_split_stamp(b, self.pair_limit)
         }) {
             let more = paint_work(document, std::slice::from_ref(next_batch), dabs);
             if end > self.batch && cells.saturating_add(more) > grant {
@@ -200,6 +245,7 @@ impl FrameSteps {
             cells = cells.saturating_add(more);
             end += 1;
         }
-        (Cow::Borrowed(&batches[self.batch..end]), Self::following(end, batches))
+        let plan = layer_render::StampStepPlan { cost: layer_render::StampStepCost { pairs: 0, work: cells }, ..Default::default() };
+        (Cow::Borrowed(&batches[self.batch..end]), plan, Self::following(end, batches, self.pair_limit))
     }
 }

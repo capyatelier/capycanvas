@@ -783,9 +783,12 @@ fn live_edit_delayed_pan_during_oversized_preview_preserves_displayed_stroke() {
     let attempt = layer_core::StrokeId::transient(77);
     let live_frame = layer_render::LiveEditFrame {
         attempt,
-        candidate: 77,
+        candidate: 77, scene: 0, ordinal: 0, carried_before: false,
         target,
         mode: layer_render::LiveEditFrameMode::Preview,
+        sub_range: None,
+        tile_size: None,
+        step_work: 197_120,
     };
     let batch = layer_render::DabBatch {
         preview_end: None,
@@ -828,10 +831,9 @@ fn live_edit_delayed_pan_during_oversized_preview_preserves_displayed_stroke() {
         _ => panic!("expected Ready submission"),
     };
     renderer.submit_ready(ready1, packet1).unwrap();
-    assert!(matches!(
-        renderer.take_live_edit_outcome(),
-        Some(layer_render::LiveEditOutcome::Refused { .. })
-    ));
+    assert!(renderer.take_live_edit_outcome().is_some_and(|o| o.kind == layer_render::LiveEditOutcomeKind::Refused));
+    renderer.wait_idle().unwrap();
+    assert_eq!(renderer.take_paint_timing(), None, "a refused preview step must not feed the paint timer");
 
     renderer.set_live_edit_frame(Some(live_frame));
     let packet2 = layer_render::FramePacket {
@@ -1586,4 +1588,1909 @@ fn live_edit_keeps_the_preview_on_screen_until_its_replacement_is_drawn() {
         frame(&mut engine);
         assert!(frame(&mut engine) == settled, "{name}: cancelling restores the accepted stroke");
     }
+}
+
+fn display_bytes(
+    engine: &CanvasEngine<WgpuRasterizer>,
+    presenter: &mut crate::ViewportPresenter,
+    extent: [u32; 2],
+) -> Vec<u8> {
+    pollster::block_on(presenter.readback_rgba8(engine.backend(), view(extent), [1.0; 4]))
+        .unwrap()
+        .bytes
+        .to_vec()
+}
+
+fn assert_display_eq(actual: &[u8], expected: &[u8], label: &str) {
+    assert_eq!(actual.len(), expected.len(), "{label}: display byte len differs");
+    if actual != expected {
+        let diff = actual.iter().zip(expected).position(|(a, b)| a != b).unwrap();
+        let px = diff / 4;
+        panic!(
+            "{label}: display differs at pixel {px} channel {} (got {} expected {})",
+            diff % 4,
+            actual[diff],
+            expected[diff]
+        );
+    }
+}
+
+fn multi_color_ground(extent: [u32; 2]) -> (Document, SourceTarget) {
+    let mut doc = Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color =
+        DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let target = doc.working.target.unwrap();
+    let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let (mut producer, consumer) = input_queue(256);
+    let mut engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+    let mut now = drive_until_settled(&mut engine, 50_000_000);
+    for (seq, color, y) in [
+        (1u64, [0.9, 0.78, 0.05, 1.0], extent[1] as f32 * 0.42),
+        (20u64, [0.06, 0.35, 0.85, 1.0], extent[1] as f32 * 0.58),
+    ] {
+        let mut stripe = dry_brush(140.0, 0.9, 1.0);
+        stripe.color_rgba_linear = color;
+        set_brush_with_contact(&mut engine, stripe, 10 + seq as u32);
+        push_stroke(
+            &mut producer,
+            seq,
+            &[[60.0, y], [extent[0] as f32 * 0.5, y], [extent[0] as f32 - 60.0, y]],
+        );
+        now = drive_until_settled(&mut engine, now.max(200_000_000));
+    }
+    (engine.document().clone(), target)
+}
+
+#[test]
+fn live_edit_wet_and_smudge_stamp_preview_matches_settle_and_fresh_stroke() {
+    let (base_doc, target) = multi_color_ground(EXTENT);
+    let points = [[110.0, 220.0], [260.0, 265.0], [420.0, 240.0], [610.0, 275.0]];
+
+    let mut oil_a = default_brush(DefaultBrushPreset::HogFlat);
+    oil_a.diameter = 72.0;
+    oil_a.flow = 0.75;
+    oil_a.stabilization.strength = 0.0;
+    oil_a.color_rgba_linear = [0.85, 0.14, 0.08, 1.0];
+
+    let mut oil_b = oil_a.clone();
+    oil_b.diameter = 128.0;
+    oil_b.flow = 0.45;
+    oil_b.wet_mix.pull = 0.55;
+
+    let mut oil_recolored = oil_b.clone();
+    oil_recolored.color_rgba_linear = [0.05, 0.9, 0.1, 1.0];
+
+    let mut smear_a = default_brush(DefaultBrushPreset::TexturedSmear);
+    smear_a.diameter = 84.0;
+    smear_a.flow = 0.5;
+    smear_a.wet_mix.pull = 0.25;
+    smear_a.stabilization.strength = 0.0;
+
+    let mut smear_b = smear_a.clone();
+    smear_b.diameter = 136.0;
+    smear_b.flow = 0.85;
+    smear_b.wet_mix.pull = 0.65;
+
+    for (name, brush_a, brush_b, brush_recolored, preset_id) in [
+        ("Oil Paint", oil_a, oil_b, oil_recolored, DefaultBrushPreset::HogFlat as u32),
+        ("Textured Blender", smear_a, smear_b.clone(), smear_b, DefaultBrushPreset::TexturedSmear as u32),
+    ] {
+        let ref_a = reference_tiles(&base_doc, target, brush_a.clone(), &points, 100, None);
+        let ref_b = reference_tiles(&base_doc, target, brush_b.clone(), &points, 100, None);
+        assert!(ref_a != ref_b, "{name}: edited settings must visibly change settled tiles");
+
+        let (mut producer, mut engine) = make_engine(base_doc.clone());
+        let mut now = drive_until_settled(&mut engine, 50_000_000);
+        let before_tiles = settled_tiles(&engine, target);
+        let mut presenter = crate::ViewportPresenter::for_surface(
+            engine.backend(),
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            crate::SdrSurfaceColor::Srgb,
+        )
+        .unwrap();
+
+        set_brush_with_contact(&mut engine, brush_a.clone(), preset_id);
+        push_captured_stroke(&mut producer, &mut engine, 100, &points);
+        now = drive_until_settled(&mut engine, now.max(1_000_000_000));
+        assert!(
+            matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }),
+            "{name}: must be Ready after stroke, got {:?}",
+            engine.live_edit_status()
+        );
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_a, &format!("{name} original"));
+        let orig_display = display_bytes(&engine, &mut presenter, EXTENT);
+
+        assert_eq!(
+            engine.preview_last_stroke(1, LiveBrushEdit::replace(brush_recolored.clone())),
+            LiveEditSubmitResult::Accepted
+        );
+        pump_live_dabs(&mut engine);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while engine.live_edit_work_pending() || engine.backend().has_pending_submission() {
+            assert!(std::time::Instant::now() < deadline, "{name}: preview did not finish");
+            render_live_frame(&mut engine, now);
+            engine.backend_mut().wait_idle().unwrap();
+            now += 16_000_000;
+        }
+        render_live_frame(&mut engine, now);
+        engine.backend_mut().wait_idle().unwrap();
+        now += 16_000_000;
+        assert!(
+            matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }),
+            "{name}: preview must stay Ready (not FallbackOnRelease), got {:?}",
+            engine.live_edit_status()
+        );
+        let preview_display = display_bytes(&engine, &mut presenter, EXTENT);
+        assert_ne!(preview_display, orig_display, "{name}: preview must visually differ from original");
+
+        engine.cancel_live_edit_preview(Some(1));
+        now = drive_until_settled(&mut engine, now);
+        let cancelled_display = display_bytes(&engine, &mut presenter, EXTENT);
+        assert_display_eq(&cancelled_display, &orig_display, &format!("{name} cancel restore"));
+
+        assert_eq!(
+            engine.settle_last_stroke(LiveBrushEdit::replace(brush_recolored)),
+            LiveEditSubmitResult::Accepted
+        );
+        now = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_b, &format!("{name} settled parity & color kept"));
+        let settled_display = display_bytes(&engine, &mut presenter, EXTENT);
+        assert_display_eq(&preview_display, &settled_display, &format!("{name} preview equals settled display"));
+
+        assert!(engine.undo().unwrap());
+        now = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, target), &before_tiles, &format!("{name} undo"));
+        assert_eq!(engine.live_edit_status(), LiveEditStatus::NoStroke);
+
+        assert!(engine.redo().unwrap());
+        let _ = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_b, &format!("{name} redo"));
+    }
+
+    let (mut producer, mut engine) = make_engine(base_doc);
+    let mut now = drive_until_settled(&mut engine, 50_000_000);
+    let mut oil_mask = default_brush(DefaultBrushPreset::HogFlat);
+    oil_mask.diameter = 64.0;
+    oil_mask.stabilization.strength = 0.0;
+    set_brush_with_contact(&mut engine, oil_mask, DefaultBrushPreset::HogFlat as u32);
+    push_captured_stroke(&mut producer, &mut engine, 200, &points);
+    now = drive_until_settled(&mut engine, now.max(1_000_000_000));
+    assert!(matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }));
+    engine.invalidate_live_edit_generation(2);
+    render_live_frame(&mut engine, now);
+    assert_eq!(engine.live_edit_status(), LiveEditStatus::NoStroke);
+}
+
+#[test]
+fn live_edit_long_wet_stroke_splits_preview_and_settle_within_pair_budget_and_logs_cost() {
+    let extent = [2304u32, 512];
+    let (base_doc, target) = multi_color_ground(extent);
+    let points: Vec<[f32; 2]> = (0..=40)
+        .map(|i| {
+            let t = i as f32 / 40.0;
+            [150.0 + 2000.0 * t, 256.0 + 24.0 * (t * std::f32::consts::TAU).sin()]
+        })
+        .collect();
+
+    let mut oil_a = default_brush(DefaultBrushPreset::HogFlat);
+    oil_a.diameter = 110.0;
+    oil_a.stabilization.strength = 0.0;
+    oil_a.color_rgba_linear = [0.78, 0.12, 0.06, 1.0];
+
+    let mut oil_b = oil_a.clone();
+    oil_b.diameter = 140.0;
+    oil_b.flow = 0.6;
+
+    let make_long_engine = |doc: Document| {
+        let color = doc.composition().color;
+        let renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+        let (producer, consumer) = input_queue(256);
+        let engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+        (producer, engine)
+    };
+
+    let ref_b = {
+        let (mut p, mut e) = make_long_engine(base_doc.clone());
+        let now = drive_until_settled(&mut e, 50_000_000);
+        set_brush_with_contact(&mut e, oil_b.clone(), DefaultBrushPreset::HogFlat as u32);
+        push_stroke(&mut p, 100, &points);
+        drive_until_settled(&mut e, now.max(1_000_000_000));
+        settled_tiles(&e, target)
+    };
+
+    let (mut producer, mut engine) = make_long_engine(base_doc);
+    engine.backend_mut().set_telemetry_enabled(true);
+    let mut now = drive_until_settled(&mut engine, 50_000_000);
+    let mut presenter = crate::ViewportPresenter::for_surface(
+        engine.backend(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        crate::SdrSurfaceColor::Srgb,
+    )
+    .unwrap();
+
+    set_brush_with_contact(&mut engine, oil_a.clone(), DefaultBrushPreset::HogFlat as u32);
+    push_captured_stroke(&mut producer, &mut engine, 100, &points);
+    now = drive_until_settled(&mut engine, now.max(1_000_000_000));
+    assert!(matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }));
+    let orig_display = display_bytes(&engine, &mut presenter, extent);
+
+    let sum_new_gpu = |engine: &CanvasEngine<WgpuRasterizer>, before_count: u64| -> (f64, f32, usize) {
+        let t = engine.backend().telemetry();
+        let added = t.gpu.count.saturating_sub(before_count) as usize;
+        let samples = t.gpu.ordered();
+        let slice = &samples[samples.len().saturating_sub(added)..];
+        let sum: f64 = slice.iter().map(|&v| f64::from(v)).sum();
+        let max = slice.iter().copied().fold(0.0f32, f32::max);
+        (sum, max, slice.len())
+    };
+
+    let mut oil_stock_edit = oil_a.clone();
+    oil_stock_edit.flow = 0.6;
+    crate::test_support::take_stamp_submission_pairs();
+    assert_eq!(
+        engine.preview_last_stroke(10, LiveBrushEdit::replace(oil_stock_edit.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    pump_live_dabs(&mut engine);
+    let subs_before_110 = engine.backend().metrics.submissions;
+    let gpu_before_110 = engine.backend().telemetry().gpu.count;
+    let start_110 = std::time::Instant::now();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while engine.live_edit_work_pending() || engine.backend().has_pending_submission() {
+        assert!(std::time::Instant::now() < deadline, "110px Oil Paint preview did not finish");
+        engine.render_frame_at(now).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        now += 16_000_000;
+    }
+    let wall_110_ms = start_110.elapsed().as_secs_f64() * 1000.0;
+    let subs_110 = engine.backend().metrics.submissions - subs_before_110;
+    let (gpu_110_ms, max_gpu_110_ms, samples_110) = sum_new_gpu(&engine, gpu_before_110);
+    let pairs_110 = crate::test_support::take_stamp_submission_pairs();
+    assert!(!pairs_110.is_empty());
+    for &p in &pairs_110 {
+        assert!(p <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "110px preview submission pairs {p}");
+    }
+    eprintln!(
+        "EDIT-LAST-STAMP 2000px Oil Paint 110px stock-size redraw cost: preview gpu={gpu_110_ms:.2} ms (max {max_gpu_110_ms:.2} ms/sub, {samples_110} samples) wall={wall_110_ms:.2} ms ({subs_110} submissions, max_pairs={})",
+        pairs_110.iter().copied().max().unwrap_or(0)
+    );
+    engine.cancel_live_edit_preview(Some(10));
+    now = drive_until_settled(&mut engine, now);
+
+    crate::test_support::take_stamp_submission_pairs();
+    assert_eq!(
+        engine.preview_last_stroke(1, LiveBrushEdit::replace(oil_b.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    pump_live_dabs(&mut engine);
+    let subs_before_preview = engine.backend().metrics.submissions;
+    let gpu_before_preview = engine.backend().telemetry().gpu.count;
+    let preview_start = std::time::Instant::now();
+    let mut mid_checked = false;
+    let mut readback_time = Duration::ZERO;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while engine.live_edit_work_pending() || engine.backend().has_pending_submission() {
+        assert!(std::time::Instant::now() < deadline, "long wet preview did not finish");
+        engine.render_frame_at(now).unwrap();
+        engine.backend_mut().wait_idle().unwrap();
+        now += 16_000_000;
+        if !mid_checked && engine.live_edit_work_pending() {
+            let rb_start = std::time::Instant::now();
+            let mid_display = display_bytes(&engine, &mut presenter, extent);
+            readback_time += rb_start.elapsed();
+            assert_display_eq(&mid_display, &orig_display, "previous display stays intact during split wet preview");
+            mid_checked = true;
+        }
+    }
+    let preview_ms = preview_start.elapsed().saturating_sub(readback_time).as_secs_f64() * 1000.0;
+    let preview_submissions = engine.backend().metrics.submissions - subs_before_preview;
+    let (preview_gpu_ms, preview_max_gpu_ms, preview_gpu_samples) = sum_new_gpu(&engine, gpu_before_preview);
+    let preview_pairs = crate::test_support::take_stamp_submission_pairs();
+    assert!(!preview_pairs.is_empty());
+    for &p in &preview_pairs {
+        assert!(p <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "140px preview submission pairs {p}");
+    }
+    assert!(
+        matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }),
+        "2000 px 140px Oil Paint preview must split instead of refusing: {:?}",
+        engine.live_edit_status()
+    );
+    assert!(preview_submissions > 1, "expected multi-submission split wet preview, got {preview_submissions}");
+    assert!(mid_checked, "must observe intermediate split frame holding previous display");
+    let preview_display = display_bytes(&engine, &mut presenter, extent);
+    assert_ne!(preview_display, orig_display);
+
+    let subs_before_settle = engine.backend().metrics.submissions;
+    let gpu_before_settle = engine.backend().telemetry().gpu.count;
+    let settle_start = std::time::Instant::now();
+    assert_eq!(
+        engine.settle_last_stroke(LiveBrushEdit::replace(oil_b)),
+        LiveEditSubmitResult::Accepted
+    );
+    now = drive_until_settled(&mut engine, now);
+    let settle_ms = settle_start.elapsed().as_secs_f64() * 1000.0;
+    let settle_submissions = engine.backend().metrics.submissions - subs_before_settle;
+    let (settle_gpu_ms, settle_max_gpu_ms, settle_gpu_samples) = sum_new_gpu(&engine, gpu_before_settle);
+    let settle_pairs = crate::test_support::take_stamp_submission_pairs();
+    assert!(!settle_pairs.is_empty());
+    for &p in &settle_pairs {
+        assert!(p <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "140px settle submission pairs {p}");
+    }
+    eprintln!(
+        "EDIT-LAST-STAMP 2000px Oil Paint 140px (flow 0.6) redraw cost: preview gpu={preview_gpu_ms:.2} ms (max {preview_max_gpu_ms:.2} ms/sub, {preview_gpu_samples} samples) wall={preview_ms:.2} ms ({preview_submissions} submissions), settle gpu={settle_gpu_ms:.2} ms (max {settle_max_gpu_ms:.2} ms/sub, {settle_gpu_samples} samples) wall={settle_ms:.2} ms ({settle_submissions} submissions)"
+    );
+    assert_tiles_eq(&settled_tiles(&engine, target), &ref_b, "long 2000px Oil Paint settle parity");
+    let settled_display = display_bytes(&engine, &mut presenter, extent);
+    assert_display_eq(&preview_display, &settled_display, "long 2000px Oil Paint preview equals settled display");
+
+    let mut oil_giant = oil_a;
+    oil_giant.diameter = 1024.0;
+    assert_eq!(
+        engine.preview_last_stroke(2, LiveBrushEdit::replace(oil_giant.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    pump_live_dabs(&mut engine);
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while engine.live_edit_work_pending() || engine.backend().has_pending_submission() {
+        assert!(std::time::Instant::now() < deadline);
+        render_live_frame(&mut engine, now);
+        engine.backend_mut().wait_idle().unwrap();
+        now += 16_000_000;
+    }
+    render_live_frame(&mut engine, now);
+    assert!(
+        matches!(engine.live_edit_status(), LiveEditStatus::FallbackOnRelease { .. }),
+        "preview exceeding preview_max_slots must fall back on release: {:?}",
+        engine.live_edit_status()
+    );
+    let fallback_display = display_bytes(&engine, &mut presenter, extent);
+    assert_display_eq(&fallback_display, &settled_display, "fallback keeps last settled display");
+    engine.cancel_live_edit_preview(Some(2));
+    let _ = drive_until_settled(&mut engine, now);
+}
+
+#[test]
+fn live_edit_wet_512_slider_burst_newest_value_wins_and_mask_plus_two_color_match() {
+    let extent = [1280u32, 768];
+    let (base_doc, target) = multi_color_ground(extent);
+    let points: Vec<[f32; 2]> = (0..=20)
+        .map(|i| {
+            let t = i as f32 / 20.0;
+            [300.0 + 680.0 * t, 384.0 + 18.0 * (t * std::f32::consts::TAU).sin()]
+        })
+        .collect();
+
+    let make_brush = |diameter: f32, flow: f32| {
+        let mut brush = default_brush(DefaultBrushPreset::HogFlat);
+        brush.diameter = diameter;
+        brush.flow = flow;
+        brush.stabilization.strength = 0.0;
+        brush.color_rgba_linear = [0.82, 0.14, 0.07, 1.0];
+        brush
+    };
+    let oil_start = make_brush(280.0, 0.8);
+    let oil_first = make_brush(360.0, 0.7);
+    let oil_final = make_brush(512.0, 0.55);
+
+    let make_big_engine = |doc: Document| {
+        let color = doc.composition().color;
+        let renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+        let (producer, consumer) = input_queue(256);
+        let engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+        (producer, engine)
+    };
+
+    let ref_final = {
+        let (mut p, mut e) = make_big_engine(base_doc.clone());
+        let now = drive_until_settled(&mut e, 50_000_000);
+        set_brush_with_contact(&mut e, oil_final.clone(), DefaultBrushPreset::HogFlat as u32);
+        push_stroke(&mut p, 100, &points);
+        drive_until_settled(&mut e, now.max(1_000_000_000));
+        settled_tiles(&e, target)
+    };
+
+    let (mut producer, mut engine) = make_big_engine(base_doc.clone());
+    let mut now = drive_until_settled(&mut engine, 50_000_000);
+    let mut presenter = crate::ViewportPresenter::for_surface(
+        engine.backend(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        crate::SdrSurfaceColor::Srgb,
+    )
+    .unwrap();
+
+    set_brush_with_contact(&mut engine, oil_start, DefaultBrushPreset::HogFlat as u32);
+    push_captured_stroke(&mut producer, &mut engine, 100, &points);
+    now = drive_until_settled(&mut engine, now.max(1_000_000_000));
+    assert!(matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }));
+    let orig_display = display_bytes(&engine, &mut presenter, extent);
+
+    crate::test_support::take_stamp_submission_pairs();
+    assert_eq!(engine.preview_last_stroke(1, LiveBrushEdit::replace(oil_first)), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut engine);
+    engine.render_frame_at(now).unwrap();
+    engine.backend_mut().wait_idle().unwrap();
+    now += 16_000_000;
+    assert!(engine.live_edit_work_pending());
+    let mid_display = display_bytes(&engine, &mut presenter, extent);
+    assert_display_eq(&mid_display, &orig_display, "intermediate chunk keeps last complete display");
+
+    for &(d, flow) in &[(420.0f32, 0.7f32), (470.0, 0.7), (512.0, 0.55)] {
+        assert_eq!(
+            engine.preview_last_stroke(1, LiveBrushEdit::replace(make_brush(d, flow))),
+            LiveEditSubmitResult::Accepted
+        );
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while engine.live_edit_work_pending() || engine.backend().has_pending_submission() {
+        assert!(std::time::Instant::now() < deadline, "512px preview burst did not catch up");
+        render_live_frame(&mut engine, now);
+        engine.backend_mut().wait_idle().unwrap();
+        now += 16_000_000;
+    }
+    render_live_frame(&mut engine, now);
+    engine.backend_mut().wait_idle().unwrap();
+    now += 16_000_000;
+    let burst_pairs = crate::test_support::take_stamp_submission_pairs();
+    assert!(!burst_pairs.is_empty());
+    for &p in &burst_pairs {
+        assert!(p <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "512px preview burst GPU pairs {p}");
+    }
+    let preview_display = display_bytes(&engine, &mut presenter, extent);
+    assert_ne!(preview_display, orig_display);
+
+    crate::test_support::take_stamp_submission_pairs();
+    assert_eq!(engine.settle_last_stroke(LiveBrushEdit::replace(oil_final)), LiveEditSubmitResult::Accepted);
+    now = drive_until_settled(&mut engine, now);
+    let settle_pairs = crate::test_support::take_stamp_submission_pairs();
+    assert!(!settle_pairs.is_empty());
+    for &p in &settle_pairs {
+        assert!(p <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "512px settle GPU pairs {p}");
+    }
+    assert_tiles_eq(&settled_tiles(&engine, target), &ref_final, "512px Oil Paint burst settled parity");
+    let settled_display = display_bytes(&engine, &mut presenter, extent);
+    assert_display_eq(&preview_display, &settled_display, "512px Oil Paint preview equals settled display");
+
+    let (small_doc, small_target) = multi_color_ground(EXTENT);
+    let small_points = [[120.0, 220.0], [320.0, 260.0], [540.0, 240.0]];
+
+    let mut mask_doc = small_doc.clone();
+    let mut mask = layer_core::CoverageSnapshot::reveal_all(
+        mask_doc.artwork.coverage.next_handle(),
+        EXTENT,
+        [0; 2],
+    );
+    mask.source.default_coverage = 0.0;
+    crate::layer_tests::placement::set_mask(&mut mask_doc, mask);
+    let mask_target = SourceTarget::Coverage(crate::layer_tests::placement::mask_snapshot(&mask_doc).target);
+    mask_doc.working.target = Some(mask_target);
+    let mut wet_mask_a = default_brush(DefaultBrushPreset::HogFlat);
+    wet_mask_a.diameter = 56.0;
+    wet_mask_a.stabilization.strength = 0.0;
+    let mut wet_mask_b = wet_mask_a.clone();
+    wet_mask_b.diameter = 96.0;
+    wet_mask_b.flow = 0.5;
+    let ref_mask_b = reference_tiles(&mask_doc, mask_target, wet_mask_b.clone(), &small_points, 120, None);
+    let (mut mp, mut me) = make_engine(mask_doc);
+    let mut mnow = drive_until_settled(&mut me, 50_000_000);
+    let mut mpres = crate::ViewportPresenter::for_surface(
+        me.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+    ).unwrap();
+    set_brush_with_contact(&mut me, wet_mask_a, DefaultBrushPreset::HogFlat as u32);
+    push_captured_stroke(&mut mp, &mut me, 120, &small_points);
+    mnow = drive_until_settled(&mut me, mnow.max(1_000_000_000));
+    assert!(matches!(me.live_edit_status(), LiveEditStatus::Ready { .. }));
+    crate::test_support::take_stamp_submission_pairs();
+    assert_eq!(me.preview_last_stroke(1, LiveBrushEdit::replace(wet_mask_b.clone())), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut me);
+    mnow = drive_until_settled(&mut me, mnow);
+    for &p in &crate::test_support::take_stamp_submission_pairs() {
+        assert!(p <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "mask preview GPU pairs {p}");
+    }
+    let mask_preview_display = display_bytes(&me, &mut mpres, EXTENT);
+    assert_eq!(me.settle_last_stroke(LiveBrushEdit::replace(wet_mask_b)), LiveEditSubmitResult::Accepted);
+    let _ = drive_until_settled(&mut me, mnow);
+    for &p in &crate::test_support::take_stamp_submission_pairs() {
+        assert!(p <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "mask settle GPU pairs {p}");
+    }
+    assert_tiles_eq(&settled_tiles(&me, mask_target), &ref_mask_b, "wet stamp on coverage mask settle parity");
+    let mask_settled_display = display_bytes(&me, &mut mpres, EXTENT);
+    assert_display_eq(&mask_preview_display, &mask_settled_display, "wet mask preview equals settled display");
+
+    let second_tip_id = AssetId(Arc::from("live-edit-test-second-tip"));
+    let second_tip_bytes: Vec<u8> = (0..64 * 64)
+        .map(|idx| {
+            let (x, y) = ((idx % 64) as f32 - 31.5, (idx / 64) as f32 - 31.5);
+            if x * x + y * y <= 24.0 * 24.0 && x >= -8.0 { 255 } else { 0 }
+        })
+        .collect();
+    let second_tip = layer_core::BrushSecondTip {
+        tip: BrushTip::Mask(second_tip_id.clone()),
+        mode: layer_core::SecondTipMode::Color,
+        strength: 0.75,
+        ..Default::default()
+    };
+    let mut two_a = default_brush(DefaultBrushPreset::AllaPrima);
+    two_a.diameter = 68.0;
+    two_a.stabilization.strength = 0.0;
+    two_a.color_rgba_linear = [0.85, 0.15, 0.1, 1.0];
+    two_a.color_dynamics.secondary_color_rgba_linear = [0.05, 0.75, 0.95, 1.0];
+    two_a.second_tip = Some(second_tip);
+    let mut two_b = two_a.clone();
+    two_b.diameter = 104.0;
+    two_b.flow = 0.55;
+    let two_b_style = DabStyle::for_brush(&two_b, StrokeTool::Brush);
+    assert_ne!(super::wet_variant(false, &two_b_style) & 2, 0, "two-color wet brush must set second-tip variant bit");
+    let asset_arg = Some((second_tip_id.clone(), 64, 64, second_tip_bytes.clone()));
+    let ref_two_b = reference_tiles(&small_doc, small_target, two_b.clone(), &small_points, 130, asset_arg.clone());
+    let mut two_alt = two_b.clone();
+    two_alt.color_dynamics.secondary_color_rgba_linear = [0.95, 0.85, 0.05, 1.0];
+    let ref_two_alt = reference_tiles(&small_doc, small_target, two_alt, &small_points, 130, asset_arg);
+    assert_ne!(ref_two_b, ref_two_alt, "changing only secondary color must alter wet two-color output");
+
+    let (mut tp, mut te) = make_engine(small_doc);
+    let mut tnow = drive_until_settled(&mut te, 50_000_000);
+    te.backend_mut()
+        .prepare_asset(
+            &second_tip_id,
+            HostImage { width: 64, height: 64, stride: 64, format: PixelFormat::R8Unorm, bytes: &second_tip_bytes },
+        )
+        .unwrap();
+    let mut tpres = crate::ViewportPresenter::for_surface(
+        te.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+    ).unwrap();
+    set_brush_with_contact(&mut te, two_a, DefaultBrushPreset::AllaPrima as u32);
+    push_captured_stroke(&mut tp, &mut te, 130, &small_points);
+    tnow = drive_until_settled(&mut te, tnow.max(1_000_000_000));
+    assert!(matches!(te.live_edit_status(), LiveEditStatus::Ready { .. }));
+    crate::test_support::take_stamp_submission_pairs();
+    assert_eq!(te.preview_last_stroke(1, LiveBrushEdit::replace(two_b.clone())), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut te);
+    tnow = drive_until_settled(&mut te, tnow);
+    for &p in &crate::test_support::take_stamp_submission_pairs() {
+        assert!(p <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "two-color preview GPU pairs {p}");
+    }
+    let two_preview_display = display_bytes(&te, &mut tpres, EXTENT);
+    assert_eq!(te.settle_last_stroke(LiveBrushEdit::replace(two_b)), LiveEditSubmitResult::Accepted);
+    let _ = drive_until_settled(&mut te, tnow);
+    for &p in &crate::test_support::take_stamp_submission_pairs() {
+        assert!(p <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "two-color settle GPU pairs {p}");
+    }
+    assert_tiles_eq(&settled_tiles(&te, small_target), &ref_two_b, "two-color AllaPrima wet stamp settle parity");
+    let two_settled_display = display_bytes(&te, &mut tpres, EXTENT);
+    assert_display_eq(&two_preview_display, &two_settled_display, "two-color wet preview equals settled display");
+    let _ = now;
+}
+
+fn pixel_rgba8(tiles: &BTreeMap<TileKey, Vec<u8>>, x: u32, y: u32) -> [u8; 4] {
+    let s = layer_core::raster::TILE_SIZE;
+    let key = TileKey { plane: RasterPlane::Color, coordinate: [x / s, y / s] };
+    let Some(bytes) = tiles.get(&key) else { return [0; 4]; };
+    let off = ((y % s) * s + (x % s)) as usize * 4;
+    [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]
+}
+
+#[test]
+fn live_edit_rework_oversize_wet_tiny_flow_edge_on_lift_and_512_mask() {
+    let extent = [2048u32, 1024];
+    let make_doc = || {
+        let mut doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color =
+            DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let target = doc.working.target.unwrap();
+        (doc, target)
+    };
+    let make_eng = |doc: Document| {
+        let color = doc.composition().color;
+        let renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+        let (producer, consumer) = input_queue(256);
+        let engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+        (producer, engine)
+    };
+    let common_events = |pressures: &[f32]| -> Vec<PenEvent> {
+        let last = pressures.len() - 1;
+        pressures
+            .iter()
+            .enumerate()
+            .map(|(i, &pressure)| PenEvent {
+                device_id: 1,
+                sequence: 100 + i as u64,
+                timestamp_ns: (100 + i as u64) * 10_000_000,
+                view_revision: 0,
+                surface_position: Point { x: 700.0 + i as f32 * 30.0, y: 512.0 },
+                pressure,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                phase: if i == 0 { PenPhase::Down } else if i == last { PenPhase::Up } else { PenPhase::Move },
+                tool: ToolKind::Pen,
+                flags: SampleFlags::PRIMARY,
+            })
+            .collect()
+    };
+
+    let (blank_doc, target) = make_doc();
+    let tiny_pressures: Vec<f32> = (0..=16).map(|i| if i <= 9 { 1.0 } else { 0.1 }).collect();
+    let tiny_events = common_events(&tiny_pressures);
+    let mut tiny_a = default_brush(DefaultBrushPreset::HogFlat);
+    tiny_a.tip = BrushTip::AnalyticEllipse;
+    tiny_a.hardness = 1.0;
+    tiny_a.opacity = 1.0;
+    tiny_a.diameter = 180.0;
+    tiny_a.flow = 0.5;
+    tiny_a.spacing = 0.03;
+    tiny_a.stabilization.strength = 0.0;
+    tiny_a.rendering.accumulation = BrushAccumulation::Flow;
+    tiny_a.wet_mix = layer_core::BrushWetMix { pull: 0.3, ..Default::default() };
+    tiny_a.mappings = Arc::from([layer_core::BrushMapping {
+        sensor: layer_core::BrushSensor::Pressure,
+        target: layer_core::BrushTarget::Flow,
+        combine: layer_core::BrushCombine::Multiply,
+        input_min: 0.4,
+        input_max: 0.6,
+        output_scale: 0.99999,
+        output_bias: 0.00001,
+        curve: layer_core::BrushCurve::LINEAR,
+    }]);
+    let mut tiny_b = tiny_a.clone();
+    tiny_b.diameter = 256.0;
+    tiny_b.flow = 0.120463364;
+
+    let ref_single = {
+        let (mut p, mut e) = make_eng(blank_doc.clone());
+        let now = drive_until_settled(&mut e, 50_000_000);
+        set_brush_with_contact(&mut e, tiny_b.clone(), 1);
+        for &ev in &tiny_events { p.push(ev).unwrap(); }
+        drive_until_settled(&mut e, now.max(2_000_000_000));
+        settled_tiles(&e, target)
+    };
+    let ref_multi = {
+        let (mut p, mut e) = make_eng(blank_doc.clone());
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        set_brush_with_contact(&mut e, tiny_b.clone(), 1);
+        for &ev in &tiny_events[..=9] { p.push(ev).unwrap(); }
+        now = now.max(1_150_000_000);
+        for _ in 0..4 {
+            e.render_frame_at(now).unwrap();
+            e.backend_mut().wait_idle().unwrap();
+            now += 16_000_000;
+        }
+        for &ev in &tiny_events[10..] { p.push(ev).unwrap(); }
+        drive_until_settled(&mut e, now.max(2_000_000_000));
+        settled_tiles(&e, target)
+    };
+    assert_eq!(pixel_rgba8(&ref_single, 591, 512)[3], 81, "one-packet fresh tiny-flow wet must match 03b99d42e8 parent readback (81)");
+    assert_eq!(pixel_rgba8(&ref_multi, 591, 512)[3], 82, "paced fresh tiny-flow wet must preserve 03b99d42e8 parent readback (82)");
+
+    {
+        let (mut p, mut e) = make_eng(blank_doc.clone());
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        let mut pres = crate::ViewportPresenter::for_surface(
+            e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+        ).unwrap();
+        set_brush_with_contact(&mut e, tiny_a, 1);
+        for &ev in &tiny_events {
+            p.push(ev).unwrap();
+            e.capture_queued_contact(ev);
+        }
+        now = drive_until_settled(&mut e, now.max(2_000_000_000));
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(tiny_b.clone())), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        now = drive_until_settled(&mut e, now);
+        let preview_disp = display_bytes(&e, &mut pres, extent);
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(tiny_b)), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e, now);
+        let settled = settled_tiles(&e, target);
+        assert_eq!(pixel_rgba8(&settled, 591, 512), pixel_rgba8(&ref_single, 591, 512));
+        assert_tiles_eq(&settled, &ref_single, "tiny-flow U8 wet split settle matches fresh stroke");
+        assert_display_eq(&preview_disp, &display_bytes(&e, &mut pres, extent), "tiny-flow wet preview matches settled");
+    }
+
+    {
+        let mut sub_eps = default_brush(DefaultBrushPreset::HogFlat);
+        sub_eps.tip = BrushTip::AnalyticEllipse;
+        sub_eps.aspect = 1.0;
+        sub_eps.angle_radians = 0.0;
+        sub_eps.hardness = 1.0;
+        sub_eps.opacity = 1.0;
+        sub_eps.grain = None;
+        sub_eps.diameter = 48.0;
+        sub_eps.spacing = 0.005;
+        sub_eps.flow = 0.0000024;
+        sub_eps.stabilization.strength = 0.0;
+        sub_eps.mappings = Arc::from([]);
+        sub_eps.rendering = BrushRendering::default();
+        sub_eps.wet_mix = layer_core::BrushWetMix { pull: 0.3, ..Default::default() };
+        let sub_events: Vec<PenEvent> = (0..49usize).map(|i| PenEvent {
+            device_id: 1,
+            sequence: i as u64 + 1,
+            phase: if i == 0 { PenPhase::Down } else if i == 48 { PenPhase::Up } else { PenPhase::Move },
+            tool: ToolKind::Pen,
+            surface_position: Point { x: 29.0 + 6.0 * (i % 2) as f32, y: 32.0 },
+            pressure: 1.0,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            timestamp_ns: 100_000_000 + i as u64 * 10_000_000,
+            flags: SampleFlags::PRIMARY,
+            view_revision: 0,
+        }).collect();
+        let ref_sub = {
+            let (mut p, mut e) = make_eng(blank_doc.clone());
+            let now = drive_until_settled(&mut e, 50_000_000);
+            set_brush_with_contact(&mut e, sub_eps.clone(), 1);
+            for &ev in &sub_events { p.push(ev).unwrap(); }
+            drive_until_settled(&mut e, now.max(2_000_000_000));
+            settled_tiles(&e, target)
+        };
+        assert_eq!(pixel_rgba8(&ref_sub, 32, 32)[3], 1, "49-sample flow=2.4e-6 U8 wet fresh must match 03b99d42e8 parent readback (1)");
+        let (mut p, mut e) = make_eng(blank_doc.clone());
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        let mut pres = crate::ViewportPresenter::for_surface(
+            e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+        ).unwrap();
+        set_brush_with_contact(&mut e, sub_eps.clone(), 1);
+        for &ev in &sub_events {
+            p.push(ev).unwrap();
+            e.capture_queued_contact(ev);
+        }
+        now = drive_until_settled(&mut e, now.max(2_000_000_000));
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(sub_eps.clone())), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        now = drive_until_settled(&mut e, now);
+        let preview_disp = display_bytes(&e, &mut pres, extent);
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(sub_eps)), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e, now);
+        let settled = settled_tiles(&e, target);
+        assert_eq!(pixel_rgba8(&settled, 32, 32)[3], 1);
+        assert_tiles_eq(&settled, &ref_sub, "sub-UNORM16 tiny-flow wet settle matches fresh");
+        assert_display_eq(&preview_disp, &display_bytes(&e, &mut pres, extent), "sub-UNORM16 tiny-flow wet preview matches settled");
+    }
+
+    {
+        let const_events = common_events(&[1.0f32; 17]);
+        let mut edge_a = default_brush(DefaultBrushPreset::HogFlat);
+        edge_a.tip = BrushTip::AnalyticEllipse;
+        edge_a.hardness = 1.0;
+        edge_a.opacity = 1.0;
+        edge_a.diameter = 180.0;
+        edge_a.flow = 0.5;
+        edge_a.spacing = 0.03;
+        edge_a.stabilization.strength = 0.0;
+        edge_a.mappings = Arc::from([]);
+        edge_a.wet_mix = layer_core::BrushWetMix { pull: 0.3, ..Default::default() };
+        edge_a.rendering.accumulation = BrushAccumulation::Flow;
+        edge_a.rendering.wet_edge = 0.8;
+        edge_a.rendering.burnt_edge = 0.8;
+        edge_a.rendering.edge_width = 4.0;
+        edge_a.rendering.edge_after_stroke = true;
+        let mut edge_b = edge_a.clone();
+        edge_b.diameter = 256.0;
+
+        let (mut p, mut e) = make_eng(blank_doc.clone());
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        let mut pres = crate::ViewportPresenter::for_surface(
+            e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+        ).unwrap();
+        set_brush_with_contact(&mut e, edge_a, 1);
+        for &ev in &const_events {
+            p.push(ev).unwrap();
+            e.capture_queued_contact(ev);
+        }
+        now = drive_until_settled(&mut e, now.max(2_000_000_000));
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(edge_b.clone())), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        now = drive_until_settled(&mut e, now);
+        let preview_disp = display_bytes(&e, &mut pres, extent);
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(edge_b)), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e, now);
+        let settled_disp = display_bytes(&e, &mut pres, extent);
+        assert_display_eq(&preview_disp, &settled_disp, "edge_after_stroke rim must match between completed preview and settled");
+    }
+
+    let (ground_doc, ground_target) = multi_color_ground(extent);
+    let big_events = common_events(&[0.85f32; 7]);
+    let tap_events = common_events(&[0.85f32, 0.85]);
+    for (label, diameter, events) in [("640px-triple", 640.0f32, &big_events), ("1024px-single", 1024.0f32, &tap_events)] {
+        let mut oil_a = default_brush(DefaultBrushPreset::HogFlat);
+        oil_a.diameter = 200.0;
+        oil_a.stabilization.strength = 0.0;
+        let mut oil_b = oil_a.clone();
+        oil_b.diameter = diameter;
+        oil_b.flow = 0.55;
+        let ref_tiles = {
+            let (mut p, mut e) = make_eng(ground_doc.clone());
+            let now = drive_until_settled(&mut e, 50_000_000);
+            set_brush_with_contact(&mut e, oil_b.clone(), DefaultBrushPreset::HogFlat as u32);
+            for &ev in events { p.push(ev).unwrap(); }
+            drive_until_settled(&mut e, now.max(2_000_000_000));
+            settled_tiles(&e, ground_target)
+        };
+        let (mut p, mut e) = make_eng(ground_doc.clone());
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        set_brush_with_contact(&mut e, oil_a, DefaultBrushPreset::HogFlat as u32);
+        for &ev in events {
+            p.push(ev).unwrap();
+            e.capture_queued_contact(ev);
+        }
+        now = drive_until_settled(&mut e, now.max(2_000_000_000));
+        crate::test_support::take_stamp_submission_pairs();
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(oil_b.clone())), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        now = drive_until_settled(&mut e, now);
+        for &pairs in &crate::test_support::take_stamp_submission_pairs() {
+            assert!(pairs <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "{label} preview GPU pairs {pairs}");
+        }
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(oil_b)), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e, now);
+        let sp = crate::test_support::take_stamp_submission_pairs();
+        assert!(!sp.is_empty());
+        for &pairs in &sp {
+            assert!(pairs <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "{label} settle GPU pairs {pairs}");
+        }
+        assert_tiles_eq(&settled_tiles(&e, ground_target), &ref_tiles, label);
+    }
+
+    {
+        let mut mask_doc = ground_doc;
+        let mut mask = layer_core::CoverageSnapshot::reveal_all(mask_doc.artwork.coverage.next_handle(), extent, [0; 2]);
+        mask.source.default_coverage = 0.0;
+        crate::layer_tests::placement::set_mask(&mut mask_doc, mask);
+        let mtarget = SourceTarget::Coverage(crate::layer_tests::placement::mask_snapshot(&mask_doc).target);
+        mask_doc.working.target = Some(mtarget);
+        let mask_events = common_events(&[0.85f32; 17]);
+        let mut ma = default_brush(DefaultBrushPreset::HogFlat);
+        ma.diameter = 120.0;
+        ma.stabilization.strength = 0.0;
+        let mut mb = ma.clone();
+        mb.diameter = 512.0;
+        let ref_m = {
+            let (mut p, mut e) = make_eng(mask_doc.clone());
+            let now = drive_until_settled(&mut e, 50_000_000);
+            set_brush_with_contact(&mut e, mb.clone(), DefaultBrushPreset::HogFlat as u32);
+            for &ev in &mask_events { p.push(ev).unwrap(); }
+            drive_until_settled(&mut e, now.max(2_000_000_000));
+            settled_tiles(&e, mtarget)
+        };
+        let (mut p, mut e) = make_eng(mask_doc);
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        set_brush_with_contact(&mut e, ma, DefaultBrushPreset::HogFlat as u32);
+        for &ev in &mask_events {
+            p.push(ev).unwrap();
+            e.capture_queued_contact(ev);
+        }
+        now = drive_until_settled(&mut e, now.max(2_000_000_000));
+        crate::test_support::take_stamp_submission_pairs();
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(mb.clone())), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        now = drive_until_settled(&mut e, now);
+        let pp = crate::test_support::take_stamp_submission_pairs();
+        assert!(pp.len() > 1, "512px mask preview must split on GPU");
+        for &pairs in &pp {
+            assert!(pairs <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "512px mask preview GPU pairs {pairs}");
+        }
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(mb)), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e, now);
+        let sp = crate::test_support::take_stamp_submission_pairs();
+        assert!(sp.len() > 1, "512px mask settle must split on GPU");
+        for &pairs in &sp {
+            assert!(pairs <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION, "512px mask settle GPU pairs {pairs}");
+        }
+        assert_tiles_eq(&settled_tiles(&e, mtarget), &ref_m, "512px coverage mask settle matches fresh");
+    }
+}
+
+#[test]
+fn live_edit_pan_during_split_and_cancelled_burst_matches_never_edited_control() {
+    let extent = [1280u32, 768];
+    let (base_doc, target) = multi_color_ground(extent);
+    let points: Vec<[f32; 2]> = (0..=16)
+        .map(|i| [320.0 + i as f32 * 30.0, 384.0])
+        .collect();
+    let make_eng = |doc: Document| {
+        let color = doc.composition().color;
+        let renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+        let (producer, consumer) = input_queue(256);
+        let engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+        (producer, engine)
+    };
+    let panned_view = |dx: f32| layer_render::ViewState {
+        width_px: extent[0],
+        height_px: extent[1],
+        document_to_surface: [1.0, 0.0, 0.0, 1.0, -dx, 0.0],
+    };
+    let display_at = |e: &CanvasEngine<WgpuRasterizer>, pres: &mut crate::ViewportPresenter, v: layer_render::ViewState| {
+        pollster::block_on(pres.readback_rgba8(e.backend(), v, [1.0; 4])).unwrap().bytes.to_vec()
+    };
+
+    let mut oil_orig = default_brush(DefaultBrushPreset::HogFlat);
+    oil_orig.diameter = 240.0;
+    oil_orig.stabilization.strength = 0.0;
+    let mut oil_a0 = oil_orig.clone();
+    oil_a0.diameter = 340.0;
+    let mut oil_a1 = oil_orig.clone();
+    oil_a1.diameter = 512.0;
+
+    let (mut cp, mut ctrl) = make_eng(base_doc.clone());
+    let mut cnow = drive_until_settled(&mut ctrl, 50_000_000);
+    let mut cpres = crate::ViewportPresenter::for_surface(
+        ctrl.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+    ).unwrap();
+    set_brush_with_contact(&mut ctrl, oil_orig.clone(), DefaultBrushPreset::HogFlat as u32);
+    push_captured_stroke(&mut cp, &mut ctrl, 100, &points);
+    cnow = drive_until_settled(&mut ctrl, cnow.max(1_000_000_000));
+    let ctrl_orig_tiles = settled_tiles(&ctrl, target);
+    let ctrl_orig_pan11 = display_at(&ctrl, &mut cpres, panned_view(11.0));
+
+    let (mut ep, mut ed) = make_eng(base_doc);
+    let mut enow = drive_until_settled(&mut ed, 50_000_000);
+    let mut epres = crate::ViewportPresenter::for_surface(
+        ed.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+    ).unwrap();
+    set_brush_with_contact(&mut ed, oil_orig.clone(), DefaultBrushPreset::HogFlat as u32);
+    push_captured_stroke(&mut ep, &mut ed, 100, &points);
+    enow = drive_until_settled(&mut ed, enow.max(1_000_000_000));
+
+    assert_eq!(ed.preview_last_stroke(1, LiveBrushEdit::replace(oil_a1.clone())), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut ed);
+    ed.render_frame_at(enow).unwrap();
+    ed.backend_mut().wait_idle().unwrap();
+    enow += 16_000_000;
+    assert!(ed.live_edit_work_pending());
+    ed.set_view(panned_view(11.0), ViewTransform::IDENTITY);
+    ed.render_frame_at(enow).unwrap();
+    ed.backend_mut().wait_idle().unwrap();
+    enow += 16_000_000;
+    assert_display_eq(&display_at(&ed, &mut epres, panned_view(11.0)), &ctrl_orig_pan11, "pan during first split preview keeps original stroke");
+
+    ed.cancel_live_edit_preview(Some(1));
+    ed.set_view(view(extent), ViewTransform::IDENTITY);
+    enow = drive_until_settled(&mut ed, enow);
+
+    assert_eq!(ed.preview_last_stroke(2, LiveBrushEdit::replace(oil_a0.clone())), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut ed);
+    enow = drive_until_settled(&mut ed, enow);
+    let a0_pan11 = display_at(&ed, &mut epres, panned_view(11.0));
+
+    assert_eq!(ed.preview_last_stroke(2, LiveBrushEdit::replace(oil_a1.clone())), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut ed);
+    ed.render_frame_at(enow).unwrap();
+    ed.backend_mut().wait_idle().unwrap();
+    enow += 16_000_000;
+    assert!(ed.live_edit_work_pending());
+    assert_eq!(ed.preview_last_stroke(2, LiveBrushEdit::replace(oil_a0)), LiveEditSubmitResult::Accepted);
+    ed.set_view(panned_view(11.0), ViewTransform::IDENTITY);
+    ed.render_frame_at(enow).unwrap();
+    ed.backend_mut().wait_idle().unwrap();
+    enow += 16_000_000;
+    assert_display_eq(&display_at(&ed, &mut epres, panned_view(11.0)), &a0_pan11, "pan during second split preview keeps prior complete preview");
+
+    ed.cancel_live_edit_preview(Some(2));
+    ed.set_view(view(extent), ViewTransform::IDENTITY);
+    enow = drive_until_settled(&mut ed, enow);
+
+    let mut oil_refuse = oil_orig.clone();
+    oil_refuse.diameter = 1024.0;
+    assert_eq!(ed.preview_last_stroke(3, LiveBrushEdit::replace(oil_refuse)), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut ed);
+    enow = drive_until_settled(&mut ed, enow);
+    ed.cancel_live_edit_preview(Some(3));
+    enow = drive_until_settled(&mut ed, enow);
+
+    assert_tiles_eq(&settled_tiles(&ed, target), &ctrl_orig_tiles, "cancelled burst raster bytes match never-edited control");
+    assert_display_eq(&display_bytes(&ed, &mut epres, extent), &display_bytes(&ctrl, &mut cpres, extent), "cancelled burst display matches control");
+
+    let next_points: Vec<[f32; 2]> = (0..=8).map(|i| [280.0 + i as f32 * 50.0, 440.0]).collect();
+    let mut next_oil = default_brush(DefaultBrushPreset::HogFlat);
+    next_oil.diameter = 96.0;
+    next_oil.stabilization.strength = 0.0;
+    next_oil.color_rgba_linear = [0.1, 0.72, 0.28, 1.0];
+    set_brush_with_contact(&mut ctrl, next_oil.clone(), DefaultBrushPreset::HogFlat as u32);
+    push_captured_stroke(&mut cp, &mut ctrl, 300, &next_points);
+    cnow = drive_until_settled(&mut ctrl, cnow.max(3_000_000_000));
+    set_brush_with_contact(&mut ed, next_oil, DefaultBrushPreset::HogFlat as u32);
+    push_captured_stroke(&mut ep, &mut ed, 300, &next_points);
+    enow = drive_until_settled(&mut ed, enow.max(3_000_000_000));
+    assert_tiles_eq(&settled_tiles(&ed, target), &settled_tiles(&ctrl, target), "next wet stroke after cancelled burst matches control");
+
+    ed.undo().unwrap();
+    enow = drive_until_settled(&mut ed, enow);
+    assert_tiles_eq(&settled_tiles(&ed, target), &ctrl_orig_tiles, "undo after cancelled burst restores original stroke");
+    ed.redo().unwrap();
+    let _ = drive_until_settled(&mut ed, enow);
+    assert_tiles_eq(&settled_tiles(&ed, target), &settled_tiles(&ctrl, target), "redo after cancelled burst matches control");
+
+    ed.backend_mut().wait_idle().unwrap();
+    let stamp = &mut ed.backend_mut().stamp;
+    for pool in stamp.pools.iter_mut().chain(stamp.preview_pools.iter_mut()).flatten() {
+        assert!(
+            pool.is_idle(),
+            "retired stamp pool leaked live slots: next_fresh={} free={} retired={}",
+            pool.next_fresh,
+            pool.free.len(),
+            pool.retired.len()
+        );
+    }
+    let _ = cnow;
+}
+
+#[test]
+fn live_edit_five_second_continuous_oil_paint_drag_publishes_steadily() {
+    let extent = [2304u32, 512];
+    let (base_doc, target) = multi_color_ground(extent);
+    let points: Vec<[f32; 2]> = (0..=40)
+        .map(|i| {
+            let t = i as f32 / 40.0;
+            [150.0 + 2000.0 * t, 256.0 + 24.0 * (t * std::f32::consts::TAU).sin()]
+        })
+        .collect();
+    let make_eng = |doc: Document| {
+        let color = doc.composition().color;
+        let renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+        let (producer, consumer) = input_queue(256);
+        let engine = CanvasEngine::new(renderer, doc, consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+        (producer, engine)
+    };
+    let mut oil_a = default_brush(DefaultBrushPreset::HogFlat);
+    oil_a.diameter = 110.0;
+    oil_a.stabilization.strength = 0.0;
+    oil_a.color_rgba_linear = [0.78, 0.12, 0.06, 1.0];
+
+    let (mut p, mut engine) = make_eng(base_doc.clone());
+    engine.backend_mut().set_telemetry_enabled(true);
+    let mut now = drive_until_settled(&mut engine, 50_000_000);
+    set_brush_with_contact(&mut engine, oil_a.clone(), DefaultBrushPreset::HogFlat as u32);
+    push_captured_stroke(&mut p, &mut engine, 100, &points);
+    now = drive_until_settled(&mut engine, now.max(1_000_000_000));
+    assert!(matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }));
+
+    crate::test_support::take_stamp_submission_pairs();
+    let drag_start = std::time::Instant::now();
+    let drag_duration = Duration::from_secs(5);
+    let mut last_move = drag_start - Duration::from_millis(10);
+    let mut move_idx = 0usize;
+    let mut completed_previews = 0usize;
+    let mut redraw_times_ms = Vec::new();
+    let mut attempt_start = drag_start;
+    let mut last_final_brush = oil_a.clone();
+    let mut in_attempt = false;
+
+    while drag_start.elapsed() < drag_duration {
+        if last_move.elapsed() >= Duration::from_micros(8_333) {
+            last_move = std::time::Instant::now();
+            let phase = (move_idx as f32 / 55.0) * std::f32::consts::PI;
+            let scale = 1.0 + 0.3 * phase.sin();
+            let mut next_brush = oil_a.clone();
+            next_brush.diameter = 110.0 * scale;
+            last_final_brush = next_brush.clone();
+            assert_eq!(engine.preview_last_stroke(1, LiveBrushEdit::replace(next_brush)), LiveEditSubmitResult::Accepted);
+            move_idx += 1;
+        }
+        let before_rev = engine.backend().composite_revision;
+        if !in_attempt && (engine.live_edit_work_pending() || engine.backend().has_pending_submission()) {
+            attempt_start = std::time::Instant::now();
+            in_attempt = true;
+        }
+        render_live_frame(&mut engine, now);
+        engine.backend_mut().wait_idle().unwrap();
+        now += 8_333_333;
+        if engine.backend().composite_revision != before_rev {
+            completed_previews += 1;
+            redraw_times_ms.push(attempt_start.elapsed().as_secs_f64() * 1000.0);
+            in_attempt = false;
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while engine.live_edit_work_pending() || engine.backend().has_pending_submission() {
+        assert!(std::time::Instant::now() < deadline);
+        render_live_frame(&mut engine, now);
+        engine.backend_mut().wait_idle().unwrap();
+        now += 8_333_333;
+    }
+    let drag_pairs = crate::test_support::take_stamp_submission_pairs();
+    for &pairs in &drag_pairs {
+        assert!(pairs <= layer_render::LIVE_EDIT_PREVIEW_PAIRS, "5s drag preview GPU pairs {pairs}");
+    }
+    let avg_ms = if redraw_times_ms.is_empty() { 0.0 } else { redraw_times_ms.iter().sum::<f64>() / redraw_times_ms.len() as f64 };
+    let max_ms = redraw_times_ms.iter().copied().fold(0.0f64, f64::max);
+    eprintln!(
+        "EDIT-LAST-STAMP 5s continuous Oil Paint 110px drag: moves={move_idx}, completed_previews={completed_previews}, redraw_ms avg={avg_ms:.2} max={max_ms:.2}, submissions={}, max_pairs={}",
+        drag_pairs.len(),
+        drag_pairs.iter().copied().max().unwrap_or(0)
+    );
+    assert!(completed_previews >= 5, "expected steady published previews during 5s continuous drag, got {completed_previews}");
+
+    let ref_last = {
+        let (mut rp, mut re) = make_eng(base_doc);
+        let rnow = drive_until_settled(&mut re, 50_000_000);
+        set_brush_with_contact(&mut re, last_final_brush.clone(), DefaultBrushPreset::HogFlat as u32);
+        push_stroke(&mut rp, 100, &points);
+        drive_until_settled(&mut re, rnow.max(1_000_000_000));
+        settled_tiles(&re, target)
+    };
+    assert_eq!(engine.settle_last_stroke(LiveBrushEdit::replace(last_final_brush)), LiveEditSubmitResult::Accepted);
+    let _ = drive_until_settled(&mut engine, now);
+    assert_tiles_eq(&settled_tiles(&engine, target), &ref_last, "5s drag final settled stroke matches fresh");
+}
+
+fn dense_r3_brush(flow: f32) -> BrushSnapshot {
+    let mut b = default_brush(DefaultBrushPreset::HogFlat);
+    b.wet_mix = Default::default();
+    b.rendering = BrushRendering::default();
+    b.grain = None;
+    b.tip = BrushTip::AnalyticEllipse;
+    b.aspect = 1.0;
+    b.angle_radians = 0.0;
+    b.hardness = 1.0;
+    b.opacity = 1.0;
+    b.spacing = 0.005;
+    b.diameter = 48.0;
+    b.flow = flow;
+    b.stabilization.strength = 0.0;
+    b.mappings = Arc::from([]);
+    b.second_tip = None;
+    b
+}
+
+fn dense_r3_events(samples: usize, y: f32, pressure_at: impl Fn(usize) -> f32) -> Vec<PenEvent> {
+    (0..samples).map(|i| PenEvent {
+        device_id: 1,
+        sequence: i as u64 + 1,
+        phase: if i == 0 { PenPhase::Down } else if i + 1 == samples { PenPhase::Up } else { PenPhase::Move },
+        tool: ToolKind::Pen,
+        surface_position: Point { x: 29.0 + 6.0 * (i % 2) as f32, y },
+        pressure: pressure_at(i),
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        timestamp_ns: 100_000_000 + i as u64 * 10_000_000,
+        flags: SampleFlags::PRIMARY,
+        view_revision: 0,
+    }).collect()
+}
+
+struct LiveBinStep {
+    pairs: u64,
+    encoded: u64,
+    cost: layer_render::StampStepCost,
+    grant: u64,
+}
+
+fn live_bin_batch(brush: &BrushSnapshot, target: layer_core::SourceTarget, dab_count: usize) -> layer_render::DabBatch {
+    layer_render::DabBatch {
+        preview_end: None, stroke_id: layer_core::StrokeId::transient(1), target, kind: layer_render::DabBatchKind::Preview,
+        stroke_start: true, stroke_end: false, first_dab: 0, dab_count: dab_count as u32, first_stroke_dab: 0,
+        style: DabStyle::for_brush(brush, StrokeTool::Brush), damage: layer_core::Rect::from_extent([1, 1]),
+    }
+}
+
+fn bin_live_steps(
+    batch: &layer_render::DabBatch, dabs: &[layer_render::Dab], extent: [u32; 2], pair_limit: u64,
+    grant_at: impl Fn(usize) -> u64, mut visit: impl FnMut(bool, &super::binning::BinnedBatch),
+) -> Vec<LiveBinStep> {
+    let style = &batch.style;
+    let second = super::second_field(style, false).map(|s| (super::second_accum_style(style, s), s.mode == layer_core::SecondTipMode::Lightness));
+    let (mut steps, mut offset, mut resume) = (Vec::new(), 0usize, None);
+    while offset < dabs.len() {
+        let grant = grant_at(steps.len());
+        let plan = layer_render::stamp_step_plan(batch, &dabs[offset..], extent, offset as u32, resume, grant, pair_limit);
+        let slice = &dabs[offset + plan.dabs[0]..offset + plan.dabs[1]];
+        let clip = plan.tile_size.map(|ts| (plan.sub_range.map_or([0, 0, u32::MAX, u32::MAX], |r| r.tile_clip), ts));
+        let (hits, primaries): (Vec<layer_render::Dab>, Vec<layer_render::Dab>) = slice.iter().partition(|d| d.is_second_tip());
+        let mut step = LiveBinStep { pairs: 0, encoded: 0, cost: plan.cost, grant };
+        let primary = (false, style.clone(), primaries.iter().map(|d| layer_render::stamp_hairline(*d, style, 0)).collect::<Vec<_>>());
+        let hit = second.as_ref().map(|(s, _)| (true, s.clone(), hits.iter().map(|d| layer_render::stamp_hairline(super::second_hit_dab(d), s, 0)).collect()));
+        for (is_hit, s, stream) in std::iter::once(primary).chain(hit).filter(|(_, _, stream)| !stream.is_empty()) {
+            let tip = super::binning::TipMetrics { side: if s.tip.is_mask() { 64 } else { 0 }, coverage: &[], bounds: &[] };
+            let binned = super::binning::bin_dabs_shifted(
+                &s, &stream, extent, tip, RgbSpace::Srgb, super::StorageMode::Scalar,
+                0.0, [0.0; 4], [0.0; 4], [1, 1], None, 0, 0, clip, None,
+            );
+            let ts = u64::from(binned.tile_size);
+            step.pairs += binned.sub_tiles.iter().map(|(_, _, r)| u64::from(r.end - r.start) * ts * ts).sum::<u64>();
+            step.encoded += binned.radii.len() as u64;
+            visit(is_hit, &binned);
+        }
+        steps.push(step);
+        match plan.next_cursor {
+            Some(cursor) => resume = Some((plan.tile_size.unwrap(), cursor)),
+            None => (offset, resume) = (offset + plan.dabs[1], None),
+        }
+        assert!(steps.len() < 8192);
+    }
+    steps
+}
+
+fn assert_live_bin_steps_fit(label: &str, steps: &[LiveBinStep], pair_limit: u64) {
+    for (i, step) in steps.iter().enumerate() {
+        assert_eq!(step.pairs, step.cost.pairs, "{label} step {i}: binned pairs must equal planned pairs");
+        assert!(step.pairs <= pair_limit, "{label} step {i}: {} pairs over the {pair_limit} cap", step.pairs);
+        assert!(step.cost.work <= step.grant, "{label} step {i}: work {} over grant {}", step.cost.work, step.grant);
+        assert!(step.encoded * 256 <= step.cost.work - step.cost.pairs, "{label} step {i}: {} encoded dabs, charged {}", step.encoded, step.cost.work - step.cost.pairs);
+    }
+}
+
+fn r4_dabs(brush: &BrushSnapshot, target: layer_core::SourceTarget, points: impl Iterator<Item = Point>) -> Vec<layer_render::Dab> {
+    let points: Vec<_> = points.enumerate().map(|(i, position)| layer_core::StrokePoint {
+        position, pressure: 1.0, tilt: [0.0; 2], twist: 0.0, elapsed_micros: i as u32 * 10_000,
+    }).collect();
+    let stroke = layer_core::Stroke::new(layer_core::StrokeId::transient(1), target, StrokeTool::Brush, brush.clone(), Arc::from(points)).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+    dabs
+}
+
+#[test]
+fn live_edit_r4_second_tip_streams_share_the_grid_within_both_limits() {
+    let extent = [256u32, 256];
+    let target = Document::new(layer_core::authored::PortableId::random(), extent[0], extent[1], DocumentNames { paint: "Paint".into(), paper: "Paper".into() })
+        .working.target.unwrap();
+    let mut lightness = dense_r3_brush(0.01);
+    lightness.second_tip = Some(layer_core::BrushSecondTip {
+        mode: layer_core::SecondTipMode::Lightness,
+        tip: BrushTip::Mask(layer_core::AssetId::from("r4-lightness-64")),
+        size: 0.5, spacing: 0.01, angle: std::f32::consts::FRAC_PI_4,
+        ..Default::default()
+    });
+    let dabs = r4_dabs(&lightness, target, (0..33).map(|i| Point { x: 29.0 + 6.0 * (i % 2) as f32, y: 32.0 }));
+    assert_eq!(dabs.iter().filter(|d| d.is_second_tip()).count(), 769);
+    let batch = live_bin_batch(&lightness, target, dabs.len());
+    for (label, grant, cap) in [("lightness preview", 256u64 << 10, layer_render::LIVE_EDIT_PREVIEW_PAIRS), ("lightness settle", 4u64 << 20, layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION)] {
+        assert_live_bin_steps_fit(label, &bin_live_steps(&batch, &dabs, extent, cap, |_| grant, |_, _| ()), cap);
+    }
+
+    let mut multiply = dense_r3_brush(0.01);
+    multiply.diameter = 28.0;
+    multiply.second_tip = Some(layer_core::BrushSecondTip {
+        mode: layer_core::SecondTipMode::Multiply, tip: BrushTip::AnalyticEllipse, size: 0.05, spacing: 0.1, count: 2,
+        ..Default::default()
+    });
+    for (label, samples, grant, cap) in [("multiply preview", 4, 256u64 << 10, layer_render::LIVE_EDIT_PREVIEW_PAIRS), ("multiply settle", 11, 4u64 << 20, layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION)] {
+        let dabs = r4_dabs(&multiply, target, (0..samples).map(|i| Point { x: 20.0 + 6.0 * (i % 2) as f32, y: 24.0 }));
+        let batch = live_bin_batch(&multiply, target, dabs.len());
+        assert_live_bin_steps_fit(label, &bin_live_steps(&batch, &dabs, extent, cap, |_| grant, |_, _| ()), cap);
+    }
+}
+
+#[test]
+fn live_edit_r4_resumed_tiles_recheck_the_grant_and_encode_only_touching_dabs() {
+    let target = Document::new(layer_core::authored::PortableId::random(), 2048, 1024, DocumentNames { paint: "Paint".into(), paper: "Paper".into() })
+        .working.target.unwrap();
+    let cap = layer_render::LIVE_EDIT_PREVIEW_PAIRS;
+    let control = dense_r3_brush(160.0 / 65535.0);
+    let dabs = r4_dabs(&control, target, (0..17).map(|i| Point { x: 29.0 + 6.0 * (i % 2) as f32, y: 32.0 }));
+    assert_eq!(dabs.len(), 385);
+    let batch = live_bin_batch(&control, target, dabs.len());
+    let steps = bin_live_steps(&batch, &dabs, [2048, 1024], cap, |i| if i == 0 { 256 << 10 } else { 64 << 10 }, |_, _| ());
+    assert!(steps.len() > 3);
+    assert_live_bin_steps_fit("slow step", &steps, cap);
+
+    let mut line = dense_r3_brush(0.01);
+    line.diameter = 20.0;
+    let dabs = r4_dabs(&line, target, (0..33).map(|i| Point { x: 64.0 + 30.0 * i as f32, y: 512.0 }));
+    let batch = live_bin_batch(&line, target, dabs.len());
+    let steps = bin_live_steps(&batch, &dabs, [2048, 1024], cap, |_| 256 << 10, |_, _| ());
+    assert!(steps.len() > 1);
+    assert_live_bin_steps_fit("line", &steps, cap);
+    assert!(steps[0].encoded < 400, "the first clip encodes {} of {} dabs", steps[0].encoded, dabs.len());
+}
+
+#[test]
+fn live_edit_split_visits_each_stream_dab_and_pixel_once_in_order_on_one_grid_per_batch() {
+    let extent = [256u32, 256];
+    let mut brush = dense_r3_brush(0.01);
+    brush.second_tip = Some(layer_core::BrushSecondTip {
+        mode: layer_core::SecondTipMode::Multiply,
+        tip: BrushTip::AnalyticEllipse,
+        size: 0.05,
+        spacing: 0.1,
+        ..Default::default()
+    });
+    let events = dense_r3_events(17, 29.0, |_| 1.0);
+    let mut doc = Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color =
+        DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let target = doc.working.target.unwrap();
+    let all_dabs = r4_dabs(&brush, target, events.iter().map(|e| e.surface_position));
+    let primary_count = all_dabs.iter().filter(|d| !d.is_second_tip()).count();
+    let second_count = all_dabs.iter().filter(|d| d.is_second_tip()).count();
+    assert_eq!((primary_count, second_count), (385, 385));
+
+    let batch = live_bin_batch(&brush, target, all_dabs.len());
+    fn collect(out: &mut BTreeMap<(bool, u32, u32), Vec<[u32; 8]>>, extent: [u32; 2], is_sec: bool, binned: &super::binning::BinnedBatch) {
+        let ts = binned.tile_size;
+        for &(_, [ox, oy], ref range) in &binned.sub_tiles {
+            for cd in &binned.dabs[range.start as usize..range.end as usize] {
+                let word = [
+                    cd.c_ax[0].to_bits(), cd.c_ax[1].to_bits(), cd.c_ax[2].to_bits(), cd.c_ax[3].to_bits(),
+                    cd.ay_packed[0], cd.ay_packed[1], cd.ay_packed[2], cd.ay_packed[3],
+                ];
+                let rad = 1.0 / cd.c_ax[2].hypot(cd.c_ax[3]).max(1e-6);
+                let x0 = ((cd.c_ax[0] - rad).floor().max(0.0) as u32).max(ox);
+                let y0 = ((cd.c_ax[1] - rad).floor().max(0.0) as u32).max(oy);
+                let x1 = ((cd.c_ax[0] + rad).ceil().max(0.0) as u32).min(ox + ts).min(extent[0]);
+                let y1 = ((cd.c_ax[1] + rad).ceil().max(0.0) as u32).min(oy + ts).min(extent[1]);
+                for py in y0..y1 {
+                    for px in x0..x1 {
+                        out.entry((is_sec, px, py)).or_default().push(word);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut unsplit: BTreeMap<(bool, u32, u32), Vec<[u32; 8]>> = BTreeMap::new();
+    bin_live_steps(&batch, &all_dabs, extent, u64::MAX, |_| u64::MAX, |h, b| collect(&mut unsplit, extent, h, b));
+    assert!(!unsplit.is_empty());
+
+    for (label, grant, pair_limit) in [
+        ("preview", 256u64 << 10, layer_render::LIVE_EDIT_PREVIEW_PAIRS),
+        ("settle", 4u64 << 20, layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION),
+    ] {
+        let mut visited: BTreeMap<(bool, u32, u32), Vec<[u32; 8]>> = BTreeMap::new();
+        let steps = bin_live_steps(&batch, &all_dabs, extent, pair_limit, |_| grant, |h, b| collect(&mut visited, extent, h, b));
+        assert!(steps.len() > 1, "{label}: the dense two-tip edit must split");
+        assert_eq!(visited.len(), unsplit.len(), "{label}: two-tip clipped pixel coverage mismatch");
+        for (key, want) in &unsplit {
+            let got = visited.get(key).unwrap_or_else(|| panic!("{label}: missing pixel {key:?}"));
+            assert_eq!(got.len(), want.len(), "{label}: pixel {key:?} visited {} times instead of {}", got.len(), want.len());
+            assert_eq!(got, want, "{label}: pixel {key:?} dab sequence mismatch");
+        }
+    }
+
+    let make_eng = |d: Document| {
+        let renderer = WgpuRasterizer::new_native_headless(d.composition().color).unwrap();
+        let (p, c) = input_queue(256);
+        let e = CanvasEngine::new(renderer, d, c, view(extent), ViewTransform::IDENTITY).unwrap();
+        (p, e)
+    };
+    let ref_tiles = {
+        let (mut p, mut e) = make_eng(doc.clone());
+        let now = drive_until_settled(&mut e, 50_000_000);
+        set_brush_with_contact(&mut e, brush.clone(), 1);
+        for &ev in &events { p.push(ev).unwrap(); }
+        drive_until_settled(&mut e, now.max(1_000_000_000));
+        settled_tiles(&e, target)
+    };
+    let (mut p, mut e) = make_eng(doc);
+    let mut now = drive_until_settled(&mut e, 50_000_000);
+    let mut pres = crate::ViewportPresenter::for_surface(
+        e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+    ).unwrap();
+    set_brush_with_contact(&mut e, brush.clone(), 1);
+    for &ev in &events {
+        p.push(ev).unwrap();
+        e.capture_queued_contact(ev);
+    }
+    now = drive_until_settled(&mut e, now.max(1_000_000_000));
+    assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
+    pump_live_dabs(&mut e);
+    now = drive_until_settled(&mut e, now);
+    let preview_disp = display_bytes(&e, &mut pres, extent);
+    assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(brush)), LiveEditSubmitResult::Accepted);
+    let _ = drive_until_settled(&mut e, now);
+    assert_tiles_eq(&settled_tiles(&e, target), &ref_tiles, "two-tip dense edit settle must match fresh");
+    assert_display_eq(&preview_disp, &display_bytes(&e, &mut pres, extent), "two-tip dense edit preview must match settled");
+}
+
+#[test]
+fn live_edit_split_keeps_one_storage_per_edit_and_may_round_only_at_added_store_boundaries() {
+    let extent = [256u32, 256];
+    let make_doc = || {
+        let mut doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color =
+            DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let t = doc.working.target.unwrap();
+        (doc, t)
+    };
+    let make_eng = |d: Document| {
+        let renderer = WgpuRasterizer::new_native_headless(d.composition().color).unwrap();
+        let (p, c) = input_queue(256);
+        let e = CanvasEngine::new(renderer, d, c, view(extent), ViewTransform::IDENTITY).unwrap();
+        (p, e)
+    };
+
+    {
+        let (doc, target) = make_doc();
+        let brush = dense_r3_brush(160.0 / 65535.0);
+        let events = dense_r3_events(17, 32.0, |_| 1.0);
+        let ref_tiles = {
+            let (mut p, mut e) = make_eng(doc.clone());
+            let now = drive_until_settled(&mut e, 50_000_000);
+            set_brush_with_contact(&mut e, brush.clone(), 1);
+            for &ev in &events { p.push(ev).unwrap(); }
+            drive_until_settled(&mut e, now.max(1_000_000_000));
+            settled_tiles(&e, target)
+        };
+        assert_eq!(pixel_rgba8(&ref_tiles, 32, 32)[3], 155);
+
+        let (mut p, mut e) = make_eng(doc);
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        let mut pres = crate::ViewportPresenter::for_surface(
+            e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+        ).unwrap();
+        set_brush_with_contact(&mut e, brush.clone(), 1);
+        for &ev in &events {
+            p.push(ev).unwrap();
+            e.capture_queued_contact(ev);
+        }
+        now = drive_until_settled(&mut e, now.max(1_000_000_000));
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        now = drive_until_settled(&mut e, now);
+        let preview_disp = display_bytes(&e, &mut pres, extent);
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(brush)), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e, now);
+        let settled = settled_tiles(&e, target);
+        assert_eq!(pixel_rgba8(&settled, 32, 32)[3], 155, "spatial ts=16 subdivision must keep exact 155");
+        assert_tiles_eq(&settled, &ref_tiles, "385-dab dense spatial-only edit settle matches fresh byte-for-byte");
+        assert_display_eq(&preview_disp, &display_bytes(&e, &mut pres, extent), "385-dab dense spatial-only preview matches settled");
+    }
+
+    {
+        let (doc, target) = make_doc();
+        let brush = dense_r3_brush(160.0 / 65535.0);
+        let events = dense_r3_events(45, 32.0, |_| 1.0);
+        let ref_tiles = {
+            let (mut p, mut e) = make_eng(doc.clone());
+            let now = drive_until_settled(&mut e, 50_000_000);
+            set_brush_with_contact(&mut e, brush.clone(), 1);
+            for &ev in &events { p.push(ev).unwrap(); }
+            drive_until_settled(&mut e, now.max(2_000_000_000));
+            settled_tiles(&e, target)
+        };
+        let (mut p, mut e) = make_eng(doc);
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        let mut pres = crate::ViewportPresenter::for_surface(
+            e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+        ).unwrap();
+        set_brush_with_contact(&mut e, brush.clone(), 1);
+        for &ev in &events {
+            p.push(ev).unwrap();
+            e.capture_queued_contact(ev);
+        }
+        now = drive_until_settled(&mut e, now.max(2_000_000_000));
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        now = drive_until_settled(&mut e, now);
+        let preview_disp = display_bytes(&e, &mut pres, extent);
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(brush)), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e, now);
+        let settled_disp = display_bytes(&e, &mut pres, extent);
+        let settled = settled_tiles(&e, target);
+        assert_tiles_eq(&settled, &ref_tiles, "stacked-tile dab-range-split settle matches fresh");
+        let max_diff = preview_disp.iter().zip(&settled_disp).map(|(&a, &b)| a.abs_diff(b)).max().unwrap_or(0);
+        assert!(max_diff <= 1, "stacked-16x16-tile dab-range-split preview must stay within <=1 code/channel, got {max_diff}");
+    }
+
+    {
+        let (doc, target) = make_doc();
+        let mut brush = dense_r3_brush(3.0 / 65535.0);
+        brush.mappings = Arc::from([layer_core::BrushMapping {
+            sensor: layer_core::BrushSensor::Pressure,
+            target: layer_core::BrushTarget::Flow,
+            combine: layer_core::BrushCombine::Multiply,
+            input_min: 0.2,
+            input_max: 0.8,
+            output_scale: 0.9,
+            output_bias: 0.1,
+            curve: layer_core::BrushCurve::LINEAR,
+        }]);
+        let events = dense_r3_events(86, 32.0, |i| if i <= 16 { 1.0 } else { 0.1 });
+        let ref_tiles = {
+            let (mut p, mut e) = make_eng(doc.clone());
+            let now = drive_until_settled(&mut e, 50_000_000);
+            set_brush_with_contact(&mut e, brush.clone(), 1);
+            for &ev in &events { p.push(ev).unwrap(); }
+            drive_until_settled(&mut e, now.max(2_000_000_000));
+            settled_tiles(&e, target)
+        };
+        let (mut p, mut e) = make_eng(doc);
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        let mut pres = crate::ViewportPresenter::for_surface(
+            e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+        ).unwrap();
+        set_brush_with_contact(&mut e, brush.clone(), 1);
+        for &ev in &events {
+            p.push(ev).unwrap();
+            e.capture_queued_contact(ev);
+        }
+        now = drive_until_settled(&mut e, now.max(2_000_000_000));
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        now = drive_until_settled(&mut e, now);
+        let preview_disp = display_bytes(&e, &mut pres, extent);
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(brush.clone())), LiveEditSubmitResult::Accepted);
+        let _ = drive_until_settled(&mut e, now);
+        let settled = settled_tiles(&e, target);
+        assert_eq!(pixel_rgba8(&settled, 32, 32), pixel_rgba8(&ref_tiles, 32, 32));
+        assert_tiles_eq(&settled, &ref_tiles, "2041-dab tiny-flow tail settle must match fresh");
+        assert_display_eq(&preview_disp, &display_bytes(&e, &mut pres, extent), "2041-dab tiny-flow tail preview must match settled (not packed to zero)");
+
+        let tiny_dab = layer_render::Dab {
+            center: Point { x: 32.0, y: 32.0 },
+            radii: [24.0, 24.0],
+            rotation: [1.0, 0.0],
+            motion: [0.0; 2],
+            color_rgba_linear: [1.0, 0.0, 0.0, 1.0],
+            flow: 0.3 / 65535.0,
+            hardness: 1.0,
+            texture_sign: [1.0, 1.0],
+            material: [0.0; 4],
+            previous: [0.0; 4],
+            contact: [1.0, 0.0, 0.0, 0.0],
+            previous_contact: [0.0; 4],
+        };
+        let (doc2, target2) = make_doc();
+        let (mut p2, mut e2) = make_eng(doc2);
+        let mut now2 = drive_until_settled(&mut e2, 50_000_000);
+        let scalar_brush = dense_r3_brush(0.25);
+        set_brush_with_contact(&mut e2, scalar_brush.clone(), 1);
+        for &ev in &dense_r3_events(3, 32.0, |_| 1.0) {
+            p2.push(ev).unwrap();
+            e2.capture_queued_contact(ev);
+        }
+        now2 = drive_until_settled(&mut e2, now2.max(1_000_000_000));
+        assert_eq!(e2.preview_last_stroke(1, LiveBrushEdit::replace(scalar_brush)), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e2);
+        let _ = drive_until_settled(&mut e2, now2);
+        let (active_id, active_style) = {
+            let active = e2.backend().stamp.active.as_ref().expect("active live preview stroke");
+            assert!(active.committed_slots.is_empty());
+            assert!(!active.preview_slots.is_empty() || !active.display_preview_slots.is_empty());
+            (active.stroke_id, active.style.clone())
+        };
+        let (mode, promote) = e2.backend().stamp.required_storage(
+            target2, active_id, &active_style, &[tiny_dab], false, RgbSpace::Srgb, SampleDepth::U8,
+        );
+        assert_eq!((mode, promote), (super::StorageMode::ColorF32, true), "preview slots must participate in storage promotion");
+    }
+}
+
+#[test]
+fn live_edit_r3_release_during_split_pan_and_timing_feedback() {
+    let extent = [2048u32, 1024];
+    let make_doc = || {
+        let mut doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            extent[0],
+            extent[1],
+            DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color =
+            DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let t = doc.working.target.unwrap();
+        (doc, t)
+    };
+    let make_eng = |d: Document| {
+        let renderer = WgpuRasterizer::new_native_headless(d.composition().color).unwrap();
+        let (p, c) = input_queue(256);
+        let e = CanvasEngine::new(renderer, d, c, view(extent), ViewTransform::IDENTITY).unwrap();
+        (p, e)
+    };
+    let panned_view = |dx: f32| {
+        let mut v = view(extent);
+        v.document_to_surface[4] = dx;
+        v
+    };
+    let display_at = |eng: &CanvasEngine<WgpuRasterizer>, pres: &mut crate::ViewportPresenter, v: layer_render::ViewState| -> Vec<u8> {
+        pollster::block_on(pres.readback_rgba8(eng.backend(), v, [1.0; 4])).unwrap().bytes.to_vec()
+    };
+
+    let mut oil_orig = default_brush(DefaultBrushPreset::HogFlat);
+    oil_orig.diameter = 260.0;
+    oil_orig.flow = 0.8;
+    oil_orig.stabilization.strength = 0.0;
+    let mut oil_a = oil_orig.clone();
+    oil_a.diameter = 110.0;
+    oil_a.flow = 0.55;
+    let mut oil_b = oil_orig.clone();
+    oil_b.diameter = 512.0;
+    oil_b.flow = 0.55;
+    let points: Vec<[f32; 2]> = (0..=16).map(|i| [700.0 + i as f32 * 30.0, 512.0]).collect();
+
+    let (base_doc, _) = make_doc();
+    let ctrl_orig_pan11 = {
+        let (mut p, mut e) = make_eng(base_doc.clone());
+        let now = drive_until_settled(&mut e, 50_000_000);
+        let mut pres = crate::ViewportPresenter::for_surface(
+            e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+        ).unwrap();
+        set_brush_with_contact(&mut e, oil_orig.clone(), DefaultBrushPreset::HogFlat as u32);
+        push_stroke(&mut p, 100, &points);
+        drive_until_settled(&mut e, now.max(1_000_000_000));
+        display_at(&e, &mut pres, panned_view(11.0))
+    };
+
+    for with_a in [true, false] {
+        let (mut p, mut e) = make_eng(base_doc.clone());
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        let mut pres = crate::ViewportPresenter::for_surface(
+            e.backend(), wgpu::TextureFormat::Rgba8UnormSrgb, crate::SdrSurfaceColor::Srgb,
+        ).unwrap();
+        set_brush_with_contact(&mut e, oil_orig.clone(), DefaultBrushPreset::HogFlat as u32);
+        push_captured_stroke(&mut p, &mut e, 100, &points);
+        now = drive_until_settled(&mut e, now.max(1_000_000_000));
+
+        if with_a {
+            assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(oil_a.clone())), LiveEditSubmitResult::Accepted);
+            pump_live_dabs(&mut e);
+            now = drive_until_settled(&mut e, now);
+        }
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(oil_b.clone())), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        e.render_frame_at(now).unwrap();
+        e.backend_mut().wait_idle().unwrap();
+        now += 16_000_000;
+        assert!(e.live_edit_work_pending());
+
+        assert_eq!(e.settle_last_stroke(LiveBrushEdit::replace(oil_b.clone())), LiveEditSubmitResult::Accepted);
+        let held_settle_job = e.take_live_edit_dab_job().expect("held settle dab job");
+        assert!(held_settle_job.is_settle);
+
+        e.set_view(panned_view(11.0), ViewTransform::IDENTITY);
+        e.render_frame_at(now).unwrap();
+        e.backend_mut().wait_idle().unwrap();
+        assert_display_eq(
+            &display_at(&e, &mut pres, panned_view(11.0)),
+            &ctrl_orig_pan11,
+            &format!("with_a={with_a}: pan while settle job held after cancelling split preview must show accepted stroke"),
+        );
+
+        let id = held_settle_job.id;
+        assert!(e.complete_live_edit_dab_job(id, held_settle_job.run()));
+        let mut settle_timings = Vec::new();
+        for _ in 0..128 {
+            now += 16_000_000;
+            e.render_frame_at(now).unwrap();
+            e.backend_mut().wait_idle().unwrap();
+            let _ = e.backend_mut().poll_pending(panned_view(11.0));
+            if let Some((cells, _, is_live)) = e.backend().take_paint_timing() {
+                settle_timings.push((cells, is_live));
+            }
+            if !e.live_edit_settle_pending() && !e.live_edit_work_pending() && !e.backend().has_pending_submission() {
+                break;
+            }
+        }
+        if !with_a {
+            assert!(settle_timings.len() > 1, "spatially split 512px wet settle must report timing on multiple steps: {settle_timings:?}");
+            assert!(settle_timings.iter().all(|&(cells, is_live)| cells > 0 && !is_live), "settle timings must be non-zero ordinary work: {settle_timings:?}");
+            assert!(
+                settle_timings.iter().map(|&(c, _)| c).min().unwrap() < settle_timings[0].0,
+                "deposit-only continuation step must report less work than pickup step: {settle_timings:?}"
+            );
+        }
+    }
+
+    {
+        let mask_extent = [256u32, 256];
+        let mut doc = Document::new(
+            layer_core::authored::PortableId::random(),
+            mask_extent[0],
+            mask_extent[1],
+            DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let mut mask = layer_core::CoverageSnapshot::reveal_all(
+            doc.artwork.coverage.next_handle(),
+            mask_extent,
+            [0; 2],
+        );
+        mask.source.default_coverage = 0.0;
+        crate::layer_tests::placement::set_mask(&mut doc, mask);
+        let mask_target = SourceTarget::Coverage(crate::layer_tests::placement::mask_snapshot(&doc).target);
+        doc.working.target = Some(mask_target);
+
+        let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let (mut p, c) = input_queue(256);
+        let mut e = CanvasEngine::new(renderer, doc, c, view(mask_extent), ViewTransform::IDENTITY).unwrap();
+        let mut now = drive_until_settled(&mut e, 50_000_000);
+        let brush = dense_r3_brush(0.01);
+        set_brush_with_contact(&mut e, brush.clone(), 1);
+        let events = dense_r3_events(17, 32.0, |_| 1.0);
+        for &ev in &events {
+            p.push(ev).unwrap();
+            e.capture_queued_contact(ev);
+        }
+        now = drive_until_settled(&mut e, now.max(1_000_000_000));
+        let _ = e.backend().take_paint_timing();
+
+        assert_eq!(e.preview_last_stroke(1, LiveBrushEdit::replace(brush)), LiveEditSubmitResult::Accepted);
+        pump_live_dabs(&mut e);
+        let mut mask_timings = Vec::new();
+        for _ in 0..64 {
+            now += 16_000_000;
+            e.render_frame_at(now).unwrap();
+            e.backend_mut().wait_idle().unwrap();
+            let _ = e.backend_mut().poll_pending(view(mask_extent));
+            if let Some((cells, _, is_live)) = e.backend().take_paint_timing() {
+                mask_timings.push((cells, is_live));
+            }
+            if !e.live_edit_work_pending() && !e.backend().has_pending_submission() {
+                break;
+            }
+        }
+        assert!(!mask_timings.is_empty(), "filtered coverage mask preview must report adaptive timing");
+        assert!(
+            mask_timings.iter().all(|&(cells, is_live)| cells > 0 && is_live),
+            "every filtered coverage mask preview step must report non-zero live work: {mask_timings:?}"
+        );
+    }
+}
+
+fn r5_doc(extent: [u32; 2]) -> (Document, SourceTarget) {
+    let mut doc = Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let target = doc.working.target.unwrap();
+    (doc, target)
+}
+
+fn r5_stroke(
+    doc: &Document, brush: &BrushSnapshot, events: &[PenEvent], tip: Option<(&AssetId, &[u8])>, capture: bool,
+) -> (InputProducer<PenEvent>, CanvasEngine<WgpuRasterizer>, u64) {
+    let extent = doc.composition().size;
+    let renderer = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let (mut producer, consumer) = input_queue(512);
+    let mut engine = CanvasEngine::new(renderer, doc.clone(), consumer, view(extent), ViewTransform::IDENTITY).unwrap();
+    if let Some((id, bytes)) = tip {
+        let side = (bytes.len() as f32).sqrt() as u32;
+        let image = HostImage { width: side, height: side, stride: side, format: PixelFormat::R8Unorm, bytes };
+        engine.backend_mut().prepare_asset(id, image).unwrap();
+    }
+    let now = drive_until_settled(&mut engine, 50_000_000);
+    set_brush_with_contact(&mut engine, brush.clone(), 1);
+    for &ev in events {
+        producer.push(ev).unwrap();
+        if capture { engine.capture_queued_contact(ev); }
+    }
+    let now = drive_until_settled(&mut engine, now.max(1_000_000_000));
+    (producer, engine, now)
+}
+
+fn r5_events(samples: usize, at: impl Fn(usize) -> ([f32; 2], f32, [f32; 2])) -> Vec<PenEvent> {
+    dense_r3_events(samples, 0.0, |_| 1.0).into_iter().enumerate().map(|(i, mut ev)| {
+        let ([x, y], pressure, tilt) = at(i);
+        (ev.surface_position, ev.pressure, ev.tilt_radians) = (Point { x, y }, pressure, tilt);
+        ev
+    }).collect()
+}
+
+fn r5_live_pairs(engine: &mut CanvasEngine<WgpuRasterizer>, now: u64, edit: BrushSnapshot, settle: bool) -> (Vec<u64>, u64) {
+    crate::test_support::take_stamp_submission_pairs();
+    let accepted = if settle {
+        engine.settle_last_stroke(LiveBrushEdit::replace(edit))
+    } else {
+        engine.preview_last_stroke(1, LiveBrushEdit::replace(edit))
+    };
+    assert_eq!(accepted, LiveEditSubmitResult::Accepted);
+    let now = drive_until_settled(engine, now);
+    (crate::test_support::take_stamp_submission_pairs(), now)
+}
+
+#[test]
+fn live_edit_ordered_wet_split_keeps_each_wet_group_on_its_own_grid_and_slots_through_every_clip() {
+    let (doc, target) = r5_doc([2048, 1024]);
+    let mut oil = default_brush(DefaultBrushPreset::HogFlat);
+    (oil.diameter, oil.flow, oil.hardness, oil.aspect) = (260.0, 0.55, 0.5, 1.0);
+    oil.stabilization.strength = 0.0;
+    oil.stabilization.filter = layer_core::InputFilter::Ordered;
+    oil.tip = BrushTip::AnalyticEllipse;
+    oil.wet_mix.blur = 0.3;
+    oil.mappings = Arc::from([]);
+    let sized = |diameter: f32| BrushSnapshot { diameter, ..oil.clone() };
+    let events = r5_events(17, |i| ([700.0 + 30.0 * i as f32, 512.0], 0.85, [0.0; 2]));
+    let (_fresh_input, fresh, _) = r5_stroke(&doc, &sized(1024.0), &events, None, false);
+    let (_input, mut engine, now) = r5_stroke(&doc, &oil, &events, None, true);
+    crate::test_support::take_stamp_submission_pairs();
+    assert_eq!(engine.preview_last_stroke(1, LiveBrushEdit::replace(sized(512.0))), LiveEditSubmitResult::Accepted);
+    render_live_frame(&mut engine, now);
+    assert_eq!(engine.backend().stamp_frame_slot_mask(target, [3, 1]), Some(0xffff), "the first clip's pages cover the opening dab's ordered bounds");
+    let now = drive_until_settled(&mut engine, now + 16_000_000);
+    let preview = crate::test_support::take_stamp_submission_pairs();
+    assert!(matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }), "{:?}", engine.live_edit_status());
+    assert!(preview.len() > 1 && preview.iter().all(|&p| p <= layer_render::LIVE_EDIT_PREVIEW_PAIRS), "512 px clips {preview:?}");
+    let (settle, _) = r5_live_pairs(&mut engine, now, sized(1024.0), true);
+    assert!(settle.len() > 1 && settle.iter().all(|&p| p <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION), "1024 px clips {settle:?}");
+    assert_tiles_eq(&settled_tiles(&engine, target), &settled_tiles(&fresh, target), "1,024 px ordered wet settle matches a fresh stroke");
+}
+
+#[test]
+fn live_edit_ordered_wet_whole_group_steps_record_damage_from_the_ordered_bounds() {
+    let (doc, target) = r5_doc([2048, 1024]);
+    let mut oil = default_brush(DefaultBrushPreset::HogFlat);
+    (oil.diameter, oil.flow, oil.hardness, oil.aspect) = (260.0, 0.8, 0.5, 1.0);
+    oil.stabilization.strength = 0.0;
+    oil.stabilization.filter = layer_core::InputFilter::Ordered;
+    oil.tip = BrushTip::AnalyticEllipse;
+    oil.wet_mix.blur = 0.3;
+    oil.mappings = Arc::from([]);
+    let events = r5_events(17, |i| ([700.0 + 30.0 * i as f32, 512.0], 0.85, [0.0; 2]));
+    let (_input, mut engine, now) = r5_stroke(&doc, &oil, &events, None, true);
+    let edit = BrushSnapshot { diameter: 116.0, flow: 0.7, ..oil.clone() };
+    assert_eq!(engine.preview_last_stroke(1, LiveBrushEdit::replace(edit)), LiveEditSubmitResult::Accepted);
+    render_live_frame(&mut engine, now);
+    let mask = engine.backend().stamp_frame_slot_mask(target, [2, 1]).unwrap_or(0);
+    assert_eq!(mask & 0xee00, 0xee00, "a whole wet group's pages cover the opening dab's ordered bounds: {mask:#06x}");
+}
+
+#[test]
+fn live_edit_split_packs_dabs_once_per_edit_so_every_clip_rounds_like_a_fresh_stroke() {
+    let (doc, target) = r5_doc([256, 256]);
+    let mut brush = dense_r3_brush(0.001546);
+    brush.rendering.anti_aliasing = false;
+    brush.rendering.alpha_threshold = 0.5;
+    brush.shape.tilt_gradation = 0.75;
+    let events = r5_events(24, |i| {
+        let tilt = if i >= 20 { [0.75, 0.0] } else { [0.0; 2] };
+        ([29.0 + 6.0 * (i.min(16) % 2) as f32, 32.0 + 30.0 * i.saturating_sub(16) as f32], 1.0, tilt)
+    });
+    let (_fresh_input, fresh, _) = r5_stroke(&doc, &brush, &events, None, false);
+    let fresh = settled_tiles(&fresh, target);
+    assert_eq!(pixel_rgba8(&fresh, 32, 24)[3], 128);
+    let (_input, mut engine, now) = r5_stroke(&doc, &brush, &events, None, true);
+    let (settle, _) = r5_live_pairs(&mut engine, now, brush, true);
+    assert!(settle.len() > 1, "the settle must split: {settle:?}");
+    let edited = settled_tiles(&engine, target);
+    assert_eq!(pixel_rgba8(&edited, 32, 24)[3], 128, "the first clip keeps the tilted stroke's flow precision");
+    assert_tiles_eq(&edited, &fresh, "tilt-faded split settle matches a fresh stroke");
+}
+
+#[test]
+fn live_edit_takes_the_planned_full_resolution_path_within_both_pair_limits() {
+    let (doc, target) = r5_doc([256, 256]);
+    let tip_id = AssetId::from("test:r5-pitch-two-mask");
+    let mut mask = [0u8; 16];
+    for i in [5, 6, 9, 10] { mask[i] = 255; }
+    let mut masked = dense_r3_brush(0.001);
+    masked.diameter = 8.0;
+    masked.tip = BrushTip::Mask(tip_id.clone());
+    masked.rendering.accumulation = BrushAccumulation::Max;
+    masked.rendering.anti_aliasing = true;
+    for (samples, settle) in [(53, false), (113, true)] {
+        let events = r5_events(samples, |i| ([57.0 + (i % 2) as f32, 58.0], 1.0, [0.0; 2]));
+        let (_fresh_input, fresh, _) = r5_stroke(&doc, &masked, &events, Some((&tip_id, &mask)), false);
+        let (_input, mut engine, now) = r5_stroke(&doc, &masked, &events, Some((&tip_id, &mask)), true);
+        let (pairs, _) = r5_live_pairs(&mut engine, now, masked.clone(), settle);
+        let limit = if settle { layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION } else { layer_render::LIVE_EDIT_PREVIEW_PAIRS };
+        assert!(!pairs.is_empty() && pairs.iter().all(|&p| p <= limit), "pitch-two mask, {samples} samples: {pairs:?}");
+        if settle {
+            assert_tiles_eq(&settled_tiles(&engine, target), &settled_tiles(&fresh, target), "pitch-two mask settle matches a fresh stroke");
+        }
+    }
+
+    let mut hairline = dense_r3_brush(0.3);
+    hairline.diameter = 256.0;
+    hairline.rendering.anti_aliasing = true;
+    hairline.mappings = Arc::from([layer_core::BrushMapping { output_scale: 1.0, output_bias: 0.0, ..layer_core::BrushMapping::pressure_size() }]);
+    let events = r5_events(241, |i| ([29.0 + (i % 2) as f32, 29.0], 1.0 / 128.0, [0.0; 2]));
+    let (_input, mut engine, now) = r5_stroke(&doc, &hairline, &events, None, true);
+    let mut half = view([256, 256]);
+    half.document_to_surface = [0.5, 0.0, 0.0, 0.5, 0.0, 0.0];
+    engine.set_view(half, ViewTransform { revision: 1, surface_to_document: [2.0, 0.0, 0.0, 2.0, 0.0, 0.0] });
+    let (_, now) = r5_live_pairs(&mut engine, now, BrushSnapshot { diameter: 240.0, ..hairline.clone() }, false);
+    let (pairs, _) = r5_live_pairs(&mut engine, now, hairline, false);
+    assert!(!pairs.is_empty() && pairs.iter().all(|&p| p <= layer_render::LIVE_EDIT_PREVIEW_PAIRS), "50% zoom hairlines: {pairs:?}");
 }

@@ -589,6 +589,7 @@ pub(crate) struct BinnedBatch {
     pub tile_size: u32,
     pub jobs: Vec<TileJob>,
     pub dabs: Vec<CompactDab>,
+    pub first_encoded: [CompactDab; 4],
     pub extras: Vec<DabExtra>,
     pub radii: Vec<[f32; 2]>,
     pub touched_slots: Vec<[u32; 2]>,
@@ -634,34 +635,7 @@ pub(crate) fn choose_tile_size(
     extent: [u32; 2],
     display_shift: u32,
 ) -> u32 {
-    let rule = style.rendering.accumulation;
-    let mut costs = [0u64; 3];
-    let sizes = [16u32, 32, 64];
-    for dab in dabs {
-        if !dab_is_fed(rule, dab) {
-            continue;
-        }
-        let Some((min_x, min_y, max_x, max_y)) =
-            layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift)
-        else {
-            continue;
-        };
-        for (slot, &s) in sizes.iter().enumerate() {
-            let nx = u64::from(max_x.div_ceil(s) - min_x / s);
-            let ny = u64::from(max_y.div_ceil(s) - min_y / s);
-            costs[slot] += nx * ny * (u64::from(s) * u64::from(s) + 512);
-        }
-    }
-    if costs[0] == 0 {
-        return 16;
-    }
-    let mut best = 0usize;
-    for i in 1..3 {
-        if costs[i] < costs[best] {
-            best = i;
-        }
-    }
-    sizes[best]
+    layer_render::stamp_tile_size(style, dabs, extent, display_shift)
 }
 
 pub(crate) fn dab_pixel_bounds(dab: &Dab, analytic: bool, extent: [u32; 2]) -> Option<(u32, u32, u32, u32)> {
@@ -860,7 +834,9 @@ pub(crate) fn filter_active_dabs<'a>(
 ) -> std::borrow::Cow<'a, [Dab]> {
     let rule = style.rendering.accumulation;
     let ok = |d: &Dab| {
-        dab_is_fed(rule, d) && layer_render::stamp_dab_pixel_bounds_for_style(d, style, extent, 0).is_some()
+        !d.is_second_tip()
+            && dab_is_fed(rule, d)
+            && layer_render::stamp_dab_pixel_bounds_for_style(d, style, extent, 0).is_some()
     };
     if dabs.iter().all(ok) {
         std::borrow::Cow::Borrowed(dabs)
@@ -952,7 +928,7 @@ pub(crate) fn bin_dabs(
 ) -> BinnedBatch {
     bin_dabs_shifted(
         style, dabs, extent, tip, space, storage, relief,
-        grain_tile, grain_axes, grain_extent, reduced_pitch, 0, 0,
+        grain_tile, grain_axes, grain_extent, reduced_pitch, 0, 0, None, None,
     )
 }
 
@@ -961,35 +937,53 @@ pub(crate) fn bin_dabs_shifted(
     style: &DabStyle, dabs: &[Dab], extent: [u32; 2], tip: TipMetrics, space: RgbSpace,
     storage: StorageMode, relief: f32, grain_tile: [f32; 4], grain_axes: [f32; 4],
     grain_extent: [u32; 2], reduced_pitch: Option<u32>, display_shift: u32, first_stroke_dab: u64,
+    tile_clip: Option<([u32; 4], u32)>, edit_stream: Option<&[Dab]>,
 ) -> BinnedBatch {
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
     let rule = style.rendering.accumulation;
     let direct = storage == StorageMode::ColorF32 && style.stamp_direct_feedback(false);
     let tile_size = if reduced_pitch.is_some() {
         SLOT_SIDE
+    } else if let Some((_, forced)) = tile_clip {
+        forced
     } else {
         choose_tile_size(style, dabs, extent, display_shift)
+    };
+    let tx_max = extent[0].div_ceil(tile_size);
+    let ty_max = extent[1].div_ceil(tile_size);
+    let (cx0, cy0, cx1, cy1) = tile_clip.map_or((0, 0, tx_max, ty_max), |(c, _)| {
+        (
+            c[0] / tile_size,
+            c[1] / tile_size,
+            c[2].div_ceil(tile_size).min(tx_max),
+            c[3].div_ceil(tile_size).min(ty_max),
+        )
+    });
+    let touches_clip = |(x0, y0, x1, y1): (u32, u32, u32, u32)| {
+        x0 / tile_size < cx1 && x1.div_ceil(tile_size) > cx0 && y0 / tile_size < cy1 && y1.div_ceil(tile_size) > cy0
     };
     let mut active_with_bounds = Vec::with_capacity(dabs.len());
     for (raw_idx, dab) in dabs.iter().enumerate() {
         if !dab_is_fed(rule, dab) { continue; }
-        if let Some(b) = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift) {
+        if let Some(b) = layer_render::stamp_dab_pixel_bounds_for_style(dab, style, extent, display_shift).filter(|&b| touches_clip(b)) {
             let hit_id = first_stroke_dab.saturating_add(raw_idx as u64 + 1).min(u64::from(u32::MAX)) as u32;
             active_with_bounds.push((*dab, b, hit_id));
         }
     }
-    let active_only: Vec<Dab> = active_with_bounds.iter().map(|(d, _, _)| *d).collect();
+    let packing_set: Vec<Dab> = match edit_stream {
+        Some(stream) => stream.iter().filter(|d| dab_is_fed(rule, d)
+            && layer_render::stamp_dab_pixel_bounds_for_style(d, style, extent, display_shift).is_some()).copied().collect(),
+        None => active_with_bounds.iter().map(|(d, _, _)| *d).collect(),
+    };
     let (has_grain, moving_grain, has_extra) =
-        classify_packing_for(style, &active_only, storage, relief, reduced_pitch);
-    let tilt_fade = !style.ordered_stamp && reduced_pitch.is_none() && active_only.iter().any(dab_has_tilt_fade);
+        classify_packing_for(style, &packing_set, storage, relief, reduced_pitch);
+    let tilt_fade = !style.ordered_stamp && reduced_pitch.is_none() && packing_set.iter().any(dab_has_tilt_fade);
     let has_extra = has_extra || tilt_fade;
 
     let mut encoded = Vec::with_capacity(active_with_bounds.len());
     let mut extras = Vec::with_capacity(if has_extra { active_with_bounds.len() } else { 1 });
     let mut radii = Vec::with_capacity(active_with_bounds.len());
     let mut bounds = Vec::with_capacity(active_with_bounds.len());
-    let tx_max = extent[0].div_ceil(tile_size);
-    let ty_max = extent[1].div_ceil(tile_size);
     let pad = reduced_pitch.unwrap_or(0);
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
 
@@ -1059,14 +1053,17 @@ pub(crate) fn bin_dabs_shifted(
         } else { f32::INFINITY };
         match clip {
             Some(None) => bounds.push((0, 0, 0, 0, f32::INFINITY, None)),
-            other => bounds.push((
-                min_x / tile_size,
-                min_y / tile_size,
-                max_x.div_ceil(tile_size).min(tx_max),
-                max_y.div_ceil(tile_size).min(ty_max),
-                radius2,
-                other.flatten(),
-            )),
+            other => {
+                let x0 = (min_x / tile_size).max(cx0);
+                let y0 = (min_y / tile_size).max(cy0);
+                let x1 = max_x.div_ceil(tile_size).min(cx1);
+                let y1 = max_y.div_ceil(tile_size).min(cy1);
+                bounds.push(if x0 < x1 && y0 < y1 {
+                    (x0, y0, x1, y1, radius2, other.flatten())
+                } else {
+                    (0, 0, 0, 0, f32::INFINITY, None)
+                });
+            }
         }
     }
 
@@ -1149,10 +1146,16 @@ pub(crate) fn bin_dabs_shifted(
         }
     }
 
+    let mut first_encoded = [CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }; 4];
+    for (slot, dab) in first_encoded.iter_mut().zip(&encoded) {
+        *slot = *dab;
+    }
+
     BinnedBatch {
         tile_size,
         jobs: Vec::with_capacity(sub_tiles.len()),
         dabs: compact_stream,
+        first_encoded,
         extras,
         radii,
         touched_slots,

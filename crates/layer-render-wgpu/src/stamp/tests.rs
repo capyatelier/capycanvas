@@ -6983,7 +6983,7 @@ fn m3_blocker4_preflight_filters_off_canvas_dabs_and_classifies_promotion() {
         dab_batches: &combined_batches,
         ..packet(doc.scene(), extent)
     };
-    let reqs = r.stamp.packet_requirements(&combined_packet, color.space, color.depth, |s, m| r.dispatched_accum_variants(s, m));
+    let reqs = r.stamp.packet_requirements(&combined_packet, color.space, color.depth, false, |s, m| r.dispatched_accum_variants(s, m));
     assert!(reqs.modes[StorageMode::ColorSdr.index()]);
     assert!(!reqs.modes[StorageMode::ColorF32.index()]);
     assert!(reqs.promote);
@@ -10880,7 +10880,7 @@ fn a_packet_ending_one_wet_stroke_and_starting_a_two_colour_one_needs_both_wet_p
         make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, plain, extent),
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, two, extent),
     ];
-    let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, |s, m| r.dispatched_accum_variants(s, m));
+    let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
     assert_eq!(reqs.wet, [true, false, true, false, false, false, false, false], "both the one-colour and the two-colour wet pipelines are required");
 }
 
@@ -10897,7 +10897,7 @@ fn a_pigment_wet_stroke_needs_its_own_wet_pipelines() {
         make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, style(ColorMixSpace::Oklab), extent),
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, style(ColorMixSpace::Paint), extent),
     ];
-    let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, |s, m| r.dispatched_accum_variants(s, m));
+    let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8, false, |s, m| r.dispatched_accum_variants(s, m));
     assert_eq!(reqs.wet, [true, false, false, false, true, false, false, false], "Oklab and pigment wet strokes use separate wet pipelines");
 }
 
@@ -13667,9 +13667,9 @@ fn packed_feedback_prepares_both_outputs_and_admits_one_large_preview() {
     let dab = make_dab([512.; 2], 306., [1.; 4], 1., 0.75);
     let view = packet(doc.scene(), extent).view;
     let mut batch = make_batch(target(&doc), 1, DabBatchKind::Preview, true, false, 0, 1, style, extent);
-    assert_eq!(r.preflight_stamp_preview(&batch, &[dab], LayerColorMode::FullColor, view, true), StampPreviewPreflight::Ready);
+    assert_eq!(r.preflight_stamp_preview(&batch, &[dab], LayerColorMode::FullColor, view), StampPreviewPreflight::Ready);
     batch.dab_count = 2;
-    assert_eq!(r.preflight_stamp_preview(&batch, &[dab; 2], LayerColorMode::FullColor, view, true), StampPreviewPreflight::Refused);
+    assert_eq!(r.preflight_stamp_preview(&batch, &[dab; 2], LayerColorMode::FullColor, view), StampPreviewPreflight::Refused);
 }
 
 #[test]
@@ -13679,7 +13679,7 @@ fn ordered_scalar_max_omits_only_empty_corners_at_native_and_preview_scale() {
     dab.rotation = [0.48, 0.64];
     for shift in [0, 1] {
         let b = bin_dabs_shifted(&style, &[dab], [2048 >> shift; 2], TipMetrics { side: 1, coverage: &[1.], bounds: &[] },
-            RgbSpace::Srgb, StorageMode::Scalar, 0., [0.; 4], [0.; 4], [1; 2], None, shift, 0);
+            RgbSpace::Srgb, StorageMode::Scalar, 0., [0.; 4], [0.; 4], [1; 2], None, shift, 0, None, None);
         let g = layer_render::ordered_dab_geom(&dab, &style, shift);
         let center = 1024 >> shift;
         let radius = g.r / g.cos.hypot(g.sin);

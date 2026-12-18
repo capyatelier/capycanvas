@@ -2407,6 +2407,7 @@ impl WgpuRasterizer {
             &packet,
             self.device.working_space(),
             self.document_color.depth,
+            self.live_edit_frame.is_some(),
             |style, mask| self.dispatched_accum_variants(style, mask),
         );
         let include_half = !self.document_color.depth.is_float();
@@ -2444,7 +2445,7 @@ impl WgpuRasterizer {
         }
         for (variant, _) in stamp_reqs.wet.iter().enumerate().filter(|(_, used)| **used) {
             self.require_brush(
-                self.pipelines.stamp.wet_pipelines(variant, stamp_reqs.wet_blur),
+                self.pipelines.stamp.wet_stroke_pipelines(variant, stamp_reqs.wet_blur, include_half),
                 &mut compiling.compute,
             );
         }
@@ -3975,7 +3976,7 @@ impl CanvasRenderer for WgpuRasterizer {
     fn memory_headroom(&self) -> Option<u64> {
         Some(self.factory.memory_budget().import_headroom_bytes())
     }
-    fn take_paint_timing(&self) -> Option<(u64, f64)> {
+    fn take_paint_timing(&self) -> Option<(u64, f64, bool)> {
         self.frame_pace.take_paint_timing()
     }
     fn new_drawing_working_bytes(&self, viewport:[u32;2])->Option<u64> {
@@ -4057,6 +4058,9 @@ impl CanvasRenderer for WgpuRasterizer {
     }
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.live_edit_outcomes.pop_front()
+    }
+    fn has_live_edit_outcomes(&self) -> bool {
+        !self.live_edit_outcomes.is_empty()
     }
     fn next_frame(&self) -> layer_render::FrameDemand { self.frame_demand() }
     fn waits_for_frame_slot(&self) -> bool { self.frame_slot_blocked() }
@@ -5080,26 +5084,13 @@ impl WgpuRasterizer {
             && self.stamp.merge_pending();
         let live_preview_preflight = match self.live_edit_frame {
             Some(live) if live.mode == layer_render::LiveEditFrameMode::Preview => {
-                if let Some(batch) = stamp_previews.first() {
-                    let allow_display_preview = stamp_previews
-                        .iter()
-                        .filter(|other| other.target == batch.target && other.stroke_id == batch.stroke_id)
-                        .count()
-                        == 1;
+                stamp_previews.first().map(|batch| {
                     let color_mode = packet.scene.color_mode(batch.target);
-                    Some((
+                    (
                         live,
-                        self.preflight_stamp_preview(
-                            batch,
-                            packet.dabs,
-                            color_mode,
-                            requested_view,
-                            allow_display_preview,
-                        ),
-                    ))
-                } else {
-                    None
-                }
+                        self.preflight_stamp_preview(batch, packet.dabs, color_mode, requested_view),
+                    )
+                })
             }
             _ => None,
         };
@@ -5383,12 +5374,18 @@ impl WgpuRasterizer {
         self.reconcile_stamp_frame();
         self.stamp.begin_frame(packet.dab_batches, stroke_light(packet.scene));
         let mut stamp_extra_damage: Vec<(SourceTarget, PixelRect)> = Vec::new();
+        let continuing_stamp_preview = self
+            .live_edit_frame
+            .is_some_and(|live| live.mode == layer_render::LiveEditFrameMode::Preview)
+            && !stamp_previews.is_empty()
+            && stamp_previews.iter().all(|b| !b.stroke_start);
         let keep_stamp_preview = matches!(
             live_preview_preflight,
             Some((_, stamp::StampPreviewPreflight::Deferred | stamp::StampPreviewPreflight::Refused))
-        ) || (self.live_edit_frame.is_some_and(|live| live.mode == layer_render::LiveEditFrameMode::Preview)
-            && stamp_previews.is_empty()
-            && !nonstamp_live_previews);
+        ) || continuing_stamp_preview
+            || (self.live_edit_frame.is_some_and(|live| live.mode == layer_render::LiveEditFrameMode::Preview)
+                && stamp_previews.is_empty()
+                && !nonstamp_live_previews);
         if settled_commit.is_none() && !keep_stamp_preview {
             if let Some((target, old_bounds)) = self.stamp.note_preview_clear_damage() {
                 stamp_extra_damage.push((target, old_bounds));
@@ -5399,10 +5396,7 @@ impl WgpuRasterizer {
         if let Some(live) = self.live_edit_frame
             && live.mode == layer_render::LiveEditFrameMode::IntentionalEmpty
         {
-            self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::IntentionalEmpty {
-                attempt: live.attempt,
-                candidate: live.candidate,
-            });
+            self.live_edit_outcomes.push_back(live.outcome(layer_render::LiveEditOutcomeKind::IntentionalEmpty));
         }
         self.encode_mask_dabs(
             &mut encoder,
@@ -5423,9 +5417,11 @@ impl WgpuRasterizer {
         if let Some(started) = started { cpu_phases[0] = started.elapsed().as_secs_f64() * 1000.; }
         trace_phase.next(c"capy.paint");
         self.telemetry.phase_begin(0, &self.device, &self.queue, &mut encoder);
-        let paint_cells = layer_render::paint_work(
-            packet.dab_batches, packet.dabs, |t| self.target_extent(t),
-        );
+        let (mut paint_cells, paint_is_live) = match self.live_edit_frame {
+            Some(live) if live.mode == layer_render::LiveEditFrameMode::Preview => (live.step_work, true),
+            Some(live) if live.mode == layer_render::LiveEditFrameMode::Settle => (live.step_work, false),
+            _ => (layer_render::paint_work(packet.dab_batches, packet.dabs, |t| self.target_extent(t)), false),
+        };
         for (index, batch) in packet.dab_batches.iter().enumerate() {
             if index >= leading {
                 self.run_wet(index, painting, frame_start, &mut encoder)?;
@@ -5590,7 +5586,7 @@ impl WgpuRasterizer {
             self.telemetry.end(encoder.diagnostics());
             self.metrics.command_passes += encoder.pass_count();
             self.hold_background(false,&encoder);
-            self.frame_pace.submitted(&encoder, web_time::Instant::now(), paint_cells);
+            self.frame_pace.submitted(&encoder, web_time::Instant::now(), paint_cells, paint_is_live);
             self.last_submission = Some(self.submit_observed(encoder, begun, timed)?);
             self.submitted(painting);
             self.telemetry.submitted(&self.queue);
@@ -5599,10 +5595,64 @@ impl WgpuRasterizer {
             return Ok(());
         }
 
+        if let Some((live, preflight)) = live_preview_preflight {
+            use layer_render::LiveEditOutcomeKind::{Deferred, IntentionalEmpty, Refused, Rendered};
+            let attempt = live.attempt;
+            let kind = match preflight {
+                stamp::StampPreviewPreflight::Deferred if !stamp_previews.is_empty() => Some(Deferred),
+                stamp::StampPreviewPreflight::Deferred => None,
+                stamp::StampPreviewPreflight::Refused => Some(Refused),
+                stamp::StampPreviewPreflight::Ready => {
+                    let (mut rendered_any, mut had_fed, mut deferred) = (false, false, false);
+                    for batch in &stamp_previews {
+                        had_fed |= stamp::batch_has_fed_dabs(batch, packet.dabs);
+                        let color_mode = packet.scene.color_mode(batch.target);
+                        match self.encode_stamp_batch(
+                            &mut encoder, batch, packet.dabs, true, color_mode, requested_view, false,
+                        ) {
+                            Ok(d) if !d.is_empty() => {
+                                rendered_any = true;
+                                stamp_extra_damage.push((batch.target, d));
+                                dirty = dirty.union(brush_tiles::document_damage(packet.scene, batch.target, d, packet.document_extent));
+                                if !packet.commit_rasters { self.transform_damage.push((batch.target, d)); }
+                            }
+                            Ok(_) => {}
+                            Err(GpuRasterError::NotReady) => {
+                                self.stamp.clear_preview();
+                                deferred = true;
+                                break;
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    if deferred {
+                        Some(Deferred)
+                    } else if !rendered_any && had_fed && !self.stamp.has_active() {
+                        Some(Refused)
+                    } else if !packet.commit_rasters {
+                        None
+                    } else {
+                        self.stamp.finish_live_preview(attempt);
+                        if rendered_any || (continuing_stamp_preview && self.stamp.has_preview()) {
+                            Some(Rendered)
+                        } else {
+                            Some(IntentionalEmpty)
+                        }
+                    }
+                }
+            };
+            if !matches!((preflight, kind), (stamp::StampPreviewPreflight::Ready, None | Some(Rendered | IntentionalEmpty))) {
+                paint_cells = 0;
+            }
+            if let Some(kind) = kind {
+                self.live_edit_outcomes.push_back(live.outcome(kind));
+            }
+        }
+
         if let Some(started) = started { cpu_phases[1] = started.elapsed().as_secs_f64() * 1000.; }
         trace_phase.next(c"capy.capture");
         self.telemetry.phase_end(0, &mut encoder);
-        let replay_window = !packet.commit_rasters && packet.dab_batches.iter().any(|batch| batch.kind == DabBatchKind::Persistent);
+        let replay_window = !packet.commit_rasters && packet.dab_batches.iter().any(|batch| matches!(batch.kind, DabBatchKind::Persistent | DabBatchKind::Preview));
         let native_commit = match settled_commit {
             Some(frame) => Some(frame),
             None if replay_window || stamp_merging || self.settling.is_some() => None,
@@ -5630,6 +5680,9 @@ impl WgpuRasterizer {
             self.metrics.command_passes += encoder.pass_count();
             let publication=encoder.submission();
             self.hold_background(false,&encoder);
+            if self.live_edit_frame.is_some_and(|l| matches!(l.mode, layer_render::LiveEditFrameMode::Preview | layer_render::LiveEditFrameMode::Settle)) {
+                self.frame_pace.submitted(&encoder, web_time::Instant::now(), paint_cells, paint_is_live);
+            }
             self.last_submission = Some(self.submit_observed(encoder, begun, timed)?);
             self.submitted(painting);
             if let Some(liquify)=&mut self.liquify {liquify.publish(packet.scene,packet.dab_batches,&publication);}
@@ -5665,58 +5718,7 @@ impl WgpuRasterizer {
         let declaration_matches=self.prepare_preview_declaration(preview_packet,scene::PreviewQuality {level:preview_level,contribution:preview_contribution,
             requires_base:new_preview_requires_base || original_batches.iter().any(|batch|preview_batch(batch) && batch.target.is_coverage())},&preview_plans,new_preview_from_persistent,stamps,&encoder.submission())?;
         reuse_preview&=declaration_matches;
-        if let Some((live, preflight)) = live_preview_preflight {
-            match preflight {
-                stamp::StampPreviewPreflight::Deferred if !stamp_previews.is_empty() => {
-                    self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Deferred {
-                        attempt: live.attempt,
-                        candidate: live.candidate,
-                    });
-                }
-                stamp::StampPreviewPreflight::Deferred => {}
-                stamp::StampPreviewPreflight::Refused => {
-                    self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Refused {
-                        attempt: live.attempt,
-                        candidate: live.candidate,
-                    });
-                }
-                stamp::StampPreviewPreflight::Ready => {
-                    let mut rendered_any = false;
-                    let mut had_fed = false;
-                    for batch in &stamp_previews {
-                        had_fed |= stamp::batch_has_fed_dabs(batch, packet.dabs);
-                        let allow_display_preview = stamp_previews
-                            .iter()
-                            .filter(|other| other.target == batch.target && other.stroke_id == batch.stroke_id)
-                            .count()
-                            == 1;
-                        let color_mode = packet.scene.color_mode(batch.target);
-                        let d = self.encode_stamp_batch(
-                            &mut encoder,
-                            batch,
-                            packet.dabs,
-                            true,
-                            color_mode,
-                            requested_view,
-                            allow_display_preview,
-                        )?;
-                        if !d.is_empty() {
-                            rendered_any = true;
-                            stamp_extra_damage.push((batch.target, d));
-                            dirty = dirty.union(brush_tiles::document_damage(packet.scene, batch.target, d, packet.document_extent));
-                        }
-                    }
-                    let outcome = if rendered_any {
-                        layer_render::LiveEditOutcome::Rendered { attempt: live.attempt, candidate: live.candidate }
-                    } else if !had_fed {
-                        layer_render::LiveEditOutcome::IntentionalEmpty { attempt: live.attempt, candidate: live.candidate }
-                    } else {
-                        layer_render::LiveEditOutcome::Refused { attempt: live.attempt, candidate: live.candidate }
-                    };
-                    self.live_edit_outcomes.push_back(outcome);
-                }
-            }
-        } else if self.frame_pace.allow_stamp_preview() {
+        if live_preview_preflight.is_none() && self.frame_pace.allow_stamp_preview() {
             for batch in &stamp_previews {
                 let allow_display_preview = stamp_previews
                     .iter()
@@ -5833,10 +5835,7 @@ impl WgpuRasterizer {
             && nonstamp_live_previews
         {
             if nonstamp_live_preview_deferred {
-                self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Deferred {
-                    attempt: live.attempt,
-                    candidate: live.candidate,
-                });
+                self.live_edit_outcomes.push_back(live.outcome(layer_render::LiveEditOutcomeKind::Deferred));
             } else {
                 let rendered_mask = original_batches.iter().any(|batch| {
                     batch.kind == DabBatchKind::Preview
@@ -5845,12 +5844,12 @@ impl WgpuRasterizer {
                         && layer_masks::MaskRenderer::is_mask(packet.scene, batch.target)
                         && !batch_pixel_rect(batch, self.target_extent(batch.target)).is_empty()
                 });
-                let outcome = if !new_preview_ids.is_empty() || rendered_mask {
-                    layer_render::LiveEditOutcome::Rendered { attempt: live.attempt, candidate: live.candidate }
+                let kind = if !new_preview_ids.is_empty() || rendered_mask {
+                    layer_render::LiveEditOutcomeKind::Rendered
                 } else {
-                    layer_render::LiveEditOutcome::IntentionalEmpty { attempt: live.attempt, candidate: live.candidate }
+                    layer_render::LiveEditOutcomeKind::IntentionalEmpty
                 };
-                self.live_edit_outcomes.push_back(outcome);
+                self.live_edit_outcomes.push_back(live.outcome(kind));
             }
         }
         if fill_changed
@@ -6056,7 +6055,7 @@ impl WgpuRasterizer {
         if refined { self.hold_background(true, &encoder); }
         let publication=encoder.submission();
         let submitting = web_time::Instant::now();
-        self.frame_pace.submitted(&encoder, submitting, paint_cells);
+        self.frame_pace.submitted(&encoder, submitting, paint_cells, paint_is_live);
         let submission = self.submit_observed(encoder, begun, timed)?;
         self.submitted(painting);
         for damage in publications.into_iter().filter(|damage| !damage.is_empty()) { self.publish(damage); }

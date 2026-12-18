@@ -671,6 +671,10 @@ impl OwnerFixture {
         &self.body.app().rt
     }
 
+    pub(super) fn app_mut(&mut self) -> &mut OwnerLoopState {
+        self.body.app_mut()
+    }
+
     pub(super) fn report_launch_presented(&mut self) {
         self.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         self.worker.show_drawing();

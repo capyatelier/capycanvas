@@ -14,7 +14,7 @@ use crate::{
     page_coordinates, page_rect, paper, residency, resident, submission,
 };
 use binning::{
-    AccumUniform, BinnedBatch, CompactDab, CopyParams, DabExtra, FLAG_ALPHA_LOCKED, FLAG_CLASSIC_LOD,
+    AccumUniform, BinnedBatch, CopyParams, DabExtra, FLAG_ALPHA_LOCKED, FLAG_CLASSIC_LOD,
     FLAG_DIRECT_FEEDBACK, FLAG_DIRECT_SEPARATE, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN, FLAG_INVERT_GRAIN, FLAG_MOVING_GRAIN,
     FLAG_NO_AA, FLAG_ORDERED_TIP, FLAG_SHARP_GRAIN, FLAG_TILT_FADE, PodBytes, PreviewDab, PreviewParams,
     PromoteParams, PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES,
@@ -57,16 +57,23 @@ fn preview_max_slots(device: &PipelineDevice, mode: StorageMode) -> u32 {
     SlotPool::max_slots_for(device, mode).min(cap)
 }
 
+fn preview_initial_cap(device: &PipelineDevice, mode: StorageMode, count: usize) -> u32 {
+    (count as u32)
+        .max(SlotPool::INITIAL_SLOTS)
+        .next_power_of_two()
+        .min(preview_max_slots(device, mode).max(1))
+}
+
 fn preview_request_fits(mode: StorageMode, slots: usize, packed: bool, dabs: usize) -> bool {
     mode != StorageMode::ColorF32 || slots <= 128 || (packed && dabs == 1
-        && slots as u64 * u64::from(SLOT_SIDE * SLOT_SIDE) <= crate::brush_stamp::MAX_PAIRS_PER_SUBMISSION)
+        && slots as u64 * u64::from(SLOT_SIDE * SLOT_SIDE) <= layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION)
 }
 
 pub(crate) fn view_zoom(transform: [f32; 6]) -> f32 {
     crate::display_mips::view_scale(transform).unwrap_or(0.0) as f32
 }
 
-pub(crate) use layer_render::stamp_second_field as second_field;
+pub(crate) use layer_render::{stamp_second_field as second_field, stamp_second_hit as second_hit_dab, stamp_second_style as second_accum_style};
 
 pub(crate) fn second_tip_assets(style: &DabStyle) -> &[layer_core::AssetId] {
     match &style.second_tip {
@@ -89,24 +96,6 @@ fn second_role(second: &layer_core::BrushSecondTip, diameter: f32, light: [f32; 
         light[1].atan2(light[0]).to_bits() as i32,
         (0.1 * second.width(diameter)).to_bits() as i32,
     ]
-}
-
-fn second_accum_style(style: &DabStyle, second: &layer_core::BrushSecondTip) -> DabStyle {
-    DabStyle {
-        mode: DabMode::Paint,
-        blend_space: BlendSpace::Linear,
-        tip: second.tip.clone(),
-        opacity: 1.0,
-        alpha_locked: false,
-        grain: None,
-        rendering: layer_core::BrushRendering {
-            accumulation: BrushAccumulation::Max,
-            anti_aliasing: style.rendering.anti_aliasing || second.mode.shades(),
-            ..Default::default()
-        },
-        selection: None,
-        ..style.clone()
-    }
 }
 
 pub(crate) fn accum_variant(style: &DabStyle, is_mask: bool) -> usize {
@@ -364,10 +353,6 @@ fn retire_preview_slots(pool: &mut SlotPool, sub: Option<submission::Submission>
         Some(s) if !s.submitted() && !s.complete() => pool.retire_on_submit(s, slots),
         other => pool.retire(other, slots),
     }
-}
-
-fn second_hit_dab(hit: &Dab) -> Dab {
-    Dab { color_rgba_linear: [0.0, 0.0, 0.0, 1.0], ..*hit }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -940,11 +925,20 @@ pub(crate) struct WetStampPreview {
     decode: DecodeStamp,
 }
 
+#[derive(Clone)]
+struct WetGroupCarry {
+    deposit_dabs: WetDepositDabs,
+    dab_count: u32,
+    accum_flags: u32,
+}
+
 struct StampWetMixState {
+    preview: bool,
     reservoir: wgpu::Buffer,
     amount_slots: IdMap<[u32; 2], u32>,
     initialized: bool,
     cursor: WetCursor,
+    pending_group: Option<WetGroupCarry>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -954,7 +948,7 @@ struct WetCursor {
 }
 
 impl StampWetMixState {
-    fn new(device: &PipelineDevice) -> Self {
+    fn new(device: &PipelineDevice, preview: bool) -> Self {
         let res_bytes = (7 * SLOT_SIDE * SLOT_SIDE * 8) as u64;
         let reservoir = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stamp wet reservoir"),
@@ -963,10 +957,12 @@ impl StampWetMixState {
             mapped_at_creation: false,
         });
         Self {
+            preview,
             reservoir,
             amount_slots: IdMap::default(),
             initialized: false,
             cursor: WetCursor::default(),
+            pending_group: None,
         }
     }
 }
@@ -996,6 +992,10 @@ pub(crate) fn wet_variant(is_f32: bool, style: &DabStyle) -> usize {
     usize::from(is_f32) + 2 * usize::from(wet_second(style).is_some()) + 4 * usize::from(style.wet_mix.mix_space == layer_core::ColorMixSpace::Paint)
 }
 
+pub(crate) fn wet_requirements(mode: StorageMode, style: &DabStyle) -> (usize, bool) {
+    (wet_variant(mode == StorageMode::ColorF32, style), style.wet_mix.blur > 0.0)
+}
+
 pub(crate) fn wet_second(style: &DabStyle) -> Option<(&layer_core::BrushSecondTip, [f32; 4])> {
     style
         .second_tip
@@ -1009,6 +1009,35 @@ fn wet_second_view(r: &WgpuRasterizer, style: &DabStyle) -> Result<Option<(wgpu:
     let mask = r.mask(first)?;
     let side = mask.extent[0].max(mask.extent[1]).max(1) as f32;
     Ok(Some((mask.array_view.clone(), (side / SLOT_SIDE as f32).log2().max(0.0))))
+}
+
+fn build_wet_jobs(
+    binned: &mut BinnedBatch,
+    dab_count: u32,
+    slot_for: impl Fn([u32; 2]) -> u32,
+    amount_slot_for: impl Fn([u32; 2]) -> u32,
+) {
+    binned.jobs.clear();
+    for (slot_coord, origin, range) in &binned.sub_tiles {
+        let mut mask = 0u32;
+        for cd in &binned.dabs[range.start as usize..range.end as usize] {
+            let plot = cd.ay_packed[3] as usize;
+            if plot < 4 {
+                mask |= 1u32 << plot;
+            }
+        }
+        binned.jobs.push(TileJob {
+            origin_x: origin[0],
+            origin_y: origin[1],
+            slot_idx: slot_for(*slot_coord),
+            sub_origin: ((origin[0] - slot_coord[0] * SLOT_SIDE) & 0xffff)
+                | (((origin[1] - slot_coord[1] * SLOT_SIDE) & 0xffff) << 16),
+            dab_start: mask,
+            dab_count,
+            tile_size: binned.tile_size,
+            flags: amount_slot_for(*slot_coord),
+        });
+    }
 }
 
 fn prepare_wet_microbatch(
@@ -1045,7 +1074,7 @@ fn prepare_wet_microbatch(
     }
     if pickup_dabs.is_empty() { return None; }
     let mut deposit_dabs = WetDepositDabs {
-        dabs: [CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }; 4],
+        dabs: binned.first_encoded,
         extras: [DabExtra::EMPTY; 4],
         fresh_paint,
         second: wet_second(style).map_or([0.0; 4], |(_, second)| second),
@@ -1056,25 +1085,7 @@ fn prepare_wet_microbatch(
         pickup.center_radii[2..].copy_from_slice(radii);
         pickup.tip_fade = [ex.params[0], ex.params[1], ex.fade_grain_lod[0], ex.fade_grain_lod[1]];
     }
-    binned.jobs.clear();
-    for (slot_coord, origin, range) in &binned.sub_tiles {
-        let mut mask = 0u32;
-        for cd in &binned.dabs[range.start as usize..range.end as usize] {
-            let plot = cd.ay_packed[3] as usize;
-            if plot < 4 { deposit_dabs.dabs[plot] = *cd; mask |= 1u32 << plot; }
-        }
-        binned.jobs.push(TileJob {
-            origin_x: origin[0],
-            origin_y: origin[1],
-            slot_idx: slot_for(*slot_coord),
-            sub_origin: ((origin[0] - slot_coord[0] * SLOT_SIDE) & 0xffff)
-                | (((origin[1] - slot_coord[1] * SLOT_SIDE) & 0xffff) << 16),
-            dab_start: mask,
-            dab_count: pickup_dabs.len() as u32,
-            tile_size: binned.tile_size,
-            flags: amount_slot_for(*slot_coord),
-        });
-    }
+    build_wet_jobs(binned, pickup_dabs.len() as u32, slot_for, amount_slot_for);
     Some((pickup_dabs, deposit_dabs))
 }
 
@@ -1112,6 +1123,7 @@ struct StrokeResources {
     preview_bounds: PixelRect,
     edge_radius: u32,
     edge_after_stroke: bool,
+    live_preview_done: Option<bool>,
     last_submission: Option<submission::Submission>,
     last_preview_submission: Option<submission::Submission>,
     wet_mix: Option<StampWetMixState>,
@@ -1128,6 +1140,7 @@ struct ActiveSnapshot {
     wet_amount_slots: IdMap<[u32; 2], u32>,
     wet_initialized: bool,
     wet_cursor: WetCursor,
+    wet_pending_group: Option<WetGroupCarry>,
     preview_slots: IdMap<[u32; 2], u32>,
     display_preview_shift: u32,
     display_preview_slots: IdMap<[u32; 2], u32>,
@@ -1142,6 +1155,7 @@ struct ActiveSnapshot {
     committed_bounds: PixelRect,
     preview_bounds: PixelRect,
     generation: u64,
+    live_preview_done: Option<bool>,
     last_submission: Option<submission::Submission>,
     last_preview_submission: Option<submission::Submission>,
     second_slots: IdMap<[u32; 2], u32>,
@@ -1271,12 +1285,53 @@ impl StrokeResources {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn record_batch_pages(
+        &mut self,
+        preview: bool,
+        batch_pages: &BTreeSet<[u32; 2]>,
+        batch_page_rects: &IdMap<[u32; 2], PixelRect>,
+        batch_page_slots: &IdMap<[u32; 2], u16>,
+        damage: PixelRect,
+        generation: u64,
+        receipt: submission::Submission,
+    ) {
+        self.generation = generation;
+        if preview {
+            self.preview_pages.extend(batch_pages.iter().copied());
+            for (&page, &rect) in batch_page_rects {
+                union_page_rect(&mut self.preview_page_damage, page, rect);
+            }
+            for (&page, &mask) in batch_page_slots {
+                if mask != 0 {
+                    *self.preview_page_slots.entry(page).or_insert(0) |= mask;
+                }
+            }
+            self.preview_bounds = self.preview_bounds.union(damage);
+            self.preview_generation = generation;
+            for &page in batch_pages {
+                self.preview_page_names.insert(page, ContentName::fresh());
+            }
+            self.last_preview_submission = Some(receipt);
+        } else {
+            self.committed_pages.extend(batch_pages.iter().copied());
+            self.committed_bounds = self.committed_bounds.union(damage);
+            for &page in batch_pages {
+                self.committed_page_generations.insert(page, generation);
+                self.committed_page_names.insert(page, ContentName::fresh());
+            }
+            self.last_submission = Some(receipt);
+        }
+    }
+
     fn slot_grid(&self, page: [u32; 2], use_preview: bool) -> [[i32; 4]; 9] {
         page_slot_grid(page, &self.committed_slots, use_preview.then_some(&self.preview_slots))
     }
 
-    fn wet_amount_slot_grid(&self, page: [u32; 2]) -> [[i32; 4]; 9] {
-        self.wet_mix.as_ref().map_or([[-1; 4]; 9], |wet| page_slot_grid(page, &wet.amount_slots, None))
+    fn wet_amount_slot_grid(&self, page: [u32; 2], use_preview: bool) -> [[i32; 4]; 9] {
+        self.wet_mix.as_ref().filter(|w| w.preview == use_preview).map_or([[-1; 4]; 9], |wet| {
+            page_slot_grid(page, &wet.amount_slots, None)
+        })
     }
 
     fn second_slot_grid(&self, page: [u32; 2], use_preview: bool) -> [[i32; 4]; 9] {
@@ -1519,38 +1574,36 @@ impl StampEngine {
         }
     }
 
-    pub fn can_alloc_preview_slots(
-        &mut self,
-        device: &PipelineDevice,
-        mode: StorageMode,
-        count: usize,
-    ) -> bool {
-        if count == 0 {
-            return true;
-        }
-        let max_slots = preview_max_slots(device, mode).max(1);
-        if count as u32 > max_slots {
+    fn can_alloc_preview_modes(&mut self, device: &PipelineDevice, modes: &[StorageMode], count: usize) -> bool {
+        let Some(total) = modes.iter().try_fold(0u64, |sum, &mode| {
+            let reclaimed = self.active.as_ref().filter(|a| {
+                a.last_preview_submission.as_ref().is_none_or(|sub| sub.complete())
+            }).map_or(0, |a| {
+                usize::from(a.storage == mode) * (a.preview_slots.len() + a.display_preview_slots.len())
+                    + usize::from(mode == StorageMode::Scalar)
+                        * (a.second_preview_slots.len()
+                            + a.wet_mix.as_ref().filter(|w| w.preview).map_or(0, |w| w.amount_slots.len()))
+            });
+            let effective = count.saturating_sub(reclaimed);
+            if count == 0 || effective == 0 {
+                return Some(sum);
+            }
+            if count as u32 > preview_max_slots(device, mode).max(1) {
+                return None;
+            }
+            let bytes = match self.preview_pools[mode.index()].as_mut() {
+                Some(pool) => pool.can_allocate(effective).then(|| pool.growth_bytes(effective))?,
+                None => u64::from(preview_initial_cap(device, mode, count)) * mode.slot_bytes(),
+            };
+            Some(sum.saturating_add(bytes))
+        }) else {
             return false;
-        }
-        if let Some(pool) = self.preview_pools[mode.index()].as_mut() {
-            if pool.can_allocate_within(count, &self.preview_tier) {
-                return true;
-            }
-            self.release_idle_preview_pools();
-            if let Some(pool) = self.preview_pools[mode.index()].as_mut() {
-                return pool.can_allocate_within(count, &self.preview_tier);
-            }
-        }
-        let initial_cap = (count as u32)
-            .max(SlotPool::INITIAL_SLOTS)
-            .next_power_of_two()
-            .min(max_slots);
-        let needed_bytes = u64::from(initial_cap) * mode.slot_bytes();
-        if self.preview_tier.headroom(residency::Class::Visible) >= needed_bytes {
+        };
+        if total == 0 || self.preview_tier.headroom(residency::Class::Visible) >= total {
             return true;
         }
         self.release_idle_preview_pools();
-        self.preview_tier.headroom(residency::Class::Visible) >= needed_bytes
+        self.preview_tier.headroom(residency::Class::Visible) >= total
     }
 
     fn try_alloc_preview_slots(
@@ -1568,10 +1621,7 @@ impl StampEngine {
             return None;
         }
         if self.preview_pools[mode.index()].is_none() {
-            let initial_cap = (count as u32)
-                .max(SlotPool::INITIAL_SLOTS)
-                .next_power_of_two()
-                .min(max_slots);
+            let initial_cap = preview_initial_cap(device, mode, count);
             let needed_bytes = u64::from(initial_cap) * mode.slot_bytes();
             if self.preview_tier.headroom(residency::Class::Visible) < needed_bytes {
                 self.release_idle_preview_pools();
@@ -1665,6 +1715,7 @@ impl StampEngine {
                 wet_amount_slots: active.wet_mix.as_ref().map_or_else(IdMap::default, |w| w.amount_slots.clone()),
                 wet_initialized: active.wet_mix.as_ref().is_some_and(|w| w.initialized),
                 wet_cursor: active.wet_mix.as_ref().map_or_else(WetCursor::default, |w| w.cursor),
+                wet_pending_group: active.wet_mix.as_ref().and_then(|w| w.pending_group.clone()),
                 preview_slots: active.preview_slots.clone(),
                 display_preview_shift: active.display_preview_shift,
                 display_preview_slots: active.display_preview_slots.clone(),
@@ -1679,6 +1730,7 @@ impl StampEngine {
                 committed_bounds: active.committed_bounds,
                 preview_bounds: active.preview_bounds,
                 generation: active.generation,
+                live_preview_done: active.live_preview_done,
                 last_submission: active.last_submission.clone(),
                 last_preview_submission: active.last_preview_submission.clone(),
                 second_slots: active.second_slots.clone(),
@@ -1719,6 +1771,7 @@ impl StampEngine {
                                 wet.amount_slots = snap.wet_amount_slots;
                                 wet.initialized = snap.wet_initialized;
                                 wet.cursor = snap.wet_cursor;
+                                wet.pending_group = snap.wet_pending_group;
                             }
                             active.preview_slots = snap.preview_slots;
                             active.display_preview_shift = snap.display_preview_shift;
@@ -1734,6 +1787,7 @@ impl StampEngine {
                             active.committed_bounds = snap.committed_bounds;
                             active.preview_bounds = snap.preview_bounds;
                             active.generation = snap.generation;
+                            active.live_preview_done = snap.live_preview_done;
                             active.last_submission = snap.last_submission;
                             active.last_preview_submission = snap.last_preview_submission;
                             active.second_slots = snap.second_slots;
@@ -1814,6 +1868,14 @@ impl StampEngine {
         self.predecessor.as_ref().filter(|p| {
             p.target == target && p.stroke_id.is_some_and(|id| self.display.hides(id))
         })
+    }
+
+    pub fn finish_live_preview(&mut self, stroke_id: StrokeId) {
+        if let Some(active) = self.active.as_mut()
+            && active.stroke_id == stroke_id
+        {
+            active.live_preview_done = Some(true);
+        }
     }
 
     pub fn display_base_versions(
@@ -1992,6 +2054,7 @@ impl StampEngine {
             if !active.preview_slots.is_empty()
                 || !active.display_preview_slots.is_empty()
                 || !active.second_preview_slots.is_empty()
+                || active.wet_mix.as_ref().is_some_and(|w| w.preview && !w.amount_slots.is_empty())
             {
                 active.last_preview_submission = Some(submission.clone());
             }
@@ -2008,6 +2071,7 @@ impl StampEngine {
         packet: &layer_render::FramePacket<'_>,
         space: layer_core::color::RgbSpace,
         depth: layer_core::color::SampleDepth,
+        live_edit: bool,
         variants_of: impl Fn(&DabStyle, bool) -> u16,
     ) -> StampPacketRequirements {
         let mut reqs = StampPacketRequirements::default();
@@ -2018,11 +2082,15 @@ impl StampEngine {
             }
         };
         let mark_wet_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, style: &DabStyle| {
-            reqs.wet[wet_variant(mode == StorageMode::ColorF32, style)] = true;
-            reqs.wet_blur |= style.wet_mix.blur > 0.0;
-            reqs.copy_slots = true;
+            let (variant, blur) = wet_requirements(mode, style);
+            reqs.wet[variant] = true;
+            reqs.wet_blur |= blur;
         };
         let mark_stroke_modes = |reqs: &mut StampPacketRequirements, stroke: &StrokeResources| {
+            if !stroke.is_mask && stroke.style.stamp_wet_mix() {
+                mark_wet_mode(reqs, stroke.storage, &stroke.style);
+                return;
+            }
             reqs.accum_variants |= variants_of(&stroke.style, stroke.is_mask);
             mark_mode(reqs, stroke.storage, stroke.is_mask);
             if let Some(second) = second_field(&stroke.style, stroke.is_mask).filter(|_| !stroke.storage.is_reduced()) {
@@ -2031,9 +2099,6 @@ impl StampEngine {
             }
             if stroke.storage.is_reduced() {
                 reqs.promote_reduced = true;
-            }
-            if !stroke.is_mask && stroke.style.stamp_wet_mix() {
-                mark_wet_mode(reqs, stroke.storage, &stroke.style);
             }
         };
         if let Some(m) = &self.merging
@@ -2061,16 +2126,25 @@ impl StampEngine {
                 stroke_id: a.stroke_id,
                 storage: a.storage,
                 constant_rgb: a.constant_rgb,
-                has_committed: !a.committed_slots.is_empty(),
+                has_committed: !a.committed_slots.is_empty()
+                    || (a.live_preview_done.is_some()
+                        && (!a.preview_slots.is_empty() || !a.display_preview_slots.is_empty())),
             })
         });
 
         let mut step = |batch: &DabBatch, is_mask: bool| {
-            reqs.accum_variants |= variants_of(&batch.style, is_mask);
-            let dabs = packet
-                .dabs
-                .get(batch.first_dab as usize..batch.first_dab.saturating_add(batch.dab_count) as usize)
-                .unwrap_or_default();
+            let wet_mix = !is_mask && batch.style.stamp_wet_mix();
+            if !wet_mix {
+                reqs.accum_variants |= variants_of(&batch.style, is_mask);
+            }
+            let dabs = if live_edit {
+                packet.dabs
+            } else {
+                packet
+                    .dabs
+                    .get(batch.first_dab as usize..batch.first_dab.saturating_add(batch.dab_count) as usize)
+                    .unwrap_or_default()
+            };
             let extent = packet.scene.target_extent(batch.target);
             let matches = sim
                 .as_ref()
@@ -2103,17 +2177,20 @@ impl StampEngine {
                 }
                 return;
             };
-            if !is_mask && batch.style.stamp_wet_mix() {
+            if wet_mix {
                 mark_wet_mode(&mut reqs, decision.storage, &batch.style);
+            } else {
+                if let Some(rmode) = qualify::static_reduced_mode_for_style(&batch.style, is_mask) {
+                    mark_mode(&mut reqs, rmode, is_mask);
+                    reqs.promote_reduced = true;
+                }
+                reqs.copy_slots = true;
             }
-            if let Some(rmode) = qualify::static_reduced_mode_for_style(&batch.style, is_mask) {
-                mark_mode(&mut reqs, rmode, is_mask);
-                reqs.promote_reduced = true;
-            }
-            reqs.copy_slots = true;
             if !matches {
                 let mode = decision.storage;
-                mark_mode(&mut reqs, mode, is_mask);
+                if !wet_mix {
+                    mark_mode(&mut reqs, mode, is_mask);
+                }
                 sim = Some(SimStroke {
                     target: batch.target,
                     stroke_id: batch.stroke_id,
@@ -2126,7 +2203,9 @@ impl StampEngine {
                 let current = s.storage;
                 let target_mode = decision.storage;
                 let promote = !empty_stroke && target_mode.rank() > current.rank();
-                mark_mode(&mut reqs, target_mode, is_mask);
+                if !wet_mix {
+                    mark_mode(&mut reqs, target_mode, is_mask);
+                }
                 if promote {
                     if current.is_reduced() {
                         reqs.promote_reduced = true;
@@ -2182,7 +2261,9 @@ impl StampEngine {
             && active.target == target
             && active.stroke_id == stroke_id
         {
-            let empty_stroke = active.committed_slots.is_empty();
+            let empty_stroke = active.committed_slots.is_empty()
+                && active.preview_slots.is_empty()
+                && active.display_preview_slots.is_empty();
             let current = active.storage;
             let existing = (!empty_stroke).then_some((current, active.constant_rgb));
             let target_mode = classify_storage_for(style, dabs, is_mask, space, depth, existing);
@@ -2199,7 +2280,7 @@ impl StampEngine {
         ]
         .into_iter()
         .flatten()
-        .find(|(s, _)| s.target == target && !self.display.hides(s.stroke_id))
+        .find(|(s, _)| s.target == target && s.live_preview_done != Some(false) && !self.display.hides(s.stroke_id))
     }
 
     pub fn has_overlay(&self, target: SourceTarget) -> bool {
@@ -2210,7 +2291,7 @@ impl StampEngine {
     pub fn has_any_overlay(&self) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|s| !self.display.hides(s.stroke_id) && s.has_any_pages(true))
+            .is_some_and(|s| s.live_preview_done != Some(false) && !self.display.hides(s.stroke_id) && s.has_any_pages(true))
             || self
                 .merging
                 .as_ref()
@@ -2359,10 +2440,13 @@ impl StampEngine {
         let committed: Vec<u32> = stroke.committed_slots.drain().map(|(_, s)| s).collect();
         let preview: Vec<u32> = stroke.preview_slots.drain().map(|(_, s)| s).collect();
         let display_preview: Vec<u32> = stroke.display_preview_slots.drain().map(|(_, s)| s).collect();
-        let mut scalar: Vec<u32> = stroke
+        let (mut scalar, mut second_preview): (Vec<u32>, Vec<u32>) = stroke
             .wet_mix
             .take()
-            .map(|mut w| w.amount_slots.drain().map(|(_, s)| s).collect())
+            .map(|mut w| {
+                let drained: Vec<u32> = w.amount_slots.drain().map(|(_, s)| s).collect();
+                if w.preview { (Vec::new(), drained) } else { (drained, Vec::new()) }
+            })
             .unwrap_or_default();
         scalar.extend(stroke.second_slots.drain().map(|(_, s)| s));
         if !scalar.is_empty()
@@ -2370,7 +2454,7 @@ impl StampEngine {
         {
             pool.retire(sub.clone(), scalar);
         }
-        let second_preview: Vec<u32> = stroke.second_preview_slots.drain().map(|(_, s)| s).collect();
+        second_preview.extend(stroke.second_preview_slots.drain().map(|(_, s)| s));
         if !second_preview.is_empty()
             && let Some(pool) = self.preview_pools[StorageMode::Scalar.index()].as_mut()
         {
@@ -2393,10 +2477,11 @@ impl StampEngine {
         let committed_empty = active.committed_slots.is_empty()
             && active.committed_pages.is_empty()
             && active.second_slots.is_empty()
-            && !active.wet_mix.as_ref().is_some_and(|w| w.initialized);
+            && !active.wet_mix.as_ref().is_some_and(|w| !w.preview && w.initialized);
         if !committed_empty
             && active.preview_slots.is_empty()
             && active.second_preview_slots.is_empty()
+            && active.wet_mix.as_ref().is_none_or(|w| !w.preview || w.amount_slots.is_empty())
             && active.display_preview_slots.is_empty()
             && active.display_preview_shift == 0
             && active.preview_pages.is_empty()
@@ -2406,7 +2491,10 @@ impl StampEngine {
         }
         let slots: Vec<u32> = active.preview_slots.drain().map(|(_, s)| s).collect();
         let disp_slots: Vec<u32> = active.display_preview_slots.drain().map(|(_, s)| s).collect();
-        let second_slots: Vec<u32> = active.second_preview_slots.drain().map(|(_, s)| s).collect();
+        let mut second_slots: Vec<u32> = active.second_preview_slots.drain().map(|(_, s)| s).collect();
+        if let Some(wet) = active.wet_mix.as_mut().filter(|w| w.preview) {
+            second_slots.extend(wet.amount_slots.drain().map(|(_, s)| s));
+        }
         active.display_preview_shift = 0;
         let sub = active.last_preview_submission.take();
         if !second_slots.is_empty()
@@ -2574,8 +2662,14 @@ impl StampEngine {
         let preview_pool = self.preview_pool(storage);
         let wet_mix = stroke.style.stamp_wet_mix() && !stroke.is_mask;
         let second = second_field(&stroke.style, stroke.is_mask).filter(|_| !storage.is_reduced());
-        let pool_buffer = real_pool.or(preview_pool)?.buffer().clone();
-        let preview_buffer = if wet_mix || (second.is_some() && storage != StorageMode::Scalar) {
+        let pool_buffer = if wet_mix && use_preview {
+            preview_pool.or(real_pool)?.buffer().clone()
+        } else {
+            real_pool.or(preview_pool)?.buffer().clone()
+        };
+        let preview_buffer = if wet_mix && use_preview {
+            self.preview_pool(StorageMode::Scalar).or(preview_pool).or(real_pool)?.buffer().clone()
+        } else if wet_mix || (second.is_some() && storage != StorageMode::Scalar) {
             self.pool(StorageMode::Scalar).or(real_pool).or(preview_pool)?.buffer().clone()
         } else {
             preview_pool.or(real_pool)?.buffer().clone()
@@ -2583,7 +2677,8 @@ impl StampEngine {
         let reduced_cert = storage.is_reduced().then_some(stroke.reduced.as_ref()).flatten();
         let post_grain_mult =
             reduced_cert.is_some_and(|c| c.plan.post_grain_mult && stroke.grain_depth > 0.0);
-        let apply_edges = stroke.edge_radius > 0 && (!is_live || !stroke.edge_after_stroke);
+        let apply_edges =
+            stroke.edge_radius > 0 && (!is_live || stroke.live_preview_done == Some(true) || !stroke.edge_after_stroke);
         let per_stroke_grain = post_grain_mult
             || stroke
                 .style
@@ -2668,9 +2763,13 @@ impl StampEngine {
         let packed_reduce = (region.reduce_shift & 0xf)
             | ((preview_shift & 0xf) << 4)
             | (u32::from(preview_is_max) << 8);
-        let slots = stroke.slot_grid(page, use_preview && !has_display_preview);
+        let slots = if wet_mix && use_preview {
+            page_slot_grid(page, &stroke.preview_slots, None)
+        } else {
+            stroke.slot_grid(page, use_preview && !has_display_preview)
+        };
         let amount_slots = if wet_mix {
-            stroke.wet_amount_slot_grid(page)
+            stroke.wet_amount_slot_grid(page, use_preview)
         } else if second.is_some() {
             stroke.second_slot_grid(page, use_preview)
         } else {
@@ -3250,6 +3349,7 @@ impl WgpuRasterizer {
             self.pipelines.stamp.accum_pipeline(storage, variant)
         };
         #[cfg(test)] if !signed { crate::test_support::record_accum_variant(variant); }
+        #[cfg(test)] crate::test_support::record_stamp_job_pairs(encoder.submission(), &binned.jobs, false);
         let pass = encoder.compute_pass();
         pass.set_pipeline(accum_pipeline);
         pass.set_bind_group(0, &data_group, &[]);
@@ -3426,6 +3526,8 @@ impl WgpuRasterizer {
             None,
             display_shift,
             0,
+            None,
+            None,
         );
         if binned.sub_tiles.is_empty() {
             if self.stamp.active.as_ref().is_some_and(|a| {
@@ -3533,13 +3635,25 @@ impl WgpuRasterizer {
         dabs: &[Dab],
         color_mode: LayerColorMode,
         view: layer_render::ViewState,
-        allow_display_preview: bool,
     ) -> StampPreviewPreflight {
-        if !self.frame_pace.allow_stamp_preview() || self.stamp.merging.is_some() {
+        if self.stamp.merging.is_some() {
+            return StampPreviewPreflight::Deferred;
+        }
+        if !batch.stroke_start {
+            return if self.stamp.active.as_ref().is_some_and(|a| {
+                a.target == batch.target && a.stroke_id == batch.stroke_id
+            }) {
+                StampPreviewPreflight::Ready
+            } else {
+                StampPreviewPreflight::Deferred
+            };
+        }
+        if !self.frame_pace.allow_stamp_preview() {
             return StampPreviewPreflight::Deferred;
         }
         if self.stamp.active.as_ref().is_some_and(|active| {
-            !active.committed_slots.is_empty() || active.wet_mix.as_ref().is_some_and(|w| w.initialized)
+            !active.committed_slots.is_empty()
+                || active.wet_mix.as_ref().is_some_and(|w| !w.preview && w.initialized)
         }) {
             return StampPreviewPreflight::Deferred;
         }
@@ -3548,10 +3662,14 @@ impl WgpuRasterizer {
         if extent[0] == 0 || extent[1] == 0 {
             return StampPreviewPreflight::Ready;
         }
-        let start = batch.first_dab as usize;
-        let end = start.saturating_add(batch.dab_count as usize);
-        let Some(raw_slice) = dabs.get(start..end) else {
-            return StampPreviewPreflight::Refused;
+        let raw_slice = if self.live_edit_frame.is_some() {
+            dabs
+        } else {
+            let start = batch.first_dab as usize;
+            let Some(slice) = dabs.get(start..start.saturating_add(batch.dab_count as usize)) else {
+                return StampPreviewPreflight::Refused;
+            };
+            slice
         };
         let active_dabs = binning::filter_active_dabs(&batch.style, raw_slice, extent);
         if active_dabs.is_empty() {
@@ -3573,26 +3691,36 @@ impl WgpuRasterizer {
             .as_ref()
             .map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
         let constant_rgb = first_fed_rgb(&batch.style, &active_dabs, space).unwrap_or([0.0; 3]);
-        let (planned_storage, is_reduced) = qualify::try_initial_reduced(
-            &batch.style,
-            &active_dabs,
-            &tip,
-            grain_identity,
-            extent,
-            space,
-            is_mask,
-            is_float,
-            color_mode,
-            grain_depth,
-            relief,
-            constant_rgb,
-        )
-        .map_or_else(
-            || (classify_storage(&batch.style, &active_dabs, is_mask, space, doc_depth), false),
-            |cert| (cert.plan.mode, true),
-        );
+        let (planned_storage, is_reduced) = if self.live_edit_frame.is_none()
+            && let Some(cert) = qualify::try_initial_reduced(
+                &batch.style, &active_dabs, &tip, grain_identity, extent, space, is_mask,
+                is_float, color_mode, grain_depth, relief, constant_rgb,
+            )
+        {
+            (cert.plan.mode, true)
+        } else {
+            (classify_storage(&batch.style, &active_dabs, is_mask, space, doc_depth), false)
+        };
+        let wet_mix = batch.style.stamp_wet_mix() && !is_mask;
         let variants = self.dispatched_accum_variants(&batch.style, is_mask);
-        if !self.pipelines.stamp.preview_ready(planned_storage, variants, !is_float, is_mask) {
+        if wet_mix {
+            let (variant, blur) = wet_requirements(planned_storage, &batch.style);
+            if !self.pipelines.stamp.wet_stroke_ready(variant, blur, !is_float) {
+                self.compilation.require(
+                    self.pipelines.stamp.wet_stroke_pipelines(variant, blur, !is_float),
+                    crate::startup::BRUSH,
+                );
+                return StampPreviewPreflight::Deferred;
+            }
+            if wet_second_view(self, &batch.style).is_err() {
+                return StampPreviewPreflight::Deferred;
+            }
+        } else if !self.pipelines.stamp.preview_ready(planned_storage, variants, !is_float, is_mask) {
+            self.compilation.require(
+                std::iter::once(&self.pipelines.stamp.copy_slots)
+                    .chain(self.pipelines.stamp.mode_pipelines(planned_storage, variants, !is_float, is_mask)),
+                crate::startup::BRUSH,
+            );
             return StampPreviewPreflight::Deferred;
         }
         let second_needed = if let Some(second) = second_field(&batch.style, is_mask) {
@@ -3648,7 +3776,7 @@ impl WgpuRasterizer {
             0,
             color_mode,
             self.document_color,
-            allow_display_preview,
+            self.live_edit_frame.is_none(),
         );
         let display_extent = [
             extent[0].div_ceil(1u32 << display_shift),
@@ -3677,23 +3805,28 @@ impl WgpuRasterizer {
         let max_slots = preview_max_slots(&self.device, planned_storage).max(1);
         let packed = batch.style.stamp_direct_feedback(is_mask) && !batch.style.stamp_direct_separate();
         if needed as u32 > max_slots
-            || !preview_request_fits(planned_storage, needed, packed, dabs.len())
+            || !preview_request_fits(planned_storage, needed, packed, raw_slice.len())
+            || (wet_mix && needed as u32 > preview_max_slots(&self.device, StorageMode::Scalar).max(1))
         {
             return StampPreviewPreflight::Refused;
         }
-        if self.stamp.can_alloc_preview_slots(&self.device, planned_storage, needed) {
+        let modes: &[StorageMode] = if wet_mix { &[planned_storage, StorageMode::Scalar] } else { &[planned_storage] };
+        if self.stamp.can_alloc_preview_modes(&self.device, modes, needed) {
             return StampPreviewPreflight::Ready;
         }
-        let initial_cap = (needed as u32)
-            .max(SlotPool::INITIAL_SLOTS)
-            .next_power_of_two()
-            .min(max_slots);
-        let needed_bytes = u64::from(initial_cap) * planned_storage.slot_bytes();
+        let needed_bytes = modes.iter().fold(0u64, |sum, &mode| {
+            sum.saturating_add(u64::from(preview_initial_cap(&self.device, mode, needed)) * mode.slot_bytes())
+        });
         if self.stamp.preview_tier.headroom(residency::Class::Visible) < needed_bytes {
             StampPreviewPreflight::Refused
         } else {
             StampPreviewPreflight::Deferred
         }
+    }
+
+    fn live_tile_grid(&self) -> Option<([u32; 4], u32)> {
+        let live = self.live_edit_frame?;
+        Some((live.sub_range.map_or([0, 0, u32::MAX, u32::MAX], |r| r.tile_clip), live.tile_size?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3709,13 +3842,12 @@ impl WgpuRasterizer {
     ) -> Result<PixelRect, GpuRasterError> {
         let range = &dabs[batch.first_dab as usize..][..batch.dab_count as usize];
         if !range.iter().any(|dab| dab.is_second_tip()) {
-            return self.encode_stamp_primaries(encoder, batch, range, false, preview, color_mode, view, allow_display_preview);
+            return self.encode_stamp_primaries(encoder, batch, range, dabs, false, preview, color_mode, view, allow_display_preview);
         }
         let (hits, primaries): (Vec<Dab>, Vec<Dab>) = range.iter().partition(|dab| dab.is_second_tip());
         let opens = second_field(&batch.style, batch.target.is_coverage()).is_some();
-        let damage =
-            self.encode_stamp_primaries(encoder, batch, &primaries, opens, preview, color_mode, view, allow_display_preview)?;
-        Ok(damage.union(self.encode_second_hits(encoder, batch, &hits, preview)?))
+        let damage = self.encode_stamp_primaries(encoder, batch, &primaries, dabs, opens, preview, color_mode, view, allow_display_preview)?;
+        Ok(damage.union(self.encode_second_hits(encoder, batch, &hits, dabs, preview)?))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3724,6 +3856,7 @@ impl WgpuRasterizer {
         encoder: &mut submission::CommandEncoder,
         batch: &layer_render::DabBatch,
         raw_slice: &[Dab],
+        all_dabs: &[Dab],
         opens: bool,
         preview: bool,
         color_mode: LayerColorMode,
@@ -3746,6 +3879,8 @@ impl WgpuRasterizer {
             None => true,
         };
         let transient_preview = preview && batch.stroke_id.is_transient();
+        let sub_range = self.live_edit_frame.and_then(|live| live.sub_range);
+        let tile_clip = self.live_tile_grid();
         if preview {
             if let Some(active) = &self.stamp.active {
                 if need_new || active.style.selection != batch.style.selection {
@@ -3810,7 +3945,7 @@ impl WgpuRasterizer {
 
         let doc_depth = self.document_color.depth;
         let is_float = doc_depth.is_float();
-        if preview && style.stamp_wet_mix() {
+        if preview && !transient_preview && style.stamp_wet_mix() {
             return Ok(PixelRect::EMPTY);
         }
         let opening = slice.is_empty() && opens && need_new && !preview;
@@ -3834,63 +3969,11 @@ impl WgpuRasterizer {
             .as_ref()
             .map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
 
-        let (planned_storage, mut next_reduced, promote_needed, active_empty) = if need_new {
-            let constant_rgb = first_fed_rgb(&style, slice, space).unwrap_or([0.0; 3]);
-            let initial_reduced = qualify::try_initial_reduced(
-                &style,
-                slice,
-                &tip,
-                grain_identity,
-                extent,
-                space,
-                is_mask,
-                is_float,
-                color_mode,
-                grain_depth,
-                relief,
-                constant_rgb,
-            );
-            match initial_reduced {
-                Some(cert) => (cert.plan.mode, Some(cert), false, false),
-                None => (
-                    classify_storage(&style, slice, is_mask, space, doc_depth),
-                    None,
-                    false,
-                    false,
-                ),
-            }
-        } else {
-            let active = self.stamp.active.as_ref().unwrap();
-            let active_empty = if preview {
-                active.committed_slots.is_empty()
-                    && active.preview_slots.is_empty()
-                    && active.display_preview_slots.is_empty()
-            } else {
-                active.committed_slots.is_empty()
-            };
-            if active_empty {
-                let first_rgb =
-                    first_fed_rgb(&style, slice, space).unwrap_or(active.constant_rgb);
-                if let Some(cert) = qualify::try_initial_reduced(
-                    &style,
-                    slice,
-                    &tip,
-                    grain_identity,
-                    extent,
-                    space,
-                    is_mask,
-                    is_float,
-                    color_mode,
-                    active.grain_depth,
-                    relief,
-                    first_rgb,
-                ) {
-                    (cert.plan.mode, Some(cert), false, true)
-                } else {
-                    let full = classify_storage(&style, slice, is_mask, space, doc_depth);
-                    (full, None, false, true)
-                }
-            } else if active.storage.is_reduced() {
+        let active = self.stamp.active.as_ref().filter(|_| !need_new);
+        let active_empty = active.is_some_and(|a| a.committed_slots.is_empty()
+            && (!preview || (a.preview_slots.is_empty() && a.display_preview_slots.is_empty())));
+        let (planned_storage, mut next_reduced, promote_needed, constant_rgb) = if let Some(active) = active.filter(|_| !active_empty) {
+            if active.storage.is_reduced() {
                 let checked = active.reduced.as_ref().and_then(|cert| {
                     qualify::check_batch_cert(
                         cert.plan,
@@ -3910,7 +3993,7 @@ impl WgpuRasterizer {
                     )
                 });
                 if let Some(updated) = checked {
-                    (active.storage, Some(updated), false, false)
+                    (active.storage, Some(updated), false, active.constant_rgb)
                 } else {
                     let full = classify_storage_for(
                         &style,
@@ -3920,7 +4003,7 @@ impl WgpuRasterizer {
                         doc_depth,
                         Some((active.storage, active.constant_rgb)),
                     );
-                    (full, None, true, false)
+                    (full, None, true, active.constant_rgb)
                 }
             } else {
                 let (target_mode, promote) = self.stamp.required_storage(
@@ -3933,16 +4016,39 @@ impl WgpuRasterizer {
                     doc_depth,
                 );
                 let planned = if promote { target_mode } else { active.storage };
-                (planned, active.reduced.clone(), promote, false)
+                (planned, active.reduced.clone(), promote, active.constant_rgb)
+            }
+        } else {
+            let mut whole = std::borrow::Cow::Borrowed(slice);
+            if self.live_edit_frame.is_some() && all_dabs.len() != raw_slice.len() {
+                whole = binning::filter_active_dabs(&style, all_dabs, extent);
+                if disk_clip_mask && batch.style.opacity != 1.0 {
+                    for dab in whole.to_mut() { dab.flow *= batch.style.opacity; }
+                }
+            }
+            let rgb = first_fed_rgb(&style, &whole, space).or(active.map(|a| a.constant_rgb)).unwrap_or([0.0; 3]);
+            let depth = active.map_or(grain_depth, |a| a.grain_depth);
+            let cert = self.live_edit_frame.is_none().then(|| qualify::try_initial_reduced(
+                &style, &whole, &tip, grain_identity, extent, space, is_mask, is_float, color_mode, depth, relief, rgb,
+            )).flatten();
+            match cert {
+                Some(cert) => (cert.plan.mode, Some(cert), false, rgb),
+                None => (classify_storage(&style, &whole, is_mask, space, doc_depth), None, false, rgb),
             }
         };
 
+        let wet_mix = style.stamp_wet_mix() && !is_mask;
         if preview
             && (promote_needed
                 || (!need_new
                     && !active_empty
                     && planned_storage != self.stamp.active.as_ref().unwrap().storage)
-                || !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), !is_float, is_mask)
+                || if wet_mix {
+                    let (variant, blur) = wet_requirements(planned_storage, &style);
+                    !self.pipelines.stamp.wet_stroke_ready(variant, blur, !is_float)
+                } else {
+                    !self.pipelines.stamp.preview_ready(planned_storage, accum_variants(&style, is_mask), !is_float, is_mask)
+                }
                 || second_field(&style, is_mask).is_some_and(|second| {
                     planned_storage != StorageMode::Scalar
                         || !self.pipelines.stamp.second_ready(
@@ -3958,7 +4064,6 @@ impl WgpuRasterizer {
 
         self.stamp.record_frame_checkpoint(encoder.submission(), need_new);
         if need_new {
-            let constant_rgb = first_fed_rgb(&style, slice, space).unwrap_or([0.0; 3]);
             let generation = self.stamp.bump_generation();
             let edge_radius = layer_render::stamp_edge_radius(&style);
             let edge_after_stroke = style.rendering.edge_after_stroke;
@@ -3996,9 +4101,10 @@ impl WgpuRasterizer {
                 preview_bounds: PixelRect::EMPTY,
                 edge_radius,
                 edge_after_stroke,
+                live_preview_done: transient_preview.then_some(false),
                 last_submission: None,
                 last_preview_submission: None,
-                wet_mix: (style.stamp_wet_mix() && !is_mask).then(|| StampWetMixState::new(&self.device)),
+                wet_mix: (style.stamp_wet_mix() && !is_mask).then(|| StampWetMixState::new(&self.device, preview)),
                 second_slots: IdMap::default(),
                 second_preview_slots: IdMap::default(),
                 light: self.stamp.paper_light,
@@ -4008,18 +4114,20 @@ impl WgpuRasterizer {
             return Ok(PixelRect::EMPTY);
         }
 
-        if !preview && style.stamp_wet_mix() && !is_mask {
+        if (!preview || transient_preview) && wet_mix {
             if !need_new {
-                if !active_empty && promote_needed {
+                if !preview && !active_empty && promote_needed {
                     self.promote_stamp_storage(encoder, planned_storage, &[])?;
                 }
                 let active = self.stamp.active.as_mut().unwrap();
                 if active_empty {
                     active.storage = planned_storage;
                 }
-                active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, style.into_owned());
+                if !preview {
+                    active.refresh_live(selection_bind_group, mask_default, grain_extent, grain_view, style.into_owned());
+                }
             }
-            return self.encode_wet_stamp_batch(encoder, batch.target, slice, relief, &tip, need_new);
+            return self.encode_wet_stamp_batch(encoder, batch.target, slice, relief, &tip, need_new, preview, sub_range);
         }
 
         if preview {
@@ -4033,7 +4141,7 @@ impl WgpuRasterizer {
                 active_empty,
                 color_mode,
                 self.document_color,
-                allow_display_preview,
+                allow_display_preview && self.live_edit_frame.is_none(),
             );
             if disp_shift > 0 {
                 return self.encode_display_preview_batch(
@@ -4071,6 +4179,7 @@ impl WgpuRasterizer {
         let direct = style.stamp_direct_feedback(is_mask);
         let needs_seed = direct && !style.stamp_direct_separate();
         let hairlined = hairlines(slice, &style, 0);
+        let edit_stream = tile_clip.map(|_| binning::filter_active_dabs(&style, all_dabs, extent));
         let mut damage = PixelRect::EMPTY;
         let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
         let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
@@ -4086,7 +4195,7 @@ impl WgpuRasterizer {
             let first_hit = batch.first_stroke_dab.saturating_add((chunk_idx * max_dry_dabs) as u64);
             let mut binned = bin_dabs_shifted(
                 &style, hl_chunk, extent, tip.metrics(), space, planned_storage,
-                relief, grain_tile, grain_axes, grain_extent, reduced_pitch, 0, first_hit,
+                relief, grain_tile, grain_axes, grain_extent, reduced_pitch, 0, first_hit, tile_clip, edit_stream.as_deref(),
             );
             if binned.sub_tiles.is_empty() {
                 continue;
@@ -4144,7 +4253,7 @@ impl WgpuRasterizer {
                     Err(GpuRasterError::NotReady) if preview => {
                         self.stamp.clear_preview();
                         if need_new { self.stamp.active = None; }
-                        return Ok(PixelRect::EMPTY);
+                        return Err(GpuRasterError::NotReady);
                     }
                     Err(err) => return Err(err),
                 }
@@ -4214,10 +4323,16 @@ impl WgpuRasterizer {
                 if let Some((min_x, min_y, max_x, max_y)) =
                     layer_render::stamp_dab_pixel_bounds_for_style(dab, &batch.style, extent, 0)
                 {
-                    let rect = PixelRect::new(min_x, min_y, max_x, max_y);
-                    let expanded = if halo > 0 { rect.expand(halo, extent) } else { rect };
-                    record_rect_pages(&mut batch_page_rects, expanded);
-                    record_rect_page_slots(&mut batch_page_slots, expanded);
+                    let (min_x, min_y, max_x, max_y) = match tile_clip {
+                        Some(([cx0, cy0, cx1, cy1], _)) => (min_x.max(cx0), min_y.max(cy0), max_x.min(cx1), max_y.min(cy1)),
+                        None => (min_x, min_y, max_x, max_y),
+                    };
+                    if min_x < max_x && min_y < max_y {
+                        let rect = PixelRect::new(min_x, min_y, max_x, max_y);
+                        let expanded = if halo > 0 { rect.expand(halo, extent) } else { rect };
+                        record_rect_pages(&mut batch_page_rects, expanded);
+                        record_rect_page_slots(&mut batch_page_slots, expanded);
+                    }
                 }
             }
             batch_pages.extend(batch_page_rects.keys().copied());
@@ -4254,7 +4369,7 @@ impl WgpuRasterizer {
         }
 
         if !updated_active {
-            if need_new {
+            if need_new && sub_range.is_none() {
                 self.stamp.active = None;
             } else if !preview
                 && let Some(active) = self.stamp.active.as_mut()
@@ -4264,51 +4379,22 @@ impl WgpuRasterizer {
             return Ok(PixelRect::EMPTY);
         }
 
-        let active = self.stamp.active.as_mut().unwrap();
+        let active = self.stamp.active.as_ref().unwrap();
         let pitch = if active.storage.is_reduced() {
             active.reduced.as_ref().map_or(2, |c| c.pitch)
         } else {
             0
         };
         let halo = active.edge_radius.max(pitch);
-        if preview {
-            active.preview_pages.extend(batch_pages.iter().copied());
-            for (&page, &rect) in &batch_page_rects {
-                union_page_rect(&mut active.preview_page_damage, page, rect);
-            }
-            for (&page, &mask) in &batch_page_slots {
-                if mask != 0 {
-                    *active.preview_page_slots.entry(page).or_insert(0) |= mask;
-                }
-            }
-            active.preview_bounds = active.preview_bounds.union(damage);
-        } else {
-            active.committed_pages.extend(batch_pages.iter().copied());
-            active.committed_bounds = active.committed_bounds.union(damage);
-        }
         let dirty = if halo > 0 {
             damage.expand(halo, extent)
         } else {
             damage
         };
-
         let generation = self.stamp.bump_generation();
         let receipt = encoder.submission();
         if let Some(active) = self.stamp.active.as_mut() {
-            active.generation = generation;
-            if preview {
-                active.preview_generation = generation;
-                for &page in &batch_pages {
-                    active.preview_page_names.insert(page, ContentName::fresh());
-                }
-                active.last_preview_submission = Some(receipt);
-            } else {
-                for &page in &batch_pages {
-                    active.committed_page_generations.insert(page, generation);
-                    active.committed_page_names.insert(page, ContentName::fresh());
-                }
-                active.last_submission = Some(receipt);
-            }
+            active.record_batch_pages(preview, &batch_pages, &batch_page_rects, &batch_page_slots, damage, generation, receipt);
         }
         self.stamp.note_frame_page_damage(batch.target, &batch_page_rects);
         self.stamp.note_frame_page_slots(batch.target, &batch_page_slots);
@@ -4320,6 +4406,7 @@ impl WgpuRasterizer {
         encoder: &mut submission::CommandEncoder,
         batch: &layer_render::DabBatch,
         hits: &[Dab],
+        all_dabs: &[Dab],
         preview: bool,
     ) -> Result<PixelRect, GpuRasterError> {
         let Some(second) = second_field(&batch.style, batch.target.is_coverage()) else {
@@ -4350,9 +4437,11 @@ impl WgpuRasterizer {
             Err(_) if preview => return Ok(PixelRect::EMPTY),
             Err(err) => return Err(err),
         };
+        let tile_clip = self.live_tile_grid();
         let dabs: Vec<Dab> = hits.iter().map(second_hit_dab).collect();
+        let stream: Option<Vec<Dab>> = tile_clip.map(|_| all_dabs.iter().filter(|d| d.is_second_tip()).map(second_hit_dab).collect());
         let tip_metrics = if signed { binning::TipMetrics { bounds: &[], ..tip.metrics() } } else { tip.metrics() };
-        let mut binned = bin_dabs(
+        let mut binned = bin_dabs_shifted(
             &style,
             &hairlines(&dabs, &style, 0),
             extent,
@@ -4364,6 +4453,10 @@ impl WgpuRasterizer {
             grain_axes,
             grain_extent,
             None,
+            0,
+            0,
+            tile_clip,
+            stream.as_deref(),
         );
         if binned.sub_tiles.is_empty() {
             return Ok(PixelRect::EMPTY);
@@ -4490,6 +4583,7 @@ impl WgpuRasterizer {
             return;
         }
         #[cfg(test)] crate::test_support::record_wet_microbatches(encoder.submission(), chunks.len());
+        #[cfg(test)] for c in chunks { crate::test_support::record_stamp_job_pairs(encoder.submission(), &c.jobs, true); }
         let wet_idx = wet_variant(is_f32, style);
         let (second_view, second_lod) = second.map_or((tip_view, 0.0), |(view, lod)| (view, *lod));
         let blur = style.wet_mix.blur.clamp(0.0, 1.0);
@@ -4608,41 +4702,43 @@ impl WgpuRasterizer {
 
             let pass = encoder.compute_pass();
             for (pu_slice, wd_slice, sg_slice, jobs_slice, tex_idx, k, job_count, blocks_per_tile) in packed {
-                let pickup_bg = bindings::group(
-                    &self.device,
-                    "stamp wet pickup",
-                    &self.pipelines.stamp.wet_pickup_layout,
-                    [
-                        pool_buf.as_entire_binding(),
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &uniform_buf,
-                            offset: pu_slice.0,
-                            size: Some(pu_slice.1),
-                        }),
-                        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &storage_buf,
-                            offset: sg_slice.0,
-                            size: Some(sg_slice.1),
-                        }),
-                        reservoir_buf.as_entire_binding(),
-                        wgpu::BindingResource::TextureView(tip_view),
-                        wgpu::BindingResource::Sampler(&self.sampler),
-                        wgpu::BindingResource::TextureView(second_view),
-                    ],
-                );
-                pass.set_pipeline(&self.pipelines.stamp.wet_pickup[wet_idx]);
-                pass.set_bind_group(0, &pickup_bg, &[]);
-                pass.set_bind_group(1, selection, &[0]);
-                pass.dispatch_workgroups(8, 8, 1);
-                if blur > 0.0 {
-                    pass.set_pipeline(&self.pipelines.stamp.wet_blur_h[wet_idx >> 2]);
+                if k > 0 {
+                    let pickup_bg = bindings::group(
+                        &self.device,
+                        "stamp wet pickup",
+                        &self.pipelines.stamp.wet_pickup_layout,
+                        [
+                            pool_buf.as_entire_binding(),
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &uniform_buf,
+                                offset: pu_slice.0,
+                                size: Some(pu_slice.1),
+                            }),
+                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &storage_buf,
+                                offset: sg_slice.0,
+                                size: Some(sg_slice.1),
+                            }),
+                            reservoir_buf.as_entire_binding(),
+                            wgpu::BindingResource::TextureView(tip_view),
+                            wgpu::BindingResource::Sampler(&self.sampler),
+                            wgpu::BindingResource::TextureView(second_view),
+                        ],
+                    );
+                    pass.set_pipeline(&self.pipelines.stamp.wet_pickup[wet_idx]);
                     pass.set_bind_group(0, &pickup_bg, &[]);
                     pass.set_bind_group(1, selection, &[0]);
-                    pass.dispatch_workgroups(8, 8, k);
-                    pass.set_pipeline(&self.pipelines.stamp.wet_blur_v[wet_idx >> 2]);
-                    pass.set_bind_group(0, &pickup_bg, &[]);
-                    pass.set_bind_group(1, selection, &[0]);
-                    pass.dispatch_workgroups(8, 8, k);
+                    pass.dispatch_workgroups(8, 8, 1);
+                    if blur > 0.0 {
+                        pass.set_pipeline(&self.pipelines.stamp.wet_blur_h[wet_idx >> 2]);
+                        pass.set_bind_group(0, &pickup_bg, &[]);
+                        pass.set_bind_group(1, selection, &[0]);
+                        pass.dispatch_workgroups(8, 8, k);
+                        pass.set_pipeline(&self.pipelines.stamp.wet_blur_v[wet_idx >> 2]);
+                        pass.set_bind_group(0, &pickup_bg, &[]);
+                        pass.set_bind_group(1, selection, &[0]);
+                        pass.dispatch_workgroups(8, 8, k);
+                    }
                 }
                 if let Some(jobs_slice) = jobs_slice {
                     let data_bg = bindings::group(
@@ -4675,6 +4771,7 @@ impl WgpuRasterizer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_wet_stamp_batch(
         &mut self,
         encoder: &mut submission::CommandEncoder,
@@ -4683,6 +4780,8 @@ impl WgpuRasterizer {
         relief: f32,
         tip: &TipSource,
         need_new: bool,
+        preview: bool,
+        sub_range: Option<layer_render::StampSubRange>,
     ) -> Result<PixelRect, GpuRasterError> {
         let receipt = encoder.submission();
         let space = self.device.working_space();
@@ -4690,125 +4789,148 @@ impl WgpuRasterizer {
             let a = self.stamp.active.as_ref().unwrap();
             let w = a.wet_mix.as_ref().unwrap();
             (
-                a.storage,
-                a.extent,
-                a.grain_tile,
-                a.grain_axes,
-                a.grain_extent,
-                a.grain_depth,
-                a.grain_lod,
-                a.edge_radius,
-                a.selection_bind_group.clone(),
-                a.grain_view.clone(),
-                a.style.clone(),
-                w.cursor.exchanged,
+                a.storage, a.extent, a.grain_tile, a.grain_axes, a.grain_extent, a.grain_depth, a.grain_lod,
+                a.edge_radius, a.selection_bind_group.clone(), a.grain_view.clone(), a.style.clone(), w.cursor.exchanged,
             )
         };
         let second_view = wet_second_view(self, &style)?;
         let valid: Vec<Dab> = slice.iter().filter_map(|&dab| layer_render::stamp_wet_valid_dab(&style, dab, extent)).collect();
         let is_f32 = storage == StorageMode::ColorF32;
         let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
-        let microbatch_k = style.wet_microbatch_k();
+        let (tile_clip, live_edit) = (self.live_tile_grid(), self.live_edit_frame.is_some());
+        let groups: Vec<&[Dab]> = if sub_range.is_some() {
+            vec![&valid]
+        } else {
+            layer_render::stamp_wet_groups(&valid, style.wet_microbatch_k(), exchanged).collect()
+        };
         let mut binned_chunks: Vec<(&[Dab], BinnedBatch)> = Vec::new();
         let mut missing_set: BTreeSet<[u32; 2]> = BTreeSet::new();
         {
             let active = self.stamp.active.as_ref().unwrap();
-            for chunk in layer_render::stamp_wet_groups(&valid, microbatch_k, exchanged) {
-                let binned = bin_dabs(&style, chunk, extent, tip.metrics(), space, storage, relief,
-                    grain_tile, grain_axes, grain_extent, None);
-                if binned.radii.is_empty() { continue; }
-                for &coord in &binned.touched_slots {
-                    if !active.committed_slots.contains_key(&coord) {
-                        missing_set.insert(coord);
-                    }
+            let held = if preview { &active.preview_slots } else { &active.committed_slots };
+            for chunk in groups {
+                let mut binned = bin_dabs_shifted(
+                    &style, chunk, extent, tip.metrics(), space, storage, relief,
+                    grain_tile, grain_axes, grain_extent, None, 0, 0, tile_clip.map(|(_, ts)| ([0, 0, u32::MAX, u32::MAX], ts)), None,
+                );
+                if let Some(([x0, y0, x1, y1], _)) = tile_clip {
+                    binned.sub_tiles.retain(|(_, o, _)| (x0..x1).contains(&o[0]) && (y0..y1).contains(&o[1]));
                 }
+                if binned.radii.is_empty() { continue; }
+                missing_set.extend(binned.touched_slots.iter().copied().filter(|c| !held.contains_key(c)));
                 binned_chunks.push((chunk, binned));
             }
         }
         let missing_coords: Vec<[u32; 2]> = missing_set.into_iter().collect();
         let page_views = self.collect_seed_page_views(target, &missing_coords, &receipt)?;
         if !missing_coords.is_empty() {
-            let allocated = self.stamp.alloc_real_slots(
-                &self.device, &self.raster_tiers.paint, encoder, storage, missing_coords.len(),
-            )?;
-            let allocated_amounts = self.stamp.alloc_real_slots(
-                &self.device, &self.raster_tiers.paint, encoder, StorageMode::Scalar, missing_coords.len(),
-            )?;
-            let mut seeded_by_page: IdMap<[u32; 2], Vec<[u32; 4]>> = IdMap::default();
-            let mut clear_empty: Vec<[u32; 2]> = Vec::new();
-            let mut clear_amounts: Vec<[u32; 2]> = Vec::with_capacity(allocated_amounts.len());
+            let (allocated, allocated_amounts) = if preview {
+                let Some(color) = self.stamp.try_alloc_preview_slots(&self.device, encoder, storage, missing_coords.len()) else {
+                    self.stamp.clear_preview();
+                    return Ok(PixelRect::EMPTY);
+                };
+                let Some(amounts) = self.stamp.try_alloc_preview_slots(&self.device, encoder, StorageMode::Scalar, missing_coords.len()) else {
+                    if let Some(pool) = self.stamp.preview_pools[storage.index()].as_mut() {
+                        retire_preview_slots(pool, None, color);
+                    }
+                    self.stamp.clear_preview();
+                    return Ok(PixelRect::EMPTY);
+                };
+                (color, amounts)
+            } else {
+                let color = self.stamp.alloc_real_slots(&self.device, &self.raster_tiers.paint, encoder, storage, missing_coords.len())?;
+                let amounts = self.stamp.alloc_real_slots(&self.device, &self.raster_tiers.paint, encoder, StorageMode::Scalar, missing_coords.len())?;
+                (color, amounts)
+            };
+            let (mut seeded_by_page, mut clear_empty) = (IdMap::<[u32; 2], Vec<[u32; 4]>>::default(), Vec::new());
+            let mut clear_amounts = Vec::with_capacity(allocated_amounts.len());
             {
                 let active = self.stamp.active.as_mut().unwrap();
                 let wet = active.wet_mix.as_mut().unwrap();
+                let target_slots = if preview { &mut active.preview_slots } else { &mut active.committed_slots };
                 for ((coord, slot), aslot) in missing_coords.into_iter().zip(allocated).zip(allocated_amounts) {
-                    active.committed_slots.insert(coord, slot);
+                    target_slots.insert(coord, slot);
                     wet.amount_slots.insert(coord, aslot);
                     clear_amounts.push([u32::MAX, aslot]);
                     seeded_by_page.entry([coord[0] / 4, coord[1] / 4]).or_default().push([coord[0] % 4, coord[1] % 4, slot, 0]);
                 }
             }
-            self.dispatch_slot_ops(encoder, StorageMode::Scalar, false, &clear_amounts);
-            self.dispatch_seed_color_slots(encoder, storage, false, 0, &page_views, seeded_by_page, &mut clear_empty);
+            self.dispatch_slot_ops(encoder, StorageMode::Scalar, preview, &clear_amounts);
+            self.dispatch_seed_color_slots(encoder, storage, preview, 0, &page_views, seeded_by_page, &mut clear_empty);
             if !clear_empty.is_empty() {
-                self.dispatch_slot_ops(encoder, storage, false, &clear_empty);
+                self.dispatch_slot_ops(encoder, storage, preview, &clear_empty);
             }
         }
 
         let mut total_damage = PixelRect::EMPTY;
-        let mut batch_page_rects: IdMap<[u32; 2], PixelRect> = IdMap::default();
-        let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
-        let mut batch_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
+        let (mut batch_page_rects, mut batch_page_slots, mut batch_pages) = (IdMap::default(), IdMap::default(), BTreeSet::new());
         let mut prepared_chunks = Vec::with_capacity(binned_chunks.len());
-        let (mut initialized, mut cursor, reservoir_buf) = {
+        let (mut initialized, mut cursor, mut pending_group, reservoir_buf) = {
             let wet = self.stamp.active.as_ref().unwrap().wet_mix.as_ref().unwrap();
-            (wet.initialized, wet.cursor, wet.reservoir.clone())
+            (wet.initialized, wet.cursor, wet.pending_group.clone(), wet.reservoir.clone())
         };
         {
             let active = self.stamp.active.as_ref().unwrap();
-            let slots = &active.committed_slots;
-            let amounts = &active.wet_mix.as_ref().unwrap().amount_slots;
+            let wet = active.wet_mix.as_ref().unwrap();
+            let slots = if preview { &active.preview_slots } else { &active.committed_slots };
+            let amounts = &wet.amount_slots;
             for (chunk, mut binned) in binned_chunks {
-                let Some((pickup_dabs, deposit_dabs)) =
-                    prepare_wet_microbatch(&style, chunk, extent, &mut cursor, &mut binned, |c| slots[&c], |c| amounts[&c])
-                else {
-                    continue;
-                };
-                let (grid_origin_dims, slot_grid) = if binned.touched_slots.is_empty() {
-                    ([0, 0, 1, 1], vec![-1i32])
-                } else {
-                    let (mut min_sx, mut min_sy, mut max_sx, mut max_sy) = (u32::MAX, u32::MAX, 0u32, 0u32);
-                    for &[sx, sy] in &binned.touched_slots {
-                        min_sx = min_sx.min(sx); min_sy = min_sy.min(sy); max_sx = max_sx.max(sx); max_sy = max_sy.max(sy);
+                if let Some(sub) = sub_range && !sub.is_first {
+                    let Some(carry) = pending_group.as_ref() else { continue; };
+                    build_wet_jobs(&mut binned, carry.dab_count, |c| slots[&c], |c| amounts[&c]);
+                    if !binned.jobs.is_empty() {
+                        prepared_chunks.push(PreparedWetMicrobatch {
+                            pickup_dabs: Vec::new(), initialized: true, grid_origin_dims: [0, 0, 1, 1], slot_grid: vec![-1],
+                            jobs: binned.jobs, tile_size: binned.tile_size, accum_flags: carry.accum_flags, deposit_dabs: carry.deposit_dabs,
+                        });
                     }
-                    let (gw, gh) = ((max_sx - min_sx + 1) as usize, (max_sy - min_sy + 1) as usize);
-                    let mut slot_grid = vec![-1i32; gw * gh];
-                    for sy in min_sy..=max_sy {
-                        for sx in min_sx..=max_sx {
-                            if let Some(&slot) = slots.get(&[sx, sy]) {
-                                slot_grid[(sy - min_sy) as usize * gw + (sx - min_sx) as usize] = slot as i32;
+                    if sub.is_last { pending_group = None; }
+                } else {
+                    let Some((pickup_dabs, deposit_dabs)) =
+                        prepare_wet_microbatch(&style, chunk, extent, &mut cursor, &mut binned, |c| slots[&c], |c| amounts[&c])
+                    else { continue; };
+                    let (grid_origin_dims, slot_grid) = if binned.touched_slots.is_empty() {
+                        ([0, 0, 1, 1], vec![-1i32])
+                    } else {
+                        let (mut min_sx, mut min_sy, mut max_sx, mut max_sy) = (u32::MAX, u32::MAX, 0u32, 0u32);
+                        for &[sx, sy] in &binned.touched_slots {
+                            (min_sx, min_sy, max_sx, max_sy) = (min_sx.min(sx), min_sy.min(sy), max_sx.max(sx), max_sy.max(sy));
+                        }
+                        let (gw, gh) = ((max_sx - min_sx + 1) as usize, (max_sy - min_sy + 1) as usize);
+                        let mut grid = vec![-1i32; gw * gh];
+                        for sy in min_sy..=max_sy {
+                            for sx in min_sx..=max_sx {
+                                if let Some(&slot) = slots.get(&[sx, sy]) { grid[(sy - min_sy) as usize * gw + (sx - min_sx) as usize] = slot as i32; }
                             }
                         }
+                        ([min_sx as i32, min_sy as i32, gw as i32, gh as i32], grid)
+                    };
+                    let accum_flags = accum_flags(&style, &binned);
+                    if let Some(sub) = sub_range {
+                        pending_group = (!sub.is_last).then_some(WetGroupCarry { deposit_dabs, dab_count: pickup_dabs.len() as u32, accum_flags });
                     }
-                    ([min_sx as i32, min_sy as i32, gw as i32, gh as i32], slot_grid)
-                };
-                let accum_flags = accum_flags(&style, &binned);
-                prepared_chunks.push(PreparedWetMicrobatch {
-                    pickup_dabs,
-                    initialized,
-                    grid_origin_dims,
-                    slot_grid,
-                    jobs: binned.jobs,
-                    tile_size: binned.tile_size,
-                    accum_flags,
-                    deposit_dabs,
-                });
-                initialized = true;
+                    prepared_chunks.push(PreparedWetMicrobatch {
+                        pickup_dabs, initialized, grid_origin_dims, slot_grid,
+                        jobs: binned.jobs, tile_size: binned.tile_size, accum_flags, deposit_dabs,
+                    });
+                    initialized = true;
+                }
                 for dab in chunk {
-                    if let Some((min_x, min_y, max_x, max_y)) = dab_pixel_bounds(dab, analytic, extent) {
-                        let rect = PixelRect::new(min_x, min_y, max_x, max_y);
-                        let expanded = if halo > 0 { rect.expand(halo, extent) } else { rect };
-                        record_rect_pages(&mut batch_page_rects, expanded);
-                        record_rect_page_slots(&mut batch_page_slots, expanded);
+                    let bounds = if live_edit {
+                        layer_render::stamp_dab_pixel_bounds_for_style(dab, &style, extent, 0)
+                    } else {
+                        dab_pixel_bounds(dab, analytic, extent)
+                    };
+                    if let Some((mut x0, mut y0, mut x1, mut y1)) = bounds {
+                        if let Some(([cx0, cy0, cx1, cy1], _)) = tile_clip {
+                            (x0, y0, x1, y1) = (x0.max(cx0), y0.max(cy0), x1.min(cx1), y1.min(cy1));
+                        }
+                        if x0 < x1 && y0 < y1 {
+                            let rect = PixelRect::new(x0, y0, x1, y1);
+                            let expanded = if halo > 0 { rect.expand(halo, extent) } else { rect };
+                            record_rect_pages(&mut batch_page_rects, expanded);
+                            record_rect_page_slots(&mut batch_page_slots, expanded);
+                        }
                     }
                 }
                 for &slot_coord in &binned.touched_slots { insert_slot_pages(&mut batch_pages, slot_coord, halo, extent); }
@@ -4819,23 +4941,23 @@ impl WgpuRasterizer {
         }
         {
             let wet = self.stamp.active.as_mut().unwrap().wet_mix.as_mut().unwrap();
-            wet.initialized = initialized;
-            wet.cursor = cursor;
+            (wet.initialized, wet.cursor, wet.pending_group) = (initialized, cursor, pending_group);
         }
         if !prepared_chunks.is_empty() {
             let empty_pool = || self.preview_buf("stamp wet empty pool", 16, wgpu::BufferUsages::STORAGE);
-            let pool_buf = self.stamp.pools[storage.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
-            let amount_buf = self.stamp.pools[StorageMode::Scalar.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
+            let pools = if preview { &self.stamp.preview_pools } else { &self.stamp.pools };
+            let pool_buf = pools[storage.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
+            let amount_buf = pools[StorageMode::Scalar.index()].as_ref().map_or_else(&empty_pool, |p| p.buffer().clone());
             self.dispatch_wet_microbatches(
                 encoder, &style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, &tip.view, second_view.as_ref(), &selection,
                 &pool_buf, &amount_buf, &reservoir_buf, &prepared_chunks,
             );
         }
         if total_damage.is_empty() {
-            if prepared_chunks.is_empty() && need_new {
+            if prepared_chunks.is_empty() && need_new && sub_range.is_none() {
                 self.stamp.active = None;
             } else if let Some(active) = self.stamp.active.as_mut() {
-                active.last_submission = Some(receipt);
+                if preview { active.last_preview_submission = Some(receipt); } else { active.last_submission = Some(receipt); }
             }
             return Ok(PixelRect::EMPTY);
         }
@@ -4843,14 +4965,7 @@ impl WgpuRasterizer {
         let dirty = if halo > 0 { total_damage.expand(halo, extent) } else { total_damage };
         let generation = self.stamp.bump_generation();
         if let Some(active) = self.stamp.active.as_mut() {
-            active.committed_pages.extend(batch_pages.iter().copied());
-            active.committed_bounds = active.committed_bounds.union(total_damage);
-            active.generation = generation;
-            for &page in &batch_pages {
-                active.committed_page_generations.insert(page, generation);
-                active.committed_page_names.insert(page, ContentName::fresh());
-            }
-            active.last_submission = Some(receipt);
+            active.record_batch_pages(preview, &batch_pages, &batch_page_rects, &batch_page_slots, total_damage, generation, receipt);
         }
         self.stamp.note_frame_page_damage(target, &batch_page_rects);
         self.stamp.note_frame_page_slots(target, &batch_page_slots);
@@ -5740,7 +5855,7 @@ impl WgpuRasterizer {
             "stamp swatch pool", (u64::from(nx * ny) * storage.slot_bytes()).max(16), wgpu::BufferUsages::STORAGE,
         );
         let ts = binning::choose_tile_size(&style, &request.dabs, src_extent, 0);
-        let limit = crate::brush_stamp::MAX_PAIRS_PER_SUBMISSION;
+        let limit = layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION;
         let (mut chunks, mut start) = (VecDeque::new(), 0usize);
         while start < request.dabs.len() {
             let (mut end, mut est) = (start, 0u64);
@@ -5756,7 +5871,7 @@ impl WgpuRasterizer {
             loop {
                 let binned = bin_dabs_shifted(
                     &style, &request.dabs[start..end], src_extent, tip.metrics(), space, storage, relief,
-                    grain_tile, grain_axes, grain_extent, None, 0, start as u64,
+                    grain_tile, grain_axes, grain_extent, None, 0, start as u64, None, None,
                 );
                 let visits: u64 = binned.sub_tiles.iter().map(|(_, _, s)| u64::from(s.end - s.start)).sum();
                 let pairs = visits * u64::from(binned.tile_size).pow(2);
@@ -5904,7 +6019,7 @@ impl WgpuRasterizer {
         let mut group = Vec::new();
         let mut spent = 0u64;
         while let Some(&(_, cells)) = wet.chunks.front() {
-            if !group.is_empty() && spent.saturating_add(cells) > crate::brush_stamp::MAX_PAIRS_PER_SUBMISSION {
+            if !group.is_empty() && spent.saturating_add(cells) > layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION {
                 break;
             }
             let (chunk, _) = wet.chunks.pop_front().unwrap();

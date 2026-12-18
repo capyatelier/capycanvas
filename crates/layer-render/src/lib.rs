@@ -674,6 +674,222 @@ pub fn stamp_wet_work(
     (taken, cells)
 }
 
+pub const MAX_STAMP_PAIRS_PER_SUBMISSION: u64 = 1 << 20;
+pub const LIVE_EDIT_PREVIEW_PAIRS: u64 = 1 << 19;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StampSubRange {
+    pub tile_clip: [u32; 4],
+    pub is_first: bool,
+    pub is_last: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StampStepCost {
+    pub pairs: u64,
+    pub work: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StampCursor {
+    pub tile: [u32; 2],
+    pub dab: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StampStepPlan {
+    pub dabs: [usize; 2],
+    pub tile_size: Option<u32>,
+    pub sub_range: Option<StampSubRange>,
+    pub next_cursor: Option<StampCursor>,
+    pub cost: StampStepCost,
+}
+
+pub fn stamp_second_style(style: &DabStyle, second: &layer_core::BrushSecondTip) -> DabStyle {
+    DabStyle {
+        mode: DabMode::Paint,
+        blend_space: layer_core::BlendSpace::Linear,
+        tip: second.tip.clone(),
+        opacity: 1.0,
+        alpha_locked: false,
+        grain: None,
+        rendering: layer_core::BrushRendering {
+            accumulation: layer_core::BrushAccumulation::Max,
+            anti_aliasing: style.rendering.anti_aliasing || second.mode.shades(),
+            ..Default::default()
+        },
+        selection: None,
+        ..style.clone()
+    }
+}
+
+pub fn stamp_second_hit(hit: &Dab) -> Dab {
+    Dab { color_rgba_linear: [0.0, 0.0, 0.0, 1.0], ..*hit }
+}
+
+type PixelBox = (u32, u32, u32, u32);
+
+fn stamp_group_metrics(bounds: impl Iterator<Item = PixelBox>) -> (u32, u64, u64) {
+    const SIZES: [u32; 3] = [16, 32, 64];
+    let (mut scores, mut pairs, mut n) = ([0u64; 3], [0u64; 3], 0u64);
+    for (x0, y0, x1, y1) in bounds {
+        n += 1;
+        for (slot, &s) in SIZES.iter().enumerate() {
+            let tiles = u64::from(x1.div_ceil(s) - x0 / s) * u64::from(y1.div_ceil(s) - y0 / s);
+            let area = u64::from(s) * u64::from(s);
+            scores[slot] = scores[slot].saturating_add(tiles * (area + 512));
+            pairs[slot] = pairs[slot].saturating_add(tiles * area);
+        }
+    }
+    let best = (0..3).min_by_key(|&i| scores[i]).unwrap();
+    (SIZES[best], pairs[best], n)
+}
+
+pub fn stamp_tile_size(style: &DabStyle, dabs: &[Dab], extent: [u32; 2], display_shift: u32) -> u32 {
+    stamp_group_metrics(dabs.iter().filter_map(|dab| {
+        let dab = stamp_hairline(*dab, style, display_shift);
+        (dab.is_second_tip() || stamp_dab_is_fed(style.rendering.accumulation, &dab))
+            .then(|| stamp_dab_pixel_bounds_for_style(&dab, style, extent, display_shift))?
+    })).0
+}
+
+fn stamp_step_bounds(style: &DabStyle, second: Option<&DabStyle>, dab: &Dab, extent: [u32; 2]) -> Option<PixelBox> {
+    let (style, dab) = if dab.is_second_tip() { (second?, stamp_second_hit(dab)) } else { (style, *dab) };
+    let dab = stamp_hairline(dab, style, 0);
+    stamp_dab_is_fed(style.rendering.accumulation, &dab).then(|| stamp_dab_pixel_bounds_for_style(&dab, style, extent, 0))?
+}
+
+fn wet_overhead(style: &DabStyle, n: u64, with_pickup: bool) -> u64 {
+    if n == 0 { return 0; }
+    let pickup = if with_pickup { n * (4_096 + if style.wet_mix.blur > 0.0 { 8_192 } else { 0 }) } else { 0 };
+    pickup + 16_384
+}
+
+struct StampTiles {
+    lo: [u32; 2],
+    w: u32,
+    h: u32,
+    boxes: Vec<Option<[u32; 4]>>,
+    counts: Vec<i64>,
+}
+
+impl StampTiles {
+    fn new(bounds: &[Option<PixelBox>], ts: u32) -> Self {
+        let boxes: Vec<_> = bounds.iter().map(|b| b.map(|(x0, y0, x1, y1)| [x0 / ts, y0 / ts, x1.div_ceil(ts), y1.div_ceil(ts)])).collect();
+        let lo = boxes.iter().flatten().fold([u32::MAX; 2], |l, b| [l[0].min(b[0]), l[1].min(b[1])]);
+        let hi = boxes.iter().flatten().fold([0; 2], |h, b| [h[0].max(b[2]), h[1].max(b[3])]);
+        let (w, h, stride) = (hi[0].saturating_sub(lo[0]), hi[1].saturating_sub(lo[1]), hi[0].saturating_sub(lo[0]) as usize + 1);
+        let mut counts = vec![0i64; stride * (h as usize + 1)];
+        for [x0, y0, x1, y1] in boxes.iter().flatten().map(|b| [b[0] - lo[0], b[1] - lo[1], b[2] - lo[0], b[3] - lo[1]].map(|v| v as usize)) {
+            for (i, d) in [(y0 * stride + x0, 1), (y0 * stride + x1, -1), (y1 * stride + x0, -1), (y1 * stride + x1, 1)] { counts[i] += d; }
+        }
+        for i in (1..counts.len()).filter(|i| i % stride != 0) { counts[i] += counts[i - 1]; }
+        for i in stride..counts.len() { counts[i] += counts[i - stride]; }
+        Self { lo, w, h, boxes, counts }
+    }
+
+    fn count(&self, x: u32, y: u32) -> u64 {
+        self.counts[y as usize * (self.w as usize + 1) + x as usize] as u64
+    }
+}
+
+fn stamp_tile_cost(entries: u64, ts: u32, wet_oh: Option<u64>) -> StampStepCost {
+    let pairs = entries.saturating_mul(u64::from(ts * ts));
+    StampStepCost { pairs, work: pairs.saturating_add(wet_oh.unwrap_or(entries.saturating_mul(256))) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stamp_tile_step(
+    bounds: &[Option<PixelBox>], ts: u32, extent: [u32; 2], cursor: Option<StampCursor>,
+    split_stack: bool, wet_oh: Option<u64>, max_work: u64, max_pairs: u64,
+) -> StampStepPlan {
+    let t = StampTiles::new(bounds, ts);
+    let fits = |e: u64| { let c = stamp_tile_cost(e, ts, wet_oh); c.pairs <= max_pairs && c.work <= max_work };
+    let (w, h, [lx, ly]) = (t.w, t.h, t.lo);
+    if w == 0 || h == 0 {
+        return StampStepPlan { dabs: [0, bounds.len()], tile_size: Some(ts), ..Default::default() };
+    }
+    let nonempty = |from: u32| (from..w * h).find(|&i| t.count(i % w, i / w) > 0).map(|i| ([i % w, i / w], 0));
+    let ([cx, cy], dab) = cursor.map_or_else(|| nonempty(0).unwrap_or(([0, 0], 0)), |c| ([c.tile[0] - lx, c.tile[1] - ly], c.dab));
+    let row = |y: u32| (0..w).map(|x| t.count(x, y)).sum::<u64>();
+    let (rect, e, next, dabs) = if dab == 0 && (0..cx).all(|x| t.count(x, cy) == 0) && fits(row(cy)) {
+        let (mut e, mut ey) = (row(cy), cy + 1);
+        while ey < h && fits(e + row(ey)) { e += row(ey); ey += 1; }
+        ([0, cy, w, ey], e, nonempty(ey * w), [0, bounds.len()])
+    } else if dab == 0 && (fits(t.count(cx, cy)) || !split_stack) {
+        let (mut e, mut ex) = (t.count(cx, cy), cx + 1);
+        while ex < w && fits(e + t.count(ex, cy)) { e += t.count(ex, cy); ex += 1; }
+        ([cx, cy, ex, cy + 1], e, nonempty(cy * w + ex), [0, bounds.len()])
+    } else {
+        let tile = [cx + lx, cy + ly];
+        let touches = |b: &Option<[u32; 4]>| b.is_some_and(|[x0, y0, x1, y1]| x0 <= tile[0] && tile[0] < x1 && y0 <= tile[1] && tile[1] < y1);
+        let (mut e, mut end) = (0u64, dab);
+        while end < bounds.len() && !(touches(&t.boxes[end]) && e > 0 && !fits(e + 1)) {
+            e += u64::from(touches(&t.boxes[end]));
+            end += 1;
+        }
+        let next = if end < bounds.len() { Some(([cx, cy], end)) } else { nonempty(cy * w + cx + 1) };
+        ([cx, cy, cx + 1, cy + 1], e, next, [dab, end])
+    };
+    let next_cursor = next.map(|([x, y], dab)| StampCursor { tile: [x + lx, y + ly], dab });
+    let tile_clip = [(rect[0] + lx) * ts, (rect[1] + ly) * ts, ((rect[2] + lx) * ts).min(extent[0]), ((rect[3] + ly) * ts).min(extent[1])];
+    StampStepPlan {
+        dabs,
+        tile_size: Some(ts),
+        sub_range: Some(StampSubRange { tile_clip, is_first: cursor.is_none(), is_last: next_cursor.is_none() }),
+        next_cursor,
+        cost: stamp_tile_cost(e, ts, wet_oh),
+    }
+}
+
+fn stamp_hot_tile_size(bounds: &[Option<PixelBox>], preferred: u32, fits: impl Fn(StampStepCost) -> bool, wet_oh: Option<u64>) -> u32 {
+    let hottest = |ts| { let t = StampTiles::new(bounds, ts); (0..t.h).flat_map(|y| (0..t.w).map(move |x| (x, y))).map(|(x, y)| t.count(x, y)).max() };
+    [64u32, 32].into_iter().filter(|&ts| ts <= preferred).find(|&ts| fits(stamp_tile_cost(hottest(ts).unwrap_or(0), ts, wet_oh))).unwrap_or(16)
+}
+
+pub fn stamp_step_plan(
+    batch: &DabBatch, slice: &[Dab], extent: [u32; 2], exchanged: u32,
+    resume: Option<(u32, StampCursor)>, max_work: u64, max_pairs: u64,
+) -> StampStepPlan {
+    let (style, is_mask) = (&batch.style, batch.target.is_coverage());
+    let second = stamp_second_field(style, is_mask).map(|s| stamp_second_style(style, s));
+    let bounds_of = |dabs: &[Dab]| -> Vec<_> { dabs.iter().map(|d| stamp_step_bounds(style, second.as_ref(), d, extent)).collect() };
+    let fits = |c: StampStepCost| c.pairs <= max_pairs && c.work <= max_work;
+    if style.stamp_wet_mix() && !is_mask {
+        let mut groups = stamp_wet_groups(slice, style.wet_microbatch_k(), exchanged);
+        if let Some((ts, cursor)) = resume {
+            let bounds = bounds_of(groups.next().unwrap_or_default());
+            let oh = wet_overhead(style, bounds.iter().flatten().count() as u64, false);
+            return stamp_tile_step(&bounds, ts, extent, Some(cursor), false, Some(oh), max_work, max_pairs);
+        }
+        let (mut taken, mut cost) = (0usize, StampStepCost::default());
+        for group in groups {
+            let bounds = bounds_of(group);
+            let (ts, gp, n) = stamp_group_metrics(bounds.iter().flatten().copied());
+            let oh = wet_overhead(style, n, true);
+            let next = StampStepCost { pairs: cost.pairs.saturating_add(gp), work: cost.work.saturating_add(gp).saturating_add(oh) };
+            if !fits(next) {
+                if taken > 0 { break; }
+                let ts = stamp_hot_tile_size(&bounds, ts, fits, Some(oh));
+                return stamp_tile_step(&bounds, ts, extent, None, false, Some(oh), max_work, max_pairs);
+            }
+            (cost, taken) = (next, taken + group.len());
+        }
+        return StampStepPlan { dabs: [0, taken], cost, ..Default::default() };
+    }
+    let bounds = bounds_of(slice);
+    if let Some((ts, cursor)) = resume {
+        return stamp_tile_step(&bounds, ts, extent, Some(cursor), true, None, max_work, max_pairs);
+    }
+    let (ts, pairs, _) = stamp_group_metrics(bounds.iter().flatten().copied());
+    let total = stamp_tile_cost(pairs / u64::from(ts * ts), ts, None);
+    if fits(total) {
+        return StampStepPlan { dabs: [0, slice.len()], tile_size: Some(ts), cost: total, ..Default::default() };
+    }
+    let ts = stamp_hot_tile_size(&bounds, ts, fits, None);
+    stamp_tile_step(&bounds, ts, extent, None, true, None, max_work, max_pairs)
+}
+
 pub fn covered_tiles(rect: Rect) -> u32 {
     if rect.is_empty() {
         return 0;
@@ -1081,16 +1297,57 @@ pub enum LiveEditFrameMode {
 pub struct LiveEditFrame {
     pub attempt: StrokeId,
     pub candidate: u64,
+    pub scene: u64,
+    pub ordinal: u32,
+    pub carried_before: bool,
     pub target: SourceTarget,
     pub mode: LiveEditFrameMode,
+    pub sub_range: Option<StampSubRange>,
+    pub tile_size: Option<u32>,
+    pub step_work: u64,
+}
+
+impl LiveEditFrame {
+    pub fn new(attempt: StrokeId, candidate: u64, target: SourceTarget, mode: LiveEditFrameMode) -> Self {
+        Self { attempt, candidate, scene: 0, ordinal: 0, carried_before: false, target, mode, sub_range: None, tile_size: None, step_work: 0 }
+    }
+
+    pub fn receipt(&self) -> LiveEditReceipt {
+        LiveEditReceipt { scene: self.scene, attempt: self.attempt, candidate: self.candidate, ordinal: self.ordinal, carried_before: self.carried_before }
+    }
+
+    pub fn outcome(&self, kind: LiveEditOutcomeKind) -> LiveEditOutcome {
+        LiveEditOutcome { receipt: self.receipt(), kind }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LiveEditReceipt {
+    pub scene: u64,
+    pub attempt: StrokeId,
+    pub candidate: u64,
+    pub ordinal: u32,
+    pub carried_before: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LiveEditOutcome {
-    Rendered { attempt: StrokeId, candidate: u64 },
-    IntentionalEmpty { attempt: StrokeId, candidate: u64 },
-    Deferred { attempt: StrokeId, candidate: u64 },
-    Refused { attempt: StrokeId, candidate: u64 },
+pub enum LiveEditOutcomeKind {
+    Rendered,
+    IntentionalEmpty,
+    Deferred,
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveEditOutcome {
+    pub receipt: LiveEditReceipt,
+    pub kind: LiveEditOutcomeKind,
+}
+
+impl LiveEditOutcome {
+    pub fn drawn(&self) -> bool {
+        matches!(self.kind, LiveEditOutcomeKind::Rendered | LiveEditOutcomeKind::IntentionalEmpty)
+    }
 }
 
 pub fn withdraw_stroke(batches: &mut Vec<DabBatch>, dabs: &mut Vec<Dab>, stroke: StrokeId, drew: bool) -> bool {
@@ -1821,7 +2078,7 @@ pub trait CanvasRenderer {
     fn memory_headroom(&self) -> Option<u64> {
         None
     }
-    fn take_paint_timing(&self) -> Option<(u64, f64)> {
+    fn take_paint_timing(&self) -> Option<(u64, f64, bool)> {
         None
     }
     fn new_drawing_working_bytes(&self, _viewport: [u32; 2]) -> Option<u64> { None }
@@ -1836,7 +2093,9 @@ pub trait CanvasRenderer {
     fn set_stamp_display(&mut self, _display: StampDisplay) {}
     fn set_live_edit_frame(&mut self, _frame: Option<LiveEditFrame>) {}
     fn set_scene_preview_active(&mut self, _active: bool) {}
+    fn set_shared_dabs(&mut self, _dabs: Option<std::sync::Arc<[Dab]>>) {}
     fn take_live_edit_outcome(&mut self) -> Option<LiveEditOutcome> { None }
+    fn has_live_edit_outcomes(&self) -> bool { false }
     fn expedite_pending_merge(&mut self) {}
     fn cancel_active_stamp(&mut self, _target: SourceTarget, _stroke_id: StrokeId) {}
     fn next_frame(&self) -> FrameDemand { FrameDemand::Wait }

@@ -50,6 +50,7 @@ pub struct Stats {
     pub overview_presented: bool,
     /// Monotonic ns when the worker applied each paper relief.
     pub paper_overlays: Vec<u64>,
+    pub presented_live_candidates: u64,
 }
 struct Slot {
     query: wgpu::QuerySet,
@@ -93,6 +94,9 @@ impl Timing {
         stats.material_phases.push((self.id, metrics.material_cpu_ms));
         stats.source_transfers.push([self.id, metrics.source_upload_submissions,
             metrics.source_upload_peak_bytes]);
+    }
+    pub fn live_candidates(&self, presented: u64) {
+        self.stats.lock().unwrap().presented_live_candidates = presented;
     }
     pub fn paper_overlay(&self) {
         self.stats.lock().unwrap().paper_overlays.push((self.platform.monotonic_ns)());

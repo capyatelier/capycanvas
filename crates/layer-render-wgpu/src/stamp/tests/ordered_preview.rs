@@ -121,7 +121,7 @@ fn v1_dense_swatch_reaches_last_dab() {
     let image = swatch(&mut r, 712, dabs);
     let pairs = crate::test_support::take_brush_stamp_pairs();
     assert!(
-        pairs.len() > 1 && pairs.iter().all(|&p| (1..=crate::brush_stamp::MAX_PAIRS_PER_SUBMISSION).contains(&p)),
+        pairs.len() > 1 && pairs.iter().all(|&p| (1..=layer_render::MAX_STAMP_PAIRS_PER_SUBMISSION).contains(&p)),
         "{pairs:?}"
     );
     assert_eq!(value(&image, 40, 40)[3], 255);

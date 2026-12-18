@@ -6,6 +6,15 @@ fn pump_live_dabs(s: &mut UiSession<Recorder>, now_ns: u64) {
     }
 }
 
+fn drain_live_settle(s: &mut UiSession<Recorder>, start_ns: u64) {
+    let mut now = start_ns;
+    live_frame(s, now);
+    while s.engine.live_edit_settle_pending() {
+        now += 16_000_000;
+        live_frame(s, now);
+    }
+}
+
 fn live_frame(s: &mut UiSession<Recorder>, now_ns: u64) {
     pump_live_dabs(s, now_ns);
     s.frame(now_ns, now_ns).unwrap();
@@ -400,6 +409,9 @@ fn edit_last_stroke_keeps_each_released_preview_until_its_settled_stroke_is_draw
         contact(&mut s, gesture, setting.id, ContactPhase::Down, setting.value);
         contact(&mut s, gesture, setting.id, ContactPhase::Move, value);
         live_frame(&mut s, 0);
+        while s.engine.live_edit_work_pending() {
+            live_frame(&mut s, 0);
+        }
         if !s.engine.live_edit_preview_active() {
             assert!(wet.contains(&setting.id), "{} previews", setting.id);
             contact(&mut s, gesture, setting.id, ContactPhase::Cancel, value);
@@ -586,7 +598,9 @@ fn edit_last_stroke_invalidation_matrix_and_color_keeps_original() {
     let mut s = fresh();
     s.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
     live_frame(&mut s, 200_000_000);
-    assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
+    live_frame(&mut s, 220_000_000);
+    assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
+    assert_eq!(s.engine.live_edit_accepted_brush().unwrap().wet_mix.dilution, 0.5);
 
     let mut s = fresh();
     invoke(&mut s, CommandId::Undo);
@@ -939,19 +953,17 @@ fn edit_last_stroke_refused_edit_keeps_accepted_brush_and_user_setting() {
 
     s.dispatch(UiAction::SetToolSetting { id: "count".into(), value: 16.0 }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.01 }).unwrap();
-    live_frame(&mut s, 200_000_000);
-    live_frame(&mut s, 220_000_000);
+    drain_live_settle(&mut s, 200_000_000);
     let accepted_before_refusal = s.engine.live_edit_accepted_brush().unwrap().clone();
 
     s.dispatch(UiAction::SetBrushSize { value: 1.0 }).unwrap();
-    live_frame(&mut s, 260_000_000);
+    drain_live_settle(&mut s, 260_000_000);
     assert_eq!(s.engine.configured_brush().diameter, 1.0);
     assert_eq!(s.engine.live_edit_accepted_brush().unwrap().diameter, accepted_before_refusal.diameter);
 
     let next_hardness = if (accepted_before_refusal.hardness - 0.35).abs() > 0.1 { 0.35 } else { 0.75 };
     s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: next_hardness }).unwrap();
-    live_frame(&mut s, 300_000_000);
-    live_frame(&mut s, 320_000_000);
+    drain_live_settle(&mut s, 300_000_000);
     let accepted_next = s.engine.live_edit_accepted_brush().unwrap();
     assert!((accepted_next.hardness - next_hardness).abs() < 1e-4);
     assert_eq!(accepted_next.diameter, accepted_before_refusal.diameter);
@@ -1589,25 +1601,22 @@ fn edit_last_stroke_brush_undo_after_refusal_and_reset_setting_atomic_release() 
 
     s.dispatch(UiAction::SetToolSetting { id: "count".into(), value: 16.0 }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.01 }).unwrap();
-    live_frame(&mut s, 200_000_000);
-    live_frame(&mut s, 220_000_000);
+    drain_live_settle(&mut s, 200_000_000);
     let accepted_before = s.engine.live_edit_accepted_brush().unwrap().clone();
 
     s.dispatch(UiAction::SetBrushSize { value: 1.0 }).unwrap();
-    live_frame(&mut s, 260_000_000);
+    drain_live_settle(&mut s, 260_000_000);
     assert_eq!(s.engine.live_edit_accepted_brush().unwrap().diameter, accepted_before.diameter);
 
     let orig_hardness = accepted_before.hardness;
     let next_hardness = if (orig_hardness - 0.35).abs() > 0.1 { 0.35 } else { 0.75 };
     s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: next_hardness }).unwrap();
-    live_frame(&mut s, 300_000_000);
-    live_frame(&mut s, 320_000_000);
+    drain_live_settle(&mut s, 300_000_000);
     assert!((s.engine.live_edit_accepted_brush().unwrap().hardness - next_hardness).abs() < 1e-4);
 
     s.state.notice = None;
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
-    live_frame(&mut s, 340_000_000);
-    live_frame(&mut s, 360_000_000);
+    drain_live_settle(&mut s, 340_000_000);
     let after_undo = s.engine.live_edit_accepted_brush().unwrap();
     assert!(
         (after_undo.hardness - orig_hardness).abs() < 1e-4,
@@ -2023,4 +2032,151 @@ fn edit_last_stroke_focus_refresh_invalidates_changed_same_preset_hardness() {
         layer_engine::LiveEditStatus::NoStroke,
         "focus refresh that changes hardness on the active preset must invalidate the live stroke"
     );
+}
+
+#[test]
+fn edit_last_stroke_works_for_wet_and_smudge_stamp_brushes() {
+    for (preset, strength_id, strength_value) in [
+        (DefaultBrushPreset::HogFlat, "flow", 0.35),
+        (DefaultBrushPreset::PaintingKnife, "flow", 0.4),
+        (DefaultBrushPreset::TexturedSmear, "pull", 0.72),
+    ] {
+        let mut s = session(Platform::Gtk);
+        s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+        draw_live_stroke(&mut s, 10_000_000);
+        assert!(
+            matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }),
+            "{preset:?}: must be Ready"
+        );
+        let original_color = s.engine.live_edit_accepted_brush().unwrap().color_rgba_linear;
+
+        invoke(&mut s, CommandId::EditLastStroke);
+        let bar = s
+            .state
+            .brush_settings
+            .as_ref()
+            .and_then(|v| v.edit_last_stroke.as_ref())
+            .expect("edit_last_stroke toggle bar");
+        assert!(bar.active && bar.status.is_none(), "{preset:?}: expected active bar without unavailable status, got {bar:?}");
+
+        s.dispatch(UiAction::SetColor { rgba: [0.1, 0.9, 0.2, 1.0] }).unwrap();
+        let ctx = s.state.toolbar_context();
+        for (gesture_id, id, value) in [(1u64, "size", 160.0), (2u64, strength_id, strength_value)] {
+            s.dispatch(UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: id.into(),
+                    phase: ContactPhase::Down,
+                    value: Some(value),
+                    gesture_id,
+                }),
+            })
+            .unwrap();
+            s.dispatch(UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: id.into(),
+                    phase: ContactPhase::Move,
+                    value: Some(value),
+                    gesture_id,
+                }),
+            })
+            .unwrap();
+            let mut ts = 100_000_000 + gesture_id * 100_000_000;
+            for _ in 0..32 {
+                live_frame(&mut s, ts);
+                ts += 16_000_000;
+                if !s.engine.live_edit_work_pending() {
+                    break;
+                }
+            }
+            assert!(s.engine.backend().live_preview_submits > 0, "{preset:?} {id}: preview submitted");
+            s.dispatch(UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: id.into(),
+                    phase: ContactPhase::Up,
+                    value: Some(value),
+                    gesture_id,
+                }),
+            })
+            .unwrap();
+            for _ in 0..32 {
+                live_frame(&mut s, ts);
+                ts += 16_000_000;
+                if !s.engine.live_edit_settle_pending() && !s.engine.live_edit_work_pending() {
+                    break;
+                }
+            }
+            assert!(!s.engine.live_edit_settle_pending(), "{preset:?} {id}: settled");
+        }
+        assert_eq!(s.engine.live_edit_accepted_brush().unwrap().diameter, 160.0);
+        assert_eq!(
+            s.engine.live_edit_accepted_brush().unwrap().color_rgba_linear,
+            original_color,
+            "{preset:?}: live edit keeps original stroke color"
+        );
+
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke, "{preset:?}: switching brush ends stroke");
+    }
+}
+
+#[test]
+fn edit_last_stroke_second_quick_release_settles_after_the_first_without_other_input() {
+    use layer_core::raster::{RasterData, RasterPlane, RasterTile, TILE_SIZE, TileBlob, TileKey};
+    let release = |s: &mut UiSession<Recorder>, value: f32, gesture_id: u64| {
+        let ctx = s.state.toolbar_context();
+        for phase in [ContactPhase::Down, ContactPhase::Up] {
+            s.dispatch(UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::ToolSettingContact { id: "size".into(), phase, value: Some(value), gesture_id }),
+            })
+            .unwrap();
+        }
+    };
+    for platform in [Platform::Gtk, Platform::Web] {
+        for preset in [DefaultBrushPreset::Paintbrush, DefaultBrushPreset::HogFlat] {
+            let label = format!("{platform:?} {preset:?}");
+            let mut s = session(platform);
+            s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+            draw_live_stroke(&mut s, 1_000_000_000);
+            invoke(&mut s, CommandId::EditLastStroke);
+            s.engine.backend_mut().hold_captures = true;
+            release(&mut s, 48.0, 7);
+            let mut now = 1_100_000_000;
+            for _ in 0..16 {
+                if !s.engine.backend().held_publications.is_empty() { break; }
+                pump_live_dabs(&mut s, now);
+                s.frame(now, now).unwrap();
+                now += 16_000_000;
+            }
+            assert_eq!(s.engine.backend().held_publications.len(), 1, "{label}: settle A is held");
+            release(&mut s, 72.0, 8);
+
+            let (target, publication) = s.engine.backend_mut().held_publications.pop().unwrap();
+            let descriptor = RasterPlane::Color.descriptor_for(
+                s.engine.document().composition().color,
+                s.engine.document().scene().color_mode(target),
+            );
+            let mut data = RasterData::default();
+            data.tiles.insert(
+                TileKey { plane: RasterPlane::Color, coordinate: [0, 0] },
+                RasterTile::backed(TileBlob::encode(descriptor, &vec![128; descriptor.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap()),
+            );
+            publication.publish(Ok(data)).unwrap();
+            s.engine.backend_mut().hold_captures = false;
+            pump_live_dabs(&mut s, now);
+            let _ = s.frame_demand();
+            s.frame(now, now).unwrap();
+            assert!(s.engine.live_edit_settle_pending(), "{label}: settle B is still to run");
+            for _ in 0..8 {
+                if !s.engine.live_edit_settle_pending() { break; }
+                now += 16_000_000;
+                pump_live_dabs(&mut s, now);
+                s.frame(now, now).unwrap();
+            }
+            assert!(!s.engine.live_edit_settle_pending(), "{label}: settle B finishes without other input");
+        }
+    }
 }
