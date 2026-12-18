@@ -215,7 +215,7 @@ impl RegionRequests {
         }).unwrap_or_else(||Ok((r.empty_paper_view.clone(),paper::Grain::FLAT,1)))
     }
     fn awaited_paper(&mut self,r:&WgpuRasterizer,request:&RegionRequest)->Result<(wgpu::TextureView,paper::Grain,u32),GpuRasterError> {
-        Self::paper(r,request).inspect_err(|error|if matches!(error,GpuRasterError::NotReady) {self.awaiting=Some(frame_demand::Producer::Class(frame_demand::Input::Decode));})
+        Self::paper(r,request).inspect_err(|error|if matches!(error,GpuRasterError::NotReady) {self.awaiting=Some(frame_demand::Producer::decode(r));})
     }
     fn await_lines(&mut self)->GpuRasterError {
         self.awaiting=self.flood.lines_submission().map(frame_demand::Producer::Gpu);
@@ -254,7 +254,7 @@ impl RegionRequests {
                 self.raw.tile_limit(Some(CLASSIFIED_TILES*if demand {self.pieces as usize}else{1}));
                 let classified=self.raw.encode_sampling(r,&base,encoder,self.sampling,admission);
                 self.raw.tile_limit(None);
-                if matches!(classified,Err(GpuRasterError::NotReady)) && !encoder.has_work() {self.awaiting=Some(self.raw.awaiting().unwrap_or(frame_demand::Producer::Class(frame_demand::Input::Decode)));}
+                if matches!(classified,Err(GpuRasterError::NotReady)) && !encoder.has_work() {self.awaiting=Some(self.raw.awaiting().unwrap_or_else(||frame_demand::Producer::decode(r)));}
                 classified?;
                 let cache=self.cache.as_mut().unwrap();cache.classified=true;cache.source=source;cache.sampling=self.sampling;
                 if cache.dirty.is_empty() {cache.seeded=Some(request.request_id);}

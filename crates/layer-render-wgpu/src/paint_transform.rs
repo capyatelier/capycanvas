@@ -597,7 +597,7 @@ impl PaintTransforms {
     pub fn prepare_standby(&mut self, r: &mut WgpuRasterizer, encoder: &mut crate::submission::CommandEncoder,
         packet: FramePacket<'_>, pixels: &[(SourceTarget, layer_core::Selection)], display: scene::scale::Request,
     ) -> Result<Option<frame_demand::UnitWait>, GpuRasterError> {
-        use frame_demand::{Input, Producer, UnitWait};
+        use frame_demand::{Producer, UnitWait};
         let scene = packet.scene;
         if pixels.is_empty() || self.0.iter().any(|state| state.preview.is_some()) { return Ok(None); }
         let eligible: Vec<_> = pixels.iter().enumerate()
@@ -658,7 +658,7 @@ impl PaintTransforms {
             match result {
                 Ok(()) => {}
                 Err(error) if error.is_preparation_pending() => {
-                    pending.get_or_insert_with(|| UnitWait::pending(&error, Producer::Class(Input::Decode)));
+                    pending.get_or_insert_with(|| UnitWait::pending(&error, Producer::decode(r)));
                 }
                 Err(error) => return Err(error),
             }

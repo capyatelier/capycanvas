@@ -517,7 +517,7 @@ pub(super) fn waiting_on(scene: &Scene, r: &WgpuRasterizer, declarations: u64, e
         GpuRasterError::Waiting(waiting) => Some(UnitWait::parked(waiting.need().clone(), Allowance::Fresh)),
         GpuRasterError::NotPublished => Some(UnitWait::input(Producer::Declaration(declarations))),
         _ if scene.compiling() => Some(UnitWait::input(Producer::Class(Input::Compile))),
-        _ => r.image_decode_waiting().then(|| UnitWait::input(Producer::Class(Input::Decode))),
+        _ => r.image_decode_waiting().then(|| UnitWait::input(Producer::decode(r))),
     }
 }
 

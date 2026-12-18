@@ -3942,6 +3942,7 @@ impl CanvasRenderer for WgpuRasterizer {
             std::mem::swap(&mut self.moving_images,&mut previous.moving_images);
             self.moving_projection=previous.moving_projection.take();
             self.moving_decode=previous.moving_decode.take();
+            self.preparation_progress=previous.preparation_progress;
             self.source_receipt=previous.source_receipt.take();
             self.source_results=std::mem::take(&mut previous.source_results);
             if let Some((_,queue))=&self.moving_decode {
@@ -5888,7 +5889,7 @@ impl WgpuRasterizer {
             let result = transforms.update_preview(self, &mut encoder, &preview, packet.scene, level);
             self.transforms = Some(transforms);
             self.transform_sources = result.as_ref().err().filter(|error| error.is_preparation_pending())
-                .map(|error| frame_demand::UnitWait::pending(error, frame_demand::Producer::Class(frame_demand::Input::Decode)));
+                .map(|error| frame_demand::UnitWait::pending(error, frame_demand::Producer::decode(self)));
             match result {
                 Err(GpuRasterError::TransformReach) => {
                     self.metrics.transform_reach_refusals += 1;

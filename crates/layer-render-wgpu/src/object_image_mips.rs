@@ -719,6 +719,15 @@ pub(crate) struct DecodeContext {
     wake: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     waiter: std::sync::Mutex<Option<std::task::Waker>>,
 }
+#[derive(Clone)]
+pub(crate) struct DecodeWait {
+    context: Weak<DecodeContext>,
+    capacity: Option<u64>,
+}
+impl PartialEq for DecodeWait {
+    fn eq(&self, other: &Self) -> bool { self.context.ptr_eq(&other.context) && self.capacity==other.capacity }
+}
+impl Eq for DecodeWait {}
 #[cfg(not(target_arch="wasm32"))]
 struct DecodeJob {sequence:u64,rank:Arc<AtomicU64>,request:MipDecodeRequest,context:Weak<DecodeContext>,input:Weak<DecodeInput>}
 #[cfg(not(target_arch="wasm32"))]
@@ -913,6 +922,18 @@ fn prepare_request(request:MipDecodeRequest,destination:RgbSpace,cache:&layer_co
     }
 }
 impl MipDecodeQueue {
+    pub(crate) fn wait_receipt(&self) -> DecodeWait {
+        #[cfg(not(target_arch="wasm32"))]
+        let capacity=self.waiting.filter(|&epoch|epoch==self.pool.epoch.load(Ordering::Acquire));
+        #[cfg(target_arch="wasm32")]
+        let capacity=None;
+        DecodeWait {context:Arc::downgrade(&self.context),capacity}
+    }
+    pub(crate) fn waits_on(&self, receipt:&DecodeWait) -> bool {
+        #[cfg(not(target_arch="wasm32"))]
+        if receipt.capacity.is_some_and(|epoch|epoch!=self.pool.epoch.load(Ordering::Acquire)) {return false;}
+        receipt.context.ptr_eq(&Arc::downgrade(&self.context))
+    }
     pub(crate) fn prioritize(&mut self,view:layer_render::ViewState,region:PixelRect) {
         #[cfg(not(target_arch="wasm32"))]
         if self.priority.is_none_or(|(previous,_)|previous!=view) {
@@ -1061,6 +1082,44 @@ pub(crate) mod tests {
         MipDecodeQueue {pool:idle_pool(capacity),context,waiting:None,results,ready,next_sequence:outstanding.len() as u64,
             outstanding:outstanding.into_iter().zip(0..).map(|(key,sequence)|Outstanding {sequence,key,region:PixelRect::EMPTY,class:Class::Visible,charge:working.charge(0),rank:Default::default(),
                 input:Arc::new(DecodeInput {samples:None,read:Ok(None)})}).collect(),working,priority:None}
+    }
+    #[cfg(not(target_arch="wasm32"))]
+    #[test]
+    fn a_decode_wait_stays_ready_after_its_result_is_consumed_and_the_queue_refills() {
+        use crate::frame_demand::{Allowance,Input,Producer,Turn,UnitWait};
+        let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let (_,results)=std::sync::mpsc::sync_channel(1);
+        r.moving_decode=Some((RgbSpace::Srgb,queued(results,Default::default(),vec![None],1)));
+        let wait=UnitWait::input(Producer::decode(&r));
+        assert_eq!(wait.observe(&r),Turn::Sleep(Input::Decode));
+        let mut newer=r.moving_decode.as_mut().unwrap().1.outstanding.pop().unwrap();
+        r.decode_consumed();
+        let queue=&mut r.moving_decode.as_mut().unwrap().1;
+        newer.sequence=queue.next_sequence;
+        queue.next_sequence+=1;
+        queue.outstanding.push(newer);
+        assert!(r.image_decode_waiting());
+        assert_eq!(wait.observe(&r),Turn::Enter(Allowance::Fresh));
+        let next=UnitWait::input(Producer::decode(&r));
+        assert_ne!(wait,next);
+        assert_eq!(next.observe(&r),Turn::Sleep(Input::Decode));
+
+        let queue=&mut r.moving_decode.as_mut().unwrap().1;
+        queue.outstanding.clear();
+        queue.waiting=Some(0);
+        let slot=UnitWait::input(Producer::decode(&r));
+        assert_eq!(slot.observe(&r),Turn::Sleep(Input::Decode));
+        let queue=&mut r.moving_decode.as_mut().unwrap().1;
+        queue.pool.epoch.store(1,Ordering::Release);
+        queue.waiting=Some(1);
+        assert_eq!(slot.observe(&r),Turn::Enter(Allowance::Fresh));
+        let next=UnitWait::input(Producer::decode(&r));
+        assert_ne!(slot,next);
+        assert_eq!(next.observe(&r),Turn::Sleep(Input::Decode));
+
+        let (_,results)=std::sync::mpsc::sync_channel(1);
+        r.moving_decode=Some((RgbSpace::Srgb,queued(results,Default::default(),vec![None],1)));
+        assert_eq!(next.observe(&r),Turn::Enter(Allowance::Fresh));
     }
     #[cfg(not(target_arch="wasm32"))]
     #[test]
