@@ -2278,6 +2278,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.append_vector_points_overlay(segments);
         self.append_crop_overlay(segments);
         self.append_clone_overlay(segments);
+        self.append_filter_handle_overlay(segments);
         self.append_last_stroke_overlay(segments);
         let transform = self.document_to_logical();
         let mut path = |points: &[Point], closed: bool, affine: layer_core::Affine| {
@@ -2312,7 +2313,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if matches!(
             self.layer_interaction.tool,
-            LayerCanvasTool::Select | LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. } | LayerCanvasTool::Gradient { .. }
+            LayerCanvasTool::Select | LayerCanvasTool::LassoFill | LayerCanvasTool::EncloseFill { .. }
         ) {
             path(
                 &self.layer_interaction.path,
@@ -2335,6 +2336,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 figure.shape != FigureShape::Line,
                 layer_core::Affine::translation(offset),
             );
+        }
+        if let LayerCanvasTool::Gradient { shape } = self.layer_interaction.tool
+            && let Some(&start) = self.layer_interaction.path.first()
+        {
+            let start_is_center = !matches!(shape, layer_core::GradientShape::Linear);
+            if let Some(&end) = self.layer_interaction.path.get(1) {
+                super::filter_handles::append_gradient_axis_overlay(
+                    segments,
+                    transform(start),
+                    transform(end),
+                    None,
+                    start_is_center,
+                );
+            } else {
+                super::filter_handles::append_handle_marker(segments, transform(start), start_is_center);
+            }
         }
     }
 }

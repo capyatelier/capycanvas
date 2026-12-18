@@ -4969,6 +4969,134 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn filter_handles_match_gradient_shader_and_raster_gradient_pixels() {
+        use layer_ui::{CommandId, ContactPhase, EffectAction, PointerButton, PointerKind, ToolOption, UiInput};
+
+        let document = layer_ui::new_drawing(512, 512, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+        let (_reference, mut host) = gpu_document_host(layer_ui::Platform::Mac, document);
+        host.resize(640, 640, 1.).unwrap();
+        let clock = std::cell::Cell::new(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let settle = |host: &mut NativeHost| {
+            frame_step(host, &clock, deadline);
+            while !host.startup.complete
+                || host.dirty
+                || host.session.frame_demand() != layer_render::FrameDemand::Wait
+                || host.session.engine().raster_backing_pending()
+            {
+                frame_step(host, &clock, deadline);
+            }
+        };
+        settle(&mut host);
+        host.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState {
+                layout: layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Mac),
+                ..Default::default()
+            }),
+        }).unwrap();
+        host.dispatch(UiAction::Invoke { command: CommandId::FitCanvas }).unwrap();
+        host.dispatch(serde_json::from_value(json!({"type":"set_color","rgba":[0.2, 0.45, 0.8, 1.0]})).unwrap()).unwrap();
+        for command in [CommandId::SelectAll, CommandId::FillSelection, CommandId::Deselect] {
+            host.dispatch(UiAction::Invoke { command }).unwrap();
+        }
+        settle(&mut host);
+        let filled = presented(&host, &[Point { x: 256., y: 256. }])[0];
+        assert!(
+            i32::from(filled[2]) > i32::from(filled[0]) + 40,
+            "expected opaque filled layer before gradient trial: {filled:?}"
+        );
+
+        let doc_to_surface = |host: &NativeHost, pt: Point| -> [f32; 2] {
+            let p = layer_core::Affine(host.session.state().camera.document_to_surface()).map(pt);
+            [p.x, p.y]
+        };
+        let drag_handle = |host: &mut NativeHost, id: u64, from: [f32; 2], to: [f32; 2]| {
+            for (phase, pos, dt) in [(ContactPhase::Down, from, 10), (ContactPhase::Move, to, 20), (ContactPhase::Up, to, 30)] {
+                let reply = host.session.input(UiInput::Pointer {
+                    id, kind: PointerKind::Mouse, phase, position: pos, button: PointerButton::Primary, time_ns: clock.get() + dt,
+                }).unwrap();
+                assert!(reply.handled && !reply.paint);
+                host.dirty = true;
+            }
+        };
+
+        host.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gradient_fill".into() } }).unwrap();
+        settle(&mut host);
+        for (style, target_start, target_end) in [
+            (0u32, Some(Point { x: 112., y: 256. }), Point { x: 400., y: 256. }),
+            (1, None, Point { x: 400., y: 256. }),
+            (2, None, Point { x: 400., y: 256. }),
+        ] {
+            let bar = host.session.state().settings_bar.clone().expect("gradient bar");
+            let layer = bar.entries.iter().filter_map(|e| e.item.as_ref()).find_map(|item| match &item.option {
+                ToolOption::Property { layer, .. } => Some(*layer),
+                _ => None,
+            }).expect("gradient trial layer");
+            host.dispatch(UiAction::Effect {
+                action: EffectAction::Set { layer, key: "style".into(), value: layer_core::EffectValue::Choice(style) },
+            }).unwrap();
+            settle(&mut host);
+            let mut segs = Vec::new();
+            if let Some(start_target) = target_start {
+                host.session.append_layer_overlay(&mut segs);
+                let axis = segs.iter().find(|s| s.marker == 1.).expect("gradient axis");
+                let start_surface = doc_to_surface(&host, start_target);
+                drag_handle(&mut host, 20 + u64::from(style), axis.from, start_surface);
+                settle(&mut host);
+                segs.clear();
+            }
+            host.session.append_layer_overlay(&mut segs);
+            let axis = segs.iter().find(|s| s.marker == 1.).expect("gradient axis");
+            let target_surface = doc_to_surface(&host, target_end);
+            drag_handle(&mut host, 10 + u64::from(style), axis.to, target_surface);
+            settle(&mut host);
+            segs.clear();
+            host.session.append_layer_overlay(&mut segs);
+            let axis = segs.iter().find(|s| s.marker == 1.).expect("moved axis");
+            let to_doc = host.session.state().camera.input_transform();
+            let start_doc = to_doc.map(Point { x: axis.from[0], y: axis.from[1] });
+            let end_doc = to_doc.map(Point { x: axis.to[0], y: axis.to[1] });
+            let pixels = presented(&host, &[start_doc, end_doc]);
+            assert!(pixels[0][0] < 30 && pixels[1][0] > 225, "style={style}: start={:?} end={:?}", pixels[0], pixels[1]);
+        }
+        let bar = host.session.state().settings_bar.clone().expect("gradient bar");
+        let apply = bar.completion.iter().find_map(|item| match &item.option {
+            ToolOption::Choice { items, .. } => items.first().map(|c| c.action.clone()),
+            _ => None,
+        }).expect("apply");
+        let preview = presented(&host, &[Point { x: 256., y: 256. }, Point { x: 400., y: 256. }]);
+        host.dispatch(UiAction::CanvasBarEdit { context: bar.context, action: Box::new(apply) }).unwrap();
+        settle(&mut host);
+        assert!(host.session.state().settings_bar.is_none(), "applying gradient_fill exits the trial");
+        let applied = presented(&host, &[Point { x: 256., y: 256. }, Point { x: 400., y: 256. }]);
+        assert_eq!(preview, applied, "gradient_fill handle preview matches committed pixels");
+        host.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        settle(&mut host);
+        assert_eq!(presented(&host, &[Point { x: 256., y: 256. }])[0], filled, "undo restores filled layer");
+
+        host.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::Tool {
+                tool: layer_ui::LayerCanvasTool::Gradient { shape: layer_core::GradientShape::Linear },
+            },
+        }).unwrap();
+        let from = doc_to_surface(&host, Point { x: 128., y: 256. });
+        let to = doc_to_surface(&host, Point { x: 384., y: 256. });
+        let t0 = clock.get();
+        let records = [
+            f64::from(from[0]), f64::from(from[1]), 1., 0., 0., 0., 0., (t0 + 1_000_000) as f64, 1.,
+            f64::from(to[0]), f64::from(to[1]), 1., 0., 0., 0., 0., (t0 + 2_000_000) as f64, 2.,
+            f64::from(to[0]), f64::from(to[1]), 1., 0., 0., 0., 0., (t0 + 3_000_000) as f64, 3.,
+        ];
+        pointer(&mut host, 50, 1, 0, &records, false).unwrap();
+        settle(&mut host);
+        let raster_px = presented(&host, &[Point { x: 132., y: 256. }, Point { x: 380., y: 256. }]);
+        assert!(
+            raster_px[0][0] < 100 && raster_px[1][0] > 200,
+            "raster gradient tool paints foreground-to-background between endpoints: {raster_px:?}"
+        );
+    }
 }
 
 #[cfg(all(test,not(target_arch="wasm32")))]

@@ -71,6 +71,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Some(pointer) = pointer {
             self.clone_source_input(pointer.id, ContactPhase::Cancel, pointer.position);
+            let _ = self.cancel_filter_handle_drag();
             self.interaction.pointer = None;
         }
         if let Some(contact) = contact {

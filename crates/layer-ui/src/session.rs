@@ -202,6 +202,8 @@ pub use workspace_session::{PreparedWorkspace, WorkspaceAccess};
 pub(crate) mod effects;
 #[path = "filter_trial.rs"]
 pub(crate) mod filter_trial;
+#[path = "filter_handles.rs"]
+pub(crate) mod filter_handles;
 #[path = "filter_previews.rs"]
 mod filter_previews;
 pub use filter_previews::{FilterPreviewCache, FilterPreviewStatus, FilterPreviewUpdate};
@@ -1750,6 +1752,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                             return Ok(reply);
                         }
+                        if self.cancel_filter_handle_drag() {
+                            self.interaction.pointer = None;
+                            reply.change = reply.change.merged(self.changed(regions::SETTINGS_BAR, true));
+                            reply.handled = true;
+                            return Ok(reply);
+                        }
                         let cancelled = self.cancel_layer_gesture()? | self.cancel_vector_stroke();
                         if cancelled || !self.canvas_contact_idle() {
                             if cancelled {
@@ -1902,7 +1910,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                             position,
                             navigation,
                         });
-                        if !trial_swallows && button == PointerButton::Primary && self.clone_source_contact(kind, position) {
+                        if trial_swallows && self.filter_handle_hit(position).is_some() {
+                            self.begin_filter_handle_contact(id, kind, position);
+                        } else if !trial_swallows && button == PointerButton::Primary && self.clone_source_contact(kind, position) {
                             self.begin_clone_source_contact(id, kind, position);
                         }
                     }
@@ -1910,7 +1920,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         && (!p.paint || (button==PointerButton::Primary && (phase!=ContactPhase::Down || !owned)))) {
                         reply.handled = true;
                         reply.paint = contact.paint;
-                        if let Some(change) = self.clone_source_input(id, phase, position) {
+                        if let Some(change) = self.filter_handle_input(id, kind, phase, position) {
+                            reply.change = change;
+                        } else if let Some(change) = self.clone_source_input(id, phase, position) {
                             reply.change = change;
                         } else if let Some(mut navigation) = contact.navigation {
                             reply.change = self.navigate_pointer(&mut navigation, contact.position, phase, position)?;
@@ -1946,6 +1958,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 reply.cancel_paint |= self.interaction.pointer.take().is_some_and(|p| p.paint)
                     || self.input_pending
                     || self.engine.has_active_stroke();
+                if self.cancel_filter_handle_drag() {
+                    reply.change = reply.change.merged(self.changed(regions::SETTINGS_BAR, true));
+                }
                 reply.change = reply.change.merged(self.release_keys()?);
                 self.interaction.navigation = None;
                 self.interaction.holds.clear();
@@ -3549,6 +3564,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_trial)
             && self.cancel_effect_gesture().unwrap_or(false)
         {
+            regions |= regions::SETTINGS_BAR;
+        }
+        if self.cancel_filter_handle_drag() {
             regions |= regions::SETTINGS_BAR;
         }
         regions
@@ -8124,7 +8142,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// an image, or a path, anchor or segment that Move or Edit Points takes.
     pub(super) fn object_touch_hit(&self, position: [f32; 2]) -> bool {
         if self.filter_trial.is_some() {
-            return false;
+            return self.filter_handle_hit(position).is_some();
         }
         let point = self.pointer64(position);
         self.transform_touch_hit(position) || self.clone_disc_hit(position) || self.object_touch_target(position)
@@ -8177,6 +8195,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !self.deferred_contact().unwrap_or(self.pen_contact)
             && !self.vector_contact()
             && self.effect_gesture.is_none()
+            && !self.filter_handle_dragging()
             && self.object_motion.is_none()
             && self.layer_interaction.gradient_before.is_none()
             && self.selection_masks.quick_property_gesture.is_none()
@@ -21933,6 +21952,10 @@ mod tests {
     mod filter_trial_tests {
         use super::*;
         include!("filter_trial_tests.rs");
+    }
+    mod filter_handles_tests {
+        use super::*;
+        include!("filter_handles_tests.rs");
     }
     mod column_stack_tests {
         use super::*;

@@ -109,6 +109,7 @@ pub(crate) struct FilterTrial {
     pub properties: LayerPropertiesView,
     pub properties_generation: u64,
     pub bw_channel: u8,
+    pub handle_drag: Option<filter_handles::FilterHandleDrag>,
 }
 
 pub(crate) const BW_CHANNEL_KEYS: [&str; 6] = ["reds", "yellows", "greens", "cyans", "blues", "magentas"];
@@ -196,7 +197,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             effect.validate().map_err(str::to_string)?;
             let mut app = self.filter_trial.as_ref().ok_or("No active filter trial")?.draft().clone();
             app.values = effect.values;
-            self.patch_filter_trial_candidate(app, None)
+            self.patch_filter_trial_candidate(app, &[])
         } else {
             self.layer_edit(effects::effect_edit(self.engine.document(), occurrence, effect)?)
         }
@@ -333,7 +334,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn patch_filter_trial_candidate(
         &mut self,
         application: EffectApplication,
-        scalar: Option<(&str, f32)>,
+        scalars: &[(&str, f32)],
     ) -> Result<(), String> {
         let mut fast = false;
         {
@@ -341,12 +342,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             let slot = trial.candidate.artwork.effects.get_mut(trial.plan.effect).ok_or("Missing trial effect")?;
             *slot = application;
             trial.candidate.revision = trial.candidate.revision.wrapping_add(1);
-            if let Some((key, number)) = scalar
-                && !matches!(key, "hdr_stops" | "transparency")
-                && let Some(control) = trial.properties.controls.iter_mut().find(|c| c.key == key)
+            if !scalars.is_empty()
+                && scalars.iter().all(|(key, _)| !matches!(*key, "hdr_stops" | "transparency"))
             {
-                control.value = EffectValue::Number(number);
-                fast = true;
+                let mut matched = 0usize;
+                for &(key, number) in scalars {
+                    if let Some(control) = trial.properties.controls.iter_mut().find(|c| c.key == key) {
+                        control.value = EffectValue::Number(number);
+                        matched += 1;
+                    }
+                }
+                fast = matched == scalars.len();
             }
         }
         self.publish_trial_preview(false);
@@ -436,6 +442,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             properties: LayerPropertiesView::default(),
             properties_generation: 0,
             bw_channel: 0,
+            handle_drag: None,
         });
         self.refresh_trial_properties();
         self.publish_trial_preview(has_mask);
@@ -465,6 +472,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (trial.site.clone(), trial.edited, draft, program_id)
         };
         self.clear_trial_effect_gesture();
+        let _ = self.cancel_filter_handle_drag();
         let catalog = edited.is_none().then(|| self.effect_catalog_entry(&program_id)).transpose()?;
         let (plan, candidate) = self.plan_filter_trial(self.engine.document(), catalog.as_ref(), &site, Some(scope), draft, edited)?;
         self.filter_trial_plan_generation = self.filter_trial_plan_generation.wrapping_add(1).max(1);
@@ -529,6 +537,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.require_filter_trial_admissible()?;
                 self.apply_latest_effect()?;
                 self.clear_trial_effect_gesture();
+                if let Some(trial) = self.filter_trial.as_mut() {
+                    trial.handle_drag = None;
+                }
                 let (site, edited, scope, draft, program_id) = {
                     let trial = self.filter_trial.as_ref().unwrap();
                     let draft = trial.draft().clone();

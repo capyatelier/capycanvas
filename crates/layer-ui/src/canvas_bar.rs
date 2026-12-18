@@ -1344,7 +1344,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn update_settings_bar(&mut self) -> u32 {
-        if self.canvas_bar_contact() || self.operation.dragging() {
+        let handle_drag = self.filter_handle_dragging();
+        if (!handle_drag && self.canvas_bar_contact()) || self.operation.dragging() {
             return 0;
         }
         let suppressed = !self.state.workspace.layout.fixed_settings()
@@ -1378,6 +1379,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 return regions::SETTINGS_BAR;
             }
+        }
+        if handle_drag {
+            return 0;
         }
         let Some(mut source) = (!suppressed).then(|| self.settings_bar_source()).flatten() else {
             let retired = if self.canvas_bar.settings_key.take().is_some() {

@@ -1456,7 +1456,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             PropertyBaseline::Paths { .. } => self.end_path_preview(),
             PropertyBaseline::Trial { serial, value, .. } => {
                 if self.filter_trial.as_ref().is_some_and(|trial| trial.serial == serial) {
-                    let _ = self.patch_filter_trial_candidate(value, None);
+                    let _ = self.patch_filter_trial_candidate(value, &[]);
                 }
                 return Ok(true);
             }
@@ -1695,7 +1695,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let edited = paper::with_texture(&application, texture)?;
         if edited == application { return Ok(()); }
         if self.is_filter_trial_target(layer) {
-            return self.patch_filter_trial_candidate(edited, None);
+            return self.patch_filter_trial_candidate(edited, &[]);
         }
         let remembered = paper::choice(&edited, &self.papers);
         let document = self.engine.document();
@@ -2445,7 +2445,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if key == paper::TEXTURE { self.papers.pending = None; }
                     if unchanged { return Ok(()); }
                     if trial_serial.is_some() {
-                        return self.patch_filter_trial_candidate(edited, scalar_number.map(|n| (key.as_str(), n)));
+                        let scalar = scalar_number.map(|n| [(key.as_str(), n)]);
+                        return self.patch_filter_trial_candidate(edited, scalar.as_ref().map_or(&[][..], |s| s));
                     }
                     let chosen = paper::choice(&edited, &self.papers);
                     if self.effect_gesture.is_none() { self.paper_preview.show(handle); }
@@ -2463,7 +2464,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     draft.validate().map_err(str::to_string)?;
                     let mut application = self.filter_trial.as_ref().ok_or("No active filter trial")?.draft().clone();
                     application.values = draft.values;
-                    return self.patch_filter_trial_candidate(application, scalar_number.map(|n| (key.as_str(), n)));
+                    let scalar = scalar_number.map(|n| [(key.as_str(), n)]);
+                    return self.patch_filter_trial_candidate(application, scalar.as_ref().map_or(&[][..], |s| s));
                 }
                 let edit = effect_edit(document, handle, draft)?;
                 if self.effect_gesture.is_some() { self.engine.preview_edit(edit).map_err(error)?; }
