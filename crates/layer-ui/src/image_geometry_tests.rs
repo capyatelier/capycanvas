@@ -297,6 +297,44 @@ fn transform_waits_for_a_queued_fill_with_a_busy_reason_and_then_starts() {
     assert!(s.operation.transforming(), "{:?}", notice_text(&s));
 }
 
+#[test]
+fn empty_transform_bounds_reports_empty_layer_without_selection_and_overlap_with_selection() {
+    let mut s = content_session([1000, 800]);
+    s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+    reply_bounds(&mut s, [0.; 4]);
+    assert!(!s.operation.active());
+    assert_eq!(notice_text(&s), Some("This layer has nothing to transform"));
+    assert_eq!(
+        s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap_err(),
+        "This layer has nothing to transform",
+    );
+
+    s.set_localization(Localizer::shared(UiLanguage::French));
+    assert_eq!(
+        s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap_err(),
+        "Ce calque n’a rien à transformer",
+    );
+
+    let mut s = filled_selection_session();
+    select(&mut s, rectangle([500., 500., 600., 600.]));
+    s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap();
+    reply_bounds(&mut s, [0.; 4]);
+    assert!(!s.operation.active());
+    assert_eq!(notice_text(&s), Some("The selection does not overlap this layer"));
+    assert_eq!(
+        s.dispatch(UiAction::Invoke { command: CommandId::ScaleRotate }).unwrap_err(),
+        "The selection does not overlap this layer",
+    );
+
+    let mut s = filled_selection_session();
+    select(&mut s, rectangle([500., 500., 600., 600.]));
+    s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
+    pen_at(&mut s, 1, PenPhase::Down, [550., 550.]);
+    reply_bounds(&mut s, [0.; 4]);
+    assert!(!s.operation.active());
+    assert_eq!(notice_text(&s), Some("The selection does not overlap this layer"));
+}
+
 mod bounds_review {
     use super::*;
     include!("image_geometry_review_tests.rs");

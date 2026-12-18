@@ -503,12 +503,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         t.accepted = t.geometry.clone();
         let bounds = &mut t.bounds;
         if bounds.is_empty() {
-            return Err("The selection does not overlap this layer".into());
+            return Err(self.empty_transform_bounds_error(false));
         }
         bounds.max.x = bounds.max.x.max(bounds.min.x + 1.);
         bounds.max.y = bounds.max.y.max(bounds.min.y + 1.);
         t.geometry.frame = t.bounds;
         Ok(t)
+    }
+    pub(super) fn empty_transform_bounds_error(&self, moving: bool) -> String {
+        let id = if self.engine.document().working.selection.is_some() {
+            MessageId::COMMANDS_TRANSFORM_SELECTION_NO_OVERLAP
+        } else if moving {
+            MessageId::COMMANDS_MOVE_NO_PIXELS
+        } else {
+            MessageId::COMMANDS_TRANSFORM_EMPTY
+        };
+        self.localization().text(id).to_string()
     }
     pub(super) fn outline_refusal(&self) -> Option<std::sync::Arc<str>> {
         let l = self.localization();

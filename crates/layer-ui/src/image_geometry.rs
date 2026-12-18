@@ -570,13 +570,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             ContentUse::PrepareSnap(_) => self.prepare_transform_snapping(),
             ContentUse::Move => {
                 let Some(moving) = self.content_bounds.moving.take() else { return Ok(()); };
-                if bounds.is_empty() { return Err("The selection does not overlap this layer".into()); }
+                if bounds.is_empty() { return Err(self.empty_transform_bounds_error(true)); }
                 self.begin_move_transform(moving.press, moving.keep_source)?;
                 if let Some((event, point)) = moving.latest { self.transform_pen(event, point)?; }
                 Ok(())
             }
             ContentUse::Transform => {
-                if bounds.is_empty() { return Err("The selection does not overlap this layer".into()); }
+                if bounds.is_empty() { return Err(self.empty_transform_bounds_error(false)); }
                 self.begin_transform()
             }
             ContentUse::Trim => {
