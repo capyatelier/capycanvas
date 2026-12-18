@@ -1283,3 +1283,105 @@ fn edit_last_stroke_short_phone_sheets_collapse_pad_and_keep_switch_clickable() 
         assert!(phone.session.command(layer_ui::CommandId::EditLastStroke).selected);
     }
 }
+
+#[test]
+fn open_phone_menu_covers_settings_bars_in_portrait_and_landscape() {
+    use crate::hit::ComponentKey;
+    use layer_ui::{CommandId, LayerAction, LayerCanvasTool, RegionSource};
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+
+    enum BarCase { Lasso, Fill }
+    let cases = [
+        ("lasso", BarCase::Lasso),
+        ("fill", BarCase::Fill),
+    ];
+
+    for viewport in [[390., 844.], [844., 390.]] {
+        for (name, case) in &cases {
+            let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
+            match case {
+                BarCase::Lasso => phone.apply([UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Select } }]),
+                BarCase::Fill => phone.apply([UiAction::Layer {
+                    action: LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: RegionSource::Auto } },
+                }]),
+            }
+            let bar_bounds = phone.snap.bar_presentation(layer_ui::CanvasBarSlot::Settings)
+                .and_then(|p| p.layout)
+                .map(|l| l.bounds)
+                .unwrap_or_else(|| panic!("{viewport:?} {name}: expected presented settings bar"));
+            let bar_rect = ctk_scene::Rect::new(bar_bounds.x, bar_bounds.y, bar_bounds.width, bar_bounds.height);
+
+            let open = phone.tap(center(phone.layout().capy));
+            phone.apply(open);
+            assert!(phone.session.state().phone.menu, "{viewport:?} {name}: Capy opens menu");
+
+            let menu = menu_rect(&phone, M::Page).expect("phone menu page rect");
+            let scene = phone.host.build_scene(viewport, 1., Some(false), phone.now).scene;
+            let glass_idx = |target: ctk_scene::Rect| {
+                scene.display_list.commands.iter().enumerate().filter_map(|(i, cmd)| match cmd {
+                    ctk_scene::DrawCmd::GlassPanel { rect, .. }
+                        if (rect.x - target.x).abs() < 1.5
+                            && (rect.y - target.y).abs() < 1.5
+                            && (rect.width - target.width).abs() < 1.5
+                            && (rect.height - target.height).abs() < 1.5 => Some(i),
+                    _ => None,
+                }).next_back()
+            };
+            let bar_draw = glass_idx(bar_rect).unwrap_or_else(|| panic!("{viewport:?} {name}: settings bar glass missing"));
+            let menu_draw = glass_idx(menu).unwrap_or_else(|| panic!("{viewport:?} {name}: phone menu glass missing"));
+            assert!(menu_draw > bar_draw, "{viewport:?} {name}: phone menu ({menu_draw}) must draw after settings bar ({bar_draw})");
+
+            let view = phone.snap.phone_menu.clone().expect("phone menu view");
+            for (index, item) in view.strip.iter().enumerate() {
+                let rect = menu_rect(&phone, M::Strip(index))
+                    .unwrap_or_else(|| panic!("{viewport:?} {name}: strip {index} rect missing"));
+                let pt = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                let (_, owner, _, _) = phone.host.latest_layout().hits.hit_test_owned(pt)
+                    .unwrap_or_else(|| panic!("{viewport:?} {name}: no hit at strip {index} {pt:?}"));
+                assert_eq!(owner, ComponentKey::PhoneMenu, "{viewport:?} {name}: strip {index} ({}) hit {owner:?}", item.label);
+                let actions = phone.tap(pt);
+                let expected: Vec<_> = item.action.clone().into_iter().collect();
+                assert_eq!(actions, expected, "{viewport:?} {name}: strip {index} ({}) tap", item.label);
+            }
+
+            let root = view.pages.iter().find(|page| page.parent.is_none()).expect("root menu page");
+            for (s, section) in root.sections.iter().enumerate() {
+                for (i, row) in section.iter().enumerate() {
+                    if row.label.is_empty() || row.is_heading || !row.enabled { continue; }
+                    let Some(rect) = menu_rect(&phone, M::Row([s, i])) else { continue; };
+                    let pt = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                    if pt[1] <= menu.y + 1. || pt[1] >= menu.max_y() - 1. { continue; }
+                    let (_, owner, _, _) = phone.host.latest_layout().hits.hit_test_owned(pt)
+                        .unwrap_or_else(|| panic!("{viewport:?} {name}: no hit at row [{s},{i}] {pt:?}"));
+                    assert_eq!(owner, ComponentKey::PhoneMenu, "{viewport:?} {name}: row [{s},{i}] ({}) hit {owner:?}", row.label);
+                    let expected = row.target.clone()
+                        .map(|route| UiAction::Phone { action: PhoneAction::MenuSelect { route } })
+                        .or_else(|| row.action.clone());
+                    let actions = phone.tap(pt);
+                    assert_eq!(actions, expected.into_iter().collect::<Vec<_>>(), "{viewport:?} {name}: row [{s},{i}] ({}) tap", row.label);
+                }
+            }
+
+            if bar_rect.max_x() > menu.max_x() + 6. {
+                let outside_bar = [menu.max_x() + (bar_rect.max_x() - menu.max_x()) * 0.5, bar_rect.y + bar_rect.height * 0.5];
+                let (_, owner, _, _) = phone.host.latest_layout().hits.hit_test_owned(outside_bar).expect("outside bar hit");
+                assert_eq!(owner, ComponentKey::PhoneMenu, "{viewport:?} {name}: exposed bar outside menu must hit PhoneMenu backdrop");
+                let actions = phone.tap(outside_bar);
+                assert!(actions.is_empty(), "{viewport:?} {name}: tapping exposed bar outside menu only closes menu: {actions:?}");
+                phone.publish();
+                assert!(!phone.session.state().phone.menu, "{viewport:?} {name}: tapping outside menu closes it");
+                let reopen = phone.tap(center(phone.layout().capy));
+                phone.apply(reopen);
+            }
+
+            let gallery = menu_rect(&phone, M::Strip(0)).expect("Gallery strip button");
+            let actions = phone.tap([gallery.x + gallery.width * 0.5, gallery.y + gallery.height * 0.5]);
+            assert_eq!(actions, [UiAction::Invoke { command: CommandId::Gallery }], "{viewport:?} {name}: Gallery action");
+            phone.apply(actions);
+            assert!(!phone.session.state().phone.menu, "{viewport:?} {name}: Gallery closes menu");
+            assert!(phone.session.state().requests.iter().any(|r| matches!(
+                r.kind, layer_ui::HostRequestKind::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen }
+            )));
+        }
+    }
+}

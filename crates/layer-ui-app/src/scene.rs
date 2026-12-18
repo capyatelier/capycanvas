@@ -1502,7 +1502,6 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.extend(ordered.filter(|id| Some(*id) != raised && Some(*id) != dragged).map(ComponentKey::Group));
     keys.push(ComponentKey::Workspace);
     keys.extend(raised.map(ComponentKey::Group));
-    keys.push(ComponentKey::PhoneMenu);
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
     keys.push(ComponentKey::Canvas);
     keys.push(ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings));
@@ -1514,6 +1513,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     });
     let drawers = all_drawers(snap).chain(retiring);
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
+    keys.push(ComponentKey::PhoneMenu);
     keys.extend(dragged.map(ComponentKey::Group));
     keys.extend(dragged_column.map(ComponentKey::CollapsedColumn));
     keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups]);
