@@ -4761,27 +4761,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn release_taper(&mut self, release: Release) {
-        let mut slices = Vec::new();
-        let wet_stamp = {
-            let Some(active) = self.active_stroke.as_mut() else { return };
-            let Some(taper) = active.taper.as_mut() else { return };
-            taper.seal();
-            taper.release(&self.dab_generator, &active.brush, release, |slice| {
-                slices.push(slice.to_vec());
-            });
-            active.style.stamp_wet_mix() && !active.target.is_coverage()
-        };
-        for slice in slices {
-            if wet_stamp {
-                self.flush_wet(&slice, false);
-            } else {
-                let active = self.active_stroke.as_mut().unwrap();
-                push_slice(
-                    &mut self.dabs, &mut self.batches, &slice,
-                    active.id, active.target, &active.style, &mut active.persistent_started,
-                );
-            }
-        }
+        let Some(active) = self.active_stroke.as_mut() else { return };
+        let Some(taper) = active.taper.as_mut() else { return };
+        taper.seal();
+        taper.release(&self.dab_generator, &active.brush, release, |slice| {
+            push_slice(
+                &mut self.dabs, &mut self.batches, slice,
+                active.id, active.target, &active.style, &mut active.persistent_started,
+            );
+        });
     }
 
     fn advance_momentum(&mut self, elapsed_micros: u32) {
@@ -13405,6 +13393,45 @@ mod tests {
         assert_eq!(committed_on, committed_off, "committed wet-pickup stroke must be identical");
         assert_eq!(est_pending, 1, "unresolved estimated samples must still wait for correction");
         assert_eq!(committed_est, committed_off);
+    }
+
+    #[test]
+    fn wet_stamp_never_holds_dabs_for_taper_during_contact() {
+        use layer_core::{BrushTaper, TaperMode};
+        for (preset, diameter, tool, mode) in [
+            (DefaultBrushPreset::HogFlat, 110.0, ToolKind::Mouse, TaperMode::Auto),
+            (DefaultBrushPreset::HogFlat, 512.0, ToolKind::Mouse, TaperMode::Auto),
+            (DefaultBrushPreset::HogFlat, 512.0, ToolKind::Finger, TaperMode::Auto),
+            (DefaultBrushPreset::PaintingKnife, 512.0, ToolKind::Mouse, TaperMode::Auto),
+            (DefaultBrushPreset::OpaqueGouache, 512.0, ToolKind::Mouse, TaperMode::Auto),
+            (DefaultBrushPreset::HogFlat, 2048.0, ToolKind::Mouse, TaperMode::Auto),
+            (DefaultBrushPreset::HogFlat, 512.0, ToolKind::Pen, TaperMode::Fixed),
+        ] {
+            let mut brush = default_brush(preset);
+            brush.diameter = diameter;
+            brush.stabilization.strength = 0.1;
+            brush.taper = BrushTaper { mode, ..Default::default() };
+            let (mut producer, mut engine) = engine("wet-no-taper-hold", 4096, 1024);
+            engine.set_brush(brush).unwrap();
+            engine.render_frame_at(1).unwrap();
+            let mut ts = 16_000_000u64;
+            for i in 0..=6u64 {
+                let mut sample = event(i + 1, if i == 0 { PenPhase::Down } else { PenPhase::Move }, 200.0 + i as f32 * 140.0);
+                sample.surface_position.y = 512.0;
+                sample.timestamp_ns = ts;
+                sample.tool = tool;
+                sample.pressure = 1.0;
+                producer.push(sample).unwrap();
+                engine.render_frame_at(ts).unwrap();
+                ts += 16_000_000;
+            }
+            assert!(engine.active_stroke.as_ref().unwrap().taper.is_none(), "{preset:?} {diameter} {tool:?} {mode:?}");
+            assert!(
+                !engine.backend().persistent.is_empty(),
+                "{preset:?} {diameter} {tool:?} {mode:?}: persistent wet dabs must emit during contact"
+            );
+            assert!(engine.backend().preview.is_empty());
+        }
     }
 
     #[test]

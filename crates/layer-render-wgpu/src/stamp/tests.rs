@@ -14315,3 +14315,203 @@ fn wet_deposit_scalar_loop_preserves_odd_width_untouched_lanes_and_group_splits(
         );
     }
 }
+
+#[test]
+fn wet_stamp_displays_live_paint_during_contact_at_fit_zoom() {
+    use layer_core::{BrushTaper, DefaultBrushPreset, TaperMode};
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+
+    let extent = [2048u32, 512];
+    let zoom = 0.25f32;
+    let inv_zoom = 1.0 / zoom;
+    let surface = [
+        (extent[0] as f32 * zoom).round() as u32,
+        (extent[1] as f32 * zoom).round() as u32,
+    ];
+    let mut view = crate::test_support::view(surface);
+    view.document_to_surface = [zoom, 0.0, 0.0, zoom, 0.0, 0.0];
+    let view_xform = ViewTransform {
+        revision: 0,
+        surface_to_document: [inv_zoom, 0.0, 0.0, inv_zoom, 0.0, 0.0],
+    };
+
+    let mut doc = Document::new(
+        layer_core::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Wet live".into(), paper: "Paper".into() },
+    );
+    let working = doc.scene().order()[0];
+    let tid = doc.scene().source_target(working).unwrap();
+    doc.working.occurrence = Some(working);
+    doc.working.target = Some(tid);
+
+    let (mut input, consumer) = input_queue(256);
+    let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel::<()>();
+    r.set_preparation_wake(std::sync::Arc::new(move || {
+        let _ = wake_tx.send(());
+    }));
+    let mut engine = CanvasEngine::new(r, doc, consumer, view, view_xform).unwrap();
+    engine
+        .set_instant_feedback(InstantFeedbackConfig {
+            enabled: true,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let settle = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: &mut u64| {
+        crate::test_support::wait_until("engine must settle", || {
+            *ts += 16_000_000;
+            engine.backend_mut().poll_startup().unwrap();
+            engine.render_frame_at(*ts).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            let pending = (
+                engine.backend().artwork_frame.is_none(),
+                engine.has_pending_input(),
+                engine.has_pending_document_edits(),
+                engine.backend().has_pending_submission(),
+                !engine.backend().settled(),
+            );
+            if pending == (false, false, false, false, false) {
+                Ok(())
+            } else {
+                if engine.backend().next_frame() != layer_render::FrameDemand::Work
+                    && !engine.has_pending_input()
+                    && !engine.has_pending_document_edits()
+                {
+                    let _ = wake_rx.recv_timeout(Duration::from_millis(10));
+                }
+                Err(pending)
+            }
+        });
+    };
+
+    let mut ts = 100_000_000u64;
+    let mut seq = 1u64;
+    settle(&mut engine, &mut ts);
+    let mut presenter = crate::ViewportPresenter::for_surface(
+        engine.backend(),
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        crate::SdrSurfaceColor::Srgb,
+    )
+    .unwrap();
+    let baseline = pollster::block_on(presenter.readback_rgba8(engine.backend(), view, [1.0; 4]))
+        .unwrap();
+
+    let front_doc_x = |img: &layer_render::ReadbackImage| -> Option<f32> {
+        let mut rightmost = None;
+        for y in 0..img.height {
+            let row = y as usize * img.stride as usize;
+            let base_row = y as usize * baseline.stride as usize;
+            for x in 0..img.width {
+                let i = row + x as usize * 4;
+                let bi = base_row + x as usize * 4;
+                let dark = baseline.bytes[bi].saturating_sub(img.bytes[i])
+                    .max(baseline.bytes[bi + 1].saturating_sub(img.bytes[i + 1]))
+                    .max(baseline.bytes[bi + 2].saturating_sub(img.bytes[i + 2]));
+                if dark >= 8 {
+                    rightmost = Some(rightmost.map_or(x, |best: u32| best.max(x)));
+                }
+            }
+        }
+        rightmost.map(|sx| (sx as f32 + 0.5) * inv_zoom)
+    };
+
+    let start_x = 150.0f32;
+    let end_x = 1900.0f32;
+    let y = 256.0f32;
+
+    for (label, preset, diameter, tool, mode, steps, check_steps) in [
+        ("HogFlat-512-mouse-auto", DefaultBrushPreset::HogFlat, 512.0, ToolKind::Mouse, TaperMode::Auto, 12usize, [4usize, 9]),
+        ("HogFlat-512-finger-auto", DefaultBrushPreset::HogFlat, 512.0, ToolKind::Finger, TaperMode::Auto, 12, [4, 9]),
+        ("PaintingKnife-512-mouse-auto", DefaultBrushPreset::PaintingKnife, 512.0, ToolKind::Mouse, TaperMode::Auto, 12, [4, 9]),
+        ("HogFlat-110-mouse-auto", DefaultBrushPreset::HogFlat, 110.0, ToolKind::Mouse, TaperMode::Auto, 16, [4, 14]),
+        ("HogFlat-2048-mouse-auto", DefaultBrushPreset::HogFlat, 2048.0, ToolKind::Mouse, TaperMode::Auto, 10, [4, 8]),
+        ("HogFlat-512-pen-fixed", DefaultBrushPreset::HogFlat, 512.0, ToolKind::Pen, TaperMode::Fixed, 12, [4, 9]),
+        ("HogFlat-2048-pen-off", DefaultBrushPreset::HogFlat, 2048.0, ToolKind::Pen, TaperMode::Off, 10, [4, 8]),
+    ] {
+        let mut brush = default_brush(preset);
+        brush.diameter = diameter;
+        brush.stabilization.strength = 0.1;
+        brush.color_rgba_linear = [0.02, 0.02, 0.02, 1.0];
+        brush.taper = BrushTaper { mode, ..Default::default() };
+        engine.set_brush(brush).unwrap();
+        settle(&mut engine, &mut ts);
+
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = start_x + (end_x - start_x) * t;
+            let phase = if i == 0 {
+                PenPhase::Down
+            } else if i == steps {
+                PenPhase::Up
+            } else {
+                PenPhase::Move
+            };
+            ts += 16_000_000;
+            input
+                .push(PenEvent {
+                    device_id: 1,
+                    sequence: seq,
+                    timestamp_ns: ts,
+                    view_revision: 0,
+                    phase,
+                    tool,
+                    surface_position: Point { x: x * zoom, y: y * zoom },
+                    pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                    tilt_radians: [0.0; 2],
+                    twist_radians: 0.0,
+                    distance: 0.0,
+                    flags: SampleFlags::PRIMARY,
+                })
+                .unwrap();
+            seq += 1;
+            crate::test_support::wait_until(format!("{label} step {i}: drain"), || {
+                engine.backend_mut().poll_startup().unwrap();
+                engine.render_frame_at(ts).unwrap();
+                engine.backend_mut().wait_idle().unwrap();
+                let pending = (
+                    engine.has_pending_input(),
+                    engine.backend().has_pending_submission(),
+                    engine.backend().compiling_shaders(),
+                );
+                if !pending.0 && !pending.1 {
+                    Ok(())
+                } else {
+                    ts += 16_000_000;
+                    Err(pending)
+                }
+            });
+            if check_steps.contains(&i) {
+                assert!(engine.has_active_stroke(), "{label} step {i}: stroke must still be active");
+                let displayed = pollster::block_on(
+                    presenter.readback_rgba8(engine.backend(), view, [1.0; 4]),
+                )
+                .unwrap();
+                let front = front_doc_x(&displayed).unwrap_or_else(|| {
+                    panic!("{label} step {i} (pointer x={x:.1}): no displayed paint during contact");
+                });
+                let lag = x - front;
+                let max_lag = 260.0 + 0.1 * diameter;
+                assert!(
+                    lag <= max_lag,
+                    "{label} step {i}: displayed paint front {front:.1} trails pointer {x:.1} by {lag:.1} doc px (limit {max_lag:.1})"
+                );
+            }
+        }
+        settle(&mut engine, &mut ts);
+        let final_img = pollster::block_on(
+            presenter.readback_rgba8(engine.backend(), view, [1.0; 4]),
+        )
+        .unwrap();
+        assert!(front_doc_x(&final_img).is_some(), "{label}: final displayed stroke must be visible");
+        assert!(engine.undo().unwrap());
+        settle(&mut engine, &mut ts);
+    }
+}

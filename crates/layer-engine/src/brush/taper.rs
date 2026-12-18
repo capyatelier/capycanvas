@@ -145,6 +145,7 @@ pub fn can_taper(brush: &BrushSnapshot) -> bool {
 fn size_mapping(brush: &BrushSnapshot) -> Option<(usize, &BrushMapping)> {
     let rendering = brush.rendering;
     if brush.execution != BrushExecution::Dry
+        || brush.mixes_stamp_paint()
         || rendering.blend_mode != BrushBlendMode::Normal
         || rendering.edge_width != 0.
         || brush.transport.is_some()

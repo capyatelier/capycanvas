@@ -20,7 +20,7 @@ fn mapped_fixed_zones_and_bounded_preview_chain() {
     assert!(kept.len() < 32 && kept.windows(2).all(|ij| ij[1] - ij[0] <= 32));
 }
 
-const STAMPS: [DefaultBrushPreset; 25] = [
+const STAMPS: [DefaultBrushPreset; 14] = [
     DefaultBrushPreset::Eraser,
     DefaultBrushPreset::SoftEraser,
     DefaultBrushPreset::Paintbrush,
@@ -28,24 +28,13 @@ const STAMPS: [DefaultBrushPreset; 25] = [
     DefaultBrushPreset::Marker,
     DefaultBrushPreset::Spray,
     DefaultBrushPreset::DualTexture,
-    DefaultBrushPreset::OpaqueGouache,
     DefaultBrushPreset::Sketcher,
     DefaultBrushPreset::PaintMarker,
     DefaultBrushPreset::Smoky,
     DefaultBrushPreset::PowderPastel,
-    DefaultBrushPreset::OilStick,
     DefaultBrushPreset::Scumble,
-    DefaultBrushPreset::Bright,
     DefaultBrushPreset::SprayCan,
     DefaultBrushPreset::Spatter,
-    DefaultBrushPreset::GouacheFlat,
-    DefaultBrushPreset::AcrylicRound,
-    DefaultBrushPreset::Scrub,
-    DefaultBrushPreset::Spotter,
-    DefaultBrushPreset::AllaPrima,
-    DefaultBrushPreset::HogFlat,
-    DefaultBrushPreset::Mongoose,
-    DefaultBrushPreset::PaintingKnife,
 ];
 
 const MATERIALS: [DefaultBrushPreset; 3] = [
@@ -149,6 +138,15 @@ fn only_uniform_contact_and_dry_flow_brushes_taper() {
     uniform_dry.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
     uniform_dry.taper = taper(TaperMode::Fixed, [2., 2.]);
     assert!(!tapers(&uniform_dry), "Uniform dry brushes stay excluded");
+    for preset in [
+        DefaultBrushPreset::OpaqueGouache,
+        DefaultBrushPreset::HogFlat,
+        DefaultBrushPreset::PaintingKnife,
+    ] {
+        let mut wet = layer_core::default_brush(preset);
+        wet.taper = taper(TaperMode::Fixed, [5., 5.]);
+        assert!(wet.mixes_stamp_paint() && !can_taper(&wet) && !tapers(&wet), "{preset:?}");
+    }
     let mut brush = pen(taper(TaperMode::Proportional, [0., 0.]));
     assert!(!tapers(&brush), "zero lengths are Off");
     brush.taper.proportional_shares = [0., 0.2];

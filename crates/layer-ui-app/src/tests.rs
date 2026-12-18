@@ -12015,6 +12015,79 @@ fn mounted_g_pen_taper_segments_follow_all_four_modes_in_both_themes() {
     }
 }
 
+#[test]
+fn brush_editor_hides_taper_controls_for_wet_stamp_brushes_in_both_themes() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection};
+    use layer_ui_kit::components::form::FormTarget as T;
+
+    let vp = [1400.0, 900.0];
+    let taper_eye = dialog_node(DialogItem::Brush(B::Choice("taper")), T::Eye);
+    let taper_modes = [
+        CommandId::TaperAuto,
+        CommandId::TaperOff,
+        CommandId::TaperFixed,
+        CommandId::TaperProportional,
+    ];
+    for dark in [false, true] {
+        let mut session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Painter);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut tick = 1u64;
+        for preset in [
+            DefaultBrushPreset::HogFlat,
+            DefaultBrushPreset::PaintingKnife,
+            DefaultBrushPreset::OpaqueGouache,
+        ] {
+            session.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+            if session.state().brush_settings.is_none() {
+                session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+            }
+            for action in [
+                BrushSettingsAction::Section { section: BrushSettingsSection::Main },
+                BrushSettingsAction::Section { section: BrushSettingsSection::Smoothing },
+                BrushSettingsAction::Search { query: "taper".into() },
+                BrushSettingsAction::Search { query: String::new() },
+            ] {
+                session.dispatch(UiAction::BrushSettings { action }).unwrap();
+                let t = tick * 100_000_000;
+                host.update_snapshot(apply_host_measurements(&mut session, vp, 1.0, tick), t);
+                let _ = host.build_scene(vp, 1.0, Some(dark), t);
+                tick += 1;
+                let view = session.state().brush_settings.as_ref().unwrap();
+                assert!(view.choice_or_order("taper").is_none(), "{preset:?} dark={dark}: taper choice must be absent");
+                assert!(
+                    !view.shown.iter().flat_map(|g| &g.rows).any(|r| r.setting.id.starts_with("taper_")),
+                    "{preset:?} dark={dark}: taper sliders must be absent"
+                );
+                let tree = host.build_accessibility_tree();
+                assert!(
+                    !tree.nodes.iter().any(|(id, _)| *id == taper_eye),
+                    "{preset:?} dark={dark}: mounted taper eye must be absent"
+                );
+            }
+            assert!(
+                !session.state().tool_extra.iter().any(|o| matches!(o, layer_ui::ToolOption::Choice { id: "taper", .. })),
+                "{preset:?} dark={dark}: tool panel taper choice must be absent"
+            );
+            for command in taper_modes {
+                assert!(!session.command(command).enabled, "{preset:?} dark={dark} {command:?}");
+            }
+        }
+        session.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
+        let t = tick * 100_000_000;
+        host.update_snapshot(apply_host_measurements(&mut session, vp, 1.0, tick), t);
+        let _ = host.build_scene(vp, 1.0, Some(dark), t);
+        let tree = host.build_accessibility_tree();
+        assert!(
+            tree.nodes.iter().any(|(id, _)| *id == taper_eye),
+            "GPen dark={dark}: mounted taper control must remain present"
+        );
+    }
+}
+
 pub(super) fn dialog_node(item: crate::dialogs::DialogItem, target: layer_ui_kit::components::form::FormTarget) -> accesskit::NodeId {
     crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart { item, target }).node().unwrap()
 }
