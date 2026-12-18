@@ -1,6 +1,6 @@
 use crate::clock::{WebClock, now_ns};
 use ctk_loop::{
-    AsyncJob, Delivery, ExitNotice, FrameKind, FramePeriod, FrameRequests, FrameScheduler, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock,
+    AsyncJob, Delivery, ExitNotice, FrameKind, FramePeriod, FrameRequests, FrameScheduler, HostFrame, Job, JobLane, JobRunner, LoopHost, LoopSlot, LoopStage, RuntimeClock,
     ShellJoin, Trigger, TurnYielder, WorkerLane,
 };
 use std::cell::{Cell, RefCell};
@@ -45,8 +45,8 @@ impl Driver {
             period: RefCell::new(FramePeriod::new(DEFAULT_PERIOD_NS)),
             port,
             _on_message: on_message,
-            on_frame: Closure::new(|time_ms: f64| frame(crate::clock::event_ns(time_ms))),
-            on_hidden_frame: Closure::new(|| frame(now_ns())),
+            on_frame: Closure::new(|time_ms: f64| frame(crate::clock::event_ns(time_ms), true)),
+            on_hidden_frame: Closure::new(|| frame(now_ns(), false)),
             on_timer: Closure::new(wake_due),
             before_turn: RefCell::new(None),
             before_frame: RefCell::new(None),
@@ -62,6 +62,9 @@ thread_local! {
     static PRESENTED: Cell<bool> = const { Cell::new(false) };
     static PRESENT_WAITERS: RefCell<Vec<js_sys::Function>> = const { RefCell::new(Vec::new()) };
     static IN_TURN: Cell<bool> = const { Cell::new(false) };
+    static HOST_FRAME: Cell<HostFrame> = const { Cell::new(HostFrame {
+        serial: 0, timestamp_ns: 0, period_ns: DEFAULT_PERIOD_NS, active: false, visible: true,
+    }) };
 }
 
 struct TurnGuard;
@@ -70,6 +73,26 @@ impl Drop for TurnGuard {
     fn drop(&mut self) {
         IN_TURN.set(false);
     }
+}
+
+struct FrameGuard;
+
+impl Drop for FrameGuard {
+    fn drop(&mut self) {
+        update_host_frame(|frame| frame.active = false);
+    }
+}
+
+fn update_host_frame(update: impl FnOnce(&mut HostFrame)) {
+    HOST_FRAME.with(|slot| {
+        let mut frame = slot.get();
+        update(&mut frame);
+        slot.set(frame);
+    });
+}
+
+pub(crate) fn host_frame() -> HostFrame {
+    HOST_FRAME.get()
 }
 
 pub fn first_presented() -> js_sys::Promise {
@@ -177,7 +200,7 @@ fn run(trigger: Option<Trigger>) {
                 if handle.is_some() { None } else { driver.requests.borrow_mut().frame_failed(kind) }
             }
             Trigger::Timer(wake_ns) => {
-                let delay_ms = (wake_ns.saturating_sub(now_ns()) / 1_000_000).min(i32::MAX as u64) as i32;
+                let delay_ms = (wake_ns.saturating_sub(now_ns()).div_ceil(1_000_000)).min(i32::MAX as u64) as i32;
                 let handle = window.and_then(|window| {
                     window.set_timeout_with_callback_and_timeout_and_arguments_0(driver.on_timer.as_ref().unchecked_ref(), delay_ms).ok()
                 });
@@ -226,6 +249,7 @@ pub(crate) fn clear_shell_hooks() {
 }
 
 pub(crate) fn set_visible(visible: bool) {
+    update_host_frame(|frame| frame.visible = visible);
     let swap = DRIVER.with(|driver| driver.requests.borrow_mut().set_visible(visible));
     if let Some((cancelled, scheduled)) = swap {
         DRIVER.with(|driver| cancel_frame(driver, cancelled));
@@ -299,15 +323,27 @@ fn handle_turn(due_by_ns: Option<u64>, before: Delivery) -> bool {
     changed
 }
 
-fn frame(time_ns: u64) {
+fn frame(time_ns: u64, visible: bool) {
     IN_TURN.set(true);
     let _guard = TurnGuard;
     let (period_ns, due_by_ns) = DRIVER.with(|driver| {
         driver.requests.borrow_mut().settle();
         driver.frame_handle.set(None);
-        let period_ns = driver.period.borrow_mut().observe(time_ns);
+        let period_ns = if visible {
+            driver.period.borrow_mut().observe(time_ns)
+        } else {
+            driver.period.borrow().period_ns()
+        };
         (period_ns, driver.requests.borrow().due_by(time_ns, period_ns).max(now_ns()))
     });
+    update_host_frame(|frame| *frame = HostFrame {
+        serial: frame.serial.wrapping_add(1).max(1),
+        timestamp_ns: time_ns,
+        period_ns,
+        active: true,
+        visible,
+    });
+    let _frame_guard = FrameGuard;
     let before = DRIVER.with(|driver| driver.requests.borrow_mut().begin_turn());
     before_turn();
     if let Some(hook) = DRIVER.with(|driver| driver.before_frame.borrow().clone()) {
@@ -319,7 +355,7 @@ fn frame(time_ns: u64) {
         run_jobs();
     }
     finish_turn(before);
-    schedule(next, due_by_ns, period_ns);
+    schedule(next, due_by_ns.max(now_ns()), period_ns);
 }
 
 fn before_turn() {

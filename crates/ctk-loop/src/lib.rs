@@ -64,8 +64,30 @@ pub fn run_detached(name: &str, work: impl FnOnce() + MaybeSend + 'static) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostFrame {
+    pub serial: u64,
+    pub timestamp_ns: u64,
+    pub period_ns: u64,
+    pub active: bool,
+    pub visible: bool,
+}
+
+impl HostFrame {
+    pub fn next_wake_ns(self, now_ns: u64) -> u64 {
+        if self.visible {
+            now_ns.saturating_add(1)
+        } else {
+            now_ns.saturating_add(self.period_ns.max(1_000_000))
+        }
+    }
+}
+
 pub trait RuntimeClock: Send + Sync + 'static {
     fn now_ns(&self) -> u64;
+    fn host_frame(&self) -> Option<HostFrame> {
+        None
+    }
 }
 
 impl RuntimeClock for fn() -> u64 {

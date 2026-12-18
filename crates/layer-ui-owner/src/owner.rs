@@ -30,7 +30,7 @@ use crate::owner_state::{
 use ctk_runtime::model::{
     Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
-use ctk_runtime::platform::{CONTENT_STAGE, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate, WorkerLane};
+use ctk_runtime::platform::{CONTENT_STAGE, HostFrame, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate, WorkerLane};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::latency_trace::LatencyTrace;
@@ -1400,6 +1400,16 @@ impl OwnerRuntime {
         self.shared.now_ns()
     }
 
+    fn host_frame(&self) -> Option<HostFrame> {
+        self.shared.host_frame()
+    }
+
+    fn pace_period_ns(&self) -> u64 {
+        self.host_frame()
+            .map_or_else(|| self.session.engine().backend().clock.period(), |frame| frame.period_ns)
+            .max(1_000_000)
+    }
+
     fn logical_viewport(&self) -> [f32; 2] {
         self.size.logical_size(self.scale).map(|n| n.max(1) as f32)
     }
@@ -1473,11 +1483,11 @@ impl OwnerRuntime {
     }
 
     fn navigating_now(&self, now_ns: u64) -> bool {
-        self.navigating(now_ns, self.session.engine().backend().clock.period().max(1_000_000))
+        self.navigating(now_ns, self.pace_period_ns())
     }
 
     fn view_ui_due_ns(&self, delivered_ns: u64) -> u64 {
-        let period = self.session.engine().backend().clock.period().max(1_000_000);
+        let period = self.pace_period_ns();
         delivered_ns.saturating_add(NAVIGATION_VIEW_UI_INTERVAL_NS)
             .min(self.navigation_input_ns.saturating_add(period * 2))
     }
@@ -1564,13 +1574,7 @@ impl OwnerRuntime {
         if self.last_continuous_edit_ns == 0 {
             return false;
         }
-        let period = self
-            .session
-            .engine()
-            .backend()
-            .clock
-            .period()
-            .max(1_000_000);
+        let period = self.pace_period_ns();
         now_ns.saturating_sub(self.last_continuous_edit_ns) < period * 2
     }
 
@@ -1970,13 +1974,7 @@ impl OwnerRuntime {
     }
 
     fn pump_deferred_thumbnails(&mut self, now_ns: u64) {
-        let period = self
-            .session
-            .engine()
-            .backend()
-            .clock
-            .period()
-            .max(1_000_000);
+        let period = self.pace_period_ns();
         if !thumbnail_pump_ready(
             !self.thumbnails.deferred.is_empty(),
             self.session.engine().has_pending_document_edits(),
@@ -2753,10 +2751,17 @@ impl OwnerRuntime {
             extent,
         )?;
         let stroke = self.stroke_pacing() && !self.navigating_now(now_ns);
-        if scheduled.is_none() {
+        let host_frame = self.host_frame();
+        if scheduled.is_none() && host_frame.is_none() {
             self.session.engine().backend().clock.begin_run();
         }
-        let presentation_ns = self.session.renderer_mut().aim_frame(now_ns, scheduled, stroke);
+        let presentation_ns = match host_frame {
+            Some(frame) => {
+                self.session.renderer_mut().aim_frame(now_ns, None, stroke);
+                frame.timestamp_ns.saturating_add(frame.period_ns).max(now_ns)
+            }
+            None => self.session.renderer_mut().aim_frame(now_ns, scheduled, stroke),
+        };
         if let Some(trace) = self.latency_trace.as_ref()
             && !self.pending_pen_sequences.is_empty()
         {
@@ -3177,7 +3182,7 @@ impl OwnerRuntime {
         let clock = &engine.backend().clock;
         let now_ns = self.now_ns();
         let next_presentation_ns = clock.presentation(now_ns);
-        let frame_period_ns = clock.period().max(1_000_000);
+        let frame_period_ns = self.pace_period_ns();
         OwnerQuery {
             startup_complete: engine.backend().startup.complete,
             paint_ready: engine.backend().paint_ready(
@@ -4308,7 +4313,7 @@ impl OwnerLoopState {
         let epoch = self.rt.session.engine().backend().clock.grid_epoch();
         let pace_ctx = self.rt.pace_context(now_ns, period_ns, self.rt.navigating(now_ns, period_ns));
         let urgent = self.urgency.urgent(self.rt.session.held_input_waits());
-        let scheduled = self.pace.admit(&self.rt.session.engine().backend().clock, demand, pace_ctx, urgent, self.rt.waiting_for_worker)?;
+        let scheduled = self.pace.admit_for(self.rt.host_frame(), &self.rt.session.engine().backend().clock, demand, pace_ctx, urgent, self.rt.waiting_for_worker)?;
         let outcome = self.rt.render_frame(now_ns, scheduled).unwrap_or_else(|err| {
             ctk_runtime::platform::report_error(format_args!("capy-owner render_frame error: {err}"));
             FrameOutcome::Skipped
@@ -4342,7 +4347,7 @@ impl OwnerLoopState {
         let clock = &self.rt.session.engine().backend().clock;
         let parked = self.rt.waiting_for_worker || clock.awaiting_update();
         let expiry = parked.then(|| clock.presentations_expire_at()).flatten();
-        let ui = self.ui_deadline_ns.filter(|&deadline_ns| deadline_ns > now_ns || !parked && !matches!(self.pace, Pace::Active(_)));
+        let ui = self.ui_deadline_ns.filter(|&deadline_ns| deadline_ns > now_ns || !parked && !self.pace.paced());
         let motion_end = self.rt.last_camera_moving.then(|| self.rt.navigation_input_ns.saturating_add(2 * self.period_ns()));
         self.pace.timer(clock, parked).into_iter().chain(ui).chain(expiry).chain(motion_end).min()
     }
@@ -4357,7 +4362,7 @@ impl OwnerLoopState {
         let post_demand = self.rt.loop_demand(post_navigating, after);
         self.ui_deadline_ns = wait_deadline(post_demand);
         let post_ctx = self.rt.pace_context(after, post_period, post_navigating);
-        if self.pace.settle(&self.rt.session.engine().backend().clock, post_demand, post_ctx, rendered) {
+        if self.pace.settle_for(self.rt.host_frame(), &self.rt.session.engine().backend().clock, post_demand, post_ctx, rendered) {
             self.rt.signals.waker.wake();
         }
     }
@@ -4452,7 +4457,7 @@ impl TurnHandler for OwnerTurn<'_> {
     }
 
     fn input_frame(&mut self) {
-        if !self.state.rt.stroke_pacing() {
+        if !self.state.rt.stroke_pacing() || self.state.rt.host_frame().is_some() {
             return;
         }
         self.state.urgency.expedite |= std::mem::take(&mut self.immediate_expedite);
@@ -4520,7 +4525,7 @@ impl ModelApp for OwnerLoopState {
     }
 
     fn period_ns(&self) -> u64 {
-        self.rt.session.engine().backend().clock.period().max(1_000_000)
+        self.rt.pace_period_ns()
     }
 
     fn demand(&mut self, now_ns: u64, period_ns: u64) -> Demand {
@@ -4893,29 +4898,85 @@ impl Plan {
     }
 }
 
+fn demand_due(demand: Demand, now_ns: u64) -> bool {
+    match demand {
+        Demand::Animate | Demand::Work => true,
+        Demand::WaitUntil(deadline_ns) => now_ns >= deadline_ns,
+        Demand::Wait => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BrowserPace {
+    last_serial: Option<u64>,
+    next_ns: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 enum Pace {
     #[default]
     Idle,
     Active(Plan),
     Gap(Plan),
+    Browser(BrowserPace),
 }
 
 impl Pace {
+    fn paced(&self) -> bool {
+        matches!(self, Pace::Active(_) | Pace::Browser(BrowserPace { next_ns: Some(_), .. }))
+    }
+
     fn timer(&self, clock: &FrameClock, parked: bool) -> Option<u64> {
         match self {
             Pace::Active(plan) if !parked => Some(plan.projected(clock).start()),
+            Pace::Browser(browser) if !parked => browser.next_ns,
             _ => None,
         }
     }
 
+    fn admit_for(&mut self, host_frame: Option<HostFrame>, clock: &FrameClock, demand: Demand, ctx: PaceContext, urgent: bool, parked: bool) -> Option<Option<Scheduled>> {
+        let Some(frame) = host_frame else {
+            return self.admit(clock, demand, ctx, urgent, parked);
+        };
+        let mut browser = match *self {
+            Pace::Browser(browser) => browser,
+            _ => BrowserPace { last_serial: None, next_ns: None },
+        };
+        if !demand_due(demand, ctx.now_ns) {
+            if !parked {
+                browser.next_ns = None;
+                *self = Pace::Browser(browser);
+            }
+            return None;
+        }
+        if parked {
+            return None;
+        }
+        if !frame.active || browser.last_serial == Some(frame.serial) {
+            let keep = (!frame.visible).then(|| browser.next_ns.filter(|&due| due > ctx.now_ns)).flatten();
+            browser.next_ns = Some(keep.unwrap_or_else(|| frame.next_wake_ns(ctx.now_ns)));
+            *self = Pace::Browser(browser);
+            return None;
+        }
+        *self = Pace::Browser(browser);
+        if !frame.visible && !urgent && browser.next_ns.is_some_and(|due| ctx.now_ns < due) {
+            return None;
+        }
+        Some(None)
+    }
+
+    fn settle_for(&mut self, host_frame: Option<HostFrame>, clock: &FrameClock, demand: Demand, ctx: PaceContext, rendered: Rendered) -> bool {
+        let Some(frame) = host_frame else {
+            return self.settle(clock, demand, ctx, rendered);
+        };
+        let next_ns = demand_due(demand, ctx.now_ns).then(|| frame.next_wake_ns(ctx.now_ns));
+        *self = Pace::Browser(BrowserPace { last_serial: Some(frame.serial), next_ns });
+        false
+    }
+
     fn admit(&mut self, clock: &FrameClock, demand: Demand, ctx: PaceContext, urgent: bool, parked: bool) -> Option<Option<Scheduled>> {
         let now = ctx.now_ns;
-        let visual = match demand {
-            Demand::Animate | Demand::Work => true,
-            Demand::WaitUntil(deadline_ns) => now >= deadline_ns,
-            Demand::Wait => false,
-        };
+        let visual = demand_due(demand, now);
         if let Pace::Active(plan) | Pace::Gap(plan) = *self
             && (plan.epoch != clock.grid_epoch() || !same_refresh(plan.period_ns, clock.period()))
         {
@@ -4952,7 +5013,7 @@ impl Pace {
             due => due.is_some(),
         };
         match *self {
-            Pace::Idle => Some(None),
+            Pace::Idle | Pace::Browser(_) => Some(None),
             Pace::Gap(plan) if now >= plan.start() => Some(None),
             Pace::Gap(plan) => {
                 *self = Pace::Active(plan);
@@ -4967,11 +5028,7 @@ impl Pace {
     }
 
     fn settle(&mut self, clock: &FrameClock, demand: Demand, ctx: PaceContext, rendered: Rendered) -> bool {
-        let gap = match demand {
-            Demand::Animate | Demand::Work => false,
-            Demand::WaitUntil(deadline_ns) => deadline_ns > ctx.now_ns,
-            Demand::Wait => true,
-        };
+        let gap = !demand_due(demand, ctx.now_ns);
         if rendered.epoch != clock.grid_epoch() || clock.immediate() && (demand == Demand::Work || gap) {
             *self = Pace::Idle;
             return !gap;
@@ -7138,7 +7195,7 @@ mod tests {
     fn next(pace: &Pace) -> u64 {
         match pace {
             Pace::Active(plan) | Pace::Gap(plan) => plan.refresh_ns - plan.lead.map_or(0, |lead| lead.ns),
-            Pace::Idle => 0,
+            Pace::Idle | Pace::Browser(_) => 0,
         }
     }
 
@@ -7294,7 +7351,7 @@ mod tests {
         let (moved, quiet) = (owner_frame_demand(true, true, Demand::Wait), owner_frame_demand(true, false, Demand::Wait));
         let refresh = |pace: &Pace| match pace {
             Pace::Gap(plan) | Pace::Active(plan) => plan.refresh_ns,
-            Pace::Idle => panic!("no plan"),
+            Pace::Idle | Pace::Browser(_) => panic!("no plan"),
         };
         let mut pace = Pace::Idle;
         let first = phase + period / 3;
@@ -11763,5 +11820,164 @@ mod tests {
             continuous_action_key(&grad_move(ctx1, 0.65, 2)),
         );
         assert!(is_continuous_document_edit(&grad_move(ctx1, 0.25, 1)));
+    }
+
+    struct BrowserClock(Mutex<(u64, HostFrame)>);
+    impl BrowserClock {
+        fn new(now_ns: u64, period_ns: u64) -> Arc<Self> {
+            Arc::new(Self(Mutex::new((now_ns, HostFrame { serial: 0, timestamp_ns: 0, period_ns, active: false, visible: true }))))
+        }
+        fn set_now(&self, now_ns: u64) { self.0.lock().unwrap().0 = now_ns; }
+        fn begin(&self, now_ns: u64, period_ns: u64, visible: bool) {
+            let mut g = self.0.lock().unwrap();
+            g.0 = now_ns;
+            g.1 = HostFrame { serial: g.1.serial + 1, timestamp_ns: now_ns, period_ns, active: true, visible };
+        }
+        fn end(&self) { self.0.lock().unwrap().1.active = false; }
+    }
+    impl ctk_runtime::platform::RuntimeClock for BrowserClock {
+        fn now_ns(&self) -> u64 { self.0.lock().unwrap().0 }
+        fn host_frame(&self) -> Option<HostFrame> { Some(self.0.lock().unwrap().1) }
+    }
+
+    struct BrowserOwner { owner: super::fixture::OwnerFixture, clock: Arc<BrowserClock>, now: u64, period_ns: u64 }
+    impl BrowserOwner {
+        fn start(period_ns: u64, settle: bool) -> Self {
+            let clock = BrowserClock::new(1_000_000_000, period_ns);
+            let owner = super::fixture::OwnerFixture::with_clock([1200, 800], clock.clone());
+            let mut h = Self { owner, clock, now: 1_000_000_000, period_ns };
+            for step in 0..if settle { 64 } else { 2 } {
+                let _ = h.next_frame(true);
+                if step == 0 || settle {
+                    h.owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+                    h.owner.worker.show_drawing();
+                }
+                if settle && h.owner.session().engine().backend().startup.complete
+                    && h.owner.frame_demand() == Demand::Wait
+                    && h.owner.worker.frames_in_flight().load(Ordering::Acquire) == 0
+                {
+                    break;
+                }
+            }
+            let _ = h.owner.worker.take_frames();
+            h
+        }
+        fn deliver_at(&mut self, at_ns: u64, msg: OwnerMsg) -> usize {
+            self.clock.set_now(at_ns);
+            self.owner.send(msg);
+            self.owner.deliver();
+            self.owner.worker.handle_commands();
+            self.owner.worker.take_frames()
+        }
+        fn render_open(&mut self) -> (usize, Option<u64>) {
+            self.owner.deliver();
+            let wake = self.owner.render_now();
+            self.owner.worker.handle_commands();
+            (self.owner.worker.take_frames(), wake)
+        }
+        fn frame(&mut self, at_ns: u64, visible: bool) -> (usize, Option<u64>) {
+            self.clock.begin(at_ns, self.period_ns, visible);
+            let result = self.render_open();
+            self.clock.end();
+            result
+        }
+        fn next_frame(&mut self, visible: bool) -> (usize, Option<u64>) { self.now += self.period_ns; self.frame(self.now, visible) }
+        fn step_input(&mut self, jitter_ns: i64, msg: impl FnOnce(u64) -> OwnerMsg) -> usize {
+            self.now += self.period_ns;
+            let frame_ns = self.now.saturating_add_signed(jitter_ns);
+            assert_eq!(self.deliver_at(frame_ns - 500_000, msg(frame_ns - 500_000)), 0);
+            self.frame(frame_ns, true).0
+        }
+    }
+
+    fn browser_pointer(phase: ContactPhase, x: f32, time_ns: u64) -> OwnerMsg {
+        OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: [x, 400.], time_ns }
+    }
+
+    #[test]
+    fn browser_frames_admit_every_early_and_late_callback_for_pan_wheel_and_ink() {
+        let jitter = |step: u64| if step.is_multiple_of(2) { -400_000 } else { 400_000 };
+        let pinch = |phase, delta_physical, scale| OwnerMsg::Pinch { phase, origin_physical: [600., 400.], delta_physical, scale, rotation: 0. };
+        let wheel = |time_ns| OwnerMsg::Scroll(ctk_runtime::router::ContentScroll {
+            position_physical: [600., 400.], motion: ctk_runtime::router::ScrollMotion::wheel([0, 120]), modifiers: ctk::KeyModifiers::default(), time_ns,
+        });
+        for period_ns in [8_333_333u64, 16_666_667] {
+            let mut h = BrowserOwner::start(period_ns, true);
+            assert_eq!(h.owner.session().engine().backend().clock.refresh(), None);
+            h.owner.send(pinch(GesturePhase::Begin, [0., 0.], 1.));
+            for step in 0..8u64 {
+                assert_eq!(h.step_input(jitter(step), |_| pinch(GesturePhase::Update, [4., 2.], 1. + (step + 1) as f32 * 0.01)), 1, "period={period_ns} pan={step}");
+            }
+            h.owner.send(pinch(GesturePhase::End, [0., 0.], 1.08));
+            let _ = h.next_frame(true);
+            for step in 0..6u64 {
+                assert_eq!(h.step_input(jitter(step), wheel), 1, "period={period_ns} wheel={step}");
+            }
+            h.now += period_ns * 3;
+            let _ = h.next_frame(true);
+            assert_eq!(h.step_input(0, |t| browser_pointer(ContactPhase::Down, 400., t)), 1, "period={period_ns} down");
+            for step in 1..=8u64 {
+                assert_eq!(h.step_input(jitter(step), |t| browser_pointer(ContactPhase::Move, 400. + step as f32 * 10., t)), 1, "period={period_ns} ink={step}");
+            }
+            assert_eq!(h.step_input(0, |t| browser_pointer(ContactPhase::Up, 490., t)), 1, "period={period_ns} up");
+            assert_eq!(h.owner.session().engine().backend().clock.refresh(), None);
+            assert_eq!(h.owner.runtime().query().frame_period_ns, period_ns);
+            h.now += period_ns * 4;
+            assert!((0..8).any(|_| h.next_frame(true).1.is_none()), "period={period_ns} idle must arm no wake");
+            h.owner.worker.hold_picture_until(web_time::Instant::now() + Duration::from_millis(40));
+            let timer_wake = h.next_frame(true).1;
+            assert!(timer_wake.is_some_and(|d| d > h.now + 10_000_000), "period={period_ns} WaitUntil must stay on real time: {timer_wake:?}");
+        }
+    }
+
+    #[test]
+    fn two_input_batches_between_and_inside_a_browser_frame_produce_one_owner_render_and_one_submit() {
+        let period_ns = 16_666_667u64;
+        let mut h = BrowserOwner::start(period_ns, true);
+        assert_eq!(h.step_input(0, |t| browser_pointer(ContactPhase::Down, 400., t)), 1);
+        let frames_before = h.owner.session().engine().metrics().frames;
+        let (move1_ns, move2_ns) = (h.now + 9_000_000, h.now + 13_000_000);
+        for (at_ns, x) in [(move1_ns, 440.), (move2_ns, 480.)] {
+            assert_eq!(h.deliver_at(at_ns, browser_pointer(ContactPhase::Move, x, at_ns)), 0);
+            assert_eq!(h.owner.session().engine().metrics().frames, frames_before);
+        }
+        h.now += period_ns;
+        h.clock.begin(h.now, period_ns, true);
+        assert_eq!(h.render_open().0, 1);
+        assert_eq!(h.owner.session().engine().metrics().frames, frames_before + 1);
+        assert_eq!(h.owner.session().engine().metrics().last_consumed_paint_ns, move2_ns);
+        assert!(!h.owner.session().engine().has_pending_input());
+        let up_ns = h.now + 500_000;
+        h.clock.set_now(up_ns);
+        h.owner.send(browser_pointer(ContactPhase::Up, 520., up_ns));
+        let (late_frames, deferred_wake) = h.render_open();
+        h.clock.end();
+        assert_eq!((late_frames, h.owner.session().engine().metrics().frames), (0, frames_before + 1));
+        assert!(deferred_wake.is_some());
+        assert_eq!(h.next_frame(true).0, 1);
+        assert_eq!(h.owner.session().engine().metrics().frames, frames_before + 2);
+        assert!(!h.owner.session().engine().has_pending_input());
+        for _ in 0..8 { if !h.owner.session().engine().has_active_stroke() { break; } let _ = h.next_frame(true); }
+        assert!(!h.owner.session().engine().has_active_stroke());
+        assert!(h.owner.session().engine().metrics().committed_strokes >= 1);
+    }
+
+    #[test]
+    fn hidden_browser_frames_coalesce_within_a_serial_and_pace_continuing_motion_by_period() {
+        let period_ns = 16_666_667u64;
+        let mut h = BrowserOwner::start(period_ns, false);
+        assert_eq!(h.owner.frame_demand(), Demand::Animate);
+        h.now += period_ns;
+        h.clock.begin(h.now, period_ns, false);
+        let (frames, wake) = h.render_open();
+        assert_eq!(frames, 1);
+        let due = wake.expect("continuing hidden motion keeps a timed wake");
+        assert!(due >= h.now + period_ns, "hidden wake must be paced by period: due={due} now={}", h.now);
+        assert_eq!(h.render_open(), (0, Some(due)));
+        h.clock.end();
+        assert_eq!(h.frame(h.now + 2_000_000, false), (0, Some(due)));
+        let (next_frames, next_wake) = h.frame(due, false);
+        assert_eq!(next_frames, 1);
+        assert!(next_wake.is_none_or(|d| d >= due + period_ns), "next hidden wake must stay period-paced: {next_wake:?} vs {due}");
     }
 }

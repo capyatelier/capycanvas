@@ -13,7 +13,7 @@ use layer_render::{
     ReadbackImage, TipOutline, ViewState,
 };
 use layer_render_wgpu::{Demand, DemandState, Head, Input, Outlook, Stamp, TargetRetention, ViewportPresenter, WgpuRasterizer, WorkerFacts};
-use ctk_loop::{ChannelSender, Handled, LoopBody, LoopHost, LoopStage, LoopWaker, RuntimeClock, ShellJoin};
+use ctk_loop::{ChannelSender, Handled, HostFrame, LoopBody, LoopHost, LoopStage, LoopWaker, RuntimeClock, ShellJoin};
 use std::{
     cell::Cell,
     collections::{HashMap, VecDeque},
@@ -314,6 +314,9 @@ impl WorkerWait {
         self.deadline_ns.set(deadline_ns);
         let mut yielded = false;
         std::future::poll_fn(|_| if std::mem::replace(&mut yielded, true) { Poll::Ready(()) } else { Poll::Pending }).await
+    }
+    fn will_yield(&self, demand: Demand) -> bool {
+        !matches!(demand, Demand::Runnable if self.credits.get() > 1)
     }
     async fn park(&self, demand: Demand) {
         let deadline_ns = match demand {
@@ -841,6 +844,7 @@ struct NativeTransition {
     child: Box<dyn CanvasSurface>,
     held: Option<layer_render_wgpu::HeldCanvas>,
     parents: Vec<ParentRelease>,
+    presented_serial: Option<u64>,
 }
 #[derive(Default)]
 struct ParentReleased {
@@ -2613,6 +2617,8 @@ struct Worker {
     cursor: Vec<CursorSegment>,
     overviews: Vec<layer_render_wgpu::OverviewPlacement>,
     pending_present: bool,
+    pending_aim: FrameAim,
+    presented_serial: Option<u64>,
     hdr_encoding: Option<layer_render_wgpu::SdrSurfaceColor>,
     hdr_float_supported: bool,
     sdr_described: bool,
@@ -2675,7 +2681,11 @@ impl Worker {
         let mut demand = Demand::Runnable;
         let mut command_streak = 0;
         loop {
-            wait.park(std::mem::replace(&mut demand, Demand::Runnable)).await;
+            let next_demand = std::mem::replace(&mut demand, Demand::Runnable);
+            if wait.will_yield(next_demand) {
+                self.flush_host_if_free(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
+            }
+            wait.park(next_demand).await;
             self.advance_captures().await;
             self.advance_color();
             let reserve = command_streak >= SERVICE_RESERVE;
@@ -2794,18 +2804,8 @@ impl Worker {
                     Err(mpsc::TryRecvError::Disconnected) => break,
                 }
             };
-            if queued.is_none() {
-                self.settle(!pending_frames.is_empty());
-                let canvas_present = self.pending_present && self.renderer.has_presentable_frame();
-                let chrome_present = self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone());
-                if canvas_present || chrome_present {
-                    self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
-                    self.sync_presented_drawing(report);
-                } else {
-                    self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
-                    self.sync_presented_drawing(report);
-                }
-                self.update_elevated_idle();
+            if queued.is_none() && (self.host_frame().is_none() || !reserve || !receiver.frame_due()) {
+                self.flush_present(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
             }
             let sample_due = std::mem::take(&mut unsampled_frame) || queued.is_none();
             if telemetry_enabled && sample_due {
@@ -2945,8 +2945,8 @@ impl Worker {
                             || context_capture.is_none() && thumbnail_ready && thumbnail_progress && !pending_thumbnails.is_empty(),
                         submission: self.renderer.has_pending_submission(),
                         head: pending_frames.front().map_or(Head::Absent, |frame| self.head(frame, &startup_progress, context_capture.is_some())),
-                        visible: !self.hidden,
-                        presenting: self.pending_present || !report.glass_ready.load(Ordering::Acquire) || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
+                        visible: !self.hidden && self.host_frame().is_none_or(|frame| frame.visible),
+                        presenting: (self.pending_present && !self.host_present_spent()) || !report.glass_ready.load(Ordering::Acquire) || !self.chrome.can_present() || self.chrome.first != FirstChrome::Visible
                             || self.child.feedback_pending() || self.clock.presentation_pending() || self.launch_frame.submitted,
                         polls: [optional.then_some(quiet), self.revisit(stamp)],
                     };
@@ -3159,8 +3159,12 @@ impl Worker {
                 }
                 Command::Present(_) => {
                     self.apply_presentation()?;
-                    self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
-                    self.sync_presented_drawing(report);
+                    if self.host_frame().is_some() {
+                        self.pending_present = true;
+                    } else {
+                        self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+                        self.sync_presented_drawing(report);
+                    }
                 }
                 Command::Frame(frame, _) => {
                     self.chrome_requests.considered(frame.input_order);
@@ -3204,11 +3208,16 @@ impl Worker {
                     self.present_navigator()?;
                 }
                 Command::CaptureArtwork(reply) => {
+                    self.flush_host_if_free(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
                     let texture = self.capture_document_artwork().await;
                     reply.send(texture);
                 }
                 Command::Stop => break,
-                Command::Park(reply) => { park = Some(reply); break; },
+                Command::Park(reply) => {
+                    self.flush_host_if_free(!pending_frames.is_empty(), report, #[cfg(any(test, feature = "test-support"))] count)?;
+                    park = Some(reply);
+                    break;
+                },
             }
         }
         let undrawn = pending_frames.len() + std::iter::from_fn(|| receiver.try_recv().ok()).chain(deferred)
@@ -3222,7 +3231,7 @@ impl Worker {
                 else { state.forward = Some(reply); }
             } else {
                 let held = self.presenter.capture_held(self.renderer.device(), self.renderer.queue());
-                reply.finish(Some(NativeTransition { extent: [self.config.width,self.config.height], surface: self.surface, instance: self.instance, child: self.child, held, parents: Vec::new() }));
+                reply.finish(Some(NativeTransition { extent: [self.config.width,self.config.height], surface: self.surface, instance: self.instance, child: self.child, held, parents: Vec::new(), presented_serial: self.presented_serial }));
             }
         }
         Ok(())
@@ -3236,13 +3245,13 @@ impl Worker {
         color: layer_core::color::DocumentColor,
         localization: &layer_ui::Localizer,
     ) -> Result<Self, String> {
-        let (mut child, inherited, held, transition) = match transition.as_ref().map(CanvasTransition::take) {
-            Some(Some(Some(NativeTransition { surface, mut child, held, .. }))) => {
+        let (mut child, inherited, held, transition, presented_serial) = match transition.as_ref().map(CanvasTransition::take) {
+            Some(Some(Some(NativeTransition { surface, mut child, held, presented_serial, .. }))) => {
                 child.set_clock(clock.clone());
-                (child, Some(surface), held, None)
+                (child, Some(surface), held, None, presented_serial)
             }
-            Some(None) => (parent.create_surface(clock.clone())?, None, None, transition),
-            Some(Some(None)) | None => (parent.create_surface(clock.clone())?, None, None, None),
+            Some(None) => (parent.create_surface(clock.clone())?, None, None, transition, None),
+            Some(Some(None)) | None => (parent.create_surface(clock.clone())?, None, None, None, None),
         };
         let compositor_gpu = child.compositor_gpu()?;
         let launcher_chose_gpu = layer_host::gpu::launcher_chose_gpu(|name| std::env::var_os(name));
@@ -3384,6 +3393,8 @@ impl Worker {
             cursor: Vec::new(),
             overviews: Vec::new(),
             pending_present: false,
+            pending_aim: FrameAim::default(),
+            presented_serial,
             hdr_encoding,
             hdr_float_supported,
             sdr_described,
@@ -3420,6 +3431,37 @@ impl Worker {
             wake_canvas(&self.wake, &self.presented_chrome);
         }
     }
+    fn host_frame(&self) -> Option<HostFrame> {
+        self.runtime.host_frame()
+    }
+    fn host_present_spent(&self) -> bool {
+        self.host_frame().is_some_and(|frame| !frame.active || self.presented_serial == Some(frame.serial))
+    }
+    fn present_owed(&self) -> bool {
+        self.pending_present && self.renderer.has_presentable_frame()
+            || self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone())
+            || self.chrome.needs_publication() && self.renderer.has_presentable_frame()
+    }
+    fn flush_host_if_free(&mut self, pending_frames: bool, report: &FrameReport, #[cfg(any(test, feature = "test-support"))] count: &AtomicUsize) -> Result<(), String> {
+        if self.host_frame().is_some() && !self.host_present_spent() {
+            self.flush_present(pending_frames, report, #[cfg(any(test, feature = "test-support"))] count)?;
+        }
+        Ok(())
+    }
+    fn flush_present(&mut self, pending_frames: bool, report: &FrameReport, #[cfg(any(test, feature = "test-support"))] count: &AtomicUsize) -> Result<(), String> {
+        self.settle(pending_frames);
+        let canvas_present = self.pending_present && self.renderer.has_presentable_frame();
+        let chrome_present = self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone());
+        if canvas_present || chrome_present {
+            self.present(self.pending_aim, #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+            if !self.pending_present { self.pending_aim = FrameAim::default(); }
+        } else {
+            self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
+        }
+        self.sync_presented_drawing(report);
+        self.update_elevated_idle();
+        Ok(())
+    }
     /// Publish whether the renderer has work for later frames, and wake an
     /// idle canvas when it newly does. A retouching stroke that missed its
     /// source is kept for the session to replay.
@@ -3428,9 +3470,16 @@ impl Worker {
         let screen = if self.hdr_encoding.is_some() { Some(stamp.after(Duration::from_millis(100))) }
             else if self.child.watching_display() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
             else { None };
-        screen.into_iter().chain(self.color_deadline()).chain(self.chrome_quiet_deadline(stamp))
+        let floor = self.host_present_spent().then(|| self.host_frame().map(|frame| frame.next_wake_ns(stamp.ns))).flatten();
+        let clamp = |at: u64| floor.map_or(at, |floor| at.max(floor));
+        let deferred = floor.filter(|_| !self.hidden && self.present_owed());
+        screen.into_iter()
+            .chain(self.color_deadline())
             .chain(self.elevated_idle_deadline_ns)
-            .chain(self.ink_settle_deadline().into_iter().chain(self.glass_settle_deadline()).map(|due| stamp.ns(due))).min()
+            .chain(deferred)
+            .chain(self.chrome_quiet_deadline(stamp).map(clamp))
+            .chain(self.ink_settle_deadline().into_iter().chain(self.glass_settle_deadline()).map(|due| clamp(stamp.ns(due))))
+            .min()
     }
     fn publish_presented(&mut self, report: &FrameReport) -> bool {
         let showing = self.renderer.showing_drawing();
@@ -3849,19 +3898,24 @@ impl Worker {
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
         if self.pending_present {
             self.last_canvas_draw = Some(web_time::Instant::now());
-            self.present(
-                frame.aim,
-                #[cfg(any(test, feature = "test-support"))]
-                Some(timing),
-                #[cfg(any(test, feature = "test-support"))]
-                None,
-            )?;
+            if self.host_frame().is_some() {
+                self.pending_aim = frame.aim;
+            } else {
+                self.present(
+                    frame.aim,
+                    #[cfg(any(test, feature = "test-support"))]
+                    Some(timing),
+                    #[cfg(any(test, feature = "test-support"))]
+                    None,
+                )?;
+            }
         }
         self.present_navigator()?;
         Ok(true)
     }
     fn canvas_quiet_after(&self) -> Duration {
-        Duration::from_nanos(2 * self.clock.period())
+        let period = self.host_frame().map_or_else(|| self.clock.period(), |frame| frame.period_ns).max(1_000_000);
+        Duration::from_nanos(2 * period)
     }
 
     fn canvas_ready_for_composed(&self, chrome: &dyn ComposedLayer) -> bool {
@@ -4053,7 +4107,11 @@ impl Worker {
                 self.child = native.child;
                 self.surface_configured = false;
                 self.presenter.adopt_held(native.held);
+                self.presented_serial = self.presented_serial.max(native.presented_serial);
             }
+        }
+        if self.host_present_spent() {
+            return Ok(());
         }
         if let Some(chrome) = self.composed_chrome() {
             let Some(frame) = chrome.latest() else {
@@ -4115,7 +4173,11 @@ impl Worker {
                 true
             }
         };
-        if !presented {
+        if presented {
+            if let Some(frame) = self.host_frame() {
+                self.presented_serial = Some(frame.serial);
+            }
+        } else {
             self.shown_chrome = 0;
             self.surface_configured = false;
         }
@@ -4370,6 +4432,9 @@ impl Worker {
         if presented {
             self.geometry_changed = false;
             self.presented_at = Some(web_time::Instant::now());
+            if let Some(frame) = self.host_frame() {
+                self.presented_serial = Some(frame.serial);
+            }
         }
         self.renderer.after_present();
         self.present_navigator()?;

@@ -190,10 +190,11 @@ impl FrameRequests {
     }
 
     pub fn next_turn(&self, deadline_ns: u64, due_by_ns: u64, period_ns: u64) -> NextTurn {
-        if deadline_ns <= due_by_ns.saturating_add(period_ns) {
+        let lead = self.lead_ns(period_ns);
+        if deadline_ns <= due_by_ns.saturating_add(lead) {
             NextTurn::Frame
         } else {
-            NextTurn::Timer(deadline_ns - self.lead_ns(period_ns))
+            NextTurn::Timer(deadline_ns - lead)
         }
     }
 
@@ -810,5 +811,22 @@ mod tests {
         requests.settle();
         assert_eq!(requests.set_visible(false), None);
         assert_eq!(requests.request(), Some(FrameKind::Task));
+    }
+
+    #[test]
+    fn hidden_timed_deadlines_arm_a_timer_while_immediate_work_arms_a_task() {
+        let mut requests = FrameRequests::default();
+        let period = 16_666_667;
+        let now = 1_000_000_000;
+        assert_eq!(requests.set_visible(false), None);
+        let due_by = requests.due_by(now, period);
+        assert_eq!(due_by, now);
+        assert_eq!(requests.next_turn(now + period, due_by, period), NextTurn::Timer(now + period));
+        assert_eq!(requests.arm(Some(now + period), due_by, period), vec![Trigger::Timer(now + period)]);
+        assert_eq!(requests.arm(crate::RUN_AGAIN, due_by, period), vec![Trigger::CancelTimer, Trigger::Frame(FrameKind::Task)]);
+        requests.settle();
+        assert_eq!(requests.set_visible(true), None);
+        let visible_due = requests.due_by(now, period);
+        assert_eq!(requests.arm(Some(now + 1), visible_due, period), vec![Trigger::Frame(FrameKind::Animation)]);
     }
 }

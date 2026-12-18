@@ -1,4 +1,4 @@
-use ctk_runtime::platform::RuntimeClock;
+use ctk_runtime::platform::{HostFrame, RuntimeClock};
 
 thread_local! {
     static PERFORMANCE: Option<web_sys::Performance> = web_sys::window().and_then(|window| window.performance());
@@ -9,6 +9,10 @@ pub struct WebClock;
 impl RuntimeClock for WebClock {
     fn now_ns(&self) -> u64 {
         now_ns()
+    }
+
+    fn host_frame(&self) -> Option<HostFrame> {
+        Some(crate::host::host_frame())
     }
 }
 

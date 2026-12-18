@@ -1965,6 +1965,7 @@ struct QuietSurface {
     pause_before_sleep: Arc<AtomicUsize>,
     present_ms: Arc<AtomicU64>,
     initial_applied: bool,
+    initial_pending: AtomicBool,
     native_initial_callback: bool,
     texels: PresentedTexels,
 }
@@ -1979,7 +1980,7 @@ impl CanvasSurface for QuietSurface {
     }
     fn on_offscreen_present(&mut self, _: [u32; 2]) {
         std::thread::sleep(Duration::from_millis(self.present_ms.load(Ordering::Acquire)));
-        if std::mem::take(&mut self.native_initial_callback) {
+        if self.native_initial_callback && self.initial_pending.swap(false, Ordering::AcqRel) {
             self.initial_applied = true;
         }
         let _ = self.presented.send(());
@@ -2003,7 +2004,7 @@ impl CanvasSurface for QuietSurface {
     fn set_clock(&mut self, _: Arc<FrameClock>) {}
     fn has_viewport(&self) -> bool { true }
     fn geometry(&mut self, _: Geometry) -> bool { false }
-    fn initial_commit(&self) {}
+    fn initial_commit(&self) { self.initial_pending.store(true, Ordering::Release); }
     fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
     fn feedback(&mut self, _: u64, _: FrameFeedback) {}
     fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
@@ -2017,6 +2018,7 @@ impl CanvasParent for QuietParent {
             pause_before_sleep: self.1.clone(),
             present_ms: self.2.clone(),
             initial_applied: false,
+            initial_pending: AtomicBool::new(false),
             native_initial_callback: self.3,
             texels: self.5.clone(),
         }))
@@ -4213,4 +4215,271 @@ fn a_brush_preview_whose_paper_bakes_after_startup_arrives_without_canvas_frames
     };
     harness.stop();
     assert_eq!(image.unwrap().request_id, 3);
+}
+
+struct BrowserWorkerClock(std::sync::Mutex<(u64, HostFrame)>);
+impl BrowserWorkerClock {
+    fn new(now_ns: u64, period_ns: u64) -> Arc<Self> {
+        Arc::new(Self(std::sync::Mutex::new((now_ns, HostFrame { serial: 0, timestamp_ns: 0, period_ns, active: false, visible: true }))))
+    }
+    fn begin(&self, now_ns: u64, visible: bool) {
+        let mut g = self.0.lock().unwrap();
+        g.0 = now_ns;
+        g.1 = HostFrame { serial: g.1.serial + 1, timestamp_ns: now_ns, period_ns: g.1.period_ns, active: true, visible };
+    }
+    fn end(&self) { self.0.lock().unwrap().1.active = false; }
+}
+impl RuntimeClock for BrowserWorkerClock {
+    fn now_ns(&self) -> u64 { self.0.lock().unwrap().0 }
+    fn host_frame(&self) -> Option<HostFrame> { Some(self.0.lock().unwrap().1) }
+}
+
+struct ManualLoopHost { clock: Arc<BrowserWorkerClock>, threads: ctk_loop::ThreadLoopHost, starts: Arc<std::sync::Mutex<Vec<ctk_loop::LoopStart>>> }
+struct ManualJoin;
+impl ShellJoin for ManualJoin {
+    fn join(self: Box<Self>) {}
+    fn on_exit(self: Box<Self>, done: ctk_loop::ExitNotice) { done(); }
+}
+impl LoopHost for ManualLoopHost {
+    fn clock(&self) -> Arc<dyn RuntimeClock> { self.clock.clone() }
+    fn register(&self, _: LoopStage, _: &'static str) -> Result<ctk_loop::LoopSlot, String> {
+        let starts = self.starts.clone();
+        Ok(ctk_loop::LoopSlot::new(Arc::new(CountingWaker(AtomicUsize::new(0))), move |start| {
+            starts.lock().unwrap().push(start);
+            Ok(Box::new(ManualJoin))
+        }))
+    }
+    fn job_lane(&self, name: &str) -> Result<ctk_loop::JobLane, String> { self.threads.job_lane(name) }
+    fn exit_signal(&self) -> (ctk_loop::ExitNotice, Box<dyn ShellJoin>) { self.threads.exit_signal() }
+}
+
+struct BrowserWorker { worker: RenderWorker, body: Box<dyn LoopBody> }
+impl BrowserWorker {
+    fn drive_until(&mut self, phase: &str, mut done: impl FnMut(&mut RenderWorker) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done(&mut self.worker) {
+            assert!(std::time::Instant::now() < deadline, "manual worker timed out in {phase}");
+            let _ = (self.body.handle(), self.body.render(), self.worker.ready());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn stop(mut self) {
+        drop(self.worker.stop());
+        while self.body.handle() != Handled::Stop { let _ = self.body.render(); }
+    }
+}
+
+const BROWSER_PERIOD_NS: u64 = 8_333_333;
+
+struct BrowserScene {
+    host: ManualLoopHost,
+    presented_tx: mpsc::Sender<()>,
+    presented_rx: mpsc::Receiver<()>,
+    texels: PresentedTexels,
+    loc: Arc<layer_ui::Localizer>,
+    document: layer_core::Document,
+    view: ViewState,
+    now: u64,
+}
+impl BrowserScene {
+    fn new() -> Self {
+        let now = 1_000_000_000u64;
+        let clock = BrowserWorkerClock::new(now, BROWSER_PERIOD_NS);
+        let host = ManualLoopHost { threads: ctk_loop::ThreadLoopHost::with_condvars(clock.clone()), clock, starts: Arc::default() };
+        let (presented_tx, presented_rx) = mpsc::channel();
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let document = layer_ui::new_drawing(128, 128, &loc).unwrap();
+        let view = ViewState { width_px: 128, height_px: 128, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+        Self { host, presented_tx, presented_rx, texels: PresentedTexels::default(), loc, document, view, now }
+    }
+    fn serial(&mut self, visible: bool) {
+        self.host.clock.end();
+        self.now += BROWSER_PERIOD_NS;
+        self.host.clock.begin(self.now, visible);
+    }
+    fn presents(&self) -> usize { std::iter::from_fn(|| self.presented_rx.try_recv().ok()).count() }
+    fn render_next(&mut self, w: &mut BrowserWorker, visible: bool) -> (Option<u64>, usize) { self.serial(visible); (w.body.render(), self.presents()) }
+    fn spawn(&self, transition: Option<CanvasTransition>, chrome: Option<Arc<dyn ComposedLayer>>) -> BrowserWorker {
+        let mut platform = CanvasPlatform::test();
+        platform.frames_in_flight = 2;
+        let mut worker = RenderWorker::new_with_host(
+            &self.host, LoopStage(0), platform,
+            QuietParent(self.presented_tx.clone(), Arc::default(), Arc::default(), true, Arc::default(), self.texels.clone()),
+            None, Arc::new(NoopWake), Default::default(), self.loc.clone(), transition, chrome,
+        ).unwrap();
+        worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+        BrowserWorker { worker, body: self.host.starts.lock().unwrap().remove(0)().expect("worker body") }
+    }
+    fn submit_to(doc: &layer_core::Document, w: &mut RenderWorker, view: ViewState, dabs: &[Dab], batches: &[DabBatch], reset: bool) {
+        w.submit(FramePacket {
+            time_seconds: 0., view, document_extent: doc.composition().size, scene: doc.scene(),
+            inspect_mask: None, selection_overlays: None, dabs, dab_batches: batches, restore_rasters: &[],
+            stamp_publication: None, reset_layers: reset, commit_rasters: true, composite_all: reset, blend_space: Default::default(),
+        }).unwrap();
+    }
+    fn resubmit_if_due(doc: &layer_core::Document, w: &mut RenderWorker, view: ViewState) {
+        if w.in_flight.load(Ordering::Acquire) == 0 && w.can_submit() && w.next_frame() == FrameDemand::Work { Self::submit_to(doc, w, view, &[], &[], false); }
+    }
+    fn shift(&mut self, w: &mut BrowserWorker) {
+        self.view.document_to_surface[4] += 1.;
+        Self::submit_to(&self.document, &mut w.worker, self.view, &[], &[], false);
+    }
+    fn dab(&self, w: &mut BrowserWorker, stroke_id: u64, center: [f32; 2], rgba: [f32; 4]) {
+        let brush = layer_core::default_brush(layer_core::DefaultBrushPreset::GPen);
+        let dab = Dab {
+            center: layer_core::Point { x: center[0], y: center[1] }, radii: [24.; 2], rotation: [1., 0.], motion: [0.; 2],
+            color_rgba_linear: rgba, flow: 1., hardness: 1., texture_sign: [1.; 2], material: [0., 0., 1., 0.],
+            previous: [0.; 4], contact: [0.; 4], previous_contact: [0.; 4],
+        };
+        let batch = DabBatch {
+            preview_end: None, stroke_id: layer_core::StrokeId(stroke_id), target: self.document.working.target.unwrap(),
+            kind: layer_render::DabBatchKind::Persistent, stroke_start: true, stroke_end: true, first_dab: 0, dab_count: 1,
+            first_stroke_dab: 0, style: layer_render::DabStyle::for_brush(&brush, layer_core::StrokeTool::Brush),
+            damage: layer_core::Rect::from_extent(self.document.composition().size),
+        };
+        Self::submit_to(&self.document, &mut w.worker, self.view, &[dab], &[batch], false);
+    }
+    fn prepare_doc(&mut self, w: &mut BrowserWorker, reset: bool) {
+        if !reset { self.view.document_to_surface[4] += 1.; }
+        let (doc, view) = (&self.document, self.view);
+        w.drive_until("init", |worker| worker.ready().unwrap());
+        w.worker.prepare_startup(doc.clone(), layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false).unwrap();
+        w.worker.finish_startup_catalog().unwrap();
+        w.drive_until("startup", |worker| worker.startup.canvas_ready && worker.startup.brush_ready);
+        Self::submit_to(doc, &mut w.worker, view, &[], &[], reset);
+        let status = w.worker.chrome_status().clone();
+        w.drive_until("chrome_ready", |worker| {
+            if status.value.load(Ordering::Acquire) == CHROME_READY { return true; }
+            Self::resubmit_if_due(doc, worker, view);
+            false
+        });
+        w.worker.start_chrome(0).unwrap();
+    }
+    fn settle(&mut self, w: &mut BrowserWorker) {
+        let (doc, view, clock, now) = (&self.document, self.view, &self.host.clock, &mut self.now);
+        w.drive_until("settle", |worker| {
+            if worker.frames_idle() && worker.next_frame() != FrameDemand::Work { return true; }
+            *now += BROWSER_PERIOD_NS;
+            clock.begin(*now, true);
+            Self::resubmit_if_due(doc, worker, view);
+            false
+        });
+        let _ = self.presents();
+    }
+    fn park_for_switch(&mut self, w: &mut BrowserWorker, transition: CanvasTransition) -> usize {
+        self.shift(w);
+        let _retirement = w.worker.stop_for_switch(transition);
+        while w.body.handle() != Handled::Stop { let _ = w.body.render(); }
+        self.presents()
+    }
+}
+
+#[test]
+fn browser_worker_coalesces_frames_flushes_at_boundaries_and_carries_serial_across_switch() {
+    let mut s = BrowserScene::new();
+    let dominant = |px: [u8; 4], ch: usize| (0..3).all(|i| i == ch || px[ch] > px[i].saturating_add(100));
+    s.serial(true);
+    let mut w = s.spawn(None, None);
+    s.prepare_doc(&mut w, true);
+    s.settle(&mut w);
+
+    s.serial(true);
+    *s.texels.lock().unwrap() = Some(Vec::new());
+    s.dab(&mut w, 1, [0., 0.], [0., 1., 0., 1.]);
+    s.dab(&mut w, 2, [32., 64.], [0., 0., 1., 1.]);
+    while w.body.render() == ctk_loop::RUN_AGAIN {}
+    let captured = s.texels.lock().unwrap().take().unwrap();
+    assert_eq!(s.presents(), 1, "two queued frames in one browser frame must present once");
+    assert!(captured.len() == 1 && dominant(captured[0][0], 1) && dominant(captured[0][1], 2), "dabs missing: {captured:?}");
+
+    *s.texels.lock().unwrap() = Some(Vec::new());
+    s.dab(&mut w, 3, [0., 0.], [1., 0., 0., 1.]);
+    assert_eq!((w.body.render(), s.presents()), (Some(s.now + 1), 0), "third frame in spent serial must defer without spinning");
+    assert_eq!(s.render_next(&mut w, true).1, 1);
+    assert!(dominant(s.texels.lock().unwrap().take().unwrap()[0][0], 0));
+
+    s.serial(true);
+    s.shift(&mut w);
+    for rate in 0..40u32 { w.worker.set_display_rate(60 + (rate % 2)); }
+    assert_eq!((w.body.render(), s.presents()), (ctk_loop::RUN_AGAIN, 1), "service break must flush ready frame");
+    while w.body.render() == ctk_loop::RUN_AGAIN {}
+    assert_eq!(s.presents(), 0);
+
+    s.serial(true);
+    s.shift(&mut w);
+    for rate in 0..31u32 { w.worker.set_display_rate(60 + (rate % 2)); }
+    s.shift(&mut w);
+    assert_eq!((w.body.render(), s.presents()), (ctk_loop::RUN_AGAIN, 1), "yield on step budget must flush drawn frame");
+    assert_eq!((w.body.render(), s.presents()), (Some(s.now + 1), 0));
+    assert_eq!(s.render_next(&mut w, true).1, 1);
+
+    s.serial(true);
+    w.worker.present_frames = false;
+    s.shift(&mut w);
+    let _ = w.body.render();
+    assert_eq!(s.presents(), 0, "frame.present == false must stay respected");
+    w.worker.present_frames = true;
+
+    s.serial(true);
+    s.shift(&mut w);
+    let (cap_tx, cap_rx) = mpsc::channel();
+    w.worker.capture_artwork(Box::new(move |_| { let _ = cap_tx.send(()); }));
+    let _ = w.body.render();
+    assert!(s.presents() == 1 && cap_rx.try_recv().is_ok(), "ready frame must flush before CaptureArtwork awaits");
+
+    s.serial(true);
+    let transition = CanvasTransition::new([128, 128]);
+    assert_eq!(s.park_for_switch(&mut w, transition.clone()), 1, "ready frame must flush before Park exits");
+    let mut incoming1 = s.spawn(Some(transition), None);
+    s.prepare_doc(&mut incoming1, false);
+    let _ = incoming1.body.render();
+    assert_eq!(s.presents(), 0, "immediate transition adoption must carry presented_serial");
+    assert_eq!(s.render_next(&mut incoming1, true).1, 1);
+    s.settle(&mut incoming1);
+
+    let transition2 = CanvasTransition::new([128, 128]);
+    let mut incoming2 = s.spawn(Some(transition2.clone()), None);
+    s.serial(true);
+    s.prepare_doc(&mut incoming2, false);
+    s.serial(true);
+    assert_eq!(s.park_for_switch(&mut incoming1, transition2), 1);
+    let _ = incoming2.body.render();
+    assert_eq!(s.presents(), 0, "lazy transition adoption in Worker::present must carry presented_serial");
+    assert_eq!(s.render_next(&mut incoming2, true).1, 1);
+    incoming2.stop();
+}
+
+#[test]
+fn browser_composed_chrome_defers_spent_serial_without_spinning_when_visible_or_hidden() {
+    let mut s = BrowserScene::new();
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &s.loc,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance))).unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("late chrome browser test"), size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let chrome = Arc::new(PublishedLayer::default());
+    let push_chrome = |w: &mut BrowserWorker, s: &BrowserScene| { chrome.publish(&texture, 0); (w.body.render(), s.presents()) };
+    chrome.publish(&texture, 0);
+    let mut w = s.spawn(None, Some(chrome.clone()));
+    s.serial(true);
+    w.drive_until("composed_init", |worker| worker.ready().unwrap());
+    let _ = w.body.render();
+    assert_eq!(s.presents(), 1, "initial UI-only chrome presents once");
+    assert_eq!(push_chrome(&mut w, &s), (Some(s.now + 1), 0), "late UI-only chrome must not spin Runnable");
+    assert!(matches!(s.render_next(&mut w, true), (wake, 1) if wake != ctk_loop::RUN_AGAIN));
+
+    s.serial(true);
+    s.prepare_doc(&mut w, true);
+    s.settle(&mut w);
+    std::thread::sleep(Duration::from_millis(30));
+    s.now += 30_000_000;
+    s.serial(true);
+    assert_eq!(push_chrome(&mut w, &s).1, 1);
+    assert_eq!(push_chrome(&mut w, &s), (Some(s.now + 1), 0), "expired chrome quiet deadline in spent serial must not spin Runnable");
+
+    assert_eq!(s.render_next(&mut w, false).1, 1);
+    assert_eq!(push_chrome(&mut w, &s), (Some(s.now + BROWSER_PERIOD_NS), 0), "hidden spent serial must pace deferred chrome by one period");
+    assert_eq!(s.render_next(&mut w, true).1, 1);
+    w.stop();
 }

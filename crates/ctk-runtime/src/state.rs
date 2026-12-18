@@ -1,7 +1,7 @@
 pub use crate::pacing::{FrameTarget, PresentationClock, PresentedFrame, RefreshEstimate, UiLatchPacer};
 use crate::lifecycle::{BackgroundFlush, Lifecycle, PlatformEvent};
 use crate::pacing::NullPresentationClock;
-use crate::platform::{LoopWaker, MaybeSend, MaybeSync, PopupAck, RuntimeClock, StdMonotonicClock};
+use crate::platform::{HostFrame, LoopWaker, MaybeSend, MaybeSync, PopupAck, RuntimeClock, StdMonotonicClock};
 use crate::router::BackGesturePhase;
 use crate::services::DropInput;
 pub use ctk_loop::{ChannelSender, channel};
@@ -759,6 +759,10 @@ impl RuntimeCore {
 
     pub fn now_ns(&self) -> u64 {
         self.clock.now_ns()
+    }
+
+    pub fn host_frame(&self) -> Option<HostFrame> {
+        self.clock.host_frame()
     }
 
     pub fn record_vblank(&self, vblank_ns: u64, period_ns: u64) {
