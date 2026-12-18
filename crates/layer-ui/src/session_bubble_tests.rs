@@ -1607,7 +1607,7 @@ fn halos_stay_until_tapped_or_the_brush_changes_while_choosers_close_on_contacts
     let id = take(&mut s, brush(DefaultBrushPreset::PointyPencil), FAR);
     let dial = take_control(&mut s, ToolbarControl::ToolSlot { slot: ToolSlotId::Marquee }, [300., 300.]);
     tap(&mut s, id);
-    chrome(&mut s, ChromeEvent::Contact { position: [100., 700.], canvas: true }, ChromeFacts::default());
+    chrome(&mut s, ChromeEvent::Contact { position: [100., 700.], canvas: Some(PointerKind::Mouse) }, ChromeFacts::default());
     assert!(view(&s, id).open, "the halo stays");
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 }).unwrap();
     assert!(!view(&s, id).open, "another brush closes it");
@@ -1616,9 +1616,9 @@ fn halos_stay_until_tapped_or_the_brush_changes_while_choosers_close_on_contacts
     tap(&mut s, dial);
     tap(&mut s, dial);
     let item = view(&s, dial).chooser[0].center;
-    chrome(&mut s, ChromeEvent::Contact { position: [300. + item[0], 300. + item[1]], canvas: false }, ChromeFacts::default());
+    chrome(&mut s, ChromeEvent::Contact { position: [300. + item[0], 300. + item[1]], canvas: None }, ChromeFacts::default());
     assert!(!view(&s, dial).chooser.is_empty(), "contacts on the ring keep it");
-    let reply = chrome(&mut s, ChromeEvent::Contact { position: [100., 700.], canvas: true }, ChromeFacts::default());
+    let reply = chrome(&mut s, ChromeEvent::Contact { position: [100., 700.], canvas: Some(PointerKind::Mouse) }, ChromeFacts::default());
     assert!(view(&s, dial).chooser.is_empty());
     assert_ne!(reply.change.regions & regions::BUBBLES, 0);
 }
@@ -1674,9 +1674,9 @@ fn the_layers_card_unfolds_flips_to_properties_and_folds() {
     assert_ne!(view(&s, layers).card.unwrap().disclosure, "Properties", "the footer then goes back to all layers");
     act(&mut s, BubbleAction::Properties { id: layers }).unwrap();
     assert!(!view(&s, layers).card.unwrap().properties, "All layers goes back");
-    chrome(&mut s, ChromeEvent::Contact { position: [800., 500. + card.size[1] * 0.5 - 10.], canvas: false }, ChromeFacts::default());
+    chrome(&mut s, ChromeEvent::Contact { position: [800., 500. + card.size[1] * 0.5 - 10.], canvas: None }, ChromeFacts::default());
     assert!(view(&s, layers).card.is_some(), "contacts on the card keep it");
-    chrome(&mut s, ChromeEvent::Contact { position: [100., 120.], canvas: true }, ChromeFacts::default());
+    chrome(&mut s, ChromeEvent::Contact { position: [100., 120.], canvas: Some(PointerKind::Mouse) }, ChromeFacts::default());
     assert!(view(&s, layers).card.is_none(), "a contact elsewhere folds it");
     assert!(act(&mut s, BubbleAction::Properties { id: layers }).is_err());
     s.dispatch(item(&s, "Full").unwrap()).unwrap();
@@ -1687,7 +1687,7 @@ fn the_layers_card_unfolds_flips_to_properties_and_folds() {
     act(&mut s, BubbleAction::MeasureCard { id:layers, measurement:PanelScrollMeasurement {fixed_height:44.,unit_height:40.}, properties_height:395. }).unwrap();
     assert_eq!(view(&s, layers).card.unwrap().size[1], 333., "the host's measurement sizes the card");
     assert!(act(&mut s, BubbleAction::MeasureCard { id:layers, measurement:PanelScrollMeasurement {fixed_height:0.,unit_height:f32::NAN}, properties_height:1. }).is_err());
-    chrome(&mut s, ChromeEvent::Contact { position: [100., 120.], canvas: true }, ChromeFacts::default());
+    chrome(&mut s, ChromeEvent::Contact { position: [100., 120.], canvas: Some(PointerKind::Mouse) }, ChromeFacts::default());
     assert!(view(&s, layers).card.is_some(), "a card that doesn't fold stays open");
     s.dispatch(item(&s, "Close").unwrap()).unwrap();
     assert!(view(&s, layers).card.is_none());
@@ -2110,7 +2110,7 @@ fn color_beads_pick_select_and_switch_palettes() {
     tap_bead(&mut s, id, Bead::Swatch { index: 0 });
     assert!(view(&s, id).pill.is_none(), "picking a color closes the name");
     tap_bead(&mut s, id, Bead::Palettes);
-    chrome(&mut s, ChromeEvent::Contact { position: [100., 120.], canvas: true }, ChromeFacts::default());
+    chrome(&mut s, ChromeEvent::Contact { position: [100., 120.], canvas: Some(PointerKind::Mouse) }, ChromeFacts::default());
     assert!(view(&s, id).pill.is_none(), "so does a contact elsewhere");
     let options = BubbleOptions { palette: false, ..view(&s, id).options };
     act(&mut s, BubbleAction::SetOptions { id, options }).unwrap();
@@ -2337,9 +2337,9 @@ fn an_edge_swipe_in_zen_peeks_that_edges_toolbars_until_a_contact_elsewhere() {
         assert!(s.zen_keeps(group.id), "swiping in from the edge shows its toolbar");
         touch(&mut s, ContactPhase::Up, at(60.));
         let inside = [group.bounds.x + group.bounds.width * 0.5, group.bounds.y + group.bounds.height * 0.5];
-        chrome(&mut s, ChromeEvent::Contact { position: inside, canvas: false }, ChromeFacts::default());
+        chrome(&mut s, ChromeEvent::Contact { position: inside, canvas: None }, ChromeFacts::default());
         assert!(s.zen_keeps(group.id), "using the peeked toolbar keeps it");
-        let hidden = chrome(&mut s, ChromeEvent::Contact { position: [600., 450.], canvas: true }, ChromeFacts::default());
+        let hidden = chrome(&mut s, ChromeEvent::Contact { position: [600., 450.], canvas: Some(PointerKind::Mouse) }, ChromeFacts::default());
         assert_ne!(hidden.change.regions & regions::LAYOUT, 0);
         assert!(!find_group(&s, VIEW, |g| g.id == group.id).zen_kept);
         assert!(!s.zen_keeps(group.id), "a contact elsewhere hides it again");

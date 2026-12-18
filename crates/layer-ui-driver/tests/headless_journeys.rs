@@ -3466,6 +3466,43 @@ fn header_drawers_follow_the_shared_outside_contact_rule_and_a_pulled_bubble_clo
 }
 
 #[test]
+fn a_pen_or_finger_stroke_on_the_canvas_closes_the_open_drawer_and_paints_from_its_first_sample() {
+    use layer_engine::{PenPhase, ToolKind, recording::Record};
+    let records = recorded_strokes("drawer-strokes", |headless, _| {
+        let timeout = Duration::from_secs(10);
+        let app = headless.app();
+        let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(headless).settings.platform);
+        app.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(layer_ui::WorkspaceState { layout, ..Default::default() }) }).unwrap();
+        let area = headless.wait_settled(timeout).unwrap().work_area_logical;
+        let color = rect_center(app.target_rect(TargetQuery::HeaderTool(layer_ui::ToolbarControl::Color)).expect("Color in the Painter header"));
+        let at = |t: f64| [(area[0] + area[2] * (0.3 + 0.4 * t)) as f32, (area[1] + area[3] * 0.8) as f32];
+        for theme in [Theme::Light, Theme::Dark] {
+            app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+            for pen in [true, false] {
+                let case = format!("{theme:?} {}", if pen { "pen" } else { "finger" });
+                headless.pointer_click(color);
+                let before = headless.wait_settled(timeout).unwrap().document_revision;
+                assert!(snapshot(headless).customization.drawer.is_some(), "{case}: Color opens its drawer");
+                let start = at(0.);
+                assert!(app.target_rect(TargetQuery::Drawer).is_some_and(|r| !((r[0]..r[0] + r[2]).contains(&start[0]) && (r[1]..r[1] + r[3]).contains(&start[1]))),
+                    "{case}: the stroke starts outside the presented drawer");
+                if pen {
+                    headless.pen_stroke(&(0..=10).map(|step| (at(f64::from(step) / 10.), 0.7)).collect::<Vec<_>>(), 8);
+                } else {
+                    headless.touch_drag(0, start, at(1.), 10, 8);
+                }
+                assert!(headless.wait_until(timeout, || app.query_owner().is_ok_and(|q| q.document_revision > before && !q.pending_document_edits)),
+                    "{case}: the stroke paints");
+                headless.wait_settled(timeout).unwrap();
+                assert!(snapshot(headless).customization.drawer.is_none(), "{case}: the stroke closes the drawer");
+            }
+        }
+    });
+    let downs = |tool| records.iter().filter(|record| matches!(record, Record::Raw { event, .. } if event.tool == tool && event.phase == PenPhase::Down)).count();
+    assert_eq!((downs(ToolKind::Pen), downs(ToolKind::Finger)), (2, 2), "each stroke paints from the contact that closed the drawer");
+}
+
+#[test]
 fn a_finger_tap_on_header_chrome_works_after_a_pen_stroke_with_or_without_the_pen_leaving_range() {
     use ctk_headless::{InputPhase, PenPhase, PenTool};
     let timeout = Duration::from_secs(10);

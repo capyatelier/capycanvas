@@ -35,6 +35,16 @@ pub enum PointerKind {
     Touch,
 }
 
+impl From<layer_engine::ToolKind> for PointerKind {
+    fn from(tool: layer_engine::ToolKind) -> Self {
+        match tool {
+            layer_engine::ToolKind::Mouse => Self::Mouse,
+            layer_engine::ToolKind::Finger => Self::Touch,
+            _ => Self::Pen,
+        }
+    }
+}
+
 /// The system's choice for a stylus gesture, such as an Apple Pencil double-tap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -142,7 +152,7 @@ pub struct ChromeFacts {
 pub enum ChromeEvent {
     Refresh,
     Motion,
-    Contact { position: [f32; 2], canvas: bool },
+    Contact { position: [f32; 2], canvas: Option<PointerKind> },
 }
 
 /// Positions are logical window units for chrome, physical canvas pixels for

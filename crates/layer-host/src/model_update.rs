@@ -351,7 +351,7 @@ mod tests {
             assert!(host.take_model_update_bytes().unwrap().is_none());
             let revision = host.session.state().revision;
             let reply = host.input(UiInput::Chrome {
-                event: ChromeEvent::Contact { position: [1500., 950.], canvas: true },
+                event: ChromeEvent::Contact { position: [1500., 950.], canvas: Some(layer_ui::PointerKind::Mouse) },
                 facts: ChromeFacts::default(), viewport: [1600., 1000.],
             }).unwrap();
             assert!(reply.change.revision > revision, "outside contact must advance the published revision; drawer={drawer}");

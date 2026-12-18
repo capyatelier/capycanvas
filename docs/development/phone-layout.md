@@ -387,7 +387,8 @@ does.
 | --- | --- | --- |
 | Docked band and split dividers | The 6 px strip on the canvas side (`layout.rs`, band dividers) | A stroke starting there resizes the column, and on a collapsed column expands it |
 | Floating panel resize | 6 px outside each edge and corner; Android adds 6 dp | A stroke starting there resizes the panel |
-| Open drawers, column drawers, expanded panels, Zen reveal | The first contact outside them closes them and is consumed | The first finger after opening a drawer only closes it, as a pen does today |
+| Open drawers and column drawers | The first contact outside them closes them; a mouse click on the canvas stops there | A finger on the canvas closes the drawer and paints, as a pen does |
+| Expanded panels, Zen reveal | The first contact outside them closes them and is consumed | The first finger only closes them |
 | Zen edge peek | Within 24 px of an edge, moving 40 px inward (`zen_peek.rs`) | Peeks the docked toolbars instead of painting. The phone layout has no edge peek; Capy brings the bars back |
 | A held bubble | A second finger within 90 px (`bubbles.rs`) | Joins the bubble's gesture. Bubbles are hidden in the phone layout |
 | Bubble take and put back | 80 px (`WORKSPACE_PROXIMITY`) | Unchanged |

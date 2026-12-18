@@ -3329,7 +3329,7 @@ impl OwnerRuntime {
             ContactPhase::Down => {
                 let position = position_physical.map(|v| v / self.scale.factor());
                 let viewport = self.logical_viewport();
-                let dismissing = self.chrome_input(layer_ui::ChromeEvent::Contact { position, canvas: true }, self.chrome_facts, viewport);
+                let dismissing = self.chrome_input(layer_ui::ChromeEvent::Contact { position, canvas: Some(tool.into()) }, self.chrome_facts, viewport);
                 if dismissing { self.dismissing_contacts.push((tool, id)); }
                 dismissing
             }
@@ -3683,11 +3683,7 @@ impl OwnerLoopState {
             if matches!(event.phase, PenPhase::Up | PenPhase::Cancel) {
                 *immediate_expedite = true;
             }
-            let pointer_kind = match event.tool {
-                ToolKind::Finger => PointerKind::Touch,
-                ToolKind::Mouse => PointerKind::Mouse,
-                _ => PointerKind::Pen,
-            };
+            let pointer_kind = PointerKind::from(event.tool);
             let paint = self
                 .rt
                 .session

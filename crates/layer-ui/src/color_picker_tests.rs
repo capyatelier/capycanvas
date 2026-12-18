@@ -15,7 +15,7 @@ fn malformed_chrome_contact_is_dropped_without_side_effects() {
         let mut s=session(platform);
         let before=serde_json::to_value(&s.state).unwrap();let checkpoint=s.engine.checkpoint();
         for position in [[f32::NAN,300.],[300.,f32::INFINITY]] {
-            let reply=s.input(UiInput::Chrome {event:ChromeEvent::Contact{position,canvas:true},
+            let reply=s.input(UiInput::Chrome {event:ChromeEvent::Contact{position,canvas:Some(PointerKind::Mouse)},
                 facts:ChromeFacts{popup_open:true,..Default::default()},viewport:[1200.,900.]}).unwrap();
             assert!(!reply.handled && !reply.dismiss_popups);
             assert_eq!(serde_json::to_value(&s.state).unwrap(),before);assert_eq!(s.engine.checkpoint(),checkpoint);
@@ -576,7 +576,7 @@ fn color_picker_size_and_style_are_settings_and_navigator_stays_navigation() {
         &mut s,
         ChromeEvent::Contact {
             position: [900., 20.],
-            canvas: false,
+            canvas: None,
         },
         ChromeFacts::default(),
     );

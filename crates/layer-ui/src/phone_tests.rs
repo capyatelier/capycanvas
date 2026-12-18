@@ -595,7 +595,7 @@ fn phone_menu_keeps_its_bridge_and_dismisses_only_outside_contacts() {
             let facts = ChromeFacts { content_drawer: Some(placement.bounds), drawer_connection: Some(bridge), ..Default::default() };
             let checkpoint = s.engine().checkpoint();
             for (position, open) in [([bridge.x + bridge.width * 0.5, bridge.y + bridge.height * 0.5], true), ([0.; 2], false)] {
-                let reply = s.input(UiInput::Chrome { event: ChromeEvent::Contact { position, canvas: true }, facts,
+                let reply = s.input(UiInput::Chrome { event: ChromeEvent::Contact { position, canvas: Some(PointerKind::Mouse) }, facts,
                     viewport: viewport.map(|v| v as f32) }).unwrap();
                 assert_eq!(s.state.phone.menu, open);
                 assert_eq!(s.engine().checkpoint(), checkpoint);
@@ -613,7 +613,7 @@ fn phone_menu_keeps_its_bridge_and_dismisses_only_outside_contacts() {
     assert!(phone.capy_target.contains(position[0], position[1]));
     assert!(!phone.capy.contains(position[0], position[1]));
     assert!(!placement.bounds.contains(position[0], position[1]) && !bridge.contains(position[0], position[1]));
-    s.input(UiInput::Chrome { event: ChromeEvent::Contact { position, canvas: false },
+    s.input(UiInput::Chrome { event: ChromeEvent::Contact { position, canvas: None },
         facts: ChromeFacts { content_drawer: Some(placement.bounds), drawer_connection: Some(bridge), ..Default::default() },
         viewport: viewport.map(|v| v as f32) }).unwrap();
     let after_contact = s.state.phone.menu;
@@ -1505,7 +1505,7 @@ fn phone_drawer_opener_contacts_keep_extended_hits_until_release() {
                 assert!(if opener == 2 { s.state.phone.menu } else { s.state.customization.drawer.is_some() },
                     "{viewport:?}, swapped {swapped}, opener {opener}: opener creates its surface");
                 let checkpoint = s.engine().checkpoint();
-                s.input(UiInput::Chrome { event: ChromeEvent::Contact { position, canvas: false },
+                s.input(UiInput::Chrome { event: ChromeEvent::Contact { position, canvas: None },
                     facts: ChromeFacts::default(), viewport: viewport.map(|v| v as f32) }).unwrap();
                 assert!(if opener == 2 { s.state.phone.menu } else { s.state.customization.drawer.is_some() },
                     "{viewport:?}, swapped {swapped}, opener {opener}: contact must retain its opener");
@@ -1643,7 +1643,7 @@ fn phone_tile_press_moves_an_open_tool_drawer_instead_of_closing_it() {
             assert_eq!(s.state.customization.drawer.as_ref().map(|drawer| drawer.anchor), Some(open));
             let phone = s.phone_layout().unwrap();
             let hit = phone.tool_hits[tiles.iter().position(|tile| tile.id == target.id).unwrap()];
-            s.input(UiInput::Chrome { event: ChromeEvent::Contact { position: [hit.x + hit.width / 2., hit.y + hit.height / 2.], canvas: false },
+            s.input(UiInput::Chrome { event: ChromeEvent::Contact { position: [hit.x + hit.width / 2., hit.y + hit.height / 2.], canvas: None },
                 facts: ChromeFacts::default(), viewport: viewport.map(|v| v as f32) }).unwrap();
             assert_eq!(s.state.customization.drawer.as_ref().map(|drawer| drawer.anchor), Some(open), "{viewport:?} {:?}", target.control);
             s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: target.id } }).unwrap();

@@ -2258,7 +2258,7 @@ mod tests {
         };
         let canvas_contact_admitted = |s: &mut UiSession<TestRenderer>, facts: layer_ui::ChromeFacts| -> bool {
             let reply = s.input(layer_ui::UiInput::Chrome {
-                event: layer_ui::ChromeEvent::Contact { position: [400.0, 400.0], canvas: true },
+                event: layer_ui::ChromeEvent::Contact { position: [400.0, 400.0], canvas: Some(layer_ui::PointerKind::Mouse) },
                 facts,
                 viewport,
             }).unwrap();

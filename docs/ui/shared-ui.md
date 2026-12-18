@@ -374,10 +374,11 @@ and columns containing a toolbar kept in Zen retain their normal close priority.
 Zen’s visibility and interaction pins live in Rust (`Settings.zen_show_capy`
 and `InputReply`’s `chrome_hidden` and `keep_zen_button` flags). Hosts send
 `UiInput::Chrome`: `Refresh` and `Motion` update native facts; `Contact` carries
-the position for drawer dismissal. `ChromeFacts` reports native grabs, panel drags
-and popups. Rust finalizes both visibility flags
-after handling every input. Hosts apply visibility and input ownership; flag
-changes publish even without a document revision.
+the position for drawer dismissal and, on the canvas, the pointer kind: a mouse
+click there only dismisses, while a pen or finger goes on to the canvas.
+`ChromeFacts` reports native grabs, panel drags and popups. Rust finalizes both
+visibility flags after handling every input. Hosts apply visibility and input
+ownership; flag changes publish even without a document revision.
 
 The standalone Capy button uses the title bar’s current Small, Medium or Large
 size even when Capy was removed from the title bar. Its button dimensions and

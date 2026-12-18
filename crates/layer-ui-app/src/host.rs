@@ -1990,7 +1990,7 @@ impl WorkspaceHost {
         let contact_tab = layout.hits.hit_path(position, &self.scroll_offsets).find_map(|(hit, _)| match layout.parts.workspace(hit.target)? {
             crate::workspace::WorkspacePart::PanelTab { panel, .. } => Some(panel), _ => None,
         });
-        self.chrome_event(layout, layer_ui::ChromeEvent::Contact { position, canvas: false }, contact_tab, viewport)
+        self.chrome_event(layout, layer_ui::ChromeEvent::Contact { position, canvas: None }, contact_tab, viewport)
     }
 
     fn chrome_event(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2]) -> Option<SessionCommand> {
@@ -2459,7 +2459,7 @@ mod edge_back_tests {
         let _ = session.input(layer_ui::UiInput::Chrome { event: ev, facts, viewport: vp }).unwrap();
 
         let contact = session.input(layer_ui::UiInput::Chrome {
-            event: layer_ui::ChromeEvent::Contact { position: [720.0, 450.0], canvas: true },
+            event: layer_ui::ChromeEvent::Contact { position: [720.0, 450.0], canvas: Some(layer_ui::PointerKind::Mouse) },
             facts,
             viewport: vp,
         }).unwrap();

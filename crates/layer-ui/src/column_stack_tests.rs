@@ -1699,7 +1699,7 @@ fn a_canvas_contact_resolves_the_layout_only_when_an_open_column_could_close() {
     stack_move(&mut s, right, left, false);
     set_drawers(&mut s, left, false);
     let contact = |s: &mut UiSession<Recorder>| s.input(UiInput::Chrome {
-        event: ChromeEvent::Contact { position: [900., 700.], canvas: true },
+        event: ChromeEvent::Contact { position: [900., 700.], canvas: Some(PointerKind::Mouse) },
         facts: ChromeFacts::default(),
         viewport: STACK_VIEW,
     }).unwrap();
@@ -1740,7 +1740,7 @@ fn auto_hide_consumes_canvas_contact_and_preserves_popup_and_nested_drawer_conta
         s.input(UiInput::Chrome {
             event: ChromeEvent::Contact {
                 position: point,
-                canvas: true,
+                canvas: Some(PointerKind::Mouse),
             },
             facts,
             viewport: STACK_VIEW,
@@ -1755,7 +1755,7 @@ fn auto_hide_consumes_canvas_contact_and_preserves_popup_and_nested_drawer_conta
         .input(UiInput::Chrome {
             event: ChromeEvent::Contact {
                 position: point,
-                canvas: true,
+                canvas: Some(PointerKind::Mouse),
             },
             facts: ChromeFacts::default(),
             viewport: STACK_VIEW,

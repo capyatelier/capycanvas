@@ -437,6 +437,8 @@ padding around their origin controls.
   the canvas, starting 500 px above the tile. Floating toolbars choose by
   orientation and room. Drawers clamp to the usable viewport and scroll.
 - An outside click closes a tool drawer without painting or hiding Zen chrome.
+  A pen or finger on the canvas closes it and goes on to the canvas, so a pen
+  stroke starts at once.
   Collapsed-column drawers stay open on outside clicks and close from their
   opening icon; see [stacked columns](stacked-columns.md).
 
