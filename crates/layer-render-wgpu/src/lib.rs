@@ -3609,7 +3609,7 @@ impl WgpuRasterizer {
         if let Some(job)=&self.analysis_job {job.set_wake(wake.clone());}
         if let Some(job)=&self.snapshot_job {job.set_wake(wake.clone());}
         for task in &self.bake_analyses {task.set_wake(wake.clone());}
-        self.memory.set_wake(wake.clone(), &self.scene_tiers.display);
+        self.memory.set_wake(Some(&wake), &self.scene_tiers.display);
         #[cfg(not(target_arch = "wasm32"))]
         self.watch_ledger();
         if let Some((_,queue))=&self.moving_decode {queue.set_wake(wake.clone());}
@@ -3934,6 +3934,7 @@ impl CanvasRenderer for WgpuRasterizer {
             self.floor=previous.floor.take();
             self.scene=previous.scene.take();
             std::mem::swap(&mut self.scene_tiers,&mut previous.scene_tiers);
+            self.memory.swap_display_owner(&mut previous.memory);
             self.retired_display_bytes=residency::Tier::within(&self.scene_tiers.display);
             self.stamp.rebind_preview_tier(&self.scene_tiers.display);
             self.device.analysis_memory=residency::Tier::within(&self.scene_tiers.display);
@@ -3950,7 +3951,11 @@ impl CanvasRenderer for WgpuRasterizer {
                 if self.preparation_wake.is_none() {self.preparation_wake=previous.preparation_wake.clone();}
                 if let Some(wake)=&self.preparation_wake {queue.set_wake(wake.clone());}
             }
+            self.memory.rebind_display_owner(self.preparation_wake.as_ref(),&self.scene_tiers.display,self.warm.is_some());
+            previous.memory.rebind_display_owner(previous.preparation_wake.as_ref(),&previous.scene_tiers.display,previous.warm.is_some());
             previous.publish_memory();self.publish_memory();
+            self.factory.memory_budget().flush_reports();
+            previous.sync_display_grant();self.sync_display_grant();
         }
     }
     fn shader_input(&mut self) { WgpuRasterizer::shader_input(self); }

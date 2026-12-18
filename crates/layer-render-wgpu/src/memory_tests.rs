@@ -2006,10 +2006,38 @@ fn a_replaced_renderer_reports_none_of_the_display_its_successor_adopted() {
     let mut previous = legacy_scene_renderer(Default::default());
     let adopted = previous.scene_tiers.display.charge(64 * MIB);
     let factory = previous.factory.clone();
+    let budget = factory.memory_budget().clone();
+    let scenes = |budget: &MemoryBudget| budget.snapshot().rows[Kind::Scene as usize].iter().map(|row| row.owners).sum::<usize>();
     let mut next = WgpuRasterizer::from_factory_inner(factory.clone(), factory.pipeline_device(Default::default()), crate::Initialization::Headless).unwrap();
+    let previous_wake:WakeCallback=Arc::new(||{});
+    let woken=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count=woken.clone();
+    let next_wake:WakeCallback=Arc::new(move||{count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);});
+    previous.set_preparation_wake(previous_wake.clone());
+    next.set_preparation_wake(next_wake.clone());
+    assert_eq!(scenes(&budget),2);
     layer_render::CanvasRenderer::adopt_committed_pages(&mut *next, &mut previous);
     assert!(next.current_display_memory_report().gpu_bytes >= adopted.bytes(), "the successor reports the display it adopted");
     assert!(previous.current_display_memory_report().gpu_bytes < adopted.bytes(), "the replaced renderer still reports, and on retirement pins, the display it gave away");
+    for (renderer,wake) in [(&*next,&next_wake),(&previous,&previous_wake)] {
+        let slot=renderer.memory.wake.lock().unwrap();
+        let (forwarded,tier)=slot.as_ref().unwrap();
+        assert!(Arc::ptr_eq(forwarded,wake) && tier.upgrade().is_some_and(|tier|Arc::ptr_eq(&tier,&renderer.scene_tiers.display)),"the display ledger must wake its current renderer and tier");
+    }
+    drop(previous);
+    complete(&next);
+    budget.flush_reports();
+    assert_eq!(scenes(&budget),1,"the retired display owner must leave the ledger");
+    assert_eq!(next.scene_tiers.display.grant(),next.memory.retention_limit(),"the adopted display tier follows the surviving owner's grant after the old renderer retires");
+    assert_eq!(next.scene_tiers.display.limit(),next.memory.display_limit(),"the adopted display tier follows the surviving owner's working limit");
+    let spare=next.scene_tiers.display.charge(512*MIB);
+    next.publish_memory();budget.flush_reports();
+    let before=woken.load(std::sync::atomic::Ordering::SeqCst);
+    let competing=pin_the_free_device(&next);
+    assert!(next.scene_tiers.display.used()>next.memory.retention_grant(),"the adopted display is above the lowered grant");
+    assert!(woken.load(std::sync::atomic::Ordering::SeqCst)>before,"the lowered grant wakes the successor");
+    drop(competing);
+    drop(spare);
     drop(adopted);
 }
 

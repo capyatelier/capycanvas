@@ -171,8 +171,26 @@ impl Memory {
     pub(crate) fn retention_grant(&self) -> u64 { self.display.handle.grant().gpu_bytes }
     pub(crate) fn retention_limit(&self) -> u64 { self.retention_grant().min(self.retention_ceiling()) }
     fn retention_ceiling(&self) -> u64 { if self.unified { self.target.get() } else { u64::MAX } }
-    pub(crate) fn set_wake(&self, wake: Arc<dyn Fn() + Send + Sync>, display: &Arc<crate::residency::Tier>) { *self.wake.lock().unwrap() = Some((wake, Arc::downgrade(display))); }
+    pub(crate) fn set_wake(&self, wake: Option<&WakeCallback>, display: &Arc<crate::residency::Tier>) { *self.wake.lock().unwrap() = wake.map(|wake|(wake.clone(),Arc::downgrade(display))); }
     pub(crate) fn park(&self, parked: bool) { self.parked.store(parked, std::sync::atomic::Ordering::Release); }
+    pub(super) fn swap_display_owner(&mut self, previous:&mut Self) {
+        std::mem::swap(&mut self.display,&mut previous.display);
+        std::mem::swap(&mut self.wake,&mut previous.wake);
+        std::mem::swap(&mut self.parked,&mut previous.parked);
+        std::mem::swap(&mut self.overdraft,&mut previous.overdraft);
+        std::mem::swap(&mut self.reclaiming,&mut previous.reclaiming);
+        for memory in [self,previous] {
+            memory.trimmed.set(None);
+            memory.retired.set(None);
+            memory.applied_limits.set(None);
+            memory.invalidate_limits();
+        }
+    }
+    pub(super) fn rebind_display_owner(&self,wake:Option<&WakeCallback>,display:&Arc<crate::residency::Tier>,parked:bool) {
+        self.set_wake(wake,display);
+        self.park(parked);
+        if let Some((_,batch))=self.reclaiming.borrow().as_ref() {batch.pending_with(wake);}
+    }
     pub(crate) fn reclaim_unanswered(&self) -> bool { self.display.handle.reclaim_unanswered() }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn watch(&self, budget: &layer_core::MemoryBudget, edge: Arc<dyn Fn() + Send + Sync>) { *self.watch.borrow_mut() = Some(budget.watch(edge)); }
@@ -529,6 +547,10 @@ impl WgpuRasterizer {
         self.apply_memory_grants(scene.as_deref_mut(),cache.as_mut(),encoder);
         self.scene=scene;self.scale_display=cache;
     }
+    pub(super) fn sync_display_grant(&self) {
+        self.scene_tiers.display.set_grant(self.memory.retention_ceiling());
+        self.device.resource_limit.store(self.memory.display_grant(),std::sync::atomic::Ordering::Release);
+    }
     pub(crate) fn apply_memory_grants(&mut self,mut scene:Option<&mut scene::Scene>,mut cache:Option<&mut scene::scale::Cache>,encoder:&mut submission::CommandEncoder) {
         let reclaim=self.memory.display.handle.reclaim_epoch();
         self.settle_reclaim(scene.as_deref(),cache.as_deref());
@@ -543,8 +565,7 @@ impl WgpuRasterizer {
         let grants=self.memory.grants();let [_,_,ram,uploads]=grants;
         debug_assert!(self.memory.raster_grant()>=raster.pinned_gpu_bytes);
         self.memory.apply_limits(grants);
-        self.scene_tiers.display.set_grant(self.memory.retention_ceiling());
-        self.device.resource_limit.store(self.memory.display_grant(),std::sync::atomic::Ordering::Release);
+        self.sync_display_grant();
         self.device.source_samples.set_limit(ram.min(usize::MAX as u64) as usize);
         self.device.source_samples.trim_unused(SOURCE_SLOTS);
         self.source_tiles.get_mut().admit_limits(uploads);
