@@ -1433,4 +1433,36 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn wet_deposit_uses_scalar_locals_without_function_arrays() {
+        for space in [layer_core::color::RgbSpace::Srgb, layer_core::color::RgbSpace::DisplayP3] {
+            for variant in 0..8usize {
+                let src = wet_deposit_wgsl(space, variant);
+                let module = naga::front::wgsl::parse_str(&src).unwrap();
+                naga::valid::Validator::new(
+                    naga::valid::ValidationFlags::all(),
+                    naga::valid::Capabilities::all(),
+                )
+                .validate(&module)
+                .unwrap();
+                let entry = module
+                    .entry_points
+                    .iter()
+                    .find(|ep| ep.name == "main")
+                    .expect("wet_deposit main entry point");
+                let array_locals: Vec<_> = entry
+                    .function
+                    .local_variables
+                    .iter()
+                    .filter(|(_, lv)| matches!(module.types[lv.ty].inner, naga::TypeInner::Array { .. }))
+                    .map(|(_, lv)| lv.name.clone())
+                    .collect();
+                assert!(
+                    array_locals.is_empty(),
+                    "wet_deposit variant {variant} ({space:?}) must not keep array locals: {array_locals:?}"
+                );
+            }
+        }
+    }
 }

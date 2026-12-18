@@ -14088,3 +14088,230 @@ fn tip_bounds_gpu_handles_zero_tip_off_canvas_reload_rim_flip_mip_and_split_fram
     settle_engine(&mut engine, &mut ts);
     assert_eq!(canonical_pixels(engine.backend_mut()), after_stroke, "redo must restore exact post-stroke bytes");
 }
+
+#[test]
+fn wet_deposit_scalar_loop_preserves_odd_width_untouched_lanes_and_group_splits() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
+    use layer_core::{
+        BrushBlendMode, BrushGrain, BrushSecondTip, BrushWetMix, ColorMixSpace, GrainBlendMode,
+        GrainPlacement, SecondTipMode, WetTransparency,
+    };
+
+    let extent = [129u32, 65u32];
+    let mut doc = paint_document(extent, "wet-scalar-odd-width");
+    let base = rgba8_source(extent, |x, y| {
+        if x < 64 {
+            [210, 50, 30, 255]
+        } else if y < 32 {
+            [35, 90, 210, 140]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+    paint_mut(&mut doc).base = Some(PaintBase::new(base.into()));
+    let tid = target(&doc);
+
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.tip = BrushTip::AnalyticEllipse;
+    brush.rendering.anti_aliasing = false;
+    brush.rendering.accumulation = BrushAccumulation::Max;
+    brush.opacity = 1.0;
+    brush.flow = 1.0;
+    brush.hardness = 1.0;
+    brush.grain = None;
+    brush.color_rgba_linear = [0.1, 0.85, 0.2, 1.0];
+    brush.wet_mix = BrushWetMix {
+        dilution: 0.4,
+        pull: 0.6,
+        attack: 1.0,
+        charge: 1.0,
+        mix_space: ColorMixSpace::Paint,
+        ..Default::default()
+    };
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let col_dab = |x: f32, opacity: f32, dist: f32| Dab {
+        radii: [0.45, 24.0],
+        contact: [1.0, 0.0, dist, 1.0],
+        ..make_dab([x, 32.5], 1.0, [0.1, 0.85, 0.2, 1.0], opacity, 1.0)
+    };
+    let batch1 = [col_dab(64.5, 0.4, 0.0), col_dab(67.5, 0.4, 0.1), col_dab(128.5, 0.4, 0.2)];
+    let batch2 = [
+        col_dab(65.5, 0.9, 0.3),
+        col_dab(66.5, 0.9, 0.4),
+        Dab { radii: [0.95, 24.0], ..col_dab(68.5, 0.9, 0.5) },
+    ];
+    let batch3 = [col_dab(64.5, 0.4, 0.6), col_dab(67.5, 0.4, 0.7), col_dab(128.5, 0.4, 0.8)];
+
+    let mut r_after_1 = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_settled(
+        &mut r_after_1,
+        FramePacket {
+            reset_layers: true,
+            dabs: &batch1,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 3, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px1 = canonical_pixels(&mut r_after_1);
+
+    let mut r_all = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    submit_ready(
+        &mut r_all,
+        FramePacket {
+            reset_layers: true,
+            dabs: &batch1,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 3, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_ready(
+        &mut r_all,
+        FramePacket {
+            dabs: &batch2,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, false, 0, 3, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    )
+    .unwrap();
+    submit_settled(
+        &mut r_all,
+        FramePacket {
+            dabs: &batch3,
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 3, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px_all = canonical_pixels(&mut r_all);
+    let row = 20 * extent[0] as usize;
+    assert_eq!(px_all[row + 64], px1[row + 64], "left untouched lane amount and color must survive right-lane triple");
+    assert_eq!(px_all[row + 67], px1[row + 67], "right untouched lane amount and color must survive left-lane triple");
+    assert_eq!(px_all[row + 128], px1[row + 128], "odd-width rightmost lane amount and color must persist");
+    assert_ne!(px_all[row + 65], px1[row + 65], "right-only lane must paint");
+    assert_ne!(px_all[row + 66], px1[row + 66], "left-only lane must paint");
+    assert_eq!(px_all[row + 70], px1[row + 70], "untouched pair must stay identical");
+    assert_eq!(px_all[row + 71], px1[row + 71], "untouched pair must stay identical");
+
+    let second_id = AssetId::from("test:scalar-wet-second");
+    let mut second_mask = vec![0u8; 64 * 64];
+    for y in 0..64 {
+        for x in 0..64 {
+            second_mask[y * 64 + x] = if x < 32 { 255 } else { 40 };
+        }
+    }
+    let grain_id = AssetId::from("test:scalar-wet-grain");
+    let mut grain_mask = vec![0u8; 64 * 64];
+    for y in 0..64 {
+        for x in 0..64 {
+            grain_mask[y * 64 + x] = (((x * 13 + y * 29) ^ (x * y)) & 0xff) as u8;
+        }
+    }
+    let variants = [
+        (SampleDepth::U8, ColorMixSpace::Paint, WetTransparency::Fill, BrushBlendMode::Normal, None, 0.25, false),
+        (SampleDepth::U8, ColorMixSpace::Oklab, WetTransparency::Keep, BrushBlendMode::Normal, Some(GrainPlacement::CanvasFixed), 0.0, true),
+        (SampleDepth::U8, ColorMixSpace::Classic, WetTransparency::Smear, BrushBlendMode::Behind, Some(GrainPlacement::Moving), 0.0, false),
+        (SampleDepth::F32, ColorMixSpace::LinearRgb, WetTransparency::Fill, BrushBlendMode::Multiply, Some(GrainPlacement::CanvasFixed), 0.15, true),
+    ];
+    for (vi, (depth, mix_space, transparency, blend_mode, grain_place, blur, two_color)) in variants.into_iter().enumerate() {
+        let mut vdoc = doc.clone();
+        let root = vdoc.artwork.root;
+        vdoc.artwork.compositions.get_mut(root).unwrap().color = DocumentColor { space: RgbSpace::Srgb, depth };
+        let vdoc = Document::from_artwork(vdoc.artwork).unwrap();
+        let vtid = target(&vdoc);
+        let mut vb = default_brush(DefaultBrushPreset::HogFlat);
+        vb.diameter = 44.0;
+        vb.rendering.blend_mode = blend_mode;
+        vb.wet_mix = BrushWetMix {
+            dilution: 0.45,
+            pull: 0.55,
+            attack: 0.9,
+            charge: 0.9,
+            charge_depletion: 0.1,
+            blur,
+            mix_space,
+            transparency,
+            ..Default::default()
+        };
+        vb.grain = grain_place.map(|placement| BrushGrain {
+            depth: 0.7,
+            texture: Some(grain_id.clone()),
+            placement,
+            mode: GrainBlendMode::Multiply,
+            scale: 1.0,
+            ..Default::default()
+        });
+        vb.second_tip = two_color.then(|| BrushSecondTip {
+            tip: BrushTip::Mask(second_id.clone()),
+            mode: SecondTipMode::Color,
+            strength: 0.85,
+            ..Default::default()
+        });
+        vb.color_dynamics.secondary_color_rgba_linear = [0.95, 0.85, 0.1, 1.0];
+        let mut vstyle = DabStyle::for_brush(&vb, StrokeTool::Brush);
+        if vi == 0 {
+            let poly = [[16.0, 4.0], [118.0, 4.0], [118.0, 60.0], [16.0, 60.0]].map(|[x, y]| Point { x, y });
+            vstyle.selection = Some(Arc::new(Selection::polygon(poly.to_vec()).unwrap()));
+        }
+        let vdabs: Vec<Dab> = (0..7)
+            .map(|i| {
+                let mut d = make_dab(
+                    [28.25 + i as f32 * 14.5, 18.75 + (i % 3) as f32 * 10.5],
+                    if i == 6 { 6.0 } else { 22.0 },
+                    [0.9, 0.2, 0.15, 1.0],
+                    0.85,
+                    0.9,
+                );
+                d.rotation = [(i as f32 * 0.4).cos(), (i as f32 * 0.4).sin()];
+                d.texture_sign = if i % 2 == 0 { [1.0, 1.0] } else { [-1.0, 1.0] };
+                d.contact = [0.85, 0.25, i as f32 * 0.08, 1.0];
+                d
+            })
+            .collect();
+
+        let run_v = |split: bool| {
+            let mut r = WgpuRasterizer::new_native_headless(vdoc.composition().color).unwrap();
+            r.upload_mask(&second_id, 64, 64, 64, &second_mask).unwrap();
+            r.upload_mask(&grain_id, 64, 64, 64, &grain_mask).unwrap();
+            if split {
+                for (si, (a, b)) in [(0usize, 3usize), (3, 6), (6, 7)].into_iter().enumerate() {
+                    submit_ready(
+                        &mut r,
+                        FramePacket {
+                            reset_layers: si == 0,
+                            dabs: &vdabs[a..b],
+                            dab_batches: &[make_batch(vtid, 1, DabBatchKind::Persistent, si == 0, false, 0, (b - a) as u32, vstyle.clone(), extent)],
+                            ..packet(vdoc.scene(), extent)
+                        },
+                    )
+                    .unwrap();
+                }
+                submit_settled(
+                    &mut r,
+                    FramePacket {
+                        dabs: &[],
+                        dab_batches: &[make_batch(vtid, 1, DabBatchKind::Persistent, false, true, 0, 0, vstyle.clone(), extent)],
+                        ..packet(vdoc.scene(), extent)
+                    },
+                );
+            } else {
+                submit_settled(
+                    &mut r,
+                    FramePacket {
+                        reset_layers: true,
+                        dabs: &vdabs,
+                        dab_batches: &[make_batch(vtid, 1, DabBatchKind::Persistent, true, true, 0, vdabs.len() as u32, vstyle.clone(), extent)],
+                        ..packet(vdoc.scene(), extent)
+                    },
+                );
+            }
+            canonical_pixels(&mut r)
+        };
+        assert_eq!(
+            run_v(false),
+            run_v(true),
+            "variant {vi} split-frame wet stroke across group boundaries must match single batch bit-for-bit"
+        );
+    }
+}

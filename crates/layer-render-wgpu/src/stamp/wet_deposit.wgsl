@@ -72,13 +72,21 @@ fn sample_reservoir(slot: u32, loc: vec2<f32>) -> Held {
     let p1 = min(p0 + vec2<u32>(1u), vec2<u32>(63u));
     let t = f - vec2<f32>(p0);
     let base = slot * 4096u;
-    let r00 = reservoir_buf[base + p0.y * 64u + p0.x];
-    let r10 = reservoir_buf[base + p0.y * 64u + p1.x];
-    let r01 = reservoir_buf[base + p1.y * 64u + p0.x];
-    let r11 = reservoir_buf[base + p1.y * 64u + p1.x];
+    let row0 = base + p0.y * 64u;
+    let row1 = base + p1.y * 64u;
+    let r00 = reservoir_buf[row0 + p0.x];
+    let r10 = reservoir_buf[row0 + p1.x];
+    let r01 = reservoir_buf[row1 + p0.x];
+    let r11 = reservoir_buf[row1 + p1.x];
+    if ((r00.y | r10.y | r01.y | r11.y) & 0x10000u) == 0u {
+        return Held(vec4<f32>(0.0), false);
+    }
+    let paint = mix(mix(unpack_res(r00), unpack_res(r10), t.x), mix(unpack_res(r01), unpack_res(r11), t.x), t.y);
+    if (r00.y & r10.y & r01.y & r11.y & 0x10000u) != 0u {
+        return Held(paint, true);
+    }
     let held = vec4<f32>((vec4<u32>(r00.y, r10.y, r01.y, r11.y) >> vec4<u32>(16u)) & vec4<u32>(1u));
     let weight = mix(mix(held.x, held.y, t.x), mix(held.z, held.w, t.x), t.y);
-    let paint = mix(mix(unpack_res(r00), unpack_res(r10), t.x), mix(unpack_res(r01), unpack_res(r11), t.x), t.y);
     return Held(paint / max(weight, 1e-6), weight > 0.0);
 }
 
@@ -123,6 +131,9 @@ const WET_SMEAR: u32 = 2u;
 fn wet_source(held: vec4<f32>, fresh: vec4<f32>) -> vec4<f32> {
     let a = max(held.a, fresh.a);
     if PIGMENT && held.a >= WET_EMPTY_ALPHA {
+        if fresh.a <= held.a {
+            return vec4<f32>(held.rgb / held.a, held.a);
+        }
         return vec4<f32>(paint_mix_working(held.rgb / held.a, fresh.rgb, (a - held.a) / a), a);
     }
     return vec4<f32>((held.rgb + fresh.rgb * (a - held.a)) / max(a, WET_EMPTY_ALPHA), a);
@@ -159,26 +170,11 @@ fn deposit_wet_paint(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u
     return vec4<f32>(stamp_mix_color(state.rgb / state.a, src.rgb, t_mix, mix_space) * a_next, a_next);
 }
 
-fn eval_wet_mask(world: vec2<f32>, cd: CompactDab, extra: DabExtra, canvas_g: f32, flags: u32, grain_mode: u32) -> vec3<f32> {
-    let ax = cd.c_ax.zw;
-    let ay = vec2<f32>(bitcast<f32>(cd.ay_packed.x), bitcast<f32>(cd.ay_packed.y));
-    let d = world - cd.c_ax.xy;
-    let loc = vec2<f32>(dot(d, ax), dot(d, ay));
-    var m = eval_tip(loc, extra.params.x, extra.params.y, (flags & FLAG_NO_AA) != 0u);
-    if (flags & FLAG_TILT_FADE) != 0u {
-        m *= clamp(1.0 - dot(d, extra.fade_grain_lod.xy), 0.0, 1.0);
-    }
-    if m > 0.0 && (flags & FLAG_HAS_GRAIN) != 0u {
-        let moving = (flags & FLAG_MOVING_GRAIN) != 0u;
-        let mg = sample_grain_moving(d, extra.grain_xform, vec2<f32>(0.0), extra.fade_grain_lod.z, flags);
-        m = apply_grain_mode(m, select(canvas_g, mg, moving), extra.params.z, grain_mode);
-    }
-    return vec3<f32>(loc.x, loc.y, m);
-}
-
 @compute @workgroup_size(8, 8)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let job = jobs[wg.x];
+    let mask = job.dab_start & ((1u << min(job.dab_count, 4u)) - 1u);
+    if mask == 0u { return; }
     let sub_x = job.sub_origin & 0xffffu;
     let sub_y = job.sub_origin >> 16u;
     let blocks_x = job.tile_size >> 4u;
@@ -187,74 +183,95 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let gx0 = job.origin_x + lx;
     let gy = job.origin_y + ly;
     if gy >= frame.extent_rule_flags.y || gx0 >= frame.extent_rule_flags.x { return; }
-    let has_p1 = gx0 + 1u < frame.extent_rule_flags.x;
+    let lane_count = select(1u, 2u, gx0 + 1u < frame.extent_rule_flags.x);
     let sx0 = sub_x + lx;
     let sy = sub_y + ly;
     let pidx0 = job.slot_idx * 4096u + sy * 64u + sx0;
     let aword_idx = job.flags * 2048u + sy * 32u + (sx0 >> 1u);
-    let rule = frame.extent_rule_flags.z;
-    let flags = frame.extent_rule_flags.w;
-    let blend_code = frame.blend_params.x;
-    let grain_mode = frame.blend_params.y;
-    let is_behind = frame.blend_params.z;
-    let mix_space = frame.blend_params.w & 0xffu;
-    let transparency = frame.blend_params.w >> 8u;
-
     let wy = f32(gy) + 0.5;
     let wx0 = f32(gx0) + 0.5;
-    var grain = vec2<f32>(1.0);
-    if (flags & FLAG_HAS_GRAIN) != 0u && (flags & FLAG_MOVING_GRAIN) == 0u {
-        grain.x = sample_grain_canvas(vec2<f32>(wx0, wy), flags);
-        if has_p1 { grain.y = sample_grain_canvas(vec2<f32>(wx0 + 1.0, wy), flags); }
-    }
-
-    var state = array<vec4<f32>, 2>(vec4<f32>(0.0), vec4<f32>(0.0));
-    var loaded = array<bool, 2>(false, false);
-    var dirty = array<bool, 2>(false, false);
+    let flags = frame.extent_rule_flags.w;
+    let no_aa = (flags & FLAG_NO_AA) != 0u;
     var h_pair = vec2<f32>(0.0);
     var h_loaded = false;
+    var any_dirty = false;
 
-    for (var plot_idx = 0u; plot_idx < job.dab_count; plot_idx += 1u) {
-        if (job.dab_start & (1u << plot_idx)) == 0u { continue; }
-        let cd = wet_dabs.dabs[plot_idx];
-        let extra = wet_dabs.extras[plot_idx];
-        let cap = extra.color.w;
-        for (var lane = 0u; lane < 2u; lane += 1u) {
-            if lane == 1u && !has_p1 { break; }
-            let g_lane = select(grain.x, grain.y, lane == 1u);
-            let lm = eval_wet_mask(vec2<f32>(wx0 + f32(lane), wy), cd, extra, g_lane, flags, grain_mode);
-            if lm.z <= 0.0 { continue; }
+    for (var lane = 0u; lane < lane_count; lane += 1u) {
+        let world = vec2<f32>(wx0 + f32(lane), wy);
+        var state = vec4<f32>(0.0);
+        var dirty = false;
+        var canvas_g = -1.0;
+        var h = select(h_pair.x, h_pair.y, lane != 0u);
+        var rem = mask;
+
+        while rem != 0u {
+            let plot_idx = countTrailingZeros(rem);
+            rem &= rem - 1u;
+            let c_ax = wet_dabs.dabs[plot_idx].c_ax;
+            let ay_u = wet_dabs.dabs[plot_idx].ay_packed.xy;
+            let ay = vec2<f32>(bitcast<f32>(ay_u.x), bitcast<f32>(ay_u.y));
+            let d = world - c_ax.xy;
+            let loc = vec2<f32>(dot(d, c_ax.zw), dot(d, ay));
+            let tip_pe = wet_dabs.extras[plot_idx].params.xy;
+            var m = eval_tip(loc, tip_pe.x, tip_pe.y, no_aa);
+            if m <= 0.0 { continue; }
+            if (flags & FLAG_TILT_FADE) != 0u {
+                m *= clamp(1.0 - dot(d, wet_dabs.extras[plot_idx].fade_grain_lod.xy), 0.0, 1.0);
+                if m <= 0.0 { continue; }
+            }
+            if (flags & FLAG_HAS_GRAIN) != 0u {
+                var g = 1.0;
+                if (flags & FLAG_MOVING_GRAIN) != 0u {
+                    g = sample_grain_moving(
+                        d,
+                        wet_dabs.extras[plot_idx].grain_xform,
+                        vec2<f32>(0.0),
+                        wet_dabs.extras[plot_idx].fade_grain_lod.z,
+                        flags,
+                    );
+                } else {
+                    if canvas_g < 0.0 {
+                        canvas_g = sample_grain_canvas(world, flags);
+                    }
+                    g = canvas_g;
+                }
+                m = apply_grain_mode(m, g, wet_dabs.extras[plot_idx].params.z, frame.blend_params.y);
+                if m <= 0.0 { continue; }
+            }
             if !h_loaded {
                 h_pair = unpack2x16unorm(amount_buf[aword_idx]);
                 h_loaded = true;
+                h = select(h_pair.x, h_pair.y, lane != 0u);
             }
-            let h_cur = select(h_pair.x, h_pair.y, lane == 1u);
-            let w_raw = clamp(extra.params.w * lm.z, 0.0, 1.0);
-            let stepped = step_wet_cap(rule, h_cur, w_raw, cap);
+            let w_raw = clamp(wet_dabs.extras[plot_idx].params.w * m, 0.0, 1.0);
+            let stepped = step_wet_cap(frame.extent_rule_flags.z, h, w_raw, wet_dabs.extras[plot_idx].color.w);
             let sa = stepped.y;
-            if sa > 0.0 {
-                let held = sample_reservoir(plot_idx, lm.xy);
-                var fresh = wet_dabs.fresh_paint[plot_idx];
-                if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
-                if TWO_COLOR && fresh.a > held.paint.a {
-                    let weight = textureSampleLevel(second_tex, tip_sampler, lm.xy * 0.5 + vec2<f32>(0.5), 0u, wet_dabs.second_lod.x).r;
-                    fresh = vec4<f32>(stamp_mix_color(fresh.rgb, wet_dabs.second.rgb, clamp(wet_dabs.second.a * weight, 0.0, 1.0), mix_space), fresh.a);
-                }
-                let src = wet_source(held.paint, fresh);
-                if src.a < WET_EMPTY_ALPHA && transparency != WET_SMEAR { continue; }
-                if !loaded[lane] {
-                    state[lane] = load_color_state(pidx0 + lane);
-                    loaded[lane] = true;
-                }
-                state[lane] = deposit_wet_pixel(state[lane], src, sa, blend_code, is_behind, mix_space, transparency);
-                let h_next = max(stepped.x, 1.0 / 65535.0);
-                if lane == 0u { h_pair.x = h_next; } else { h_pair.y = h_next; }
-                dirty[lane] = true;
+            if sa <= 0.0 { continue; }
+            let held = sample_reservoir(plot_idx, loc);
+            var fresh = wet_dabs.fresh_paint[plot_idx];
+            if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
+            let mix_space = frame.blend_params.w & 0xffu;
+            let transparency = frame.blend_params.w >> 8u;
+            if TWO_COLOR && fresh.a > held.paint.a {
+                let weight = textureSampleLevel(second_tex, tip_sampler, loc * 0.5 + vec2<f32>(0.5), 0u, wet_dabs.second_lod.x).r;
+                fresh = vec4<f32>(stamp_mix_color(fresh.rgb, wet_dabs.second.rgb, clamp(wet_dabs.second.a * weight, 0.0, 1.0), mix_space), fresh.a);
             }
+            let src = wet_source(held.paint, fresh);
+            if src.a < WET_EMPTY_ALPHA && transparency != WET_SMEAR { continue; }
+            if !dirty {
+                state = load_color_state(pidx0 + lane);
+                dirty = true;
+            }
+            h = max(stepped.x, 1.0 / 65535.0);
+            state = deposit_wet_pixel(state, src, sa, frame.blend_params.x, frame.blend_params.z, mix_space, transparency);
+        }
+
+        if dirty {
+            store_color_state(pidx0 + lane, state);
+            if lane == 0u { h_pair.x = h; } else { h_pair.y = h; }
+            any_dirty = true;
         }
     }
 
-    if dirty[0] { store_color_state(pidx0, state[0]); }
-    if dirty[1] { store_color_state(pidx0 + 1u, state[1]); }
-    if dirty[0] || dirty[1] { amount_buf[aword_idx] = pack2x16unorm(h_pair); }
+    if any_dirty { amount_buf[aword_idx] = pack2x16unorm(h_pair); }
 }

@@ -114,6 +114,11 @@ sample to the GPU finishing its paint.
   commit, ten-second strokes at 512 px): after ten seconds Oil Paint lags
   1.03 → 0.12 s and Painting Knife 2.16 → 0.72 s. Median GPU paint per frame
   goes 70.3 → 25.9 ms and 84.3 → 67.8 ms. Painting Knife still falls behind.
+- Carrying one pixel at a time through the deposit step (same day,
+  `4200925576` → the next commit, ten-second strokes at 512 px): after ten
+  seconds Oil Paint lags 0.13 → 0.07 s and Painting Knife 0.77 → 0.10 s, and
+  neither falls further behind. Median GPU paint per frame goes 25.8 → 9.4 ms
+  and 67.3 → 14.7 ms; deposit time per group of three dabs drops 30–32%.
 
 ## Stroke patches at 100%
 
