@@ -1795,8 +1795,8 @@ impl CapyTheme {
 
     pub fn press(&self) -> ctk::PressStyle {
         ctk::PressStyle {
-            depth: 0.97,
-            max_inset: 3.0,
+            depth: 0.94,
+            max_inset: 6.0,
             press: ctk::Curve::critical_spring(56.0),
             release: ctk::Curve::critical_spring(38.0),
         }

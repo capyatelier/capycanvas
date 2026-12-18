@@ -5265,7 +5265,7 @@ mod tests {
             } else {
                 assert_eq!(pressed.motion.declared_scales().len(), 1);
                 let decl = pressed.motion.declared_scales()[0];
-                assert!(decl.target < 1.0 && decl.target >= 0.97);
+                assert!(decl.target < 1.0 && decl.target >= layer_ui_kit::CapyTheme::dark_default().press().depth);
             }
 
             let up_t = down_t + hold_ns;

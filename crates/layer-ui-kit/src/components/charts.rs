@@ -3159,8 +3159,9 @@ mod tests {
         };
 
         let (scene, motion) = run(Interaction::CONTACT, false);
+        let want = theme.press().scale_for(Rect::new(0.0, 0.0, 34.0, 34.0));
         assert_eq!(motion.declared_scales().len(), 2, "only Saved and History swatches shrink");
-        assert!(motion.declared_scales().iter().all(|d| (d.target - 0.97).abs() < 1e-5));
+        assert!(motion.declared_scales().iter().all(|d| (d.target - want).abs() < 1e-5));
         assert!(scene.display_list.commands.iter().any(|c| c.transform() == ctk_scene::TransformId::ROOT));
 
         let (_, disabled) = run(Interaction::CONTACT | Interaction::DISABLED, false);

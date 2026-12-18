@@ -1996,7 +1996,7 @@ fn gallery_press_shrinks_drawing_stack_and_importable_pictures_and_badges_while_
         let (scene, _, scales) = build(&mut comps, now);
         assert_eq!(scales.len(), 1);
         let decl = scales[0];
-        assert!(decl.target < 1.0 && decl.target >= 0.97);
+        assert!(decl.target < 1.0 && decl.target >= theme.press().depth);
         let img_tx = scene.display_list.commands.iter().find_map(|cmd| match cmd {
             DrawCmd::Image { texture_id, transform, .. } if *texture_id == tex => Some(*transform),
             _ => None,

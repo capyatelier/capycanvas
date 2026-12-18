@@ -1288,10 +1288,11 @@ mod tests {
         };
 
         let (scene, motion) = run(Interaction::CONTACT, false);
+        let want = theme.press().scale_for(r0);
         assert_eq!(motion.declared_scales().len(), 3);
-        assert!(motion.declared_scales().iter().all(|d| (d.target - 0.97).abs() < 1e-5));
+        assert!(motion.declared_scales().iter().all(|d| (d.target - want).abs() < 1e-5));
         for decl in motion.declared_scales() {
-            assert_eq!(scene.transforms.world_scale(decl.transform), [0.97, 0.97]);
+            assert_eq!(scene.transforms.world_scale(decl.transform), [want, want]);
         }
 
         let (_, disabled) = run(Interaction::CONTACT | Interaction::DISABLED, false);

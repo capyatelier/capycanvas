@@ -1313,7 +1313,8 @@ mod tests {
         assert!(down.needs_rebuild);
         let pressed = host.build_scene(vp, 1.0, Some(true), down_t);
         assert_eq!(pressed.motion.declared_scales().len(), 1);
-        assert!((pressed.motion.declared_scales()[0].target - 0.97).abs() < 1e-5);
+        let want = layer_ui_kit::CapyTheme::dark_default().press().scale_for(tile_rect);
+        assert!((pressed.motion.declared_scales()[0].target - want).abs() < 1e-5);
 
         let up_t = down_t + 60_000_000;
         let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, vp, up_t));

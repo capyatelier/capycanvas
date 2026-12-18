@@ -2523,8 +2523,9 @@ mod tests {
         let (pressed, pressed_motion, recorded) = run(Interaction::CONTACT, false);
         assert_eq!(pressed_motion.declared_scales().len(), 1);
         let decl = pressed_motion.declared_scales()[0];
-        assert!((decl.target - 0.97).abs() < 1e-5);
-        assert_eq!(pressed.transforms.world_scale(decl.transform), [0.97, 0.97]);
+        let want = theme.press().scale_for(tile);
+        assert!((decl.target - want).abs() < 1e-5);
+        assert_eq!(pressed.transforms.world_scale(decl.transform), [want, want]);
         assert!(pressed.display_list.commands.iter().all(|c| c.transform() == decl.transform));
         assert_eq!(recorded, vec![tile]);
 
