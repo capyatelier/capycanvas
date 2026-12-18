@@ -683,6 +683,7 @@ fn global_filters_evict_optional_levels_before_rejecting_the_document() {
         r.wait_idle().unwrap();
         crate::test_support::submit_ready(&mut r, frame).unwrap();
     }
+    crate::test_support::complete(&r);
     assert!(r.next_frame()!=layer_render::FrameDemand::Work);
     let cache=r.scale_display.as_ref().unwrap();
     let old_root=cache.graph.root.clone().unwrap();
