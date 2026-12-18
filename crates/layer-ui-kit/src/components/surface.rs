@@ -3,7 +3,7 @@ use ctk::a11y::{ak_rect, container_node, focusable_node, labeled_tab, labeled_bu
 use ctk::glass::SignedGlass;
 use ctk::widget::tab_bar::{DockGripIcon, DockTabAllocation, GLASS_SEAM_OVERLAP, TAB_FOOT_RADIUS, TabSlideTracker};
 use ctk::paint::MountedFocus;
-use ctk::{ContrastFill, DockTabBar, DockTabItem, IconButton, Interaction, LocalHit, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
+use ctk::{ButtonCatalog, ContrastFill, DockTabBar, DockTabItem, IconButton, Interaction, LocalHit, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
 use ctk_scene::{
     ClipId, Color, CursorIcon, GlassMode, Radii, Rect, ShadowCutout, ShapeKind, TextAlign, TransformId,
 };
@@ -297,6 +297,21 @@ pub fn header_hover_glass<T, O>(
         .glass(glass.hover_fallback.with_alpha(progress), GlassMode::CanvasBlur)
         .contrast(Some(glass.hover))
         .finish();
+}
+
+pub fn header_chip<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radii: Radii,
+    state: Interaction, content_opacity: f32, content: impl FnOnce(&mut PaintCtx<'_, T, O>),
+) {
+    let btn = theme.button_style(CapyButton::Header, ctx.tone, state);
+    let surface = theme.surface_style(CapySurface::HeaderBar, ctx.tone);
+    ctx.declare(rect).shape(btn.shape).radii(radii).glass_or_contrast(surface.tint, surface.contrast, GlassMode::CanvasBlur).border(surface.border).finish();
+    let overlay = ctx.transition_fill(theme.state_tint(Color::TRANSPARENT, state, header_hover_tint(theme), 0.16), btn.transition);
+    ctx.with_opacity(content_opacity, |ctx| {
+        header_hover_glass(ctx, theme, rect, radii, btn.shape, state, btn.transition);
+        ctx.declare(rect).shape(btn.shape).radii(radii).fill(overlay).focus_ring(btn.focus_ring).finish();
+        content(ctx);
+    });
 }
 
 pub fn header_fallback_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
@@ -910,26 +925,14 @@ pub fn status_bubble_pill<T, O>(
     text: &str,
     state: Interaction,
 ) {
-    if rect.is_empty() {
-        return;
-    }
+    if rect.is_empty() { return; }
     let (m, c) = (&theme.metrics, &theme.palette);
-    let radii = Radii::uniform(m.status_radius);
-    let fill = theme.state_tint(c.surface_subtle, state, 0.10, 0.16);
     ctx.record_damage(rect);
-    ctx.declare(rect)
-        .radii(radii)
-        .shape(ShapeKind::Squircle)
-        .glass(fill, GlassMode::CanvasBlur)
-        .border(theme.high_contrast_border())
-        .finish();
-    let font = m.typography.header;
-    let text_rect = Rect::new(rect.x, rect.y + (rect.height - font.line_height) * 0.5, rect.width, font.line_height);
-    ctx.declare(text_rect)
-        .text(text, font, c.text, TextAlign::Center)
-        .text_tabular_nums(true)
-        .max_lines(Some(1))
-        .finish();
+    header_chip(ctx, theme, rect, Radii::uniform(m.status_radius), state, 1.0, |ctx| {
+        let font = m.typography.header;
+        let text_rect = Rect::new(rect.x, rect.y + (rect.height - font.line_height) * 0.5, rect.width, font.line_height);
+        ctx.declare(text_rect).text(text, font, c.text, TextAlign::Center).text_tabular_nums(true).max_lines(Some(1)).finish();
+    });
 }
 
 #[cfg(test)]

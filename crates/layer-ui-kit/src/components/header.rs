@@ -18,7 +18,7 @@ use ctk_scene::{
 };
 use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement};
 
-use crate::components::surface::{header_hover_glass, header_hover_tint};
+use crate::components::surface::{header_chip, header_hover_glass, header_hover_tint};
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
 use super::controls::{ColorPair, ControlGlyph, paint_tool_group_marker};
 #[cfg(test)]
@@ -207,28 +207,10 @@ pub fn paint_zen_button<T, O>(
     state: Interaction,
     content_opacity: f32,
 ) {
-    let btn_style = theme.button_style(CapyButton::Header, ctx.tone, state);
     let radii = Radii::uniform(rect.width.min(rect.height) * 0.5);
-    let surface = theme.surface_style(CapySurface::ZenButton, ctx.tone);
-    ctx.declare(rect)
-        .shape(btn_style.shape)
-        .radii(radii)
-        .glass_or_contrast(surface.tint, surface.contrast, GlassMode::CanvasBlur)
-        .border(surface.border)
-        .finish();
-    let overlay_target = theme.state_tint(Color::TRANSPARENT, state, header_hover_tint(theme), 0.16);
-    let overlay = ctx.transition_fill(overlay_target, btn_style.transition);
-    ctx.with_opacity(content_opacity, |ctx| {
-        header_hover_glass(ctx, theme, rect, radii, btn_style.shape, state, btn_style.transition);
-        ctx.declare(rect).shape(btn_style.shape).radii(radii).fill(overlay).focus_ring(btn_style.focus_ring).finish();
-        let icon_size = preferred_icon_size
-            .min((rect.width - 2.0).max(theme.metrics.icon.sm))
-            .max(theme.metrics.icon.sm);
-        let tint = if state.is_disabled() {
-            theme.palette.text.with_alpha(theme.metrics.field.disabled_opacity)
-        } else {
-            theme.palette.text
-        };
+    header_chip(ctx, theme, rect, radii, state, content_opacity, |ctx| {
+        let icon_size = preferred_icon_size.min((rect.width - 2.0).max(theme.metrics.icon.sm)).max(theme.metrics.icon.sm);
+        let tint = if state.is_disabled() { theme.palette.text.with_alpha(theme.metrics.field.disabled_opacity) } else { theme.palette.text };
         ctx.declare(rect).icon(icon, tint, Some(icon_size)).finish();
     });
 }
@@ -1462,6 +1444,53 @@ mod tests {
                 });
                 assert!(!held.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { contrast: Some(c), .. } if c.step.is_some())),
                     "{state:?}: pressed and open chips show the pressed tint over the resting pill, not hover glass");
+            }
+        }
+    }
+
+    #[test]
+    fn footer_chip_uses_title_bar_glass_at_rest_hover_and_press() {
+        let glass_bodies = |cmds: &[DrawCmd]| -> Vec<_> {
+            cmds.iter().filter_map(|cmd| match cmd {
+                DrawCmd::GlassPanel { mode, contrast, tint, border_width, border_color, .. } =>
+                    Some((*mode, *contrast, *tint, *border_width, *border_color)),
+                _ => None,
+            }).collect()
+        };
+        let quads = |cmds: &[DrawCmd]| -> Vec<_> {
+            cmds.iter().filter_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { fill, border_width, .. } if fill[3] > 0.0 => Some((*fill, *border_width)),
+                _ => None,
+            }).collect()
+        };
+        let rect = Rect::new(10.0, 10.0, 110.0, 30.0);
+        for kind in [layer_ui::Theme::Light, layer_ui::Theme::Dark] {
+            for (transparency, _) in layer_ui::Transparency::CHOICES {
+                let settings = layer_ui::Settings { transparency, ..Default::default() };
+                for hc in [false, true] {
+                    let theme = CapyTheme::for_theme(&settings, kind, layer_ui::Platform::Gtk).with_high_contrast(hc);
+                    for state in [Interaction::NONE, Interaction::HOVER, Interaction::HOVER | Interaction::PRESSED] {
+                        let footer = capture_cmds([800.0, 600.0], |ctx| {
+                            crate::components::surface::status_bubble_pill(ctx, &theme, rect, "100% · 0°", state);
+                        });
+                        let zen = capture_cmds([800.0, 600.0], |ctx| {
+                            paint_zen_button(ctx, &theme, Rect::new(6.0, 6.0, 36.0, 36.0), "capy-looking-up", 31.0, state, 1.0);
+                        });
+                        assert_eq!(glass_bodies(&footer), glass_bodies(&zen), "{kind:?} {transparency:?} hc={hc} {state:?}");
+                        assert_eq!(quads(&footer), quads(&zen), "{kind:?} {transparency:?} hc={hc} {state:?}");
+                    }
+                    if let Some(rules) = theme.palette.header_glass {
+                        let rest = capture_cmds([800.0, 600.0], |ctx| {
+                            crate::components::surface::status_bubble_pill(ctx, &theme, rect, "100% · 0°", Interaction::NONE);
+                        });
+                        assert_eq!(glass_bodies(&rest).iter().map(|b| b.1).collect::<Vec<_>>(), [Some(rules.pill)]);
+                        let hover = capture_cmds([800.0, 600.0], |ctx| {
+                            crate::components::surface::status_bubble_pill(ctx, &theme, rect, "100% · 0°", Interaction::HOVER);
+                        });
+                        assert_eq!(glass_bodies(&hover).iter().map(|b| b.1).collect::<Vec<_>>(), [Some(rules.pill), Some(rules.hover)]);
+                        assert!(quads(&hover).is_empty(), "{kind:?} {transparency:?} hc={hc}: no tint quad on hover");
+                    }
+                }
             }
         }
     }

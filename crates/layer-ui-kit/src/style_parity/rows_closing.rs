@@ -28,7 +28,7 @@ fn resets() -> Vec<Row> {
     vec![
         row!("reset.border.width", "border: 0 resets on flat controls", |_d| n(0.0), |d| n([Standard, Header, Pill, Ghost, Tile, PanelAction].into_iter().map(|class| d.theme.button_style(class, SurfaceTone::Glass, REST).border.width).fold(0.0, f32::max))),
         row!("reset.fill.rest", "background: transparent/none resets on flat controls", |_d| n(0.0), |d| n([Standard, Header, Pill, Ghost, Tile].into_iter().map(|class| d.theme.button_style(class, SurfaceTone::Glass, REST).fill.0[3]).fold(0.0, f32::max))),
-        row!("reset.shadow.blur", "box-shadow: none resets on header chrome", |_d| n(0.0), |d| n([CapySurface::HeaderBar, CapySurface::ZenButton, CapySurface::HeaderDocumentTab, CapySurface::HeaderWorkspaces, CapySurface::Bridge].into_iter().map(|class| d.theme.surface_style(class, SurfaceTone::Glass).shadow.blur_radius).fold(0.0, f32::max))),
+        row!("reset.shadow.blur", "box-shadow: none resets on header chrome", |_d| n(0.0), |d| n([CapySurface::HeaderBar, CapySurface::HeaderDocumentTab, CapySurface::HeaderWorkspaces, CapySurface::Bridge].into_iter().map(|class| d.theme.surface_style(class, SurfaceTone::Glass).shadow.blur_radius).fold(0.0, f32::max))),
     ]
 }
 

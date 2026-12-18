@@ -1492,7 +1492,6 @@ pub enum CapySurface {
     HeaderWorkspaces,
     MenuWorkspaces,
     CollapsedColumn,
-    ZenButton,
     Sheet,
     Bridge,
     BubbleFace,
@@ -2817,7 +2816,7 @@ impl SurfaceCatalog for CapyTheme {
             CapySurface::Panel | CapySurface::CollapsedColumn => s.contrast = panel,
             CapySurface::PanelElevated => s.shadow = self.shadow(true),
             CapySurface::Overlay | CapySurface::Sheet | CapySurface::BubbleFace => {}
-            CapySurface::HeaderBar | CapySurface::ZenButton => {
+            CapySurface::HeaderBar => {
                 s.tint = c.surface_subtle;
                 s.shadow = NO_SHADOW;
                 s.contrast = glass.map(|glass| ContrastFill { rule: glass.pill, fallback: c.surround });
