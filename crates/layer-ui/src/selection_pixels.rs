@@ -161,21 +161,27 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// stores the selection's coverage in the mask.
     pub(super) fn selection_mask(&self,owner:&Occurrence,hide:bool,parent:Option<OccurrenceHandle>,domain:[u32;2])
         ->Result<(RecordChange<CoverageSource>,MaskUse,Option<RasterOperation>),String> {
-        let doc=self.engine.document();let handle=doc.artwork.coverage.next_handle();
-        let mut coverage=CoverageSnapshot::reveal_all(handle,domain,owner.mask.as_ref().map_or([0;2],|m|m.offset));
-        coverage.use_.linked=owner.mask.as_ref().is_none_or(|m|m.linked);
-        let mut operation=None;
-        if let Some(selection)=&doc.working.selection {
-            let mut selection=selection.clone();selection.inverted^=hide;
-            let parent_origin=doc.scene().layer_origin(parent);
-            let frame=if coverage.use_.linked && owner.positioned() {layer_core::offsets::checked_add(parent_origin,owner.offset)} else {Some(parent_origin)};
-            let origin=layer_core::offsets::point(frame.and_then(|frame|layer_core::offsets::checked_add(frame,coverage.use_.offset)).ok_or("A layer offset exceeds the editor's range")?);
-            coverage.source.default_coverage=f32::from(selection.inverted);
-            let mut stored=CoverageSnapshot::reveal_all(handle,domain,[0;2]);
-            stored.source.default_coverage=coverage.source.default_coverage;
-            stored.selection=Some(selection.translated(Point{x:-origin.x,y:-origin.y}));
-            operation=Some(RasterOperation {placement:Affine::IDENTITY,coverage:stored,kind:RasterOperationKind::Coverage});
-        }
-        Ok((RecordChange::insert(&doc.artwork.coverage,coverage.source),coverage.use_,operation))
+        let doc=self.engine.document();
+        selection_mask_for(doc,doc.working.selection.as_ref(),owner,hide,parent,domain)
     }
+}
+
+pub(super) fn selection_mask_for(doc:&Document,selection:Option<&layer_core::Selection>,owner:&Occurrence,hide:bool,parent:Option<OccurrenceHandle>,domain:[u32;2])
+    ->Result<(RecordChange<CoverageSource>,MaskUse,Option<RasterOperation>),String> {
+    let handle=doc.artwork.coverage.next_handle();
+    let mut coverage=CoverageSnapshot::reveal_all(handle,domain,owner.mask.as_ref().map_or([0;2],|m|m.offset));
+    coverage.use_.linked=owner.mask.as_ref().is_none_or(|m|m.linked);
+    let mut operation=None;
+    if let Some(selection)=selection {
+        let mut selection=selection.clone();selection.inverted^=hide;
+        let parent_origin=doc.scene().layer_origin(parent);
+        let frame=if coverage.use_.linked && owner.positioned() {layer_core::offsets::checked_add(parent_origin,owner.offset)} else {Some(parent_origin)};
+        let origin=layer_core::offsets::point(frame.and_then(|frame|layer_core::offsets::checked_add(frame,coverage.use_.offset)).ok_or("A layer offset exceeds the editor's range")?);
+        coverage.source.default_coverage=f32::from(selection.inverted);
+        let mut stored=CoverageSnapshot::reveal_all(handle,domain,[0;2]);
+        stored.source.default_coverage=coverage.source.default_coverage;
+        stored.selection=Some(selection.translated(Point{x:-origin.x,y:-origin.y}));
+        operation=Some(RasterOperation {placement:Affine::IDENTITY,coverage:stored,kind:RasterOperationKind::Coverage});
+    }
+    Ok((RecordChange::insert(&doc.artwork.coverage,coverage.source),coverage.use_,operation))
 }

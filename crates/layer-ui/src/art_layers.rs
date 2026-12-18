@@ -284,6 +284,9 @@ pub enum LayerAction {
         id: u64,
         mask: bool,
     },
+    SelectContent {
+        id: u64,
+    },
     SelectRow {
         id: u64,
         extend: bool,
@@ -552,10 +555,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn select_layer_row(&mut self, id: u64, extend: bool, toggle: bool) -> Result<(), String> {
         let handle = occurrence_handle(id)?;
-        let doc = self.engine.document();
-        if doc.scene().occurrence(handle).is_none() || self.layer_interaction.hidden_by_group(doc, handle) {
-            return Err(self.localization().text(MessageId::RESOURCES_ERROR_UNKNOWN_LAYER).to_string());
+        {
+            let doc = self.engine.document();
+            if doc.scene().occurrence(handle).is_none() || self.layer_interaction.hidden_by_group(doc, handle) {
+                return Err(self.localization().text(MessageId::RESOURCES_ERROR_UNKNOWN_LAYER).to_string());
+            }
         }
+        let doc = self.engine.document();
         let mut working = doc.working.clone();
         if toggle && !extend {
             if !working.layer_selection.remove(&handle) { working.layer_selection.insert(handle); }
@@ -568,10 +574,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             working.layer_selection = visible[start.min(end)..=start.max(end)].iter().copied().collect();
             working.layer_anchor = Some(visible[start]);
         } else {
-            if working.occurrence == Some(handle) && working.layer_selection.contains(&handle) { return Ok(()); }
-            let selected = working.layer_selection;
-            self.layer_action(LayerAction::Select { id, mask: false })?;
-            if selected.contains(&handle) { self.set_selected_layers(selected)?; }
+            if working.occurrence != Some(handle) || !working.layer_selection.contains(&handle) {
+                let selected = working.layer_selection;
+                self.layer_action(LayerAction::Select { id, mask: false })?;
+                if selected.contains(&handle) { self.set_selected_layers(selected)?; }
+            }
+            let _ = self.try_open_filter_row_trial(handle)?;
             return Ok(());
         }
         self.layer_edit(Edit::Working(working))
@@ -1017,7 +1025,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.selection_masks.quick() {
             match action {
                 LayerAction::Visibility { id: 0, value } => { self.selection_masks.quick_visible = value; return Ok(()); }
-                LayerAction::Select { id: 0, .. } | LayerAction::SelectRow { id: 0, .. } | LayerAction::Context { id: 0, .. } | LayerAction::ToggleSelection { id: 0 } => return Ok(()),
+                LayerAction::Select { id: 0, .. } | LayerAction::SelectContent { id: 0 } | LayerAction::SelectRow { id: 0, .. } | LayerAction::Context { id: 0, .. } | LayerAction::ToggleSelection { id: 0 } => return Ok(()),
                 LayerAction::Delete { id: 0 } | LayerAction::DeleteSelected => return self.return_to_artwork(),
                 _ => (),
             }
@@ -1162,6 +1170,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                 working.layer_selection = BTreeSet::from([handle]);
                 working.layer_anchor = Some(handle);
                 self.layer_edit(Edit::Working(working))?;
+            }
+            LayerAction::SelectContent { id } => {
+                let handle = occurrence_handle(id)?;
+                let working = &self.engine.document().working;
+                if working.occurrence != Some(handle)
+                    || matches!(working.target, Some(SourceTarget::Coverage(_)))
+                    || working.layer_selection.len() != 1
+                {
+                    self.layer_action(LayerAction::Select { id, mask: false })?;
+                }
+                let visible = {
+                    let doc = self.engine.document();
+                    doc.scene().occurrence(handle).is_some()
+                        && !self.layer_interaction.hidden_by_group(doc, handle)
+                };
+                if visible {
+                    let _ = self.try_open_filter_row_trial(handle)?;
+                }
             }
             LayerAction::SelectRow { id, extend, toggle } => self.select_layer_row(id, extend, toggle)?,
             LayerAction::MoveLayer { id } => {

@@ -768,6 +768,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
             ToolOption::Checklist { id, .. } => { bar_checklists.insert(id); }
             ToolOption::Gradient(_) => { has_gradient = true; }
             ToolOption::Action { state, .. } => { bar_commands.insert(state.id); }
+            ToolOption::Property { .. } | ToolOption::Levels { .. } => {}
         };
 
         if let Some(bar) = &s.state.settings_bar {
@@ -924,6 +925,7 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
                 ToolOption::Gradient(_) => {
                     assert!(has_gradient, "{tag}: unreachable gradient");
                 }
+                ToolOption::Property { .. } | ToolOption::Levels { .. } => {}
             }
         }
     };
@@ -1187,6 +1189,8 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
                     | ToolOption::Choice { label, .. }
                     | ToolOption::Checklist { label, .. } => label.as_ref(),
                     ToolOption::Gradient(c) => c.label.as_str(),
+                    ToolOption::Property { control, .. } => control.label.as_str(),
+                    ToolOption::Levels { .. } => item.label.as_ref(),
                     ToolOption::Action { state, .. } => state.label.as_ref(),
                 };
                 assert!(
@@ -1501,6 +1505,7 @@ fn gradient_stop_color_edit_draws_on_first_canvas_drag_and_undoes_in_one_step() 
             destination: target,
             index: 1,
             original: s.tool_gradient(),
+            trial_serial: None,
         },
     }).unwrap();
     let req_id = s.state.requests.iter().rev().find_map(|r| match &r.kind {

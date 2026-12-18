@@ -92,6 +92,7 @@ pub enum PhoneAction {
     MoveTool { tile: u32, before: Option<u32> },
     ToolSettings,
     Panel { panel: crate::Panel },
+    Picker { picker: crate::DrawerPicker },
     Drawing { id: u64, close: bool },
     SwapSides,
     Slider { control: ToolbarControl, phase: crate::ContactPhase, #[serde(default)] gesture_id: u64 },
@@ -364,19 +365,29 @@ impl PhoneLayout {
         layout.phone.as_ref()?.get(index).map(|tile| crate::PhoneDrawerAnchor::Tool(tile.id))
     }
     pub fn drawer_area(&self, viewport: [f32; 2]) -> Bounds {
+        self.drawer_area_for(viewport, 0.0)
+    }
+    pub fn drawer_area_for(&self, viewport: [f32; 2], clearance: f32) -> Bounds {
         let mut area = if self.edge != Edge::Top {
             Bounds { y: self.bars[0].y, height: self.bars[0].height, ..self.work_area }
         } else {
             Bounds { x: self.bars[0].x, width: self.bars[0].width, ..self.work_area }
         };
+        if clearance > 0. {
+            let max_bottom = self.work_area.y + self.work_area.height - clearance;
+            area.height = area.height.min((max_bottom - area.y).max(1.));
+        }
         if self.keyboard > 0. { area.height = area.height.min((viewport[1] - self.keyboard - 8. - area.y).max(1.)); }
         area
     }
     pub fn drawer(&self, anchor: Bounds, viewport: [f32; 2], widths: &[f32], heights: &[f32], gap: f32) -> Option<DrawerPlacement> {
+        self.drawer_for(anchor, viewport, widths, heights, gap, 0.0)
+    }
+    pub fn drawer_for(&self, anchor: Bounds, viewport: [f32; 2], widths: &[f32], heights: &[f32], gap: f32, clearance: f32) -> Option<DrawerPlacement> {
         if !gap.is_finite() || gap < 0. || widths.is_empty() || heights.len() != widths.len()
             || widths.iter().chain(heights).any(|v| !v.is_finite() || *v < 0.) { return None; }
         let vertical = self.edge != Edge::Top;
-        let available = self.drawer_area(viewport);
+        let available = self.drawer_area_for(viewport, clearance);
         let mut x = 0.;
         let mut y = 0.;
         let mut row = 0.;
@@ -1053,7 +1064,34 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
     pub fn phone_menu(&self) -> Option<PhoneMenu> {
         self.phone_layout()?;
         let mut primary = self.application_menu(crate::ApplicationMenu::Primary);
-        let list = crate::ContextMenu { title: primary.title.clone(), sections: primary.sections.split_off(2) };
+        let mut sections = primary.sections.split_off(2);
+        if self.state().workspace.layout.fixed_settings() {
+            let tiles = self.state().workspace.layout.phone.as_deref().unwrap_or(&[]);
+            let has_picker = |picker| tiles.iter().any(|t| t.control.drawer_picker_in(true) == Some(picker));
+            let mut pickers = Vec::new();
+            if !has_picker(crate::DrawerPicker::Select) {
+                let cmd = self.command(crate::CommandId::Select);
+                let mut item = crate::ContextMenuItem::command(
+                    cmd.label.to_string(),
+                    crate::UiAction::Phone { action: PhoneAction::Picker { picker: crate::DrawerPicker::Select } },
+                );
+                item.icon = Some("layer-select-symbolic".into());
+                item.enabled = cmd.enabled;
+                pickers.push(item);
+            }
+            if !has_picker(crate::DrawerPicker::Filters) {
+                let mut item = crate::ContextMenuItem::command(
+                    crate::Panel::Adjustments.localized_label(self.localization()).to_string(),
+                    crate::UiAction::Phone { action: PhoneAction::Picker { picker: crate::DrawerPicker::Filters } },
+                );
+                item.icon = Some("layer-adjustments-symbolic".into());
+                pickers.push(item);
+            }
+            if !pickers.is_empty() {
+                sections.insert(0, pickers);
+            }
+        }
+        let list = crate::ContextMenu { title: primary.title.clone(), sections };
         let commands = [crate::CommandId::Gallery, crate::CommandId::Settings].into_iter().filter(|id| self.state().command_available(*id)).map(|id| {
             let command = self.command(id);
             crate::ContextMenuItem { enabled: command.enabled, ..crate::ContextMenuItem::command(command.label.to_string(), crate::UiAction::Invoke { command: id }) }

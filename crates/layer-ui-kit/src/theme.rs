@@ -211,6 +211,79 @@ const HEADER_ZONE: Color = Color::rgba(0.4, 0.65, 0.9, 1.0);
 const PROOF_ARCS: [Color; 2] = [Color::rgba(0.55, 0.55, 0.55, 1.0), Color::rgba(0.15, 0.55, 0.85, 1.0)];
 const BRUSH_INK: [Color; 2] = [Color::rgba(0.141, 0.122, 0.192, 1.0), Color::rgba(0.965, 0.961, 0.957, 1.0)];
 const ERASER_BAND: [Color; 2] = [Color::rgba(0.549, 0.549, 0.549, 1.0), Color::rgba(0.635, 0.635, 0.635, 1.0)];
+const fn rgb_color(hex: u32) -> Color {
+    Color::rgba(((hex >> 16) & 0xff) as f32 / 255.0, ((hex >> 8) & 0xff) as f32 / 255.0, (hex & 0xff) as f32 / 255.0, 1.0)
+}
+
+pub const COLOR_DOT_SPECTRUM: [Color; 6] = [
+    rgb_color(0xe0433a), rgb_color(0xe8c52e), rgb_color(0x3fae5a),
+    rgb_color(0x19b5c9), rgb_color(0x3a62d8), rgb_color(0xc040b8),
+];
+pub const TONE_DOT_SPLIT: [Color; 2] = [Color::WHITE, rgb_color(0x222222)];
+pub const LEVELS_MARKER_COLORS: [(Color, Color); 3] = [
+    (rgb_color(0x1d1d1f), Color::WHITE),
+    (rgb_color(0x808084), Color::WHITE),
+    (rgb_color(0xf4f4f5), rgb_color(0x555555)),
+];
+
+pub fn swatch_color(color: Option<layer_core::color::RgbColor>, alpha: f32) -> Color {
+    let [r, g, b, a] = color.map_or([0.5, 0.5, 0.5, 1.0], srgb_from_rgb_color);
+    Color::rgba(r, g, b, a * alpha)
+}
+
+pub fn color_dot_color(role: layer_ui::ColorDotRole) -> Color {
+    use layer_ui::ColorDotRole as R;
+    rgb_color(match role {
+        R::Red => 0xe0433a,
+        R::Yellow => 0xe8c52e,
+        R::Green => 0x3fae5a,
+        R::Cyan => 0x19b5c9,
+        R::Blue => 0x3a62d8,
+        R::Magenta => 0xc040b8,
+        R::White => 0xffffff,
+        R::Black => 0x111111,
+        R::Neutral | R::Spectrum | R::Tone => 0x8a8a8a,
+    })
+}
+
+pub fn color_track_stops(kind: layer_ui::ColorTrackKind) -> &'static [(f32, Color)] {
+    use layer_ui::ColorTrackKind as K;
+    const HUE: [(f32, Color); 7] = [
+        (0.0, rgb_color(0x19b5c9)), (1.0 / 6.0, rgb_color(0x3a62d8)), (2.0 / 6.0, rgb_color(0xc040b8)),
+        (0.5, rgb_color(0xe0433a)), (4.0 / 6.0, rgb_color(0xe8c52e)), (5.0 / 6.0, rgb_color(0x3fae5a)),
+        (1.0, rgb_color(0x19b5c9)),
+    ];
+    const SAT: [(f32, Color); 2] = [(0.0, rgb_color(0x8b8b8f)), (1.0, rgb_color(0x2f7fdc))];
+    const LIGHT: [(f32, Color); 3] = [(0.0, rgb_color(0x111111)), (0.5, rgb_color(0x8a8a8a)), (1.0, Color::WHITE)];
+    const TEMP: [(f32, Color); 3] = [(0.0, rgb_color(0x4a86e0)), (0.5, rgb_color(0xdcdcdc)), (1.0, rgb_color(0xf0a030))];
+    const TINT: [(f32, Color); 3] = [(0.0, rgb_color(0x3fae5a)), (0.5, rgb_color(0xdcdcdc)), (1.0, rgb_color(0xc040b8))];
+    const CR: [(f32, Color); 3] = [(0.0, rgb_color(0x19b5c9)), (0.5, rgb_color(0xdcdcdc)), (1.0, rgb_color(0xe0433a))];
+    const MG: [(f32, Color); 3] = [(0.0, rgb_color(0xc040b8)), (0.5, rgb_color(0xdcdcdc)), (1.0, rgb_color(0x3fae5a))];
+    const YB: [(f32, Color); 3] = [(0.0, rgb_color(0xe8c52e)), (0.5, rgb_color(0xdcdcdc)), (1.0, rgb_color(0x3a62d8))];
+    const CYAN: [(f32, Color); 3] = [(0.0, rgb_color(0xe0433a)), (0.5, rgb_color(0xdcdcdc)), (1.0, rgb_color(0x19b5c9))];
+    const YELLOW: [(f32, Color); 3] = [(0.0, rgb_color(0x3a62d8)), (0.5, rgb_color(0xdcdcdc)), (1.0, rgb_color(0xe8c52e))];
+    const BLACK: [(f32, Color); 3] = [(0.0, Color::WHITE), (0.5, rgb_color(0x8a8a8a)), (1.0, rgb_color(0x111111))];
+    const RED: [(f32, Color); 2] = [(0.0, rgb_color(0x8a8a8a)), (1.0, rgb_color(0xe0433a))];
+    const GREEN: [(f32, Color); 2] = [(0.0, rgb_color(0x8a8a8a)), (1.0, rgb_color(0x3fae5a))];
+    const BLUE: [(f32, Color); 2] = [(0.0, rgb_color(0x8a8a8a)), (1.0, rgb_color(0x3a62d8))];
+    match kind {
+        K::Hue => &HUE,
+        K::Saturation => &SAT,
+        K::Lightness | K::Constant => &LIGHT,
+        K::Temperature => &TEMP,
+        K::Tint | K::Magenta => &TINT,
+        K::CyanRed => &CR,
+        K::MagentaGreen => &MG,
+        K::YellowBlue => &YB,
+        K::Cyan => &CYAN,
+        K::Yellow => &YELLOW,
+        K::Black => &BLACK,
+        K::Red => &RED,
+        K::Green => &GREEN,
+        K::Blue => &BLUE,
+    }
+}
+
 const TONAL_SWATCHES: [Color; 6] = [
     Color::rgba(0.11, 0.11, 0.12, 1.0),
     Color::rgba(0.30, 0.30, 0.32, 1.0),

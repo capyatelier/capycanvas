@@ -14,8 +14,9 @@ pub enum PaperPickerAction {
 }
 
 pub(super) struct PaperPickerDialog {
-    layer: u64,
-    epoch: u64,
+    pub(super) layer: u64,
+    pub(super) epoch: u64,
+    pub(super) trial_serial: Option<u64>,
     pending: Option<Option<Arc<str>>>,
     renaming: Option<(String, String)>,
 }
@@ -39,17 +40,28 @@ pub struct PaperPickerDialogView {
     pub rename: Option<PaperRenameView>,
 }
 
-fn layer_picker(state: &UiState, layer: u64) -> Option<(&PaperPickerView, usize)> {
-    if state.layer_properties.layer != Some(layer) { return None; }
-    state.layer_properties.controls.iter().find_map(|control| match (&control.paper, &control.value) {
+fn view_picker(view: &LayerPropertiesView, layer: u64) -> Option<(&PaperPickerView, usize)> {
+    if view.layer != Some(layer) { return None; }
+    view.controls.iter().find_map(|control| match (&control.paper, &control.value) {
         (Some(view), layer_core::EffectValue::Choice(selected)) => Some((view, *selected as usize)),
         _ => None,
     })
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
+    fn dialog_picker(&self, dialog: &PaperPickerDialog) -> Option<(&PaperPickerView, usize)> {
+        if dialog.epoch != self.state.document_file.epoch { return None; }
+        match dialog.trial_serial {
+            Some(serial) if self.filter_trial_serial_for(dialog.layer) == Some(serial) => {
+                view_picker(self.property_view_for(dialog.layer), dialog.layer)
+            }
+            None if !self.is_filter_trial_target(dialog.layer) => view_picker(&self.state.layer_properties, dialog.layer),
+            _ => None,
+        }
+    }
+
     pub fn shown_paper_ids(&self) -> Vec<Arc<str>> {
-        let picker = self.paper_picker.as_ref().and_then(|dialog| layer_picker(&self.state, dialog.layer))
+        let picker = self.paper_picker.as_ref().and_then(|dialog| self.dialog_picker(dialog))
             .into_iter().flat_map(|(picker, _)| picker.tiles.iter().filter_map(|tile| tile.id.clone()));
         let drawer = match self.state.new_drawing.as_ref().map(|view| (view, view.drawer.as_ref())) {
             Some((_, Some(NewDrawingDrawerView::Paper { tiles, .. }))) => tiles.iter().filter_map(|tile| tile.id.as_deref().map(Arc::from)).collect(),
@@ -61,7 +73,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn paper_picker_view(&self) -> Option<PaperPickerDialogView> {
         let dialog = self.paper_picker.as_ref()?;
-        let (picker, current) = layer_picker(&self.state, dialog.layer)?;
+        let (picker, current) = self.dialog_picker(dialog)?;
         let l = self.localization();
         let copy = crate::native_copy::PaperCopy::new(l);
         let selected = match &dialog.pending {
@@ -83,16 +95,23 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn paper_picker_action(&mut self, action: PaperPickerAction) -> Result<Option<UiAction>, String> {
         if let PaperPickerAction::Open { layer } = action {
-            layer_picker(&self.state, layer).ok_or("Choose a paper layer")?;
-            if self.engine.document().working.occurrence != Some(crate::occurrence_handle(layer)?) {
+            let trial_serial = self.filter_trial_serial_for(layer);
+            view_picker(self.property_view_for(layer), layer).ok_or("Choose a paper layer")?;
+            if trial_serial.is_none() && self.engine.document().working.occurrence != Some(crate::occurrence_handle(layer)?) {
                 self.layer_action(crate::LayerAction::Select { id: layer, mask: false })?;
             }
-            self.paper_picker = Some(PaperPickerDialog { layer, epoch: self.state.document_file.epoch, pending: None, renaming: None });
+            self.paper_picker = Some(PaperPickerDialog {
+                layer,
+                epoch: self.state.document_file.epoch,
+                trial_serial,
+                pending: None,
+                renaming: None,
+            });
             return Ok(None);
         }
+        let current = self.paper_picker.as_ref().and_then(|d| self.dialog_picker(d)).map(|(p, s)| (p.clone(), s));
         let dialog = self.paper_picker.as_mut().ok_or("The paper picker is not open")?;
-        let current = (dialog.epoch == self.state.document_file.epoch).then(|| layer_picker(&self.state, dialog.layer)).flatten();
-        let tile = |index: usize| current.and_then(|(picker, _)| picker.tiles.get(index)).ok_or("Choose a paper");
+        let tile = |index: usize| current.as_ref().and_then(|(picker, _)| picker.tiles.get(index)).ok_or("Choose a paper");
         match action {
             PaperPickerAction::Open { .. } => unreachable!(),
             PaperPickerAction::Pick { index } => dialog.pending = Some(tile(index)?.id.clone()),
@@ -106,7 +125,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             PaperPickerAction::Name { text } => dialog.renaming.as_mut().ok_or("Rename a paper first")?.1 = text,
             PaperPickerAction::Import => {
-                let import = current.and_then(|(picker, _)| picker.import.clone()).ok_or("Import is not available")?;
+                let import = current.as_ref().and_then(|(picker, _)| picker.import.clone()).ok_or("Import is not available")?;
                 self.paper_picker = None;
                 return Ok(Some(UiAction::Effect { action: import.action }));
             }

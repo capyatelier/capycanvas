@@ -752,3 +752,6 @@ resources-parameter-cell-size = 셀 크기
 resources-parameter-density = 밀도
 resources-parameter-stretch = 늘림
 resources-parameter-variation = 변화
+resources-filter-scope = 적용 대상
+resources-filter-scope-layer = 레이어
+resources-filter-scope-whole-image = 전체 이미지

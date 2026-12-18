@@ -1262,6 +1262,8 @@ fn configure_incoming_session(
 fn retire_session_for_switch(
     session: &mut UiSession<RenderWorker>,
 ) -> (Option<CanvasTransition>, StartGate) {
+    let discarded = session.discard_filter_trial();
+    session.defer_publication(discarded);
     let transition = session
         .engine()
         .backend()
@@ -1977,7 +1979,8 @@ impl OwnerRuntime {
         let period = self.pace_period_ns();
         if !thumbnail_pump_ready(
             !self.thumbnails.deferred.is_empty(),
-            self.session.engine().has_pending_document_edits(),
+            self.session.engine().has_pending_document_edits()
+                || self.session.engine().has_scene_preview(),
             self.session.engine().has_active_stroke(),
             self.in_continuous_document_edit(now_ns),
             self.thumbnails.full(),
@@ -2355,6 +2358,10 @@ impl OwnerRuntime {
     fn request_window_close(&mut self) {
         if self.close_state != WindowCloseState::Open {
             return;
+        }
+        let discarded = self.session.discard_filter_trial();
+        if discarded.regions != 0 || discarded.needs_present() {
+            self.publish_snapshot(discarded, SnapshotSource::Action);
         }
         self.flush_all_gallery_tabs(layer_ui::gallery::GallerySaveTrigger::Quit);
         if self.has_pending_document_request()
@@ -3089,6 +3096,10 @@ impl OwnerRuntime {
     }
 
     fn close_active_tab_inner(&mut self, flush_gallery: bool) -> Result<(), String> {
+        let discarded = self.session.discard_filter_trial();
+        if discarded.regions != 0 || discarded.needs_present() {
+            self.publish_snapshot(discarded, SnapshotSource::Action);
+        }
         let closing = self.drawing_tabs.selected();
         let keep_recovery = if flush_gallery {
             self.flush_closing_gallery_tab_before_drop(closing)
@@ -4253,7 +4264,13 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::DrawingTabOrderHistory { redo } => {
-                if self.rt.drawing_tab_order_history(redo) {
+                if self.rt.session.has_filter_trial() {
+                    let change = self.rt.session.discard_filter_trial();
+                    if change.regions != 0 || change.needs_present() {
+                        self.rt.publish_snapshot(change, SnapshotSource::Action);
+                        *immediate_expedite = true;
+                    }
+                } else if self.rt.drawing_tab_order_history(redo) {
                     *immediate_expedite = true;
                 }
             }
@@ -12106,5 +12123,74 @@ mod tests {
         let (next_frames, next_wake) = h.frame(due, false);
         assert_eq!(next_frames, 1);
         assert!(next_wake.is_none_or(|d| d >= due + period_ns), "next hidden wake must stay period-paced: {next_wake:?} vs {due}");
+    }
+
+    #[test]
+    fn filter_trial_takes_priority_over_tab_history_and_holds_thumbnails_until_discard() {
+        let mut owner = super::fixture::OwnerFixture::with_storage_detached([1200, 800], None);
+        owner.report_launch_presented();
+        owner.turn();
+        owner.dispatch(UiAction::Layer {
+            action: layer_ui::LayerAction::New { group: false, clipped: false },
+        });
+        owner.turn();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::NewDocument });
+        owner.turn();
+        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        for _ in 0..8 {
+            owner.turn();
+            if owner.runtime().drawing_tabs.order().len() == 2 {
+                break;
+            }
+        }
+        let initial_order = owner.runtime().drawing_tabs.order().to_vec();
+        assert_eq!(initial_order.len(), 2);
+        let first_id = initial_order[0].to_string();
+        let second_id = initial_order[1].to_string();
+        owner.send(OwnerMsg::ReorderDrawingTab {
+            id: second_id,
+            before_id: Some(first_id),
+        });
+        owner.turn();
+        let reordered = owner.runtime().drawing_tabs.order().to_vec();
+        assert_ne!(reordered, initial_order);
+
+        owner.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState {
+                layout: layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Gtk),
+                ..layer_ui::WorkspaceState::default()
+            }),
+        });
+        owner.dispatch(UiAction::Effect {
+            action: EffectAction::TryFilter { effect: "gaussian_blur".into() },
+        });
+        owner.turn();
+        assert!(owner.session().has_filter_trial());
+        assert!(owner.session().engine().has_scene_preview());
+
+        let layer_id = owner.state().layers[0].id;
+        owner.send(OwnerMsg::RequestThumbnails(vec![(layer_id, 1, false)]));
+        owner.turn();
+        assert!(owner.runtime().thumbnails.pending.is_empty());
+        assert!(!owner.runtime().thumbnails.deferred.is_empty());
+
+        owner.send(OwnerMsg::DrawingTabOrderHistory { redo: false });
+        owner.turn();
+        assert!(!owner.session().has_filter_trial());
+        assert!(!owner.session().engine().has_scene_preview());
+        assert_eq!(owner.runtime().drawing_tabs.order(), reordered.as_slice());
+
+        for _ in 0..8 {
+            owner.turn();
+            if !owner.runtime().thumbnails.pending.is_empty() {
+                break;
+            }
+        }
+        assert!(owner.runtime().thumbnails.deferred.is_empty());
+        assert_eq!(owner.runtime().thumbnails.pending.len(), 1);
+
+        owner.send(OwnerMsg::DrawingTabOrderHistory { redo: false });
+        owner.turn();
+        assert_eq!(owner.runtime().drawing_tabs.order(), initial_order.as_slice());
     }
 }

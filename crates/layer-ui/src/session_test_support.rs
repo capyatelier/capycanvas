@@ -7,6 +7,7 @@ thread_local! {
     pub(super) static LAYOUT_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COMMAND_REFRESHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static FILTER_DOCUMENT_PREPARATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static FILTER_BAR_SOURCE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Protocol recorder only: no canvas storage or software rasterization.
@@ -113,6 +114,7 @@ pub(crate) struct Recorder {
     pub(crate) wet: layer_render::WetStatus,
     pub(crate) ended: Vec<(layer_core::authored::SourceTarget, layer_core::raster::RasterIdentity)>,
     pub(crate) watercolor_evaporations: Vec<f32>,
+    pub(crate) scene_preview_active: bool,
 }
 const MEMORY_REFUSAL: &str = "Not enough memory to finish this edit";
 impl CanvasRenderer for Recorder {
@@ -201,6 +203,9 @@ impl CanvasRenderer for Recorder {
     }
     fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
         self.live_edit_frame = frame;
+    }
+    fn set_scene_preview_active(&mut self, active: bool) {
+        self.scene_preview_active = active;
     }
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.live_edit_outcomes.pop_front()

@@ -99,6 +99,11 @@ impl CanvasRenderer for AttachedRenderer {
             gpu.set_live_edit_frame(frame);
         }
     }
+    fn set_scene_preview_active(&mut self, active: bool) {
+        if let Some(gpu) = self.0.as_mut() {
+            gpu.set_scene_preview_active(active);
+        }
+    }
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.0.as_mut()?.take_live_edit_outcome()
     }

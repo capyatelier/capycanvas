@@ -649,7 +649,7 @@ impl WgpuRasterizer {
                 }
             }
         }
-        if let Some(fill)=&self.fill_preview {
+        if let Some(fill)=&self.fill_preview && !fill.target.is_coverage() {
             let damage=pixel_rect(fill.operation.bounds(packet.scene.target_extent(fill.target)),packet.scene.target_extent(fill.target));
             for coordinate in page_coordinates(damage) {outputs.insert((fill.target,Output::PreviewColor(coordinate)));}
         }
@@ -1198,7 +1198,7 @@ impl WgpuRasterizer {
             required.entry(batch.target).or_default().extend(page_coordinates(batch_pixel_rect(batch,packet.scene.target_extent(batch.target))));
         }
         for &(target,c) in &self.wet_plan.required {required.entry(target).or_default().insert(c);}
-        if let Some(fill)=&self.fill_preview {
+        if let Some(fill)=&self.fill_preview && !fill.target.is_coverage() {
             let extent=packet.scene.target_extent(fill.target);
             let bounds=scene::operation_read_bounds(&fill.operation,pixel_rect(fill.operation.bounds(extent),extent),extent);
             required.entry(fill.target).or_default().extend(page_coordinates(bounds));

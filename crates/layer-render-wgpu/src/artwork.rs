@@ -15,6 +15,7 @@ pub(super) struct Frame {
     pub previews: Vec<DabBatch>,
     preview_dabs: Vec<Dab>,
     pub commit_rasters: bool,
+    pub scene_preview: bool,
     pub stamp_publication: Option<(SourceTarget, layer_core::raster::RasterRevision)>,
 }
 pub(super) struct PendingFrame {
@@ -145,6 +146,7 @@ impl Frame {
             previews,
             preview_dabs,
             commit_rasters: packet.commit_rasters,
+            scene_preview: false,
             stamp_publication: packet.stamp_publication.map(|(t, r)| (t, r.clone())),
         }
     }

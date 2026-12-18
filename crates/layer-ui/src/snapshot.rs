@@ -941,7 +941,7 @@ impl UiSnapshot {
             && self.brush_settings.as_deref() != session.state().brush_settings.as_ref() {
             next.brush_settings = session.state().brush_settings.clone().map(Arc::new);
         }
-        if mask & (regions::HOST | regions::DOCUMENT) != 0 {
+        if mask & (regions::HOST | regions::DOCUMENT | regions::SETTINGS_BAR) != 0 {
             next.paper_picker = session.paper_picker_view().map(Arc::new);
         }
         let next_fit = session.settings_bar_fit();

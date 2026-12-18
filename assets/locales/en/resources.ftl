@@ -636,3 +636,6 @@ resources-parameter-cell-size = Cell size
 resources-parameter-density = Density
 resources-parameter-stretch = Stretch
 resources-parameter-variation = Variation
+resources-filter-scope = Apply to
+resources-filter-scope-layer = Layer
+resources-filter-scope-whole-image = Whole image

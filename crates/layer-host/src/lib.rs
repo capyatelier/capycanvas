@@ -550,7 +550,14 @@ impl NativeHost {
     }
 
     pub fn layer_thumbnail_wait_ms(&self) -> u64 {
-        if self.startup.canvas_ready && self.session.background_readback_idle() { 0 } else { 50 }
+        if self.startup.canvas_ready
+            && self.session.background_readback_idle()
+            && !self.session.engine().has_scene_preview()
+        {
+            0
+        } else {
+            50
+        }
     }
 
     /// Idle-time layer thumbnails with owned pixels, also used by JSON adapters.
@@ -564,6 +571,7 @@ impl NativeHost {
         let mut accepted = Vec::new();
         if self.startup.canvas_ready
             && self.session.background_readback_idle()
+            && !self.session.engine().has_scene_preview()
             && self.session.engine().backend().0.as_ref().is_some_and(|gpu| gpu.ui_readback_ready())
         {
             let requests = requests.into_iter().map(|(request, target)| layer_render::ThumbnailTarget::from_wire_id(target)
@@ -4855,7 +4863,112 @@ mod tests {
         assert!(app.resize(100, 100, 0.0).is_err());
     }
 
+    #[test]
+    fn filter_trial_with_selection_renders_and_matches_apply_pixels() {
+        use layer_ui::{CommandId, EffectAction, ToolOption};
 
+        let probes = [
+            Point { x: 260., y: 320. },
+            Point { x: 318., y: 320. },
+            Point { x: 380., y: 320. },
+            Point { x: 100., y: 100. },
+            Point { x: 318., y: 100. },
+            Point { x: 640., y: 640. },
+        ];
+        let mut document = layer_ui::new_drawing(768, 768, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+        let image = layer_core::color::source::rgba8_source([768; 2], |x, _| {
+            if x < 320 { [220, 40, 40, 255] } else { [40, 60, 220, 255] }
+        });
+        test_support::active_source_mut(&mut document).base = Some(layer_core::authored::PaintBase::new(image.into()));
+        let selection = layer_core::Selection::polygon(
+            [[200., 200.], [440., 200.], [440., 440.], [200., 440.]].map(|[x, y]| Point { x, y }).to_vec(),
+        ).unwrap();
+        document.working.selection = Some(selection);
+
+        let (_reference, mut host) = gpu_document_host(layer_ui::Platform::Mac, document);
+        host.resize(800, 800, 1.).unwrap();
+        let clock = std::cell::Cell::new(0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let settle = |host: &mut NativeHost| {
+            frame_step(host, &clock, deadline);
+            while !host.startup.complete
+                || host.dirty
+                || host.session.frame_demand() != layer_render::FrameDemand::Wait
+                || host.session.engine().raster_backing_pending()
+            {
+                frame_step(host, &clock, deadline);
+            }
+        };
+        settle(&mut host);
+        host.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState {
+                layout: layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Mac),
+                ..Default::default()
+            }),
+        }).unwrap();
+        host.dispatch(UiAction::Invoke { command: CommandId::FitCanvas }).unwrap();
+        settle(&mut host);
+        let before = presented(&host, &probes);
+
+        for (effect, inverted) in [("invert", false), ("invert", true), ("gaussian_blur", false), ("gaussian_blur", true)] {
+            if inverted {
+                host.dispatch(UiAction::Invoke { command: CommandId::InvertSelection }).unwrap();
+                settle(&mut host);
+            }
+            host.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: effect.into() } }).unwrap();
+            settle(&mut host);
+            assert!(host.session.has_filter_trial(), "{effect} inverted={inverted}: trial active");
+            if effect == "gaussian_blur" {
+                let bar = host.session.state().settings_bar.clone().expect("blur settings bar");
+                let layer = bar.items.iter().find_map(|item| match &item.option {
+                    ToolOption::Property { layer, control, .. } if control.key == "sigma" => Some(*layer),
+                    _ => None,
+                }).expect("sigma control");
+                host.dispatch(UiAction::CanvasBarEdit {
+                    context: bar.context,
+                    action: Box::new(UiAction::Effect {
+                        action: EffectAction::Set {
+                            layer,
+                            key: "sigma".into(),
+                            value: layer_core::EffectValue::Number(16.0),
+                        },
+                    }),
+                }).unwrap();
+                settle(&mut host);
+            }
+            let preview = presented(&host, &probes);
+            if inverted {
+                assert_eq!(preview[..3], before[..3], "{effect} inverted: inside selection stays unchanged");
+                assert_ne!(preview[4], before[4], "{effect} inverted: seam tile outside selection changes");
+                if effect == "invert" {
+                    assert_ne!(preview[3], before[3], "{effect} inverted: flat tile outside selection changes");
+                    assert_ne!(preview[5], before[5], "{effect} inverted: far tile outside selection changes");
+                }
+            } else {
+                assert_ne!(preview[1], before[1], "{effect} plain: inside selection changes");
+                assert_eq!(preview[3], before[3], "{effect} plain: seam tile outside selection stays unchanged");
+                assert_eq!(preview[4], before[4], "{effect} plain: edge outside selection stays unchanged");
+                assert_eq!(preview[5], before[5], "{effect} plain: far tile outside selection stays unchanged");
+            }
+            let bar = host.session.state().settings_bar.clone().expect("trial settings bar");
+            let apply = bar.completion.iter().find_map(|item| match &item.option {
+                ToolOption::Choice { items, .. } => items.first().map(|choice| choice.action.clone()),
+                _ => None,
+            }).expect("apply button action");
+            host.dispatch(UiAction::CanvasBarEdit { context: bar.context, action: Box::new(apply) }).unwrap();
+            settle(&mut host);
+            assert!(!host.session.has_filter_trial(), "{effect} inverted={inverted}: trial committed");
+            let applied = presented(&host, &probes);
+            assert_eq!(preview, applied, "{effect} inverted={inverted}: preview matches committed pixels");
+            host.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+            settle(&mut host);
+            assert_eq!(presented(&host, &probes), before, "{effect} inverted={inverted}: undo restores original pixels");
+            if inverted {
+                host.dispatch(UiAction::Invoke { command: CommandId::InvertSelection }).unwrap();
+                settle(&mut host);
+            }
+        }
+    }
 }
 
 #[cfg(all(test,not(target_arch="wasm32")))]

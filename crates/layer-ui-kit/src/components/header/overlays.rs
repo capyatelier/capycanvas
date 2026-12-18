@@ -1927,6 +1927,7 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
                     CanvasBarTarget::Segment { group, index, .. } => format!("canvas-bar-choice-{group}-{index}"),
                     CanvasBarTarget::Menu(CanvasBarMenuId::Named(menu)) => format!("canvas-bar-menu-{}", menu.id()),
                     CanvasBarTarget::Menu(CanvasBarMenuId::Choice(id)) => format!("canvas-bar-choice-{id}"),
+                    CanvasBarTarget::Menu(CanvasBarMenuId::Property(id)) => format!("canvas-bar-property-{id}"),
                     CanvasBarTarget::Menu(CanvasBarMenuId::More) => "canvas-bar-more".into(),
                 };
                 let mut node = labeled_node(Role::Button, author, entry.name, Some(r));

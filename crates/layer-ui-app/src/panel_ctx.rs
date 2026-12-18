@@ -579,8 +579,33 @@ fn slider_presentation(id: &SliderId, snap: &UiSnapshot) -> (String, String, boo
         SliderId::Configuration(control) => (format!("configure-slider-{control:?}"), control.localized_label(&snap.settings.localization).to_string(), true),
         SliderId::ToolbarSize(tool) => (format!("toolbar-size-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_SIZE), false),
         SliderId::ToolbarStrength(tool) => (format!("toolbar-strength-{tool}"), text(MessageId::WORKSPACE_CONTROL_BRUSH_OPACITY), false),
-        SliderId::LayerProperty { key, .. } => (format!("layer-property-{key}"), snap.document.layer_properties.controls.iter()
-            .find(|control| control.key == *key).map_or_else(|| key.clone(), |control| control.label.clone()), true),
+        SliderId::LayerProperty { layer, key } => {
+            let label = snap
+                .bar_view(layer_ui::CanvasBarSlot::Settings)
+                .and_then(|bar| {
+                    bar.items
+                        .iter()
+                        .chain(bar.entries.iter().filter_map(|entry| entry.item.as_ref()))
+                        .find_map(|item| match &item.option {
+                            layer_ui::ToolOption::Property { layer: item_layer, control, .. }
+                                if item_layer == layer && control.key == *key =>
+                            {
+                                Some(control.label.as_str())
+                            }
+                            _ => None,
+                        })
+                })
+                .or_else(|| {
+                    snap.document
+                        .layer_properties
+                        .controls
+                        .iter()
+                        .find(|control| control.key == *key)
+                        .map(|control| control.label.as_str())
+                })
+                .map_or_else(|| key.clone(), str::to_owned);
+            (format!("layer-property-{key}"), label, true)
+        }
         SliderId::GradientPosition { target, .. } => {
             let prefix = match target { layer_ui::GradientDestination::Tool { .. } => "gradient".into(), layer_ui::GradientDestination::Effect { key, .. } => format!("gradient-{key}") };
             (format!("{prefix}-position"), text(MessageId::TOOL_CONTROL_GROUP_POSITION), true)

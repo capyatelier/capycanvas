@@ -1303,7 +1303,7 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
     let tp = bs.drawer_picker.as_ref().expect("drawer_picker");
     assert_eq!(tp.title.as_ref(), "Fill & Shape");
     assert_eq!(
-        tp.sets.iter().map(|s| (s.slot, s.label.as_ref(), s.count)).collect::<Vec<_>>(),
+        tp.sets.iter().map(|s| match s.key { DrawerPickerSetKey::Slot { slot } => (slot, s.label.as_ref(), s.count), _ => unreachable!() }).collect::<Vec<_>>(),
         vec![
             (ToolSlotId::Fill, "Fill", 4),
             (ToolSlotId::Gradient, "Gradient", 3),
@@ -1313,16 +1313,16 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
     );
     assert_eq!(tp.rows.len(), 4);
 
-    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { slot: ToolSlotId::Figure } }).unwrap();
+    s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectDrawerPickerSet { key: DrawerPickerSetKey::Slot { slot: ToolSlotId::Figure } } }).unwrap();
     let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
-    assert_eq!(tp.source, DrawerPickerSource::Set { slot: ToolSlotId::Figure });
+    assert_eq!(tp.source, DrawerPickerSource::Set { key: DrawerPickerSetKey::Slot { slot: ToolSlotId::Figure } });
     assert_eq!(tp.rows.len(), 6);
 
     s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query: "radia".into() } }).unwrap();
     let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
     assert_eq!(tp.source, DrawerPickerSource::Search);
     assert_eq!(
-        tp.rows.iter().map(|r| (r.variant, r.location.as_deref())).collect::<Vec<_>>(),
+        tp.rows.iter().map(|r| match r.key { DrawerPickerRowKey::Tool { variant } => (variant, r.location.as_deref()), _ => unreachable!() }).collect::<Vec<_>>(),
         vec![
             (ToolVariant::Gradient { shape: GradientShape::Radial }, Some("Gradient")),
             (ToolVariant::Ruler { kind: RulerKind::Radial }, Some("Ruler")),
@@ -1331,7 +1331,7 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
 
     s.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query: String::new() } }).unwrap();
     let tp = s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap();
-    assert_eq!(tp.source, DrawerPickerSource::Set { slot: ToolSlotId::Figure });
+    assert_eq!(tp.source, DrawerPickerSource::Set { key: DrawerPickerSetKey::Slot { slot: ToolSlotId::Figure } });
     assert_eq!(tp.rows.len(), 6);
 
     assert!(s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Command { command: CommandId::Hand } }).is_err());
@@ -1520,7 +1520,7 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
     assert!(tp.sets.is_empty());
     assert!(tp.search_query.is_empty());
     assert_eq!(tp.title.as_ref(), "Select");
-    let paint_rows: Vec<_> = tp.rows.iter().map(|r| (r.section, r.variant, r.item.label.as_ref())).collect();
+    let paint_rows: Vec<_> = tp.rows.iter().map(|r| match r.key { DrawerPickerRowKey::Tool { variant } => (r.section, variant, r.item.label.as_ref()), _ => unreachable!() }).collect();
     assert_eq!(
         paint_rows,
         vec![
@@ -1569,8 +1569,8 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
     activate_slot(&mut s, anchor);
     assert_eq!(s.state().customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Select));
     let locked_rows = &s.state().brush_settings.as_ref().unwrap().drawer_picker.as_ref().unwrap().rows;
-    assert!(locked_rows.iter().find(|r| r.variant == ToolVariant::Command { command: CommandId::Lasso }).unwrap().item.enabled);
-    assert!(locked_rows.iter().find(|r| r.variant == ToolVariant::Command { command: CommandId::Crop }).unwrap().item.enabled);
+    assert!(locked_rows.iter().find(|r| r.key == DrawerPickerRowKey::Tool { variant: ToolVariant::Command { command: CommandId::Lasso } }).unwrap().item.enabled);
+    assert!(locked_rows.iter().find(|r| r.key == DrawerPickerRowKey::Tool { variant: ToolVariant::Command { command: CommandId::Crop } }).unwrap().item.enabled);
     assert!(s.dispatch(UiAction::ChooseToolVariant { anchor, variant: ToolVariant::Command { command: CommandId::EditPoints } }).is_err());
     layer(&mut s, LayerAction::Lock { id: paint_layer, value: false });
 
@@ -1613,7 +1613,7 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
     activate_slot(&mut s, anchor);
     invoke(&mut s, CommandId::NewVectorLayer);
     let vec_tp = s.state().brush_settings.as_ref().and_then(|v| v.drawer_picker.as_ref()).unwrap();
-    let vec_rows: Vec<_> = vec_tp.rows.iter().map(|r| (r.section, r.variant, r.item.label.as_ref())).collect();
+    let vec_rows: Vec<_> = vec_tp.rows.iter().map(|r| match r.key { DrawerPickerRowKey::Tool { variant } => (r.section, variant, r.item.label.as_ref()), _ => unreachable!() }).collect();
     assert_eq!(
         vec_rows,
         vec![

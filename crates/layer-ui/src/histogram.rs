@@ -197,9 +197,36 @@ pub(super) struct Statistics {
     changed: u64,
     started: u64,
     epoch: u64,
+    pub(super) trial_serial: Option<u64>,
     pub demand: bool,
     pub settled: bool,
     waveform: bool,
+}
+
+pub(super) fn tonal_page_channel(page: Option<&str>) -> u8 {
+    match page {
+        Some("red") => 1,
+        Some("green") => 2,
+        Some("blue") => 3,
+        _ => 0,
+    }
+}
+
+struct TonalHistogramTarget {
+    source: Option<ArtworkSource>,
+    channel: u8,
+    demand: bool,
+    trial_serial: Option<u64>,
+}
+
+struct StatisticsPoll {
+    now: u64,
+    source: ArtworkSource,
+    selection: bool,
+    demand: bool,
+    admitted: bool,
+    waveform: bool,
+    trial_serial: Option<u64>,
 }
 
 impl<R: CanvasRenderer> UiSession<R> {
@@ -214,14 +241,35 @@ impl<R: CanvasRenderer> UiSession<R> {
                     panel == Panel::Properties
                 } else { drawer.columns.iter().any(|column| column.contains(&panel)) })
     }
+    fn tonal_histogram_target(&self) -> TonalHistogramTarget {
+        if let Some(trial) = self.filter_trial.as_ref()
+            && trial.program_id() == "levels"
+            && !self.rendering_suspended
+            && self.state.settings_bar.as_ref().is_some_and(|bar| {
+                bar.items.iter().any(|item| matches!(item.option, ToolOption::Levels(_)))
+            })
+        {
+            let channel = tonal_page_channel(trial.properties.page.as_deref());
+            let handle = trial.plan.occurrence;
+            let source = if channel == 0 { ArtworkSource::EffectChannels(handle) } else { ArtworkSource::EffectInput(handle) };
+            return TonalHistogramTarget { source: Some(source), channel, demand: true, trial_serial: Some(trial.serial) };
+        }
+        let properties = &self.state.layer_properties;
+        let tonal = properties.layer.and_then(|token| occurrence_handle(token).ok()).filter(|handle|
+            self.engine.document().scene().effect(*handle).is_some_and(|effect| matches!(effect.program.id.as_ref(), "curves" | "levels")));
+        let channel = tonal_page_channel(properties.page.as_deref());
+        let source = tonal.map(|handle| if channel == 0 { ArtworkSource::EffectChannels(handle) } else { ArtworkSource::EffectInput(handle) });
+        let demand = source.is_some() && self.panel_is_presented(Panel::Properties);
+        TonalHistogramTarget { source, channel, demand, trial_serial: None }
+    }
     pub(super) fn histogram_visibility_changed(&self)->bool {
-        let document=self.engine.document();
-        let tonal=document.working.occurrence.and_then(|handle|document.scene().effect(handle))
-            .is_some_and(|effect|matches!(effect.program.id.as_ref(),"curves"|"levels"));
-        let waveform=self.panel_is_presented(Panel::Waveform);
-        let demand=self.panel_is_presented(Panel::Histogram) || waveform;
-        self.histogram.demand!=demand || (demand && self.histogram.waveform!=waveform)
-            || self.tonal_histogram.demand!=(tonal && self.panel_is_presented(Panel::Properties))
+        let tonal = self.tonal_histogram_target();
+        let waveform = self.panel_is_presented(Panel::Waveform);
+        let demand = self.panel_is_presented(Panel::Histogram) || waveform;
+        self.histogram.demand != demand
+            || (demand && self.histogram.waveform != waveform)
+            || self.tonal_histogram.demand != tonal.demand
+            || self.tonal_histogram.trial_serial != tonal.trial_serial
     }
     pub(super) fn cancel_histogram(&mut self) {
         self.yield_histogram();
@@ -263,88 +311,167 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.histogram.waveform {waveform.clear();}
         waveform.refresh_copy(&mut self.histogram_captions[2],l,float);
     }
-    pub(super) fn poll_histogram(&mut self, now:u64) -> u32 {
-        let properties = &self.state.layer_properties;
-        let tonal = properties.layer.and_then(|token|occurrence_handle(token).ok()).filter(|handle|
-            self.engine.document().scene().effect(*handle).is_some_and(|effect|matches!(effect.program.id.as_ref(),"curves"|"levels")));
-        let channel = match properties.page.as_deref() {Some("red")=>1,Some("green")=>2,Some("blue")=>3,_=>0};
-        let source = tonal.map(|handle| if channel==0 {ArtworkSource::EffectChannels(handle)} else {ArtworkSource::EffectInput(handle)});
-        let demand = source.is_some() && self.panel_is_presented(Panel::Properties);
-        let mut task=std::mem::take(&mut self.tonal_histogram);
-        let mut view=std::mem::take(&mut self.state.tonal_histogram);
-        if view.channel!=channel { if task.active {self.engine.backend_mut().cancel_snapshot();}task=Statistics::default();view.clear(); }
-        view.channel=channel;
-        if demand && !task.settled && self.histogram.active {
-            self.engine.backend_mut().cancel_snapshot();self.histogram.active=false;self.histogram.query=None;
+    pub(super) fn poll_histogram(&mut self, now: u64) -> u32 {
+        let tonal = self.tonal_histogram_target();
+        let mut task = std::mem::take(&mut self.tonal_histogram);
+        let mut view = std::mem::take(&mut self.state.tonal_histogram);
+        let mut updates = 0;
+        if view.channel != tonal.channel || task.trial_serial != tonal.trial_serial {
+            if task.active {
+                self.engine.backend_mut().cancel_snapshot();
+            }
+            let had_data = view.data.is_some() || !view.status.is_empty();
+            task = Statistics::default();
+            view.clear();
+            if had_data {
+                updates |= regions::HISTOGRAM;
+            }
         }
-        let mut updates=self.poll_statistics(now,source.unwrap_or(ArtworkSource::Visible),false,demand,!self.histogram.active,(false,&mut task,&mut view));
-        self.tonal_histogram=task;self.state.tonal_histogram=view;
-        let mut task=std::mem::take(&mut self.histogram);
-        let mut view=std::mem::take(&mut self.state.histogram);
-        let source = match view.source {1=>ArtworkSource::Source(self.engine.document().working.occurrence.and_then(|handle|self.engine.document().scene().source_target(handle)).unwrap_or_default()),2=>ArtworkSource::Reference,_=>ArtworkSource::Visible};
-        let waveform=self.panel_is_presented(Panel::Waveform);
-        let demand=self.panel_is_presented(Panel::Histogram) || waveform;
-        let admitted=!self.tonal_histogram.active && (!self.tonal_histogram.demand || self.tonal_histogram.settled);
-        updates|=self.poll_statistics(now,source,view.source==3,demand,admitted,(waveform,&mut task,&mut view));
-        self.histogram=task;self.state.histogram=view;
-        if updates!=0 || self.state.histogram.sources.is_empty() {self.histogram_copy();}
+        view.channel = tonal.channel;
+        if tonal.demand && !task.settled && self.histogram.active {
+            self.engine.backend_mut().cancel_snapshot();
+            self.histogram.active = false;
+            self.histogram.query = None;
+        }
+        updates |= self.poll_statistics(
+            StatisticsPoll {
+                now,
+                source: tonal.source.unwrap_or(ArtworkSource::Visible),
+                selection: false,
+                demand: tonal.demand,
+                admitted: !self.histogram.active,
+                waveform: false,
+                trial_serial: tonal.trial_serial,
+            },
+            &mut task,
+            &mut view,
+        );
+        self.tonal_histogram = task;
+        self.state.tonal_histogram = view;
+        let mut task = std::mem::take(&mut self.histogram);
+        let mut view = std::mem::take(&mut self.state.histogram);
+        let source = match view.source {
+            1 => ArtworkSource::Source(
+                self.engine.document().working.occurrence
+                    .and_then(|handle| self.engine.document().scene().source_target(handle))
+                    .unwrap_or_default(),
+            ),
+            2 => ArtworkSource::Reference,
+            _ => ArtworkSource::Visible,
+        };
+        let waveform = self.panel_is_presented(Panel::Waveform);
+        let demand = self.panel_is_presented(Panel::Histogram) || waveform;
+        let admitted = !self.tonal_histogram.active && (!self.tonal_histogram.demand || self.tonal_histogram.settled);
+        updates |= self.poll_statistics(
+            StatisticsPoll { now, source, selection: view.source == 3, demand, admitted, waveform, trial_serial: None },
+            &mut task,
+            &mut view,
+        );
+        self.histogram = task;
+        self.state.histogram = view;
+        if updates != 0 || self.state.histogram.sources.is_empty() {
+            self.histogram_copy();
+        }
         updates
     }
-    fn poll_statistics(&mut self, now:u64, source:ArtworkSource, selection:bool, demand:bool, admitted:bool,
-        state:(bool, &mut Statistics, &mut HistogramView)) -> u32 {
-        let (waveform, task, view) = state;
+    fn poll_statistics(&mut self, poll: StatisticsPoll, task: &mut Statistics, view: &mut HistogramView) -> u32 {
+        let StatisticsPoll { now, source, selection, demand, admitted, waveform, trial_serial } = poll;
         if !demand || self.state.host_error.is_some() {
             if task.demand || task.active {
-                if task.active {self.engine.backend_mut().cancel_snapshot();}
-                if self.state.host_error.is_none() && task.settled && view.data.is_some() {
-                    task.demand=false;task.active=false;task.query=None;
+                if task.active {
+                    self.engine.backend_mut().cancel_snapshot();
+                }
+                if self.state.host_error.is_none() && task.settled && view.data.is_some() && task.trial_serial == trial_serial {
+                    task.demand = false;
+                    task.active = false;
+                    task.query = None;
                     return 0;
                 }
-                *task = Statistics::default();view.clear();return regions::HISTOGRAM;
+                *task = Statistics::default();
+                view.clear();
+                return regions::HISTOGRAM;
             }
             return 0;
         }
-        let paused=self.targeted_curve.is_some() || self.auto_levels.is_some() || self.eyedropper.calibration.is_some() || self.content_bounds.busy();
-        if paused && task.active {self.engine.backend_mut().cancel_snapshot();task.active=false;task.query=None;}
+        let paused = self.targeted_curve.is_some() || self.auto_levels.is_some() || self.eyedropper.calibration.is_some() || self.content_bounds.busy();
+        if paused && task.active {
+            self.engine.backend_mut().cancel_snapshot();
+            task.active = false;
+            task.query = None;
+        }
         task.demand = true;
-        let document = self.engine.document();
-        let matches = |query:&ArtworkQuery, document:&Document| query.source==source && query.matches_source(document)
-            && (!selection || query.selection==document.working.selection);
-        let identity_changed = task.waveform!=waveform || task.epoch != self.state.document_file.epoch
-            || task.observed.as_ref().is_some_and(|query| query.source != source || !query.matches_source_identity(document)
-                || (selection && query.selection != document.working.selection)
-                || match source {
-                    ArtworkSource::EffectInput(id) | ArtworkSource::EffectChannels(id) => {
-                        let domain = |scene:SceneView<'_>| scene.effect(id).map(|effect|
-                            (effect.value("domain").cloned(),effect.value("hdr_stops").cloned()));
-                        domain(query.snapshot.view())!=domain(document.scene())
-                    },
-                    _ => false,
+        let matches = |query: &ArtworkQuery, document: &Document| {
+            query.source == source && query.matches_source(document) && (!selection || query.selection == document.working.selection)
+        };
+        let domain_matches = |query: &ArtworkQuery, document: &Document| match source {
+            ArtworkSource::EffectInput(id) | ArtworkSource::EffectChannels(id) => {
+                let domain = |scene: SceneView<'_>| scene.effect(id).map(|effect| (effect.value("domain").cloned(), effect.value("hdr_stops").cloned()));
+                domain(query.snapshot.view()) == domain(document.scene())
+            }
+            _ => true,
+        };
+        let (identity_changed, animated, changed) = {
+            let document = self.document_for_serial(trial_serial).unwrap_or_else(|| self.engine.document());
+            let identity_changed = task.waveform != waveform
+                || task.epoch != self.state.document_file.epoch
+                || task.trial_serial != trial_serial
+                || task.observed.as_ref().is_some_and(|query| {
+                    query.source != source
+                        || !query.matches_source_identity(document)
+                        || (selection && query.selection != document.working.selection)
+                        || !domain_matches(query, document)
                 });
-        let animated = document.has_animated_effects();
-        let changed = task.observed.as_ref().is_none_or(|query| !matches(query,self.engine.document())
-            || (animated && query.snapshot.context.elapsed != self.engine.animation_time()));
+            let animated = document.has_animated_effects();
+            let changed = task.observed.as_ref().is_none_or(|query| {
+                !matches(query, document) || (animated && query.snapshot.context.elapsed != self.engine.animation_time())
+            });
+            (identity_changed, animated, changed)
+        };
         if identity_changed {
-            if task.active {self.engine.backend_mut().cancel_snapshot();}
-            *task = Statistics::default();task.demand = true;task.waveform=waveform;view.clear();
+            if task.active {
+                self.engine.backend_mut().cancel_snapshot();
+            }
+            *task = Statistics::default();
+            task.demand = true;
+            task.waveform = waveform;
+            task.trial_serial = trial_serial;
+            view.clear();
         }
         let mut updates = 0;
         if changed || identity_changed {
-            let mut observed = ArtworkQuery::new(self.engine.document(), source.clone());Arc::make_mut(&mut observed.snapshot).context.elapsed = self.engine.animation_time();
+            let mut observed = ArtworkQuery::new(
+                self.document_for_serial(trial_serial).unwrap_or_else(|| self.engine.document()),
+                source.clone(),
+            );
+            Arc::make_mut(&mut observed.snapshot).context.elapsed = self.engine.animation_time();
             task.observed = Some(observed);
-            task.epoch = self.state.document_file.epoch;task.changed = now;
-            task.preview_ready = false;task.settled = false;
-            view.set_status(MessageId::RESOURCES_HISTOGRAM_UPDATING,self.localization());
+            task.epoch = self.state.document_file.epoch;
+            task.trial_serial = trial_serial;
+            task.changed = now;
+            task.preview_ready = false;
+            task.settled = false;
+            view.set_status(MessageId::RESOURCES_HISTOGRAM_UPDATING, self.localization());
             updates = regions::HISTOGRAM;
             if task.active && !task.preview {
-                self.engine.backend_mut().cancel_snapshot();task.active = false;task.query = None;
+                self.engine.backend_mut().cancel_snapshot();
+                task.active = false;
+                task.query = None;
             }
         }
         if task.active && let Some(result) = self.engine.backend_mut().take_snapshot() {
             task.active = false;
-            let current = task.query.as_ref().is_some_and(|query| matches(query,self.engine.document()) && (!animated || query.snapshot.context.elapsed == self.engine.animation_time()));
+            let (same_identity, current) = {
+                let document = self.document_for_serial(trial_serial).unwrap_or_else(|| self.engine.document());
+                let same_identity = task.query.as_ref().is_some_and(|query| {
+                    query.source == source && query.matches_source_identity(document) && domain_matches(query, document)
+                });
+                let current = same_identity && task.query.as_ref().is_some_and(|query| {
+                    matches(query, document) && (!animated || query.snapshot.context.elapsed == self.engine.animation_time())
+                });
+                (same_identity, current)
+            };
             match result {
-                Ok(layer_render::SnapshotResult::ArtworkStatistics(data)) => {
+                Ok(layer_render::SnapshotResult::ArtworkStatistics(data)) if same_identity => {
                     let empty = selection && data.pixels+data.transparent==0 && !task.preview;
                     view.data = (!empty).then(|| Arc::new(data));
                     view.captured_time = task.query.as_ref().map(|query|query.snapshot.context.elapsed);
@@ -353,6 +480,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     task.preview_ready = current;
                     view.set_status(if empty {MessageId::RESOURCES_HISTOGRAM_UNAVAILABLE} else if !current { MessageId::RESOURCES_HISTOGRAM_UPDATING }
                         else if task.preview { MessageId::RESOURCES_HISTOGRAM_PREVIEW } else { MessageId::RESOURCES_HISTOGRAM_EXACT },self.localization());
+                }
+                Ok(_) => {
+                    task.settled = false;
+                    task.preview_ready = false;
                 }
                 _ => {
                     task.settled = current;

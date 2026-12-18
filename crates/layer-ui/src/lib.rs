@@ -200,8 +200,9 @@ mod session_gate;
 pub use session_gate::Gated;
 mod layer_relationships;
 pub use layer_relationships::{LayerAttachmentControl, LayerConnection, LayerRelation, LayerRelationKind};
-pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSet, DrawerPickerRow, DrawerPickerView, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
-pub use session::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, FittedBarRect, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, resolve_bar_entries, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
+pub use session::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSetKey, DrawerPickerRowKey, DrawerPickerSet, DrawerPickerRow, DrawerPickerView, GradientToolSettings, GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact};
+pub use session::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarLayout, CanvasBarPresentation, CanvasBarMenu, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, property_menu_id, resolve_bar_entries, COMMAND_SEARCH_STYLE, CommandSearchStyle, CommandDescriptor, CommandFocus, CommandParameter, CommandSearchAction, CommandSearchView, ToolCategory};
+pub(crate) use session::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, settings_bar_area};
 pub mod keymaps;
 mod settings;
 mod saved_state;
@@ -227,7 +228,7 @@ pub use session::{
     LARGE_CLIP_PIXELS, PasteMode, PixelClip, clipboard_color_changes,
     DEFAULT_DOCUMENT_EXTENT,
     ChooserFolder, DocumentColorOperation, DocumentIdleReason, ExportRepeat, DocumentHostError, DocumentHostErrorCopy, HostRequestFailure, DocumentExport, DocumentFileState, DocumentLocation, DocumentRequest, EffectAction, FilterCategoryChoice, GallerySaveToken, pending_close_confirm,
-    FilterPickerAction, FilterPickerState, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
+    FilterPickerAction, FilterPickerState, FilterScope, LayerPropertiesView, PropertyDisclosure, LayerDrawerSizing,
     MAX_NEW_DOCUMENT_DIMENSION, LayerPaper, PaperPickerView, PaperTileView, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain, new_drawing, new_document_spec,
 };
 pub use stats::{StatRow, StatsView, stroke_recording_label};
@@ -1637,7 +1638,7 @@ impl LayerRowControl {
             Self::Visibility => LayerAction::Visibility { id, value: !row.visible },
             Self::Selection => LayerAction::ToggleSelection { id },
             Self::Content if row.group => LayerAction::Collapse { id },
-            Self::Content => LayerAction::Select { id, mask: false },
+            Self::Content => LayerAction::SelectContent { id },
             Self::Paper if row.paper.as_ref().is_some_and(|paper| paper.editable) => return Some(UiAction::PaperPicker { action: PaperPickerAction::Open { layer: id } }),
             Self::Paper if row.paper.is_some() => LayerAction::Select { id, mask: false },
             Self::Link if row.has_mask && !row.locked => LayerAction::LinkMask { id, value: !row.mask_linked },
@@ -1729,6 +1730,8 @@ pub struct PropertyColorTarget {
     pub property_epoch: u64,
     pub layer: u64,
     pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_serial: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1737,6 +1740,8 @@ pub struct GradientColorTarget {
     pub destination: GradientDestination,
     pub index: usize,
     pub original: layer_core::GradientDefinition,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_serial: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

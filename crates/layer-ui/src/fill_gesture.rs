@@ -427,7 +427,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             }
         }
         if kind!=PointerKind::Touch {return;}
-        if !self.uses_fill_gesture() {
+        if self.filter_trial.is_some() || !self.uses_fill_gesture() {
             self.region_tools.finger=None;return;
         }
         if phase==ContactPhase::Down && !self.touch.is_active() && self.interaction.pointer.is_none() && !self.state.settings_open {

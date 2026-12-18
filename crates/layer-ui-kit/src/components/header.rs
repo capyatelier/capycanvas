@@ -7,16 +7,16 @@ pub mod phone_menu;
 
 use std::sync::Arc;
 use ctk::{
-    Border, ButtonCatalog, Interaction, PaintCtx, SurfaceCatalog, TabBarCatalog,
+    Border, ButtonCatalog, Interaction, PaintCtx, RingArcSpec, SurfaceCatalog, TabBarCatalog,
     TypeStyle, fit_strip, hash_key, with_shared_measurer, strip_natural_width,
     WindowChromeState, WindowControlLabels, WindowControlMetrics,
     WindowControlButton, WindowControlOrder, WINDOW_CONTROL_SPACING,
 };
 use ctk_scene::{
-    Color, Edges, GlassMode, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
-    TextStyle, TextTruncate,
+    Color, Edges, FillStyle, GlassMode, GradientStop, GradientStops, PolylineVertex, Radii, Rect,
+    ShapeKind, StrokeAlign, TextAlign, TextMeasureRequest, TextStyle, TextTruncate,
 };
-use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement};
+use layer_ui::{ApplicationMenu, ColorTrackKind, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement};
 
 use crate::components::surface::{header_chip, header_hover_glass, header_hover_tint};
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
@@ -956,28 +956,35 @@ pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Locali
         cached.measure(TextMeasureRequest::new(text, style).with_max_lines(Some(1))).width.ceil()
     });
     let face = item.setting.as_ref().map(|s| s.face);
+    let slider_w = |numeric: &layer_ui::NumericControl, label: &str| {
+        let val_w = numeric.width_samples(true).iter().map(|s| num_w(s)).fold(num_w("888"), f32::max);
+        let base = match face {
+            Some(layer_ui::CanvasBarFace::ColorTrack(_)) => return (116.0 + val_w + 18.0).max(148.0).ceil(),
+            Some(layer_ui::CanvasBarFace::ScalarGlyph) => (m.icon.md + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(96.0),
+            _ => (text_w(label) + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(118.0),
+        };
+        if lone_slider { base.max(240.0).ceil() } else { base.ceil() }
+    };
+    let tiles_w = |count: usize| {
+        let count = count.max(1);
+        count as f32 * CANVAS_BAR_HEIGHT + count.saturating_sub(1) as f32 * CANVAS_BAR_GAP
+    };
+    let dropdown_w = |widest: f32| {
+        (widest + m.icon.chevron + m.spacing.sm + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+    };
     match &item.option {
-        ToolOption::Numeric(field) => {
-            let val_w = field.numeric.width_samples(true).iter().map(|s| num_w(s)).fold(num_w("888"), f32::max);
-            match face {
-                Some(layer_ui::CanvasBarFace::Count) => {
-                    let count_w = [1.0, 5.0, field.numeric.max as f32]
-                        .into_iter()
-                        .filter_map(|v| layer_ui::format_bar_count(field.id, v, loc))
-                        .map(|s| num_w(&s))
-                        .fold(val_w, f32::max);
-                    (CANVAS_BAR_HEIGHT * 2.0 + CANVAS_BAR_GAP * 2.0 + (count_w + CANVAS_BAR_TEXT_PAD_X * 2.0).max(32.0)).ceil()
-                }
-                Some(layer_ui::CanvasBarFace::ScalarGlyph) => {
-                    let base = (m.icon.md + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(96.0);
-                    if lone_slider { base.max(240.0).ceil() } else { base.ceil() }
-                }
-                _ => {
-                    let base = (text_w(&field.label) + m.spacing.md + val_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(118.0);
-                    if lone_slider { base.max(240.0).ceil() } else { base.ceil() }
-                }
+        ToolOption::Numeric(field) => match face {
+            Some(layer_ui::CanvasBarFace::Count) => {
+                let val_w = field.numeric.width_samples(true).iter().map(|s| num_w(s)).fold(num_w("888"), f32::max);
+                let count_w = [1.0, 5.0, field.numeric.max as f32]
+                    .into_iter()
+                    .filter_map(|v| layer_ui::format_bar_count(field.id, v, loc))
+                    .map(|s| num_w(&s))
+                    .fold(val_w, f32::max);
+                (CANVAS_BAR_HEIGHT * 2.0 + CANVAS_BAR_GAP * 2.0 + (count_w + CANVAS_BAR_TEXT_PAD_X * 2.0).max(32.0)).ceil()
             }
-        }
+            _ => slider_w(&field.numeric, &field.label),
+        },
         ToolOption::Range { bounds: [lo, hi], .. } => {
             let end_w = |field: &layer_ui::ToolSetting| {
                 field.numeric.width_samples(false).iter().map(|s| num_w(s)).fold(0.0_f32, f32::max)
@@ -989,26 +996,40 @@ pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Locali
         ToolOption::Gradient(_) => (150.0 + CANVAS_BAR_CLEARANCE * 2.0).ceil(),
         ToolOption::Checklist { label, .. } => {
             let icon_w = if item.icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
-            (text_w(label) + icon_w + m.icon.chevron + m.spacing.sm + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+            dropdown_w(text_w(label) + icon_w)
         }
         ToolOption::Choice { segmented, items, .. } => {
+            if face == Some(layer_ui::CanvasBarFace::Caption) {
+                return (text_w(&item.label) + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil();
+            }
+            if face == Some(layer_ui::CanvasBarFace::ColorDots) {
+                return tiles_w(items.len());
+            }
             if face == Some(layer_ui::CanvasBarFace::ToneStrip) {
                 let count = items.len().max(1);
                 return (count as f32 * m.control_height + count.saturating_sub(1) as f32 * TONE_SWATCH_GAP + CANVAS_BAR_CLEARANCE * 2.0).ceil();
             }
             let icon = item.icon.or_else(|| items.first().and_then(|c| (!c.icon.is_empty()).then_some(c.icon)));
             if item.icon_only && icon.is_some() {
-                let count = if *segmented { items.len().max(1) } else { 1 };
-                count as f32 * CANVAS_BAR_HEIGHT + count.saturating_sub(1) as f32 * CANVAS_BAR_GAP
+                tiles_w(if *segmented { items.len() } else { 1 })
             } else if !segmented && item.setting.is_some() {
-                let widest = items.iter().map(|c| text_w(&c.label)).fold(0.0_f32, f32::max);
-                (widest + m.icon.chevron + m.spacing.sm + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
+                dropdown_w(items.iter().map(|c| text_w(&c.label)).fold(text_w(&item.label), f32::max))
             } else {
                 let caption = if item.label.is_empty() { items.first().map_or("", |c| c.label.as_ref()) } else { item.label.as_ref() };
                 let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
                 (text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
             }
         }
+        ToolOption::Property { control, .. } => match &control.kind {
+            layer_ui::PropertyKind::Number { numeric } => {
+                slider_w(numeric, if item.label.is_empty() { control.label.as_str() } else { item.label.as_ref() })
+            }
+            layer_ui::PropertyKind::Choice { options } => dropdown_w(options.iter().map(|c| text_w(c)).fold(0.0_f32, f32::max)),
+            layer_ui::PropertyKind::Toggle | layer_ui::PropertyKind::Color { .. } => CANVAS_BAR_HEIGHT,
+            layer_ui::PropertyKind::Gradient => (150.0 + CANVAS_BAR_CLEARANCE * 2.0).ceil(),
+            layer_ui::PropertyKind::Curve => 240.0,
+        },
+        ToolOption::Levels { .. } => 300.0,
         ToolOption::Action { state, .. } => {
             let icon = item.icon.or(state.icon);
             if item.icon_only && icon.is_some() {
@@ -1024,8 +1045,10 @@ pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Locali
 
 pub fn canvas_bar_measure(bar: &CanvasBarView, theme: &CapyTheme, loc: &Localizer) -> layer_ui::CanvasBarMeasure {
     let settings = bar.context.kind.is_settings();
-    let lone_slider = settings && bar.items.len() == 1 && bar.items[0].setting.as_ref()
-        .is_some_and(|s| matches!(s.face, layer_ui::CanvasBarFace::ScalarGlyph | layer_ui::CanvasBarFace::ScalarName));
+    let visible: Vec<_> = bar.items.iter().filter(|i| i.setting_id() != Some("filter-scope")).collect();
+    let lone_slider = settings
+        && visible.len() == 1
+        && matches!(visible[0].setting.as_ref().map(|s| s.face), Some(layer_ui::CanvasBarFace::ScalarGlyph | layer_ui::CanvasBarFace::ScalarName));
     let group = |items: &[CanvasBarItem], lone: bool| items.iter().map(|item| {
         if settings { settings_item_width(item, theme, loc, lone) } else {
             let mut width = 0.0;
@@ -1132,6 +1155,284 @@ pub fn paint_bar_page_dots<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme
     for i in 0..count {
         ctx.declare(Rect::new(x, y, dot, dot)).circle().fill(theme.palette.text.with_alpha(if i == active { 0.85 } else { 0.30 })).finish();
         x += dot + gap;
+    }
+}
+
+pub fn canvas_bar_color_track_rects(slot: Rect, theme: &CapyTheme, numeric: &layer_ui::NumericControl) -> (Rect, Rect) {
+    let bar = canvas_bar_control_rect(slot, theme);
+    let m = &theme.metrics;
+    let readout_w = with_shared_measurer(|cached| {
+        let style = TextStyle::new(m.typography.label.size).with_weight(m.typography.label.weight).with_tabular_nums(true);
+        numeric.width_samples(true).iter()
+            .map(|s| cached.measure(TextMeasureRequest::new(s, style).with_max_lines(Some(1))).width.ceil())
+            .fold(28.0_f32, f32::max)
+    }).min((bar.width * 0.40).max(24.0));
+    let pad_x = 6.0;
+    let readout_r = Rect::new((bar.max_x() - pad_x - readout_w).max(bar.x), bar.y, readout_w.min(bar.width), bar.height);
+    let track_r = Rect::new(bar.x + pad_x, bar.y, (readout_r.x - bar.x - pad_x - 6.0).max(12.0), bar.height);
+    (track_r, readout_r)
+}
+
+pub fn color_track_thumb_diameter(strip_hit: Rect) -> f32 {
+    14.0_f32.min(strip_hit.height - 2.0).max(8.0)
+}
+
+pub fn color_track_travel_rect(strip_hit: Rect) -> Rect {
+    let thumb_d = color_track_thumb_diameter(strip_hit);
+    Rect::new(strip_hit.x + thumb_d * 0.5, strip_hit.y, (strip_hit.width - thumb_d).max(1.0), strip_hit.height)
+}
+
+pub struct ColorTrackDraw<'a> {
+    pub strip_hit: Rect,
+    pub travel: Rect,
+    pub readout_rect: Rect,
+    pub kind: ColorTrackKind,
+    pub zero: Option<f32>,
+    pub thumb: ctk_scene::TransformId,
+    pub readout: &'a str,
+    pub state: Interaction,
+}
+
+pub fn paint_canvas_bar_color_track<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    draw: ColorTrackDraw<'_>,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let strip_h = 10.0_f32.min(draw.strip_hit.height);
+    let strip_r = Rect::new(
+        draw.strip_hit.x,
+        draw.strip_hit.y + (draw.strip_hit.height - strip_h) * 0.5,
+        draw.strip_hit.width,
+        strip_h,
+    );
+    let alpha = if draw.state.is_disabled() { DISABLED_BAR_ALPHA } else { 1.0 };
+    let stops: Vec<_> = crate::theme::color_track_stops(draw.kind)
+        .iter()
+        .map(|&(p, col)| GradientStop::new(p, col.with_alpha(alpha).0))
+        .collect();
+    ctx.declare(strip_r)
+        .radii(Radii::uniform(strip_h * 0.5))
+        .fill_style(FillStyle::linear([0.0, 0.5], [1.0, 0.5], GradientStops::from_slice(&stops)))
+        .border(Border::new(c.text.with_alpha(0.22 * alpha), 1.0))
+        .finish();
+    if let Some(zero) = draw.zero {
+        let zx = (draw.travel.x + draw.travel.width * zero.clamp(0.0, 1.0)).round();
+        ctx.declare(Rect::new(zx, strip_r.y - 2.0, 1.0, strip_h + 4.0))
+            .fill(c.text.with_alpha(0.45 * alpha))
+            .finish();
+    }
+    let thumb_d = color_track_thumb_diameter(draw.strip_hit);
+    let thumb_r = Rect::new(
+        draw.travel.x - thumb_d * 0.5,
+        draw.travel.y + (draw.travel.height - thumb_d) * 0.5,
+        thumb_d,
+        thumb_d,
+    );
+    let border_col = if draw.state.is_pressed() || draw.state.is_focus_visible() {
+        c.accent
+    } else {
+        c.text.with_alpha(0.55)
+    };
+    ctx.with_transform(draw.thumb, |ctx| {
+        ctx.declare(thumb_r)
+            .circle()
+            .fill(Color::WHITE.with_alpha(alpha))
+            .border(Border::new(border_col.with_alpha(alpha), if draw.state.is_pressed() { 2.0 } else { 1.5 }))
+            .finish();
+    });
+    if !draw.readout.is_empty() {
+        let th = m.typography.label.line_height;
+        let tr = Rect::new(
+            draw.readout_rect.x,
+            draw.readout_rect.y + (draw.readout_rect.height - th) * 0.5,
+            draw.readout_rect.width,
+            th,
+        );
+        ctx.declare(tr)
+            .text(draw.readout, m.typography.label, c.text.with_alpha(0.85 * alpha), TextAlign::End)
+            .text_tabular_nums(true)
+            .max_lines(Some(1))
+            .finish();
+    }
+}
+
+pub fn paint_canvas_bar_track_pill<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    bar_rect: Rect,
+    anchor: Rect,
+    viewport: Rect,
+    label: &str,
+    readout: &str,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let text = format!("{label}  {readout}");
+    let tw = measure_text_style(&text, m.typography.label, None, Some(1))[0].ceil();
+    let pad_x = 10.0;
+    let h = 24.0;
+    let w = (tw + pad_x * 2.0).min((viewport.width - 16.0).max(40.0));
+    let x = (anchor.x + (anchor.width - w) * 0.5).clamp(viewport.x + 8.0, (viewport.max_x() - 8.0 - w).max(viewport.x + 8.0));
+    let y = (bar_rect.y - h - 6.0).max(viewport.y + 8.0);
+    let rect = Rect::new(x, y, w, h);
+    let style = theme.surface_style(CapySurface::Overlay, ctx.tone);
+    ctx.glass_surface(rect, Radii::uniform(h * 0.5), ShapeKind::Squircle, style, GlassMode::CanvasBlur);
+    let th = m.typography.label.line_height;
+    ctx.declare(Rect::new(rect.x + pad_x, rect.y + (h - th) * 0.5, (w - pad_x * 2.0).max(4.0), th))
+        .text(text.as_str(), m.typography.label, c.text, TextAlign::Center)
+        .text_tabular_nums(true)
+        .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+}
+
+pub fn paint_canvas_bar_color_dot<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    role: layer_ui::ColorDotRole,
+    state: Interaction,
+    menu_marker: bool,
+) {
+    let c = &theme.palette;
+    let fill = bar_button_fill(theme, false, state.is_selected(), state);
+    ctx.declare(rect).radii(Radii::uniform(rect.height * 0.5)).fill(fill).finish();
+    let alpha = if state.is_disabled() { DISABLED_BAR_ALPHA } else { 1.0 };
+    let d = 16.0_f32.min(rect.width.min(rect.height) - 10.0).max(8.0);
+    let dot_r = Rect::new(rect.x + (rect.width - d) * 0.5, rect.y + (rect.height - d) * 0.5, d, d);
+    match role {
+        layer_ui::ColorDotRole::Spectrum => {
+            let colors = crate::theme::COLOR_DOT_SPECTRUM;
+            let step = std::f32::consts::TAU / colors.len() as f32;
+            let center = [dot_r.x + d * 0.5, dot_r.y + d * 0.5];
+            for (i, color) in colors.into_iter().enumerate() {
+                ctx.ring_arc(RingArcSpec {
+                    center,
+                    radius: d * 0.5,
+                    thickness: 3.5,
+                    start_angle: i as f32 * step - std::f32::consts::FRAC_PI_2,
+                    sweep_angle: step + 0.04,
+                    round_caps: false,
+                    align: StrokeAlign::Inside,
+                    color: color.with_alpha(alpha),
+                });
+            }
+        }
+        layer_ui::ColorDotRole::Tone => {
+            let [light, dark] = crate::theme::TONE_DOT_SPLIT;
+            let stops = GradientStops::from_slice(&[
+                GradientStop::new(0.49, light.with_alpha(alpha).0),
+                GradientStop::new(0.51, dark.with_alpha(alpha).0),
+            ]);
+            ctx.declare(dot_r)
+                .circle()
+                .fill_style(FillStyle::linear([0.0, 0.0], [1.0, 1.0], stops))
+                .border(Border::new(c.text.with_alpha(0.32 * alpha), 1.0))
+                .finish();
+        }
+        solid => {
+            ctx.declare(dot_r)
+                .circle()
+                .fill(crate::theme::color_dot_color(solid).with_alpha(alpha))
+                .border(Border::new(c.text.with_alpha(0.28 * alpha), 1.0))
+                .finish();
+        }
+    }
+    if state.is_selected() {
+        let ring = Rect::new(dot_r.x - 2.5, dot_r.y - 2.5, dot_r.width + 5.0, dot_r.height + 5.0);
+        ctx.declare(ring).circle().border(Border::new(c.accent, 1.5)).finish();
+    }
+    if menu_marker {
+        paint_tool_group_marker(ctx, theme, rect, c.text.with_alpha(alpha));
+    }
+}
+
+pub fn paint_canvas_bar_color_swatch<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    color: Option<layer_core::color::RgbColor>,
+    state: Interaction,
+) {
+    let c = &theme.palette;
+    let fill = bar_button_fill(theme, false, false, state);
+    ctx.declare(rect).radii(Radii::uniform(rect.height * 0.5)).fill(fill).finish();
+    let d = 20.0_f32.min(rect.width.min(rect.height) - 8.0).max(10.0);
+    let sw = Rect::new(rect.x + (rect.width - d) * 0.5, rect.y + (rect.height - d) * 0.5, d, d);
+    let alpha = if state.is_disabled() { DISABLED_BAR_ALPHA } else { 1.0 };
+    ctx.declare(sw)
+        .circle()
+        .fill(crate::theme::swatch_color(color, alpha))
+        .border(Border::new(c.text.with_alpha(0.32 * alpha), 1.0))
+        .finish();
+}
+
+pub fn paint_canvas_bar_caption<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, text: &str) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let th = m.typography.label.line_height;
+    let tr = Rect::new(
+        rect.x + CANVAS_BAR_TEXT_PAD_X,
+        rect.y + (rect.height - th) * 0.5,
+        (rect.width - CANVAS_BAR_TEXT_PAD_X * 2.0).max(8.0),
+        th,
+    );
+    ctx.declare(tr)
+        .text(text, m.typography.label, c.text.with_alpha(CAPTION_ALPHA), TextAlign::Center)
+        .text_truncate(TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+}
+
+const LEVELS_PLOT_PAD_X: f32 = 8.0;
+
+pub fn levels_marker_xs(rect: Rect, model: &layer_ui::LevelsBarModel) -> [f32; 3] {
+    let x0 = rect.x + LEVELS_PLOT_PAD_X;
+    let w = (rect.width - LEVELS_PLOT_PAD_X * 2.0).max(1.0);
+    model.marker_positions().map(|t| x0 + t * w)
+}
+
+pub fn levels_t_for_x(rect: Rect, x: f32) -> f32 {
+    ((x - (rect.x + LEVELS_PLOT_PAD_X)) / (rect.width - LEVELS_PLOT_PAD_X * 2.0).max(1.0)).clamp(0.0, 1.0)
+}
+
+pub fn paint_canvas_bar_levels_plot<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    series: impl IntoIterator<Item = (usize, Vec<f32>)>,
+    model: &layer_ui::LevelsBarModel,
+    active_marker: Option<layer_ui::LevelsMarkerRole>,
+) {
+    let c = &theme.palette;
+    let pad = LEVELS_PLOT_PAD_X;
+    let marker_h = 16.0;
+    let hist_r = Rect::new(rect.x + pad, rect.y + 4.0, (rect.width - pad * 2.0).max(8.0), (rect.height - marker_h - 6.0).max(16.0));
+    crate::components::charts::paint_histogram_chart(ctx, theme, hist_r, series, &[String::new(), String::new()]);
+    let base_y = hist_r.max_y() + 1.0;
+    ctx.declare(Rect::new(hist_r.x, base_y, hist_r.width, 1.0))
+        .fill(c.text.with_alpha(if model.enabled() { 0.35 } else { 0.15 }))
+        .finish();
+    let xs = levels_marker_xs(rect, model);
+    let tri_w = 14.0;
+    let tri_h = 12.0;
+    let ramp: Vec<f32> = (0..15).map(|i| 1.0 - ((i as f32 - 7.0).abs() / 7.0)).collect();
+    let styles = crate::theme::LEVELS_MARKER_COLORS;
+    for (role, (&mx, (fill, stroke))) in layer_ui::LevelsMarkerRole::ALL.into_iter().zip(xs.iter().zip(styles)) {
+        let alpha = if model.marker(role).enabled { 1.0 } else { DISABLED_BAR_ALPHA };
+        let top_y = base_y + 2.0;
+        let tri_r = Rect::new(mx - tri_w * 0.5, top_y, tri_w, tri_h);
+        ctx.step_area(tri_r, ramp.clone(), fill.with_alpha(alpha));
+        let active = active_marker == Some(role);
+        let outline = if active { c.accent } else { stroke }.with_alpha(alpha);
+        let stroke_w = if active { 2.0 } else { 1.25 };
+        ctx.polyline(
+            vec![
+                PolylineVertex::new([mx, top_y], stroke_w, outline.0),
+                PolylineVertex::new([mx + tri_w * 0.5, top_y + tri_h], stroke_w, outline.0),
+                PolylineVertex::new([mx - tri_w * 0.5, top_y + tri_h], stroke_w, outline.0),
+            ],
+            true,
+        );
     }
 }
 
@@ -1961,6 +2262,7 @@ mod tests {
                 id: id.into(),
                 face,
                 row: layer_ui::CanvasBarRow::Bottom,
+                dot_roles: Vec::new(),
             }),
         };
         let short_range = mk_item(

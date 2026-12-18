@@ -55,7 +55,21 @@ const A11Y_MOVE_DOWN: i32 = 2;
 pub enum LibraryItem {
     Back, Search, Recent, Set(SetKey), SetRename, NewSet,
     Brush(u32), BrushChevron(u32), BrushSwipeAction(u32, u8), SetSwipeAction(SetKey, u8),
-    ToolSet(ToolSlotId), ToolRow(ToolVariant),
+    ToolSet(ToolSlotId), ToolRow(ToolVariant), FilterSet(u64), FilterRow(u64),
+}
+
+fn picker_set_item(key: &layer_ui::DrawerPickerSetKey) -> LibraryItem {
+    match key {
+        layer_ui::DrawerPickerSetKey::Slot { slot } => LibraryItem::ToolSet(*slot),
+        layer_ui::DrawerPickerSetKey::FilterCategory { category } => LibraryItem::FilterSet(hash_key(category.as_ref())),
+    }
+}
+
+fn picker_row_item(key: &layer_ui::DrawerPickerRowKey) -> LibraryItem {
+    match key {
+        layer_ui::DrawerPickerRowKey::Tool { variant } => LibraryItem::ToolRow(*variant),
+        layer_ui::DrawerPickerRowKey::Filter { id } => LibraryItem::FilterRow(hash_key(id.as_ref())),
+    }
 }
 
 fn is_eraser_library(lib: &layer_ui::BrushLibraryView) -> bool { lib.family == Some(layer_ui::BrushSetFamily::Eraser) }
@@ -283,9 +297,9 @@ impl BrushLibraryHost {
             self.renaming_set = None;
             self.drag = None;
             self.visible_swatches.borrow_mut().clear();
-            let key = (tp.picker, tp.source);
-            if self.last_picker != Some(key) {
-                if let Some(prev) = self.last_picker {
+            let key = (tp.picker, tp.source.clone());
+            if self.last_picker.as_ref() != Some(&key) {
+                if let Some(prev) = self.last_picker.take() {
                     self.picker_scroll.insert(prev, self.rows_scroll.offset_y());
                 }
                 let restored = self.picker_scroll.get(&key).copied().unwrap_or(0.0);
@@ -384,12 +398,12 @@ impl BrushLibraryHost {
                 .iter()
                 .find(|r| r.item.selected)
                 .or_else(|| tp.rows.first())
-                .and_then(|r| item_node(LibraryItem::ToolRow(r.variant), FormTarget::Activate))
+                .and_then(|r| item_node(picker_row_item(&r.key), FormTarget::Activate))
                 .or_else(|| {
                     tp.sets
                         .iter()
                         .find(|s| s.selected)
-                        .and_then(|s| item_node(LibraryItem::ToolSet(s.slot), FormTarget::Activate))
+                        .and_then(|s| item_node(picker_set_item(&s.key), FormTarget::Activate))
                 });
         }
         let lib = view.library.as_deref()?;
@@ -429,7 +443,7 @@ impl BrushLibraryHost {
             }
             if let Some(vp) = strip_vp {
                 let items: Vec<_> = tp.sets.iter().map(|s| ChipSpec {
-                    key: hash_key(s.slot), item: LibraryItem::ToolSet(s.slot),
+                    key: hash_key(&s.key), item: picker_set_item(&s.key),
                     label: &s.label, selected: s.selected, set_key: None,
                 }).collect();
                 self.paint_chip_strip(
@@ -518,14 +532,14 @@ impl BrushLibraryHost {
                 let visible = in_scroll_hit_range(r.translate(0.0, -offset_y), vp);
                 if !visible {
                     if out.declares_a11y()
-                        && let Some(node) = item_node(LibraryItem::ToolRow(row.variant), FormTarget::Activate)
+                        && let Some(node) = item_node(picker_row_item(&row.key), FormTarget::Activate)
                     {
                         out.a11y_owned_scrolled(Some(list_node), node, owner, r, vp, || picker_row_a11y(row, idx, r));
                     }
                     continue;
                 }
                 let tip = row.item.disabled_reason.as_deref().unwrap_or(&row.item.label);
-                let (hit, node) = mount.form_hit(form_part(LibraryItem::ToolRow(row.variant), FormTarget::Activate), tip);
+                let (hit, node) = mount.form_hit(form_part(picker_row_item(&row.key), FormTarget::Activate), tip);
                 let st = MountedButton { hit, node, enabled: row.item.enabled }
                     .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, r))
                     .with(Interaction::SELECTED, row.item.selected);
@@ -553,7 +567,7 @@ impl BrushLibraryHost {
             let w = (vp.width - pad * 2.0).max(0.0);
             for (i, set) in tp.sets.iter().enumerate() {
                 let r = Rect::new(vp.x + pad, vp.y + pad + i as f32 * stride, w, row_h);
-                let (hit, node) = mount.form_hit(form_part(LibraryItem::ToolSet(set.slot), FormTarget::Activate), &set.label);
+                let (hit, node) = mount.form_hit(form_part(picker_set_item(&set.key), FormTarget::Activate), &set.label);
                 let st = bind_interactive_row(out, owner, dialog, hit, node, r, vp, CursorIcon::Default, || picker_set_a11y(set, r))
                     .with(Interaction::SELECTED, set.selected);
                 let count = set.count.to_string();
@@ -579,15 +593,25 @@ impl BrushLibraryHost {
             frame_ctx, out, mount, vp, theme, tp.set_title.as_ref(), &empty_msg, tp.rows.len(), selected,
             |out, mount, list_node, idx, r, oy| {
                 let row = &tp.rows[idx];
-                let swatch = layer_ui::tool_preview_id(row.variant).and_then(|id| self.resolve_swatch(state, id, generation));
-                let tip = row.item.disabled_reason.as_deref().unwrap_or(&row.item.label);
-                let (hit, node) = mount.form_hit(form_part(LibraryItem::ToolRow(row.variant), FormTarget::Activate), tip);
+                let swatch = match &row.key {
+                    layer_ui::DrawerPickerRowKey::Tool { variant } => {
+                        layer_ui::tool_preview_id(*variant).and_then(|id| self.resolve_swatch(state, id, generation))
+                    }
+                    layer_ui::DrawerPickerRowKey::Filter { id } => {
+                        let mut reqs = state.requested_filter_previews.borrow_mut();
+                        if !reqs.contains(id) { reqs.push(id.clone()); }
+                        state.panels.shared.filter_preview_texture(id).map(layer_ui_kit::components::controls::BrushSwatchTexture::Filter)
+                    }
+                };
+                let tip = row.item.disabled_reason.as_deref().or(row.item.tooltip.as_deref()).unwrap_or(&row.item.label);
+                let item = picker_row_item(&row.key);
+                let (hit, node) = mount.form_hit(form_part(item, FormTarget::Activate), tip);
                 let st = MountedButton { hit, node, enabled: row.item.enabled }
                     .bind(out, owner, r, ButtonParent::Node(list_node), || picker_row_a11y(row, idx, r))
                     .with(Interaction::SELECTED, row.item.selected);
                 with_scroll_top_fade(out, r, vp, oy, |out| {
                     paint_brush_preview_row(out, theme, BrushPreviewRowSpec {
-                        key: hash_key(("drawer-picker-row", row.variant)), rect: r, icon: row.item.icon,
+                        key: hash_key(("drawer-picker-row", &row.key)), rect: r, icon: row.item.icon,
                         label: &row.item.label, swatch, erase_cutout: false, changed: false,
                         unavailable: !row.item.enabled, state: st,
                         library: Some(BrushLibraryRowSpec {
@@ -597,7 +621,7 @@ impl BrushLibraryHost {
                     });
                 });
             },
-            |idx, r| (item_node(LibraryItem::ToolRow(tp.rows[idx].variant), FormTarget::Activate), r, picker_row_a11y(&tp.rows[idx], idx, r)),
+            |idx, r| (item_node(picker_row_item(&tp.rows[idx].key), FormTarget::Activate), r, picker_row_a11y(&tp.rows[idx], idx, r)),
         );
     }
 
@@ -985,7 +1009,11 @@ impl BrushLibraryHost {
 }
 
 fn picker_set_a11y(set: &layer_ui::DrawerPickerSet, r: Rect) -> accesskit::Node {
-    let mut node = labeled_node(Role::Button, format!("drawer-picker-set-{:?}", set.slot), set.label.as_ref(), Some(r));
+    let id = match &set.key {
+        layer_ui::DrawerPickerSetKey::Slot { slot } => format!("drawer-picker-set-{slot:?}"),
+        layer_ui::DrawerPickerSetKey::FilterCategory { category } => format!("drawer-picker-set-{category}"),
+    };
+    let mut node = labeled_node(Role::Button, id, set.label.as_ref(), Some(r));
     if set.selected { node.set_selected(true); }
     node
 }
@@ -1214,7 +1242,7 @@ pub(crate) fn toggle_search(ctx: &mut CapyEventCtx<'_>, _snap: &UiSnapshot, view
 pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent, _rect: Rect) -> Option<GestureOffers> {
     let FormPart { item: DialogItem::Brush(BrushItem::Library(item)), target: FormTarget::Activate } = part else { return None };
     let view = presented_snap(ctx)?.brush_settings.as_deref()?;
-    if matches!(item, LibraryItem::ToolSet(_) | LibraryItem::ToolRow(_)) { return Some(GestureOffers::TAP); }
+    if matches!(item, LibraryItem::ToolSet(_) | LibraryItem::ToolRow(_) | LibraryItem::FilterSet(_) | LibraryItem::FilterRow(_)) { return Some(GestureOffers::TAP); }
     let lib = view.library.as_deref()?;
     let set_fixed = |set| lib.sets.iter().position(|s| s.key == set).is_some_and(|i| i < fixed_set_prefix(lib));
     match item {
@@ -1280,10 +1308,15 @@ pub(crate) fn activate_item(
         }
         LibraryItem::ToolSet(slot) => {
             ctx.state_mut().brush_settings.library.search_open = false;
-            act(BrushLibraryAction::SelectDrawerPickerSet { slot })
+            act(BrushLibraryAction::SelectDrawerPickerSet { key: layer_ui::DrawerPickerSetKey::Slot { slot } })
         }
-        LibraryItem::ToolRow(variant) => {
-            let row = view.drawer_picker.as_deref()?.rows.iter().find(|r| r.variant == variant && r.item.enabled)?;
+        LibraryItem::FilterSet(cat_hash) => {
+            let key = view.drawer_picker.as_deref()?.sets.iter().find(|s| picker_set_item(&s.key) == LibraryItem::FilterSet(cat_hash))?.key.clone();
+            ctx.state_mut().brush_settings.library.search_open = false;
+            act(BrushLibraryAction::SelectDrawerPickerSet { key })
+        }
+        LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) => {
+            let row = view.drawer_picker.as_deref()?.rows.iter().find(|r| picker_row_item(&r.key) == item && r.item.enabled)?;
             Some(Update::intent(AppIntent::from(row.item.action.clone())))
         }
         LibraryItem::Search | LibraryItem::SetRename => None,
@@ -1311,8 +1344,8 @@ pub(crate) fn tooltip(view: &BrushSettingsView, item: LibraryItem, loc: &Localiz
         }),
         LibraryItem::BrushChevron(_) => Some(layer_ui::CommandId::EditBrush.localized_label(loc).to_string()),
         LibraryItem::Set(set) => lib.and_then(|l| l.sets.iter().find(|s| s.key == set)).map(|s| s.label.to_string()),
-        LibraryItem::ToolSet(slot) => view.drawer_picker.as_deref().and_then(|p| p.sets.iter().find(|s| s.slot == slot)).map(|s| s.label.to_string()),
-        LibraryItem::ToolRow(variant) => view.drawer_picker.as_deref().and_then(|p| p.rows.iter().find(|r| r.variant == variant)).map(|r| r.item.disabled_reason.as_deref().unwrap_or(&r.item.label).to_string()),
+        LibraryItem::ToolSet(_) | LibraryItem::FilterSet(_) => view.drawer_picker.as_deref().and_then(|p| p.sets.iter().find(|s| picker_set_item(&s.key) == item)).map(|s| s.label.to_string()),
+        LibraryItem::ToolRow(_) | LibraryItem::FilterRow(_) => view.drawer_picker.as_deref().and_then(|p| p.rows.iter().find(|r| picker_row_item(&r.key) == item)).map(|r| r.item.disabled_reason.as_deref().or(r.item.tooltip.as_deref()).unwrap_or(&r.item.label).to_string()),
         _ => None,
     }
 }

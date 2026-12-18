@@ -114,6 +114,10 @@ impl<B: CanvasRenderer> UiSession<B> {
         self.state.customization.drawer.as_ref().is_some_and(|d|
             d.columns.iter().flatten().any(|p| *p == Panel::FilterTypes))
     }
+    pub(crate) fn filter_list_open(&self) -> bool {
+        self.filter_drawer_open()
+            || self.state.customization.drawer.as_ref().is_some_and(|d| d.picker == Some(DrawerPicker::Filters))
+    }
     pub(crate) fn open_filter_picker(&mut self) {
         let document = self.engine.document();
         let current = document.working.occurrence.and_then(|handle| document.scene().effect(handle))
@@ -290,6 +294,16 @@ pub enum EffectAction {
         owner: u64,
         epoch: u64,
     },
+    TryFilter {
+        effect: Arc<str>,
+    },
+    TrialScope {
+        serial: u64,
+        scope: FilterScope,
+    },
+    ApplyTrial {
+        serial: u64,
+    },
     LayerOpacity { layer: u64, opacity: f32 },
     Set {
         layer: u64,
@@ -319,14 +333,29 @@ pub enum EffectAction {
     DeletePaper { id: String },
 }
 impl EffectAction {
-    pub(super) fn property_owner(&self)->Option<(u64,u64)> {
+    pub(super) fn property_owner(&self) -> Option<(u64, Option<u64>)> {
         match self {
-            Self::ImportLookup {layer,epoch}|Self::LookupPreset {layer,epoch,..}|Self::AutoLevels {layer,epoch}|Self::TargetCurve {layer,epoch}|Self::Calibrate {layer,epoch,..}
-            |Self::CurveSelectPoint {layer,epoch,..}|Self::CurveRemoveAt {layer,epoch,..}
-            |Self::CurveContact {layer,epoch,..}|Self::CurveKey {layer,epoch,..}|Self::CurveNumber {layer,epoch,..}=>Some((*layer,*epoch)),
-            Self::Gradient {target:GradientDestination::Effect {layer,epoch,..},..}=>Some((*layer,*epoch)),
-            Self::Gesture {action,..}=>action.property_owner(),
-            _=>None,
+            Self::ImportLookup { layer, epoch }
+            | Self::LookupPreset { layer, epoch, .. }
+            | Self::AutoLevels { layer, epoch }
+            | Self::TargetCurve { layer, epoch }
+            | Self::Calibrate { layer, epoch, .. }
+            | Self::CurveSelectPoint { layer, epoch, .. }
+            | Self::CurveRemoveAt { layer, epoch, .. }
+            | Self::CurveContact { layer, epoch, .. }
+            | Self::CurveKey { layer, epoch, .. }
+            | Self::CurveNumber { layer, epoch, .. } => Some((*layer, Some(*epoch))),
+            Self::Gradient { target: GradientDestination::Effect { layer, epoch, .. }, .. } => Some((*layer, Some(*epoch))),
+            Self::SelectPage { layer, .. }
+            | Self::UseCurrentColor { layer, .. }
+            | Self::Set { layer, .. }
+            | Self::Reset { layer, .. }
+            | Self::Number { layer, .. }
+            | Self::CurvePoint { layer, .. }
+            | Self::ImportPaper { layer }
+            | Self::AddPaper { layer } => Some((*layer, None)),
+            Self::Gesture { action, .. } => action.property_owner(),
+            _ => None,
         }
     }
 }
@@ -733,6 +762,273 @@ fn control(layer: u64, p: &layer_core::EffectParameter, value: EffectValue, l: &
         ..PropertyControl::new(&p.key, &resource_label(&p.label, l), kind, value, p.default.clone())
     })
 }
+pub(crate) type RasterOperations = Vec<(SourceTarget, layer_core::RasterOperation)>;
+
+struct NewEffectBatch {
+    edits: Vec<Edit>,
+    operations: RasterOperations,
+    occurrence: OccurrenceHandle,
+    effect: EffectHandle,
+}
+
+#[derive(Clone, Copy)]
+struct EffectTarget {
+    parent: Option<OccurrenceHandle>,
+    stack: layer_core::authored::StackHandle,
+    index: usize,
+    attachment: layer_core::Attachment,
+}
+
+enum EffectPlacement {
+    Paper,
+    WholeImage,
+    Attached(OccurrenceHandle),
+    Legacy { current: Option<OccurrenceHandle>, choosing: bool },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterScope {
+    Layer,
+    WholeImage,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FilterScopeAvailability {
+    pub fixed: bool,
+    pub layer_reason: Option<Arc<str>>,
+    pub whole_reason: Option<Arc<str>>,
+}
+
+impl FilterScopeAvailability {
+    pub(crate) fn layer_enabled(&self) -> bool { !self.fixed && self.layer_reason.is_none() }
+    pub(crate) fn whole_enabled(&self) -> bool { !self.fixed && self.whole_reason.is_none() }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FilterPlanSite {
+    pub owner: Option<OccurrenceHandle>,
+    pub selection: Option<layer_core::Selection>,
+    pub layer_target: Option<OccurrenceHandle>,
+}
+
+impl FilterPlanSite {
+    pub(crate) fn capture(doc: &Document, edited: Option<OccurrenceHandle>) -> Self {
+        let layer_target = edited.and_then(|handle| {
+            let scene = doc.scene();
+            scene.effect_owner(handle).or_else(|| scene.clipping_base(handle)).or_else(|| doc.attachment_candidate(handle))
+        });
+        Self { owner: doc.working.occurrence, selection: doc.working.selection.clone(), layer_target }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FilterPlan {
+    pub edits: Vec<Edit>,
+    pub operations: RasterOperations,
+    pub occurrence: OccurrenceHandle,
+    pub effect: EffectHandle,
+    pub scope: Option<FilterScope>,
+    pub availability: FilterScopeAvailability,
+}
+
+impl FilterPlan {
+    pub(crate) fn has_mask(&self) -> bool {
+        self.operations.iter().any(|(target, _)| matches!(target, SourceTarget::Coverage(_)))
+    }
+
+    pub(crate) fn mask_preview(&self) -> Option<(SourceTarget, layer_core::RasterOperation)> {
+        self.operations.iter().find_map(|(target, op)| matches!(target, SourceTarget::Coverage(_)).then(|| (*target, op.clone())))
+    }
+
+    pub(crate) fn into_commit_batch(self) -> Option<(Edit, RasterOperations)> {
+        if self.operations.is_empty() && self.edits.iter().all(|edit| matches!(edit, Edit::Working(_))) {
+            return None;
+        }
+        Some((Edit::Batch(self.edits), self.operations))
+    }
+}
+
+fn validate_application(application: &EffectApplication) -> Result<(), String> {
+    EffectInstance { program: application.program.clone(), values: application.values.clone() }.validate().map_err(str::to_string)
+}
+
+pub(crate) fn row_initial_scope(doc: &Document, handle: OccurrenceHandle) -> Option<FilterScope> {
+    let scene = doc.scene();
+    if scene.effect(handle).is_some_and(|effect| layer_core::paper::is_paper(effect.program)) {
+        return None;
+    }
+    if scene.effect_owner(handle).is_some() || scene.clipping_base(handle).is_some() {
+        Some(FilterScope::Layer)
+    } else if scene.parent(handle).is_none() && scene.children(None).first() == Some(&handle) {
+        Some(FilterScope::WholeImage)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn filter_scope_availability(
+    doc: &Document,
+    program: &layer_core::EffectProgram,
+    site: &FilterPlanSite,
+    edited: Option<OccurrenceHandle>,
+    l: &Localizer,
+) -> FilterScopeAvailability {
+    if layer_core::paper::is_paper(program) {
+        return FilterScopeAvailability { fixed: true, layer_reason: None, whole_reason: None };
+    }
+    let scene = doc.scene();
+    let target = if edited.is_some() { site.layer_target } else { site.owner };
+    let missing = if edited.is_some() { MessageId::RESOURCES_LAYER_ATTACH_UNAVAILABLE } else { MessageId::COMMANDS_SELECT_AN_UNLOCKED_ARTWORK_LAYER };
+    let layer_reason = match target.and_then(|t| scene.occurrence(t).map(|o| (t, o))) {
+        None => Some(l.text(missing)),
+        Some((_, occ)) if matches!(occ.content, OccurrenceContent::Stack(_)) => {
+            Some(l.text(MessageId::COMMANDS_REFUSAL_NOTICES_A_GROUP_HAS_NO_PIXELS_OF_ITS_OWN_SELECT_A_LAYER_INSIDE_IT))
+        }
+        Some((t, _)) if !scene.eligible_target(t) => Some(l.text(missing)),
+        Some((t, _)) if doc.is_locked(t) => Some(l.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED)),
+        Some((t, _)) if scene.parent(t).is_some_and(|p| doc.is_locked(p)) => {
+            Some(l.text(MessageId::COMMANDS_REFUSAL_SELECTION_PIXELS_THE_LAYER_S_GROUP_IS_LOCKED))
+        }
+        Some((_, occ)) if program.kind == layer_core::EffectKind::Generator && occ.attachment != layer_core::Attachment::None => {
+            Some(l.text(MessageId::COMMANDS_SELECT_AN_UNLOCKED_ARTWORK_LAYER))
+        }
+        Some(_) => None,
+    };
+    let whole_reason = edited.filter(|&h| doc.is_locked(h)).map(|_| l.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED));
+    FilterScopeAvailability { fixed: false, layer_reason, whole_reason }
+}
+
+fn verify_planned_scope(
+    candidate: &Document,
+    handle: OccurrenceHandle,
+    scope: Option<FilterScope>,
+    owner: Option<OccurrenceHandle>,
+    generator: bool,
+    edited: bool,
+    l: &Localizer,
+) -> Result<(), String> {
+    let scene = candidate.scene();
+    match scope {
+        Some(FilterScope::WholeImage)
+            if scene.parent(handle).is_some()
+                || scene.children(None).first() != Some(&handle)
+                || scene.occurrence(handle).is_none_or(|o| o.attachment != layer_core::Attachment::None) =>
+        {
+            Err(l.text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string())
+        }
+        Some(FilterScope::Layer) if generator && scene.clipping_base(handle) != owner => {
+            Err(l.text(MessageId::COMMANDS_SELECT_AN_UNLOCKED_ARTWORK_LAYER).to_string())
+        }
+        Some(FilterScope::Layer) if !generator && scene.effect_owner(handle) != owner => Err(l
+            .text(if edited { MessageId::RESOURCES_LAYER_ATTACH_UNAVAILABLE } else { MessageId::COMMANDS_SELECT_AN_UNLOCKED_ARTWORK_LAYER })
+            .to_string()),
+        _ => Ok(()),
+    }
+}
+
+fn resolve_effect_placement(
+    doc: &Document,
+    program: &layer_core::EffectProgram,
+    placement: EffectPlacement,
+) -> Result<EffectTarget, String> {
+    let scene = doc.scene();
+    let generator = program.kind == layer_core::EffectKind::Generator;
+    match placement {
+        EffectPlacement::Paper => {
+            let stack = doc.composition().result;
+            let entries = &doc.artwork.stacks.get(stack).ok_or("Missing containing stack")?.entries;
+            Ok(EffectTarget { parent: None, stack, index: entries.len(), attachment: layer_core::Attachment::None })
+        }
+        EffectPlacement::WholeImage => {
+            Ok(EffectTarget { parent: None, stack: doc.composition().result, index: 0, attachment: layer_core::Attachment::None })
+        }
+        EffectPlacement::Attached(owner) => {
+            let parent = scene.parent(owner);
+            let stack = scene.stack(owner).ok_or("Missing containing stack")?;
+            let entries = &doc.artwork.stacks.get(stack).ok_or("Missing containing stack")?.entries;
+            let (top, attachment) = if generator {
+                (doc.clipping_stack_top(owner).unwrap_or(owner), layer_core::Attachment::Clip)
+            } else {
+                (scene.attached_effects(owner).last().copied().unwrap_or(owner), layer_core::Attachment::Effect)
+            };
+            let index = entries.iter().position(|h| *h == top).ok_or("Missing destination layer")?;
+            Ok(EffectTarget { parent, stack, index, attachment })
+        }
+        EffectPlacement::Legacy { current, choosing } => {
+            let occurrence = current.and_then(|id| scene.occurrence(id));
+            let attaches = choosing
+                && current.is_some_and(|id| scene.eligible_target(id))
+                && occurrence.is_some_and(|o| o.attachment == layer_core::Attachment::Clip);
+            let top = current.map(|id| if choosing && (generator || attaches) { id } else { doc.clipping_stack_top(id).unwrap_or(id) });
+            let parent = current.and_then(|id| scene.parent(id));
+            let stack = top.and_then(|id| scene.stack(id)).unwrap_or(doc.composition().result);
+            let entries = &doc.artwork.stacks.get(stack).ok_or("Missing containing stack")?.entries;
+            let index = top.and_then(|id| entries.iter().position(|h| *h == id)).unwrap_or(0);
+            let (index, insertion_attachment) = if generator { doc.content_insertion(parent, index) } else { (index, layer_core::Attachment::None) };
+            let attachment = if choosing && generator {
+                insertion_attachment
+            } else if attaches {
+                layer_core::Attachment::Effect
+            } else {
+                layer_core::Attachment::None
+            };
+            Ok(EffectTarget { parent, stack, index, attachment })
+        }
+    }
+}
+
+fn select_occurrence_working(
+    base: &layer_core::authored::WorkingState,
+    handle: OccurrenceHandle,
+    clear_selection: bool,
+) -> layer_core::authored::WorkingState {
+    let mut working = base.clone();
+    working.occurrence = Some(handle);
+    working.target = None;
+    working.inspect_mask = None;
+    working.layer_selection = [handle].into();
+    working.layer_anchor = Some(handle);
+    if clear_selection {
+        working.selection = None;
+    }
+    working
+}
+
+fn build_new_effect_batch(
+    doc: &Document,
+    catalog: &layer_core::EffectDefinition,
+    application: EffectApplication,
+    target: EffectTarget,
+    selection: Option<&layer_core::Selection>,
+    l: &Localizer,
+) -> Result<NewEffectBatch, String> {
+    let mut stack = doc.artwork.stacks.get(target.stack).ok_or("Missing containing stack")?.clone();
+    let mut edits = Vec::new();
+    let mut operations = Vec::new();
+    let effect_change = RecordChange::insert(&doc.artwork.effects, application);
+    let effect = effect_change.handle;
+    edits.push(Edit::Effect(effect_change));
+    let mut occurrence = Occurrence::new(OccurrenceContent::Effect(effect), resource_label(catalog.label(), l));
+    occurrence.attachment = target.attachment;
+    let masked = selection.is_some();
+    if masked {
+        let (coverage, mask, operation) = super::selection_pixels::selection_mask_for(
+            doc, selection, &occurrence, false, target.parent, doc.composition().size,
+        )?;
+        operations.extend(operation.map(|op| (SourceTarget::Coverage(mask.source), op)));
+        edits.push(Edit::Coverage(coverage));
+        occurrence.mask = Some(mask);
+    }
+    let occ_change = RecordChange::insert(&doc.artwork.occurrences, occurrence);
+    let handle = occ_change.handle;
+    edits.push(Edit::Occurrence(occ_change));
+    stack.entries.insert(target.index, handle);
+    edits.push(Edit::Stack(RecordChange::replace(&doc.artwork.stacks, target.stack, Some(stack)).map_err(str::to_string)?));
+    edits.push(Edit::Working(select_occurrence_working(&doc.working, handle, masked)));
+    Ok(NewEffectBatch { edits, operations, occurrence: handle, effect })
+}
+
 pub(super) fn effect_application(document: &Document, occurrence: OccurrenceHandle) -> Option<(EffectHandle, &EffectApplication)> {
     let scene = document.scene();
     Some((scene.effect_handle(occurrence)?, scene.effect_application(occurrence)?))
@@ -741,17 +1037,30 @@ pub(super) fn effect_draft(document: &Document, occurrence: OccurrenceHandle) ->
     let (_, application) = effect_application(document, occurrence).ok_or("Missing adjustment")?;
     Ok(EffectInstance {program: application.program.clone(), values: application.values.clone()})
 }
+fn effect_application_edit(
+    document: &Document,
+    occurrence: OccurrenceHandle,
+    application: EffectApplication,
+) -> Result<Edit, String> {
+    let (handle, original) = effect_application(document, occurrence).ok_or("Missing adjustment")?;
+    if application == *original {
+        return Ok(Edit::Batch(Vec::new()));
+    }
+    Ok(Edit::Effect(
+        RecordChange::replace(&document.artwork.effects, handle, Some(application))
+            .map_err(str::to_string)?,
+    ))
+}
 pub(super) fn effect_edit(document: &Document, occurrence: OccurrenceHandle, draft: EffectInstance) -> Result<Edit, String> {
     draft.validate().map_err(str::to_string)?;
-    let (handle, original) = effect_application(document, occurrence).ok_or("Missing adjustment")?;
+    let (_, original) = effect_application(document, occurrence).ok_or("Missing adjustment")?;
     let mut application = original.clone();
     if application.program != draft.program {
         application = EffectApplication::in_composition(draft.program, draft.values, document.composition());
     } else {
         application.values = draft.values;
     }
-    if application == *original { return Ok(Edit::Batch(Vec::new())); }
-    Ok(Edit::Effect(RecordChange::replace(&document.artwork.effects, handle, Some(application)).map_err(str::to_string)?))
+    effect_application_edit(document, occurrence, application)
 }
 fn property_effect(doc: &Document, handle: OccurrenceHandle) -> Option<layer_core::EffectView<'_>> {
     let scene = doc.scene();
@@ -766,6 +1075,73 @@ const LAYER_COLOR_MODES: [layer_core::color::LayerColorMode; 3] = [
     layer_core::color::LayerColorMode::Grayscale,
     layer_core::color::LayerColorMode::TwoTone,
 ];
+pub(super) fn paper_choice(application: &EffectApplication, papers: &crate::paper_library::PaperLibrary) -> Option<String> {
+    paper::choice(application, papers)
+}
+
+pub(super) fn effect_properties(
+    doc: &Document,
+    handle: OccurrenceHandle,
+    papers: &crate::paper_library::PaperLibrary,
+    l: &Localizer,
+) -> LayerPropertiesView {
+    let scene = doc.scene();
+    let Some(layer) = scene.occurrence(handle) else {
+        return LayerPropertiesView::default();
+    };
+    let token = occurrence_token(handle);
+    let Some(effect) = property_effect(doc, handle) else {
+        return LayerPropertiesView {
+            layer: Some(token),
+            name: layer.name.to_string(),
+            title: layer.name.to_string(),
+            enabled: !doc.is_locked(handle),
+            ..Default::default()
+        };
+    };
+    let application = effect_application(doc, handle).unwrap().1;
+    let program = &application.program;
+    let mut controls = Vec::new();
+    let mut curve_max = None;
+    let mut curve_white = None;
+    controls.extend(
+        program
+            .parameters
+            .iter()
+            .zip(effect.values)
+            .filter(|(p, _)| p.visible_when.as_ref().is_none_or(|condition| effect.value(&condition.key) == Some(&condition.value)))
+            .filter_map(|(p, v)| control(token, p, v.clone(), l)),
+    );
+    if layer_core::paper::is_paper(program) {
+        controls.extend(paper::controls(token, application, doc, papers, l));
+        paper::arrange(&mut controls, application);
+    }
+    if effect.program.id.as_ref() == "curves" {
+        if let (Some(space), Some(EffectValue::Number(stops))) = (effect.choice("domain"), effect.value("hdr_stops")) {
+            curve_white = layer_core::hdr_curve_white(space, *stops);
+            curve_max = curve_white.map(|_| stops.exp2());
+        }
+        let hdr = curve_white.is_some();
+        controls.retain(|c| match c.key.as_str() {
+            "domain" => doc.composition().color.depth.is_float() || hdr,
+            "hdr_stops" => hdr,
+            _ => true,
+        });
+    }
+    let description = resource_label(&effect.program.label, l).to_string();
+    LayerPropertiesView {
+        layer: Some(token),
+        title: description.clone(),
+        name: layer.name.to_string(),
+        description,
+        enabled: !doc.is_locked(handle),
+        controls,
+        curve_max,
+        curve_white,
+        ..Default::default()
+    }
+}
+
 pub(super) fn properties(doc: &Document, painting: layer_core::SelectionPaintBehavior, papers: &crate::paper_library::PaperLibrary, paths: Option<&super::vector_properties::PathStyles>, l: &Localizer) -> LayerPropertiesView {
     let scene = doc.scene();
     let Some((handle, layer)) = doc.working.occurrence.and_then(|handle| scene.occurrence(handle).map(|layer| (handle, layer))) else {
@@ -803,77 +1179,61 @@ pub(super) fn properties(doc: &Document, painting: layer_core::SelectionPaintBeh
         view.import_note = header.import_note;
         return view;
     }
+    if property_effect(doc, handle).is_some() {
+        let mut view = effect_properties(doc, handle, papers, l);
+        view.title = header.title;
+        view.name = header.name;
+        view.layer_type = header.layer_type;
+        view.import_note = header.import_note;
+        return view;
+    }
     let mut controls = Vec::new();
-    let mut curve_max = None;
-    let mut curve_white = None;
-    let description = if let Some(effect) = property_effect(doc, handle) {
-        let application = effect_application(doc, handle).unwrap().1;
-        let program = &application.program;
-        controls.extend(
-            program
-                .parameters
-                .iter()
-                .zip(effect.values)
-                .filter(|(p,_)|p.visible_when.as_ref().is_none_or(|condition|effect.value(&condition.key)==Some(&condition.value)))
-                .filter_map(|(p, v)| control(token, p, v.clone(), l)),
-        );
-        if layer_core::paper::is_paper(program) {
-            controls.extend(paper::controls(token, application, doc, papers, l));
-            paper::arrange(&mut controls, application);
-        }
-        if effect.program.id.as_ref() == "curves" {
-            if let (Some(space), Some(EffectValue::Number(stops))) = (effect.choice("domain"), effect.value("hdr_stops")) {
-                curve_white = layer_core::hdr_curve_white(space, *stops);
-                curve_max = curve_white.map(|_| stops.exp2());
-            }
-            let hdr = curve_white.is_some();
-            controls.retain(|c| match c.key.as_str() {
-                "domain" => doc.composition().color.depth.is_float() || hdr,
-                "hdr_stops" => hdr,
-                _ => true,
-            });
-        }
-        resource_label(&effect.program.label, l).to_string()
-    } else {
-        let mut numeric = NumericControl::percent();
-        numeric.default_value = Some(1.);
-        controls.push(PropertyControl::new("opacity", &l.text(MessageId::RESOURCES_OPACITY), PropertyKind::Number { numeric },
-            EffectValue::Number(layer.opacity), EffectValue::Number(1.)));
-        let choices = blend_choices(layer);
-        let options = choices.iter().map(|b| blend_label(*b, l)).collect();
-        let value = choices.iter().position(|b| *b == layer.blend).unwrap_or_default() as u32;
-        controls.push(PropertyControl::new("blend", &l.text(MessageId::RESOURCES_BLEND_MODE), PropertyKind::Choice { options },
+    let mut numeric = NumericControl::percent();
+    numeric.default_value = Some(1.);
+    controls.push(PropertyControl::new("opacity", &l.text(MessageId::RESOURCES_OPACITY), PropertyKind::Number { numeric },
+        EffectValue::Number(layer.opacity), EffectValue::Number(1.)));
+    let choices = blend_choices(layer);
+    let options = choices.iter().map(|b| blend_label(*b, l)).collect();
+    let value = choices.iter().position(|b| *b == layer.blend).unwrap_or_default() as u32;
+    controls.push(PropertyControl::new("blend", &l.text(MessageId::RESOURCES_BLEND_MODE), PropertyKind::Choice { options },
+        EffectValue::Choice(value), EffectValue::Choice(0)));
+    if let Some(source) = scene.paint_source(handle)
+        && doc.working.inspect_mask != Some(handle)
+        && !matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
+        let options = LAYER_COLOR_MODES.iter().map(|mode| art_layers::color_mode_label(*mode, l)).collect();
+        let value = LAYER_COLOR_MODES.iter().position(|mode| *mode == source.color_mode).unwrap() as u32;
+        controls.push(PropertyControl::new("color_mode", &l.text(MessageId::RESOURCES_LAYER_COLOR_MODE), PropertyKind::Choice { options },
             EffectValue::Choice(value), EffectValue::Choice(0)));
-        if let Some(source) = scene.paint_source(handle)
-            && doc.working.inspect_mask != Some(handle)
-            && !matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
-            let options = LAYER_COLOR_MODES.iter().map(|mode| art_layers::color_mode_label(*mode, l)).collect();
-            let value = LAYER_COLOR_MODES.iter().position(|mode| *mode == source.color_mode).unwrap() as u32;
-            controls.push(PropertyControl::new("color_mode", &l.text(MessageId::RESOURCES_LAYER_COLOR_MODE), PropertyKind::Choice { options },
-                EffectValue::Choice(value), EffectValue::Choice(0)));
-        }
-        controls.extend(paths.map(|paths| super::vector_properties::controls(paths, l)).unwrap_or_default());
-        String::new()
-    };
+    }
+    controls.extend(paths.map(|paths| super::vector_properties::controls(paths, l)).unwrap_or_default());
     LayerPropertiesView {
         layer: Some(token),
-        description,
+        description: String::new(),
         enabled: !doc.is_locked(handle),
         controls,
-        curve_max,
-        curve_white,
+        curve_max: None,
+        curve_white: None,
         ..header
     }
 }
-pub(super) fn publish_properties(view:&mut LayerPropertiesView,doc:&Document,state:&mut PropertyEditorState,gesture:Option<&EffectGesture>,l:&Localizer) {
+pub(super) fn publish_properties(view:&mut LayerPropertiesView,doc:&Document,state:&mut PropertyEditorState,gesture:Option<&EffectGesture>,l:&Localizer,trial_serial:Option<u64>) {
     let effect=view.layer.and_then(|token| occurrence_handle(token).ok()).and_then(|handle| property_effect(doc, handle));
     view.histogram=effect.is_some_and(|effect|effect.program.id.as_ref()=="levels");
     view.pages=effect.map_or_else(Vec::new,|effect|effect.program.pages.iter().filter(|page|view.controls.iter().any(|control|control.page.as_deref()==Some(page.id.as_ref()))).map(|page|PropertyPageView{id:page.id.to_string(),label:resource_label(&page.label,l).to_string()}).collect());
     let lookup=effect.and_then(|effect|effect.lut3d()).map(|resource|Arc::as_ptr(resource) as usize);
     let inputs=serde_json::to_vec(&(&view.title,&view.name,&view.layer_type,&view.description,view.enabled,&view.controls,view.curve_max,view.curve_white,view.histogram,lookup))
         .unwrap_or_default();
-    state.sync(doc.owner,view.layer,doc.revision,inputs,view.pages.iter().map(|page|page.id.clone()).collect(),gesture.is_some());
-    view.epoch=state.epoch;view.page=state.page().map(str::to_string);
+    let initial = state.epoch == 0;
+    state.sync(doc.owner, view.layer, doc.revision, inputs, view.pages.iter().map(|page| page.id.clone()).collect(), gesture.is_some());
+    if initial
+        && trial_serial.is_some()
+        && effect.is_some_and(|e| e.program.id.as_ref() == "color_balance")
+        && let Some(layer) = view.layer
+    {
+        state.select_page(layer, "midtones");
+    }
+    view.epoch = state.epoch;
+    view.page = state.page().map(str::to_string);
     view.actions=effect.map_or_else(Vec::new,|effect| {
         use layer_core::levels::CalibrationRole;
         let roles:&[_]=match effect.program.id.as_ref() {"white_balance"=>&[CalibrationRole::Gray],"levels"|"curves"=>&[CalibrationRole::Black,CalibrationRole::Gray,CalibrationRole::White],_=>&[]};
@@ -922,7 +1282,9 @@ pub(super) fn publish_properties(view:&mut LayerPropertiesView,doc:&Document,sta
     let domain=effect.filter(|effect|effect.choice("domain")==Some("log_hdr")).and_then(|effect|match effect.value("hdr_stops"){Some(EffectValue::Number(stops))=>Some(CurveDomain::LogHdr{stops:*stops}),_=>None}).unwrap_or(CurveDomain::Encoded);
     for control in &mut view.controls {
         if matches!(control.value,EffectValue::Gradient(_)) {
-            control.gradient=Some(GradientControls::new(GradientDestination::Effect {layer:view.layer.unwrap(),key:control.key.clone(),epoch:view.epoch},match &control.value {EffectValue::Gradient(value)=>value,_=>unreachable!()},state.stop(&control.key),l));
+            let mut gradient = GradientControls::new(GradientDestination::Effect {layer:view.layer.unwrap(),key:control.key.clone(),epoch:view.epoch},match &control.value {EffectValue::Gradient(value)=>value,_=>unreachable!()},state.stop(&control.key),l);
+            gradient.trial_serial = trial_serial;
+            control.gradient = Some(gradient);
         }
         let EffectValue::Curve(points)=&control.value else{continue;};
         let selected=if gesture.is_some_and(|gesture|gesture.key==control.key && gesture.detached_curve_point){None}else{state.selected(&control.key,points)};
@@ -950,6 +1312,7 @@ pub(super) fn effect_baseline(document: &Document, occurrence: OccurrenceHandle)
 #[derive(Clone, PartialEq)]
 enum PropertyBaseline {
     Effect {value: EffectBaseline},
+    Trial {occurrence: OccurrenceHandle, serial: u64, value: EffectApplication},
     Occurrences {primary: OccurrenceHandle, values: Vec<(OccurrenceHandle, Occurrence)>},
     Paths {handle: OccurrenceHandle, value: layer_core::authored::vector::VectorObject},
     SelectionDisplay {occurrence: OccurrenceHandle, handle: SelectionHandle, value: Option<layer_core::SelectionMaskProperties>},
@@ -974,7 +1337,13 @@ impl PropertyBaseline {
         }
     }
     fn occurrence(&self) -> OccurrenceHandle {
-        match self {Self::Effect {value,..} => value.occurrence, Self::Occurrences {primary,..} => *primary, Self::Paths {handle,..} => *handle, Self::SelectionDisplay {occurrence,..} => *occurrence}
+        match self {
+            Self::Effect {value,..} => value.occurrence,
+            Self::Trial {occurrence,..} => *occurrence,
+            Self::Occurrences {primary,..} => *primary,
+            Self::Paths {handle,..} => *handle,
+            Self::SelectionDisplay {occurrence,..} => *occurrence,
+        }
     }
     fn targets(&self) -> Vec<OccurrenceHandle> {
         match self {
@@ -986,6 +1355,7 @@ impl PropertyBaseline {
         let art = &document.artwork;
         match self {
             Self::Effect {value} => Ok(Edit::Effect(RecordChange::replace(&art.effects, value.effect, Some(value.application.clone())).map_err(str::to_string)?)),
+            Self::Trial {..} => Ok(Edit::Batch(Vec::new())),
             Self::Occurrences {values,..} => Ok(Edit::Batch(values.iter().map(|(handle, value)| {
                 RecordChange::replace(&art.occurrences, *handle, Some(value.clone())).map(Edit::Occurrence).map_err(str::to_string)
             }).collect::<Result<Vec<_>, _>>()?)),
@@ -1008,6 +1378,11 @@ pub(super) struct EffectGesture {
     shown: Option<EffectAction>,
     pub(super) paths: Vec<layer_core::authored::vector::Position>,
 }
+impl EffectGesture {
+    pub(super) fn is_trial(&self) -> bool {
+        matches!(self.original, PropertyBaseline::Trial { .. })
+    }
+}
 impl EffectAction {
     fn sets_path_property(&self) -> bool {
         matches!(self, Self::Set { key, .. } | Self::Number { key, operation: NumericOperation::Value { .. }, .. } if super::vector_properties::is_path_property(key))
@@ -1016,9 +1391,32 @@ impl EffectAction {
 
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn effect_preview_waiting(&self) -> bool { self.effect_gesture.as_ref().is_some_and(|gesture| gesture.latest.is_some()) }
+    pub(super) fn clear_trial_effect_gesture(&mut self) {
+        if self.effect_gesture.as_ref().is_some_and(EffectGesture::is_trial) {
+            self.effect_gesture = None;
+        }
+    }
     pub(super) fn hold_scrub_value(&mut self, action: &EffectAction) -> bool {
-        let (EffectAction::Set { layer, key, .. } | EffectAction::Number { layer, key, .. }) = action else { return false };
-        let Some(gesture) = self.effect_gesture.as_mut().filter(|gesture| gesture.key == *key && occurrence_token(gesture.original.occurrence()) == *layer && action.sets_path_property()) else { return false };
+        let (EffectAction::Set { layer, key, .. }
+            | EffectAction::Number {
+                layer,
+                key,
+                operation: NumericOperation::Value { .. } | NumericOperation::Position { .. },
+            }) = action
+        else {
+            return false;
+        };
+        let trial_serial = self.filter_trial.as_ref().map(|trial| trial.serial);
+        let Some(gesture) = self.effect_gesture.as_mut().filter(|gesture| {
+            gesture.key == *key
+                && occurrence_token(gesture.original.occurrence()) == *layer
+                && match gesture.original {
+                    PropertyBaseline::Trial { serial, .. } => trial_serial == Some(serial),
+                    _ => action.sets_path_property(),
+                }
+        }) else {
+            return false;
+        };
         gesture.latest = Some(action.clone());
         true
     }
@@ -1054,8 +1452,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(gesture) = self.effect_gesture.take() else {
             return Ok(false);
         };
-        if matches!(gesture.original, PropertyBaseline::Paths { .. }) { self.end_path_preview(); } else {
-            self.engine.preview_edit(gesture.original.edit(self.engine.document())?).map_err(error)?;
+        match gesture.original {
+            PropertyBaseline::Paths { .. } => self.end_path_preview(),
+            PropertyBaseline::Trial { serial, value, .. } => {
+                if self.filter_trial.as_ref().is_some_and(|trial| trial.serial == serial) {
+                    let _ = self.patch_filter_trial_candidate(value, None);
+                }
+                return Ok(true);
+            }
+            original => {
+                self.engine.preview_edit(original.edit(self.engine.document())?).map_err(error)?;
+            }
         }
         self.property_editor.commit_revision(self.engine.document().revision);
         self.refresh_document();
@@ -1070,7 +1477,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let EffectAction::Gradient {target,..}=&action {
             let accepted=match target {
                 GradientDestination::Tool {epoch}=>*epoch==self.state.document_file.epoch && matches!(self.layer_interaction.tool,LayerCanvasTool::Gradient {..}),
-                GradientDestination::Effect {layer,epoch,..}=>self.property_editor.accepts(*layer,*epoch),
+                GradientDestination::Effect {layer,epoch,..}=>self.property_editor_for(*layer).accepts(*layer,*epoch),
             };
             if !accepted {return Ok(());}
         }
@@ -1118,14 +1525,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if phase == ContactPhase::Down {
             self.require_idle()?;
-            let handle = occurrence_handle(layer)?;
-            let targets = if layer_opacity { self.opacity_targets(handle)? } else { vec![handle] };
-            let original = PropertyBaseline::capture(self.engine.document(), handle, &targets, &key, layer_opacity)?;
-            if targets.iter().any(|h| self.engine.document().is_locked(*h)) {
-                return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string());
-            }
+            let original = if !layer_opacity && self.is_filter_trial_target(layer) {
+                let trial = self.filter_trial.as_ref().unwrap();
+                PropertyBaseline::Trial {
+                    occurrence: trial.plan.occurrence,
+                    serial: trial.serial,
+                    value: trial.draft().clone(),
+                }
+            } else {
+                let handle = occurrence_handle(layer)?;
+                let targets = if layer_opacity { self.opacity_targets(handle)? } else { vec![handle] };
+                let original = PropertyBaseline::capture(self.engine.document(), handle, &targets, &key, layer_opacity)?;
+                if targets.iter().any(|h| self.engine.document().is_locked(*h)) {
+                    return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string());
+                }
+                original
+            };
             let document = self.engine.document();
-            let paths = match (&original, document.working.vector_items.as_ref().filter(|selection| selection.layer == handle)) {
+            let paths = match (&original, document.working.vector_items.as_ref().filter(|selection| selection.layer == original.occurrence())) {
                 (PropertyBaseline::Paths { value, .. }, Some(selection)) => value.selected_paths(&selection.items).into_iter().map(|(position, _)| position).collect(),
                 _ => Vec::new(),
             };
@@ -1138,59 +1555,90 @@ impl<R: CanvasRenderer> UiSession<R> {
                 shown: None,
                 paths,
             });
-        } else if !self
-            .effect_gesture
-            .as_ref()
-            .is_some_and(|g| occurrence_token(g.original.occurrence()) == layer && g.key == key && g.layer_opacity == layer_opacity)
-        {
-            // A cancelled native contact may still deliver its terminal event.
-            return Ok(());
+        } else {
+            let trial_serial = self.filter_trial.as_ref().map(|trial| trial.serial);
+            if !self.effect_gesture.as_ref().is_some_and(|g| {
+                occurrence_token(g.original.occurrence()) == layer
+                    && g.key == key
+                    && g.layer_opacity == layer_opacity
+                    && match g.original {
+                        PropertyBaseline::Trial { serial, .. } => trial_serial == Some(serial),
+                        _ => true,
+                    }
+            }) {
+                return Ok(());
+            }
         }
-        if phase == ContactPhase::Cancel
-            || self.workspace_read_only()
-            || self.workspace_transition
-            || self.rendering_suspended
-        {
+        if self.workspace_read_only() || self.workspace_transition || self.rendering_suspended {
             self.cancel_effect_gesture()?;
             return Ok(());
         }
-        let gesture = self.effect_gesture.as_mut().unwrap();
-        let earlier = gesture.latest.take().filter(|_| !action.sets_path_property());
-        if phase == ContactPhase::Move && action.sets_path_property() {
-            gesture.latest = Some(action);
-            return Ok(());
-        }
-        if phase == ContactPhase::Up && action.sets_path_property() {
-            self.effect_gesture = None;
-            self.end_path_preview();
-            let committed = self.effect_action_ungated(action);
-            self.property_editor.commit_revision(self.engine.document().revision);
-            return committed;
-        }
-        for action in earlier.into_iter().chain([action]) {
-            if let Err(error) = self.effect_action_ungated(action) {
+        let is_trial = self.effect_gesture.as_ref().is_some_and(EffectGesture::is_trial);
+        match phase {
+            ContactPhase::Cancel => {
                 self.cancel_effect_gesture()?;
-                return Err(error);
             }
-        }
-        if phase == ContactPhase::Up {
-            let gesture = self.effect_gesture.take().unwrap();
-            if gesture.detached_curve_point {self.property_editor.clear_selection(&gesture.key);}
-            let targets = gesture.original.targets();
-            let edited = PropertyBaseline::capture(self.engine.document(), gesture.original.occurrence(), &targets, &gesture.key, gesture.layer_opacity)?;
-            let changed = edited != gesture.original;
-            let original_edit = gesture.original.edit(self.engine.document())?;
-            self.engine.preview_edit(original_edit).map_err(error)?;
-            if changed {
-                self.layer_edit(edited.edit(self.engine.document())?)?;
+            ContactPhase::Move
+                if (is_trial || action.sets_path_property())
+                    && !matches!(action, EffectAction::Number { operation: NumericOperation::Step { .. }, .. }) =>
+            {
+                self.effect_gesture.as_mut().unwrap().latest = Some(action);
             }
-            self.property_editor.commit_revision(self.engine.document().revision);
+            ContactPhase::Up if is_trial => {
+                if let Err(error) = self.effect_action_ungated(action) {
+                    self.cancel_effect_gesture()?;
+                    return Err(error);
+                }
+                let gesture = self.effect_gesture.take().unwrap();
+                if gesture.detached_curve_point {
+                    self.property_editor_mut_for(layer).clear_selection(&gesture.key);
+                }
+                if let Some(trial) = self.filter_trial.as_mut() {
+                    trial.editor.commit_revision(trial.candidate.revision);
+                }
+                self.refresh_trial_properties();
+            }
+            ContactPhase::Up if action.sets_path_property() => {
+                self.effect_gesture = None;
+                self.end_path_preview();
+                let committed = self.effect_action_ungated(action);
+                self.property_editor.commit_revision(self.engine.document().revision);
+                return committed;
+            }
+            ContactPhase::Down | ContactPhase::Move | ContactPhase::Up => {
+                let earlier = self
+                    .effect_gesture
+                    .as_mut()
+                    .unwrap()
+                    .latest
+                    .take()
+                    .filter(|_| !action.sets_path_property());
+                for action in earlier.into_iter().chain([action]) {
+                    if let Err(error) = self.effect_action_ungated(action) {
+                        self.cancel_effect_gesture()?;
+                        return Err(error);
+                    }
+                }
+                if phase == ContactPhase::Up {
+                    let gesture = self.effect_gesture.take().unwrap();
+                    if gesture.detached_curve_point {self.property_editor.clear_selection(&gesture.key);}
+                    let targets = gesture.original.targets();
+                    let edited = PropertyBaseline::capture(self.engine.document(), gesture.original.occurrence(), &targets, &gesture.key, gesture.layer_opacity)?;
+                    let changed = edited != gesture.original;
+                    let original_edit = gesture.original.edit(self.engine.document())?;
+                    self.engine.preview_edit(original_edit).map_err(error)?;
+                    if changed {
+                        self.layer_edit(edited.edit(self.engine.document())?)?;
+                    }
+                    self.property_editor.commit_revision(self.engine.document().revision);
+                }
+            }
         }
         Ok(())
     }
 
     fn effect_parameter(&self, layer: u64, key: &str) -> Result<EffectValue, String> {
-        let document = self.engine.document();
+        let document = self.filter_trial_document(layer).unwrap_or_else(|| self.engine.document());
         let handle = occurrence_handle(layer)?;
         if document.scene().occurrence(handle).is_none() {
             return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_UNKNOWN_LAYER).to_string());
@@ -1200,8 +1648,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn curve_action_target(&self,layer:u64,key:&str,epoch:u64)->bool {
-        self.property_editor.accepts(layer,epoch) && self.state.layer_properties.layer==Some(layer)
-            && self.state.layer_properties.controls.iter().any(|control|control.key==key && matches!(control.kind,PropertyKind::Curve))
+        let view = self.property_view_for(layer);
+        self.property_editor_for(layer).accepts(layer,epoch) && view.layer==Some(layer)
+            && view.controls.iter().any(|control|control.key==key && matches!(control.kind,PropertyKind::Curve))
     }
     pub fn new_drawing_paper_material(&self) -> crate::paper_library::PaperMaterial {
         crate::paper_library::PaperMaterial::capture(&self.state.settings.new_document,
@@ -1235,7 +1684,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn paper_layer(&self, layer: u64) -> Result<(OccurrenceHandle, EffectApplication), String> {
         let handle = occurrence_handle(layer)?;
-        let document = self.engine.document();
+        let document = self.filter_trial_document(layer).unwrap_or_else(|| self.engine.document());
         let application = document.scene().effect_application(handle).filter(|application| layer_core::paper::is_paper(&application.program))
             .ok_or_else(|| self.state.localization.text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string())?;
         if document.is_locked(handle) { return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string()); }
@@ -1245,6 +1694,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let (handle, application) = self.paper_layer(layer)?;
         let edited = paper::with_texture(&application, texture)?;
         if edited == application { return Ok(()); }
+        if self.is_filter_trial_target(layer) {
+            return self.patch_filter_trial_candidate(edited, None);
+        }
         let remembered = paper::choice(&edited, &self.papers);
         let document = self.engine.document();
         let effect = document.scene().effect_handle(handle).ok_or("Missing adjustment")?;
@@ -1293,8 +1745,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.request(HostRequestKind::Paper { request: PaperRequest::Load { id } })?;
         }
         self.refresh_document();
+        self.refresh_trial_properties();
         self.refresh_brush_settings();
-        Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::HOST, false))
+        Ok(self.changed(regions::DOCUMENT | regions::BRUSH | regions::HOST | regions::SETTINGS_BAR, false))
     }
     pub fn paper_loaded(
         &mut self,
@@ -1347,7 +1800,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_stamps.invalidate();
         match layer {
             Some(layer) => {
-                self.papers.pending = Some(crate::paper_library::PendingPaper { id: id.into(), layer, epoch: self.state.document_file.epoch, image: Some(image) });
+                let trial_serial = self.filter_trial_serial_for(layer);
+                self.papers.pending = Some(crate::paper_library::PendingPaper { id: id.into(), layer, epoch: self.state.document_file.epoch, trial_serial, image: Some(image) });
                 self.apply_loaded_paper();
             }
             None => match self.papers.take_texture_import(request) {
@@ -1388,6 +1842,160 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(())
     }
+    pub(crate) fn initialize_effect_application(
+        &self,
+        catalog: &layer_core::EffectDefinition,
+        doc: &Document,
+    ) -> Result<EffectApplication, String> {
+        let depth = doc.composition().color.depth;
+        let generator = catalog.program.kind == layer_core::EffectKind::Generator;
+        let mut instance = EffectInstance::new(catalog.program());
+        if depth.is_float() && instance.program.id.as_ref() == "curves" {
+            instance.set_choice("domain", "log_hdr").map_err(str::to_string)?;
+        }
+        if layer_core::paper::is_paper(&instance.program) {
+            instance
+                .set(paper::TEXTURE, EffectValue::Texture(self.new_drawing_paper()))
+                .map_err(str::to_string)?;
+        } else if generator
+            && let Some(color) = instance
+                .program
+                .parameters
+                .iter()
+                .find(|parameter| parameter.kind == EffectParameterKind::Color)
+        {
+            instance
+                .set(&color.key.clone(), EffectValue::Color(self.state.colors.definition()))
+                .map_err(str::to_string)?;
+        }
+        Ok(EffectApplication::in_composition(instance.program, instance.values, doc.composition()))
+    }
+
+    pub(crate) fn plan_filter_trial(
+        &self,
+        doc: &Document,
+        catalog: Option<&layer_core::EffectDefinition>,
+        site: &FilterPlanSite,
+        requested_scope: Option<FilterScope>,
+        application: EffectApplication,
+        edited: Option<OccurrenceHandle>,
+    ) -> Result<(FilterPlan, Document), String> {
+        validate_application(&application)?;
+        let l = &self.state.localization;
+        let program = application.program.clone();
+        let paper = layer_core::paper::is_paper(&program);
+        let generator = program.kind == layer_core::EffectKind::Generator;
+        let availability = filter_scope_availability(doc, &program, site, edited, l);
+        let push_edit = |candidate: &mut Document, edits: &mut Vec<Edit>, edit: Edit| -> Result<(), String> {
+            if matches!(&edit, Edit::Batch(list) if list.is_empty()) {
+                return Ok(());
+            }
+            candidate.apply(edit.clone()).map_err(error)?;
+            edits.push(edit);
+            Ok(())
+        };
+        if let Some(handle) = edited {
+            if doc.is_locked(handle) {
+                return Err(l.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string());
+            }
+            let (effect, _) = effect_application(doc, handle).ok_or("Missing adjustment")?;
+            let target_scope = (!availability.fixed).then_some(requested_scope).flatten();
+            let mut candidate = doc.clone();
+            let mut edits = Vec::new();
+            push_edit(&mut candidate, &mut edits, effect_application_edit(doc, handle, application)?)?;
+            if target_scope != row_initial_scope(doc, handle) {
+                let detach = |candidate: &mut Document, edits: &mut Vec<Edit>| -> Result<(), String> {
+                    if candidate.scene().occurrence(handle).is_some_and(|o| o.attachment != layer_core::Attachment::None) {
+                        let edit = candidate.attachment_edit(handle, false, false).map_err(error)?;
+                        push_edit(candidate, edits, edit)?;
+                    }
+                    Ok(())
+                };
+                match target_scope {
+                    Some(FilterScope::WholeImage) => {
+                        if let Some(reason) = &availability.whole_reason { return Err(reason.to_string()); }
+                        detach(&mut candidate, &mut edits)?;
+                        if candidate.scene().parent(handle).is_some() || candidate.scene().children(None).first() != Some(&handle) {
+                            let reparent = candidate.reparent_occurrence_edit(handle, None, 0).map_err(error)?;
+                            push_edit(&mut candidate, &mut edits, reparent)?;
+                        }
+                    }
+                    Some(FilterScope::Layer) => {
+                        if let Some(reason) = &availability.layer_reason { return Err(reason.to_string()); }
+                        let owner = site.layer_target.ok_or_else(|| l.text(MessageId::RESOURCES_LAYER_ATTACH_UNAVAILABLE).to_string())?;
+                        if generator {
+                            detach(&mut candidate, &mut edits)?;
+                            let target = resolve_effect_placement(&candidate, &program, EffectPlacement::Attached(owner))?;
+                            let siblings = candidate.scene().children(target.parent);
+                            let at = if candidate.scene().parent(handle) == target.parent {
+                                target.index - siblings[..target.index].iter().filter(|h| **h == handle).count()
+                            } else {
+                                target.index
+                            };
+                            let reparent = candidate.reparent_occurrence_edit(handle, target.parent, at).map_err(error)?;
+                            push_edit(&mut candidate, &mut edits, reparent)?;
+                            if candidate.scene().occurrence(handle).is_some_and(|o| o.attachment != layer_core::Attachment::Clip) {
+                                let clip = candidate.attachment_edit(handle, true, false).map_err(error)?;
+                                push_edit(&mut candidate, &mut edits, clip)?;
+                            }
+                        } else {
+                            let index = candidate.scene().attached_effects(owner).iter().filter(|h| **h != handle).count();
+                            let attach = candidate.attach_effect_edit(handle, owner, index, false).map_err(error)?;
+                            push_edit(&mut candidate, &mut edits, attach)?;
+                        }
+                    }
+                    None => {}
+                }
+                verify_planned_scope(&candidate, handle, target_scope, site.layer_target, generator, true, l)?;
+                doc.verify_unrelated_relationships(&candidate, &[handle]).map_err(error)?;
+            }
+            let working = Edit::Working(select_occurrence_working(&candidate.working, handle, false));
+            push_edit(&mut candidate, &mut edits, working)?;
+            let plan = FilterPlan {
+                edits,
+                operations: Vec::new(),
+                occurrence: handle,
+                effect,
+                scope: target_scope,
+                availability,
+            };
+            return Ok((plan, candidate));
+        }
+
+        let resolved_scope = (!paper).then(|| {
+            let chosen = requested_scope.unwrap_or(if availability.layer_enabled() { FilterScope::Layer } else { FilterScope::WholeImage });
+            if chosen == FilterScope::Layer && let Some(reason) = &availability.layer_reason {
+                return Err(reason.to_string());
+            }
+            Ok(chosen)
+        }).transpose()?;
+        let placement = match resolved_scope {
+            None => EffectPlacement::Paper,
+            Some(FilterScope::WholeImage) => EffectPlacement::WholeImage,
+            Some(FilterScope::Layer) => EffectPlacement::Attached(
+                site.owner.ok_or_else(|| l.text(MessageId::COMMANDS_SELECT_AN_UNLOCKED_ARTWORK_LAYER).to_string())?,
+            ),
+        };
+        let catalog = catalog.ok_or_else(|| l.text(MessageId::RESOURCES_ERROR_UNKNOWN_FILTER).to_string())?;
+        let target = resolve_effect_placement(doc, &program, placement)?;
+        let selection = (!paper).then_some(site.selection.as_ref()).flatten();
+        let NewEffectBatch { edits, operations, occurrence: handle, effect } =
+            build_new_effect_batch(doc, catalog, application, target, selection, l)?;
+        let mut candidate = doc.clone();
+        candidate.apply(Edit::Batch(edits.clone())).map_err(error)?;
+        verify_planned_scope(&candidate, handle, resolved_scope, site.owner, generator, false, l)?;
+        doc.verify_unrelated_relationships(&candidate, &[handle]).map_err(error)?;
+        let plan = FilterPlan {
+            edits,
+            operations,
+            occurrence: handle,
+            effect,
+            scope: resolved_scope,
+            availability,
+        };
+        Ok((plan, candidate))
+    }
+
     fn filter_insertion(&self, effect: Arc<str>, destination: Option<(OccurrenceHandle, u64)>) -> Result<Option<FilterInsertion>, String> {
         if let Some((owner, epoch)) = destination {
             if epoch != self.state.document_file.epoch { return Ok(None); }
@@ -1399,7 +2007,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let choosing = destination.is_none() && self.filter_drawer_open();
         let catalog = self.effect_catalog.get(&effect).ok_or_else(|| self.state.localization.text(MessageId::RESOURCES_ERROR_UNKNOWN_FILTER).to_string())?;
-        let generator = catalog.program.kind == layer_core::EffectKind::Generator;
         let paper = layer_core::paper::is_paper(&catalog.program);
         let doc = self.engine.document();
         let scene = doc.scene();
@@ -1409,61 +2016,33 @@ impl<R: CanvasRenderer> UiSession<R> {
         let current = if paper { None } else { destination.map(|(owner, _)| owner).or(doc.working.occurrence) };
         let occurrence = current.and_then(|id| scene.occurrence(id));
         let replacing = choosing && current.and_then(|id| scene.effect(id)).is_some_and(|effect| effect.program.kind == catalog.program.kind);
-        let masked = !replacing && !paper && doc.working.selection.is_some();
         if replacing && doc.is_locked(current.unwrap()) { return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string()); }
         if replacing && current.and_then(|id| scene.effect(id)).is_some_and(|effect| effect.program.id == catalog.program.id) { return Ok(None); }
-        let attaches=choosing && current.is_some_and(|id| scene.eligible_target(id)) && occurrence.is_some_and(|o| o.attachment==layer_core::Attachment::Clip);
-        let top = destination.map(|(owner, _)| scene.attached_effects(owner).last().copied().unwrap_or(owner)).or_else(|| current.map(|id| if choosing && (replacing || generator || attaches) { id } else { doc.clipping_stack_top(id).unwrap_or(id) }));
-        let parent = current.and_then(|id| scene.parent(id));
-        if !replacing && parent.is_some_and(|id| doc.is_locked(id)) { return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string()); }
-        let stack_handle = top.and_then(|id| scene.stack(id)).unwrap_or(doc.composition().result);
-        let mut stack = doc.artwork.stacks.get(stack_handle).ok_or("Missing containing stack")?.clone();
-        let index = if paper { stack.entries.len() } else { top.and_then(|id| stack.entries.iter().position(|handle| *handle == id)).unwrap_or(0) };
-        let (index,insertion_attachment)=if generator&&!replacing&&!paper {doc.content_insertion(parent,index)}else{(index,layer_core::Attachment::None)};
-        let depth = doc.composition().color.depth;
-        let mut instance = EffectInstance::new(catalog.program());
-        if depth.is_float() && instance.program.id.as_ref() == "curves" { instance.set_choice("domain", "log_hdr").map_err(str::to_string)?; }
-        if layer_core::paper::is_paper(&instance.program) {
-            instance.set(paper::TEXTURE, EffectValue::Texture(self.new_drawing_paper())).map_err(str::to_string)?;
-        } else if generator && let Some(color) = instance.program.parameters.iter().find(|parameter| parameter.kind == EffectParameterKind::Color) {
-            instance.set(&color.key.clone(), EffectValue::Color(self.state.colors.definition())).map_err(str::to_string)?;
+        let application = self.initialize_effect_application(catalog, doc)?;
+        if replacing {
+            let current = current.unwrap();
+            let effect_handle = scene.effect_handle(current).ok_or("Missing adjustment")?;
+            let mut edits = doc.effect_edits(vec![RecordChange::replace(&doc.artwork.effects, effect_handle, Some(application)).map_err(str::to_string)?]).map_err(|error| error.to_string())?;
+            let mut occurrence = occurrence.unwrap().clone();
+            occurrence.content = OccurrenceContent::Effect(effect_handle);
+            edits.push(Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences, current, Some(occurrence)).map_err(str::to_string)?));
+            edits.push(Edit::Working(select_occurrence_working(&doc.working, current, false)));
+            return Ok(Some(FilterInsertion::Edit(Box::new(Edit::Batch(edits)), Vec::new())));
         }
-        let mut edits = Vec::new();
-        let mut operations = Vec::new();
-        let application = EffectApplication::in_composition(instance.program, instance.values, doc.composition());
-        let effect_handle = if replacing {
-            let handle = scene.effect_handle(current.unwrap()).ok_or("Missing adjustment")?;
-            edits.extend(doc.effect_edits(vec![RecordChange::replace(&doc.artwork.effects, handle, Some(application)).map_err(str::to_string)?]).map_err(|error|error.to_string())?);
-            handle
+        let placement = if paper {
+            EffectPlacement::Paper
+        } else if let Some((owner, _)) = destination {
+            EffectPlacement::Attached(owner)
         } else {
-            let change = RecordChange::insert(&doc.artwork.effects, application);
-            let handle = change.handle; edits.push(Edit::Effect(change)); handle
+            EffectPlacement::Legacy { current, choosing }
         };
-        let mut occurrence = if replacing { occurrence.unwrap().clone() } else {
-            let mut value = Occurrence::new(OccurrenceContent::Effect(effect_handle), resource_label(catalog.label(), &self.state.localization));
-            value.attachment = if choosing && generator {insertion_attachment} else if attaches || destination.is_some() {
-                layer_core::Attachment::Effect
-            } else { layer_core::Attachment::None }; value
-        };
-        occurrence.content = OccurrenceContent::Effect(effect_handle);
-        if masked {
-            let (coverage, mask, operation) = self.selection_mask(&occurrence, false, parent, if replacing { scene.local_extent(current.unwrap()) } else { doc.composition().size })?;
-            operations.extend(operation.map(|operation| (layer_core::authored::SourceTarget::Coverage(mask.source), operation)));
-            edits.push(Edit::Coverage(coverage)); occurrence.mask = Some(mask);
+        let target = resolve_effect_placement(doc, &catalog.program, placement)?;
+        if target.parent.is_some_and(|id| doc.is_locked(id)) {
+            return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string());
         }
-        let handle = if replacing {
-            edits.push(Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences, current.unwrap(), Some(occurrence)).map_err(str::to_string)?)); current.unwrap()
-        } else {
-            let change = RecordChange::insert(&doc.artwork.occurrences, occurrence);
-            let handle = change.handle; edits.push(Edit::Occurrence(change));
-            stack.entries.insert(index, handle);
-            edits.push(Edit::Stack(RecordChange::replace(&doc.artwork.stacks, stack_handle, Some(stack)).map_err(str::to_string)?)); handle
-        };
-        let mut working = doc.working.clone();
-        working.occurrence = Some(handle); working.target = None; working.inspect_mask = None;
-        working.layer_selection = [handle].into(); working.layer_anchor = Some(handle);
-        if masked { working.selection = None; }
-        edits.push(Edit::Working(working));
+        let selection = (!paper).then_some(doc.working.selection.as_ref()).flatten();
+        let NewEffectBatch { edits, operations, .. } =
+            build_new_effect_batch(doc, catalog, application, target, selection, &self.state.localization)?;
         Ok(Some(FilterInsertion::Edit(Box::new(Edit::Batch(edits)), operations)))
     }
     pub(crate) fn prepare_visible_filter(&self, program: Arc<layer_core::EffectProgram>, key: Option<Arc<dyn layer_render::PreparationKey>>) -> layer_render::FilterPreparation {
@@ -1509,6 +2088,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             EffectAction::InsertAttached { effect, owner, epoch } => {
                 self.insert_effect(effect, Some((occurrence_handle(owner)?, epoch)))
             }
+            EffectAction::TryFilter { .. }
+            | EffectAction::TrialScope { .. }
+            | EffectAction::ApplyTrial { .. } => Ok(()),
             other => Ok(self.effect_action_ungated(other)?),
         }
     }
@@ -1519,11 +2101,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         match action {
             EffectAction::LayerOpacity {layer,opacity} => { self.set_layer_opacity(Some(layer), opacity)?; }
             EffectAction::LookupPreset {layer,epoch,preset} => {
-                if !self.property_editor.accepts(layer,epoch) {return Ok(());}
+                if !self.property_editor_for(layer).accepts(layer,epoch) {return Ok(());}
                 self.cancel_effect_gesture()?;
-                self.editable_layer(layer)?;
+                let trial_serial = self.filter_trial_serial_for(layer);
+                if trial_serial.is_none() { self.editable_layer(layer)?; }
                 let handle=occurrence_handle(layer)?;
-                let document=self.engine.document();
+                let document=self.filter_trial_document(layer).unwrap_or_else(|| self.engine.document());
                 let Some(original)=document.scene().effect(handle) else {return Ok(());};
                 let Some(layer_core::EffectAuxiliary::Lut3d {resource,color_space})=original.program.auxiliary.clone() else {return Ok(());};
                 let mut draft=effect_draft(document,handle)?;
@@ -1533,15 +2116,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     draft.set(&resource,EffectValue::Lut3d(Some(preset.resource()))).map_err(str::to_string)?;
                 }
                 if draft.view()==original {return Ok(());}
-                let edit=effect_edit(document,handle,draft)?;
-                self.layer_edit(edit)?;
+                self.apply_effect_to_target(trial_serial, handle, draft)?;
             }
             EffectAction::ImportLookup {layer,epoch} => {
-                if !self.property_editor.accepts(layer,epoch) {return Ok(());}
+                if !self.property_editor_for(layer).accepts(layer,epoch) {return Ok(());}
                 self.cancel_effect_gesture()?;
-                let Some(effect) = self.engine.document().scene().effect(occurrence_handle(layer)?) else {return Ok(());};
+                let document = self.filter_trial_document(layer).unwrap_or_else(|| self.engine.document());
+                let Some(effect) = document.scene().effect(occurrence_handle(layer)?) else {return Ok(());};
                 let Some(layer_core::EffectAuxiliary::Lut3d {resource,..}) = &effect.program.auxiliary else {return Ok(());};
-                return self.request_document(DocumentRequest::ImportLookup {target: LookupTarget {document:self.engine.document().artwork.id,activation:self.state.document_file.epoch,layer,epoch,key:resource.to_string()}});
+                let trial_serial = self.filter_trial_serial_for(layer);
+                return self.request_document(DocumentRequest::ImportLookup {target: LookupTarget {document:self.engine.document().artwork.id,activation:self.state.document_file.epoch,layer,epoch,key:resource.to_string(),trial_serial}});
             }
             EffectAction::ImportPaper { layer } => {
                 self.paper_layer(layer)?;
@@ -1560,23 +2144,49 @@ impl<R: CanvasRenderer> UiSession<R> {
             EffectAction::TargetCurve {layer,epoch}=>return self.start_targeted_curve(layer,epoch),
             EffectAction::AutoLevels {layer,epoch}=>return self.start_auto_levels(layer,epoch),
             EffectAction::Calibrate { layer, epoch, role } => return self.start_calibration(layer, epoch, role),
-            EffectAction::SelectPage{layer,page}=> {
-                if self.state.layer_properties.layer!=Some(layer) || self.state.layer_properties.page.as_deref()==Some(&page)
-                    || !self.state.layer_properties.pages.iter().any(|candidate|candidate.id==page){return Ok(());}
-                self.cancel_targeted_contact()?;self.cancel_effect_gesture()?;
-                self.property_editor.select_page(layer,&page);
-                self.refresh_document();self.sync_targeted_page();return Ok(());
+            EffectAction::SelectPage { layer, page } => {
+                let trial = self.is_filter_trial_target(layer);
+                if trial && self.filter_trial.as_ref().is_some_and(|t| t.program_id() == "black_white") {
+                    if let Some(idx) = filter_trial::BW_CHANNEL_KEYS.iter().position(|k| *k == page)
+                        && self.filter_trial.as_ref().unwrap().bw_channel != idx as u8
+                    {
+                        self.cancel_effect_gesture()?;
+                        self.filter_trial.as_mut().unwrap().bw_channel = idx as u8;
+                    }
+                    return Ok(());
+                }
+                let valid = {
+                    let view = self.property_view_for(layer);
+                    view.layer == Some(layer)
+                        && view.page.as_deref() != Some(page.as_str())
+                        && view.pages.iter().any(|candidate| candidate.id == page)
+                };
+                if !valid {
+                    return Ok(());
+                }
+                self.cancel_targeted_contact()?;
+                self.cancel_effect_gesture()?;
+                self.property_editor_mut_for(layer).select_page(layer, &page);
+                if trial {
+                    self.refresh_trial_properties();
+                } else {
+                    self.refresh_document();
+                }
+                self.sync_targeted_page();
+                return Ok(());
             }
             EffectAction::CurveSelectPoint{layer,key,epoch,index}=> {
                 if !self.curve_action_target(layer,&key,epoch){return Ok(());}
                 let EffectValue::Curve(points)=self.effect_parameter(layer,&key)? else{return Ok(());};
-                self.property_editor.select(layer,epoch,&key,index,&points);self.refresh_document();return Ok(());
+                self.property_editor_mut_for(layer).select(layer,epoch,&key,index,&points);
+                if self.is_filter_trial_target(layer) { self.refresh_trial_properties(); } else { self.refresh_document(); }
+                return Ok(());
             }
             EffectAction::CurveNumber{layer,key,epoch,axis,operation}=> {
                 if !self.curve_action_target(layer,&key,epoch){return Ok(());}
                 let EffectValue::Curve(points)=self.effect_parameter(layer,&key)? else{return Ok(());};
-                let Some(index)=self.property_editor.selected(&key,&points) else{return Ok(());};
-                let Some(control)=self.state.layer_properties.controls.iter().find(|control|control.key==key).and_then(|control|control.curve.as_ref()) else{return Ok(());};
+                let Some(index)=self.property_editor_mut_for(layer).selected(&key,&points) else{return Ok(());};
+                let Some(control)=self.property_view_for(layer).controls.iter().find(|control|control.key==key).and_then(|control|control.curve.as_ref()) else{return Ok(());};
                 if matches!(operation,NumericOperation::Format){return Ok(());}
                 let domain=control.domain;let old=domain.decode(f64::from(points[index][usize::from(axis==CurveAxis::Output)]));
                 if matches!(operation,NumericOperation::Value{value} if value==old) {return Ok(());}
@@ -1592,41 +2202,82 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if index==0 || index+1==points.len(){return Ok(());}
                 self.cancel_effect_gesture()?;
                 self.effect_action_ungated(EffectAction::CurvePoint{layer,key,index:Some(index),point:points[index],remove:true})?;
-                self.refresh_document();return Ok(());
+                if self.is_filter_trial_target(layer) { self.refresh_trial_properties(); } else { self.refresh_document(); }
+                return Ok(());
             }
-            EffectAction::CurveContact{layer,key,epoch,phase,point,extent}=> {
-                if !self.curve_action_target(layer,&key,epoch){return Ok(());}
-                if phase==ContactPhase::Cancel {self.property_editor.end_contact();self.cancel_effect_gesture()?;return Ok(());}
-                if point.iter().any(|v|!v.is_finite()) || extent.iter().any(|v|!v.is_finite() || *v<=0.) {return Ok(());}
-                let EffectValue::Curve(points)=self.effect_parameter(layer,&key)? else{return Ok(());};
-                if phase==ContactPhase::Down {
-                    self.cancel_effect_gesture()?;
-                    let index=curves::hit(&points,point,extent).or_else(||layer_core::curves::curve_reusable_knot(&points,point[0]/extent[0]));
-                    if let Some(index)=index {
-                        self.property_editor.begin_contact(&key,index,point,extent,points[index]);
-                        return self.effect_gesture_action(phase,EffectAction::CurvePoint{layer,key,index:Some(index),point:points[index],remove:false});
-                    }
-                    let graph=[(point[0]/extent[0]).clamp(0.,1.),(1.-point[1]/extent[1]).clamp(0.,1.)];
-                    if points.len()>=32 || graph[0]<=0. || graph[0]>=1. {return Ok(());}
-                    self.effect_gesture_action(phase,EffectAction::CurvePoint{layer,key:key.clone(),index:None,point:graph,remove:false})?;
-                    let EffectValue::Curve(inserted)=self.effect_parameter(layer,&key)? else{return Ok(());};
-                    let Some(index)=inserted.iter().position(|p|p[0]==graph[0]) else{return Ok(());};
-                    self.property_editor.begin_contact(&key,index,point,extent,inserted[index]);return Ok(());
+            EffectAction::CurveContact { layer, key, epoch, phase, point, extent } => {
+                if !self.curve_action_target(layer, &key, epoch) {
+                    return Ok(());
                 }
-                let Some(index)=self.property_editor.contact_index(&key) else{return Ok(());};
-                let Some(graph)=self.property_editor.contact_point(&key,point) else{return Ok(());};
-                let remove=phase==ContactPhase::Up && crate::curve_editor::dragged_outside(point,extent);
-                self.effect_gesture_action(phase,EffectAction::CurvePoint{layer,key,index:Some(index),point:graph,remove})?;
-                if phase==ContactPhase::Up {self.property_editor.end_contact();}return Ok(());
+                if phase == ContactPhase::Cancel {
+                    self.property_editor_mut_for(layer).end_contact();
+                    self.cancel_effect_gesture()?;
+                    return Ok(());
+                }
+                if point.iter().any(|v| !v.is_finite()) || extent.iter().any(|v| !v.is_finite() || *v <= 0.) {
+                    return Ok(());
+                }
+                let EffectValue::Curve(points) = self.effect_parameter(layer, &key)? else {
+                    return Ok(());
+                };
+                if phase == ContactPhase::Down {
+                    self.cancel_effect_gesture()?;
+                    let index = curves::hit(&points, point, extent)
+                        .or_else(|| layer_core::curves::curve_reusable_knot(&points, point[0] / extent[0]));
+                    if let Some(index) = index {
+                        self.property_editor_mut_for(layer).begin_contact(&key, index, point, extent, points[index]);
+                        return self.effect_gesture_action(
+                            phase,
+                            EffectAction::CurvePoint { layer, key, index: Some(index), point: points[index], remove: false },
+                        );
+                    }
+                    let graph = [(point[0] / extent[0]).clamp(0., 1.), (1. - point[1] / extent[1]).clamp(0., 1.)];
+                    if points.len() >= 32 || graph[0] <= 0. || graph[0] >= 1. {
+                        return Ok(());
+                    }
+                    self.effect_gesture_action(
+                        phase,
+                        EffectAction::CurvePoint { layer, key: key.clone(), index: None, point: graph, remove: false },
+                    )?;
+                    let EffectValue::Curve(inserted) = self.effect_parameter(layer, &key)? else {
+                        return Ok(());
+                    };
+                    let Some(index) = inserted.iter().position(|p| p[0] == graph[0]) else {
+                        return Ok(());
+                    };
+                    self.property_editor_mut_for(layer).begin_contact(&key, index, point, extent, inserted[index]);
+                    return Ok(());
+                }
+                let Some(index) = self.property_editor_for(layer).contact_index(&key) else {
+                    return Ok(());
+                };
+                let Some(graph) = self.property_editor_for(layer).contact_point(&key, point) else {
+                    return Ok(());
+                };
+                let remove = phase == ContactPhase::Up && crate::curve_editor::dragged_outside(point, extent);
+                self.effect_gesture_action(
+                    phase,
+                    EffectAction::CurvePoint { layer, key, index: Some(index), point: graph, remove },
+                )?;
+                if phase == ContactPhase::Up {
+                    self.property_editor_mut_for(layer).end_contact();
+                }
+                return Ok(());
             }
-            EffectAction::CurveKey{layer,key,epoch,key_event,pressed,repeat:_,modifiers}=> {
-                if !self.curve_action_target(layer,&key,epoch){return Ok(());}
-                if key_event=="Escape" && pressed {self.property_editor.end_contact();self.cancel_effect_gesture()?;return Ok(());}
+            EffectAction::CurveKey { layer, key, epoch, key_event, pressed, repeat: _, modifiers } => {
+                if !self.curve_action_target(layer, &key, epoch) {
+                    return Ok(());
+                }
+                if key_event == "Escape" && pressed {
+                    self.property_editor_mut_for(layer).end_contact();
+                    self.cancel_effect_gesture()?;
+                    return Ok(());
+                }
                 let EffectValue::Curve(points)=self.effect_parameter(layer,&key)? else{return Ok(());};
-                let Some(index)=self.property_editor.selected(&key,&points) else{return Ok(());};
+                let Some(index)=self.property_editor_mut_for(layer).selected(&key,&points) else{return Ok(());};
                 let action=|point,remove|EffectAction::CurvePoint{layer,key:key.clone(),index:Some(index),point,remove};
                 if !pressed {
-                    if self.property_editor.release_key(&key_event){self.effect_gesture_action(ContactPhase::Up,action(points[index],false))?;}return Ok(());
+                    if self.property_editor_mut_for(layer).release_key(&key_event){self.effect_gesture_action(ContactPhase::Up,action(points[index],false))?;}return Ok(());
                 }
                 if modifiers.command || modifiers.alt{return Ok(());}
                 if matches!(key_event.as_str(),"Delete"|"Backspace") {
@@ -1635,13 +2286,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let (axis,direction)=match key_event.as_str(){"ArrowLeft"=>(0,-1.),"ArrowRight"=>(0,1.),"ArrowUp"=>(1,1.),"ArrowDown"=>(1,-1.),_=>return Ok(())};
                 if axis==0 && (index==0 || index+1==points.len()){return Ok(());}
-                if self.property_editor.key().is_some_and(|old|old!=key_event) {
+                if self.property_editor_for(layer).key().is_some_and(|old|old!=key_event) {
                     self.effect_gesture_action(ContactPhase::Up,action(points[index],false))?;
                 }
-                let phase=if self.property_editor.key()==Some(key_event.as_str()){ContactPhase::Move}else{ContactPhase::Down};
+                let phase=if self.property_editor_for(layer).key()==Some(key_event.as_str()){ContactPhase::Move}else{ContactPhase::Down};
                 let mut point=points[index];point[axis]+=(if modifiers.shift{10.}else{1.})*direction/255.;
                 if axis==0 {let Some(x)=curves::point_between(point[0],points[index-1][0],points[index+1][0]) else{return Ok(());};point[0]=x;}else{point[1]=point[1].clamp(0.,1.);}
-                self.property_editor.press_key(&key_event);return self.effect_gesture_action(phase,action(point,false));
+                self.property_editor_mut_for(layer).press_key(&key_event);return self.effect_gesture_action(phase,action(point,false));
             }
             EffectAction::CancelFilter => {
                 let doc = self.engine.document();
@@ -1654,11 +2305,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             EffectAction::UseCurrentColor { layer, ref key }
             | EffectAction::Number { layer, ref key, .. }
             | EffectAction::Reset { layer, ref key } => {
-                let view = properties(self.engine.document(), self.state.settings.selection_painting, &self.papers, self.path_styles().as_ref(), &self.state.localization);
-                if view.layer != Some(layer) {
-                    return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_SELECT_PROPERTY_LAYER).to_string());
-                }
-                let value = property_value(&view, key, &action, self.state.colors.definition(), &self.state.localization)?;
+                let value = if self.is_filter_trial_target(layer) {
+                    let view = self.property_view_for(layer);
+                    property_value(view, key, &action, self.state.colors.definition(), &self.state.localization)?
+                } else {
+                    let view = properties(self.engine.document(), self.state.settings.selection_painting, &self.papers, self.path_styles().as_ref(), &self.state.localization);
+                    if view.layer != Some(layer) {
+                        return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_SELECT_PROPERTY_LAYER).to_string());
+                    }
+                    property_value(&view, key, &action, self.state.colors.definition(), &self.state.localization)?
+                };
                 return self.effect_action_ungated(EffectAction::Set { layer, key: key.clone(), value });
             }
             EffectAction::Gesture { phase, action } => return self.effect_gesture_action(phase, *action),
@@ -1694,7 +2350,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     } else if remove {
                         if i > 0 && i + 1 < points.len() {
                             points.remove(i);
-                            self.property_editor.clear_selection(&key);
+                            self.property_editor_mut_for(layer).clear_selection(&key);
                         }
                     } else if off_graph && i > 0 && i + 1 < points.len() {
                         points.remove(i);
@@ -1720,7 +2376,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     value: EffectValue::Curve(points),
                 });
             }
-            EffectAction::Insert { .. } | EffectAction::InsertAttached { .. } => {
+            EffectAction::Insert { .. }
+            | EffectAction::InsertAttached { .. }
+            | EffectAction::TryFilter { .. }
+            | EffectAction::TrialScope { .. }
+            | EffectAction::ApplyTrial { .. } => {
                 unreachable!("EffectAction::Insert is routed through effect_action")
             }
             EffectAction::Set {
@@ -1729,44 +2389,67 @@ impl<R: CanvasRenderer> UiSession<R> {
                 value,
             } => {
                 let handle = occurrence_handle(id)?;
-                let document = self.engine.document();
+                let trial_serial = self.filter_trial_serial_for(id);
+                let document = self.filter_trial_document(id).unwrap_or_else(|| self.engine.document());
                 let layer = document.scene().occurrence(handle).ok_or_else(|| self.state.localization.text(MessageId::RESOURCES_ERROR_UNKNOWN_LAYER).to_string())?;
-                if super::vector_properties::is_path_property(&key) {
-                    return self.set_path_property(handle, &key, &value);
-                }
-                if document.scene().effect(handle).is_none() {
-                    let blends = blend_choices(layer);
-                    return match (key.as_str(), value) {
-                        ("opacity", EffectValue::Number(opacity)) => {
-                            self.set_layer_opacity(Some(id), opacity).map(|_| ())
-                        }
-                        ("blend", EffectValue::Choice(value)) if blends.get(value as usize).is_some() => {
-                            self.layer_action(LayerAction::Blend { id, value: blends[value as usize].code() })
-                        }
-                        ("color_mode", EffectValue::Choice(value)) if LAYER_COLOR_MODES.get(value as usize).is_some() => {
-                            self.layer_action(LayerAction::ColorMode { id, epoch: self.state.document_file.epoch, mode: LAYER_COLOR_MODES[value as usize] })
-                        }
-                        _ => Err(self.state.localization.text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string()),
-                    };
+                if trial_serial.is_none() {
+                    if super::vector_properties::is_path_property(&key) {
+                        return self.set_path_property(handle, &key, &value);
+                    }
+                    if document.scene().effect(handle).is_none() {
+                        let blends = blend_choices(layer);
+                        return match (key.as_str(), value) {
+                            ("opacity", EffectValue::Number(opacity)) => {
+                                self.set_layer_opacity(Some(id), opacity).map(|_| ())
+                            }
+                            ("blend", EffectValue::Choice(value)) if blends.get(value as usize).is_some() => {
+                                self.layer_action(LayerAction::Blend { id, value: blends[value as usize].code() })
+                            }
+                            ("color_mode", EffectValue::Choice(value)) if LAYER_COLOR_MODES.get(value as usize).is_some() => {
+                                self.layer_action(LayerAction::ColorMode { id, epoch: self.state.document_file.epoch, mode: LAYER_COLOR_MODES[value as usize] })
+                            }
+                            _ => Err(self.state.localization.text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string()),
+                        };
+                    }
                 }
                 if document.is_locked(handle) {
                     return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string());
                 }
+                let scalar_number = match &value {
+                    EffectValue::Number(number) if self.effect_gesture.is_some() => Some(*number),
+                    _ => None,
+                };
                 let retained = if key == paper::TEXTURE { self.engine.retained_images() } else { Vec::new() };
-                if let Some((effect, application)) = effect_application(document, handle)
-                    && let Some(edited) = paper::edited(application, document, &retained, &self.papers, &key, &value, &self.state.localization) {
-                    let edited = match edited? {
-                        paper::PaperEdit::Applied(edited) => edited,
-                        paper::PaperEdit::Load(paper) => {
-                            self.papers.pending = Some(crate::paper_library::PendingPaper { id: paper.clone(), layer: id, epoch: self.state.document_file.epoch, image: None });
+                let document = self.filter_trial_document(id).unwrap_or_else(|| self.engine.document());
+                let paper_result = effect_application(document, handle).and_then(|(effect, application)| {
+                    let result = paper::edited(application, document, &retained, &self.papers, &key, &value, &self.state.localization)?;
+                    Some((effect, result.map(|edit| match edit {
+                        paper::PaperEdit::Applied(edited) => (edited == *application, paper::PaperEdit::Applied(edited)),
+                        load @ paper::PaperEdit::Load(_) => (false, load),
+                    })))
+                });
+                if let Some((effect, result)) = paper_result {
+                    let (unchanged, edited) = match result? {
+                        (unchanged, paper::PaperEdit::Applied(edited)) => (unchanged, edited),
+                        (_, paper::PaperEdit::Load(paper)) => {
+                            self.papers.pending = Some(crate::paper_library::PendingPaper {
+                                id: paper.clone(),
+                                layer: id,
+                                epoch: self.state.document_file.epoch,
+                                trial_serial,
+                                image: None,
+                            });
                             return self.request(HostRequestKind::Paper { request: PaperRequest::Load { id: paper } });
                         }
                     };
                     if key == paper::TEXTURE { self.papers.pending = None; }
-                    if edited == *application { return Ok(()); }
+                    if unchanged { return Ok(()); }
+                    if trial_serial.is_some() {
+                        return self.patch_filter_trial_candidate(edited, scalar_number.map(|n| (key.as_str(), n)));
+                    }
                     let chosen = paper::choice(&edited, &self.papers);
                     if self.effect_gesture.is_none() { self.paper_preview.show(handle); }
-                    let edit = Edit::Effect(RecordChange::replace(&document.artwork.effects, effect, Some(edited)).map_err(str::to_string)?);
+                    let edit = Edit::Effect(RecordChange::replace(&self.engine.document().artwork.effects, effect, Some(edited)).map_err(str::to_string)?);
                     if self.effect_gesture.is_some() { self.engine.preview_edit(edit).map_err(error)?; }
                     else { self.layer_edit(edit)?; }
                     if key == paper::TEXTURE { self.state.settings.new_document.paper = chosen; }
@@ -1776,10 +2459,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let mut draft = effect_draft(document, handle)?;
                 draft.set(&key, value).map_err(str::to_string)?;
                 if draft.view() == original { return Ok(()); }
+                if trial_serial.is_some() {
+                    draft.validate().map_err(str::to_string)?;
+                    let mut application = self.filter_trial.as_ref().ok_or("No active filter trial")?.draft().clone();
+                    application.values = draft.values;
+                    return self.patch_filter_trial_candidate(application, scalar_number.map(|n| (key.as_str(), n)));
+                }
                 let edit = effect_edit(document, handle, draft)?;
                 if self.effect_gesture.is_some() { self.engine.preview_edit(edit).map_err(error)?; }
                 else { self.layer_edit(edit)?; }
-
             }
         }
         Ok(())

@@ -295,7 +295,7 @@ pub enum BrushLibraryAction {
     BackToLibrary,
     NewBrushFromCurrent,
     SelectSet { set: SetKey },
-    SelectDrawerPickerSet { slot: crate::ToolSlotId },
+    SelectDrawerPickerSet { key: crate::DrawerPickerSetKey },
     SelectRecent,
     SetSearch { query: String },
     BeginRenameSet { set: SetKey },

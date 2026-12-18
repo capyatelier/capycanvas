@@ -169,7 +169,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
                 | LayerAction::ApplyMask { .. } | LayerAction::FillSelection | LayerAction::RepairSourceProfile { .. }
                 | LayerAction::DeleteSelected | LayerAction::Delete { .. } => Some(Writes),
             LayerAction::CloseOpacity { .. } | LayerAction::New { .. } | LayerAction::NewVector | LayerAction::NewBelow
-                | LayerAction::Select { .. } | LayerAction::SelectRow { .. } | LayerAction::ToggleSelection { .. } | LayerAction::Context { .. }
+                | LayerAction::Select { .. } | LayerAction::SelectContent { .. } | LayerAction::SelectRow { .. } | LayerAction::ToggleSelection { .. } | LayerAction::Context { .. }
                 | LayerAction::BeginRename { .. } | LayerAction::CancelRename | LayerAction::SelectAllLayers { .. } | LayerAction::GroupSelected
                 | LayerAction::Ungroup { .. } | LayerAction::Visibility { .. } | LayerAction::ShowParents { .. }
                 | LayerAction::ShowAll | LayerAction::SoloSelected | LayerAction::CopyMask { .. }
@@ -186,7 +186,8 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
             EffectAction::ImportLookup { .. } | EffectAction::LookupPreset { .. } | EffectAction::SelectPage { .. } | EffectAction::CurveSelectPoint { .. }
                 | EffectAction::CurveRemoveAt { .. } | EffectAction::CurveContact { .. } | EffectAction::CurveKey { .. } | EffectAction::CurveNumber { .. }
                 | EffectAction::CancelFilter | EffectAction::UseCurrentColor { .. } | EffectAction::Gesture { .. } | EffectAction::Insert { .. }
-                | EffectAction::InsertAttached { .. } | EffectAction::LayerOpacity { .. } | EffectAction::Set { .. } | EffectAction::Reset { .. }
+                | EffectAction::InsertAttached { .. } | EffectAction::TryFilter { .. } | EffectAction::TrialScope { .. } | EffectAction::ApplyTrial { .. }
+                | EffectAction::LayerOpacity { .. } | EffectAction::Set { .. } | EffectAction::Reset { .. }
                 | EffectAction::Number { .. } | EffectAction::CurvePoint { .. } | EffectAction::Gradient { .. } | EffectAction::ImportPaper { .. }
                 | EffectAction::AddPaper { .. } | EffectAction::RenamePaper { .. } | EffectAction::DeletePaper { .. } => None,
         },
@@ -490,12 +491,17 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub(super) fn apply_loaded_paper(&mut self) -> u32 {
         if self.rendering_suspended || !self.deferred_edits.is_empty() || !self.canvas_idle() || self.engine.raster_backing_pending() { return 0; }
-        let Some(crate::paper_library::PendingPaper { layer, epoch, image: Some(image), .. }) = self.papers.pending.take_if(|pending| pending.image.is_some()) else { return 0 };
+        let Some(crate::paper_library::PendingPaper { layer, epoch, trial_serial, image: Some(image), .. }) = self.papers.pending.take_if(|pending| pending.image.is_some()) else { return 0 };
         if epoch != self.state.document_file.epoch { return 0; }
+        let trial_ok = match trial_serial {
+            Some(serial) => self.filter_trial_serial_for(layer) == Some(serial),
+            None => !self.is_filter_trial_target(layer),
+        };
+        if !trial_ok { return 0; }
         if let Err(error) = self.apply_paper_texture(layer, Some(layer_core::TextureSource::Image(image))) {
             self.notify(error);
         }
-        regions::DOCUMENT
+        if trial_serial.is_some() { regions::SETTINGS_BAR } else { regions::DOCUMENT }
     }
     pub fn holding_input(&self) -> bool {
         self.deferred_edits.iter().any(|edit| matches!(edit.input, EditInput::Pen { .. }))

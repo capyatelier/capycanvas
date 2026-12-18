@@ -606,6 +606,7 @@ struct Frame {
     fill_reveal: Option<layer_render::FillReveal>,
     canvas_transition: layer_render::CanvasFade,
     live_edit_frame: Option<layer_render::LiveEditFrame>,
+    scene_preview_active: bool,
     selection_overlays: Arc<layer_core::authored::SelectionOverlays>,
     dabs: Vec<Dab>,
     batches: Vec<DabBatch>,
@@ -1238,6 +1239,7 @@ pub struct RenderWorker {
     settling_roots: Vec<layer_core::raster::RasterRevision>,
     last_stamp_display: layer_render::StampDisplay,
     live_edit_frame: Option<layer_render::LiveEditFrame>,
+    scene_preview_active: bool,
     guarded_rasters: Vec<(layer_core::raster::RasterRevision, layer_core::StrokeId)>,
     settling_view: Option<Presentation>,
     memory_refusals: u64,
@@ -1580,6 +1582,7 @@ impl RenderWorker {
             settling_roots: Vec::new(),
             last_stamp_display: layer_render::StampDisplay::default(),
             live_edit_frame: None,
+            scene_preview_active: false,
             guarded_rasters: Vec::new(),
             settling_view: None,
             memory_refusals: 0,
@@ -2010,6 +2013,9 @@ impl CanvasRenderer for RenderWorker {
     fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
         self.live_edit_frame = frame;
     }
+    fn set_scene_preview_active(&mut self, active: bool) {
+        self.scene_preview_active = active;
+    }
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.report.take_live_edit_outcome()
     }
@@ -2368,6 +2374,7 @@ impl CanvasRenderer for RenderWorker {
             fill_reveal: self.fill_reveal,
             canvas_transition: self.canvas_transition,
             live_edit_frame: self.live_edit_frame,
+            scene_preview_active: self.scene_preview_active,
             selection_overlays: self.selection_overlays.clone(),
             pending_rasters,
             memory_refusals: self.memory_refusals,
@@ -3190,6 +3197,10 @@ impl Worker {
                         last_canvas_frame = self.runtime.now_ns();
                         document_drawn = true;
                         unsampled_frame = true;
+                        if thumbnail_waiting {
+                            thumbnail_progress = !pending_thumbnails.is_empty();
+                            thumbnail_waiting = false;
+                        }
                         self.release_frames(report, count, admitted);
                     }
                 }
@@ -3876,6 +3887,7 @@ impl Worker {
         self.renderer.set_fill_reveal(frame.fill_reveal);
         self.renderer.set_canvas_transition(frame.canvas_transition);
         self.renderer.set_live_edit_frame(frame.live_edit_frame);
+        self.renderer.set_scene_preview_active(frame.scene_preview_active);
         let outcome = submit_frame(&mut self.renderer, frame, report);
         if frame.live_edit_frame.is_some()
             && report.push_live_edit_outcomes(

@@ -116,7 +116,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             let mut preview = Document::from_artwork(artwork).map_err(error)?.with_memory(doc.memory().clone());
             preview.owner = doc.owner;
             preview.revision = doc.revision;
-            self.engine.set_scene_preview(Some(ScenePreview { above: draft.target, scene: std::sync::Arc::new(preview.scene().snapshot()), full_replace: false }));
+            self.claim_scene_preview(
+                super::filter_trial::ScenePreviewOwner::FrequencySeparation,
+                ScenePreview { above: draft.target, scene: std::sync::Arc::new(preview.scene().snapshot()), full_replace: false },
+            );
         }
         self.state.layer_tools.frequency_separation = self.frequency_separation_view();
         Ok(())
@@ -197,7 +200,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn close_frequency_separation(&mut self) -> Option<SeparationDraft> {
         let draft = self.frequency_separation.take()?;
-        self.engine.set_scene_preview(None);
+        self.release_scene_preview(super::filter_trial::ScenePreviewOwner::FrequencySeparation);
         self.state.layer_tools.frequency_separation = None;
         Some(draft)
     }

@@ -1064,3 +1064,6 @@ resources-parameter-cell-size = Ukuran sel
 resources-parameter-density = Kepadatan
 resources-parameter-stretch = Regangan
 resources-parameter-variation = Variasi
+resources-filter-scope = Terapkan ke
+resources-filter-scope-layer = Lapisan
+resources-filter-scope-whole-image = Seluruh gambar

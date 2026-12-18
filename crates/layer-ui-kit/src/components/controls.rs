@@ -536,7 +536,7 @@ pub fn paint_brush_group_chip<T, O>(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BrushSwatchTexture { Bundled(u64), Mask(u64) }
+pub enum BrushSwatchTexture { Bundled(u64), Mask(u64), Filter(u64) }
 
 impl BrushSwatchTexture {
     pub const BUNDLED_SIZE: [u32; 2] = [layer_ui::SWATCH_FRAME[0], 2 * (layer_ui::SWATCH_FRAME[1] + 1)];
@@ -549,6 +549,7 @@ impl BrushSwatchTexture {
                 (texture, uv, Color::WHITE)
             }
             Self::Mask(texture) => (texture, [0., 0., 1., 1.], theme.palette.brush_ink),
+            Self::Filter(texture) => (texture, [0., 0., 1., 1.], Color::WHITE),
         }
     }
 
@@ -683,7 +684,11 @@ pub fn paint_brush_preview_row<T, O>(
             let label_band_h = name_style.line_height.min(preview_rect.height * 0.42);
             let label_band_y = preview_rect.max_y() - label_band_h;
             if let Some(swatch) = spec.swatch {
-                if spec.erase_cutout {
+                if let BrushSwatchTexture::Filter(texture) = swatch {
+                    let h = (label_band_y - preview_rect.y - m.spacing.xs).max(4.0);
+                    let strip = Rect::new(preview_rect.x, preview_rect.y, preview_rect.width, h);
+                    ctx.declare(strip).radius(m.radius.xs).image(texture, [0., 0., 1., 1.], Color::WHITE.with_alpha(content_alpha)).finish();
+                } else if spec.erase_cutout {
                     swatch.paint_cutout(ctx, theme, preview_rect, [row_rect.y + m.spacing.xs, label_band_y], content_alpha);
                 } else {
                     swatch.paint(ctx, theme, preview_rect, content_alpha);
@@ -1431,7 +1436,12 @@ impl<'a> ToolChoices<'a> {
 
 #[derive(Clone, Copy)]
 pub enum ToolNumberStyle {
-    Panel, Inline, Compact { vertical: bool, icon: &'static str }, Toolbar { icon: Option<&'static str> }, Bar { icon: Option<&'static str> },
+    Panel,
+    Inline,
+    Compact { vertical: bool, icon: &'static str },
+    Toolbar { icon: Option<&'static str> },
+    Bar { icon: Option<&'static str> },
+    ColorTrack(layer_ui::ColorTrackKind),
 }
 
 pub enum ToolField<'a> {
@@ -1559,6 +1569,7 @@ pub fn tool_row_height(row: &ToolPanelRow, width: f32, gap: f32) -> f32 {
             ToolOption::Numeric(_) => NUMBER_ROW_HEIGHT,
             ToolOption::Range { .. } => RANGE_ROW_HEIGHT,
             ToolOption::Action { .. } => tsm::CHECK_HEIGHT,
+            ToolOption::Property { .. } | ToolOption::Levels { .. } => 0.,
         },
         R::Sampler { source, .. } => (1 + usize::from(source.is_some())) as f32 * tsm::MEASURE_ROW_HEIGHT - gap,
         R::Modes { .. } | R::Buttons { .. } => tsm::SEGMENTED_HEIGHT,
@@ -1617,7 +1628,7 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
                 }
             }
             ToolOption::Gradient(control) => field(rect, F::Gradient(control)),
-            ToolOption::Numeric(_) | ToolOption::Range { .. } | ToolOption::Action { .. } => {}
+            ToolOption::Numeric(_) | ToolOption::Range { .. } | ToolOption::Action { .. } | ToolOption::Property { .. } | ToolOption::Levels { .. } => {}
         },
         R::Sampler { source, size } => field(rect, F::Choices(source.iter().chain([size]).collect())),
         R::Modes { items, .. } => field(rect, F::Buttons(ToolChoices::Panel(items), segmented, 7)),
@@ -1666,6 +1677,7 @@ pub fn place_tool_options<'a>(
                 let style = if *checkable && state.icon.is_none() { ToolControlStyle::Check { compact: true } } else { ToolControlStyle::Button };
                 (inset(tbm::OPTION_BTN_MIN_HEIGHT), F::Buttons(ToolChoices::One(ToolChoiceItem::Command(state)), style, 2))
             }
+            ToolOption::Property { .. } | ToolOption::Levels { .. } => continue,
         };
         place(i, r, field);
     }
@@ -1943,6 +1955,7 @@ pub fn tool_options_slot_sizes(
                         .clamp(tile_size, tbm::OPTION_ACTION_MAX_WIDTH),
                     row_h,
                 ],
+                ToolOption::Property { .. } | ToolOption::Levels { .. } => [0., row_h],
             };
             [width + 2. * tool_option_margin(opt, axis), height]
         })
@@ -2250,6 +2263,7 @@ mod tests {
                     BrushSwatchTexture::Bundled(_) if theme.palette.dark => ([0., 1. - span, 1., 1.], Color::WHITE),
                     BrushSwatchTexture::Bundled(_) => ([0., 0., 1., span], Color::WHITE),
                     BrushSwatchTexture::Mask(_) => ([0., 0., 1., 1.], theme.palette.brush_ink),
+                    BrushSwatchTexture::Filter(_) => ([0., 0., 1., 1.], Color::WHITE),
                 };
                 assert!(uv.iter().zip(expected_uv).all(|(a, b)| (a - b).abs() < 1e-6));
                 assert_eq!(tint, ink.with_alpha(0.45).0);

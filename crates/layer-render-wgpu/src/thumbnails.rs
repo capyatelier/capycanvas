@@ -121,6 +121,9 @@ impl WgpuRasterizer {
     /// Prepare at most four source or paint pages, or reduce a batch of
     /// changed layer pages, before requesting readback.
     pub fn prepare_thumbnail_batch(&mut self, target: ThumbnailTarget) -> Result<ThumbnailBatch, GpuRasterError> {
+        if self.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview) {
+            return Ok(ThumbnailBatch::Waiting);
+        }
         self.validate_thumbnail(target)?;
         if !self.ui_readback_ready() { return Ok(ThumbnailBatch::Waiting); }
         let source_target = self.thumbnail_source(target);
@@ -170,6 +173,9 @@ impl WgpuRasterizer {
         id: u64,
         target: ThumbnailTarget,
     ) -> Result<(), GpuRasterError> {
+        if self.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview) {
+            return Err(GpuRasterError::ThumbnailUnavailable(target));
+        }
         self.validate_thumbnail(target)?;
         let source_target = self.thumbnail_source(target);
         let mut encoder = crate::submission::CommandEncoder::new(

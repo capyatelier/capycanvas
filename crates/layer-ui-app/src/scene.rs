@@ -1125,6 +1125,11 @@ pub(crate) fn build_scene_inner(
                 output.requested_brush_swatches.push(id);
             }
         }
+        for id in state.requested_filter_previews.borrow_mut().drain(..) {
+            if !output.requested_filter_previews.contains(&id) {
+                output.requested_filter_previews.push(id);
+            }
+        }
         for id in snap.bubbles.iter().flat_map(|b| b.view.brush_previews()) {
             if state.panels.shared.brush_swatch_needs_request(id, snap.brush.toolbar_context_generation)
                 && !output.requested_brush_swatches.contains(&id)
@@ -1419,11 +1424,12 @@ fn paged_bar_surface(
         .as_deref()
         .and_then(|s| s.settings_bar_fit.as_ref().as_ref())
         .or_else(|| state.reports.settings_bar_pending.as_ref().map(|(_, (_, fit))| fit))?;
-    if fit.paged_sliders.len() < 2 {
+    let paged = fit.paged_group();
+    if paged.len() < 2 {
         return None;
     }
     let in_paged_slot = fit.items.iter().any(|slot| {
-        fit.paged_sliders.iter().any(|s| s == &slot.id)
+        paged.iter().any(|s| s == &slot.id)
             && layer_ui_kit::bounds_to_rect(slot.bounds)
                 .translate(bar_rect.x, bar_rect.y)
                 .contains(pos)

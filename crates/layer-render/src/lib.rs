@@ -1835,6 +1835,7 @@ pub trait CanvasRenderer {
     fn has_pending_submission(&self) -> bool { false }
     fn set_stamp_display(&mut self, _display: StampDisplay) {}
     fn set_live_edit_frame(&mut self, _frame: Option<LiveEditFrame>) {}
+    fn set_scene_preview_active(&mut self, _active: bool) {}
     fn take_live_edit_outcome(&mut self) -> Option<LiveEditOutcome> { None }
     fn expedite_pending_merge(&mut self) {}
     fn cancel_active_stamp(&mut self, _target: SourceTarget, _stroke_id: StrokeId) {}

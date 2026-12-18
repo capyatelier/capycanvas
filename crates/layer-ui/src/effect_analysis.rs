@@ -40,7 +40,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.rendering_suspended { return Ok(0); }
         if self.effect_analyses.epoch != self.state.document_file.epoch { self.clear_effect_analyses()?; }
         let mut tasks = std::mem::take(&mut self.effect_analyses);
-        let document = self.engine.document();
+        let document = self.filter_trial.as_ref().map_or_else(|| self.engine.document(), |trial| &trial.candidate);
         let time = self.engine.animation_time();
         let scene = document.scene();
         let ids: Vec<_> = scene.order().iter().copied().filter(|handle| scene.visible(*handle)

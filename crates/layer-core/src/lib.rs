@@ -2197,8 +2197,7 @@ impl Document {
         Arc::new(snapshot)
     }
     pub fn has_animated_effects(&self) -> bool {
-        let scene = self.scene();
-        scene.order().iter().copied().any(|h| scene.visible(h) && scene.effect(h).is_some_and(|e| e.animated()))
+        self.scene().has_animated_effects()
     }
     pub fn allocate_stroke_id(&mut self) -> StrokeId {
         let id = StrokeId(self.next_stroke_id);

@@ -636,3 +636,6 @@ resources-parameter-cell-size = ขนาดเซลล์
 resources-parameter-density = ความหนาแน่น
 resources-parameter-stretch = การยืด
 resources-parameter-variation = ความแปรผัน
+resources-filter-scope = ใช้กับ
+resources-filter-scope-layer = เลเยอร์
+resources-filter-scope-whole-image = ทั้งภาพ

@@ -143,6 +143,16 @@ impl ToolbarNumericBinding {
 pub enum ToolOption {
     Checklist { id: &'static str, label: std::sync::Arc<str>, items: Vec<ToolSetItem> },
     Gradient(Box<PropertyControl>),
+    Property {
+        layer: u64,
+        epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trial_serial: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        curve_white: Option<f32>,
+        control: Box<PropertyControl>,
+    },
+    Levels(Box<crate::LevelsBarModel>),
     Numeric(ToolSetting),
     /// One atomic interval field; endpoint edits use the existing setting IDs.
     Range {
@@ -180,6 +190,16 @@ impl ToolOption {
         match (self, other) {
             (Self::Checklist { id:a, items:x, .. }, Self::Checklist { id:b, items:y, .. }) => a==b && x.len()==y.len() && x.iter().zip(y).all(|(a,b)|a.action==b.action),
             (Self::Gradient(a),Self::Gradient(b))=>a.key==b.key && a.gradient.as_ref().map(|c|&c.destination)==b.gradient.as_ref().map(|c|&c.destination),
+            (
+                Self::Property { layer: al, epoch: ae, trial_serial: at, control: ac, .. },
+                Self::Property { layer: bl, epoch: be, trial_serial: bt, control: bc, .. },
+            ) => al == bl && ae == be && at == bt && ac.key == bc.key && ac.kind == bc.kind && ac.paper.is_some() == bc.paper.is_some(),
+            (Self::Levels(a), Self::Levels(b)) => {
+                a.layer == b.layer
+                    && a.epoch == b.epoch
+                    && a.trial_serial == b.trial_serial
+                    && a.markers().iter().zip(b.markers()).all(|(x, y)| x.key == y.key)
+            }
             (Self::Numeric(a), Self::Numeric(b)) => {
                 a.id == b.id && a.group_id == b.group_id && a.numeric.same_rules(&b.numeric)
             }

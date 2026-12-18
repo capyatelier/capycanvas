@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use accesskit::{NodeId, Role};
 use ctk::a11y::focusable_node;
 use ctk::{
@@ -8,8 +9,8 @@ use ctk_scene::{CursorIcon, Rect, TextAlign};
 use layer_core::EffectValue;
 use layer_ui::{
     ContactPhase, ContextMenu, CurveEditorAction, CurveEditorTarget, EffectAction,
-    ImportReportAction, MessageId, Panel, PaperPickerAction, PropertyHeaderPart, PropertyKind,
-    PropertyColorTarget, UiAction,
+    ImportReportAction, MessageId, NumericControl, Panel, PaperPickerAction, PropertyHeaderPart,
+    PropertyKind, PropertyColorTarget, UiAction,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_contact, curve_key, curve_remove};
 use layer_ui_kit::components::charts::{
@@ -28,7 +29,104 @@ use crate::panels::{
     menu_choice, paint_context_menu_button, bind_panel_button, PanelButtonOptions, PanelIcon, paint_panel_icon_button,
 };
 
-struct CurveDrag { layer_id: u64, key: String, epoch: u64, inset: f32, rect: Rect }
+pub(super) struct PropertyBinding<'a> {
+    pub layer: u64,
+    pub epoch: u64,
+    pub trial_serial: Option<u64>,
+    pub control: &'a layer_ui::PropertyControl,
+    pub enabled: bool,
+}
+
+impl<'a> PropertyBinding<'a> {
+    pub fn number(
+        &self,
+        numeric: &'a NumericControl,
+        label: &'a str,
+        style: ToolNumberStyle,
+        route_opacity: bool,
+    ) -> BoundNumber<'a> {
+        let value = match self.control.value { EffectValue::Number(v) => v, _ => 0.0 };
+        let id = if route_opacity && self.control.key == "opacity" {
+            SliderId::LayerOpacity(self.layer)
+        } else {
+            SliderId::LayerProperty { layer: self.layer, key: self.control.key.clone() }
+        };
+        BoundNumber {
+            id,
+            label,
+            tooltip: &self.control.label,
+            numeric,
+            value,
+            style,
+            dynamics: None,
+            reset: None,
+            enabled: self.enabled,
+        }
+    }
+
+    pub fn toggle(&self) -> (bool, UiAction) {
+        let on = matches!(self.control.value, EffectValue::Toggle(true));
+        let action = UiAction::Effect {
+            action: EffectAction::Set {
+                layer: self.layer,
+                key: self.control.key.clone(),
+                value: EffectValue::Toggle(!on),
+            },
+        };
+        (on, action)
+    }
+
+    pub fn paper(&self, options: &'a [Arc<str>]) -> (&'a str, UiAction) {
+        let idx = match self.control.value { EffectValue::Choice(i) => i as usize, _ => 0 };
+        let chosen = options.get(idx).or_else(|| options.first()).map_or("", |s| s.as_ref());
+        (chosen, UiAction::PaperPicker { action: PaperPickerAction::Open { layer: self.layer } })
+    }
+
+    pub fn color(&self, ctx: &PanelContentContext<'_>) -> (Option<layer_core::color::RgbColor>, bool, UiAction) {
+        let color = match self.control.value { EffectValue::Color(c) => Some(c), _ => None };
+        let enabled = self.enabled && color.is_some();
+        let target = PropertyColorTarget {
+            document_epoch: ctx.snapshot.document.document_file.epoch,
+            property_epoch: self.epoch,
+            layer: self.layer,
+            key: self.control.key.clone(),
+            trial_serial: self.trial_serial,
+        };
+        (color, enabled, UiAction::PropertyColorMenu { target })
+    }
+
+    pub fn paint_curve(
+        &self,
+        ctx: &mut PanelContentContext<'_>,
+        rect: Rect,
+        white: Option<f32>,
+        node: NodeId,
+        author: String,
+    ) -> bool {
+        if let Some(view) = self.control.curve_editor() {
+            CurveEditor { view: &view, white, disabled: !self.enabled, directions: None }.paint(&mut ctx.paint, ctx.theme, rect);
+        }
+        ctx.record(ElementKind::CustomDrawing, rect, Some(&self.control.label));
+        if !self.enabled {
+            return false;
+        }
+        let part = PanelPart::CurvePlot {
+            layer_id: self.layer,
+            key: self.control.key.clone(),
+            label: self.control.label.clone(),
+            epoch: self.control.curve.as_ref().map_or(self.epoch, |c| c.epoch),
+            inset: self.control.curve.as_ref().map_or(0.0, |c| c.inset),
+            points: match &self.control.value { EffectValue::Curve(points) => points.len(), _ => 0 },
+        };
+        if let Some((_, wr)) = ctx.mount_control(rect, part, crate::panel_ctx::MountedFocus::Numeric.control(node, CursorIcon::Default), None) {
+            ctx.declare(None, node, || focusable_node(Role::Canvas, author, &self.control.label, wr));
+            return true;
+        }
+        false
+    }
+}
+
+pub(super) struct CurveDrag { layer_id: u64, key: String, epoch: u64, inset: f32, rect: Rect }
 
 impl CurveDrag {
     fn contact_msg(&self, phase: ContactPhase, pos: [f32; 2]) -> AppIntent {
@@ -36,12 +134,12 @@ impl CurveDrag {
     }
 }
 
-fn curve_intent(layer: u64, key: &str, action: CurveEditorAction) -> AppIntent {
+pub(super) fn curve_intent(layer: u64, key: &str, action: CurveEditorAction) -> AppIntent {
     AppIntent::from(UiAction::CurveEditor { target: CurveEditorTarget::Effect { layer, key: key.into() }, action })
 }
 
 #[derive(Default)]
-struct CurveClicks { tracker: ctk::DoubleClickTracker<(u64, String)>, points: usize }
+pub(super) struct CurveClicks { tracker: ctk::DoubleClickTracker<(u64, String)>, points: usize }
 
 pub struct PropertiesPanel {
     pub(crate) sliders: AppSliderGroup,
@@ -58,7 +156,7 @@ impl PropertiesPanel {
         Self { sliders, scroll: ScrollView::new(scroll_key), curve_drag: None, curve_clicks: CurveClicks::default(), gradient: Default::default(), numbers: NumericPanelControls::new(Panel::Properties, secondary) }
     }
 
-    fn curve_pointer(curve_drag: &mut Option<CurveDrag>, clicks: &mut CurveClicks, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect) -> Option<Update<AppIntent>> {
+    pub(super) fn curve_pointer(curve_drag: &mut Option<CurveDrag>, clicks: &mut CurveClicks, event: &PointerEvent, part: Option<&PanelPart>, rect: Rect) -> Option<Update<AppIntent>> {
         match event.phase {
             PointerPhase::Down => {
                 let Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, points, .. }) = part else { return None };
@@ -77,6 +175,32 @@ impl PropertiesPanel {
                 let ph = if event.phase == PointerPhase::Up { ContactPhase::Up } else { ContactPhase::Cancel };
                 Update::intent(d.contact_msg(ph, event.pos)).with_release()
             }),
+        }
+    }
+
+    pub(super) fn cancel_curve(curve_drag: &mut Option<CurveDrag>) -> Update<AppIntent> {
+        curve_drag.take().map_or_else(Update::ignored, |d| {
+            Update::intent(d.contact_msg(ContactPhase::Cancel, [d.rect.x, d.rect.y])).with_release()
+        })
+    }
+
+    pub(super) fn curve_event(
+        curve_drag: &mut Option<CurveDrag>,
+        clicks: &mut CurveClicks,
+        event: &PanelEvent<'_, '_>,
+    ) -> Option<Update<AppIntent>> {
+        match event {
+            PanelEvent::Pointer { event, part, hit_rect, .. } => Self::curve_pointer(curve_drag, clicks, event, *part, *hit_rect),
+            PanelEvent::SecondaryClick { event, part: Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, .. }), hit_rect, .. } =>
+                Some(Update::intent(curve_intent(*layer_id, key, curve_remove(*hit_rect, *inset, *epoch, event.pos, None)))),
+            PanelEvent::Key { key: press, phase: ctk::KeyPhase::Down(_), hit: Some(hit), ctx, .. } => ctx.parts.with_panel(*hit, |_, part| {
+                let PanelPart::CurvePlot { layer_id, key, epoch, .. } = part else { return None };
+                let [down, up] = curve_key(*epoch, press)?;
+                let mut update = Update::intent(curve_intent(*layer_id, key, down));
+                update.push_intent(curve_intent(*layer_id, key, up));
+                Some(update)
+            }).flatten(),
+            _ => None,
         }
     }
 }
@@ -169,35 +293,33 @@ impl PanelModule for PropertiesPanel {
                 if let Some((sec, rect)) = section {
                     ctx.text(rect, sec, TextRole::SectionHeading, TextAlign::Start);
                 }
+                let prop = PropertyBinding { layer: layer_id, epoch: props.epoch, trial_serial: None, control, enabled: row_enabled };
                 let set_effect = |value| UiAction::Effect { action: EffectAction::Set { layer: layer_id, key: control.key.clone(), value } };
                 if matches!(control.kind, PropertyKind::Toggle | PropertyKind::Choice { .. } | PropertyKind::Color { .. }) {
                     ctx.text(rects.label, label, TextRole::Body, TextAlign::Start);
                 }
                 match &control.kind {
                     PropertyKind::Number { numeric } => {
-                        let value = match control.value { EffectValue::Number(v) => v, _ => 0.0 };
-                        let id = if control.key == "opacity" { SliderId::LayerOpacity(layer_id) } else { SliderId::LayerProperty { layer: layer_id, key: control.key.clone() } };
-                        self.numbers.paint_number(ctx, rects.primary, BoundNumber { id, label, tooltip: label, numeric, value, style: ToolNumberStyle::Panel, dynamics: None, reset: None, enabled: row_enabled });
+                        self.numbers.paint_number(ctx, rects.primary, prop.number(numeric, label, ToolNumberStyle::Panel, true));
                     }
                     PropertyKind::Toggle => {
-                        let on = matches!(control.value, EffectValue::Toggle(true));
+                        let (on, action) = prop.toggle();
                         let (sw_r, key) = (rects.primary, hash_key(("property-toggle", layer_id, control.key.as_str())));
                         let state = ctx.action_state(key, row_enabled);
                         paint_property_toggle(&mut ctx.paint, ctx.theme, sw_r, on, state);
                         ctx.record(ElementKind::Toggle, sw_r, None);
                         let author = ctx.declares_a11y().then(|| format!("property-{}", control.key));
-                        bind_panel_button(ctx, sw_r, key, set_effect(EffectValue::Toggle(!on)), label, PanelButtonOptions {
+                        bind_panel_button(ctx, sw_r, key, action, label, PanelButtonOptions {
                             author_id: author.as_deref(), role: Role::Switch, toggled: Some(on), enabled: row_enabled, ..Default::default()
                         });
                     }
                     PropertyKind::Choice { options } if control.paper.is_some() => {
-                        let chosen = options.get(match control.value { EffectValue::Choice(i) => i as usize, _ => 0 }).map_or("", |s| s.as_ref());
+                        let (chosen, action) = prop.paper(options);
                         let key = hash_key(("property-paper", layer_id, control.key.as_str()));
                         let state = ctx.action_state(key, row_enabled);
                         ctx.with_inventory(|paint, theme, record| layer_ui_kit::components::controls::paint_panel_menu(
                             paint, theme, layer_ui_kit::CapyMenuButton::ChoiceField, rects.primary, None, chosen, state, record));
-                        bind_panel_button(ctx, rects.primary, key, UiAction::PaperPicker { action: PaperPickerAction::Open { layer: layer_id } }, label,
-                            PanelButtonOptions { enabled: row_enabled, ..Default::default() });
+                        bind_panel_button(ctx, rects.primary, key, action, label, PanelButtonOptions { enabled: row_enabled, ..Default::default() });
                     }
                     PropertyKind::Choice { options } => {
                         let idx = match control.value { EffectValue::Choice(i) => i as usize, _ => 0 };
@@ -210,16 +332,11 @@ impl PanelModule for PropertiesPanel {
                         paint_context_menu_button(ctx, rects.primary, layer_ui_kit::CapyMenuButton::ChoiceField, None, chosen, key, model);
                     }
                     PropertyKind::Color { .. } => {
-                        let color = match control.value { EffectValue::Color(c) => Some(c), _ => None };
+                        let (color, enabled, action) = prop.color(ctx);
                         let (swatch, bucket) = (rects.primary, rects.secondary);
                         let swatch_key = hash_key(("property-color-edit", layer_id, control.key.as_str()));
-                        let enabled = row_enabled && color.is_some();
                         ctx.color_swatch(swatch, color, swatch_key, enabled, label);
-                        let target = PropertyColorTarget {
-                            document_epoch: snapshot.document.document_file.epoch, property_epoch: props.epoch,
-                            layer: layer_id, key: control.key.clone(),
-                        };
-                        bind_panel_button(ctx, swatch, swatch_key, UiAction::PropertyColorMenu { target }, label, PanelButtonOptions { enabled, ..Default::default() });
+                        bind_panel_button(ctx, swatch, swatch_key, action, label, PanelButtonOptions { enabled, ..Default::default() });
                         if let (Some(br), Some(action)) = (bucket, &control.color_action) {
                             let key = hash_key(("property-color-bucket", layer_id, control.key.as_str()));
                             let caption = snapshot.settings.localization.text(MessageId::NATIVE_COLOR_USE_SELECTED);
@@ -228,20 +345,9 @@ impl PanelModule for PropertiesPanel {
                         }
                     }
                     PropertyKind::Curve => {
-                        let plot_r = rects.primary;
-                        if let Some(view) = control.curve_editor() {
-                            CurveEditor { view: &view, white: props.curve_white, disabled: !row_enabled, directions: None }.paint(&mut ctx.paint, ctx.theme, plot_r);
-                        }
-                        ctx.record(ElementKind::CustomDrawing, plot_r, None);
-                        if row_enabled {
-                            let part = PanelPart::CurvePlot { layer_id, key: control.key.clone(), label: control.label.clone(),
-                                epoch: control.curve.as_ref().map_or(0, |c| c.epoch), inset: control.curve.as_ref().map_or(0.0, |c| c.inset),
-                                points: match &control.value { EffectValue::Curve(points) => points.len(), _ => 0 } };
-                            let node = ctx.scoped_node(NodeId(CURVE_PLOT_BASE + curve_seq));
-                            if let Some((_, wr)) = ctx.mount_control(plot_r, part, crate::panel_ctx::MountedFocus::Numeric.control(node, CursorIcon::Default), None) {
-                                ctx.declare(None, node, || focusable_node(Role::Canvas, format!("property-{}-curve", control.key), label, wr));
-                                curve_seq += 1;
-                            }
+                        let node = ctx.scoped_node(NodeId(CURVE_PLOT_BASE + curve_seq));
+                        if prop.paint_curve(ctx, rects.primary, props.curve_white, node, format!("property-{}-curve", control.key)) {
+                            curve_seq += 1;
                         }
                         ctx.text(rects.label, label, TextRole::CaptionSecondary, TextAlign::Start);
                     }
@@ -256,20 +362,7 @@ impl PanelModule for PropertiesPanel {
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         let (gradient, curve_drag, clicks) = (&mut self.gradient, &mut self.curve_drag, &mut self.curve_clicks);
         self.numbers.dispatch(&mut self.sliders, Some(&mut self.scroll), event, |_, event| {
-            let gradient = gradient.event(event);
-            match event {
-                PanelEvent::Pointer { event, part, hit_rect, .. } => gradient.or_else(|| Self::curve_pointer(curve_drag, clicks, event, *part, *hit_rect)),
-                PanelEvent::SecondaryClick { event, part: Some(PanelPart::CurvePlot { layer_id, key, epoch, inset, .. }), hit_rect, .. } =>
-                    Some(Update::intent(curve_intent(*layer_id, key, curve_remove(*hit_rect, *inset, *epoch, event.pos, None)))),
-                PanelEvent::Key { key: press, phase: ctk::KeyPhase::Down(_), hit: Some(hit), ctx, .. } => gradient.or_else(|| ctx.parts.with_panel(*hit, |_, part| {
-                    let PanelPart::CurvePlot { layer_id, key, epoch, .. } = part else { return None };
-                    let [down, up] = curve_key(*epoch, press)?;
-                    let mut update = Update::intent(curve_intent(*layer_id, key, down));
-                    update.push_intent(curve_intent(*layer_id, key, up));
-                    Some(update)
-                }).flatten()),
-                _ => gradient,
-            }
+            gradient.event(event).or_else(|| Self::curve_event(curve_drag, clicks, event))
         })
     }
 }

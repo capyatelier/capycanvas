@@ -203,6 +203,7 @@ pub enum NumberRowMode {
     Compact { icon: &'static str },
     Toolbar { thumb: TransformId, icon: Option<&'static str> },
     Bar { fill: f32, zero: Option<f32>, thumb: TransformId, icon: Option<&'static str> },
+    ColorTrack { kind: layer_ui::ColorTrackKind, zero: Option<f32>, thumb: TransformId },
 }
 
 impl NumberRowMode {
@@ -216,6 +217,11 @@ impl NumberRowMode {
                 zero: (numeric.soft_min < 0.0 && numeric.soft_max > 0.0).then(|| resolve_slider_fill_and_text(numeric, 0.0).0),
                 thumb,
                 icon,
+            },
+            ToolNumberStyle::ColorTrack(kind) => Self::ColorTrack {
+                kind,
+                zero: (numeric.min < 0.0 && numeric.max > 0.0).then(|| resolve_slider_fill_and_text(numeric, 0.0).0),
+                thumb,
             },
             ToolNumberStyle::Panel => match numeric.kind {
                 NumericKind::Slider => Self::Slider { fill, thumb_transform: thumb },
@@ -692,6 +698,11 @@ impl NumberRowLayout {
                 });
                 Self { label_rect: Rect::ZERO, readout_rect, track_rect: Some(track), hit_rect: track, dial_rect: None }
             }
+            ToolNumberStyle::ColorTrack(_) => {
+                let (strip_hit, readout_rect) = super::header::canvas_bar_color_track_rects(rect, theme, numeric);
+                let travel = super::header::color_track_travel_rect(strip_hit);
+                Self { label_rect: Rect::ZERO, readout_rect, track_rect: Some(travel), hit_rect: strip_hit, dial_rect: None }
+            }
         }
     }
 }
@@ -756,6 +767,23 @@ impl NumberRow<'_> {
                         .text(self.readout, m.typography.label, fg, TextAlign::End).text_tabular_nums(true).max_lines(Some(1)).finish();
                 }
             }
+            NumberRowMode::ColorTrack { kind, zero, thumb } => {
+                let travel = layout.track_rect.expect("color track travel");
+                super::header::paint_canvas_bar_color_track(
+                    ctx,
+                    theme,
+                    super::header::ColorTrackDraw {
+                        strip_hit: layout.hit_rect,
+                        travel,
+                        readout_rect: layout.readout_rect,
+                        kind,
+                        zero,
+                        thumb,
+                        readout: idle_readout,
+                        state: self.row_state,
+                    },
+                );
+            }
             _ => return self.paint_panel(ctx, theme),
         }
         if self.editor.is_some() || self.readout_state.is_focus_visible() {
@@ -769,7 +797,7 @@ impl NumberRow<'_> {
         use super::ElementKind as E;
         match self.mode {
             NumberRowMode::Compact { .. } => record(E::Slider, rect, Some(self.readout)),
-            NumberRowMode::Toolbar { .. } | NumberRowMode::Bar { .. } => record(E::Slider, self.layout.hit_rect, None),
+            NumberRowMode::Toolbar { .. } | NumberRowMode::Bar { .. } | NumberRowMode::ColorTrack { .. } => record(E::Slider, self.layout.hit_rect, None),
             NumberRowMode::Slider { .. } if self.layout.label_rect.is_empty() => record(E::Slider, self.layout.hit_rect, None),
             _ => record(E::Slider, rect, Some(self.label)),
         }
@@ -873,7 +901,7 @@ impl NumberRow<'_> {
                 }
             }
             NumberRowMode::Number => {}
-            NumberRowMode::Compact { .. } | NumberRowMode::Toolbar { .. } | NumberRowMode::Bar { .. } => unreachable!(),
+            NumberRowMode::Compact { .. } | NumberRowMode::Toolbar { .. } | NumberRowMode::Bar { .. } | NumberRowMode::ColorTrack { .. } => unreachable!(),
         }
 
         layout

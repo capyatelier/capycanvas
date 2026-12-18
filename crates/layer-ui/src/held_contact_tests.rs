@@ -287,7 +287,7 @@ fn a_paper_that_loads_during_a_stroke_applies_after_it() {
     s.frame(1, 1).unwrap();
     let paper = crate::occurrence_token(s.engine.document().bottom_paper().unwrap());
     let id = "01".repeat(32);
-    s.papers.pending = Some(crate::paper_library::PendingPaper { id: id.clone(), layer: paper, epoch: s.state.document_file.epoch, image: None });
+    s.papers.pending = Some(crate::paper_library::PendingPaper { id: id.clone(), layer: paper, epoch: s.state.document_file.epoch, trial_serial: None, image: None });
     assert!(s.frame_demand() == layer_render::FrameDemand::Wait, "Waiting for the Paper image does not poll frames");
     s.pen(event(&s, 1, PenPhase::Down, 0.5));
     s.frame(2, 2).unwrap();

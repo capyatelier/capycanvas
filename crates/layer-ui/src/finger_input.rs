@@ -122,7 +122,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             reply.handled = true;
                             return Ok(true);
                         }
-                    } else if self.finger_drawing() && self.interaction.pointer.is_none()
+                    } else if self.filter_trial.is_none() && self.finger_drawing() && self.interaction.pointer.is_none()
                         && !self.uses_fill_gesture() && self.navigation_mode().is_none()
                         && !self.zen_peek.swiping()
                         && !self.workspace_transition && !self.workspace_read_only() && !self.state.settings_open

@@ -988,7 +988,13 @@ fn opening_a_phone_menu_page_repaints_the_menu_not_only_capys_bridge() {
     phone.apply(actions);
     phone.now += 1_000_000_000;
     phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
-    let (page, row) = (menu_rect(&phone, M::Page).unwrap(), menu_rect(&phone, M::Row([1, 0])).unwrap());
+    let view = phone.snap.phone_menu.clone().expect("phone menu is open");
+    let root = view.pages.iter().find(|page| page.parent.is_none()).unwrap();
+    let submenu = root.sections.iter().enumerate()
+        .flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
+        .find_map(|(pos, row)| row.target.is_some().then_some(pos))
+        .expect("main page lists a submenu");
+    let (page, row) = (menu_rect(&phone, M::Page).unwrap(), menu_rect(&phone, M::Row(submenu)).unwrap());
     let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
     assert!(matches!(actions.as_slice(), [UiAction::Phone { action: PhoneAction::MenuSelect { .. } }]), "{actions:?}");
     for action in actions { phone.session.dispatch(action).unwrap(); }
@@ -1287,13 +1293,14 @@ fn edit_last_stroke_short_phone_sheets_collapse_pad_and_keep_switch_clickable() 
 #[test]
 fn open_phone_menu_covers_settings_bars_in_portrait_and_landscape() {
     use crate::hit::ComponentKey;
-    use layer_ui::{CommandId, LayerAction, LayerCanvasTool, RegionSource};
+    use layer_ui::{CommandId, EffectAction, LayerAction, LayerCanvasTool, RegionSource, ToolOption};
     use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
 
-    enum BarCase { Lasso, Fill }
+    enum BarCase { Lasso, Fill, GaussianBlur }
     let cases = [
         ("lasso", BarCase::Lasso),
         ("fill", BarCase::Fill),
+        ("gaussian_blur", BarCase::GaussianBlur),
     ];
 
     for viewport in [[390., 844.], [844., 390.]] {
@@ -1304,6 +1311,17 @@ fn open_phone_menu_covers_settings_bars_in_portrait_and_landscape() {
                 BarCase::Fill => phone.apply([UiAction::Layer {
                     action: LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: RegionSource::Auto } },
                 }]),
+                BarCase::GaussianBlur => {
+                    phone.apply([UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }]);
+                    let layer = phone.snap.settings_bar.as_ref().as_ref().expect("filter bar")
+                        .items.iter().find_map(|item| match &item.option {
+                            ToolOption::Property { layer, .. } => Some(*layer),
+                            _ => None,
+                        }).expect("filter trial layer");
+                    phone.apply([UiAction::Effect {
+                        action: EffectAction::Set { layer, key: "sigma".into(), value: layer_core::EffectValue::Number(12.) },
+                    }]);
+                }
             }
             let bar_bounds = phone.snap.bar_presentation(layer_ui::CanvasBarSlot::Settings)
                 .and_then(|p| p.layout)
@@ -1382,6 +1400,18 @@ fn open_phone_menu_covers_settings_bars_in_portrait_and_landscape() {
             assert!(phone.session.state().requests.iter().any(|r| matches!(
                 r.kind, layer_ui::HostRequestKind::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen }
             )));
+            if matches!(case, BarCase::GaussianBlur) {
+                let sigma = phone.snap.settings_bar.as_ref().as_ref().and_then(|bar| {
+                    bar.items.iter().find_map(|item| match &item.option {
+                        ToolOption::Property { control, .. } if control.key == "sigma" => match control.value {
+                            layer_core::EffectValue::Number(v) => Some(v),
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                });
+                assert_eq!(sigma, Some(12.), "{viewport:?}: Gaussian Blur sigma unchanged after menu taps");
+            }
         }
     }
 }

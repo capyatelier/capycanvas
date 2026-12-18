@@ -31,13 +31,14 @@ impl StopDrag {
 fn color_target(
     target: &GradientDestination,
     index: usize,
-    (document_epoch, original): &(u64, Box<layer_core::GradientDefinition>),
+    (document_epoch, trial_serial, original): &(u64, Option<u64>, Box<layer_core::GradientDefinition>),
 ) -> GradientColorTarget {
     GradientColorTarget {
         document_epoch: *document_epoch,
         destination: target.clone(),
         index,
         original: (**original).clone(),
+        trial_serial: *trial_serial,
     }
 }
 
@@ -209,7 +210,7 @@ impl GradientEditor {
         ctx.bind_standalone_numeric(id, layout.position, &numeric, position, interior, editing.is_some());
         button(ctx, layout.remove, &loc.text(MessageId::NATIVE_COLOR_REMOVE_STOP), "layer-minus-symbolic", "remove", GradientEdit::remove_stop(model.selected), interior);
         ctx.color_swatch(layout.color, Some(stop.color), key("color"), enabled, &control.label);
-        let color_target = GradientColorTarget { document_epoch: snapshot.document.document_file.epoch, destination: model.destination.clone(), index: model.selected, original: gradient.clone() };
+        let color_target = GradientColorTarget { document_epoch: snapshot.document.document_file.epoch, destination: model.destination.clone(), index: model.selected, original: gradient.clone(), trial_serial: model.trial_serial };
         let color_author = ctx.declares_a11y().then(|| author("stop-color"));
         bind_panel_button(ctx, layout.color, key("color"), UiAction::GradientColorMenu { target: color_target }, &loc.text(MessageId::NATIVE_COLOR_EDIT), PanelButtonOptions { enabled, author_id: color_author.as_deref(), ..Default::default() });
         button(ctx, layout.bucket, &loc.text(MessageId::NATIVE_COLOR_USE_SELECTED), "layer-fill-symbolic", "bucket", GradientEdit::UseCurrentColor { index: model.selected }, enabled);
@@ -225,7 +226,7 @@ impl GradientEditor {
         ctx.gradient_bar_geometry(geometry, Radii::uniform(m.radius.control), gradient, Some(model.selected), bar_state);
         ctx.record(ElementKind::CustomDrawing, geometry.rect, Some(&control.label));
         if !enabled { return; }
-        let tap_color = geometry.inset_stops.then(|| (ctx.snapshot.document.document_file.epoch, Box::new(gradient.clone())));
+        let tap_color = geometry.inset_stops.then(|| (ctx.snapshot.document.document_file.epoch, model.trial_serial, Box::new(gradient.clone())));
         let part = PanelPart::GradientBar {
             target: target.clone(), positions: gradient.stops.iter().map(|s| s.position).collect(),
             selected: model.selected, can_add: model.can_add, node: bar_node, tap_color: tap_color.clone(),

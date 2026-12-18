@@ -187,7 +187,7 @@ pub(super) fn controls(token: u64, application: &EffectApplication, document: &D
     ]
 }
 
-pub(super) enum PaperEdit {
+pub(crate) enum PaperEdit {
     Applied(EffectApplication),
     Load(String),
 }
@@ -200,7 +200,7 @@ pub(super) fn with_texture(application: &EffectApplication, texture: Option<Text
     Ok(edited)
 }
 
-pub(super) fn edited(application: &EffectApplication, document: &Document, retained: &[layer_core::Image], papers: &PaperLibrary, key: &str, value: &EffectValue, l: &Localizer) -> Option<Result<PaperEdit, String>> {
+pub(crate) fn edited(application: &EffectApplication, document: &Document, retained: &[layer_core::Image], papers: &PaperLibrary, key: &str, value: &EffectValue, l: &Localizer) -> Option<Result<PaperEdit, String>> {
     if !paper::is_paper(&application.program) { return None; }
     let invalid = || l.text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string();
     let mut edited = application.clone();

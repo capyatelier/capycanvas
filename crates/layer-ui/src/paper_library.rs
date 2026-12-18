@@ -278,6 +278,7 @@ pub struct PaperCapture {
     pub retained: Vec<Image>,
     epoch: u64,
     document: PortableId,
+    trial_serial: Option<u64>,
 }
 impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
     pub fn capture_paper(&self, request: Option<u32>) -> Result<PaperCapture, String> {
@@ -287,12 +288,16 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         }).ok_or_else(|| PaperLibraryError::Unsupported.message(self.localization()))).transpose()?;
         let image = match &action { Some(PaperRequest::Add { layer, .. }) => self.paper_image(*layer), _ => None };
         let retained = if matches!(&action, Some(PaperRequest::Load { .. } | PaperRequest::Import { .. })) { self.paper_sources() } else { Vec::new() };
-        Ok(PaperCapture { request, action, image, retained, epoch: self.state().document_file.epoch, document: self.engine().document().artwork.id })
+        let trial_serial = match &action {
+            Some(PaperRequest::Import { layer: Some(layer) } | PaperRequest::Add { layer, .. }) => self.filter_trial_serial_for(*layer),
+            _ => self.active_filter_trial_serial(),
+        };
+        Ok(PaperCapture { request, action, image, retained, epoch: self.state().document_file.epoch, document: self.engine().document().artwork.id, trial_serial })
     }
     /// An Import… that only adds a paper to the library, for New drawing.
     pub fn capture_library_import(&self) -> PaperCapture {
         PaperCapture { request: None, action: Some(PaperRequest::Import { layer: None }), image: None, retained: self.paper_sources(),
-            epoch: self.state().document_file.epoch, document: self.engine().document().artwork.id }
+            epoch: self.state().document_file.epoch, document: self.engine().document().artwork.id, trial_serial: None }
     }
     /// Applies a finished library request and completes it. A late import
     /// into a changed drawing only refreshes the library.
@@ -303,7 +308,13 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             Ok(PaperResult::Entries(entries)) => self.set_paper_library(entries).map(Some),
             Ok(PaperResult::Loaded(id, image, mask)) if !cancelled => self.paper_loaded(&id, image, mask).map(Some),
             Ok(PaperResult::Loaded(..)) => Ok(None),
-            Ok(PaperResult::Imported(layer, id, image, mask, entries)) if current && !cancelled => self.paper_imported(capture.request, layer, entries, &id, image, mask).map(Some),
+            Ok(PaperResult::Imported(layer, id, image, mask, entries))
+                if current
+                    && !cancelled
+                    && (layer.is_none() || capture.trial_serial == layer.and_then(|l| self.filter_trial_serial_for(l))) =>
+            {
+                self.paper_imported(capture.request, layer, entries, &id, image, mask).map(Some)
+            }
             Ok(PaperResult::Imported(_, _, _, _, entries)) => self.set_paper_library(entries).map(Some),
             Ok(PaperResult::TipEntries(entries)) => self.set_tip_library(entries).map(Some),
             Ok(PaperResult::TipLoaded(id, width, height, pixels)) if !cancelled => self.tip_loaded(&id, width, height, pixels).map(Some),
@@ -327,6 +338,7 @@ pub(crate) struct PendingPaper {
     pub id: String,
     pub layer: u64,
     pub epoch: u64,
+    pub trial_serial: Option<u64>,
     pub image: Option<Image>,
 }
 

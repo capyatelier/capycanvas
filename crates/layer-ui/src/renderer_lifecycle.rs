@@ -231,6 +231,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         else { Err(DocumentTransportRefusal::SwitchOperation.message(self.localization()).to_string()) }
     }
     pub fn hold_document_switch(&mut self) -> Result<DocumentSwitch, String> {
+        let _ = self.discard_filter_trial_internal();
         self.release_switch_contacts();
         self.prepare_document_action()?;
         self.prepare_parking()?;
@@ -275,7 +276,15 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     /// Retire an idle drawing after input submission and backing publication.
     /// Its renderer can later be replaced on this same session.
+    fn retire_renderer_work(&mut self) {
+        let _ = self.discard_filter_trial_internal();
+        self.cancel_auto_levels();
+        self.cancel_histogram();
+        self.cancel_effect_analyses();
+    }
+
     pub fn park_document(&mut self) -> Result<layer_core::raster_storage::RetainedTiles, String> {
+        self.clear_trial_effect_gesture();
         if !self.can_park_document() {
             return Err("Finish the current operation before switching drawings".into());
         }
@@ -292,7 +301,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.disable_edit_last_stroke();
         self.finish_parking_capture();
         self.release_idle_document_buffers();
-        self.cancel_auto_levels();self.cancel_histogram();self.cancel_effect_analyses();
+        self.retire_renderer_work();
         self.rendering_suspended = true;
         self.storage_activity.set_busy(false);self.storage_activity.touch();
         self.drawing_switch_pending = true;
@@ -518,7 +527,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.input_pending = false;
         self.pen_contact = false;
         self.discard_render_requests();
-        self.cancel_auto_levels();self.cancel_histogram();self.cancel_effect_analyses();
+        self.retire_renderer_work();
         self.rendering_suspended = true;
         self.storage_activity.set_busy(false);self.storage_activity.touch();
         self.recover_failed_edits(interrupted_selection, None)?;
@@ -567,7 +576,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.recover_failed_rasters().map_err(error)?;
         }
         self.discard_render_requests();
-        self.cancel_auto_levels();self.cancel_histogram();self.cancel_effect_analyses();
+        self.retire_renderer_work();
         let previous = self.engine.replace_backend(renderer).map_err(error)?;
         self.reupload_cached_tips();
         self.notices.filter_limits_reached(self.filter_limit_counts());

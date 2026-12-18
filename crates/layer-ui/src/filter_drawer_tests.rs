@@ -4,8 +4,10 @@ fn paper_color(document:&layer_core::Document)->Option<layer_core::color::RgbCol
 }
 fn filters() -> (UiSession<Recorder>, u32) {
     let mut s = session(Platform::Gtk);
+    let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    layout.settings_presentation = Some(SettingsPresentation::Panels);
     s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState {
-        layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default()
+        layout, ..WorkspaceState::default()
     }) }).unwrap();
     let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {
         control: ToolbarControl::Panel { panel: Panel::Adjustments }
@@ -667,7 +669,7 @@ fn property_color_request_preserves_value_and_rejects_stale_accept() {
     let original = field.value.clone();
     let target = crate::PropertyColorTarget {
         document_epoch: session.state.document_file.epoch, property_epoch: view.epoch,
-        layer: view.layer.unwrap(), key: field.key.clone(),
+        layer: view.layer.unwrap(), key: field.key.clone(), trial_serial: None,
     };
     session.dispatch(UiAction::PropertyColorMenu { target: target.clone() }).unwrap();
     assert!(session.state.requests.iter().any(|r| matches!(&r.kind, crate::HostRequestKind::PropertyColor { target: actual, .. } if actual == &target)));

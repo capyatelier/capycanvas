@@ -78,7 +78,7 @@ pub(crate) enum PanelPartKey {
     Action(u64), CircleAction(u64), Menu(u64), Local(u64), Slider(SliderId), NumericReadout(SliderId),
     NumericLabel(SliderId), NumericDial(SliderId), NumericRange(SliderId, SliderId),
     ScrollArea(ScrollAreaKey), Scrollbar(ScrollAreaKey), ToolbarTile(u32), LayerBlendButton { document_id: Option<Arc<str>>, layer: u64 },
-    LayerRow { document: u64, layer: u64 }, LayerRenameInput(u64), ProofDial, CurvePlot(u64, String), GradientBar(layer_ui::GradientDestination), ColorWheelStage(Option<layer_ui::ColorEditContext>),
+    LayerRow { document: u64, layer: u64 }, LayerRenameInput(u64), ProofDial, CurvePlot(u64, String), LevelsPlot(u64), GradientBar(layer_ui::GradientDestination), ColorWheelStage(Option<layer_ui::ColorEditContext>),
     NavigatorOverview, TileGrip(u32, Panel), BarReorderGrip(u64),
 }
 impl PanelPartKey { pub fn token(&self) -> u64 { hash_key(self) } }
@@ -114,13 +114,14 @@ pub(crate) enum PanelPart {
     LayerSwipeAction { document: u64, id: u64, key: u64, swipe: layer_ui::LayerSwipePolicy, action: UiAction },
     LayerRenameInput { id: u64 }, ProofDial { size: f32 }, NavigatorOverview,
     CurvePlot { layer_id: u64, key: String, label: String, epoch: u64, inset: f32, points: usize },
+    LevelsPlot { model: Box<layer_ui::LevelsBarModel> },
     GradientBar {
         target: layer_ui::GradientDestination,
         positions: Vec<f32>,
         selected: usize,
         can_add: bool,
         node: NodeId,
-        tap_color: Option<(u64, Box<layer_core::GradientDefinition>)>,
+        tap_color: Option<(u64, Option<u64>, Box<layer_core::GradientDefinition>)>,
     },
     ColorWheelStage {
         stage_size: f32, wheel: Rect,
@@ -164,6 +165,7 @@ impl PanelPart {
             Self::LayerRenameInput { id } => K::LayerRenameInput(*id),
             Self::ProofDial { .. } => K::ProofDial,
             Self::CurvePlot { layer_id, key, .. } => K::CurvePlot(*layer_id, key.clone()),
+            Self::LevelsPlot { model } => K::LevelsPlot(model.layer),
             Self::GradientBar { target, .. } => K::GradientBar(target.clone()),
             Self::ColorWheelStage { context, .. } => K::ColorWheelStage(*context),
             Self::NavigatorOverview => K::NavigatorOverview,

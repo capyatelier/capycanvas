@@ -752,3 +752,6 @@ resources-parameter-cell-size = 單元大小
 resources-parameter-density = 密度
 resources-parameter-stretch = 拉伸
 resources-parameter-variation = 變化
+resources-filter-scope = 套用至
+resources-filter-scope-layer = 圖層
+resources-filter-scope-whole-image = 整張影像

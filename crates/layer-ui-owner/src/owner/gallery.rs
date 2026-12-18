@@ -1590,6 +1590,10 @@ impl OwnerRuntime {
                 }
             }
             GalleryAction::SaveActive => {
+                let discarded = self.session.discard_filter_trial();
+                if discarded.regions != 0 || discarded.needs_present() {
+                    self.publish_snapshot(discarded, SnapshotSource::Action);
+                }
                 let tab_id = self.drawing_tabs.selected();
                 let started =
                     self.request_gallery_save_tab(tab_id, GallerySaveTrigger::ManualSave);
@@ -2141,6 +2145,10 @@ impl OwnerRuntime {
     }
 
     fn open_gallery_screen(&mut self) {
+        let discarded = self.session.discard_filter_trial();
+        if discarded.regions != 0 || discarded.needs_present() {
+            self.publish_snapshot(discarded, SnapshotSource::Action);
+        }
         self.apply_input(layer_ui::UiInput::Blur);
         self.return_to_drawing_folder();
         self.gallery.state.rename = None;

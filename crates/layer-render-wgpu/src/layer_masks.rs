@@ -484,6 +484,53 @@ impl WgpuRasterizer {
         Ok(page)
     }
 
+    pub(super) fn apply_coverage_fill_preview(
+        &mut self,
+        packet: FramePacket<'_>,
+        fill: &layer_render::FillPreview,
+        encoder: &mut crate::submission::CommandEncoder,
+    ) -> Result<(), GpuRasterError> {
+        let extent = packet.scene.target_extent(fill.target);
+        let damage = pixel_rect(fill.operation.bounds(extent), extent);
+        for coordinate in page_coordinates(damage) {
+            let key = (fill.target, coordinate);
+            let receipt = encoder.submission();
+            let intent = self.raster_intent(fill.target, layer_core::raster::RasterPlane::Mask, coordinate)?;
+            let version = self.preview_expected(
+                fill.target,
+                layer_core::raster::RasterPlane::Mask,
+                coordinate,
+                scene::PreviewStage::Final,
+            )?;
+            if self.layer_masks.previews.get(&key)
+                .is_some_and(|preview| preview.matches(intent.version()) && preview.page.read(&version, Some(&receipt)).is_ok())
+            {
+                continue;
+            }
+            let Some(source) = self.layer_masks.command_pages.get(&((fill.target, u32::MAX, false), coordinate)).cloned() else {
+                continue;
+            };
+            let name = crate::raster::contents::command_mask(
+                &fill.operation.coverage.source,
+                fill.operation.coverage.selection.as_ref(),
+                coordinate,
+            )?;
+            let read = source.read(name, Some(&receipt))?;
+            let mut page = self.layer_masks.previews.get(&key)
+                .map_or_else(|| MaskPage::new(&self.device, &self.raster_tiers.paint), |preview| preview.page.clone());
+            let write = page.pixels.overwrite(&receipt)
+                .ok_or(GpuRasterError::Invariant("accepted destination is not writable"))?;
+            encoder.copy_texture_to_texture(
+                read.value().texture.as_image_copy(),
+                write.value().texture.as_image_copy(),
+                wgpu::Extent3d { width: PAGE_SIZE, height: PAGE_SIZE, depth_or_array_layers: 1 },
+            );
+            write.encoded(&version).publish(&receipt);
+            self.layer_masks.previews.insert(key, MaskPreview { page, base: intent.version().clone(), version });
+        }
+        Ok(())
+    }
+
     pub(super) fn encode_mask_dabs(
         &mut self,
         encoder: &mut crate::submission::CommandEncoder,

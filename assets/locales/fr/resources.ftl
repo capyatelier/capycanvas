@@ -635,3 +635,6 @@ resources-parameter-cell-size = Taille des cellules
 resources-parameter-density = Densité
 resources-parameter-stretch = Étirement
 resources-parameter-variation = Variation
+resources-filter-scope = Appliquer à
+resources-filter-scope-layer = Calque
+resources-filter-scope-whole-image = Image entière

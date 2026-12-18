@@ -253,6 +253,9 @@ impl<'a> SceneView<'a> {
     }
     #[inline]
     pub fn effect(self,h:OccurrenceHandle)->Option<EffectView<'a>>{self.effect_by_handle(self.effect_handle(h)?)}
+    pub fn has_animated_effects(self) -> bool {
+        self.order().iter().copied().any(|h| self.visible(h) && self.effect(h).is_some_and(|e| e.animated()))
+    }
     #[inline]
     pub fn mask(self,h:OccurrenceHandle)->Option<(&'a MaskUse,&'a CoverageSource)>{let mask=self.occurrence(h)?.mask.as_ref()?;Some((mask,self.coverage(mask.source)?))}
     #[inline]

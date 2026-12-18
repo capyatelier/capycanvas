@@ -240,7 +240,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             tonal_histogram:_,auto_levels:_,targeted_curve:_,localization_generation:_,renderer_generation:_,preferences_revision:_,
             panel_measurements:_,panel_copy:_,customization_copy:_,command_search:_,last_toolbar_context:_,frame_commands_pending:_,published_idle:_,brush_stamps:_,canvas_bar:_,notices:_,
             pen:_,pen_input:_,finger:_,input_pending:_,host_requests_changed:_,settings_changed:_,deferred_change:_,pen_contact:_,discarded_contacts:_,rendering_suspended:_,window_hidden:_,frame_clock:_,storage_activity:_,drawing_switch_pending:_,launch_finished:_,launch_revealing:_,workspace_attention:_,host_attention:_,touch:_,navigation:_,navigator_drag:_,
-            effect_gesture:_,preview_target:_,paper_preview:_,papers:_,object_motion:_,property_editor:_,layer_context_receipt:_,layer_drop_receipt:_,sdr_gesture:_,last_proof_mode:_,proof_setup_pending:_,filter_previews:_,
+            effect_gesture:_,filter_trial:_,filter_trial_serial:_,filter_trial_plan_generation:_,scene_preview_owner:_,preview_target:_,paper_preview:_,papers:_,object_motion:_,property_editor:_,layer_context_receipt:_,layer_drop_receipt:_,sdr_gesture:_,last_proof_mode:_,proof_setup_pending:_,filter_previews:_,
             eyedropper:_,region_tools:_,selection_tools:_,tonal_tools:_,painted_selections:_,vector_lines:_,vector_moves:_,vector_paths:_,vector_points:_,figure_options:_,brush_settings:_,brush_history:_,brush_pad:_,deferred_edits:_,active_dispatch_seq:_,wet_waits:_,switch_contacts:_,selection_masks:_,
             canvas_size:_,image_size:_,frequency_separation:_,vector_simplify:_,content_bounds:_,conversion:_,rulers:_,retouch:_,operation:_,objects:_,
             system_theme:_,system_accent:_,platform_prediction_available:_,gallery_shown:_,logical_viewport:_,initial_fit:_,restored_view:_,preparation_context:_,toolbar_brushes:_,
@@ -285,7 +285,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.files.saved_composite=None;
         self.files.psd_source_name=None;
         self.files.import_report.reset();
-        self.engine.set_scene_preview(None);
+        self.clear_all_scene_previews();
         self.state.document_file.unsaved_name=restore.state.unsaved_name;
         self.state.document_file.recovered=(restore.state.recovered || recovered) && self.files_modified();
         self.sync_camera();self.refresh_document();self.refresh_commands();
@@ -300,6 +300,7 @@ impl<R:CanvasRenderer> UiSession<R> {
             && self.state.document_file.location.is_none() && !self.engine.can_undo() && !self.engine.can_redo()
     }
     pub fn request_session_close(&mut self)->Result<UiChange,String> {
+        let _ = self.discard_filter_trial_internal();
         self.require_document_snapshot_idle()?;
         if self.files.pending.is_some() {return Err("Wait for the current file operation".into());}
         self.finish_closing_capture();

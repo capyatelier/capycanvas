@@ -1295,7 +1295,7 @@ mod tests {
     fn single_column_select_drawer_fits_content_and_scales_with_tile() {
         use crate::components::brush_library::{SingleColumnPickerLayout, picker_drawer_height};
         let row = |command: layer_ui::CommandId, section: u8| layer_ui::DrawerPickerRow {
-            variant: layer_ui::ToolVariant::Command { command },
+            key: layer_ui::DrawerPickerRowKey::Tool { variant: layer_ui::ToolVariant::Command { command } },
             location: None,
             section,
             item: layer_ui::ToolSetItem {

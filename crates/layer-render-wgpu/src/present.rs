@@ -423,6 +423,7 @@ pub struct ViewportPresenter {
     history: crate::present_damage::Retained,
     presented_view: Option<(ViewState, [f32; 4], u32, f32)>,
     presented_drawing: Option<crate::DrawingPresentation>,
+    presented_scene_preview: bool,
     last_artwork_pipeline: Option<wgpu::RenderPipeline>,
     transition_device: crate::PipelineDevice,
     held: Option<crate::HeldCanvas>,
@@ -1232,6 +1233,7 @@ impl ViewportPresenter {
             retained_image: None,
             history: Default::default(),
             presented_drawing: None,
+            presented_scene_preview: false,
             last_artwork_pipeline: None,
             transition_device: device.for_resource(),
             held: None,
@@ -1786,7 +1788,8 @@ impl ViewportPresenter {
     }
 
     pub fn presented_canvas_frame(&self) -> Option<PresentedCanvasFrame> {
-        if !matches!(
+        if self.presented_scene_preview
+            || !matches!(
             self.format,
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
         ) || !self.presented_drawing.is_some_and(|d| d.showing)
@@ -1827,7 +1830,8 @@ impl ViewportPresenter {
         encoder: &mut wgpu::CommandEncoder,
         max_side: u32,
     ) -> Option<wgpu::Texture> {
-        if !matches!(
+        if renderer.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview)
+            || !matches!(
             self.format,
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
         ) || !self.full_document_bound
@@ -1966,7 +1970,10 @@ impl ViewportPresenter {
         renderer: &mut WgpuRasterizer,
         max_side: u32,
     ) -> Result<Option<wgpu::Texture>, GpuRasterError> {
-        if !renderer.has_presentable_frame() || !renderer.presentation.showing {
+        if !renderer.has_presentable_frame()
+            || !renderer.presentation.showing
+            || renderer.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview)
+        {
             return Ok(None);
         }
         let Some(extent) = Self::document_capture_extent(renderer.document_extent, max_side) else {
@@ -2899,6 +2906,7 @@ impl ViewportPresenter {
         self.held_alpha=fade;
         self.presented_overview_buffer=self.overview_buffer.clone();
         self.presented_drawing = Some(if overview_only { renderer.presentation } else { self.presentation_for_main(renderer) });
+        self.presented_scene_preview = renderer.artwork_frame.as_ref().is_some_and(|frame| frame.scene_preview);
         self.presented_selection_overlay = renderer.selection_overlay;
         self.presented_variant = Some((stand_in, lit));
         if !overview_only {self.fill_reveal=renderer.fill_reveal;}

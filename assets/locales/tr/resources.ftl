@@ -635,3 +635,6 @@ resources-parameter-cell-size = Hücre boyutu
 resources-parameter-density = Yoğunluk
 resources-parameter-stretch = Uzatma
 resources-parameter-variation = Çeşitleme
+resources-filter-scope = Uygula
+resources-filter-scope-layer = Katman
+resources-filter-scope-whole-image = Tüm görüntü

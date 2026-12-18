@@ -717,4 +717,54 @@ mod preparation_tests {
         assert!(session.engine().backend().contexts.last().unwrap().filters.is_empty());
         assert_eq!(session.engine().backend().contexts.len(), before + 2);
     }
+
+    #[test]
+    fn closing_the_sketch_filters_drawer_clears_visible_apply_recipes() {
+        let mut session = session(crate::Platform::Gtk);
+        session.dispatch(crate::UiAction::RestoreWorkspace {
+            workspace: Box::new(crate::WorkspaceState {
+                layout: crate::WorkspacePreset::Painter.layout(crate::Platform::Gtk),
+                ..Default::default()
+            }),
+        }).unwrap();
+        let id = session.state().workspace.layout.header.entries().find(|entry| {
+            entry.item == crate::HeaderItem::Tool {
+                control: crate::ToolbarControl::Panel { panel: crate::Panel::Adjustments },
+            }
+        }).unwrap().id;
+        session.dispatch(crate::UiAction::MeasureHeader {
+            height: 60.,
+            items: vec![crate::HeaderItemBounds {
+                id,
+                bounds: crate::Bounds { x: 80., y: 0., width: 40., height: 60. },
+            }],
+        }).unwrap();
+
+        for close_action in [
+            crate::UiAction::ActivateHeaderItem { id },
+            crate::UiAction::Customize { action: crate::CustomizationAction::CloseExpanded },
+            crate::UiAction::Layer { action: crate::LayerAction::Tool { tool: crate::LayerCanvasTool::Select } },
+        ] {
+            session.dispatch(crate::UiAction::ActivateHeaderItem { id }).unwrap();
+            assert_eq!(
+                session.state().customization.drawer.as_ref().and_then(|d| d.picker),
+                Some(crate::DrawerPicker::Filters),
+            );
+            session.poll_filter_previews(0, vec![Arc::from("curves")], FilterPreviewCache::default()).unwrap();
+            assert_eq!(
+                session.engine().backend().contexts.last().unwrap().filters.len(),
+                1,
+                "polling curves queues its apply recipe while the Sketch Filters drawer is open"
+            );
+            session.dispatch(close_action.clone()).unwrap();
+            assert!(
+                session.state().customization.drawer.is_none(),
+                "close action {close_action:?} closes the Sketch Filters drawer"
+            );
+            assert!(
+                session.engine().backend().contexts.last().unwrap().filters.is_empty(),
+                "closing the Sketch Filters drawer via {close_action:?} cancels queued apply recipes"
+            );
+        }
+    }
 }

@@ -1071,6 +1071,7 @@ pub struct WgpuRasterizer {
     layer_masks: layer_masks::MaskRenderer,
     stamp: Box<stamp::StampEngine>,
     live_edit_frame: Option<layer_render::LiveEditFrame>,
+    scene_preview_active: bool,
     live_preserved_target: Option<SourceTarget>,
     live_edit_outcomes: std::collections::VecDeque<layer_render::LiveEditOutcome>,
     selection_clip: selection_clip::SelectionClip,
@@ -1522,6 +1523,7 @@ impl WgpuRasterizer {
             held_frame: None,
             display_selection_revision: 0,
             live_edit_frame: None,
+            scene_preview_active: false,
             live_preserved_target: None,
             live_edit_outcomes: std::collections::VecDeque::new(),
             display_selection_damage: PixelRect::EMPTY,
@@ -4049,6 +4051,9 @@ impl CanvasRenderer for WgpuRasterizer {
     fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
         self.live_edit_frame = frame;
     }
+    fn set_scene_preview_active(&mut self, active: bool) {
+        self.scene_preview_active = active;
+    }
     fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
         self.live_edit_outcomes.pop_front()
     }
@@ -5134,7 +5139,9 @@ impl WgpuRasterizer {
             self.fill_lease=fill_preview.as_ref().map(|fill|self.fill_preview_lease(fill));
             self.fill_preview_shown=None;
         }
+        let previous_fill_target=self.fill_preview_drawn().map(|(_,_,target)|target);
         let fill_changed=fill_preview.as_ref().map(layer_render::FillPreview::key)!=self.fill_preview_drawn();
+        let coverage_fill_target=fill_preview.as_ref().filter(|fill|fill.target.is_coverage()).map(|fill|fill.target);
         let old_preview_damage = self.preview_layers.values().fold(PixelRect::EMPTY, |bounds, layer| bounds.union(layer.damage));
         let old_preview_footprints: std::collections::BTreeMap<SourceTarget, std::collections::BTreeSet<[u32; 2]>> = if packet.commit_rasters {
             self.preview_layers.iter_mut().filter_map(|(&id, layer)| {
@@ -5188,9 +5195,11 @@ impl WgpuRasterizer {
             let damage=pixel_rect(fill.operation.bounds(packet.scene.target_extent(fill.target)),packet.scene.target_extent(fill.target));
             let fill_damage=page_coordinates(damage).fold(PixelRect::EMPTY,|bounds,page|bounds.union(page_rect(page)))
                 .intersect(PixelRect::full(packet.scene.target_extent(fill.target)));
-            new_preview_requires_base=true;
-            new_preview_footprints.insert(fill.target,page_coordinates(damage).collect());
-            new_preview_damages.insert(fill.target,fill_damage);
+            if !fill.target.is_coverage() {
+                new_preview_requires_base=true;
+                new_preview_footprints.insert(fill.target,page_coordinates(damage).collect());
+                new_preview_damages.insert(fill.target,fill_damage);
+            }
             if fill_changed {dirty=dirty.union(fill_damage);}
         }
         if new_preview_footprints.len() > 1
@@ -5283,9 +5292,16 @@ impl WgpuRasterizer {
                 self.preview_level = preview_level;
             }
             if new_preview_ids.is_empty() {
-                self.clear_preview_pages();
+                if let Some(target)=coverage_fill_target {
+                    self.preview_layers.retain(|id,_|*id==target);
+                    if let Some(layer)=self.preview_layers.get_mut(&target) {layer.pages.clear();}
+                    self.preview_coverage_pages.clear();
+                    self.preview_working=None;
+                } else {
+                    self.clear_preview_pages();
+                }
             } else {
-                self.preview_layers.retain(|id, _| new_preview_ids.contains(id));
+                self.preview_layers.retain(|id, _| new_preview_ids.contains(id) || coverage_fill_target==Some(*id));
                 if new_preview_from_persistent { self.preview_coverage_pages.clear(); }
                 self.prepare_preview_outputs(self.preview_level)?;
             }
@@ -5636,7 +5652,7 @@ impl WgpuRasterizer {
         trace_phase.next(c"capy.prediction");
         self.telemetry.phase_begin(1, &self.device, &self.queue, &mut encoder);
 
-        self.preview_layers.retain(|id, _| new_preview_ids.contains(id));
+        self.preview_layers.retain(|id, _| new_preview_ids.contains(id) || coverage_fill_target==Some(*id));
         for (&id, footprint) in &new_preview_footprints {
             let layer = self.preview_layers.entry(id).or_default();
             layer.footprint = footprint.clone();
@@ -5836,7 +5852,15 @@ impl WgpuRasterizer {
                 self.live_edit_outcomes.push_back(outcome);
             }
         }
-        if fill_changed && let Some(fill)=&fill_preview {
+        if fill_changed
+            && let Some(previous)=previous_fill_target.filter(|target|target.is_coverage())
+            && !original_batches.iter().any(|batch|preview_batch(batch) && batch.target==previous)
+        {
+            self.layer_masks.previews.retain(|(target,_),_|*target!=previous);
+        }
+        if let Some(fill)=&fill_preview && fill.target.is_coverage() && fill.operation.kind==layer_core::RasterOperationKind::Coverage {
+            self.apply_coverage_fill_preview(packet,fill,&mut encoder)?;
+        } else if fill_changed && let Some(fill)=&fill_preview {
             let mut scene=self.scene.take().map(Ok).unwrap_or_else(||scene::Scene::new(self))?;
             let fill_damage=new_preview_damages.get(&fill.target).copied().unwrap_or(PixelRect::EMPTY);
             let result=scene.apply_operation(self,packet,fill.target,scene::PaintOperation::Preview(&fill.operation),fill_damage,&mut encoder);
@@ -6000,7 +6024,9 @@ impl WgpuRasterizer {
             self.transforms = Some(transforms);
             self.transform_sources = result?;
         }
-        let frame = Arc::new(artwork::Frame::new(packet, context.clone()));
+        let mut frame = artwork::Frame::new(packet, context.clone());
+        frame.scene_preview = self.scene_preview_active;
+        let frame = Arc::new(frame);
         let moving = !original_batches.is_empty()
             || animated
             || self.transform_preview.is_some()

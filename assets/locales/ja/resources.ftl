@@ -752,3 +752,6 @@ resources-parameter-cell-size = セルの大きさ
 resources-parameter-density = 密度
 resources-parameter-stretch = 引き伸ばし
 resources-parameter-variation = 変化
+resources-filter-scope = 適用先
+resources-filter-scope-layer = レイヤー
+resources-filter-scope-whole-image = 画像全体

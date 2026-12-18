@@ -1020,7 +1020,18 @@ impl PreviewDeclaration {
     pub fn complete(&self)->bool {!self.incomplete.load(Ordering::Relaxed)}
     pub fn accepted(&self,coordinate:[u32;2])->bool {self.stamps.as_ref().is_some_and(|(stamps,_)|stamps.accepted.lock().unwrap().contains(&coordinate))}
     pub fn accepts(&self,coordinate:[u32;2])->bool {self.stamps.as_ref().is_none_or(|(stamps,_)|stamps.accepted.lock().unwrap().insert(coordinate))}
-    pub fn affects(&self,region:PixelRect)->bool {self.fill.is_some() || self.commands.iter().any(|command|command.intersects(region))}
+    pub fn affects(&self,region:PixelRect)->bool {
+        self.fill.as_ref().is_some_and(|fill| {
+            if self.target.is_coverage()
+                && fill.operation.kind == layer_core::RasterOperationKind::Coverage
+                && fill.operation.coverage.selection.is_none()
+            {
+                return false;
+            }
+            let extent = self.source.view().target_extent(self.target);
+            !pixel_rect(fill.operation.bounds(extent), extent).intersect(region).is_empty()
+        }) || self.commands.iter().any(|command|command.intersects(region))
+    }
     pub fn required_seed_inputs(&self)->Vec<(RasterPlane,[u32;2],PreviewPass)> {
         let mut keys=std::collections::BTreeSet::new();
         if !self.target.is_coverage() {for command in &self.commands {

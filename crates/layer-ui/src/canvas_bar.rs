@@ -1,7 +1,8 @@
 //! The canvas action bar: the next steps for the object being edited, shown beside it.
 #[path = "canvas_bar/settings.rs"]
 mod settings;
-pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, FittedBarRect, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_settings_bar, resolve_bar_entries};
+pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_settings_bar, property_menu_id, resolve_bar_entries};
+pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, settings_bar_area};
 
 use super::*;
 use layer_core::authored::SourceTarget;
@@ -156,6 +157,7 @@ pub struct CanvasBarItem {
 pub enum CanvasBarMenuId {
     Named(CanvasBarMenu),
     Choice(&'static str),
+    Property(u64),
     More,
 }
 
@@ -260,8 +262,22 @@ impl CanvasBarItem {
     }
 
     pub(crate) fn with_setting(mut self, id: &str, face: CanvasBarFace, row: CanvasBarRow) -> Self {
-        self.setting = Some(CanvasBarSetting { id: id.into(), face, row });
+        self.setting = Some(CanvasBarSetting { id: id.into(), face, row, dot_roles: Vec::new() });
         self
+    }
+
+    pub(crate) fn with_dot_roles(mut self, dot_roles: Vec<ColorDotRole>) -> Self {
+        if let Some(setting) = self.setting.as_mut() {
+            setting.dot_roles = dot_roles;
+        }
+        self
+    }
+
+    pub fn color_dot_role(&self, index: usize) -> ColorDotRole {
+        self.setting
+            .as_ref()
+            .and_then(|setting| setting.dot_roles.get(index).copied())
+            .unwrap_or(ColorDotRole::Neutral)
     }
 
     pub(crate) fn from_item(id: &'static str, item: ToolSetItem, icon_only: bool, accent: bool) -> Self {
@@ -295,9 +311,10 @@ impl CanvasBarItem {
             ToolOption::Choice { id, label, segmented, items, .. } if include_segmented || !segmented => {
                 let selected = items.iter().find(|item| item.selected);
                 let word_only = !segmented && self.setting.as_ref().is_some_and(|s| s.face == CanvasBarFace::ChoiceWord);
+                let fallback = if self.label.is_empty() { label.as_ref() } else { self.label.as_ref() };
                 Some(CanvasBarDropdown {
                     menu: CanvasBarMenuId::Choice(id), label, tooltip: label,
-                    caption: selected.map_or(label.as_ref(), |item| item.label.as_ref()),
+                    caption: selected.map_or(fallback, |item| item.label.as_ref()),
                     icon: if word_only { None } else { selected.map(|item| item.icon).filter(|icon| !icon.is_empty()).or(self.icon) },
                     enabled: items.iter().any(|item| item.enabled),
                 })
@@ -306,6 +323,21 @@ impl CanvasBarItem {
                 menu: CanvasBarMenuId::Choice(id), label, caption: label, tooltip: label,
                 icon: self.icon, enabled: items.iter().any(|item| item.enabled),
             }),
+            ToolOption::Property { layer, control, .. } if control.paper.is_none() => match &control.kind {
+                PropertyKind::Choice { options } => {
+                    let selected = match control.value { layer_core::EffectValue::Choice(i) => i as usize, _ => 0 };
+                    let caption = options.get(selected).or_else(|| options.first()).map_or(control.label.as_str(), |s| s.as_ref());
+                    Some(CanvasBarDropdown {
+                        menu: CanvasBarMenuId::Property(property_menu_id(*layer, &control.key)),
+                        label: &control.label,
+                        caption,
+                        tooltip: &control.label,
+                        icon: None,
+                        enabled: !control.disabled && !options.is_empty(),
+                    })
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -452,11 +484,74 @@ pub(super) struct CanvasBarKey {
     flags: Vec<(CommandId, bool, bool, Option<std::sync::Arc<str>>)>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct FilterBarKey {
+    serial: u64,
+    plan_generation: u64,
+    page: Option<String>,
+    bw_channel: u8,
+    editor_epoch: u64,
+    properties_generation: u64,
+    saved_hash: u64,
+    candidate_revision: u64,
+}
+
+impl FilterBarKey {
+    fn from_trial<R: CanvasRenderer>(session: &UiSession<R>) -> Option<Self> {
+        let trial = session.filter_trial.as_ref()?;
+        Some(Self {
+            serial: trial.serial,
+            plan_generation: trial.plan_generation,
+            page: trial.properties.page.clone(),
+            bw_channel: trial.bw_channel,
+            editor_epoch: trial.editor.epoch,
+            properties_generation: trial.properties_generation,
+            saved_hash: Self::saved_hash(session, trial.program_id()),
+            candidate_revision: trial.candidate.revision,
+        })
+    }
+
+    fn saved_hash<R: CanvasRenderer>(session: &UiSession<R>, program_id: &str) -> u64 {
+        let Some(saved) = session.state.workspace.layout.bar_settings.iter()
+            .find_map(|(k, entries)| k.strip_prefix("filter/").filter(|&id| id == program_id).map(|_| entries.as_slice()))
+        else {
+            return 0;
+        };
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut hash = DefaultHasher::new();
+        saved.len().hash(&mut hash);
+        for entry in saved {
+            (&entry.id, entry.visible).hash(&mut hash);
+        }
+        hash.finish().max(1)
+    }
+
+    fn matches_structure<R: CanvasRenderer>(&self, session: &UiSession<R>) -> bool {
+        let Some(trial) = session.filter_trial.as_ref() else { return false };
+        self.serial == trial.serial
+            && self.plan_generation == trial.plan_generation
+            && self.page.as_deref() == trial.properties.page.as_deref()
+            && self.bw_channel == trial.bw_channel
+            && self.editor_epoch == trial.editor.epoch
+            && self.properties_generation == trial.properties_generation
+            && self.saved_hash == Self::saved_hash(session, trial.program_id())
+    }
+
+    fn same_context(&self, other: &Self) -> bool {
+        self.serial == other.serial
+            && self.plan_generation == other.plan_generation
+            && self.page == other.page
+            && self.bw_channel == other.bw_channel
+            && self.editor_epoch == other.editor_epoch
+    }
+}
+
 #[derive(Clone, PartialEq)]
 struct SettingsBarKey {
-    key: &'static str,
+    key: String,
     language: UiLanguage,
     toolbar: ToolbarContext,
+    trial: Option<FilterBarKey>,
     visible: Vec<CanvasBarSetting>,
     measure_hash: u64,
 }
@@ -465,7 +560,7 @@ fn settings_measure_hash<'a>(items: impl IntoIterator<Item = &'a CanvasBarItem>)
     use std::hash::{DefaultHasher, Hash, Hasher};
     let mut hash = DefaultHasher::new();
     for item in items {
-        (&item.setting, &item.label, item.icon.is_some(), item.icon_only, item.separated).hash(&mut hash);
+        (&item.setting, &item.label, item.icon.is_some(), item.icon_only, item.separated, item.accent).hash(&mut hash);
         match &item.option {
             ToolOption::Numeric(f) => {
                 (f.id, &f.label, f.numeric.min.to_bits(), f.numeric.max.to_bits(), f.numeric.digits, f.numeric.scale.to_bits(), &f.numeric.unit, &f.numeric.endpoint_labels).hash(&mut hash);
@@ -485,6 +580,27 @@ fn settings_measure_hash<'a>(items: impl IntoIterator<Item = &'a CanvasBarItem>)
             ToolOption::Checklist { id, label, .. } => (id, label).hash(&mut hash),
             ToolOption::Action { state, checkable } => (state.id, &state.label, state.icon, checkable).hash(&mut hash),
             ToolOption::Gradient(control) => (&control.key, &control.label).hash(&mut hash),
+            ToolOption::Property { control, .. } => {
+                (&control.key, &control.label, control.paper.is_some()).hash(&mut hash);
+                match &control.kind {
+                    PropertyKind::Number { numeric } => {
+                        (numeric.min.to_bits(), numeric.max.to_bits(), numeric.digits, numeric.scale.to_bits(), &numeric.unit, &numeric.endpoint_labels).hash(&mut hash);
+                    }
+                    PropertyKind::Choice { options } => {
+                        options.len().hash(&mut hash);
+                        for opt in options.iter() { opt.hash(&mut hash); }
+                    }
+                    PropertyKind::Toggle => 1u8.hash(&mut hash),
+                    PropertyKind::Color { opaque } => (2u8, opaque).hash(&mut hash),
+                    PropertyKind::Gradient => 3u8.hash(&mut hash),
+                    PropertyKind::Curve => 4u8.hash(&mut hash),
+                }
+            }
+            ToolOption::Levels(model) => {
+                for marker in model.markers() {
+                    (&marker.key, &marker.label).hash(&mut hash);
+                }
+            }
         }
     }
     hash.finish()
@@ -1212,6 +1328,21 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
 
+    fn settings_bar_source(&self) -> Option<settings::SettingsBarSource> {
+        self.filter_settings_bar().or_else(|| {
+            let (key, entries) = self.state.settings_bar_items()?;
+            let label = self.state.settings_bar_title(key);
+            let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
+            Some(settings::SettingsBarSource {
+                key: key.into(),
+                label,
+                items,
+                entries,
+                completion: Vec::new(),
+            })
+        })
+    }
+
     pub(super) fn update_settings_bar(&mut self) -> u32 {
         if self.canvas_bar_contact() || self.operation.dragging() {
             return 0;
@@ -1225,7 +1356,30 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.targeted_curve.is_some()
             || self.eyedropper.calibration.is_some()
             || self.state.canvas_bar.as_ref().is_some_and(|bar| matches!(bar.context.kind, CanvasBarKind::Guide | CanvasBarKind::VectorPaths));
-        let Some((mut key, mut entries)) = (!suppressed).then(|| self.state.settings_bar_items()).flatten() else {
+        let language = self.localization().language();
+        let toolbar = ToolbarContext { generation: 0, ..self.state.toolbar_context() };
+        if !suppressed
+            && let Some(trial) = self.filter_trial.as_ref()
+            && let Some(prev) = self.canvas_bar.settings_key.as_ref()
+            && prev.language == language
+            && prev.toolbar == toolbar
+            && prev.trial.as_ref().is_some_and(|t| t.matches_structure(self))
+            && self.state.settings_bar.is_some()
+        {
+            let rev = trial.candidate.revision;
+            if prev.trial.as_ref().is_some_and(|t| t.candidate_revision == rev) {
+                return 0;
+            }
+            if let Some(bar) = self.state.settings_bar.as_mut()
+                && settings::patch_filter_bar_values(bar, &trial.properties.controls)
+            {
+                if let Some(key) = self.canvas_bar.settings_key.as_mut().and_then(|k| k.trial.as_mut()) {
+                    key.candidate_revision = rev;
+                }
+                return regions::SETTINGS_BAR;
+            }
+        }
+        let Some(mut source) = (!suppressed).then(|| self.settings_bar_source()).flatten() else {
             let retired = if self.canvas_bar.settings_key.take().is_some() {
                 self.cancel_held_tool_contacts()
             } else {
@@ -1233,56 +1387,63 @@ impl<R: CanvasRenderer> UiSession<R> {
             };
             return retired | if self.state.settings_bar.take().is_some() { regions::SETTINGS_BAR } else { 0 };
         };
-        let language = self.localization().language();
-        let toolbar = ToolbarContext { generation: 0, ..self.state.toolbar_context() };
-        let measure_hash = settings_measure_hash(entries.iter().filter(|e| e.visible).filter_map(|e| e.item.as_ref()));
+        let mut trial = FilterBarKey::from_trial(self);
+        let mut measure_hash = settings_measure_hash(source.items.iter().chain(&source.completion));
         let key_same = self.canvas_bar.settings_key.as_ref().is_some_and(|prev| {
-            prev.key == key
+            prev.key == source.key
                 && prev.language == language
                 && prev.toolbar == toolbar
+                && match (&prev.trial, &trial) {
+                    (Some(a), Some(b)) => a.same_context(b),
+                    (None, None) => true,
+                    _ => false,
+                }
                 && prev.measure_hash == measure_hash
-                && prev.visible.iter().eq(entries.iter().filter(|e| e.visible).filter_map(|e| e.item.as_ref()?.setting.as_ref()))
+                && prev.visible.iter().eq(source.items.iter().filter_map(|item| item.setting.as_ref()))
         });
         let mut retired = 0;
         if !key_same {
             if self.canvas_bar.settings_key.is_some() {
                 retired = self.cancel_held_tool_contacts();
-                if retired != 0 && let Some((next_key, next_entries)) = self.state.settings_bar_items() {
-                    key = next_key;
-                    entries = next_entries;
+                if retired != 0 && let Some(next_source) = self.settings_bar_source() {
+                    source = next_source;
+                    trial = FilterBarKey::from_trial(self);
+                    measure_hash = settings_measure_hash(source.items.iter().chain(&source.completion));
                 }
             }
-            let visible = || entries.iter().filter(|e| e.visible).filter_map(|e| e.item.as_ref());
             self.canvas_bar.settings_key = Some(SettingsBarKey {
-                key,
+                key: source.key.clone(),
                 language,
                 toolbar,
-                visible: visible().filter_map(|item| item.setting.clone()).collect(),
-                measure_hash: settings_measure_hash(visible()),
+                trial,
+                visible: source.items.iter().filter_map(|item| item.setting.clone()).collect(),
+                measure_hash,
             });
             self.canvas_bar.settings.generation += 1;
+        } else if let Some(prev) = self.canvas_bar.settings_key.as_mut() {
+            prev.trial = trial;
         }
         let context = CanvasBarContext {
             generation: self.canvas_bar.settings.generation,
             kind: CanvasBarKind::Settings,
         };
-        let label = self.state.settings_bar_title(key);
         if self.state.settings_bar.as_ref().is_some_and(|bar| {
             bar.context == context
-                && bar.key.as_deref() == Some(key)
-                && bar.label.as_deref() == Some(label.as_str())
-                && bar.entries == entries
+                && bar.key.as_deref() == Some(source.key.as_str())
+                && bar.label.as_deref() == Some(source.label.as_str())
+                && bar.items == source.items
+                && bar.entries == source.entries
+                && bar.completion == source.completion
         }) {
             return retired;
         }
-        let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
         self.state.settings_bar = Some(CanvasBarView {
             context,
-            key: Some(key.into()),
-            label: Some(label),
-            items,
-            entries,
-            completion: Vec::new(),
+            key: Some(source.key.into()),
+            label: Some(source.label),
+            items: source.items,
+            entries: source.entries,
+            completion: source.completion,
             placement: CanvasBarPlacement::BottomEdge,
             anchor: None,
         });
@@ -1421,9 +1582,12 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn canvas_bar_edit(&mut self, context: CanvasBarContext, action: UiAction) -> Result<UiChange, String> {
         if context.kind.is_settings() {
+            let filter_bar = self.state.settings_bar.as_ref()
+                .is_some_and(|bar| bar.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
             let allowed = self.state.settings_bar.as_ref().is_some_and(|bar| {
                 bar.context == context
-                    && bar.entries.iter().filter_map(|e| e.item.as_ref()).any(|item| item.accepts_action(&action))
+                    && (bar.entries.iter().filter_map(|e| e.item.as_ref()).any(|item| item.accepts_action(&action))
+                        || bar.items.iter().chain(&bar.completion).any(|item| item.accepts_action(&action)))
             });
             if !allowed {
                 let inner = match &action {
@@ -1434,6 +1598,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(change);
                 }
                 return Err(self.localization().text(MessageId::TOOLBAR_STALE_ACTION).to_string());
+            }
+            if filter_bar {
+                let inner = match action {
+                    UiAction::ToolbarEdit { action, .. } => *action,
+                    other => other,
+                };
+                return self.dispatch(inner);
             }
             let forwarded = match action {
                 a @ UiAction::ToolbarEdit { .. } => a,
@@ -1888,9 +2059,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             .chain(bar.entries.iter().filter(|e| !e.visible).filter_map(|e| e.item.as_ref()))
             .chain(&bar.completion)
             .find(|item| match item.menu {
-            Some(menu) => menu.id() == id,
-            None => matches!(&item.option, ToolOption::Choice { id: choice, .. } | ToolOption::Checklist { id: choice, .. } if *choice == id),
-        })?;
+                Some(menu) => menu.id() == id,
+                None => item.setting_id() == Some(id) || matches!(&item.option, ToolOption::Choice { id: choice, .. } | ToolOption::Checklist { id: choice, .. } if *choice == id),
+            })?;
         self.canvas_bar_item_menu(context, item)
     }
 
@@ -1909,6 +2080,28 @@ impl<R: CanvasRenderer> UiSession<R> {
             ToolOption::Checklist { label, items, .. } => {
                 Some(ContextMenu { title: label.to_string(), sections: vec![choice_items(items, false, &wrap)] })
             }
+            ToolOption::Property { layer, control, .. } if control.paper.is_none() => match &control.kind {
+                PropertyKind::Choice { options } => {
+                    let selected = match control.value { layer_core::EffectValue::Choice(i) => i as usize, _ => 0 };
+                    let items = options.iter().enumerate().map(|(i, opt)| ContextMenuItem {
+                        selected: Some(i == selected),
+                        exclusive: true,
+                        enabled: !control.disabled,
+                        ..ContextMenuItem::command(
+                            opt.as_ref(),
+                            wrap(UiAction::Effect {
+                                action: EffectAction::Set {
+                                    layer: *layer,
+                                    key: control.key.clone(),
+                                    value: layer_core::EffectValue::Choice(i as u32),
+                                },
+                            }),
+                        )
+                    }).collect();
+                    Some(ContextMenu { title: control.label.clone(), sections: vec![items] })
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -1933,7 +2126,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             (ToolOption::Choice { label, items, .. } | ToolOption::Checklist { label, items, .. }, None) => {
                 vec![ContextMenuItem::submenu(label.as_ref(), vec![choice_items(items, matches!(item.option, ToolOption::Choice { .. }), &wrap)])]
             }
-            (ToolOption::Gradient(_) | ToolOption::Numeric(_) | ToolOption::Range { .. }, None) => Vec::new(),
+            (ToolOption::Gradient(_) | ToolOption::Property { .. } | ToolOption::Levels(_) | ToolOption::Numeric(_) | ToolOption::Range { .. }, None) => Vec::new(),
         });
         let toggle = ContextMenuItem {
             selected: Some(self.state.workspace.layout.canvas_bar),

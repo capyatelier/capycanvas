@@ -1186,7 +1186,15 @@ fn phone_main_menu_extras_follow_header_and_title_bar_edit_is_refused() {
         assert_eq!(menu.strip.iter().map(|item| item.icon.as_deref().unwrap()).collect::<Vec<_>>(), ["layer-gallery-symbolic", "layer-settings-symbolic",
             "layer-search-symbolic", "layer-finger-draw-symbolic", &zen, "layer-swap-sides-symbolic"]);
         assert_eq!(menu.strip[2..].iter().map(|item| &item.action).collect::<Vec<_>>(), primary.sections[..2].iter().flatten().map(|item| &item.action).collect::<Vec<_>>());
-        assert_eq!(menu.list.sections, primary.sections[2..]);
+        if preset == WorkspacePreset::Painter {
+            assert_eq!(menu.list.sections[0].iter().map(|item| &item.action).collect::<Vec<_>>(), [
+                &Some(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Select } }),
+                &Some(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }),
+            ]);
+            assert_eq!(&menu.list.sections[1..], &primary.sections[2..]);
+        } else {
+            assert_eq!(menu.list.sections, primary.sections[2..]);
+        }
         assert!(!s.application_menu(ApplicationMenu::Window).sections.iter().flatten().any(|item|
             matches!(item.action, Some(UiAction::Invoke { command: CommandId::CustomizeWorkspaceUi }))));
         assert!(!s.command(CommandId::CustomizeWorkspaceUi).enabled);

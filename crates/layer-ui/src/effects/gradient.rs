@@ -102,12 +102,15 @@ pub struct GradientControls {
     pub interpolation_label:String,
     pub interpolations:Vec<(ColorMixSpace,String)>,
     pub reverse_label:String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_serial: Option<u64>,
 }
 impl GradientControls {
     pub(super) fn new(destination:GradientDestination,gradient:&GradientDefinition,selected:usize,l:&Localizer)->Self {
         Self {destination,can_add:gradient.stops.len()<32,selected:selected.min(gradient.stops.len().saturating_sub(1)),interpolation_label:l.text(MessageId::RESOURCES_GRADIENT_INTERPOLATION).to_string(),
             interpolations:[(ColorMixSpace::Oklab,MessageId::RESOURCES_GRADIENT_MIX_OKLAB),(ColorMixSpace::LinearRgb,MessageId::RESOURCES_GRADIENT_MIX_LINEAR),(ColorMixSpace::Classic,MessageId::RESOURCES_GRADIENT_MIX_CLASSIC)].map(|(value,id)|(value,l.text(id).to_string())).into(),
-            reverse_label:l.text(MessageId::RESOURCES_PARAMETER_GRADIENT_MAP_REVERSE).to_string()}
+            reverse_label:l.text(MessageId::RESOURCES_PARAMETER_GRADIENT_MAP_REVERSE).to_string(),
+            trial_serial: None}
     }
 
     pub fn reverse_item(&self, enabled: bool) -> ToolSetItem {
@@ -148,7 +151,7 @@ impl<R:CanvasRenderer> UiSession<R> {
                 self.tool_gradient()
             },
             GradientDestination::Effect {layer,key,epoch}=> {
-                if !self.property_editor.accepts(*layer,*epoch) {return Ok(());}
+                if !self.property_editor_for(*layer).accepts(*layer,*epoch) {return Ok(());}
                 if matches!(edit,GradientEdit::Reset) {return self.effect_action_ungated(EffectAction::Reset {layer:*layer,key:key.clone()});}
                 let EffectValue::Gradient(gradient)=self.effect_parameter(*layer,key)? else {return Err(self.localization().text(MessageId::RESOURCES_ERROR_GRADIENT_REQUIRED).to_string());};gradient
             },
@@ -200,7 +203,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         if let Some(index)=selected {
             match &target {
                 GradientDestination::Tool {..}=>self.layer_interaction.gradient_stop=index,
-                GradientDestination::Effect {key,..}=>self.property_editor.select_stop(key,index),
+                GradientDestination::Effect {layer,key,..}=>self.property_editor_mut_for(*layer).select_stop(key,index),
             }
         }
         match target {
@@ -212,7 +215,7 @@ impl<R:CanvasRenderer> UiSession<R> {
     fn gradient_stop(&self,target:&GradientDestination)->usize {
         match target {
             GradientDestination::Tool {..}=>self.layer_interaction.gradient_stop,
-            GradientDestination::Effect {key,..}=>self.property_editor.stop(key),
+            GradientDestination::Effect {layer,key,..}=>self.property_editor_for(*layer).stop(key),
         }
     }
 }

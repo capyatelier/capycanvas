@@ -635,3 +635,6 @@ resources-parameter-cell-size = Zellgröße
 resources-parameter-density = Dichte
 resources-parameter-stretch = Dehnung
 resources-parameter-variation = Variation
+resources-filter-scope = Anwenden auf
+resources-filter-scope-layer = Ebene
+resources-filter-scope-whole-image = Gesamtes Bild

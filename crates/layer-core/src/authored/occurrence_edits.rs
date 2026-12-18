@@ -151,12 +151,23 @@ impl Document {
         let scene=self.scene();
         if clipping_gap(scene,scene.children(parent),index){Attachment::Clip}else{Attachment::None}
     }
-    pub(crate) fn checked_relationship_edit(&self,edit:Edit,changed:&[OccurrenceHandle])->Result<Edit,DocumentError> {
-        let mut candidate=self.without_path_selection();candidate.apply(edit.clone())?;let old=self.scene();let new=candidate.scene();
+    pub fn verify_unrelated_relationships(&self, candidate: &Document, changed: &[OccurrenceHandle]) -> Result<(), DocumentError> {
+        let old = self.scene();
+        let new = candidate.scene();
         for &h in old.order() {
-            if old.attached_effects(h)!=new.attached_effects(h)&&self.is_locked(h){return Err(DocumentError::ProtectedOccurrence(h));}
-            if !changed.contains(&h)&&old.attachment_target(h)!=new.attachment_target(h){return Err(invalid("Keep unrelated layers with their current clipping base and effect owner"));}
+            if old.attached_effects(h) != new.attached_effects(h) && self.is_locked(h) {
+                return Err(DocumentError::ProtectedOccurrence(h));
+            }
+            if !changed.contains(&h) && old.attachment_target(h) != new.attachment_target(h) {
+                return Err(invalid("Keep unrelated layers with their current clipping base and effect owner"));
+            }
         }
+        Ok(())
+    }
+    pub(crate) fn checked_relationship_edit(&self, edit: Edit, changed: &[OccurrenceHandle]) -> Result<Edit, DocumentError> {
+        let mut candidate = self.without_path_selection();
+        candidate.apply(edit.clone())?;
+        self.verify_unrelated_relationships(&candidate, changed)?;
         Ok(edit)
     }
     pub fn attach_effect_edit(&self,id:OccurrenceHandle,owner:OccurrenceHandle,index:usize,isolate:bool)->Result<Edit,DocumentError> {

@@ -69,7 +69,7 @@ mod zen_peek;
 mod edge_contacts;
 #[path = "tool_slots.rs"]
 mod tool_slots;
-pub use tool_slots::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSet, DrawerPickerRow, DrawerPickerView};
+pub use tool_slots::{ToolSlotId, ToolVariant, ToolSlotMemory, DrawerPickerSource, DrawerPickerSetKey, DrawerPickerRowKey, DrawerPickerSet, DrawerPickerRow, DrawerPickerView};
 use tool_slots::ToolControlGroup;
 #[path = "gesture_input.rs"]
 mod gesture_input;
@@ -178,7 +178,8 @@ pub use object_editing::{object_handle, object_token};
 pub use source_edit::SourceUse;
 pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip};
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
-pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, FittedBarRect, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, resolve_bar_entries};
+pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, property_menu_id, resolve_bar_entries};
+pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, settings_bar_area};
 pub use art_layers::{
     GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
 };
@@ -199,6 +200,8 @@ pub use application_menu::{ApplicationLink, ApplicationMenu, MenuPageId, ZoomMen
 pub use workspace_session::{PreparedWorkspace, WorkspaceAccess};
 #[path = "effects.rs"]
 pub(crate) mod effects;
+#[path = "filter_trial.rs"]
+pub(crate) mod filter_trial;
 #[path = "filter_previews.rs"]
 mod filter_previews;
 pub use filter_previews::{FilterPreviewCache, FilterPreviewStatus, FilterPreviewUpdate};
@@ -207,7 +210,7 @@ mod renderer_lifecycle;
 pub use renderer_lifecycle::ThumbnailRequests;
 pub use document_files::*;
 pub use effects::{
-    GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact, AdjustmentChoice, EffectAction, FilterCategoryChoice, FilterPickerAction, FilterPickerState,
+    GradientDestination, GradientEdit, GradientControls, GradientTrack, GradientStopContact, AdjustmentChoice, EffectAction, FilterCategoryChoice, FilterPickerAction, FilterPickerState, FilterScope,
     LayerPropertiesView, LayerPaper, PaperPickerView, PaperTileView, PropertyDisclosure, LayerDrawerSizing, PropertyControl, PropertyKind, PropertyPageView, PropertyActionView, PropertyHeaderPart, CurveAxis, CurveAxisView, CurveControls, CurveCoordinateControl, CurveDomain,
 };
 
@@ -346,6 +349,10 @@ pub struct UiSession<R: CanvasRenderer> {
     navigation: navigation::Navigation,
     navigator_drag: Option<[f32; 2]>,
     effect_gesture: Option<effects::EffectGesture>,
+    pub(crate) filter_trial: Option<filter_trial::FilterTrial>,
+    filter_trial_serial: u64,
+    filter_trial_plan_generation: u64,
+    scene_preview_owner: Option<filter_trial::ScenePreviewOwner>,
     preview_target: u64,
     paper_preview: effects::PaperPreview,
     papers: crate::paper_library::PaperLibrary,
@@ -575,6 +582,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.adjustments = effects::catalog(&self.effect_catalog, &self.state.filter_picker, l);
         self.state.filter_categories = effects::categories(&self.effect_catalog, l);
         self.refresh_layer_presentation();
+        self.refresh_trial_properties();
         self.state.commands.clear();
         self.refresh_commands();
         self.refresh_shortcuts(true);
@@ -663,6 +671,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             navigation: Default::default(),
             navigator_drag: None,
             effect_gesture: None,
+            filter_trial: None,
+            filter_trial_serial: 0,
+            filter_trial_plan_generation: 0,
+            scene_preview_owner: None,
             preview_target: 0,
             paper_preview: Default::default(),
             papers: Default::default(),
@@ -1568,10 +1580,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                         && !switches_phone
                         && !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor))
                     {
+                        let filters_with_trial = drawer.picker == Some(DrawerPicker::Filters) && self.filter_trial.is_some();
                         reply.change = reply.change.merged(self.dispatch(UiAction::Customize {
                             action: CustomizationAction::CloseExpanded,
                         })?);
-                        reply.handled |= dismissal_consumes;
+                        reply.handled |= dismissal_consumes && !filters_with_trial;
                     }
                 }
                 if let ChromeEvent::Contact { position, .. } = event
@@ -1671,7 +1684,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     // Native search entry/list owns text, IME and navigation.
                     return Ok(reply);
                 }
-                if self.brush_settings.as_ref().is_some_and(|session| session.undo_focus) {
+                if self.filter_trial.is_none() && self.brush_settings.as_ref().is_some_and(|session| session.undo_focus) {
                     let naming = self.brush_settings.as_ref().is_some_and(|session| session.naming || session.renaming_set.is_some());
                     if pressed && (!editing || (modifiers.command && !naming)) {
                         let chord = KeyChord::new(&key, modifiers);
@@ -1867,6 +1880,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         reply.handled = true;
                     }
                 } else {
+                    let trial_swallows = self.filter_trial.is_some()
+                        && button == PointerButton::Primary
+                        && self.navigation_mode().is_none();
                     let paint = self.pointer_contact_paints(kind, button, position);
                     let owned=self.interaction.pointer.is_some_and(|p|p.paint);
                     reply.handled |= owned;
@@ -1874,11 +1890,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if phase == ContactPhase::Down
                         && self.interaction.pointer.is_none()
                         && !self.state.settings_open
-                        && (paint || self.navigation_idle())
+                        && (paint || trial_swallows || self.navigation_idle())
                         && button != PointerButton::Other
                     {
                         if !finger_contact { self.touch.clear(); }
-                        let navigation = (!paint).then(|| self.begin_navigation(button, position));
+                        let navigation = (!paint && !trial_swallows).then(|| self.begin_navigation(button, position));
                         self.interaction.pointer = Some(PointerContact {
                             id,
                             kind,
@@ -1886,7 +1902,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             position,
                             navigation,
                         });
-                        if button == PointerButton::Primary && self.clone_source_contact(kind, position) {
+                        if !trial_swallows && button == PointerButton::Primary && self.clone_source_contact(kind, position) {
                             self.begin_clone_source_contact(id, kind, position);
                         }
                     }
@@ -2857,6 +2873,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(change) = self.escape_canvas_bar(modifiers)? {
             return Ok(Some(change));
         }
+        if self.filter_trial.is_some() {
+            let regions = self.finish_filter_trial(filter_trial::FilterTrialEnd::Discard)?;
+            return Ok(Some(self.changed(regions, true)));
+        }
         if self.held_shortcut_matches("escape", modifiers, true).iter().any(|b| self.binding_enabled(&b.action)) {
             return Ok(None);
         }
@@ -3143,7 +3163,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Undo => {
                 let (can_undo, _, _) = self.provisional_history_state();
                 self.canvas_contact_idle()
-                    && (self.operation.placing()
+                    && (self.filter_trial.is_some()
+                        || self.operation.placing()
                         || self.objects.placing()
                         || self.cropping()
                         || self.applying_mode()
@@ -3153,10 +3174,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::Redo => {
                 let (_, can_redo, _) = self.provisional_history_state();
                 self.canvas_contact_idle()
-                    && !self.operation.active()
-                    && !self.objects.placing()
-                    && !self.vector_paths.drafting()
-                    && can_redo
+                    && (self.filter_trial.is_some()
+                        || (!self.operation.active()
+                            && !self.objects.placing()
+                            && !self.vector_paths.drafting()
+                            && can_redo))
             }
             CommandId::SelectAll => self.require_action_idle().is_ok(),
             CommandId::Deselect | CommandId::InvertSelection => {
@@ -3449,6 +3471,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if matches!(action, UiAction::Invoke { command: CommandId::ZenMode }) {
                 self.state.phone.hidden = !self.state.phone.hidden;
                 self.state.phone.menu = false;
+                if self.filter_list_open() { self.filter_previews.visible.clear(); }
                 self.state.customization.drawer = None;
                 self.refresh_chrome();
                 self.refresh_commands();
@@ -3489,6 +3512,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.complete_liquify_momentum();
             self.engine.backend_mut().shader_input();
         }
+        if self.filter_trial.is_some()
+            && matches!(action, UiAction::Invoke { command: CommandId::Undo | CommandId::Redo })
+        {
+            if !self.rendering_suspended
+                && !self.workspace_read_only()
+                && !self.workspace_transition
+                && self.canvas_contact_idle()
+            {
+                let regions = self.finish_filter_trial(filter_trial::FilterTrialEnd::Discard)?;
+                return Ok(self.changed(regions, true));
+            }
+            return Ok(UiChange::default());
+        }
         let transforming = self.operation.active() || self.objects.placing();
         let cropping = self.cropping();
         let revision = self.engine.document().revision;
@@ -3510,6 +3546,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.cancel_tool_gradient_contact() {
             regions |= regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR;
         }
+        if self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_trial)
+            && self.cancel_effect_gesture().unwrap_or(false)
+        {
+            regions |= regions::SETTINGS_BAR;
+        }
         regions
     }
     pub(super) fn retire_stale_tool_setting_cancel(&mut self, action: &UiAction) -> Option<UiChange> {
@@ -3519,6 +3560,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             {
                 if self.cancel_tool_gradient_contact() {
                     regions::DOCUMENT | regions::BRUSH | regions::SETTINGS_BAR
+                } else {
+                    0
+                }
+            }
+            UiAction::Effect {
+                action: EffectAction::Gesture { phase: ContactPhase::Cancel, .. }
+                    | EffectAction::CurveContact { phase: ContactPhase::Cancel, .. },
+            } => {
+                if self.effect_gesture.as_ref().is_some_and(effects::EffectGesture::is_trial)
+                    && self.cancel_effect_gesture().unwrap_or(false)
+                {
+                    regions::SETTINGS_BAR
                 } else {
                     0
                 }
@@ -3598,7 +3651,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             | EffectAction::CurveContact{phase:ContactPhase::Move|ContactPhase::Up|ContactPhase::Cancel,..}
             | EffectAction::CurveKey{pressed:false,..}})
             || matches!(&action,UiAction::Effect{action:EffectAction::CurveKey{key_event,..}}
-                if key_event=="Escape" || self.property_editor.key().is_some());
+                if key_event=="Escape" || self.property_editor.key().is_some() || self.filter_trial.as_ref().is_some_and(|t| t.editor.key().is_some()));
         if let UiAction::Bubble { action: contact @ (
             BubbleAction::Wheel { phase: ContactPhase::Move | ContactPhase::Up | ContactPhase::Cancel, .. }
             | BubbleAction::Intensity { phase: ContactPhase::Move | ContactPhase::Up | ContactPhase::Cancel, .. }
@@ -3647,9 +3700,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         );
         let was_expanded = self.state.customization.has_drawer();
-        let was_filter_drawer = self.filter_drawer_open();
+        let was_filter_list = self.filter_list_open();
         let was_zen = self.state.workspace.zen_mode;
-        if let UiAction::Effect {action}=&action && action.property_owner().is_some_and(|(layer,epoch)|!self.property_editor.accepts(layer,epoch)) {
+        let picker_before = self.eyedropper.picking.previous.is_some();
+        if let UiAction::Effect { action } = &action
+            && let Some((layer, Some(epoch))) = action.property_owner()
+            && !self.property_editor_for(layer).accepts(layer, epoch)
+        {
             return Ok(UiChange::default());
         }
         if self.picker_cancel_action(&action) {
@@ -3846,7 +3903,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                     PhoneAction::Panel { panel } => {
                         self.state.workspace.layout.panel(panel)?;
                         self.state.phone.menu = false;
-                        self.state.customization.drawer = Some(ContentDrawer::for_control(ToolbarControl::Panel { panel }, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy })?);
+                        self.state.customization.drawer = Some(ContentDrawer::for_control_in(
+                            ToolbarControl::Panel { panel },
+                            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy },
+                            false,
+                        )?);
+                    }
+                    PhoneAction::Picker { picker } => {
+                        if !self.state.workspace.layout.fixed_settings() {
+                            return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string().into());
+                        }
+                        self.state.phone.menu = false;
+                        self.state.customization.drawer = Some(ContentDrawer::for_picker(
+                            picker,
+                            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy },
+                        ));
                     }
                     PhoneAction::Tool { tile } => {
                         let control = self.state.workspace.layout.anchor_control(DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) }).ok_or("The tool no longer exists")?;
@@ -3945,11 +4016,22 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if let Some((color, select)) = self.gradient_color_target(&target, false) {
                     if select {
                         match &target.destination {
-                            GradientDestination::Tool { .. } => self.layer_interaction.gradient_stop = target.index,
-                            GradientDestination::Effect { key, .. } => self.property_editor.select_stop(key, target.index),
+                            GradientDestination::Tool { .. } => {
+                                self.layer_interaction.gradient_stop = target.index;
+                                self.refresh_document();
+                                reg |= DOCUMENT | SETTINGS_BAR;
+                            }
+                            GradientDestination::Effect { layer, key, .. } => {
+                                self.property_editor_mut_for(*layer).select_stop(key, target.index);
+                                if self.filter_trial_serial_for(*layer).is_some() {
+                                    self.refresh_trial_properties();
+                                } else {
+                                    self.refresh_document();
+                                    reg |= DOCUMENT;
+                                }
+                                reg |= SETTINGS_BAR;
+                            }
                         }
-                        self.refresh_document();
-                        reg |= DOCUMENT | SETTINGS_BAR;
                     }
                     self.request(HostRequestKind::GradientColor { target, color })?;
                 }
@@ -4174,8 +4256,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                     effects::catalog(&self.effect_catalog, &self.state.filter_picker, self.localization());
                 (DOCUMENT, false)
             }
+            UiAction::Effect { action: EffectAction::TryFilter { effect } } => {
+                (self.pick_filter_trial(effect)?, true)
+            }
+            UiAction::Effect { action: EffectAction::TrialScope { serial, scope } } => {
+                (self.set_filter_trial_scope(serial, scope)?, true)
+            }
+            UiAction::Effect { action: EffectAction::ApplyTrial { serial } } => {
+                (self.finish_filter_trial(filter_trial::FilterTrialEnd::Apply { serial })?, true)
+            }
             UiAction::Effect { action } if self.hold_scrub_value(&action) => (0, true),
             UiAction::Effect { action } => {
+                let trial_target = action.property_owner().is_some_and(|(layer, _)| self.is_filter_trial_target(layer));
                 if !continuing_effect_gesture {
                     self.require_idle()?;
                 }
@@ -4202,6 +4294,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 };
                 if self.effect_preview_waiting() {
                     (0, true)
+                } else if trial_target {
+                    let picker_changed = picker_before != self.eyedropper.picking.previous.is_some();
+                    let extra = if picker_changed { BRUSH | COMMANDS | COLOR_PREVIEW } else { 0 };
+                    (SETTINGS_BAR | extra, true)
                 } else if let Some(rows) = updated_rows {
                     changed_layer_rows = Some(rows);
                     (DOCUMENT, true)
@@ -5266,13 +5362,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.cancel_tonal();
             }
         }
-        if was_filter_drawer != self.filter_drawer_open() {
-            self.filter_previews.visible.clear();
-        }
-        if !was_filter_drawer && self.filter_drawer_open() {
-            self.open_filter_picker();
-            changed |= DOCUMENT;
-        }
         if changed & LAYOUT != 0 {
             let layout = &self.state.workspace.layout;
             self.state.customization.expanded = self
@@ -5353,6 +5442,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             self.state.customization.drawer = None;
             changed |= CUSTOMIZATION;
+        }
+        if was_filter_list != self.filter_list_open() {
+            self.filter_previews.visible.clear();
+        }
+        if !was_filter_list && self.filter_list_open() {
+            self.open_filter_picker();
+            changed |= DOCUMENT;
         }
         if was_expanded && !self.state.customization.has_drawer() && was_zen {
             self.interaction.keep_chrome_until_contact = self.state.workspace.zen_mode;
@@ -5556,6 +5652,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.content_bounds.baking()
             || self.workspace_transition
             || (self.workspace_read_only() && event.phase == PenPhase::Down)
+        {
+            self.retire_paint_contact_if_held(&event);
+            return Ok(());
+        }
+        if self.filter_trial.is_some()
+            && self.eyedropper.picking.previous.is_none()
         {
             self.retire_paint_contact_if_held(&event);
             return Ok(());
@@ -5820,6 +5922,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.workspace_tab_drag = None;
         self.divider_drag = None;
         self.floating_resize = None;
+        if self.filter_list_open() { self.filter_previews.visible.clear(); }
         self.state.customization.drawer = None;
         self.state.customization.column_drawers.clear();
         self.state.phone.menu = false;
@@ -5980,7 +6083,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.sync_paper_preview(now_ns);
         self.sync_moving_pixels();
         self.sync_vector_line_preview(now_ns, presentation_ns);
-        let preview = self.sync_previews(now_ns, presentation_ns);
+        let (preview, trial_preview) = self.sync_previews(now_ns, presentation_ns);
+        if trial_preview { changed |= regions::SETTINGS_BAR; }
         let clone_source = self.engine.clone_source();
         let budget_completions=self.engine.metrics().input_budget_completions;
         let tile_refusals=self.engine.metrics().saved_tile_refusals;
@@ -5988,6 +6092,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.settle_wet().map_err(error)?;
         changed |= self.poll_wet_refusals() | self.poll_file_boundary() | self.poll_parking();
         self.refresh_flowing_wet()?;
+        let (trial_regions, _) = self.reconcile_filter_trial();
+        changed |= trial_regions;
         let mut transition_changed = self.advance_canvas_transition(now_ns);
         if let Err(cause)=self.engine.render_frame_for(now_ns,presentation_ns) {
             let cause=error(cause);
@@ -6135,11 +6241,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
-    fn sync_previews(&mut self, now_ns: u64, presentation_ns: u64) -> Option<[u64; 2]> {
+    fn sync_previews(&mut self, now_ns: u64, presentation_ns: u64) -> (Option<[u64; 2]>, bool) {
         let waiting = self.vector_moves.transform_waiting() || self.vector_points.waiting() || self.vector_lines.erase_waiting() || self.effect_preview_waiting();
-        if !waiting || (presentation_ns > now_ns && presentation_ns <= self.preview_target) { return None; }
+        if !waiting || (presentation_ns > now_ns && presentation_ns <= self.preview_target) { return (None, false); }
         self.preview_target = presentation_ns;
         let before = self.engine.document().revision;
+        let trial_before = self.filter_trial.as_ref().map(|t| t.candidate.revision);
         self.sync_vector_transform();
         if let Err(error) = self.sync_vector_points().and_then(|()| self.sync_vector_erase()) {
             let _ = self.cancel_layer_gesture();
@@ -6148,7 +6255,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let Err(error) = self.apply_latest_effect() { self.notify(error); }
         let after = self.engine.document().revision;
-        (before != after).then_some([before, after])
+        let trial_after = self.filter_trial.as_ref().map(|t| t.candidate.revision);
+        ((before != after).then_some([before, after]), trial_before != trial_after)
     }
     pub(crate) fn transforming_or_placing(&self) -> bool {
         self.operation.transforming() || self.objects.placing()
@@ -7113,12 +7221,16 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn gradient_color_target(&self, target: &crate::GradientColorTarget, require_selected: bool) -> Option<(layer_core::color::RgbColor, bool)> {
         if self.state.document_file.epoch != target.document_epoch { return None; }
         let control = match &target.destination {
-            GradientDestination::Tool { .. } => self.state.tool_extra.iter().find_map(|option| match option {
-                ToolOption::Gradient(control) if control.gradient.as_ref().is_some_and(|c| c.destination == target.destination) => Some(control.as_ref()),
-                _ => None,
-            }),
+            GradientDestination::Tool { .. } => {
+                if target.trial_serial.is_some() { return None; }
+                self.state.tool_extra.iter().find_map(|option| match option {
+                    ToolOption::Gradient(control) if control.gradient.as_ref().is_some_and(|c| c.destination == target.destination) => Some(control.as_ref()),
+                    _ => None,
+                })
+            }
             GradientDestination::Effect { layer, key, .. } => {
-                let view = &self.state.layer_properties;
+                if self.filter_trial_serial_for(*layer) != target.trial_serial { return None; }
+                let view = self.property_view_for(*layer);
                 if view.layer != Some(*layer) || !view.enabled { return None; }
                 view.controls.iter().find(|c| c.key == *key)
             }
@@ -7133,9 +7245,13 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn property_color_target(&self, target: &crate::PropertyColorTarget) -> Option<(layer_core::color::RgbColor, bool)> {
-        let view = &self.state.layer_properties;
-        if self.state.document_file.epoch != target.document_epoch || view.epoch != target.property_epoch
-            || view.layer != Some(target.layer) || !view.enabled { return None; }
+        if self.state.document_file.epoch != target.document_epoch
+            || self.filter_trial_serial_for(target.layer) != target.trial_serial
+        {
+            return None;
+        }
+        let view = self.property_view_for(target.layer);
+        if view.layer != Some(target.layer) || view.epoch != target.property_epoch || !view.enabled { return None; }
         let control = view.controls.iter().find(|c| c.key == target.key && !c.disabled)?;
         match (&control.kind, &control.value) {
             (crate::PropertyKind::Color { opaque }, layer_core::EffectValue::Color(color)) => Some((*color, *opaque)),
@@ -7996,7 +8112,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// Whether a contact of `kind` pressed with `button` at surface
     /// `position` paints, rather than navigating or moving a canvas object.
     pub fn pointer_contact_paints(&self, kind: PointerKind, button: PointerButton, position: [f32; 2]) -> bool {
-        button == PointerButton::Primary
+        self.filter_trial.is_none()
+            && button == PointerButton::Primary
             && self.interaction.navigation.is_none()
             && self.layer_interaction.tool.navigation().is_none()
             && !self.clone_source_contact(kind, position)
@@ -8006,6 +8123,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// rather than navigating: a transform or crop handle, the source disc,
     /// an image, or a path, anchor or segment that Move or Edit Points takes.
     pub(super) fn object_touch_hit(&self, position: [f32; 2]) -> bool {
+        if self.filter_trial.is_some() {
+            return false;
+        }
         let point = self.pointer64(position);
         self.transform_touch_hit(position) || self.clone_disc_hit(position) || self.object_touch_target(position)
             || self.vector_move_touch_target(point) || self.vector_points_touch_target(point)
@@ -8099,9 +8219,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.changed_with_canvas_bar_layout(regions, canvas_wake, None)
     }
     fn changed_with_canvas_bar_layout(&mut self, regions: u32, canvas_wake: bool, resolved_bar: Option<ResolvedLayout>) -> UiChange {
+        let (trial_regions, trial_wake) = self.reconcile_filter_trial();
+        let canvas_wake = canvas_wake || trial_wake;
         let geometry_requested = regions & regions::CANVAS_BAR_GEOMETRY != 0;
         self.state.phone.swapped = self.state.settings.phone_swap_sides;
-        let mut regions = regions & !regions::CANVAS_BAR_GEOMETRY;
+        let mut regions = (regions | trial_regions) & !regions::CANVAS_BAR_GEOMETRY;
         if regions & (regions::LAYOUT | regions::BUBBLES) != 0 { regions |= self.commit_removed_color_bubble(); }
         let menu = if self.state.phone.menu { self.phone_menu() } else { None };
         if self.state.phone.menu_navigation.retain(menu.as_ref()) { regions |= regions::LAYOUT | regions::CUSTOMIZATION; }
@@ -8117,7 +8239,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_tools();
             regions |= regions::BRUSH | regions::COMMANDS;
         }
-        let canvas_wake=canvas_wake || (regions & (regions::LAYOUT|regions::CUSTOMIZATION)!=0 && self.histogram_visibility_changed());
         if regions & regions::COMMAND_SEARCH != 0 {
             self.command_search.revision += 1;
         }
@@ -8139,7 +8260,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             0
         };
         let settings_bar_changed = settings_bar_regions & regions::SETTINGS_BAR != 0;
-        let canvas_wake = canvas_wake || settings_bar_regions & (regions::DOCUMENT | regions::BRUSH) != 0;
+        let canvas_wake = canvas_wake
+            || settings_bar_regions & (regions::DOCUMENT | regions::BRUSH) != 0
+            || ((regions | settings_bar_regions) & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS_BAR) != 0
+                && self.histogram_visibility_changed());
         let mut regions = regions
             | settings_bar_regions
             | if bar_changed { regions::CANVAS_BAR } else { 0 }
@@ -8591,6 +8715,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             &mut self.property_editor,
             self.effect_gesture.as_ref(),
             &self.state.localization,
+            None,
         );
         self.state.layer_properties.disclosure = effects::property_disclosure(
             doc,
@@ -21804,6 +21929,10 @@ mod tests {
     mod filter_drawer_tests {
         use super::*;
         include!("filter_drawer_tests.rs");
+    }
+    mod filter_trial_tests {
+        use super::*;
+        include!("filter_trial_tests.rs");
     }
     mod column_stack_tests {
         use super::*;

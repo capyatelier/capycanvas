@@ -1273,6 +1273,16 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.scene_preview = preview;
         self.composite_all = true;
     }
+    pub fn has_scene_preview(&self) -> bool {
+        self.scene_preview.is_some()
+    }
+    fn presented_scene(&self) -> layer_core::authored::SceneView<'_> {
+        self.scene_preview
+            .as_ref()
+            .map(|preview| preview.scene.view())
+            .or_else(|| self.live_edit.transient_scene.as_ref().map(|t| t.scene.view()))
+            .unwrap_or_else(|| self.editor.document().scene())
+    }
     pub fn set_fill_preview(&mut self,preview:Option<layer_render::FillPreview>) {
         self.backend.set_fill_preview(preview);
         self.composite_all=true;
@@ -1716,7 +1726,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 backend
             };
         }
-        let engine = if self.has_pending_input() || self.has_active_stroke() || self.editor.document().has_animated_effects() || self.wet.flowing() {
+        let engine = if self.has_pending_input() || self.has_active_stroke() || self.presented_scene().has_animated_effects() || self.wet.flowing() {
             FrameDemand::Animate
         } else if self.document_edits_queued() || (self.can_park() && self.editor.memory_report_pending()) {
             FrameDemand::Work
@@ -3393,6 +3403,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.backend.set_vector_selection(if full_replace { None } else { self.editor.document().working.vector_items.as_ref() });
         self.backend.set_working_layer(if full_replace { None } else { self.editor.document().working.occurrence });
         self.backend.set_live_edit_frame(self.live_edit.frame_tag);
+        self.backend.set_scene_preview_active(self.scene_preview.is_some());
         self.backend.prepare_liquify(self.liquify_targets());
         let result = self
             .backend

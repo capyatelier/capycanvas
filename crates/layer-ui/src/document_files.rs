@@ -158,7 +158,15 @@ impl DocumentFileState {
 pub enum DocumentColorOperation { Assign, Convert, Depth }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct LookupTarget {pub document: PortableId, pub activation:u64, pub layer:u64, pub epoch:u64, pub key:String}
+pub struct LookupTarget {
+    pub document: PortableId,
+    pub activation: u64,
+    pub layer: u64,
+    pub epoch: u64,
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_serial: Option<u64>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportRepeat<P = ExportProfile> {
@@ -716,6 +724,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.request_document_with_id(id, request)
     }
     pub(super) fn request_document_with_id(&mut self, id: u32, request: DocumentRequest) -> Result<(), String> {
+        if !matches!(request, DocumentRequest::ImportLookup { .. }) {
+            let _ = self.discard_filter_trial_internal();
+        }
         if matches!(request, DocumentRequest::Save { .. }) {
             self.require_raster_snapshot()?;
         } else if matches!(request, DocumentRequest::ConfirmClose { .. }) {
@@ -1103,7 +1114,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn clear_import_compare_preview(&mut self) -> bool {
         let was_comparing = std::mem::replace(&mut self.files.import_report.comparing, false);
         if was_comparing {
-            self.engine.set_scene_preview(None);
+            self.release_scene_preview(super::filter_trial::ScenePreviewOwner::ImportCompare);
         }
         was_comparing
     }
@@ -1174,11 +1185,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             .with_memory(doc.memory().clone());
         preview.owner = doc.owner;
         preview.revision = doc.revision;
-        self.engine.set_scene_preview(Some(layer_engine::ScenePreview {
-            above: occ_handle,
-            scene: std::sync::Arc::new(preview.scene().snapshot()),
-            full_replace: true,
-        }));
+        self.claim_scene_preview(
+            super::filter_trial::ScenePreviewOwner::ImportCompare,
+            layer_engine::ScenePreview {
+                above: occ_handle,
+                scene: std::sync::Arc::new(preview.scene().snapshot()),
+                full_replace: true,
+            },
+        );
         Ok(())
     }
     pub(super) fn request_psd_export(&mut self, suggested_name: String) -> Result<(), String> {
@@ -1382,8 +1396,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn apply_lookup(&mut self, request:u32, resource: std::sync::Arc<layer_core::Lut3d>) -> Result<bool,String> {
         self.require_painting()?;
         let DocumentRequest::ImportLookup {target} = self.document_request(request)?.clone() else {return Err("Invalid lookup request".into());};
-        if self.engine.document().artwork.id != target.document || self.state.document_file.epoch != target.activation || !self.property_editor.accepts(target.layer,target.epoch)
-            || self.state.layer_properties.layer != Some(target.layer) {return Ok(false);}
+        let trial_matches = match target.trial_serial {
+            Some(serial) => self.filter_trial_serial_for(target.layer) == Some(serial),
+            None => !self.is_filter_trial_target(target.layer),
+        };
+        if !trial_matches
+            || self.engine.document().artwork.id != target.document
+            || self.state.document_file.epoch != target.activation
+            || !self.property_editor_for(target.layer).accepts(target.layer, target.epoch)
+            || self.property_view_for(target.layer).layer != Some(target.layer)
+        {
+            return Ok(false);
+        }
         self.effect_action_ungated(EffectAction::Set {layer:target.layer,key:target.key,value:layer_core::EffectValue::Lut3d(Some(resource))})?;
         Ok(true)
     }
@@ -1662,6 +1686,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn request_close(&mut self, saved: bool) -> Result<UiChange, String> {
+        let _ = self.discard_filter_trial_internal();
         self.require_document_snapshot_idle()?;
         if self.opening_drawing() {
             return Err(FileFailure::Busy.message(self.localization()));

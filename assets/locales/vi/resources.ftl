@@ -636,3 +636,6 @@ resources-parameter-cell-size = Cỡ ô
 resources-parameter-density = Mật độ
 resources-parameter-stretch = Độ kéo giãn
 resources-parameter-variation = Biến thể
+resources-filter-scope = Áp dụng cho
+resources-filter-scope-layer = Lớp
+resources-filter-scope-whole-image = Toàn ảnh

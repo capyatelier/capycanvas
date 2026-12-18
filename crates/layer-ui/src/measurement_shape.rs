@@ -24,6 +24,15 @@ fn option(out:&mut Vec<u8>,value:&ToolOption) {
         ToolOption::Numeric(value)=>write(out,&setting(value)),
         ToolOption::Range {id,label,bounds}=>write(out,&(id,label,bounds.iter().map(setting).collect::<Vec<_>>())),
         ToolOption::Gradient(value)=>write(out,&property(value)),
+        ToolOption::Property { layer, epoch, trial_serial, control, .. } => write(out, &(layer, epoch, trial_serial, property(control))),
+        ToolOption::Levels(model) => {
+            write(out, &(
+                model.layer,
+                model.epoch,
+                model.trial_serial,
+                model.markers().map(|m| (&m.key, &m.label, m.min, m.max, m.enabled)),
+            ));
+        }
         ToolOption::Choice {id,label,labeled,segmented,columns,beside,before,heading,items}=>
             write(out,&(id,label,labeled,segmented,columns,beside,before,heading,tool_items(items))),
         ToolOption::Action {state,checkable}=>write(out,&(state.id,&state.label,state.icon,checkable)),

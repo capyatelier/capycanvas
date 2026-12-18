@@ -85,6 +85,7 @@ pub enum DrawerPicker {
     Brush { family: crate::BrushSetFamily },
     FillAndShape,
     Select,
+    Filters,
 }
 
 impl DrawerPicker {
@@ -93,11 +94,29 @@ impl DrawerPicker {
     }
 
     pub const fn is_tool_picker(self) -> bool {
-        matches!(self, Self::FillAndShape | Self::Select)
+        matches!(self, Self::FillAndShape | Self::Select | Self::Filters)
     }
 
     pub const fn has_search(self) -> bool {
         !self.is_single_column()
+    }
+
+    pub const fn settings_bar_clearance(self, fixed_settings: bool, phone: bool) -> f32 {
+        if !fixed_settings {
+            return 0.0;
+        }
+        match self {
+            Self::Filters => {
+                crate::CANVAS_BAR_MARGIN
+                    + crate::max_two_row_settings_bar_height(phone)
+                    - crate::TWO_ROW_OUTER_PADDING
+                    + WORKSPACE_SPACING
+            }
+            Self::FillAndShape | Self::Select => {
+                crate::CANVAS_BAR_MARGIN + TILE_SIZE + WORKSPACE_SPACING
+            }
+            Self::Brush { .. } => 0.0,
+        }
     }
 }
 
@@ -718,6 +737,7 @@ impl ToolbarControl {
             Self::Command { command: CommandId::Eraser } if fixed_settings => Some(DrawerPicker::Brush { family: crate::BrushSetFamily::Eraser }),
             Self::ToolSlot { slot: ToolSlotId::Fill | ToolSlotId::Bucket } if fixed_settings => Some(DrawerPicker::FillAndShape),
             Self::Command { command: CommandId::Select | CommandId::Lasso } if fixed_settings => Some(DrawerPicker::Select),
+            Self::Panel { panel: Panel::Adjustments } if fixed_settings => Some(DrawerPicker::Filters),
             _ => None,
         }
     }
@@ -854,22 +874,26 @@ impl ContentDrawer {
             .then(|| self.opener_scale(layout, &layout.resolved(viewport)))
             .flatten()
     }
+    #[cfg(test)]
     pub(crate) fn for_control(control: ToolbarControl, anchor: DrawerAnchor) -> Result<Self, String> {
         Self::for_control_in(control, anchor, false)
     }
+    pub(crate) fn for_picker(picker: DrawerPicker, anchor: DrawerAnchor) -> Self {
+        Self {
+            picker: Some(picker),
+            layer_properties: None,
+            anchor,
+            columns: Vec::new(),
+            dismissal: DrawerDismissal::OutsideContact,
+            tabs: None,
+            compact: false,
+            tool_set: None,
+            sets_column: false,
+        }
+    }
     pub(crate) fn for_control_in(control: ToolbarControl, anchor: DrawerAnchor, fixed_settings: bool) -> Result<Self, String> {
         if let Some(picker) = control.drawer_picker_in(fixed_settings) {
-            return Ok(Self {
-                picker: Some(picker),
-                layer_properties: None,
-                anchor,
-                columns: Vec::new(),
-                dismissal: DrawerDismissal::OutsideContact,
-                tabs: None,
-                compact: false,
-                tool_set: None,
-                sets_column: false,
-            });
+            return Ok(Self::for_picker(picker, anchor));
         }
         let columns = if matches!(anchor, DrawerAnchor::Phone { .. }) && matches!(control, ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color }) {
             vec![vec![Panel::Color], vec![Panel::Palettes]]
@@ -1049,7 +1073,8 @@ impl ContentDrawer {
             let portrait = phone.edge == Edge::Top;
             let available = if portrait { phone.bars[0].width } else { phone.work_area.width };
             if let Some(picker) = self.picker {
-                let area = phone.drawer_area(viewport);
+                let clearance = picker.settings_bar_clearance(layout.fixed_settings(), true);
+                let area = phone.drawer_area_for(viewport, clearance);
                 let single = picker.is_single_column();
                 let width = if portrait {
                     available
@@ -1066,7 +1091,7 @@ impl ContentDrawer {
                     area.height
                 };
                 let widths = vec![width];
-                let placement = phone.drawer(phone.anchor(layout, anchor)?, viewport, &widths, &[height], 8.)?;
+                let placement = phone.drawer_for(phone.anchor(layout, anchor)?, viewport, &widths, &[height], 8., clearance)?;
                 return Some(DrawerMeasure {
                     placement,
                     available: phone.work_area,
@@ -1076,6 +1101,7 @@ impl ContentDrawer {
                     full_height: true,
                     layer_properties: false,
                     color: None,
+                    clearance,
                     phone: Some((phone, viewport, widths)),
                 });
             }
@@ -1093,7 +1119,7 @@ impl ContentDrawer {
             }).fold(0., f32::max)).collect::<Vec<_>>();
             let placement = phone.drawer(phone.anchor(layout, anchor)?, viewport, &widths, &vec![0.; widths.len()], 8.)?;
             return Some(DrawerMeasure { placement, available: phone.work_area, viewport_height: viewport[1],
-                options: false, fits_content: true, full_height: false, layer_properties: self.layer_properties.is_some(), color, phone: Some((phone, viewport, widths)) });
+                options: false, fits_content: true, full_height: false, layer_properties: self.layer_properties.is_some(), color, clearance: 0.0, phone: Some((phone, viewport, widths)) });
         }
         if phone.is_some() {
             return None;
@@ -1188,6 +1214,12 @@ impl ContentDrawer {
                 available = clamped;
             }
         }
+        let clearance = self.picker.map_or(0.0, |p| p.settings_bar_clearance(layout.fixed_settings(), false));
+        if clearance > 0.0 {
+            let bar_area = crate::settings_bar_area(&resolved);
+            let max_bottom = bar_area.y + bar_area.height - clearance;
+            available.height = available.height.min((max_bottom - available.y).max(1.0));
+        }
         let direction = match edge {
             Some(Edge::Top) => Edge::Bottom,
             Some(Edge::Bottom) => Edge::Top,
@@ -1250,6 +1282,7 @@ impl ContentDrawer {
                 tile_scale: tile_scale.map(DrawerScale::factor),
             },
             color: self.columns.iter().position(|panels| panels.contains(&Panel::Color)),
+            clearance,
             phone: None, available, viewport_height:viewport[1], options:options.is_some(),
             fits_content:self.compact || self.layer_properties.is_some() || single_picker,
             full_height: self.is_picker(),
@@ -1271,6 +1304,8 @@ pub struct DrawerMeasure {
     layer_properties:bool,
     #[serde(default)]
     color: Option<usize>,
+    #[serde(default)]
+    clearance: f32,
     #[serde(default)]
     phone: Option<(crate::PhoneLayout, [f32; 2], Vec<f32>)>,
 }
@@ -1311,7 +1346,7 @@ impl DrawerMeasure {
         }
         if let Some((phone, viewport, widths)) = &self.phone {
             if heights.len() != widths.len() || heights.len() > 19 { return None; }
-            let mut placement = phone.drawer(self.placement.anchor, *viewport, widths, heights, 8.)?;
+            let mut placement = phone.drawer_for(self.placement.anchor, *viewport, widths, heights, 8., self.clearance)?;
             if self.color.is_some() {
                 let stacked = placement.columns.windows(2).any(|pair| pair[1].y > pair[0].y);
                 let mut y = 0.;

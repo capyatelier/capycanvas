@@ -636,3 +636,6 @@ resources-parameter-cell-size = Размер ячеек
 resources-parameter-density = Плотность
 resources-parameter-stretch = Растяжение
 resources-parameter-variation = Вариация
+resources-filter-scope = Применить к
+resources-filter-scope-layer = Слой
+resources-filter-scope-whole-image = Всё изображение

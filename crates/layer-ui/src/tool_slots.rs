@@ -26,20 +26,34 @@ pub enum ToolVariant {
 const FILL_AND_SHAPE_SETS: [ToolSlotId; 4] = [ToolSlotId::Fill, ToolSlotId::Gradient, ToolSlotId::Figure, ToolSlotId::Ruler];
 const FILL_AND_SHAPE_REMEMBERED: [ToolSlotId; 3] = [ToolSlotId::Fill, ToolSlotId::Gradient, ToolSlotId::Figure];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DrawerPickerSource {
-    Set { slot: ToolSlotId },
+    Set { key: DrawerPickerSetKey },
     Search,
     List,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DrawerPickerSetKey {
+    Slot { slot: ToolSlotId },
+    FilterCategory { category: Arc<str> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DrawerPickerRowKey {
+    Tool { variant: ToolVariant },
+    Filter { id: Arc<str> },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct DrawerPickerSet { pub slot: ToolSlotId, pub label: Arc<str>, pub icon: &'static str, pub count: usize, pub selected: bool }
+pub struct DrawerPickerSet { pub key: DrawerPickerSetKey, pub label: Arc<str>, pub icon: &'static str, pub count: usize, pub selected: bool }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DrawerPickerRow {
-    pub variant: ToolVariant,
+    pub key: DrawerPickerRowKey,
     pub location: Option<String>,
     #[serde(default)]
     pub section: u8,
@@ -52,11 +66,8 @@ pub struct DrawerPickerView {
     pub set_title: Arc<str>, pub sets: Vec<DrawerPickerSet>, pub rows: Vec<DrawerPickerRow>, pub search_query: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DrawerPickerState { pub set: ToolSlotId, pub query: String }
-impl Default for DrawerPickerState {
-    fn default() -> Self { Self { set: ToolSlotId::Fill, query: String::new() } }
-}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrawerPickerState { pub set: Option<DrawerPickerSetKey>, pub query: String }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolControlGroup {
@@ -1214,6 +1225,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         FILL_AND_SHAPE_SETS.into_iter().find(|s| s.active(&self.state).is_some()).unwrap_or(ToolSlotId::Fill)
     }
     pub(super) fn is_fill_and_shape_set(slot: ToolSlotId) -> bool { FILL_AND_SHAPE_SETS.contains(&slot) }
+    pub(super) fn filter_active_category(&self) -> Option<Arc<str>> {
+        self.filter_trial
+            .as_ref()
+            .and_then(|trial| self.effect_catalog.get(trial.program_id()))
+            .map(|entry| entry.category.clone())
+            .or_else(|| self.effect_catalog.categories().first().map(|c| c.id.clone()))
+    }
     pub(super) fn build_drawer_picker_view(&self, picker: DrawerPicker, anchor: DrawerAnchor) -> DrawerPickerView {
         let l = &self.state.localization;
         if picker == DrawerPicker::Select {
@@ -1226,7 +1244,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let variant = command(id);
                     let item = self.choice_item(variant, Some(anchor), &|id| std::borrow::Cow::Owned(self.command(id)));
                     rows.push(DrawerPickerRow {
-                        variant,
+                        key: DrawerPickerRowKey::Tool { variant },
                         location: None,
                         section: section as u8,
                         item,
@@ -1244,8 +1262,94 @@ impl<R: CanvasRenderer> UiSession<R> {
                 search_query: String::new(),
             };
         }
+        if picker == DrawerPicker::Filters {
+            let state = self.drawer_pickers.get(&picker);
+            let active_cat = state
+                .and_then(|s| match &s.set {
+                    Some(DrawerPickerSetKey::FilterCategory { category })
+                        if self.effect_catalog.categories().iter().any(|c| c.id == *category) => Some(category.clone()),
+                    _ => None,
+                })
+                .or_else(|| self.filter_active_category())
+                .unwrap_or_else(|| Arc::from(""));
+            let query = state.map_or("", |s| s.query.as_str());
+            let needle = crate::search::normalize(query);
+            let searching = !needle.is_empty();
+            let active_program = self.filter_trial.as_ref().map(|t| t.program_id());
+            let enabled = !self.workspace_read_only()
+                && !self.workspace_transition
+                && !self.rendering_suspended
+                && self.selection_masks.target().is_none();
+            let disabled_reason = (!enabled).then(|| {
+                l.text(if self.selection_masks.target().is_some() {
+                    MessageId::RESOURCES_ERROR_ARTWORK_REQUIRED
+                } else {
+                    MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET
+                })
+            });
+            let mut sets = Vec::with_capacity(self.effect_catalog.categories().len());
+            let mut active_label = l.text(MessageId::WORKSPACE_PANEL_ADJUSTMENTS);
+            for cat in self.effect_catalog.categories() {
+                let label = effects::resource_label(&cat.label, l);
+                let count = self.effect_catalog.filters().iter().filter(|f| f.category == cat.id).count();
+                let selected = !searching && cat.id == active_cat;
+                if cat.id == active_cat {
+                    active_label = label.clone();
+                }
+                sets.push(DrawerPickerSet {
+                    key: DrawerPickerSetKey::FilterCategory { category: cat.id.clone() },
+                    label,
+                    icon: effects::category_icon(&cat.id),
+                    count,
+                    selected,
+                });
+            }
+            let filter_state = FilterPickerState {
+                category: (!searching && !active_cat.is_empty()).then(|| active_cat.clone()),
+                search: searching.then(|| query.to_string()),
+                ..Default::default()
+            };
+            let rows = effects::catalog(&self.effect_catalog, &filter_state, l)
+                .into_iter()
+                .map(|choice| DrawerPickerRow {
+                    key: DrawerPickerRowKey::Filter { id: choice.id.clone() },
+                    location: searching.then(|| choice.category_label.to_string()),
+                    section: 0,
+                    item: ToolSetItem {
+                        label: choice.label,
+                        icon: choice.category_icon,
+                        action: UiAction::Effect { action: EffectAction::TryFilter { effect: choice.id.clone() } },
+                        tap_action: None,
+                        selected: active_program == Some(choice.id.as_ref()),
+                        enabled,
+                        disabled_reason: disabled_reason.clone(),
+                        tooltip: Some(choice.tooltip.into()),
+                        preview: None,
+                        changed: false,
+                    },
+                })
+                .collect();
+            return DrawerPickerView {
+                picker,
+                title: l.text(MessageId::WORKSPACE_PANEL_ADJUSTMENTS),
+                source: if searching {
+                    DrawerPickerSource::Search
+                } else {
+                    DrawerPickerSource::Set { key: DrawerPickerSetKey::FilterCategory { category: active_cat } }
+                },
+                set_title: if searching { l.text(MessageId::WORKSPACE_PICKER_SEARCH_HINT) } else { active_label },
+                sets,
+                rows,
+                search_query: query.to_string(),
+            };
+        }
         let state = self.drawer_pickers.get(&picker);
-        let active_set = state.map_or_else(|| self.fill_and_shape_active_set(), |s| s.set);
+        let active_set = state
+            .and_then(|s| match s.set {
+                Some(DrawerPickerSetKey::Slot { slot }) if Self::is_fill_and_shape_set(slot) => Some(slot),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.fill_and_shape_active_set());
         let query = state.map_or("", |s| s.query.as_str());
         let needle = query.trim().to_lowercase();
         let searching = !needle.is_empty();
@@ -1261,7 +1365,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let (label, icon) = set_meta(slot);
             let choices = self.group_choices(ToolControlGroup::Slot(slot), Some(anchor));
             sets.push(DrawerPickerSet {
-                slot,
+                key: DrawerPickerSetKey::Slot { slot },
                 label: label.clone(),
                 icon,
                 count: choices.len(),
@@ -1272,7 +1376,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 for (variant, item) in choices {
                     if !searching || set_hit || item.label.to_lowercase().contains(&needle) {
                         rows.push(DrawerPickerRow {
-                            variant,
+                            key: DrawerPickerRowKey::Tool { variant },
                             location: searching.then(|| label.to_string()),
                             section: 0,
                             item,
@@ -1284,7 +1388,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         DrawerPickerView {
             picker,
             title: l.text(MessageId::BRUSH_LIBRARY_FILL_AND_SHAPE_TITLE),
-            source: if searching { DrawerPickerSource::Search } else { DrawerPickerSource::Set { slot: active_set } },
+            source: if searching {
+                DrawerPickerSource::Search
+            } else {
+                DrawerPickerSource::Set { key: DrawerPickerSetKey::Slot { slot: active_set } }
+            },
             set_title: if searching { l.text(MessageId::WORKSPACE_PICKER_SEARCH_HINT) } else { set_meta(active_set).0 },
             sets,
             rows,
@@ -1458,7 +1566,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         variant: ToolVariant,
     ) -> crate::session_gate::GateResult<UiChange> {
         let fixed = self.state.workspace.layout.fixed_settings();
-        let Some(group) = self.state.workspace.layout.anchor_control(anchor).and_then(|c| c.tool_group_in(fixed))
+        let Some(group) = self.state.workspace.layout.anchor_control(anchor)
+            .and_then(|c| c.tool_group_in(fixed))
+            .or_else(|| {
+                (fixed
+                    && anchor == DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy }
+                    && self.state.customization.drawer.as_ref().and_then(|d| d.picker) == Some(DrawerPicker::Select))
+                    .then_some(ToolControlGroup::Select)
+            })
         else {
             return Err(self
                 .localization()

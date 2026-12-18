@@ -503,7 +503,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     anchored: true,
                     section: prev.as_ref().map_or_else(brush_settings::BrushSettingsSection::default, |s| s.section),
                     focused: true,
-                    undo_focus: true,
+                    undo_focus: matches!(picker, crate::DrawerPicker::Brush { .. }),
                     ..BrushSettingsSession::default()
                 };
                 match picker {
@@ -524,7 +524,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let active_set = self.fill_and_shape_active_set();
                         let entry = self.drawer_pickers.entry(picker).or_default();
                         if entry.query.trim().is_empty() {
-                            entry.set = active_set;
+                            entry.set = Some(crate::DrawerPickerSetKey::Slot { slot: active_set });
+                        }
+                    }
+                    crate::DrawerPicker::Filters => {
+                        let active_cat = self.filter_active_category();
+                        let entry = self.drawer_pickers.entry(picker).or_default();
+                        if entry.query.trim().is_empty()
+                            && let Some(category) = active_cat
+                            && (entry.set.is_none() || self.filter_trial.is_some())
+                        {
+                            entry.set = Some(crate::DrawerPickerSetKey::FilterCategory { category });
                         }
                     }
                     crate::DrawerPicker::Select => {}
@@ -674,16 +684,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                         (s.browsing_tool, s.source, s.search_return_source, s.renaming_set, s.highlight_brush, s.highlight_set) =
                             (browsing_tool, LibrarySource::Set { set }, None, None, None, None);
                     }
-                    BrushLibraryAction::SelectDrawerPickerSet { slot } => {
+                    BrushLibraryAction::SelectDrawerPickerSet { key } => {
                         let picker = self.brush_settings.as_ref()
                             .and_then(|s| s.picker)
-                            .filter(|&p| p == crate::DrawerPicker::FillAndShape)
+                            .filter(|p| matches!(p, crate::DrawerPicker::FillAndShape | crate::DrawerPicker::Filters))
                             .ok_or("Picker is closed")?;
-                        if !Self::is_fill_and_shape_set(slot) {
-                            return Err("Unknown tool set".into());
+                        match (picker, &key) {
+                            (crate::DrawerPicker::FillAndShape, crate::DrawerPickerSetKey::Slot { slot })
+                                if Self::is_fill_and_shape_set(*slot) => {}
+                            (crate::DrawerPicker::Filters, crate::DrawerPickerSetKey::FilterCategory { category })
+                                if self.effect_catalog.categories().iter().any(|c| c.id == *category) => {}
+                            _ => return Err("Unknown tool set".into()),
                         }
                         let st = self.drawer_pickers.entry(picker).or_default();
-                        st.set = slot;
+                        st.set = Some(key);
                         st.query.clear();
                     }
                     BrushLibraryAction::SelectRecent => {
@@ -692,9 +706,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                             (LibrarySource::Recent, None, None, None, None);
                     }
                     BrushLibraryAction::SetSearch { query }
-                        if self.brush_settings.as_ref().and_then(|s| s.picker) == Some(crate::DrawerPicker::FillAndShape) =>
+                        if self.brush_settings.as_ref().and_then(|s| s.picker).is_some_and(|p| matches!(p, crate::DrawerPicker::FillAndShape | crate::DrawerPicker::Filters)) =>
                     {
-                        self.drawer_pickers.entry(crate::DrawerPicker::FillAndShape).or_default().query = query;
+                        let picker = self.brush_settings.as_ref().and_then(|s| s.picker).unwrap();
+                        self.drawer_pickers.entry(picker).or_default().query = query;
                     }
                     BrushLibraryAction::SetSearch { .. }
                         if self.brush_settings.as_ref().and_then(|s| s.picker) == Some(crate::DrawerPicker::Select) => {}
