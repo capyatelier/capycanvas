@@ -22345,3 +22345,49 @@ fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
         assert!(search_r.max_x() <= add_r.x + 0.01 && add_r.max_x() <= close_r.x + 0.01);
     }
 }
+
+#[test]
+fn typing_a_filter_number_in_properties_commits_one_undo_step() {
+    use ctk::text_edit::KEYSYM_RETURN;
+    use ctk::{ImeEvent, KeyModifiers, KeyPress, MouseButton, PointerEvent, PointerPhase};
+    use layer_ui::EffectAction;
+
+    let viewport = [1600.0, 1000.0];
+    let mut session = test_session_with_preset(Platform::Gtk, [1600, 1000], WorkspacePreset::Illustrator);
+    session.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "gaussian_blur".into() } }).unwrap();
+    p6_show_panel(&mut session, Panel::Properties);
+    let sigma_value = |s: &layer_ui::UiState| -> f32 {
+        match s.layer_properties.controls.iter().find(|c| c.key == "sigma").unwrap().value {
+            layer_core::EffectValue::Number(v) => v,
+            ref other => panic!("expected numeric sigma, got {other:?}"),
+        }
+    };
+    let initial = sigma_value(session.state());
+    assert_ne!(initial, 12.0);
+    let mut host = WorkspaceHost::new();
+    let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    host.update_snapshot(snap, 1);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1);
+    let readout = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        host.latest_layout().parts.with_panel(*hit, |p, part| match part {
+            crate::panels::PanelPart::NumericReadout { id: crate::SliderId::LayerProperty { key, .. }, .. }
+                if p == Panel::Properties && key == "sigma" => Some(*r),
+            _ => None,
+        }).flatten()
+    }).expect("Gaussian Blur sigma readout in Properties");
+    let center = [readout.x + readout.width * 0.5, readout.y + readout.height * 0.5];
+    let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center, viewport, 10));
+    let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, center, viewport, 20));
+    let _ = host.ime_event(&ImeEvent { commit: Some("12".into()), ..ImeEvent::default() }, 30);
+    let enter = host.key_event(&KeyPress { keysym: KEYSYM_RETURN, utf8: String::new(), modifiers: KeyModifiers::default() }, 40);
+    let actions: Vec<_> = enter.into_ui_actions().collect();
+    assert!(!actions.is_empty(), "Return emits a property value action");
+    for action in actions {
+        session.dispatch(action).unwrap();
+    }
+    assert!((sigma_value(session.state()) - 12.0).abs() < 1e-3, "typed sigma value applies to effect");
+    session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+    assert!((sigma_value(session.state()) - initial).abs() < 1e-3, "one undo restores prior sigma value");
+    session.dispatch(UiAction::Invoke { command: CommandId::Redo }).unwrap();
+    assert!((sigma_value(session.state()) - 12.0).abs() < 1e-3, "redo reapplies typed sigma value");
+}

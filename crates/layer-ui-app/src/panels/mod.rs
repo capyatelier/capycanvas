@@ -1308,6 +1308,13 @@ fn slider_direct_msg(id: &SliderId, value: f32) -> AppIntent {
     match id {
         SliderId::ToolSetting(name) => AppIntent::from(UiAction::SetToolSetting { id: (*name).into(), value }),
         SliderId::LayerOpacity(id) => AppIntent::from(UiAction::SetLayerOpacity { id: Some(*id), opacity: value }),
+        SliderId::LayerProperty { layer, key } => AppIntent::from(UiAction::Effect {
+            action: EffectAction::Number {
+                layer: *layer,
+                key: key.clone(),
+                operation: NumericOperation::Value { value: f64::from(value) },
+            },
+        }),
         SliderId::GradientPosition { target, index } => gradient::position_action(target, *index, NumericOperation::Value { value: f64::from(value) }, None),
         _ => slider_msg(id, ContactPhase::Up, value),
     }
