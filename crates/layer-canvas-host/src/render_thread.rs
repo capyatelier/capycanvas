@@ -977,6 +977,12 @@ impl Command {
     fn waits_behind_a_held_frame(&self) -> bool {
         !matches!(self, Self::Stop | Self::Park(_) | Self::CanvasTransition(_) | Self::Hidden(_) | Self::Wake | Self::PreparationReady)
     }
+    fn presentation(&self) -> Option<&Presentation> {
+        match self {
+            Self::Frame(_, presentation) | Self::Present(presentation) => presentation.as_ref(),
+            _ => None,
+        }
+    }
     fn take_presentation(&mut self) -> Option<Presentation> {
         match self {
             Self::Frame(_, presentation) | Self::Present(presentation) => presentation.take(),
@@ -2720,6 +2726,9 @@ impl Worker {
                 self.complete_initial_chrome()?;
             }
             self.prepare_initial_chrome();
+            if self.initial_completion.is_some() && context_capture.is_none() {
+                self.apply_presentation()?;
+            }
             let (revision, screen) = self.child.screen_color();
             if self.screen_reported != Some(revision) {
                 self.screen_reported = Some(revision);
@@ -2964,6 +2973,13 @@ impl Worker {
                 continue;
             }
             if (context_capture.is_some() || self.initial_completion.is_some()) && command.waits_behind_a_held_frame() {
+                if context_capture.is_none() && let Some(presentation) = command.presentation().cloned() {
+                    for earlier in &mut deferred {
+                        earlier.take_presentation();
+                    }
+                    self.pending_presentation = Some(presentation);
+                    self.apply_presentation()?;
+                }
                 deferred.push_back(command);
                 continue;
             }

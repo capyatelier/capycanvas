@@ -2137,8 +2137,8 @@ impl QuietWorker {
         Self::start_with_first_present(extent, viewport, prepare_regions, platform, 0, None, |_| {})
     }
 
-    fn start_with_first_present(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform,
-        epoch: u64, chrome: Option<Arc<dyn ComposedLayer>>, on_first_present: impl FnOnce(&mut Self)) -> Self {
+    fn start_until_chrome_ready(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform,
+        epoch: u64, native_initial_callback: bool, chrome: Option<Arc<dyn ComposedLayer>>) -> Self {
         struct SignalWake(mpsc::Sender<()>, Arc<std::sync::Mutex<Vec<isize>>>);
         impl WakeHost for SignalWake {
             fn wake_canvas(&self) { let _ = self.0.send(()); }
@@ -2177,7 +2177,7 @@ impl QuietWorker {
             &ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)),
             ctk_loop::LoopStage(0),
             platform,
-            QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0, Arc::default(), texels.clone()),
+            QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), native_initial_callback, Arc::default(), texels.clone()),
             None,
             Arc::new(SignalWake(woke_tx, canvas_frames.clone())),
             color,
@@ -2251,6 +2251,13 @@ impl QuietWorker {
             let _ = harness.woke_rx.recv_timeout(remaining.min(Duration::from_millis(10)));
             while harness.woke_rx.try_recv().is_ok() {}
         }
+        harness
+    }
+
+    fn start_with_first_present(extent: [u32; 2], viewport: [u32; 2], prepare_regions: bool, platform: CanvasPlatform,
+        epoch: u64, chrome: Option<Arc<dyn ComposedLayer>>, on_first_present: impl FnOnce(&mut Self)) -> Self {
+        let setup_deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let mut harness = Self::start_until_chrome_ready(extent, viewport, prepare_regions, platform, epoch, epoch == 0, chrome);
         harness.worker.start_chrome(0).unwrap();
         assert!(harness.presented_rx.recv_timeout(setup_deadline.saturating_duration_since(std::time::Instant::now())).is_ok(), "initial chrome did not present");
         on_first_present(&mut harness);
@@ -3009,6 +3016,7 @@ struct PublishedLayer {
     chrome: std::sync::Mutex<Option<Arc<crate::composed::ComposedChromeState>>>,
     frame: std::sync::Mutex<Option<ComposedFrame>>,
     present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
+    committed: std::sync::Mutex<Vec<[u32; 2]>>,
 }
 
 impl PublishedLayer {
@@ -3041,6 +3049,7 @@ impl ComposedLayer for PublishedLayer {
     fn canvas_idle(&self) -> bool { self.idle.load(Ordering::Acquire) }
     fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
     fn damage_since(&self, _: u64, _: &ComposedFrame) -> ComposedDamage { ComposedDamage::default() }
+    fn commit(&self, _: &ComposedFrame, physical: [u32; 2]) { self.committed.lock().unwrap().push(physical); }
     fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
     fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> { Box::new(UncoveredOverlay) }
     fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
@@ -3463,6 +3472,94 @@ fn a_composed_canvas_presents_matching_geometry_ui_and_pending_canvas_presents_i
     assert!(harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_err(), "a UI-only frame waits through the canvas quiet window");
     assert!(harness.presented_rx.recv_timeout(Duration::from_millis(400)).is_ok(), "a UI-only frame presents once the canvas goes quiet");
     harness.stop();
+}
+
+#[test]
+fn composed_first_frame_handoff_applies_resize_presentation_in_both_orders() {
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    )).unwrap();
+    let make_tex = |extent: [u32; 2]| gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed handoff chrome"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let (tex1, tex2) = (make_tex([129, 129]), make_tex([160, 120]));
+
+    for ui_first in [true, false] {
+        let chrome = Arc::new(PublishedLayer::default());
+        chrome.publish(&tex1, 1);
+        let mut harness = QuietWorker::start_until_chrome_ready(
+            [160, 129], [129, 129], false, CanvasPlatform::test(), 1, true, Some(chrome.clone()),
+        );
+        while harness.presented_rx.try_recv().is_ok() {}
+        chrome.committed.lock().unwrap().clear();
+        *harness.texels.lock().unwrap() = Some(Vec::new());
+
+        let submit_resized_green = |harness: &mut QuietWorker| {
+            let SourceTarget::Paint(handle) = harness.target else { unreachable!() };
+            harness.document.artwork.paint.get_mut(handle).unwrap().base = Some(
+                layer_core::authored::PaintBase::new(layer_core::color::source::rgba8_source(harness.extent, |_, _| [40, 200, 40, 255]).into()),
+            );
+            harness.worker.geometry = Some(Geometry { epoch: 2, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+            harness.view = ViewState { width_px: 160, height_px: 120, document_to_surface: [1., 0., 0., 1., 0., 0.] };
+            harness.submit_doc(&[], true);
+            if harness.worker.can_submit() {
+                harness.submit_doc(&[], false);
+            }
+        };
+
+        if ui_first {
+            chrome.publish(&tex2, 2);
+            assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "ui_first: loading chrome must present ui-alone");
+            while harness.presented_rx.try_recv().is_ok() {}
+            chrome.committed.lock().unwrap().clear();
+            harness.worker.start_chrome(0).unwrap();
+            let premature = harness.presented_rx.recv_timeout(Duration::from_millis(40)).is_ok();
+            if premature { harness.stop(); panic!("ui_first: mismatched chrome must not present"); }
+            submit_resized_green(&mut harness);
+        } else {
+            submit_resized_green(&mut harness);
+            harness.worker.start_chrome(0).unwrap();
+            let premature = harness.presented_rx.recv_timeout(Duration::from_millis(40)).is_ok();
+            if premature { harness.stop(); panic!("canvas_first: mismatched chrome must not present"); }
+            chrome.publish(&tex2, 2);
+        }
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let visible = crate::glass::ChromeState::Visible(harness.worker.chrome_status().owner, 0);
+        let settled = |harness: &mut QuietWorker| {
+            let _ = harness.worker.ready().unwrap();
+            harness.worker.chrome_status().state() == visible
+                && harness.worker.in_flight.load(Ordering::Acquire) == 0
+                && harness.worker.drawing_presented()
+                && harness.texels.lock().unwrap().as_ref().is_some_and(|samples| {
+                    samples.iter().any(|&[_, center]| center[1] > 180 && center[0] < 80 && center[2] < 80)
+                })
+        };
+        while !settled(&mut harness) {
+            if std::time::Instant::now() >= deadline {
+                let (state, in_flight) = (harness.worker.chrome_status().state(), harness.worker.in_flight.load(Ordering::Acquire));
+                let (committed, texels) = (chrome.committed.lock().unwrap().clone(), harness.texels.lock().unwrap().clone());
+                harness.stop();
+                panic!("ui_first={ui_first}: handoff deadlocked: state={state:?} in_flight={in_flight} committed={committed:?} texels={texels:?}");
+            }
+            if harness.worker.chrome_status().state() == visible
+                && harness.worker.in_flight.load(Ordering::Acquire) == 0
+                && harness.worker.can_submit()
+                && harness.worker.next_frame() == FrameDemand::Work
+            {
+                harness.submit_doc(&[], false);
+            }
+            let _ = harness.presented_rx.recv_timeout(Duration::from_millis(10));
+            let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+        }
+        assert!(chrome.committed.lock().unwrap().contains(&[160, 120]), "ui_first={ui_first}: expected composed commit at [160, 120]");
+        harness.stop();
+    }
 }
 
 #[test]
