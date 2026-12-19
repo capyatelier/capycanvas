@@ -242,6 +242,79 @@ fn a_drawn_stroke_closes_and_finalizes_once_with_all_other_room_pinned() {
 }
 
 #[test]
+fn a_lift_refuses_new_outputs_beyond_the_device_room_and_closes_the_drawn_prefix() {
+    let mut canvas = Canvas::photo(1024);
+    canvas.brush(layer_core::DefaultBrushPreset::GPen, 180.);
+    let (original, original_pixels, told) = (canvas.engine.document().clone(), canvas.pixels(), canvas.engine.metrics().stroke_memory_refusals);
+    let view = canvas.engine.view();
+    let pen = |canvas: &mut Canvas, phase: PenPhase, x: f32| {
+        canvas.sequence += 1;
+        let timestamp_ns = canvas.clock.max(60_000_000_000) + 125_000_000;
+        canvas.input.push(PenEvent { timestamp_ns, view_revision: 1,
+            ..crate::test_support::pen(canvas.sequence, phase, [view.width_px as f32 * x, view.height_px as f32 * 0.5], SampleFlags::PRIMARY) }).unwrap();
+        canvas.frame(timestamp_ns);
+    };
+    for (phase, x) in [(PenPhase::Down, 0.12), (PenPhase::Move, 0.15), (PenPhase::Move, 0.18), (PenPhase::Move, 0.21)] {
+        pen(&mut canvas, phase, x);
+        for _ in 0..SAMPLE_FRAMES {
+            if !canvas.engine.has_pending_input() && !canvas.engine.has_pending_document_edits() {break;}
+            canvas.frame(canvas.clock + FRAME_NS);
+        }
+    }
+    let r = canvas.engine.backend();
+    let stroke = r.drawn.prefix().expect("a prefix has been submitted").0;
+    assert!(r.drawn.refusal(stroke).drawn > 0 && canvas.engine.has_active_stroke());
+    let prefix_pixels = canvas.pixels();
+    assert!(prefix_pixels != original_pixels, "the submitted prefix changes the picture");
+    let held = crate::memory::memory_tests::pin_every_free_byte(canvas.engine.backend_mut());
+    assert!(!held.is_empty(), "the test pins the remaining device room");
+    let budget = canvas.engine.backend().factory.memory_budget().clone();
+    let pins = || { budget.flush_reports(); budget.snapshot().devices[0].pinned_bytes };
+    let before = pins();
+    let paint_before = canvas.engine.backend().pinned_paint_bytes();
+    let mut greatest_paint = paint_before;
+    let lift_at = canvas.clock + 250_000_000;
+    for (phase, at) in [(PenPhase::Move, lift_at - 125_000_000), (PenPhase::Up, lift_at)] {
+        canvas.sequence += 1;
+        canvas.input.push(PenEvent { timestamp_ns: at, view_revision: 1,
+            ..crate::test_support::pen(canvas.sequence, phase, [view.width_px as f32 * 0.92, view.height_px as f32 * 0.5], SampleFlags::PRIMARY) }).unwrap();
+    }
+    canvas.frame(lift_at);
+    for _ in 0..SETTLE_FRAMES {
+        greatest_paint = greatest_paint.max(canvas.engine.backend().pinned_paint_bytes());
+        if canvas.idle() {break;}
+        canvas.frame(canvas.clock + FRAME_NS);
+    }
+    assert_eq!(canvas.engine.metrics().stroke_memory_refusals, told + 1, "the unsubmitted pen-up dabs cannot borrow a closing stroke's emergency room");
+    assert!(greatest_paint <= paint_before, "a refused new group cannot increase pinned paint bytes: {greatest_paint} > {paint_before}");
+    assert!(canvas.idle(), "the already-drawn prefix closes with the rest of the device pinned: {:?}", canvas.engine.backend().outstanding_terms());
+    assert!(pins() <= before, "the closed prefix releases its capture room without increasing pinned device bytes");
+    drop(held);
+    assert!(canvas.settle());
+    assert_eq!(canvas.engine.document().revision, original.revision + 1, "the submitted prefix is one history entry");
+    let kept = canvas.pixels();
+    let pixel = |image: &[u8], x: f32| {
+        let index = 4 * ((view.height_px / 2) * view.width_px + (view.width_px as f32 * x) as u32) as usize;
+        <[u8; 4]>::try_from(&image[index..index+4]).unwrap()
+    };
+    assert_ne!(pixel(&prefix_pixels, 0.15), pixel(&original_pixels, 0.15), "the prefix painted the starting region");
+    assert_eq!(pixel(&kept, 0.15), pixel(&prefix_pixels, 0.15), "the submitted paint survives the close");
+    assert_eq!(pixel(&kept, 0.8), pixel(&original_pixels, 0.8), "the unsubmitted suffix leaves the distant photo unchanged");
+    let committed = canvas.contents();
+    assert!(!committed.is_empty());
+    assert!(canvas.engine.undo().unwrap() && canvas.settle());
+    assert!(canvas.engine.document().artwork == original.artwork && canvas.pixels() == original_pixels);
+    assert!(!canvas.engine.undo().unwrap(), "one Undo removes the entire committed prefix");
+    assert!(canvas.engine.redo().unwrap() && canvas.settle());
+    assert!(canvas.contents() == committed && canvas.pixels() == kept);
+    assert!(canvas.ovals([0.8, 0.5], 1. / 16., 1), "the next stroke can paint");
+    assert_eq!(canvas.engine.metrics().stroke_memory_refusals, told + 1, "the refusal is reported once");
+    assert!(canvas.contents() != committed && canvas.pixels() != kept);
+    assert!(canvas.engine.undo().unwrap() && canvas.settle());
+    assert!(canvas.contents() == committed && canvas.pixels() == kept);
+}
+
+#[test]
 fn a_stroke_frame_held_on_its_lane_reclaim_asks_for_its_turn_once_the_reclaim_settles() {
     let mut canvas = Canvas::photo(1024);
     canvas.brush(layer_core::DefaultBrushPreset::GPen, 60.);
@@ -800,6 +873,69 @@ fn fill_lane(r: &mut WgpuRasterizer) -> Vec<crate::residency::Reservation> {
         r.wait_idle().unwrap();
         if held.len() == before { return held; }
     }
+}
+
+#[test]
+fn a_closing_packet_cannot_overcommit_new_raster_outputs() {
+    use crate::layer_tests::{dab, placement};
+    use crate::test_support::{dab_batch, packet, submit_ready, submit_settled};
+    let paint = |pressed: bool, draw_suffix: bool| {
+        let extent = [4096, 2048];
+        let mut doc = placement::paint_document(extent, "Closing without new room");
+        let mut r = crate::memory::memory_tests::renderer(doc.composition().color,
+            layer_core::DeviceMemoryFacts { budget_bytes: Some(1024 << 20), ..Default::default() }).unwrap();
+        let target = placement::target(&doc);
+        submit_settled(&mut r, packet(doc.scene(), extent));
+        let style = crate::tests::test_style(BrushExecution::Dry);
+        let mut prefix = dab([0.2, 0.4, 0.6, 0.8]);
+        prefix.center = layer_core::Point { x: 256., y: 512. };
+        let start = DabBatch { stroke_end: false, ..dab_batch(target, style.clone(), prefix.bounds()) };
+        submit_ready(&mut r, FramePacket { dabs: &[prefix], dab_batches: &[start], composite_all: false, ..packet(doc.scene(), extent) }).unwrap();
+        assert!(r.drawn.prefix().is_some(), "the stroke has an already-submitted prefix");
+        submit_ready(&mut r, FramePacket { composite_all: false, ..packet(doc.scene(), extent) }).unwrap();
+        let held = if pressed { fill_lane(&mut r) } else { Vec::new() };
+        let budget = r.factory.memory_budget().clone();
+        let pins = || { budget.flush_reports(); budget.snapshot().devices[0].pinned_bytes };
+        let before = pins();
+        let paint_before = r.pinned_paint_bytes();
+        placement::paint_mut(&mut doc).raster = layer_core::raster::RasterRevision::pending();
+        let revision = placement::paint(&doc).raster.clone();
+        if draw_suffix {
+            assert!(!pressed || !held.is_empty(), "the remaining device room is pinned");
+            let mut suffix = dab([0.8, 0.1, 0.2, 1.]);
+            suffix.center = layer_core::Point { x: 3072., y: 1024. }; suffix.radii = [2600.; 2];
+            let end = DabBatch { stroke_start: false, first_stroke_dab: 1, ..dab_batch(target, style.clone(), suffix.bounds()) };
+            let result = submit_ready(&mut r, FramePacket { dabs: &[suffix], dab_batches: &[end], composite_all: false, ..packet(doc.scene(), extent) });
+            if pressed {
+                assert!(matches!(result, Err(GpuRasterError::StrokeMemory)), "new outputs on a lift must be refused when the device room cannot fit them: {result:?}");
+                r.wait_idle().unwrap();
+                r.publish_memory();
+                assert!(r.pinned_paint_bytes() <= paint_before, "the refused group cannot pin new paint");
+                assert!(pins() <= before, "the refused group cannot increase pinned device bytes");
+            } else {
+                result.expect("a lift whose new outputs fit completes normally");
+            }
+        }
+        if !draw_suffix || pressed {
+            let close = DabBatch { stroke_start: false, dab_count: 0, first_stroke_dab: 1, ..dab_batch(target, style, layer_core::Rect::EMPTY) };
+            submit_ready(&mut r, FramePacket { dab_batches: &[close], composite_all: false, ..packet(doc.scene(), extent) }).expect("the submitted prefix can close even with the lane pinned");
+        }
+        let idle = FramePacket { composite_all: false, ..packet(doc.scene(), extent) };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while revision.try_data().is_none() {
+            assert!(std::time::Instant::now() < deadline, "the prior prefix must publish");
+            r.wait_idle().unwrap();
+            r.poll_pending(idle.view).unwrap();
+            if r.can_submit() { let _ = r.submit_when_ready(idle, None); }
+        }
+        drop(held);
+        revision.wait_data().unwrap().tiles.iter().map(|(key, tile)| (*key, tile.wait_backing().unwrap().decode_on_worker().unwrap())).collect::<Contents>()
+    };
+    let expected = paint(false, false);
+    assert!(!expected.is_empty());
+    let fitting = paint(false, true);
+    assert!(fitting != expected, "the fitting lift commits its fresh dab");
+    assert!(paint(true, true) == expected, "the refused suffix commits exactly the already-submitted raster pixels");
 }
 
 #[test]

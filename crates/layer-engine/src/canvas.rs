@@ -3374,12 +3374,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     fn number_stroke_dabs(&mut self) {
-        let mut next = self.stroke_dabs.clone();
-        for batch in self.batches.iter_mut().filter(|batch| batch.kind == DabBatchKind::Persistent) {
-            let key = (batch.stroke_id, batch.target);
-            batch.first_stroke_dab = if batch.stroke_start { 0 } else { next.get(&key).copied().unwrap_or(0) };
-            next.insert(key, batch.first_stroke_dab + u64::from(batch.dab_count));
-        }
+        layer_render::number_stroke_dabs(&mut self.batches, self.stroke_dabs.clone());
     }
 
     fn carry_stroke_dabs(&mut self) {

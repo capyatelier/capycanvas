@@ -1201,6 +1201,7 @@ pub struct WgpuRasterizer {
     wet: watercolor::Wet,
     wet_plan: watercolor::Plan,
     wet_reservation: Option<residency::Reservation>,
+    wet_growth_reservation: Option<residency::Reservation>,
     wet_legacy: Vec<watercolor::Legacy>,
     preview_requires_base: bool,
     preview_contribution: bool,
@@ -1652,6 +1653,7 @@ impl WgpuRasterizer {
             wet: watercolor::Wet::new(wet_pitch),
             wet_plan: Default::default(),
             wet_reservation: None,
+            wet_growth_reservation: None,
             wet_legacy: Vec::new(),
             preview_requires_base: false,
             preview_contribution: false,
@@ -4732,6 +4734,7 @@ impl WgpuRasterizer {
         let result = self.submit_frame_inner(packet, native_commit, false, settling, begun, now);
         if self.wash_work.is_none() { self.abandon_wet(); }
         self.wet_plan = Default::default();
+        self.wet_growth_reservation = None;
         if let Some(reservation) = self.wet_reservation.take() { self.commit_raster_working(reservation); }
         if (result.is_err() || self.metrics.submissions == submitted) && !had_settling && self.wash_work.is_none()
             && let Some(pending) = self.settling.take() {

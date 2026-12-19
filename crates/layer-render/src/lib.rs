@@ -1350,6 +1350,14 @@ impl LiveEditOutcome {
     }
 }
 
+pub fn number_stroke_dabs<'a>(batches: impl IntoIterator<Item = &'a mut DabBatch>, mut next: std::collections::BTreeMap<(StrokeId, SourceTarget), u64>) {
+    for batch in batches.into_iter().filter(|batch| batch.kind == DabBatchKind::Persistent) {
+        let key = (batch.stroke_id, batch.target);
+        batch.first_stroke_dab = if batch.stroke_start { 0 } else { next.get(&key).copied().unwrap_or(0) };
+        next.insert(key, batch.first_stroke_dab + u64::from(batch.dab_count));
+    }
+}
+
 pub fn withdraw_stroke(batches: &mut Vec<DabBatch>, dabs: &mut Vec<Dab>, stroke: StrokeId, drew: bool) -> bool {
     let closes = |batch: &DabBatch| {
         drew && !batch.stroke_id.is_transient()
@@ -1357,6 +1365,10 @@ pub fn withdraw_stroke(batches: &mut Vec<DabBatch>, dabs: &mut Vec<Dab>, stroke:
             && batch.kind == DabBatchKind::Persistent
     };
     if !batches.iter().any(|batch| batch.stroke_id == stroke && !(closes(batch) && batch.dab_count == 0)) { return false; }
+    let mut next = std::collections::BTreeMap::new();
+    for batch in batches.iter().filter(|batch| batch.stroke_id == stroke && batch.kind == DabBatchKind::Persistent) {
+        next.entry((stroke, batch.target)).or_insert(if batch.stroke_start { 0 } else { batch.first_stroke_dab });
+    }
     let mut kept = Vec::with_capacity(dabs.len());
     batches.retain_mut(|batch| {
         let own = batch.stroke_id == stroke;
@@ -1369,6 +1381,7 @@ pub fn withdraw_stroke(batches: &mut Vec<DabBatch>, dabs: &mut Vec<Dab>, stroke:
         true
     });
     *dabs = kept;
+    number_stroke_dabs(batches.iter_mut().filter(|batch| batch.stroke_id == stroke), next);
     true
 }
 

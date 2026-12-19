@@ -4935,3 +4935,144 @@ fn fine_watercolor_edges_do_not_darken_and_subcell_hairlines_stay_shift_invarian
     assert!(boundary_od >= 0.55 && center_od >= 0.55, "hairline washed out: boundary={boundary_od:.2} center={center_od:.2}");
     assert!((boundary_od - center_od).abs() <= 0.12 * center_od, "hairline not shift-invariant: boundary={boundary_od:.2} center={center_od:.2}");
 }
+
+#[test]
+fn a_refused_threaded_wash_lift_closes_at_the_accepted_ordinal() {
+    let extent = WIDE;
+    let layer = paint_document(extent, "withdrawn wash lift");
+    let mut r = crate::memory::memory_tests::renderer(layer.composition().color,
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() }).unwrap();
+    let target = target(&layer);
+    let stroke = StrokeId(1);
+    let ink = blue([100., 100.], 30.);
+    let first = DabBatch { stroke_end: false, ..stroke_of(&layer, wash(), stroke.0, &ink) };
+    submit_ready(&mut r, FramePacket {
+        dabs: &[ink], dab_batches: std::slice::from_ref(&first),
+        ..packet(layer.scene(), extent)
+    }).unwrap();
+    let mark = r.wet.watermark(target).unwrap();
+    assert_eq!((mark.stroke, mark.accepted, mark.closed), (stroke, 1, false));
+
+    let mut dabs = vec![blue([1500., 1500.], 30.), blue([1800., 1800.], 30.)];
+    let mut batches = vec![
+        DabBatch { stroke_start: false, first_stroke_dab: 1, damage: dabs[0].bounds(), ..first.clone() },
+        DabBatch { stroke_start: false, stroke_end: true, first_dab: 1, first_stroke_dab: 2,
+            damage: dabs[1].bounds(), ..first },
+    ];
+    let _held = crate::memory::memory_tests::pin_every_free_byte(&mut r);
+    let refused = submit_ready(&mut r, FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(layer.scene(), extent) });
+    assert!(matches!(refused, Err(crate::GpuRasterError::StrokeMemory)), "the unsubmitted lift needs room for new wash tiles: {refused:?}");
+    let refusal = r.drawn.refusal(stroke);
+    assert_eq!(refusal, layer_render::Refusal { stroke, drawn: 1, hits: 0 });
+    assert!(layer_render::withdraw_stroke(&mut batches, &mut dabs, refusal.stroke, refusal.drawn != 0));
+    assert!(dabs.is_empty() && batches.len() == 1 && batches[0].stroke_end && batches[0].dab_count == 0);
+
+    submit_ready(&mut r, FramePacket {
+        dabs: &dabs, dab_batches: &batches,
+        ..packet(layer.scene(), extent)
+    }).unwrap();
+    assert_eq!(batches[0].first_stroke_dab, 1);
+    assert_eq!(r.wet.watermark(target), Some(Watermark { stroke, accepted: 1, closed: true }));
+}
+
+fn stamp_close_with_wash_growth(room_for: impl FnOnce(u64) -> u64, expected_growth: bool, backed: bool) {
+    let extent = EXTENT;
+    let mut artwork = layer_core::authored::Artwork::new(extent).unwrap();
+    let (_, a) = crate::test_support::add_paint(&mut artwork, "Wash", extent);
+    let (_, b) = crate::test_support::add_paint(&mut artwork, "Stamp", extent);
+    let mut doc = Document::from_artwork(artwork).unwrap();
+    let grown = [1, 1];
+    if backed {
+        use layer_core::raster::{RasterData, RasterTile, TileBlob, TileKey, TILE_SIZE};
+        let descriptor = doc.composition().color.paint_descriptor();
+        let tile = RasterTile::backed(TileBlob::encode(descriptor, &vec![0; descriptor.byte_len([TILE_SIZE; 2]).unwrap()]).unwrap());
+        let SourceTarget::Paint(wash_handle) = a else { unreachable!() };
+        doc.artwork.paint.get_mut(wash_handle).unwrap().raster = RasterRevision::backed(RasterData {
+            tiles: [(TileKey { plane: RasterPlane::Color, coordinate: grown }, tile)].into_iter().collect(), watercolor: None,
+        });
+    }
+    let mut r = crate::memory::memory_tests::renderer(doc.composition().color,
+        layer_core::DeviceMemoryFacts { budget_bytes: Some(1 << 30), ..Default::default() }).unwrap();
+    let contact = blue([100., 100.], 30.);
+    let wash_batch = DabBatch { stroke_id: StrokeId(1), style: wash(), damage: contact.bounds(), ..batch(a) };
+    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[wash_batch], ..packet(doc.scene(), extent) }).unwrap();
+    let stamp_batch = DabBatch { stroke_id: StrokeId(2), style: dry(), damage: contact.bounds(), stroke_end: false, ..batch(b) };
+    assert!(stamp_batch.style.is_stamp());
+    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: std::slice::from_ref(&stamp_batch), commit_rasters: false, ..packet(doc.scene(), extent) }).unwrap();
+    assert_eq!(r.drawn.prefix().map(|(stroke, _)| stroke), Some(StrokeId(2)));
+    r.wet.request(a, grown);
+    let lift = DabBatch { first_stroke_dab: 1, stroke_start: false, stroke_end: true, dab_count: 0, damage: layer_core::Rect::EMPTY, ..stamp_batch };
+    let frame = FramePacket { dab_batches: &[lift], ..packet(doc.scene(), extent) };
+    let plan = r.plan_wet(frame, false);
+    assert_eq!(plan.bytes, 0);
+    assert!(plan.growth > 0 && plan.outputs.contains(&(a, grown)));
+    assert!(r.wet.target(a).unwrap().layer.slot(grown).is_none());
+    if backed {
+        assert!(r.paint_layers.iter().find(|layer| layer.id == a).is_none_or(|layer| layer.pages.iter().all(|page| page.coordinate != grown)),
+            "growth needs a backed color input that is not already painted into a resident page");
+    }
+
+    let room = room_for(plan.growth);
+    let display_room = r.scene_tiers.display.limit().saturating_sub(r.scene_tiers.display.used());
+    let _display = r.scene_tiers.display.charge(display_room.saturating_sub(room));
+    r.publish_memory();
+    r.factory.memory_budget().flush_reports();
+    r.refresh_memory_limits();
+    let available = r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used());
+    let _hold = r.raster_tiers.paint.charge(available.saturating_sub(room));
+    assert_eq!(r.raster_tiers.raster.limit().saturating_sub(r.raster_tiers.raster.used()), room);
+
+    submit_ready(&mut r, frame).unwrap();
+    assert!(!r.lane_refuses(StrokeId(2)), "the stamp closes even when optional wash growth has no output room");
+    assert_eq!(r.wet.target(a).unwrap().layer.slot(grown).is_some(), expected_growth,
+        "the wash grows only if its simulation and color output have ordinary room");
+}
+
+#[test]
+fn a_zero_dab_stamp_close_does_not_fund_another_wash_growth() {
+    stamp_close_with_wash_growth(|simulation| simulation, false, false);
+}
+
+#[test]
+fn a_clipped_wash_growth_cannot_refuse_another_stroke_close() {
+    stamp_close_with_wash_growth(|_| 0, false, false);
+}
+
+#[test]
+fn a_wash_grows_into_backed_paint_when_a_stamp_closes_with_ordinary_room() {
+    stamp_close_with_wash_growth(|simulation| simulation + (32 << 20), true, true);
+}
+
+#[test]
+fn a_lift_replaying_a_restored_wash_needs_ordinary_admission() {
+    let mut r = pinned_renderer(Default::default()).unwrap();
+    let layer = paint_document(EXTENT, "restored lift replay");
+    let target = target(&layer);
+    let root = paint(&layer).raster.clone();
+    let contact = blue([100., 100.], 30.);
+    let start = DabBatch { stroke_end: false, ..stroke_of(&layer, wash(), 1, &contact) };
+    submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[start], ..packet(layer.scene(), EXTENT) }).unwrap();
+    assert_eq!(r.wet.watermark(target), Some(Watermark { stroke: StrokeId(1), accepted: 1, closed: false }));
+    assert_eq!(r.drawn.prefix().map(|(stroke, _)| stroke), Some(StrokeId(1)));
+    assert!(r.wet.restore_input(target, root.identity(), EXTENT).is_none());
+
+    let lift = DabBatch { stroke_start: false, ..stroke_of(&layer, wash(), 1, &contact) };
+    let dabs = [contact];
+    let batches = [lift];
+    let restored = [(target, root)];
+    let frame = FramePacket { dabs: &dabs, dab_batches: &batches, restore_rasters: &restored, ..packet(layer.scene(), EXTENT) };
+    r.wet_plan = r.plan_wet(frame, false);
+    assert!(r.wet_plan.failure.is_none());
+    assert!(r.wet_plan.ops.iter().any(|(_, op)| matches!(op, super::Op::Restore(_, _, false))));
+    assert!(r.wet_plan.ops.iter().any(|(_, op)| matches!(op, super::Op::Inject(items) if items == &[(0, 0)])));
+    assert!(r.wet_plan.bytes > 0);
+
+    r.begin_frame_memory(frame);
+    let mut permission = None;
+    r.fund_close(frame, |finalizes_prefix| {
+        permission = Some(finalizes_prefix);
+        crate::memory::CloseFootprint { capture: 0, finalization: 0 }
+    });
+    r.end_frame_memory();
+    assert_eq!(permission, Some(false), "the restored lift injects a contact and must use ordinary admission");
+}

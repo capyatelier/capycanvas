@@ -462,32 +462,36 @@ impl Inputs {
         Ok(held)
     }
     pub(crate) fn additional_bytes(&self,cache:&DecodedTiles)->u64 {
-        let (bytes,slots)=self.needs(cache);
+        let (bytes,slots)=self.needs(Some(cache));
+        bytes+slots.into_iter().map(page_bytes).sum::<u64>()
+    }
+    pub(crate) fn uncached_bytes(&self)->u64 {
+        let (bytes,slots)=self.needs(None);
         bytes+slots.into_iter().map(page_bytes).sum::<u64>()
     }
     pub(crate) fn uncovered_bytes(&self,cache:&DecodedTiles,credit:&mut Credit)->u64 {
-        let (bytes,slots)=self.needs(cache);
+        let (bytes,slots)=self.needs(Some(cache));
         bytes+cache.slot_bytes(Cohort::uncovered(slots.iter(),credit))
     }
     fn hits<'a>(&'a self,cache:&'a DecodedTiles)->impl Iterator<Item=usize>+'a {
         self.tiles.iter().filter_map(|(key,..)|cache.keys.get(key).copied().filter(|index|cache.slots[*index].valid.load(Ordering::Acquire)))
     }
     pub(crate) fn hit_leases(&self,cache:&DecodedTiles)->Vec<Lease> {self.hits(cache).map(|index|cache.slot_lease(&cache.slots[index])).collect()}
-    fn needs(&self,cache:&DecodedTiles)->(u64,Vec<wgpu::TextureFormat>) {
+    fn needs(&self,cache:Option<&DecodedTiles>)->(u64,Vec<wgpu::TextureFormat>) {
         let slots=self.tiles.iter().filter_map(|(key,color,_,use_)| {
-            if cache.keyed(key).is_some_and(|slot|slot.valid.load(Ordering::Acquire)
+            if cache.and_then(|cache|cache.keyed(key)).is_some_and(|slot|slot.valid.load(Ordering::Acquire)
                 && (*use_==SourceUse::Native || slot.layer.format()==wgpu::TextureFormat::Rgba32Float)) {return None;}
             Some(if *use_==SourceUse::Native {color.map_or(wgpu::TextureFormat::Rgba32Float,SourceColor::input_format)}else {wgpu::TextureFormat::Rgba32Float})
         }).collect();
         let mut bytes=0;
         let mut formats=std::collections::HashSet::new();let mut tables=std::collections::BTreeSet::new();
         for (key,color,_,use_) in &self.tiles {
-            if cache.keyed(key).is_some_and(|slot|slot.layer.format()==wgpu::TextureFormat::Rgba32Float && slot.ready()) {continue;}
+            if cache.and_then(|cache|cache.keyed(key)).is_some_and(|slot|slot.layer.format()==wgpu::TextureFormat::Rgba32Float && slot.ready()) {continue;}
             let Some(color)=color else {continue;};
             let format=color.input_format();
-            if *use_==SourceUse::Exact && !cache.inputs.iter().any(|input|input.texture.format()==format) && formats.insert(format) {bytes+=u64::from(PAGE_SIZE).pow(2)*u64::from(format.block_copy_size(None).unwrap());}
+            if *use_==SourceUse::Exact && cache.is_none_or(|cache|!cache.inputs.iter().any(|input|input.texture.format()==format)) && formats.insert(format) {bytes+=u64::from(PAGE_SIZE).pow(2)*u64::from(format.block_copy_size(None).unwrap());}
             let space=color.space();
-            if !cache.transfer.contains(space) && tables.insert(transfer::Tables::index(space)) {bytes+=transfer::TABLE_BYTES;}
+            if cache.is_none_or(|cache|!cache.transfer.contains(space)) && tables.insert(transfer::Tables::index(space)) {bytes+=transfer::TABLE_BYTES;}
         }
         (bytes,slots)
     }
@@ -1168,7 +1172,7 @@ impl Cohort {
     pub(crate) fn merge(&mut self,other:Self) {self.0.extend(other.0);}
     pub(crate) fn workspace<'a>(&self,cache:&DecodedTiles,steps:impl Iterator<Item=&'a Inputs>+Clone)->u64 {
         let hits=steps.clone().flat_map(|inputs|inputs.hits(cache)).collect();
-        let needs=steps.map(|inputs|inputs.needs(cache)).collect::<Vec<_>>();
+        let needs=steps.map(|inputs|inputs.needs(Some(cache))).collect::<Vec<_>>();
         let step=needs.iter().map(|(_,slots)|slots.iter().copied().map(page_bytes).sum::<u64>()).max().unwrap_or(0);
         let (window,mut taken)=(2*step.max(ARRAY_BYTES),0);
         let slots=needs.iter().flat_map(|(_,slots)|slots).take_while(|format| {let within=taken<window;taken+=page_bytes(**format);within});

@@ -22,11 +22,10 @@ impl WgpuRasterizer {
         #[cfg(test)] crate::test_support::PassCounts {pinned_walks:1,..Default::default()}.record();
         let Some(native) = &self.native_edit else { return 0; };
         if self.transform_preview.is_some() || self.transforms.as_ref().is_some_and(|transform| transform.has_preview()) { return 0; }
-        let required = self.restore_preflight.as_ref().map_or(&[][..], |restore| restore.dependencies());
         self.paint_layers.iter().map(|layer| {
             let contents = self.raster.as_ref().and_then(|raster| raster.targets.get(&layer.id)).map(|target| &target.contents);
             let held = |coordinate: [u32; 2]| self.wet.owns(layer.id, coordinate)
-                || required.iter().any(|(target, coordinates)| *target == layer.id && coordinates.binary_search(&coordinate).is_ok());
+                || self.raster_dependency(layer.id, coordinate);
             layer.pages.iter().filter(|page| page.stroke_start.is_none() && !held(page.coordinate)).map(|page| {
                 let color = !contents.is_some_and(|contents| contents.modified(page.coordinate))
                     && self.restorable_color(native.backing.get(&layer.id), layer.id, contents, page.coordinate);
@@ -224,14 +223,13 @@ impl WgpuRasterizer {
         let Some(native) = &self.native_edit else { return leases; };
         if self.transform_preview.is_some() || self.transforms.as_ref().is_some_and(|t| t.has_preview()) { return leases; }
         let destinations = self.destination_pages(batches, tiles);
-        let required = self.restore_preflight.as_ref().map_or(&[][..], |restore| restore.dependencies());
         let (heap, notice) = (self.raster_tiers.raster.heap(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
         let mut offer = |key, bytes, work| { let lease = heap.lease(&notice); lease.offer(bytes, work); leases.insert(key, lease); };
         for layer in &self.paint_layers {
             let data = native.backing.get(&layer.id);
             let contents = self.raster.as_ref().and_then(|r| r.targets.get(&layer.id)).map(|target| &target.contents);
             let held = |coordinate: [u32; 2]| destinations.contains(&(layer.id, coordinate)) || self.wet.owns(layer.id, coordinate)
-                || required.iter().any(|(target, coordinates)| *target == layer.id && coordinates.binary_search(&coordinate).is_ok());
+                || self.raster_dependency(layer.id, coordinate);
             for page in &layer.pages {
                 if page.stroke_start.is_some() || held(page.coordinate) { continue; }
                 if let Some(spare) = &page.secondary { offer((layer.id, page.coordinate, Offered::Spare), spare.storage_bytes(), 0); }

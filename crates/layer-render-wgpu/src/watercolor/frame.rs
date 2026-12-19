@@ -405,20 +405,30 @@ impl WgpuRasterizer {
 
     pub(crate) fn reserve_wet(&mut self) -> bool {
         let (bytes, growth) = (self.wet_plan.bytes, self.wet_plan.growth);
-        if bytes + growth == 0 || self.wet_reservation.as_ref().is_some_and(|held| held.bytes() >= bytes + growth) { return true; }
-        self.wet_reservation = None;
-        let mut admitted = self.admit_raster_working(bytes + growth, frame_demand::Allowance::Fresh);
-        if admitted.is_err() && growth > 0 {
-            self.clip_wet_growth();
-            if bytes == 0 { return true; }
-            admitted = self.admit_raster_working(bytes, frame_demand::Allowance::Fresh);
+        if let Some(held) = &mut self.wet_reservation { drop(held.split(held.bytes().saturating_sub(bytes))); }
+        if let Some(held) = &mut self.wet_growth_reservation { drop(held.split(held.bytes().saturating_sub(growth))); }
+        if bytes != 0 && self.wet_reservation.as_ref().is_none_or(|held| held.bytes() < bytes) {
+            self.wet_growth_reservation = None;
+            self.wet_reservation = None;
+            let admitted = self.admit_raster_working(bytes, frame_demand::Allowance::Fresh);
+            self.note_restore_admission(&admitted);
+            self.wet_reservation = admitted.ok();
+            if self.wet_reservation.is_none() { return false; }
         }
-        self.note_restore_admission(&admitted);
-        self.wet_reservation = admitted.ok();
-        self.wet_reservation.is_some()
+        if growth == 0 {
+            self.wet_growth_reservation = None;
+        } else if self.wet_growth_reservation.as_ref().is_none_or(|held| held.bytes() < growth) {
+            self.wet_growth_reservation = None;
+            match self.admit_optional_group(growth,0,&mut Vec::new()) {
+                Ok((_, held)) => self.wet_growth_reservation = Some(held),
+                Err(_) => self.clip_wet_growth(),
+            }
+        }
+        true
     }
 
-    fn clip_wet_growth(&mut self) {
+    pub(crate) fn clip_wet_growth(&mut self) {
+        self.wet_growth_reservation = None;
         let plan = &mut self.wet_plan;
         let refused: BTreeSet<_> = plan.writes.iter_mut().flat_map(|(&target, writes)| std::mem::take(&mut writes.growth).into_iter().map(move |tile| (target, tile))).collect();
         let kept: BTreeSet<_> = plan.writes.iter().flat_map(|(&target, writes)| writes.tiles.iter().map(move |&tile| (target, tile))).collect();
@@ -493,6 +503,10 @@ impl WgpuRasterizer {
 
     pub(crate) fn run_wet(&mut self, position: usize, packet: FramePacket<'_>, now: web_time::Instant, encoder: &mut CommandEncoder) -> Result<(), GpuRasterError> {
         if self.wet_plan.settling { return Ok(()); }
+        if let Some(growth) = self.wet_growth_reservation.take() {
+            if let Some(held) = &mut self.wet_reservation { held.merge(growth); }
+            else { self.wet_reservation = Some(growth); }
+        }
         while self.wet_plan.ops.front().is_some_and(|(at, _)| *at <= position) {
             let Some((_, op)) = self.wet_plan.ops.pop_front() else { break };
             match op {

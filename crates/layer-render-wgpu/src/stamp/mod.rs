@@ -2370,6 +2370,10 @@ impl StampEngine {
             .map(|(_, id)| id)
     }
 
+    pub(crate) fn committed_pages(&self, target: SourceTarget, stroke: StrokeId) -> Option<&BTreeSet<[u32; 2]>> {
+        self.active.as_ref().filter(|s| s.target == target && s.stroke_id == stroke).map(|s| &s.committed_pages)
+    }
+
     pub fn committed_page_generations(&self, target: SourceTarget) -> Option<&IdMap<[u32; 2], u64>> {
         self.active
             .as_ref()

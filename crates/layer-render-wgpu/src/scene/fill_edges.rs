@@ -387,7 +387,7 @@ impl WgpuRasterizer {
             if required && matches!(state.wait,UnitWait::Parked(_)) {state.wait=UnitWait::default();}
             match state.wait.observe(self) {
                 Turn::Enter(allowance)=> {
-                    if let Some((bytes,_))=state.unadmitted {self.extend_close(packet,bytes);}
+                    if let Some((bytes,_))=state.unadmitted {self.extend_close(packet,None,bytes);}
                     let mut encoder=submission::CommandEncoder::new(&self.device,&Default::default());
                     let next=state.next;
                     let result=state.admit(self).and_then(|()|self.drain_image_decodes(&mut encoder)).and_then(|()|state.advance(self,packet,&mut encoder));

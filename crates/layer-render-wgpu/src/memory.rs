@@ -74,8 +74,11 @@ impl Demand {
 
 #[derive(Default)]
 struct Lane {refused:Option<crate::residency::Blocked>,end:Option<crate::residency::Search>,wait:crate::frame_demand::UnitWait,owner:Option<(Option<StrokeId>,u64)>,claimant:Option<StrokeId>,generation:u64,wanted:u64,asked:bool,closing:Option<Close>,presented:Option<u64>,lent:u64,base:u64,lendable:u64}
+#[derive(Clone, Copy, Default)]
+pub(super) struct CloseFootprint { pub(super) capture: u64, pub(super) finalization: u64 }
 #[derive(Clone,Copy)]
-struct Close {operation:StrokeId,generation:u64,finishes:bool,footprint:u64,spent:u64}
+struct Close {operation:StrokeId,generation:u64,finishes:bool,footprint:CloseFootprint,spent:CloseFootprint}
+enum ClosePart { Capture, Finalization }
 
 pub(super) struct Memory {
     display: Owner,
@@ -103,6 +106,7 @@ pub(super) struct Memory {
     pub idle: std::sync::atomic::AtomicBool,
     parked: Arc<std::sync::atomic::AtomicBool>,
     pass_evictable: std::cell::Cell<Option<Option<u64>>>,
+    admission_dependencies: Vec<(SourceTarget,Vec<[u32;2]>)>,
 }
 pub(super) fn retained_limit(grant: u64, occupied: u64) -> u64 { grant.saturating_sub(occupied) }
 fn source_demand(viewport: [u32;2]) -> u64 {
@@ -159,7 +163,7 @@ impl Memory {
             raster: Owner::new(factory, Kind::RasterPool, MemoryReport { pinned_gpu_bytes: working, pinned_ram_bytes: working, demand_gpu_bytes: working, demand_ram_bytes: working, ..Default::default() }),
             staging: Owner::new(factory, Kind::Staging, MemoryReport { pinned_gpu_bytes: working, demand_gpu_bytes: working, ..Default::default() }),
             demand: std::cell::Cell::new(demand), demand_key: std::cell::Cell::new(None), applied_limits: std::cell::Cell::new(None), limits_dirty: std::cell::Cell::new(true), budget_changes, preparation: std::cell::Cell::new(0), target: std::cell::Cell::new(total(demand.wanted(0))), refused: Default::default(), lane: Default::default(), trimmed: Default::default(), reclaiming: Default::default(), retired: Default::default(), wake, resources, overdraft: Default::default(), #[cfg(not(target_arch = "wasm32"))] watch: Default::default(),
-            unified: factory.unified_memory(), idle: std::sync::atomic::AtomicBool::new(true), parked, pass_evictable: Default::default(),
+            unified: factory.unified_memory(), idle: std::sync::atomic::AtomicBool::new(true), parked, pass_evictable: Default::default(), admission_dependencies: Vec::new(),
         };
         samples.set_demand(SOURCE_WORKING_BYTES, DECODED_SAMPLE_BYTES);
         memory.applied_limits.set(Some(memory.grants()));
@@ -339,10 +343,25 @@ impl WgpuRasterizer {
         self.memory_pass(|r|{r.publish_memory();r.factory.memory_budget().flush_reports();r.refresh_memory_limits();});
     }
     pub(crate) fn admit_group_within(&mut self,least:u64,raster:u64,display:u64,allowance:crate::frame_demand::Allowance)->Result<(crate::residency::Reservation,crate::residency::Reservation),crate::residency::Blocked> {
-        self.memory_pass(|r|r.admit_lane_group(least,raster,display,allowance))
+        self.memory_pass(|r|r.admit_lane_group(least,raster,display,allowance,true))
     }
-    fn admit_lane_group(&mut self,least:u64,raster:u64,display:u64,allowance:crate::frame_demand::Allowance)->Result<(crate::residency::Reservation,crate::residency::Reservation),crate::residency::Blocked> {
-        let wait={let mut lane=self.memory.lane.borrow_mut();lane.asked=true;lane.wait.clone()};
+    pub(crate) fn raster_dependency(&self,target:SourceTarget,coordinate:[u32;2])->bool {
+        let required=self.restore_preflight.as_ref().map_or(&[][..],|restore|restore.dependencies());
+        required.iter().chain(&self.memory.admission_dependencies)
+            .any(|(id,coordinates)|*id==target && coordinates.binary_search(&coordinate).is_ok())
+    }
+    pub(crate) fn admit_optional_group(&mut self,raster:u64,display:u64,dependencies:&mut Vec<(SourceTarget,Vec<[u32;2]>)>)->Result<(crate::residency::Reservation,crate::residency::Reservation),crate::residency::Blocked> {
+        let before=self.memory.admission_dependencies.len();
+        let changed=!dependencies.is_empty();
+        self.memory.admission_dependencies.append(dependencies);
+        if changed {self.memory.forget_evictable_paint();}
+        let result=self.memory_pass(|r|r.admit_lane_group(raster,raster,display,crate::frame_demand::Allowance::Fresh,false));
+        dependencies.extend(self.memory.admission_dependencies.drain(before..));
+        if changed {self.memory.forget_evictable_paint();self.memory.invalidate_limits();}
+        result
+    }
+    fn admit_lane_group(&mut self,least:u64,raster:u64,display:u64,allowance:crate::frame_demand::Allowance,required:bool)->Result<(crate::residency::Reservation,crate::residency::Reservation),crate::residency::Blocked> {
+        let wait={let mut lane=self.memory.lane.borrow_mut();lane.asked|=required;lane.wait.clone()};
         let Some(saved)=wait.eligible(self) else {
             return Err(self.memory.lane.borrow().refused.clone().unwrap_or_else(||self.raster_tiers.admitted.wanting(crate::residency::Class::Authored,raster)));
         };
@@ -358,7 +377,7 @@ impl WgpuRasterizer {
         };
         if admitted.is_err() && evict {trimmed=self.yield_to_lane(least,display);admitted=self.try_group(least,display,allowance);}
         if admitted.is_err() && self.memory.unified && self.liquify_sources.as_mut().is_some_and(crate::liquify_sources::LiquifySources::release) {admitted=self.try_group(least,display,allowance);}
-        if admitted.is_err() && self.close_overcommits(least.saturating_add(display)) {
+        if admitted.is_err() && required && self.close_overcommits(least.saturating_add(display)) {
             let class=crate::residency::Class::Authored;
             admitted=Ok((self.scene_tiers.display.wanting(class,display).overcommit(),self.raster_tiers.admitted.wanting(class,least).overcommit()));
         }
@@ -366,6 +385,10 @@ impl WgpuRasterizer {
             Ok(held)=>{
                 self.memory.draw(self.raster_tiers.raster.used(),self.raster_tiers.raster.limit());
                 self.end_lane_wait();self.memory.invalidate_limits();self.publish_memory();self.refresh_memory_limits();Ok(held)
+            },
+            Err(blocked) if !required=>{
+                self.memory.draw(self.raster_tiers.raster.used(),self.raster_tiers.raster.limit());
+                self.memory.invalidate_limits();self.publish_memory();self.refresh_memory_limits();Err(blocked)
             },
             Err(blocked)=>{
                 let trimmed=if self.retention_above_grant() || self.victims_marked() {
@@ -434,7 +457,7 @@ impl WgpuRasterizer {
     }
     pub(crate) fn take_lane_failure(&mut self,claimant:StrokeId)->Option<GpuRasterError> {
         let failure={let lane=self.memory.lane.borrow();lane.wait.ended().filter(|_|lane.owner.is_none_or(|(owner,_)|owner.is_none_or(|owner|owner==claimant)))}?;
-        self.retire_restore();self.end_lane_wait();
+        self.retire_restore();self.wet_reservation=None;self.wet_growth_reservation=None;self.end_lane_wait();
         Some(failure)
     }
     pub(crate) fn report_lane_end(&mut self,claimant:Option<StrokeId>) {
@@ -473,7 +496,7 @@ impl WgpuRasterizer {
         self.memory.lane.borrow_mut().closing=closing;
         match admitted {
             Ok(mut reservation)=>{drop(reservation.split(reserve));Ok(reservation)},
-            Err(_) if self.close_overcommits(least)=>{if self.memory.lane.borrow().owner!=owner {self.end_lane_wait();}Ok(self.raster_tiers.admitted.wanting(crate::residency::Class::Authored,least).overcommit())},
+            Err(_) if self.spend_close(ClosePart::Capture,least)=>{if self.memory.lane.borrow().owner!=owner {self.end_lane_wait();}Ok(self.raster_tiers.admitted.wanting(crate::residency::Class::Authored,least).overcommit())},
             Err(blocked)=>Err(blocked),
         }
     }
@@ -489,16 +512,33 @@ impl WgpuRasterizer {
     fn funds(&self,close:&Close,packet:FramePacket<'_>)->bool {
         close.operation==packet.operation() && self.close_generation(packet)==Some((close.generation,close.finishes)) && self.presented(close.generation,close.finishes,packet)
     }
-    pub(crate) fn fund_close(&self,packet:FramePacket<'_>,footprint:impl FnOnce(bool)->u64) {
+    fn finalizes_submitted_prefix(&self,packet:FramePacket<'_>)->bool {
+        let operation=packet.operation();
+        self.wet_plan.failure.is_none() && packet.dab_batches.iter().enumerate().all(|(index,batch)|batch.dab_count==0
+            || batch.stroke_id==operation && batch.kind==DabBatchKind::Persistent && crate::watercolor::simulated(batch)
+                && self.wet_plan.ops.iter().any(|(_,op)|matches!(op,crate::watercolor::Op::Inject(items)
+                    if items.iter().any(|&(at,skip)|at==index && skip==batch.dab_count as usize))))
+    }
+    pub(crate) fn fund_close(&self,packet:FramePacket<'_>,footprint:impl FnOnce(bool)->CloseFootprint) {
         let Some(close)=self.memory.lane.borrow().closing.filter(|close|self.funds(close,packet)) else {return;};
-        let footprint=footprint(close.finishes);
+        let prefix=close.finishes && {
+            let submitted=self.finalizes_submitted_prefix(packet);
+            self.restore_preflight.as_ref().map_or(submitted,|restore|restore.resolves_stroke_prefix(self,packet,submitted))
+        };
+        let footprint=footprint(prefix);
         let mut lane=self.memory.lane.borrow_mut();
         if !close.finishes {lane.presented=Some(close.generation);}
-        if let Some(close)=&mut lane.closing {close.footprint=close.spent.saturating_add(footprint);}
+        if let Some(close)=&mut lane.closing {
+            close.footprint.capture=close.spent.capture.saturating_add(footprint.capture);
+            close.footprint.finalization=close.spent.finalization.saturating_add(footprint.finalization);
+        }
     }
-    pub(crate) fn extend_close(&self,packet:FramePacket<'_>,bytes:u64) {
-        if !self.memory.lane.borrow().closing.is_some_and(|close|self.funds(&close,packet)) {return;}
-        if let Some(close)=&mut self.memory.lane.borrow_mut().closing {close.footprint=close.footprint.saturating_add(bytes);}
+    pub(crate) fn extend_close(&self,packet:FramePacket<'_>,target:Option<SourceTarget>,bytes:u64) {
+        if !self.memory.lane.borrow().closing.is_some_and(|close|self.funds(&close,packet)
+            && (!close.finishes || target.is_some_and(|target|packet.dab_batches.iter().any(|batch|
+                batch.stroke_id==close.operation && batch.target==target && batch.kind==DabBatchKind::Persistent))
+                && self.finalizes_submitted_prefix(packet))) {return;}
+        if let Some(close)=&mut self.memory.lane.borrow_mut().closing {close.footprint.finalization=close.footprint.finalization.saturating_add(bytes);}
     }
     pub(crate) fn close_steps_past_own_reclaim(&self,packet:FramePacket<'_>)->bool {
         let operation=packet.operation();
@@ -508,13 +548,18 @@ impl WgpuRasterizer {
         self.memory.lane.borrow_mut().wait=crate::frame_demand::UnitWait::Ready(crate::frame_demand::Allowance::Spent);
         true
     }
-    pub(crate) fn close_overcommits(&self,asked:u64)->bool {
+    pub(crate) fn close_overcommits(&self,asked:u64)->bool {self.spend_close(ClosePart::Finalization,asked)}
+    fn spend_close(&self,part:ClosePart,asked:u64)->bool {
         let mut lane=self.memory.lane.borrow_mut();
         let claimant=lane.claimant;
         let Some(close)=lane.closing.as_mut().filter(|close|claimant==Some(close.operation)
             && (close.operation.0==0 || self.drawn.prefix()==Some((close.operation,close.generation)))) else {return false;};
-        let Some(spent)=close.spent.checked_add(asked).filter(|spent|*spent<=close.footprint) else {return false;};
-        close.spent=spent;
+        let (limit,spent)=match part {
+            ClosePart::Capture=>(close.footprint.capture,&mut close.spent.capture),
+            ClosePart::Finalization=>(close.footprint.finalization,&mut close.spent.finalization),
+        };
+        let Some(total)=spent.checked_add(asked).filter(|total|*total<=limit) else {return false;};
+        *spent=total;
         true
     }
     pub(crate) fn commit_raster_working(&mut self,reservation:crate::residency::Reservation) {
@@ -637,7 +682,7 @@ impl WgpuRasterizer {
     pub(crate) fn begin_frame_memory(&mut self, packet: FramePacket<'_>) {
         if self.restore_preparation()==Some(crate::frame_demand::Outstanding::Blocked(crate::frame_demand::Input::Residency))
             && let Some(scene)=&self.scene {scene.advance_demand_epoch();}
-        let closing=self.close_generation(packet).map(|(generation,finishes)|Close {operation:packet.operation(),generation,finishes,footprint:0,spent:0});
+        let closing=self.close_generation(packet).map(|(generation,finishes)|Close {operation:packet.operation(),generation,finishes,footprint:Default::default(),spent:Default::default()});
         self.memory.lane.borrow_mut().closing=closing;
         self.frame_room(packet);
         if packet.dabs.is_empty() && packet.dab_batches.is_empty() && self.pen_down_warm_due() {self.warm_pen_down();}
