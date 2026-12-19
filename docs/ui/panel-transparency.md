@@ -85,7 +85,8 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
 - Dark themes use about two thirds of the light theme's transparency at each
   level.
 - Title-bar pills, round window controls, the Zen button, the workspace
-  switcher, the selected drawing tab, docked panel groups and toolbars (bodies,
+  switcher, the floating tool settings and canvas action bars, the selected
+  drawing tab, docked panel groups and toolbars (bodies,
   tab strips, hovered and selected tabs) and collapsed columns set their own
   body from the blurred artwork behind them (`GlassContrast`), so their text
   stays readable over any artwork. Drawers and floating panels, which also
@@ -128,8 +129,9 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     tab and its feet reach one unit into the body and each other, so their
     soft edges never meet. A selected tab scrolled narrower than the strip's
     corner shows the strip there.
-  - Without a canvas behind them they show the base color, the switcher and
-    tab strips show the tab bar color, and panel bodies the panel color.
+  - Without a canvas behind them they show the base color, the switcher, the
+    floating bars and tab strips show the tab bar color, and panel bodies the
+    panel color.
   - When a drawing opens, its panels fade in as glass over one picture of the
     drawing at its final place, so they look the same once the canvas replaces
     it. The fade waits until the glass shaders are ready.

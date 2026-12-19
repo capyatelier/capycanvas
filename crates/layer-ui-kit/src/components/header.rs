@@ -1084,7 +1084,8 @@ pub fn canvas_bar_editor_opener(bar: Option<Rect>, viewport: [f32; 2]) -> Rect {
 }
 
 pub fn paint_canvas_bar_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
-    let style = theme.surface_style(CapySurface::Overlay, ctx.tone);
+    let mut style = theme.surface_style(CapySurface::Overlay, ctx.tone);
+    style.contrast = theme.surface_style(CapySurface::HeaderWorkspaces, ctx.tone).contrast;
     ctx.glass_surface(rect, Radii::uniform(theme.metrics.radius.surface), ShapeKind::Squircle, style, GlassMode::CanvasBlur);
     ctx.record_damage(rect);
 }
@@ -2298,6 +2299,52 @@ mod tests {
             assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "tonal-bright-hdr")));
             assert!(cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "tonal-custom")));
             assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { border_width, border_color, .. } if *border_width == theme.metrics.border.emphasis && *border_color == theme.palette.accent.0)));
+        }
+    }
+
+    #[test]
+    fn canvas_bar_surface_uses_switcher_contrast_glass_and_opaque_off_mode() {
+        let bar = Rect::new(40.0, 20.0, 220.0, CANVAS_BAR_HEIGHT);
+        for (base, hc) in [
+            (CapyTheme::light_default(), false),
+            (CapyTheme::dark_default(), false),
+            (CapyTheme::light_default(), true),
+            (CapyTheme::dark_default(), true),
+        ] {
+            let theme = base.with_high_contrast(hc);
+            let expected = theme.palette.header_glass.unwrap();
+            let cmds = capture_cmds([320.0, 100.0], |ctx| {
+                paint_canvas_bar_surface(ctx, &theme, bar);
+            });
+            let glass = cmds.iter().find_map(|cmd| match cmd {
+                DrawCmd::GlassPanel { rect, mode, tint, contrast, border_width, .. } if *rect == bar => {
+                    Some((*mode, *tint, *contrast, *border_width))
+                }
+                _ => None,
+            });
+            assert_eq!(
+                glass.map(|(m, t, c, _)| (m, t, c)),
+                Some((GlassMode::CanvasBlur, expected.switcher_fallback.0, Some(expected.switcher))),
+                "dark={} hc={hc}",
+                theme.palette.dark
+            );
+            assert_eq!(glass.unwrap().3 > 0.0, hc, "high-contrast border matches hc={hc}");
+        }
+        for variant in [layer_ui::Theme::Light, layer_ui::Theme::Dark] {
+            let pal = layer_ui::Settings { transparency: layer_ui::Transparency::Off, ..Default::default() }
+                .palette(variant, layer_ui::Platform::Gtk, None);
+            let off = CapyTheme::from_palette(&pal, variant == layer_ui::Theme::Dark);
+            assert!(off.palette.header_glass.is_none());
+            let cmds = capture_cmds([320.0, 100.0], |ctx| {
+                paint_canvas_bar_surface(ctx, &off, bar);
+            });
+            assert!(!cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { contrast: Some(_), .. })));
+            let opaque = cmds.iter().any(|cmd| match cmd {
+                DrawCmd::GlassPanel { rect, tint, contrast: None, .. } if *rect == bar => tint[3] == 1.0,
+                DrawCmd::QuadSdf { rect, fill, .. } if *rect == bar => fill[3] == 1.0,
+                _ => false,
+            });
+            assert!(opaque, "{variant:?} Off transparency stays opaque");
         }
     }
 }
