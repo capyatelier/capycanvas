@@ -462,8 +462,12 @@ impl Inputs {
         Ok(held)
     }
     pub(crate) fn additional_bytes(&self,cache:&DecodedTiles)->u64 {
-        let (bytes,slots)=self.needs(Some(cache));
-        bytes+slots.into_iter().map(page_bytes).sum::<u64>()
+        let (setup,slots)=self.additional_cost(cache);
+        setup+slots
+    }
+    pub(super) fn additional_cost(&self,cache:&DecodedTiles)->(u64,u64) {
+        let (setup,slots)=self.needs(Some(cache));
+        (setup,slots.into_iter().map(page_bytes).sum())
     }
     pub(crate) fn uncached_bytes(&self)->u64 {
         let (bytes,slots)=self.needs(None);
@@ -947,9 +951,13 @@ impl AcceptedInputs {
         self.placements.retain(&inputs.placements);
         self.decisions.0.retain(|key,_|inputs.decisions.0.contains_key(key));
     }
-    pub(crate) fn finish_image(&mut self,source:&Arc<SourceImage>,coordinate:[u32;2]) {
+    pub(crate) fn finish_image(&mut self,cache:&DecodedTiles,source:&Arc<SourceImage>,coordinate:[u32;2]) {
         let key=Key::Image(Arc::downgrade(source),coordinate);
-        self.leases.retain(|input|input.read.as_ref().is_none_or(|read|!read.key.matches(&key)));
+        self.leases.retain(|input| {
+            let Some(read)=input.read.as_ref().filter(|read|read.key.matches(&key)) else {return true;};
+            cache.consumed(std::iter::once(&read.tile.view));
+            false
+        });
     }
     pub(crate) fn decodes(&self)->Vec<crate::object_image_mips::DecodeKey> {
         self.iter().filter_map(|input|input.read.as_ref()).flat_map(|read|&read.pending).filter(|pending|!pending.ready()).filter_map(|pending|pending.decode()).collect()
@@ -1199,11 +1207,21 @@ struct Slot {
     used: std::sync::atomic::AtomicU64,
 }
 struct SlotPin(std::sync::Mutex<crate::residency::Charge>);
-pub(crate) struct Seat {reservation:crate::residency::Reservation,_paid:PaidSlot}
-impl Seat {pub(crate) fn release(self)->crate::residency::Reservation {self.reservation}}
-struct PaidSlot(Weak<std::sync::Mutex<crate::residency::Charge>>,u64);
-impl Drop for PaidSlot {
-    fn drop(&mut self) {if let Some(charge)=self.0.upgrade() {charge.lock().unwrap().resize(self.1);}}
+pub(crate) struct Seat {
+    reservation:Option<crate::residency::Reservation>,
+    paid:Weak<std::sync::Mutex<crate::residency::Charge>>,
+}
+impl Seat {
+    fn return_charge(&mut self)->Option<crate::residency::Reservation> {
+        let reservation=self.reservation.take()?;
+        let Some(charge)=self.paid.upgrade() else {return Some(reservation);};
+        charge.lock().unwrap().absorb(reservation.charge());
+        None
+    }
+    pub(crate) fn release(mut self)->Option<crate::residency::Reservation> {self.return_charge()}
+}
+impl Drop for Seat {
+    fn drop(&mut self) {drop(self.return_charge());}
 }
 struct Layers { texture: wgpu::Texture, free: std::sync::Mutex<Option<Vec<u32>>>, pass: std::sync::atomic::AtomicU64 }
 impl Layers {
@@ -1627,7 +1645,7 @@ impl DecodedTiles {
         let Some(slot)=inputs.iter().filter_map(|lease|self.views.get(&lease.read.as_ref()?.tile.view)).map(|index|&self.slots[*index])
             .find(|slot|Arc::weak_count(&slot.charge)==0 && slot.bytes()==seat.bytes()) else {return Err(seat);};
         slot.charge.lock().unwrap().resize(0);
-        Ok(Seat {reservation:seat,_paid:PaidSlot(Arc::downgrade(&slot.charge),slot.bytes())})
+        Ok(Seat {reservation:Some(seat),paid:Arc::downgrade(&slot.charge)})
     }
     fn retire(&mut self,slot:Slot)->(RetiredSlot,SourceRetirement) {
         let completed=Arc::new(std::sync::atomic::AtomicBool::new(false));

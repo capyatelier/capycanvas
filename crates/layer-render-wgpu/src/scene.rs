@@ -2355,14 +2355,21 @@ impl Scene {
         self.exact_object_results.flush_retired(encoder);
     }
 
-    pub(crate) async fn prepare_capture_work_async(&mut self,r:&mut WgpuRasterizer)->Result<bool,GpuRasterError> {
-        r.end_frame_memory();
+    async fn retire_capture_memory(&mut self,r:&mut WgpuRasterizer)->Result<bool,GpuRasterError> {
         let released=r.retire_capture_victims(self);
         if released {
             crate::local_tone::wait_async(&r.device,&r.queue).await.map_err(GpuRasterError::Color)?;
             #[cfg(not(target_arch="wasm32"))]
             r.device.retirement_handle().flush().map_err(GpuRasterError::WaitFailed)?;
         }
+        Ok(released)
+    }
+
+    pub(crate) async fn prepare_capture_work_async(&mut self,r:&mut WgpuRasterizer)->Result<bool,GpuRasterError> {
+        let mut capture_inputs=sources::AcceptedInputs::default();
+        self.exact_object_results.hold_capture(&mut capture_inputs);
+        r.end_frame_memory();
+        let released=self.retire_capture_memory(r).await?;
         if !self.jobs.is_empty() { self.jobs_ready(r,0); }
         let (materialization,effects)=(r.transforms.as_ref().unwrap().materialization_needs(),self.effects.needs());
         let capture_pending=|scene:&Self,r:&WgpuRasterizer| scene.exact_object_results.pending()
@@ -2380,6 +2387,7 @@ impl Scene {
             if r.snapshot_cancelled.as_ref().is_some_and(|cancelled|cancelled.load(std::sync::atomic::Ordering::Relaxed)) {
                 return Err(GpuRasterError::Color("Snapshot capture cancelled".into()));
             }
+            if r.victims_marked() {self.retire_capture_memory(r).await?;}
             let mut encoder=crate::submission::CommandEncoder::new(&r.device,&Default::default());
             r.drain_image_decodes(&mut encoder)?;
             let mut objects=std::mem::replace(&mut self.exact_object_results,object_cache::ObjectCache::new(&self.tiers,Default::default(),false));
@@ -2388,6 +2396,14 @@ impl Scene {
             let idle=result? == 0 && !encoder.has_work();
             r.uploads.finish(&encoder);
             if idle && r.image_decode_waiting() { encoder.submit(&r.queue); r.await_image_decode().await?; continue; }
+            if idle && !r.victims_marked() && self.exact_object_results.pending()
+                && !r.held_result_ready() && !r.moving_decode.as_ref().is_some_and(|(_,queue)|queue.pending()) {
+                r.scene_tiers.display.end_frame();
+                r.scene_tiers.display.settle();
+                if self.exact_object_results.demand(r,|input|r.waits_on(input)).is_none() {
+                    return Err(GpuRasterError::SourceWorkingSetExceeded);
+                }
+            }
             r.metrics.object_drain_submissions += 1;
             r.submit_capture(encoder,idle).await?;
         }

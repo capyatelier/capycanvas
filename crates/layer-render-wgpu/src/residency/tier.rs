@@ -196,6 +196,14 @@ impl Charge {
         assert!(Arc::ptr_eq(&self.tier,&charge.tier));
         self.bytes+=charge.bytes;charge.bytes=0;
     }
+    pub(crate) fn absorb(&mut self, mut charge:Charge) {
+        let (tier,bytes)=(&self.tier,std::mem::take(&mut charge.bytes));
+        let shared=tier.lineage().find(|ancestor|charge.tier.lineage().any(|own|std::ptr::eq(own,*ancestor))).expect("a charge absorbs only storage under its own root");
+        tier.lineage().take_while(|own|!std::ptr::eq(*own,shared)).for_each(|own|{own.used.fetch_add(bytes,SeqCst);});
+        let released=||charge.tier.lineage().take_while(|own|!std::ptr::eq(*own,shared));
+        released().for_each(|own|{own.used.fetch_sub(bytes,SeqCst);});released().for_each(Tier::release_edge);
+        self.bytes+=bytes;
+    }
     pub(crate) fn split(&mut self, bytes: u64) -> Option<Charge> {
         self.bytes = self.bytes.checked_sub(bytes)?;
         Some(Charge { tier: self.tier.clone(), bytes })
@@ -221,14 +229,7 @@ impl Reservation {
         self.0.bytes=remaining;
         Ok(Self(Charge {tier:tier.clone(),bytes},self.1))
     }
-    pub(crate) fn absorb(&mut self, mut charge:Charge) {
-        let (tier,bytes)=(&self.0.tier,std::mem::take(&mut charge.bytes));
-        let shared=tier.lineage().find(|ancestor|charge.tier.lineage().any(|own|std::ptr::eq(own,*ancestor))).expect("a reservation absorbs only storage under its own root");
-        tier.lineage().take_while(|own|!std::ptr::eq(*own,shared)).for_each(|own|{own.used.fetch_add(bytes,SeqCst);});
-        let released=||charge.tier.lineage().take_while(|own|!std::ptr::eq(*own,shared));
-        released().for_each(|own|{own.used.fetch_sub(bytes,SeqCst);});released().for_each(Tier::release_edge);
-        self.0.bytes+=bytes;
-    }
+    pub(crate) fn absorb(&mut self, charge:Charge) {self.0.absorb(charge);}
     pub(crate) fn charge(self) -> Charge { self.0 }
 }
 

@@ -203,6 +203,15 @@ impl Waiting {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Turn { Enter(Allowance), Sleep(Input), Dormant, Deliver }
+impl Turn {
+    pub(crate) fn outstanding(self) -> Option<Outstanding> {
+        match self {
+            Self::Enter(_) | Self::Deliver => Some(Outstanding::Runnable),
+            Self::Sleep(input) => Some(Outstanding::Blocked(input)),
+            Self::Dormant => None,
+        }
+    }
+}
 
 impl UnitWait {
     pub(crate) fn refused(need: crate::residency::Blocked, allowance: Allowance) -> Self {
@@ -244,11 +253,7 @@ impl UnitWait {
         }
     }
     pub(crate) fn demand(&self, r: &WgpuRasterizer) -> Option<Outstanding> {
-        match self.observe(r) {
-            Turn::Enter(_) | Turn::Deliver => Some(Outstanding::Runnable),
-            Turn::Sleep(input) => Some(Outstanding::Blocked(input)),
-            Turn::Dormant => None,
-        }
+        self.observe(r).outstanding()
     }
     pub(crate) fn eligible(&self, r: &WgpuRasterizer) -> Option<Allowance> {
         match self.observe(r) { Turn::Enter(allowance) => Some(allowance), _ => None }

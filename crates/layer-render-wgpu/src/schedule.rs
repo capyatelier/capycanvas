@@ -11,7 +11,7 @@ impl Closure {
     pub(crate) fn total(&self) -> u64 { self.bytes.saturating_add(u64::from(self.seats).saturating_mul(self.seat)) }
 }
 
-pub(crate) struct Budget { reservation: Reservation, free: u32, seat: u64 }
+pub(crate) struct Budget { reservation: Reservation, free: u32, missing: u32, seat: u64 }
 impl Budget {
     pub(crate) fn spend(&mut self, tier: &Arc<Tier>, bytes: u64) -> Option<Charge> {
         let spare = self.reservation.bytes().saturating_sub(u64::from(self.free) * self.seat);
@@ -28,7 +28,21 @@ impl Budget {
         Some(seat)
     }
     pub(crate) fn vacate(&mut self, seat: Reservation) { self.free += 1; self.reservation.merge(seat); }
-    pub(crate) fn shed(&mut self, kept: u32) { while self.free > kept && let Some(seat) = self.seat() { drop(seat); } }
+    pub(crate) fn release_seat(&mut self, seat: Option<Reservation>) {
+        if let Some(seat)=seat {self.vacate(seat);} else {self.missing+=1;}
+    }
+    pub(crate) fn missing(&self)->(u32,u64) {(self.missing,self.seat)}
+    pub(crate) fn refill(&mut self, reservation:Reservation) {
+        let count=(reservation.bytes()/self.seat) as u32;
+        assert!(count<=self.missing && reservation.bytes()==u64::from(count)*self.seat);
+        self.missing-=count;
+        self.free+=count;
+        self.reservation.merge(reservation);
+    }
+    pub(crate) fn shed(&mut self, kept: u32) {
+        while self.free > kept && let Some(seat) = self.seat() { drop(seat); }
+        self.missing=self.missing.min(kept.saturating_sub(self.free));
+    }
     #[cfg(test)]
     pub(crate) fn bytes(&self) -> u64 { self.reservation.bytes() }
 }
@@ -40,7 +54,7 @@ impl Waiter {
 }
 
 enum Phase { Wanted, Admitted(Budget), Running(Budget) }
-struct Entry { owner: u64, tag: u64, class: Class, obligation: bool, closure: Closure, sequence: u64, wanted: u64, phase: Phase, blocked: Option<Input>, waiter: Weak<AtomicBool> }
+struct Entry { owner: u64, tag: u64, class: Class, obligation: bool, closure: Closure, sequence: u64, wanted: u64, phase: Phase, blocked: Option<Input>, seat_wait: Option<UnitWait>, waiter: Weak<AtomicBool> }
 impl Drop for Entry {
     fn drop(&mut self) { if let Some(settled) = self.waiter.upgrade() { settled.store(true, Ordering::Release); } }
 }
@@ -90,12 +104,23 @@ impl Drop for Group {
     }
 }
 
+fn seat_turn(wait:&UnitWait,class:Class,observe:impl Fn(&UnitWait)->Turn)->Turn {
+    match wait {
+        UnitWait::Parked(need) if class<need.class() => {
+            if need.waiting().is_some_and(|batch|!batch.settled()) {
+                observe(&UnitWait::Reclaim(need.clone(),Allowance::Fresh))
+            } else {Turn::Enter(Allowance::Fresh)}
+        },
+        _=>observe(wait),
+    }
+}
+
 impl Schedule {
     pub(crate) fn want(&self, owner: u64, tag: u64, class: Class, obligation: bool, closure: Closure, epoch: u64) -> Group {
         let mut core = self.0.lock().unwrap();
         let id = core.next;
         core.next += 1;
-        let entry = Entry { owner, tag, class, obligation, closure, sequence: id, wanted: epoch, phase: Phase::Wanted, blocked: None, waiter: Weak::new() };
+        let entry = Entry { owner, tag, class, obligation, closure, sequence: id, wanted: epoch, phase: Phase::Wanted, blocked: None, seat_wait: None, waiter: Weak::new() };
         core.queue.insert((entry.rank(), id));
         core.count(owner, true);
         core.entries.insert(id, entry);
@@ -200,7 +225,7 @@ impl Schedule {
                 Ok(reservation) => {
                     allowance = Allowance::Fresh;
                     if core.entries.contains_key(&head.1) {
-                        core.enter(head.1, Phase::Admitted(Budget { reservation, free: closure.seats, seat: closure.seat }));
+                        core.enter(head.1, Phase::Admitted(Budget { reservation, free: closure.seats, missing: 0, seat: closure.seat }));
                         if best_effort { admitted.0 += 1; admitted.1 += closure.total(); }
                     } else { drop(core); drop(reservation); }
                 },
@@ -211,7 +236,10 @@ impl Schedule {
     pub(crate) fn runnable(&self, owner: u64) -> Vec<u64> {
         let mut core = self.0.lock().unwrap();
         let Core { entries, active, .. } = &mut *core;
-        active.iter().filter_map(|(_, id)| entries.get_mut(id).filter(|entry| entry.owner == owner).map(|entry| { entry.blocked = None; entry.tag })).collect()
+        active.iter().filter_map(|(_, id)| entries.get_mut(id).filter(|entry| entry.owner == owner).map(|entry| {
+            entry.blocked=entry.seat_wait.as_ref().map(|_|Input::Residency);
+            entry.tag
+        })).collect()
     }
     pub(crate) fn start(&self, group: &Group) -> bool {
         let mut core = self.0.lock().unwrap();
@@ -225,18 +253,34 @@ impl Schedule {
     pub(crate) fn budget<T>(&self, group: &Group, use_: impl FnOnce(&mut Budget) -> T) -> Option<T> {
         match &mut self.0.lock().unwrap().entries.get_mut(&group.id)?.phase { Phase::Running(budget) => Some(use_(budget)), _ => None }
     }
+    pub(crate) fn seat_wait(&self,group:&Group)->Option<UnitWait> {
+        self.0.lock().unwrap().entries.get(&group.id)?.seat_wait.clone()
+    }
+    pub(crate) fn has_seat_wait(&self,group:&Group)->bool {
+        self.0.lock().unwrap().entries.get(&group.id).is_some_and(|entry|entry.seat_wait.is_some())
+    }
+    pub(crate) fn seat_turn(&self,group:&Group,class:Class,observe:impl Fn(&UnitWait)->Turn)->Option<Turn> {
+        self.seat_wait(group).map(|wait|seat_turn(&wait,class,observe))
+    }
+    pub(crate) fn wait_for_seat(&self,group:&Group,wait:Option<UnitWait>) {
+        if let Some(entry)=self.0.lock().unwrap().entries.get_mut(&group.id) {
+            entry.blocked=wait.as_ref().map(|_|Input::Residency);
+            entry.seat_wait=wait;
+        }
+    }
     pub(crate) fn block(&self, group: &Group, input: Input) {
-        if let Some(entry) = self.0.lock().unwrap().entries.get_mut(&group.id) { entry.blocked = Some(input); }
+        if let Some(entry) = self.0.lock().unwrap().entries.get_mut(&group.id)
+            && entry.blocked!=Some(Input::Residency) {entry.blocked=Some(input);}
     }
     pub(crate) fn hold(&self, owner: u64, input: Input) {
         let mut core = self.0.lock().unwrap();
         let Core { entries, active, .. } = &mut *core;
         for (_, id) in active.iter() { if let Some(entry) = entries.get_mut(id).filter(|entry| entry.owner == owner) { entry.blocked = Some(input); } }
     }
-    pub(crate) fn demand(&self, owner: u64, waits: impl Fn(Input) -> bool, observe: impl Fn(&UnitWait) -> Turn) -> Option<Outstanding> {
+    pub(crate) fn demand(&self, owner: u64, class: impl Fn(u64)->Option<Class>, waits: impl Fn(Input) -> bool, observe: impl Fn(&UnitWait) -> Turn) -> Option<Outstanding> {
         let (stop, blocked) = {
             let core = self.0.lock().unwrap();
-            let blocked = core.admitted(owner).map(|entry| entry.blocked).collect::<Vec<_>>();
+            let blocked = core.admitted(owner).map(|entry| (entry.tag,entry.class,entry.blocked,entry.seat_wait.clone())).collect::<Vec<_>>();
             let stop = match &core.stop {
                 _ if !core.queued.contains_key(&owner) => None,
                 Some(Stop::Memory(wait)) => Some(Some(wait.clone())),
@@ -245,14 +289,14 @@ impl Schedule {
             };
             (stop, blocked)
         };
-        let blocked = blocked.into_iter().map(|input| input.filter(|&input| waits(input))).collect::<Vec<_>>();
-        if blocked.iter().any(Option::is_none) { return Some(Outstanding::Runnable); }
-        match stop.map(|wait| wait.map(|wait| observe(&wait))) {
-            Some(None | Some(Turn::Enter(_))) => return Some(Outstanding::Runnable),
-            Some(Some(Turn::Sleep(input))) => return Some(Outstanding::Blocked(input)),
-            Some(Some(Turn::Dormant | Turn::Deliver)) | None => {},
-        }
-        blocked.into_iter().flatten().next().map(Outstanding::Blocked)
+        let blocked = blocked.into_iter().filter_map(|(tag,rank,input,wait)| match (input,wait) {
+            (Some(Input::Residency),Some(wait))=>seat_turn(&wait,class(tag).unwrap_or(rank),&observe).outstanding(),
+            (Some(input),_) if waits(input)=>Some(Outstanding::Blocked(input)),
+            _=>Some(Outstanding::Runnable),
+        }).collect::<Vec<_>>();
+        if blocked.contains(&Outstanding::Runnable) {return Some(Outstanding::Runnable);}
+        stop.and_then(|wait|wait.map_or(Some(Outstanding::Runnable),|wait|observe(&wait).outstanding()))
+            .or_else(||blocked.into_iter().next())
     }
 }
 

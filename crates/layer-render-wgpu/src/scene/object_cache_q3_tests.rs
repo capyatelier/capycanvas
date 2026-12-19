@@ -84,7 +84,7 @@ fn initialized_object_bytes_are_charged_once_before_settle() {
     });crate::test_support::complete(&r);
 }
 
-fn two_page_photo_windows(sizes:&[[u32;2]],cached:bool)->(WgpuRasterizer,ObjectCache,Vec<Task>) {
+fn two_page_photo_windows(sizes:&[[u32;2]],cached:bool,class:Class)->(WgpuRasterizer,ObjectCache,Vec<Task>) {
     let extent=[2*PAGE_SIZE,PAGE_SIZE];
     let source=layer_core::color::source::rgba8_source(extent,|_,_|[71,113,29,255]);
     let mut artwork=Artwork::new(extent).unwrap();
@@ -108,8 +108,9 @@ fn two_page_photo_windows(sizes:&[[u32;2]],cached:bool)->(WgpuRasterizer,ObjectC
     let content=scene.object_spatial.content(document.scene(),owner).unwrap();
     let requests:Vec<_>=sizes.iter().map(|&size|scene.collection_job(&r,frame,owner,content.clone(),objects::ObjectWindow {origin:[0.;2],side:1.,size})).collect();
     let mut cache=ObjectCache::for_scene(&scene,false);
+    cache.set_requester(class);
     for request in &requests {assert!(cache.resolve_collection(&r,document.scene(),request,None).unwrap().is_none());}
-    assert!(cache.admit(&r,Class::Visible,&requests,None).unwrap().is_none());
+    assert!(cache.admit(&r,class,&requests,None).unwrap().is_none());
     let mut tasks:Vec<Task>=std::iter::from_fn(||cache.tasks.pop_first().map(|(_,task)|task)).collect();
     for task in &mut tasks {
         assert!(cache.schedule.start(task.group.as_ref().unwrap()));
@@ -122,22 +123,138 @@ fn charged_slots(r:&WgpuRasterizer)->u64 {r.scene_tiers.display.used()-r.source_
 
 #[test]
 fn a_window_seat_pays_for_its_missed_input_until_the_slot_returns_to_the_cache() {
-    let (mut r,mut cache,mut tasks)=two_page_photo_windows(&[[2*PAGE_SIZE,PAGE_SIZE]],false);
+    let (mut r,mut cache,mut tasks)=two_page_photo_windows(&[[2*PAGE_SIZE,PAGE_SIZE]],false,Class::Visible);
     let task=&mut tasks[0];
     let admitted=charged_slots(&r);
-    cache.prepare_inputs(&mut r,task).unwrap();
+    cache.prepare_inputs(&mut r,None,task,true).unwrap();
     assert_eq!(task.seats.len(),2,"the window holds a seat for each missed input");
     assert_eq!(charged_slots(&r),admitted,"the seats the window was admitted with pay for the slots its missed inputs decode into");
-    cache.vacate(task);
+    cache.vacate(&r,None,task);
     assert_eq!(charged_slots(&r),admitted+2*sources::NORMALIZED_PAGE_BYTES,"released slots stay as cache, charged once");
     assert_eq!(cache.schedule.reserved(),ObjectCache::closure(&r,&task.collection.as_ref().unwrap().request).unwrap().total(),"the window budget is whole again");
 }
 
 #[test]
-fn a_window_reading_pages_another_windows_seats_pay_for_holds_no_seat_for_them() {
-    let (mut r,mut cache,mut tasks)=two_page_photo_windows(&[[2*PAGE_SIZE,PAGE_SIZE],[2*PAGE_SIZE,PAGE_SIZE-1]],true);
+fn a_window_cannot_restore_its_paid_source_seats_without_room() {
+    let (mut r,mut cache,mut tasks)=two_page_photo_windows(&[[2*PAGE_SIZE,PAGE_SIZE]],false,Class::Visible);
+    let task=&mut tasks[0];
+    cache.prepare_inputs(&mut r,None,task,true).unwrap();
+    assert_eq!(task.seats.len(),2);
+    let reader=task.inputs.clone();
+    let display=r.scene_tiers.display.clone();
+    display.set_limit(display.used(),0);
     let admitted=charged_slots(&r);
-    for task in &mut tasks {cache.prepare_inputs(&mut r,task).unwrap();}
+    cache.vacate(&r,None,task);
+    assert_eq!(charged_slots(&r),admitted,"returning two paid source seats cannot create two unadmitted cache charges");
+    assert_eq!(cache.schedule.reserved()+2*sources::NORMALIZED_PAGE_BYTES,ObjectCache::closure(&r,&task.collection.as_ref().unwrap().request).unwrap().total());
+    for tile in 0..task.tiles.len() {
+        task.tile=tile;
+        cache.prepare_inputs(&mut r,None,task,true).unwrap();
+        assert!(sources::accepted_image(&task.inputs,&task.job.source,task.tiles[tile]).is_ok() && task.seats.is_empty(),
+            "the current cached input needs no new seat");
+        assert_eq!(charged_slots(&r),admitted);
+        task.inputs.finish_image(&r.source_tiles.borrow(),&task.job.source,task.tiles[tile]);
+    }
+    cache.vacate(&r,None,task);
+    task.tile=0;
+    task.phase=1;
+    task.job.source=layer_core::color::source::rgba8_source([2*PAGE_SIZE,PAGE_SIZE],|_,_|[29,71,113,255]);
+    submit_encoded(&mut r,|r,encoder| {
+        track_batch(encoder,&cache.in_flight,&task.valid);
+        cache.prepare_inputs(r,None,task,true).unwrap();
+        cache.block_task(task);
+        assert!(cache.schedule.seat_wait(task.group.as_ref().unwrap()).is_none(),
+            "a task does not park on room while another task's GPU receipt holds the source pins");
+    });
+    crate::test_support::complete(&r);
+    assert!(!cache.in_flight());
+    cache.prepare_inputs(&mut r,None,task,true).unwrap();
+    assert!(!task.holds_part && task.seats.is_empty(),"an uncached input cannot use a seat whose charge is still in the cache");
+    cache.block_task(task);
+    assert_ne!(cache.demand(&r,|_|false),Some(crate::frame_demand::Outstanding::Runnable));
+    display.set_limit(u64::MAX,0);
+    assert_eq!(cache.demand(&r,|_|false),Some(crate::frame_demand::Outstanding::Runnable));
+    cache.prepare_inputs(&mut r,None,task,true).unwrap();
+    assert!(!task.seats.is_empty(),"new ordinary room funds the next uncached input");
+    drop(reader);
+}
+
+fn promoted_window_reconsiders_its_parked_seat(rewant:bool) {
+    let (mut r,mut cache,mut tasks)=two_page_photo_windows(&[[2*PAGE_SIZE,PAGE_SIZE]],false,Class::Prefetch);
+    let mut task=tasks.pop().unwrap();
+    cache.prepare_inputs(&mut r,None,&mut task,true).unwrap();
+    let reader=task.inputs.clone();
+    let display=r.scene_tiers.display.clone();
+    display.set_limit(display.used(),0);
+    cache.vacate(&r,None,&mut task);
+    assert!(task.seats.is_empty());
+    task.phase=1;
+    task.job.source=layer_core::color::source::rgba8_source([2*PAGE_SIZE,PAGE_SIZE],|_,_|[29,71,113,255]);
+    display.heap().begin_frame();
+    task.lease.stamp(Class::Prefetch);
+    let used=display.used();
+    let page=sources::NORMALIZED_PAGE_BYTES;
+    display.set_grant(u64::MAX);
+    display.set_limit(used+page,page);
+    assert_eq!(display.headroom(Class::Prefetch),0);
+    assert_eq!(display.headroom(Class::Visible),page);
+    cache.prepare_inputs(&mut r,None,&mut task,true).unwrap();
+    assert!(task.seats.is_empty());
+    cache.block_task(&task);
+    assert!(matches!(cache.schedule.seat_wait(task.group.as_ref().unwrap()),Some(UnitWait::Parked(_))));
+    cache.tasks.insert(0,task);
+    assert_eq!(cache.demand(&r,|_|false),None,"unchanged Prefetch does not request another turn");
+    let task=cache.tasks.get(&0).unwrap();
+    task.lease.stamp(Class::Visible);
+    if rewant {cache.schedule.rewant(task.group.as_ref().unwrap(),Class::Visible,display.heap().epoch());}
+    assert_eq!(display.used(),used);
+    assert_eq!(cache.demand(&r,|_|false),Some(crate::frame_demand::Outstanding::Runnable),
+        "promoting a parked window requests ordinary admission without a memory release");
+    let mut task=cache.tasks.remove(&0).unwrap();
+    cache.prepare_inputs(&mut r,None,&mut task,true).unwrap();
+    assert!(sources::accepted_image(&task.inputs,&task.job.source,task.tiles[task.tile]).is_ok());
+    assert_eq!(task.seats.len(),1);
+    assert_eq!(display.used(),used+page);
+    drop(reader);
+}
+
+#[test]
+fn a_direct_visible_stamp_wakes_a_parked_prefetch_window() {
+    promoted_window_reconsiders_its_parked_seat(false);
+}
+
+#[test]
+fn rewanting_a_parked_prefetch_window_as_visible_wakes_it() {
+    promoted_window_reconsiders_its_parked_seat(true);
+}
+
+#[test]
+fn a_cold_window_cannot_prepare_conversion_storage_without_room() {
+    let (mut r,mut cache,mut tasks)=two_page_photo_windows(&[[2*PAGE_SIZE,PAGE_SIZE]],false,Class::Visible);
+    let task=&mut tasks[0];
+    let display=r.scene_tiers.display.clone();
+    let admitted=display.used();
+    display.set_limit(admitted,0);
+    cache.prepare_inputs(&mut r,None,task,true).unwrap();
+    assert_eq!(display.used(),admitted,"a normalized slot seat does not also fund conversion setup");
+    assert!(task.seats.is_empty());
+    let mut input=sources::Inputs::default();
+    input.image(&task.job.source,task.tiles[0],r.device.working_space());
+    let setup=input.additional_bytes(&r.source_tiles.borrow())-sources::NORMALIZED_PAGE_BYTES;
+    assert!(setup>0);
+    r.end_frame_memory();
+    task.lease.stamp(Class::Visible);
+    display.set_limit(admitted+setup,0);
+    cache.prepare_inputs(&mut r,None,task,true).unwrap();
+    assert_eq!(task.seats.len(),2);
+    assert_eq!(display.used(),admitted+setup,"the full root fits the admitted slots plus conversion setup");
+}
+
+#[test]
+fn a_window_reading_pages_another_windows_seats_pay_for_holds_no_seat_for_them() {
+    let (mut r,mut cache,mut tasks)=two_page_photo_windows(&[[2*PAGE_SIZE,PAGE_SIZE],[2*PAGE_SIZE,PAGE_SIZE-1]],true,Class::Visible);
+    let admitted=charged_slots(&r);
+    for task in &mut tasks {cache.prepare_inputs(&mut r,None,task,true).unwrap();}
     assert_eq!(tasks[0].seats.len(),2,"the first window's seats pay for the two cached pages it reads");
     assert!(tasks[1].seats.is_empty(),"a window holds no seat for pages another window's seats pay for, but held {}",tasks[1].seats.len());
     assert_eq!(charged_slots(&r),admitted-3*sources::NORMALIZED_PAGE_BYTES,"each cached page is charged once, by the seat that pays for it, and the second window keeps one of its two seats");
@@ -215,4 +332,128 @@ fn a_ledger_refused_object_admission_is_blocked_on_the_ledger_and_wakes_once_whe
     assert_eq!(scene.object_results.demand(&r,|_| false),Some(crate::frame_demand::Outstanding::Runnable));
     assert!(scene.object_results.admit(&r,Class::Visible,std::slice::from_ref(&request),None).unwrap().is_none(),"the woken admission fits");
     drop(held);
+}
+
+#[cfg(not(target_arch="wasm32"))]
+fn drain_capture_with_watchdog(scene:&mut Scene,r:&mut WgpuRasterizer)->Result<bool,GpuRasterError> {
+    let cancelled=Arc::new(AtomicBool::new(false));
+    r.snapshot_cancelled=Some(cancelled.clone());
+    let decode_wake=Arc::new(std::sync::Mutex::new(None::<std::task::Waker>));
+    r.snapshot_decode_wake=Some(decode_wake.clone());
+    let (finished,wait)=std::sync::mpsc::channel();
+    let watchdog=std::thread::spawn(move||{
+        if wait.recv_timeout(std::time::Duration::from_secs(30)).is_err() {
+            cancelled.store(true,Ordering::Release);
+            if let Some(waker)=decode_wake.lock().unwrap().take() {waker.wake();}
+        }
+    });
+    let result=pollster::block_on(scene.prepare_capture_work_async(r));
+    let _=finished.send(());watchdog.join().unwrap();
+    result
+}
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn deferred_capture_retires_source_victims_marked_during_the_object_drain() {
+    let extent=[PAGE_SIZE;2];
+    let source=layer_core::color::source::rgba8_source([13*PAGE_SIZE,10*PAGE_SIZE],|_,_|[255,0,0,255]);
+    let mut artwork=Artwork::new(extent).unwrap();
+    let mut image=ImageObject::new(layer_core::authored::Image::new(source));
+    image.affine=Affine64([1./13.,0.,0.,1./10.,0.,0.]);
+    let object=artwork.objects.insert(PortableId::random(),image).unwrap();
+    let owner=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Objects(object),"Reduced image")).unwrap();
+    let stack=artwork.compositions.get(artwork.root).unwrap().result;
+    artwork.stacks.get_mut(stack).unwrap().entries=vec![owner];
+    let document=layer_core::Document::from_artwork(artwork).unwrap();
+    let frame=crate::test_support::packet(document.scene(),extent);
+    let mut r=crate::memory::memory_tests::legacy_scene_renderer(document.composition().color);
+    r.ensure_document_metadata(extent,document.scene()).unwrap();
+    crate::memory::memory_tests::legacy_scene_frame(&mut r,frame);
+    assert!(!r.snapshot_worker);
+    let victim=layer_core::color::source::rgba8_source([PAGE_SIZE;2],|_,_|[0,0,255,255]);
+    let pixels=crate::prepare_image_tile(&victim,[0;2],r.device.working_space(),&r.device.source_samples,None).unwrap();
+    let warm=submit_encoded(&mut r,|r,encoder|crate::test_support::prepare_raster(r,|r|
+        Scene::decode_prepared_for(r,encoder,&victim,[0;2],pixels.clone(),sources::SourceUse::Exact,Class::Refinement)).unwrap());
+    crate::test_support::complete(&r);r.device.retirement_handle().flush().unwrap();
+    r.source_tiles.borrow().consumed(std::iter::once(&warm.view));
+    drop(warm);
+    let display=r.scene_tiers.display.clone();
+    display.set_limit(u64::MAX,0);
+    let ledger=r.memory.display_owner();
+    ledger.report(layer_core::MemoryReport {gpu_bytes:display.used(),pinned_gpu_bytes:display.used(),
+        demand_gpu_bytes:display.used()+256*sources::NORMALIZED_PAGE_BYTES,..Default::default()});
+    r.factory.memory_budget().flush_reports();
+    display.set_grant(u64::MAX);
+    let mut scene=Scene::new(&r).unwrap();
+    let (texture,_)=create_color_target(&r.device,extent,"deferred object capture");
+    let pending=submit_encoded(&mut r,|r,encoder|
+        scene.capture_region(r,frame,&texture,PixelRect::full(extent),super::Output::Artwork(None),encoder));
+    assert!(matches!(pending,Err(GpuRasterError::NotReady)));
+    let mut cache=std::mem::replace(&mut scene.exact_object_results,ObjectCache::new(&scene.tiers,Default::default(),false));
+    let request=cache.tasks.values().next().unwrap().collection.as_ref().unwrap().request.clone();
+    let closure=ObjectCache::closure(&r,&request).unwrap();
+    assert_eq!(closure.seats as usize,SEATS);
+    let sampler=r.scene_pipelines.objects.clone();
+    pollster::block_on(r.compilation.prepare_all(sampler.pipelines().into_iter().chain([&r.scene_pipelines.constant.2]))).unwrap();
+    assert!(submit_encoded(&mut r,|r,encoder|cache.advance_with_memory(r,&mut scene,encoder,|_|PASS_TAPS)).unwrap()>0);
+    crate::test_support::complete(&r);r.device.retirement_handle().flush().unwrap();
+    let task=cache.tasks.values().next().unwrap();
+    assert_eq!(task.tiles.len(),SEATS+2);
+    assert_eq!(task.seats.len(),SEATS);
+    assert_eq!(task.tile,0);
+    scene.exact_object_results=cache;
+    let used=display.used();
+    display.set_limit(used,0);
+    assert_eq!(display.limit(),used);
+    assert_eq!(display.heap().pending(),0);
+    assert_eq!(r.source_tiles.borrow().resident_format(&victim,[0;2]),Some(wgpu::TextureFormat::Rgba32Float));
+    let evictions=r.source_tiles.borrow().evictions;
+    let before=r.metrics.object_drain_submissions;
+    let result=drain_capture_with_watchdog(&mut scene,&mut r);
+    let drains=r.metrics.object_drain_submissions-before;
+    assert!(result.is_ok(), "the deferred object drain must finish after retiring its new victims: {result:?}, {} pending bytes, {drains} submissions, {} of {} display bytes, task {:?}",
+        display.heap().pending(),display.used(),display.limit(),
+        scene.exact_object_results.tasks.values().next().map(|task|(task.phase,task.tile,task.seats.len(),
+            task.group.as_ref().and_then(|group|scene.exact_object_results.schedule.seat_wait(group)))));
+    assert!(!scene.exact_object_results.pending());
+    assert!(r.source_tiles.borrow().evictions>evictions,"the drain must retire a victim to fund the last source seat");
+    assert_eq!(display.heap().pending(),0,"the replacement seat's reclaim batch has settled");
+    assert!(drains<=512,"the drain must not spin idle submissions: {drains}");
+    assert!(scene.exact_object_results.tasks.values().any(|task|task.complete),"the capture must retain its completed exact window");
+    display.set_limit(u64::MAX,0);
+    crate::test_support::prepare_raster(&mut r,|r|submit_encoded(r,|r,encoder|
+        scene.capture_region(r,frame,&texture,PixelRect::full(extent),super::Output::Artwork(None),encoder))).unwrap();
+    crate::test_support::complete(&r);
+    let pixels=crate::test_support::float_pixels(&r,&texture);
+    let middle=pixels[(extent[0]*(extent[1]/2)+extent[0]/2) as usize];
+    assert!(crate::test_support::max_error(&[middle],&[[1.,0.,0.,1.]])<3e-5,"the reduced image must preserve its authored red: {middle:?}");
+}
+
+
+#[cfg(not(target_arch="wasm32"))]
+#[test]
+fn deferred_capture_refuses_an_unfundable_object_window() {
+    let extent=[8;2];
+    let source=layer_core::color::source::rgba8_source(extent,|_,_|[255,0,0,255]);
+    let mut artwork=Artwork::new(extent).unwrap();
+    let object=artwork.objects.insert(PortableId::random(),ImageObject::new(layer_core::authored::Image::new(source))).unwrap();
+    let owner=artwork.occurrences.insert(PortableId::random(),Occurrence::new(OccurrenceContent::Objects(object),"Image")).unwrap();
+    let stack=artwork.compositions.get(artwork.root).unwrap().result;
+    artwork.stacks.get_mut(stack).unwrap().entries=vec![owner];
+    let document=layer_core::Document::from_artwork(artwork).unwrap();
+    let frame=crate::test_support::packet(document.scene(),extent);
+    let mut r=crate::memory::memory_tests::legacy_scene_renderer(document.composition().color);
+    r.ensure_document_metadata(extent,document.scene()).unwrap();
+    crate::memory::memory_tests::legacy_scene_frame(&mut r,frame);
+    let mut scene=Scene::new(&r).unwrap();
+    let (texture,_)=create_color_target(&r.device,extent,"unfundable object capture");
+    let pending=submit_encoded(&mut r,|r,encoder|
+        scene.capture_region(r,frame,&texture,PixelRect::full(extent),super::Output::Artwork(None),encoder));
+    assert!(matches!(pending,Err(GpuRasterError::NotReady)));
+    assert!(scene.exact_object_results.pending());
+    r.scene_tiers.display.set_limit(0,0);
+    let before=r.metrics.object_drain_submissions;
+    let result=drain_capture_with_watchdog(&mut scene,&mut r);
+    assert!(matches!(result,Err(GpuRasterError::SourceWorkingSetExceeded)),"an unfundable capture must return its working-set error: {result:?}");
+    assert!(r.metrics.object_drain_submissions-before<=16,"a parked capture must not submit indefinitely");
 }

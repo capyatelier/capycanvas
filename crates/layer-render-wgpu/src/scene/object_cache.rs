@@ -7,7 +7,7 @@ type CoordinateKey = ([u64; 6], [u32; 2], u32, u32);
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::residency::{Charge, Lease, Tier};
 use crate::schedule::{Budget, Closure, Group, Schedule};
-use crate::frame_demand::Input;
+use crate::frame_demand::{Allowance, Input, Turn, UnitWait};
 
 pub(super) type DamageKey = (u32, Option<OccurrenceHandle>);
 type Place = (OccurrenceHandle, u64, [i64; 2], u64);
@@ -69,6 +69,7 @@ impl Task {
         self.lease.offer(bytes, crate::residency::rebuild_value(done * PASS_TAPS, bytes));
     }
     fn unfinished(&self) -> bool { !self.complete || !self.valid.load(Ordering::Acquire) }
+    fn class(&self)->Class {self.lease.demand().unwrap_or(Class::Prefetch)}
     fn waits_for(&self) -> Input {
         let decoding = self.coordinates.as_ref().is_some_and(|slot| slot.lock().unwrap().result.is_none())
             || self.phase == 1 && self.tile < self.tiles.len() && sources::accepted_image(&self.inputs, &self.job.source, self.tiles[self.tile]).is_ok_and(|read| !read.ready());
@@ -117,7 +118,8 @@ impl ObjectCache {
     }
     pub(super) fn set_requester(&mut self, class: Class) { self.requester = class; }
     pub(super) fn demand(&self, r: &WgpuRasterizer, waits: impl Fn(Input) -> bool) -> Option<crate::frame_demand::Outstanding> {
-        self.schedule.demand(self.owner, |input| if input == Input::Gpu { self.in_flight() } else { waits(input) }, |wait| wait.observe(r))
+        self.schedule.demand(self.owner, |tag|self.tasks.get(&tag).map(Task::class),
+            |input| if input == Input::Gpu { self.in_flight() } else { waits(input) }, |wait| wait.observe(r))
     }
     fn started(&self, task: &Task) -> bool { Arc::ptr_eq(task.gpu.tier(), &self.working) }
     fn queue_bytes(&self) -> u64 {
@@ -168,38 +170,105 @@ impl ObjectCache {
         for id in ids { if let Some(task) = self.take(id) { self.retire(task); } }
         self.sync_queues();
     }
-    fn prepare_inputs(&mut self,r:&mut WgpuRasterizer,task:&mut Task)->Result<(),GpuRasterError> {
+    fn input_room(&self,r:&WgpuRasterizer,class:Class)->u64 {
+        let display=&r.scene_tiers.display;
+        display.headroom(class).min(display.grant().saturating_sub(display.used()))
+    }
+    fn admit_input(&self,r:&WgpuRasterizer,scene:Option<&Scene>,group:&Group,class:Class,bytes:u64,required:bool)->Option<crate::residency::Reservation> {
+        let allowance=if required {
+            if self.in_flight() {return None;}
+            match self.schedule.seat_turn(group,class,|wait|wait.observe(r)) {
+                None=>Allowance::Fresh,
+                Some(Turn::Enter(allowance))=>allowance,
+                _=>return None,
+            }
+        } else {
+            if self.schedule.has_seat_wait(group) || bytes>self.input_room(r,class) {return None;}
+            Allowance::Spent
+        };
+        match r.admit_tier(scene,&self.objects,class,bytes,allowance) {
+            Ok(reservation)=>{
+                self.schedule.wait_for_seat(group,None);
+                Some(reservation)
+            },
+            Err(blocked)=>{
+                if required {self.schedule.wait_for_seat(group,Some(UnitWait::parked(blocked,allowance)));}
+                None
+            },
+        }
+    }
+    fn refill_seats(&self,r:&WgpuRasterizer,scene:Option<&Scene>,task:&Task,required:bool)->bool {
+        let Some(group)=&task.group else {return false;};
+        let Some((missing,bytes))=self.schedule.budget(group,|budget|budget.missing()).filter(|(missing,_)|*missing!=0) else {return false;};
+        let class=task.class();
+        let count=if required {1} else {u64::from(missing).min(self.input_room(r,class)/bytes)};
+        if count==0 {return false;}
+        let Some(reservation)=self.admit_input(r,scene,group,class,count*bytes,required) else {return false;};
+        self.schedule.budget(group,|budget|budget.refill(reservation));
+        true
+    }
+    fn prepare_inputs(&mut self,r:&mut WgpuRasterizer,scene:Option<&Scene>,task:&mut Task,can_refill:bool)->Result<(),GpuRasterError> {
         let Some(group)=&task.group else {return Ok(());};
+        if can_refill && !task.holds_part {self.refill_seats(r,scene,task,false);}
         let mut whole=true;
+        let class=task.class();
         for index in task.tile..task.tiles.len() {
             let mut inputs=sources::Inputs::default();inputs.image(&task.job.source,task.tiles[index],r.device.working_space());
             if task.inputs.contains(&inputs) {continue;}
-            let Some(seat)=self.schedule.budget(group,Budget::seat).flatten() else {whole=false;break;};
-            let mut held=None;
-            let accepted=inputs.accept(r,&mut held,|_,_,_|Some(seat),|_,_|Ok(()),|held,_,seat|{*held=Some(seat);Ok(())});
-            let Some(seat)=held else {return Err(GpuRasterError::Invariant("an object input admission keeps its seat"));};
+            let (setup,slots)=inputs.additional_cost(&r.source_tiles.borrow());
+            let mut seat=self.schedule.budget(group,Budget::seat).flatten();
+            if seat.is_none() {
+                if index!=task.tile {whole=false;break;}
+                if slots!=0 {
+                    if !self.refill_seats(r,scene,task,true) {whole=false;break;}
+                    seat=Some(self.schedule.budget(group,Budget::seat).flatten().ok_or(GpuRasterError::Invariant("a replenished object seat is available"))?);
+                }
+            }
+            let setup=if setup==0 {None} else {
+                let Some(reservation)=self.admit_input(r,scene,group,class,setup,index==task.tile && !self.in_flight()) else {
+                    if let Some(seat)=seat {self.schedule.budget(group,|budget|budget.vacate(seat));}
+                    whole=false;break;
+                };
+                Some(reservation)
+            };
+            let accepted=inputs.acquire(r,class);
+            drop(setup);
             match accepted {
-                Ok(Some(((),inputs)))=>{
-                    let seat=r.source_tiles.borrow().seat(&inputs,seat);task.inputs.extend(inputs)?;
-                    match seat {Ok(seat)=>task.seats.push((task.tiles[index],seat)),Err(seat)=>{self.schedule.budget(group,|budget|budget.vacate(seat));}}
+                Ok(inputs)=>{
+                    if let Some(seat)=seat {
+                        match r.source_tiles.borrow().seat(&inputs,seat) {
+                            Ok(seat)=>task.seats.push((task.tiles[index],seat)),
+                            Err(seat)=>{self.schedule.budget(group,|budget|budget.vacate(seat));},
+                        }
+                    }
+                    task.inputs.extend(inputs)?;
+                    if index==task.tile && self.schedule.has_seat_wait(group) {self.schedule.wait_for_seat(group,None);}
                 },
-                result=>{self.schedule.budget(group,|budget|budget.vacate(seat));match result {Err(error) if !error.is_preparation_pending()=>return Err(error),_=>{whole=false;break}}},
+                Err(error)=>{
+                    if let Some(seat)=seat {self.schedule.budget(group,|budget|budget.vacate(seat));}
+                    if !error.is_preparation_pending() {return Err(error);}
+                    whole=false;break;
+                },
             }
         }
         task.holds_part=whole;self.settle_seats(task,None);
-        task.inputs.prepare(r)?;Ok(())
+        task.inputs.prepare_at(r,Some(class))?;Ok(())
     }
-    fn settle_seats(&self,task:&Task,returned:Option<crate::residency::Reservation>) {
+    fn settle_seats(&self,task:&Task,returned:Option<sources::Seat>) {
         let spare=task.holds_part && task.collection.as_ref().is_none_or(|c|c.part+1>=c.request.parts());
         let Some(group)=task.group.as_ref().filter(|_|spare || returned.is_some()) else {return;};
         self.schedule.budget(group,|budget|{
-            if let Some(seat)=returned {budget.vacate(seat);}
+            if let Some(seat)=returned {budget.release_seat(seat.release());}
             if spare {budget.shed(1);}
         });
     }
-    fn vacate(&self,task:&mut Task) {
-        if let Some(group)=&task.group {for (_,seat) in task.seats.drain(..) {let seat=seat.release();self.schedule.budget(group,|budget|budget.vacate(seat));}}
+    fn vacate(&self,r:&WgpuRasterizer,scene:Option<&Scene>,task:&mut Task) {
+        if let Some(group)=&task.group {
+            for (_,seat) in task.seats.drain(..) {self.schedule.budget(group,|budget|budget.release_seat(seat.release()));}
+            self.schedule.wait_for_seat(group,None);
+        }
         task.seats.clear();task.holds_part=false;task.inputs=Default::default();
+        if !task.complete {self.refill_seats(r,scene,task,false);}
     }
     pub fn retire_evicted(&mut self) -> u64 {
         if !self.evicted.swap(false, Ordering::AcqRel) { return 0; }
@@ -213,6 +282,9 @@ impl ObjectCache {
     }
     pub fn clear(&mut self) { self.retire_where(|_| true); self.damage.clear(); self.damage_bytes.resize(0); self.coordinates.clear(); }
     fn retire(&mut self, mut task: Task) { task.coordinates = None; task.seats.clear(); task.group = None; task.lease.hold(); task.hold = Some(task.pin(&self.pinned)); self.retiring.push(task); self.sync_queues(); }
+    pub(super) fn hold_capture(&mut self,inputs:&mut sources::AcceptedInputs) {
+        for task in self.tasks.values_mut() {inputs.hold(task.pin(&self.pinned));}
+    }
     pub fn pending(&self) -> bool { self.tasks.values().any(Task::unfinished) }
     pub fn in_flight(&self) -> bool { self.in_flight.load(Ordering::Acquire) }
     pub fn needs_retirement(&self) -> bool { !self.retiring.is_empty() || (!self.retains && self.tasks.values().any(|task| task.used == self.frame && task.complete)) }
@@ -354,12 +426,17 @@ impl ObjectCache {
     fn sync_coordinate_slots(&mut self) {
         self.coordinate_slots.resize(self.coordinates.capacity() as u64*(std::mem::size_of::<CoordinateKey>()+std::mem::size_of::<crate::object_image_mips::CoordinateDestination>()) as u64);
     }
+    fn block_task(&self,task:&Task) {
+        if let Some(group)=&task.group && !self.in_flight() && !self.schedule.has_seat_wait(group) {
+            self.schedule.block(group,task.waits_for());
+        }
+    }
     pub fn advance_with_memory(&mut self, r: &mut WgpuRasterizer, scene:&mut Scene, encoder: &mut crate::submission::CommandEncoder, allowance: impl Fn(Class) -> u64) -> Result<u64, GpuRasterError> {
         let sampler = r.scene_pipelines.objects.clone();
         let epoch = self.gpu.heap().epoch();
         for (&id, task) in &mut self.tasks {
             if task.unfinished() && task.group.is_none() && let Some(c) = &task.collection {
-                task.group = Some(self.schedule.want(self.owner, id, task.lease.demand().unwrap_or(Class::Prefetch), false, Self::closure(r, &c.request)?, epoch));
+                task.group = Some(self.schedule.want(self.owner, id, task.class(), false, Self::closure(r, &c.request)?, epoch));
             }
         }
         for tag in self.schedule.lapsed(self.owner) { if let Some(task) = self.take(tag) { self.retire(task); } }
@@ -370,15 +447,15 @@ impl ObjectCache {
         if self.in_flight.load(Ordering::Acquire) { self.schedule.hold(self.owner, Input::Gpu); return Ok(0); }
         let mut used = 0;
         for tag in runnable {
-            let Some(limit) = self.tasks.get(&tag).map(|task| allowance(task.lease.demand().unwrap_or(Class::Prefetch))) else { continue; };
+            let Some(limit) = self.tasks.get(&tag).map(|task| allowance(task.class())) else { continue; };
             if used >= limit { continue; }
             let Some(mut task) = self.tasks.remove(&tag) else { continue; };
             let result = self.advance_task(r, scene, encoder, &sampler, &mut task, limit - used);
             if task.complete {
-                task.accumulation = None; task.tiles = Vec::new(); task.coordinates = None; self.vacate(&mut task); task.group = None;
+                task.accumulation = None; task.tiles = Vec::new(); task.coordinates = None; self.vacate(r,Some(scene),&mut task); task.group = None;
                 if let Some(c) = &mut task.collection { c.spare = None; }
                 task.gpu = self.gpu.charge(task.gpu_bytes());
-            } else if let Some(group) = &task.group && matches!(result, Ok(0)) { self.schedule.block(group, task.waits_for()); }
+            } else if matches!(result, Ok(0)) { self.block_task(&task); }
             let synced = task.sync(&self.pinned, self.retains);
             self.tasks.insert(tag, task);
             synced?;
@@ -395,13 +472,13 @@ impl ObjectCache {
         let mut previous = None;
         if !task.valid.load(Ordering::Acquire) {
             if let Some(c)=&mut task.collection {c.part=0;c.next=false;task.job=c.request.child(0,c.request.part(0),task.job.output.clone())?;task.key.object=task.job.key.clone();task.key.inverse=task.job.inverse.map(f64::to_bits);}
-            task.complete = false; task.used = 0; previous = task.accumulation.take(); task.coordinates = None; task.coordinates_first = 0; task.phase = 0; task.tile = 0;self.vacate(task); task.step = 0; task.valid = Arc::new(AtomicBool::new(true));
+            task.complete = false; task.used = 0; previous = task.accumulation.take(); task.coordinates = None; task.coordinates_first = 0; task.phase = 0; task.tile = 0;self.vacate(r,Some(scene),task); task.step = 0; task.valid = Arc::new(AtomicBool::new(true));
         }
         if let Some(c)=&mut task.collection && c.next {
             c.next=false;
             task.job=c.request.child(0,c.request.part(c.part),task.texture.as_ref().unwrap().create_view(&Default::default()))?;
             task.key.object=task.job.key.clone();task.key.inverse=task.job.inverse.map(f64::to_bits);
-            previous=task.accumulation.take();task.tiles=Vec::new();task.phase=0;task.tile=0;self.vacate(task);task.step=0;task.coordinates_first=0;
+            previous=task.accumulation.take();task.tiles=Vec::new();task.phase=0;task.tile=0;self.vacate(r,Some(scene),task);task.step=0;task.coordinates_first=0;
         }
         if task.accumulation.is_none() && self.started(task) {
             let (_, bounds, pages) = working_set(&task.job)?;
@@ -459,7 +536,7 @@ impl ObjectCache {
             steps += u64::from(count);
             if !task.accumulation.as_ref().unwrap().nearest_coordinates_ready() { return Ok(steps); }
         }
-        self.prepare_inputs(r,task)?;
+        self.prepare_inputs(r,Some(scene),task,!recorded)?;
         while steps < budget {
             let encoded = match task.phase {
                 0 => sampler.encode_step(&r.device, encoder, &mut r.uploads, task.accumulation.as_ref().unwrap(), &SamplingPhase::Denominator { extent: task.job.source.extent }, task.step)?,
@@ -467,12 +544,12 @@ impl ObjectCache {
                     let coordinate = task.tiles[task.tile];
                     let input = {
                         let mut needed=sources::Inputs::default();needed.image(&task.job.source,coordinate,r.device.working_space());
-                        if !task.inputs.contains(&needed) {self.prepare_inputs(r,task)?;}
+                        if !task.inputs.contains(&needed) {self.prepare_inputs(r,Some(scene),task,!recorded)?;}
                         if !task.inputs.contains(&needed) {break;}
                         let read=sources::accepted_image(&task.inputs,&task.job.source,coordinate)?;
                         let before=encoder.pass_count();
                         task.inputs.clone().track(encoder);
-                        match read.encode(r,encoder,Class::Visible) {
+                        match read.encode(r,encoder,task.class()) {
                             Ok(true)=>{},Ok(false)=>break,
                             Err(error) if error.is_preparation_pending()=>break,
                             Err(error)=>return Err(error),
@@ -493,9 +570,10 @@ impl ObjectCache {
             }
             task.step = 0;
             if task.phase == 1 && task.tile < task.tiles.len() {
-                let finished=task.tiles[task.tile];task.inputs.finish_image(&task.job.source,finished);task.tile += 1;
+                let finished=task.tiles[task.tile];
                 let seat=task.seats.iter().position(|(tile,_)|*tile==finished).map(|index|task.seats.swap_remove(index).1);
-                if let Some(seat)=seat {self.settle_seats(task,Some(seat.release()));}
+                if let Some(seat)=seat {self.settle_seats(task,Some(seat));}
+                task.inputs.finish_image(&r.source_tiles.borrow(),&task.job.source,finished);task.tile += 1;
             }
             else if task.phase < 2 { task.phase += 1; }
             else {
