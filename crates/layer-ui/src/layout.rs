@@ -2787,12 +2787,13 @@ impl DockLayout {
         Ok(())
     }
 
-    pub fn group_edge(&self, group: u32) -> Option<Edge> {
+    pub fn group_band(&self, group: u32) -> Option<&DockBand> {
         let panel = *self.group_panels(group).ok()?.first()?;
-        self.bands
-            .iter()
-            .find(|b| b.root.group_for(panel).is_some())
-            .map(|b| b.edge)
+        self.bands.iter().find(|b| b.root.group_for(panel).is_some())
+    }
+
+    pub fn group_edge(&self, group: u32) -> Option<Edge> {
+        self.group_band(group).map(|b| b.edge)
     }
 
     pub fn rename_toolbar(&mut self, panel: Panel, name: &str) -> Result<(), String> {

@@ -130,8 +130,8 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     soft edges never meet. A selected tab scrolled narrower than the strip's
     corner shows the strip there.
   - Without a canvas behind them they show the base color, the switcher, the
-    floating bars and tab strips show the tab bar color, and panel bodies the
-    panel color.
+    floating bars, toolbars docked at an edge's start, center or end and tab
+    strips show the tab bar color, and panel bodies the panel color.
   - When a drawing opens, its panels fade in as glass over one picture of the
     drawing at its final place, so they look the same once the canvas replaces
     it. The fade waits until the glass shaders are ready.

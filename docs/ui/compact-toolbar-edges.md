@@ -39,6 +39,10 @@ layout-only updates. An affected strip rebuilds once, inside the
 allocation that crossed a threshold, so the first frame at the new size already
 shows the new tiles.
 
+Compact toolbars draw the workspace switcher's surface: its glass, its
+high-contrast border and no drop shadow. Toolbars in full edges, columns or
+floating freely keep the panel surface.
+
 Sketch's default places size and opacity in the centered left region.
 Dragging the handle to the centered right target moves the same toolbar there.
 Saved layouts keep their toolbar placement until Restore Starting Layout.

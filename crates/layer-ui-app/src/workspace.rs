@@ -918,7 +918,8 @@ impl MountedDockSurface {
         let radii = joined.map_or(radii, |(.., corners)| radii.squared(corners));
         let theme = &if joined.is_some() { f.theme.with_opaque_panels() } else { f.theme };
         let (gid, active, slot) = (g.id, g.active, PanelSlot::Group(g.id));
-        let cls = if elevated { CapySurface::PanelElevated } else { CapySurface::Panel };
+        let docked_floating = joined.is_none() && layout.group_band(gid).is_some_and(|band| band.alignment.is_some());
+        let cls = if elevated { CapySurface::PanelElevated } else if docked_floating { CapySurface::HeaderWorkspaces } else { CapySurface::Panel };
         let group_node_id = NodeId(a11y::PANEL_GROUP_BASE + u64::from(gid));
         let loc = &snapshot.settings.localization;
         let cutouts = f.bridges.group_cutouts(gid);
@@ -1145,6 +1146,54 @@ mod tests {
         session.configure_workspace_manager(layer_ui::ManagedWorkspace {
             id: id.into(), name: preset.name().into(), baseline: layout, choices: vec![], switcher: vec![],
         }).unwrap();
+    }
+
+    #[test]
+    fn toolbars_docked_to_an_edge_centre_or_corner_draw_the_switcher_surface_and_column_toolbars_do_not() {
+        use layer_ui::{DockTarget, Edge, EdgeAlignment};
+        let vp = [1600.0, 1000.0];
+        let surfaces = |session: &mut UiSession<StubRenderer>, dark: bool| {
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(snap(session, None, 1), 0);
+            let (built, inventory) = host.build_scene_with_inventory(vp, 1.0, Some(dark), 1);
+            let scene = &built.scene;
+            let at = |target: ctk_scene::Rect| {
+                let world = |rect, transform| crate::tests::world_rect_of_cmd(scene, rect, transform);
+                let shadow = scene.display_list.commands.iter().any(|c| matches!(*c,
+                    DrawCmd::ShadowSdf { rect, transform, color, .. } if color[3] > 0.0 && world(rect, transform) == target));
+                scene.display_list.commands.iter().find_map(|c| match *c {
+                    DrawCmd::GlassPanel { rect, transform, tint, contrast, border_color, border_width, mode, .. } if world(rect, transform) == target =>
+                        Some((tint, contrast, border_color, border_width, mode, shadow)),
+                    _ => None,
+                })
+            };
+            let switcher = at(ctk_scene::Rect::from_array(inventory.header.workspace_switcher.expect("workspace switcher"))).expect("switcher surface");
+            let layout = &session.state().workspace.layout;
+            host.resolved_layout().unwrap().groups.iter().filter(|g| g.tiles.is_some()).map(|g| (
+                g.active,
+                layout.group_band(g.id).and_then(|band| band.alignment),
+                at(layer_ui_kit::bounds_to_rect(g.bounds)).unwrap_or_else(|| panic!("toolbar {:?} surface", g.active)) == switcher,
+            )).collect::<Vec<_>>()
+        };
+        for (dark, high_contrast) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("dark={dark} high_contrast={high_contrast}");
+            let mut session = make_session();
+            session.dispatch(UiAction::SystemContrastChanged { high_contrast }).unwrap();
+            let columns = surfaces(&mut session, dark);
+            assert!(!columns.is_empty() && columns.iter().all(|&(_, alignment, switcher)| alignment.is_none() && !switcher),
+                "{case} column toolbars keep the panel surface: {columns:?}");
+
+            adopt_preset(&mut session, WorkspacePreset::Painter, "builtin:workspace:painter");
+            let centre = surfaces(&mut session, dark);
+            assert!(centre.iter().any(|&(_, alignment, _)| alignment == Some(EdgeAlignment::Center)), "{case} {centre:?}");
+            assert!(centre.iter().all(|&(_, alignment, switcher)| alignment.is_some() && switcher),
+                "{case} centre toolbars draw the switcher surface: {centre:?}");
+
+            let panel = centre[0].0;
+            session.dispatch(UiAction::MovePanel { panel, target: DockTarget::CompactEdge { edge: Edge::Right, alignment: EdgeAlignment::Start }, viewport: vp }).unwrap();
+            let corner = surfaces(&mut session, dark);
+            assert!(corner.contains(&(panel, Some(EdgeAlignment::Start), true)), "{case} corner toolbar draws the switcher surface: {corner:?}");
+        }
     }
 
     #[test]
