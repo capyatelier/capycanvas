@@ -7,10 +7,12 @@ High. It is a shared setting (`Settings::transparency`) presented on every clien
 other levels show a blurred copy of the artwork behind panels, tab strips,
 drawers, their connectors, title-bar controls, the floating windows
 ([brush editor](brush-settings.md), [pen pressure](pen-pressure.md) and
-[pen tilt](pen-tilt.md)) and the [command bar](command-search.md). The [canvas action bar](canvas-action-bar.md)
+[pen tilt](pen-tilt.md)), the [command bar](command-search.md) and menus
+(context menus, dropdowns, submenus, action-bar More, zoom, phone and mounted
+settings-bar `...` menus). The [canvas action bar](canvas-action-bar.md)
 is a glass surface in the panel layer on every client that presents it, and it
 keeps its glass in Zen. Controls inside panels, such as inputs, lists and
-sliders, stay opaque. Menus, popovers and tooltips stay opaque.
+sliders, stay opaque. Tooltips stay separate opaque surfaces.
 
 Off keeps the opaque theme. Title-bar controls, the zoom readout and the Zen
 button are opaque too.
@@ -38,12 +40,15 @@ artwork beneath them:
   strongly as it is drawn, so fading glass fades its blur too. Where a body
   covers interface drawn before it, the ctk compositor erases that interface
   beneath the body. When a floating or dragged panel, a drawer, a floating
-  window or the command bar (`GlassMode::ElevatedBlur`) has earlier interface within blur reach,
-  `ctk-render` splits the interface into a base chrome texture and up to three
-  elevated chrome textures; the presenter blurs the ordered lower stack
-  (artwork, lower glass, base chrome and any earlier elevated layers) at padded
-  quarter resolution with mirrored edges and draws each elevated overlay over
-  its own coverage.
+  window, the command bar or a menu (`GlassMode::ElevatedBlur`) has earlier
+  interface within blur reach, `ctk-render` splits the interface into a base
+  chrome texture and up to three elevated chrome textures; the presenter blurs
+  the ordered lower stack (artwork, lower glass, base chrome and any earlier
+  elevated layers) at padded quarter resolution with mirrored edges and draws
+  each elevated overlay over its own coverage. Menus draw in window coordinates
+  and reserve the topmost of the three elevated layers through fade-out, even
+  over open canvas or gallery chrome without artwork; on overflow a dragged
+  panel shares the drawer layer.
 - Drawer and column connectors add their rectangle and concave feet from the
   shared `DrawerConnection::glass` geometry.
 
@@ -89,10 +94,7 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
   other than layers, the selected drawing tab, docked panel groups and toolbars
   (bodies, tab strips, hovered and selected tabs) and collapsed columns set
   their own body from the blurred artwork behind them (`GlassContrast`), so
-  their text stays readable over any artwork. Drawers and floating panels,
-  which also blur the panels beneath them, drawer bridges, panels while
-  dragged, the layers bubble, the command bar, notices and the phone menu keep
-  plain glass:
+  their text stays readable over any artwork:
   - Each pixel keeps the backdrop's hue. Its OKLab lightness moves just far
     enough from the text's to keep the level's gap: light .21, .32 and .44
     for High, Medium and Low, dark .26, .32 and .40.
@@ -140,6 +142,13 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
   - When a drawing opens, its panels fade in as glass over one picture of the
     drawing at its final place, so they look the same once the canvas replaces
     it. The fade waits until the glass shaders are ready.
+- Drawers and floating panels, which also blur the panels beneath them, drawer
+  bridges, panels while dragged, the layers bubble, the command bar, notices and
+  menus (including the phone menu) keep plain glass. Menus apply plain
+  `PanelElevated` tint and shadow once and check 4.5:1 enabled text contrast
+  over black and white across themes, levels and highlights, strengthening
+  shortcuts and labels and raising opacity or using solid contrasting colors if
+  HDR or custom palettes exceed that bound.
 - The zoom readout and window control discs off the title-bar glass are filled
   with the base color, so they stay invisible over the canvas surround in
   every level. Their per-level alpha is tuned separately from the panels':
@@ -192,8 +201,11 @@ textures and presenter `BackdropBlur` lazily and evicts both after 8 idle frames
 or 150 ms at rest with no split. At rest it re-blurs only when artwork, lower
 glass, or lower chrome within its blur reach changes; dragging an elevated panel
 over stationary base chrome produces no base damage and reuses the cached
-lower-stack blur. While a split is active, edits to docked chrome still redraw
-the base layer incrementally by buffer-age damage.
+lower-stack blur. Menu hover and scroll damage only the menu's reserved
+elevated layer, reusing lower chrome snapshots and cached blur while the lower
+stack within blur reach is unchanged. While a split
+is active, edits to docked chrome still redraw the base layer incrementally by
+buffer-age damage.
 
 Cached and moved glass cost no more than the plain viewport, because their
 interiors replace viewport pixels. Stopping the blur at quarter resolution and
@@ -203,10 +215,8 @@ tables, such as [low tier](../performance/low-tier.md).
 
 ## Known limitations
 
-- Menus, popovers and tooltips stay opaque. The command bar is the exception:
-  its blur appears at full strength while the bar's entrance fades in.
-- The command bar blurs only the canvas. Over a panel, as on narrow windows,
-  the panel's content shows faintly through it.
+- Tooltips stay separate opaque surfaces. Menus draw in the window, so desktop
+  menus clamp within window bounds instead of overflowing outside it.
 - Glass over artwork being painted or transformed refreshes when the contact
   ends.
 - During a pan or pinch the blur is recomputed every fourth frame and moved

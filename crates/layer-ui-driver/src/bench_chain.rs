@@ -377,13 +377,6 @@ impl Bench {
             .unwrap_or(before)
     }
 
-    fn key(&mut self, key: u32) {
-        self.perform(vec![
-            json!({ "key": key, "down": true }),
-            json!({ "key": key, "down": false }),
-        ]);
-    }
-
     fn contacts(
         &mut self,
         pen: bool,
@@ -1156,44 +1149,33 @@ impl Bench {
             let Some(menu_r) = self.app()?.target_rect(TargetQuery::MainMenu) else {
                 return skip("no main menu control is visible");
             };
+            let sibling_r = [layer_ui::ApplicationMenu::Edit, layer_ui::ApplicationMenu::View]
+                .into_iter()
+                .find_map(|m| self.app().ok()?.target_rect(TargetQuery::Menu(m)));
             let center = [
                 menu_r[0] as f64 + menu_r[2] as f64 * 0.5,
                 menu_r[1] as f64 + menu_r[3] as f64 * 0.5,
             ];
-            self.app()?.clear_popup_frames();
-            let input = self.tap(center, false);
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let ready = loop {
-                let app = self.app()?;
-                if app.menu_popup_mapped()
-                    && let Some(sample) = app
-                        .popup_frames()
-                        .into_iter()
-                        .find(|f| f.is_menu && f.presented_ns >= input)
-                {
-                    break sample.presented_ns;
-                }
-                if Instant::now() >= deadline {
-                    return fail("main menu popup did not present");
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            };
-            let popup_ms = (ready.saturating_sub(input)) as f64 / 1_000_000.0;
+            let start_idx = self.app()?.window_frames().len();
+            let input_ns = self.tap(center, false);
+            let app = self.app.as_ref().ok_or_else(|| Stop::Fail("no active app".into()))?;
+            let (ready, motion) = drive_menu_phases(
+                app, &mut self.input, start_idx, input_ns, sibling_r, None, Duration::from_secs(10),
+            ).map_err(Stop::Fail)?;
+            let popup_ms = (ready.saturating_sub(input_ns)) as f64 / 1_000_000.0;
             self.extra()
                 .entry("menu_press_to_popup_ms")
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .unwrap()
                 .push(json!(popup_ms));
-            self.latency(spec, input, ready, surface);
-            self.key(0xff1b);
-            let close_deadline = Instant::now() + Duration::from_secs(10);
-            while self.app()?.menu_popup_mapped() {
-                if Instant::now() >= close_deadline {
-                    return fail("main menu popup did not dismiss on Escape");
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
+            self.extra()
+                .entry("menu_motion")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .unwrap()
+                .push(menu_motion_json(popup_ms, &motion));
+            self.latency(spec, input_ns, ready, surface);
             return Ok(());
         }
         let name = spec.strip_prefix("panel:").unwrap_or(spec);
@@ -1683,6 +1665,338 @@ pub fn run_native_bench_chain(app_id: &str, launch_app: AppLauncher) {
     bench.input.finish();
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MenuPhaseBounds {
+    open_input_ns: u64,
+    open_end_ns: u64,
+    switch_input_ns: Option<u64>,
+    switch_end_ns: Option<u64>,
+    switch_settled: bool,
+    exit_input_ns: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MenuPhaseCadence {
+    moving_frames: usize,
+    intervals: usize,
+    moving_hz: f64,
+    gap_p99_ms: f64,
+    settled_ns: Option<u64>,
+    qualified: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct MenuMotionReport {
+    first_visible_ns: Option<u64>,
+    closed_ns: Option<u64>,
+    open: MenuPhaseCadence,
+    switch: MenuPhaseCadence,
+    exit: MenuPhaseCadence,
+    heading_switch_qualified: bool,
+    moving_frames: usize,
+    moving_hz: f64,
+    gap_p99_ms: f64,
+}
+
+fn phase_cadence(ts: &[u64], settled_ns: Option<u64>, qualified: bool) -> (MenuPhaseCadence, Vec<f64>) {
+    let gaps_ms: Vec<f64> = ts.windows(2)
+        .filter_map(|w| w[1].checked_sub(w[0]).filter(|&d| d > 0).map(|d| d as f64 / 1_000_000.0))
+        .collect();
+    let span_s = gaps_ms.iter().sum::<f64>() / 1000.0;
+    let moving_hz = if span_s > 0.0 { gaps_ms.len() as f64 / span_s } else { 0.0 };
+    let gap_p99_ms = percentile(&gaps_ms, 0.99);
+    (
+        MenuPhaseCadence {
+            moving_frames: ts.len(),
+            intervals: gaps_ms.len(),
+            moving_hz,
+            gap_p99_ms,
+            settled_ns,
+            qualified,
+        },
+        gaps_ms,
+    )
+}
+
+fn menu_motion_json(first_response_ms: f64, motion: &MenuMotionReport) -> Value {
+    let phase = |p: &MenuPhaseCadence| json!({
+        "moving_frames": p.moving_frames,
+        "intervals": p.intervals,
+        "moving_hz": p.moving_hz,
+        "gap_p99_ms": p.gap_p99_ms,
+        "settled_ns": p.settled_ns,
+        "qualified": p.qualified,
+    });
+    json!({
+        "first_response_ms": first_response_ms,
+        "heading_switch_qualified": motion.heading_switch_qualified,
+        "moving_frames": motion.moving_frames,
+        "moving_hz": motion.moving_hz,
+        "gap_p99_ms": motion.gap_p99_ms,
+        "open": phase(&motion.open),
+        "switch": phase(&motion.switch),
+        "exit": phase(&motion.exit),
+    })
+}
+
+fn drive_menu_phases(
+    app: &GpuApp,
+    input: &mut RemoteInput,
+    start_idx: usize,
+    open_input_ns: u64,
+    sibling_r: Option<[f32; 4]>,
+    capture_open: Option<&str>,
+    timeout: Duration,
+) -> Result<(u64, MenuMotionReport), String> {
+    let open_deadline = Instant::now() + timeout;
+    let (ready, open_rows_id) = loop {
+        let frames = app.window_frames();
+        let first = frames[start_idx..].iter().find(|f| {
+            f.presented_feedback && f.presented_ns >= open_input_ns && f.menu_visual.is_some_and(|v| v.visible)
+        });
+        if let Some(first) = first && app.ui_settled() {
+            let rows_id = frames[start_idx..].iter().rev()
+                .find(|f| f.presented_feedback && f.presented_ns >= open_input_ns)
+                .and_then(|f| f.menu_visual.and_then(|v| v.rows_id));
+            break (first.presented_ns, rows_id);
+        }
+        if Instant::now() >= open_deadline {
+            return Err("in-window menu did not settle with real presentation feedback".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    let open_end_ns = monotonic_ns();
+    if let Some(name) = capture_open {
+        let _ = input.perform(json!([{ "capture": name }]));
+    }
+    let (switch_input_ns, switch_end_ns, switch_settled) = if let Some(sib) = sibling_r {
+        let sc = [sib[0] as f64 + sib[2] as f64 * 0.5, sib[1] as f64 + sib[3] as f64 * 0.5];
+        let switch_ns = monotonic_ns();
+        let _ = input.perform(json!([{ "point": sc }]));
+        let switch_deadline = Instant::now() + Duration::from_secs(5);
+        let mut settled = false;
+        while Instant::now() < switch_deadline {
+            let frames = app.window_frames();
+            let switched = frames[start_idx..].iter().any(|f| {
+                f.presented_feedback
+                    && f.presented_ns >= switch_ns
+                    && f.menu_visual.is_some_and(|v| v.visible && v.rows_id.is_some() && v.rows_id != open_rows_id)
+            });
+            if switched && app.ui_settled() {
+                settled = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        (Some(switch_ns), Some(monotonic_ns()), settled)
+    } else {
+        (None, None, false)
+    };
+    let exit_input_ns = monotonic_ns();
+    let _ = input.perform(json!([
+        { "key": 0xff1b, "down": true },
+        { "key": 0xff1b, "down": false }
+    ]));
+    let close_deadline = Instant::now() + timeout;
+    let motion = loop {
+        let frames = app.window_frames();
+        let motion = analyze_menu_phases(&frames, start_idx, MenuPhaseBounds {
+            open_input_ns,
+            open_end_ns,
+            switch_input_ns,
+            switch_end_ns,
+            switch_settled,
+            exit_input_ns,
+        });
+        if motion.closed_ns.is_some_and(|ns| ns >= exit_input_ns) {
+            break motion;
+        }
+        if Instant::now() >= close_deadline {
+            return Err("in-window menu exit fade did not reach layer removal".into());
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    Ok((ready, motion))
+}
+
+fn analyze_menu_phases(frames: &[WindowFrameSample], start_idx: usize, bounds: MenuPhaseBounds) -> MenuMotionReport {
+    let mut report = MenuMotionReport::default();
+    let real: Vec<&WindowFrameSample> = frames.get(start_idx..).unwrap_or(&[])
+        .iter()
+        .filter(|f| f.presented_feedback)
+        .collect();
+
+    let mut open_ts = Vec::new();
+    let mut open_last_rev: Option<u64> = None;
+    let mut open_rows_id: Option<u64> = None;
+    for &f in &real {
+        if f.presented_ns < bounds.open_input_ns || f.presented_ns > bounds.open_end_ns {
+            continue;
+        }
+        let Some(v) = f.menu_visual else { continue };
+        if !v.visible {
+            continue;
+        }
+        if report.first_visible_ns.is_none() {
+            report.first_visible_ns = Some(f.presented_ns);
+        }
+        if open_last_rev != Some(v.revision) {
+            open_ts.push(f.presented_ns);
+            open_last_rev = Some(v.revision);
+        }
+        if v.rows_id.is_some() {
+            open_rows_id = v.rows_id;
+        }
+    }
+    let (open_phase, open_gaps) = phase_cadence(&open_ts, open_ts.last().copied(), report.first_visible_ns.is_some());
+    report.open = open_phase;
+
+    let mut switch_ts = Vec::new();
+    let mut saw_switched_rows = false;
+    if let (Some(sw_in), Some(sw_end)) = (bounds.switch_input_ns, bounds.switch_end_ns) {
+        let mut sw_last_rev = open_last_rev;
+        for &f in &real {
+            if f.presented_ns < sw_in || f.presented_ns > sw_end {
+                continue;
+            }
+            let Some(v) = f.menu_visual else { continue };
+            if !v.visible {
+                continue;
+            }
+            if v.rows_id.is_some() && v.rows_id != open_rows_id {
+                saw_switched_rows = true;
+            }
+            if sw_last_rev != Some(v.revision) {
+                switch_ts.push(f.presented_ns);
+                sw_last_rev = Some(v.revision);
+            }
+        }
+    }
+    let switch_qualified = bounds.switch_settled && saw_switched_rows && !switch_ts.is_empty();
+    let (switch_phase, switch_gaps) = phase_cadence(&switch_ts, switch_ts.last().copied(), switch_qualified);
+    report.switch = switch_phase;
+    report.heading_switch_qualified = switch_qualified;
+
+    let mut exit_ts = Vec::new();
+    let mut exit_last_rev: Option<u64> = None;
+    for &f in &real {
+        if f.presented_ns < bounds.exit_input_ns {
+            continue;
+        }
+        match f.menu_visual {
+            Some(v) => {
+                if v.exiting && exit_last_rev != Some(v.revision) {
+                    exit_ts.push(f.presented_ns);
+                    exit_last_rev = Some(v.revision);
+                }
+            }
+            None => {
+                report.closed_ns = Some(f.presented_ns);
+                exit_ts.push(f.presented_ns);
+                break;
+            }
+        }
+    }
+    let (exit_phase, exit_gaps) = phase_cadence(&exit_ts, report.closed_ns, report.closed_ns.is_some());
+    report.exit = exit_phase;
+
+    let mut all_gaps = Vec::with_capacity(open_gaps.len() + switch_gaps.len() + exit_gaps.len());
+    all_gaps.extend_from_slice(&open_gaps);
+    all_gaps.extend_from_slice(&switch_gaps);
+    all_gaps.extend_from_slice(&exit_gaps);
+    report.moving_frames = report.open.moving_frames + report.switch.moving_frames + report.exit.moving_frames;
+    let total_s = all_gaps.iter().sum::<f64>() / 1000.0;
+    if total_s > 0.0 {
+        report.moving_hz = all_gaps.len() as f64 / total_s;
+    }
+    report.gap_p99_ms = percentile(&all_gaps, 0.99);
+    report
+}
+
+#[test]
+fn in_window_menu_motion_probe_computes_90hz_across_three_bursts_excludes_inter_gesture_waits_and_checks_removal() {
+    use ctk_runtime::state::MenuFrameVisual;
+
+    const TICK_NS: u64 = 11_111_111;
+    let base = 1_000_000_000u64;
+    let tick = |k: u64| base + k * TICK_NS;
+    let frame = |presented_ns: u64, presented_feedback: bool, menu_visual: Option<MenuFrameVisual>| WindowFrameSample {
+        presented_ns,
+        newest_input_ns: presented_ns.saturating_sub(3_000_000),
+        ui_build_ns: 0,
+        frame_start_ns: presented_ns.saturating_sub(2_000_000),
+        frame_end_ns: presented_ns.saturating_sub(500_000),
+        logical_size: [1600, 1000],
+        cpu_prepare_ns: 0,
+        cpu_encode_ns: 0,
+        cpu_submit_ns: 0,
+        gpu_pass_ns: None,
+        alloc_count: 0,
+        swapchain_reconfigured: false,
+        thread_cpu_ms: 0.0,
+        presented_feedback,
+        menu_visual,
+    };
+    let vis = |generation, rows_id, revision, visible, exiting| {
+        Some(MenuFrameVisual { generation, rows_id, revision, visible, exiting })
+    };
+
+    let mut frames = vec![
+        frame(base - 3 * TICK_NS, true, None),
+        frame(base - 2 * TICK_NS, true, None),
+        frame(base - 500_000, false, vis(Some(1), Some(10), 1, true, false)),
+        frame(base - 100_000, true, vis(Some(1), Some(10), 0, false, false)),
+    ];
+    for k in 0..=13u64 {
+        frames.push(frame(tick(k), true, vis(Some(1), Some(10), 100 + k, true, false)));
+    }
+    for k in 21..=39u64 {
+        frames.push(frame(tick(k), true, vis(Some(1), Some(20), 200 + k, true, false)));
+    }
+    for k in 42..=49u64 {
+        frames.push(frame(tick(k), true, vis(None, None, 300 + k, true, true)));
+    }
+    frames.push(frame(tick(50), true, vis(None, None, 350, false, true)));
+    frames.push(frame(tick(51), true, None));
+
+    let bounds = MenuPhaseBounds {
+        open_input_ns: base - 1_000_000,
+        open_end_ns: tick(20),
+        switch_input_ns: Some(tick(20) + 1_000_000),
+        switch_end_ns: Some(tick(41)),
+        switch_settled: true,
+        exit_input_ns: tick(41) + 1_000_000,
+    };
+    let report = analyze_menu_phases(&frames, 2, bounds);
+    assert_eq!(report.first_visible_ns, Some(tick(0)), "fallback and opacity=0 frame must not count as first visible");
+    assert_eq!(report.closed_ns, Some(tick(51)), "exit completes only on actual layer removal, not sub-0.001 tick 50");
+    assert_eq!(report.open.moving_frames, 14);
+    assert_eq!(report.switch.moving_frames, 19);
+    assert_eq!(report.exit.moving_frames, 10);
+    assert_eq!(report.open.intervals + report.switch.intervals + report.exit.intervals, 40);
+    assert!((report.moving_hz - 90.0).abs() < 0.05, "expected 90 Hz across three bursts, got {}", report.moving_hz);
+    assert!((report.gap_p99_ms - 11.111).abs() < 0.05, "expected 11.11 ms p99 without idle gaps, got {}", report.gap_p99_ms);
+    assert!(report.heading_switch_qualified && report.open.qualified && report.exit.qualified);
+    assert_eq!(frames[..2].len(), 2, "pre-menu journey samples survive untouched");
+
+    let missing_switch = analyze_menu_phases(&frames, 2, MenuPhaseBounds {
+        switch_input_ns: None, switch_end_ns: None, switch_settled: false, ..bounds
+    });
+    assert!(!missing_switch.heading_switch_qualified, "missing sibling switch must be unqualified");
+
+    let timed_out_switch = analyze_menu_phases(&frames, 2, MenuPhaseBounds { switch_settled: false, ..bounds });
+    assert!(!timed_out_switch.heading_switch_qualified, "timed-out switch must be unqualified");
+
+    let mut stalled = frames.clone();
+    stalled[4 + 5].presented_ns = tick(5) + 2 * TICK_NS;
+    for f in &mut stalled[4 + 6..4 + 14] {
+        f.presented_ns += 2 * TICK_NS;
+    }
+    let stall_report = analyze_menu_phases(&stalled, 2, MenuPhaseBounds { open_end_ns: tick(16), ..bounds });
+    assert!(stall_report.open.gap_p99_ms > 30.0 && stall_report.gap_p99_ms > 30.0,
+        "within-phase stalls must be preserved in phase and overall p99: {:?}", stall_report.open);
+}
+
 #[test]
 fn archived_window_frames_survive_close_and_preserve_input_tags() {
     let sample = |presented_ns: u64, newest_input_ns: u64| ctk_runtime::state::WindowFrameSample {
@@ -1699,6 +2013,8 @@ fn archived_window_frames_survive_close_and_preserve_input_tags() {
         alloc_count: 0,
         swapchain_reconfigured: false,
         thread_cpu_ms: 0.2,
+        presented_feedback: true,
+        menu_visual: None,
     };
     let mut bench = Bench {
         app_id: String::new(),
@@ -2960,9 +3276,13 @@ pub fn run_native_l1d_popup_ime_ibus_and_scrub(launch_app: AppLauncher) {
         menu_rect[0] as f64 + menu_rect[2] as f64 * 0.5,
         menu_rect[1] as f64 + menu_rect[3] as f64 * 0.5,
     ];
+    let sibling_rect = [layer_ui::ApplicationMenu::Edit, layer_ui::ApplicationMenu::View]
+        .into_iter()
+        .find_map(|m| app.target_rect(TargetQuery::Menu(m)));
     let mut popup_latencies_ms = Vec::new();
+    let mut menu_phase_reports = Vec::new();
     for iter in 0..6 {
-        app.clear_popup_frames();
+        let start_idx = app.window_frames().len();
         let before_press_ns = monotonic_ns();
         let step_idx = input.perform(json!([
             { "point": mc },
@@ -2972,42 +3292,14 @@ pub fn run_native_l1d_popup_ime_ibus_and_scrub(launch_app: AppLauncher) {
         ]));
         let trace = input.trace_timestamps_ns(step_idx);
         let press_ns = trace.get(1).copied().unwrap_or(before_press_ns);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let presented_ns = loop {
-            if app.menu_popup_mapped()
-                && let Some(frame) = app
-                    .popup_frames()
-                    .into_iter()
-                    .find(|f| f.is_menu && f.presented_ns >= press_ns)
-            {
-                break frame.presented_ns;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "xdg_popup menu did not map/present on iter {iter}"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        };
-        popup_latencies_ms.push((presented_ns.saturating_sub(press_ns)) as f64 / 1_000_000.0);
-        if iter == 0 && std::env::var_os("LAYER_NATIVE_CAPTURE_DIR").is_some() {
-            let _ = input.perform(json!([
-                { "wait_ms": 60 },
-                { "capture": format!("l1d-menu-{theme}-{scale}x") }
-            ]));
-        }
-        let _ = input.perform(json!([
-            { "key": 0xff1b, "down": true },
-            { "key": 0xff1b, "down": false },
-            { "wait_ms": 40 }
-        ]));
-        let close_deadline = Instant::now() + Duration::from_secs(5);
-        while app.menu_popup_mapped() {
-            assert!(
-                Instant::now() < close_deadline,
-                "xdg_popup menu did not dismiss on Escape (iter {iter})"
-            );
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        let capture_name = (iter == 0 && std::env::var_os("LAYER_NATIVE_CAPTURE_DIR").is_some())
+            .then(|| format!("l1d-menu-{theme}-{scale}x"));
+        let (presented_ns, motion) = drive_menu_phases(
+            &app, &mut input, start_idx, press_ns, sibling_rect, capture_name.as_deref(), Duration::from_secs(5),
+        ).unwrap_or_else(|e| panic!("{e} (iter {iter})"));
+        let first_response_ms = (presented_ns.saturating_sub(press_ns)) as f64 / 1_000_000.0;
+        popup_latencies_ms.push(first_response_ms);
+        menu_phase_reports.push(menu_motion_json(first_response_ms, &motion));
     }
 
     let zen_rect = app.target_rect(TargetQuery::Zen).expect("zen target");
@@ -3222,8 +3514,8 @@ pub fn run_native_l1d_popup_ime_ibus_and_scrub(launch_app: AppLauncher) {
     let popup_p50 = warm_popups[warm_popups.len() / 2];
     let popup_p99 = warm_popups[warm_popups.len() - 1];
     println!(
-        "L1D_JOURNEY theme={theme} scale={scale} popup_cold_ms={:.2} popup_warm_p50_ms={:.2} popup_warm_p99_ms={:.2} ibus_preedit={ibus_preedit} ibus_commit={ibus_commit} curves_scrub_ms={:.1} cpu_1x_ms={:.3} cpu_10x_ms={:.3} ratio_10x={:.2}x",
-        popup_latencies_ms[0], popup_p50, popup_p99, scrub_ms, cpu_1x, cpu_10x, scale_ratio
+        "L1D_JOURNEY theme={theme} scale={scale} popup_cold_ms={:.2} popup_warm_p50_ms={:.2} popup_warm_p99_ms={:.2} menu_phases={} ibus_preedit={ibus_preedit} ibus_commit={ibus_commit} curves_scrub_ms={:.1} cpu_1x_ms={:.3} cpu_10x_ms={:.3} ratio_10x={:.2}x",
+        popup_latencies_ms[0], popup_p50, popup_p99, json!(menu_phase_reports), scrub_ms, cpu_1x, cpu_10x, scale_ratio
     );
     assert!(
         scale_ratio <= 1.25 || cpu_10x <= 0.5,

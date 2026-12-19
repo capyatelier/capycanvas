@@ -1675,6 +1675,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             alloc_count: profile.alloc_count,
             swapchain_reconfigured: needs_reconfig,
             thread_cpu_ms: (cpu_after - cpu_before).max(0.0),
+            menu_visual: menu_frame_visual(active_scene),
         };
         register_main_presentation_feedback(&self.shared.telemetry, meta, |seq| {
             self.shared.composed_chrome.time_next_publish(seq)
@@ -1778,8 +1779,24 @@ fn register_main_presentation_feedback(
             .window_frames
             .lock()
             .unwrap()
-            .push(meta.into_sample(frame_end_ns));
+            .push(meta.into_sample(frame_end_ns, false));
     }
+}
+
+pub fn menu_frame_visual(scene: &SceneTransaction) -> Option<crate::state::MenuFrameVisual> {
+    let menu_layer_id = ctk::hash_key("popup-menu-cascade");
+    let layer = scene.display_list.layers.iter().find(|l| {
+        l.reserved_elevated && l.id == menu_layer_id && l.start < l.end
+    })?;
+    let opacity = scene.effects.effective_opacity(layer.effect);
+    let menu = scene.hit_regions.menu();
+    Some(crate::state::MenuFrameVisual {
+        generation: menu.map(|m| m.generation),
+        rows_id: menu.and_then(|m| m.panes.first().map(|p| p.rows_id)),
+        revision: layer.revision,
+        visible: opacity > 0.001,
+        exiting: menu.is_none(),
+    })
 }
 
 fn request_until_presented(telemetry: &Arc<SharedTelemetry>, request: Arc<dyn ctk_render::RequestFeedback>) -> Arc<dyn ctk_render::RequestFeedback> {
@@ -1815,7 +1832,6 @@ fn register_popup_presentation_feedback(
             .lock()
             .unwrap()
             .push(PopupFrameSample {
-                is_menu: false,
                 generation: pending.generation,
                 opened_input_ns: pending.opened_input_ns,
                 presented_ns: pending.presented_fallback_ns,
@@ -2045,7 +2061,6 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(PopupFrameSample {
-                        is_menu: false,
                         generation: pending.generation,
                         opened_input_ns: pending.opened_input_ns,
                         presented_ns,
@@ -2143,6 +2158,7 @@ mod tests {
             alloc_count: 0,
             swapchain_reconfigured: false,
             thread_cpu_ms: 0.3,
+            menu_visual: None,
         }
     }
 
@@ -2160,7 +2176,7 @@ mod tests {
                     .window_frames
                     .lock()
                     .unwrap()
-                    .push(meta.into_sample(50_000_000));
+                    .push(meta.into_sample(50_000_000, true));
             }
             true
         });
@@ -2209,7 +2225,110 @@ mod tests {
         let popup_frames = telemetry.popup_frames.lock().unwrap();
         assert_eq!(popup_frames.len(), 2);
         assert_eq!(popup_frames[1].presented_ns, 61_000_000);
-        assert!(!popup_frames[1].is_menu);
+        assert_eq!(popup_frames[1].generation, 4);
+    }
+
+    #[test]
+    fn menu_frame_visual_tracks_visible_entrance_heading_switch_exit_fade_and_excludes_fallback() {
+        use ctk::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, PopupItemSpec, PopupStack, SurfaceTone};
+
+        let theme = DefaultTheme::default();
+        let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let vp = ctk_scene::Rect::new(0.0, 0.0, 800.0, 600.0);
+        let mut stack = PopupStack::default();
+        stack.set_viewport(vp);
+
+        stack.open_menu(
+            1u8,
+            "File".into(),
+            vec![vec![PopupItemSpec::command("New", Some(1u8))]],
+            ctk_scene::Rect::new(10.0, 0.0, 40.0, 24.0),
+            &style,
+            100_000_000,
+        );
+        stack.step_motion(100_000_000);
+        let frame0 = stack.menu_scene(DefaultClass, 1.0, &theme).unwrap();
+        let v_frame0 = menu_frame_visual(&frame0).expect("frame 0 layer exists");
+        assert!(!v_frame0.visible && !v_frame0.exiting, "invisible opacity=0 frame 0 must report visible=false");
+
+        stack.step_motion(140_000_000);
+        let entering = stack.menu_scene(DefaultClass, 1.0, &theme).unwrap();
+        let v_enter = menu_frame_visual(&entering).expect("visible entering frame");
+        assert!(v_enter.visible && !v_enter.exiting && v_enter.generation.is_some() && v_enter.rows_id.is_some());
+
+        stack.step_motion(400_000_000);
+        let settled = stack.menu_scene(DefaultClass, 1.0, &theme).unwrap();
+        let v_settled = menu_frame_visual(&settled).expect("settled open frame");
+        assert!(v_settled.visible && v_settled.revision != v_enter.revision);
+
+        stack.open_menu(
+            2u8,
+            "Edit".into(),
+            vec![vec![PopupItemSpec::command("Undo", Some(2u8)), PopupItemSpec::command("Redo", Some(3u8))]],
+            ctk_scene::Rect::new(60.0, 0.0, 40.0, 24.0),
+            &style,
+            420_000_000,
+        );
+        stack.step_motion(450_000_000);
+        let switching = stack.menu_scene(DefaultClass, 1.0, &theme).unwrap();
+        let v_switch = menu_frame_visual(&switching).expect("heading switch morph frame");
+        assert!(v_switch.visible && !v_switch.exiting);
+        assert_ne!(v_switch.rows_id, v_settled.rows_id, "heading switch must change rows_id even when generation stays the same");
+        assert_ne!(v_switch.revision, v_settled.revision);
+
+        assert!(stack.close_menu());
+        stack.step_motion(500_000_000);
+        stack.step_motion(540_000_000);
+        let exiting = stack.menu_scene(DefaultClass, 1.0, &theme).unwrap();
+        assert!(exiting.hit_regions.menu().is_none(), "hits are dropped during exit fade");
+        let v_exit = menu_frame_visual(&exiting).expect("visible exit fade must still tag menu_visual");
+        assert!(v_exit.visible && v_exit.exiting && v_exit.generation.is_none());
+
+        let close_ms = style.motion.close.as_nanos() as u64;
+        if close_ms >= 20_000_000 {
+            stack.step_motion(500_000_000 + close_ms - close_ms / 20);
+            let late_exit = stack.menu_scene(DefaultClass, 1.0, &theme).unwrap();
+            let v_late = menu_frame_visual(&late_exit).expect("sub-0.001 late exit frame must still report layer present until removal");
+            assert!(v_late.exiting && !v_late.visible);
+        }
+
+        stack.step_motion(900_000_000);
+        assert!(stack.menu_scene(DefaultClass, 1.0, &theme).is_none());
+
+        let shared = crate::state::RuntimeCore::default();
+        let mut fallback_meta = sample_meta(10_000_000, 11_000_000);
+        fallback_meta.menu_visual = Some(v_enter);
+        register_main_presentation_feedback(&shared.telemetry, fallback_meta, |_| false);
+
+        let mut seqs = Vec::new();
+        for (input_ns, end_ns, visual) in [
+            (20_000_000, 21_000_000, Some(v_enter)),
+            (30_000_000, 31_000_000, Some(v_switch)),
+            (40_000_000, 41_000_000, Some(v_exit)),
+            (50_000_000, 51_000_000, None),
+        ] {
+            let mut meta = sample_meta(input_ns, end_ns);
+            meta.menu_visual = visual;
+            register_main_presentation_feedback(&shared.telemetry, meta, |seq| {
+                seqs.push(seq);
+                true
+            });
+        }
+        shared.record_presented(
+            11_111_111,
+            seqs.into_iter().enumerate().map(|(i, seq)| crate::pacing::PresentedFrame {
+                seq,
+                presented_ns: ((i as u64) + 2) * 15_000_000,
+            }),
+            [],
+        );
+        let samples = shared.telemetry.window_frames.lock().unwrap();
+        assert!(!samples[0].presented_feedback, "frame-end fallback must be tagged presented_feedback=false");
+        assert!(samples[1..].iter().all(|s| s.presented_feedback), "real presentation feedback must be tagged true");
+        assert_eq!(samples[1].menu_visual, Some(v_enter));
+        assert_eq!(samples[2].menu_visual, Some(v_switch));
+        assert_eq!(samples[3].menu_visual, Some(v_exit));
+        assert_eq!(samples[4].menu_visual, None);
     }
 
     #[test]

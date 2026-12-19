@@ -70,7 +70,7 @@ Every client presents the bar. Bar item menus open on every client. Every client
 
 ## Behavior
 
-- **Panel layer:** the bar is a glass surface in the panel layer: above floating panels, below drawers, the header and menus. It follows the transparency setting and stays visible in Zen. Menus opened from it stay opaque.
+- **Panel layer:** the bar is a glass surface in the panel layer: above floating panels, below drawers, the header and menus. It follows the transparency setting and stays visible in Zen. Menus opened from it use elevated panel glass in the window.
 - **Hiding:**
   - A bar beside an object hides while a canvas contact is in progress and while the camera moves. Bottom-edge bars stay put.
   - Bars stay visible in their pre-drag place while a panel or toolbar is dragged, then re-place once on drop and ease into the new place (or snap with reduced motion).

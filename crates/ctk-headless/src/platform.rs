@@ -198,7 +198,7 @@ fn apply_completion(
                 .window_frames
                 .lock()
                 .unwrap()
-                .push(meta.into_sample(stamp));
+                .push(meta.into_sample(stamp, true));
         }
     }
     for (_slot, seq) in completion.popup_feedback_seqs {
@@ -214,7 +214,6 @@ fn apply_completion(
                 .lock()
                 .unwrap()
                 .push(PopupFrameSample {
-                    is_menu: false,
                     generation: meta.generation,
                     opened_input_ns: meta.opened_input_ns,
                     presented_ns: stamp,

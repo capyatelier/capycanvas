@@ -76,7 +76,8 @@ with an empty query.
 On every host with command search the bar is panel glass, as described in
 [panel transparency](panel-transparency.md): its body uses the panel glass fill
 and publishes its bounds, so the presenter blurs the artwork behind it. The
-search field stays opaque. Menus, popovers and tooltips remain opaque.
+search field stays opaque. Menus use elevated panel glass in the window;
+tooltips remain separate opaque surfaces.
 
 Hosts retain the meaningful editor focus before opening. Palette focus routes
 Undo/Redo to color reorder history; the search entry taking focus cannot switch

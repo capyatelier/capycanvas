@@ -234,6 +234,8 @@ mod tests {
                 alloc_count: 2,
                 swapchain_reconfigured: true,
                 thread_cpu_ms: 0.7,
+                presented_feedback: true,
+                menu_visual: None,
             },
             WindowFrameSample {
                 presented_ns: 10_016_000_000,
@@ -249,6 +251,8 @@ mod tests {
                 alloc_count: 0,
                 swapchain_reconfigured: false,
                 thread_cpu_ms: 0.3,
+                presented_feedback: true,
+                menu_visual: None,
             },
             WindowFrameSample {
                 presented_ns: 10_024_000_000,
@@ -264,6 +268,8 @@ mod tests {
                 alloc_count: 1,
                 swapchain_reconfigured: false,
                 thread_cpu_ms: 0.5,
+                presented_feedback: true,
+                menu_visual: None,
             },
         ];
 

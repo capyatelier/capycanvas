@@ -59,7 +59,6 @@ pub struct PendingPopupFeedback {
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct PopupFrameSample {
-    pub is_menu: bool,
     pub generation: u64,
     pub opened_input_ns: u64,
     pub presented_ns: u64,
@@ -228,6 +227,15 @@ impl CanvasGeometryGate {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct MenuFrameVisual {
+    pub generation: Option<u64>,
+    pub rows_id: Option<u64>,
+    pub revision: u64,
+    pub visible: bool,
+    pub exiting: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingFrameMeta {
     pub(crate) frame_start_ns: u64,
@@ -243,10 +251,11 @@ pub struct PendingFrameMeta {
     pub(crate) alloc_count: u64,
     pub(crate) swapchain_reconfigured: bool,
     pub(crate) thread_cpu_ms: f64,
+    pub(crate) menu_visual: Option<MenuFrameVisual>,
 }
 
 impl PendingFrameMeta {
-    pub fn into_sample(self, presented_ns: u64) -> WindowFrameSample {
+    pub fn into_sample(self, presented_ns: u64, presented_feedback: bool) -> WindowFrameSample {
         WindowFrameSample {
             presented_ns,
             newest_input_ns: self.newest_input_ns,
@@ -261,6 +270,8 @@ impl PendingFrameMeta {
             alloc_count: self.alloc_count,
             swapchain_reconfigured: self.swapchain_reconfigured,
             thread_cpu_ms: self.thread_cpu_ms,
+            presented_feedback,
+            menu_visual: self.menu_visual,
         }
     }
 }
@@ -280,6 +291,8 @@ pub struct WindowFrameSample {
     pub alloc_count: u64,
     pub swapchain_reconfigured: bool,
     pub thread_cpu_ms: f64,
+    pub presented_feedback: bool,
+    pub menu_visual: Option<MenuFrameVisual>,
 }
 
 pub struct SharedTelemetry {
@@ -806,7 +819,7 @@ impl RuntimeCore {
             self.compositor.observe_ui_presentation(presented_ns, refresh_ns, meta.as_ref().map_or(0, |meta| meta.target_present_ns));
         }
         if let Some(meta) = meta {
-            self.telemetry.window_frames.lock().unwrap().push(meta.into_sample(presented_ns));
+            self.telemetry.window_frames.lock().unwrap().push(meta.into_sample(presented_ns, true));
         }
     }
 
@@ -821,7 +834,7 @@ impl RuntimeCore {
             if meta.target_present_ns > 0 {
                 self.compositor.ui_latch.lock().unwrap().observe_presentation(meta.target_present_ns, frame.presented_ns, period_ns);
             }
-            meta.into_sample(frame.presented_ns)
+            meta.into_sample(frame.presented_ns, true)
         }).collect();
         drop(pending);
         if !samples.is_empty() {
@@ -829,7 +842,6 @@ impl RuntimeCore {
         }
         let mut pending = self.telemetry.pending_popup_feedback.lock().unwrap();
         let samples: Vec<_> = popups.into_iter().filter_map(|frame| pending.remove(&frame.seq).map(|meta| PopupFrameSample {
-            is_menu: false,
             generation: meta.generation,
             opened_input_ns: meta.opened_input_ns,
             presented_ns: frame.presented_ns,

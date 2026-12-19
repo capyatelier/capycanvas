@@ -1393,3 +1393,116 @@ fn closed_drawer_evicts_elevated_textures_and_backdrops_to_zero_without_extra_in
     );
     headless.close();
 }
+
+#[test]
+fn in_window_menu_hover_and_scroll_reuse_lower_layer_and_blur_until_nearby_lower_ink_changes() {
+    let extent = [384u32, 256u32];
+    let r = rasterizer_with_artwork(extent, |x, _| {
+        if x < 192 { [220, 130, 40, 255] } else { [40, 110, 210, 255] }
+    });
+    let mut rig = ComposedRig::new(&r, extent);
+    let menu_rect = Rect::new(40.0, 32.0, 156.0, 168.0);
+    let lower_ink = Rect::new(80.0, 88.0, 48.0, 48.0);
+    let menu_layer_id = ctk::hash_key("popup-menu-cascade");
+
+    let build = |ink: [f32; 4], hover_row: usize, scroll_y: f32, rev: u64, full: bool, dirty: Vec<Rect>| {
+        let mut transforms = TransformTree::new();
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(16.0, 16.0, 140.0, 224.0),
+            radii: Radii::uniform(12.0),
+            shape: ShapeKind::Squircle,
+            tint: [0.5, 0.5, 0.5, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            mode: GlassMode::CanvasBlur,
+            contrast: Some(dark_contrast()),
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: lower_ink,
+            radii: Radii::ZERO,
+            shape: ShapeKind::Squircle,
+            fill: ink,
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let menu_start = list.commands.len();
+        list.push(DrawCmd::GlassPanel {
+            rect: menu_rect,
+            radii: Radii::uniform(12.0),
+            shape: ShapeKind::Squircle,
+            tint: [0.14, 0.15, 0.18, 0.45],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            mode: GlassMode::ElevatedBlur,
+            contrast: None,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let row_y = menu_rect.y + 8.0 + hover_row as f32 * 28.0 - scroll_y;
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(menu_rect.x + 6.0, row_y, menu_rect.width - 12.0, 24.0),
+            radii: Radii::uniform(6.0),
+            shape: ShapeKind::Squircle,
+            fill: [1.0, 1.0, 1.0, 0.16],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let menu_end = list.commands.len();
+        list.layers.push(ctk_scene::RetainedLayer {
+            id: menu_layer_id,
+            revision: rev,
+            start: menu_start,
+            end: menu_end,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+            reserved_elevated: true,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.full_redraw = full;
+        tx.dirty_rects = dirty;
+        tx
+    };
+
+    let s0 = build([0.95, 0.1, 0.1, 1.0], 0, 0.0, 1, true, Vec::new());
+    let (_, px_warm) = rig.present_scene(&r, &s0, [0.1, 0.1, 0.1, 1.0], false);
+    let blur_warm = rig.presenter.elevated_backdrop_frames()[0];
+    assert!(blur_warm >= 1, "initial menu frame must warm elevated backdrop blur");
+
+    for (step, (row, scroll_y)) in [(1usize, 0.0f32), (2, 0.0), (2, 24.0), (3, 48.0)].into_iter().enumerate() {
+        let next = build([0.95, 0.1, 0.1, 1.0], row, scroll_y, 2 + step as u64, false, vec![menu_rect]);
+        let (out, _) = rig.present_scene(&r, &next, [0.1, 0.1, 0.1, 1.0], false);
+        assert!(out.base_damage.is_empty(), "menu hover/scroll step {step} must leave base layer undamaged");
+        assert_eq!(
+            rig.presenter.elevated_backdrop_frames()[0],
+            blur_warm,
+            "menu hover/scroll step {step} must reuse cached elevated blur"
+        );
+    }
+
+    let ink_changed = build([0.1, 0.95, 0.2, 1.0], 3, 48.0, 10, false, vec![lower_ink]);
+    let (out_changed, px_changed) = rig.present_scene(&r, &ink_changed, [0.1, 0.1, 0.1, 1.0], false);
+    assert!(!out_changed.base_damage.is_empty(), "nearby lower ink change must damage base layer");
+    assert!(
+        rig.presenter.elevated_backdrop_frames()[0] > blur_warm,
+        "nearby lower ink change must refresh elevated blur"
+    );
+    let before = px_at(&px_warm, extent[0], 104, 112);
+    let after = px_at(&px_changed, extent[0], 104, 112);
+    assert!(
+        (0..3).map(|c| before[c].abs_diff(after[c])).max().unwrap() > 12,
+        "refreshed elevated blur must reflect updated nearby lower ink: before={before:?} after={after:?}"
+    );
+}

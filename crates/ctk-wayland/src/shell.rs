@@ -3051,7 +3051,6 @@ impl Dispatch<WpPresentationFeedback, FeedbackTag> for ShellState {
                             .lock()
                             .unwrap()
                             .push(PopupFrameSample {
-                                is_menu: false,
                                 generation: meta.generation,
                                 opened_input_ns: meta.opened_input_ns,
                                 presented_ns,

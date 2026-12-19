@@ -225,6 +225,79 @@ fn in_window_menu_attaches_a11y_once_restores_opener_focus_and_preserves_pen_hov
 }
 
 #[test]
+fn in_window_menu_hover_and_scroll_reuse_lower_layer_commands_and_elevated_blur_masks() {
+    let (_session, snap) = make_test_session_and_snap();
+    let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+    let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+    let vp = [1440., 900.];
+    let extent = [1440, 900];
+    app.set_accessibility_active(true);
+    app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+    app.build_scene(vp, 1., 1);
+    let r = app.host.target_rect(TargetQuery::LayerBlend).expect("mounted LayerBlend button");
+    let trigger = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    for (phase, now_ns) in [(ctk::PointerPhase::Down, 10), (ctk::PointerPhase::Up, 11)] {
+        app.handle_input(AppInput::Pointer {
+            phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+            pos: trigger, viewport: vp, modifiers: Default::default(), press_grant: None,
+            presentation: None, input_ns: now_ns, now_ns, window_leave: false,
+        });
+    }
+    let _ = app.build_scene(vp, 1., 12);
+    let settled = app.build_scene(vp, 1., 500_000_000);
+    let menu = settled.scene.hit_regions.menu().expect("open File menu").clone();
+    let pane = &menu.panes[0];
+    let base_cls = ctk_render::classify_glass(&settled.scene, extent);
+    let menu_layer = base_cls.elevated.last().expect("reserved elevated menu layer");
+    let split = menu_layer.split_idx;
+    assert!(split > 0 && !menu_layer.masks.is_empty());
+    let lower_punches = |cls: &ctk_render::GlassClassification| -> Vec<_> {
+        cls.punches.iter().filter(|p| p.cmd_idx < split).map(|p| (p.cmd_idx, p.overlap, p.strength)).collect()
+    };
+    let base_lower_cmds = &settled.scene.display_list.commands[..split];
+    let base_menu_cmds = &settled.scene.display_list.commands[split..];
+    let base_lower_punches = lower_punches(&base_cls);
+    let base_menu_masks = menu_layer.masks.clone();
+
+    let hover_pos = [pane.outline.rect.x + 24.0, pane.outline.rect.y + 72.0];
+    let hovered = app.handle_input(AppInput::MenuMotion {
+        generation: menu.generation, pos: hover_pos, now_ns: 600_000_000,
+    });
+    assert!(hovered.dirty.rebuild);
+    let hover_scene = app.build_scene(vp, 1., 600_000_001);
+    let hover_cls = ctk_render::classify_glass(&hover_scene.scene, extent);
+    let hover_layer = hover_cls.elevated.last().expect("menu layer after hover");
+    assert_eq!(hover_cls.elevated.len(), base_cls.elevated.len());
+    assert_eq!(hover_layer.split_idx, split);
+    assert_eq!(&hover_scene.scene.display_list.commands[..split], base_lower_cmds,
+        "hovering a menu row must keep lower chrome commands identical for snapshot reuse");
+    assert_eq!(lower_punches(&hover_cls), base_lower_punches);
+    assert_eq!(hover_layer.masks, base_menu_masks,
+        "hovering a menu row must keep the menu backdrop masks identical for blur reuse");
+    assert_ne!(&hover_scene.scene.display_list.commands[split..], base_menu_cmds);
+
+    let scrolled = app.handle_input(AppInput::MenuGesture {
+        generation: menu.generation,
+        rows_id: pane.rows_id,
+        gesture: ctk_runtime::state::PopupGesture::Scroll { pos: hover_pos, delta_y: 48.0 },
+        input_ns: 700_000_000,
+        now_ns: 700_000_000,
+    });
+    assert!(scrolled.dirty.rebuild);
+    let scroll_scene = app.build_scene(vp, 1., 700_000_001);
+    let scroll_cls = ctk_render::classify_glass(&scroll_scene.scene, extent);
+    let scroll_layer = scroll_cls.elevated.last().expect("menu layer after scroll");
+    assert_eq!(scroll_cls.elevated.len(), base_cls.elevated.len());
+    assert_eq!(scroll_layer.split_idx, split);
+    assert_eq!(&scroll_scene.scene.display_list.commands[..split], base_lower_cmds,
+        "scrolling a tall menu must keep lower chrome commands identical for snapshot reuse");
+    assert_eq!(lower_punches(&scroll_cls), base_lower_punches);
+    assert_eq!(scroll_layer.masks, base_menu_masks,
+        "scrolling a tall menu must keep the menu backdrop masks identical for blur reuse");
+    assert_ne!(&scroll_scene.scene.display_list.commands[split..], &hover_scene.scene.display_list.commands[split..]);
+}
+
+#[test]
 fn wheeled_menu_rejects_stale_router_click_before_present_and_runs_new_row_after_present() {
     use ctk_runtime::router::{InputRouter, InputTimestamp, RouterInput};
     use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
