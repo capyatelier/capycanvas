@@ -705,13 +705,8 @@ impl WebShell {
 
     fn touch(&mut self, kind: &str, event: &web_sys::PointerEvent) {
         let Some(pointer_kind) = WebPointerKind::from_dom(kind) else { return };
-        let receipt_ns = now_ns();
-        let raw = self.raw_pointer_event(pointer_kind, event, false, receipt_ns);
-        let mut closed = Vec::new();
-        for sample in self.pointers.normalize_touch(&raw) {
-            let time = InputTimestamp::new(sample.event_ns, sample.receipt_ns);
-            closed.extend(self.input.touch(sample.pointer_id, sample.phase, sample.position_logical, self.scale as f32, time));
-        }
+        let raw = self.raw_pointer_event(pointer_kind, event, false, now_ns());
+        let closed = self.pointers.route_touch(&mut self.input, &raw);
         self.hide_popups(closed);
         host::wake();
     }
@@ -723,25 +718,10 @@ impl WebShell {
 
     fn pen(&mut self, kind: &str, event: &web_sys::PointerEvent) {
         let Some(pointer_kind) = WebPointerKind::from_dom(kind) else { return };
-        let receipt_ns = now_ns();
-        let raw = self.raw_pointer_event(pointer_kind, event, true, receipt_ns);
-        let output = self.pointers.normalize_pen(&raw);
-        if let Some(pointer_id) = output.capture_pointer {
+        let raw = self.raw_pointer_event(pointer_kind, event, true, now_ns());
+        let (closed, capture) = self.pointers.route_pen(&mut self.input, &raw, modifiers(self.keyboard, event));
+        if let Some(pointer_id) = capture {
             let _ = self.root.set_pointer_capture(pointer_id);
-        }
-        let modifiers = modifiers(self.keyboard, event);
-        let mut closed = Vec::new();
-        for batch in output.batches {
-            closed.extend(self.input.route(RouterInput::Contact(ContactInput {
-                surface: None,
-                batch,
-                scale: self.scale as f32,
-                modifiers,
-                press_grant: None,
-            })));
-        }
-        if let Some((contact, time_ns)) = output.leave {
-            closed.extend(self.input.route(RouterInput::ContactLeave { contact, time_ns }));
         }
         self.hide_popups(closed);
     }

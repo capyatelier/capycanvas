@@ -1,7 +1,10 @@
 use content_input::{
     BatchMeta, ContactNormalizer, ContentBatch, InputDevice, PenPhase, Sample, SampleFlags, SurfaceBounds, ToolKind,
 };
-use ctk::PointerPhase;
+use ctk::{KeyModifiers, PointerPhase};
+use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput};
+use ctk_runtime::shell::InWindowShell;
+use ctk_runtime::state::PopupSlot;
 use std::sync::Arc;
 
 pub(crate) const ORIGIN_OFFSET_MS: f64 = 1_000.0;
@@ -168,6 +171,8 @@ pub(crate) struct WebPointerNormalizer {
     active_pen: Option<i32>,
     active_tool: ToolKind,
     active_flags: SampleFlags,
+    hovering_pen: Option<i32>,
+    touches: Vec<i32>,
 }
 
 impl WebPointerNormalizer {
@@ -178,6 +183,8 @@ impl WebPointerNormalizer {
             active_pen: None,
             active_tool: ToolKind::Pen,
             active_flags: SampleFlags::MEASURED_TILT,
+            hovering_pen: None,
+            touches: Vec::new(),
         }
     }
 
@@ -210,6 +217,7 @@ impl WebPointerNormalizer {
         match event.kind {
             WebPointerKind::Leave => {
                 if self.active_pen.is_none() {
+                    self.hovering_pen = None;
                     output.leave = Some((contact, parent_ns));
                 }
                 return output;
@@ -242,6 +250,7 @@ impl WebPointerNormalizer {
                 self.normalizer.normalize_real_into(meta, &[sample], |batch| output.batches.push(batch));
                 if self.normalizer.is_active() {
                     self.active_pen = Some(pointer_id);
+                    self.hovering_pen = None;
                     self.active_tool = tool;
                     self.active_flags = flags;
                     output.capture_pointer = Some(pointer_id);
@@ -359,10 +368,55 @@ impl WebPointerNormalizer {
         );
         let meta = BatchMeta::new(Arc::clone(&self.pen_device), contact, tool, flags, event.receipt_ns);
         self.normalizer.normalize_real_into(meta, &raw_hover, |batch| output.batches.push(batch));
+        if !output.batches.is_empty() {
+            self.hovering_pen = Some(pointer_id);
+        }
         output
     }
 
-    pub(crate) fn normalize_touch(&self, event: &RawWebPointerEvent) -> Vec<WebTouchSample> {
+    pub(crate) fn route_pen(&mut self, input: &mut InWindowShell, event: &RawWebPointerEvent, modifiers: KeyModifiers) -> (Vec<PopupSlot>, Option<i32>) {
+        let output = self.normalize_pen(event);
+        let mut closed = Vec::new();
+        for batch in output.batches {
+            closed.extend(input.route(RouterInput::Contact(ContactInput { surface: None, batch, scale: event.scale as f32, modifiers, press_grant: None })));
+        }
+        if let Some((contact, time_ns)) = output.leave {
+            closed.extend(input.route(RouterInput::ContactLeave { contact, time_ns }));
+        }
+        (closed, output.capture_pointer)
+    }
+
+    pub(crate) fn route_touch(&mut self, input: &mut InWindowShell, event: &RawWebPointerEvent) -> Vec<PopupSlot> {
+        let mut closed = Vec::new();
+        let mut time_ns = event.receipt_ns;
+        for sample in self.normalize_touch(event) {
+            time_ns = sample.event_ns;
+            let time = InputTimestamp::new(sample.event_ns, sample.receipt_ns);
+            closed.extend(input.touch(sample.pointer_id, sample.phase, sample.position_logical, event.scale as f32, time));
+        }
+        if let Some(pen) = self.hover_unreported_since_touches(event) {
+            closed.extend(input.touch_frame());
+            closed.extend(input.route(RouterInput::ContactLeave { contact: crate::formats::pen_contact(pen), time_ns }));
+        }
+        closed
+    }
+
+    fn hover_unreported_since_touches(&mut self, event: &RawWebPointerEvent) -> Option<i32> {
+        let pointer_id = event.sample.pointer_id;
+        match event.kind {
+            WebPointerKind::Down if !self.touches.contains(&pointer_id) => self.touches.push(pointer_id),
+            WebPointerKind::Up | WebPointerKind::Cancel if self.touches.contains(&pointer_id) => {
+                self.touches.retain(|&touch| touch != pointer_id);
+                if self.touches.is_empty() && self.active_pen.is_none() {
+                    return self.hovering_pen.take();
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
+    fn normalize_touch(&self, event: &RawWebPointerEvent) -> Vec<WebTouchSample> {
         let phase = match event.kind {
             WebPointerKind::Down => PointerPhase::Down,
             WebPointerKind::Move => PointerPhase::Move,
@@ -648,6 +702,109 @@ mod tests {
         let blur_cancel = norm.cancel_active_pen(checked_event_ns(210.0).unwrap()).expect("active pen cancels on blur");
         assert_eq!(blur_cancel.first().phase, PenPhase::Cancel);
         assert!(norm.cancel_active_pen(checked_event_ns(220.0).unwrap()).is_none());
+    }
+
+    struct UnplacedLayers;
+
+    impl ctk_runtime::shell::PopupLayers for UnplacedLayers {
+        fn place(&self, _slot: PopupSlot, _rect_logical: ctk_scene::Rect, _scale: f64) {}
+    }
+
+    #[derive(Default)]
+    struct ContentLog(std::sync::Mutex<Vec<String>>);
+
+    impl ctk_runtime::router::ContentEventSink for ContentLog {
+        fn on_content_event(&self, event: ctk_runtime::router::RoutedContentEvent) {
+            let entry = match event {
+                ctk_runtime::router::RoutedContentEvent::Contact { batch, .. } => {
+                    format!("pen {} {:?}", batch.contact(), batch.samples().iter().map(|sample| sample.phase).collect::<Vec<_>>())
+                }
+                ctk_runtime::router::RoutedContentEvent::Touch(touches) => format!("touch {:?}", touches.iter().map(|touch| touch.phase).collect::<Vec<_>>()),
+                _ => return,
+            };
+            self.0.lock().unwrap().push(entry);
+        }
+    }
+
+    fn shell() -> (InWindowShell, Arc<ContentLog>) {
+        let (comp, _) = std::sync::mpsc::channel();
+        let comp_tx = ctk_runtime::state::CompSender::new(comp, Arc::new(ctk_loop::CondvarWaker::new(Arc::new(ctk_loop::StdMonotonicClock))));
+        let (ui, _) = std::sync::mpsc::channel();
+        let core = Arc::new(ctk_runtime::state::RuntimeCore::default());
+        let (link, bind) = ctk_runtime::shell::ShellLink::new(core, comp_tx, ctk_runtime::state::ShellUiSender::from_channel(ui));
+        let content = Arc::new(ContentLog::default());
+        bind.send(content.clone()).unwrap();
+        (InWindowShell::new(link, Arc::new(UnplacedLayers)), content)
+    }
+
+    fn open_menu(shell: &mut InWindowShell, generation: u64) {
+        shell.open_popup(ctk_runtime::state::PopupOpenSpec {
+            input_region: None, slot: PopupSlot::Menu, generation, anchor_rect: ctk_scene::Rect::new(600.0, 900.0, 40.0, 40.0),
+            placed_origin: Some([560.0, 600.0]), logical_size: [240, 280], grab: true, opened_input_ns: 0,
+        }, 2.0);
+    }
+
+    fn event(kind: WebPointerKind, pointer_id: i32, pointer_type: &str, buttons: u16, ms: f64) -> RawWebPointerEvent {
+        RawWebPointerEvent {
+            kind,
+            sample: raw_sample(pointer_id, pointer_type, [300.0, 300.0], buttons, if buttons == 0 { 0.0 } else { 0.5 }, ms),
+            root_origin_xy: [0.0, 0.0],
+            scale: 2.0,
+            coalesced: Vec::new(),
+            predicted: Vec::new(),
+            receipt_ns: checked_event_ns(ms + 1.0).unwrap(),
+        }
+    }
+
+    fn touch(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, kind: WebPointerKind, pointer_id: i32, ms: f64) -> Vec<PopupSlot> {
+        let mut closed = norm.route_touch(shell, &event(kind, pointer_id, "touch", u16::from(kind == WebPointerKind::Down), ms));
+        closed.extend(shell.touch_frame());
+        closed
+    }
+
+    fn press(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, pointer_id: i32, ms: f64) -> Vec<PopupSlot> {
+        let mut closed = norm.route_touch(shell, &event(WebPointerKind::Down, pointer_id, "touch", 1, ms));
+        closed.extend(touch(norm, shell, WebPointerKind::Up, pointer_id, ms + 8.0));
+        closed
+    }
+
+    fn pen(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, kind: WebPointerKind, buttons: u16, ms: f64) -> Vec<PopupSlot> {
+        norm.route_pen(shell, &event(kind, 1, "pen", buttons, ms), KeyModifiers::default()).0
+    }
+
+    #[test]
+    fn the_last_finger_lift_ends_a_pencil_hover_whose_end_safari_withheld_during_the_touch() {
+        let (mut norm, (mut shell, _)) = (pen_normalizer(), shell());
+        open_menu(&mut shell, 3);
+        assert!(pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 100.0).is_empty());
+        assert!(press(&mut norm, &mut shell, 2, 200.0).is_empty(), "a palm landing while the pencil hovers keeps the menu open");
+        assert_eq!(press(&mut norm, &mut shell, 3, 400.0), [PopupSlot::Menu], "a finger closes the menu after the pencil left hover range during the last touch");
+
+        open_menu(&mut shell, 4);
+        assert!(pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 500.0).is_empty());
+        assert!(press(&mut norm, &mut shell, 4, 600.0).is_empty(), "a pencil hover reported after the lift rejects the next palm");
+        assert!(pen(&mut norm, &mut shell, WebPointerKind::Leave, 0, 700.0).is_empty());
+        assert_eq!(press(&mut norm, &mut shell, 5, 800.0), [PopupSlot::Menu]);
+    }
+
+    #[test]
+    fn a_palm_lifting_during_a_pen_stroke_never_ends_the_pen_and_a_later_withheld_hover_still_ends_on_the_last_lift() {
+        let (mut norm, (mut shell, content)) = (pen_normalizer(), shell());
+        pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 100.0);
+        pen(&mut norm, &mut shell, WebPointerKind::Down, 1, 110.0);
+        pen(&mut norm, &mut shell, WebPointerKind::Move, 1, 120.0);
+        press(&mut norm, &mut shell, 2, 130.0);
+        touch(&mut norm, &mut shell, WebPointerKind::Down, 3, 150.0);
+        pen(&mut norm, &mut shell, WebPointerKind::Move, 1, 160.0);
+        touch(&mut norm, &mut shell, WebPointerKind::Up, 3, 170.0);
+        pen(&mut norm, &mut shell, WebPointerKind::Up, 0, 180.0);
+        assert_eq!(*content.0.lock().unwrap(), ["pen 1 [Hover]", "pen 1 [Down]", "pen 1 [Move]", "pen 1 [Move]", "pen 1 [Up]"],
+            "palms landing and lifting during the stroke stay rejected and the stroke ends only with its own lift");
+
+        open_menu(&mut shell, 3);
+        pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 200.0);
+        assert!(press(&mut norm, &mut shell, 4, 300.0).is_empty(), "a palm landing while the pencil hovers keeps the menu open");
+        assert_eq!(press(&mut norm, &mut shell, 5, 400.0), [PopupSlot::Menu], "a finger closes the menu after the pencil left hover range during the last touch");
     }
 
     #[test]
