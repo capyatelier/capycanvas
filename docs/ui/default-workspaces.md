@@ -168,10 +168,10 @@ portrait and landscape so the canvas remains drawable beside or above it.
 selection tools, which on a vector layer starts with Select paths and Edit
 points; see [selection tools](selection-tools.md) and
 [vector layers](vector-layers.md#moving-paths).
-**Filters** opens **Filter Type → Filters → Properties**. Choosing a filter
-inserts it above the selected layer, or replaces the selected filter while
-keeping its identity, mask and clipping. Cancel deletes the selected filter and
-closes the drawer, as one undoable step.
+**Filters** opens the Filters picker in every workspace. Choosing a filter
+tries it on the drawing with the bottom settings bar without adding a layer;
+Apply (✓) commits it as one undoable step, and Cancel (✕) or Escape discards
+the try.
 
 Crop uses the existing [crop bar](canvas-action-bar.md#crop), while Clone and
 Healing retain their [retouching controls](../internals/brushes.md#clone-stamp).

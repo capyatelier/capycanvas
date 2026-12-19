@@ -1330,21 +1330,21 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn settings_bar_source(&self) -> Option<settings::SettingsBarSource> {
-        if self.state.workspace.layout.fixed_settings() {
-            if let Some(filter) = self.filter_settings_bar() {
-                return Some(filter);
-            }
-            if let Some((key, entries)) = self.state.settings_bar_items() {
-                let label = self.state.settings_bar_title(key);
-                let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
-                return Some(settings::SettingsBarSource {
-                    key: key.into(),
-                    label,
-                    items,
-                    entries,
-                    completion: Vec::new(),
-                });
-            }
+        if let Some(filter) = self.filter_settings_bar() {
+            return Some(filter);
+        }
+        if self.state.workspace.layout.fixed_settings()
+            && let Some((key, entries)) = self.state.settings_bar_items()
+        {
+            let label = self.state.settings_bar_title(key);
+            let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
+            return Some(settings::SettingsBarSource {
+                key: key.into(),
+                label,
+                items,
+                entries,
+                completion: Vec::new(),
+            });
         }
         self.brush_settings_bar()
     }
@@ -1365,7 +1365,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let language = self.localization().language();
         let toolbar = ToolbarContext { generation: 0, ..self.state.toolbar_context() };
         if !suppressed
-            && self.state.workspace.layout.fixed_settings()
             && let Some(trial) = self.filter_trial.as_ref()
             && let Some(prev) = self.canvas_bar.settings_key.as_ref()
             && prev.language == language

@@ -72,7 +72,7 @@ impl ColorPanelStage {
 }
 
 #[derive(Clone, Copy)]
-pub enum ListPanel { Adjustments { split: bool }, FilterTypes, Navigator }
+pub enum ListPanel { Adjustments, FilterTypes, Navigator }
 
 pub struct ListPanelLayout {
     pub viewport: Rect,
@@ -87,14 +87,14 @@ impl ListPanel {
     fn fixed_height(self, m: &CapyMetrics) -> f32 { 2. * m.spacing.panel_inset + m.control_height + self.gap(m) }
 
     pub fn adjustments_height(list: &super::charts::AdjustmentsLayout<'_>, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
-        let fixed = Self::Adjustments { split: false }.fixed_height(m);
+        let fixed = Self::Adjustments.fixed_height(m);
         (fixed + list.content_height, Some(PanelScrollMeasurement {
             fixed_height: fixed - m.spacing.panel_inset, unit_height: list.first_unit_height(),
         }))
     }
 
     pub fn filter_types_height(rows: usize, m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
-        (Self::FilterTypes.fixed_height(m) + rows as f32 * (filter_types::ROW_HEIGHT + m.spacing.xs), None)
+        (2. * m.spacing.panel_inset + rows as f32 * (filter_types::ROW_HEIGHT + m.spacing.xs), None)
     }
 
     pub fn navigator_height(width: f32, document: [u32; 2], m: &CapyMetrics) -> (f32, Option<PanelScrollMeasurement>) {
@@ -104,7 +104,7 @@ impl ListPanel {
     }
     pub fn layout(self, body: Rect, m: &CapyMetrics) -> Option<ListPanelLayout> {
         let (min_body, min_content) = match self {
-            Self::Adjustments { .. } => ([adjustments::MIN_BODY_WIDTH, adjustments::MIN_BODY_HEIGHT], [adjustments::MIN_HEADER_WIDTH, adjustments::MIN_LIST_HEIGHT]),
+            Self::Adjustments => ([adjustments::MIN_BODY_WIDTH, adjustments::MIN_BODY_HEIGHT], [adjustments::MIN_HEADER_WIDTH, adjustments::MIN_LIST_HEIGHT]),
             Self::FilterTypes => ([filter_types::MIN_BODY_WIDTH, filter_types::MIN_BODY_HEIGHT], [filter_types::MIN_LIST_WIDTH, filter_types::MIN_LIST_HEIGHT]),
             Self::Navigator => ([navigator::MIN_BODY_WIDTH, navigator::MIN_BODY_HEIGHT], [navigator::MIN_OVERVIEW_SIZE; 2]),
         };
@@ -114,17 +114,14 @@ impl ListPanel {
         let gap = self.gap(m);
         let reserve = m.control_height + gap;
         let (before, after) = match self {
-            Self::Adjustments { split: true } => (pad, pad),
-            Self::Adjustments { split: false } => (pad + reserve, pad),
-            _ => (pad, pad + reserve),
+            Self::Adjustments => (pad + reserve, pad),
+            Self::FilterTypes => (pad, pad),
+            Self::Navigator => (pad, pad + reserve),
         };
         let content = place(body, across, Span::Fill { before, after, min: min_content[1] });
-        let top = if matches!(self, Self::Adjustments { .. }) { body.y + pad } else { content.max_y() + gap };
+        let top = if matches!(self, Self::Adjustments) { body.y + pad } else { content.max_y() + gap };
         let viewport = match self {
-            Self::Adjustments { split } => {
-                let y = if split { body.y } else { content.y };
-                Rect::new(body.x, y, body.width, body.max_y() - y)
-            }
+            Self::Adjustments => Rect::new(body.x, content.y, body.width, body.max_y() - content.y),
             _ => content,
         };
         Some(ListPanelLayout { viewport, content, controls: Rect::new(content.x, top, content.width, m.control_height) })
@@ -145,10 +142,6 @@ impl ListPanelLayout {
     }
     pub fn filter_rows(&self, count: usize, m: &CapyMetrics) -> VirtualList {
         VirtualList::new(count, filter_types::ROW_HEIGHT + m.spacing.xs, filter_types::ROW_HEIGHT)
-    }
-    pub fn cancel_button(&self, label_width: f32, m: &CapyMetrics) -> Rect {
-        let width = (label_width + 2.0 * m.spacing.xl).clamp(filter_types::CANCEL_LABEL_MIN_WIDTH, self.controls.width);
-        place(self.controls, Span::start(0.0, width), Span::FILL)
     }
     pub fn navigator_buttons(&self, m: &CapyMetrics) -> impl Iterator<Item = Rect> {
         let grid = Grid::new(NAVIGATOR_COMMANDS.len(), self.controls.height).gap(m.spacing.sm, 0.0).min_cell(navigator::MIN_BUTTON_WIDTH);

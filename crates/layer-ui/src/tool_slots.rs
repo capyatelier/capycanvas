@@ -1318,7 +1318,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     item: ToolSetItem {
                         label: choice.label,
                         icon: choice.category_icon,
-                        action: UiAction::Effect { action: EffectAction::TryFilter { effect: choice.id.clone() } },
+                        action: choice.action,
                         tap_action: None,
                         selected: active_program == Some(choice.id.as_ref()),
                         enabled,

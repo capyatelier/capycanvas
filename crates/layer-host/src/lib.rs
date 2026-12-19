@@ -1913,7 +1913,7 @@ mod tests {
         host.dispatch_user_action(UiAction::Invoke { command: CommandId::MergeDown }).unwrap();
         settle(&mut host, &|host| notice(host, MessageId::DOCUMENTS_FILTER_APPLY_REFUSED));
         assert!(host.session.engine().document().scene().same_artwork(with_filter.scene()), "a refused Apply leaves the drawing as it was");
-        host.dispatch_user_action(UiAction::Effect { action: EffectAction::CancelFilter }).unwrap();
+        host.dispatch_user_action(UiAction::Layer { action: layer_ui::LayerAction::Delete { id: layer_ui::occurrence_token(swirl) } }).unwrap();
         settle(&mut host, &|host| host.session.engine().document().scene().occurrence(swirl).is_none());
         host.dispatch_user_action(UiAction::Invoke { command: CommandId::Undo }).unwrap();
         settle(&mut host, &|host| host.session.engine().document().scene().effect(swirl).is_some());

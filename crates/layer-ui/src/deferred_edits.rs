@@ -185,7 +185,7 @@ fn wet_use(action: &UiAction) -> Option<WetUse> {
             EffectAction::AutoLevels { .. } | EffectAction::TargetCurve { .. } | EffectAction::Calibrate { .. } => Some(Reads),
             EffectAction::ImportLookup { .. } | EffectAction::LookupPreset { .. } | EffectAction::SelectPage { .. } | EffectAction::CurveSelectPoint { .. }
                 | EffectAction::CurveRemoveAt { .. } | EffectAction::CurveContact { .. } | EffectAction::CurveKey { .. } | EffectAction::CurveNumber { .. }
-                | EffectAction::CancelFilter | EffectAction::UseCurrentColor { .. } | EffectAction::Gesture { .. } | EffectAction::Insert { .. }
+                | EffectAction::UseCurrentColor { .. } | EffectAction::Gesture { .. } | EffectAction::Insert { .. }
                 | EffectAction::InsertAttached { .. } | EffectAction::TryFilter { .. } | EffectAction::TrialScope { .. } | EffectAction::ApplyTrial { .. } | EffectAction::DiscardTrial { .. }
                 | EffectAction::LayerOpacity { .. } | EffectAction::Set { .. } | EffectAction::Reset { .. }
                 | EffectAction::Number { .. } | EffectAction::CurvePoint { .. } | EffectAction::Gradient { .. } | EffectAction::ImportPaper { .. }

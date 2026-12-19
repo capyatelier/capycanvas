@@ -138,11 +138,11 @@ NAV-11|navigator|histogram source dropdown|tap|chooses the histogram source|hist
 NAV-12|navigator|histogram logarithmic check|tap|switches to a logarithmic scale|histogram.rs:104|histogram|id:histogram-log|*
 PRP-01|properties|Add Filter button|tap|opens the filter picker|effects.rs:413|workspace|label:Add Filter|M & O:id:menu-tone
 PRP-02|properties|properties page dropdown|tap|chooses the properties page|effects.rs:344|fx:color/selective-color|button:Reds|M & O:label:Yellows
-PRP-03|properties|Cancel filter button|tap|cancels the live filter|effects.rs:351|filtertypes>tap@label:Add Filter>tap@id:menu-tone>tap@id:menu-brightness-contrast|id:filter-types-cancel|A:CancelFilter & X:any:Brightness / Contrast layer row
+PRP-03|properties|Cancel filter button|tap|cancels the live filter|effects.rs:351|workspace>tap@id:panel-tab-adjustments>tap@button:Brightness / Contrast|id:settings-bar-filter-cancel|A:DiscardTrial & X:id:settings-bar-filter-cancel
 PRP-04|properties|stroke recording button|tap|starts or stops the stroke recording|effects.rs:354|diagnostics|id:stroke-recording|A:StrokeRecording
 PRP-05|properties|filter category dropdown|tap|filters the picker by category|effects.rs:386|workspace|label:Add Filter|M & O:id:menu-tone
 PRP-06|properties|filter search field|type:blur|searches the filters|effects.rs:427|workspace>tap@id:panel-tab-adjustments>tap@label:Search filters|id:panel-input-*|O:label:Gaussian Blur & X:label:Curves
-PRP-07|properties|filter choice button|tap|adds the filter|effects.rs:594|workspace>tap@id:panel-tab-adjustments|button:Curves|A:Insert { effect: "curves" } & O:id:property-rgb-curve
+PRP-07|properties|filter choice button|tap|tries the filter|effects.rs:594|workspace>tap@id:panel-tab-adjustments|button:Curves|A:TryFilter { effect: "curves" } & O:id:settings-bar-filter-apply
 PRP-08|properties|property resource choice dropdown|tap|picks the resource|effects.rs:733|fx:color/color-lookup-lut|button:Original|M
 PRP-09|properties|property resource popover button|tap|picks the resource|effects.rs:755|fx:tone/curves>tap@button:Sample point|id:menu-pick-black-point|A:Effect
 PRP-10|properties|property picker button|tap|opens the picker|effects.rs:768|fx:tone/curves|button:Target adjustment|A:TargetCurve

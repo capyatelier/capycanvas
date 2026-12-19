@@ -108,7 +108,11 @@ fn panel_reveal_uses_the_phone_drawer_for_every_registered_panel_kind() {
         s.reveal_panel(panel).unwrap();
         let drawer = s.state.customization.drawer.as_ref().unwrap();
         assert!(matches!(drawer.anchor, DrawerAnchor::Phone { .. }));
-        assert!(drawer.panels().any(|shown| shown == panel), "{panel:?}");
+        assert!(
+            drawer.panels().any(|shown| shown == panel)
+                || (panel == Panel::Adjustments && drawer.picker == Some(DrawerPicker::Filters)),
+            "{panel:?}"
+        );
         assert_eq!(serde_json::to_vec(&s.state.workspace.layout).unwrap(), before, "{panel:?}");
     }
 }

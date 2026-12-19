@@ -102,9 +102,6 @@ impl DrawerPicker {
     }
 
     pub const fn settings_bar_clearance(self, fixed_settings: bool, phone: bool) -> f32 {
-        if !fixed_settings {
-            return 0.0;
-        }
         match self {
             Self::Filters => {
                 crate::CANVAS_BAR_MARGIN
@@ -112,10 +109,10 @@ impl DrawerPicker {
                     - crate::TWO_ROW_OUTER_PADDING
                     + WORKSPACE_SPACING
             }
-            Self::FillAndShape | Self::Select => {
+            Self::FillAndShape | Self::Select if fixed_settings => {
                 crate::CANVAS_BAR_MARGIN + TILE_SIZE + WORKSPACE_SPACING
             }
-            Self::Brush { .. } => 0.0,
+            _ => 0.0,
         }
     }
 }
@@ -737,7 +734,7 @@ impl ToolbarControl {
             Self::Command { command: CommandId::Eraser } if fixed_settings => Some(DrawerPicker::Brush { family: crate::BrushSetFamily::Eraser }),
             Self::ToolSlot { slot: ToolSlotId::Fill | ToolSlotId::Bucket } if fixed_settings => Some(DrawerPicker::FillAndShape),
             Self::Command { command: CommandId::Select | CommandId::Lasso } if fixed_settings => Some(DrawerPicker::Select),
-            Self::Panel { panel: Panel::Adjustments } if fixed_settings => Some(DrawerPicker::Filters),
+            Self::Panel { panel: Panel::Adjustments } => Some(DrawerPicker::Filters),
             _ => None,
         }
     }
@@ -786,7 +783,6 @@ impl ToolbarControl {
             Self::Color | Self::Panel {panel:Panel::Color} => Some(vec![vec![Panel::Color, Panel::Palettes]]),
             Self::BrushSizeSlider | Self::BrushStrengthSlider => Some(vec![vec![Panel::ToolSettings]]),
             Self::ToolOptions { .. } => Some(vec![vec![Panel::Brushes], vec![Panel::ToolSettings]]),
-            Self::Panel { panel: Panel::Adjustments } => Some(vec![vec![Panel::FilterTypes], vec![Panel::Adjustments], vec![Panel::Properties]]),
             Self::Panel { panel } => Some(vec![vec![panel]]),
             _ => None,
         }

@@ -110,13 +110,8 @@ impl<B: CanvasRenderer> UiSession<B> {
         let speculative_idle = idle && !self.region_tools.requesting() && demand == layer_render::FrameDemand::Wait;
         self.engine.backend().shader_idle(idle, speculative_idle);
     }
-    pub(crate) fn filter_drawer_open(&self) -> bool {
-        self.state.customization.drawer.as_ref().is_some_and(|d|
-            d.columns.iter().flatten().any(|p| *p == Panel::FilterTypes))
-    }
     pub(crate) fn filter_list_open(&self) -> bool {
-        self.filter_drawer_open()
-            || self.state.customization.drawer.as_ref().is_some_and(|d| d.picker == Some(DrawerPicker::Filters))
+        self.state.customization.drawer.as_ref().is_some_and(|d| d.picker == Some(DrawerPicker::Filters))
     }
     pub(crate) fn open_filter_picker(&mut self) {
         let document = self.engine.document();
@@ -278,7 +273,6 @@ pub enum EffectAction {
     CurveContact { layer:u64, key:String, epoch:u64, phase:ContactPhase, point:[f32;2], extent:[f32;2] },
     CurveKey { layer:u64, key:String, epoch:u64, key_event:String, pressed:bool, repeat:bool, modifiers:Modifiers },
     CurveNumber { layer:u64, key:String, epoch:u64, axis:CurveAxis, operation:NumericOperation },
-    CancelFilter,
     UseCurrentColor { layer: u64, key: String },
     /// Live property editing uses the same validation as individual actions,
     /// with one history entry on release and restoration on cancellation.
@@ -415,7 +409,7 @@ pub(super) fn catalog(
             label: resource_label(&id.program.label, l),
             icon: id.icon.clone(),
             action: UiAction::Effect {
-                action: EffectAction::Insert {
+                action: EffectAction::TryFilter {
                     effect: id.program.id.clone(),
                 },
             },
@@ -786,7 +780,7 @@ enum EffectPlacement {
     Paper,
     WholeImage,
     Attached(OccurrenceHandle),
-    Legacy { current: Option<OccurrenceHandle>, choosing: bool },
+    Legacy { current: Option<OccurrenceHandle> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -958,25 +952,14 @@ fn resolve_effect_placement(
             let index = entries.iter().position(|h| *h == top).ok_or("Missing destination layer")?;
             Ok(EffectTarget { parent, stack, index, attachment })
         }
-        EffectPlacement::Legacy { current, choosing } => {
-            let occurrence = current.and_then(|id| scene.occurrence(id));
-            let attaches = choosing
-                && current.is_some_and(|id| scene.eligible_target(id))
-                && occurrence.is_some_and(|o| o.attachment == layer_core::Attachment::Clip);
-            let top = current.map(|id| if choosing && (generator || attaches) { id } else { doc.clipping_stack_top(id).unwrap_or(id) });
+        EffectPlacement::Legacy { current } => {
+            let top = current.map(|id| doc.clipping_stack_top(id).unwrap_or(id));
             let parent = current.and_then(|id| scene.parent(id));
             let stack = top.and_then(|id| scene.stack(id)).unwrap_or(doc.composition().result);
             let entries = &doc.artwork.stacks.get(stack).ok_or("Missing containing stack")?.entries;
             let index = top.and_then(|id| entries.iter().position(|h| *h == id)).unwrap_or(0);
-            let (index, insertion_attachment) = if generator { doc.content_insertion(parent, index) } else { (index, layer_core::Attachment::None) };
-            let attachment = if choosing && generator {
-                insertion_attachment
-            } else if attaches {
-                layer_core::Attachment::Effect
-            } else {
-                layer_core::Attachment::None
-            };
-            Ok(EffectTarget { parent, stack, index, attachment })
+            let index = if generator { doc.content_insertion(parent, index).0 } else { index };
+            Ok(EffectTarget { parent, stack, index, attachment: layer_core::Attachment::None })
         }
     }
 }
@@ -2008,36 +1991,20 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Err(self.localization().text(MessageId::RESOURCES_ERROR_INVALID_LAYER_PROPERTY).to_string());
             }
         }
-        let choosing = destination.is_none() && self.filter_drawer_open();
         let catalog = self.effect_catalog.get(&effect).ok_or_else(|| self.state.localization.text(MessageId::RESOURCES_ERROR_UNKNOWN_FILTER).to_string())?;
         let paper = layer_core::paper::is_paper(&catalog.program);
         let doc = self.engine.document();
-        let scene = doc.scene();
         if paper && let Some(handle) = doc.bottom_paper() {
             return Ok(Some(FilterInsertion::Select(handle)));
         }
         let current = if paper { None } else { destination.map(|(owner, _)| owner).or(doc.working.occurrence) };
-        let occurrence = current.and_then(|id| scene.occurrence(id));
-        let replacing = choosing && current.and_then(|id| scene.effect(id)).is_some_and(|effect| effect.program.kind == catalog.program.kind);
-        if replacing && doc.is_locked(current.unwrap()) { return Err(self.state.localization.text(MessageId::RESOURCES_ERROR_LAYER_LOCKED).to_string()); }
-        if replacing && current.and_then(|id| scene.effect(id)).is_some_and(|effect| effect.program.id == catalog.program.id) { return Ok(None); }
         let application = self.initialize_effect_application(catalog, doc)?;
-        if replacing {
-            let current = current.unwrap();
-            let effect_handle = scene.effect_handle(current).ok_or("Missing adjustment")?;
-            let mut edits = doc.effect_edits(vec![RecordChange::replace(&doc.artwork.effects, effect_handle, Some(application)).map_err(str::to_string)?]).map_err(|error| error.to_string())?;
-            let mut occurrence = occurrence.unwrap().clone();
-            occurrence.content = OccurrenceContent::Effect(effect_handle);
-            edits.push(Edit::Occurrence(RecordChange::replace(&doc.artwork.occurrences, current, Some(occurrence)).map_err(str::to_string)?));
-            edits.push(Edit::Working(select_occurrence_working(&doc.working, current, false)));
-            return Ok(Some(FilterInsertion::Edit(Box::new(Edit::Batch(edits)), Vec::new())));
-        }
         let placement = if paper {
             EffectPlacement::Paper
         } else if let Some((owner, _)) = destination {
             EffectPlacement::Attached(owner)
         } else {
-            EffectPlacement::Legacy { current, choosing }
+            EffectPlacement::Legacy { current }
         };
         let target = resolve_effect_placement(doc, &catalog.program, placement)?;
         if target.parent.is_some_and(|id| doc.is_locked(id)) {
@@ -2062,8 +2029,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         layer_render::FilterPreparation::new(key, program, scene)
     }
     fn insert_effect(&mut self, effect: Arc<str>, destination: Option<(OccurrenceHandle, u64)>) -> GateResult<()> {
-        let choosing = destination.is_none() && self.filter_drawer_open();
-        if !choosing && self.state.customization.drawer.as_ref().is_none_or(|d| d.layer_properties.is_none()) {
+        if self.state.customization.drawer.as_ref().is_none_or(|d| d.layer_properties.is_none()) {
             self.check_session_gate()?;
         }
         match self.filter_insertion(effect, destination)? {
@@ -2071,13 +2037,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(FilterInsertion::Edit(edit, operations)) => self.layer_edit_with(*edit, operations)?,
             None => return Ok(()),
         }
-        if !choosing {
-            self.state.customization.expanded = None;
-            if let Some(drawer) = self.state.customization.drawer.as_mut().filter(|d| d.layer_properties.is_some()) {
-                drawer.layer_properties = Some(true);
-            } else {
-                self.try_mutate_session(|m| m.workspace.layout.reveal_after(Panel::Properties, Panel::Adjustments))?;
-            }
+        self.state.customization.expanded = None;
+        if let Some(drawer) = self.state.customization.drawer.as_mut().filter(|d| d.layer_properties.is_some()) {
+            drawer.layer_properties = Some(true);
+        } else {
+            self.try_mutate_session(|m| m.workspace.layout.reveal_after(Panel::Properties, Panel::Adjustments))?;
         }
         Ok(())
     }
@@ -2297,14 +2261,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let mut point=points[index];point[axis]+=(if modifiers.shift{10.}else{1.})*direction/255.;
                 if axis==0 {let Some(x)=curves::point_between(point[0],points[index-1][0],points[index+1][0]) else{return Ok(());};point[0]=x;}else{point[1]=point[1].clamp(0.,1.);}
                 self.property_editor_mut_for(layer).press_key(&key_event);return self.effect_gesture_action(phase,action(point,false));
-            }
-            EffectAction::CancelFilter => {
-                let doc = self.engine.document();
-                if let Some(handle) = doc.working.occurrence.filter(|handle| doc.scene().effect(*handle).is_some()) {
-                    self.layer_action(LayerAction::Delete { id: occurrence_token(handle) })?;
-                }
-                self.state.customization.drawer = None;
-                self.state.customization.expanded = None;
             }
             EffectAction::UseCurrentColor { layer, ref key }
             | EffectAction::Number { layer, ref key, .. }

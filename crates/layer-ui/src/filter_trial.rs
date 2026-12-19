@@ -362,10 +362,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    pub(crate) fn pick_filter_trial(&mut self, effect: Arc<str>) -> Result<u32, String> {
-        if !self.state.workspace.layout.fixed_settings() {
-            return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string());
+    pub(crate) fn sync_filter_picker_selection(&mut self) -> bool {
+        let doc = self.engine.document();
+        let next = self.filter_trial.as_ref()
+            .map(|trial| trial.draft().program.id.clone())
+            .or_else(|| doc.working.occurrence.and_then(|handle| doc.scene().effect(handle)).map(|effect| effect.program.id.clone()));
+        if self.state.filter_picker.selected == next {
+            false
+        } else {
+            self.state.filter_picker.selected = next;
+            true
         }
+    }
+
+    pub(crate) fn pick_filter_trial(&mut self, effect: Arc<str>) -> Result<u32, String> {
         if self.filter_trial.as_ref().is_some_and(|trial| trial.program_id() == effect.as_ref()) {
             return self.finish_filter_trial(FilterTrialEnd::Discard);
         }
@@ -390,7 +400,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             (site, edited, plan, candidate)
         };
         self.install_filter_trial(site, edited, plan, candidate);
-        Ok(regions::COMMANDS | regions::SETTINGS_BAR)
+        let picker_region = if self.sync_filter_picker_selection() { regions::DOCUMENT } else { 0 };
+        Ok(regions::COMMANDS | regions::SETTINGS_BAR | picker_region)
     }
 
     pub(crate) fn try_open_filter_row_trial(&mut self, handle: OccurrenceHandle) -> Result<bool, String> {
@@ -517,8 +528,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine.set_fill_preview(None);
         }
         self.release_scene_preview(ScenePreviewOwner::FilterTrial);
+        let picker_region = if self.sync_filter_picker_selection() { regions::DOCUMENT } else { 0 };
         self.refresh_commands();
-        let changed = regions::COMMANDS | regions::SETTINGS_BAR | regions::HOST;
+        let changed = regions::COMMANDS | regions::SETTINGS_BAR | regions::HOST | picker_region;
         self.defer_publication(UiChange { regions: changed, canvas_wake: true, ..Default::default() });
         changed
     }

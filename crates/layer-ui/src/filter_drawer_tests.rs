@@ -21,39 +21,37 @@ fn filters() -> (UiSession<Recorder>, u32) {
 #[test]
 fn filter_drawer_replaces_the_selected_layer_after_reopening_and_cancel_is_undoable() {
     let (mut s, opener) = filters();
-    assert_eq!(s.state.customization.drawer.as_ref().unwrap().columns,
-        [vec![Panel::FilterTypes], vec![Panel::Adjustments], vec![Panel::Properties]]);
-    assert!(s.state.adjustments.iter().all(|c| Some(&c.category) == s.state.filter_picker.category.as_ref()));
-    let base=s.engine.document().scene().order()[0];let paper=s.engine.document().scene().order()[1];
-    insert_effect(&mut s, "brightness_contrast");
-    let id = s.engine.document().working.occurrence.unwrap();
-    assert_eq!(s.engine.document().scene().order(), &[id,base,paper]);
-    assert!(s.filter_drawer_open());
+    assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
+    assert!(s.filter_list_open());
+    let before = s.engine.document().clone();
+    let before_layers = s.engine.document().scene().order().len();
+    let choice = s.state.adjustments.iter().find(|c| c.id.as_ref() == "brightness_contrast")
+        .or_else(|| s.state.adjustments.first())
+        .unwrap()
+        .clone();
+    assert!(matches!(choice.action, UiAction::Effect { action: EffectAction::TryFilter { .. } }));
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "brightness_contrast".into() } }).unwrap();
+    assert!(s.has_filter_trial());
+    assert_eq!(s.engine.document().scene().order().len(), before_layers);
+    assert_eq!(s.state.filter_picker.selected.as_deref(), Some("brightness_contrast"));
+    let trial_layer = s.filter_trial.as_ref().unwrap().properties.layer.unwrap();
     s.dispatch(UiAction::Effect { action: EffectAction::Set {
-        layer: occurrence_token(id), key: "brightness".into(), value: layer_core::EffectValue::Number(0.3),
+        layer: trial_layer, key: "brightness".into(), value: layer_core::EffectValue::Number(0.3),
     } }).unwrap();
-    let edited=s.engine.document().clone();
-    let application=edited.scene().effect_handle(id).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id: opener }).unwrap();
-    assert!(!s.filter_drawer_open());
+    assert!(!s.filter_list_open());
+    assert!(s.has_filter_trial());
     s.dispatch(UiAction::ActivateHeaderItem { id: opener }).unwrap();
-    assert_live_artwork_eq(s.engine.document(),&edited);
-    insert_effect(&mut s, "curves");
-    assert_eq!(s.engine.document().working.occurrence.unwrap(), id);
-    assert_eq!(s.engine.document().scene().order().len(), 3);
+    assert!(s.filter_list_open());
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "curves".into() } }).unwrap();
     assert_eq!(s.state.filter_picker.selected.as_deref(), Some("curves"));
-    assert_eq!(s.engine.document().artwork.effects.get(application).unwrap().program.id.as_ref(), "curves");
-    assert_eq!(package_roundtrip(s.engine.document()).artwork.effects.len(),edited.artwork.effects.len());
-    invoke(&mut s, CommandId::Undo);
-    assert_live_artwork_eq(s.engine.document(),&edited);
-    assert_eq!(s.engine.document().artwork.effects.get(application), edited.artwork.effects.get(application));
-    invoke(&mut s, CommandId::Redo);
-    s.dispatch(UiAction::Effect { action: EffectAction::CancelFilter }).unwrap();
-    assert!(!s.filter_drawer_open());
-    assert!(s.engine.document().scene().occurrence(id).is_none());
-    assert_eq!(s.engine.document().artwork.effects.len(),1);
-    invoke(&mut s, CommandId::Undo);
-    assert!(s.engine.document().scene().occurrence(id).is_some());
+    assert_eq!(s.engine.document().scene().order().len(), before_layers);
+    let serial = s.filter_trial.as_ref().unwrap().serial;
+    s.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial } }).unwrap();
+    assert!(!s.has_filter_trial());
+    assert!(!s.filter_list_open());
+    assert_live_artwork_eq(s.engine.document(), &before);
+    assert!(!s.command(CommandId::Undo).enabled);
 }
 
 #[test]
@@ -66,20 +64,20 @@ fn filter_replacement_and_undo_preserve_literal_renamed_layer_names() {
     s.dispatch(UiAction::Layer { action: LayerAction::Rename {
         id: occurrence_token(id), name: name.into(),
     } }).unwrap();
-    assert!(s.filter_drawer_open());
-    insert_effect(&mut s, "curves");
-    let layer = s.engine.document().scene().occurrence(id).unwrap();
-    assert_eq!(s.state.layer_properties.title, format!("{name} (Curves)"));
-    assert_eq!(layer.name.as_ref(), name);
-    assert_eq!(s.engine.document().scene().effect(id).unwrap().program.id.as_ref(), "curves");
-    invoke(&mut s, CommandId::Undo);
     let layer = s.engine.document().scene().occurrence(id).unwrap();
     assert_eq!(s.state.layer_properties.title, format!("{name} (Brightness / Contrast)"));
     assert_eq!(layer.name.as_ref(), name);
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "curves".into() } }).unwrap();
+    assert!(s.has_filter_trial());
+    assert_eq!(s.engine.document().scene().occurrence(id).unwrap().name.as_ref(), name);
     assert_eq!(s.engine.document().scene().effect(id).unwrap().program.id.as_ref(), "brightness_contrast");
+    let serial = s.filter_trial.as_ref().unwrap().serial;
+    s.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial } }).unwrap();
+    invoke(&mut s, CommandId::Undo);
+    assert_eq!(s.state.layer_properties.title, "Brightness / Contrast");
     invoke(&mut s, CommandId::Redo);
     assert_eq!(s.engine.document().scene().occurrence(id).unwrap().name.as_ref(), name);
-    assert_eq!(s.state.layer_properties.title, format!("{name} (Curves)"));
+    assert_eq!(s.state.layer_properties.title, format!("{name} (Brightness / Contrast)"));
 }
 
 #[test]
@@ -91,17 +89,21 @@ fn the_filter_drawer_masks_a_new_effect_but_never_the_one_it_replaces() {
         Point { x: 250., y: 200. },
     ])
     .unwrap();
-    s.layer_edit(effect_test_selection_edit(s.engine.document(),Some(selection.clone()))).unwrap();
-    insert_effect(&mut s, "brightness_contrast");
-    let id = s.engine.document().working.occurrence.unwrap();
-    let mask=s.engine.document().scene().mask(id).map(|(use_,_)|use_.clone()).expect("a new effect takes the selection");
-    assert_eq!(crate::session::test_support::stored_selection(&mut s, mask.source), Some(selection.clone()));
-    invoke(&mut s, CommandId::Reselect);
-    s.frame(2, 2).unwrap();
-    insert_effect(&mut s, "curves");
-    assert_eq!(s.engine.document().working.occurrence.unwrap(), id, "the drawer replaces the effect");
-    assert_eq!(s.engine.document().scene().mask(id).map(|(use_,_)|use_.clone()), Some(mask), "and keeps its mask");
-    assert_eq!(s.engine.document().working.selection, Some(selection), "replacing leaves the selection");
+    s.layer_edit(effect_test_selection_edit(s.engine.document(), Some(selection.clone()))).unwrap();
+    let before_layers = s.engine.document().scene().order().len();
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "brightness_contrast".into() } }).unwrap();
+    assert!(s.filter_trial.as_ref().unwrap().plan.has_mask(), "a tried effect takes the selection");
+    assert_eq!(s.engine.document().scene().order().len(), before_layers);
+    assert_eq!(s.engine.document().working.selection, Some(selection.clone()));
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "curves".into() } }).unwrap();
+    assert!(s.filter_trial.as_ref().unwrap().plan.has_mask(), "switching tries keeps masking to the selection");
+    assert_eq!(s.engine.document().working.selection, Some(selection.clone()));
+    let serial = s.filter_trial.as_ref().unwrap().serial;
+    s.dispatch(UiAction::Effect { action: EffectAction::ApplyTrial { serial } }).unwrap();
+    assert!(!s.has_filter_trial());
+    assert_eq!(s.engine.document().scene().order().len(), before_layers + 1);
+    let committed = s.engine.document().working.occurrence.unwrap();
+    assert!(s.engine.document().scene().mask(committed).is_some(), "applying the try keeps its selection mask");
 }
 
 #[test]
@@ -483,16 +485,15 @@ fn all_layer_filter_entry_points_attach_to_the_captured_layer() {
 fn replacing_fill_generators_preserves_the_presence_or_absence_of_a_mask() {
     let (mut s, _) = filters();
     insert_effect(&mut s, "solid_color");
-    let id = s.engine.document().working.occurrence.unwrap();
-    assert!(s.engine.document().scene().mask(id).is_none());
+    let first = s.engine.document().working.occurrence.unwrap();
+    assert!(s.engine.document().scene().mask(first).is_none());
+    s.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: occurrence_token(first), replace: false } }).unwrap();
+    let mask = s.engine.document().scene().mask(first).map(|(use_, source)| (use_.clone(), source.clone())).unwrap();
     insert_effect(&mut s, "gradient_fill");
-    assert_eq!(s.engine.document().working.occurrence, Some(id));
-    assert!(s.engine.document().scene().mask(id).is_none());
-    s.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: occurrence_token(id), replace: false } }).unwrap();
-    let mask = s.engine.document().scene().mask(id).map(|(use_, source)| (use_.clone(), source.clone())).unwrap();
-    insert_effect(&mut s, "solid_color");
-    assert_eq!(s.engine.document().working.occurrence, Some(id));
-    assert_eq!(s.engine.document().scene().mask(id).map(|(use_, source)| (use_.clone(), source.clone())), Some(mask));
+    let second = s.engine.document().working.occurrence.unwrap();
+    assert_ne!(second, first);
+    assert!(s.engine.document().scene().mask(second).is_none());
+    assert_eq!(s.engine.document().scene().mask(first).map(|(use_, source)| (use_.clone(), source.clone())), Some(mask));
 }
 
 #[test]
@@ -516,27 +517,29 @@ fn new_adjustments_from_an_existing_owner_stay_above_its_relationships() {
 fn fill_insertion_preserves_existing_effect_owners_and_common_base() {
     let (mut s, _) = filters();let base=s.engine.document().working.occurrence.unwrap();
     layer(&mut s,LayerAction::New{group:false,clipped:true});let owner=s.engine.document().working.occurrence.unwrap();
-    insert_effect(&mut s,"curves");let curves=s.engine.document().working.occurrence.unwrap();
-    layer(&mut s,LayerAction::Select{id:occurrence_token(owner),mask:false});insert_effect(&mut s,"gaussian_blur");let blur=s.engine.document().working.occurrence.unwrap();
+    let attach = |s: &mut UiSession<Recorder>, effect: &str| {
+        s.dispatch(UiAction::Effect { action: EffectAction::InsertAttached {
+            effect: effect.into(), owner: occurrence_token(owner), epoch: s.state.document_file.epoch,
+        } }).unwrap();
+    };
+    attach(&mut s, "curves");let curves=s.engine.document().working.occurrence.unwrap();
+    attach(&mut s, "gaussian_blur");let blur=s.engine.document().working.occurrence.unwrap();
     layer(&mut s,LayerAction::Select{id:occurrence_token(owner),mask:false});layer(&mut s,LayerAction::New{group:false,clipped:true});let top=s.engine.document().working.occurrence.unwrap();
     for selected in [blur,owner,base] {
-        layer(&mut s,LayerAction::Select{id:occurrence_token(selected),mask:false});assert!(s.filter_drawer_open());let before=s.engine.document().clone();
+        layer(&mut s,LayerAction::Select{id:occurrence_token(selected),mask:false});let before=s.engine.document().clone();
         insert_effect(&mut s,"gradient_fill");let doc=s.engine.document();let fill=doc.working.occurrence.unwrap();
         assert_eq!(doc.scene().effect(fill).unwrap().program.kind,layer_core::EffectKind::Generator);
         for effect in [blur,curves]{assert_eq!(doc.scene().effect_owner(effect),Some(owner));}
-        for clip in [fill,owner,top]{assert_eq!(doc.scene().clipping_base(clip),Some(base));}
-        if selected!=base{assert!(doc.scene().position(fill)<doc.scene().position(curves));}
+        for clip in [owner,top]{assert_eq!(doc.scene().clipping_base(clip),Some(base));}
         invoke(&mut s,CommandId::Undo);assert_live_artwork_eq(s.engine.document(),&before);
     }
-    layer(&mut s,LayerAction::Select{id:occurrence_token(owner),mask:false});let before=s.engine.document().clone();
-    insert_effect(&mut s,"exposure");let added=s.engine.document().working.occurrence.unwrap();
-    assert_eq!(s.engine.document().scene().attached_effects(owner),[added,blur,curves]);
+    let before=s.engine.document().clone();
+    attach(&mut s, "exposure");let added=s.engine.document().working.occurrence.unwrap();
+    assert_eq!(s.engine.document().scene().attached_effects(owner),[curves,blur,added]);
     invoke(&mut s,CommandId::Undo);assert_live_artwork_eq(s.engine.document(),&before);
-    insert_effect(&mut s,"gradient_fill");let fill=s.engine.document().working.occurrence.unwrap();
-    assert_eq!(s.engine.document().scene().clipping_base(fill),Some(base));
+    layer(&mut s,LayerAction::Select{id:occurrence_token(owner),mask:false});
     let before=s.engine.document().clone();insert_effect(&mut s,"curves");let added=s.engine.document().working.occurrence.unwrap();
     assert_eq!(s.engine.document().scene().children(None)[0],added);assert_eq!(s.engine.document().scene().effect_owner(added),None);
-    assert_eq!(s.engine.document().scene().clipping_base(fill),Some(base));
     invoke(&mut s,CommandId::Undo);assert_live_artwork_eq(s.engine.document(),&before);
 }
 

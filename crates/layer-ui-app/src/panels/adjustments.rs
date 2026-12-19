@@ -58,42 +58,38 @@ impl PanelModule for AdjustmentsPanel {
 
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let (snapshot, m) = (ctx.snapshot, ctx.theme.metrics);
-        let split = matches!(ctx.slot, crate::hit::PanelSlot::Drawer(id) if crate::drawers::find_drawer(snapshot, id)
-            .is_some_and(|drawer| drawer.columns.iter().flatten().any(|panel| *panel == layer_ui::Panel::FilterTypes)));
-        let Some(panel) = (ListPanel::Adjustments { split }).layout(body, &m) else { return };
+        let Some(panel) = ListPanel::Adjustments.layout(body, &m) else { return };
         let picker = &snapshot.document.filter_picker;
-        if !split {
-            let categories = &snapshot.document.filter_categories;
-            let default_cat = snapshot.settings.localization.text(MessageId::COLOR_FEATURES_EXPORT_METADATA_ALL);
-            let selected = picker.category.as_deref()
-                .and_then(|id| categories.iter().find(|c| c.id.as_deref() == Some(id)))
-                .or_else(|| categories.first());
-            let active_cat = selected.map_or(default_cat.as_ref(), |c| c.label.as_ref());
+        let categories = &snapshot.document.filter_categories;
+        let default_cat = snapshot.settings.localization.text(MessageId::COLOR_FEATURES_EXPORT_METADATA_ALL);
+        let selected = picker.category.as_deref()
+            .and_then(|id| categories.iter().find(|c| c.id.as_deref() == Some(id)))
+            .or_else(|| categories.first());
+        let active_cat = selected.map_or(default_cat.as_ref(), |c| c.label.as_ref());
 
-            let (dd_r, search_r) = panel.adjustment_fields(&m);
-            if !self.search.paint(ctx, dd_r, picker.search_label.as_ref(), None) {
-                let model = ContextMenu { title: active_cat.into(), sections: vec![categories.iter().map(|cat| {
-                    menu_choice(cat.label.to_string(), UiAction::FilterPicker { action: FilterPickerAction::Category { category: cat.id.clone() } }, cat.id == picker.category)
-                }).collect()] };
-                let dropdown = if let Some(category) = selected {
-                    let (icon, field) = paint_category_icon(&mut ctx.paint, ctx.theme, dd_r, category.icon, m.spacing.sm);
-                    ctx.record(ElementKind::Icon, icon, Some(category.icon));
-                    field
-                } else { dd_r };
-                paint_context_menu_button(ctx, dropdown, layer_ui_kit::CapyMenuButton::ChoiceField, None, active_cat, category_menu_key(), (!categories.is_empty()).then_some(model));
-            }
-            let search_k = search_toggle_key();
-            let search_st = ctx.interaction_for_part(&PanelPartKey::Local(search_k), None).with(Interaction::SELECTED, self.search.opened());
-            paint_flat_icon_button(&mut ctx.paint, ctx.theme, search_r, "system-search-symbolic", m.icon.md, search_st);
-            ctx.record(ElementKind::Button, search_r, Some("system-search-symbolic"));
-            self.toggle_node.set(ctx.button_node(&PanelPartKey::Local(search_k)));
-            bind_panel_button(ctx, search_r, search_k, None, picker.search_label.as_ref(), PanelButtonOptions { toggled: Some(self.search.opened()), icon_only: true, ..Default::default() });
+        let (dd_r, search_r) = panel.adjustment_fields(&m);
+        if !self.search.paint(ctx, dd_r, picker.search_label.as_ref(), None) {
+            let model = ContextMenu { title: active_cat.into(), sections: vec![categories.iter().map(|cat| {
+                menu_choice(cat.label.to_string(), UiAction::FilterPicker { action: FilterPickerAction::Category { category: cat.id.clone() } }, cat.id == picker.category)
+            }).collect()] };
+            let dropdown = if let Some(category) = selected {
+                let (icon, field) = paint_category_icon(&mut ctx.paint, ctx.theme, dd_r, category.icon, m.spacing.sm);
+                ctx.record(ElementKind::Icon, icon, Some(category.icon));
+                field
+            } else { dd_r };
+            paint_context_menu_button(ctx, dropdown, layer_ui_kit::CapyMenuButton::ChoiceField, None, active_cat, category_menu_key(), (!categories.is_empty()).then_some(model));
         }
+        let search_k = search_toggle_key();
+        let search_st = ctx.interaction_for_part(&PanelPartKey::Local(search_k), None).with(Interaction::SELECTED, self.search.opened());
+        paint_flat_icon_button(&mut ctx.paint, ctx.theme, search_r, "system-search-symbolic", m.icon.md, search_st);
+        ctx.record(ElementKind::Button, search_r, Some("system-search-symbolic"));
+        self.toggle_node.set(ctx.button_node(&PanelPartKey::Local(search_k)));
+        bind_panel_button(ctx, search_r, search_k, None, picker.search_label.as_ref(), PanelButtonOptions { toggled: Some(self.search.opened()), icon_only: true, ..Default::default() });
         let adjustments = &snapshot.document.adjustments;
         if adjustments.is_empty() {
             ctx.text(panel.empty_label(&m), picker.empty_label.as_ref(), TextRole::CaptionSecondary, TextAlign::Center);
         } else {
-            let layout = AdjustmentsLayout::compute(adjustments, !split, panel.content.width, &m);
+            let layout = AdjustmentsLayout::compute(adjustments, true, panel.content.width, &m);
             ctx.with_scroll(panel.viewport, panel.scroll_height(layout.content_height), |ctx, scope| {
                 for (row, r, visible) in layout.rows(panel.content, panel.viewport, scope.offset_y) {
                     let item = match row {

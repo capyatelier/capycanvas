@@ -5827,16 +5827,17 @@ fn panel_buttons_activate_on_release_inside_the_mounted_control() {
     let t = h.tick();
     h.host.build_scene(h.viewport, 1.0, Some(true), t);
 
-    h.sync(vec![UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::FilterTypes, visible: true } }]);
-    let group = h.session.state().workspace.layout.panel_group(Panel::FilterTypes).unwrap();
-    h.sync(vec![UiAction::SelectPanelTab { group, panel: Panel::FilterTypes }]);
+    h.sync(vec![UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "brightness_contrast".into() } }]);
     let tree = h.tree();
-    let (_, cancel) = tree.invocable("filter-types-cancel");
+    let (_, cancel) = tree.invocable("settings-bar-filter-cancel");
     let cancel_at = rect_center(non_empty_bounds(cancel));
     assert!(h.pointer(ContactPhase::Down, cancel_at).ui_actions().next().is_none());
     assert!(h.pointer(ContactPhase::Up, outside).ui_actions().next().is_none());
     assert!(h.pointer(ContactPhase::Down, cancel_at).ui_actions().next().is_none());
-    assert!(h.pointer(ContactPhase::Up, cancel_at).ui_actions().eq([&UiAction::Effect { action: layer_ui::EffectAction::CancelFilter }]));
+    assert!(h.pointer(ContactPhase::Up, cancel_at).ui_actions().any(|a| matches!(
+        a,
+        UiAction::CanvasBarEdit { action, .. } if matches!(action.as_ref(), UiAction::Effect { action: layer_ui::EffectAction::DiscardTrial { .. } })
+    )));
 }
 
 #[test]

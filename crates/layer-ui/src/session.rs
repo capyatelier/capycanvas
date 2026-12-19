@@ -3930,7 +3930,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         )?);
                     }
                     PhoneAction::Picker { picker } => {
-                        if !self.state.workspace.layout.fixed_settings() {
+                        if picker != DrawerPicker::Filters && !self.state.workspace.layout.fixed_settings() {
                             return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string().into());
                         }
                         self.state.phone.menu = false;
@@ -8863,9 +8863,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.rulers.selected = None;
             self.refresh_tools();
         }
-        let doc = self.engine.document();
-        self.state.filter_picker.selected = doc.working.occurrence.and_then(|handle| doc.scene().effect(handle)).map(|effect| effect.program.id.clone());
-        let drawing_target = doc.drawing_target();
+        let _ = self.sync_filter_picker_selection();
+        let drawing_target = self.engine.document().drawing_target();
         self.end_dry_mask_session(drawing_target);
         let _ = self.follow_layer_brush();
         self.refresh_layer_presentation();

@@ -67,7 +67,6 @@ pub mod filter_types {
     pub const MIN_BODY_HEIGHT: f32 = 40.0;
     pub const MIN_LIST_WIDTH: f32 = 20.0;
     pub const MIN_LIST_HEIGHT: f32 = 24.0;
-    pub const CANCEL_LABEL_MIN_WIDTH: f32 = 12.0;
 }
 
 pub mod header {

@@ -269,11 +269,13 @@ fn m41_planner_scopes_generators_groups_locks_and_paper() {
             }),
         })
         .unwrap();
-    assert!(paint_workspace
+    paint_workspace
         .dispatch(UiAction::Effect {
             action: EffectAction::TryFilter { effect: "gaussian_blur".into() },
         })
-        .is_err());
+        .unwrap();
+    assert!(paint_workspace.has_filter_trial());
+    let _ = paint_workspace.discard_filter_trial();
     insert_effect(&mut paint_workspace, "gaussian_blur");
     assert!(!paint_workspace.has_filter_trial());
     assert!(paint_workspace
@@ -1376,7 +1378,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
         let mut other = session(Platform::Gtk);
         other.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Gtk)).unwrap();
         assert!(!other.state.workspace.layout.fixed_settings());
-        assert_eq!(ToolbarControl::Panel { panel: Panel::Adjustments }.drawer_picker_in(false), None);
+        assert_eq!(ToolbarControl::Panel { panel: Panel::Adjustments }.drawer_picker_in(false), Some(DrawerPicker::Filters));
         let before = other.engine.document().scene().order().len();
         other.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "gaussian_blur".into() } }).unwrap();
         assert!(!other.has_filter_trial());
@@ -1650,4 +1652,112 @@ fn filter_bar_cancel_button_discards_closes_list_and_checks_serial() {
     phone.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial: pserial } }).unwrap();
     assert!(!phone.has_filter_trial());
     assert!(phone.state.customization.drawer.is_none(), "✕ closes phone Filters list");
+}
+
+#[test]
+fn paint_and_photo_filters_panel_tries_on_drawing_on_desktop_and_phone() {
+    for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        for is_phone in [false, true] {
+            let mut s = session(Platform::Gtk);
+            s.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Gtk)).unwrap();
+            let vp = if is_phone { [390., 844.] } else { [1366., 1024.] };
+            s.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
+            assert!(!s.state.workspace.layout.fixed_settings());
+            assert_eq!(s.phone_layout().is_some(), is_phone);
+
+            let before_doc = s.engine.document().clone();
+            let before_layers = s.state.layers.len();
+            let before_undo = s.engine.undo_len();
+            let paint_handle = s.engine.document().working.occurrence.unwrap();
+
+            let choice_action = if is_phone {
+                s.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
+                assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
+                s.dispatch(UiAction::BrushLibrary {
+                    action: BrushLibraryAction::SetSearch { query: "Gaussian Blur".into() },
+                }).unwrap();
+                let view = s.build_drawer_picker_view(DrawerPicker::Filters, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy });
+                view.rows.iter().find(|r| r.key == DrawerPickerRowKey::Filter { id: "gaussian_blur".into() })
+                    .expect("phone Filters picker Gaussian Blur row")
+                    .item.action.clone()
+            } else {
+                s.state.adjustments.iter().find(|c| c.id.as_ref() == "gaussian_blur")
+                    .expect("desktop Filters panel Gaussian Blur choice")
+                    .action.clone()
+            };
+            assert!(matches!(choice_action, UiAction::Effect { action: EffectAction::TryFilter { .. } }));
+            s.dispatch(choice_action).unwrap();
+
+            assert!(s.has_filter_trial(), "{preset:?} phone={is_phone}: starts try");
+            assert_eq!(s.state.layers.len(), before_layers, "{preset:?} phone={is_phone}: adds no layer");
+            assert_eq!(s.state.filter_picker.selected.as_deref(), Some("gaussian_blur"));
+            let bar = s.state.settings_bar.as_ref().expect("filter settings bar shown");
+            assert_eq!(bar.key.as_deref(), Some("filter/gaussian_blur"));
+            assert_eq!(bar.completion.iter().filter_map(|i| i.setting_id()).collect::<Vec<_>>(), vec!["filter-cancel", "filter-apply"]);
+
+            let rev_before_slide = s.filter_trial.as_ref().unwrap().candidate.revision;
+            let trial_layer = s.filter_trial.as_ref().unwrap().properties.layer.unwrap();
+            let bar_ctx = bar.context;
+            s.dispatch(UiAction::CanvasBarEdit {
+                context: bar_ctx,
+                action: Box::new(UiAction::Effect {
+                    action: EffectAction::Set { layer: trial_layer, key: "sigma".into(), value: EffectValue::Number(14.0) },
+                }),
+            }).unwrap();
+            assert!(s.filter_trial.as_ref().unwrap().candidate.revision > rev_before_slide, "slider changes preview picture");
+            assert_eq!(s.engine.document().revision, before_doc.revision, "live doc stays untouched while trying");
+
+            invoke(&mut s, CommandId::ZenMode);
+            assert!(s.state.workspace.zen_mode || s.state.phone.hidden);
+            assert!(s.state.settings_bar.is_none(), "{preset:?} phone={is_phone}: zen hides filter bar");
+            invoke(&mut s, CommandId::ZenMode);
+            assert!(!s.state.workspace.zen_mode && !s.state.phone.hidden);
+            assert!(s.state.settings_bar.is_some(), "exiting zen restores filter bar");
+
+            let serial = trial_serial(&s);
+            s.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial } }).unwrap();
+            assert!(!s.has_filter_trial());
+            assert_live_artwork_eq(s.engine.document(), &before_doc);
+            assert_eq!(s.state.layers.len(), before_layers);
+            assert_eq!(s.engine.undo_len(), before_undo);
+
+            s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+            assert!(s.has_filter_trial());
+            let esc = s.input(UiInput::Key {
+                latin: None, key: "Escape".into(), pressed: true, repeat: false,
+                modifiers: Modifiers::default(), editing: false, divider: None,
+            }).unwrap();
+            assert!(esc.handled);
+            assert!(!s.has_filter_trial(), "Escape discards try");
+            assert_live_artwork_eq(s.engine.document(), &before_doc);
+            assert_eq!(s.state.layers.len(), before_layers);
+            assert_eq!(s.engine.undo_len(), before_undo);
+
+            s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+            let trial_layer = s.filter_trial.as_ref().unwrap().properties.layer.unwrap();
+            s.dispatch(UiAction::Effect {
+                action: EffectAction::Set { layer: trial_layer, key: "sigma".into(), value: EffectValue::Number(10.0) },
+            }).unwrap();
+            let serial = trial_serial(&s);
+            apply_trial(&mut s, serial).unwrap();
+            assert!(!s.has_filter_trial());
+            assert_eq!(s.engine.undo_len(), before_undo + 1, "Apply records one undo step");
+            let applied = s.engine.document().working.occurrence.unwrap();
+            assert_eq!(s.engine.document().scene().effect_owner(applied), Some(paint_handle));
+            assert_eq!(s.engine.document().scene().effect(applied).unwrap().value("sigma"), Some(&EffectValue::Number(10.0)));
+            invoke(&mut s, CommandId::Undo);
+            assert_live_artwork_eq(s.engine.document(), &before_doc);
+
+            if !is_phone {
+                let menu_layers_before = s.state.layers.len();
+                s.dispatch(UiAction::Effect { action: EffectAction::Insert { effect: "curves".into() } }).unwrap();
+                assert!(!s.has_filter_trial());
+                assert_eq!(s.state.layers.len(), menu_layers_before + 1, "Filter menu Insert still adds a filter layer");
+                let fx = s.engine.document().working.occurrence.unwrap();
+                layer(&mut s, LayerAction::SelectRow { id: occurrence_token(fx), extend: false, toggle: false });
+                assert!(!s.has_filter_trial(), "selecting an existing filter layer in {preset:?} keeps Properties unchanged");
+                assert_eq!(s.state.layer_properties.layer, Some(occurrence_token(fx)));
+            }
+        }
+    }
 }

@@ -3813,4 +3813,52 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn paint_and_photo_filters_panel_mounts_bar_and_applies_or_cancels() {
+        use layer_ui::WorkspacePreset;
+        for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+            for vp in [[1366.0, 1024.0], [390.0, 844.0]] {
+                let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+                s.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
+                let workspace = Box::new(layer_ui::WorkspaceState { layout: preset.layout(Platform::Gtk), ..s.state().workspace.clone() });
+                sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+                    UiAction::RestoreWorkspace { workspace },
+                ]);
+                let before_layers = s.state().layers.len();
+                let before_undo = s.engine().undo_len();
+                let choice_action = if vp[0] < 500.0 {
+                    sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+                        UiAction::Phone { action: layer_ui::PhoneAction::Picker { picker: layer_ui::DrawerPicker::Filters } },
+                    ]);
+                    UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }
+                } else {
+                    s.state().adjustments.iter().find(|c| c.id.as_ref() == "gaussian_blur").unwrap().action.clone()
+                };
+                sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [choice_action]);
+                assert!(s.has_filter_trial());
+                assert_eq!(s.state().layers.len(), before_layers);
+
+                let (_, cancel_r) = a11y_bounds(&mut host, "settings-bar-filter-cancel").expect("Cancel ✕ button");
+                let (_, apply_r) = a11y_bounds(&mut host, "settings-bar-filter-apply").expect("Apply ✓ button");
+                assert!(cancel_r.x + cancel_r.width <= apply_r.x + 0.5);
+
+                let cancelled = click_center(&mut host, cancel_r, 100);
+                sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, cancelled.into_ui_actions());
+                assert!(!s.has_filter_trial());
+                assert_eq!(s.state().layers.len(), before_layers);
+                assert_eq!(s.engine().undo_len(), before_undo);
+
+                sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+                    UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } },
+                ]);
+                let (_, apply_r) = a11y_bounds(&mut host, "settings-bar-filter-apply").expect("Apply ✓ button");
+                let applied = click_center(&mut host, apply_r, 200);
+                sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, applied.into_ui_actions());
+                assert!(!s.has_filter_trial());
+                assert_eq!(s.state().layers.len(), before_layers + 1);
+                assert_eq!(s.engine().undo_len(), before_undo + 1);
+            }
+        }
+    }
 }
