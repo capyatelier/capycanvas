@@ -200,13 +200,14 @@ impl Component for CapyComponent {
             let single = match part {
                 P::NumericLabel { .. } => G::TAP,
                 P::ScrollArea { max_scroll_y, .. } => if *max_scroll_y > 0. && ctk::allows_drag_scroll(ev.source) { G::scroll(ctk::GestureAxis::Vertical) } else { G::NONE },
-                P::Slider { vertical, surface: crate::panels::SliderSurface::Track, .. }
+                P::Slider { vertical, surface: crate::panels::SliderSurface::Track | crate::panels::SliderSurface::Bar, .. }
                 | P::NumericRange { vertical, .. }
                     if direct_touch =>
                 {
                     let paged = paged_bar_surface(ctx, hit.mount, ev.pos).is_some();
                     G::TAP | if paged { G::DRAG } else { axis(*vertical) }
                 }
+                P::NumericReadout { bar_track: Some(_), .. } if direct_touch => G::TAP | G::DRAG,
                 P::NumericReadout { .. } if direct_touch => G::TAP | G::VERTICAL,
                 P::LayerRow { geometry, .. } if direct_touch || ev.source.is_pen() => {
                     let grip = geometry.at_hit(rect).grip.is_some_and(|r| r.contains(ev.pos));

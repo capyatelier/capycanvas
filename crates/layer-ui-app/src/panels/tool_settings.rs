@@ -653,7 +653,7 @@ impl ToolSettingsPanel {
                 ctx.mount_numeric_row(
                     id.clone(), None, &setting.numeric, value,
                     NumberRowLayout { label_rect: Rect::ZERO, readout_rect: readout_r, hit_rect: readout_r, track_rect: None, dial_rect: None },
-                    editing,
+                    editing, None,
                 );
                 ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id), &*setting.tooltip_localized(&ctx.snapshot.settings.localization));
                 step(ctx, inc_r, "layer-plus-symbolic", 1.0, "inc", f64::from(value) < setting.numeric.max);
@@ -1096,10 +1096,28 @@ impl NumericPanelControls {
         -> std::ops::ControlFlow<Update<AppIntent>, PendingNumericEvent> {
         let mut pending = PendingNumericEvent { blur: Update::ignored(), focus: None };
         if matches!(event, PanelEvent::Pointer { .. }) {
-            if let Some(result) = self.input(sliders, event) { return std::ops::ControlFlow::Break(result); }
-            if let PanelEvent::Pointer { event, part, ctx, .. } = event && event.phase == PointerPhase::Down {
+            let (is_down, down_slider) = match event {
+                PanelEvent::Pointer { event, part, .. } if event.phase == PointerPhase::Down => (
+                    true,
+                    match part {
+                        Some(PanelPart::Slider { id, .. }) => Some(self.slider_node(id)),
+                        _ => None,
+                    },
+                ),
+                _ => (false, None),
+            };
+            if let Some(mut result) = self.input(sliders, event) {
+                if let Some(node) = down_slider
+                    && result.consumed
+                    && !result.ops.iter().any(|op| matches!(op, ctk::UpdateOp::Focus(_)))
+                {
+                    result.push_focus(node);
+                }
+                return std::ops::ControlFlow::Break(result);
+            }
+            if is_down && let PanelEvent::Pointer { ctx, .. } = event {
                 if let Some(blur) = self.state.handle_focus_lost() { pending.blur = self.apply(sliders, blur, || ctx.alloc_action_seq()); }
-                if let Some(PanelPart::Slider { id, .. }) = part { pending.focus = Some(self.slider_node(id)); }
+                pending.focus = down_slider;
             }
         }
         std::ops::ControlFlow::Continue(pending)
@@ -1206,7 +1224,7 @@ impl NumericPanelControls {
         let compact = matches!(style, ToolNumberStyle::Compact { .. });
         if compact || matches!(style, ToolNumberStyle::Toolbar { .. } | ToolNumberStyle::Bar { .. } | ToolNumberStyle::ColorTrack(_)) { text = numeric.compact_text(f64::from(value)); }
         let readout = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
-        let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value };
+        let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value, bar_track: None };
         let editor = bind.then(|| self.state.editing_field(&id)).flatten();
         let mut field_state = ctx.interaction_for(&part, Some(readout));
         if matches!(style, ToolNumberStyle::Panel) && numeric.kind == NumericKind::Dial {
@@ -1255,13 +1273,21 @@ impl NumericPanelControls {
         }
         if !enabled || !bind { return None; }
         let accessible = if matches!(style, ToolNumberStyle::Inline | ToolNumberStyle::Toolbar { .. } | ToolNumberStyle::Bar { .. } | ToolNumberStyle::ColorTrack(_)) { layout.hit_rect } else { track };
+        let is_bar = matches!(style, ToolNumberStyle::Bar { .. });
         let slider_part = layout.track_rect.map(|_| {
-            let surface = if matches!(row.mode, NumberRowMode::Slider { .. } | NumberRowMode::Bar { .. } | NumberRowMode::ColorTrack { .. }) { super::SliderSurface::Track } else { super::SliderSurface::Scrub };
+            let surface = if is_bar {
+                super::SliderSurface::Bar
+            } else if matches!(row.mode, NumberRowMode::Slider { .. } | NumberRowMode::ColorTrack { .. }) {
+                super::SliderSurface::Track
+            } else {
+                super::SliderSurface::Scrub
+            };
             (PanelPart::Slider {
                 id: id.clone(), tx: thumb, track_offset: track.translate(-layout.hit_rect.x, -layout.hit_rect.y), vertical, surface, numeric: numeric.clone(), value,
             }, accessible)
         });
-        ctx.mount_numeric_row(id.clone(), slider_part, numeric, value, layout, editor);
+        let bar_track = is_bar.then(|| track.translate(-layout.readout_rect.x, -layout.readout_rect.y));
+        ctx.mount_numeric_row(id.clone(), slider_part, numeric, value, layout, editor, bar_track);
         if layout.track_rect.is_some() {
             ctx.parts.declare_tip(&PanelPartKey::Slider(id.clone()), tooltip);
         }
@@ -3606,5 +3632,105 @@ mod tests {
                 assert!(cr.x + cr.width <= ar.x + 0.5 && ar.x + ar.width <= vp[0] + 0.5, "{label}/{pid}: completion overlap or clip");
             }
         }
+    }
+
+    #[test]
+    fn bar_slider_clicks_double_clicks_and_drags_work_for_tools_and_filters_without_changing_panels() {
+        let vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(vp);
+        s.set_viewport(vp, [1366, 1024]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+            UiAction::Invoke { command: CommandId::Fill },
+        ]);
+        let find_bar = |host: &WorkspaceHost, id: &SliderId| {
+            let slider = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, p| match p {
+                    PanelPart::Slider { id: sid, surface: crate::panels::SliderSurface::Bar, .. } if sid == id => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("bar slider");
+            let readout = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |_, p| match p {
+                    PanelPart::NumericReadout { id: sid, bar_track: Some(_), .. } if sid == id => Some(*r),
+                    _ => None,
+                }).flatten()
+            }).expect("bar readout");
+            (slider, readout)
+        };
+
+        let click_all = |host: &mut WorkspaceHost, rect: Rect, t: u64| {
+            let pos = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, vp, t));
+            let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pos, vp, t + 1));
+            down.into_ui_actions().chain(up.into_ui_actions()).collect::<Vec<_>>()
+        };
+
+        let tol_id = SliderId::ToolSetting("tolerance");
+        let default_tol = s.state().tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
+        let (_tol_track, tol_num) = find_bar(&host, &tol_id);
+
+        let click_num = click_all(&mut host, tol_num, 1_000_000);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, click_num);
+        let after_num_click = s.state().tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
+        assert!(after_num_click > 0.7, "single click over number moves value to right side: {after_num_click}");
+
+        let (_, tol_num2) = find_bar(&host, &tol_id);
+        let d1 = click_all(&mut host, tol_num2, 1_000_000_000);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, d1);
+        let d2 = click_all(&mut host, tol_num2, 1_100_000_000);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, d2);
+        let _ = host.ime_event(&ImeEvent { commit: Some("33".to_owned()), ..ImeEvent::default() }, 1_150_000_000);
+        let enter = host.key_event(&key_press(KEYSYM_RETURN, ""), 1_160_000_000);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, enter.into_ui_actions());
+        let after_type = s.state().tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
+        assert!((after_type - 0.33).abs() < 0.02, "double click over number edits tolerance: {after_type}");
+
+        let (_, tol_num3) = find_bar(&host, &tol_id);
+        let nx = tol_num3.x + tol_num3.width * 0.5;
+        let ny = tol_num3.y + tol_num3.height * 0.5;
+        let vd = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [nx, ny], vp, 1_500_000_000));
+        let vm = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [nx, ny - 24.0], vp, 1_520_000_000));
+        let vu = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [nx, ny - 24.0], vp, 1_540_000_000));
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, vd.into_ui_actions().chain(vm.into_ui_actions()).chain(vu.into_ui_actions()));
+        let after_vdrag = s.state().tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
+        assert!(after_vdrag > after_type && after_vdrag < 0.65, "vertical drag over number fine-adjusts from {after_type}, got {after_vdrag}");
+
+        let (tol_track, _) = find_bar(&host, &tol_id);
+        let elsewhere = Rect::new(tol_track.x + 12.0, tol_track.y, 16.0, tol_track.height);
+        let e1 = click_all(&mut host, elsewhere, 2_000_000_000);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, e1);
+        let after_elsewhere = s.state().tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
+        assert!(after_elsewhere < 0.25, "first click elsewhere moves value: {after_elsewhere}");
+        let e2 = click_all(&mut host, elsewhere, 2_100_000_000);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, e2);
+        let after_reset = s.state().tool_settings.iter().find(|f| f.id == "tolerance").unwrap().value;
+        assert!((after_reset - default_tol).abs() < 1e-3, "double click elsewhere resets to default {default_tol}, got {after_reset}");
+
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+            UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } },
+        ]);
+        let trial_layer = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+            ToolOption::Property { layer, control, .. } if control.key == "sigma" => Some(*layer),
+            _ => None,
+        }).expect("gaussian blur trial layer");
+        let sigma_id = SliderId::LayerProperty { layer: trial_layer, key: "sigma".into() };
+        let sigma_val = |snap: &UiSnapshot| {
+            snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap().items.iter().find_map(|i| match &i.option {
+                ToolOption::Property { control, .. } if control.key == "sigma" => match control.value {
+                    layer_core::EffectValue::Number(v) => Some(v),
+                    _ => None,
+                },
+                _ => None,
+            }).unwrap()
+        };
+        let default_sigma = sigma_val(&snap);
+        let (sig_track, _) = find_bar(&host, &sigma_id);
+        let sig_elsewhere = Rect::new(sig_track.x + sig_track.width * 0.4, sig_track.y, 16.0, sig_track.height);
+        let f1 = click_all(&mut host, sig_elsewhere, 3_000_000_000);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, f1);
+        assert!((sigma_val(&snap) - default_sigma).abs() > 1.0, "first click moves filter sigma");
+        let f2 = click_all(&mut host, sig_elsewhere, 3_100_000_000);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, f2);
+        assert!((sigma_val(&snap) - default_sigma).abs() < 1e-3, "double click resets filter sigma via EffectAction::Reset");
     }
 }

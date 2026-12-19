@@ -1,6 +1,7 @@
 use ctk_scene::{Color, CursorIcon, Radii, Rect, TextAlign};
 
-use crate::dispatch::{CaptureAction, DoubleClickTracker, PointerEvent, PointerPhase};
+use crate::component::{TrackDrag, slider_fraction};
+use crate::dispatch::{CaptureAction, DoubleClickPolicy, DoubleClickTracker, PointerEvent, PointerPhase};
 use crate::{Update, UpdateOp};
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -225,6 +226,18 @@ impl NumberFieldState {
         field.pointer(event, true)
     }
 
+    fn begin_scrub(origin: f64, y: f32, fine: bool, moved: bool) -> Self {
+        Self::Scrubbing {
+            origin,
+            scrub_origin: origin,
+            base_y: y,
+            last_y: y,
+            current: origin,
+            fine,
+            drag: ScrubDrag { start_y: y, moved },
+        }
+    }
+
     pub fn begin_edit(
         &mut self,
         value: f64,
@@ -266,15 +279,7 @@ impl NumberFieldState {
                 if self.is_editing() {
                     return NumberFieldOutcome::EditingChanged;
                 }
-                *self = Self::Scrubbing {
-                    origin: current_value,
-                    scrub_origin: current_value,
-                    base_y: event.pos[1],
-                    last_y: event.pos[1],
-                    current: current_value,
-                    fine: event.modifiers.shift,
-                    drag: ScrubDrag::press(event),
-                };
+                *self = Self::begin_scrub(current_value, event.pos[1], event.modifiers.shift, false);
                 NumberFieldOutcome::Capture
             }
             PointerPhase::Move => {
@@ -501,6 +506,13 @@ fn numeric_focus<K>(out: &mut NumericControlsUpdate<K>, focus: NumericControlAct
     out.ops.insert(0, UpdateOp::Intent(focus));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NumericBarGesture {
+    pub track: Rect,
+    pub on_number: bool,
+    pub double_click: DoubleClickPolicy,
+}
+
 pub struct NumericFieldBegin<K, P> {
     pub id: K,
     pub rect: Rect,
@@ -508,6 +520,7 @@ pub struct NumericFieldBegin<K, P> {
     pub font_size: f32,
     pub scale: f32,
     pub policy: P,
+    pub bar: Option<NumericBarGesture>,
 }
 
 pub struct NumericDialBegin<K, P> {
@@ -560,20 +573,45 @@ struct ActiveRange<K, P> {
     vertical: bool,
 }
 
+enum BarSliderPhase {
+    PendingNumber { down_pos: [f32; 2], rect: Rect, font_size: f32 },
+    Track { down_pos: [f32; 2], moved: bool, drag: TrackDrag },
+}
+
+struct ActiveBarSlider<K, P> {
+    id: K,
+    policy: P,
+    track: Rect,
+    origin: f64,
+    current: f64,
+    phase: BarSliderPhase,
+}
+
+impl<K: Clone, P: NumberFieldPolicy> ActiveBarSlider<K, P> {
+    fn start_track(&mut self, down_pos: [f32; 2], moved: bool, event: &PointerEvent, out: &mut NumericControlsUpdate<K>) {
+        let (drag, fill) = TrackDrag::begin(self.track, false, true, event);
+        self.current = self.policy.value_at(self.origin, fill);
+        out.push_intent(NumericControlAction::SetValue {
+            id: self.id.clone(), value: self.current as f32, phase: PointerPhase::Down, commit: false,
+        });
+        self.phase = BarSliderPhase::Track { down_pos, moved, drag };
+    }
+}
+
 pub struct NumericControlsState<K, P> {
     field: Option<ActiveField<K, P>>,
     dial: Option<ActiveDial<K, P>>,
     range: Option<ActiveRange<K, P>>,
+    bar_slider: Option<ActiveBarSlider<K, P>>,
     double_click: DoubleClickTracker<K>,
+    bar_clicks: DoubleClickTracker<(K, bool)>,
 }
 
 impl<K, P> Default for NumericControlsState<K, P> {
     fn default() -> Self {
         Self {
-            field: None,
-            dial: None,
-            range: None,
-            double_click: DoubleClickTracker::new(),
+            field: None, dial: None, range: None, bar_slider: None,
+            double_click: DoubleClickTracker::new(), bar_clicks: DoubleClickTracker::new(),
         }
     }
 }
@@ -581,10 +619,8 @@ impl<K, P> Default for NumericControlsState<K, P> {
 impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
     pub const fn new() -> Self {
         Self {
-            field: None,
-            dial: None,
-            range: None,
-            double_click: DoubleClickTracker::new(),
+            field: None, dial: None, range: None, bar_slider: None,
+            double_click: DoubleClickTracker::new(), bar_clicks: DoubleClickTracker::new(),
         }
     }
 
@@ -592,6 +628,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         self.field.as_ref().is_some_and(|f| f.state.is_scrubbing())
             || self.dial.as_ref().is_some_and(|d| d.state.is_dragging())
             || self.range.as_ref().is_some_and(|r| r.state.is_dragging())
+            || self.bar_slider.is_some()
     }
 
     pub fn is_active(&self) -> bool {
@@ -606,6 +643,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         self.field.as_ref().map(|f| &f.id)
             .or_else(|| self.dial.as_ref().map(|d| &d.id))
             .or_else(|| self.range.as_ref().map(|r| &r.ids[r.state.focused_handle as usize]))
+            .or_else(|| self.bar_slider.as_ref().map(|b| &b.id))
     }
 
     pub fn clear_inactive_focus(&mut self) {
@@ -669,22 +707,24 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         if key.modifiers.chorded() { return None; }
         let edit = crate::text_edit::activation_key(key);
         if !edit && !matches!(key.keysym, KEYSYM_HOME | KEYSYM_END) && slider_key_steps(key).is_none() { return None; }
+        let step_slider = |id: K, value: f32, policy: &P| -> Option<NumericControlsUpdate<K>> {
+            let value = match key.keysym {
+                KEYSYM_HOME => policy.value_at(f64::from(value), 0.0),
+                KEYSYM_END => policy.value_at(f64::from(value), 1.0),
+                _ => policy.step(f64::from(value), slider_key_steps(key)?, false),
+            } as f32;
+            Some(Update::intent(NumericControlAction::DirectValue { id, value }).with_rebuild())
+        };
         match target(edit)? {
-            NumericTarget::Readout(field) if edit => Some(self.begin_keyboard_field(field)),
+            NumericTarget::Readout(field) if edit && field.bar.is_none_or(|b| b.on_number) => Some(self.begin_keyboard_field(field)),
+            NumericTarget::Readout(field) if !edit && field.bar.is_some_and(|b| !b.on_number) => step_slider(field.id, field.value, &field.policy),
             NumericTarget::Dial(dial) if !edit => { self.focus_dial(dial); self.handle_key(key) }
             NumericTarget::Range(range) if !edit => {
                 let handle = range.ids.iter().position(focused)?;
                 self.mount_range(range, RangeSliderState::new()).state.set_focused_handle(handle as u8);
                 self.handle_key(key)
             }
-            NumericTarget::Slider { id, value, policy } if !edit => {
-                let value = match key.keysym {
-                    KEYSYM_HOME => policy.value_at(f64::from(value), 0.0),
-                    KEYSYM_END => policy.value_at(f64::from(value), 1.0),
-                    _ => policy.step(f64::from(value), slider_key_steps(key)?, false),
-                } as f32;
-                Some(Update::intent(NumericControlAction::DirectValue { id, value }).with_rebuild())
-            }
+            NumericTarget::Slider { id, value, policy } if !edit => step_slider(id, value, &policy),
             _ => None,
         }
     }
@@ -711,7 +751,20 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
                 out.push_intent(NumericControlAction::Reset(id));
             }
         }
+        self.cancel_bar_slider(&mut out);
         out
+    }
+
+    fn cancel_bar_slider(&mut self, out: &mut NumericControlsUpdate<K>) {
+        let Some(active) = self.bar_slider.take() else { return };
+        self.bar_clicks.clear();
+        if matches!(active.phase, BarSliderPhase::Track { .. }) {
+            out.push_intent(NumericControlAction::SetValue {
+                id: active.id, value: active.origin as f32, phase: PointerPhase::Cancel, commit: true,
+            });
+        }
+        out.capture = CaptureAction::Release;
+        out.rebuild = true;
     }
 
     fn finish_editing(&mut self) -> NumericControlsUpdate<K> {
@@ -721,6 +774,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
     fn mount_field(&mut self, spec: NumericFieldBegin<K, P>, state: NumberFieldState) {
         self.dial = None;
         self.range = None;
+        self.bar_slider = None;
         self.field = Some(ActiveField { id: spec.id, state, policy: spec.policy, rect: spec.rect,
             font_size: spec.font_size, scrub_started: false });
     }
@@ -734,10 +788,13 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             && active.state.is_editing()
             && active.id == spec.id
         {
-            active.rect = spec.rect;
-            let mut out = active.state.select_text(event, spec.rect, spec.scale).flat_map(|_| Update::ignored());
+            active.rect = spec.bar.map_or(spec.rect, |b| b.track);
+            let mut out = active.state.select_text(event, active.rect, spec.scale).flat_map(|_| Update::ignored());
             numeric_focus(&mut out, NumericControlAction::FocusEdit(spec.id));
             return out;
+        }
+        if let Some(bar) = spec.bar {
+            return self.begin_bar_slider(spec, bar, event);
         }
         let mut out = self.finish_editing();
         let mut state = NumberFieldState::Idle;
@@ -755,6 +812,109 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         out.with_pointer_cursor_capture()
     }
 
+    fn begin_bar_slider(
+        &mut self,
+        spec: NumericFieldBegin<K, P>,
+        bar: NumericBarGesture,
+        event: &PointerEvent,
+    ) -> NumericControlsUpdate<K> {
+        let mut out = self.finish_editing();
+        self.dial = None;
+        self.range = None;
+        self.bar_slider = None;
+        let dc = bar.double_click.for_source(event.source);
+        if self.bar_clicks.record_with((spec.id.clone(), bar.on_number), event.pos, event.now_ns, dc) {
+            if bar.on_number {
+                let mut edit = self.begin_keyboard_field(NumericFieldBegin { rect: bar.track, ..spec });
+                edit.ops.extend(out.ops);
+                return edit.with_rebuild();
+            }
+            out.consumed = true;
+            out.rebuild = true;
+            out.push_intent(NumericControlAction::Reset(spec.id));
+            return out;
+        }
+        let origin = f64::from(spec.value);
+        out.consumed = true;
+        out.capture = CaptureAction::Request;
+        out.rebuild = true;
+        let mut active = ActiveBarSlider {
+            id: spec.id, policy: spec.policy, track: bar.track, origin, current: origin,
+            phase: BarSliderPhase::PendingNumber { down_pos: event.pos, rect: spec.rect, font_size: spec.font_size },
+        };
+        if !bar.on_number {
+            active.start_track(event.pos, false, event, &mut out);
+        }
+        self.bar_slider = Some(active);
+        out
+    }
+
+    fn continue_bar_slider(&mut self, event: &PointerEvent, scale: f32) -> Option<NumericControlsUpdate<K>> {
+        let mut active = self.bar_slider.take()?;
+        let mut out = Update::consumed();
+        match event.phase {
+            PointerPhase::Move => {
+                match &mut active.phase {
+                    BarSliderPhase::PendingNumber { down_pos, rect, font_size } => {
+                        if event.moved_past(*down_pos) {
+                            self.bar_clicks.clear();
+                            let down = *down_pos;
+                            if (event.pos[1] - down[1]).abs() > (event.pos[0] - down[0]).abs() {
+                                let state = NumberFieldState::begin_scrub(active.origin, down[1], event.modifiers.shift, true);
+                                self.field = Some(ActiveField {
+                                    id: active.id, state, policy: active.policy,
+                                    rect: *rect, font_size: *font_size, scrub_started: false,
+                                });
+                                return self.continue_field_pointer(event, scale);
+                            }
+                            active.start_track(down, true, event, &mut out);
+                            out.rebuild = true;
+                        }
+                    }
+                    BarSliderPhase::Track { down_pos, moved, drag } => {
+                        if !*moved && event.moved_past(*down_pos) {
+                            *moved = true;
+                            self.bar_clicks.clear();
+                        }
+                        let next = active.policy.value_at(active.origin, drag.fill(event));
+                        if (next - active.current).abs() > f64::EPSILON {
+                            active.current = next;
+                            out.push_intent(NumericControlAction::SetValue {
+                                id: active.id.clone(), value: next as f32, phase: PointerPhase::Move, commit: false,
+                            });
+                            out.rebuild = true;
+                        }
+                    }
+                }
+                self.bar_slider = Some(active);
+            }
+            PointerPhase::Up => {
+                match active.phase {
+                    BarSliderPhase::PendingNumber { down_pos, .. } => {
+                        let next = active.policy.value_at(active.origin, slider_fraction(active.track, false, down_pos));
+                        out.push_intent(NumericControlAction::DirectValue { id: active.id, value: next as f32 });
+                    }
+                    BarSliderPhase::Track { mut drag, .. } => {
+                        let next = active.policy.value_at(active.origin, drag.fill(event));
+                        out.push_intent(NumericControlAction::SetValue {
+                            id: active.id, value: next as f32, phase: PointerPhase::Up, commit: true,
+                        });
+                    }
+                }
+                out.capture = CaptureAction::Release;
+                out.rebuild = true;
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                self.bar_slider = Some(active);
+                self.cancel_bar_slider(&mut out);
+            }
+            PointerPhase::Down => {
+                self.bar_slider = Some(active);
+            }
+        }
+        Some(out)
+    }
+
     pub fn begin_keyboard_field(&mut self, spec: NumericFieldBegin<K, P>) -> NumericControlsUpdate<K> {
         let mut state = NumberFieldState::Idle;
         state.begin_edit(f64::from(spec.value), spec.rect, spec.font_size, spec.scale, &spec.policy);
@@ -766,12 +926,14 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
     fn focus_dial(&mut self, spec: NumericDialBegin<K, P>) {
         self.field = None;
         self.range = None;
+        self.bar_slider = None;
         self.dial = Some(ActiveDial { id: spec.id, state: DialState::new(), policy: spec.policy, rect: spec.rect, value: spec.value });
     }
 
     fn mount_range(&mut self, spec: NumericRangeBegin<K, P>, state: RangeSliderState) -> &mut ActiveRange<K, P> {
         self.field = None;
         self.dial = None;
+        self.bar_slider = None;
         let fills = std::array::from_fn(|i| spec.policies[i].fill_of(f64::from(spec.values[i])));
         self.range.insert(ActiveRange { ids: spec.ids, policies: spec.policies, state, rect: spec.rect, fills, origins: spec.values, vertical: spec.vertical })
     }
@@ -783,6 +945,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
     ) -> NumericControlsUpdate<K> {
         let mut out = self.finish_editing();
         self.range = None;
+        self.cancel_bar_slider(&mut out);
         let mut state = self.dial.take().filter(|a| a.id == spec.id).map_or_else(DialState::new, |a| a.state);
         let scale = spec.policy.dial_scale();
         let cur_deg = f64::from(spec.value) * scale;
@@ -824,6 +987,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         event: &PointerEvent,
     ) -> NumericControlsUpdate<K> {
         let mut out = self.finish_editing();
+        self.cancel_bar_slider(&mut out);
         let state = self.range.take().filter(|r| r.ids == spec.ids).map_or_else(RangeSliderState::new, |r| r.state);
         let active = self.mount_range(spec, state);
         out.consumed = true;
@@ -933,6 +1097,17 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             }
             return Some(out);
         }
+        if let Some(out) = self.continue_bar_slider(event, scale) {
+            return Some(out);
+        }
+        self.continue_field_pointer(event, scale)
+    }
+
+    fn continue_field_pointer(
+        &mut self,
+        event: &PointerEvent,
+        scale: f32,
+    ) -> Option<NumericControlsUpdate<K>> {
         if self.field.as_ref().is_some_and(|f| f.state.is_scrubbing()) {
             let mut active = self.field.take().unwrap();
             let cur = active.state.active_value().unwrap_or(0.0);
@@ -998,6 +1173,14 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
     }
 
     pub fn handle_key(&mut self, key: &KeyPress) -> Option<NumericControlsUpdate<K>> {
+        if self.bar_slider.is_some() {
+            if key.keysym == KEYSYM_ESCAPE {
+                let mut out = Update::consumed();
+                self.cancel_bar_slider(&mut out);
+                return Some(out);
+            }
+            return None;
+        }
         if let Some(mut active) = self.field.take() {
             let was_editing = active.state.is_editing();
             let was_scrubbing = active.state.is_scrubbing();
@@ -1165,6 +1348,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
             }));
             out.rebuild = true;
         }
+        self.cancel_bar_slider(&mut out);
         out
     }
 }
@@ -1284,7 +1468,7 @@ mod tests {
 
         let down = mouse(PointerPhase::Down, 20.0, false);
         let u0 = ctrls.begin_field(
-            NumericFieldBegin { id: "size", rect, value: 24.0, font_size: 14.0, scale: 1.0, policy },
+            NumericFieldBegin { id: "size", rect, value: 24.0, font_size: 14.0, scale: 1.0, policy, bar: None },
             &down,
         );
         assert!(u0.requests_capture() && ctrls.has_active_drag() && !ctrls.is_editing());
@@ -1319,7 +1503,7 @@ mod tests {
         );
 
         let _ = ctrls.begin_keyboard_field(NumericFieldBegin { id: "size", rect, value: 66.0,
-            font_size: 14.0, scale: 1.0, policy });
+            font_size: 14.0, scale: 1.0, policy, bar: None });
         let _ = ctrls.handle_ime(&ImeEvent { commit: Some("42".to_owned()), ..ImeEvent::default() });
         let wheel_from_edit = ctrls.handle_wheel("size", -2.0, KeyModifiers::default(), 66.0, &policy).unwrap();
         assert!(wheel_from_edit.ime_changed && wheel_from_edit.rebuild && !ctrls.is_editing());
@@ -1347,5 +1531,86 @@ mod tests {
             r1.intents_vec().as_slice(),
             [NumericControlAction::SetValue { id: "hi", value, commit: true, .. }] if (*value - 60.0).abs() < 1e-2
         ));
+    }
+
+    #[test]
+    fn bar_slider_clicks_double_clicks_and_drags_follow_table_for_every_device() {
+        #[derive(Clone, Copy)]
+        enum Device { Mouse, Pen, Touch }
+        let make_ev = |dev: Device, phase: PointerPhase, pos: [f32; 2], ns: u64| match dev {
+            Device::Mouse => PointerEvent::mouse(MouseButton::Primary, phase, pos, [400.0, 400.0], ns),
+            Device::Pen => PointerEvent::pen(1, phase, pos, [400.0, 400.0], ns),
+            Device::Touch => PointerEvent::touch(1, phase, pos, [400.0, 400.0], ns),
+        };
+        let policy = LinearNumberPolicy::new(0.0, 100.0, 1.0, 1).with_default(20.0);
+        let track = Rect::new(100.0, 10.0, 200.0, 26.0);
+        let readout = Rect::new(250.0, 10.0, 50.0, 26.0);
+        let dc = DoubleClickPolicy { interval_ns: 400_000_000, distance: 4.0 };
+        let spec = |value: f32, on_number: bool| NumericFieldBegin {
+            id: "tolerance",
+            rect: if on_number { readout } else { track },
+            value,
+            font_size: 14.0,
+            scale: 1.0,
+            policy,
+            bar: Some(NumericBarGesture { track, on_number, double_click: dc }),
+        };
+
+        for dev in [Device::Mouse, Device::Pen, Device::Touch] {
+            for on_number in [true, false] {
+                let mut ctrls: NumericControlsState<&str, LinearNumberPolicy> = NumericControlsState::new();
+                let x = if on_number { 270.0 } else { 150.0 };
+                let expected = if on_number { 85.0 } else { 25.0 };
+                let d1 = ctrls.begin_field(spec(50.0, on_number), &make_ev(dev, PointerPhase::Down, [x, 23.0], 1_000_000));
+                assert!(d1.requests_capture());
+                let u1 = ctrls.continue_pointer(&make_ev(dev, PointerPhase::Up, [x, 23.0], 10_000_000), 1.0).unwrap();
+                assert!(u1.releases_capture() && !ctrls.is_editing());
+                let moved = d1.intents_vec().into_iter().chain(u1.intents_vec()).last().expect("single click moves value");
+                match moved {
+                    NumericControlAction::DirectValue { id: "tolerance", value }
+                    | NumericControlAction::SetValue { id: "tolerance", value, commit: true, .. } => {
+                        assert!((value - expected).abs() < 1e-2, "single click value {value} != {expected}");
+                    }
+                    other => panic!("unexpected single click action: {other:?}"),
+                }
+
+                let d2 = ctrls.begin_field(spec(expected, on_number), &make_ev(dev, PointerPhase::Down, [x, 23.0], 100_000_000));
+                if on_number {
+                    assert!(ctrls.is_editing(), "double click over number opens text editor");
+                    assert!(d2.ime_changed && d2.intents_vec() == vec![NumericControlAction::FocusEdit("tolerance")]);
+                    assert!(ctrls.continue_pointer(&make_ev(dev, PointerPhase::Up, [x, 23.0], 110_000_000), 1.0).is_none());
+                    assert!(ctrls.is_editing());
+                } else {
+                    assert!(!ctrls.is_editing(), "double click elsewhere does not open editor");
+                    assert_eq!(d2.intents_vec(), vec![NumericControlAction::Reset("tolerance")]);
+                }
+
+                let mut drag_h: NumericControlsState<&str, LinearNumberPolicy> = NumericControlsState::new();
+                let _ = drag_h.begin_field(spec(50.0, on_number), &make_ev(dev, PointerPhase::Down, [x, 23.0], 1_000_000));
+                let mh = drag_h.continue_pointer(&make_ev(dev, PointerPhase::Move, [x - 40.0, 23.0], 20_000_000), 1.0).unwrap();
+                let uh = drag_h.continue_pointer(&make_ev(dev, PointerPhase::Up, [x - 40.0, 23.0], 40_000_000), 1.0).unwrap();
+                assert!(mh.has_intents() && uh.releases_capture() && !drag_h.is_editing());
+                assert!(matches!(
+                    uh.intents_vec().as_slice(),
+                    [NumericControlAction::SetValue { id: "tolerance", value, commit: true, .. }]
+                        if (*value - (expected - 20.0)).abs() < 1e-2
+                ));
+
+                if on_number {
+                    let mut drag_v: NumericControlsState<&str, LinearNumberPolicy> = NumericControlsState::new();
+                    let _ = drag_v.begin_field(spec(50.0, true), &make_ev(dev, PointerPhase::Down, [270.0, 23.0], 1_000_000));
+                    let mv = drag_v.continue_pointer(&make_ev(dev, PointerPhase::Move, [270.0, 3.0], 20_000_000), 1.0).unwrap();
+                    let uv = drag_v.continue_pointer(&make_ev(dev, PointerPhase::Up, [270.0, 3.0], 40_000_000), 1.0).unwrap();
+                    assert!(uv.releases_capture() && !drag_v.is_editing());
+                    assert!(matches!(
+                        mv.intents_vec().as_slice(),
+                        [
+                            NumericControlAction::SetValue { id: "tolerance", value: origin, phase: PointerPhase::Down, .. },
+                            NumericControlAction::SetValue { id: "tolerance", value: next, phase: PointerPhase::Move, .. },
+                        ] if (*origin - 50.0).abs() < 1e-2 && (*next - 55.0).abs() < 1e-2
+                    ), "vertical drag over number fine-adjusts from origin 50, got {:?}", mv.intents_vec());
+                }
+            }
+        }
     }
 }

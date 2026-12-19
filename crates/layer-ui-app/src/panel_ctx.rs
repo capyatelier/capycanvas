@@ -396,6 +396,7 @@ impl<'a> PanelContentContext<'a> {
         value: f32,
         layout: layer_ui_kit::components::number_row::NumberRowLayout,
         editor: Option<(&ctk::TextField, bool)>,
+        bar_track: Option<Rect>,
     ) {
         let slider = slider_part.filter(|_| self.paint.interactive).map(|(part, accessible_track)| {
             let hit = self.register_part(part);
@@ -404,7 +405,7 @@ impl<'a> PanelContentContext<'a> {
             (hit, node, accessible_track, focus)
         });
         let readout_node = self.scoped_node(slider_input_node_id(self.panel, &id));
-        let readout_hit = self.register_part(PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value });
+        let readout_hit = self.register_part(PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value, bar_track });
         let (author, label, editable) = slider_presentation(&id, self.snapshot);
         let owner = self.component_key();
         let clip = self.visible_clip();
@@ -439,7 +440,7 @@ impl<'a> PanelContentContext<'a> {
         let node = self.scoped_node(slider_input_node_id(self.panel, &id));
         let Some((world, _)) = self.paint.resolve_hit_rect(rect) else { return };
         if world.intersect(self.visible_clip()).is_empty() { return; }
-        let binding = enabled.then(|| self.bind_numeric_readout(node, PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value }, rect, editing));
+        let binding = enabled.then(|| self.bind_numeric_readout(node, PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value, bar_track: None }, rect, editing));
         self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Standalone(binding));
     }
     pub fn bind_range_handles(&mut self, part: PanelPart, layout: layer_ui_kit::components::number_row::RangeSliderRowLayout) {

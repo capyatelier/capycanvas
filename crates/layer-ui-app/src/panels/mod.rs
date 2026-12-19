@@ -84,7 +84,7 @@ pub(crate) enum PanelPartKey {
 impl PanelPartKey { pub fn token(&self) -> u64 { hash_key(self) } }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum SliderSurface { Track, Scrub }
+pub(crate) enum SliderSurface { Track, Scrub, Bar }
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum PanelPart {
@@ -98,7 +98,7 @@ pub(crate) enum PanelPart {
         id: SliderId, tx: TransformId, track_offset: Rect, surface: SliderSurface,
         vertical: bool, numeric: NumericControl, value: f32,
     },
-    NumericReadout { id: SliderId, numeric: NumericControl, value: f32 },
+    NumericReadout { id: SliderId, numeric: NumericControl, value: f32, bar_track: Option<Rect> },
     NumericLabel { id: SliderId, numeric: NumericControl },
     NumericDial { id: SliderId, numeric: NumericControl, value: f32 },
     NumericRange { ids: [SliderId; 2], numerics: Arc<[NumericControl; 2]>, values: [f32; 2], vertical: bool },
@@ -227,7 +227,7 @@ pub(crate) struct PanelEventCtx<'a> {
     pub panel_mount: MountId, pub is_primary: bool,
     pub snapshot: Option<&'a UiSnapshot>, pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
     pub scroll_offsets: &'a [ScrollHitOffset], pub scroll_bindings: &'a ScrollBindings,
-    pub scale: f32, pub next_action_seq: &'a mut u64,
+    pub scale: f32, pub double_click: ctk::DoubleClickPolicy, pub next_action_seq: &'a mut u64,
     pub bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 }
 impl PanelEventCtx<'_> {
@@ -1208,9 +1208,16 @@ impl NumericPanelControls {
                 let msg = slider_direct_msg(&id, value);
                 sliders.set_value(id, value, Some(alloc_seq()), msg)
             }
-            NumericControlAction::Reset(SliderId::ToolSetting(id)) =>
-                Update::intent(AppIntent::from(UiAction::ResetToolSetting { id: id.into() })),
-            NumericControlAction::Reset(_) => Update::ignored(),
+            NumericControlAction::Reset(id) => {
+                sliders.discard_optimistic_where(|s| s == &id);
+                match id {
+                    SliderId::ToolSetting(id) =>
+                        Update::intent(AppIntent::from(UiAction::ResetToolSetting { id: id.into() })).with_rebuild(),
+                    SliderId::LayerProperty { layer, key } =>
+                        Update::intent(AppIntent::from(UiAction::Effect { action: EffectAction::Reset { layer, key } })).with_rebuild(),
+                    _ => Update::ignored(),
+                }
+            }
         })
     }
 
@@ -1235,21 +1242,21 @@ impl NumericPanelControls {
         let (panel, secondary) = (self.panel, self.secondary);
         let update = match event {
             PanelEvent::Pointer { event, part, hit_rect, ctx } => self.state.pointer(event, ctx.scale,
-                || (*part)?.numeric_target(sliders, *hit_rect, ctx.scale)),
+                || (*part)?.numeric_target(sliders, *hit_rect, ctx.scale, ctx.double_click)),
             PanelEvent::Key { key, focused, hit, ctx, .. } => self.state.mounted_key(key, |edit| {
                 let hit = (*hit)?;
                 let rect = ctx.hits.visible_rect(ctx.scroll_offsets, |h| *h == hit)?;
                 ctx.parts.with_panel(hit, |_, part| {
                     if !edit && let PanelPart::NumericReadout { id, .. } = part {
                         let dial = ctx.parts.panel_hit(hit.mount, &PanelPartKey::NumericDial(id.clone()))?;
-                        return ctx.parts.with_panel(dial, |_, p| p.numeric_target(sliders, rect, ctx.scale)).flatten();
+                        return ctx.parts.with_panel(dial, |_, p| p.numeric_target(sliders, rect, ctx.scale, ctx.double_click)).flatten();
                     }
-                    part.numeric_target(sliders, rect, ctx.scale)
+                    part.numeric_target(sliders, rect, ctx.scale, ctx.double_click)
                 }).flatten()
             }, |id| Some(Self::scoped(panel, secondary, id, true)) == *focused),
             PanelEvent::Ime(ime) => self.state.handle_ime(ime),
             PanelEvent::FocusLost(node) => self.state.blur_control(|id| Self::scoped(panel, secondary, id, true) == *node),
-            PanelEvent::Scroll { delta, modifiers, part: PanelPart::NumericReadout { id, numeric, value } } =>
+            PanelEvent::Scroll { delta, modifiers, part: PanelPart::NumericReadout { id, numeric, value, .. } } =>
                 self.state.handle_wheel(id.clone(), delta[1], *modifiers, sliders.optimistic_value(id).unwrap_or(*value),
                     &NumericControlPolicy(numeric.clone())),
 
@@ -1268,7 +1275,7 @@ use layer_ui_kit::components::number_row::NumericControlPolicy;
 impl PanelPart {
     pub(crate) fn numeric_value_at(&self, index: u8) -> Option<(&SliderId, &NumericControl, f32)> {
         match self {
-            Self::Slider { id, numeric, value, .. } | Self::NumericReadout { id, numeric, value }
+            Self::Slider { id, numeric, value, .. } | Self::NumericReadout { id, numeric, value, .. }
                 | Self::NumericDial { id, numeric, value } if index == 0 => Some((id, numeric, *value)),
             Self::NumericRange { ids, numerics, values, .. } => {
                 let i = usize::from(index);
@@ -1278,8 +1285,8 @@ impl PanelPart {
         }
     }
 
-    fn numeric_target(&self, sliders: &AppSliderGroup, rect: Rect, scale: f32) -> Option<NumericTarget<SliderId, NumericControlPolicy>> {
-        use ctk::{NumericFieldBegin, NumericDialBegin, NumericRangeBegin};
+    fn numeric_target(&self, sliders: &AppSliderGroup, rect: Rect, scale: f32, double_click: ctk::DoubleClickPolicy) -> Option<NumericTarget<SliderId, NumericControlPolicy>> {
+        use ctk::{NumericBarGesture, NumericDialBegin, NumericFieldBegin, NumericRangeBegin};
         let cur = |id: &SliderId, value| sliders.optimistic_value(id).unwrap_or(value);
         Some(match self {
             Self::NumericRange { ids, numerics, values, vertical } => NumericTarget::Range(NumericRangeBegin {
@@ -1291,7 +1298,18 @@ impl PanelPart {
                 let (id, numeric, base) = part.numeric_value_at(0)?;
                 let (value, policy, id) = (cur(id, base), NumericControlPolicy(numeric.clone()), id.clone());
                 match part {
-                    Self::NumericReadout { .. } => NumericTarget::Readout(NumericFieldBegin { id, rect, value, scale, font_size: layer_ui::UI_TEXT_PX, policy }),
+                    Self::NumericReadout { bar_track, .. } => NumericTarget::Readout(NumericFieldBegin {
+                        id, rect, value, scale, font_size: layer_ui::UI_TEXT_PX, policy,
+                        bar: bar_track.map(|offset| NumericBarGesture {
+                            track: offset.translate(rect.x, rect.y), on_number: true, double_click,
+                        }),
+                    }),
+                    Self::Slider { surface: SliderSurface::Bar, track_offset, .. } => NumericTarget::Readout(NumericFieldBegin {
+                        id, rect, value, scale, font_size: layer_ui::UI_TEXT_PX, policy,
+                        bar: Some(NumericBarGesture {
+                            track: track_offset.translate(rect.x, rect.y), on_number: false, double_click,
+                        }),
+                    }),
                     Self::NumericDial { .. } => NumericTarget::Dial(NumericDialBegin { id, rect, value, policy }),
                     _ => NumericTarget::Slider { id, value, policy },
                 }

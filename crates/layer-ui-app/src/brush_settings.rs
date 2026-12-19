@@ -1074,7 +1074,7 @@ fn numeric_target(
     let policy = NumericControlPolicy(numeric.clone());
     match part.target {
         FormTarget::Readout => Some(NumericTarget::Readout(NumericFieldBegin {
-            id: brush_item, rect, value, font_size, scale, policy,
+            id: brush_item, rect, value, font_size, scale, policy, bar: None,
         })),
         FormTarget::Slider => Some(NumericTarget::Slider { id: brush_item, value, policy }),
         FormTarget::Label => Some(NumericTarget::Label(brush_item, policy)),

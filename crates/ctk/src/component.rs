@@ -1705,7 +1705,7 @@ pub struct SliderHit<'a, Id, Meta> {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct SliderPrecision {
+pub(crate) struct SliderPrecision {
     start_ns: u64,
     base_pos: [f32; 2],
     base_fill: f32,
@@ -1717,7 +1717,7 @@ struct SliderPrecision {
 }
 
 impl SliderPrecision {
-    fn new(event: &PointerEvent, fill: f32) -> Self {
+    pub(crate) fn new(event: &PointerEvent, fill: f32) -> Self {
         Self {
             start_ns: event.now_ns, base_pos: event.pos, base_fill: fill,
             last_pos: event.pos, last_fill: fill, held: false,
@@ -1725,7 +1725,7 @@ impl SliderPrecision {
         }
     }
 
-    fn mapped_pos(&mut self, event: &PointerEvent, track: Rect, vertical: bool) -> [f32; 2] {
+    pub(crate) fn mapped_pos(&mut self, event: &PointerEvent, track: Rect, vertical: bool) -> [f32; 2] {
         if self.pending {
             if event.now_ns.saturating_sub(self.start_ns) >= crate::pointer::LONG_PRESS_NS {
                 self.held = true;
@@ -1756,6 +1756,31 @@ impl SliderPrecision {
 
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TrackDrag {
+    track: Rect,
+    vertical: bool,
+    precision: Option<SliderPrecision>,
+}
+
+impl TrackDrag {
+    pub(crate) fn begin(track: Rect, vertical: bool, precise_hold: bool, event: &PointerEvent) -> (Self, f32) {
+        let fill = slider_fraction(track, vertical, event.pos);
+        let precision = (precise_hold && matches!(event.source, PointerSource::Mouse { .. }))
+            .then(|| SliderPrecision::new(event, fill));
+        (Self { track, vertical, precision }, fill)
+    }
+
+    pub(crate) fn mapped_pos(&mut self, event: &PointerEvent) -> [f32; 2] {
+        self.precision.as_mut().map_or(event.pos, |p| p.mapped_pos(event, self.track, self.vertical))
+    }
+
+    pub(crate) fn fill(&mut self, event: &PointerEvent) -> f32 {
+        let pos = self.mapped_pos(event);
+        slider_fraction(self.track, self.vertical, pos)
+    }
+}
+
 fn accept_all_sliders<Id>(_: &Id) -> bool { true }
 
 #[derive(Clone, Debug)]
@@ -1764,7 +1789,7 @@ pub struct SliderGroup<Id: Eq + Hash, Meta> {
     metas: HashMap<Id, Meta>,
     accepts: fn(&Id) -> bool,
     precise_hold: bool,
-    precision: Option<SliderPrecision>,
+    drag: Option<TrackDrag>,
     gesture_id: u64,
 }
 
@@ -1776,7 +1801,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     fn new() -> Self { Self::with_filter(accept_all_sliders::<Id>) }
 
     pub fn with_filter(accepts: fn(&Id) -> bool) -> Self {
-        Self { controller: SliderController::new(), metas: HashMap::new(), accepts, precise_hold: false, precision: None, gesture_id: 0 }
+        Self { controller: SliderController::new(), metas: HashMap::new(), accepts, precise_hold: false, drag: None, gesture_id: 0 }
     }
 
     pub fn gesture_id_for_event(&mut self, event: &PointerEvent, alloc_id: impl FnOnce() -> u64) -> u64 {
@@ -1822,13 +1847,12 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     }
 
     pub fn cancel<Msg>(&mut self, make_msg: impl FnOnce(&Id, PointerPhase, f32) -> Msg) -> Update<Msg> {
-        self.precision = None;
+        self.drag = None;
         let Some((id, initial_value)) = self.controller.cancel_drag() else {
             return Update::ignored();
         };
         Update::intent(make_msg(&id, PointerPhase::Cancel, initial_value))
             .with_release()
-
             .with_rebuild()
     }
 
@@ -1853,22 +1877,16 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                     hit.id.clone(), hit.track, hit.vertical, initial,
                     event.pos, |frac| resolve(hit.meta, initial, frac),
                 );
-                if self.precise_hold && matches!(event.source, PointerSource::Mouse { .. }) {
-                    let fill = slider_fraction(hit.track, hit.vertical, event.pos);
-                    self.precision = Some(SliderPrecision::new(event, fill));
-                }
+                self.drag = Some(TrackDrag::begin(hit.track, hit.vertical, self.precise_hold, event).0);
                 Some(
                     Update::intent(make_msg(hit.id, PointerPhase::Down, next))
                         .with_capture()
-
                         .with_rebuild(),
                 )
             }
             PointerPhase::Move => {
                 if !self.controller.is_dragging() { return None; }
-                let pos = if let (Some(p), Some(active)) = (&mut self.precision, &self.controller.active) {
-                    p.mapped_pos(event, active.track, active.vertical)
-                } else { event.pos };
+                let pos = self.drag.as_mut().map_or(event.pos, |d| d.mapped_pos(event));
                 let metas = &self.metas;
                 let mut resp = Update::consumed();
                 if let Some((id, next)) =
@@ -1877,16 +1895,13 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                     })
                 {
                     resp.push_intent(make_msg(&id, PointerPhase::Move, next));
-
                     resp.rebuild = true;
                 }
                 Some(resp)
             }
             PointerPhase::Up => {
                 if !self.controller.is_dragging() { return None; }
-                let pos = if let (Some(mut p), Some(active)) = (self.precision.take(), &self.controller.active) {
-                    p.mapped_pos(event, active.track, active.vertical)
-                } else { event.pos };
+                let pos = self.drag.take().map_or(event.pos, |mut d| d.mapped_pos(event));
                 let metas = &self.metas;
                 let (id, next) =
                     self.controller.end_drag(pos, alloc_seq(), |id, cur, frac| {
@@ -1895,7 +1910,6 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
                 Some(
                     Update::intent(make_msg(&id, PointerPhase::Up, next))
                         .with_release()
-
                         .with_rebuild(),
                 )
             }
