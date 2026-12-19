@@ -19413,10 +19413,9 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
             assert!(offset > 0.0, "phone {viewport:?} {phase} must scroll chip strip to reveal selected last set, got offset={offset}");
             let chip_node = dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(target_set))), T::Activate);
             let chip_rect = node_bounds(host, chip_node);
-            let screen_x = chip_rect.x - offset;
-            assert!(chip_rect.width > 0.0 && screen_x + chip_rect.width <= viewport[0] + 1.0 && screen_x >= -1.0,
+            assert!(chip_rect.width > 0.0 && chip_rect.max_x() <= viewport[0] + 1.0 && chip_rect.x >= -1.0,
                 "selected last set chip must be visible onscreen ({phase}) at {viewport:?}: rect={chip_rect:?} offset={offset}");
-            let chip_pt = [screen_x + chip_rect.width * 0.5, chip_rect.y + chip_rect.height * 0.5];
+            let chip_pt = [chip_rect.x + chip_rect.width * 0.5, chip_rect.y + chip_rect.height * 0.5];
             let chip_hit = host.pointer_click(chip_pt, viewport, click_time);
             assert!(chip_hit.popup_changed && host.popup_open(),
                 "clicking onscreen revealed selected chip ({phase}) at {viewport:?} must open its set menu");
@@ -19433,7 +19432,7 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_200_000_000);
         let sculpt_first_set = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().sets[0].key;
         let sculpt_chip = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(sculpt_first_set))), T::Activate));
-        let strip_pt = [(sculpt_chip.x - host.scroll_offset(chips_key)).max(8.0) + 8.0, sculpt_chip.y + sculpt_chip.height * 0.5];
+        let strip_pt = [sculpt_chip.x.max(8.0) + 8.0, sculpt_chip.y + sculpt_chip.height * 0.5];
         let _ = host.scroll_event(strip_pt, [-1000.0, 0.0], 1_210_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_220_000_000);
         assert_eq!(host.scroll_offset(chips_key), 0.0, "Sculpt chips scrolled fully left before switching back");
@@ -19447,6 +19446,152 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_800_000_000);
         assert_target_visible(&mut host, "direct Sculpt->Drawing switch", 1_810_000_000);
     }
+}
+
+#[test]
+fn phone_blenders_chip_strip_a11y_rects_match_drawn_and_hit_rects_after_auto_scroll() {
+    use crate::brush_library::LibraryItem;
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use crate::hit::ComponentKey;
+    use crate::overlays::OverlayPart;
+    use layer_ui::{BrushLibraryAction, BrushSetFamily, PhoneAction, ToolbarControl, WorkspacePreset};
+    use layer_ui_kit::components::form::{FormPart, FormTarget as T};
+
+    let viewport = [390.0f32, 844.0];
+    let phone_size = [390u32, 844];
+    let mut session = UiSession::blank_on_screen(
+        DummyRenderer::default(),
+        phone_size,
+        Platform::Android,
+        layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+        Some(layer_ui::ScreenInfo { extent: [390, 844], ppi: Some(160) }),
+    )
+    .unwrap();
+    let _ = session.finish_workspace_startup();
+    session.set_host_attention(true);
+    session.set_viewport(viewport, phone_size).unwrap();
+    let layout = WorkspacePreset::Painter.layout(Platform::Android);
+    session
+        .dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState { layout, ..layer_ui::WorkspaceState::default() }),
+        })
+        .unwrap();
+    let sculpt_tile = session
+        .state()
+        .workspace
+        .layout
+        .phone
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|t| t.control == ToolbarControl::Command { command: CommandId::Sculpt })
+        .expect("Sculpt tile on Paint phone bar")
+        .id;
+
+    session
+        .dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::LiquifyPush as u32 })
+        .unwrap();
+    session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: sculpt_tile } }).unwrap();
+    assert_eq!(
+        session.state().customization.drawer.as_ref().and_then(|d| d.brush_family()),
+        Some(BrushSetFamily::Sculpt)
+    );
+
+    let mut host = WorkspaceHost::with_platform(Platform::Android);
+    host.set_accessibility_active(true);
+    let snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 60_000_000);
+    let built = host.build_scene(viewport, 1.0, Some(true), 600_000_000);
+    host.record_submitted_scene(1);
+    host.ack_scene_presented(1);
+
+    let chips_key = crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibraryChips.key();
+    let offset = host.scroll_offset(chips_key);
+    assert!(offset > 10.0, "expected Blenders chip strip to auto-scroll to Liquify, got offset={offset}");
+
+    let binding = *host.latest_layout().scroll_bindings.get(&chips_key).expect("chip strip scroll binding");
+    let vp = binding.viewport_rect;
+    let drawn_chips: Vec<ctk_scene::Rect> = built
+        .scene
+        .display_list
+        .commands
+        .iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { transform, .. } if *transform == binding.transform_id => {
+                let r = cmd.world_bounds(&built.scene.transforms).intersect(vp);
+                (!r.is_empty()).then_some(r)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!drawn_chips.is_empty(), "expected drawn chip quads under strip scroll transform");
+
+    let lib = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
+    let mut chips: Vec<(String, LibraryItem)> = vec![("Recent".to_owned(), LibraryItem::Recent)];
+    for set in &lib.sets {
+        chips.push((set.label.to_string(), LibraryItem::Set(set.key)));
+    }
+    chips.push(("+".to_owned(), LibraryItem::NewSet));
+
+    let tree = host.build_accessibility_tree();
+    let layout_hits = &host.latest_layout().hits;
+    for (label, item) in &chips {
+        let part = OverlayPart::Form(FormPart { item: DialogItem::Brush(B::Library(*item)), target: T::Activate });
+        let node_id = part.node().expect("chip node");
+        let part_key = part.part_key();
+        let hit_rect = layout_hits
+            .iter_entries()
+            .find_map(|(r, _, owner, hit)| (*owner == ComponentKey::BrushSettings && hit.part_key == part_key).then_some(r.intersect(vp)))
+            .filter(|r| !r.is_empty());
+        let a11y_rect = tree
+            .nodes
+            .iter()
+            .find(|(id, _)| *id == node_id)
+            .and_then(|(_, n)| n.bounds())
+            .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32));
+
+        match hit_rect {
+            Some(hit) => {
+                let a11y = a11y_rect.unwrap_or_else(|| panic!("visible chip {label:?} missing a11y bounds"));
+                assert!(
+                    (a11y.x - hit.x).abs() <= 0.5
+                        && (a11y.y - hit.y).abs() <= 0.5
+                        && (a11y.width - hit.width).abs() <= 0.5
+                        && (a11y.height - hit.height).abs() <= 0.5,
+                    "chip {label:?} a11y rect {a11y:?} disagrees with hit rect {hit:?} (scroll offset={offset})"
+                );
+                let has_drawn = drawn_chips.iter().any(|d| {
+                    (d.x - a11y.x).abs() <= 0.5
+                        && (d.y - a11y.y).abs() <= 0.5
+                        && (d.width - a11y.width).abs() <= 0.5
+                        && (d.height - a11y.height).abs() <= 0.5
+                });
+                assert!(
+                    has_drawn,
+                    "chip {label:?} a11y rect {a11y:?} does not match any drawn chip rect {drawn_chips:?}"
+                );
+            }
+            None => {
+                assert!(
+                    a11y_rect.is_none(),
+                    "offscreen chip {label:?} should have cleared a11y bounds, got {a11y_rect:?}"
+                );
+            }
+        }
+    }
+
+    let blend_set = lib.sets.iter().find(|s| s.label.as_ref() == "Blend").expect("Blend set").key;
+    let blend_a11y = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(blend_set))), T::Activate));
+    let blend_center = [blend_a11y.x + blend_a11y.width * 0.5, blend_a11y.y + blend_a11y.height * 0.5];
+    let _ = host.touch_event(1, ContactPhase::Down, blend_center, viewport, 620_000_000);
+    let up = host.touch_event(1, ContactPhase::Up, blend_center, viewport, 650_000_000);
+    assert!(
+        up.ui_actions().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::SelectSet { set } } if *set == blend_set)),
+        "tapping Blend accessible center {blend_center:?} must select Blend set, got actions: {:?}",
+        up.ui_actions().collect::<Vec<_>>()
+    );
 }
 
 fn send_device_contact(

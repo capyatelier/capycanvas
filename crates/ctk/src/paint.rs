@@ -204,7 +204,8 @@ impl MountedButton {
                 None
             }
         };
-        ctx.a11y_owned(parent, self.node, owner, || {
+        let clip = ctx.active_scroll().map_or(rect, |scroll| scroll.viewport);
+        ctx.a11y_owned_scrolled(parent, self.node, owner, rect, clip, || {
             let mut node = make_node();
             crate::a11y::set_click_enabled(&mut node, self.enabled);
             node
@@ -949,6 +950,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         &mut self, parent: Option<NodeId>, id: NodeId, owner: O, rect: Rect, clip: Rect, node: impl FnOnce() -> Node,
     ) {
         if let Some(scroll) = self.scroll && let Some(scroll_node) = self.out.scrolls.get(scroll.scroll_id) {
+            let clip = clip.intersect(scroll.viewport);
             let geometry = crate::retained::ScrollA11yBounds { transform: scroll_node.transform, rect, clip, offset_y: scroll.offset, axis: scroll.axis };
             self.out.push_a11y_owned_scrolled(parent, id, node, owner, geometry);
         } else {

@@ -1095,7 +1095,7 @@ fn bind_interactive_row(
     rect: Rect, clip: Rect, cursor: CursorIcon, make_node: impl FnOnce() -> accesskit::Node,
 ) -> Interaction {
     MountedControl { hit, spec: MountedFocus::Button.control(node, cursor), shape: MountedHitShape::Rect }.bind(out, owner, rect, clip);
-    if out.declares_a11y() { out.a11y_owned(Some(parent), node, owner, make_node); }
+    if out.declares_a11y() { out.a11y_owned_scrolled(Some(parent), node, owner, rect, clip, make_node); }
     out.interaction_for_owned(&owner, &hit, Some(node))
 }
 

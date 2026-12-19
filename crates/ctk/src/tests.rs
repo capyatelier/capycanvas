@@ -4261,6 +4261,69 @@ fn a_horizontal_scroll_offsets_hits_sideways_and_scrolls_by_wheel_and_drag_along
 }
 
 #[test]
+fn horizontal_scroll_clips_and_projects_mounted_button_and_a11y_bounds() {
+    use contact_gestures::Axis;
+    use crate::paint::{ButtonParent, MountedButton};
+    use crate::{PaintCtx, SubtreeBuilder};
+
+    let pool = crate::StableTransformPool::<u32>::new();
+    let mount = crate::MountId::new(crate::WidgetId::next(), crate::MountGeneration::INITIAL);
+    let mut out: SubtreeBuilder<crate::LocalHit, u8> =
+        SubtreeBuilder::new([300.0, 200.0], 1.0, true, crate::InteractionSnapshot::empty());
+    let viewport = Rect::new(20.0, 10.0, 160.0, 34.0);
+    let root = accesskit::NodeId(1);
+    let partial_node = accesskit::NodeId(2);
+    let mid_node = accesskit::NodeId(3);
+    let offscreen_node = accesskit::NodeId(4);
+    let clipped_node = accesskit::NodeId(5);
+    let scope = {
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        ctx.with_scroll(
+            &pool,
+            crate::ScrollSpec { key: 1, viewport, content_height: 400.0, offset_y: 30.0, axis: Axis::Horizontal },
+            |_, _| crate::LocalHit::probe(mount, 99),
+            |ctx, scope| {
+                let partial = Rect::new(20.0, 10.0, 60.0, 34.0);
+                let _ = MountedButton { hit: crate::LocalHit::probe(mount, 1), node: partial_node, enabled: true }
+                    .bind(ctx, 1u8, partial, ButtonParent::Node(root), || crate::a11y::action_button("Recent", partial));
+                let mid = Rect::new(90.0, 10.0, 60.0, 34.0);
+                let _ = MountedButton { hit: crate::LocalHit::probe(mount, 2), node: mid_node, enabled: true }
+                    .bind(ctx, 1u8, mid, ButtonParent::Node(root), || crate::a11y::action_button("Blend", mid));
+                let off = Rect::new(250.0, 10.0, 60.0, 34.0);
+                let _ = MountedButton { hit: crate::LocalHit::probe(mount, 3), node: offscreen_node, enabled: true }
+                    .bind(ctx, 1u8, off, ButtonParent::Node(root), || crate::a11y::action_button("Off", off));
+                let wider_clip = Rect::new(0.0, 0.0, 300.0, 200.0);
+                ctx.a11y_owned_scrolled(Some(root), clipped_node, 1u8, partial, wider_clip, || crate::a11y::action_button("Chip", partial));
+                scope
+            },
+        )
+    };
+    let subtree = out.finish(1, None, Rect::new(0.0, 0.0, 300.0, 200.0), false, |_| 1u8);
+    let mut tree = crate::a11y::TreeBuilder::new(root, root);
+    let mut scroll_bounds = std::collections::HashMap::new();
+    subtree.emit_declared_a11y([0.0, 0.0], &mut tree, &mut scroll_bounds);
+    let root_node = crate::a11y::container_node(accesskit::Role::Group, "strip", "Strip", crate::a11y::ak_rect(viewport), Vec::new());
+    let built = tree.finish(root_node);
+    let bounds_of = |nodes: &[(accesskit::NodeId, accesskit::Node)], id| {
+        nodes.iter().find(|(nid, _)| *nid == id).and_then(|(_, n)| n.bounds())
+    };
+    assert_eq!(bounds_of(&built.update.nodes, partial_node), Some(crate::a11y::ak_rect(Rect::new(20.0, 10.0, 30.0, 34.0))));
+    assert_eq!(bounds_of(&built.update.nodes, mid_node), Some(crate::a11y::ak_rect(Rect::new(60.0, 10.0, 60.0, 34.0))));
+    assert_eq!(bounds_of(&built.update.nodes, offscreen_node), None);
+    assert_eq!(bounds_of(&built.update.nodes, clipped_node), Some(crate::a11y::ak_rect(Rect::new(20.0, 10.0, 30.0, 34.0))));
+
+    let mut projected = built.update.clone();
+    for (id, node) in &mut projected.nodes {
+        if let Some(sb) = scroll_bounds.get(id) && sb.transform == scope.transform {
+            sb.apply(node, 100.0);
+        }
+    }
+    assert_eq!(bounds_of(&projected.nodes, partial_node), None);
+    assert_eq!(bounds_of(&projected.nodes, mid_node), Some(crate::a11y::ak_rect(Rect::new(20.0, 10.0, 30.0, 34.0))));
+    assert_eq!(bounds_of(&projected.nodes, offscreen_node), Some(crate::a11y::ak_rect(Rect::new(150.0, 10.0, 30.0, 34.0))));
+}
+
+#[test]
 fn optimistic_value_suppresses_stale_snapshots_until_acknowledged() {
     let mut state: crate::OptimisticValue<Option<u64>> = crate::OptimisticValue::new();
     let authoritative_closed = None;
