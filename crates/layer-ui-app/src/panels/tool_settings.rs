@@ -4034,6 +4034,47 @@ mod tests {
     }
 
     #[test]
+    fn the_canvas_shows_the_arrow_while_a_popup_takes_its_presses_and_the_tool_cursor_after() {
+        use ctk::{CursorDevice, PointerSource};
+        use ctk_scene::CursorIcon::{Default as Arrow, Hidden};
+        let viewport = [1440.0, 900.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(viewport);
+        host.set_canvas_cursor_hint(Hidden);
+        let canvas = [520.0, 300.0];
+        let settle = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64, actions: Vec<UiAction>| {
+            sync_sketch(s, host, snap, rev, viewport, actions);
+            host.record_submitted_scene(*rev);
+            host.ack_scene_presented(*rev);
+        };
+        let cursor = |host: &WorkspaceHost, source: PointerSource| host.cursor_decision().for_device(CursorDevice::of(source).unwrap());
+        let hover = |host: &mut WorkspaceHost, source: PointerSource, at: [f32; 2], t: u64| {
+            let _ = host.pointer_hover_with(Some(at), Some(source), KeyModifiers::default(), t);
+            cursor(host, source)
+        };
+        let settings_more = a11y_bounds(&mut host, "settings-bar-more").expect("tool settings bar … button").1;
+        let undo_tile = a11y_bounds(&mut host, "tile-toolbar:19-20").expect("toolbar Undo tile").1;
+        let mut t = 1_000;
+        for (name, opener, context) in [("tool settings bar …", settings_more, false), ("toolbar context menu", undo_tile, true)] {
+            for source in [PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 7 }] {
+                t += 1_000;
+                assert_eq!(hover(&mut host, source, canvas, t), Hidden, "{name}, {source:?}: the brush draws its own outline");
+                let center = [opener.x + opener.width * 0.5, opener.y + opener.height * 0.5];
+                let _ = hover(&mut host, source, center, t + 10);
+                let opened = if context { host.secondary_click(center, t + 20) } else { click_center(&mut host, opener, t + 20) };
+                settle(&mut s, &mut host, &mut snap, &mut rev, opened.into_ui_actions().collect());
+                assert!(host.popup_open(), "{name} is open");
+                assert_eq!(hover(&mut host, source, canvas, t + 30), Arrow, "{name}, {source:?}: a canvas press only closes it");
+                let _ = host.dismiss_transient(None);
+                host.close_menu_popup();
+                settle(&mut s, &mut host, &mut snap, &mut rev, Vec::new());
+                assert!(!host.popup_open(), "{name} closed");
+                let _ = host.presented_hover(Some((canvas, source, KeyModifiers::default())), t + 40);
+                assert_eq!(cursor(&host, source), Hidden, "{name}, {source:?}: the tool cursor is back without moving");
+            }
+        }
+    }
+
+    #[test]
     fn settings_bar_position_drag_menu_escape_and_phone_exclusion() {
         use layer_ui::SettingsBarPosition as P;
         let desktop_vp = [1400.0, 900.0];

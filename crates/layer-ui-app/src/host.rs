@@ -728,7 +728,7 @@ impl WorkspaceHost {
     }
     fn sync_canvas_cursor(&mut self) -> bool {
         let switch = &self.state.screen_switch;
-        let canvas_live = !switch.has_layout_motion() && switch.target() == ctk::ScreenTarget::Primary;
+        let canvas_live = !switch.has_layout_motion() && switch.target() == ctk::ScreenTarget::Primary && !self.popup_open();
         let cursor = if canvas_live { self.state.canvas_cursor } else { CursorIcon::Default };
         self.state.set_canvas_cursor_hint(cursor)
     }
