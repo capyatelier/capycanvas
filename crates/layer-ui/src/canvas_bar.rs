@@ -2,8 +2,8 @@
 #[path = "canvas_bar/settings.rs"]
 mod settings;
 pub(crate) use settings::brush_bar_key_id;
-pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, property_menu_id, resolve_bar_entries, setting_face, tool_option_face, tool_option_icon};
-pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, settings_bar_area};
+pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, tool_option_face, tool_option_icon};
+pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
 
 use super::*;
 use layer_core::authored::SourceTarget;

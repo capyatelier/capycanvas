@@ -160,10 +160,37 @@ impl SettleSpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+struct SpringRun { from: f32, target: f32, velocity: f32, start_ns: u64, spring: Curve, settle_ns: u64 }
+
+impl SpringRun {
+    fn new(spring: Curve, from: f32, target: f32, velocity: f32, start_ns: u64) -> Self {
+        let (epsilon, _) = AnimProp::Translation.settle_tolerance();
+        let settle = spring.spring_settle_from(from - target, velocity, epsilon).unwrap_or(0.0);
+        Self { from, target, velocity, start_ns, spring, settle_ns: (settle * 1e9) as u64 }
+    }
+
+    fn end_ns(&self) -> u64 { self.start_ns.saturating_add(self.settle_ns) }
+
+    fn state(&self, now_ns: u64) -> (f32, f32) {
+        let elapsed = now_ns.saturating_sub(self.start_ns);
+        if elapsed >= self.settle_ns { return (self.target, 0.0); }
+        self.spring.spring_state(self.from - self.target, self.velocity, elapsed as f32 * 1e-9)
+            .map_or((self.target, 0.0), |(d, v)| (self.target + d, v))
+    }
+
+    fn toward(&self, target: f32, now_ns: u64) -> Self {
+        let (from, velocity) = self.state(now_ns);
+        Self::new(self.spring, from, target, carried_toward(from, target, velocity), now_ns)
+    }
+}
+
+fn carried_toward(from: f32, target: f32, velocity: f32) -> f32 { if (target - from) * velocity > 0.0 { velocity } else { 0.0 } }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Phase {
     Rest(f32),
     Held { offset: f32 },
-    Spring { from: f32, target: f32, velocity: f32, start_ns: u64, spring: Curve, settle_ns: u64 },
+    Spring(SpringRun),
     Coast { from: f32, velocity: f32, start_ns: u64, deceleration: f32, stop_ns: u64, edge: Option<(u64, f32, f32, Curve)> },
 }
 
@@ -255,11 +282,8 @@ impl DragSettle {
 
     pub fn spring_to(&mut self, spec: &SettleSpec, from: f32, target: f32, velocity: f32, now_ns: u64, reduced: bool) {
         let (spring, velocity) = spec.zone_at(from).rebound(spec.spring, from - target, velocity);
-        let (epsilon, _) = AnimProp::Translation.settle_tolerance();
-        let settle = spring.spring_settle_from(from - target, velocity, epsilon).unwrap_or(0.0);
-        self.phase = if reduced || settle <= 0.0 { Phase::Rest(target) } else {
-            Phase::Spring { from, target, velocity, start_ns: now_ns, spring, settle_ns: (settle * 1e9) as u64 }
-        };
+        let run = SpringRun::new(spring, from, target, velocity, now_ns);
+        self.phase = if reduced || run.settle_ns == 0 { Phase::Rest(target) } else { Phase::Spring(run) };
     }
 
     pub fn retarget(&mut self, spec: &SettleSpec, target: f32, now_ns: u64, reduced: bool) {
@@ -271,7 +295,7 @@ impl DragSettle {
         } else {
             (self.sample(now_ns), self.motion_velocity(now_ns), now_ns)
         };
-        let carried = if (target - from) * velocity > 0.0 { velocity } else { 0.0 };
+        let carried = carried_toward(from, target, velocity);
         let start_ns = if carried != 0.0 { start_ns } else { now_ns };
         self.spring_to(spec, from, target, carried, start_ns, reduced);
     }
@@ -280,7 +304,7 @@ impl DragSettle {
 
     pub fn reduced(mut self) -> Self {
         match self.phase {
-            Phase::Spring { target, .. } => self.phase = Phase::Rest(target),
+            Phase::Spring(run) => self.phase = Phase::Rest(run.target),
             Phase::Coast { edge: Some((at, edge, _, spring)), from, velocity, start_ns, deceleration, stop_ns } =>
                 self.phase = Phase::Coast { edge: Some((at, edge, 0.0, spring)), from, velocity, start_ns, deceleration, stop_ns },
             _ => {}
@@ -288,13 +312,12 @@ impl DragSettle {
         self
     }
 
-    pub fn is_moving(&self) -> bool { matches!(self.phase, Phase::Spring { .. } | Phase::Coast { .. }) }
+    pub fn is_moving(&self) -> bool { matches!(self.phase, Phase::Spring(_) | Phase::Coast { .. }) }
 
     pub fn motion_velocity(&self, now_ns: u64) -> f32 {
         match self.phase {
             Phase::Rest(_) | Phase::Held { .. } => 0.0,
-            Phase::Spring { from, target, velocity, start_ns, spring, .. } =>
-                spring.spring_state(from - target, velocity, now_ns.saturating_sub(start_ns) as f32 * 1e-9).map_or(0.0, |(_, v)| v),
+            Phase::Spring(run) => run.state(now_ns).1,
             Phase::Coast { edge: Some((at, _, carried, spring)), .. } if now_ns >= at =>
                 spring.spring_state(0.0, carried, (now_ns - at) as f32 * 1e-9).map_or(0.0, |(_, v)| v),
             Phase::Coast { velocity, start_ns, deceleration, stop_ns, .. } =>
@@ -305,7 +328,7 @@ impl DragSettle {
     pub fn target(&self) -> f32 {
         match self.phase {
             Phase::Rest(offset) | Phase::Held { offset, .. } => offset,
-            Phase::Spring { target, .. } => target,
+            Phase::Spring(run) => run.target,
             Phase::Coast { edge: Some((_, edge, _, _)), .. } => edge,
             Phase::Coast { from, velocity, deceleration, .. } => from + velocity / deceleration * (1.0 - COAST_STOP_VELOCITY / velocity.abs()),
         }
@@ -314,7 +337,7 @@ impl DragSettle {
     pub fn settling(&self, now_ns: u64) -> bool {
         match self.phase {
             Phase::Rest(_) | Phase::Held { .. } => false,
-            Phase::Spring { start_ns, settle_ns, .. } => now_ns < start_ns + settle_ns,
+            Phase::Spring(run) => now_ns < run.end_ns(),
             Phase::Coast { edge: Some((at, _, velocity, spring)), .. } => {
                 let (epsilon, _) = AnimProp::Translation.settle_tolerance();
                 now_ns < at + (spring.spring_settle_from(0.0, velocity, epsilon).unwrap_or(0.0) * 1e9) as u64
@@ -326,11 +349,7 @@ impl DragSettle {
     pub fn sample(&self, now_ns: u64) -> f32 {
         match self.phase {
             Phase::Rest(offset) | Phase::Held { offset, .. } => offset,
-            Phase::Spring { from, target, velocity, start_ns, spring, settle_ns } => {
-                let elapsed = now_ns.saturating_sub(start_ns);
-                if elapsed >= settle_ns { return target; }
-                target + spring.spring_state(from - target, velocity, elapsed as f32 * 1e-9).map_or(0.0, |(d, _)| d)
-            }
+            Phase::Spring(run) => run.state(now_ns).0,
             Phase::Coast { from, velocity, start_ns, deceleration, stop_ns, edge } => {
                 if let Some((at, edge, edge_velocity, spring)) = edge && now_ns >= at {
                     let (epsilon, _) = AnimProp::Translation.settle_tolerance();
@@ -392,6 +411,7 @@ enum GlidePhase {
     Rest([f32; 2]),
     Held([f32; 2]),
     Coast { segments: [GlideSegment; 4], count: u8, deceleration: f32, target: [f32; 2] },
+    Spring([SpringRun; 2]),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -406,7 +426,7 @@ impl DragGlide {
     }
 
     pub fn is_held(&self) -> bool { matches!(self.phase, GlidePhase::Held(_)) }
-    pub fn is_moving(&self) -> bool { matches!(self.phase, GlidePhase::Coast { .. }) }
+    pub fn is_moving(&self) -> bool { matches!(self.phase, GlidePhase::Coast { .. } | GlidePhase::Spring(_)) }
 
     pub fn press_at(&mut self, device_ns: u64, now_ns: u64) -> [f32; 2] {
         let position = self.sample(now_ns);
@@ -512,16 +532,36 @@ impl DragGlide {
         };
     }
 
+    pub fn spring_from(&mut self, ReleaseHandoff { from, velocity, start_ns }: ReleaseHandoff, target: [f32; 2], spring: SpringParams, reduced: bool) {
+        let curve = spring.curve();
+        self.spring_runs([0, 1].map(|axis| SpringRun::new(curve, from[axis], target[axis], velocity[axis], start_ns)), reduced);
+    }
+
+    fn spring_runs(&mut self, runs: [SpringRun; 2], reduced: bool) {
+        self.phase = if reduced || runs.iter().all(|run| run.settle_ns == 0) { GlidePhase::Rest(runs.map(|run| run.target)) } else { GlidePhase::Spring(runs) };
+    }
+
+    pub fn retarget(&mut self, target: [f32; 2], now_ns: u64, reduced: bool) {
+        match self.phase {
+            GlidePhase::Spring(runs) if runs.map(|run| run.target) != target =>
+                self.spring_runs([0, 1].map(|axis| runs[axis].toward(target[axis], now_ns)), reduced),
+            GlidePhase::Rest(_) => self.phase = GlidePhase::Rest(target),
+            _ => {}
+        }
+    }
+
     pub fn target(&self) -> [f32; 2] {
         match self.phase {
             GlidePhase::Rest(pos) | GlidePhase::Held(pos) => pos,
             GlidePhase::Coast { target, .. } => target,
+            GlidePhase::Spring(runs) => runs.map(|run| run.target),
         }
     }
 
     pub fn end_ns(&self) -> u64 {
         match self.phase {
             GlidePhase::Coast { segments, count, .. } if count > 0 => segments[count as usize - 1].end_ns,
+            GlidePhase::Spring(runs) => runs[0].end_ns().max(runs[1].end_ns()),
             _ => 0,
         }
     }
@@ -529,6 +569,7 @@ impl DragGlide {
     pub fn settling(&self, now_ns: u64) -> bool {
         match self.phase {
             GlidePhase::Coast { segments, count, .. } => count > 0 && now_ns < segments[count as usize - 1].end_ns,
+            GlidePhase::Spring(runs) => runs.iter().any(|run| now_ns < run.end_ns()),
             GlidePhase::Rest(_) | GlidePhase::Held(_) => false,
         }
     }
@@ -536,6 +577,7 @@ impl DragGlide {
     pub fn sample(&self, now_ns: u64) -> [f32; 2] {
         match self.phase {
             GlidePhase::Rest(pos) | GlidePhase::Held(pos) => pos,
+            GlidePhase::Spring(runs) => runs.map(|run| run.state(now_ns).0),
             GlidePhase::Coast { segments, count, deceleration, target } => {
                 let slice = &segments[..count as usize];
                 if slice.is_empty() || now_ns >= slice[slice.len() - 1].end_ns {

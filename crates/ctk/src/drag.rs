@@ -1,10 +1,11 @@
 use ctk_scene::Rect;
 use crate::dispatch::{PointerEvent, PointerPhase, PointerSource};
 use crate::reorder::{PullOut, PullStep};
+use crate::anim::SpringParams;
 use crate::settle::{DragGlide, DragSettle, GlideSpec, ReleaseHandoff, SettleSpec, SwipeSpec, SwipeStep};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DirectStep { Down, Move, Up, Cancel }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DirectStep { Down, Move, Up(ReleaseHandoff), Cancel }
 
 #[derive(Clone, Copy, Debug)]
 pub enum PullDragStep {
@@ -158,16 +159,31 @@ impl<K> DirectDrag<K> {
         }
         let raw = point.map(|p| self.raw_for(p));
         let handoff = self.glide.release_at(spec, raw, device_ns, now_ns, reduced);
+        self.settle_released(ack_floor);
+        handoff
+    }
+
+    fn settle_released(&mut self, ack_floor: u64) {
         self.phase = if self.glide.is_moving() {
             DirectDragPhase::Settling { ack_floor }
         } else {
             DirectDragPhase::Rest { ack_floor }
         };
-        handoff
     }
 
     pub fn release_free_at(&mut self, point: [f32; 2], device_ns: u64, now_ns: u64, ack_floor: u64) -> ReleaseHandoff {
-        self.release_at(Some(point), &GlideSpec::FREE, device_ns, now_ns, true, ack_floor)
+        self.release_at(Some(point), &GlideSpec::FREE, device_ns, now_ns, false, ack_floor)
+    }
+
+    pub fn spring_into(&mut self, handoff: ReleaseHandoff, target: [f32; 2], spring: SpringParams, reduced: bool, ack_floor: u64) {
+        self.glide.spring_from(handoff, target, spring, reduced);
+        self.settle_released(ack_floor);
+    }
+
+    pub fn retarget(&mut self, target: [f32; 2], now_ns: u64, reduced: bool) {
+        let Some(ack_floor) = self.ack_floor() else { return };
+        self.glide.retarget(target, now_ns, reduced);
+        self.settle_released(ack_floor);
     }
 
     pub fn cancel(&mut self, ack_floor: u64) {
@@ -228,8 +244,8 @@ impl<K> DirectDrag<K> {
                 Some(DirectStep::Move)
             }
             PointerPhase::Up => {
-                slot.as_mut().filter(|d| d.is_held())?.release_free_at(event.pos, event.device_ns, event.now_ns, ack_floor());
-                Some(DirectStep::Up)
+                let handoff = slot.as_mut().filter(|d| d.is_held())?.release_free_at(event.pos, event.device_ns, event.now_ns, ack_floor());
+                Some(DirectStep::Up(handoff))
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 slot.as_mut().filter(|d| d.is_held())?.cancel(ack_floor());
@@ -411,7 +427,6 @@ impl<K> DirectSwipe<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::anim::SpringParams;
     use crate::settle::{SnapPoints, Zone};
 
     const MS: u64 = 1_000_000;
@@ -440,6 +455,44 @@ mod tests {
         let end = drag.end_ns() + MS;
         assert!(!drag.can_retire(end, 98));
         assert!(drag.can_retire(end, 99));
+    }
+
+    #[test]
+    fn direct_drag_springs_from_the_release_handoff_into_a_retargetable_slot() {
+        let spring = crate::settle::CAROUSEL_SPRING;
+        let curve = spring.curve();
+        let event = |phase, x: f32, t: u64| PointerEvent::mouse(crate::MouseButton::Primary, phase, [x, 50.0], [800.0, 600.0], t);
+        let mut slot = None;
+        assert_eq!(DirectDrag::track_slot(&mut slot, || Some(((), [100.0, 40.0])), &event(PointerPhase::Down, 100.0, 0), || 0), Some(DirectStep::Down));
+        for step in 1..=4u64 {
+            DirectDrag::track_slot(&mut slot, || None, &event(PointerPhase::Move, 100.0 + 20.0 * step as f32, step * 8 * MS), || 0);
+        }
+        let Some(DirectStep::Up(handoff)) = DirectDrag::track_slot(&mut slot, || None, &event(PointerPhase::Up, 200.0, 40 * MS), || 0) else {
+            panic!("release hands off")
+        };
+        assert_eq!((handoff.from, handoff.start_ns), ([200.0, 40.0], 40 * MS));
+        assert!((handoff.velocity[0] - 2500.0).abs() < 0.5 && handoff.velocity[1] == 0.0, "{handoff:?}");
+        let drag = slot.as_mut().unwrap();
+        drag.spring_into(handoff, [300.0, 40.0], spring, false, 7);
+        let expected = 300.0 + curve.spring_state(-100.0, 2500.0, 0.016).unwrap().0;
+        assert!((drag.position(56 * MS)[0] - expected).abs() < 1e-3 && drag.position(56 * MS)[1] == 40.0);
+        assert!(drag.is_settling(56 * MS) && !drag.is_confirmed(6) && drag.is_confirmed(7));
+        let before = drag.position(56 * MS);
+        let (_, speed) = curve.spring_state(-100.0, 2500.0, 0.016).unwrap();
+        drag.retarget([320.0, 40.0], 56 * MS, false);
+        assert!((drag.position(56 * MS)[0] - before[0]).abs() < 1e-3, "retargeting keeps the bar where it is");
+        assert_eq!(drag.target(), [320.0, 40.0]);
+        let carried = 320.0 + curve.spring_state(before[0] - 320.0, speed, 0.094).unwrap().0;
+        let dropped = 320.0 + curve.spring_state(before[0] - 320.0, 0.0, 0.094).unwrap().0;
+        assert!((drag.position(150 * MS)[0] - carried).abs() < 1e-3 && carried - dropped > 5.0, "{} vs {carried}", drag.position(150 * MS)[0]);
+        let end = drag.end_ns();
+        assert!(drag.is_settling(end - 1) && !drag.is_settling(end) && drag.position(end) == [320.0, 40.0]);
+        assert!(!drag.can_retire(end - 1, 7) && !drag.can_retire(end, 6) && drag.can_retire(end, 7));
+        drag.spring_into(handoff, [300.0, 40.0], spring, true, 7);
+        assert_eq!((drag.position(40 * MS), drag.is_settling(40 * MS)), ([300.0, 40.0], false));
+        assert!(!drag.can_retire(40 * MS, 6) && drag.can_retire(40 * MS, 7));
+        drag.retarget([310.0, 40.0], 40 * MS, true);
+        assert_eq!((drag.position(40 * MS), drag.can_retire(40 * MS, 7)), ([310.0, 40.0], true));
     }
 
     #[test]

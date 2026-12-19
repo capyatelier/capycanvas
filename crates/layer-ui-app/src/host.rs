@@ -87,26 +87,33 @@ pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, Ca
 
 pub(crate) type SettingsBarPendingKey = (layer_ui::CanvasBarContext, [u32; 6], bool, layer_ui::SettingsBarPosition);
 
+pub(crate) type SettingsBarRequest = (layer_ui::SettingsBarPosition, u64);
+pub(crate) type SettingsBarGrab = ([f32; 2], bool, SettingsBarRequest);
+
 #[derive(Default)]
 pub(crate) struct SettingsBarMotion {
-    pub(crate) drag: Option<ctk::DirectDrag<([f32; 2], bool)>>,
+    pub(crate) drag: Option<ctk::DirectDrag<SettingsBarGrab>>,
     settle: ctk::style::RetainedTweens<u8, f32>,
-    pending: Option<(layer_ui::SettingsBarPosition, [f32; 2], u64)>,
     last: Option<(layer_ui::SettingsBarPosition, [f32; 2])>,
+    bounds: [[f32; 2]; 2],
+    now_ns: u64,
 }
 
 impl SettingsBarMotion {
-    pub(crate) fn is_dragging(&self) -> bool { self.drag.is_some() }
-    pub(crate) fn is_drag_moving(&self) -> bool { self.drag.as_ref().is_some_and(|d| d.payload.1) }
-    pub(crate) fn is_settling(&self) -> bool { self.settle.active().next().is_some() }
+    pub(crate) fn is_dragging(&self) -> bool { self.drag.as_ref().is_some_and(ctk::DirectDrag::is_held) }
+    pub(crate) fn is_drag_moving(&self) -> bool { self.drag.as_ref().is_some_and(|d| d.is_held() && d.payload.1) }
+    pub(crate) fn is_settling(&self) -> bool {
+        self.settle.active().next().is_some() || self.drag.as_ref().is_some_and(|d| d.is_settling(self.now_ns))
+    }
     pub(crate) fn is_moving(&self) -> bool { self.is_drag_moving() || self.is_settling() }
     pub(crate) fn layout_origin(&self) -> Option<[f32; 2]> { self.last.map(|(_, origin)| origin) }
-    pub(crate) fn clear_pending(&mut self) { self.pending = None; }
+    pub(crate) fn request(&self, pos: layer_ui::SettingsBarPosition, acked_action_seq: u64) -> SettingsBarRequest {
+        self.drag.as_ref().map(|d| d.payload.2).filter(|(_, floor)| *floor > acked_action_seq).unwrap_or((pos, 0))
+    }
     fn offset_at(&self, now_ns: u64) -> [f32; 2] {
         [self.settle.sample_at(&0, 0.0, now_ns), self.settle.sample_at(&1, 0.0, now_ns)]
     }
     pub(crate) fn start_settle(&mut self, from: [f32; 2], to: [f32; 2], now_ns: u64, reduced: bool) {
-        self.pending = None;
         self.settle.clear();
         let delta = [from[0] - to[0], from[1] - to[1]];
         if reduced || delta == [0.0, 0.0] { return; }
@@ -116,35 +123,52 @@ impl SettingsBarMotion {
             self.settle.set_target(axis as u8, 0.0, initial, tr, now_ns, reduced);
         }
     }
-    pub(crate) fn hold_release(&mut self, from_pos: layer_ui::SettingsBarPosition, from: [f32; 2], ack_floor: u64) {
+    pub(crate) fn spring_into(&mut self, handoff: ctk::ReleaseHandoff, to: [f32; 2], request: SettingsBarRequest, reduced: bool) {
         self.settle.clear();
-        self.pending = Some((from_pos, from, ack_floor));
+        let Some(drag) = self.drag.as_mut() else { return };
+        drag.payload.2 = request;
+        drag.spring_into(handoff, to, ctk::settle::CAROUSEL_SPRING, reduced, request.1);
+    }
+    fn released_at(&self, drag: &ctk::DirectDrag<SettingsBarGrab>, now_ns: u64) -> [f32; 2] {
+        let ([lo, hi], shown, anchor, moved) = (self.bounds, drag.position(now_ns), drag.anchor(), drag.delta());
+        [0, 1].map(|axis| {
+            let from = anchor[axis] + moved[axis];
+            shown[axis].clamp(lo[axis].min(from), hi[axis].max(lo[axis]).max(from))
+        })
     }
     pub(crate) fn translation(&self, layout_origin: [f32; 2], now_ns: u64) -> [f32; 2] {
-        let held = self.drag.as_ref().map(|d| if d.payload.1 { d.target() } else { d.anchor() })
-            .or_else(|| self.pending.map(|(_, release, _)| release));
-        held.map_or_else(|| self.offset_at(now_ns), |p| [p[0] - layout_origin[0], p[1] - layout_origin[1]])
+        let shown = self.drag.as_ref().map(|d| if !d.is_held() { self.released_at(d, now_ns) } else if d.payload.1 { d.target() } else { d.anchor() });
+        shown.map_or_else(|| self.offset_at(now_ns), |p| [p[0] - layout_origin[0], p[1] - layout_origin[1]])
     }
-    pub(crate) fn sync_layout(&mut self, pos: layer_ui::SettingsBarPosition, origin: [f32; 2], acked_action_seq: u64, now_ns: u64, reduced: bool) {
+    pub(crate) fn sync_layout(&mut self, (pos, rect): (layer_ui::SettingsBarPosition, Rect), area: Rect,
+        place: impl FnOnce(layer_ui::SettingsBarPosition) -> Option<[f32; 2]>, acked_action_seq: u64, now_ns: u64, reduced: bool,
+    ) {
         self.settle.step(now_ns);
-        if self.drag.is_some() {
-            self.last = Some((pos, origin));
-            return;
-        }
-        if let Some((from_pos, release, ack_floor)) = self.pending {
-            if pos != from_pos || acked_action_seq >= ack_floor {
-                self.last = Some((pos, origin));
-                self.start_settle(release, origin, now_ns, reduced);
-            }
-            return;
-        }
+        self.now_ns = now_ns;
+        self.bounds = [[area.x, area.y], [area.max_x() - rect.width, area.max_y() - rect.height]];
+        let origin = [rect.x, rect.y];
         let prev = self.last.replace((pos, origin));
-        if let Some((prev_pos, prev_origin)) = prev && prev_pos != pos {
-            let off = self.offset_at(now_ns);
-            self.start_settle([prev_origin[0] + off[0], prev_origin[1] + off[1]], origin, now_ns, reduced);
+        match self.drag.take() {
+            Some(drag) if drag.is_held() => self.drag = Some(drag),
+            Some(mut drag) => {
+                if reduced { drag.stop_motion(); }
+                let (slot, _) = drag.payload.2;
+                let to = if slot == pos { Some(origin) } else if drag.is_confirmed(acked_action_seq) { None } else { Some(place(slot).unwrap_or(drag.target())) };
+                if let Some(to) = to {
+                    drag.retarget(to, now_ns, reduced);
+                    self.drag = (!drag.can_retire(now_ns, acked_action_seq)).then_some(drag);
+                } else {
+                    let from = self.released_at(&drag, now_ns);
+                    self.start_settle(from, origin, now_ns, reduced);
+                }
+            }
+            None => if let Some((prev_pos, prev_origin)) = prev && prev_pos != pos {
+                let off = self.offset_at(now_ns);
+                self.start_settle([prev_origin[0] + off[0], prev_origin[1] + off[1]], origin, now_ns, reduced);
+            }
         }
     }
-    pub(crate) fn clear(&mut self) { self.drag = None; self.settle.clear(); self.pending = None; self.last = None; }
+    pub(crate) fn clear(&mut self) { self.drag = None; self.settle.clear(); self.last = None; }
 }
 
 #[derive(Default)]

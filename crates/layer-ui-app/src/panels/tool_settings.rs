@@ -1061,7 +1061,7 @@ impl PanelModule for ToolSettingsPanel {
                 match step {
                     ctk::DirectStep::Down => self.levels_drag.as_ref().map(|d| Update::intent(d.payload.intent(ContactPhase::Down, d.payload.value_at(ev.pos[0]))).with_capture()),
                     ctk::DirectStep::Move => self.levels_drag.as_ref().map(|d| Update::intent(d.payload.intent(ContactPhase::Move, d.payload.value_at(ev.pos[0])))),
-                    ctk::DirectStep::Up => self.levels_drag.take().map(|d| Update::intent(d.payload.intent(ContactPhase::Up, d.payload.value_at(ev.pos[0]))).with_release()),
+                    ctk::DirectStep::Up(_) => self.levels_drag.take().map(|d| Update::intent(d.payload.intent(ContactPhase::Up, d.payload.value_at(ev.pos[0]))).with_release()),
                     ctk::DirectStep::Cancel => self.levels_drag.take().map(|d| Update::intent(d.payload.intent(ContactPhase::Cancel, d.payload.initial())).with_release()),
                 }
             }
@@ -4466,6 +4466,296 @@ mod tests {
             let _ = host.dispatch_pointer(mouse(PointerPhase::Cancel, at, t_ns));
             t_ns += 1_000_000_000;
             let _ = host.build_scene(vp, 1.0, Some(true), t_ns);
+        }
+    }
+
+    fn settings_bar_slot(s: &UiSession<TestRenderer>, snap: &UiSnapshot, viewport: [f32; 2], slot: layer_ui::SettingsBarPosition) -> Rect {
+        let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).expect("settings bar view");
+        let measure = layer_ui_kit::components::header::canvas_bar_measure(bar, &layer_ui_kit::CapyTheme::dark_default(), &snap.settings.localization);
+        layer_ui_kit::bounds_to_rect(layer_ui::place_settings_bar_at(bar, &measure, &s.layout(viewport), slot).0.bounds)
+    }
+
+    fn move_settings_bar(s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, t_ns: &mut u64, viewport: [f32; 2],
+        slot: layer_ui::SettingsBarPosition,
+    ) -> Rect {
+        sync_sketch_at(s, host, snap, t_ns, viewport, set_slot(slot));
+        *t_ns += 600_000_000;
+        shown_settings_bar(host, snap, viewport, *t_ns, [0.0, 0.0])
+    }
+
+    fn drop_settings_bar(host: &mut WorkspaceHost, viewport: [f32; 2], grab: [f32; 2], path: &[[f32; 2]], t_ns: &mut u64) -> Vec<UiAction> {
+        let mouse = |phase, at: [f32; 2], t_ns| PointerEvent::mouse(MouseButton::Primary, phase, [grab[0] + at[0], grab[1] + at[1]], viewport, t_ns);
+        let mut actions: Vec<UiAction> = host.dispatch_pointer(mouse(PointerPhase::Down, [0.0, 0.0], *t_ns)).into_ui_actions().collect();
+        let (last, moves) = path.split_last().expect("a drop point");
+        for at in moves {
+            *t_ns += 8_000_000;
+            actions.extend(host.dispatch_pointer(mouse(PointerPhase::Move, *at, *t_ns)).into_ui_actions());
+        }
+        *t_ns += 8_000_000;
+        actions.extend(host.dispatch_pointer(mouse(PointerPhase::Up, *last, *t_ns)).into_ui_actions());
+        actions
+    }
+
+    fn set_slot(slot: layer_ui::SettingsBarPosition) -> Vec<UiAction> {
+        vec![UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: slot } }]
+    }
+
+    #[test]
+    fn settings_bar_follows_mouse_pen_and_touch_and_springs_into_the_nearest_slot_with_release_velocity() {
+        use layer_ui::SettingsBarPosition as P;
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let spring = ctk::settle::CAROUSEL_SPRING.curve();
+        let (step, dt_ns) = ([-50.0f32, -40.0f32], 8_000_000u64);
+        let velocity = step.map(|d| d * 1e9 / dt_ns as f32);
+        let mut t = 100_000_000u64;
+        for (context, start) in [
+            ("tool", UiAction::Invoke { command: CommandId::Fill }),
+            ("filter try", UiAction::Effect { action: EffectAction::TryFilter { effect: "hue_saturation".into() } }),
+        ] {
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![start]);
+            let bar_context = snap.bar_view(layer_ui::CanvasBarSlot::Settings).expect("settings bar view").context;
+            for device in ["mouse", "pen", "touch"] {
+                let contact = |phase, pos: [f32; 2], t_ns: u64| match device {
+                    "mouse" => PointerEvent::mouse(MouseButton::Primary, phase, pos, vp, t_ns),
+                    "pen" => PointerEvent::pen(1, phase, pos, vp, t_ns),
+                    _ => PointerEvent::touch(9, phase, pos, vp, t_ns),
+                };
+                t += 50_000_000;
+                let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+                let slot = settings_bar_slot(&s, &snap, vp, P::BottomLeft);
+                let grab = settings_bar_gap(&snap, rest);
+                let mut actions: Vec<UiAction> = host.dispatch_pointer(contact(PointerPhase::Down, grab, t)).into_ui_actions().collect();
+                for i in 1..=5u64 {
+                    let shift = step.map(|d| d * i as f32);
+                    actions.extend(host.dispatch_pointer(contact(PointerPhase::Move, [grab[0] + shift[0], grab[1] + shift[1]], t + i * dt_ns)).into_ui_actions());
+                    let shown = shown_settings_bar(&mut host, &snap, vp, t + i * dt_ns, [0.0, 0.0]);
+                    assert_eq!(shown, rest.translate(shift[0], shift[1]), "{context} {device}: the bar follows move {i}");
+                }
+                let t_up = t + 6 * dt_ns;
+                let from = [rest.x + step[0] * 6.0, rest.y + step[1] * 6.0];
+                actions.extend(host.dispatch_pointer(contact(PointerPhase::Up, [grab[0] + step[0] * 6.0, grab[1] + step[1] * 6.0], t_up)).into_ui_actions());
+                assert_eq!(actions, set_slot(P::BottomLeft), "{context} {device}: a drag only moves the bar");
+                let early = shown_settings_bar(&mut host, &snap, vp, t_up + 16_000_000, grab);
+                t = t_up + 24_000_000;
+                sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+                let after_ack = shown_settings_bar(&mut host, &snap, vp, t_up + 32_000_000, grab);
+                t = t_up + 700_000_000;
+                assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), slot, "{context} {device}: the bar rests in its slot");
+                assert!(!host.has_active_transitions(), "{context} {device}: the bar comes to rest");
+                assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomLeft, "{context} {device}: the slot is saved");
+                assert_eq!(snap.bar_view(layer_ui::CanvasBarSlot::Settings).map(|b| b.context), Some(bar_context), "{context} {device}: the bar keeps its context");
+                let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(&s.layout(vp)));
+                let inside = [(area.x, area.max_x() - slot.width), (area.y, area.max_y() - slot.height)];
+                for (at, ms) in [(early, 16.0), (after_ack, 32.0)] {
+                    for (axis, (at, slot)) in [(at.x, slot.x), (at.y, slot.y)].into_iter().enumerate() {
+                        let sprung = (slot + spring.spring_state(from[axis] - slot, velocity[axis], ms * 1e-3).unwrap().0).clamp(inside[axis].0, inside[axis].1);
+                        let still = slot + spring.spring_state(from[axis] - slot, 0.0, ms * 1e-3).unwrap().0;
+                        assert!((at - sprung).abs() < 0.5, "{context} {device}: axis {axis} at {ms} ms follows the carousel spring from the release velocity: {at} vs {sprung}");
+                        assert!((sprung - still).abs() > 5.0, "{context} {device}: the release velocity changes the path on axis {axis}");
+                    }
+                }
+            }
+        }
+
+        host.set_reduced_motion(true);
+        t += 50_000_000;
+        let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+        let grab = settings_bar_gap(&snap, rest);
+        t += 10_000_000;
+        let up = drop_settings_bar(&mut host, vp, grab, &[[-150.0, -120.0], [-300.0, -240.0]], &mut t);
+        let lifted = shown_settings_bar(&mut host, &snap, vp, t + 1_000_000, [0.0, 0.0]);
+        assert!(!host.has_active_transitions(), "reduced motion: no settle after lift");
+        t += 2_000_000;
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, up);
+        assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomLeft);
+        assert!(!host.has_active_transitions(), "reduced motion: no settle after the slot is saved");
+        assert_eq!(lifted, settings_bar_slot(&s, &snap, vp, P::BottomLeft), "reduced motion: the bar snaps into its slot on lift");
+        assert_eq!(shown_settings_bar(&mut host, &snap, vp, t + 1_000_000, [0.0, 0.0]), lifted, "reduced motion: the saved slot keeps the bar in place");
+    }
+
+    #[test]
+    fn a_flung_settings_bar_springs_into_its_slot_without_leaving_the_canvas_area() {
+        use layer_ui::SettingsBarPosition as P;
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let mut t = 10_000_000u64;
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::Invoke { command: CommandId::Fill }]);
+        let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(&s.layout(vp)));
+        let mut rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+        for (slot, outward) in [(P::TopCenter, -1.0f32), (P::BottomCenter, 1.0)] {
+            let dst = settings_bar_slot(&s, &snap, vp, slot);
+            let grab = settings_bar_gap(&snap, rest);
+            let to = |dy: f32| [dst.x - rest.x, dst.y - rest.y + dy];
+            let mouse = |phase, at: [f32; 2], t_ns| PointerEvent::mouse(MouseButton::Primary, phase, [grab[0] + at[0], grab[1] + at[1]], vp, t_ns);
+            t += 10_000_000;
+            let mut actions: Vec<UiAction> = host.dispatch_pointer(mouse(PointerPhase::Down, [0.0, 0.0], t)).into_ui_actions().collect();
+            t += 8_000_000;
+            actions.extend(host.dispatch_pointer(mouse(PointerPhase::Move, to(outward * 30.0), t)).into_ui_actions());
+            let free = shown_settings_bar(&mut host, &snap, vp, t, grab);
+            assert_eq!(free, dst.translate(0.0, outward * 30.0), "{slot:?}: the held bar goes wherever it is dragged");
+            assert!(free.y < area.y || free.max_y() > area.max_y(), "{slot:?}: the held bar may leave the canvas area: {free:?} {area:?}");
+            for (k, wait) in [(160.0, 8_000_000), (160.0, 80_000_000), (120.0, 8_000_000), (80.0, 8_000_000), (40.0, 8_000_000)] {
+                t += wait;
+                actions.extend(host.dispatch_pointer(mouse(PointerPhase::Move, to(-outward * k), t)).into_ui_actions());
+            }
+            t += 8_000_000;
+            actions.extend(host.dispatch_pointer(mouse(PointerPhase::Up, to(0.0), t)).into_ui_actions());
+            assert_eq!(actions, set_slot(slot), "{slot:?}: the fling lands in the slot it was released on");
+            let peak = shown_settings_bar(&mut host, &snap, vp, t + 32_000_000, grab);
+            let edge = if outward < 0.0 { peak.y - area.y } else { area.max_y() - peak.max_y() };
+            assert!(edge.abs() < 1e-3, "{slot:?}: the overshoot stops at the edge of the canvas area: {peak:?} {area:?}");
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+            t += 700_000_000;
+            rest = shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]);
+            assert_eq!((rest, host.has_active_transitions()), (dst, false), "{slot:?}: the bar springs back into its slot");
+        }
+    }
+
+    #[test]
+    fn a_dropped_settings_bar_heads_for_its_own_slot_until_that_slot_is_saved() {
+        use layer_ui::SettingsBarPosition as P;
+        let (vp, narrow) = ([1400.0, 900.0], [1100.0, 900.0]);
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let mut t = 10_000_000u64;
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::Invoke { command: CommandId::Fill }]);
+        let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+        let grab = settings_bar_gap(&snap, rest);
+        let right = settings_bar_slot(&s, &snap, vp, P::TopRight);
+        let to_right = [right.x - rest.x, right.y - rest.y];
+        let up = drop_settings_bar(&mut host, vp, grab, &[[to_right[0] * 0.5, to_right[1] * 0.5], to_right, to_right], &mut t);
+        assert_eq!(up, set_slot(P::TopRight));
+        s.set_viewport(narrow, [1100, 900]).unwrap();
+        let narrow_right = settings_bar_slot(&s, &snap, narrow, P::TopRight);
+        assert!(narrow_right.x < right.x - 200.0);
+        t += 8_000_000;
+        let _ = host.build_scene(narrow, 1.0, Some(true), t);
+        t += 600_000_000;
+        assert_eq!(shown_settings_bar(&mut host, &snap, narrow, t, grab), narrow_right, "before its reply the bar heads for top right in the resized window");
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, narrow, up);
+        t += 50_000_000;
+        assert_eq!(shown_settings_bar(&mut host, &snap, narrow, t, grab), narrow_right, "the reply keeps the bar in place");
+        assert!(!host.has_active_transitions());
+
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+        let grab = settings_bar_gap(&snap, rest);
+        let up = drop_settings_bar(&mut host, vp, grab, &[[to_right[0] * 0.5, to_right[1] * 0.5], to_right, to_right], &mut t);
+        assert_eq!(up, set_slot(P::TopRight));
+        let seq = host.next_action_seq();
+        let change = s.dispatch(up[0].clone()).unwrap();
+        let saved_right = Arc::new(snap.publish_session(&mut s, change, seq));
+        t += 100_000_000;
+        let flying = shown_settings_bar(&mut host, &snap, vp, t, grab);
+        let left = settings_bar_slot(&s, &snap, vp, P::TopLeft);
+        let regrab = settings_bar_gap(&snap, flying);
+        t += 10_000_000;
+        let to_left = [left.x - flying.x, left.y - flying.y];
+        let up = drop_settings_bar(&mut host, vp, regrab, &[[to_left[0] * 0.5, to_left[1] * 0.5], to_left, to_left], &mut t);
+        assert_eq!(up, set_slot(P::TopLeft), "a regrab before the reply drops toward another slot");
+        snap = saved_right;
+        t += 8_000_000;
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, Vec::new());
+        t += 600_000_000;
+        assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, grab), left, "the earlier save does not pull the bar back to top right");
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, up);
+        t += 50_000_000;
+        assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, grab), left);
+        assert_eq!((s.state().workspace.layout.settings_bar_position, host.has_active_transitions()), (P::TopLeft, false));
+    }
+
+    #[test]
+    fn a_regrabbed_settings_bar_saves_its_drop_when_an_undo_lands_while_it_is_held() {
+        use layer_ui::SettingsBarPosition as P;
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let mut t = 10_000_000u64;
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::Invoke { command: CommandId::Fill }]);
+        let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+        let right = settings_bar_slot(&s, &snap, vp, P::TopRight);
+        let to_right = [right.x - rest.x, right.y - rest.y];
+        let up = drop_settings_bar(&mut host, vp, settings_bar_gap(&snap, rest), &[[to_right[0] * 0.5, to_right[1] * 0.5], to_right, to_right], &mut t);
+        assert_eq!(up, set_slot(P::TopRight));
+        t += 100_000_000;
+        let flying = shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]);
+        let regrab = settings_bar_gap(&snap, flying);
+        let mouse = |phase, at: [f32; 2], t_ns| PointerEvent::mouse(MouseButton::Primary, phase, [regrab[0] + at[0], regrab[1] + at[1]], vp, t_ns);
+        let mut actions: Vec<UiAction> = host.dispatch_pointer(mouse(PointerPhase::Down, [0.0, 0.0], t)).into_ui_actions().collect();
+        t += 8_000_000;
+        actions.extend(host.dispatch_pointer(mouse(PointerPhase::Move, [-40.0, 30.0], t)).into_ui_actions());
+        let undone = s.dispatch(up[0].clone()).unwrap().merged(s.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap());
+        assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter, "Undo takes back the drop");
+        let seq = host.next_action_seq();
+        snap = Arc::new(snap.publish_session(&mut s, undone, seq));
+        t += 8_000_000;
+        host.update_snapshot(snap.clone(), t);
+        let _ = host.build_scene(vp, 1.0, Some(true), t);
+        assert!(host.has_active_drag(), "the bar is still held when the Undo reaches the screen");
+        let to_right = [right.x - flying.x, right.y - flying.y];
+        t += 8_000_000;
+        actions.extend(host.dispatch_pointer(mouse(PointerPhase::Move, to_right, t)).into_ui_actions());
+        t += 8_000_000;
+        actions.extend(host.dispatch_pointer(mouse(PointerPhase::Up, to_right, t)).into_ui_actions());
+        assert_eq!(actions, set_slot(P::TopRight), "dropping over top right after the Undo saves top right again");
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+        t += 700_000_000;
+        assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), right);
+        assert_eq!((s.state().workspace.layout.settings_bar_position, host.has_active_transitions()), (P::TopRight, false));
+    }
+
+    #[test]
+    fn undo_during_a_same_slot_spring_slides_the_settings_bar_to_the_restored_slot() {
+        use layer_ui::SettingsBarPosition as P;
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let mut t = 10_000_000u64;
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::Invoke { command: CommandId::Fill }]);
+        let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::TopLeft);
+        let grab = settings_bar_gap(&snap, rest);
+        let up = drop_settings_bar(&mut host, vp, grab, &[[60.0, 0.0], [120.0, 0.0], [120.0, 0.0]], &mut t);
+        assert!(up.is_empty(), "a drop near its own slot saves nothing: {up:?}");
+        t += 16_000_000;
+        assert!(host.has_active_transitions(), "the bar springs back to top left");
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::Invoke { command: CommandId::UndoWorkspace }]);
+        let undone = t;
+        assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter);
+        let bottom = settings_bar_slot(&s, &snap, vp, P::BottomCenter);
+        assert_ne!(shown_settings_bar(&mut host, &snap, vp, undone + 245_000_000, grab), bottom, "Undo slides the bar");
+        assert!(host.has_active_transitions());
+        assert_eq!(shown_settings_bar(&mut host, &snap, vp, undone + 251_000_000, grab), bottom, "Undo slides the bar in 250 ms");
+        assert!(!host.has_active_transitions());
+    }
+
+    #[test]
+    fn reduced_motion_stops_a_springing_settings_bar_before_and_after_its_slot_is_saved() {
+        use layer_ui::SettingsBarPosition as P;
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let mut t = 10_000_000u64;
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::Invoke { command: CommandId::Fill }]);
+        for saved in [false, true] {
+            host.set_reduced_motion(false);
+            let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+            let grab = settings_bar_gap(&snap, rest);
+            let path: Vec<_> = (1..=6).map(|i| [-50.0 * i as f32, -40.0 * i as f32]).collect();
+            let up = drop_settings_bar(&mut host, vp, grab, &path, &mut t);
+            assert_eq!(up, set_slot(P::BottomLeft));
+            if saved { sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, up.clone()); }
+            t += 8_000_000;
+            assert!(host.has_active_transitions(), "saved {saved}: the bar springs");
+            host.set_reduced_motion(true);
+            let slot = settings_bar_slot(&s, &snap, vp, P::BottomLeft);
+            assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, grab), slot, "saved {saved}: reduced motion puts the bar in its slot");
+            assert!(!host.has_active_transitions(), "saved {saved}: reduced motion stops the spring");
+            if !saved { sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, up); }
+            assert_eq!(shown_settings_bar(&mut host, &snap, vp, t + 1_000_000, grab), slot, "saved {saved}: the bar stays in its slot");
+            t += 2_000_000;
         }
     }
 

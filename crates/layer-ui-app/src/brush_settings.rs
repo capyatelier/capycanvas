@@ -1262,7 +1262,7 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
         .and_then(|_| view(presented_snap(ctx)).filter(|v| !v.anchored).map(|v| [v.bounds.x, v.bounds.y]));
     let state = ctx.state_mut();
     if let Some(step) = ctk::DirectDrag::track_slot(&mut state.brush_settings.drag, || grip.map(|a| ((), a)), ev, || state.shell.next_action_seq()) {
-        let phase = match step { ctk::DirectStep::Down => ContactPhase::Down, ctk::DirectStep::Move => ContactPhase::Move, ctk::DirectStep::Up => ContactPhase::Up, ctk::DirectStep::Cancel => ContactPhase::Cancel };
+        let phase = match step { ctk::DirectStep::Down => ContactPhase::Down, ctk::DirectStep::Move => ContactPhase::Move, ctk::DirectStep::Up(_) => ContactPhase::Up, ctk::DirectStep::Cancel => ContactPhase::Cancel };
         let update = Update::intent(AppIntent::from(brush(BrushSettingsAction::Drag { phase, position: ev.pos, viewport }))).with_rebuild();
         return match step { ctk::DirectStep::Down => update.with_capture(), ctk::DirectStep::Move => update, _ => update.with_release() };
     }

@@ -1060,7 +1060,11 @@ pub(crate) fn build_scene_inner(
     {
         let reduced = state.motion.reduced_motion();
         let acked_seq = snapshot.as_deref().map_or(0, |s| s.acked_action_seq);
-        state.settings_bar_motion.sync_layout(resolved.settings_bar_position, [rect.x, rect.y], acked_seq, now_ns, reduced);
+        let bar = snapshot.as_deref().and_then(|snap| snap.bar_view(layer_ui::CanvasBarSlot::Settings));
+        let measure = state.reports.settings_bar_cache.as_ref().filter(|((context, _), _)| bar.is_some_and(|bar| bar.context == *context));
+        let place = |slot| measure.zip(bar).map(|((_, measure), bar)| layer_ui::place_settings_bar_at(bar, measure, resolved, slot).0.bounds).map(|b| [b.x, b.y]);
+        let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(resolved));
+        state.settings_bar_motion.sync_layout((resolved.settings_bar_position, rect), area, place, acked_seq, now_ns, reduced);
     } else {
         state.settings_bar_motion.clear();
     }
@@ -1501,10 +1505,12 @@ fn handle_settings_bar_drag(
 ) -> Option<Update<AppIntent>> {
     let layout = ctx.layout_arc();
     let resolved = layout.resolved.as_ref().filter(|r| r.phone.is_none())?;
-    if ctx.state().settings_bar_motion.drag.as_ref().is_some_and(|d| !d.accepts(ev.source)) {
+    if ctx.state().settings_bar_motion.drag.as_ref().is_some_and(|d| d.is_held() && !d.accepts(ev.source)) {
         return Some(Update::consumed().with_capture());
     }
     let prev_pos = ctx.state().settings_bar_motion.drag.as_ref().map(ctk::DirectDrag::target);
+    let request = layout.snapshot.as_deref()
+        .map(|snap| ctx.state().settings_bar_motion.request(snap.layout.workspace.layout.settings_bar_position, snap.acked_action_seq));
     let paged_swipe = ev.gesture == Some(ctk::GestureIntent::Drag(ctk::GestureAxis::Vertical))
         && paged_bar_surface(ctx, mount, ev.pos).is_some();
     let step = ctk::DirectDrag::track_slot(
@@ -1516,16 +1522,13 @@ fn handle_settings_bar_drag(
             let on_surface = down_hit
                 .and_then(|h| layout.parts.panel_for_mount(mount, h))
                 .is_some_and(|p| matches!(p, PanelPart::Local { key } if key == crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY));
-            on_surface.then_some((([hit_rect.width, hit_rect.height], false), [hit_rect.x, hit_rect.y]))
+            on_surface.then_some((([hit_rect.width, hit_rect.height], false, request?), [hit_rect.x, hit_rect.y]))
         },
         ev,
         || 0,
     )?;
     match step {
-        ctk::DirectStep::Down => {
-            ctx.state_mut().settings_bar_motion.clear_pending();
-            Some(Update::consumed().with_capture())
-        }
+        ctk::DirectStep::Down => Some(Update::consumed().with_capture()),
         ctk::DirectStep::Move => {
             let drag = ctx.state_mut().settings_bar_motion.drag.as_mut()?;
             if !drag.payload.1 && ev.moved_past(drag.origin()) {
@@ -1538,33 +1541,28 @@ fn handle_settings_bar_drag(
                 Some(Update::consumed().with_capture())
             }
         }
-        ctk::DirectStep::Up => {
-            let drag = ctx.state_mut().settings_bar_motion.drag.take()?;
-            let ([w, h], moved) = drag.payload;
+        ctk::DirectStep::Up(handoff) => {
+            let reduced = ctx.state().motion.reduced_motion();
+            let (anchor, ([w, h], moved, _)) = ctx.state().settings_bar_motion.drag.as_ref().map(|d| (d.anchor(), d.payload))?;
+            let request = request?;
             if !moved {
-                let dst = ctx.state().settings_bar_motion.layout_origin().unwrap_or(drag.anchor());
-                if drag.anchor() != dst {
-                    let reduced = ctx.state().motion.reduced_motion();
-                    ctx.state_mut().settings_bar_motion.start_settle(drag.anchor(), dst, ev.now_ns, reduced);
-                    return Some(Update::consumed().with_rebuild());
-                }
-                return Some(Update::consumed());
+                let dst = ctx.state().settings_bar_motion.layout_origin().unwrap_or(anchor);
+                ctx.state_mut().settings_bar_motion.spring_into(ctk::ReleaseHandoff { from: anchor, velocity: [0.0, 0.0], ..handoff }, dst, request, reduced);
+                return Some(if anchor != dst { Update::consumed().with_rebuild() } else { Update::consumed() });
             }
-            let cur = drag.target();
+            let cur = handoff.from;
             let snap = layout.snapshot.as_deref()?;
             let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings)?;
             let measure = ctx.state().reports.settings_bar_cache.as_ref().filter(|((c, _), _)| *c == bar.context)?.1.clone();
             let (target, dst) = layer_ui::nearest_settings_bar_position(bar, &measure, resolved, [cur[0] + w * 0.5, cur[1] + h * 0.5]);
-            let from_pos = snap.layout.workspace.layout.settings_bar_position;
-            if target != from_pos {
+            if target != request.0 {
                 let ack_floor = ctx.state_mut().shell.next_action_seq().max(snap.acked_action_seq.saturating_add(1));
-                ctx.state_mut().settings_bar_motion.hold_release(from_pos, cur, ack_floor);
+                ctx.state_mut().settings_bar_motion.spring_into(handoff, [dst.x, dst.y], (target, ack_floor), reduced);
                 Some(Update::intent(AppIntent::from(layer_ui::UiAction::Customize {
                     action: layer_ui::CustomizationAction::SetSettingsBarPosition { position: target },
                 })).with_rebuild())
             } else {
-                let reduced = ctx.state().motion.reduced_motion();
-                ctx.state_mut().settings_bar_motion.start_settle(cur, [dst.x, dst.y], ev.now_ns, reduced);
+                ctx.state_mut().settings_bar_motion.spring_into(handoff, [dst.x, dst.y], request, reduced);
                 Some(Update::consumed().with_rebuild())
             }
         }

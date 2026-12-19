@@ -231,7 +231,7 @@ fn handle_sidebar_resize(
     Some(match step {
         ctk::DirectStep::Down => Update::consumed().with_capture().with_rebuild(),
         ctk::DirectStep::Move => Update::consumed().with_rebuild(),
-        ctk::DirectStep::Up => Update::intent(AppIntent::from(UiAction::GallerySidebarWidth { width })).with_consumed(true).with_release().with_rebuild(),
+        ctk::DirectStep::Up(_) => Update::intent(AppIntent::from(UiAction::GallerySidebarWidth { width })).with_consumed(true).with_release().with_rebuild(),
         ctk::DirectStep::Cancel => Update::consumed().with_release().with_rebuild(),
     })
 }
