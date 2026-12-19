@@ -592,7 +592,7 @@ impl ToolVariant {
     }
     pub(crate) fn icon_in(self, state: &UiState) -> &'static str {
         match self {
-            Self::Command { command } => state.commands.iter().find(|c| c.id == command).and_then(|c| c.icon).unwrap_or(self.icon()),
+            Self::Command { command } => crate::header::command_icon(state, command).unwrap_or(self.icon()),
             Self::BrushPreset { id } => state.library_faces.brush_face(id).map_or_else(|| self.icon(), |f| f.icon),
             Self::BrushSet { set } => state.library_faces.sets.get(&set).map_or_else(|| self.icon(), |f| f.icon),
             _ => self.icon(),
@@ -879,6 +879,7 @@ impl UiState {
                 let mut choice = tool_choice_localized(variant.control(), &self.localization);
                 choice.selected = variant.is_active(self);
                 let command = self.commands.iter().find(|c| c.id == variant.command())?;
+                choice.icon = command.resolved_icon().unwrap_or(choice.icon);
                 (choice, command.enabled, command.tooltip.clone(), variant.control())
             }
             _ => return None,

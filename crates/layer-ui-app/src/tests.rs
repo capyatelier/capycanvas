@@ -2337,42 +2337,32 @@ fn brush_rails_allocate_the_native_thumb_and_fit_the_value_and_unit_together() {
 }
 
 #[test]
-fn photo_inline_number_rows_reserve_natural_captions_full_units_and_sixty_pixel_sliders() {
+fn photo_inline_number_rows_reserve_natural_captions_full_units_and_bar_sliders() {
     let (_, mut host, _) = drawing_panel_fixture(WorkspacePreset::Photographer);
     let (built, inv) = host.build_scene_with_inventory([1440., 900.], 1., Some(true), 0);
     let tree = host.build_accessibility_tree();
     let panel = &inv.panels["Commands"];
-    let mut next_x = 307.;
     for (index, label) in ["Pen", "G-Pen"].into_iter().enumerate() {
         let menu = panel.elements.iter().filter(|e| e.kind == ElementKind::MenuButton).nth(index).unwrap();
         let title = inv.text_runs.iter().find(|run| run.text == label && run.rect[1] == 57.).unwrap();
         let label_width = natural_text_width(label, title.font_size, title.font_weight, false);
-        let width = label_width + 56.;
-        assert_eq!(menu.rect, [next_x, 53., width, 26.], "{label}");
-        assert_eq!(title.rect, [next_x + 28., 57., label_width, 18.], "{label} caption");
-        for (x, name) in [(next_x + 6., "pen"), (next_x + width - 22., "layer-chevron-down-symbolic")] {
+        assert_eq!((menu.rect[1], menu.rect[3]), (53., 26.), "{label}");
+        assert!(menu.rect[2] >= label_width + 56., "{label} menu width {}", menu.rect[2]);
+        assert!(title.rect[0] >= menu.rect[0] + 28. && title.rect[0] + title.rect[2] <= menu.rect[0] + menu.rect[2] - 22., "{label} caption");
+        for (x, name) in [(menu.rect[0] + 6., "pen"), (menu.rect[0] + menu.rect[2] - 22., "layer-chevron-down-symbolic")] {
             let bounds = ctk_scene::Rect::new(x, 58., 16., 16.);
             assert!(built.scene.display_list.commands.iter().any(|command| matches!(command,
                 DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == name
                     && world_rect_of_cmd(&built.scene, *rect, *transform) == bounds)), "{label} {name} at {bounds:?}");
         }
-        next_x += width + 12.;
     }
-    for (label, value) in [("Brush size", "18 px"), ("Strength", "100 %"), ("Hardness", "96 %"), ("Smoothing", "10")] {
-        let caption = inv.text_runs.iter().find(|r| r.text == label && r.rect[1] < 84.).unwrap();
-        let readout = inv.text_runs.iter().find(|r| r.text == value && r.rect[1] < 84.).unwrap();
-        assert_eq!(caption.rect[0], next_x, "{label}");
-        for run in [caption, readout] {
-            assert_eq!((run.rect[1], run.rect[3]), (57., 18.), "{}", run.text);
-        }
-        let entry = tree.nodes.iter().find_map(|(_, node)| node.bounds().filter(|bounds|
-            node.role() == accesskit::Role::TextInput && (bounds.y0 - 53.).abs() <= 1.
-            && f64::from(readout.rect[0]) >= bounds.x0 && f64::from(readout.rect[0]) < bounds.x1)).unwrap();
-        assert_eq!(readout.rect[0] - entry.x0 as f32, 6.);
-        assert_eq!(entry.x1 as f32 - readout.rect[0] - readout.rect[2], 6.);
-        next_x = entry.x1 as f32 + 12.;
-    }
-    for (id, label, unit) in [("flow", "Strength", " %"), ("hardness", "Hardness", " %"), ("smoothing_strength", "Smoothing", "")] {
+    let mut prev_right = 0.0_f32;
+    for (id, label, value, unit) in [
+        ("size", "Brush size", "18 px", " px"),
+        ("flow", "Strength", "100 %", " %"),
+        ("hardness", "Hardness", "96 %", " %"),
+        ("smoothing_strength", "Smoothing", "10", ""),
+    ] {
         let find = |suffix: &str| {
             let author = format!("tool-setting-{id}{suffix}");
             tree.nodes.iter().find(|(_, n)| n.author_id() == Some(author.as_str())).unwrap_or_else(|| panic!("Missing {author} among {:?}", tree.nodes.iter().filter_map(|(_, n)| n.author_id()).filter(|v| v.starts_with("tool-setting")).collect::<Vec<_>>()))
@@ -2380,21 +2370,22 @@ fn photo_inline_number_rows_reserve_natural_captions_full_units_and_sixty_pixel_
         let (readout, entry) = find("");
         let (slider, track_node) = find("-slider");
         let track = track_node.bounds().unwrap();
-        let value = entry.bounds().unwrap();
-        let left = panel.elements.iter().find(|e| e.kind == ElementKind::TextRun && e.text.as_deref() == Some(label)).unwrap().rect;
-        let painted = inv.text_runs.iter().find(|r| r.text == label && (r.rect[1] - left[1]).abs() <= 1.).expect("painted caption");
+        let val_bounds = entry.bounds().unwrap();
+        assert!((track.height() - 26.).abs() <= 1., "{label} bar height {track:?}");
+        assert!(track.width() >= 118. - 10., "{label} bar width {track:?}");
+        assert!(track.x0 as f32 >= prev_right, "{label} overlaps previous field");
+        prev_right = track.x1 as f32;
+        assert!(val_bounds.x0 >= track.x0 && val_bounds.x1 <= track.x1 + 1., "{label} readout inside bar");
+        let caption = inv.text_runs.iter().find(|r| r.text == label && r.rect[0] >= track.x0 as f32 && r.rect[0] < track.x1 as f32).expect("painted caption");
+        let painted_value = inv.text_runs.iter().find(|r| r.text == value && r.rect[0] >= val_bounds.x0 as f32 - 1. && r.rect[0] < val_bounds.x1 as f32).expect("painted numeric readout with unit");
         let text_width = |run: &crate::inventory::PaintedTextRun, tabular| natural_text_width(&run.text, run.font_size, run.font_weight, tabular);
-        let natural = text_width(painted, false);
-        assert!(left[2] + 1. >= natural, "{label} natural width {natural}, allocated {}", left[2]);
-        assert!((track.width() - 60.).abs() <= 1., "{label} slider {track:?}");
-        assert!(value.x0 >= track.x1 && (((track.y0 + track.y1) * 0.5) - ((value.y0 + value.y1) * 0.5)).abs() <= 1.);
-        let painted_value = inv.text_runs.iter().find(|run| run.rect[0] >= value.x0 as f32 - 1. && run.rect[0] < value.x1 as f32
-            && (run.rect[1] + run.rect[3] / 2. - ((value.y0 + value.y1) * 0.5) as f32).abs() < 2.
-            && run.text.ends_with(unit) && run.text.chars().next().is_some_and(|c| c.is_ascii_digit())).expect("painted numeric readout with unit");
-        assert!(painted_value.rect[2] + 1. >= text_width(painted_value, true), "{label} clipped {}", painted_value.text);
-        assert!(a11y_action(&mut host, accesskit::Action::Increment, *slider, None, 1).consumed);
-        let edited = a11y_action(&mut host, accesskit::Action::SetValue, *readout, Some(accesskit::ActionData::Value("37".into())), 2);
-        assert!(edited.consumed && edited.ui_actions().next().is_some());
+        assert!(caption.rect[2] + 1. >= text_width(caption, false), "{label} caption clipped");
+        assert!(painted_value.text.ends_with(unit) && painted_value.rect[2] + 1. >= text_width(painted_value, true), "{label} value clipped {}", painted_value.text);
+        if id != "size" {
+            assert!(a11y_action(&mut host, accesskit::Action::Increment, *slider, None, 1).consumed);
+            let edited = a11y_action(&mut host, accesskit::Action::SetValue, *readout, Some(accesskit::ActionData::Value("37".into())), 2);
+            assert!(edited.consumed && edited.ui_actions().next().is_some());
+        }
     }
 }
 

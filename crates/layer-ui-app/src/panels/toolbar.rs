@@ -2,7 +2,7 @@ use ctk::{
     ImeCursorState, Interaction, PointerEvent,
     PointerPhase, SliderGroup, Update, hash_key,
 };
-use ctk_scene::{CursorIcon, Rect};
+use ctk_scene::{CursorIcon, Radii, Rect};
 use layer_ui::{
     Axis, ContactPhase, MessageId, Panel, PhoneAction, TileView,
     ToolOptionsStyle, ToolbarContext, ToolbarControl, ToolbarNumericBinding, UiAction,
@@ -13,7 +13,8 @@ use layer_ui_kit::components::brush_slider::{
     toolbar_binding_value,
 };
 use layer_ui_kit::components::controls::{
-    ToolbarButton, paint_toolbar_divider, place_tool_options,
+    CanvasBarButtonDraw, ToolOptionsSlot, ToolbarButton, paint_canvas_bar_button,
+    paint_toolbar_divider, place_tool_options,
 };
 use layer_ui_kit::components::surface::panel_grip;
 
@@ -37,6 +38,8 @@ pub struct ToolbarPanel {
     pub(crate) sliders: AppSliderGroup,
     controls: NumericPanelControls,
     tiles: ToolbarInteraction,
+    gradient: super::gradient::GradientEditor,
+    captured_context: Option<layer_ui::ToolbarContext>,
 }
 
 struct ToolbarInteraction {
@@ -65,7 +68,15 @@ impl ToolbarPanel {
                 slider_gesture_id: 0,
                 slider_setting_id: None,
             },
+            gradient: Default::default(),
+            captured_context: None,
         }
+    }
+
+    pub(super) fn captured_context(&self) -> Option<layer_ui::ToolbarContext> { self.captured_context }
+    pub(super) fn sync_capture(&mut self, presented: Option<layer_ui::ToolbarContext>) {
+        let active = self.has_toolbar_contact() || self.controls.state.editing_id().is_some();
+        if active { self.captured_context = self.captured_context.or(presented); } else { self.captured_context = None; }
     }
 
 
@@ -73,13 +84,26 @@ impl ToolbarPanel {
         hash_key((mount, self.tiles.preview_serial))
     }
 
-    pub(crate) fn has_brush_contact(&self) -> bool { self.tiles.brush_slider.is_dragging() }
+    pub(crate) fn has_toolbar_contact(&self) -> bool {
+        self.tiles.brush_slider.is_dragging()
+            || self.sliders.is_dragging()
+            || self.controls.state.has_active_drag()
+            || self.gradient.dragging()
+            || self.gradient.holding()
+    }
 
     pub(crate) fn invalidate_brush_context(&mut self) -> bool {
-        let had_drag = self.tiles.brush_slider.is_dragging();
+        let had_drag = self.has_toolbar_contact() || self.controls.state.editing_id().is_some();
         let had_preview = self.tiles.brush_slider.shows_preview();
         self.tiles.brush_slider.cancel();
-        let changed = self.sliders.discard_optimistic_where(|id| matches!(id, SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_)));
+        let _ = self.controls.state.cancel();
+        let _ = super::cancel_slider_group(&mut self.sliders);
+        let _ = self.gradient.cancel();
+        let _ = self.gradient.event(&PanelEvent::KeyEnd(ctk::KeyEnd::Cancel));
+        self.captured_context = None;
+        let changed = self.sliders.discard_optimistic_where(|id| {
+            matches!(id, SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_) | SliderId::ToolSetting(_))
+        });
         let changed = changed || had_preview || had_drag;
         if changed { self.tiles.bump_rev(); }
         changed
@@ -96,8 +120,9 @@ impl ToolbarPanel {
 impl PanelModule for ToolbarPanel {
     fn extra_revision(&self) -> u64 { self.tiles.extra_rev.wrapping_add(self.controls.revision) }
     fn has_extra_interaction(&self) -> bool {
-        self.tiles.brush_slider.is_dragging() || self.controls.state.has_active_drag()
+        self.tiles.brush_slider.is_dragging() || self.controls.state.has_active_drag() || self.gradient.dragging()
     }
+    fn held_key(&self, node: accesskit::NodeId) -> Option<&ctk::HeldKey> { self.gradient.held_key(node) }
     fn active_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> { self.controls.active_editor(node) }
     fn ime_state(&mut self) -> Option<ImeCursorState> { self.controls.state.ime_state() }
 
@@ -163,25 +188,43 @@ impl PanelModule for ToolbarPanel {
 
     fn event(&mut self, event: PanelEvent<'_, '_>) -> Update<AppIntent> {
         let tiles = &mut self.tiles;
-        self.controls.dispatch(&mut self.sliders, None, event, |sliders, event| match event {
-            PanelEvent::Pointer { event, part: Some(PanelPart::ToolbarTile { control, .. }), .. } if event.phase == PointerPhase::Down =>
-                Some(if control.slider().is_some() { Update::consumed().with_capture() } else { Update::ignored() }),
-            PanelEvent::Pointer { event, part, hit_rect, ctx } => tiles.handle_brush_slider_pointer(sliders, event, *part, *hit_rect, ctx)
-                .or_else(|| matches!(part, Some(PanelPart::Local { key: BRUSH_PREVIEW_KEY })).then(Update::consumed)),
-            PanelEvent::Key { key, .. } if key.keysym == ctk::text_edit::KEYSYM_ESCAPE && tiles.brush_slider.is_dragging() => {
-                let mut update = Update::consumed();
-                if tiles.brush_slider.hide_preview() { tiles.bump_rev(); update = update.with_rebuild(); }
-                Some(update)
-            }
-            PanelEvent::Activate { part: PanelPart::ToolbarTile { tile_id, control }, .. } if control.slider().is_some() => {
-                tiles.brush_slider.open_preview(*tile_id);
-                tiles.preview_serial = tiles.preview_serial.wrapping_add(1);
-                tiles.bump_rev();
-                Some(Update::consumed().with_rebuild())
-            }
-            _ => None,
+        let gradient = &mut self.gradient;
+        self.controls.dispatch(&mut self.sliders, None, event, |sliders, event| {
+            let handled = match event {
+                PanelEvent::Pointer { event, part: Some(PanelPart::ToolbarTile { control, .. }), .. } if event.phase == PointerPhase::Down =>
+                    Some(if control.slider().is_some() { Update::consumed().with_capture() } else { Update::ignored() }),
+                PanelEvent::Pointer { event, part, hit_rect, ctx } => tiles.handle_brush_slider_pointer(sliders, event, *part, *hit_rect, ctx)
+                    .or_else(|| matches!(part, Some(PanelPart::Local { key: BRUSH_PREVIEW_KEY })).then(Update::consumed)),
+                PanelEvent::Key { key, .. } if key.keysym == ctk::text_edit::KEYSYM_ESCAPE && tiles.brush_slider.is_dragging() => {
+                    let mut update = Update::consumed();
+                    if tiles.brush_slider.hide_preview() { tiles.bump_rev(); update = update.with_rebuild(); }
+                    Some(update)
+                }
+                PanelEvent::Activate { part: PanelPart::ToolbarTile { tile_id, control }, .. } if control.slider().is_some() => {
+                    tiles.brush_slider.open_preview(*tile_id);
+                    tiles.preview_serial = tiles.preview_serial.wrapping_add(1);
+                    tiles.bump_rev();
+                    Some(Update::consumed().with_rebuild())
+                }
+                _ => None,
+            };
+            handled.or_else(|| gradient.event(event))
         })
     }
+}
+
+pub(crate) fn wrap_toolbar_edit(context: Option<layer_ui::ToolbarContext>, update: Update<AppIntent>) -> Update<AppIntent> {
+    let Some(context) = context else { return update };
+    update.flat_map(|intent| Update::intent(match intent {
+        AppIntent::Session(crate::panels::SessionCommand::Ui(
+            action @ (UiAction::SetToolSetting { .. }
+                | UiAction::StepToolSetting { .. }
+                | UiAction::ResetToolSetting { .. }
+                | UiAction::ToolSettingContact { .. }
+                | UiAction::Effect { .. }),
+        )) => AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(action) }),
+        other => other,
+    }))
 }
 
 impl ToolbarPanel {
@@ -189,14 +232,22 @@ impl ToolbarPanel {
         &self, ctx: &mut PanelContentContext<'_>, tile_id: u32,
         style: ToolOptionsStyle, tiles: layer_ui::TileStyle, axis: Axis, rect: Rect,
     ) -> Option<Rect> {
-        let m = ctx.theme.metrics;
-        let more_r = place_tool_options(&ctx.snapshot.brush.tool_options, style, tiles, axis, rect, &m,
-            |row, r, field| { self.controls.paint_field(ctx, Some(tile_id), row, r, field, None); });
+        let more_r = place_tool_options(
+            &ctx.snapshot.brush.tool_options,
+            ToolOptionsSlot { style, tiles, axis, rect },
+            ctx.theme,
+            &ctx.snapshot.settings.localization,
+            |row, r, field| { self.controls.paint_field(ctx, Some(tile_id), row, r, field, Some(&self.gradient)); },
+        );
         if more_r.is_empty() { return None; }
         let part = PanelPart::ToolbarTile { tile_id, control: ToolbarControl::ToolOptions { style } };
         let more_node = ctx.scoped_node(toolbar_tile_node_id(ctx.panel, tile_id));
         let more_state = ctx.interaction_for(&part, Some(more_node));
-        ctx.with_inventory(|paint, theme, record| super::PanelIcon::Standard("layer-more-symbolic").paint(paint, theme, more_r, more_state, record));
+        ctx.paint.press_surface(("toolbar-tile", tile_id), more_r, more_state, ctx.theme.press(), |paint, state| {
+            let draw = CanvasBarButtonDraw::bar("", Some("layer-more-symbolic"), true, hash_key((ctx.panel_mount, tile_id)));
+            paint_canvas_bar_button(paint, ctx.theme, more_r, Radii::uniform(more_r.height * 0.5), draw, state);
+        });
+        ctx.record(ElementKind::Button, more_r, None);
         Some(more_r)
     }
 }
@@ -517,11 +568,14 @@ mod tests {
             let Some((_, PanelPart::Slider { id: id @ (SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_)), vertical: true, tx, .. })) =
                 host.latest_layout().parts.panel(*hit) else { continue };
             let thumb = scene.display_list.commands.iter().find_map(|cmd| match cmd {
-                DrawCmd::QuadSdf { rect, transform, .. } if *transform == tx => Some([rect.width, rect.height]),
+                DrawCmd::QuadSdf { rect, transform, border_width, .. } if *transform == tx && *border_width > 0.0 => Some([rect.width, rect.height]),
                 _ => None,
             }).expect("mounted slider thumb");
             sizes.push(thumb);
             if matches!(id, SliderId::ToolbarSize(_)) {
+                assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                    DrawCmd::QuadSdf { transform, border_width, clip: Some(_), .. } if *transform == tx && *border_width == 0.0
+                )), "mounted bare size track paints clipped bar fill driven by thumb transform");
                 for cmd in &scene.display_list.commands {
                     if let DrawCmd::Polyline { vertices, .. } = cmd
                         && vertices.len() == 2 && vertices[0].width < vertices[1].width
@@ -529,6 +583,10 @@ mod tests {
                         wedge.push([vertices[0].width, vertices[1].width]);
                     }
                 }
+            } else {
+                assert!(!scene.display_list.commands.iter().any(|cmd| matches!(cmd,
+                    DrawCmd::QuadSdf { transform, border_width, clip: Some(_), .. } if *transform == tx && *border_width == 0.0
+                )), "mounted bare strength track uses uniform backing without stepped fill");
             }
         }
         let native = layer_ui::TOOLBAR_SLIDER_PAINT;
@@ -898,24 +956,27 @@ mod tests {
         let (h_rect, h_ids) = find_range(&host, Panel::Commands, false);
         assert_eq!(h_ids, [SliderId::ToolSetting("tonal_lower"), SliderId::ToolSetting("tonal_upper")]);
         let hy = h_rect.y + h_rect.height * 0.5;
+        fn unwrap_edit(a: &UiAction) -> &UiAction {
+            match a { UiAction::ToolbarEdit { action, .. } => action.as_ref(), other => other }
+        }
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [h_rect.x + 12.0, hy], [1440.0, 900.0], 10));
         let h_lo = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [h_rect.x + h_rect.width * 0.35, hy], [1440.0, 900.0], 11));
-        assert!(h_lo.ui_actions().any(|a| matches!(a, UiAction::ToolSettingContact { id, phase: ContactPhase::Up, value: Some(_), .. } if id == "tonal_lower")));
+        assert!(h_lo.ui_actions().any(|a| matches!(unwrap_edit(a), UiAction::ToolSettingContact { id, phase: ContactPhase::Up, value: Some(_), .. } if id == "tonal_lower")));
 
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [h_rect.max_x() - 12.0, hy], [1440.0, 900.0], 12));
         let h_hi = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [h_rect.x + h_rect.width * 0.72, hy], [1440.0, 900.0], 13));
-        assert!(h_hi.ui_actions().any(|a| matches!(a, UiAction::ToolSettingContact { id, phase: ContactPhase::Up, value: Some(_), .. } if id == "tonal_upper")));
+        assert!(h_hi.ui_actions().any(|a| matches!(unwrap_edit(a), UiAction::ToolSettingContact { id, phase: ContactPhase::Up, value: Some(_), .. } if id == "tonal_upper")));
 
         let (v_rect, v_ids) = find_range(&host, Panel::Toolbar, true);
         assert_eq!(v_ids, [SliderId::ToolSetting("tonal_lower"), SliderId::ToolSetting("tonal_upper")]);
         let vx = v_rect.x + v_rect.width * 0.5;
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [vx, v_rect.max_y() - 8.0], [1440.0, 900.0], 20));
         let v_lo = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [vx, v_rect.y + v_rect.height * 0.65], [1440.0, 900.0], 21));
-        assert!(v_lo.ui_actions().any(|a| matches!(a, UiAction::ToolSettingContact { id, phase: ContactPhase::Up, value: Some(_), .. } if id == "tonal_lower")));
+        assert!(v_lo.ui_actions().any(|a| matches!(unwrap_edit(a), UiAction::ToolSettingContact { id, phase: ContactPhase::Up, value: Some(_), .. } if id == "tonal_lower")));
 
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [vx, v_rect.y + 8.0], [1440.0, 900.0], 22));
         let v_hi = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [vx, v_rect.y + v_rect.height * 0.30], [1440.0, 900.0], 23));
-        assert!(v_hi.ui_actions().any(|a| matches!(a, UiAction::ToolSettingContact { id, phase: ContactPhase::Up, value: Some(_), .. } if id == "tonal_upper")));
+        assert!(v_hi.ui_actions().any(|a| matches!(unwrap_edit(a), UiAction::ToolSettingContact { id, phase: ContactPhase::Up, value: Some(_), .. } if id == "tonal_upper")));
 
         host.build_scene([1440.0, 900.0], 1.0, Some(true), 24);
         host.record_submitted_scene(1);
@@ -1323,6 +1384,386 @@ mod tests {
         let returning = host.build_scene(vp, 1.0, Some(true), up_t);
         assert_eq!(returning.motion.declared_scales().len(), 1);
         assert_eq!(returning.motion.declared_scales()[0].target, 1.0);
+    }
+
+    #[test]
+    fn shared_toolbar_buttons_work_across_themes_sizes_inputs_workspaces_and_narrow_phone() {
+        use ctk::PointerSource;
+        let mut rev = 0u64;
+        let mut sync = |session: &mut UiSession<crate::tests::DummyRenderer>, host: &mut WorkspaceHost, vp: [f32; 2], dark: bool| {
+            rev += 1;
+            let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+            let snap = UiSnapshot::from_state(session.state(), all, rev).publish_session(session, all, rev);
+            host.update_snapshot(Arc::new(snap), rev);
+            host.build_scene(vp, 1.0, Some(dark), rev)
+        };
+        let find_tile = |host: &WorkspaceHost, control: ToolbarControl| {
+            host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+                matches!(host.latest_layout().parts.panel(*hit), Some((_, PanelPart::ToolbarTile { control: c, .. })) if c == control)
+                    .then_some(*rect)
+            })
+        };
+
+        for dark in [false, true] {
+            for (preset, vp) in [
+                (layer_ui::WorkspacePreset::Illustrator, [1440.0, 900.0]),
+                (layer_ui::WorkspacePreset::Illustrator, [720.0, 900.0]),
+                (layer_ui::WorkspacePreset::Photographer, [1440.0, 900.0]),
+                (layer_ui::WorkspacePreset::Painter, [1440.0, 900.0]),
+            ] {
+                let mut s = crate::tests::test_session_with_preset(Platform::Gtk, [vp[0] as u32, vp[1] as u32], preset);
+                let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+                host.set_reduced_motion(true);
+                sync(&mut s, &mut host, vp, dark);
+                if preset != layer_ui::WorkspacePreset::Painter {
+                    assert!(find_tile(&host, ToolbarControl::Command { command: CommandId::Eraser }).is_some(), "{preset:?} {vp:?} dark={dark}");
+                } else {
+                    assert!(host.latest_layout().hits.iter().any(|(_, hit)| matches!(
+                        host.latest_layout().parts.panel(*hit),
+                        Some((_, PanelPart::Slider { id: crate::SliderId::ToolbarSize(_), .. }))
+                    )), "Sketch mounts left rail dark={dark}");
+                }
+            }
+        }
+
+        let vp = [1440.0, 900.0];
+        let mut s = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], layer_ui::WorkspacePreset::Illustrator);
+        s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+        let mut ws = s.state().workspace.clone();
+        let custom = ws.layout.add_toolbar(None, "Custom", &[
+            ToolbarControl::Command { command: CommandId::SelectionVisible },
+            ToolbarControl::Divider,
+            ToolbarControl::Command { command: CommandId::Select },
+        ]).unwrap();
+        s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_reduced_motion(true);
+        for style in [
+            layer_ui::TileStyle::Small,
+            layer_ui::TileStyle::Medium,
+            layer_ui::TileStyle::Large,
+            layer_ui::TileStyle::MediumLabeled,
+            layer_ui::TileStyle::Labeled,
+        ] {
+            s.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetTileStyle { panel: custom, style } }).unwrap();
+            sync(&mut s, &mut host, vp, true);
+            let r = find_tile(&host, ToolbarControl::Command { command: CommandId::SelectionVisible })
+                .expect("custom toolbar mounts SelectionVisible tile");
+            let [ew, eh] = style.size();
+            assert!((r.width - ew).abs() < 1.0 && (r.height - eh).abs() < 1.0, "{style:?}: {r:?}");
+        }
+
+        let eraser = find_tile(&host, ToolbarControl::Command { command: CommandId::Eraser }).expect("Eraser tile");
+        let pt = [eraser.x + eraser.width * 0.5, eraser.y + eraser.height * 0.5];
+        for (source, t0) in [(PointerSource::Touch { id: 1 }, 100u64), (PointerSource::Pen { tool_id: 1 }, 200u64)] {
+            let down = PointerEvent::from_source(source, PointerPhase::Down, pt, vp, t0);
+            let up = PointerEvent::from_source(source, PointerPhase::Up, pt, vp, t0 + 20);
+            host.dispatch_pointer(down);
+            let out = host.dispatch_pointer(up);
+            assert!(out.into_ui_actions().any(|a| matches!(a, UiAction::ActivateTile { .. })), "{source:?} activates tile");
+        }
+        host.set_accessibility_active(true);
+        sync(&mut s, &mut host, vp, true);
+        let eraser_node = host.latest_layout().hits.iter().find_map(|(_, hit)| {
+            let (panel, PanelPart::ToolbarTile { tile_id, control: ToolbarControl::Command { command: CommandId::Eraser } }) =
+                host.latest_layout().parts.panel(*hit)? else { return None };
+            Some(toolbar_tile_node_id(panel, tile_id))
+        }).expect("Eraser tile a11y node");
+        host.set_focused_a11y_node_keyboard(Some(eraser_node));
+        let key = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+        assert!(host.key_event(&key, 300).into_ui_actions().any(|a| matches!(a, UiAction::ActivateTile { .. })), "keyboard Enter activates tile");
+
+        let phone_vp = [390.0, 844.0];
+        let mut ps = crate::tests::test_session_with_preset(Platform::Gtk, [390, 844], layer_ui::WorkspacePreset::Illustrator);
+        let mut phost = WorkspaceHost::with_platform(Platform::Gtk);
+        phost.set_reduced_motion(true);
+        sync(&mut ps, &mut phost, phone_vp, true);
+        assert!(phost.latest_layout().hits.iter().any(|(_, hit)| matches!(
+            phost.latest_layout().parts.phone(*hit),
+            Some(layer_ui_kit::components::header::phone::PhonePart::Tool(_))
+        )), "phone mounts shared tool tiles");
+    }
+
+    #[test]
+    fn photo_and_custom_tool_options_use_bar_sliders_faces_and_bar_click_rules() {
+        let mut rev = 0u64;
+        let mut sync = |session: &mut UiSession<crate::tests::DummyRenderer>, host: &mut WorkspaceHost, vp: [f32; 2], dark: bool| {
+            rev += 1;
+            let all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+            let snap = UiSnapshot::from_state(session.state(), all, rev).publish_session(session, all, rev);
+            host.update_snapshot(Arc::new(snap), rev);
+            host.build_scene(vp, 1.0, Some(dark), rev)
+        };
+        let find_bar_slider = |host: &WorkspaceHost, panel: Panel, id: &str| {
+            host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+                let (p, PanelPart::Slider { id: crate::SliderId::ToolSetting(sid), surface: crate::panels::SliderSurface::Bar, .. }) =
+                    host.latest_layout().parts.panel(*hit)? else { return None };
+                (p == panel && sid == id).then_some(*rect)
+            })
+        };
+
+        let vp = [1440.0, 900.0];
+        let mut s = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], layer_ui::WorkspacePreset::Photographer);
+        s.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_reduced_motion(true);
+        for dark in [false, true] {
+            sync(&mut s, &mut host, vp, dark);
+            let hardness_r = find_bar_slider(&host, Panel::Commands, "hardness").expect("Photo Commands mounts Style A Bar hardness slider");
+            assert!(hardness_r.width >= 100.0 && (hardness_r.height - 26.0).abs() < 1.0, "Style A height 26px dark={dark}: {hardness_r:?}");
+        }
+
+        let hardness_r = find_bar_slider(&host, Panel::Commands, "hardness").unwrap();
+        let mid_y = hardness_r.y + hardness_r.height * 0.5;
+        let x0 = hardness_r.x + hardness_r.width * 0.25;
+        let down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [x0, mid_y], vp, 100_000_000));
+        let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [x0, mid_y], vp, 110_000_000));
+        assert!(down.into_ui_actions().chain(up.into_ui_actions()).any(|a| matches!(
+            a,
+            UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, value: Some(_), .. } if id == "hardness")
+        )), "single click on Photo Tool Options bar slider emits ToolbarEdit without CanvasBarEdit");
+
+        let d2 = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [x0, mid_y], vp, 200_000_000));
+        let u2 = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [x0, mid_y], vp, 210_000_000));
+        assert!(d2.into_ui_actions().chain(u2.into_ui_actions()).any(|a| matches!(
+            a,
+            UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ResetToolSetting { id } if id == "hardness")
+        )), "double click on Photo Tool Options bar slider resets via ToolbarEdit");
+
+        let readout_r = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            let (Panel::Commands, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("hardness"), bar_track: Some(_), .. }) =
+                host.latest_layout().parts.panel(*hit)? else { return None };
+            Some(*rect)
+        }).expect("Photo Commands bar slider readout carries bar_track");
+        let rx = readout_r.x + readout_r.width * 0.5;
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [rx, mid_y], vp, 900_000_000));
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [rx, mid_y], vp, 910_000_000));
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [rx, mid_y], vp, 950_000_000));
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [rx, mid_y], vp, 960_000_000));
+        assert!(host.text_input_active(), "double click on Tool Options bar readout opens text editor");
+        host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: ctk::KeyModifiers::default() }, 970_000_000);
+        assert!(!host.text_input_active(), "Escape closes Tool Options bar editor");
+
+        sync(&mut s, &mut host, [760.0, 900.0], true);
+        assert!(host.latest_layout().hits.iter().any(|(_, hit)| matches!(
+            host.latest_layout().parts.panel(*hit),
+            Some((Panel::Commands, PanelPart::ToolbarTile { control: ToolbarControl::ToolOptions { .. }, .. }))
+        )), "narrow Photo Commands keeps More overflow tile");
+
+        s.dispatch(UiAction::Layer { action: layer_ui::LayerAction::Tool { tool: layer_ui::LayerCanvasTool::Figure { shape: layer_ui::FigureShape::Star, paint: layer_ui::FigurePaint::Both } } }).unwrap();
+        sync(&mut s, &mut host, vp, true);
+        let inc_r = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            let (Panel::Commands, PanelPart::Action { action: UiAction::StepToolSetting { id, steps }, .. }) =
+                host.latest_layout().parts.panel(*hit)? else { return None };
+            (id == "figure_points" && steps > 0.0).then_some(*rect)
+        }).expect("Star Tool Options mounts Count + stepper");
+        let inc_pt = [inc_r.x + inc_r.width * 0.5, inc_r.y + inc_r.height * 0.5];
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, inc_pt, vp, 1_100_000_000));
+        let stepped = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, inc_pt, vp, 1_110_000_000));
+        assert!(stepped.into_ui_actions().any(|a| matches!(
+            a,
+            UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::StepToolSetting { id, steps } if id == "figure_points" && *steps > 0.0)
+        )), "Count stepper emits ToolbarEdit StepToolSetting without CanvasBarEdit");
+
+        s.dispatch(UiAction::Invoke { command: CommandId::Fill }).unwrap();
+        sync(&mut s, &mut host, vp, true);
+        assert!(host.latest_layout().hits.iter().any(|(_, hit)| matches!(
+            host.latest_layout().parts.panel(*hit),
+            Some((Panel::Commands, PanelPart::Action { action: UiAction::Invoke { command: CommandId::CloseGapsOff | CommandId::CloseGapsAuto }, .. }))
+        )), "Fill Tool Options mounts Toggle face for close-gaps");
+        assert!(host.latest_layout().hits.iter().any(|(_, hit)| matches!(
+            host.latest_layout().parts.panel(*hit),
+            Some((Panel::Commands, PanelPart::Menu { .. }))
+        )), "Fill Tool Options mounts ChoiceIcon/ChoiceWord menus");
+
+        s.dispatch(UiAction::Invoke { command: CommandId::TonalSelect }).unwrap();
+        sync(&mut s, &mut host, vp, true);
+        assert!(host.latest_layout().hits.iter().any(|(_, hit)| matches!(
+            host.latest_layout().parts.panel(*hit),
+            Some((Panel::Commands, PanelPart::Action { action: UiAction::Tonal { .. }, .. }))
+        )), "Tonal Select Tool Options mounts ToneStrip swatches");
+    }
+
+    #[test]
+    fn tool_options_review_fixes_cancel_stale_brush_release_forward_gradient_held_key_and_scale_more() {
+        let mut rev = 1u64;
+        let mut sync = |s: &mut UiSession<crate::tests::DummyRenderer>, host: &mut WorkspaceHost, vp: [f32; 2]| {
+            rev += 1;
+            let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
+            let snap = UiSnapshot::from_state(s.state(), all, rev).publish_session(s, all, rev);
+            host.update_snapshot(Arc::new(snap), rev * 10_000_000);
+            host.build_scene(vp, 1.0, Some(true), rev * 10_000_000)
+        };
+        let vp = [1440.0, 900.0];
+        let mut s = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], layer_ui::WorkspacePreset::Photographer);
+        s.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+        let pen_ctx = s.state().toolbar_context();
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        sync(&mut s, &mut host, vp);
+
+        let size_r = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            matches!(
+                host.latest_layout().parts.panel(*hit),
+                Some((Panel::Commands, PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("size"), bar_track: Some(_), .. }))
+            ).then_some(*rect)
+        }).expect("Photo Commands mounts Style A Bar size readout");
+        let pt = [size_r.x + size_r.width * 0.5, size_r.y + size_r.height * 0.5];
+
+        let down_t = 100_000_000;
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pt, vp, down_t));
+        assert!(host.has_pointer_capture(), "holding bar readout captures pointer before brush switch");
+        s.dispatch(UiAction::Invoke { command: CommandId::Pencil }).unwrap();
+        let next_size = s.state().brush.diameter;
+        let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
+        let next_snap = UiSnapshot::from_state(s.state(), all, 99).publish_session(&mut s, all, 99);
+        host.update_snapshot(Arc::new(next_snap), down_t + 5_000_000);
+        assert!(!host.has_pointer_capture(), "brush switch cancels held bar capture");
+        let stale_up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pt, vp, down_t + 10_000_000));
+        assert!(stale_up.ui_actions().next().is_none(), "release after brush switch must not resize the next brush: {:?}", stale_up.ops);
+        assert_eq!(s.state().brush.diameter, next_size);
+        let stale_edit = UiAction::ToolbarEdit {
+            context: pen_ctx,
+            action: Box::new(UiAction::SetToolSetting { id: "size".into(), value: 99.0 }),
+        };
+        assert!(s.dispatch(stale_edit).is_err(), "stale ToolbarEdit for previous brush context must be rejected");
+        assert_eq!(s.state().brush.diameter, next_size);
+
+        s.dispatch(UiAction::Invoke { command: CommandId::Zoom }).unwrap();
+        sync(&mut s, &mut host, vp);
+        let (_, zoom_inv) = host.build_scene_with_inventory(vp, 1.0, Some(true), 200_000_000);
+        assert!(zoom_inv.panels["Commands"].elements.iter().any(|e| e.kind == ElementKind::Segmented),
+            "Zoom Click in Tool Options keeps joined Segmented control");
+
+        s.dispatch(UiAction::Invoke { command: CommandId::Gradient }).unwrap();
+        sync(&mut s, &mut host, vp);
+        let grad_r = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Commands, PanelPart::GradientBar { .. }))).then_some(*rect)
+        }).expect("Gradient Tool Options mounts gradient bar");
+        let mid = [grad_r.x + grad_r.width * 0.5, grad_r.y + grad_r.height * 0.5];
+        let add_down = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, mid, vp, 300_000_000));
+        let add_up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, mid, vp, 310_000_000));
+        for a in add_down.into_ui_actions().chain(add_up.into_ui_actions()) {
+            s.dispatch(a).unwrap();
+        }
+        sync(&mut s, &mut host, vp);
+        let right = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RIGHT, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+        let key_down = host.key_press(&right, ctk::KeyPhase::Down(ctk::KeyRepeat::from_rate(20, 250)), 400_000_000);
+        assert!(key_down.consumed, "gradient interior stop handles Right arrow down");
+        let repeat_at = host.next_timer_ns().expect("ToolbarPanel forwards held_key so host schedules key repeat");
+        let rep = host.tick_timers(repeat_at);
+        assert!(rep.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { .. })), "held Right arrow repeats gradient edit");
+        let key_up = host.end_key(ctk::KeyEnd::Released(ctk::text_edit::KEYSYM_RIGHT), repeat_at + 10_000_000);
+        assert!(key_up.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { .. })), "releasing Right arrow ends gradient key contact");
+
+        s.dispatch(UiAction::Invoke { command: CommandId::Pen }).unwrap();
+        sync(&mut s, &mut host, [760.0, 900.0]);
+        let more_r = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            matches!(host.latest_layout().parts.panel(*hit), Some((Panel::Commands, PanelPart::ToolbarTile { control: ToolbarControl::ToolOptions { .. }, .. }))).then_some(*rect)
+        }).expect("narrow Photo Commands mounts More tile");
+        let mpt = [more_r.x + more_r.width * 0.5, more_r.y + more_r.height * 0.5];
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, mpt, [760.0, 900.0], 600_000_000));
+        let pressed = host.build_scene([760.0, 900.0], 1.0, Some(true), 600_000_000);
+        assert_eq!(pressed.motion.declared_scales().len(), 1, "More tile scales via press_surface like other toolbar buttons");
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, mpt, [760.0, 900.0], 650_000_000));
+    }
+
+    #[test]
+    fn mounted_brush_tracks_share_bar_fill_across_workspaces_sizes_and_phone() {
+        use ctk_scene::DrawCmd;
+        let vp = [1440.0, 900.0];
+        let mut rev = 1u64;
+        let mut sync = |s: &mut UiSession<crate::tests::DummyRenderer>, host: &mut WorkspaceHost, vp: [f32; 2], dark: bool| {
+            rev += 1;
+            let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
+            let snap = UiSnapshot::from_state(s.state(), all, rev).publish_session(s, all, rev);
+            host.update_snapshot(Arc::new(snap), rev * 10_000_000);
+            host.build_scene(vp, 1.0, Some(dark), rev * 10_000_000)
+        };
+
+        for (preset, expect_bare_cues) in [(layer_ui::WorkspacePreset::Painter, true), (layer_ui::WorkspacePreset::Illustrator, false)] {
+            let mut s = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], preset);
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            for dark in [false, true] {
+                let built = sync(&mut s, &mut host, vp, dark);
+                let mut sliders_checked = 0;
+                for (rect, hit) in host.latest_layout().hits.iter() {
+                    let Some((_, PanelPart::Slider { id: id @ (SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_)), tx, .. })) =
+                        host.latest_layout().parts.panel(*hit) else { continue };
+                    sliders_checked += 1;
+                    let bare_strength = expect_bare_cues && matches!(id, SliderId::ToolbarStrength(_));
+                    let bar_fill = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                        DrawCmd::QuadSdf { rect, transform, border_width, clip: Some(_), .. } if *transform == tx && *border_width == 0.0 => Some(*rect),
+                        _ => None,
+                    });
+                    if bare_strength {
+                        assert!(bar_fill.is_none(), "{preset:?} dark={dark} bare strength track uses uniform backing");
+                    } else {
+                        let fill_rect = bar_fill.expect("brush track emits clipped bar fill");
+                        assert!(fill_rect.width <= 26.0 + 0.01, "{preset:?} dark={dark} vertical bar track width <= 26 px: {fill_rect:?}");
+                    }
+                    let has_cue = built.scene.display_list.commands.iter().any(|cmd| {
+                        matches!(cmd, DrawCmd::Polyline { .. }) && !cmd.world_bounds(&built.scene.transforms).intersect(*rect).is_empty()
+                    });
+                    assert_eq!(has_cue, expect_bare_cues, "{preset:?} dark={dark} bare track cues");
+                }
+                assert_eq!(sliders_checked, 2, "{preset:?} mounts size and strength brush tracks");
+            }
+        }
+
+        let mut custom = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], layer_ui::WorkspacePreset::Illustrator);
+        let mut ws = custom.state().workspace.clone();
+        let bar = ws.layout.add_toolbar(None, "Horizontal Brush Bar", &[
+            ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider,
+        ]).unwrap();
+        let tile_ids: Vec<_> = ws.layout.panel(bar).unwrap().tiles().iter().map(|t| t.id).collect();
+        custom.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+        for tile in tile_ids {
+            custom.dispatch(UiAction::Customize {
+                action: layer_ui::CustomizationAction::SetSliderStyle {
+                    panel: bar, tile, style: layer_ui::ToolbarSliderStyle { show_value: true, expand: false },
+                },
+            }).unwrap();
+        }
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        for style in [layer_ui::TileStyle::Small, layer_ui::TileStyle::Medium, layer_ui::TileStyle::Large, layer_ui::TileStyle::Labeled] {
+            custom.dispatch(UiAction::Customize {
+                action: layer_ui::CustomizationAction::SetTileStyle { panel: bar, style },
+            }).unwrap();
+            let built = sync(&mut custom, &mut host, vp, true);
+            let mut found = 0;
+            for (_, hit) in host.latest_layout().hits.iter() {
+                let Some((p, PanelPart::Slider { id: SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_), vertical: false, tx, .. })) =
+                    host.latest_layout().parts.panel(*hit) else { continue };
+                if p != bar { continue; }
+                found += 1;
+                let fill_rect = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { rect, transform, border_width, clip: Some(_), .. } if *transform == tx && *border_width == 0.0 => Some(*rect),
+                    _ => None,
+                }).expect("horizontal brush track emits clipped bar fill");
+                assert!(fill_rect.height <= 26.0 + 0.01, "{style:?} horizontal bar track height <= 26 px: {fill_rect:?}");
+            }
+            assert_eq!(found, 2, "{style:?} custom horizontal bar mounts both brush tracks");
+        }
+
+        let phone_vp = [390.0, 844.0];
+        let mut phone = crate::tests::test_session_with_preset(Platform::Ios, [390, 844], layer_ui::WorkspacePreset::Painter);
+        let mut phone_host = WorkspaceHost::with_platform(Platform::Ios);
+        let built = sync(&mut phone, &mut phone_host, phone_vp, true);
+        let phone_slider_hits: Vec<_> = phone_host.latest_layout().hits.iter().filter_map(|(r, h)| {
+            matches!(phone_host.latest_layout().parts.phone(*h), Some(layer_ui_kit::components::header::phone::PhonePart::Slider(_))).then_some(*r)
+        }).collect();
+        assert_eq!(phone_slider_hits.len(), 2, "phone mounts two brush tracks");
+        for (index, slider_r) in phone_slider_hits.iter().enumerate() {
+            if index == 0 {
+                assert!(built.scene.display_list.commands.iter().any(|cmd| {
+                    matches!(cmd, DrawCmd::QuadSdf { border_width, clip: Some(_), .. } if *border_width == 0.0)
+                        && !cmd.world_bounds(&built.scene.transforms).intersect(*slider_r).is_empty()
+                }), "phone size brush track paints clipped bar fill");
+            }
+            assert!(built.scene.display_list.commands.iter().any(|cmd| {
+                matches!(cmd, DrawCmd::Polyline { .. }) && !cmd.world_bounds(&built.scene.transforms).intersect(*slider_r).is_empty()
+            }), "phone bare brush track retains taper/fade cue");
+        }
     }
 
     #[derive(Default)]

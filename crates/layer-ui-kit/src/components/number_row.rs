@@ -9,7 +9,7 @@ use ctk::widget::range_slider::{
 use ctk::{Border, Button, FocusRing, Interaction, PaintCtx, SliderCatalog, TextField};
 use ctk_scene::{Color, CursorIcon, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate, TransformId};
 use layer_ui::{NumericControl, NumericKind, NumericOperation, PANEL_CONTROL_METRICS};
-use super::controls::{ToolNumberStyle, paint_toolbar_option_compact_number, paint_text_styled, toolbar_number_label_width, TOOLBAR_SLIDER_WIDTH};
+use super::controls::{ToolNumberStyle, paint_toolbar_option_compact_number, paint_text_styled};
 
 use crate::theme::{CapySlider, CapyTextInput, CapyTheme};
 
@@ -201,7 +201,6 @@ pub enum NumberRowMode {
     Dial { degrees: f64 },
     Number,
     Compact { icon: &'static str },
-    Toolbar { thumb: TransformId, icon: Option<&'static str> },
     Bar { fill: f32, zero: Option<f32>, thumb: TransformId, icon: Option<&'static str> },
     ColorTrack { kind: layer_ui::ColorTrackKind, zero: Option<f32>, thumb: TransformId },
 }
@@ -211,7 +210,6 @@ impl NumberRowMode {
         match style {
             ToolNumberStyle::Compact { icon, .. } => Self::Compact { icon },
             ToolNumberStyle::Inline => Self::Slider { fill, thumb_transform: thumb },
-            ToolNumberStyle::Toolbar { icon } => Self::Toolbar { thumb, icon },
             ToolNumberStyle::Bar { icon } => Self::Bar {
                 fill,
                 zero: (numeric.soft_min < 0.0 && numeric.soft_max > 0.0).then(|| resolve_slider_fill_and_text(numeric, 0.0).0),
@@ -667,7 +665,7 @@ impl NumberRowLayout {
 
     pub fn for_control<T, O>(
         ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, style: ToolNumberStyle, rect: Rect,
-        numeric: &NumericControl, (label, readout): (&str, Option<&str>), state: Interaction,
+        numeric: &NumericControl, (_label, readout): (&str, Option<&str>), _state: Interaction,
     ) -> Self {
         match style {
             ToolNumberStyle::Inline => Self::inline(ctx, rect, theme, numeric),
@@ -680,24 +678,10 @@ impl NumberRowLayout {
                 Self::panel(rect, theme, numeric.kind, width)
             }
             ToolNumberStyle::Compact { .. } => Self { label_rect: Rect::ZERO, readout_rect: rect, track_rect: Some(rect), hit_rect: rect, dial_rect: None },
-            ToolNumberStyle::Toolbar { icon } => {
-                let m = &theme.metrics;
-                let style = theme.slider_style(CapySlider::ToolbarOption, ctx.tone, state);
-                let lw = toolbar_number_label_width(label, icon.is_none(), m);
-                let start = rect.x + lw + m.spacing.sm;
-                let value_x = (start + TOOLBAR_SLIDER_WIDTH + 2.).min(rect.max_x());
-                let line = |x, w, h| Rect::new(x, rect.y + (rect.height - h) * 0.5, w, h);
-                let track = line(start + 2., TOOLBAR_SLIDER_WIDTH - 4., style.track_height);
-                Self { label_rect: line(rect.x, lw, if icon.is_some() { lw } else { style.label_text.line_height }),
-                    readout_rect: line(value_x, rect.max_x() - value_x, m.control_height),
-                    track_rect: Some(track), hit_rect: line(start, TOOLBAR_SLIDER_WIDTH, m.control_height), dial_rect: None }
-            }
             ToolNumberStyle::Bar { icon } => {
                 let m = &theme.metrics;
-                let h = m.control_height.min(rect.height);
-                let pad = ((rect.height - h) * 0.5).max(0.0);
                 let pad_x = m.spacing.md + m.spacing.xs;
-                let track = Rect::new(rect.x + pad, rect.y + pad, (rect.width - pad * 2.0).max(0.0), h);
+                let track = super::header::canvas_bar_control_rect(rect, theme);
                 let min_lead = if icon.is_some() { pad_x + m.icon.md + m.spacing.sm } else { pad_x + m.spacing.lg };
                 let readout_rect = readout.map_or(track, |text| {
                     let ts = TextStyle::new(m.typography.label.size).with_weight(m.typography.label.weight).with_tabular_nums(true);
@@ -717,6 +701,47 @@ impl NumberRowLayout {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BarTrackFill {
+    pub track: Rect,
+    pub travel_origin: f32,
+    pub vertical: bool,
+    pub fill: f32,
+    pub zero: Option<f32>,
+    pub thumb: Option<TransformId>,
+    pub border: Border,
+    pub focus_ring: Option<FocusRing>,
+    pub state: Interaction,
+}
+
+pub(crate) fn paint_bar_track<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: BarTrackFill) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let disabled = spec.state.contains(Interaction::DISABLED);
+    let cross = if spec.vertical { spec.track.width } else { spec.track.height };
+    let radii = Radii::uniform(m.radius.control.min(cross * 0.5));
+    let trough_alpha = if theme.high_contrast { 0.12 } else { 0.08 };
+    let fill_alpha = if theme.high_contrast { 0.22 } else { 0.13 };
+    let trough = theme.state_tint(c.text.with_alpha(trough_alpha), spec.state, 0.05, 0.09);
+    ctx.declare(spec.track).radii(radii).fill(trough).border(spec.border).focus_ring(spec.focus_ring).finish();
+    let filled = c.text.with_alpha(if disabled { fill_alpha * m.form.disabled_opacity } else { fill_alpha });
+    if let Some(z) = spec.zero {
+        ctx.with_clip(spec.track, radii, |ctx| {
+            let (zx, vx) = (spec.track.x + spec.track.width * z.clamp(0.0, 1.0), spec.track.x + spec.track.width * spec.fill.clamp(0.0, 1.0));
+            if (vx - zx).abs() >= 1.0 { ctx.declare(Rect::new(zx.min(vx), spec.track.y, (vx - zx).abs(), spec.track.height)).fill(filled).finish(); }
+            ctx.declare(Rect::new(zx - 0.5, spec.track.y + 4.0, 1.0, (spec.track.height - 8.0).max(2.0))).fill(c.text.with_alpha(0.35)).finish();
+        });
+    } else if let Some(thumb) = spec.thumb {
+        let fill_rect = if spec.vertical {
+            Rect::new(spec.track.x, spec.travel_origin, spec.track.width, spec.track.height)
+        } else {
+            Rect::new(spec.travel_origin - spec.track.width, spec.track.y, spec.track.width, spec.track.height)
+        };
+        ctx.with_clip(spec.track, radii, |ctx| {
+            ctx.with_transform(thumb, |ctx| ctx.declare(fill_rect).fill(filled).finish());
+        });
+    }
+}
+
 impl NumberRow<'_> {
     pub fn paint<T, O>(
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
@@ -725,43 +750,21 @@ impl NumberRow<'_> {
         let idle_readout = if self.editor.is_none() { self.readout } else { "" };
         match self.mode {
             NumberRowMode::Compact { icon } => paint_toolbar_option_compact_number(ctx, theme, layout.hit_rect, icon, idle_readout, self.row_state),
-            NumberRowMode::Toolbar { thumb, icon } => {
-                let style = theme.slider_style(CapySlider::ToolbarOption, ctx.tone, self.row_state);
-                if let Some(icon) = icon {
-                    ctx.declare(layout.label_rect).icon(icon, style.label_color, None).finish();
-                } else {
-                    paint_text_styled(ctx, layout.label_rect, self.label, style.label_text, style.label_color, TextAlign::Start, Some(1));
-                }
-                let track = layout.track_rect.expect("toolbar slider track");
-                let radii = Radii::uniform(track.height * 0.5);
-                ctx.declare(track).radii(radii).fill(style.track_fill).finish();
-                ctx.with_clip(track, radii, |ctx| ctx.with_transform(thumb, |ctx| {
-                    ctx.declare(track.translate(-track.width, 0.0)).radii(radii).fill(style.track_filled).finish();
-                }));
-                if self.editor.is_none() {
-                    let text_rect = ctk::place(layout.readout_rect, ctk::Span::inset(PANEL_CONTROL_METRICS.field_padding, 0.),
-                        ctk::Span::Center { size: style.readout_text.line_height });
-                    ctx.declare(text_rect).text(self.readout, style.readout_text, style.readout_color, TextAlign::Center)
-                        .text_tabular_nums(true).max_lines(Some(1)).finish();
-                }
-            }
             NumberRowMode::Bar { fill, zero, thumb, icon } => {
                 let (m, c) = (&theme.metrics, &theme.palette);
                 let disabled = self.row_state.contains(Interaction::DISABLED);
                 let track = layout.track_rect.expect("bar slider track");
-                let radii = Radii::uniform(m.radius.control.min(track.height * 0.5));
                 let style = theme.slider_style(self.slider, ctx.tone, self.row_state);
-                let trough_alpha = if theme.high_contrast { 0.12 } else { 0.08 };
-                let fill_alpha = if theme.high_contrast { 0.22 } else { 0.13 };
-                let trough = theme.state_tint(c.text.with_alpha(trough_alpha), self.row_state, 0.05, 0.09);
-                ctx.declare(track).radii(radii).fill(trough).border(style.track_border).focus_ring(style.focus_ring).finish();
-                let filled = c.text.with_alpha(if disabled { fill_alpha * m.form.disabled_opacity } else { fill_alpha });
-                ctx.with_clip(track, radii, |ctx| if let Some(z) = zero {
-                    let (zx, vx) = (track.x + track.width * z.clamp(0.0, 1.0), track.x + track.width * fill.clamp(0.0, 1.0));
-                    if (vx - zx).abs() >= 1.0 { ctx.declare(Rect::new(zx.min(vx), track.y, (vx - zx).abs(), track.height)).fill(filled).finish(); }
-                    ctx.declare(Rect::new(zx - 0.5, track.y + 4.0, 1.0, (track.height - 8.0).max(2.0))).fill(c.text.with_alpha(0.35)).finish();
-                } else {
-                    ctx.with_transform(thumb, |ctx| ctx.declare(track.translate(-track.width, 0.0)).fill(filled).finish());
+                paint_bar_track(ctx, theme, BarTrackFill {
+                    track,
+                    travel_origin: track.x,
+                    vertical: false,
+                    fill,
+                    zero,
+                    thumb: Some(thumb),
+                    border: style.track_border,
+                    focus_ring: style.focus_ring,
+                    state: self.row_state,
                 });
                 let fg = if disabled { c.text.with_alpha(c.text.0[3] * m.form.disabled_opacity) } else { c.text };
                 let pad_x = m.spacing.md + m.spacing.xs;
@@ -807,15 +810,12 @@ impl NumberRow<'_> {
         use super::ElementKind as E;
         match self.mode {
             NumberRowMode::Compact { .. } => record(E::Slider, rect, Some(self.readout)),
-            NumberRowMode::Toolbar { .. } | NumberRowMode::Bar { .. } | NumberRowMode::ColorTrack { .. } => record(E::Slider, self.layout.hit_rect, None),
+            NumberRowMode::Bar { .. } | NumberRowMode::ColorTrack { .. } => record(E::Slider, self.layout.hit_rect, None),
             NumberRowMode::Slider { .. } if self.layout.label_rect.is_empty() => record(E::Slider, self.layout.hit_rect, None),
             _ => record(E::Slider, rect, Some(self.label)),
         }
         if !self.layout.label_rect.is_empty() {
-            match self.mode {
-                NumberRowMode::Toolbar { icon: Some(icon), .. } => record(E::Icon, self.layout.label_rect, Some(icon)),
-                _ => record(E::TextRun, self.layout.label_rect, Some(self.label)),
-            }
+            record(E::TextRun, self.layout.label_rect, Some(self.label));
         }
         if !matches!(self.mode, NumberRowMode::Compact { .. }) { record(E::TextRun, self.layout.readout_rect, Some(self.editor.map_or(self.readout, TextField::text))); }
     }
@@ -911,7 +911,7 @@ impl NumberRow<'_> {
                 }
             }
             NumberRowMode::Number => {}
-            NumberRowMode::Compact { .. } | NumberRowMode::Toolbar { .. } | NumberRowMode::Bar { .. } | NumberRowMode::ColorTrack { .. } => unreachable!(),
+            NumberRowMode::Compact { .. } | NumberRowMode::Bar { .. } | NumberRowMode::ColorTrack { .. } => unreachable!(),
         }
 
         layout
@@ -1119,14 +1119,24 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_number_paints_the_icon_caption_and_only_the_editors_current_value() {
+    fn bar_number_paints_icon_zero_mark_and_only_editors_current_value() {
         let theme = CapyTheme::dark_default();
         let numeric = NumericControl::percent();
         let rect = Rect::new(0., 0., 160., 36.);
-        let style = ToolNumberStyle::Toolbar { icon: Some("hardness") };
+        let style = ToolNumberStyle::Bar { icon: Some("hardness") };
+        let (_, idle_cmds) = capture([200., 40.], |ctx| {
+            let state = Interaction::default();
+            let layout = NumberRowLayout::for_control(ctx, &theme, style, rect, &numeric, ("Hardness", Some("100 %")), state);
+            NumberRow { slider: CapySlider::Labeled, layout, label: "Hardness", readout: "100 %", mode: NumberRowMode::for_control(
+                style, &numeric, 1., 1., TransformId::ROOT),
+                row_state: state, readout_state: Interaction::default(), editor: None, invalid: false,
+            }.paint(ctx, &theme)
+        });
+        assert!(idle_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_ref() == "hardness")));
+
         let mut editor = TextField::default();
         editor.open("37", 13., 1.);
-        let (layout, commands) = capture([200., 40.], |ctx| {
+        let (_, commands) = capture([200., 40.], |ctx| {
             let state = Interaction::default();
             let layout = NumberRowLayout::for_control(ctx, &theme, style, rect, &numeric, ("Hardness", None), state);
             NumberRow { slider: CapySlider::Labeled, layout, label: "Hardness", readout: "100 %", mode: NumberRowMode::for_control(
@@ -1134,8 +1144,6 @@ mod tests {
                 row_state: state, readout_state: Interaction::FOCUSED, editor: Some(&editor), invalid: false,
             }.paint(ctx, &theme)
         });
-        assert!(commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, rect, .. }
-            if icon.as_ref() == "hardness" && *rect == layout.label_rect)));
         assert_eq!(commands.iter().filter_map(|cmd| match cmd {
             DrawCmd::TextRun(run) => Some(run.text.as_ref()),
             _ => None,

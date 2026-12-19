@@ -435,9 +435,9 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                     node
                 }).with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !enabled);
                 let glyph = match view.and_then(|v| v.resolved_control) {
-                    Some(layer_ui::ToolbarControl::Color) => content.color_pair.map_or(ControlGlyph::Symbol(icon), ControlGlyph::Colors),
+                    Some(layer_ui::ToolbarControl::Color) => content.color_pair.map_or(ControlGlyph::static_symbol(icon), ControlGlyph::Colors),
                     Some(layer_ui::ToolbarControl::Divider) => ControlGlyph::Divider,
-                    _ => ControlGlyph::Symbol(icon),
+                    _ => ControlGlyph::static_symbol(icon),
                 };
                 paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
                     rect, glyph, icon_size: size.icon() as f32, state: st, drawer_source: content.drawer.filter(|_| drawer_open).map(|(_, source)| source),
@@ -460,7 +460,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
         out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-            rect, glyph: ControlGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
+            rect, glyph: ControlGlyph::static_symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
         }));
     }
     if let Some(bounds) = geom.recovery {
@@ -472,7 +472,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 MENU_IDS[menu_idx(AM::Primary)], loc.text(MessageId::NATIVE_HEADER_RECOVERY_HELP).as_ref(), rect))
                 .with(Interaction::SELECTED, selected);
             out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                rect, glyph: ControlGlyph::Symbol(icon), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
+                rect, glyph: ControlGlyph::static_symbol(icon), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
             }));
         }
     }

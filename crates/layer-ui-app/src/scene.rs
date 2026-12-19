@@ -465,6 +465,11 @@ impl CapyComponent {
                 }
                 let bar_ctx = slot.is_settings_bar()
                     .then(|| crate::panels::tool_settings::settings_bar_edit_context(ctx.state(), ctx.layout(), mount)).flatten();
+                let is_toolbar = matches!(*panel, Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_));
+                let toolbar_ctx = is_toolbar.then(|| {
+                    ctx.state().panels.captured_toolbar_context(mount)
+                        .or_else(|| ctx.layout().snapshot.as_deref().map(|s| s.brush.toolbar_context))
+                }).flatten();
                 let part = |h: Option<LocalHit>| h.and_then(|x| ctx.parts().panel_for_mount(mount, x));
                 let update = match input {
                     I::ContactGesture(event) => hit_target.and_then(|hit| ctx.layout().panel_gesture(mount, hit, event))
@@ -524,6 +529,9 @@ impl CapyComponent {
                 if slot.is_settings_bar() {
                     ctx.state_mut().panels.sync_settings_bar_capture(mount, bar_ctx);
                     crate::panels::tool_settings::wrap_settings_bar_update(bar_ctx, update)
+                } else if is_toolbar {
+                    ctx.state_mut().panels.sync_toolbar_capture(mount, toolbar_ctx);
+                    crate::panels::toolbar::wrap_toolbar_edit(toolbar_ctx, update)
                 } else { update }
             }
             _ => Update::ignored(),

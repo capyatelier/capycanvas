@@ -654,8 +654,8 @@ impl PanelRegistry {
             active.then_some(ComponentKey::Panel(instance.slot, instance.panel))
         })
     }
-    pub(crate) fn has_toolbar_brush_contact(&self, mount: MountId) -> bool {
-        self.instances.get(&mount).is_some_and(|i| matches!(&i.body, PanelBody::Toolbar(t) if t.has_brush_contact()))
+    pub(crate) fn has_toolbar_contact(&self, mount: MountId) -> bool {
+        self.instances.get(&mount).is_some_and(|i| matches!(&i.body, PanelBody::Toolbar(t) if t.has_toolbar_contact()))
     }
 
     pub(crate) fn invalidate_brush_context(&mut self) -> bool {
@@ -920,6 +920,14 @@ impl PanelRegistry {
     pub(crate) fn sync_settings_bar_capture(&mut self, mount: MountId, presented: Option<layer_ui::CanvasBarContext>) {
         if let Some(PanelBody::ToolSettings(p)) = self.instances.get_mut(&mount).map(|i| &mut i.body) {
             p.sync_bar_capture(presented);
+        }
+    }
+    pub(crate) fn captured_toolbar_context(&self, mount: MountId) -> Option<layer_ui::ToolbarContext> {
+        match &self.instances.get(&mount)?.body { PanelBody::Toolbar(p) => p.captured_context(), _ => None }
+    }
+    pub(crate) fn sync_toolbar_capture(&mut self, mount: MountId, presented: Option<layer_ui::ToolbarContext>) {
+        if let Some(PanelBody::Toolbar(p)) = self.instances.get_mut(&mount).map(|i| &mut i.body) {
+            p.sync_capture(presented);
         }
     }
     pub(crate) fn step_settings_bar_page(&mut self, mount: MountId, bar: &layer_ui::CanvasBarView, fit: &layer_ui::SettingsBarFit, delta: isize) -> bool {

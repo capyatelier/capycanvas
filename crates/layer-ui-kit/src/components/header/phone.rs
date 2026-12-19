@@ -154,7 +154,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
             ButtonParent::Children(&mut children), || toggle_button("phone-capy", content.view.capy.as_ref(), capy, false, true)));
         match content.capy_source {
             Some(source) => paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                rect: capy, glyph: ControlGlyph::Symbol(content.capy_icon), icon_size: layout.capy_icon, state,
+                rect: capy, glyph: ControlGlyph::static_symbol(content.capy_icon), icon_size: layout.capy_icon, state,
                 drawer_source: Some(source), group_marker_content: None, on_title_bar: true,
             }),
             None => paint_zen_button(out, theme, capy, content.capy_icon, layout.capy_icon, state, 1.0),
@@ -199,7 +199,7 @@ fn paint_tile<O: Copy + Eq + std::hash::Hash>(
     }).with(Interaction::SELECTED, view.choice.selected).with(Interaction::DISABLED, !view.enabled);
     let glyph = match colors.filter(|_| view.resolved_control == ToolbarControl::Color) {
         Some(pair) => ControlGlyph::Colors(pair),
-        None => ControlGlyph::Symbol(view.choice.icon),
+        None => ControlGlyph::static_symbol(view.choice.icon),
     };
     paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
         rect, glyph, icon_size: icon, state, drawer_source: source, group_marker_content: view.has_variants.then_some(rect), on_title_bar: true,

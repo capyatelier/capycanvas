@@ -233,12 +233,8 @@ pub mod tool_settings {
 }
 
 pub mod toolbar {
-    pub const OPTION_COMPACT_WIDTH: f32 = 48.0;
     pub const OPTION_SEG_ITEM_WIDTH: f32 = 28.0;
-    pub const OPTION_SEG_PAD: f32 = 8.0;
     pub const OPTION_DROPDOWN_WIDTH: f32 = 104.0;
-    pub const OPTION_ACTION_CHAR_WIDTH: f32 = 6.5;
-    pub const OPTION_ACTION_PAD: f32 = 24.0;
     pub const OPTION_ACTION_MAX_WIDTH: f32 = 116.0;
     pub const OPTION_FALLBACK_WIDTH: f32 = 96.0;
     pub const OPTION_SEG_MIN_SIZE: f32 = 20.0;

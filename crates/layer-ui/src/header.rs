@@ -887,23 +887,24 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
         let items = model
             .entries()
             .map(|entry| {
-                let (enabled, selected, icon) = match entry.item {
+                let (label, enabled, selected, icon, resolved_control, has_variants) = match entry.item {
                     HeaderItem::Tool { control } => {
-                        let (enabled, selected) = tool_state(state, control);
-                        (enabled, selected, tool_icon(state, control))
-                    }
-                    HeaderItem::Capy => (tool_state(state, ToolbarControl::Command { command: CommandId::ZenMode }).0, false, ""),
-                    _ => (true, false, ""),
-                };
-                let (label,enabled,selected,icon,resolved_control,has_variants)=match entry.item {
-                    HeaderItem::Tool {control}=>{
-                        if let Some((choice,enabled,tooltip,resolved))=state.resolve_group(control) {
-                            (tooltip,enabled,choice.selected,choice.icon,Some(resolved),control.has_variants())
+                        if let Some((choice, enabled, tooltip, resolved)) = state.resolve_group(control) {
+                            (tooltip, enabled, choice.selected, choice.icon, Some(resolved), control.has_variants())
                         } else {
-                            (self.header_item_label(entry.item),enabled,selected,icon,Some(control),control.has_variants())
+                            let (enabled, selected) = tool_state(state, control);
+                            (self.header_item_label(entry.item), enabled, selected, tool_icon(state, control), Some(control), control.has_variants())
                         }
-                    },
-                    _=>(self.header_item_label(entry.item),enabled,selected,icon,None,false),
+                    }
+                    HeaderItem::Capy => (
+                        self.header_item_label(entry.item),
+                        tool_state(state, ToolbarControl::Command { command: CommandId::ZenMode }).0,
+                        false,
+                        "",
+                        None,
+                        false,
+                    ),
+                    _ => (self.header_item_label(entry.item), true, false, "", None, false),
                 };
                 HeaderItemView {
                     menu: resolved_control.is_some_and(ToolbarControl::opens_menu),
@@ -1190,10 +1191,14 @@ impl HeaderAction {
 }
 
 /// Publish command icons from shared tool memory to every retained projection.
+pub(crate) fn command_icon(state: &UiState, command: CommandId) -> Option<&'static str> {
+    state.commands.iter().find(|c| c.id == command).and_then(CommandState::resolved_icon).or_else(|| command.icon())
+}
+
 pub fn tool_icon(state: &UiState, control: ToolbarControl) -> &'static str {
     match control {
         ToolbarControl::Command { command } => {
-            if let Some(icon) = state.commands.iter().find(|c| c.id == command).and_then(|c| c.icon) {
+            if let Some(icon) = command_icon(state, command) {
                 return icon;
             }
         }

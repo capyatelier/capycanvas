@@ -5,7 +5,6 @@ use ctk::{
     Update, hash_key,
 };
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign};
-use layer_core::{EffectValue, GradientDefinition};
 use layer_ui::{
     BarEntry, CanvasBarFace, CanvasBarItem, CanvasBarSlot, CanvasBarView, ContactPhase,
     CustomizationAction, EffectAction, LevelsBarModel, LevelsMarkerRole, NumericControl,
@@ -590,93 +589,26 @@ impl ToolSettingsPanel {
         let (bar_rect, slot_rect, compact, row_idx) = (slot.bar, slot.rect, slot.compact, slot.row_idx);
         let Some(entry_id) = item.setting_id() else { return };
         let face = item.setting.as_ref().map(|s| s.face);
-        let tile = |icon_only| {
-            let rect = if icon_only { slot_rect } else { canvas_bar_control_rect(slot_rect, ctx.theme) };
-            let r = if icon_only { rect.height * 0.5 } else { ctx.theme.metrics.radius.control.min(rect.height * 0.5) };
-            (rect, Radii::uniform(r))
-        };
-        let paint_btn = |ctx: &mut PanelContentContext<'_>, rect: Rect, radii: Radii, key: u64, draw: CanvasBarButtonDraw<'_>, action: UiAction, tip: &str, mut opts: super::PanelButtonOptions<'_>| {
-            let state = ctx.action_state(key, draw.enabled);
-            paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, radii, draw, state);
-            opts.enabled = draw.enabled;
-            opts.icon_only = draw.icon_only;
-            super::bind_panel_button(ctx, rect, key, action, tip, opts);
-        };
-        let paint_toggle = |ctx: &mut PanelContentContext<'_>, key: u64, label: &str, icon: Option<&'static str>, on: bool, enabled: bool, action: UiAction| {
-            let author = format!("settings-bar-{entry_id}");
-            let (rect, radii) = tile(icon.is_some());
-            let draw = CanvasBarButtonDraw {
-                selected: on, enabled,
-                ..CanvasBarButtonDraw::bar(label, icon, icon.is_some(), hash_key((ctx.panel_mount, key)))
-            };
-            paint_btn(ctx, rect, radii, key, draw, action, label, super::PanelButtonOptions {
-                role: accesskit::Role::CheckBox, selected: Some(on), toggled: Some(on), author_id: Some(&author), ..Default::default()
-            });
-        };
+        let tile = |icon_only| bar_tile_rect(slot_rect, ctx.theme, icon_only);
         if let Some((choice, reason, checkable)) = single_bar_action(face, &item.option) {
-            let icon = item.icon.or_else(|| choice.icon());
-            let icon_only = item.icon_only && icon.is_some();
             let key = hash_key(("settings-bar-action", entry_id));
             let author = format!("settings-bar-{entry_id}");
-            let (rect, radii) = tile(icon_only);
-            let caption = if item.label.is_empty() { choice.label() } else { item.label.as_ref() };
+            let icon = item.icon.or_else(|| choice.icon());
             let draw = CanvasBarButtonDraw {
                 selected: checkable && choice.selected(),
                 enabled: choice.enabled(),
                 accent: item.accent,
-                ..CanvasBarButtonDraw::bar(caption, icon, icon_only, hash_key((ctx.panel_mount, key)))
+                ..CanvasBarButtonDraw::bar(
+                    if item.label.is_empty() { choice.label() } else { item.label.as_ref() },
+                    icon, item.icon_only && icon.is_some(), hash_key((ctx.panel_mount, key)),
+                )
             };
-            let tip = reason.unwrap_or(choice.label());
-            paint_btn(
-                ctx, rect, radii, key, draw, choice_action(choice), tip,
-                super::PanelButtonOptions {
-                    role: if checkable { accesskit::Role::CheckBox } else { accesskit::Role::Button },
-                    selected: checkable.then_some(choice.selected()),
-                    toggled: checkable.then_some(choice.selected()),
-                    author_id: Some(&author),
-                    ..Default::default()
-                },
-            );
+            paint_bar_slot_button(ctx, slot_rect, key, draw, checkable, choice_action(choice), reason.unwrap_or(choice.label()), Some(&author));
             return;
         }
         match (face, &item.option) {
             (Some(CanvasBarFace::Count), ToolOption::Numeric(setting)) => {
-                let (dec_r, readout_r, inc_r) = canvas_bar_count_rects(slot_rect, ctx.theme);
-                let id = SliderId::ToolSetting(setting.id);
-                let value = ctx.slider_value(&id, setting.value);
-                let text = layer_ui::format_bar_count(setting.id, value, &ctx.snapshot.settings.localization)
-                    .unwrap_or_else(|| setting.numeric.compact_text(f64::from(value)));
-                let step = |ctx: &mut PanelContentContext<'_>, rect: Rect, icon, steps: f32, tag, enabled| {
-                    let key = hash_key(("settings-bar-step", setting.id, tag));
-                    let author = format!("settings-bar-{}-{tag}", setting.id);
-                    let label = format!("{} {}", setting.label, if steps < 0.0 { "−" } else { "+" });
-                    let draw = CanvasBarButtonDraw {
-                        enabled,
-                        ..CanvasBarButtonDraw::bar("", Some(icon), true, hash_key((ctx.panel_mount, key)))
-                    };
-                    paint_btn(
-                        ctx, rect, Radii::uniform(rect.height * 0.5), key, draw,
-                        UiAction::StepToolSetting { id: setting.id.into(), steps },
-                        &label,
-                        super::PanelButtonOptions { author_id: Some(&author), ..Default::default() },
-                    );
-                };
-                step(ctx, dec_r, "layer-minus-symbolic", -1.0, "dec", f64::from(value) > setting.numeric.min);
-                let editing = self.controls.state.editing_field(&id);
-                let node = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
-                let state = ctx.interaction_for_part(&PanelPartKey::NumericReadout(id.clone()), Some(node));
-                paint_numeric_readout_aligned(
-                    &mut ctx.paint, ctx.theme, readout_r, &text, state,
-                    editing.map(|(f, _)| f), editing.is_some_and(|(_, bad)| bad), TextAlign::Center,
-                );
-                ctx.record(ElementKind::TextRun, readout_r, Some(&text));
-                ctx.mount_numeric_row(
-                    id.clone(), None, &setting.numeric, value,
-                    NumberRowLayout { label_rect: Rect::ZERO, readout_rect: readout_r, hit_rect: readout_r, track_rect: None, dial_rect: None },
-                    editing, None,
-                );
-                ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id), &*setting.tooltip_localized(&ctx.snapshot.settings.localization));
-                step(ctx, inc_r, "layer-plus-symbolic", 1.0, "inc", f64::from(value) < setting.numeric.max);
+                self.controls.paint_bar_count(ctx, slot_rect, setting, "settings-bar");
             }
             (_, ToolOption::Numeric(setting)) => {
                 let icon = (face == Some(CanvasBarFace::ScalarGlyph)).then(|| item.icon.unwrap_or_else(|| layer_ui::tool_setting_icon(setting.id)));
@@ -741,7 +673,11 @@ impl ToolSettingsPanel {
                     }
                     PropertyKind::Toggle => {
                         let (on, action) = prop.toggle();
-                        paint_toggle(ctx, hash_key(("settings-bar-prop-toggle", *layer, control.key.as_str())), &control.label, item.icon.or(Some("settings")), on, prop.enabled, action);
+                        let key = hash_key(("settings-bar-prop-toggle", *layer, control.key.as_str()));
+                        let author = format!("settings-bar-{entry_id}");
+                        let icon = item.icon.or(Some("settings"));
+                        let draw = CanvasBarButtonDraw { selected: on, enabled: prop.enabled, ..CanvasBarButtonDraw::bar(&control.label, icon, true, hash_key((ctx.panel_mount, key))) };
+                        paint_bar_slot_button(ctx, slot_rect, key, draw, true, action, &control.label, Some(&author));
                     }
                     PropertyKind::Color { .. } => {
                         let (color, enabled, action) = prop.color(ctx);
@@ -758,7 +694,7 @@ impl ToolSettingsPanel {
                         let author = format!("settings-bar-{entry_id}");
                         let (rect, radii) = tile(false);
                         let draw = CanvasBarButtonDraw { enabled: prop.enabled, has_menu: true, ..CanvasBarButtonDraw::bar(chosen, None, false, hash_key((ctx.panel_mount, key))) };
-                        paint_btn(ctx, rect, radii, key, draw, action, &control.label,
+                        paint_bar_button(ctx, rect, radii, key, draw, action, &control.label,
                             super::PanelButtonOptions { has_popup: true, author_id: Some(&author), ..Default::default() });
                     }
                     PropertyKind::Curve => {
@@ -782,35 +718,13 @@ impl ToolSettingsPanel {
                 }
             }
             (Some(CanvasBarFace::ToneStrip), ToolOption::Choice { items: choices, .. }) if !compact && choices.len() > 1 => {
-                for (i, (choice, r)) in choices.iter().zip(canvas_bar_tone_rects(slot_rect, choices.len(), ctx.theme)).enumerate() {
-                    let key = hash_key(("settings-bar-tone", entry_id, i));
-                    let author = format!("settings-bar-{entry_id}-{i}");
-                    let state = ctx.action_state(key, choice.enabled).with(Interaction::SELECTED, choice.selected);
-                    paint_canvas_bar_tone_swatch(&mut ctx.paint, ctx.theme, r, choice.icon, state);
-                    let action = UiAction::CanvasBarEdit { context, action: Box::new(choice.action.clone()) };
-                    bind_radio_tile(ctx, r, key, choice, action, &author, false);
-                }
+                paint_bar_tone_strip(ctx, slot_rect, choices, |i| hash_key(("settings-bar-tone", entry_id, i)), |i| format!("settings-bar-{entry_id}-{i}"), |a| UiAction::CanvasBarEdit { context, action: Box::new(a) });
             }
             (Some(CanvasBarFace::ChoiceMode), ToolOption::Choice { items: choices, .. }) if !compact && choices.len() > 1 => {
-                for (i, choice) in choices.iter().enumerate() {
-                    let r = canvas_bar_tile_rect(slot_rect, i);
-                    let key = hash_key(("settings-bar-mode", entry_id, i));
-                    let icon = (!choice.icon.is_empty()).then_some(choice.icon);
-                    let draw = CanvasBarButtonDraw {
-                        selected: choice.selected, enabled: choice.enabled,
-                        ..CanvasBarButtonDraw::bar(&choice.label, icon, icon.is_some(), hash_key((ctx.panel_mount, key)))
-                    };
-                    let author = format!("settings-bar-{entry_id}-{i}");
-                    let state = ctx.action_state(key, draw.enabled);
-                    paint_canvas_bar_button(&mut ctx.paint, ctx.theme, r, Radii::uniform(r.height * 0.5), draw, state);
-                    bind_radio_tile(ctx, r, key, choice, choice.action.clone(), &author, draw.icon_only);
-                }
+                paint_bar_choice_mode(ctx, slot_rect, choices, |i| hash_key(("settings-bar-mode", entry_id, i)), |i| format!("settings-bar-{entry_id}-{i}"));
             }
             (Some(CanvasBarFace::Toggle), ToolOption::Choice { label, items: choices, .. }) if choices.len() == 2 => {
-                let on = !choices[1].selected;
-                let next = if on { &choices[1] } else { &choices[0] };
-                let icon = item.icon.or_else(|| (!choices[0].icon.is_empty()).then_some(choices[0].icon));
-                paint_toggle(ctx, hash_key(("settings-bar-toggle", entry_id)), label, icon, on, next.enabled, next.action.clone());
+                paint_bar_toggle_choice(ctx, slot_rect, hash_key(("settings-bar-toggle", entry_id)), &format!("settings-bar-{entry_id}"), label, item.icon, choices);
             }
             (_, ToolOption::Choice { .. } | ToolOption::Checklist { .. } | ToolOption::Property { .. }) => {
                 let Some(d) = item.dropdown_in(true) else { return };
@@ -1178,7 +1092,125 @@ fn paint_reset_dot(ctx: &mut PanelContentContext<'_>, label: Rect, after: f32, r
     super::bind_panel_button(ctx, target, key, reset.action.clone(), &reset.tooltip, super::PanelButtonOptions { enabled, ..Default::default() });
 }
 
+fn bar_tile_rect(slot: Rect, theme: &layer_ui_kit::CapyTheme, icon_only: bool) -> (Rect, Radii) {
+    let rect = if icon_only { slot } else { canvas_bar_control_rect(slot, theme) };
+    let r = if icon_only { rect.height * 0.5 } else { theme.metrics.radius.control.min(rect.height * 0.5) };
+    (rect, Radii::uniform(r))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bar_button(
+    ctx: &mut PanelContentContext<'_>, rect: Rect, radii: Radii, key: u64,
+    draw: CanvasBarButtonDraw<'_>, action: UiAction, tip: &str, mut opts: super::PanelButtonOptions<'_>,
+) {
+    let state = ctx.action_state(key, draw.enabled);
+    paint_canvas_bar_button(&mut ctx.paint, ctx.theme, rect, radii, draw, state);
+    opts.enabled = draw.enabled;
+    opts.icon_only = draw.icon_only;
+    super::bind_panel_button(ctx, rect, key, action, tip, opts);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bar_slot_button(
+    ctx: &mut PanelContentContext<'_>, slot: Rect, key: u64,
+    draw: CanvasBarButtonDraw<'_>, checkable: bool, action: UiAction, tip: &str, author: Option<&str>,
+) {
+    let (rect, radii) = bar_tile_rect(slot, ctx.theme, draw.icon_only);
+    paint_bar_button(ctx, rect, radii, key, draw, action, tip, super::PanelButtonOptions {
+        role: if checkable { accesskit::Role::CheckBox } else { accesskit::Role::Button },
+        selected: checkable.then_some(draw.selected),
+        toggled: checkable.then_some(draw.selected),
+        author_id: author,
+        ..Default::default()
+    });
+}
+
+fn paint_bar_toggle_choice(
+    ctx: &mut PanelContentContext<'_>, slot: Rect, key: u64, author: &str,
+    label: &str, icon: Option<&'static str>, choices: &[layer_ui::ToolSetItem],
+) {
+    let on = !choices[1].selected;
+    let next = if on { &choices[1] } else { &choices[0] };
+    let icon = icon.or_else(|| (!choices[0].icon.is_empty()).then_some(choices[0].icon));
+    let draw = CanvasBarButtonDraw {
+        selected: on, enabled: next.enabled,
+        ..CanvasBarButtonDraw::bar(label, icon, icon.is_some(), hash_key((ctx.panel_mount, key)))
+    };
+    paint_bar_slot_button(ctx, slot, key, draw, true, next.action.clone(), label, Some(author));
+}
+
+fn paint_bar_tone_strip(
+    ctx: &mut PanelContentContext<'_>, slot: Rect, choices: &[layer_ui::ToolSetItem],
+    key_of: impl Fn(usize) -> u64, author_of: impl Fn(usize) -> String, wrap_action: impl Fn(UiAction) -> UiAction,
+) {
+    for (i, (choice, r)) in choices.iter().zip(canvas_bar_tone_rects(slot, choices.len(), ctx.theme)).enumerate() {
+        let key = key_of(i);
+        let author = author_of(i);
+        let state = ctx.action_state(key, choice.enabled).with(Interaction::SELECTED, choice.selected);
+        paint_canvas_bar_tone_swatch(&mut ctx.paint, ctx.theme, r, choice.icon, state);
+        bind_radio_tile(ctx, r, key, choice, wrap_action(choice.action.clone()), &author, false);
+    }
+}
+
+fn paint_bar_choice_mode(
+    ctx: &mut PanelContentContext<'_>, slot: Rect, choices: &[layer_ui::ToolSetItem],
+    key_of: impl Fn(usize) -> u64, author_of: impl Fn(usize) -> String,
+) {
+    for (i, choice) in choices.iter().enumerate() {
+        let r = canvas_bar_tile_rect(slot, i);
+        let key = key_of(i);
+        let icon = (!choice.icon.is_empty()).then_some(choice.icon);
+        let draw = CanvasBarButtonDraw {
+            selected: choice.selected, enabled: choice.enabled,
+            ..CanvasBarButtonDraw::bar(&choice.label, icon, icon.is_some(), hash_key((ctx.panel_mount, key)))
+        };
+        let author = author_of(i);
+        let state = ctx.action_state(key, draw.enabled);
+        paint_canvas_bar_button(&mut ctx.paint, ctx.theme, r, Radii::uniform(r.height * 0.5), draw, state);
+        bind_radio_tile(ctx, r, key, choice, choice.action.clone(), &author, draw.icon_only);
+    }
+}
+
 impl NumericPanelControls {
+    pub(super) fn paint_bar_count(&self, ctx: &mut PanelContentContext<'_>, slot_rect: Rect, setting: &layer_ui::ToolSetting, prefix: &str) {
+        let (dec_r, readout_r, inc_r) = canvas_bar_count_rects(slot_rect, ctx.theme);
+        let id = SliderId::ToolSetting(setting.id);
+        let value = ctx.slider_value(&id, setting.value);
+        let text = layer_ui::format_bar_count(setting.id, value, &ctx.snapshot.settings.localization)
+            .unwrap_or_else(|| setting.numeric.compact_text(f64::from(value)));
+        let step = |ctx: &mut PanelContentContext<'_>, rect: Rect, icon, steps: f32, tag, enabled| {
+            let key = hash_key((prefix, "step", setting.id, tag));
+            let author = format!("{prefix}-{}-{tag}", setting.id);
+            let label = format!("{} {}", setting.label, if steps < 0.0 { "−" } else { "+" });
+            let draw = CanvasBarButtonDraw {
+                enabled,
+                ..CanvasBarButtonDraw::bar("", Some(icon), true, hash_key((ctx.panel_mount, key)))
+            };
+            paint_bar_button(
+                ctx, rect, Radii::uniform(rect.height * 0.5), key, draw,
+                UiAction::StepToolSetting { id: setting.id.into(), steps },
+                &label,
+                super::PanelButtonOptions { author_id: Some(&author), ..Default::default() },
+            );
+        };
+        step(ctx, dec_r, "layer-minus-symbolic", -1.0, "dec", f64::from(value) > setting.numeric.min);
+        let editing = self.state.editing_field(&id);
+        let node = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
+        let state = ctx.interaction_for_part(&PanelPartKey::NumericReadout(id.clone()), Some(node));
+        paint_numeric_readout_aligned(
+            &mut ctx.paint, ctx.theme, readout_r, &text, state,
+            editing.map(|(f, _)| f), editing.is_some_and(|(_, bad)| bad), TextAlign::Center,
+        );
+        ctx.record(ElementKind::TextRun, readout_r, Some(&text));
+        ctx.mount_numeric_row(
+            id.clone(), None, &setting.numeric, value,
+            NumberRowLayout { label_rect: Rect::ZERO, readout_rect: readout_r, hit_rect: readout_r, track_rect: None, dial_rect: None },
+            editing, None,
+        );
+        ctx.parts.declare_tip(&PanelPartKey::NumericReadout(id), &*setting.tooltip_localized(&ctx.snapshot.settings.localization));
+        step(ctx, inc_r, "layer-plus-symbolic", 1.0, "inc", f64::from(value) < setting.numeric.max);
+    }
+
     pub(super) fn paint_field(&self, ctx: &mut PanelContentContext<'_>, tile: Option<u32>, row: usize, rect: Rect,
         field: ToolField<'_>, gradient: Option<&super::gradient::GradientEditor>) -> Option<(&'static str, Rect)> {
         let key = |kind, item| match (tile, item) {
@@ -1204,19 +1236,63 @@ impl NumericPanelControls {
                     numeric: &setting.numeric, value: setting.value, style, dynamics: matches!(style, ToolNumberStyle::Panel).then_some(&setting.details), reset, enabled: true });
                 return anchor.map(|rect| (setting.id, rect));
             }
+            ToolField::Count(setting) => self.paint_bar_count(ctx, rect, setting, "tool-options"),
             ToolField::Range(label, bounds, vertical) => self.paint_range(ctx, label, bounds, rect, vertical),
             ToolField::Gradient(control) => {
-                if let Some(editor) = gradient { editor.paint(ctx, rect, control, self, !control.disabled); }
-                else {
-                    let default = GradientDefinition::default();
-                    let value = match &control.value { EffectValue::Gradient(g) => g, _ => &default };
-                    ctx.gradient_bar(rect, Radii::uniform(ctx.theme.metrics.radius.control), value, None, Interaction::NONE);
-                    ctx.record(ElementKind::CustomDrawing, rect, None);
+                if let Some(editor) = gradient {
+                    if tile.is_some() {
+                        editor.paint_strip(ctx, GradientBarGeometry::inset(rect), control, !control.disabled);
+                    } else {
+                        editor.paint(ctx, rect, control, self, !control.disabled);
+                    }
                 }
             }
             ToolField::Buttons(items, style, kind) => paint_tool_controls(ctx, rect, style, items.iter(),
                 |i| key(kind, (!matches!(items, ToolChoices::One(_))).then_some(i))),
             ToolField::Menu(label, items, kind, class) => paint_tool_choice_menu(ctx, rect, class, label, key(kind, None), items.iter()),
+            ToolField::BarChoice { id, label, face, items, icon } => match face {
+                CanvasBarFace::ToneStrip if items.len() > 1 => {
+                    paint_bar_tone_strip(ctx, rect, items, |i| key(13, Some(i)), |i| format!("tool-options-{id}-{i}"), |a| a);
+                }
+                CanvasBarFace::ChoiceMode if items.len() > 1 => {
+                    paint_bar_choice_mode(ctx, rect, items, |i| key(14, Some(i)), |i| format!("tool-options-{id}-{i}"));
+                }
+                CanvasBarFace::Toggle if items.len() == 2 => {
+                    paint_bar_toggle_choice(ctx, rect, key(15, None), &format!("tool-options-{id}"), label, icon, items);
+                }
+                _ => {
+                    let selected = items.iter().find(|c| c.selected).or_else(|| items.first());
+                    let icon_only = face == CanvasBarFace::ChoiceIcon && icon.is_some();
+                    let caption = selected.map_or(label, |c| c.label.as_ref());
+                    let enabled = items.iter().any(|c| c.enabled);
+                    let mkey = key(16, None);
+                    let (btn_r, radii) = bar_tile_rect(rect, ctx.theme, icon_only);
+                    let menu = tool_choice_menu(label, ToolChoices::Items(items).iter());
+                    let node = ctx.button_node(&PanelPartKey::Menu(mkey));
+                    let state = ctx.interaction_for_part(&PanelPartKey::Menu(mkey), node);
+                    let draw = CanvasBarButtonDraw {
+                        selected: state.is_selected(),
+                        enabled,
+                        has_menu: true,
+                        menu_marker: icon_only,
+                        ..CanvasBarButtonDraw::bar(caption, if icon_only { icon } else { None }, icon_only, hash_key((ctx.panel_mount, mkey)))
+                    };
+                    paint_canvas_bar_button(&mut ctx.paint, ctx.theme, btn_r, radii, draw, state);
+                    if let Some(menu) = menu {
+                        super::bind_context_menu(ctx, btn_r, mkey, label, layer_ui_kit::CapyMenu::Button, menu);
+                    }
+                }
+            },
+            ToolField::BarAction { state: cmd, checkable } => {
+                let akey = key(17, None);
+                let icon = cmd.icon.or_else(|| cmd.id.icon());
+                let draw = CanvasBarButtonDraw {
+                    selected: checkable && cmd.selected,
+                    enabled: cmd.enabled,
+                    ..CanvasBarButtonDraw::bar(&cmd.label, icon, icon.is_some(), hash_key((ctx.panel_mount, akey)))
+                };
+                paint_bar_slot_button(ctx, rect, akey, draw, checkable, UiAction::Invoke { command: cmd.id }, &cmd.tooltip, None);
+            }
             ToolField::Choices(choices) => {
                 let rows = labeled_control_rows(&ctx.paint, ctx.theme, rect, choices.iter().map(|choice| choice.label.as_ref()));
                 for (choice, (caption, button)) in choices.iter().zip(rows) {
@@ -1242,7 +1318,7 @@ impl NumericPanelControls {
         let BoundNumber { id, label, tooltip, numeric, value, style, dynamics, reset, enabled } = control;
         let (value, fill, mut text, mut state) = ctx.slider_eval(&id, numeric, value);
         let compact = matches!(style, ToolNumberStyle::Compact { .. });
-        if compact || matches!(style, ToolNumberStyle::Toolbar { .. } | ToolNumberStyle::Bar { .. } | ToolNumberStyle::ColorTrack(_)) { text = numeric.compact_text(f64::from(value)); }
+        if compact || matches!(style, ToolNumberStyle::Bar { .. } | ToolNumberStyle::ColorTrack(_)) { text = numeric.compact_text(f64::from(value)); }
         let readout = ctx.scoped_node(slider_input_node_id(ctx.panel, &id));
         let part = PanelPart::NumericReadout { id: id.clone(), numeric: numeric.clone(), value, bar_track: None };
         let editor = bind.then(|| self.state.editing_field(&id)).flatten();
@@ -1292,7 +1368,7 @@ impl NumericPanelControls {
             }
         }
         if !enabled || !bind { return None; }
-        let accessible = if matches!(style, ToolNumberStyle::Inline | ToolNumberStyle::Toolbar { .. } | ToolNumberStyle::Bar { .. } | ToolNumberStyle::ColorTrack(_)) { layout.hit_rect } else { track };
+        let accessible = if matches!(style, ToolNumberStyle::Inline | ToolNumberStyle::Bar { .. } | ToolNumberStyle::ColorTrack(_)) { layout.hit_rect } else { track };
         let is_bar = matches!(style, ToolNumberStyle::Bar { .. });
         let slider_part = layout.track_rect.map(|_| {
             let surface = if is_bar {
@@ -1338,6 +1414,7 @@ mod tests {
     };
 
     use super::*;
+    use layer_core::EffectValue;
     use crate::a11y::DRAWING_CANVAS_NODE_ID;
     use crate::host::WorkspaceHost;
 

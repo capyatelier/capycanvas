@@ -1065,7 +1065,8 @@ pub(crate) fn build_drop_hint(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
         let frame = ctx.frame();
         let tile = frame.snapshot.zip(frame.resolved).and_then(|(snap, resolved)| {
             let control = snap.layout.workspace.layout.panel(panel).ok()?.tiles().iter().find(|t| t.id == tile)?.control;
-            let style = resolved.groups.iter().find(|g| g.active == panel)?.tiles.as_ref()?.presentation;
+            let group = resolved.groups.iter().find(|g| g.active == panel)?;
+            let style = group.tiles.as_ref()?.presentation;
             Some((style, snap.toolbar_tile(panel, tile, control)?, crate::panels::color::color_pair(snap, frame.optimistic_sdr)))
         });
         ctk::PickupGhost { rect, removing: false }.paint(out, &theme, |out, rect| if let Some((style, view, colors)) = tile {

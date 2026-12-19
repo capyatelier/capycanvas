@@ -1839,25 +1839,26 @@ impl PanelCopy {
     }
 }
 
-pub(crate) fn tile_copy(state: &UiState, control: ToolbarControl) -> (ToolChoice, String) {
-    let mut choice = tool_choice_localized(control, &state.localization);
-    let mut fallback_reason = None;
+fn apply_library_face<'a>(state: &'a UiState, control: ToolbarControl, choice: &mut ToolChoice) -> Option<&'a str> {
     match control {
         ToolbarControl::Brush { id } => {
             if let Some(face) = state.library_faces.brush_face(id) {
-                choice.label = face.label.clone();
-                choice.icon = face.icon;
+                (choice.label, choice.icon) = (face.label.clone(), face.icon);
             }
+            None
         }
         ToolbarControl::BrushSet { set } => {
-            if let Some(face) = state.library_faces.sets.get(&set) {
-                choice.label = face.label.clone();
-                choice.icon = face.icon;
-                fallback_reason = face.fallback_reason.clone();
-            }
+            let face = state.library_faces.sets.get(&set)?;
+            (choice.label, choice.icon) = (face.label.clone(), face.icon);
+            face.fallback_reason.as_deref()
         }
-        _ => {}
+        _ => None,
     }
+}
+
+pub(crate) fn tile_copy(state: &UiState, control: ToolbarControl) -> (ToolChoice, String) {
+    let mut choice = tool_choice_localized(control, &state.localization);
+    let fallback_reason = apply_library_face(state, control, &mut choice);
     let mut tooltip = if matches!(control, ToolbarControl::Command { .. }) { choice.label.clone() }
         else { control.action().map_or_else(|| choice.label.clone(), |action|
             state.settings.action_tooltip_localized(&choice.label, &action, state.platform, &state.localization)) };
@@ -1875,60 +1876,42 @@ pub(crate) fn tile_view(state: &UiState, anchor: DrawerAnchor, tile: &ToolbarTil
     control_view(state, tile.control, Some(anchor), Some(tile.id), tile.slider_style, choice, tooltip)
 }
 pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Option<DrawerAnchor>, id: Option<u32>, slider_style: crate::ToolbarSliderStyle, mut choice: ToolChoice, tooltip: &str) -> TileView {
-    let mut enabled = true;
-    choice.selected = match control {
-        ToolbarControl::ColorPicker => {
-            let state = crate::tool_state(state, control);
-            enabled = state.0;
-            state.1
-        }
-        ToolbarControl::Command { command } => {
-            if let Some(command) = state.commands.iter().find(|c| c.id == command) {
-                enabled = command.enabled;
-                choice.label = command.label.to_string();
-                choice.icon = command.icon.unwrap_or(choice.icon);
-                command.selected
-            } else {
-                false
-            }
-        }
-        ToolbarControl::Brush { id } => {
-            if let Some(face) = state.library_faces.brush_face(id) {
-                choice.label = face.label.clone();
-                choice.icon = face.icon;
-            }
-            state.library_faces.fallback_brush(id) == Some(state.brush.preset)
-                && state.layer_tools.tool == LayerCanvasTool::Paint
-        }
-        ToolbarControl::BrushSet { set } => {
-            if let Some(face) = state.library_faces.sets.get(&set) {
-                choice.label = face.label.clone();
-                choice.icon = face.icon;
-            }
-            state.library_faces.active_set == Some(set) && state.layer_tools.tool == LayerCanvasTool::Paint
-        }
-        ToolbarControl::Size { tenths } => {
-            (state.brush.diameter - tenths as f32 / 10.).abs() < 0.01
-        }
-        _ => false,
-    };
-    let (choice,enabled,tooltip,resolved_control)=if let Some(group)=state.resolve_group(control) {
+    let (choice, enabled, tooltip, resolved_control) = if let Some(group) = state.resolve_group(control) {
         group
     } else {
-        let tooltip=match control {
-            ToolbarControl::Command {command}=>state.commands.iter().find(|c|c.id==command).map_or_else(||tooltip.to_string(),|c|c.tooltip.clone()),
-            ToolbarControl::BrushSet { set } => {
-                if let Some(reason) = state.library_faces.sets.get(&set).and_then(|f| f.fallback_reason.as_deref())
-                    && !tooltip.contains(reason)
-                {
-                    format!("{tooltip} · {reason}")
+        let mut enabled = true;
+        let mut tooltip = tooltip.to_string();
+        if let Some(reason) = apply_library_face(state, control, &mut choice) && !tooltip.contains(reason) {
+            tooltip = format!("{tooltip} · {reason}");
+        }
+        choice.selected = match control {
+            ToolbarControl::ColorPicker => {
+                let state = crate::tool_state(state, control);
+                enabled = state.0;
+                state.1
+            }
+            ToolbarControl::Command { command } => {
+                if let Some(command) = state.commands.iter().find(|c| c.id == command) {
+                    enabled = command.enabled;
+                    choice.label = command.label.to_string();
+                    choice.icon = command.resolved_icon().unwrap_or(choice.icon);
+                    tooltip = command.tooltip.clone();
+                    command.selected
                 } else {
-                    tooltip.to_string()
+                    false
                 }
             }
-            _=>tooltip.to_string(),
+            ToolbarControl::Brush { id } => {
+                state.library_faces.fallback_brush(id) == Some(state.brush.preset)
+                    && state.layer_tools.tool == LayerCanvasTool::Paint
+            }
+            ToolbarControl::BrushSet { set } => {
+                state.library_faces.active_set == Some(set) && state.layer_tools.tool == LayerCanvasTool::Paint
+            }
+            ToolbarControl::Size { tenths } => (state.brush.diameter - tenths as f32 / 10.).abs() < 0.01,
+            _ => false,
         };
-        (choice,enabled,tooltip,control)
+        (choice, enabled, tooltip, control)
     };
     TileView {
         slider_style,

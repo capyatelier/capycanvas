@@ -1479,7 +1479,6 @@ pub enum CapySlider {
     Compact,
     AxisVertical,
     AxisHorizontal,
-    ToolbarOption,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -2139,7 +2138,7 @@ impl SliderCatalog for CapyTheme {
         let (m, c) = (&self.metrics, &self.palette);
         let t = &m.typography;
         let base_class = match class {
-            CapySlider::Labeled | CapySlider::Dialog | CapySlider::Preference | CapySlider::BrushSettings | CapySlider::ToolbarOption => DefaultSliderClass::Labeled,
+            CapySlider::Labeled | CapySlider::Dialog | CapySlider::Preference | CapySlider::BrushSettings => DefaultSliderClass::Labeled,
             CapySlider::Compact => DefaultSliderClass::Compact,
             CapySlider::AxisVertical => DefaultSliderClass::AxisVertical,
             CapySlider::AxisHorizontal => DefaultSliderClass::AxisHorizontal,
@@ -2187,16 +2186,6 @@ impl SliderCatalog for CapyTheme {
                 s.track_border = self.high_contrast_border();
                 s.thumb_fill = c.thumb;
                 s.thumb_border = self.std_border(c.border);
-            }
-            CapySlider::ToolbarOption => {
-                s.track_height = 4.0;
-                s.track_fill = self.state_tint(c.text_input_fill, state, 0.08, 0.16);
-                s.track_filled = neutral_fill;
-                s.track_border = Border::NONE;
-                s.thumb_diameter = 0.0;
-                s.label_text = t.body;
-                s.readout_text = t.body;
-                s.readout_color = s.label_color;
             }
         }
         s

@@ -761,7 +761,17 @@ fn command_setting_id(command: CommandId) -> Option<&'static str> {
     })
 }
 
-fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
+pub fn option_setting_id(option: &ToolOption) -> Option<&'static str> {
+    match option {
+        ToolOption::Numeric(field) => Some(field.id),
+        ToolOption::Range { id, .. } | ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => Some(*id),
+        ToolOption::Gradient(_) => Some("gradient"),
+        ToolOption::Action { state, .. } => command_setting_id(state.id),
+        ToolOption::Property { .. } | ToolOption::Levels { .. } => None,
+    }
+}
+
+pub fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
     match id {
         "selection-source" => CanvasBarFace::ChoiceIcon,
         "close-gaps" => CanvasBarFace::Toggle,
@@ -782,6 +792,31 @@ fn setting_face(id: &str, option: &ToolOption) -> CanvasBarFace {
             ToolOption::Choice { segmented: false, .. } => CanvasBarFace::ChoiceWord,
             ToolOption::Property { .. } | ToolOption::Levels { .. } => CanvasBarFace::ScalarName,
         },
+    }
+}
+
+pub fn tool_option_face(option: &ToolOption) -> CanvasBarFace {
+    setting_face(option_setting_id(option).unwrap_or(""), option)
+}
+
+pub fn tool_option_icon(id: &str, option: &ToolOption) -> Option<&'static str> {
+    match option {
+        ToolOption::Action { state, .. } => state.resolved_icon(),
+        ToolOption::Choice { items, .. } => {
+            if id == "close-gaps" {
+                Some("close-gap")
+            } else if id == "tonal-tones" {
+                items.iter().find(|c| c.selected && !c.icon.is_empty()).map(|c| c.icon).or(Some("tonal-select"))
+            } else {
+                items.iter().find(|c| c.selected && !c.icon.is_empty())
+                    .or_else(|| items.iter().find(|c| !c.icon.is_empty()))
+                    .map(|c| c.icon)
+            }
+        }
+        ToolOption::Numeric(field) => Some(tool_setting_icon(field.id)),
+        ToolOption::Range { bounds, .. } => Some(tool_setting_icon(bounds[0].id)),
+        ToolOption::Checklist { .. } => Some("reference"),
+        ToolOption::Gradient(_) | ToolOption::Property { .. } | ToolOption::Levels { .. } => None,
     }
 }
 
@@ -885,59 +920,31 @@ fn bind_setting_item(options: &mut Vec<ToolOption>, id: &str, localizer: &Locali
         let control = options.iter().find_map(|o| match o { ToolOption::Gradient(c) => Some(c.as_ref()), _ => None });
         return gradient_sub_item(control, id, localizer);
     }
-    let index = options.iter().position(|option| match option {
-        ToolOption::Numeric(field) => field.id == id,
-        ToolOption::Range { id: opt, .. } | ToolOption::Choice { id: opt, .. } | ToolOption::Checklist { id: opt, .. } => *opt == id,
-        ToolOption::Gradient(_) => id == "gradient",
-        ToolOption::Action { state, .. } => command_setting_id(state.id) == Some(id),
-        ToolOption::Property { .. } | ToolOption::Levels { .. } => false,
-    })?;
+    let index = options.iter().position(|option| option_setting_id(option) == Some(id))?;
     let mut option = if matches!(options[index], ToolOption::Gradient(_)) {
         options[index].clone()
     } else {
         options.swap_remove(index)
     };
     let face = setting_face(id, &option);
+    let icon = tool_option_icon(id, &option);
     let (icon, icon_only, label) = match &mut option {
         ToolOption::Action { state, .. } => {
             let label = if state.icon.is_some() { "".into() } else { short_label(state.id, localizer) };
             (state.icon, state.icon.is_some(), label)
         }
-        ToolOption::Choice { label, segmented, items, .. } => {
-            if id == "selection-source" {
-                for choice in items.iter_mut() {
-                    if matches!(choice.action, UiAction::Invoke { command: CommandId::SelectionVisible }) {
-                        choice.icon = "layers";
-                    }
-                }
-            }
+        ToolOption::Choice { label, segmented, .. } => {
             if matches!(face, CanvasBarFace::ChoiceIcon | CanvasBarFace::ChoiceWord | CanvasBarFace::Toggle) {
                 *segmented = false;
             }
-            let icon = if id == "close-gaps" {
-                Some("close-gap")
-            } else if id == "tonal-tones" {
-                items
-                    .iter()
-                    .find(|c| c.selected && !c.icon.is_empty())
-                    .map(|c| c.icon)
-                    .or(Some("tonal-select"))
-            } else {
-                items
-                    .iter()
-                    .find(|c| c.selected && !c.icon.is_empty())
-                    .or_else(|| items.iter().find(|c| !c.icon.is_empty()))
-                    .map(|c| c.icon)
-            };
             let icon_only = matches!(
                 face,
                 CanvasBarFace::ChoiceIcon | CanvasBarFace::ChoiceMode | CanvasBarFace::ToneStrip | CanvasBarFace::Toggle
             );
             (icon, icon_only, label.clone())
         }
-        ToolOption::Numeric(field) => (Some(tool_setting_icon(field.id)), false, field.label.clone()),
-        ToolOption::Range { label, bounds, .. } => (Some(tool_setting_icon(bounds[0].id)), false, label.clone()),
-        ToolOption::Checklist { label, .. } => (Some("reference"), false, label.clone()),
+        ToolOption::Numeric(field) => (icon, false, field.label.clone()),
+        ToolOption::Range { label, .. } | ToolOption::Checklist { label, .. } => (icon, false, label.clone()),
         ToolOption::Gradient(control) => (Some("gradient"), false, control.label.as_str().into()),
         ToolOption::Property { .. } | ToolOption::Levels { .. } => unreachable!("tool settings never bind filter properties"),
     };

@@ -194,7 +194,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                 else { ctk::a11y::labeled_button(name, item.label.as_str(), rect) }
             }).with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !item.enabled);
             paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                rect, glyph: ControlGlyph::Symbol(item.icon.as_deref().unwrap_or("")), icon_size: geometry.icon, state,
+                rect, glyph: ControlGlyph::Symbol(ctk_scene::IconId::intern(item.icon.as_deref().unwrap_or(""))), icon_size: geometry.icon, state,
                 drawer_source: None, group_marker_content: None, on_title_bar: false,
             });
         }
@@ -238,7 +238,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                         let state = controls.button(PhoneMenuPart::Close(position), true).bind(out, owner, target, ButtonParent::Children(&mut children),
                             || ctk::a11y::labeled_button(format!("phone-menu-close-{}-{}", position[0], position[1]), close_label, target));
                         paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                            rect: target, glyph: ControlGlyph::Symbol(CLOSE_ICON), icon_size: theme.metrics.icon.sm, state,
+                            rect: target, glyph: ControlGlyph::static_symbol(CLOSE_ICON), icon_size: theme.metrics.icon.sm, state,
                             drawer_source: None, group_marker_content: None, on_title_bar: false,
                         });
                     }

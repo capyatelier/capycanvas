@@ -40,7 +40,7 @@ pub fn dock_tab_widths(theme: &CapyTheme, label: &str) -> [f32; 2] {
 
 fn dock_tab_items<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, frame: &DockTabFrame<'_>, slides: &mut TabSlideTracker<Panel>,
-) -> Vec<DockTabItem<String, ControlGlyph<'static>>> {
+) -> Vec<DockTabItem<String, ControlGlyph>> {
     let DockTabFrame { layout, localizer: loc, panels, active, presentations, drag, now_ns, reduced_motion, translation, .. } = *frame;
     if drag.is_none() { slides.clear(); }
     else { slides.retain(|p| panels.contains(p)); }
@@ -54,7 +54,7 @@ fn dock_tab_items<T, O>(
         let (icon, icon_size) = if icon == layer_ui::ToolbarControl::Color.icon() {
             (ControlGlyph::Colors(frame.colors), ColorPair::NATURAL_SIZE)
         } else {
-            (ControlGlyph::Symbol(icon), theme.metrics.icon.sm)
+            (ControlGlyph::static_symbol(icon), theme.metrics.icon.sm)
         };
         let mut item = DockTabItem {
             natural_w: dock_tab_width(theme, ctx.tone, width, icon_size, show_icon, show_name),

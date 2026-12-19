@@ -1219,7 +1219,9 @@ fn settings_bar_every_key_and_state_has_icons_titles_counts_gradient_extras_and_
         let source = bar.entries.iter().find(|e| e.id == "selection-source").unwrap().item.as_ref().unwrap();
         if let ToolOption::Choice { items, .. } = &source.option {
             let visible_item = items.iter().find(|c| matches!(c.action, UiAction::Invoke { command: CommandId::SelectionVisible })).unwrap();
-            assert_eq!(visible_item.icon, "layers");
+            let editing_item = items.iter().find(|c| matches!(c.action, UiAction::Invoke { command: CommandId::SelectionEditing })).unwrap();
+            assert_eq!(visible_item.icon, "eye");
+            assert_eq!(editing_item.icon, "layers");
         }
         if key == "paint_unfilled" {
             let sz = bar.entries.iter().find(|e| e.id == "unfilled_size").unwrap().item.as_ref().unwrap();
@@ -2448,6 +2450,47 @@ fn brush_settings_bar_follows_bubble_ring_saves_per_brush_matches_halo_undo_and_
     assert!(!restored.bar_settings.contains_key("brush/0"));
     assert!(!restored.bar_settings.contains_key("brush/9999999"));
     assert!(restored.bar_settings.contains_key("future_tool"), "unknown non-brush keys stay intact");
+}
+
+#[test]
+fn toolbar_header_and_settings_bar_resolve_one_icon_per_command() {
+    let mut s = sketch_session();
+    invoke(&mut s, CommandId::Fill);
+    let source = s.state.settings_bar.as_ref().unwrap().entries.iter()
+        .find(|e| e.id == "selection-source").unwrap().item.as_ref().unwrap();
+    let ToolOption::Choice { items, .. } = &source.option else { panic!("selection-source choice") };
+    assert_eq!(
+        items.iter().find(|c| matches!(c.action, UiAction::Invoke { command: CommandId::SelectionVisible })).unwrap().icon,
+        CommandId::SelectionVisible.icon().unwrap(),
+    );
+    assert_eq!(
+        items.iter().find(|c| matches!(c.action, UiAction::Invoke { command: CommandId::SelectionEditing })).unwrap().icon,
+        CommandId::SelectionEditing.icon().unwrap(),
+    );
+
+    let tile_icon = |state: &UiState, control| {
+        let (choice, tooltip) = crate::customization::tile_copy(state, control);
+        crate::customization::control_view(state, control, None, Some(1), Default::default(), choice, &tooltip).choice.icon
+    };
+    assert_eq!(
+        tile_icon(s.state(), ToolbarControl::Command { command: CommandId::SelectionVisible }),
+        CommandId::SelectionVisible.icon().unwrap(),
+    );
+    assert_eq!(
+        tile_icon(s.state(), ToolbarControl::Command { command: CommandId::SelectionEditing }),
+        CommandId::SelectionEditing.icon().unwrap(),
+    );
+    let published = s.command(CommandId::DrawingBrush).icon.unwrap();
+    assert_eq!(tile_icon(s.state(), ToolbarControl::Command { command: CommandId::DrawingBrush }), published);
+    assert_eq!(crate::tool_icon(s.state(), ToolbarControl::Command { command: CommandId::DrawingBrush }), published);
+
+    invoke(&mut s, CommandId::Lasso);
+    let select_group = tile_icon(s.state(), ToolbarControl::Command { command: CommandId::Select });
+    assert_eq!(select_group, CommandId::Lasso.icon().unwrap());
+    let header_select = s.header_view().items.into_iter()
+        .find(|v| v.resolved_control == Some(ToolbarControl::Command { command: CommandId::Lasso }))
+        .expect("resolved select group in Sketch header");
+    assert_eq!(header_select.icon, select_group);
 }
 
 

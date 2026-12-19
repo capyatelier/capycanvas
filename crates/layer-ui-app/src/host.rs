@@ -1808,7 +1808,7 @@ impl WorkspaceHost {
         let cancel_workspace = workspace_changed && (self.components.has_mounted_contact() || matches!(captured, Some(ComponentKey::Workspace)));
         let cancel_toolbar = toolbar_context_changed && (
             captured.and_then(|key| self.components.mount_id(&key))
-                .is_some_and(|mount| self.state.panels.has_toolbar_brush_contact(mount))
+                .is_some_and(|mount| self.state.panels.has_toolbar_contact(mount))
             || (matches!(captured, Some(ComponentKey::BrushSettings)) && self.state.brush_settings.has_brush_contact())
         );
         let active_bar_ctx = |snap: &UiSnapshot, command: bool| {

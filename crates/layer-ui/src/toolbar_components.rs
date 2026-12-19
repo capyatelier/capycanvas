@@ -255,12 +255,16 @@ impl ToolOption {
 }
 
 impl CommandState {
+    pub(crate) fn resolved_icon(&self) -> Option<&'static str> {
+        self.icon.or_else(|| self.id.icon())
+    }
+
     pub(crate) fn choice_item(&self, label: std::sync::Arc<str>) -> ToolSetItem {
         ToolSetItem { enabled: self.enabled,
             disabled_reason: self.disabled_reason.clone(),
             tooltip: None,
             label,
-            icon: self.icon.unwrap_or("select"),
+            icon: self.resolved_icon().unwrap_or("select"),
             action: UiAction::Invoke { command: self.id },
             tap_action: None,
             selected: self.selected,

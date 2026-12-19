@@ -15,7 +15,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::controls::{
     GradientBarGeometry, PanelSliderDraw, TextRole, paint_control_button,
-    paint_gradient_bar, paint_gradient_bar_geometry, paint_separator, paint_text, paint_text_lines,
+    paint_gradient_bar_geometry, paint_separator, paint_text, paint_text_lines,
 };
 use layer_ui_kit::{CapyClass, CapySeparator, CapyTheme, components::layer_row::BubbleCardLayout, metrics::slider};
 
@@ -546,11 +546,6 @@ impl<'a> PanelContentContext<'a> {
         let text_rect = paint_control_button(&mut self.paint, self.theme, rect, label, caption_size, state);
         self.record(ElementKind::Button, rect, None);
         self.record(ElementKind::TextRun, text_rect, Some(label));
-    }
-    pub fn gradient_bar(
-        &mut self, rect: Rect, radii: Radii, gradient: &GradientDefinition, selected_stop: Option<usize>, interaction: Interaction,
-    ) {
-        paint_gradient_bar(&mut self.paint, self.theme, rect, radii, gradient, selected_stop, interaction);
     }
     pub fn gradient_bar_geometry(
         &mut self, geometry: GradientBarGeometry, radii: Radii, gradient: &GradientDefinition, selected_stop: Option<usize>, interaction: Interaction,
