@@ -1048,9 +1048,21 @@ impl Cache {
         self.neighbour.as_deref().map_or(0,|level|level._geometry_charge.bytes()+level.pixels.charged_bytes()+level.above.charged_bytes())
     }
     pub(crate) fn release_evicted(&mut self)->bool {
-        let evicted=self.neighbour.as_deref().is_some_and(|level|level.standing.as_ref().is_none_or(|lease|lease.evicted()));
-        if evicted {self.neighbour=None;}
-        evicted
+        let mut released=false;
+        for (window,requires_standing) in [
+            (&mut self.overview,false),
+            (&mut self.retired,false),
+            (&mut self.previous,true),
+            (&mut self.neighbour,true),
+        ] {
+            if window.as_deref().is_some_and(|level|level.standing.as_ref().map_or(requires_standing,|lease|lease.evicted())) {
+                *window=None;
+                released=true;
+            } else if let Some(level)=window {
+                released|=level.release_evicted();
+            }
+        }
+        released
     }
     pub(crate) fn pinned_page_bytes(&self) -> u64 { self.pages.lock().unwrap().pinned_bytes() }
     pub(crate) fn keep_warm(&mut self,view:layer_render::ViewState,mut room:u64)->Vec<[u32;2]> {

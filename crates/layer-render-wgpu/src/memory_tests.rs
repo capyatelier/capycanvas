@@ -644,6 +644,43 @@ fn a_close_whose_lane_waits_on_its_own_reclaim_takes_its_turn_while_the_reclaim_
 }
 
 #[test]
+fn a_held_lane_releases_its_evicted_previous_window_during_poll() {
+    use crate::{frame_demand::Allowance, residency::Class};
+    let mut r = renderer(Default::default(), layer_core::DeviceMemoryFacts {
+        budget_bytes: Some(1 << 30), ..Default::default()
+    }).unwrap();
+    r.resize_surface(512, 512).unwrap();
+    let (victim, bytes) = scene::scale::tests::previous_window_reclaim_fixture(&mut r);
+    r.publish_memory();
+    r.factory.memory_budget().flush_reports();
+    r.refresh_memory_limits();
+    let heap = r.scene_tiers.display.heap().clone();
+    assert_eq!(heap.pending(), 0);
+    assert_eq!(heap.reclaim(bytes), bytes, "the previous window is the sole reclaim victim");
+    assert_eq!(heap.pending(), bytes);
+    assert!(victim.upgrade().unwrap().evicted());
+    let reclaim = heap.retiring().unwrap();
+    assert!(!reclaim.settled());
+
+    let tier = r.raster_tiers.admitted.clone();
+    let wanted = tier.headroom(Class::Authored).saturating_add(1);
+    let blocked = tier.admit_unevicted(Class::Authored, wanted).err().expect("authored work has no room");
+    let stroke = layer_core::StrokeId(1);
+    r.memory.claim(Some(stroke));
+    r.hold_lane(blocked, Allowance::Fresh, Some(reclaim.clone()));
+    r.memory.claim(None);
+    assert!(r.lane_waits(), "the lane is held by the previous window's reclaim");
+
+    r.poll_pending(crate::test_support::view([512; 2])).unwrap();
+    complete(&r);
+    r.device.retirement_handle().flush().unwrap();
+    assert!(victim.upgrade().is_none() && heap.pending() == 0,
+        "polling retires the marked previous window without a new drawing frame");
+    assert!(reclaim.settled() && !r.lane_waits(),
+        "the last reclaim holder is gone and the lane can take its next turn");
+}
+
+#[test]
 fn a_permit_from_an_earlier_turn_cannot_submit_the_packet_that_replaced_it() {
     let doc = document();
     let mut attached = crate::AttachedRenderer(Some(Box::new(renderer(Default::default(), Default::default()).unwrap())));

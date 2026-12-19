@@ -19,6 +19,24 @@ pub(super) fn prepare_fixture_frame(r:&WgpuRasterizer,packet:FramePacket<'_>,sce
     scene.scale_pages.lock().unwrap().set_expected(Arc::new(SignatureFrame::capture(r,packet,Declared::live(r)).unwrap()));
 }
 
+pub(crate) fn previous_window_reclaim_fixture(r: &mut WgpuRasterizer) -> (std::sync::Weak<crate::residency::Lease>, u64) {
+    let extent = [2048; 2];
+    let request = |level| Request { plan: display_mips::Plan::at(extent, level), evaluation: Evaluation::Display };
+    let mut active = Cache::new(r, request(0), 1);
+    let mut previous = Cache::new(r, request(1), 1);
+    let plan = previous.plan;
+    let format = previous.precision.format();
+    let pixels = u64::from(plan.size[0]) * u64::from(plan.size[1]);
+    let bytes = pixels * u64::from(format.block_copy_size(None).unwrap());
+    previous.pixels.ensure_root(r, plan, format, "previous window", r.scene_tiers.windows.charge(bytes));
+    active.stand_in_for(r, Box::new(previous));
+    let previous = active.previous.as_ref().unwrap();
+    let lease = Arc::downgrade(previous.standing.as_ref().unwrap());
+    let bytes = previous.window_bytes();
+    r.scale_display = Some(active);
+    (lease, bytes)
+}
+
 pub(super) fn evict_composite_pages(cache:&Cache,areas:&[PixelRect]) {pages::evict_composite_pages(cache,areas)}
 pub(crate) fn evict_view(r:&WgpuRasterizer) {let cache=r.scale_display.as_ref().unwrap();evict_composite_pages(cache,&[cache.plan.bounds]);cache.evict_window(cache.plan.bounds);}
 
