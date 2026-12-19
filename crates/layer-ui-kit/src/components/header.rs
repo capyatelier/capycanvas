@@ -18,7 +18,7 @@ use ctk_scene::{
 };
 use layer_ui::{ApplicationMenu, ColorTrackKind, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement};
 
-use crate::components::surface::{header_chip, header_hover_glass, header_hover_tint};
+use crate::components::surface::{header_chip, header_hover_glass, header_hover_tint, header_pill};
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
 use super::controls::{
     BarButtonStyle, BarButtonSurface, ColorPair, ControlGlyph, connected_tile_radii, paint_bar_button_surface,
@@ -1086,9 +1086,7 @@ pub fn canvas_bar_editor_opener(bar: Option<Rect>, viewport: [f32; 2]) -> Rect {
 }
 
 pub fn paint_canvas_bar_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
-    let mut style = theme.surface_style(CapySurface::Overlay, ctx.tone);
-    style.contrast = theme.surface_style(CapySurface::HeaderWorkspaces, ctx.tone).contrast;
-    ctx.glass_surface(rect, Radii::uniform(theme.metrics.radius.surface), ShapeKind::Squircle, style, GlassMode::CanvasBlur);
+    header_pill(ctx, theme, CapySurface::HeaderWorkspaces, rect, Radii::uniform(rect.height.min(CANVAS_BAR_HEIGHT) * 0.5));
     ctx.record_damage(rect);
 }
 
@@ -2365,48 +2363,28 @@ mod tests {
     }
 
     #[test]
-    fn canvas_bar_surface_uses_switcher_contrast_glass_and_opaque_off_mode() {
-        let bar = Rect::new(40.0, 20.0, 220.0, CANVAS_BAR_HEIGHT);
-        for (base, hc) in [
-            (CapyTheme::light_default(), false),
-            (CapyTheme::dark_default(), false),
-            (CapyTheme::light_default(), true),
-            (CapyTheme::dark_default(), true),
-        ] {
-            let theme = base.with_high_contrast(hc);
-            let expected = theme.palette.header_glass.unwrap();
-            let cmds = capture_cmds([320.0, 100.0], |ctx| {
-                paint_canvas_bar_surface(ctx, &theme, bar);
-            });
-            let glass = cmds.iter().find_map(|cmd| match cmd {
-                DrawCmd::GlassPanel { rect, mode, tint, contrast, border_width, .. } if *rect == bar => {
-                    Some((*mode, *tint, *contrast, *border_width))
-                }
-                _ => None,
-            });
-            assert_eq!(
-                glass.map(|(m, t, c, _)| (m, t, c)),
-                Some((GlassMode::CanvasBlur, expected.switcher_fallback.0, Some(expected.switcher))),
-                "dark={} hc={hc}",
-                theme.palette.dark
-            );
-            assert_eq!(glass.unwrap().3 > 0.0, hc, "high-contrast border matches hc={hc}");
+    fn canvas_bars_draw_the_workspace_switcher_surface_in_light_dark_high_contrast_and_off() {
+        let mut themes = Vec::new();
+        for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            themes.extend([base, base.with_high_contrast(true)]);
         }
         for variant in [layer_ui::Theme::Light, layer_ui::Theme::Dark] {
             let pal = layer_ui::Settings { transparency: layer_ui::Transparency::Off, ..Default::default() }
                 .palette(variant, layer_ui::Platform::Gtk, None);
             let off = CapyTheme::from_palette(&pal, variant == layer_ui::Theme::Dark);
-            assert!(off.palette.header_glass.is_none());
-            let cmds = capture_cmds([320.0, 100.0], |ctx| {
-                paint_canvas_bar_surface(ctx, &off, bar);
-            });
-            assert!(!cmds.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { contrast: Some(_), .. })));
-            let opaque = cmds.iter().any(|cmd| match cmd {
-                DrawCmd::GlassPanel { rect, tint, contrast: None, .. } if *rect == bar => tint[3] == 1.0,
-                DrawCmd::QuadSdf { rect, fill, .. } if *rect == bar => fill[3] == 1.0,
-                _ => false,
-            });
-            assert!(opaque, "{variant:?} Off transparency stays opaque");
+            themes.extend([off, off.with_high_contrast(true)]);
+        }
+        for bar in [Rect::new(40.0, 20.0, 220.0, CANVAS_BAR_HEIGHT), Rect::new(40.0, 20.0, 320.0, 2.0 * CANVAS_BAR_HEIGHT + CANVAS_BAR_GAP)] {
+            for theme in &themes {
+                let bar_cmds = capture_cmds([400.0, 120.0], |ctx| paint_canvas_bar_surface(ctx, theme, bar));
+                let switcher_cmds = capture_cmds([400.0, 120.0], |ctx| {
+                    header_pill(ctx, theme, CapySurface::HeaderWorkspaces, bar, Radii::uniform(CANVAS_BAR_HEIGHT * 0.5));
+                });
+                let label = format!("{bar:?} dark={} hc={} glass={}", theme.palette.dark, theme.high_contrast, theme.palette.header_glass.is_some());
+                assert!(!bar_cmds.is_empty(), "{label}");
+                assert!(!bar_cmds.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { color, .. } if color[3] > 0.0)), "{label} has no drop shadow");
+                assert_eq!(bar_cmds, switcher_cmds, "{label}");
+            }
         }
     }
 }
