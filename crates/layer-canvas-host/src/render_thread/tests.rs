@@ -2904,12 +2904,16 @@ fn bound_worker(color: layer_core::color::DocumentColor) -> (Worker, Arc<Prepara
     clocked_worker(color, Arc::new(crate::platform::test_now_ns as fn() -> u64))
 }
 
-fn clocked_worker(color: layer_core::color::DocumentColor, runtime: Arc<dyn RuntimeClock>) -> (Worker, Arc<PreparationSignal>) {
+fn unstarted_worker(color: layer_core::color::DocumentColor, runtime: Arc<dyn RuntimeClock>) -> Worker {
     let (presented, _) = mpsc::channel();
     let parent = QuietParent(presented, Arc::default(), Arc::default(), true, Arc::default(), Arc::default());
     let host = WorkerHost { platform: CanvasPlatform::test(), parent: Box::new(parent), transition: None, chrome: None, runtime };
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
-    let mut worker = pollster::block_on(Worker::new(host, Arc::new(NoopWake), Arc::default(), Arc::new(ChromeStatus::new(0)), WorkerSlots::default(), color, &localization)).unwrap();
+    pollster::block_on(Worker::new(host, Arc::new(NoopWake), Arc::default(), Arc::new(ChromeStatus::new(0)), WorkerSlots::default(), color, &localization)).unwrap()
+}
+
+fn clocked_worker(color: layer_core::color::DocumentColor, runtime: Arc<dyn RuntimeClock>) -> (Worker, Arc<PreparationSignal>) {
+    let mut worker = unstarted_worker(color, runtime);
     let preparation = Arc::new(PreparationSignal::new(test_waker()));
     worker.bind_preparation(preparation.clone());
     (worker, preparation)
@@ -2921,7 +2925,15 @@ fn astra8_a_head_held_on_its_compile_is_not_retried_by_unrelated_wakes_and_enter
     let color = layer_core::color::DocumentColor { space: layer_core::color::RgbSpace::ProPhoto, depth: layer_core::color::SampleDepth::F32 };
     let root = document.artwork.root;
     document.artwork.compositions.get_mut(root).unwrap().color = color;
-    let (mut worker, preparation) = bound_worker(color);
+    let mut worker = unstarted_worker(color, Arc::new(crate::platform::test_now_ns as fn() -> u64));
+    let startup_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while worker.renderer.compiling_shaders() {
+        assert!(std::time::Instant::now() < startup_deadline, "initial presenter compiles did not finish");
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let preparation = Arc::new(PreparationSignal::new(test_waker()));
+    worker.bind_preparation(preparation.clone());
     let (mut owner, commands, _chrome, _reply) = channels(color);
     overlay_packet(&mut owner, &document).unwrap();
     let mut pending = VecDeque::from([queued_frame(&commands)]);
@@ -5139,4 +5151,76 @@ fn live_edit_r3_escape_at_both_worker_barriers_blocks_publication() {
     assert_eq!(worker.live_candidates.nonempty.presented, 1);
     assert!(report.take_live_edit_outcome().is_some_and(|o| o.kind == layer_render::LiveEditOutcomeKind::Rendered
         && (o.receipt.attempt, o.receipt.candidate) == (attempt_valid, 30)));
+}
+
+#[test]
+fn cold_gallery_frame_with_elevated_masks_waits_for_blur_pipelines_before_presenting() {
+    let color = layer_core::color::DocumentColor::default();
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let chrome = Arc::new(PublishedLayer::default());
+    chrome.idle.store(true, Ordering::Release);
+    let (presented_tx, presented_rx) = mpsc::channel();
+    let parent = QuietParent(presented_tx, Arc::default(), Arc::default(), true, Arc::default(), Arc::default());
+    let (owner, _commands, _chrome_rx, _reply) = channels(color);
+    let report = owner.report.clone();
+    let host = WorkerHost {
+        platform: CanvasPlatform::test(),
+        parent: Box::new(parent),
+        transition: None,
+        chrome: Some(chrome.clone()),
+        runtime: Arc::new(crate::platform::test_now_ns as fn() -> u64),
+    };
+    let mut worker = pollster::block_on(Worker::new(
+        host, Arc::new(NoopWake), Arc::default(), Arc::new(ChromeStatus::new(0)),
+        WorkerSlots { report: report.clone(), ..WorkerSlots::default() }, color, &localization,
+    )).unwrap();
+    let tex = worker.renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("cold-gallery-chrome"),
+        size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+    });
+    let elevated = layer_render_wgpu::BackdropRegion {
+        bounds: [16.0, 16.0, 64.0, 64.0],
+        radii: [8.0; 4],
+        shape: [1.0, 0.0, 0.0, 0.0],
+        contrast: [0.0; 4],
+        contrast_options: [0.0; 4],
+        probe: [16.0, 16.0, 64.0, 64.0],
+        clip_rect: [-1.0; 4],
+        clip_radii: [0.0; 4],
+        mesh_id: 0,
+    };
+    *chrome.chrome.lock().unwrap() = Some(Arc::new(crate::composed::ComposedChromeState {
+        revision: 1,
+        surround: [0.1, 0.1, 0.1, 1.0],
+        still: None,
+        style: Default::default(),
+        backdrops: Vec::new(),
+        elevated_backdrops: vec![vec![elevated]],
+    }));
+    let paused = worker.renderer.hold_compiles();
+    worker.presenter = layer_render_wgpu::ViewportPresenter::for_surface_cold(
+        &worker.renderer,
+        worker.config.format,
+        worker.view_color.surface(),
+    ).unwrap();
+    worker.presenter.prepare_chrome(&worker.renderer);
+    chrome.publish(&tex, 0);
+    worker.pending_present = true;
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert_eq!(worker.shown_chrome, 0, "cold first gallery frame must wait for blur and quarter pipelines before advancing shown_chrome");
+    assert!(presented_rx.try_recv().is_err(), "cold first gallery frame must not acquire or present before blur pipelines are ready");
+    drop(paused);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while !worker.presenter.elevated_glass_ready(&worker.renderer) {
+        assert!(std::time::Instant::now() < deadline, "blur and quarter pipelines did not compile in time");
+        worker.renderer.drive_shader_compilation();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    worker.pending_present = true;
+    worker.flush_present(false, &report, &AtomicUsize::new(0)).unwrap();
+    assert_eq!(worker.shown_chrome, 1, "gallery frame advances shown_chrome once blur pipelines are ready");
+    assert!(presented_rx.try_recv().is_ok(), "gallery frame presents once blur pipelines are ready");
 }

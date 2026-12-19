@@ -1345,8 +1345,9 @@ mod tests {
                 _ => None,
             })
         };
-        assert_eq!(surface_fill(&dark_scene), Some(layer_ui_kit::CapyTheme::dark_default().palette.popup_surface.0));
-        assert_eq!(surface_fill(&light_scene), Some(layer_ui_kit::CapyTheme::light_default().palette.popup_surface.0));
+        assert_eq!(surface_fill(&dark_scene), Some(layer_ui_kit::CapyTheme::dark_default().popup_menu_style(layer_ui_kit::CapyMenu::Context, None).surface_fill.0));
+        assert_eq!(surface_fill(&light_scene), Some(layer_ui_kit::CapyTheme::light_default().popup_menu_style(layer_ui_kit::CapyMenu::Context, None).surface_fill.0));
+        assert_ne!(surface_fill(&dark_scene), surface_fill(&light_scene));
         assert!(light_scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));
     }
 

@@ -1559,7 +1559,7 @@ fn moving_a_retained_layer_composites_its_raster_without_reemitting_content() {
             transform: panel, clip: None, effect: EffectId::ROOT,
         }));
         list.layers.push(RetainedLayer {
-            id: 1, revision: 1, start: 0, end: 3, transform: panel, clip: None, effect: EffectId::ROOT,
+            id: 1, revision: 1, start: 0, end: 3, transform: panel, clip: None, effect: EffectId::ROOT, reserved_elevated: false,
         });
         SceneTransaction {
             display_list: Arc::new(list), transforms, clips: Default::default(), effects: EffectTree::new(),
@@ -3414,6 +3414,194 @@ fn contrast_glass_arcs_record_their_rule_and_fallback_and_leave_no_tint_ink() {
     assert!(lens.punches.is_empty(), "a contrast arc draws its body, not its tint: {:?}", lens.punches);
     let hidden = classify(arc([0.3, 0.3, 0.3, 0.0], Some(rule)));
     assert_eq!((hidden.masks.len(), hidden.fallbacks.len()), (1, 1), "a contrast arc with no strength leaves no glass");
+}
+
+#[test]
+fn popover_elevated_glass_emits_body_and_arrow_masks_keeps_own_shadow_and_skips_opaque() {
+    use ctk_scene::{BackgroundClip, PopupOutline, PopupPointer};
+    let pointers = [
+        ("top", PopupPointer { base: [160.0, 100.0], tip: [160.0, 88.0], half_width: 12.0 }),
+        ("right", PopupPointer { base: [260.0, 160.0], tip: [272.0, 160.0], half_width: 12.0 }),
+        ("bottom", PopupPointer { base: [160.0, 220.0], tip: [160.0, 232.0], half_width: 12.0 }),
+        ("left", PopupPointer { base: [100.0, 160.0], tip: [88.0, 160.0], half_width: 12.0 }),
+    ];
+    for (dir, pointer) in pointers {
+        let mut list = DisplayList::new(Size::new(600.0, 400.0), 2.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 600.0, 400.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.2, 0.2, 0.2, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let body = Rect::new(100.0, 100.0, 160.0, 120.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect: body, radii: Radii::uniform(15.0), shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.24], offset: [0.0, 4.0], blur_radius: 16.0, spread: 0.0,
+            cutout: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::Popover {
+            outline: PopupOutline { rect: body, radius: 15.0, shape: ShapeKind::Squircle, pointer: Some(pointer) },
+            background_clip: BackgroundClip::PaddingBox,
+            fill: [0.25, 0.25, 0.25, 0.88], border_color: [0.0, 0.0, 0.0, 0.14], border_width: 1.0,
+            glass: Some(GlassMode::ElevatedBlur),
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let mut transforms = TransformTree::new();
+        transforms.resolve();
+        let scene = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        let classified = crate::classify_glass(&scene, [1200, 800]);
+        assert_eq!(classified.elevated.len(), 1, "{dir}: popover creates one elevated layer");
+        assert_eq!(classified.elevated[0].split_idx, 1, "{dir}: own shadow stays inside elevated split");
+        assert_eq!(classified.elevated[0].masks.len(), 2, "{dir}: emits body Rounded mask and arrow Triangle mask");
+        assert_eq!(
+            classified.elevated[0].masks[0].shape,
+            crate::BackdropMaskShape::Rounded { bounds: [200.0, 200.0, 320.0, 240.0], radii: [30.0; 4], circle: false },
+            "{dir}: body mask matches scaled outline rect"
+        );
+        let crate::BackdropMaskShape::Triangle { points, exterior } = classified.elevated[0].masks[1].shape else {
+            panic!("{dir}: second mask must be Triangle");
+        };
+        assert_eq!(exterior, 6, "{dir}: base seam is hard edge and two slopes are antialiased");
+        let signed_area2 = (points[2] - points[0]) * (points[5] - points[1]) - (points[3] - points[1]) * (points[4] - points[0]);
+        assert!(signed_area2 > 0.0, "{dir}: triangle winding is clockwise in Y-down screen space: {points:?}");
+    }
+
+    let mut opaque_list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
+    opaque_list.push(DrawCmd::Popover {
+        outline: PopupOutline::rectangular(Rect::new(40.0, 40.0, 120.0, 80.0)),
+        background_clip: BackgroundClip::PaddingBox,
+        fill: [0.25, 0.25, 0.25, 1.0], border_color: [0.0; 4], border_width: 1.0,
+        glass: None,
+        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    });
+    let mut transforms = TransformTree::new();
+    transforms.resolve();
+    let opaque_scene = SceneTransaction { transforms, ..empty_tx(opaque_list, ClipTree::new()) };
+    let opaque = crate::classify_glass(&opaque_scene, [400, 300]);
+    assert!(opaque.masks.is_empty() && opaque.elevated.is_empty(), "opaque popover emits no blur masks");
+}
+
+#[test]
+fn elevated_menu_glass_forces_split_through_fade_out_and_reserves_last_slot_on_overflow() {
+    use ctk_scene::{BackgroundClip, EffectTree, PopupOutline};
+    let make_menu = |rect: Rect, tx: TransformId, effect: EffectId| DrawCmd::Popover {
+        outline: PopupOutline { rect, radius: 15.0, shape: ShapeKind::Squircle, pointer: None },
+        background_clip: BackgroundClip::PaddingBox,
+        fill: [0.25, 0.25, 0.25, 0.88], border_color: [0.0; 4], border_width: 1.0,
+        glass: Some(GlassMode::ElevatedBlur),
+        transform: tx, clip: None, effect,
+    };
+    let make_panel = |rect: Rect, tx: TransformId| DrawCmd::GlassPanel {
+        rect, radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+        tint: [0.25, 0.25, 0.25, 0.85], border_color: [0.0; 4], border_width: 0.0,
+        mode: GlassMode::ElevatedBlur, contrast: None, transform: tx, clip: None, effect: EffectId::ROOT,
+    };
+
+    for (opacity, want_splits) in [(1.0_f32, 1usize), (0.12_f32, 1usize), (0.0_f32, 0usize)] {
+        let mut list = DisplayList::new(Size::new(600.0, 400.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 20.0, 20.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.1, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let mut effects = EffectTree::new();
+        let eff = effects.push(Some(EffectId::ROOT), opacity);
+        list.push(make_menu(Rect::new(350.0, 200.0, 140.0, 100.0), TransformId::ROOT, eff));
+        let mut transforms = TransformTree::new();
+        transforms.resolve();
+        let scene = SceneTransaction { transforms, effects, ..empty_tx(list, ClipTree::new()) };
+        let classified = crate::classify_glass(&scene, [600, 400]);
+        assert_eq!(classified.elevated.len(), want_splits, "opacity={opacity}: menu forces elevated split over open canvas until opacity reaches 0");
+    }
+
+    let mut list = DisplayList::new(Size::new(800.0, 600.0), 1.0);
+    let mut transforms = TransformTree::new();
+    let t_float = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let t_drawer = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let t_drag = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let t_menu = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let t_sub = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    transforms.resolve();
+
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(0.0, 0.0, 800.0, 600.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+        fill: [0.2, 0.2, 0.2, 1.0], border_color: [0.0; 4], border_width: 0.0,
+        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    });
+    list.push(make_panel(Rect::new(60.0, 60.0, 220.0, 220.0), t_float));
+    list.push(make_panel(Rect::new(100.0, 80.0, 220.0, 220.0), t_drawer));
+    list.push(make_panel(Rect::new(140.0, 100.0, 220.0, 220.0), t_drag));
+    let menu_idx = list.commands.len();
+    list.push(make_menu(Rect::new(160.0, 120.0, 180.0, 140.0), t_menu, EffectId::ROOT));
+    list.push(make_menu(Rect::new(300.0, 140.0, 160.0, 120.0), t_sub, EffectId::ROOT));
+
+    let scene = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+    let classified = crate::classify_glass(&scene, [800, 600]);
+    assert_eq!(classified.elevated.len(), crate::MAX_ELEVATED_LAYERS, "total elevated layers stay capped at 3");
+    assert_eq!(classified.elevated[0].split_idx, 1, "layer 0 is floating panel");
+    assert_eq!(classified.elevated[0].masks.len(), 1);
+    assert_eq!(classified.elevated[1].split_idx, 2, "layer 1 is drawer shared with overflow dragged panel");
+    assert_eq!(classified.elevated[1].masks.len(), 2, "dragged panel shares drawer layer on overflow");
+    assert_eq!(classified.elevated[2].split_idx, menu_idx, "last layer is reserved for the menu cascade");
+    assert_eq!(classified.elevated[2].masks.len(), 2, "menu and submenu share the reserved menu layer");
+    assert!(classified.punches.iter().any(|p| p.cmd_idx == 3), "dragged panel punches overlapping drawer in shared layer");
+    assert!(classified.punches.iter().any(|p| p.cmd_idx == menu_idx + 1), "overlapping submenu punches parent menu in shared menu layer");
+}
+
+#[test]
+fn reserved_elevated_layer_keeps_connector_and_shadow_over_clear_canvas_and_at_the_cap() {
+    let make_panel = |rect: Rect, transform: TransformId| DrawCmd::GlassPanel {
+        rect, radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+        tint: [0.15, 0.15, 0.17, 0.78], border_color: [1.0, 1.0, 1.0, 0.1], border_width: 1.0,
+        mode: GlassMode::ElevatedBlur, contrast: None, transform, clip: None, effect: EffectId::ROOT,
+    };
+    let make_shadow = |rect: Rect| DrawCmd::ShadowSdf {
+        rect, radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+        color: [0.0, 0.0, 0.0, 0.25], offset: [0.0, 4.0], blur_radius: 16.0, spread: 0.0,
+        cutout: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    };
+
+    let mut clear_list = DisplayList::new(Size::new(400.0, 600.0), 1.0);
+    let menu_start = clear_list.commands.len();
+    clear_list.push(make_panel(Rect::new(20.0, 40.0, 32.0, 14.0), TransformId::ROOT));
+    clear_list.push(make_shadow(Rect::new(12.0, 54.0, 260.0, 320.0)));
+    clear_list.push(make_panel(Rect::new(12.0, 54.0, 260.0, 320.0), TransformId::ROOT));
+    let menu_end = clear_list.commands.len();
+    clear_list.layers.push(RetainedLayer {
+        id: 7, revision: 1, start: menu_start, end: menu_end,
+        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, reserved_elevated: true,
+    });
+    let clear = crate::classify_glass(&empty_tx(clear_list, ClipTree::new()), [400, 600]);
+    assert_eq!(clear.elevated.len(), 1, "reserved layer elevates even over clear canvas");
+    assert_eq!(clear.elevated[0].split_idx, menu_start, "split begins before connector and shadow");
+    assert_eq!(clear.elevated[0].masks.len(), 2, "connector and body share the reserved elevated layer");
+
+    let mut capped = DisplayList::new(Size::new(800.0, 600.0), 1.0);
+    let mut transforms = TransformTree::new();
+    let t1 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let t2 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    let t3 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+    transforms.resolve();
+    capped.push(DrawCmd::QuadSdf {
+        rect: Rect::new(0.0, 0.0, 800.0, 600.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+        fill: [0.2, 0.2, 0.2, 1.0], border_color: [0.0; 4], border_width: 0.0,
+        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    });
+    capped.push(make_panel(Rect::new(40.0, 40.0, 220.0, 220.0), t1));
+    capped.push(make_panel(Rect::new(80.0, 60.0, 220.0, 220.0), t2));
+    capped.push(make_panel(Rect::new(120.0, 80.0, 220.0, 220.0), t3));
+    let cap_start = capped.commands.len();
+    capped.push(make_panel(Rect::new(140.0, 40.0, 32.0, 14.0), TransformId::ROOT));
+    capped.push(make_shadow(Rect::new(130.0, 54.0, 240.0, 300.0)));
+    capped.push(make_panel(Rect::new(130.0, 54.0, 240.0, 300.0), TransformId::ROOT));
+    let cap_end = capped.commands.len();
+    capped.layers.push(RetainedLayer {
+        id: 8, revision: 1, start: cap_start, end: cap_end,
+        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, reserved_elevated: true,
+    });
+    let at_cap = crate::classify_glass(&SceneTransaction { transforms, ..empty_tx(capped, ClipTree::new()) }, [800, 600]);
+    assert_eq!(at_cap.elevated.len(), crate::MAX_ELEVATED_LAYERS);
+    assert_eq!(at_cap.elevated[2].split_idx, cap_start, "reserved phone menu takes the last slot at the cap");
+    assert_eq!(at_cap.elevated[2].masks.len(), 2);
 }
 
 fn filled_texture(device: &wgpu::Device, queue: &wgpu::Queue, extent: [u32; 2], format: wgpu::TextureFormat, usage: wgpu::TextureUsages, texel: impl Fn(u32, u32) -> [u8; 4]) -> wgpu::Texture {

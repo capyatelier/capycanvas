@@ -720,7 +720,16 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         RetainedLayerScope(ctk_scene::RetainedLayer {
             id: 0, revision: 0, start: self.out.list.commands.len(), end: 0,
             transform: self.transform, clip: self.clip, effect: self.effect,
+            reserved_elevated: false,
         })
+    }
+
+    pub fn with_menu_layer<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut scope = self.begin_retained_layer();
+        scope.0.reserved_elevated = true;
+        let res = f(self);
+        self.end_retained_layer(scope);
+        res
     }
 
     pub fn end_retained_layer(&mut self, RetainedLayerScope(layer): RetainedLayerScope) {

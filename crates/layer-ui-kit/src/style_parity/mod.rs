@@ -31,6 +31,7 @@ macro_rules! deliberate {
 pub(super) const OWNER_SQUIRCLE: &str = "owner 12-08: \"change any remaining circle border radii to squircle such as dialog corners paper preview box, etc, note this is departure from gtk. only keep circle radii where intentional like te bubbles shoudl keep the circle motif\"";
 pub(super) const OWNER_SWITCHER: &str = "owner 12-20: \"in dark mode, make the workspace switch bg and related glass elements default color over bg same as panel over bg, lightmode unchanged\"";
 pub(super) const OWNER_BUBBLE_GLASS: &str = "owner 12-19: \"update the bubbles themselves (specifically brush and color picker bubbles) to adopt this same glass scheme as the workspace switcher. Now I think they follow panels. keep the layers bubble following panel glass for now.\"";
+pub(super) const OWNER_MENU_GLASS: &str = "owner 12-19: \"... context menu and all context menus in general should ideally glass like the panels, presumably in front of the other UI elements like floating panels and sharing that compositor path\"";
 
 mod rows;
 mod rows_areas;

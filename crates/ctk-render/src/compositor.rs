@@ -2103,7 +2103,7 @@ impl UiRenderer {
                     );
                 }
 
-                DrawCmd::Popover { outline, background_clip, fill, border_color, border_width, transform, clip, effect } => {
+                DrawCmd::Popover { outline, background_clip, fill, border_color, border_width, glass, transform, clip, effect } => {
                     let opacity = tx.effects.effective_opacity(*effect);
                     if opacity <= 0. { continue; }
                     let pixels = |rect| device_rect(&tx.transforms, *transform, rect, scale).scale(scale);
@@ -2122,6 +2122,22 @@ impl UiRenderer {
                     let padding_box = *background_clip == ctk_scene::BackgroundClip::PaddingBox;
                     let [sx, sy] = tx.transforms.world_scale(*transform);
                     let metric = (sx+sy)*0.5*scale;
+                    if glass.is_some()
+                        && let Some(overlap) = main_pass.then(|| self.punch_overlap(cmd_idx)).flatten()
+                    {
+                        let punch_vis = px.intersect(overlap.expand(1.5).to_pixel_rect(1.0, target_extent));
+                        if !punch_vis.is_empty() {
+                            let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace);
+                            let start = self.quads.len() as u32;
+                            self.quads.push(QuadInstance {
+                                bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [0., 0., 0., opacity],
+                                border_color: [0., 0., 0., fill[3]],
+                                clip_rect, clip_radii, params: [0., f32::from(outline.shape == ShapeKind::Circle), 0., 1.],
+                                draw_rect: shape_tail, ..Default::default()
+                            });
+                            self.push_batch(PipelineKind::QuadSdfReplace, 0, start, 1, punch_vis);
+                        }
+                    }
                     let start = self.quads.len() as u32;
                     self.quads.push(QuadInstance {
                         bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [fill[0], fill[1], fill[2], fill[3]*opacity],

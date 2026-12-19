@@ -335,6 +335,15 @@ struct ElevatedBackdropSlot {
     idle_frames: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ElevatedSource {
+    #[default]
+    None,
+    Still,
+    Artwork,
+    Held(u64),
+}
+
 struct ChromeLayerOverlay {
     pipeline: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
@@ -428,6 +437,7 @@ pub struct ViewportPresenter {
     transition_device: crate::PipelineDevice,
     held: Option<crate::HeldCanvas>,
     held_draw: Option<crate::present_transition::TransitionDraw>,
+    held_generation: u64,
     held_alpha: layer_render::CanvasFade,
     presented_overview_buffer: Option<wgpu::Buffer>,
     presented_selection_overlay: Option<layer_render::SelectionOverlay>,
@@ -436,6 +446,7 @@ pub struct ViewportPresenter {
     overlays_changed: bool,
     backdrop: Option<crate::backdrop_blur::BackdropBlur>,
     elevated_backdrops: Vec<ElevatedBackdropSlot>,
+    elevated_source: ElevatedSource,
     still: Option<BackdropStill>,
     panels: Option<crate::panel_surface::PanelSurfaces>,
     panel_surfaces_changed: bool,
@@ -938,7 +949,8 @@ impl ViewportPresenter {
 
     /// Shares the renderer's optional startup cache with presentation shaders.
     pub fn for_renderer(renderer: &WgpuRasterizer, format: wgpu::TextureFormat) -> Self {
-        Self::with_device(renderer, format, SdrSurfaceColor::Srgb, false)
+        let recipes = renderer.recipes.presentation(&renderer.device, &renderer.queue, format, SdrSurfaceColor::Srgb);
+        Self::with_device(renderer, recipes, format, SdrSurfaceColor::Srgb, false)
     }
 
     pub async fn prepare(&mut self, renderer: &WgpuRasterizer) -> Result<(), GpuRasterError> {
@@ -1102,7 +1114,23 @@ impl ViewportPresenter {
 
     fn for_output(renderer: &WgpuRasterizer, format: wgpu::TextureFormat, color: SdrSurfaceColor, standalone_overview: bool) -> Result<Self, GpuRasterError> {
         color.shader_encoding(format)?;
-        let mut presenter = Self::with_device(renderer, format, color, standalone_overview);
+        let recipes = renderer.recipes.presentation(&renderer.device, &renderer.queue, format, color);
+        Self::for_output_with_recipes(renderer, recipes, format, color, standalone_overview)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_surface_cold(
+        renderer: &WgpuRasterizer,
+        format: wgpu::TextureFormat,
+        color: SdrSurfaceColor,
+    ) -> Result<Self, GpuRasterError> {
+        color.shader_encoding(format)?;
+        let recipes = std::sync::Arc::new(Recipes::new(&renderer.device, &renderer.queue, format, color));
+        Self::for_output_with_recipes(renderer, recipes, format, color, false)
+    }
+
+    fn for_output_with_recipes(renderer: &WgpuRasterizer, recipes: std::sync::Arc<Recipes>, format: wgpu::TextureFormat, color: SdrSurfaceColor, standalone_overview: bool) -> Result<Self, GpuRasterError> {
+        let mut presenter = Self::with_device(renderer, recipes, format, color, standalone_overview);
         presenter.surface_memory = Some((renderer.factory.memory_owner_in(layer_core::MemoryOwnerKind::Other, layer_core::MemoryClass::Pinned), 0));
         presenter.set_hdr_view(
             renderer,
@@ -1125,9 +1153,8 @@ impl ViewportPresenter {
         Self::for_output(renderer, format, color, true)
     }
 
-    fn with_device(renderer: &WgpuRasterizer, format: wgpu::TextureFormat, color: SdrSurfaceColor, standalone_overview: bool) -> Self {
-        let (device, queue) = (&renderer.device, &renderer.queue);
-        let recipes = renderer.recipes.presentation(device, queue, format, color);
+    fn with_device(renderer: &WgpuRasterizer, recipes: std::sync::Arc<Recipes>, format: wgpu::TextureFormat, color: SdrSurfaceColor, standalone_overview: bool) -> Self {
+        let device = &renderer.device;
         let pipeline = recipes.pipeline.clone();
         let surround_pipeline = recipes.surround.clone();
         let cursor_pipeline = recipes.cursor.clone();
@@ -1238,6 +1265,7 @@ impl ViewportPresenter {
             transition_device: device.for_resource(),
             held: None,
             held_draw: None,
+            held_generation: 0,
             held_alpha: Default::default(),
             presented_overview_buffer: None,
             presented_view: None,
@@ -1247,6 +1275,7 @@ impl ViewportPresenter {
             overlays_changed: false,
             backdrop: None,
             elevated_backdrops: Vec::new(),
+            elevated_source: ElevatedSource::None,
             still: None,
             panels: None,
             panel_surfaces_changed: false,
@@ -1396,8 +1425,8 @@ impl ViewportPresenter {
             }
             slot.blur.set_hold(hold);
         }
-        if !layers.is_empty() {
-            self.pipelines_ready(renderer);
+        if layers.iter().any(|l| !l.is_empty()) {
+            let _ = self.elevated_glass_ready(renderer);
         }
     }
 
@@ -1423,6 +1452,11 @@ impl ViewportPresenter {
     pub fn glass_fallbacks_ready(&mut self, renderer: &WgpuRasterizer) -> bool {
         let fallback = self.backdrop_blur(renderer).fallback().clone();
         renderer.compilation.require([&fallback], crate::startup::DOCUMENT)
+    }
+
+    pub fn elevated_glass_ready(&mut self, renderer: &WgpuRasterizer) -> bool {
+        let blur = self.backdrop_blur(renderer);
+        renderer.compilation.require(blur.pipelines().chain(blur.quarter_pipelines()), crate::startup::DOCUMENT)
     }
 
     pub fn set_backdrop_hold(&mut self, hold: bool) {
@@ -2071,8 +2105,8 @@ impl ViewportPresenter {
     }
     #[allow(clippy::too_many_arguments)]
     fn encode_glass(&mut self, renderer: &WgpuRasterizer, encoder: &mut wgpu::CommandEncoder, view: ViewState, artwork: Option<&wgpu::RenderPipeline>,
-        changes: GlassChanges<'_>, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, repaint: &mut Vec<crate::pixel_rect::PixelRect>) -> Result<bool, GpuRasterError> {
-        let Self { backdrop, elevated_backdrops, overlay, elevated_overlays, still, uploads, recipes, held_draw, bind_group, quarter_turns, document_extent, .. } = self;
+        draw_held: bool, changes: GlassChanges<'_>, timestamps: Option<&wgpu::RenderPassTimestampWrites<'_>>, repaint: &mut Vec<crate::pixel_rect::PixelRect>) -> Result<bool, GpuRasterError> {
+        let Self { backdrop, elevated_backdrops, elevated_source, overlay, elevated_overlays, still, uploads, recipes, held_draw, held_generation, bind_group, quarter_turns, document_extent, .. } = self;
         let (camera, extent, moved, content) = match still {
             Some(still) => {
                 let [x, y, width, height] = still.paper;
@@ -2090,10 +2124,24 @@ impl ViewportPresenter {
                 pass.set_bind_group(0, group, &[SOURCE_CAMERA]);
                 pass.draw(0..3, 0..1);
                 if let Some(draw) = &held_draw { draw.draw(&recipes.transition, pass, 1); }
+            } else if draw_held && let Some(draw) = &held_draw {
+                draw.draw(&recipes.transition, pass, 1);
             }
         };
+        let has_base_picture = still.is_some() || artwork.is_some();
+        let source = if still.is_some() {
+            ElevatedSource::Still
+        } else if artwork.is_some() {
+            ElevatedSource::Artwork
+        } else if draw_held && held_draw.is_some() {
+            ElevatedSource::Held(*held_generation)
+        } else {
+            ElevatedSource::None
+        };
+        let source_changed = *elevated_source != source;
+        *elevated_source = source;
         let mut began = false;
-        if let Some(backdrop) = backdrop.as_mut() {
+        if has_base_picture && let Some(backdrop) = backdrop.as_mut() {
             began = backdrop.encode(renderer, encoder, uploads, size, *quarter_turns, camera, extent, moved, content,
                 |blur, pass, _| picture(blur, pass), timestamps(false), repaint)?;
             crate::performance_trace::counter(c"Capy viewport glass pixels", repaint.iter().map(|r| r.area()).sum());
@@ -2107,7 +2155,7 @@ impl ViewportPresenter {
                 lower.ensure_blur_group(renderer.device(), &recipes.chrome_layout);
             }
         }
-        let mut stacked = content.map(|content| [content, repaint, changes.base].concat());
+        let mut stacked = (!source_changed).then_some(content).flatten().map(|content| [content, repaint, changes.base].concat());
         for k in 0..active {
             let (earlier, rest) = elevated_backdrops.split_at_mut(k);
             let slot = &mut rest[0];
@@ -2116,7 +2164,7 @@ impl ViewportPresenter {
             began |= slot.blur.encode(renderer, encoder, uploads, size, *quarter_turns, camera, extent, false, stacked.as_deref(),
                 |blur, pass, area| {
                     picture(blur, pass);
-                    let glass = std::iter::once(backdrop.as_ref()).chain(earlier.iter().map(|slot| Some(&slot.blur)));
+                    let glass = std::iter::once(backdrop.as_ref().filter(|_| has_base_picture)).chain(earlier.iter().map(|slot| Some(&slot.blur)));
                     let chrome = std::iter::once(overlay.as_ref()).chain(elevated_overlays.iter().map(Some)).chain(std::iter::repeat(None));
                     for (glass, chrome) in glass.zip(chrome) {
                         if let Some(glass) = glass { glass.draw_regions_quarter(pass, area); }
@@ -2161,8 +2209,9 @@ impl ViewportPresenter {
         let held=if canvas {self.prepare_held(renderer,encoder,view)?} else {None};
         let (base, elevated) = (std::mem::take(&mut self.overlay_damage), std::mem::take(&mut self.elevated_damage));
         self.retired_elevated_damage.clear();
-        if self.still.is_some() {
-            self.encode_glass(renderer, encoder, view, None, GlassChanges { content: None, moved: false, base: &base, elevated: &elevated }, None, &mut Vec::new())?;
+        if self.still.is_some() || !self.elevated_backdrops.is_empty() {
+            let content = self.still.is_none().then_some(&[][..]);
+            self.encode_glass(renderer, encoder, view, None, held.is_some(), GlassChanges { content, moved: false, base: &base, elevated: &elevated }, None, &mut Vec::new())?;
         }
         self.uploads.finish_raw(encoder);
         let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {label:Some("UI over the held canvas"),color_attachments:&[Some(wgpu::RenderPassColorAttachment {
@@ -2214,7 +2263,7 @@ impl ViewportPresenter {
     }
     pub fn adopt_held(&mut self, held:Option<crate::HeldCanvas>) {
         self.held=held.filter(|held|held.device==*self.transition_device && held.format==self.format && held.encoding==self.color);
-        self.held_draw=None;self.history.invalidate();
+        self.held_draw=None;self.held_generation=self.held_generation.wrapping_add(1).max(1);self.history.invalidate();
     }
 
     fn overview_view(extent: [u32;2]) -> ViewState {
@@ -2719,7 +2768,7 @@ impl ViewportPresenter {
         if !overview_only {
             let mut glass_repaint = Vec::new();
             let changes = GlassChanges { content: content_damage.as_deref(), moved, base: &base_chrome_damage, elevated: &elevated_chrome_damage };
-            began = self.encode_glass(renderer, encoder, view, Some(pipeline), changes, timestamp_writes.as_ref(), &mut glass_repaint)?;
+            began = self.encode_glass(renderer, encoder, view, Some(pipeline), false, changes, timestamp_writes.as_ref(), &mut glass_repaint)?;
             if !full {
                 for area in glass_repaint {
                     crate::present_damage::add_region(&mut regions, area);

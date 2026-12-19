@@ -253,7 +253,6 @@ pub(crate) enum BrushLoadingNotice {
     Pending,
     Visible,
 }
-
 pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, state: &HostState) {
     components.schedule(
         ctk::hash_key("phone-name-bar-wake"),
@@ -264,7 +263,7 @@ pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, stat
         state.phone.sliders.wake_at_ns().map(|at| (at, ctk::Update::consumed().with_rebuild())),
     );
 }
-type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, CapyTheme);
+type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, u32, CapyTheme);
 
 pub(crate) struct HostState {
     pub(crate) shell: CapyShell,
@@ -432,8 +431,12 @@ impl HostState {
             None => (None, self.platform, dark_override.unwrap_or(true)),
         };
         let high_contrast = settings_arc.is_some_and(|s| s.high_contrast);
-        if let Some((cs, cp, cd, chc, theme)) = self.cached_theme.borrow().as_ref()
-            && *cp == platform && *cd == dark && *chc == high_contrast
+        let hdr_headroom = self.snapshot.as_ref().map_or(1.0, |snap| {
+            layer_ui_kit::components::charts::hdr_headroom(snap.is_float_document, snap.preview_sdr, snap.display_headroom).max(1.0)
+        });
+        let hdr_bits = hdr_headroom.to_bits();
+        if let Some((cs, cp, cd, chc, chdr, theme)) = self.cached_theme.borrow().as_ref()
+            && *cp == platform && *cd == dark && *chc == high_contrast && *chdr == hdr_bits
             && match (cs, settings_arc) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false }
         { return theme.with_backdrop(layer_ui_kit::theme::Backdrop::for_window(platform, self.window_chrome.chrome().control_shape, self.window_active)); }
         let theme_enum = if dark { Theme::Dark } else { Theme::Light };
@@ -441,8 +444,9 @@ impl HostState {
             Some(s) => CapyTheme::from_palette(&s.palette_for(theme_enum), dark),
             None => CapyTheme::for_theme(&layer_ui::Settings::default(), theme_enum, platform),
         }
-        .with_high_contrast(high_contrast);
-        *self.cached_theme.borrow_mut() = Some((settings_arc.cloned(), platform, dark, high_contrast, computed));
+        .with_high_contrast(high_contrast)
+        .with_hdr_headroom(hdr_headroom);
+        *self.cached_theme.borrow_mut() = Some((settings_arc.cloned(), platform, dark, high_contrast, hdr_bits, computed));
         computed.with_backdrop(layer_ui_kit::theme::Backdrop::for_window(platform, self.window_chrome.chrome().control_shape, self.window_active))
     }
 

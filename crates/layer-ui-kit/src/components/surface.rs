@@ -214,14 +214,16 @@ pub fn dock_panel_shell<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, class: CapySurface,
     geometry: (Rect, Radii), mode: GlassMode, tabs_visible: bool, cutouts: &[ShadowCutout],
 ) -> Rect {
+    dock_panel_shell_with_style(ctx, theme, theme.surface_style(class, ctx.tone), geometry, mode, tabs_visible, cutouts)
+}
+
+fn dock_panel_shell_with_style<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, style: ctk::GlassSurfaceStyle,
+    geometry: (Rect, Radii), mode: GlassMode, tabs_visible: bool, cutouts: &[ShadowCutout],
+) -> Rect {
     let (rect, radii) = geometry;
-    let style = theme.surface_style(class, ctx.tone);
     if !tabs_visible {
-        if cutouts.is_empty() {
-            ctx.glass_surface(rect, radii, ShapeKind::Squircle, style, mode);
-        } else {
-            ctx.glass_surface_with_cutout(rect, radii, ShapeKind::Squircle, style, mode, cutouts);
-        }
+        ctx.glass_surface_with_cutout(rect, radii, ShapeKind::Squircle, style, mode, cutouts);
         return rect;
     }
     let tab_bar_height = theme.metrics.tab_bar_height;
@@ -449,11 +451,20 @@ pub fn drawer_surface_clipped<T, O>(
     geometry: &DrawerSurfaceGeometry, mode: GlassMode,
     animating: bool, tabs_visible: bool, transform: TransformId,
 ) -> ClipId {
+    let style = theme.surface_style(CapySurface::Sheet, ctx.tone);
+    drawer_surface_with_style(ctx, theme, geometry, style, Some(mode), animating, tabs_visible, transform)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn drawer_surface_with_style<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
+    geometry: &DrawerSurfaceGeometry, style: ctk::GlassSurfaceStyle, mode: Option<GlassMode>,
+    animating: bool, tabs_visible: bool, transform: TransformId,
+) -> ClipId {
     let DrawerSurfaceGeometry { rect, connection, radii, .. } = *geometry;
     let conn_bounds = connection.map(|c| bounds_to_rect(c.bounds));
     let outer = conn_bounds.map_or(rect, |cr| rect.union(cr));
     let reveal_clip = animating.then(|| ctx.push_clip(None, outer, Radii::ZERO, TransformId::ROOT));
-    let style = theme.surface_style(CapySurface::Sheet, ctx.tone);
     let cutout = conn_bounds.map(|cr| ShadowCutout {
         rect: cr,
         radii: Radii::ZERO,
@@ -463,16 +474,24 @@ pub fn drawer_surface_clipped<T, O>(
         if let Some(conn) = connection {
             for (b, sr) in conn.glass() {
                 let piece = Rect::new(b[0], b[1], b[2], b[3]);
-                SignedGlass {
-                    rect: piece,
-                    radii: Radii(sr),
-                    tint: style.tint,
-                    mode,
+                if let Some(mode) = mode {
+                    SignedGlass { rect: piece, radii: Radii(sr), tint: style.tint, mode }.draw(ctx);
+                } else {
+                    ctx.record_damage(piece);
+                    ctx.declare(piece).radii(Radii(sr)).shape(ShapeKind::Squircle).fill(style.tint).finish();
                 }
-                .draw(ctx);
             }
         }
-        dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, radii), mode, tabs_visible, cutout.as_slice());
+        match mode {
+            Some(mode) => {
+                dock_panel_shell_with_style(ctx, theme, style, (rect, radii), mode, tabs_visible, cutout.as_slice());
+            }
+            None => {
+                let decl = ctx.declare(rect).shape(ShapeKind::Squircle).radii(radii).shadow(style.shadow);
+                let decl = cutout.into_iter().fold(decl, |d, c| d.shadow_cutout(c));
+                decl.fill(style.tint).border(style.border).finish();
+            }
+        }
         ctx.set_base_rect(outer, false);
         ctx.push_clip(reveal_clip, rect, radii, transform)
     })

@@ -136,6 +136,7 @@ impl PopoverSurface {
         ctx.push_cmd(ctk_scene::DrawCmd::Popover {
             outline: self.outline, background_clip: base.background_clip, fill: base.surface_fill.0,
             border_color: base.surface_border.color.0, border_width: base.surface_border.width,
+            glass: base.surface_glass,
             transform: ctx.transform, clip: ctx.clip, effect: ctx.effect,
         });
     }

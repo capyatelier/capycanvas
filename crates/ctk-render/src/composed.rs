@@ -638,13 +638,17 @@ fn surface_root_transform(transforms: &TransformTree, mut id: TransformId) -> Tr
 }
 
 fn own_shadow(prev: &DrawCmd, cmd: &DrawCmd) -> bool {
-    matches!(
-        (prev, cmd),
+    match (prev, cmd) {
         (
             DrawCmd::ShadowSdf { rect: sr, radii: srad, shape: ss, transform: st, .. },
             DrawCmd::GlassPanel { rect: gr, radii: grad, shape: gs, transform: gt, .. },
-        ) if sr == gr && srad == grad && ss == gs && st == gt && !srad.has_negative()
-    )
+        ) => sr == gr && srad == grad && ss == gs && st == gt && !srad.has_negative(),
+        (
+            DrawCmd::ShadowSdf { rect: sr, radii: srad, shape: ss, transform: st, .. },
+            DrawCmd::Popover { outline, glass: Some(_), transform: pt, .. },
+        ) => *sr == outline.rect && *srad == ctk_scene::Radii::uniform(outline.radius) && *ss == outline.shape && st == pt,
+        _ => false,
+    }
 }
 
 fn surface_split_index(tx: &SceneTransaction, cmd_idx: usize) -> usize {
@@ -695,12 +699,25 @@ fn at_rest(rect: Rect, scale: [f32; 2]) -> Rect {
 fn glass_mode(cmd: &DrawCmd) -> Option<GlassMode> {
     match cmd {
         DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } => Some(*mode),
+        DrawCmd::Popover { glass, .. } => *glass,
         _ => None,
     }
 }
 
+fn is_menu_glass(cmd: &DrawCmd) -> bool {
+    matches!(cmd, DrawCmd::Popover { glass: Some(GlassMode::ElevatedBlur), .. })
+}
+
+fn reserved_menu_start(tx: &SceneTransaction, cmd_idx: usize) -> Option<usize> {
+    tx.display_list.layers.iter()
+        .filter(|layer| layer.reserved_elevated && (layer.start..layer.end).contains(&cmd_idx))
+        .map(|layer| layer.start)
+        .min()
+}
+
 fn collect_elevated_splits(tx: &SceneTransaction) -> Vec<usize> {
     let mut groups: Vec<(usize, Rect)> = Vec::new();
+    let mut menu_split: Option<usize> = None;
     for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
         if glass_mode(cmd) != Some(GlassMode::ElevatedBlur) {
             continue;
@@ -709,18 +726,30 @@ fn collect_elevated_splits(tx: &SceneTransaction) -> Vec<usize> {
         if bounds.is_empty() {
             continue;
         }
+        if let Some(start) = reserved_menu_start(tx, cmd_idx) {
+            menu_split = Some(menu_split.map_or(start, |prev| prev.min(start)));
+            continue;
+        }
         let split_idx = surface_split_index(tx, cmd_idx);
+        if is_menu_glass(cmd) {
+            menu_split = Some(menu_split.map_or(split_idx, |prev| prev.min(split_idx)));
+            continue;
+        }
         match groups.iter_mut().find(|(idx, _)| *idx == split_idx) {
             Some((_, union)) => *union = union.union(bounds),
             None => groups.push((split_idx, bounds)),
         }
     }
+    if let Some(menu_start) = menu_split {
+        groups.retain(|(idx, _)| *idx < menu_start);
+    }
     groups.sort_by_key(|(idx, _)| *idx);
     let reach = blur_reach_logical(tx);
+    let lower_cap = if menu_split.is_some() { MAX_ELEVATED_LAYERS - 1 } else { MAX_ELEVATED_LAYERS };
     let mut splits = Vec::new();
     let mut layer_start = 0;
     for (split_idx, bounds) in groups {
-        if splits.len() >= MAX_ELEVATED_LAYERS {
+        if splits.len() >= lower_cap {
             break;
         }
         if split_idx <= layer_start {
@@ -734,6 +763,9 @@ fn collect_elevated_splits(tx: &SceneTransaction) -> Vec<usize> {
             splits.push(split_idx);
             layer_start = split_idx;
         }
+    }
+    if let Some(menu_start) = menu_split {
+        splits.push(menu_start);
     }
     splits
 }
@@ -832,12 +864,40 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                     covered |= fill[3] * opacity >= 0.999 && vis.expand(1.0).intersect(viewport) == viewport && matches!(cmd, DrawCmd::QuadSdf { radii, .. } if radii.0 == [0.0; 4]);
                 }
             }
-            DrawCmd::Popover { outline, fill, border_color, border_width, transform, clip, .. } => {
+            DrawCmd::Popover { outline, fill, border_color, border_width, glass, transform, clip, .. } => {
                 let px = device_rect(&scene.transforms, *transform, outline.bounds(), scale).scale(scale);
-                if let Some((_, _, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) {
-                    let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
-                    push_fill_or_border(&mut out.ink, px, vis, fill[3] * opacity, border_color[3] * opacity, bw);
+                let Some((_, _, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) else { continue };
+                if glass.is_some() {
+                    let wscale = scene.transforms.world_scale(*transform);
+                    let body_px = device_rect(&scene.transforms, *transform, outline.rect, scale).scale(scale);
+                    let r_px = outline.radius * avg_world_scale(&scene.transforms, *transform, scale);
+                    let strength = if covered { 1.0 } else { opacity };
+                    if let Some((bcr, bcrr, _)) = resolve_clipped_px(&out.clips, *clip, body_px, viewport) {
+                        let probe = at_rest(scene.transforms.transform_rect(*transform, outline.rect), wscale).scale(scale).to_array();
+                        let shape = BackdropMaskShape::Rounded {
+                            bounds: body_px.to_array(),
+                            radii: [r_px; 4],
+                            circle: outline.shape == ShapeKind::Circle,
+                        };
+                        push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: None, probe, clip_rect: bcr, clip_radii: bcrr, mesh_id: 0 });
+                    }
+                    if let Some(pointer) = outline.pointer
+                        && let Some(tri) = pointer.triangle()
+                        && let Some((acr, acrr, _)) = resolve_clipped_px(&out.clips, *clip, device_rect(&scene.transforms, *transform, pointer.bounds(), scale).scale(scale), viewport)
+                    {
+                        let pt = |x, y| {
+                            let r = device_rect(&scene.transforms, *transform, Rect::new(x, y, 0., 0.), scale).scale(scale);
+                            [r.x, r.y]
+                        };
+                        let [p0, p1, p2] = [pt(tri[0], tri[1]), pt(tri[2], tri[3]), pt(tri[4], tri[5])];
+                        let probe = at_rest(scene.transforms.transform_rect(*transform, pointer.bounds()), wscale).scale(scale).to_array();
+                        let shape = BackdropMaskShape::Triangle { points: [p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]], exterior: 6 };
+                        push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: None, probe, clip_rect: acr, clip_radii: acrr, mesh_id: 0 });
+                    }
+                    record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis);
                 }
+                let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
+                push_fill_or_border(&mut out.ink, px, vis, fill[3] * opacity, border_color[3] * opacity, bw);
             }
             DrawCmd::StrokeQuad { rect, color, width, offset, align, transform, clip, .. } if color[3] * opacity > 0.0 && *width > 0.0 => {
                 let expand = match align { StrokeAlign::Inside => *offset, StrokeAlign::Center => *offset + *width * 0.5, StrokeAlign::Outside => *offset + *width };

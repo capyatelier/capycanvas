@@ -4286,13 +4286,15 @@ impl Worker {
 
     fn present_ui_alone(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame, draw_held: bool) -> Result<(), String> {
         if !frame.glass_fallbacks.is_empty() && !self.presenter.glass_fallbacks_ready(&self.renderer) { return Ok(()); }
+        let needs_blur = frame.chrome.as_ref().is_some_and(|c| c.still.is_some() || c.elevated_backdrops.iter().any(|l| !l.is_empty()));
+        if needs_blur && !self.presenter.elevated_glass_ready(&self.renderer) { return Ok(()); }
         let view = ViewState { width_px: frame.physical[0].max(1), height_px: frame.physical[1].max(1), document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let present_mode = self.presentation.ui_mode(self.canvas_shown());
         let Some(target) = self.acquire_target(view, present_mode)? else { return Ok(()) };
         let target_view = target.texture().create_view(&Default::default());
         let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
         self.show_chrome(chrome, frame);
-        if frame.chrome.as_ref().is_none_or(|state| state.still.is_none()) {
+        if frame.chrome.is_none() {
             self.presenter.set_elevated_backdrop(&self.renderer, &[], Default::default(), false);
         }
         let scale = OutputScale::new(frame.scale);

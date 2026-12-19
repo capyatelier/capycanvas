@@ -7213,6 +7213,8 @@ fn sentinel_theme_swap_leaks_zero_layer_ui_palette_colors() {
                     || approx_eq(rgba, sentinel.palette.surface.0)
                     || approx_eq(rgba, sentinel.palette.accent.0)
                     || approx_eq(rgba, sentinel.palette.control_fill.0)
+                    || approx_eq(rgba, sentinel.palette.border.0)
+                    || approx_eq(rgba, sentinel.palette.expanded_shadow.0)
                 {
                     sentinel_hits += 1;
                 }
@@ -10193,7 +10195,7 @@ fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
     let light = layer_ui_kit::CapyTheme::light_default();
     host.build_scene_with_theme([1600., 1000.], 1., light, 1_500_000);
     let scene = host.popup_scene(ctk::PopupSlot::Menu, None, 1.).unwrap();
-    assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Popover { fill, .. } if fill == &light.palette.popup_surface.0)));
+    assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Popover { fill, glass, .. } if fill == &light.popup_menu_style(layer_ui_kit::CapyMenu::Button, None).surface_fill.0 && *glass == Some(ctk_scene::GlassMode::ElevatedBlur))));
     let popup = host.active_menu_popup().unwrap();
     assert_eq!(popup.id, id);
     assert!(popup.items.iter().map(|row| &row.label).eq(&labels));
@@ -10474,7 +10476,8 @@ fn mounted_scope_dropdown_uses_the_label_list_and_opener_width() {
         }
         _ => None,
     }).collect();
-    assert_eq!(shadows, [(2., 14., 3., 0.05), (1., 5., 1., 0.09)]);
+    let elevated = ctk::SurfaceCatalog::surface_style(&layer_ui_kit::CapyTheme::light_default(), layer_ui_kit::CapySurface::PanelElevated, ctk::SurfaceTone::Opaque).shadow;
+    assert_eq!(shadows, [(elevated.offset[1], elevated.blur_radius, 0., elevated.color.0[3])]);
     assert_eq!(body.y, rect.max_y() + 6., "the stock dropdown has a gap above its list");
     assert!(body.width >= rect.width.ceil(), "popup width {} is below opener width {}", body.width, rect.width);
     assert!(labels.len() >= 2);

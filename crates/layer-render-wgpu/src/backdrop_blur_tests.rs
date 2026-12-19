@@ -2149,3 +2149,118 @@ fn surround_step_chroma_cut_applies_only_over_the_surround_whether_cached_or_per
             "{label}: cached {cached:?} differs from per-pixel {per_pixel:?}");
     }
 }
+
+#[test]
+fn encode_ui_blurs_elevated_backdrop_over_chrome_without_still_or_artwork() {
+    let size = [64u32, 64];
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let surface = texture(&r, size);
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    let chrome = r.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("two-tone gallery chrome"),
+        size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let pixels: Vec<u8> = (0..size[1]).flat_map(|_| (0..size[0]).flat_map(|x| {
+        if x < size[0] / 2 { [220u8, 40, 40, 255] } else { [40u8, 40, 220, 255] }
+    })).collect();
+    r.queue().write_texture(
+        chrome.as_image_copy(),
+        &pixels,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: None },
+        wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+    );
+    let shader = r.device().create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("two-tone gallery overlay"),
+        source: wgpu::ShaderSource::Wgsl(
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { let c = array(vec2(-1.,-1.), vec2(3.,-1.), vec2(-1.,3.)); return vec4(c[i], 0., 1.); }\n\
+             @fragment fn fs(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> { if p.x < 32.0 { return vec4(220.0/255.0, 40.0/255.0, 40.0/255.0, 1.0); } return vec4(40.0/255.0, 40.0/255.0, 220.0/255.0, 1.0); }".into()
+        ),
+    });
+    let layout = r.device().create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
+    let group = r.device().create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &[] });
+    let pipeline_layout = r.device().create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+    let pipeline = r.device().create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("two-tone gallery overlay"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader, entry_point: Some("fs"),
+            targets: &[Some(wgpu::ColorTargetState { format: FORMAT, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
+    });
+    presenter.prepare_chrome(&r);
+    presenter.overlay(Some((pipeline, group, chrome, vec![[0, 0, size[0], size[1]]])), [[0, 0, size[0], size[1]]]);
+    presenter.set_elevated_backdrop(&r, &[vec![region([16., 16., 32., 32.], [4.; 4])]], BackdropBlurStyle::default(), false);
+    pollster::block_on(presenter.prepare(&r)).unwrap();
+    for (pass, expected) in [[1, 0], [1, 1]].into_iter().enumerate() {
+        let mut encoder = r.device().create_command_encoder(&Default::default());
+        presenter.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, &[]).unwrap();
+        r.submit_commands([encoder.finish()]);
+        assert_eq!(presenter.elevated_backdrop_frames(), expected, "pass {pass}: elevated blur computes once and reuses cached blur on unchanged gallery frame");
+    }
+    let px = crate::layer_tests::page_bytes(&r, &surface);
+    let at = |x: u32, y: u32| {
+        let i = ((y * size[0] + x) * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    let left_out = at(8, 32);
+    let right_out = at(56, 32);
+    let seam_in = at(32, 32);
+    assert!(left_out[0] > 200 && left_out[2] < 60, "sharp red outside left of mask: {left_out:?}");
+    assert!(right_out[2] > 200 && right_out[0] < 60, "sharp blue outside right of mask: {right_out:?}");
+    assert!(seam_in[0] > 80 && seam_in[2] > 80, "elevated mask blurs across the red/blue edge: {seam_in:?}");
+}
+
+#[test]
+fn encode_ui_blurs_held_canvas_under_elevated_mask_and_invalidates_when_switching_to_gallery() {
+    use crate::layer_tests::placement::{paint_document, set_source};
+    let size = [64u32, 64];
+    let mut document = paint_document(size, "red-held");
+    set_source(&mut document, layer_core::color::source::rgba8_source(size, |_, _| [220, 30, 30, 255]));
+    let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    crate::test_support::submit_settled(&mut r, crate::test_support::packet(document.scene(), size));
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    presenter.set_target_retention(crate::TargetRetention::Kept);
+    let surface = texture(&r, size);
+    let surface_view = surface.create_view(&Default::default());
+    pollster::block_on(presenter.prepare(&r)).unwrap();
+    presenter.present(&r, &surface_view, view(size, 0.), [0.0, 0.0, 0.0, 1.0]).unwrap();
+    let held = presenter.capture_held(r.device(), r.queue()).expect("captured red held canvas");
+    presenter.adopt_held(Some(held));
+
+    flat_chrome(&r, &mut presenter, size, FORMAT, [0, 0, 0, 0]);
+    presenter.set_elevated_backdrop(&r, &[vec![region([16., 16., 32., 32.], [4.; 4])]], BackdropBlurStyle::default(), false);
+    pollster::block_on(presenter.prepare(&r)).unwrap();
+    for (pass, expected) in [[1, 0], [1, 1]].into_iter().enumerate() {
+        let mut encoder = r.device().create_command_encoder(&Default::default());
+        presenter.encode_ui(&r, &mut encoder, &surface_view, view(size, 0.), true, &[]).unwrap();
+        r.submit_commands([encoder.finish()]);
+        assert_eq!(presenter.elevated_backdrop_frames(), expected, "held pass {pass}");
+    }
+    let px_held = crate::layer_tests::page_bytes(&r, &surface);
+    let center = ((32 * size[0] + 32) * 4) as usize;
+    assert!(
+        px_held[center] > 170 && px_held[center + 1] < 60 && px_held[center + 2] < 60,
+        "elevated mask over held canvas must sample red held picture instead of black: {:?}",
+        &px_held[center..center + 4]
+    );
+
+    for (pass, expected) in [[2, 1], [2, 2]].into_iter().enumerate() {
+        let mut encoder = r.device().create_command_encoder(&Default::default());
+        presenter.encode_ui(&r, &mut encoder, &surface_view, view(size, 0.), false, &[]).unwrap();
+        r.submit_commands([encoder.finish()]);
+        assert_eq!(presenter.elevated_backdrop_frames(), expected, "gallery pass {pass} after held switch");
+    }
+    let px_gallery = crate::layer_tests::page_bytes(&r, &surface);
+    assert!(
+        px_gallery[center] < 20 && px_gallery[center + 1] < 20 && px_gallery[center + 2] < 20,
+        "switching from held canvas to gallery with unchanged chrome invalidates elevated blur once: {:?}",
+        &px_gallery[center..center + 4]
+    );
+}

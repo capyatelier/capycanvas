@@ -563,6 +563,7 @@ pub enum DrawCmd {
     Popover {
         outline: PopupOutline, background_clip: BackgroundClip,
         fill: [f32; 4], border_color: [f32; 4], border_width: f32,
+        glass: Option<GlassMode>,
         transform: TransformId, clip: Option<ClipId>, effect: EffectId,
     },
     ShadowSdf {
@@ -806,6 +807,7 @@ pub struct RetainedLayer {
     pub transform: TransformId,
     pub clip: Option<ClipId>,
     pub effect: EffectId,
+    pub reserved_elevated: bool,
 }
 
 impl RetainedLayer {
@@ -1065,6 +1067,15 @@ impl PopupPointer {
         let w = self.half_width;
         if x == tx { Rect::new(x-w, y.min(ty), 2.*w, (y-ty).abs()) }
         else { Rect::new(x.min(tx), y-w, (x-tx).abs(), 2.*w) }
+    }
+
+    pub fn triangle(self) -> Option<[f32; 6]> {
+        let ([bx, by], [tx, ty], w) = (self.base, self.tip, self.half_width);
+        let (dx, dy) = (tx - bx, ty - by);
+        let len = dx.hypot(dy);
+        if len <= 1e-4 || w <= 0. { return None; }
+        let (px, py) = (-dy / len * w, dx / len * w);
+        Some([bx + px, by + py, bx - px, by - py, tx, ty])
     }
 
     fn reach_at(self, y: f32) -> f32 {
