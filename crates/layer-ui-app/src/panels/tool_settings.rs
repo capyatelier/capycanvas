@@ -445,7 +445,7 @@ impl ToolSettingsPanel {
             let checked = ctx.snapshot.layout.workspace.layout.tool_settings_bar;
             let toggle_label = layer_ui::CommandId::ShowToolSettingsBar.localized_label(loc);
             let toggle_state = ctx.action_state(toggle_key, true);
-            layer_ui_kit::components::charts::paint_panel_checkbox(&mut ctx.paint, ctx.theme, toggle_r, checked, &toggle_label, toggle_state);
+            SettingsBarPopover::paint_toggle(&mut ctx.paint, ctx.theme, toggle_r, checked, &toggle_label, toggle_state);
             super::bind_panel_button(
                 ctx, toggle_r, toggle_key,
                 UiAction::Invoke { command: layer_ui::CommandId::ShowToolSettingsBar },
@@ -4072,6 +4072,72 @@ mod tests {
                 assert_eq!(cursor(&host, source), Hidden, "{name}, {source:?}: the tool cursor is back without moving");
             }
         }
+    }
+
+    #[test]
+    fn settings_bar_more_show_and_position_rows_follow_the_setting_row_columns() {
+        use ctk_scene::DrawCmd;
+        let open_and_check = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64,
+                              vp: [f32; 2], setup: Vec<UiAction>, toggle: bool, position: bool, case: &str| {
+            sync_sketch(s, host, snap, rev, vp, setup);
+            let (_, more) = a11y_bounds(host, "settings-bar-more").unwrap_or_else(|| panic!("{case} more button"));
+            *rev += 1;
+            let open = click_center(host, more, *rev);
+            sync_sketch(s, host, snap, rev, vp, open.into_ui_actions());
+            let (built, inv) = host.build_scene_with_inventory(vp, 1.0, Some(true), *rev + 5_000_000_000);
+            let tree = host.build_accessibility_tree();
+            let eyes: Vec<_> = tree.nodes.iter().filter_map(|(_, n)| {
+                let b = n.bounds().filter(|_| n.author_id().is_some_and(|a| a.starts_with("settings-bar-eye-")))?;
+                Some(Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32))
+            }).collect();
+            assert!(!eyes.is_empty(), "{case} setting rows");
+            let label_x = eyes.iter().map(|eye| inv.text_runs.iter()
+                .filter(|r| (eye.y..=eye.max_y()).contains(&(r.rect[1] + r.rect[3] * 0.5)) && r.rect[0] >= eye.max_x())
+                .map(|r| r.rect[0]).fold(f32::INFINITY, f32::min)).filter(|x| x.is_finite()).fold(0.0_f32, f32::max);
+            let eye_cx = eyes[0].x + eyes[0].width * 0.5;
+            let text_x = |text: &str| inv.text_runs.iter().find(|r| r.text == text).map(|r| r.rect[0]);
+            assert_eq!(text_x("Position").is_some(), position, "{case} Position row");
+            if position {
+                assert_eq!(text_x("Position"), Some(label_x), "{case} Position label starts at the setting label column");
+            }
+            let show = a11y_bounds(host, "settings-bar-show-toggle");
+            assert_eq!(show.is_some(), toggle, "{case} Show row");
+            if let Some((_, row)) = show {
+                assert_eq!(text_x("Show tool settings bar"), Some(label_x), "{case} Show label starts at the setting label column");
+                let check = built.scene.display_list.commands.iter().find_map(|c| match c {
+                    DrawCmd::QuadSdf { .. } => Some(c.world_bounds(&built.scene.transforms))
+                        .filter(|w| w.width == w.height && w.height < row.height && row.contains([w.x + w.width * 0.5, w.y + w.height * 0.5])),
+                    _ => None,
+                }).unwrap_or_else(|| panic!("{case} Show check box"));
+                assert_eq!(check.x + check.width * 0.5, eye_cx, "{case} Show check box centres on the eye column");
+            }
+        };
+
+        let desktop_vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(desktop_vp);
+        open_and_check(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, Vec::new(), true, true, "desktop brush");
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(desktop_vp);
+        open_and_check(&mut s, &mut host, &mut snap, &mut rev, desktop_vp,
+            vec![UiAction::Effect { action: EffectAction::TryFilter { effect: "hue_saturation".into() } }], false, true, "desktop filter");
+
+        let phone_vp = [390.0, 844.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(phone_vp);
+        s.set_viewport(phone_vp, [390, 844]).unwrap();
+        open_and_check(&mut s, &mut host, &mut snap, &mut rev, phone_vp, Vec::new(), true, false, "phone brush");
+
+        let tablet_vp = [1024.0, 768.0];
+        let mut s = UiSession::blank_localized(TestRenderer, [1024, 768], Platform::Android, Localizer::shared(UiLanguage::English)).unwrap();
+        let capture = layer_ui::WorkspaceCapture::from_template(&layer_ui::WorkspacePreset::Painter.layout(Platform::Android)).unwrap();
+        s.adopt_workspace(layer_ui::PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let _ = s.finish_workspace_startup();
+        s.set_host_attention(true);
+        s.set_viewport(tablet_vp, [1024, 768]).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Android);
+        host.set_accessibility_active(true);
+        let mut snap = Arc::new(snapshot_of(&s));
+        host.update_snapshot(snap.clone(), 1);
+        let mut rev = 10u64;
+        open_and_check(&mut s, &mut host, &mut snap, &mut rev, tablet_vp, Vec::new(), true, true, "touch tablet brush");
     }
 
     #[test]

@@ -587,7 +587,7 @@ impl SettingsBarPopover {
         let x0 = (row.max_x() - if touch_targets { 0.0 } else { 2.0 } - (3.0 * hit_w + 2.0 * hit_gap)).max(row.x);
         let y0 = row.y + (row.height - (2.0 * hit_h + hit_gap)) * 0.5;
         let hits = std::array::from_fn(|i| Rect::new(x0 + (i % 3) as f32 * (hit_w + hit_gap), y0 + (i / 3) as f32 * (hit_h + hit_gap), hit_w, hit_h));
-        let text_x = row.x + m.form.eye_width + m.spacing.sm;
+        let text_x = Self::columns(theme, row, true).label.x;
         let lh = m.typography.body.line_height.min(row.height);
         let text_r = Rect::new(text_x, row.y + (row.height - lh) * 0.5, (hits[0].x - m.spacing.md - text_x).max(0.0), lh);
         paint_text_styled(ctx, text_r, label, m.typography.body, c.text, TextAlign::Start, Some(1));
@@ -619,6 +619,16 @@ impl SettingsBarPopover {
         let _ = Button::new(crate::CapyButton::Ghost, rect).label(label).state(state).paint(ctx, theme);
     }
 
+    pub fn paint_toggle<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect, checked: bool, label: &str, state: Interaction) {
+        let columns = Self::columns(theme, row, true);
+        let style = ctk::CheckboxCatalog::checkbox_style(theme, crate::CapyCheckbox::Standard, ctx.tone, state.with(Interaction::SELECTED, checked));
+        let side = style.box_size.min(row.height);
+        let box_x = columns.eye.x + (columns.eye.width - side) * 0.5;
+        ctk::Checkbox { class: crate::CapyCheckbox::Standard, rect: Rect::new(box_x, row.y, side, row.height), checked, label: None, state }.paint(ctx, theme);
+        let text_r = Rect::new(columns.label.x, row.y + (row.height - style.label_text.line_height) * 0.5, (row.max_x() - columns.label.x).max(0.0), style.label_text.line_height);
+        ctx.declare(text_r).text(label, style.label_text, style.label_color, TextAlign::Start).max_lines(Some(1)).finish();
+    }
+
     pub fn paint_check<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, checked: bool, state: Interaction) {
         ctk::Checkbox {
             class: crate::CapyCheckbox::Compact,
@@ -631,9 +641,12 @@ impl SettingsBarPopover {
     }
 
     pub fn row(&self, theme: &CapyTheme, idx: usize, has_icon: bool) -> SettingsBarPopoverRow {
+        Self::columns(theme, Rect::new(self.list.x, self.list.y + idx as f32 * self.pitch, self.list.width, self.row_height), has_icon)
+    }
+
+    fn columns(theme: &CapyTheme, row: Rect, has_icon: bool) -> SettingsBarPopoverRow {
         let m = &theme.metrics;
-        let (gap, h) = (m.spacing.sm, m.control_height.min(self.row_height));
-        let row = Rect::new(self.list.x, self.list.y + idx as f32 * self.pitch, self.list.width, self.row_height);
+        let (gap, h) = (m.spacing.sm, m.control_height.min(row.height));
         let cy = row.y + (row.height - h) * 0.5;
         let eye = Rect::new(row.x, cy, m.form.eye_width, h);
         let grip = Rect::new(row.max_x() - m.form.grip_width, cy, m.form.grip_width, h);
