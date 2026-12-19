@@ -312,11 +312,13 @@ impl Component for CapyComponent {
             Self::Calibration => with_chrome_effect(inputs, out, crate::calibration::build),
             Self::Popups => build_popups_overlay(inputs, out),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
-                let (effect, moving) = inputs.read(|ctx| (
+                let (effect, moving, tx) = inputs.read(|ctx| (
                     ctx.frame().zen_effect,
                     ctx.frame().canvas_chrome_moving || ctx.state().settings_bar_motion.is_moving(),
+                    ctx.state().allocator.id_for(crate::property_nodes::PropertyTarget::Surface(a11y::SETTINGS_BAR_NODE_ID)),
                 ));
-                out.with_surface_motion(moving, |out| out.with_effect(effect, |out| build_settings_bar(inputs.current_frame(), out)));
+                out.set_root_transform(tx);
+                out.with_transform(tx, |out| out.with_surface_motion(moving, |out| out.with_effect(effect, |out| build_settings_bar(inputs.current_frame(), out))));
             }
             Self::Panel(_, _) => {}
             Self::Gallery(g) => g.build(inputs, out),

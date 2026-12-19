@@ -2140,6 +2140,61 @@ mod tests {
         }
     }
 
+    fn sync_sketch_at(
+        s: &mut UiSession<TestRenderer>,
+        host: &mut WorkspaceHost,
+        snap: &mut Arc<UiSnapshot>,
+        t_ns: &mut u64,
+        viewport: [f32; 2],
+        actions: Vec<UiAction>,
+    ) {
+        for action in actions {
+            let seq = host.next_action_seq();
+            let change = s.dispatch(action).unwrap();
+            *snap = Arc::new(snap.publish_session(s, change, seq));
+        }
+        host.update_snapshot(snap.clone(), *t_ns);
+        for _ in 0..3 {
+            *t_ns += 1_000_000;
+            let built = host.build_scene(viewport, 1.0, Some(true), *t_ns);
+            if built.actions.is_empty() {
+                break;
+            }
+            for action in built.actions {
+                let seq = host.next_action_seq();
+                let change = s.dispatch(action).unwrap();
+                *snap = Arc::new(snap.publish_session(s, change, seq));
+            }
+            host.update_snapshot(snap.clone(), *t_ns);
+        }
+    }
+
+    fn settings_bar_gap(snap: &UiSnapshot, bar: Rect) -> [f32; 2] {
+        let fit = snap.settings_bar_fit.as_ref().as_ref().expect("settings_bar_fit");
+        [bar.x + fit.items[0].bounds.x + fit.items[0].bounds.width + 1.0, bar.y + bar.height * 0.5]
+    }
+
+    fn shown_settings_bar(host: &mut WorkspaceHost, snap: &UiSnapshot, viewport: [f32; 2], t_ns: u64, vacated: [f32; 2]) -> Rect {
+        let laid = snap.bar_presentation(layer_ui::CanvasBarSlot::Settings).and_then(|p| p.layout)
+            .map(|layout| layer_ui_kit::bounds_to_rect(layout.bounds)).expect("settings bar layout");
+        let scene = host.build_scene(viewport, 1.0, Some(true), t_ns).scene;
+        let glass = scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::GlassPanel { rect, .. } | ctk_scene::DrawCmd::GlassPath { rect, .. } if *rect == laid => {
+                Some(cmd.world_bounds(&scene.transforms))
+            }
+            _ => None,
+        }).expect("settings bar glass");
+        let (_, read) = a11y_bounds(host, "settings-bar").expect("settings bar");
+        let near = |rect: [f32; 4]| rect.iter().zip(glass.to_array()).all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(near(read.to_array()), "AccessKit reads the drawn bar: {read:?} vs {glass:?}");
+        let [under, old] = host.hit_probe(&[settings_bar_gap(snap, glass), vacated]).try_into().unwrap();
+        let pressed = under.as_deref().filter(|hit| hit.starts_with("Panel(SettingsBar")).and_then(|hit| hit.rsplit_once('['))
+            .and_then(|(_, rect)| rect.trim_end_matches(']').split(", ").map(|v| v.parse().ok()).collect::<Option<Vec<f32>>>());
+        assert!(pressed.and_then(|rect| rect.try_into().ok()).is_some_and(near), "pressing the drawn bar presses the bar: {under:?} vs {glass:?}");
+        assert!(old.as_deref().is_none_or(|hit| !hit.starts_with("Panel(SettingsBar")), "pressing where the bar was misses it: {old:?}");
+        glass
+    }
+
     fn a11y_bounds(host: &mut WorkspaceHost, author_id: &str) -> Option<(accesskit::NodeId, Rect)> {
         let tree = host.build_accessibility_tree();
         tree.nodes.iter().find_map(|(id, node)| {
@@ -4146,29 +4201,8 @@ mod tests {
         let desktop_vp = [1400.0, 900.0];
         let (mut s, mut host, mut snap, _) = sketch_host(desktop_vp);
         let mut t_ns = 10_000_000u64;
-        let sync_at = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, t_ns: &mut u64, viewport: [f32; 2], actions: Vec<UiAction>| {
-            for action in actions {
-                let seq = host.next_action_seq();
-                let change = s.dispatch(action).unwrap();
-                *snap = Arc::new(snap.publish_session(s, change, seq));
-            }
-            host.update_snapshot(snap.clone(), *t_ns);
-            for _ in 0..3 {
-                *t_ns += 1_000_000;
-                let built = host.build_scene(viewport, 1.0, Some(true), *t_ns);
-                if built.actions.is_empty() {
-                    break;
-                }
-                for action in built.actions {
-                    let seq = host.next_action_seq();
-                    let change = s.dispatch(action).unwrap();
-                    *snap = Arc::new(snap.publish_session(s, change, seq));
-                }
-                host.update_snapshot(snap.clone(), *t_ns);
-            }
-        };
         s.set_viewport(desktop_vp, [1400, 900]).unwrap();
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
             UiAction::Invoke { command: CommandId::Fill },
         ]);
         assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter);
@@ -4176,7 +4210,7 @@ mod tests {
         let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
         t_ns += 10_000_000;
         let open = click_center(&mut host, more_r, t_ns);
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, open.into_ui_actions().collect());
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, open.into_ui_actions().collect());
         let tree = host.build_accessibility_tree();
         for pos in P::ALL {
             let author = format!("settings-bar-position-{}", pos.slug());
@@ -4188,14 +4222,14 @@ mod tests {
         t_ns += 10_000_000;
         let pick_tr = click_center(&mut host, tr_r, t_ns);
         let settle_start_ns = t_ns;
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, pick_tr.into_ui_actions().collect());
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, pick_tr.into_ui_actions().collect());
         assert_eq!(s.state().workspace.layout.settings_bar_position, P::TopRight);
         assert!(host.has_active_transitions(), "menu pick animates bar to new position");
 
         let mid_vp = [1100.0, 900.0];
         t_ns = settle_start_ns + 100_000_000;
         s.set_viewport(mid_vp, [1100, 900]).unwrap();
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, mid_vp, Vec::new());
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, mid_vp, Vec::new());
         assert!(host.has_active_transitions(), "settle stays active during mid-flight resize");
         t_ns = settle_start_ns + 245_000_000;
         let _ = host.build_scene(mid_vp, 1.0, Some(true), t_ns);
@@ -4211,14 +4245,14 @@ mod tests {
         assert!(resized_bar.max_x() <= mid_vp[0] + 1.0 && resized_bar.max_x() >= mid_vp[0] - 40.0, "resized TopRight settles at new right edge: {resized_bar:?}");
         s.set_viewport(desktop_vp, [1400, 900]).unwrap();
         t_ns += 50_000_000;
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, Vec::new());
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, Vec::new());
 
         let before_same_gen = s.workspace_layout_generation();
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
             UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: P::TopRight } },
         ]);
         assert_eq!(s.workspace_layout_generation(), before_same_gen, "same-slot selection skips history");
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
             UiAction::Invoke { command: CommandId::UndoWorkspace },
         ]);
         assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter, "Undo restores previous bar position");
@@ -4226,19 +4260,14 @@ mod tests {
         t_ns += 300_000_000;
         let _ = host.build_scene(desktop_vp, 1.0, Some(true), t_ns);
         assert!(!host.has_active_transitions());
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
             UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: P::TopRight } },
         ]);
         t_ns += 300_000_000;
         let _ = host.build_scene(desktop_vp, 1.0, Some(true), t_ns);
 
-        let gap_point = |snap: &Arc<UiSnapshot>, bar_r: Rect| {
-            let fit = snap.settings_bar_fit.as_ref().as_ref().expect("settings_bar_fit");
-            let x = bar_r.x + fit.items[0].bounds.x + fit.items[0].bounds.width + 1.0;
-            [x, bar_r.y + bar_r.height * 0.5]
-        };
         let (_, bar_r) = a11y_bounds(&mut host, "settings-bar").expect("settings bar bounds");
-        let grab = gap_point(&snap, bar_r);
+        let grab = settings_bar_gap(&snap, bar_r);
         t_ns += 20_000_000;
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, grab, desktop_vp, t_ns));
         assert!(host.has_active_drag(), "pressing gap between controls captures bar drag");
@@ -4268,7 +4297,7 @@ mod tests {
         let _ = host.build_scene(desktop_vp, 1.0, Some(true), t_ns);
         let (_, pre_ack_bar) = a11y_bounds(&mut host, "settings-bar").expect("presented bar before ack");
         assert!(pre_ack_bar.x < 300.0, "before ack presented bar stays held at release instead of reversing to TopRight: {pre_ack_bar:?}");
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, up.into_ui_actions().collect());
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, up.into_ui_actions().collect());
         assert_eq!(s.state().workspace.layout.settings_bar_position, P::TopLeft, "drag released near top-left settles there");
         let saved: layer_ui::DockLayout = serde_json::from_value(serde_json::to_value(&s.state().workspace.layout).unwrap()).unwrap();
         assert_eq!(saved.settings_bar_position, P::TopLeft);
@@ -4276,7 +4305,7 @@ mod tests {
         t_ns += 300_000_000;
         let _ = host.build_scene(desktop_vp, 1.0, Some(true), t_ns);
         let (_, tl_bar) = a11y_bounds(&mut host, "settings-bar").expect("top-left bar");
-        let tl_grab = gap_point(&snap, tl_bar);
+        let tl_grab = settings_bar_gap(&snap, tl_bar);
         t_ns += 10_000_000;
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, tl_grab, desktop_vp, t_ns));
         t_ns += 20_000_000;
@@ -4309,7 +4338,7 @@ mod tests {
             t_ns += 300_000_000;
             let _ = host.build_scene(desktop_vp, 1.0, Some(true), t_ns);
             let (_, cur_bar) = a11y_bounds(&mut host, "settings-bar").expect("current bar");
-            let g = gap_point(&snap, cur_bar);
+            let g = settings_bar_gap(&snap, cur_bar);
             let resolved = s.layout(desktop_vp);
             let dst = layer_ui::place_settings_bar_at(
                 snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap(),
@@ -4329,13 +4358,13 @@ mod tests {
             let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, mid_pos, desktop_vp, t_ns));
             t_ns += 10_000_000;
             let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, up_pos, desktop_vp, t_ns));
-            sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, up.into_ui_actions().collect());
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, up.into_ui_actions().collect());
             assert_eq!(s.state().workspace.layout.settings_bar_position, target_slot, "dropping on {target_slot:?} with Up beyond last Move saves {target_slot:?}");
         }
 
         t_ns += 300_000_000;
         let _ = host.build_scene(desktop_vp, 1.0, Some(true), t_ns);
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
             UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: P::TopLeft } },
         ]);
         t_ns += 300_000_000;
@@ -4350,14 +4379,14 @@ mod tests {
             &s.layout(desktop_vp),
             [1350.0, 20.0],
         );
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
             UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: P::TopRight } },
         ]);
         t_ns += 50_000_000;
         let _ = host.build_scene(desktop_vp, 1.0, Some(true), t_ns);
         let (_, mid_bar) = a11y_bounds(&mut host, "settings-bar").expect("mid-flight bar");
         assert!(mid_bar.x < tr_dst_check.x - 100.0, "bar is still in flight toward TopRight: mid={mid_bar:?} dst={tr_dst_check:?}");
-        let mid_grab = gap_point(&snap, mid_bar);
+        let mid_grab = settings_bar_gap(&snap, mid_bar);
         t_ns += 5_000_000;
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, mid_grab, desktop_vp, t_ns));
         t_ns += 10_000_000;
@@ -4381,7 +4410,7 @@ mod tests {
         host.set_reduced_motion(true);
         t_ns += 50_000_000;
         let _ = host.build_scene(desktop_vp, 1.0, Some(true), t_ns);
-        sync_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, desktop_vp, vec![
             UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: P::TopLeft } },
         ]);
         assert!(!host.has_active_transitions(), "reduced motion jumps immediately");
@@ -4399,13 +4428,45 @@ mod tests {
         let pclose = click_center(&mut phost, pmore, 150);
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, pclose.into_ui_actions());
         let (_, pbar) = a11y_bounds(&mut phost, "settings-bar").expect("phone settings bar bounds");
-        let pgrab = gap_point(&psnap, pbar);
+        let pgrab = settings_bar_gap(&psnap, pbar);
         let _ = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, pgrab, phone_vp, 200_000_000));
         assert!(!phost.has_active_drag(), "phone never starts bar drag");
         let _ = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [pgrab[0], 100.0], phone_vp, 220_000_000));
         let pup = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [pgrab[0], 100.0], phone_vp, 240_000_000));
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, pup.into_ui_actions());
         assert_eq!(ps.state().workspace.layout.settings_bar_position, P::BottomCenter, "phone never drags bar");
+    }
+
+    #[test]
+    fn dragged_settings_bar_is_drawn_hit_and_read_where_the_pointer_holds_it() {
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let mut t_ns = 10_000_000u64;
+        let mouse = |phase, at, t_ns| PointerEvent::mouse(MouseButton::Primary, phase, at, vp, t_ns);
+        for (context, start) in [
+            ("tool", UiAction::Invoke { command: CommandId::Fill }),
+            ("filter try", UiAction::Effect { action: EffectAction::TryFilter { effect: "hue_saturation".into() } }),
+        ] {
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t_ns, vp, vec![start]);
+            t_ns += 500_000_000;
+            let rest = shown_settings_bar(&mut host, &snap, vp, t_ns, [0.0, 0.0]);
+            let grab = settings_bar_gap(&snap, rest);
+            t_ns += 10_000_000;
+            let _ = host.dispatch_pointer(mouse(PointerPhase::Down, grab, t_ns));
+            let mut at = grab;
+            for shift in [[-50.0, -120.0], [-180.0, -250.0], [120.0, -330.0]] {
+                at = [grab[0] + shift[0], grab[1] + shift[1]];
+                t_ns += 8_000_000;
+                let _ = host.dispatch_pointer(mouse(PointerPhase::Move, at, t_ns));
+                let shown = shown_settings_bar(&mut host, &snap, vp, t_ns, grab);
+                assert_eq!(shown, rest.translate(shift[0], shift[1]), "{context} {shift:?}: the drawn bar follows the pointer");
+            }
+            t_ns += 8_000_000;
+            let _ = host.dispatch_pointer(mouse(PointerPhase::Cancel, at, t_ns));
+            t_ns += 1_000_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), t_ns);
+        }
     }
 
     #[test]
