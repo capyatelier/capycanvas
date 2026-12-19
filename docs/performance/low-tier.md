@@ -612,7 +612,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Slider and value scrub: size, opacity, flow | 60 | Not yet measured on the ctk client | |
 | Toolbar Size/Strength: Show value and Expand to fit | 60 | Unmeasured on reference hardware; functional platform journeys do not qualify this tier | [Slider display checks](../ui/toolbar-components.md#checks), 2026-10-25 |
 | Canvas action bar show, hide and move | 60 | Not yet measured on the ctk client | |
-| Tool settings bar drag and settle | 60 | **Met.** Drag 58–60 fps; settle 60 fps, no gap over 16.7 ms (two trials). Its contrast glass costs two-finger pan 39.9 → 39.2 fps (shared miss); pen 60.7 → 60.6, hover 59.7 → 59.8 | 2026-12-19, `56f2fae4ac` → bar package; Sketch A4 drawing with both bars visible, debug APKs, 4 ABBA passes |
+| Tool settings bar drag and settle | 60 | **Met.** Drag 60.0 fps from the first moving frame, no gap over 16.9 ms (24 drags); settle springs to rest in 213–312 ms (control 324–347 ms), p99 16.8 ms, one skipped frame in 2 of 20 settles (control 18 of 20). Pan 39.0 → 39.0 (shared miss), pen 60.7 → 60.6, hover 60.0 → 60.0 | 2026-12-19, `7b5df764c1` → `384e770ec6`; Sketch A4 drawing with both bars visible, debug APKs, 4 ABBA passes, finger drags and flicks |
 | Tool Options or panel content change | 60 | Not yet measured on the ctk client | |
 | List scrolling: layers, brushes, filters | 60 | Not yet measured on the ctk client | |
 | Workspace choices: horizontal scroll | 60 | Not yet measured on the ctk client | |
