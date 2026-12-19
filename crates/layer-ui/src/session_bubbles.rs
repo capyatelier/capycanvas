@@ -547,14 +547,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.bubble_state.ring.is_some_and(|ring| tool_settings::shapes_taper(ring.setting))
     }
 
-    fn halo_settings(&self) -> Vec<ToolSetting> {
+    pub(crate) fn brush_ring_settings(&self) -> Vec<ToolSetting> {
         let controls = &self.state.tool_settings;
-        if self.state.layer_tools.tool != LayerCanvasTool::Paint {
-            return controls.iter().filter(|c| c.id == "grain_depth").cloned().collect();
-        }
         let bound = std::cell::OnceCell::new();
-        self.ring_settings(self.state.brush.preset, self.engine.configured_brush(), controls,
-            |id| tool_settings::shown(controls, id).or_else(|| tool_settings::shown(bound.get_or_init(|| self.bound_brush_settings()), id)).cloned())
+        self.ring_settings(
+            self.state.brush.preset,
+            self.engine.configured_brush(),
+            controls,
+            |id| {
+                tool_settings::shown(controls, id)
+                    .or_else(|| tool_settings::shown(bound.get_or_init(|| self.bound_brush_settings()), id))
+                    .cloned()
+            },
+        )
+    }
+
+    fn halo_settings(&self) -> Vec<ToolSetting> {
+        if self.state.layer_tools.tool != LayerCanvasTool::Paint {
+            return self.state.tool_settings.iter().filter(|c| c.id == "grain_depth").cloned().collect();
+        }
+        self.brush_ring_settings()
     }
 
     fn bubble_has_sliders(&self) -> bool {
@@ -728,7 +740,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         pairs.into_iter().unzip()
     }
 
-    fn halo(&self) -> Option<u32> {
+    pub(crate) fn halo(&self) -> Option<u32> {
         let tools = &self.state;
         self.bubble_state
             .halo

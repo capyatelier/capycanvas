@@ -178,6 +178,7 @@ pub use object_editing::{object_handle, object_token};
 pub use source_edit::SourceUse;
 pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip};
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
+pub(crate) use canvas_bar::brush_bar_key_id;
 pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_canvas_bar, place_settings_bar, property_menu_id, resolve_bar_entries};
 pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, settings_bar_area};
 pub use art_layers::{
@@ -857,6 +858,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         session.refresh_commands();
         session.refresh_shortcuts(true);
         session.update_toolbar_context();
+        let _ = session.update_settings_bar();
         session.engine.set_canvas_transition(layer_render::CanvasFade::WAITING);
         session.engine.flush_canvas_transition();
         Ok(session)
@@ -8281,6 +8283,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if regions & regions::CAMERA != 0 {
             self.storage_activity.touch();self.canvas_bar_camera_moved();
         }
+        if regions & (regions::CUSTOMIZATION | regions::LAYOUT | regions::BRUSH) != 0 {
+            regions |= self.sync_brush_drawer();
+        }
         let narrow = resolved_bar.as_ref().and_then(|layout| self.state.canvas_bar.as_ref().map(|bar|
             (bar.context.kind, matches!(bar.context.kind, CanvasBarKind::Transform | CanvasBarKind::Placement) && layout.work_area.width < canvas_bar::CANVAS_BAR_NARROW_WIDTH)))
             .or_else(|| if regions == 0 { self.canvas_bar_retained_narrow() } else { None });
@@ -8296,14 +8301,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             || settings_bar_regions & (regions::DOCUMENT | regions::BRUSH) != 0
             || ((regions | settings_bar_regions) & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS_BAR) != 0
                 && self.histogram_visibility_changed());
-        let mut regions = regions
-            | settings_bar_regions
+        regions |= settings_bar_regions
             | if bar_changed { regions::CANVAS_BAR } else { 0 }
             | self.notice_regions()
             | self.refresh_screen_view();
-        if regions & (regions::CUSTOMIZATION | regions::LAYOUT | regions::BRUSH) != 0 {
-            regions |= self.sync_brush_drawer();
-        }
         let picker_open = self.brush_settings.as_ref().is_some_and(|s| s.picker.is_some_and(DrawerPicker::is_tool_picker));
         if (regions & regions::COMMANDS != 0 || (picker_open && regions & (regions::DOCUMENT | regions::BRUSH) != 0))
             && (regions & regions::BRUSH == 0 || picker_open)

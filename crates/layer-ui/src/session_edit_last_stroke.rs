@@ -193,7 +193,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn panel_visible(&self, panel: Panel) -> bool {
         let layout = &self.state.workspace.layout;
         let zen = self.state.workspace.zen_mode;
-        let docked = layout.active_panel(panel) == Some(panel)
+        let docked = self.phone_layout().is_none()
+            && layout.active_panel(panel) == Some(panel)
             && layout.panel_group(panel).is_some_and(|group| {
                 (!zen || self.zen_keeps(group))
                     && layout

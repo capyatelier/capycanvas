@@ -2317,6 +2317,7 @@ impl DockLayout {
         }
         self.header.retain_admitted();
         self.bubbles.retain_admitted();
+        self.bar_settings.retain(|key, _| !key.starts_with("brush/") || crate::session::brush_bar_key_id(key).is_some());
         if self.brush_settings_position.is_some_and(|p| !p[0].is_finite() || !p[1].is_finite()) {
             self.brush_settings_position = None;
         }

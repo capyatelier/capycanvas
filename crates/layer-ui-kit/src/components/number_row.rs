@@ -514,28 +514,38 @@ pub struct SettingsBarPopover {
     pub outline: ctk_scene::PopupOutline,
     pub reset: Rect,
     pub list: Rect,
+    pub footer: Option<Rect>,
     pub content_height: f32,
     pub pitch: f32,
     row_height: f32,
 }
 
 impl SettingsBarPopover {
-    pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, title: &str, reset_label: &str, count: usize) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, title: &str, reset_label: &str, count: usize, has_footer: bool) -> Self {
         let m = &theme.metrics;
         let (row_height, pitch) = (m.control_height + m.spacing.sm + 2.0, m.control_height + m.spacing.md + 2.0);
         let content_height = if count == 0 { 0.0 } else { count as f32 * pitch - (pitch - row_height) };
         let header_h = m.typography.header.line_height.max(m.control_height);
-        let max_list = (viewport.height - 120.0).max(row_height * 2.0);
+        let footer_h = if has_footer { m.spacing.md + m.control_height } else { 0.0 };
+        let max_list = (viewport.height - 120.0 - footer_h).max(row_height * 2.0);
         let list_h = content_height.min(max_list).max(row_height);
         let width = (364.0_f32).min((viewport.width - 24.0).max(240.0));
-        let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, 10.0 + header_h + m.spacing.md + list_h + 10.0);
+        let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, 10.0 + header_h + m.spacing.md + list_h + footer_h + 10.0);
         let c = surface.content;
         let reset_w = theme.button_natural_width(crate::CapyButton::Ghost, ctx.tone, |s| ctx.measure_text(reset_label, s, None).width.ceil());
         let reset = Rect::new(c.max_x() - 10.0 - reset_w, c.y + 10.0 + (header_h - m.control_height) * 0.5, reset_w, m.control_height);
         let heading = Rect::new(c.x + 10.0, c.y + 10.0 + (header_h - m.typography.header.line_height) * 0.5, (reset.x - m.spacing.sm - (c.x + 10.0)).max(0.0), m.typography.header.line_height);
         paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
         let list = Rect::new(c.x + 8.0, c.y + 10.0 + header_h + m.spacing.md, (c.width - 16.0).max(0.0), list_h);
-        Self { outline: surface.outline, reset, list, content_height, pitch, row_height }
+        let footer = has_footer.then(|| Rect::new(c.x + 10.0, list.max_y() + m.spacing.md, (c.width - 20.0).max(0.0), m.control_height));
+        Self { outline: surface.outline, reset, list, footer, content_height, pitch, row_height }
+    }
+
+    pub fn paint_footer_action<T, O>(
+        ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, icon: Option<&'static str>, label: &str, changed: bool, state: Interaction,
+    ) {
+        let _ = super::controls::paint_tool_action_button(ctx, theme, rect, icon, label, true, changed, state);
     }
 
     pub fn paint_reset<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, label: &str, state: Interaction) {

@@ -1575,7 +1575,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(self.changed(regions::COMMAND_SEARCH, false));
         }
         if self.state.command_search.is_none() {
-            return Ok(self.changed(0, false));
+            return Ok(UiChange::default());
         }
         if self.command_search.epoch != self.state.document_file.epoch {
             return Err(l.text(MessageId::COMMANDS_THIS_COMMAND_SEARCH_BELONGS_TO_A_PREVIOUS_DRAWING).to_string());

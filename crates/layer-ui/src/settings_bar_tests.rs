@@ -213,6 +213,8 @@ fn settings_bar_slot_policy_zen_view_switch_guide_and_polygon_stacking() {
     assert!(s.state.settings_bar.is_some());
 
     invoke(&mut s, CommandId::DrawingBrush);
+    assert!(s.state.settings_bar.as_ref().and_then(|b| b.key.as_deref()).is_some_and(|k| k.starts_with("brush/")));
+    invoke(&mut s, CommandId::Hand);
     assert!(s.state.settings_bar.is_none());
 
     invoke(&mut s, CommandId::Ruler);
@@ -1954,7 +1956,7 @@ fn selection_settings_bar_defaults_and_two_bars_after_selecting() {
         action: Box::new(UiAction::ToolSettingContact { id: "selection_brush_size".into(), value: Some(96.), phase: ContactPhase::Down, gesture_id: gid }),
     }).unwrap();
     invoke(&mut s, CommandId::DrawingBrush);
-    assert!(s.state.settings_bar.is_none());
+    assert!(s.state.settings_bar.as_ref().and_then(|b| b.key.as_deref()).is_some_and(|k| k.starts_with("brush/")));
     assert!(s.dispatch(UiAction::CanvasBarEdit {
         context: brush_ctx,
         action: Box::new(UiAction::ToolSettingContact { id: "selection_brush_size".into(), value: Some(120.), phase: ContactPhase::Move, gesture_id: gid }),
@@ -2239,6 +2241,213 @@ fn selection_bar_changes_keep_tolerance_and_softness_live_while_transform_end_re
             action: Box::new(UiAction::ToolSettingContact { id: "transform_angle".into(), phase: ContactPhase::Cancel, value: Some(0.0), gesture_id: gid }),
         }).unwrap();
     }
+}
+
+#[test]
+fn brush_settings_bar_visibility_matrix_covers_workspace_halo_panel_strip_zen_and_editor() {
+    let make_preset = |preset: WorkspacePreset, phone: bool| {
+        let mut s = session(Platform::Gtk);
+        let vp = if phone { [390., 844.] } else { [1400., 900.] };
+        s.set_viewport(vp, vp.map(|v| v as u32)).unwrap();
+        let layout = preset.layout(Platform::Gtk);
+        let capture = WorkspaceCapture::from_template(&layout).unwrap();
+        s.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let _ = s.finish_workspace_startup();
+        invoke(&mut s, CommandId::DrawingBrush);
+        s
+    };
+
+    let pull_brush_bubble = |s: &mut UiSession<Recorder>, brush_id: u32| -> u32 {
+        let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: brush_id } };
+        let vp = [1400., 900.];
+        for (phase, pos) in [(ContactPhase::Down, [60., 60.]), (ContactPhase::Move, [300., 300.]), (ContactPhase::Up, [300., 300.])] {
+            s.dispatch(UiAction::Bubble {
+                action: BubbleAction::Drag { grab, phase, position: pos, viewport: vp, velocity: None },
+            }).unwrap();
+        }
+        s.state.workspace.layout.bubbles.bubbles.last().unwrap().id
+    };
+
+    let mut sketch = make_preset(WorkspacePreset::Painter, false);
+    assert!(sketch.state.settings_bar.as_ref().and_then(|b| b.key.as_deref()).is_some_and(|k| k.starts_with("brush/")), "Sketch shows brush bar by default");
+    let brush_id = sketch.state.brush.preset;
+    let bubble_id = pull_brush_bubble(&mut sketch, brush_id);
+    assert!(sketch.halo().is_some(), "dragging brush bubble opens halo");
+    assert!(sketch.state.settings_bar.is_none(), "bubble halo hides brush bar");
+    sketch.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: bubble_id, position: [0.; 2] } }).unwrap();
+    assert!(sketch.halo().is_none(), "tapping closes halo");
+    assert!(sketch.state.settings_bar.is_some(), "closing halo restores brush bar");
+    sketch.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: bubble_id, position: [0.; 2] } }).unwrap();
+    assert!(sketch.halo().is_some(), "tapping again reopens halo");
+    assert!(sketch.state.settings_bar.is_none(), "reopening halo hides brush bar");
+    sketch.dispatch(UiAction::Bubble { action: BubbleAction::Tap { id: bubble_id, position: [0.; 2] } }).unwrap();
+    assert!(sketch.state.settings_bar.is_some());
+
+    invoke(&mut sketch, CommandId::ZenMode);
+    assert!(sketch.state.settings_bar.is_none(), "zen hides brush bar in Sketch");
+    invoke(&mut sketch, CommandId::ZenMode);
+    assert!(sketch.state.settings_bar.is_some(), "leaving zen restores brush bar");
+
+    invoke(&mut sketch, CommandId::EditBrush);
+    assert!(sketch.state.settings_bar.is_none(), "opening Brush Settings editor hides brush bar");
+    invoke(&mut sketch, CommandId::EditBrush);
+    assert!(sketch.state.settings_bar.is_some(), "closing Brush Settings editor restores brush bar");
+
+    let mut paint = make_preset(WorkspacePreset::Illustrator, false);
+    assert!(paint.panel_visible(Panel::ToolSettings), "Paint starts with Tool panel visible");
+    assert!(paint.state.settings_bar.is_none(), "visible Tool panel hides brush bar in Paint");
+    let sizes_group = paint.state.workspace.layout.panel_group(Panel::Sizes).unwrap();
+    if paint.state.workspace.layout.panel_group(Panel::ToolSettings) == Some(sizes_group) {
+        paint.dispatch(UiAction::SelectPanelTab { group: sizes_group, panel: Panel::Sizes }).unwrap();
+        assert!(!paint.panel_visible(Panel::ToolSettings), "Tool panel tabbed away");
+        assert!(paint.state.settings_bar.is_some(), "tabbing Tool panel away shows brush bar in Paint");
+        invoke(&mut paint, CommandId::Fill);
+        assert!(paint.state.settings_bar.is_none(), "non-brush Fill stays Sketch-only in Paint");
+        invoke(&mut paint, CommandId::DrawingBrush);
+        assert!(paint.state.settings_bar.is_some());
+        invoke(&mut paint, CommandId::ZenMode);
+        assert!(paint.state.settings_bar.is_none(), "zen hides brush bar in Paint");
+        invoke(&mut paint, CommandId::ZenMode);
+        assert!(paint.state.settings_bar.is_some());
+        invoke(&mut paint, CommandId::EditBrush);
+        assert!(paint.state.settings_bar.is_none(), "Brush Settings hides brush bar in Paint");
+        invoke(&mut paint, CommandId::EditBrush);
+        assert!(paint.state.settings_bar.is_some());
+        paint.dispatch(UiAction::SelectPanelTab { group: sizes_group, panel: Panel::ToolSettings }).unwrap();
+        assert!(paint.state.settings_bar.is_none(), "activating Tool panel tab hides brush bar again");
+    }
+    customize(&mut paint, CustomizationAction::SetPanelVisible { panel: Panel::ToolSettings, visible: false });
+    assert!(paint.state.settings_bar.is_some(), "hiding Tool panel shows brush bar in Paint");
+    customize(&mut paint, CustomizationAction::SetPanelVisible { panel: Panel::ToolSettings, visible: true });
+    assert!(paint.state.settings_bar.is_none(), "showing Tool panel hides brush bar again");
+
+    let mut photo = make_preset(WorkspacePreset::Photographer, false);
+    assert!(photo.brush_settings_shown_elsewhere(), "Photo top ToolOptions strip counts as shown elsewhere");
+    assert!(photo.state.settings_bar.is_none(), "Photo strip hides brush bar");
+    let options_panels: Vec<_> = photo.state.workspace.layout.panels.iter()
+        .filter(|p| matches!(&p.content, PanelContent::Toolbar { tiles, .. } if tiles.iter().any(|t| matches!(t.control, ToolbarControl::ToolOptions { .. }))))
+        .map(|p| p.id)
+        .collect();
+    assert!(!options_panels.is_empty(), "Photo has a ToolOptions toolbar");
+    for panel in &options_panels {
+        customize(&mut photo, CustomizationAction::SetPanelVisible { panel: *panel, visible: false });
+    }
+    if photo.panel_visible(Panel::ToolSettings) {
+        customize(&mut photo, CustomizationAction::SetPanelVisible { panel: Panel::ToolSettings, visible: false });
+    }
+    assert!(photo.state.settings_bar.is_some(), "hiding Photo ToolOptions strip shows brush bar");
+    invoke(&mut photo, CommandId::Fill);
+    assert!(photo.state.settings_bar.is_none(), "non-brush tools stay Sketch-only in Photo");
+    invoke(&mut photo, CommandId::DrawingBrush);
+    assert!(photo.state.settings_bar.is_some());
+    for panel in &options_panels {
+        customize(&mut photo, CustomizationAction::SetPanelVisible { panel: *panel, visible: true });
+    }
+    assert!(photo.state.settings_bar.is_none(), "restoring Photo strip hides brush bar");
+
+    for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
+        let mut phone = make_preset(preset, true);
+        assert!(phone.phone_layout().is_some());
+        assert!(phone.state.settings_bar.is_some(), "phone {preset:?} shows brush bar");
+        invoke(&mut phone, CommandId::ZenMode);
+        assert!(phone.state.settings_bar.is_none(), "phone {preset:?} zen hides brush bar");
+        invoke(&mut phone, CommandId::ZenMode);
+        assert!(phone.state.settings_bar.is_some());
+        invoke(&mut phone, CommandId::EditBrush);
+        assert!(phone.state.settings_bar.is_none(), "phone {preset:?} brush editor hides brush bar");
+        invoke(&mut phone, CommandId::EditBrush);
+        assert!(phone.state.settings_bar.is_some());
+    }
+}
+
+#[test]
+fn brush_settings_bar_follows_bubble_ring_saves_per_brush_matches_halo_undo_and_loads_compat() {
+    let mut s = sketch_session();
+    invoke(&mut s, CommandId::DrawingBrush);
+    let preset = s.state.brush.preset;
+    let key = format!("brush/{preset}");
+    assert!(is_settings_bar_key(&key));
+    assert!(!is_settings_bar_key("brush/"));
+    assert!(!is_settings_bar_key("brush/abc"));
+    assert!(!is_settings_bar_key("brush/01"));
+    assert!(!is_settings_bar_key("brush/0"));
+
+    let bar = s.state.settings_bar.as_ref().unwrap().clone();
+    assert_eq!(bar.key.as_deref(), Some(key.as_str()));
+    assert_eq!(bar.label.as_deref(), s.tools.label(preset, s.localization()).as_deref());
+    let ring_ids: Vec<_> = s.brush_ring_settings().into_iter().map(|f| f.id).collect();
+    let bar_ids: Vec<_> = bar.items.iter().filter_map(|i| i.setting_id()).collect();
+    assert_eq!(bar_ids, ring_ids, "default bar matches bubble ring in exact order");
+    assert!(!bar.entries.iter().any(|e| e.id == "edit_brush"), "EditBrush is in footer, not toggleable entries");
+
+    s.dispatch(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { brush: preset, setting: "smoothing_strength".into() } }).unwrap();
+    let updated_ring: Vec<_> = s.brush_ring_settings().into_iter().map(|f| f.id).collect();
+    let updated_bar: Vec<_> = s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect();
+    assert_eq!(updated_bar, updated_ring, "bar follows bubble ring changes before bar has its own saved choice");
+
+    let custom_entries: Vec<BarEntry> = s.state.settings_bar.as_ref().unwrap().entries.iter().map(|e| BarEntry {
+        id: e.id.clone(),
+        visible: e.id == "size" || e.id == "hardness",
+    }).collect();
+    customize(&mut s, CustomizationAction::SetBarSettings { key: key.clone(), entries: custom_entries.clone() });
+    let own_ids: Vec<_> = s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect();
+    assert_eq!(own_ids, vec!["size", "hardness"]);
+
+    s.dispatch(UiAction::Bubble { action: BubbleAction::ToggleRingSetting { brush: preset, setting: "smoothing_strength".into() } }).unwrap();
+    let still_own: Vec<_> = s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect();
+    assert_eq!(still_own, vec!["size", "hardness"], "own saved bar choice stops following ring changes");
+
+    customize(&mut s, CustomizationAction::ResetBarSettings { key: key.clone() });
+    assert!(!s.state.workspace.layout.bar_settings.contains_key(&key));
+    let after_reset: Vec<_> = s.state.settings_bar.as_ref().unwrap().items.iter().filter_map(|i| i.setting_id()).collect();
+    let current_ring: Vec<_> = s.brush_ring_settings().into_iter().map(|f| f.id).collect();
+    assert_eq!(after_reset, current_ring, "Reset returns to bubble ring list");
+
+    let mut halo_s = sketch_session();
+    invoke(&mut halo_s, CommandId::DrawingBrush);
+    let mut bar_s = sketch_session();
+    invoke(&mut bar_s, CommandId::DrawingBrush);
+    let h_undo_before = halo_s.engine.undo_len();
+    let b_undo_before = bar_s.engine.undo_len();
+    let grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: preset } };
+    for (phase, pos) in [(ContactPhase::Down, [60., 60.]), (ContactPhase::Move, [300., 300.]), (ContactPhase::Up, [300., 300.])] {
+        halo_s.dispatch(UiAction::Bubble {
+            action: BubbleAction::Drag { grab, phase, position: pos, viewport: [1400., 900.], velocity: None },
+        }).unwrap();
+    }
+    let bubble_id = halo_s.state.workspace.layout.bubbles.bubbles.last().unwrap().id;
+    assert!(halo_s.halo().is_some(), "dragged brush bubble opens halo");
+    let ring = halo_s.bubbles().into_iter().find(|b| b.id == bubble_id).unwrap().rings.into_iter().find(|r| r.setting == "hardness").unwrap();
+    let p0 = ring.arc.point(0.2);
+    let p1 = ring.arc.point(0.8);
+    halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Down, position: p0 } }).unwrap();
+    halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Move, position: p1 } }).unwrap();
+    halo_s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id: bubble_id, phase: ContactPhase::Up, position: p1 } }).unwrap();
+
+    let bar_ctx = bar_s.state.settings_bar.as_ref().unwrap().context;
+    for (phase, val) in [(ContactPhase::Down, 0.2), (ContactPhase::Move, 0.8), (ContactPhase::Up, 0.8)] {
+        bar_s.dispatch(UiAction::CanvasBarEdit {
+            context: bar_ctx,
+            action: Box::new(UiAction::ToolSettingContact { id: "hardness".into(), phase, value: Some(val), gesture_id: 901 }),
+        }).unwrap();
+    }
+    assert_eq!(bar_s.engine.undo_len() - b_undo_before, halo_s.engine.undo_len() - h_undo_before, "slider move matches halo undo history");
+
+    let mut raw = serde_json::to_value(WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
+    raw["bar_settings"] = serde_json::json!({
+        key.clone(): [{"id": "size", "visible": true}],
+        "brush/garbage": [{"id": "size", "visible": true}],
+        "brush/0": [{"id": "size", "visible": true}],
+        "brush/9999999": [{"id": "size", "visible": true}],
+        "future_tool": [{"id": "x", "visible": true}],
+    });
+    let mut restored: DockLayout = serde_json::from_value(raw).unwrap();
+    restored.retain_admitted();
+    assert!(restored.bar_settings.contains_key(&key), "valid brush key survives");
+    assert!(!restored.bar_settings.contains_key("brush/garbage"));
+    assert!(!restored.bar_settings.contains_key("brush/0"));
+    assert!(!restored.bar_settings.contains_key("brush/9999999"));
+    assert!(restored.bar_settings.contains_key("future_tool"), "unknown non-brush keys stay intact");
 }
 
 

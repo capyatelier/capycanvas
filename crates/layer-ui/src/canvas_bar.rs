@@ -1,6 +1,7 @@
 //! The canvas action bar: the next steps for the object being edited, shown beside it.
 #[path = "canvas_bar/settings.rs"]
 mod settings;
+pub(crate) use settings::brush_bar_key_id;
 pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, place_settings_bar, property_menu_id, resolve_bar_entries};
 pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, settings_bar_area};
 
@@ -1329,18 +1330,23 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn settings_bar_source(&self) -> Option<settings::SettingsBarSource> {
-        self.filter_settings_bar().or_else(|| {
-            let (key, entries) = self.state.settings_bar_items()?;
-            let label = self.state.settings_bar_title(key);
-            let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
-            Some(settings::SettingsBarSource {
-                key: key.into(),
-                label,
-                items,
-                entries,
-                completion: Vec::new(),
-            })
-        })
+        if self.state.workspace.layout.fixed_settings() {
+            if let Some(filter) = self.filter_settings_bar() {
+                return Some(filter);
+            }
+            if let Some((key, entries)) = self.state.settings_bar_items() {
+                let label = self.state.settings_bar_title(key);
+                let items = entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect();
+                return Some(settings::SettingsBarSource {
+                    key: key.into(),
+                    label,
+                    items,
+                    entries,
+                    completion: Vec::new(),
+                });
+            }
+        }
+        self.brush_settings_bar()
     }
 
     pub(super) fn update_settings_bar(&mut self) -> u32 {
@@ -1348,8 +1354,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if (!handle_drag && self.canvas_bar_contact()) || self.operation.dragging() {
             return 0;
         }
-        let suppressed = !self.state.workspace.layout.fixed_settings()
-            || self.state.workspace.zen_mode
+        let suppressed = self.state.workspace.zen_mode
             || self.state.phone.hidden
             || self.operation.active()
             || self.cropping()
@@ -1360,6 +1365,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let language = self.localization().language();
         let toolbar = ToolbarContext { generation: 0, ..self.state.toolbar_context() };
         if !suppressed
+            && self.state.workspace.layout.fixed_settings()
             && let Some(trial) = self.filter_trial.as_ref()
             && let Some(prev) = self.canvas_bar.settings_key.as_ref()
             && prev.language == language
@@ -1591,7 +1597,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             let allowed = self.state.settings_bar.as_ref().is_some_and(|bar| {
                 bar.context == context
                     && (bar.entries.iter().filter_map(|e| e.item.as_ref()).any(|item| item.accepts_action(&action))
-                        || bar.items.iter().chain(&bar.completion).any(|item| item.accepts_action(&action)))
+                        || bar.items.iter().chain(&bar.completion).any(|item| item.accepts_action(&action))
+                        || (bar.key.as_deref().is_some_and(|k| k.starts_with("brush/"))
+                            && matches!(action, UiAction::Invoke { command: CommandId::EditBrush })
+                            && self.command(CommandId::EditBrush).enabled))
             });
             if !allowed {
                 let inner = match &action {

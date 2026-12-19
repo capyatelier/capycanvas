@@ -1533,7 +1533,14 @@ mod tests {
             .find(|(_, n)| n.author_id() == Some("canvas-notice-action-0"))
             .and_then(|(_, n)| n.bounds())
             .expect("narrow undo bounds");
-        assert!(notice_b.y1 as f32 >= narrow_vp[1] - 32.0, "lifted to window bottom: {notice_b:?}");
+        let bar_b = tree.nodes.iter()
+            .find(|(id, _)| *id == a11y::SETTINGS_BAR_NODE_ID)
+            .and_then(|(_, n)| n.bounds())
+            .expect("brush settings bar bounds");
+        assert!(
+            notice_b.y1 <= bar_b.y0 && notice_b.y1 as f32 >= bar_b.y0 as f32 - 32.0,
+            "lifted above brush settings bar: {notice_b:?} vs {bar_b:?}"
+        );
 
         let undo_pt = [(undo_b.x0 + undo_b.x1) as f32 * 0.5, (undo_b.y0 + undo_b.y1) as f32 * 0.5];
         let probe = host.hit_probe(&[undo_pt]);

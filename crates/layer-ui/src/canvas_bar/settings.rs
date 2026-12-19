@@ -701,9 +701,16 @@ const TOOL_BAR_SCHEMAS: &[(&str, &[(&str, bool)])] = &[
     ]),
 ];
 
+pub(crate) fn brush_bar_key_id(key: &str) -> Option<u32> {
+    let raw = key.strip_prefix("brush/")?;
+    let id = raw.parse::<u32>().ok()?;
+    (raw == id.to_string() && crate::tools::is_valid_brush_id(id)).then_some(id)
+}
+
 pub fn is_settings_bar_key(key: &str) -> bool {
     TOOL_BAR_SCHEMAS.iter().any(|(name, _)| *name == key)
         || key.strip_prefix("filter/").is_some_and(|program| !program.is_empty())
+        || brush_bar_key_id(key).is_some()
 }
 
 pub fn resolve_bar_entries(saved: Option<&[BarEntry]>, defaults: &[(&str, bool)]) -> Vec<BarEntry> {
@@ -741,6 +748,15 @@ fn command_setting_id(command: CommandId) -> Option<&'static str> {
         CommandId::MoveLeaveCopy => "move_leave_copy",
         CommandId::TransformSnapping => "transform_snapping",
         CommandId::CenterZoomClicks => "center_zoom_clicks",
+        CommandId::EditLastStroke => "edit_last_stroke",
+        CommandId::ResetBrush => "reset_brush",
+        CommandId::LiquifyAdjust => "liquify_adjust",
+        CommandId::LiquifyReset => "liquify_reset",
+        CommandId::CloneAligned => "clone_aligned",
+        CommandId::CloneFlipHorizontal => "clone_flip_horizontal",
+        CommandId::CloneFlipVertical => "clone_flip_vertical",
+        CommandId::CloneResetOffset => "clone_reset_offset",
+        CommandId::CloneSourceArm => "clone_source_arm",
         _ => return None,
     })
 }
@@ -1194,7 +1210,128 @@ pub(super) fn patch_filter_bar_values(bar: &mut CanvasBarView, controls: &[Prope
     true
 }
 
+fn panel_row_setting_ids(panel: &crate::ToolPanelView) -> Vec<&'static str> {
+    use crate::ToolPanelRow;
+    let mut ids = Vec::new();
+    let mut push = |id: &'static str| {
+        if !ids.contains(&id) { ids.push(id); }
+    };
+    for row in &panel.rows {
+        match row {
+            ToolPanelRow::Number(n) => push(n.setting.id),
+            ToolPanelRow::Range { id, .. } => push(id),
+            ToolPanelRow::Option(opt, _) => match opt {
+                ToolOption::Numeric(s) => push(s.id),
+                ToolOption::Range { id, .. } | ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. } => push(id),
+                ToolOption::Gradient(_) => push("gradient"),
+                ToolOption::Action { state, .. } if state.id != CommandId::EditBrush => {
+                    if let Some(id) = command_setting_id(state.id) { push(id); }
+                }
+                _ => {}
+            },
+            ToolPanelRow::Dropdown { id, .. } | ToolPanelRow::Segmented { id, .. } => push(id),
+            ToolPanelRow::Check(cmd) | ToolPanelRow::Button(cmd) if cmd.command != CommandId::EditBrush => {
+                if let Some(id) = command_setting_id(cmd.command) { push(id); }
+            }
+            ToolPanelRow::Buttons { items, .. } => {
+                for cmd in items {
+                    if cmd.command != CommandId::EditBrush
+                        && let Some(id) = command_setting_id(cmd.command)
+                    {
+                        push(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    ids
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
+    pub(crate) fn brush_settings_shown_elsewhere(&self) -> bool {
+        if self.halo().is_some()
+            || self.panel_visible(Panel::ToolSettings)
+            || self.brush_settings.as_ref().is_some_and(|s| s.page == crate::brush_library::LibraryPage::Brush)
+        {
+            return true;
+        }
+        self.state.workspace.layout.panels.iter().any(|config| {
+            matches!(
+                &config.content,
+                PanelContent::Toolbar { tiles, .. }
+                    if tiles.iter().any(|t| matches!(t.control, ToolbarControl::ToolOptions { .. }))
+            ) && self.panel_visible(config.id)
+        })
+    }
+
+    pub(super) fn brush_settings_bar(&self) -> Option<SettingsBarSource> {
+        if self.state.layer_tools.tool != LayerCanvasTool::Paint
+            || self.state.settings_bar_key().is_some()
+            || self.brush_settings_shown_elsewhere()
+        {
+            return None;
+        }
+        let preset = self.state.brush.preset;
+        let base = self.tools.base_id(preset);
+        let key = format!("brush/{preset}");
+        let loc = self.localization();
+        let label = self.tools.label(preset, loc)
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| self.state.settings_bar_title(&key));
+        let ring = self.brush_ring_settings();
+        let ring_ids: Vec<&'static str> = ring.iter().map(|s| s.id).collect();
+        let panel = self.state.tool_settings_panel();
+        let panel_ids = panel_row_setting_ids(&panel);
+
+        let mut options = self.state.tool_setting_options();
+        for setting in self.bound_brush_settings() {
+            if !options.iter().any(|o| matches!(o, ToolOption::Numeric(f) if f.id == setting.id)) {
+                options.push(ToolOption::Numeric(setting));
+            }
+        }
+
+        let mut defaults: Vec<(&str, bool)> = panel_ids.iter().map(|&id| (id, ring_ids.contains(&id))).collect();
+        for &id in &ring_ids {
+            if !defaults.iter().any(|(d, _)| *d == id) {
+                defaults.push((id, true));
+            }
+        }
+        let saved = self.state.workspace.layout.bar_settings.get(&key)
+            .or_else(|| (base != preset).then(|| self.state.workspace.layout.bar_settings.get(&format!("brush/{base}"))).flatten())
+            .map(Vec::as_slice);
+        if let Some(saved_entries) = saved {
+            for entry in saved_entries {
+                if !defaults.iter().any(|(d, _)| *d == entry.id)
+                    && let Some(id) = options.iter().find_map(|o| match o {
+                        ToolOption::Numeric(f) if f.id == entry.id => Some(f.id),
+                        _ => None,
+                    })
+                {
+                    defaults.push((id, false));
+                }
+            }
+        }
+        let entries: Vec<SettingsBarEntry> = resolve_bar_entries(saved, &defaults)
+            .into_iter()
+            .map(|entry| {
+                let item = bind_setting_item(&mut options, &entry.id, loc);
+                SettingsBarEntry { id: entry.id, visible: entry.visible, item }
+            })
+            .collect();
+        if !entries.iter().any(|e| e.item.is_some()) {
+            return None;
+        }
+        let items: Vec<CanvasBarItem> = if saved.is_some() {
+            entries.iter().filter(|e| e.visible).filter_map(|e| e.item.clone()).collect()
+        } else {
+            ring_ids.iter()
+                .filter_map(|&id| entries.iter().find(|e| e.id == id && e.visible).and_then(|e| e.item.clone()))
+                .collect()
+        };
+        Some(SettingsBarSource { key, label, items, entries, completion: Vec::new() })
+    }
+
     pub(super) fn filter_settings_bar(&self) -> Option<SettingsBarSource> {
         let trial = self.filter_trial.as_ref()?;
         #[cfg(test)]

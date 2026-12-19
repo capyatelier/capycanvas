@@ -383,8 +383,15 @@ impl ToolSettingsPanel {
         let title = bar.label.as_deref().unwrap_or(fallback_title.as_ref());
         let reset_label = loc.text(layer_ui::MessageId::COMMON_RESET);
         let rows = applicable_bar_entries(bar);
+        let edit_brush = tool_key.starts_with("brush/").then(|| {
+            ctx.snapshot.tool_panel.rows.iter().find_map(|row| match row {
+                layer_ui::ToolPanelRow::Button(cmd) if cmd.command == layer_ui::CommandId::EditBrush => Some(cmd),
+                layer_ui::ToolPanelRow::Buttons { items, .. } => items.iter().find(|c| c.command == layer_ui::CommandId::EditBrush),
+                _ => None,
+            })
+        }).flatten();
         let popup = SettingsBarPopover::paint(
-            &mut ctx.paint, ctx.theme, opener, Rect::from_size(ctx.viewport), title, &reset_label, rows.len(),
+            &mut ctx.paint, ctx.theme, opener, Rect::from_size(ctx.viewport), title, &reset_label, rows.len(), edit_brush.is_some(),
         );
         if let Some(generation) = ctx.bar_editor_generation {
             ctx.bind_popover(popup.outline, opener, generation, BAR_EDITOR_SURFACE_KEY);
@@ -399,6 +406,19 @@ impl ToolSettingsPanel {
             &reset_label,
             super::PanelButtonOptions { enabled: can_reset, author_id: Some("settings-bar-reset"), ..Default::default() },
         );
+        if let (Some(footer_r), Some(cmd)) = (popup.footer, edit_brush) {
+            let edit_key = hash_key(("settings-bar-edit-brush", tool_key));
+            let edit_state = ctx.action_state(edit_key, cmd.enabled);
+            SettingsBarPopover::paint_footer_action(
+                &mut ctx.paint, ctx.theme, footer_r, cmd.icon, &cmd.label, cmd.changed, edit_state,
+            );
+            super::bind_panel_button(
+                ctx, footer_r, edit_key,
+                UiAction::Invoke { command: layer_ui::CommandId::EditBrush },
+                &cmd.label,
+                super::PanelButtonOptions { enabled: cmd.enabled, author_id: Some("settings-bar-edit-brush"), ..Default::default() },
+            );
+        }
         let drag_id = self.bar_drag.as_ref().map(|(id, _)| *id);
         let total = rows.len();
         ctx.with_scroll(popup.list, popup.content_height, |ctx, _| {
@@ -2931,7 +2951,7 @@ mod tests {
         assert!(host.has_pointer_capture());
 
         let slider_actions = switch_brush(&mut s, &mut host, &mut snap, &mut rev);
-        assert!(slider_actions.is_empty(), "session ended bar slider contact without UI queue: {slider_actions:?}");
+        assert!(slider_actions.iter().all(|a| matches!(a, UiAction::MeasureCanvasBar { .. })), "session ended bar slider contact without UI queue: {slider_actions:?}");
         assert!(!host.has_pointer_capture());
         assert!(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [tol_rect.x + tol_rect.width - 8.0, sy], viewport, 140)).into_ui_actions().next().is_none());
         assert!(s.state().notice.is_none());
@@ -2967,7 +2987,7 @@ mod tests {
         assert!(!fill_enabled(&s), "open gradient stop gesture marks session non-idle");
 
         let grad_actions = switch_brush(&mut s, &mut host, &mut snap, &mut rev);
-        assert!(grad_actions.is_empty(), "session ended gradient contact without UI queue: {grad_actions:?}");
+        assert!(grad_actions.iter().all(|a| matches!(a, UiAction::MeasureCanvasBar { .. })), "session ended gradient contact without UI queue: {grad_actions:?}");
         assert!(!host.has_pointer_capture());
         assert!(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, [bar_grad.x + bar_grad.width * 0.75, gy], viewport, 240)).into_ui_actions().next().is_none());
         assert!(s.state().notice.is_none());
@@ -3732,5 +3752,65 @@ mod tests {
         let f2 = click_all(&mut host, sig_elsewhere, 3_100_000_000);
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, f2);
         assert!((sigma_val(&snap) - default_sigma).abs() < 1e-3, "double click resets filter sigma via EffectAction::Reset");
+    }
+
+    #[test]
+    fn brush_settings_bar_popover_edit_brush_footer_and_family_fit() {
+        let desktop_vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(desktop_vp);
+        s.set_viewport(desktop_vp, [1366, 1024]).unwrap();
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, [
+            UiAction::Invoke { command: CommandId::DrawingBrush },
+        ]);
+        let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).expect("Sketch shows brush settings bar");
+        assert!(bar.key.as_deref().is_some_and(|k| k.starts_with("brush/")));
+        let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("More button on brush bar");
+        let open_more = click_center(&mut host, more_r, 100);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, open_more.into_ui_actions());
+
+        let (edit_node_id, edit_r) = a11y_bounds(&mut host, "settings-bar-edit-brush").expect("Edit Brush footer button in popover");
+        let tree = host.build_accessibility_tree();
+        let edit_node = tree.nodes.iter().find_map(|(id, n)| (*id == edit_node_id).then_some(n)).unwrap();
+        assert_eq!(edit_node.label(), Some("Edit Brush…"));
+        assert!(a11y_bounds(&mut host, "settings-bar-eye-size").is_some(), "Tool panel rows appear in popover");
+
+        let click_edit = click_center(&mut host, edit_r, 200);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, click_edit.into_ui_actions());
+        assert!(snap.brush_settings.is_some(), "clicking Edit Brush opens Brush Settings editor");
+        assert!(snap.bar_view(layer_ui::CanvasBarSlot::Settings).is_none(), "Brush Settings editor hides brush bar");
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, [
+            UiAction::Invoke { command: CommandId::EditBrush },
+        ]);
+        assert!(snap.bar_view(layer_ui::CanvasBarSlot::Settings).is_some(), "closing Brush Settings restores brush bar");
+
+        let phone_vp = [390.0, 844.0];
+        let (mut ps, mut phost, mut psnap, mut prev) = sketch_host(phone_vp);
+        ps.set_viewport(phone_vp, [390, 844]).unwrap();
+        let families = [
+            ("paint", layer_core::DefaultBrushPreset::Paintbrush as u32),
+            ("pen", layer_core::DefaultBrushPreset::GPen as u32),
+            ("watercolor", layer_core::DefaultBrushPreset::WatercolorWash as u32),
+            ("liquify", layer_core::DefaultBrushPreset::LiquifyPush as u32),
+            ("smudge", layer_core::DefaultBrushPreset::Smudge as u32),
+            ("eraser", layer_core::DefaultBrushPreset::Eraser as u32),
+        ];
+        for (vp_name, sess, h, sn, rv, vp) in [
+            ("desktop", &mut s, &mut host, &mut snap, &mut rev, desktop_vp),
+            ("phone", &mut ps, &mut phost, &mut psnap, &mut prev, phone_vp),
+        ] {
+            for (family, id) in families {
+                sync_sketch(sess, h, sn, rv, vp, [UiAction::SelectBrush { id }]);
+                let fit = sn.settings_bar_fit.as_ref().as_ref()
+                    .unwrap_or_else(|| panic!("{vp_name}/{family}: missing settings_bar_fit"));
+                let bar_bounds = sn.bar_presentation(layer_ui::CanvasBarSlot::Settings)
+                    .and_then(|p| p.layout)
+                    .map(|l| l.bounds)
+                    .unwrap_or_else(|| panic!("{vp_name}/{family}: missing settings bar layout"));
+                assert!(
+                    bar_bounds.x >= -0.5 && bar_bounds.x + bar_bounds.width <= vp[0] + 0.5 && fit.more.x + fit.more.width <= bar_bounds.width + 0.5,
+                    "{vp_name}/{family}: brush bar overflows vp={vp:?} bounds={bar_bounds:?} fit={fit:?}"
+                );
+            }
+        }
     }
 }

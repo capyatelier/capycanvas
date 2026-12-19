@@ -14146,7 +14146,7 @@ fn mounted_panel_controls_claim_only_their_own_drag_and_never_move_the_panel() {
                 PanelPart::CircleAction { .. } => ("circle button", [44., 0.]),
                 PanelPart::LocalButton { .. } => ("local button", [44., 0.]),
                 PanelPart::LayerBlendButton { .. } => ("blend button", [44., 0.]),
-                PanelPart::NumericReadout { .. } => ("readout", [44., 0.]),
+                PanelPart::NumericReadout { bar_track: None, .. } => ("readout", [44., 0.]),
                 PanelPart::Slider { vertical: false, surface: crate::panels::SliderSurface::Track, .. } => ("slider", [0., 44.]),
                 _ => continue,
             };
