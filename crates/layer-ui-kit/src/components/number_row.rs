@@ -770,47 +770,6 @@ impl NumberRowLayout {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct BarTrackFill {
-    pub track: Rect,
-    pub travel_origin: f32,
-    pub vertical: bool,
-    pub fill: f32,
-    pub zero: Option<f32>,
-    pub thumb: Option<TransformId>,
-    pub border: Border,
-    pub focus_ring: Option<FocusRing>,
-    pub state: Interaction,
-}
-
-pub(crate) fn paint_bar_track<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, spec: BarTrackFill) {
-    let (m, c) = (&theme.metrics, &theme.palette);
-    let disabled = spec.state.contains(Interaction::DISABLED);
-    let cross = if spec.vertical { spec.track.width } else { spec.track.height };
-    let radii = Radii::uniform(m.radius.control.min(cross * 0.5));
-    let trough_alpha = if theme.high_contrast { 0.12 } else { 0.08 };
-    let fill_alpha = if theme.high_contrast { 0.22 } else { 0.13 };
-    let trough = theme.state_tint(c.text.with_alpha(trough_alpha), spec.state, 0.05, 0.09);
-    ctx.declare(spec.track).radii(radii).fill(trough).border(spec.border).focus_ring(spec.focus_ring).finish();
-    let filled = c.text.with_alpha(if disabled { fill_alpha * m.form.disabled_opacity } else { fill_alpha });
-    if let Some(z) = spec.zero {
-        ctx.with_clip(spec.track, radii, |ctx| {
-            let (zx, vx) = (spec.track.x + spec.track.width * z.clamp(0.0, 1.0), spec.track.x + spec.track.width * spec.fill.clamp(0.0, 1.0));
-            if (vx - zx).abs() >= 1.0 { ctx.declare(Rect::new(zx.min(vx), spec.track.y, (vx - zx).abs(), spec.track.height)).fill(filled).finish(); }
-            ctx.declare(Rect::new(zx - 0.5, spec.track.y + 4.0, 1.0, (spec.track.height - 8.0).max(2.0))).fill(c.text.with_alpha(0.35)).finish();
-        });
-    } else if let Some(thumb) = spec.thumb {
-        let fill_rect = if spec.vertical {
-            Rect::new(spec.track.x, spec.travel_origin, spec.track.width, spec.track.height)
-        } else {
-            Rect::new(spec.travel_origin - spec.track.width, spec.track.y, spec.track.width, spec.track.height)
-        };
-        ctx.with_clip(spec.track, radii, |ctx| {
-            ctx.with_transform(thumb, |ctx| ctx.declare(fill_rect).fill(filled).finish());
-        });
-    }
-}
-
 impl NumberRow<'_> {
     pub fn paint<T, O>(
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
@@ -823,17 +782,19 @@ impl NumberRow<'_> {
                 let (m, c) = (&theme.metrics, &theme.palette);
                 let disabled = self.row_state.contains(Interaction::DISABLED);
                 let track = layout.track_rect.expect("bar slider track");
+                let radii = Radii::uniform(m.radius.control.min(track.height * 0.5));
                 let style = theme.slider_style(self.slider, ctx.tone, self.row_state);
-                paint_bar_track(ctx, theme, BarTrackFill {
-                    track,
-                    travel_origin: track.x,
-                    vertical: false,
-                    fill,
-                    zero,
-                    thumb: Some(thumb),
-                    border: style.track_border,
-                    focus_ring: style.focus_ring,
-                    state: self.row_state,
+                let trough_alpha = if theme.high_contrast { 0.12 } else { 0.08 };
+                let fill_alpha = if theme.high_contrast { 0.22 } else { 0.13 };
+                let trough = theme.state_tint(c.text.with_alpha(trough_alpha), self.row_state, 0.05, 0.09);
+                ctx.declare(track).radii(radii).fill(trough).border(style.track_border).focus_ring(style.focus_ring).finish();
+                let filled = c.text.with_alpha(if disabled { fill_alpha * m.form.disabled_opacity } else { fill_alpha });
+                ctx.with_clip(track, radii, |ctx| if let Some(z) = zero {
+                    let (zx, vx) = (track.x + track.width * z.clamp(0.0, 1.0), track.x + track.width * fill.clamp(0.0, 1.0));
+                    if (vx - zx).abs() >= 1.0 { ctx.declare(Rect::new(zx.min(vx), track.y, (vx - zx).abs(), track.height)).fill(filled).finish(); }
+                    ctx.declare(Rect::new(zx - 0.5, track.y + 4.0, 1.0, (track.height - 8.0).max(2.0))).fill(c.text.with_alpha(0.35)).finish();
+                } else {
+                    ctx.with_transform(thumb, |ctx| ctx.declare(track.translate(-track.width, 0.0)).fill(filled).finish());
                 });
                 let fg = if disabled { c.text.with_alpha(c.text.0[3] * m.form.disabled_opacity) } else { c.text };
                 let pad_x = m.spacing.md + m.spacing.xs;

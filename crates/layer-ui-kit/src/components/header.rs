@@ -22,7 +22,7 @@ use crate::components::surface::{header_chip, header_hover_glass, header_hover_t
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
 use super::controls::{
     BarButtonStyle, BarButtonSurface, ColorPair, ControlGlyph, connected_tile_radii, paint_bar_button_surface,
-    paint_divider_line, paint_tool_group_marker,
+    paint_tool_group_marker,
 };
 pub(crate) use super::controls::{DISABLED_BAR_ALPHA, bar_button_fill};
 pub use super::controls::{CanvasBarButtonDraw, paint_canvas_bar_button, paint_canvas_bar_separator};
@@ -680,8 +680,9 @@ pub fn paint_header_tool_tile<T, O>(
 
 pub(crate) fn paint_header_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect) {
     let (m, c) = (&theme.metrics, &theme.palette);
-    let length = (slot.height - 2.0 * m.header_divider_inset).max(m.spacing.separator);
-    paint_divider_line(ctx, slot, [m.spacing.separator, length], c.text.with_alpha(c.text.0[3] * m.header_divider_alpha));
+    let x = (slot.x + slot.width * 0.5).floor();
+    let line = Rect::new(x, slot.y + m.header_divider_inset, m.spacing.separator, (slot.height - 2.0 * m.header_divider_inset).max(m.spacing.separator));
+    ctx.declare(line).fill(c.text.with_alpha(c.text.0[3] * m.header_divider_alpha)).finish();
 }
 
 pub fn paint_header_clock<T, O>(
@@ -922,7 +923,7 @@ pub(super) struct OptionWidthSpec<'a> {
     pub label: &'a str,
     pub has_setting: bool,
     pub lone_slider: bool,
-    pub cap_choice_chars: bool,
+    pub toolbar: bool,
     pub tile_size: f32,
 }
 
@@ -931,7 +932,7 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
     let text_w = |text: &str| measure_text_style(text, m.typography.label, None, Some(1))[0].ceil();
     let choice_text_w = |text: &str| {
         let w = text_w(text);
-        if spec.cap_choice_chars { w.min((text_w("0") * 16.0).ceil()) } else { w }
+        if spec.toolbar { w.min((text_w("0") * 16.0).ceil()) } else { w }
     };
     let num_w = |text: &str| with_shared_measurer(|cached| {
         let style = TextStyle::new(m.typography.label.size)
@@ -1001,7 +1002,8 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
             if spec.icon_only && icon.is_some() {
                 tiles_w(if is_mode_tiles { items.len() } else { 1 })
             } else if !is_mode_tiles && spec.has_setting {
-                let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
+                let draws_icon = spec.toolbar || *segmented || face != Some(layer_ui::CanvasBarFace::ChoiceWord);
+                let icon_w = if draws_icon && icon.is_some() { m.icon.md + m.spacing.md } else { 0.0 };
                 dropdown_w(items.iter().map(|c| choice_text_w(&c.label)).fold(choice_text_w(spec.label), f32::max) + icon_w)
             } else {
                 let caption = if spec.label.is_empty() { items.first().map_or("", |c| c.label.as_ref()) } else { spec.label };
@@ -1025,7 +1027,7 @@ pub(super) fn measure_option_width(spec: &OptionWidthSpec<'_>, theme: &CapyTheme
                 spec.tile_size
             } else {
                 let caption = if spec.label.is_empty() { state.label.as_ref() } else { spec.label };
-                let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else if *checkable { m.control_height } else { 0.0 };
+                let icon_w = if icon.is_some() { m.icon.md + m.spacing.md } else if *checkable && spec.toolbar { m.control_height } else { 0.0 };
                 (text_w(caption) + icon_w + CANVAS_BAR_TEXT_PAD_X * 2.0 + CANVAS_BAR_CLEARANCE * 2.0).max(CANVAS_BAR_HEIGHT).ceil()
             }
         }
@@ -1041,7 +1043,7 @@ pub fn settings_item_width(item: &CanvasBarItem, theme: &CapyTheme, loc: &Locali
         label: item.label.as_ref(),
         has_setting: item.setting.is_some(),
         lone_slider,
-        cap_choice_chars: false,
+        toolbar: false,
         tile_size: CANVAS_BAR_HEIGHT,
     }, theme, loc)
 }
@@ -2191,6 +2193,66 @@ mod tests {
             assert_eq!(one.max_lines, 1);
             assert!(two.max_lines >= 2);
             assert!(two.text_rect.height >= 2.0 * line - 0.5, "{} < two lines of {line}", two.text_rect.height);
+        }
+    }
+
+    #[test]
+    fn floating_bar_word_menus_and_text_checks_measure_only_what_they_draw() {
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let choice = |segmented: bool, icon: &'static str| layer_ui::ToolOption::Choice {
+            id: "blend", label: "Blend".into(), segmented, labeled: true,
+            columns: None, beside: None, before: None, heading: None,
+            items: ["Normal", "Multiply"].into_iter().enumerate().map(|(i, label)| layer_ui::ToolSetItem {
+                enabled: true, disabled_reason: None, tooltip: None, label: label.into(), icon,
+                action: layer_ui::UiAction::Invoke { command: CommandId::Select }, tap_action: None,
+                selected: i == 0, preview: None, changed: false,
+            }).collect(),
+        };
+        let action = |checkable: bool| layer_ui::ToolOption::Action {
+            state: layer_ui::CommandState {
+                id: CommandId::Select, checkable, icon: None, label: "Center on clicks".into(), enabled: true,
+                disabled_reason: None, selected: true, shortcut: String::new(), tooltip: String::new(), bindings: Vec::new(),
+            },
+            checkable,
+        };
+        let item = |option, icon| CanvasBarItem {
+            option, label: "".into(), accent: false, menu: None, icon, icon_only: false, separated: false,
+            setting: Some(layer_ui::CanvasBarSetting {
+                id: "blend".into(), face: layer_ui::CanvasBarFace::ChoiceWord, row: layer_ui::CanvasBarRow::Bottom, dot_roles: Vec::new(),
+            }),
+        };
+        let measure = |option: &layer_ui::ToolOption, icon, toolbar, theme: &CapyTheme| measure_option_width(&OptionWidthSpec {
+            option, face: Some(layer_ui::CanvasBarFace::ChoiceWord), icon, icon_only: false, label: "",
+            has_setting: true, lone_slider: false, toolbar, tile_size: CANVAS_BAR_HEIGHT,
+        }, theme, &loc);
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let icon_w = theme.metrics.icon.md + theme.metrics.spacing.md;
+            let plain_menu = settings_item_width(&item(choice(false, ""), None), &theme, &loc, false);
+            assert_eq!(settings_item_width(&item(choice(false, "blend-multiply"), None), &theme, &loc, false), plain_menu);
+            assert_eq!(settings_item_width(&item(choice(false, "blend-multiply"), Some("blend-multiply")), &theme, &loc, false), plain_menu);
+            assert_eq!(
+                settings_item_width(&item(choice(true, "blend-multiply"), None), &theme, &loc, false),
+                (settings_item_width(&item(choice(true, ""), None), &theme, &loc, false) + icon_w).ceil(),
+                "a menu that shows its item's icon reserves room for it",
+            );
+            let text_action = settings_item_width(&item(action(false), None), &theme, &loc, false);
+            assert_eq!(settings_item_width(&item(action(true), None), &theme, &loc, false), text_action);
+
+            assert_eq!(measure(&choice(false, "blend-multiply"), None, true, &theme), (measure(&choice(false, ""), None, true, &theme) + icon_w).ceil());
+            assert_eq!(measure(&action(true), None, true, &theme), (measure(&action(false), None, true, &theme) + theme.metrics.control_height).ceil());
+        }
+    }
+
+    #[test]
+    fn title_bar_divider_starts_on_the_slot_centre_pixel() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let m = theme.metrics;
+            for slot in [Rect::new(100.0, 4.0, 8.0, 36.0), Rect::new(57.0, 6.0, 9.0, 48.0)] {
+                let cmds = capture_cmds([200.0, 80.0], |ctx| paint_header_divider(ctx, &theme, slot));
+                let line = cmds.iter().find_map(|c| match c { DrawCmd::QuadSdf { rect, .. } => Some(*rect), _ => None }).expect("divider");
+                assert_eq!(line, Rect::new((slot.x + slot.width * 0.5).floor(), slot.y + m.header_divider_inset, m.spacing.separator,
+                    slot.height - 2.0 * m.header_divider_inset), "{slot:?}");
+            }
         }
     }
 

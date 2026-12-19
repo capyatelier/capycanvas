@@ -568,14 +568,11 @@ mod tests {
             let Some((_, PanelPart::Slider { id: id @ (SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_)), vertical: true, tx, .. })) =
                 host.latest_layout().parts.panel(*hit) else { continue };
             let thumb = scene.display_list.commands.iter().find_map(|cmd| match cmd {
-                DrawCmd::QuadSdf { rect, transform, border_width, .. } if *transform == tx && *border_width > 0.0 => Some([rect.width, rect.height]),
+                DrawCmd::QuadSdf { rect, transform, .. } if *transform == tx => Some([rect.width, rect.height]),
                 _ => None,
             }).expect("mounted slider thumb");
             sizes.push(thumb);
             if matches!(id, SliderId::ToolbarSize(_)) {
-                assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd,
-                    DrawCmd::QuadSdf { transform, border_width, clip: Some(_), .. } if *transform == tx && *border_width == 0.0
-                )), "mounted bare size track paints clipped bar fill driven by thumb transform");
                 for cmd in &scene.display_list.commands {
                     if let DrawCmd::Polyline { vertices, .. } = cmd
                         && vertices.len() == 2 && vertices[0].width < vertices[1].width
@@ -583,10 +580,6 @@ mod tests {
                         wedge.push([vertices[0].width, vertices[1].width]);
                     }
                 }
-            } else {
-                assert!(!scene.display_list.commands.iter().any(|cmd| matches!(cmd,
-                    DrawCmd::QuadSdf { transform, border_width, clip: Some(_), .. } if *transform == tx && *border_width == 0.0
-                )), "mounted bare strength track uses uniform backing without stepped fill");
             }
         }
         let native = layer_ui::TOOLBAR_SLIDER_PAINT;
@@ -1665,105 +1658,6 @@ mod tests {
         let pressed = host.build_scene([760.0, 900.0], 1.0, Some(true), 600_000_000);
         assert_eq!(pressed.motion.declared_scales().len(), 1, "More tile scales via press_surface like other toolbar buttons");
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, mpt, [760.0, 900.0], 650_000_000));
-    }
-
-    #[test]
-    fn mounted_brush_tracks_share_bar_fill_across_workspaces_sizes_and_phone() {
-        use ctk_scene::DrawCmd;
-        let vp = [1440.0, 900.0];
-        let mut rev = 1u64;
-        let mut sync = |s: &mut UiSession<crate::tests::DummyRenderer>, host: &mut WorkspaceHost, vp: [f32; 2], dark: bool| {
-            rev += 1;
-            let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
-            let snap = UiSnapshot::from_state(s.state(), all, rev).publish_session(s, all, rev);
-            host.update_snapshot(Arc::new(snap), rev * 10_000_000);
-            host.build_scene(vp, 1.0, Some(dark), rev * 10_000_000)
-        };
-
-        for (preset, expect_bare_cues) in [(layer_ui::WorkspacePreset::Painter, true), (layer_ui::WorkspacePreset::Illustrator, false)] {
-            let mut s = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], preset);
-            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
-            for dark in [false, true] {
-                let built = sync(&mut s, &mut host, vp, dark);
-                let mut sliders_checked = 0;
-                for (rect, hit) in host.latest_layout().hits.iter() {
-                    let Some((_, PanelPart::Slider { id: id @ (SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_)), tx, .. })) =
-                        host.latest_layout().parts.panel(*hit) else { continue };
-                    sliders_checked += 1;
-                    let bare_strength = expect_bare_cues && matches!(id, SliderId::ToolbarStrength(_));
-                    let bar_fill = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
-                        DrawCmd::QuadSdf { rect, transform, border_width, clip: Some(_), .. } if *transform == tx && *border_width == 0.0 => Some(*rect),
-                        _ => None,
-                    });
-                    if bare_strength {
-                        assert!(bar_fill.is_none(), "{preset:?} dark={dark} bare strength track uses uniform backing");
-                    } else {
-                        let fill_rect = bar_fill.expect("brush track emits clipped bar fill");
-                        assert!(fill_rect.width <= 26.0 + 0.01, "{preset:?} dark={dark} vertical bar track width <= 26 px: {fill_rect:?}");
-                    }
-                    let has_cue = built.scene.display_list.commands.iter().any(|cmd| {
-                        matches!(cmd, DrawCmd::Polyline { .. }) && !cmd.world_bounds(&built.scene.transforms).intersect(*rect).is_empty()
-                    });
-                    assert_eq!(has_cue, expect_bare_cues, "{preset:?} dark={dark} bare track cues");
-                }
-                assert_eq!(sliders_checked, 2, "{preset:?} mounts size and strength brush tracks");
-            }
-        }
-
-        let mut custom = crate::tests::test_session_with_preset(Platform::Gtk, [1440, 900], layer_ui::WorkspacePreset::Illustrator);
-        let mut ws = custom.state().workspace.clone();
-        let bar = ws.layout.add_toolbar(None, "Horizontal Brush Bar", &[
-            ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider,
-        ]).unwrap();
-        let tile_ids: Vec<_> = ws.layout.panel(bar).unwrap().tiles().iter().map(|t| t.id).collect();
-        custom.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
-        for tile in tile_ids {
-            custom.dispatch(UiAction::Customize {
-                action: layer_ui::CustomizationAction::SetSliderStyle {
-                    panel: bar, tile, style: layer_ui::ToolbarSliderStyle { show_value: true, expand: false },
-                },
-            }).unwrap();
-        }
-        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
-        for style in [layer_ui::TileStyle::Small, layer_ui::TileStyle::Medium, layer_ui::TileStyle::Large, layer_ui::TileStyle::Labeled] {
-            custom.dispatch(UiAction::Customize {
-                action: layer_ui::CustomizationAction::SetTileStyle { panel: bar, style },
-            }).unwrap();
-            let built = sync(&mut custom, &mut host, vp, true);
-            let mut found = 0;
-            for (_, hit) in host.latest_layout().hits.iter() {
-                let Some((p, PanelPart::Slider { id: SliderId::ToolbarSize(_) | SliderId::ToolbarStrength(_), vertical: false, tx, .. })) =
-                    host.latest_layout().parts.panel(*hit) else { continue };
-                if p != bar { continue; }
-                found += 1;
-                let fill_rect = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
-                    DrawCmd::QuadSdf { rect, transform, border_width, clip: Some(_), .. } if *transform == tx && *border_width == 0.0 => Some(*rect),
-                    _ => None,
-                }).expect("horizontal brush track emits clipped bar fill");
-                assert!(fill_rect.height <= 26.0 + 0.01, "{style:?} horizontal bar track height <= 26 px: {fill_rect:?}");
-            }
-            assert_eq!(found, 2, "{style:?} custom horizontal bar mounts both brush tracks");
-        }
-
-        let phone_vp = [390.0, 844.0];
-        let mut phone = crate::tests::test_session_with_preset(Platform::Ios, [390, 844], layer_ui::WorkspacePreset::Painter);
-        let mut phone_host = WorkspaceHost::with_platform(Platform::Ios);
-        let built = sync(&mut phone, &mut phone_host, phone_vp, true);
-        let phone_slider_hits: Vec<_> = phone_host.latest_layout().hits.iter().filter_map(|(r, h)| {
-            matches!(phone_host.latest_layout().parts.phone(*h), Some(layer_ui_kit::components::header::phone::PhonePart::Slider(_))).then_some(*r)
-        }).collect();
-        assert_eq!(phone_slider_hits.len(), 2, "phone mounts two brush tracks");
-        for (index, slider_r) in phone_slider_hits.iter().enumerate() {
-            if index == 0 {
-                assert!(built.scene.display_list.commands.iter().any(|cmd| {
-                    matches!(cmd, DrawCmd::QuadSdf { border_width, clip: Some(_), .. } if *border_width == 0.0)
-                        && !cmd.world_bounds(&built.scene.transforms).intersect(*slider_r).is_empty()
-                }), "phone size brush track paints clipped bar fill");
-            }
-            assert!(built.scene.display_list.commands.iter().any(|cmd| {
-                matches!(cmd, DrawCmd::Polyline { .. }) && !cmd.world_bounds(&built.scene.transforms).intersect(*slider_r).is_empty()
-            }), "phone bare brush track retains taper/fade cue");
-        }
     }
 
     #[derive(Default)]

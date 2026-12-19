@@ -539,14 +539,10 @@ pub fn paint_canvas_bar_separator<T, O>(
     paint_centered_divider(ctx, theme, slot, [scale, layer_ui::DIVIDER_LENGTH]);
 }
 
-pub(super) fn paint_divider_line<T, O>(ctx: &mut PaintCtx<'_, T, O>, slot: Rect, [w, h]: [f32; 2], color: Color) -> Rect {
+pub(super) fn paint_centered_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, [w, h]: [f32; 2]) -> Rect {
     let line = Rect::new((slot.x + (slot.width - w) * 0.5).floor(), (slot.y + (slot.height - h) * 0.5).floor(), w, h);
-    ctx.declare(line).fill(color).finish();
+    ctx.declare(line).fill(theme.palette.border).finish();
     line
-}
-
-pub(super) fn paint_centered_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, size: [f32; 2]) -> Rect {
-    paint_divider_line(ctx, slot, size, theme.palette.border)
 }
 
 pub fn paint_toolbar_option_compact_number<T, O>(
@@ -1800,17 +1796,18 @@ pub fn place_tool_options<'a>(
     let m = &theme.metrics;
     let vertical = axis == Axis::Vertical;
     let button = tiles.size();
-    let sizes = tool_options_slot_sizes(options, style, tiles, axis, rect, theme, loc);
+    let sizes = tool_options_slot_sizes(options, style, axis, rect, theme, loc);
     let fit = layer_ui::tool_options_layout(rect.width, rect.height, axis, &sizes, button, tiles.gap());
     for (i, (option, slot)) in options.iter().zip(fit.fields).enumerate() {
         let Some(slot) = slot else { continue };
         let r = bounds_to_rect(slot).translate(rect.x, rect.y);
         let inset = |min| Rect::new(r.x, r.y + m.spacing.sm, r.width, (r.height - m.spacing.lg).max(min));
+        let bar_row = ctk::place(r, Span::FILL, Span::Center { size: r.height.min(m.tile_size) });
         let face = layer_ui::tool_option_face(option);
         let id = layer_ui::option_setting_id(option).unwrap_or("");
         let (r, field) = match option {
             ToolOption::Numeric(s) if vertical || !style.sliders => (r, F::Number(s, ToolNumberStyle::Compact { vertical, icon: layer_ui::tool_setting_icon(s.id) }, None)),
-            ToolOption::Numeric(s) if face == Face::Count => (r, F::Count(s)),
+            ToolOption::Numeric(s) if face == Face::Count => (bar_row, F::Count(s)),
             ToolOption::Numeric(s) => (r, F::Number(s, ToolNumberStyle::Bar { icon: (!style.text).then(|| layer_ui::tool_setting_icon(s.id)) }, None)),
             ToolOption::Range { label, bounds: [lo, hi], .. } => (if vertical { r } else { super::header::canvas_bar_control_rect(r, theme) }, F::Range(label, [lo, hi], vertical)),
             ToolOption::Choice { segmented: true, items, .. } if vertical => (r, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Segmented { vertical: items.len() > 1 && r.height > r.width }, 1)),
@@ -1818,7 +1815,7 @@ pub fn place_tool_options<'a>(
             ToolOption::Choice { id, label, segmented, items, .. } => match resolve_tool_option_choice(id, face, *segmented, items) {
                 None => (super::header::canvas_bar_control_rect(r, theme), F::Buttons(ToolChoices::Items(items), ToolControlStyle::Segmented { vertical: false }, 1)),
                 Some(Face::ChoiceWord) => (super::header::canvas_bar_control_rect(r, theme), F::Menu(label, ToolChoices::Items(items), 3, CapyMenuButton::ChoiceField)),
-                Some(face) => (r, F::BarChoice { id, label, face, items, icon: layer_ui::tool_option_icon(id, option) }),
+                Some(face) => (bar_row, F::BarChoice { id, label, face, items, icon: layer_ui::tool_option_icon(id, option) }),
             },
             ToolOption::Checklist { items, .. } => (if vertical { r } else { super::header::canvas_bar_control_rect(r, theme) }, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Check { compact: true }, 4)),
             ToolOption::Gradient(control) => (if vertical { inset(tbm::OPTION_BTN_MIN_HEIGHT) } else { super::header::canvas_bar_control_rect(r, theme) }, F::Gradient(control)),
@@ -1829,7 +1826,7 @@ pub fn place_tool_options<'a>(
             ToolOption::Action { state, checkable } if *checkable && layer_ui::tool_option_icon(id, option).is_none() => {
                 (super::header::canvas_bar_control_rect(r, theme), F::Buttons(ToolChoices::One(ToolChoiceItem::Command(state)), ToolControlStyle::Check { compact: true }, 2))
             }
-            ToolOption::Action { state, checkable } => (r, F::BarAction { state, checkable: *checkable }),
+            ToolOption::Action { state, checkable } => (bar_row, F::BarAction { state, checkable: *checkable }),
             ToolOption::Property { .. } | ToolOption::Levels { .. } => continue,
         };
         place(i, r, field);
@@ -2053,7 +2050,6 @@ pub fn paint_tool_controls<T, O>(
 pub fn tool_options_slot_sizes(
     options: &[ToolOption],
     style: ToolOptionsStyle,
-    tiles: layer_ui::TileStyle,
     axis: Axis,
     rect: Rect,
     theme: &CapyTheme,
@@ -2063,7 +2059,7 @@ pub fn tool_options_slot_sizes(
     let m = &theme.metrics;
     let vertical = axis == Axis::Vertical;
     let tile_size = m.tile_size;
-    let row_h = rect.height.min(tiles.size()[1]);
+    let row_h = rect.height.min(tile_size);
     options
         .iter()
         .map(|opt| match opt {
@@ -2102,7 +2098,7 @@ pub fn tool_options_slot_sizes(
                 };
                 let w = super::header::measure_option_width(&super::header::OptionWidthSpec {
                     option: opt, face: Some(face), icon, icon_only, label,
-                    has_setting: true, lone_slider: false, cap_choice_chars: true, tile_size: row_h,
+                    has_setting: true, lone_slider: false, toolbar: true, tile_size: row_h,
                 }, theme, loc);
                 [w, row_h]
             }
@@ -2146,7 +2142,7 @@ mod tests {
                 tap_action: None, selected: true, preview: None, changed: false,
             }],
         };
-        let slot = tool_options_slot_sizes(&[choice], ToolOptionsStyle::default(), layer_ui::TileStyle::Small, Axis::Horizontal,
+        let slot = tool_options_slot_sizes(&[choice], ToolOptionsStyle::default(), Axis::Horizontal,
             Rect::new(0., 0., 1400., 36.), &theme, &loc)[0];
         let cap = (measure_text_width_shared("0", theme.metrics.typography.label).ceil() * 16.0).ceil();
         let expected = (cap + theme.metrics.icon.md + theme.metrics.spacing.md + theme.metrics.icon.chevron + theme.metrics.spacing.sm + 20.0 + 10.0).ceil();
@@ -2803,9 +2799,9 @@ mod tests {
         let options = vec![ToolOption::Numeric(tol), ToolOption::Numeric(corners)];
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let rect = Rect::new(0.0, 0.0, 800.0, 36.0);
-            let text_sizes = tool_options_slot_sizes(&options, ToolOptionsStyle { text: true, sliders: true }, layer_ui::TileStyle::Small, Axis::Horizontal, rect, &theme, &loc);
-            let icon_sizes = tool_options_slot_sizes(&options, ToolOptionsStyle { text: false, sliders: true }, layer_ui::TileStyle::Small, Axis::Horizontal, rect, &theme, &loc);
-            let compact_sizes = tool_options_slot_sizes(&options, ToolOptionsStyle { text: true, sliders: false }, layer_ui::TileStyle::Small, Axis::Horizontal, rect, &theme, &loc);
+            let text_sizes = tool_options_slot_sizes(&options, ToolOptionsStyle { text: true, sliders: true }, Axis::Horizontal, rect, &theme, &loc);
+            let icon_sizes = tool_options_slot_sizes(&options, ToolOptionsStyle { text: false, sliders: true }, Axis::Horizontal, rect, &theme, &loc);
+            let compact_sizes = tool_options_slot_sizes(&options, ToolOptionsStyle { text: true, sliders: false }, Axis::Horizontal, rect, &theme, &loc);
             assert!(text_sizes[0][0] >= 118.0, "text bar slider min 118 px: {:?}", text_sizes[0]);
             assert!(icon_sizes[0][0] >= 96.0 && icon_sizes[0][0] <= text_sizes[0][0], "icon bar slider min 96 px: {:?}", icon_sizes[0]);
             assert_eq!(compact_sizes[0][0], 36.0, "compact mode keeps single tile width");
@@ -2866,7 +2862,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_options_size_large_modes_count_fill_and_zoom_joined_choices_without_overlap() {
+    fn tool_options_keep_modes_counters_icon_menus_and_toggles_36_px_tall_and_zoom_choices_joined() {
         with_shared_measurer(|measure| measure.fonts().wait_until_ready());
         let theme = CapyTheme::light_default();
         let loc = Localizer::shared(layer_ui::UiLanguage::English);
@@ -2891,21 +2887,6 @@ mod tests {
         corners.label = "Corners".into();
         corners.numeric = layer_ui::NumericControl::number(3.0, 20.0, 1.0, 0);
 
-        let large_rect = Rect::new(0.0, 0.0, 1400.0, 72.0);
-        let large_opts = vec![modes, ToolOption::Numeric(corners)];
-        let large_sizes = tool_options_slot_sizes(&large_opts, ToolOptionsStyle::default(), layer_ui::TileStyle::Large, Axis::Horizontal, large_rect, &theme, &loc);
-        assert_eq!(large_sizes[0], [4.0 * 72.0 + 3.0 * layer_ui::TILE_GAP, 72.0]);
-        assert!(large_sizes[1][0] >= 2.0 * 72.0 + 2.0 * layer_ui::TILE_GAP + 32.0);
-        let mut large_slots = Vec::new();
-        place_tool_options(&large_opts, ToolOptionsSlot { style: ToolOptionsStyle::default(), tiles: layer_ui::TileStyle::Large, axis: Axis::Horizontal, rect: large_rect }, &theme, &loc, |i, r, _| {
-            large_slots.push((i, r));
-        });
-        assert_eq!(large_slots.len(), 2);
-        let last_mode_tile = super::super::header::canvas_bar_tile_rect(large_slots[0].1, 3);
-        assert!(last_mode_tile.max_x() <= large_slots[0].1.max_x() + 0.01 && last_mode_tile.max_x() <= large_slots[1].1.x);
-        let (dec, readout, inc) = super::super::header::canvas_bar_count_rects(large_slots[1].1, &theme);
-        assert!(dec.max_x() < readout.x && readout.max_x() < inc.x && readout.width >= 32.0);
-
         let source = ToolOption::Choice {
             id: "selection-source", label: "Lines From".into(), segmented: true, labeled: true,
             columns: None, beside: None, before: None, heading: None,
@@ -2916,6 +2897,30 @@ mod tests {
             columns: None, beside: None, before: None, heading: None,
             items: vec![item("Auto", "close-gap", true), item("Off", "close-gap", false)],
         };
+
+        let tile = theme.metrics.tile_size;
+        let tall_opts = vec![modes, ToolOption::Numeric(corners), source.clone(), close_gaps.clone()];
+        for tiles in [layer_ui::TileStyle::Medium, layer_ui::TileStyle::Large] {
+            let height = tiles.size()[1];
+            let rect = Rect::new(0.0, 0.0, 1400.0, height);
+            let sizes = tool_options_slot_sizes(&tall_opts, ToolOptionsStyle::default(), Axis::Horizontal, rect, &theme, &loc);
+            assert_eq!(sizes[0], [4.0 * tile + 3.0 * layer_ui::TILE_GAP, tile], "{tiles:?} mode tiles");
+            assert!(sizes[1][0] >= 2.0 * tile + 2.0 * layer_ui::TILE_GAP + 32.0 && sizes[1][1] == tile, "{tiles:?} counter {:?}", sizes[1]);
+            assert_eq!([sizes[2], sizes[3]], [[tile, tile]; 2], "{tiles:?} icon menu and toggle");
+            let mut slots = Vec::new();
+            place_tool_options(&tall_opts, ToolOptionsSlot { style: ToolOptionsStyle::default(), tiles, axis: Axis::Horizontal, rect }, &theme, &loc, |i, r, _| {
+                slots.push((i, r));
+            });
+            assert_eq!(slots.len(), 4);
+            for (i, r) in &slots {
+                assert_eq!((r.y, r.height), ((height - tile) * 0.5, tile), "{tiles:?} field {i} keeps the 36 px row");
+            }
+            let last_mode_tile = super::super::header::canvas_bar_tile_rect(slots[0].1, 3);
+            assert!(last_mode_tile.max_x() <= slots[0].1.max_x() + 0.01 && last_mode_tile.max_x() <= slots[1].1.x);
+            let (dec, readout, inc) = super::super::header::canvas_bar_count_rects(slots[1].1, &theme);
+            assert!(dec.max_x() < readout.x && readout.max_x() < inc.x && readout.width >= 32.0 && dec.height == tile);
+        }
+
         let zoom_click = ToolOption::Choice {
             id: "zoom-click", label: "Click".into(), segmented: true, labeled: true,
             columns: None, beside: None, before: None, heading: None,
@@ -2923,7 +2928,7 @@ mod tests {
         };
         let small_rect = Rect::new(0.0, 0.0, 1400.0, 36.0);
         let small_opts = vec![source, close_gaps, zoom_click];
-        let small_sizes = tool_options_slot_sizes(&small_opts, ToolOptionsStyle::default(), layer_ui::TileStyle::Small, Axis::Horizontal, small_rect, &theme, &loc);
+        let small_sizes = tool_options_slot_sizes(&small_opts, ToolOptionsStyle::default(), Axis::Horizontal, small_rect, &theme, &loc);
         assert_eq!(small_sizes[0][0], 36.0, "selection-source reserves one icon tile, not 3");
         assert_eq!(small_sizes[1][0], 36.0, "close-gaps reserves one toggle tile, not 2");
         let mut zoom_is_segmented = false;
