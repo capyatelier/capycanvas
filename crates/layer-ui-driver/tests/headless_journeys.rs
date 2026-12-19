@@ -12,7 +12,7 @@ use layer_ui_app::{LAYERS_LIST_NODE_ID, TargetQuery};
 use layer_ui_driver::headless::{HeadlessApp, HeadlessAppConfig, HeadlessInputDriver};
 use layer_ui_driver::protocol::{DriverInput, JourneySession};
 use ctk_headless::{
-    HeadlessEvent, ImeEvent, KEYSYM_ESCAPE, KeyEvent, KeyModifiers, PopupSlot, PresentationMode,
+    HeadlessEvent, ImeEvent, KEYSYM_ESCAPE, KeyEvent, KeyModifiers, PresentationMode,
 };
 use std::time::Duration;
 
@@ -363,29 +363,14 @@ fn scripted_popup_open_present_and_dismiss_journey() {
         .expect("menu:main target");
     let menu_center = rect_center(menu_rect);
 
-    headless.app().clear_popup_frames();
-    let click_ns = headless.clock().now_ns();
     headless.pointer_click(menu_center);
     headless.sync_shell();
 
     assert!(
         headless.wait_until(Duration::from_secs(10), || {
             headless.app().menu_popup_mapped()
-                && headless
-                    .app()
-                    .popup_frames()
-                    .iter()
-                    .any(|f| f.is_menu && f.presented_ns >= click_ns)
         }),
-        "menu popup did not map and present"
-    );
-    assert!(headless.presentation().popup_presents() > 0);
-    assert!(
-        headless
-            .presentation()
-            .acked_popup_configures()
-            .iter()
-            .any(|(slot, _, _)| *slot == PopupSlot::Menu)
+        "in-window menu did not open and present"
     );
 
     headless.press_escape();
@@ -429,11 +414,14 @@ fn scripted_popup_open_present_and_dismiss_journey() {
         headless.wait_until(Duration::from_secs(10), || headless.app().menu_popup_mapped()),
         "menu popup did not reopen"
     );
-    headless.dismiss_popup(PopupSlot::Menu);
+    headless.pointer_click([
+        (area[0] + area[2] * 0.5) as f32,
+        (area[1] + area[3] * 0.5) as f32,
+    ]);
     headless.sync_shell();
     assert!(
         headless.wait_until(Duration::from_secs(10), || !headless.app().menu_popup_mapped()),
-        "menu popup did not dismiss on explicit PopupDismiss"
+        "in-window menu did not dismiss on outside click"
     );
 
     headless.close();
@@ -1716,7 +1704,7 @@ fn dropped_photos_become_layers_and_dropped_drawings_open_in_a_new_tab() {
     let canvas = rect_center(headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical.map(|v| v as f32));
     let drop = |file: &std::path::Path, landed: &dyn Fn(&layer_ui::UiSnapshot) -> bool| {
         headless.inject(HeadlessEvent::Drop(DropInput {
-            phase: DropPhase::Drop, surface: None, position_logical: canvas, kinds: DataKinds::FILES,
+            phase: DropPhase::Drop, position_logical: canvas, kinds: DataKinds::FILES,
             payload: Some(DataPayload { files: vec![FileHandle::local(file)], ..DataPayload::default() }),
             feedback: Default::default(), time_ns: headless.clock().now_ns(),
         }));
@@ -1747,14 +1735,14 @@ fn input_injected_before_an_idle_wait_has_reached_the_app_when_the_wait_returns(
     for _ in 0..20 {
         let feedback = DropFeedback::default();
         headless.inject(HeadlessEvent::Drop(DropInput {
-            phase: DropPhase::Enter, surface: None, position_logical: canvas, kinds: DataKinds::FILES,
+            phase: DropPhase::Enter, position_logical: canvas, kinds: DataKinds::FILES,
             payload: Some(DataPayload { files: vec![layer_ui_owner::FileHandle::local("Photo.png")], ..DataPayload::default() }),
             feedback: feedback.clone(), time_ns: headless.clock().now_ns(),
         }));
         headless.wait_idle(Duration::from_secs(10)).unwrap();
         assert_eq!(feedback.accepts(), Some(true), "the app has answered the drag by the time it reports idle");
         headless.inject(HeadlessEvent::Drop(DropInput {
-            phase: DropPhase::Leave, surface: None, position_logical: canvas, kinds: DataKinds::FILES, payload: None,
+            phase: DropPhase::Leave, position_logical: canvas, kinds: DataKinds::FILES, payload: None,
             feedback: DropFeedback::default(), time_ns: headless.clock().now_ns(),
         }));
     }
@@ -1778,7 +1766,7 @@ fn file_drags_explain_refusals_on_the_canvas_and_drop_onto_layer_rows_and_tabs()
     let drag = |phase, at: [f32; 2], files: &[&std::path::Path]| {
         let feedback = DropFeedback::default();
         headless.inject(HeadlessEvent::Drop(DropInput {
-            phase, surface: None, position_logical: at, kinds: DataKinds::FILES,
+            phase, position_logical: at, kinds: DataKinds::FILES,
             payload: Some(DataPayload { files: files.iter().map(FileHandle::local).collect(), ..DataPayload::default() }),
             feedback: feedback.clone(), time_ns: headless.clock().now_ns(),
         }));
@@ -4399,7 +4387,6 @@ fn drop_files_on_canvas(headless: &HeadlessApp, files: Vec<std::path::PathBuf>) 
     ] {
         headless.inject(HeadlessEvent::Drop(DropInput {
             phase,
-            surface: None,
             position_logical: pos,
             kinds: DataKinds::FILES,
             payload,

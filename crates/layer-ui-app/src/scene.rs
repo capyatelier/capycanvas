@@ -25,7 +25,7 @@ use crate::inventory::WorkspaceInventory;
 use crate::overlays::{
     build_canvas_overlay, build_popups_overlay, canvas_overlay_visible,
     close_menu_in, handle_canvas_pointer, handle_popups_key, handle_popups_pointer,
-    is_active_menu_valid, popups_overlay_visible,
+    is_active_menu_valid, is_active_menu_valid_in, popups_overlay_visible,
 };
 use crate::panel_ctx::PanelRenderOutput;
 use crate::panels::{AppIntent, PanelEvent, PanelPart};
@@ -568,6 +568,11 @@ impl CapyComponent {
             (Self::Workspace | Self::Group(..) | Self::Drawer(..) | Self::CollapsedColumn(..), I::Scroll(scroll)) => workspace::wheel(ctx, hit_target, scroll),
             (Self::Workspace, I::SecondaryClick(_)) if hit_target.is_some_and(|hit| matches!(ctx.layout().parts.workspace(hit), Some(workspace::WorkspacePart::CanvasViewInfo))) =>
                 ctx.state_mut().workspace.zoom.open(),
+            (Self::Workspace, I::Key(key, _)) => {
+                let Some(part) = ctx.focused_hit().and_then(|hit| ctx.layout().parts.workspace(hit)) else { return Update::ignored() };
+                let Some(snap) = ctx.state().snapshot.clone() else { return Update::ignored() };
+                ctx.state_mut().workspace.zoom.handle_key(key, part, &snap).unwrap_or_else(Update::ignored)
+            }
             (Self::Workspace | Self::Group(..) | Self::Drawer(..), I::Pointer(ev, _)) => {
                 { let layout = ctx.layout_arc(); WorkspaceController::handle_pointer_in(ctx.state_mut(), &layout, ev, hit_target, hit_rect) }
             }
@@ -1324,10 +1329,11 @@ pub(crate) fn build_scene_inner(
     let phone_sliders_effect = assembly.effects.push(Some(zen_effect), (1.0 - phone_sheet_progress).clamp(0.0, 1.0));
     let phone_settings_bar_effect = assembly.effects.push(Some(zen_effect), phone_settings_bar_opacity);
     let mut splice = assembly.splice_target();
+    let usable_viewport = crate::host::usable_popup_rect(viewport, chrome.insets);
     let frame = BuildFrameCtx {
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, expansion: expansion.as_ref(), bridges: &bridges, splice_moved: &splice_moved,
         header_geometry: header_geom.as_deref(), theme, chrome,
-        zen_effect, zen_fading, zen_hidden, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
+        zen_effect, zen_fading, zen_hidden, launch, optimistic_sdr, viewport, usable_viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
         gallery, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.has_layout_motion(), document_stand_in_texture,
@@ -1372,6 +1378,23 @@ pub(crate) fn build_scene_inner(
     DockTabSnapshot::retain_live(&mut tabs, &live_tab_groups);
     state.workspace.tabs.finish_frame();
     let parts = crate::targets::ScenePartTables(state.parts_builder.snapshot());
+    let crossed_phone_line = was_phone.zip(resolved_owned.as_ref().map(|r| r.phone.is_some())).is_some_and(|(was, is)| was != is);
+    if let Some(snap) = snapshot.as_deref()
+        && (crossed_phone_line || !is_active_menu_valid_in(state, components.mounts(), snap, &assembly.hits, &parts))
+    {
+        close_menu_in(components, state, now_ns, &mut unmount_out);
+    }
+    let menu_class = state.popups.open_menu_key().map(crate::popup::AppPopupKey::menu_class).unwrap_or_default();
+    if let Some((bounds, rev)) = state.popups.paint_menus_in_window(
+        &mut assembly.splice_target(), viewport, scale, menu_class, &theme,
+    ) {
+        let expanded = bounds.expand(CAPY_METRICS.dirty_expand_pad);
+        let id = ctk::WidgetId::keyed(
+            ctk::WidgetId::from_raw(std::num::NonZeroU64::new(1).unwrap()),
+            "window-menus",
+        );
+        damage.record(id, rev, bounds, expanded, vec![expanded]);
+    }
     let scroll_bindings = assembly.hits.scroll_bindings(&assembly.scrolls, |hit| parts.scroll_key(*hit));
     state.panels.sync_rename_box();
     state.panels.sync_pending_reveals();
@@ -1482,6 +1505,7 @@ pub(crate) fn build_scene_inner(
     if let Some(inv) = inventory { inv.record_text_runs(&scene); }
     if !scene.full_redraw { scene.dirty_rects.extend(scroll_damage); }
     components.publish_input_receipts(&mut scene.hit_regions);
+    scene.hit_regions.4 = state.popups.presented_menu();
     let previous = &state.layout;
     let header_geom = header_geom.map(|header| match &previous.header_geometry {
         Some(last) if last == &header => last.clone(),
@@ -1511,20 +1535,14 @@ pub(crate) fn build_scene_inner(
         theme: Some(theme),
         hits: Arc::new(hits), parts, tabs, bridges, drawers, expansion, resolved: resolved_owned,
         header_geometry: header_geom, optimistic_layout: opt_layout.map(Arc::new), snapshot: state.snapshot.clone(),
-        maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport,
-        scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, semantics: None,
+        maximized: chrome.maximized, copied: state.copied, zen_hidden, scale, viewport, usable_viewport,
+        scroll_bindings: Arc::new(scroll_bindings), sampled_scroll_offsets: None, semantics: None, menu_a11y: None,
     });
     components.reconcile_long_press_target(&state.layout.hits);
     let pruned_upd = components.drain_pruned_focus(&mut CapyEventCtx::new(
         state, &[], components.focused_node(), now_ns,
     ));
     state.apply_update(components, pruned_upd, &mut unmount_out);
-    let crossed_phone_line = was_phone.zip(state.layout.resolved.as_ref().map(|r| r.phone.is_some())).is_some_and(|(was, is)| was != is);
-    if let Some(snap) = snapshot.as_deref()
-        && (crossed_phone_line || !is_active_menu_valid(state, components.mounts(), snap, true))
-    {
-        close_menu_in(components, state, now_ns, &mut unmount_out);
-    }
     let snap = snapshot.as_deref();
     let command_bar_measure = snap
         .and_then(|snap| snap.bar_view(layer_ui::CanvasBarSlot::Command).map(|bar| (snap, bar)))
@@ -1599,7 +1617,7 @@ fn gallery_layout(
     let phone = resolved.is_some_and(|r| r.phone.is_some());
     layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_progress(
         viewport,
-        chrome.insets.safe_area,
+        chrome.insets.header_clearance(),
         chrome.insets.keyboard.bottom,
         phone,
         chrome.rtl,
@@ -1867,11 +1885,20 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
         if let Some(opener) = opener && !opener.is_empty() {
             let a11y_parent = if f.settings_bar.is_some() { a11y::SETTINGS_BAR_NODE_ID } else { a11y::WORKSPACE_CONTAINER_NODE_ID };
             let scope = out.begin_overlay();
-            crate::panel_ctx::paint_mounted_panel(
-                s, f, &f.theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
-                opener, a11y_parent, snap, None, None, &mut output,
-            );
-            out.end_surface_overlay(scope, generation);
+            let pivot = [
+                (opener.x + opener.width * 0.5).clamp(f.usable_viewport.x, f.usable_viewport.max_x()),
+                (opener.y + opener.height * 0.5).clamp(f.usable_viewport.y, f.usable_viewport.max_y()),
+            ];
+            let transform = s.allocator.id_for(crate::property_nodes::PropertyTarget::BarEditor);
+            out.popover_surface(("bar-editor", generation), f.theme.metrics.motion.menu(), transform, pivot, |out| {
+                out.with_focus_scope(ctk::FocusScopeId::popover(generation), ctk::FocusScopeKind::Popover, |out| {
+                    crate::panel_ctx::paint_mounted_panel(
+                        s, f, &f.theme, out, PanelSlot::SettingsBarPopover, Panel::ToolSettings,
+                        opener, a11y_parent, snap, None, None, &mut output,
+                    );
+                });
+            });
+            out.end_overlay(scope);
         }
     }
 }

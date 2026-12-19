@@ -51,7 +51,7 @@ import java.io.File
 import java.util.TimeZone
 
 object CtkShell {
-    private val layerNames = arrayOf("ctk-canvas", "ctk-menu", "ctk-tooltip")
+    private val layerNames = arrayOf("ctk-canvas", "ctk-tooltip")
     private const val CHOOSER_REQUEST = 0x4300
     private const val CHOOSER_IDS = 256
     private const val APP_TYPE = "ctk.app.type"
@@ -278,8 +278,9 @@ object CtkShell {
         }
     }
 
-    fun focusChanged(activity: Activity, focused: Boolean) {
+    fun focusChanged(activity: Activity, presence: Int, focused: Boolean) {
         if (focused) hideSystemBars(activity)
+        nativeFocusChanged(presence, focused)
     }
 
     fun back() = nativeBack()
@@ -851,6 +852,7 @@ object CtkShell {
     @JvmStatic private external fun nativeTrimMemory(level: Int)
     @JvmStatic private external fun nativeInsets(presence: Int, safeTop: Float, safeRight: Float, safeBottom: Float, safeLeft: Float, cutoutTop: Float, cutoutRight: Float, cutoutBottom: Float, cutoutLeft: Float, barsTop: Float, barsRight: Float, barsBottom: Float, barsLeft: Float, keyboard: Float, topLeft: Float, topRight: Float, bottomRight: Float, bottomLeft: Float, gestureTop: Float, gestureRight: Float, gestureBottom: Float, gestureLeft: Float, barsVisible: Boolean)
     @JvmStatic private external fun nativeBack()
+    @JvmStatic private external fun nativeFocusChanged(presence: Int, focused: Boolean)
     @JvmStatic private external fun nativeBackGesture(phase: Int, progress: Float)
     @JvmStatic private external fun nativeGalleryChanged()
     @JvmStatic private external fun nativeDisplay(sdk: Int, wideGamut: Boolean, hdrTypes: IntArray, maxLuminance: Float)

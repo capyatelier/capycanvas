@@ -223,7 +223,9 @@ impl ScenePartTables {
     }
     pub(crate) fn scroll_key(&self, hit: LocalHit) -> Option<ScrollAreaKey> {
         match self.resolve(hit)? {
-            Part::Panel(_, PanelPart::ScrollArea { key, .. }) | Part::Overlay(OverlayPart::DialogBody(key)) => Some(*key),
+            Part::Panel(_, PanelPart::ScrollArea { key, .. })
+            | Part::Overlay(OverlayPart::DialogBody(key)) => Some(*key),
+            Part::Workspace(WorkspacePart::ZoomScroll(key)) => Some(key),
             Part::PhoneMenu(PhoneMenuPart::Page) => Some(crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key()),
             Part::Gallery(GalleryPart::Background | GalleryPart::Item(_) | GalleryPart::ItemTitle(_) | GalleryPart::RenameField) => {
                 Some(layer_ui_kit::components::gallery::gallery_scroll_key())

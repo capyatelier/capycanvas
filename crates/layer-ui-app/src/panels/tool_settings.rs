@@ -362,8 +362,8 @@ impl ToolSettingsPanel {
     fn paint_command_bar_group_popover(&self, ctx: &mut PanelContentContext<'_>, opener: Rect, group: layer_ui::CanvasBarEditorGroup) {
         let rows: Vec<_> = ctx.snapshot.tool_panel.rows.iter().filter(|row| group.matches_row(row)).cloned().collect();
         if rows.is_empty() { return; }
-        ctx.panel_clip = Rect::from_size(ctx.viewport);
-        let vp = Rect::from_size(ctx.viewport);
+        let vp = ctx.usable_viewport;
+        ctx.panel_clip = vp;
         let m = ctx.theme.metrics;
         let (width, content_width) = layer_ui_kit::components::number_row::PanelPopover::titled_width(vp);
         let list = ToolSettingsList::new(&rows, content_width, m.spacing.sm);
@@ -371,11 +371,12 @@ impl ToolSettingsPanel {
         let (surface, body) = layer_ui_kit::components::number_row::PanelPopover::titled(
             &mut ctx.paint, ctx.theme, opener, vp, &title, width, list.height(),
         );
+        ctx.panel_clip = surface.outline.bounds();
         if let Some(generation) = ctx.bar_editor_generation {
-            ctx.bind_popover(surface.outline, opener, generation, BAR_EDITOR_SURFACE_KEY);
+            ctx.bind_popover(surface.outline, opener, generation, BAR_EDITOR_SURFACE_KEY, true);
         }
-        ctx.with_scroll(body, list.height(), |ctx, scope| {
-            list.fields(body, scope.offset_y, &m, |idx, r, field| {
+        ctx.with_scroll(body, list.height(), |ctx, _| {
+            list.fields(Rect { height: list.height(), ..body }, 0.0, &m, |idx, r, field| {
                 self.controls.paint_field(ctx, None, idx, r, field, None);
             });
         });
@@ -384,7 +385,8 @@ impl ToolSettingsPanel {
     fn paint_settings_bar_popover(&self, ctx: &mut PanelContentContext<'_>, opener: Rect) {
         let Some(bar) = ctx.snapshot.bar_view(CanvasBarSlot::Settings) else { return };
         let Some(tool_key) = bar.key.as_deref() else { return };
-        ctx.panel_clip = Rect::from_size(ctx.viewport);
+        let vp = ctx.usable_viewport;
+        ctx.panel_clip = vp;
         let loc = &ctx.snapshot.settings.localization;
         let fallback_title = loc.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
         let title = bar.label.as_deref().unwrap_or(fallback_title.as_ref());
@@ -401,11 +403,12 @@ impl ToolSettingsPanel {
         let touch_targets = ctx.snapshot.settings.platform.touch_primary();
         let has_toggle = !tool_key.starts_with("filter/");
         let popup = SettingsBarPopover::paint(
-            &mut ctx.paint, ctx.theme, opener, Rect::from_size(ctx.viewport), title, &reset_label, rows.len(),
+            &mut ctx.paint, ctx.theme, opener, vp, title, &reset_label, rows.len(),
             SettingsBarPopoverOptions { has_position, touch_targets, has_toggle, has_footer: edit_brush.is_some() },
         );
+        ctx.panel_clip = popup.outline.bounds();
         if let Some(generation) = ctx.bar_editor_generation {
-            ctx.bind_popover(popup.outline, opener, generation, BAR_EDITOR_SURFACE_KEY);
+            ctx.bind_popover(popup.outline, opener, generation, BAR_EDITOR_SURFACE_KEY, true);
         }
         let reset_key = hash_key(("settings-bar-reset", tool_key));
         let can_reset = ctx.snapshot.layout.workspace.layout.bar_settings.contains_key(tool_key);
@@ -417,64 +420,9 @@ impl ToolSettingsPanel {
             &reset_label,
             super::PanelButtonOptions { enabled: can_reset, author_id: Some("settings-bar-reset"), ..Default::default() },
         );
-        if let Some(pos_r) = popup.position_row {
-            let active_pos = ctx.snapshot.layout.workspace.layout.settings_bar_position;
-            let active_idx = layer_ui::SettingsBarPosition::ALL.iter().position(|&p| p == active_pos).unwrap_or(4);
-            let pos_keys = layer_ui::SettingsBarPosition::ALL.map(|p| hash_key(("settings-bar-position", tool_key, p)));
-            let states = pos_keys.map(|k| ctx.action_state(k, true));
-            let pos_label = loc.text(layer_ui::MessageId::WORKSPACE_BAR_POSITION);
-            let cells = SettingsBarPopover::paint_position_row(&mut ctx.paint, ctx.theme, pos_r, &pos_label, active_idx, states, touch_targets);
-            for ((&pos, &cell), &key) in layer_ui::SettingsBarPosition::ALL.iter().zip(&cells).zip(&pos_keys) {
-                let author = format!("settings-bar-position-{}", pos.slug());
-                let label = pos.localized_label(loc);
-                super::bind_panel_button(
-                    ctx, cell, key,
-                    UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: pos } },
-                    &label,
-                    super::PanelButtonOptions {
-                        role: accesskit::Role::RadioButton,
-                        toggled: Some(pos == active_pos),
-                        icon_only: true,
-                        author_id: Some(&author),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-        if let Some(toggle_r) = popup.toggle {
-            let toggle_key = hash_key(("settings-bar-show-toggle", tool_key));
-            let checked = ctx.snapshot.layout.workspace.layout.tool_settings_bar;
-            let toggle_label = layer_ui::CommandId::ShowToolSettingsBar.localized_label(loc);
-            let toggle_state = ctx.action_state(toggle_key, true);
-            SettingsBarPopover::paint_toggle(&mut ctx.paint, ctx.theme, toggle_r, checked, &toggle_label, toggle_state);
-            super::bind_panel_button(
-                ctx, toggle_r, toggle_key,
-                UiAction::Invoke { command: layer_ui::CommandId::ShowToolSettingsBar },
-                &toggle_label,
-                super::PanelButtonOptions {
-                    role: accesskit::Role::MenuItemCheckBox,
-                    toggled: Some(checked),
-                    author_id: Some("settings-bar-show-toggle"),
-                    ..Default::default()
-                },
-            );
-        }
-        if let (Some(footer_r), Some(cmd)) = (popup.footer, edit_brush) {
-            let edit_key = hash_key(("settings-bar-edit-brush", tool_key));
-            let edit_state = ctx.action_state(edit_key, cmd.enabled);
-            SettingsBarPopover::paint_footer_action(
-                &mut ctx.paint, ctx.theme, footer_r, cmd.icon, &cmd.label, cmd.changed, edit_state,
-            );
-            super::bind_panel_button(
-                ctx, footer_r, edit_key,
-                UiAction::Invoke { command: layer_ui::CommandId::EditBrush },
-                &cmd.label,
-                super::PanelButtonOptions { enabled: cmd.enabled, author_id: Some("settings-bar-edit-brush"), ..Default::default() },
-            );
-        }
         let drag_id = self.bar_drag.as_ref().map(|(id, _)| *id);
         let total = rows.len();
-        ctx.with_scroll(popup.list, popup.content_height, |ctx, _| {
+        ctx.with_scroll(popup.list, popup.body_height, |ctx, _| {
             for (vis_idx, &(full_idx, entry, item)) in rows.iter().enumerate() {
                 let row_id = hash_key(entry.id.as_str());
                 let icon = item.icon;
@@ -620,6 +568,62 @@ impl ToolSettingsPanel {
                     ctx.parts.declare_tip(&PanelPartKey::BarReorderGrip(row_id), label);
                 }
             }
+            popup.paint_divider(&mut ctx.paint, ctx.theme);
+            if let Some(pos_r) = popup.position_row {
+                let active_pos = ctx.snapshot.layout.workspace.layout.settings_bar_position;
+                let active_idx = layer_ui::SettingsBarPosition::ALL.iter().position(|&p| p == active_pos).unwrap_or(4);
+                let pos_keys = layer_ui::SettingsBarPosition::ALL.map(|p| hash_key(("settings-bar-position", tool_key, p)));
+                let states = pos_keys.map(|k| ctx.action_state(k, true));
+                let pos_label = loc.text(layer_ui::MessageId::WORKSPACE_BAR_POSITION);
+                let cells = SettingsBarPopover::paint_position_row(&mut ctx.paint, ctx.theme, pos_r, &pos_label, active_idx, states, touch_targets);
+                for ((&pos, &cell), &key) in layer_ui::SettingsBarPosition::ALL.iter().zip(&cells).zip(&pos_keys) {
+                    let author = format!("settings-bar-position-{}", pos.slug());
+                    let label = pos.localized_label(loc);
+                    super::bind_panel_button(
+                        ctx, cell, key,
+                        UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: pos } },
+                        &label,
+                        super::PanelButtonOptions {
+                            role: accesskit::Role::RadioButton,
+                            toggled: Some(pos == active_pos),
+                            icon_only: true,
+                            author_id: Some(&author),
+                            ..Default::default()
+                        },
+                    );
+                }
+            }
+            if let Some(toggle_r) = popup.toggle {
+                let toggle_key = hash_key(("settings-bar-show-toggle", tool_key));
+                let checked = ctx.snapshot.layout.workspace.layout.tool_settings_bar;
+                let toggle_label = layer_ui::CommandId::ShowToolSettingsBar.localized_label(loc);
+                let toggle_state = ctx.action_state(toggle_key, true);
+                SettingsBarPopover::paint_toggle(&mut ctx.paint, ctx.theme, toggle_r, checked, &toggle_label, toggle_state);
+                super::bind_panel_button(
+                    ctx, toggle_r, toggle_key,
+                    UiAction::Invoke { command: layer_ui::CommandId::ShowToolSettingsBar },
+                    &toggle_label,
+                    super::PanelButtonOptions {
+                        role: accesskit::Role::MenuItemCheckBox,
+                        toggled: Some(checked),
+                        author_id: Some("settings-bar-show-toggle"),
+                        ..Default::default()
+                    },
+                );
+            }
+            if let (Some(footer_r), Some(cmd)) = (popup.footer, edit_brush) {
+                let edit_key = hash_key(("settings-bar-edit-brush", tool_key));
+                let edit_state = ctx.action_state(edit_key, cmd.enabled);
+                SettingsBarPopover::paint_footer_action(
+                    &mut ctx.paint, ctx.theme, footer_r, cmd.icon, &cmd.label, cmd.changed, edit_state,
+                );
+                super::bind_panel_button(
+                    ctx, footer_r, edit_key,
+                    UiAction::Invoke { command: layer_ui::CommandId::EditBrush },
+                    &cmd.label,
+                    super::PanelButtonOptions { enabled: cmd.enabled, author_id: Some("settings-bar-edit-brush"), ..Default::default() },
+                );
+            }
         });
         if let Some((source_id, drag)) = &self.bar_drag
             && let Some((vis_idx, &(_, _, item))) = rows.iter().enumerate().find(|(_, (_, e, _))| hash_key(e.id.as_str()) == *source_id)
@@ -709,7 +713,7 @@ impl ToolSettingsPanel {
                         let text = numeric.compact_text(f64::from(value));
                         let track_r = canvas_bar_color_track_rects(slot_rect, ctx.theme, numeric).0;
                         let vp = Rect::from_size(ctx.viewport);
-                        ctx.with_overlay(None, |ctx| {
+                        ctx.with_overlay(|ctx| {
                             paint_canvas_bar_track_pill(&mut ctx.paint, ctx.theme, bar_rect, track_r, vp, &control.label, &text);
                         });
                     }
@@ -801,11 +805,13 @@ impl ToolSettingsPanel {
     }
 
     pub(super) fn popover_opener(&self, mount: ctk::MountId, primary: bool) -> Option<accesskit::NodeId> {
-        let key = if let Some(id) = self.dynamics.open_key() {
-            PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(id))))
-        } else if matches!(self.bar_editor.open_key(), Some(BarPopoverTarget::Settings(_))) {
-            PanelPartKey::Local(SETTINGS_BAR_MORE_KEY)
-        } else { return None };
+        let key = match self.dynamics.open_key() {
+            Some(id) => PanelPartKey::Local(hash_key(("tool-setting-inputs", SliderId::ToolSetting(id)))),
+            None => match self.bar_editor.open_key()? {
+                BarPopoverTarget::Settings(_) => PanelPartKey::Local(SETTINGS_BAR_MORE_KEY),
+                BarPopoverTarget::CommandGroup { context, .. } => return crate::overlays::canvas_bar_more_node(context),
+            },
+        };
         let node = crate::panel_ctx::panel_button_base_node(Panel::ToolSettings, &key)?;
         Some(crate::panel_ctx::scoped_panel_node((!primary).then_some(mount), node))
     }
@@ -897,10 +903,10 @@ impl PanelModule for ToolSettingsPanel {
             let loc = &ctx.snapshot.settings.localization;
             let vp = Rect::from_size(ctx.viewport);
             let generation = self.dynamics.generation(ctx.panel_mount);
-            ctx.with_overlay(Some(generation), |ctx| {
+            ctx.with_overlay(|ctx| {
                 let title = loc.text(layer_ui::MessageId::BRUSH_SETTINGS_PEN_DYNAMICS);
                 let popup = layer_ui_kit::components::number_row::PenDynamicsPopover::paint(&mut ctx.paint, ctx.theme, anchor, vp, &title, setting);
-                ctx.bind_popover(popup.outline, anchor, generation, DYNAMICS_SURFACE);
+                ctx.bind_popover(popup.outline, anchor, generation, DYNAMICS_SURFACE, false);
                 for (i, dynamic) in setting.details.dynamics.iter().enumerate() {
                     let amount = &dynamic.setting;
                     let rect = popup.row(i);
@@ -1449,10 +1455,10 @@ impl NumericPanelControls {
                 super::SliderSurface::Scrub
             };
             (PanelPart::Slider {
-                id: id.clone(), tx: thumb, track_offset: track.translate(-layout.hit_rect.x, -layout.hit_rect.y), vertical, surface, numeric: numeric.clone(), value,
+                id: id.clone(), tx: thumb, track_offset: track.translate(-layout.hit_rect.x, -layout.hit_rect.y).scale(ctx.paint.surface_scale()), vertical, surface, numeric: numeric.clone(), value,
             }, accessible)
         });
-        let bar_track = is_bar.then(|| track.translate(-layout.readout_rect.x, -layout.readout_rect.y));
+        let bar_track = is_bar.then(|| track.translate(-layout.readout_rect.x, -layout.readout_rect.y).scale(ctx.paint.surface_scale()));
         ctx.mount_numeric_row(id.clone(), slider_part, numeric, value, layout, editor, bar_track);
         if layout.track_rect.is_some() {
             ctx.parts.declare_tip(&PanelPartKey::Slider(id.clone()), tooltip);
@@ -2402,6 +2408,7 @@ mod tests {
         assert!(open.needs_rebuild);
         rev += 1;
         let pop_scene = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert!(pop_scene.scene.hit_regions.1.expect("settings-bar-more popover").consume_outside);
         let pop_texts: Vec<_> = pop_scene.scene.display_list.commands.iter().filter_map(|c| match c {
             ctk_scene::DrawCmd::TextRun(run) => Some(run.text.to_string()),
             _ => None,
@@ -2608,6 +2615,7 @@ mod tests {
         let _ = click_center(&mut host, more_rect, 450);
         rev += 1;
         let pop_scene = host.build_scene(viewport, 1.0, Some(true), rev);
+        assert!(pop_scene.scene.hit_regions.1.expect("settings-bar-more popover").consume_outside);
         let pop_texts: Vec<_> = pop_scene.scene.display_list.commands.iter().filter_map(|c| match c {
             ctk_scene::DrawCmd::TextRun(run) => Some(run.text.to_string()),
             _ => None,
@@ -3353,7 +3361,8 @@ mod tests {
             );
             assert!(open.popup_changed, "More button opens menu");
             *rev += 2;
-            let _ = host.build_scene(viewport, 1.0, Some(true), *rev);
+            let built = host.build_scene(viewport, 1.0, Some(true), *rev);
+            assert!(built.scene.hit_regions.4.is_some(), "canvas-bar-more menu");
             let label = group.label(s.localization());
             let tree = host.build_accessibility_tree();
             let (item_id, _) = tree.nodes.iter().find(|(_, n)| {
@@ -3365,7 +3374,8 @@ mod tests {
             );
             assert!(click.needs_rebuild, "clicking {label} opens editor popover");
             *rev += 2;
-            let _ = host.build_scene(viewport, 1.0, Some(true), *rev);
+            let built = host.build_scene(viewport, 1.0, Some(true), *rev);
+            assert!(built.scene.hit_regions.1.expect("canvas-bar-more editor popover").consume_outside);
         };
         let bounds_host = |preset: layer_ui::WorkspacePreset| {
             let mut s = UiSession::blank_localized(
@@ -4804,6 +4814,7 @@ mod tests {
         let (_, tmore) = a11y_bounds(&mut thost, "settings-bar-more").expect("tablet more");
         let topen = click_center(&mut thost, tmore, 100);
         sync_sketch(&mut ts, &mut thost, &mut tsnap, &mut trev, tablet_vp, topen.into_ui_actions());
+        let _ = thost.build_scene(tablet_vp, 1.0, Some(true), 400_000_000);
         let rects: Vec<_> = P::ALL.iter().map(|p| a11y_bounds(&mut thost, &format!("settings-bar-position-{}", p.slug())).expect("tablet pos cell").1).collect();
         for (i, r) in rects.iter().enumerate() {
             assert!(r.width >= 44.0 && r.height >= 44.0, "tablet position cell {i} must be >= 44x44: {r:?}");
@@ -5627,5 +5638,636 @@ mod tests {
         let _ = host.build_scene(vp, 1.0, Some(true), t);
         let settled_set = bar_rect(&mut host, "settings-bar").expect("settled settings bar");
         assert!((settled_set.x - set_target.x).abs() < 1.0, "settings bar settles at target: {settled_set:?} vs {set_target:?}");
+    }
+
+    #[test]
+    fn menus_editors_and_zoom_stay_within_safe_area_above_keyboard_and_resized_window() {
+        let mut s = UiSession::blank_localized(
+            TestRenderer, [1280, 900], Platform::Gtk, Localizer::shared(UiLanguage::English),
+        ).unwrap();
+        let wlayout = layer_ui::WorkspacePreset::Illustrator.layout(Platform::Gtk);
+        let wcap = layer_ui::WorkspaceCapture::from_template(&wlayout).unwrap();
+        s.adopt_workspace(layer_ui::PreparedWorkspace::new(wcap).unwrap()).unwrap();
+        let _ = s.finish_workspace_startup();
+        s.set_viewport([1280., 900.], [1280, 900]).unwrap();
+        s.set_host_attention(true);
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut chrome = ctk::WindowChromeState::default();
+        chrome.insets.safe_area = ctk::EdgeInsets { left: 16.0, top: 24.0, right: 16.0, bottom: 20.0 };
+        chrome.insets.keyboard.bottom = 320.0;
+        host.set_window_chrome(chrome);
+        let full_snap = |s: &mut UiSession<TestRenderer>| {
+            let change = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
+            Arc::new(snapshot_of(s).publish_session(s, change, 1))
+        };
+        let snap = full_snap(&mut s);
+        host.update_snapshot(snap.clone(), 1);
+        let _ = host.build_scene([1280., 900.], 1.0, Some(true), 10);
+        host.record_submitted_scene(1);
+        let _ = host.ack_scene_presented_retaining(1, 1);
+
+        let file_r = host.target_rect(crate::TargetQuery::Menu(layer_ui::ApplicationMenu::File)).expect("File menu");
+        assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, file_r, 20));
+        let resized = [900., 680.];
+        let expected_usable = Rect::new(16.0, 24.0, 868.0, 336.0);
+        let shift_tab = ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_TAB,
+            utf8: String::new(),
+            modifiers: ctk::KeyModifiers { shift: true, ..Default::default() },
+        };
+        let enter = key_press(ctk::text_edit::KEYSYM_RETURN, "");
+        let built = host.build_scene(resized, 1.0, Some(true), 30);
+        host.record_submitted_scene(2);
+        let _ = host.ack_scene_presented_retaining(2, 2);
+        let menu_rect = built.scene.hit_regions.menu().expect("open File menu").panes[0].outline.rect;
+        assert!(menu_rect.x >= expected_usable.x - 0.5 && menu_rect.y >= expected_usable.y - 0.5
+            && menu_rect.max_x() <= expected_usable.max_x() + 0.5 && menu_rect.max_y() <= expected_usable.max_y() + 0.5,
+            "first resized frame must clamp menu inside independent usable rect: {menu_rect:?} vs {expected_usable:?}");
+        assert_eq!(host.popup_viewport(), expected_usable, "presentation ack must keep independent usable viewport");
+        assert!(host.close_menu_popup());
+
+        let zoom_r = host.target_rect(crate::TargetQuery::CanvasViewInfo).expect("Zoom pill");
+        let zc = [zoom_r.x + zoom_r.width * 0.5, zoom_r.y + zoom_r.height * 0.5];
+        host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, zc, resized, 40);
+        host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, zc, resized, 41);
+        let zoom_built = host.build_scene(resized, 1.0, Some(true), 400_000_000);
+        host.record_submitted_scene(3);
+        let _ = host.ack_scene_presented_retaining(3, 3);
+        let zoom_rect = zoom_built.scene.hit_regions.1.expect("zoom popover").bounds.rect;
+        assert!(zoom_rect.x >= expected_usable.x - 0.5 && zoom_rect.y >= expected_usable.y - 0.5
+            && zoom_rect.max_x() <= expected_usable.max_x() + 0.5 && zoom_rect.max_y() <= expected_usable.max_y() + 0.5,
+            "zoom popover must stay inside independent usable rect: {zoom_rect:?} vs {expected_usable:?}");
+        let zoom_center = [zoom_rect.x + zoom_rect.width * 0.5, zoom_rect.y + zoom_rect.height * 0.5];
+        let zoom_binding = *host.latest_layout().scroll_bindings.iter()
+            .find_map(|(_, b)| (b.viewport_rect.intersect(zoom_rect) == b.viewport_rect && b.max_scroll_y > 20.0).then_some(b))
+            .expect("Zoom popover must have a scrollable binding with >20 px overflow");
+        let overscan_row = host.latest_layout().hits.iter()
+            .filter_map(|(r, h)| matches!(host.latest_layout().parts.workspace(*h), Some(crate::workspace::WorkspacePart::ZoomItem(_)))
+                .then_some(*r))
+            .find(|r| r.y >= zoom_binding.viewport_rect.max_y() - 0.5 && r.y < zoom_binding.viewport_rect.max_y() + 20.0)
+            .expect("out.hit must retain overscan row hit just below Zoom viewport");
+        let small_scroll = host.scroll_event(zoom_center, [0.0, 20.0], 405_000_000);
+        assert!(small_scroll.consumed && !small_scroll.needs_rebuild,
+            "20 px scroll below 44 px threshold must scroll without rebuilding");
+        let sampled_offsets: Arc<[(ScrollAreaKey, f32)]> = host.direct_scroll_targets().into_iter()
+            .map(|t| (t.key, t.offset_y)).collect::<Vec<_>>().into();
+        assert!(host.ack_presented_scrolls(3, sampled_offsets));
+        let exposed_y = ((overscan_row.y - 20.0) + (overscan_row.max_y() - 20.0).min(zoom_binding.viewport_rect.max_y())) * 0.5;
+        let exposed_pt = [overscan_row.x + overscan_row.width * 0.5, exposed_y];
+        let _ = host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, exposed_pt, resized, 406_000_000);
+        let small_tap = host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, exposed_pt, resized, 407_000_000);
+        assert!(small_tap.ui_actions().next().is_some(),
+            "tapping a Zoom row exposed by a 20 px scroll before rebuild must still activate it");
+        if host.mounted_popover_scope().is_none() {
+            host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, zc, resized, 408_000_000);
+            host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, zc, resized, 409_000_000);
+            let _ = host.build_scene(resized, 1.0, Some(true), 409_500_000);
+            host.record_submitted_scene(4);
+            let _ = host.ack_scene_presented_retaining(4, 4);
+        }
+        let rev_out = host.key_event(&shift_tab, 410_000_000);
+        assert!(rev_out.consumed, "Shift+Tab inside Zoom must focus and reveal the last control");
+        let _ = host.build_scene(resized, 1.0, Some(true), 420_000_000);
+        host.record_submitted_scene(5);
+        let _ = host.ack_scene_presented_retaining(5, 5);
+        let last_zoom_btn_idx = snap.zoom_menu.as_deref().unwrap().buttons.len() - 1;
+        let last_zoom_hit = host.latest_layout().hits.iter().find_map(|(r, h)| {
+            (host.latest_layout().parts.workspace(*h) == Some(crate::workspace::WorkspacePart::ZoomButton(last_zoom_btn_idx))).then_some(*r)
+        }).expect("last Zoom button must be visible after focus reveal");
+        assert!(last_zoom_hit.max_y() <= zoom_rect.max_y() + 0.5 && last_zoom_hit.y >= zoom_rect.y - 0.5,
+            "revealed last Zoom button must fit inside zoom outline: {last_zoom_hit:?} vs {zoom_rect:?}");
+        let activated_zoom = host.key_event(&enter, 430_000_000);
+        let expected_zoom_btn = snap.zoom_menu.as_deref().unwrap().buttons[last_zoom_btn_idx].id;
+        assert!(activated_zoom.ui_actions().any(|a| *a == UiAction::Invoke { command: expected_zoom_btn }),
+            "activating revealed last Zoom button must invoke {expected_zoom_btn:?}: {:?}",
+            activated_zoom.ui_actions().collect::<Vec<_>>());
+        let _ = host.dismiss_transient(None);
+
+        let mut ps = UiSession::blank_localized(
+            TestRenderer, [900, 680], Platform::Gtk, Localizer::shared(UiLanguage::English),
+        ).unwrap();
+        let pwlayout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
+        let pwcap = layer_ui::WorkspaceCapture::from_template(&pwlayout).unwrap();
+        ps.adopt_workspace(layer_ui::PreparedWorkspace::new(pwcap).unwrap()).unwrap();
+        let _ = ps.finish_workspace_startup();
+        ps.set_viewport(resized, [900, 680]).unwrap();
+        ps.set_host_attention(true);
+        let mut phost = WorkspaceHost::with_platform(Platform::Gtk);
+        phost.set_accessibility_active(true);
+        phost.set_window_chrome(chrome);
+        let mut psnap = Arc::new(snapshot_of(&ps));
+        phost.update_snapshot(psnap.clone(), 1);
+        let _ = phost.build_scene(resized, 1.0, Some(true), 60);
+        let (more_id, _) = a11y_bounds(&mut phost, "settings-bar-more").expect("settings bar More");
+        let _ = phost.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: more_id, data: None },
+            65,
+        );
+        let _ = phost.build_scene(resized, 1.0, Some(true), 66);
+        let ed_built = phost.build_scene(resized, 1.0, Some(true), 400_000_000);
+        let ed_rect = ed_built.scene.hit_regions.1.expect("settings bar editor").bounds.rect;
+        assert!(ed_rect.x >= expected_usable.x - 0.5 && ed_rect.y >= expected_usable.y - 0.5
+            && ed_rect.max_x() <= expected_usable.max_x() + 0.5 && ed_rect.max_y() <= expected_usable.max_y() + 0.5,
+            "settings bar editor must stay inside independent usable rect: {ed_rect:?} vs {expected_usable:?}");
+        for (_, node) in phost.build_accessibility_tree().nodes {
+            if node.author_id().is_some_and(|id| id.starts_with("settings-bar-") && id != "settings-bar" && id != "settings-bar-more")
+                && let Some(b) = node.bounds()
+            {
+                assert!(b.y0 as f32 >= ed_rect.y - 0.5 && b.y1 as f32 <= ed_rect.max_y() + 0.5,
+                    "settings editor child {:?} must stay inside editor outline above keyboard: {b:?} vs {ed_rect:?}",
+                    node.author_id());
+            }
+        }
+        assert!(phost.key_event(&shift_tab, 410_000_000).consumed);
+        let _ = phost.build_scene(resized, 1.0, Some(true), 420_000_000);
+        let ed_scroll_y = phost.latest_layout().scroll_bindings.iter()
+            .map(|(_, b)| b.built_offset_y)
+            .max_by(f32::total_cmp)
+            .unwrap_or(0.0);
+        assert!(ed_scroll_y > 0.5, "Settings editor must actually overflow and scroll to positive offset on Shift+Tab: {ed_scroll_y}");
+        let ed_sb = phost.latest_layout().hits.iter().find_map(|(_, h)| {
+            phost.latest_layout().parts.with_panel(*h, |_, p| match p {
+                PanelPart::Scrollbar { track, .. } => Some(*track),
+                _ => None,
+            }).flatten()
+        }).expect("Settings editor overflow must paint its scrollbar inside the popup");
+        assert!(ed_sb.band().x >= ed_rect.x - 0.5 && ed_sb.band().max_x() <= ed_rect.max_x() + 0.5,
+            "Settings editor scrollbar must sit inside placed popup, not at window edge: {:?} vs {ed_rect:?}", ed_sb.band());
+        let (_, last_ed_bounds) = a11y_bounds(&mut phost, "settings-bar-edit-brush")
+            .expect("Settings editor last control (Edit Brush) must be revealed inside viewport");
+        assert!(last_ed_bounds.y >= ed_rect.y - 0.5 && last_ed_bounds.y + last_ed_bounds.height <= ed_rect.max_y() + 0.5,
+            "revealed last Settings editor control must fit inside outline: {last_ed_bounds:?} vs {ed_rect:?}");
+        let activated_ed = phost.key_event(&enter, 430_000_000);
+        assert!(activated_ed.ui_actions().any(|a| matches!(a,
+            UiAction::CanvasBarEdit { action, .. }
+                if matches!(action.as_ref(), UiAction::Invoke { command: layer_ui::CommandId::EditBrush }))),
+            "activating revealed last Settings editor control must invoke EditBrush: {:?}",
+            activated_ed.ui_actions().collect::<Vec<_>>());
+        let _ = phost.dismiss_transient(None);
+        let _ = phost.build_scene(resized, 1.0, Some(true), 600_000_000);
+
+        let mut tight_chrome = chrome;
+        tight_chrome.insets.keyboard.bottom = 520.0;
+        let tight_usable = Rect::new(16.0, 24.0, 868.0, 136.0);
+        phost.set_window_chrome(tight_chrome);
+        let mut rev = 700_000_000u64;
+        sync_sketch(&mut ps, &mut phost, &mut psnap, &mut rev, resized, [
+            UiAction::Invoke { command: layer_ui::CommandId::Crop },
+        ]);
+        let (cmd_more_id, _) = a11y_bounds(&mut phost, "canvas-bar-more").expect("command bar More");
+        let _ = phost.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: cmd_more_id, data: None },
+            rev + 1,
+        );
+        let _ = phost.build_scene(resized, 1.0, Some(true), rev + 2);
+        let label = layer_ui::CanvasBarEditorGroup::CropSize.label(ps.localization());
+        let size_item = phost.build_accessibility_tree().nodes.into_iter()
+            .find(|(_, n)| n.role() == accesskit::Role::MenuItem && n.label() == Some(label.as_ref()))
+            .expect("Size menu item").0;
+        let _ = phost.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: size_item, data: None },
+            rev + 3,
+        );
+        let _ = phost.build_scene(resized, 1.0, Some(true), rev + 4);
+        let cmd_built = phost.build_scene(resized, 1.0, Some(true), rev + 400_000_000);
+        let cmd_rect = cmd_built.scene.hit_regions.1.expect("command group editor").bounds.rect;
+        assert!(cmd_rect.x >= tight_usable.x - 0.5 && cmd_rect.y >= tight_usable.y - 0.5
+            && cmd_rect.max_x() <= tight_usable.max_x() + 0.5 && cmd_rect.max_y() <= tight_usable.max_y() + 0.5,
+            "command group editor must stay inside independent tight usable rect: {cmd_rect:?} vs {tight_usable:?}");
+        assert!(phost.key_event(&shift_tab, rev + 410_000_000).consumed);
+        let _ = phost.build_scene(resized, 1.0, Some(true), rev + 420_000_000);
+        let cmd_scroll_y = phost.latest_layout().scroll_bindings.iter()
+            .map(|(_, b)| b.built_offset_y)
+            .max_by(f32::total_cmp)
+            .unwrap_or(0.0);
+        assert!(cmd_scroll_y > 0.5, "Crop Size editor must actually overflow and scroll to positive offset under tight viewport: {cmd_scroll_y}");
+        let cmd_sb = phost.latest_layout().hits.iter().find_map(|(_, h)| {
+            phost.latest_layout().parts.with_panel(*h, |_, p| match p {
+                PanelPart::Scrollbar { track, .. } => Some(*track),
+                _ => None,
+            }).flatten()
+        }).expect("Crop Size overflow must paint its scrollbar inside the popup");
+        assert!(cmd_sb.band().x >= cmd_rect.x - 0.5 && cmd_sb.band().max_x() <= cmd_rect.max_x() + 0.5,
+            "Crop Size scrollbar must sit inside placed popup, not at window edge: {:?} vs {cmd_rect:?}", cmd_sb.band());
+        let focused_cmd = phost.focused_a11y_node().expect("focused last control in command group editor");
+        let cmd_tree = phost.build_accessibility_tree();
+        let (_, last_cmd_node) = cmd_tree.nodes.iter().find(|(id, _)| *id == focused_cmd)
+            .expect("last command group control node");
+        assert_eq!(last_cmd_node.author_id(), Some("tool-setting-crop_height"),
+            "last enabled control in Crop Size must be crop_height");
+        let last_cmd_bounds = last_cmd_node.bounds().expect("last command group control bounds");
+        assert!(last_cmd_bounds.y0 as f32 >= cmd_rect.y - 0.5 && last_cmd_bounds.y1 as f32 <= cmd_rect.max_y() + 0.5,
+            "revealed last command group control must fit inside outline: {last_cmd_bounds:?} vs {cmd_rect:?}");
+        assert!(phost.key_event(&enter, rev + 430_000_000).consumed);
+        assert!(phost.ime_state().enabled, "activating revealed crop_height must open inline numeric editing");
+        for (i, ch) in "320".chars().enumerate() {
+            let _ = phost.key_event(&key_press(ch as u32, &ch.to_string()), rev + 440_000_000 + i as u64);
+        }
+        let committed_cmd = phost.key_event(&enter, rev + 450_000_000);
+        assert!(committed_cmd.ui_actions().any(|a| matches!(a,
+            UiAction::CanvasBarEdit { action, .. }
+                if matches!(action.as_ref(), UiAction::SetToolSetting { id, value } if id == "crop_height" && (*value - 320.0).abs() < 0.5))),
+            "committing revealed crop_height must set crop_height to 320: {:?}",
+            committed_cmd.ui_actions().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mounted_bar_editors_and_zoom_animate_entrance_and_exit_with_blur_and_drop_hits_on_close() {
+        let vp = [1280., 800.];
+        let mut s = UiSession::blank_localized(
+            TestRenderer, [1280, 800], Platform::Gtk, Localizer::shared(UiLanguage::English),
+        ).unwrap();
+        let wlayout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
+        let wcap = layer_ui::WorkspaceCapture::from_template(&wlayout).unwrap();
+        s.adopt_workspace(layer_ui::PreparedWorkspace::new(wcap).unwrap()).unwrap();
+        let _ = s.finish_workspace_startup();
+        s.set_viewport(vp, [1280, 800]).unwrap();
+        s.set_host_attention(true);
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let snap = Arc::new(snapshot_of(&s));
+        host.update_snapshot(snap, 1);
+        let _ = host.build_scene(vp, 1.0, Some(true), 1_000_000_000);
+        let (_, bar_laid) = a11y_bounds(&mut host, "settings-bar").expect("settings bar");
+
+        let popover_fade = |scene: &ctk_scene::SceneTransaction| {
+            scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::Popover { transform, effect, glass: Some(ctk_scene::GlassMode::ElevatedBlur), .. } => {
+                    Some((*transform, scene.effects.effective_opacity(*effect), scene.transforms.world_scale(*transform)[0]))
+                }
+                _ => None,
+            })
+        };
+        let check_fade = |host: &mut WorkspaceHost, name: &str, open: &dyn Fn(&mut WorkspaceHost, u64)| {
+            let t0 = 2_000_000_000u64;
+            open(host, t0);
+            let _ = host.build_scene(vp, 1.0, Some(true), t0);
+            let mid_in = host.build_scene(vp, 1.0, Some(true), t0 + 50_000_000);
+            assert!(mid_in.scene.hit_regions.1.is_some(), "{name} hits active during entrance");
+            let (pop_tx, in_op, in_sc) = popover_fade(&mid_in.scene).unwrap_or_else(|| panic!("{name} mid-entrance popover"));
+            assert!(in_op > 0.0 && in_op < 1.0 && in_sc > 0.95 && in_sc < 1.0, "{name} entrance fade: op={in_op} sc={in_sc}");
+            if name == "settings-bar-more" {
+                let bar_tx = mid_in.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    ctk_scene::DrawCmd::GlassPanel { rect, transform, .. }
+                    | ctk_scene::DrawCmd::GlassPath { rect, transform, .. } if *rect == bar_laid => Some(*transform),
+                    _ => None,
+                }).expect("settings bar glass transform");
+                assert_ne!(bar_tx, pop_tx, "settings bar and More editor must not share a TransformId");
+                assert_eq!(mid_in.scene.transforms.world_scale(bar_tx), [1.0, 1.0], "More entrance must not scale the settings bar");
+                let pop_off = mid_in.scene.transforms.world_offset(pop_tx);
+                assert!(pop_off[0] > 1.0 && pop_off[1] > 1.0, "More entrance must scale around its opener pivot, got {pop_off:?}");
+            }
+
+            let settled = host.build_scene(vp, 1.0, Some(true), t0 + 300_000_000);
+            assert_eq!(popover_fade(&settled.scene).map(|(_, op, sc)| (op, sc)), Some((1.0, 1.0)), "{name} settles opaque");
+
+            let t_close = t0 + 400_000_000;
+            let _ = host.dismiss_transient(None);
+            let _ = host.build_scene(vp, 1.0, Some(true), t_close);
+            let mid_out = host.build_scene(vp, 1.0, Some(true), t_close + 40_000_000);
+            assert!(mid_out.scene.hit_regions.1.is_none(), "{name} must drop hits immediately on close");
+            let (_, out_op, _) = popover_fade(&mid_out.scene).unwrap_or_else(|| panic!("{name} mid-exit popover"));
+            assert!(out_op > 0.0 && out_op < 1.0, "{name} mid-exit opacity {out_op}");
+
+            let done = host.build_scene(vp, 1.0, Some(true), t_close + 250_000_000);
+            assert!(popover_fade(&done.scene).is_none(), "{name} clears after exit");
+        };
+        let (more_id, _) = a11y_bounds(&mut host, "settings-bar-more").expect("settings bar More");
+        check_fade(&mut host, "settings-bar-more", &|host, t0| {
+            let _ = host.apply_accessibility_action(
+                accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: more_id, data: None },
+                t0,
+            );
+        });
+
+        let _ = s.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetSettingsBarPosition { position: layer_ui::SettingsBarPosition::TopRight },
+        }).unwrap();
+        let moved_snap = Arc::new(snapshot_of(&s));
+        host.update_snapshot(moved_snap, 2);
+        let t_slide = 3_000_000_000u64;
+        let _ = host.build_scene(vp, 1.0, Some(true), t_slide);
+        let (_, moved_bar_laid) = a11y_bounds(&mut host, "settings-bar").expect("moved settings bar");
+        let t_open = t_slide + 30_000_000;
+        let _ = host.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: more_id, data: None },
+            t_open,
+        );
+        let _ = host.build_scene(vp, 1.0, Some(true), t_open);
+        let mid_moved = host.build_scene(vp, 1.0, Some(true), t_open + 50_000_000);
+        let (bar_tx, _) = mid_moved.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::GlassPanel { rect, transform, .. }
+            | ctk_scene::DrawCmd::GlassPath { rect, transform, .. }
+                if (rect.width - moved_bar_laid.width).abs() < 1.0 && (rect.height - moved_bar_laid.height).abs() < 1.0 =>
+            {
+                Some((*transform, cmd.world_bounds(&mid_moved.scene.transforms)))
+            }
+            _ => None,
+        }).expect("sliding settings bar glass");
+        let (pop_tx, pop_world) = mid_moved.scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::Popover { transform, glass: Some(ctk_scene::GlassMode::ElevatedBlur), .. } => {
+                Some((*transform, cmd.world_bounds(&mid_moved.scene.transforms)))
+            }
+            _ => None,
+        }).expect("sliding More popover");
+        let bar_off = mid_moved.scene.transforms.world_offset(bar_tx);
+        assert!(bar_off[0].abs() > 20.0 || bar_off[1].abs() > 20.0, "settings bar must be mid-slide: {bar_off:?}");
+        assert_ne!(bar_tx, pop_tx, "sliding bar and More popover must have distinct transforms");
+        assert_eq!(mid_moved.scene.transforms.world_scale(bar_tx), [1.0, 1.0], "sliding bar keeps unit scale");
+        let pop_sc = mid_moved.scene.transforms.world_scale(pop_tx)[0];
+        assert!(pop_sc > 0.95 && pop_sc < 1.0, "sliding More popover animates entrance scale: {pop_sc}");
+        let transient = mid_moved.scene.hit_regions.1.expect("sliding More transient receipt");
+        for (a, b) in pop_world.to_array().into_iter().zip(transient.bounds.bounds().to_array()) {
+            assert!((a - b).abs() < 0.5, "sliding More draw bounds {pop_world:?} must match transient {transient:?}");
+        }
+        let center = [pop_world.x + pop_world.width * 0.5, pop_world.y + pop_world.height * 0.5];
+        let [hit] = host.hit_probe(&[center]).try_into().unwrap();
+        assert!(
+            hit.as_deref().is_some_and(|h| h.starts_with("Panel(SettingsBar")),
+            "pressing translated+entering More popover must hit it: {hit:?} at {center:?}",
+        );
+
+        let mut zs = UiSession::blank_localized(
+            TestRenderer, [1280, 800], Platform::Gtk, Localizer::shared(UiLanguage::English),
+        ).unwrap();
+        let zlayout = layer_ui::WorkspacePreset::Illustrator.layout(Platform::Gtk);
+        let zcap = layer_ui::WorkspaceCapture::from_template(&zlayout).unwrap();
+        zs.adopt_workspace(layer_ui::PreparedWorkspace::new(zcap).unwrap()).unwrap();
+        let _ = zs.finish_workspace_startup();
+        zs.set_viewport(vp, [1280, 800]).unwrap();
+        zs.set_host_attention(true);
+        let mut zhost = WorkspaceHost::with_platform(Platform::Gtk);
+        zhost.set_accessibility_active(true);
+        let zchange = UiChange { revision: zs.state().revision, regions: regions::ALL, ..Default::default() };
+        let zsnap = Arc::new(snapshot_of(&zs).publish_session(&mut zs, zchange, 1));
+        zhost.update_snapshot(Arc::clone(&zsnap), 1);
+        let _ = zhost.build_scene(vp, 1.0, Some(true), 1_000_000_000);
+        let zr = zhost.target_rect(crate::TargetQuery::CanvasViewInfo).expect("zoom pill");
+        let zc = [zr.x + zr.width * 0.5, zr.y + zr.height * 0.5];
+        check_fade(&mut zhost, "zoom", &|host, t0| {
+            host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, zc, vp, t0);
+            host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, zc, vp, t0 + 1);
+        });
+    }
+
+    #[test]
+    fn mounted_bar_editor_and_zoom_entrance_transforms_hits_sliders_outline_and_a11y() {
+        let vp = [1280., 800.];
+        let mut zs = UiSession::blank_localized(
+            TestRenderer, [1280, 800], Platform::Gtk, Localizer::shared(UiLanguage::English),
+        ).unwrap();
+        let zlayout = layer_ui::WorkspacePreset::Illustrator.layout(Platform::Gtk);
+        let zcap = layer_ui::WorkspaceCapture::from_template(&zlayout).unwrap();
+        zs.adopt_workspace(layer_ui::PreparedWorkspace::new(zcap).unwrap()).unwrap();
+        let _ = zs.finish_workspace_startup();
+        zs.set_viewport(vp, [1280, 800]).unwrap();
+        zs.set_host_attention(true);
+        let mut zhost = WorkspaceHost::with_platform(Platform::Gtk);
+        zhost.set_accessibility_active(true);
+        let zchange = UiChange { revision: zs.state().revision, regions: regions::ALL, ..Default::default() };
+        let zsnap = Arc::new(snapshot_of(&zs).publish_session(&mut zs, zchange, 1));
+        zhost.update_snapshot(Arc::clone(&zsnap), 1);
+        let _ = zhost.build_scene(vp, 1.0, Some(true), 1_000_000_000);
+        let zr = zhost.target_rect(crate::TargetQuery::CanvasViewInfo).expect("zoom pill");
+        let zc = [zr.x + zr.width * 0.5, zr.y + zr.height * 0.5];
+        zhost.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, zc, vp, 2_000_000_000);
+        zhost.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, zc, vp, 2_000_000_001);
+
+        let enter_t = 2_000_000_010;
+        let enter_scene = zhost.build_scene(vp, 1.0, Some(true), enter_t);
+        let painted_popover = enter_scene.scene.display_list.commands.iter().rev().find_map(|c| match c {
+            ctk_scene::DrawCmd::Popover { outline, transform, .. } => {
+                Some(enter_scene.scene.transforms.transform_rect(*transform, outline.rect))
+            }
+            _ => None,
+        }).expect("painted Zoom popover during entrance");
+        let enter_transient = enter_scene.scene.hit_regions.1.expect("Zoom transient during entrance");
+        assert_eq!(enter_transient.opener, zr, "Zoom opener stays fixed during entrance");
+        assert!((enter_transient.bounds.rect.y - painted_popover.y).abs() < 0.75
+            && (enter_transient.bounds.rect.height - painted_popover.height).abs() < 0.75,
+            "Zoom outline must follow surface transform during entrance: {:?} vs {:?}",
+            enter_transient.bounds.rect, painted_popover);
+
+        let first_enter_a11y = zhost.build_accessibility_tree().nodes.into_iter().find_map(|(_, n)| {
+            (n.role() == accesskit::Role::MenuItem && n.author_id().is_some_and(|id| id.starts_with("zoom-menu-")))
+                .then(|| n.bounds().unwrap())
+        }).expect("first Zoom item a11y bounds during entrance");
+        let first_enter_hit = zhost.latest_layout().hits.iter().find_map(|(r, h)| {
+            matches!(zhost.latest_layout().parts.workspace(*h), Some(crate::workspace::WorkspacePart::ZoomItem(0))).then_some(*r)
+        }).expect("first Zoom item hit during entrance");
+        assert!((first_enter_a11y.y0 as f32 - first_enter_hit.y).abs() < 0.75
+            && (first_enter_a11y.y1 as f32 - first_enter_hit.max_y()).abs() < 0.75,
+            "Zoom a11y bounds must match transformed hit during entrance: {first_enter_a11y:?} vs {first_enter_hit:?}");
+
+        let settled_scene = zhost.build_scene(vp, 1.0, Some(true), 2_400_000_000);
+        let settled_transient = settled_scene.scene.hit_regions.1.expect("settled Zoom transient");
+        let first_settled_hit = zhost.latest_layout().hits.iter().find_map(|(r, h)| {
+            matches!(zhost.latest_layout().parts.workspace(*h), Some(crate::workspace::WorkspacePart::ZoomItem(0))).then_some(*r)
+        }).expect("settled first Zoom item hit");
+        assert!((first_enter_hit.y - first_settled_hit.y).abs() > 4.0,
+            "entrance scale must noticeably shift top Zoom item relative to settled rect: {first_enter_hit:?} vs {first_settled_hit:?}");
+        assert!((enter_transient.bounds.rect.height - settled_transient.bounds.rect.height).abs() > 4.0);
+
+        zhost.dismiss_transient(Some(settled_transient.generation));
+        let _ = zhost.build_scene(vp, 1.0, Some(true), 2_800_000_000);
+        zhost.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, zc, vp, 3_000_000_000);
+        zhost.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, zc, vp, 3_000_000_001);
+        let _ = zhost.build_scene(vp, 1.0, Some(true), 3_000_000_010);
+        let boundary_pt = [first_enter_hit.x + first_enter_hit.width * 0.5, first_settled_hit.y + 1.0];
+        assert!(!first_enter_hit.contains(boundary_pt) || first_enter_hit.y < first_settled_hit.y);
+        let target_pt = if first_enter_hit.y > first_settled_hit.y {
+            [first_enter_hit.x + first_enter_hit.width * 0.5, first_enter_hit.max_y() - 1.0]
+        } else {
+            [first_enter_hit.x + first_enter_hit.width * 0.5, first_enter_hit.y + 1.0]
+        };
+        assert!(first_enter_hit.contains(target_pt) && !first_settled_hit.contains(target_pt),
+            "target point {target_pt:?} must lie strictly inside transformed row 0 ({first_enter_hit:?}) and outside settled row 0 ({first_settled_hit:?})");
+        zhost.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, target_pt, vp, 3_000_000_020);
+        let up = zhost.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, target_pt, vp, 3_000_000_021);
+        let expected_action = zsnap.zoom_menu.as_deref()
+            .and_then(|m| m.menu.sections.iter().flatten().next())
+            .and_then(|item| item.action.clone())
+            .expect("first Zoom item action");
+        assert!(up.ui_actions().any(|a| *a == expected_action),
+            "pressing inside transformed row 0 during entrance must invoke row 0's action ({expected_action:?}), not adjacent row: {:?}",
+            up.ui_actions().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn mounted_bar_editors_contain_tab_suppress_back_scrub_and_restore_more_opener() {
+        let vp = [1280., 800.];
+        let mut s = UiSession::blank_localized(
+            TestRenderer, [1280, 800], Platform::Gtk, Localizer::shared(UiLanguage::English),
+        ).unwrap();
+        let wlayout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
+        let wcap = layer_ui::WorkspaceCapture::from_template(&wlayout).unwrap();
+        s.adopt_workspace(layer_ui::PreparedWorkspace::new(wcap).unwrap()).unwrap();
+        let _ = s.finish_workspace_startup();
+        s.set_viewport(vp, [1280, 800]).unwrap();
+        s.set_host_attention(true);
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut snap = Arc::new(snapshot_of(&s));
+        host.update_snapshot(snap.clone(), 1);
+        let _ = host.build_scene(vp, 1.0, Some(true), 10);
+
+        let tab = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_TAB, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
+        let shift_tab = ctk::KeyPress {
+            keysym: ctk::text_edit::KEYSYM_TAB,
+            utf8: String::new(),
+            modifiers: ctk::KeyModifiers { shift: true, ..Default::default() },
+        };
+        let (more_id, _) = a11y_bounds(&mut host, "settings-bar-more").expect("settings bar More");
+        let _ = host.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: more_id, data: None },
+            20,
+        );
+        let _ = host.build_scene(vp, 1.0, Some(true), 21);
+        let editor_scope = host.mounted_popover_scope().expect("settings bar editor scope");
+        let scope_nodes: std::collections::HashSet<_> = host.focus_entries().iter()
+            .filter(|e| e.scope == editor_scope)
+            .map(|e| e.node)
+            .collect();
+        assert!(scope_nodes.len() >= 2, "editor registers focusable controls in its own scope");
+        for step in 0..(scope_nodes.len() + 2) {
+            let out = host.key_event(&tab, 30 + step as u64);
+            assert!(out.consumed);
+            let focused = host.focused_a11y_node().expect("focused control inside editor");
+            assert!(scope_nodes.contains(&focused), "Tab must stay within mounted editor, left to {focused:?}");
+        }
+        for step in 0..3 {
+            let out = host.key_event(&shift_tab, 50 + step as u64);
+            assert!(out.consumed);
+            let focused = host.focused_a11y_node().expect("reverse-focused control inside editor");
+            assert!(scope_nodes.contains(&focused), "Shift+Tab must stay within mounted editor, left to {focused:?}");
+        }
+        assert!(!host.handle_back_gesture(crate::BackGesture::Started, 60).consumed, "predictive Back must not start gallery scrub while editor is open");
+        assert!(!host.handle_back_gesture(crate::BackGesture::Progress(0.4), 61).consumed);
+        let committed = host.handle_back_gesture(crate::BackGesture::Committed, 62);
+        assert!(committed.consumed);
+        assert_eq!(host.focused_a11y_node(), Some(more_id), "committed Back restores settings-bar-more focus");
+        let _ = host.build_scene(vp, 1.0, Some(true), 63);
+        assert!(host.mounted_popover_scope().is_none());
+
+        let mut rev = 70u64;
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
+            UiAction::Invoke { command: layer_ui::CommandId::Crop },
+        ]);
+        let (cmd_more_id, _) = a11y_bounds(&mut host, "canvas-bar-more").expect("command bar More");
+        let _ = host.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: cmd_more_id, data: None },
+            rev + 1,
+        );
+        let _ = host.build_scene(vp, 1.0, Some(true), rev + 2);
+        let label = layer_ui::CanvasBarEditorGroup::CropSize.label(s.localization());
+        let tree = host.build_accessibility_tree();
+        let (item_id, _) = tree.nodes.iter().find(|(_, n)| {
+            n.role() == accesskit::Role::MenuItem && n.label() == Some(label.as_ref())
+        }).expect("Size menu item in command bar More");
+        let _ = host.apply_accessibility_action(
+            accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *item_id, data: None },
+            rev + 3,
+        );
+        let _ = host.build_scene(vp, 1.0, Some(true), rev + 4);
+        let cmd_scope = host.mounted_popover_scope().expect("command group editor scope");
+        let cmd_nodes: std::collections::HashSet<_> = host.focus_entries().iter()
+            .filter(|e| e.scope == cmd_scope)
+            .map(|e| e.node)
+            .collect();
+        assert!(cmd_nodes.len() >= 2, "command group editor registers focusable controls in its own scope");
+        for step in 0..(cmd_nodes.len() + 2) {
+            let out = host.key_event(&tab, rev + 5 + step as u64);
+            assert!(out.consumed);
+            let focused = host.focused_a11y_node().expect("focused control inside command editor");
+            assert!(cmd_nodes.contains(&focused), "Tab must stay within command editor, left to {focused:?}");
+        }
+        assert!(host.key_event(&shift_tab, rev + 20).consumed);
+        assert!(cmd_nodes.contains(&host.focused_a11y_node().unwrap()), "Shift+Tab must stay within command editor");
+        rev += 30;
+        let (field_id, _) = a11y_bounds(&mut host, "tool-setting-crop_width").expect("Crop Width numeric field");
+        host.set_focused_a11y_node_keyboard(Some(field_id));
+        let _ = host.key_event(&key_press(ctk::text_edit::KEYSYM_RETURN, ""), rev + 5);
+        let _ = host.ime_event(&ctk::ImeEvent { preedit: Some("50".into()), ..Default::default() }, rev + 6);
+        assert!(host.ime_state().composing, "active preedit inside command-group editor");
+        assert!(!host.handle_back_gesture(crate::BackGesture::Started, rev + 7).consumed);
+        let cancel_preedit = host.handle_back_gesture(crate::BackGesture::Committed, rev + 8);
+        assert!(cancel_preedit.consumed);
+        assert!(!host.ime_state().composing, "first committed Back cancels IME preedit");
+        assert!(host.mounted_popover_scope().is_some(), "command-group editor stays open after cancelling preedit");
+        let cancel_edit = host.handle_back_gesture(crate::BackGesture::Committed, rev + 9);
+        assert!(cancel_edit.consumed);
+        assert!(host.mounted_popover_scope().is_some(), "second committed Back exits inline numeric edit before closing editor");
+        let back = host.handle_back_gesture(crate::BackGesture::Committed, rev + 10);
+        assert!(back.consumed);
+        assert_eq!(host.focused_a11y_node(), Some(cmd_more_id), "third committed Back closes editor and restores canvas-bar-more focus");
+
+        let mut zs = UiSession::blank_localized(
+            TestRenderer, [1280, 800], Platform::Gtk, Localizer::shared(UiLanguage::English),
+        ).unwrap();
+        let zlayout = layer_ui::WorkspacePreset::Illustrator.layout(Platform::Gtk);
+        let zcap = layer_ui::WorkspaceCapture::from_template(&zlayout).unwrap();
+        zs.adopt_workspace(layer_ui::PreparedWorkspace::new(zcap).unwrap()).unwrap();
+        let _ = zs.finish_workspace_startup();
+        zs.set_viewport(vp, [1280, 800]).unwrap();
+        zs.set_host_attention(true);
+        let mut zhost = WorkspaceHost::with_platform(Platform::Gtk);
+        zhost.set_accessibility_active(true);
+        let zchange = UiChange { revision: zs.state().revision, regions: regions::ALL, ..Default::default() };
+        let zsnap = Arc::new(snapshot_of(&zs).publish_session(&mut zs, zchange, 1));
+        zhost.update_snapshot(Arc::clone(&zsnap), 1);
+        let _ = zhost.build_scene(vp, 1.0, Some(true), 10);
+        let zr = zhost.target_rect(crate::TargetQuery::CanvasViewInfo).expect("Zoom pill");
+        let zc = [zr.x + zr.width * 0.5, zr.y + zr.height * 0.5];
+        zhost.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, zc, vp, 20);
+        zhost.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, zc, vp, 21);
+        let _ = zhost.build_scene(vp, 1.0, Some(true), 22);
+        let zoom_scope = zhost.mounted_popover_scope().expect("Zoom popover scope");
+        let zoom_nodes: std::collections::HashSet<_> = zhost.focus_entries().iter()
+            .filter(|e| e.scope == zoom_scope)
+            .map(|e| e.node)
+            .collect();
+        assert!(zoom_nodes.len() >= 3, "Zoom registers enabled controls in its own focus scope: {}", zoom_nodes.len());
+        let first_tab = zhost.key_event(&tab, 30);
+        assert!(first_tab.consumed, "Tab inside Zoom must be consumed and not leak to global shortcuts");
+        assert!(zoom_nodes.contains(&zhost.focused_a11y_node().unwrap()));
+        assert!(zhost.key_event(&shift_tab, 31).consumed);
+        assert!(zoom_nodes.contains(&zhost.focused_a11y_node().unwrap()));
+        let back_to_first = zhost.key_event(&tab, 32);
+        assert!(back_to_first.consumed);
+        let activate = zhost.key_event(&key_press(ctk::text_edit::KEYSYM_RETURN, ""), 33);
+        assert!(activate.consumed && activate.ui_actions().next().is_some(),
+            "Enter on focused Zoom control must activate it");
+
+        if zhost.mounted_popover_scope().is_none() {
+            zhost.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, zc, vp, 34);
+            zhost.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, zc, vp, 35);
+            let _ = zhost.build_scene(vp, 1.0, Some(true), 400_000_000);
+        }
+        let ztree = zhost.build_accessibility_tree();
+        let zoom_sliders: Vec<_> = ztree.nodes.iter()
+            .filter(|(_, n)| n.role() == accesskit::Role::Slider && n.author_id().is_some_and(|id| id.starts_with("zoom-menu-")))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(zoom_sliders.len(), 2, "Zoom popover exposes Zoom and Rotation sliders");
+        let right = key_press(ctk::text_edit::KEYSYM_RIGHT, "");
+        zhost.set_focused_a11y_node_keyboard(Some(zoom_sliders[0]));
+        let zoom_step = zhost.key_event(&right, 410_000_000);
+        assert!(zoom_step.consumed && zoom_step.ui_actions().any(|a| matches!(a, UiAction::SetZoom { zoom } if *zoom > zsnap.camera.zoom)),
+            "Right arrow on focused Zoom slider must emit SetZoom: {:?}", zoom_step.ui_actions().collect::<Vec<_>>());
+        zhost.set_focused_a11y_node_keyboard(Some(zoom_sliders[1]));
+        let rot_step = zhost.key_event(&right, 411_000_000);
+        assert!(rot_step.consumed && rot_step.ui_actions().any(|a| matches!(a, UiAction::SetRotationFromSlider { rotation } if (*rotation - zsnap.camera.rotation).abs() > 1e-4)),
+            "Right arrow on focused Rotation slider must emit SetRotationFromSlider: {:?}", rot_step.ui_actions().collect::<Vec<_>>());
+
+        let dismissed = zhost.dismiss_transient(None);
+        assert!(dismissed.needs_rebuild, "outside dismissal closes Zoom popover");
+        let stale_key = zhost.key_event(&right, 412_000_000);
+        assert!(!stale_key.consumed && stale_key.ui_actions().next().is_none(),
+            "Right arrow in the same batch after dismissing Zoom must not mutate camera: {:?}",
+            stale_key.ui_actions().collect::<Vec<_>>());
     }
 }

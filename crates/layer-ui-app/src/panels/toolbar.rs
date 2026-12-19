@@ -446,7 +446,7 @@ fn paint_preview_overlay(
     ctx.output.requested_toolbar_stamp = true;
     let bm_key = hash_key((9u8, tile_id));
     let vp = Rect::from_size(ctx.viewport);
-    ctx.with_overlay(None, |ctx| {
+    ctx.with_overlay(|ctx| {
         let bm_state = ctx.interaction_for_action(bm_key, None);
         if let Some(pl) = paint_brush_slider_preview(&mut ctx.paint, ctx.theme, &BrushSliderPreviewSpec {
             control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp, free_rect: None,
@@ -458,7 +458,7 @@ fn paint_preview_overlay(
             let outline = ctk_scene::PopupOutline {
                 rect: pl.card_rect, radius: pl.card_radius, shape: ctk_scene::ShapeKind::Squircle, pointer: None,
             };
-            ctx.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline });
+            ctx.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline, consume_outside: false });
             ctx.push_part_shaped_cursor(pl.card_rect, ctk_scene::ShapeKind::Squircle, ctk_scene::Radii::uniform(pl.card_radius),
                 CursorIcon::Default, PanelPart::Local { key: BRUSH_PREVIEW_KEY });
             let label = ctx.snapshot.settings.localization.text(if bookmarked {

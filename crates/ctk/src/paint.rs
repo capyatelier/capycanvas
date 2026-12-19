@@ -133,8 +133,9 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     transitions: Option<&'a (dyn TransitionResolver + 'a)>,
     now_ns: u64,
     last_control_key: Option<ControlSlot>,
-    focus_scope: crate::FocusScopeId,
+    focus_scope: (crate::FocusScopeId, crate::FocusScopeKind),
     entering: bool,
+    surface_scale: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -155,6 +156,10 @@ pub struct MountedControl {
 }
 impl MountedControl {
     pub fn bind<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, rect: Rect, clip: Rect) -> Option<Rect> {
+        let in_popover_scroll = ctx.in_popover_scroll();
+        if in_popover_scroll {
+            self.spec.focus.register_in_rect(ctx, owner, self.hit, self.spec.node, Some(rect));
+        }
         let world = match self.shape {
             MountedHitShape::Mask(mask) => ctx.masked_hit(rect, mask, self.spec.cursor, self.hit),
             MountedHitShape::Circle => ctx.circle_hit_cursor(rect, self.spec.cursor, self.hit),
@@ -162,15 +167,33 @@ impl MountedControl {
             MountedHitShape::Rect => ctx.hit_cursor(rect, self.spec.cursor, self.hit),
         }?;
         if world.intersect(clip).is_empty() { return None; }
-        self.spec.focus.register(ctx, owner, self.hit, self.spec.node);
+        if !in_popover_scroll {
+            self.spec.focus.register_in_rect(ctx, owner, self.hit, self.spec.node, Some(rect));
+        }
         Some(world)
     }
 }
 impl MountedFocus {
     pub fn control(self, node: NodeId, cursor: CursorIcon) -> MountedControlSpec { MountedControlSpec { node, cursor, focus: self } }
     pub fn register<O: Copy + Eq + Hash>(self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, hit: crate::LocalHit, node: NodeId) {
-        ctx.register_focus_owned(FocusEntry { node, mount: hit.mount, part_key: hit.part_key, scope: ctx.focus_scope,
-            takes_text: matches!(self, Self::Text | Self::NumericText), takes_space: matches!(self, Self::Text | Self::Button) }, owner);
+        self.register_in_rect(ctx, owner, hit, node, None);
+    }
+    pub fn register_in_rect<O: Copy + Eq + Hash>(
+        self, ctx: &mut PaintCtx<'_, crate::LocalHit, O>, owner: O, hit: crate::LocalHit, node: NodeId, rect: Option<Rect>,
+    ) {
+        let scroll_reveal = rect.zip(ctx.scroll).and_then(|(r, sc)| {
+            ctx.out.scrolls.get(sc.scroll_id).map(|node| {
+                let start = sc.axis.along([r.x - sc.viewport.x, r.y - sc.viewport.y]);
+                let size = sc.axis.along([r.width, r.height]);
+                (node.transform, start.floor() as i32, size.ceil() as i32)
+            })
+        });
+        ctx.register_focus_owned(FocusEntry {
+            node, mount: hit.mount, part_key: hit.part_key, scope: ctx.focus_scope.0,
+            takes_text: matches!(self, Self::Text | Self::NumericText),
+            takes_space: matches!(self, Self::Text | Self::Button),
+            scroll_reveal,
+        }, owner);
     }
 }
 
@@ -246,7 +269,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
             tone: SurfaceTone::Opaque, interactive: true, surface_moving: false,
             scroll: None, measurer: None, mounts: None,
-            transitions: None, now_ns: 0, last_control_key: None, focus_scope: crate::FocusScopeId::ROOT, entering: false,
+            transitions: None, now_ns: 0, last_control_key: None, focus_scope: (crate::FocusScopeId::ROOT, crate::FocusScopeKind::Root), entering: false, surface_scale: 1.0,
         }
     }
 
@@ -281,9 +304,12 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             tone: self.tone, interactive: self.interactive, surface_moving: self.surface_moving,
             scroll: self.scroll, measurer: self.measurer, mounts: self.mounts,
             transitions: self.transitions, now_ns: self.now_ns, last_control_key: None,
-            focus_scope: self.focus_scope, entering: self.entering,
+            focus_scope: self.focus_scope, entering: self.entering, surface_scale: self.surface_scale,
         }
     }
+
+    pub fn surface_scale(&self) -> f32 { self.surface_scale }
+    pub fn in_popover_scroll(&self) -> bool { self.focus_scope.1 == crate::FocusScopeKind::Popover && self.scroll.is_some() }
 
     pub fn measure_text(&self, text: &str, style: TypeStyle, max_width: Option<f32>) -> Size {
         let req = TextMeasureRequest::new(text, style.into()).with_max_width(max_width);
@@ -529,12 +555,25 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn surface<R>(
         &mut self, key: impl Hash, motion: crate::SurfaceMotion, transform: TransformId, pivot: [f32; 2], f: impl FnOnce(&mut Self) -> R,
     ) -> R {
-        self.surface_with_exit(key, motion, transform, pivot, None, f)
+        self.paint_surface(key, motion, (transform, pivot), None, false, f)
+    }
+
+    pub fn popover_surface<R>(
+        &mut self, key: impl Hash, motion: crate::SurfaceMotion, transform: TransformId, pivot: [f32; 2], f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.paint_surface(key, motion, (transform, pivot), None, true, f)
     }
 
     pub(crate) fn surface_with_exit<R>(
         &mut self, key: impl Hash, motion: crate::SurfaceMotion, transform: TransformId, pivot: [f32; 2],
         exit: Option<crate::retained::SurfaceExit>, f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.paint_surface(key, motion, (transform, pivot), exit, false, f)
+    }
+
+    fn paint_surface<R>(
+        &mut self, key: impl Hash, motion: crate::SurfaceMotion, (transform, pivot): (TransformId, [f32; 2]),
+        exit: Option<crate::retained::SurfaceExit>, transform_input: bool, f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let key = hash_key(("surface", key));
         let frame = self.transitions.map_or(crate::SurfaceFrame::SETTLED, |transitions| {
@@ -542,22 +581,38 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             let from = if self.entering { crate::SurfaceFrame::SETTLED } else { motion.from };
             transitions.resolve_surface(key, crate::SurfaceMotion { from, ..motion }, self.now_ns)
         });
-        let (start, base) = (self.out.list.commands.len(), self.transform);
+        let (start, base, base_effect) = (self.out.list.commands.len(), self.transform, self.effect);
         let result = if frame == crate::SurfaceFrame::SETTLED { f(self) } else {
             let moved = frame.scale != 1.0 || frame.offset != [0.0; 2];
-            if moved {
+            let (hit_start, a11y_start) = (self.out.hits.len(), self.out.a11y_len());
+            let prev_transient = (moved && transform_input).then(|| self.out.transient.take()).flatten();
+            let prev_scale = self.surface_scale;
+            let surface_tx = moved.then(|| {
                 let (translation, scale) = frame.transform(pivot);
                 self.out.transforms.push(SubtreeTransform { id: transform, parent: Some(self.transform), translation, scale });
-            }
+                if transform_input { self.surface_scale *= scale[0]; }
+                (translation, scale[0])
+            });
             let entering = std::mem::replace(&mut self.entering, true);
             let result = self.with_opacity(frame.opacity, |ctx| if moved { ctx.with_transform(transform, f) } else { f(ctx) });
             self.entering = entering;
+            self.surface_scale = prev_scale;
+            if transform_input && let Some((translation, scale)) = surface_tx {
+                self.out.hits.transform_range(hit_start..self.out.hits.len(), translation, scale);
+                self.out.transform_a11y_range(a11y_start..self.out.a11y_len(), translation, scale);
+                if let Some(mut receipt) = self.out.transient.take() {
+                    receipt.bounds = receipt.bounds.transformed(translation, scale);
+                    self.out.transient = Some(receipt);
+                } else {
+                    self.out.transient = prev_transient;
+                }
+            }
             result
         };
         let commands = start..self.out.list.commands.len();
         if !commands.is_empty() {
             let exit = exit.unwrap_or(crate::retained::SurfaceExit::Transition { to: motion.to, transition: motion.exit });
-            self.out.surfaces.push(PaintedSurface { key, commands, base, exit, pivot });
+            self.out.surfaces.push(PaintedSurface { key, commands, base, base_effect, exit, pivot });
         }
         result
     }
@@ -668,19 +723,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         OverlayScope { start: self.paint_position(), clip: self.clip.take(), previous_hit_parent: self.out.hits.active_parent.take() }
     }
 
-    pub fn end_overlay(&mut self, scope: OverlayScope) { self.close_overlay(scope, None); }
-
-    pub fn nonmodal(&mut self, receipt: ctk_scene::NonmodalTransient) { self.out.transient = Some(receipt); }
-    pub fn popup_trigger(&mut self, rect: Rect, node: accesskit::NodeId, group: crate::PopupGroup) {
-        self.out.popup_triggers.push(crate::PopupTrigger { group, node, rect });
-    }
-    pub fn pen_surface(&mut self, rect: Rect) { self.out.pen_surfaces.push(rect); }
-
-    pub fn end_surface_overlay(&mut self, scope: OverlayScope, generation: u64) {
-        self.close_overlay(scope, Some(generation));
-    }
-
-    fn close_overlay(&mut self, scope: OverlayScope, generation: Option<u64>) {
+    pub fn end_overlay(&mut self, scope: OverlayScope) {
         self.clip = scope.clip;
         self.out.hits.active_parent = scope.previous_hit_parent;
         let end = self.paint_position();
@@ -688,8 +731,14 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         while self.out.overlays.last().is_some_and(|r| r.start.commands >= scope.start.commands && r.start.hits >= scope.start.hits) {
             self.out.overlays.pop();
         }
-        self.out.overlays.push(crate::retained::PaintOverlay { start: scope.start, end, generation });
+        self.out.overlays.push(crate::retained::PaintOverlay { start: scope.start, end });
     }
+
+    pub fn nonmodal(&mut self, receipt: ctk_scene::NonmodalTransient) { self.out.transient = Some(receipt); }
+    pub fn popup_trigger(&mut self, rect: Rect, node: accesskit::NodeId, group: crate::PopupGroup) {
+        self.out.popup_triggers.push(crate::PopupTrigger { group, node, rect });
+    }
+    pub fn pen_surface(&mut self, rect: Rect) { self.out.pen_surfaces.push(rect); }
 
     pub fn translated<R>(&mut self, translation: Option<(TransformId, [f32; 2])>, f: impl FnOnce(&mut Self) -> R) -> R {
         let Some((id, offset)) = translation.filter(|(_, offset)| *offset != [0.0; 2]) else { return f(self) };
@@ -760,10 +809,15 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         res
     }
 
-    pub fn with_modal_focus<R>(&mut self, modal: crate::ModalFocus, f: impl FnOnce(&mut Self) -> R) -> R {
-        let prev = std::mem::replace(&mut self.focus_scope, modal.scope);
+    pub fn with_focus_scope<R>(&mut self, scope: crate::FocusScopeId, kind: crate::FocusScopeKind, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.focus_scope, (scope, kind));
         let res = f(self);
         self.focus_scope = prev;
+        res
+    }
+
+    pub fn with_modal_focus<R>(&mut self, modal: crate::ModalFocus, f: impl FnOnce(&mut Self) -> R) -> R {
+        let res = self.with_focus_scope(modal.scope, crate::FocusScopeKind::ModalDialog, f);
         self.out.declare_modal(modal);
         res
     }
@@ -1082,7 +1136,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     ) {
         if let Some(scroll) = self.scroll && let Some(scroll_node) = self.out.scrolls.get(scroll.scroll_id) {
             let clip = clip.intersect(scroll.viewport);
-            let geometry = crate::retained::ScrollA11yBounds { transform: scroll_node.transform, rect, clip, offset_y: scroll.offset, axis: scroll.axis };
+            let geometry = crate::retained::ScrollA11yBounds { transform: scroll_node.transform, rect, clip, offset_y: scroll.offset, axis: scroll.axis, scale: 1.0 };
             self.out.push_a11y_owned_scrolled(parent, id, node, owner, geometry);
         } else {
             self.a11y_owned(parent, id, owner, node);

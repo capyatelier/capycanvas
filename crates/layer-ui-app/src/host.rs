@@ -218,8 +218,10 @@ pub(crate) struct LayoutTree {
     pub(crate) zen_hidden: bool,
     pub(crate) scale: f32,
     pub(crate) viewport: [f32; 2],
+    pub(crate) usable_viewport: Rect,
     pub(crate) sampled_scroll_offsets: Option<Arc<[(ScrollAreaKey, f32)]>>,
     pub(crate) semantics: Option<Arc<ctk::component::SemanticLayout<ComponentKey>>>,
+    pub(crate) menu_a11y: Option<Arc<TreeUpdate>>,
 }
 impl ctk::pointer::ContentGestureRegion for LayoutTree {
     fn content_revision(&self, point: [f32; 2]) -> Option<u64> {
@@ -486,14 +488,14 @@ impl HostState {
             .chain(self.brush_settings.form.scroll_views())
             .chain(self.brush_settings.library.scroll_views())
             .chain(self.calibration.form.scroll_views())
-            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll])
+            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll, self.workspace.zoom.scroll()])
     }
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
         self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut())
             .chain(self.brush_settings.form.scroll_views_mut())
             .chain(self.brush_settings.library.scroll_views_mut())
             .chain(self.calibration.form.scroll_views_mut())
-            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll]).find(|view| view.key() == key)
+            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll, self.workspace.zoom.scroll_mut()]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
     pub(crate) fn with_panel<R>(
@@ -530,6 +532,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) zen_effect: EffectId, pub(crate) zen_fading: bool, pub(crate) zen_hidden: bool,
     pub(crate) launch: Option<(EffectId, layer_ui_kit::components::launch::LaunchFrame)>, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
     pub(crate) viewport: [f32; 2],
+    pub(crate) usable_viewport: Rect,
     pub(crate) want_inventory: bool, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) system_status: &'a SystemStatus, pub(crate) now_ns: u64,
     pub(crate) window_control_order: ctk::WindowControlOrder,
@@ -621,8 +624,17 @@ impl<'a> CapyEventCtx<'a> {
     }
 
     pub(crate) fn activate_panel_hit(&mut self, hit: LocalHit) -> Option<ctk::Update<AppIntent>> {
-        if let Some(crate::workspace::WorkspacePart::PanelTab { group, panel, .. }) = self.parts().workspace(hit) {
-            return Some(ctk::Update::intent(AppIntent::from(UiAction::SelectPanelTab { group, panel })));
+        if let Some(part) = self.parts().workspace(hit) {
+            match part {
+                crate::workspace::WorkspacePart::PanelTab { group, panel, .. } => {
+                    return Some(ctk::Update::intent(AppIntent::from(UiAction::SelectPanelTab { group, panel })));
+                }
+                crate::workspace::WorkspacePart::ZoomItem(_) | crate::workspace::WorkspacePart::ZoomButton(_) => {
+                    let snap = self.state.snapshot.clone()?;
+                    return self.state.workspace.zoom.activate(part, &snap);
+                }
+                _ => {}
+            }
         }
         let rect = self.layout.hits.visible_rect(self.scroll_offsets, |h| *h == hit)?;
         let (panel, part) = self.parts().panel(hit)?;
@@ -735,6 +747,19 @@ pub struct WorkspaceHost {
 }
 impl Default for WorkspaceHost { fn default() -> Self { Self::new() } }
 
+pub(crate) fn usable_popup_rect(viewport: [f32; 2], insets: ctk::WindowInsets) -> Rect {
+    let left = insets.safe_area.left.max(insets.system_bars.left).max(0.0);
+    let top = insets.safe_area.top.max(insets.system_bars.top).max(0.0);
+    let right = insets.safe_area.right.max(insets.system_bars.right).max(0.0);
+    let bottom = insets.safe_area.bottom.max(insets.system_bars.bottom).max(insets.keyboard.bottom).max(0.0);
+    Rect::new(
+        left.min(viewport[0]),
+        top.min(viewport[1]),
+        (viewport[0] - left - right).max(1.0),
+        (viewport[1] - top - bottom).max(1.0),
+    )
+}
+
 impl WorkspaceHost {
     pub fn new() -> Self { Self::with_platform(default_platform()) }
     pub fn with_platform(platform: Platform) -> Self {
@@ -766,7 +791,7 @@ impl WorkspaceHost {
         self.ack_scene_presented_retaining(scene_seq, scene_seq);
     }
     pub fn ack_scene_presented_retaining(&mut self, scene_seq: u64, retain_from: u64) -> bool {
-        self.inputs.present(scene_seq, retain_from).is_some_and(|layout| self.sync_popup_viewport(layout.viewport))
+        self.inputs.present(scene_seq, retain_from).is_some_and(|layout| self.sync_popup_viewport(layout.usable_viewport))
     }
     pub fn ack_presented_scrolls(&mut self, scene_seq: u64, offsets: Arc<[(ScrollAreaKey, f32)]>) -> bool {
         if self.inputs.presented_seq() != scene_seq { return false; }
@@ -776,12 +801,21 @@ impl WorkspaceHost {
         Arc::make_mut(layout).sampled_scroll_offsets = sampled;
         true
     }
-    fn sync_popup_viewport(&mut self, viewport: [f32; 2]) -> bool {
-        let vp = Rect::from_size(viewport);
+    fn sync_popup_viewport(&mut self, vp: Rect) -> bool {
         let changed = self.state.popups.viewport() != vp;
         let visible = self.state.popups.root_menu().is_some() || self.state.popups.tooltip().is_some();
         self.state.popups.set_viewport(vp);
         changed && visible
+    }
+    #[cfg(test)] pub(crate) fn popup_viewport(&self) -> Rect { self.state.popups.viewport() }
+    pub(crate) fn mounted_popover_scope(&self) -> Option<ctk::FocusScopeId> {
+        if let Some((generation, _)) = self.state.snapshot.as_deref().and_then(|s| self.state.panels.bar_editor_target(s)) {
+            return Some(ctk::FocusScopeId::popover(generation));
+        }
+        self.state.workspace.zoom.is_open().then(|| ctk::FocusScopeId::popover(self.state.workspace.zoom.generation()))
+    }
+    fn has_mounted_transient(&self) -> bool {
+        self.mounted_popover_scope().is_some() || self.state.panels.transient_opener(self.state.snapshot.as_deref()).is_some()
     }
     fn input_layout_at(&mut self, seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> Option<Arc<LayoutTree>> {
         let layout = if seq == 0 { &self.state.layout } else { self.inputs.at(seq)? }.clone();
@@ -849,7 +883,7 @@ impl WorkspaceHost {
     pub fn popup_surface(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
         self.state.popups.surface_spec(slot, scale, || self.state.frame_theme(dark).colors_fingerprint())
     }
-    pub fn menu_takes_input(&self) -> bool { self.state.popups.menu_takes_input() }
+    pub fn menu_live(&self) -> bool { self.state.popups.root_menu().is_some() }
     pub fn layer_rename_text(&self) -> Option<String> { self.state.panels.inline_rename_editor().map(|(_, field)| field.text().to_owned()) }
     fn dialog_focus(&self) -> Option<(NodeId, bool)> {
         if self.state.workspace_close_recovery_open
@@ -1350,13 +1384,14 @@ impl WorkspaceHost {
             false,
             false,
         );
+        let blocks_gallery_scrub = self.gallery_is_screen()
+            || self.popup_takes_keys()
+            || self.text_input_active()
+            || self.phone_sheet_blocks_gallery_back()
+            || self.has_mounted_transient();
         match gesture {
             BackGesture::Started => {
-                if self.gallery_is_screen()
-                    || self.popup_takes_keys()
-                    || self.text_input_active()
-                    || self.phone_sheet_blocks_gallery_back()
-                {
+                if blocks_gallery_scrub {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
@@ -1365,11 +1400,7 @@ impl WorkspaceHost {
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
             BackGesture::Progress(progress) => {
-                if self.gallery_is_screen()
-                    || self.popup_takes_keys()
-                    || self.text_input_active()
-                    || self.phone_sheet_blocks_gallery_back()
-                {
+                if blocks_gallery_scrub {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
@@ -1528,6 +1559,18 @@ impl WorkspaceHost {
         let theme = self.state.frame_theme(dark);
         self.state.popups.surface_scene(slot, self.state.popups.open_menu_key().map(AppPopupKey::menu_class).unwrap_or_default(), scale, &theme)
     }
+    #[cfg(test)]
+    pub(crate) fn menu_scene(&self, dark: Option<bool>, scale: f32) -> Option<SceneTransaction> {
+        let theme = self.state.frame_theme(dark);
+        self.state.popups.menu_scene(self.state.popups.open_menu_key().map(AppPopupKey::menu_class).unwrap_or_default(), scale, &theme)
+    }
+    #[cfg(test)]
+    pub(crate) fn presented_menu(&self) -> Option<ctk_scene::PresentedMenu> {
+        self.state.popups.presented_menu()
+    }
+    pub fn menu_pointer_motion(&mut self, generation: u64, pos: [f32; 2], now_ns: u64) -> bool {
+        self.state.popups.menu_generation() == Some(generation) && self.popup_pointer_motion(pos, now_ns)
+    }
     pub fn popup_pointer_motion(&mut self, pos: [f32; 2], now_ns: u64) -> bool {
         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         self.state.shell.popup_pointer_motion(pos, &style, now_ns)
@@ -1540,14 +1583,25 @@ impl WorkspaceHost {
             self.state.panels.prefer_rename_mount(mount);
         }
     }
+    pub fn menu_scroll(&mut self, generation: u64, rows_id: u64, pos: [f32; 2], delta_y: f32) -> bool {
+        self.state.popups.menu_matches(generation, Some(rows_id), Some(pos)) && self.popup_scroll(pos, delta_y)
+    }
     pub fn popup_scroll(&mut self, pos: [f32; 2], delta_y: f32) -> bool {
         self.state.popups.scroll_menu(pos, delta_y)
+    }
+    pub fn menu_touch(&mut self, (generation, rows_id, row): (u64, u64, Option<usize>), id: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64) -> UiEventOutcome {
+        if !self.state.popups.menu_matches_touch(generation, rows_id, phase, row, pos) { return UiEventOutcome::default(); }
+        self.popup_touch(id, phase, pos, device_ns)
     }
     pub fn popup_touch(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64) -> UiEventOutcome {
         let before = self.state.popups.content_rev();
         if let Some(click) = self.state.popups.touch_menu(id, phase, pos, device_ns, self.components.gesture_policy()) { return self.popup_pointer_click(click); }
         let changed = before != self.state.popups.content_rev();
-        UiEventOutcome { consumed: true, popup_changed: changed, a11y_changed: changed, ..Default::default() }
+        UiEventOutcome { consumed: true, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }
+    }
+    pub fn menu_pointer_click(&mut self, generation: u64, rows_id: u64, row: Option<usize>, pos: [f32; 2]) -> UiEventOutcome {
+        if !self.state.popups.menu_matches_row(generation, rows_id, row, pos) { return UiEventOutcome::default(); }
+        self.popup_pointer_click(pos)
     }
     pub fn popup_pointer_click(&mut self, pos: [f32; 2]) -> UiEventOutcome {
         let opener_mount = self.state.popups.opener().map(|(m, _)| m);
@@ -1557,6 +1611,11 @@ impl WorkspaceHost {
         self.record_popup_rename_invoker(opener_mount, &win);
         self.finish_outcome(win, 0)
     }
+    pub fn dismiss_menu(&mut self, generation: u64) -> UiEventOutcome {
+        if self.state.popups.menu_generation() != Some(generation) { return UiEventOutcome::default(); }
+        let changed = self.close_menu_popup();
+        UiEventOutcome { consumed: changed, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }
+    }
     pub fn secondary_click_for_scene(&mut self, event: SecondaryClickEvent, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
         let snapped = self.snap_screen_switch_and_rebuild(event.now_ns);
         let geometry_seq = if snapped.is_some() { 0 } else { scene_seq };
@@ -1564,7 +1623,7 @@ impl WorkspaceHost {
             return snapped.unwrap_or_default();
         };
         self.pending_layer_context = None;
-        self.sync_popup_viewport(layout.viewport);
+        self.sync_popup_viewport(layout.usable_viewport);
         let (focused, now_ns) = (self.components.focused_node(), event.now_ns);
         let text_entry = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets).and_then(|(routed, _)| self.components.focus().entries()
             .iter().find(|e| e.takes_text && LocalHit::probe(e.mount, e.part_key) == routed.target).map(|e| e.node));
@@ -1954,10 +2013,24 @@ impl WorkspaceHost {
             && key.modifiers.primary_chord()
             && matches!((key.modifiers.shift, key.keysym), (false, 0x6b | 0x4b) | (true, 0x70 | 0x50));
         if traversal.is_none() && !search { return UiEventOutcome::default(); }
+        let popover_scope = self.mounted_popover_scope();
         let mut ctx = CapyEventCtx::new(&mut self.state, &[], self.components.focused_node(), now_ns);
         let update = if let Some(backwards) = traversal {
-            let (node, mut lost) = self.components.traverse_focus(&mut ctx, backwards);
+            let (node, mut lost) = self.components.traverse_focus_in(&mut ctx, popover_scope, backwards);
             if node.is_none() { return UiEventOutcome::default(); }
+            let reveal_target = self.components.focus().focused_entry().copied()
+                .and_then(|entry| entry.scroll_reveal)
+                .and_then(|(scroll_tx, start, size)| {
+                    self.state.layout.scroll_bindings.iter()
+                        .find(|(_, b)| b.transform_id == scroll_tx)
+                        .map(|(&key, &binding)| (key, binding, start as f32, size as f32))
+                });
+            if let Some((key, binding, start, size)) = reveal_target
+                && let Some(view) = self.state.scroll_view_mut(key)
+            {
+                let reveal = view.reveal::<AppIntent>(start, size, binding);
+                lost.merge(reveal);
+            }
             if self.components.focused_owner() == Some(ComponentKey::BrushSettings) {
                 lost.push_intent(AppIntent::from(UiAction::BrushSettings {
                     action: layer_ui::BrushSettingsAction::Focus { focused: true },
@@ -2012,14 +2085,20 @@ impl WorkspaceHost {
         if !self.components.accessibility_active() { return; }
         let (tree, root) = a11y::new_tree_builder(&self.state);
         let semantics = self.components.build_semantic_layout(&CapyCtx::a11y_read(&self.state), tree, root);
-        Arc::make_mut(&mut self.state.layout).semantics = Some(Arc::new(semantics));
+        let focus = self.components.focused_node().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID);
+        let menu_a11y = a11y::popups::POPUP_A11Y_IDS
+            .menu_tree(&self.state.popups, focus, a11y::popups::popup_item_author_id)
+            .map(Arc::new);
+        let layout = Arc::make_mut(&mut self.state.layout);
+        layout.semantics = Some(Arc::new(semantics));
+        layout.menu_a11y = menu_a11y;
     }
     pub fn native_popup_a11y(&self) -> Option<TreeUpdate> {
         let focus = self.components.focused_node().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID);
-        a11y::popups::POPUP_A11Y_IDS.tree(&self.state.popups, focus, a11y::popups::popup_item_author_id)
+        a11y::popups::POPUP_A11Y_IDS.tooltip_tree(&self.state.popups, focus)
     }
     pub fn build_frame_a11y(&self, popup: Option<&TreeUpdate>) -> TreeUpdate {
-        let mut update = if let Some(layout) = self.presented_layout() && let Some(semantics) = &layout.semantics {
+        let (mut update, menu_a11y) = if let Some(layout) = self.presented_layout() && let Some(semantics) = &layout.semantics {
             let mut update = semantics.update.clone();
             if let Some(offsets) = &layout.sampled_scroll_offsets {
                 semantics.project_scroll_bounds(&mut update, |transform| {
@@ -2030,15 +2109,19 @@ impl WorkspaceHost {
             if let Some(focus) = self.components.focused_node() && update.nodes.iter().any(|(id, _)| *id == focus) {
                 update.focus = focus;
             }
-            update
+            (update, layout.menu_a11y.clone())
         } else {
             let (tree, root) = a11y::new_tree_builder(&self.state);
-            self.components.build_accessibility(&CapyCtx::a11y_read(&self.state), tree, root)
+            let update = self.components.build_accessibility(&CapyCtx::a11y_read(&self.state), tree, root);
+            let focus = self.components.focused_node().unwrap_or(a11y::DRAWING_CANVAS_NODE_ID);
+            let menu = a11y::popups::POPUP_A11Y_IDS.menu_tree(&self.state.popups, focus, a11y::popups::popup_item_author_id).map(Arc::new);
+            (update, menu)
         };
         if self.is_gallery_settled() {
             ctk::a11y::hide_beneath(&mut update, layer_ui_kit::components::gallery::gallery_root_node_id());
         }
         if crate::overlays::shows_page(&self.state) { ctk::a11y::hide_beneath(&mut update, layer_ui_kit::components::header::ids::page_dialog_node(0)); }
+        if let Some(menu) = menu_a11y.as_deref() { a11y::popups::POPUP_A11Y_IDS.attach(&mut update, menu); }
         if let Some(popup) = popup { a11y::popups::POPUP_A11Y_IDS.attach(&mut update, popup); }
         update
     }
@@ -2284,7 +2367,7 @@ impl WorkspaceHost {
         let origin = if down {
             if !background_touch {
                 self.pending_layer_context = None;
-                self.sync_popup_viewport(layout.viewport);
+                self.sync_popup_viewport(layout.usable_viewport);
                 let on_slider = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets)
                     .is_some_and(|(routed, _)| matches!(
                         layout.parts.phone(routed.target),
@@ -2552,23 +2635,6 @@ impl WorkspaceHost {
     pub fn build_scene(&mut self, vp: [f32; 2], sc: f32, dark: Option<bool>, now_ns: u64) -> BuiltScene {
         self.build_scene_with_theme(vp, sc, self.state.resolved_theme(dark), now_ns)
     }
-    pub fn build_native_scene(&mut self, viewport: [f32; 2], scale: f32, dark: Option<bool>, now_ns: u64) -> BuiltScene {
-        let mut built = self.build_scene(viewport, scale, dark, now_ns);
-        let motion = self.state.frame_theme(dark).metrics.motion.popup();
-        self.state.popups.sync_mounted_surface(&mut self.components, &mut built.scene, motion, now_ns);
-        built
-    }
-    pub fn dismiss_native_menu(&mut self, surface_id: u64) -> UiEventOutcome {
-        if self.state.popups.surface_dismissed(surface_id) {
-            return UiEventOutcome { popup_changed: true, ..Default::default() };
-        }
-        if self.state.popups.menu_surface_id() != surface_id { return UiEventOutcome::default(); }
-        if let Some(generation) = self.state.popups.mounted_surface_generation() {
-            return self.dismiss_transient(Some(generation));
-        }
-        let changed = self.close_menu_popup();
-        UiEventOutcome { consumed: changed, needs_rebuild: changed, popup_changed: changed, a11y_changed: changed, ..Default::default() }
-    }
     pub fn build_scene_with_theme(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64) -> BuiltScene {
         self.build_frame(vp, sc, theme, now_ns, None)
     }
@@ -2581,7 +2647,10 @@ impl WorkspaceHost {
     }
 
     fn build_frame(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64, inventory: Option<&mut WorkspaceInventory>) -> BuiltScene {
-        if self.inputs.presented_seq() == 0 { self.sync_popup_viewport(vp); }
+        let popup_visible = self.state.popups.root_menu().is_some() || self.state.popups.tooltip().is_some();
+        if popup_visible || self.inputs.presented_seq() == 0 {
+            self.sync_popup_viewport(usable_popup_rect(vp, self.state.window_chrome.chrome().insets));
+        }
         let hovered = self.components.hovered().is_some();
         let mut built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, self.repaint_panel.take());
         if hovered && self.components.hovered().is_none() && let Some(presented) = self.presented_layout() {

@@ -136,19 +136,21 @@ fn native_maximize_restore_and_dpi_publish_the_actual_client_allocation() {
 }
 
 #[test]
-fn input_transparent_panel_preserves_parent_capture_and_command_menu_replaces_it() {
+fn in_window_menu_routes_window_presses_and_nonmodal_panel_preserves_parent_capture() {
     let window = NativeWindow::new("ctk.test.nonmodal-paint-surface");
     let scale = window.shared.shell.layout.load().scale as f32;
     let point = |x: f32, y: f32| ((x * scale).round() as isize) | (((y * scale).round() as isize) << 16);
     let mut hits = ctk_scene::HitRegionBuilder::new();
     hits.push(Rect::new(10., 10., 400., 250.), true, None);
-    window.shared.ui.publish_presented_hits(19, hits.build());
     let visible = Rect::new(60., 60., 120., 120.);
-    let open = |generation, grab, input_region| window.command(ShellCmd::OpenPopup(PopupOpenSpec {
-        slot: PopupSlot::Menu, generation, grab, input_region: Some(input_region), placed_origin: Some([visible.x, visible.y]),
-        logical_size: [120, 120], anchor_rect: Rect::new(50., 50., 10., 10.), opened_input_ns: 1000,
-    }));
-    open(3, false, ctk_scene::HitTestRegions::default());
+    let mut regions = hits.build();
+    regions.1 = Some(ctk_scene::NonmodalTransient {
+        generation: 3,
+        opener: Rect::new(50., 50., 10., 10.),
+        bounds: ctk_scene::PopupOutline::rectangular(visible),
+        consume_outside: false,
+    });
+    window.shared.ui.publish_presented_hits(19, regions.clone());
     window.message(WM_LBUTTONDOWN, 1, point(100., 100.));
     window.message(WM_MOUSEMOVE, 1, point(240., 120.));
     window.message(WM_LBUTTONUP, 0, point(240., 120.));
@@ -157,7 +159,7 @@ fn input_transparent_panel_preserves_parent_capture_and_command_menu_replaces_it
         match message {
             ShellUiMsg::Pointer { phase, press_grant, position_logical: [x, _], .. } =>
                 packets.push((phase, press_grant.is_some(), x.round() as i32)),
-            ShellUiMsg::PopupDismissed { .. } => panic!("the transparent popup consumed the parent click"),
+            ShellUiMsg::MenuDismissed { .. } => panic!("the nonmodal panel dismissed a menu"),
             _ => {}
         }
     }
@@ -165,13 +167,20 @@ fn input_transparent_panel_preserves_parent_capture_and_command_menu_replaces_it
     assert!(packets.contains(&(PointerPhase::Move, false, 240)));
     assert_eq!(packets.last(), Some(&(PointerPhase::Up, false, 240)));
 
-    let mut menu_hits = ctk_scene::HitRegionBuilder::new();
-    menu_hits.push(Rect::new(0., 0., visible.width, visible.height), true, None);
-    open(4, true, menu_hits.build());
+    regions.4 = Some(ctk_scene::PresentedMenu {
+        generation: 4,
+        panes: vec![ctk_scene::PresentedMenuPane {
+            id: 4,
+            rows_id: 44,
+            outline: ctk_scene::PopupOutline::rectangular(visible),
+            rows: vec![].into(),
+        }].into(),
+    });
+    window.shared.ui.publish_presented_hits(20, regions);
     window.message(WM_LBUTTONDOWN, 1, point(100., 100.));
-    assert!(window.ui.try_iter().any(|message| matches!(message, ShellUiMsg::PopupPointerClick {
-        generation: 4, position_logical: [x, y], ..
-    } if (x - 40.).abs() < 1. && (y - 40.).abs() < 1.)));
+    assert!(window.ui.try_iter().any(|message| matches!(message, ShellUiMsg::MenuPointerClick {
+        generation: 4, rows_id: 44, position_logical: [x, y], ..
+    } if (x - 100.).abs() < 1. && (y - 100.).abs() < 1.)));
     window.message(WM_LBUTTONUP, 0, point(100., 100.));
 }
 
@@ -280,12 +289,17 @@ fn caption_regions_answer_htcaption_while_controls_menus_and_the_resize_band_kee
     assert_eq!(window.hit_test([150., 30.]), HTCLIENT);
     assert_eq!(window.hit_test([400., 200.]), HTCLIENT);
     assert_eq!(window.hit_test([400., 0.]), HTTOP);
-    let mut menu_hits = ctk_scene::HitRegionBuilder::new();
-    menu_hits.push(Rect::new(0., 0., 120., 120.), true, None);
-    window.command(ShellCmd::OpenPopup(PopupOpenSpec {
-        slot: PopupSlot::Menu, generation: 5, grab: true, input_region: Some(menu_hits.build()), placed_origin: Some([300., 100.]),
-        logical_size: [120, 120], anchor_rect: Rect::new(300., 90., 10., 10.), opened_input_ns: 1000,
-    }));
+    let mut regions = hits.build();
+    regions.4 = Some(ctk_scene::PresentedMenu {
+        generation: 5,
+        panes: vec![ctk_scene::PresentedMenuPane {
+            id: 5,
+            rows_id: 5,
+            outline: ctk_scene::PopupOutline::rectangular(Rect::new(300., 100., 120., 120.)),
+            rows: vec![].into(),
+        }].into(),
+    });
+    window.shared.ui.publish_presented_hits(24, regions);
     assert_eq!(window.hit_test([400., 30.]), HTCLIENT, "a press outside an open menu dismisses it before any window move");
 }
 

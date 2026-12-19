@@ -1639,8 +1639,8 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
     }
     let generation = host.dynamics.generation(PEN_POPOVER);
     out.stamp_owner(ComponentKey::BrushSettings);
-    out.end_surface_overlay(scope, generation);
-    out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: host.dynamics_anchor, bounds: popup.outline });
+    out.end_overlay(scope);
+    out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: host.dynamics_anchor, bounds: popup.outline, consume_outside: false });
     Some(popup.outline.rect)
 }
 

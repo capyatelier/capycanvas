@@ -935,6 +935,20 @@ pub enum HitMask {
 }
 
 impl HitMask {
+    pub fn scale(self, factor: f32) -> Self {
+        match self {
+            Self::Arc(arc) => Self::Arc(HitArc {
+                radius: arc.radius * factor,
+                thickness: arc.thickness * factor,
+                ..arc
+            }),
+            Self::OutsideCircle { center, radius } => Self::OutsideCircle {
+                center: [center[0] * factor, center[1] * factor],
+                radius: radius * factor,
+            },
+        }
+    }
+
     fn contains(self, rect: Rect, point: [f32; 2]) -> bool {
         rect.contains(point) && match self {
             Self::Arc(arc) => arc.contains(rect, point),
@@ -1048,6 +1062,15 @@ impl HitRegionBuilder {
         }
     }
 
+    pub fn transform_range(&mut self, range: std::ops::Range<usize>, translation: [f32; 2], scale: f32) {
+        let Some(slice) = self.regions.get_mut(range) else { return };
+        for r in slice {
+            r.rect = r.rect.scale(scale).translate(translation[0], translation[1]);
+            r.radii = r.radii.scale(scale);
+            r.mask = r.mask.map(|m| m.scale(scale));
+        }
+    }
+
     pub fn index_of(&self, id: NodeId) -> Option<usize> {
         let idx = id.raw().checked_sub(1)? as usize;
         (idx < self.regions.len()).then_some(idx)
@@ -1123,6 +1146,21 @@ impl PopupOutline {
         }), ..self }
     }
 
+    pub fn transformed(self, translation: [f32; 2], scale: f32) -> Self {
+        let map = |[x, y]: [f32; 2]| [x * scale + translation[0], y * scale + translation[1]];
+        let [x, y] = map([self.rect.x, self.rect.y]);
+        Self {
+            rect: Rect::new(x, y, self.rect.width * scale, self.rect.height * scale),
+            radius: self.radius * scale,
+            pointer: self.pointer.map(|p| PopupPointer {
+                base: map(p.base),
+                tip: map(p.tip),
+                half_width: p.half_width * scale,
+            }),
+            ..self
+        }
+    }
+
     fn inset_at(&self, y: f32) -> f32 {
         let r = self.radius;
         let dy = r - (y - self.rect.y).min(self.rect.max_y() - y);
@@ -1163,6 +1201,7 @@ pub struct NonmodalTransient {
     pub generation: u64,
     pub opener: Rect,
     pub bounds: PopupOutline,
+    pub consume_outside: bool,
 }
 impl NonmodalTransient {
     pub fn contains(&self, point: [f32; 2]) -> bool {
@@ -1174,16 +1213,53 @@ impl NonmodalTransient {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct HitTestRegions(pub Arc<[HitRegion]>, pub Option<NonmodalTransient>, pub Arc<[Rect]>, pub Arc<[Rect]>);
+pub struct PresentedMenuPane {
+    pub id: u64,
+    pub rows_id: u64,
+    pub outline: PopupOutline,
+    pub rows: Arc<[(usize, Rect)]>,
+}
+
+impl PresentedMenuPane {
+    pub fn hit_row(&self, point: [f32; 2]) -> Option<usize> {
+        self.rows.iter().find_map(|&(index, rect)| rect.contains(point).then_some(index))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PresentedMenu {
+    pub generation: u64,
+    pub panes: Arc<[PresentedMenuPane]>,
+}
+
+impl PresentedMenu {
+    pub fn hit_pane(&self, point: [f32; 2]) -> Option<&PresentedMenuPane> {
+        self.panes.iter().rev().find(|pane| pane.outline.contains(point))
+    }
+
+    pub fn contains(&self, point: [f32; 2]) -> bool {
+        self.hit_pane(point).is_some()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HitTestRegions(
+    pub Arc<[HitRegion]>,
+    pub Option<NonmodalTransient>,
+    pub Arc<[Rect]>,
+    pub Arc<[Rect]>,
+    pub Option<PresentedMenu>,
+);
 
 impl Default for HitTestRegions {
     fn default() -> Self { Self::from_vec(Vec::new()) }
 }
 
 impl HitTestRegions {
-    pub fn from_vec(regions: Vec<HitRegion>) -> Self { Self(Arc::from(regions), None, Arc::from([]), Arc::from([])) }
+    pub fn from_vec(regions: Vec<HitRegion>) -> Self { Self(Arc::from(regions), None, Arc::from([]), Arc::from([]), None) }
     pub fn popup_trigger_at(&self, point: [f32; 2]) -> bool { self.2.iter().any(|r| r.contains(point)) }
     pub fn pen_surface_at(&self, point: [f32; 2]) -> bool { self.3.iter().any(|r| r.contains(point)) }
+    pub fn menu(&self) -> Option<&PresentedMenu> { self.4.as_ref() }
     pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> {
         self.0.iter().rev().find(|r| r.contains(point))
     }

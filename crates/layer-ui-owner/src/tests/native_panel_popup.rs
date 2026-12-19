@@ -1,18 +1,11 @@
 use super::*;
-use ctk_runtime::compositor::{PendingPopupConfigure, PopupSlotTracker};
-
-struct Ack;
-impl ctk_runtime::platform::PopupAck for Ack {
-    fn ack(&self, _: u32, _: [u32; 2]) {}
-}
 
 #[test]
-fn pen_file_and_reopened_pen_ignore_retired_native_scenes_configures_and_dismissals() {
+fn in_window_menus_and_nonmodal_popovers_reject_stale_actions_and_dismissals() {
     let (_session, snap) = make_test_session_and_snap();
     let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
     let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
     let vp = [1440., 900.];
-    let slot = PopupSlot::Menu;
     app.set_accessibility_active(true);
     app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
     app.build_scene(vp, 1., 1);
@@ -28,61 +21,578 @@ fn pen_file_and_reopened_pen_ignore_retired_native_scenes_configures_and_dismiss
                 pos, viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: now_ns, now_ns, window_leave: false });
         }
     };
-    let surface = |app: &mut CapyCtkApp| {
-        (app.active_popup(slot, 1.).expect("native popup spec"), Arc::new(app.build_popup_scene(slot, 1.).expect("native popup scene")))
-    };
-    let configure = |spec: &ctk::PopupSurfaceSpec, serial| PendingPopupConfigure {
-        serial, ack: Box::new(Ack), logical_size: spec.logical_size, scale: 1., opened_input_ns: spec.opened_input_ns,
-    };
-    let present = |tracker: &mut PopupSlotTracker, spec: &ctk::PopupSurfaceSpec, scene: &Arc<SceneTransaction>| {
-        let rendered = tracker.prepare_render(true).unwrap_or_else(|| panic!(
-            "active {} could not render: configured {}, scene {}, closed {}",
-            spec.id, tracker.configured_gen(), tracker.scene_gen(), tracker.closed_gen()
-        ));
-        assert_eq!((rendered.generation, rendered.logical_size()), (spec.id, spec.logical_size));
-        assert!(Arc::ptr_eq(&rendered.scene, scene));
-        tracker.finish_render(&rendered);
-    };
 
     click(&mut app, pen, 10);
     let parent = app.build_scene(vp, 1., 12);
     let panel = parent.scene.hit_regions.1.expect("parent owns the panel input");
-    let (first, first_scene) = surface(&mut app);
-    assert!(!first.grab && first_scene.hit_regions.0.is_empty());
-    let mut tracker = PopupSlotTracker::new();
-    tracker.on_configure(first.id, configure(&first, 1));
-    tracker.on_scene(first.id, first_scene.clone(), first.opened_input_ns);
-    present(&mut tracker, &first, &first_scene);
+    assert!(!panel.consume_outside);
+    assert!(parent.scene.hit_regions.menu().is_none());
 
     app.handle_input(AppInput::TransientDismissed { generation: panel.generation, now_ns: 20 });
     click(&mut app, file, 20);
-    app.build_scene(vp, 1., 22);
-    let (menu, menu_scene) = surface(&mut app);
-    assert!(menu.grab && !menu_scene.hit_regions.0.is_empty());
-    tracker.on_close(first.id);
-    tracker.on_scene(menu.id, menu_scene.clone(), menu.opened_input_ns);
-    tracker.on_configure(first.id, configure(&first, 2));
-    assert!(tracker.prepare_render(true).is_none());
-    tracker.on_configure(menu.id, configure(&menu, 3));
-    tracker.on_scene(first.id, first_scene.clone(), first.opened_input_ns);
-    present(&mut tracker, &menu, &menu_scene);
-    app.handle_input(AppInput::PopupDismissed { slot, generation: first.id });
-    assert_eq!(app.active_popup(slot, 1.).unwrap().id, menu.id);
-    app.handle_input(AppInput::PopupDismissed { slot, generation: menu.id });
-    app.build_scene(vp, 1., 30);
-    assert!(app.active_popup(slot, 1.).is_none());
+    let open = app.build_scene(vp, 1., 22);
+    let menu = open.scene.hit_regions.menu().expect("in-window File menu").clone();
+    let pane = &menu.panes[0];
+    let (saved_row_idx, saved_row_rect) = pane.rows.first().copied().expect("presented File menu row");
+    let inside = [saved_row_rect.x + saved_row_rect.width * 0.5, saved_row_rect.y + saved_row_rect.height * 0.5];
+    assert!(open.scene.display_list.layers.iter().any(|layer| layer.reserved_elevated));
+    let first_tree = app.build_frame_a11y(app.native_popup_a11y().as_ref());
+    let saved_a11y_item = first_tree.nodes.iter()
+        .find(|(_, node)| node.role() == accesskit::Role::MenuItem && node.label().is_some())
+        .expect("presented File menu item node").0;
+
+    let stale_click = app.handle_input(AppInput::MenuClick {
+        generation: menu.generation + 1,
+        rows_id: pane.rows_id,
+        row: Some(saved_row_idx),
+        source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+        pos: inside,
+        now_ns: 23,
+    });
+    assert!(!stale_click.consumed && stale_click.ops.is_empty());
+
+    let stale_rows = app.handle_input(AppInput::MenuClick {
+        generation: menu.generation,
+        rows_id: pane.rows_id + 1,
+        row: Some(saved_row_idx),
+        source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+        pos: inside,
+        now_ns: 24,
+    });
+    assert!(!stale_rows.consumed && stale_rows.ops.is_empty());
+
+    app.handle_input(AppInput::MenuDismissed { generation: panel.generation });
+    assert!(app.menu_live());
+
+    app.handle_input(AppInput::MenuDismissed { generation: menu.generation });
+    let closed = app.build_scene(vp, 1., 30);
+    assert!(closed.scene.hit_regions.menu().is_none());
+    assert!(!app.menu_live());
+
+    click(&mut app, file, 32);
+    let reopened_menu = app.build_scene(vp, 1., 34);
+    let second_menu = reopened_menu.scene.hit_regions.menu().expect("reopened File menu").clone();
+    assert_ne!(second_menu.generation, menu.generation);
+
+    let replayed_click = app.handle_input(AppInput::MenuClick {
+        generation: menu.generation,
+        rows_id: pane.rows_id,
+        row: Some(saved_row_idx),
+        source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+        pos: inside,
+        now_ns: 35,
+    });
+    assert!(!replayed_click.consumed && replayed_click.ops.is_empty() && app.menu_live(),
+        "a saved click from the previous menu opening must not activate or close the reopened menu");
+
+    let replayed_a11y = app.handle_input(AppInput::AccessibilityAction {
+        request: accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: saved_a11y_item,
+            data: None,
+        },
+        now_ns: 36,
+    });
+    assert!(!replayed_a11y.consumed && replayed_a11y.ops.is_empty() && app.menu_live(),
+        "a saved AccessKit action from the previous menu opening must not activate or close the reopened menu");
+
+    app.handle_input(AppInput::MenuDismissed { generation: second_menu.generation });
+    let _ = app.build_scene(vp, 1., 38);
+    assert!(!app.menu_live());
 
     click(&mut app, pen, 40);
-    app.build_scene(vp, 1., 42);
-    let (last, last_scene) = surface(&mut app);
-    assert!(!last.grab && last_scene.hit_regions.0.is_empty());
-    tracker.on_configure(last.id, configure(&last, 4));
-    tracker.on_close(menu.id);
-    tracker.on_scene(menu.id, menu_scene, menu.opened_input_ns);
-    assert!(tracker.prepare_render(true).is_none());
-    tracker.on_scene(last.id, last_scene.clone(), last.opened_input_ns);
-    tracker.on_configure(first.id, configure(&first, 5));
-    present(&mut tracker, &last, &last_scene);
-    app.handle_input(AppInput::PopupDismissed { slot, generation: menu.id });
-    assert_eq!(app.active_popup(slot, 1.).unwrap().id, last.id);
+    let reopened = app.build_scene(vp, 1., 42);
+    let second_panel = reopened.scene.hit_regions.1.expect("reopened pen dynamics popover");
+    assert_ne!(second_panel.generation, panel.generation);
+    app.handle_input(AppInput::MenuDismissed { generation: second_menu.generation });
+    app.handle_input(AppInput::TransientDismissed { generation: panel.generation, now_ns: 45 });
+    assert!(app.build_scene(vp, 1., 46).scene.hit_regions.1.is_some());
+}
+
+#[test]
+fn in_window_menu_attaches_a11y_once_restores_opener_focus_and_preserves_pen_hover_palm_rejection() {
+    use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, PenPhase, RouterAction, RouterInput, TouchInput};
+    use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
+
+    let (_session, snap) = make_test_session_and_snap();
+    let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+    let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+    let vp = [1440., 900.];
+    app.set_accessibility_active(true);
+    app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+    let _ = app.build_scene(vp, 1., 1);
+    app.on_scene_submitted(1);
+    app.notify(AppEvent::ScenePresented { scene_seq: 1, retain_from: 1, scroll_offsets: Arc::from([]), pointer: None, now_ns: 2 });
+
+    let tree0 = app.build_frame_a11y(app.native_popup_a11y().as_ref());
+    let file_opener = tree0.nodes.iter()
+        .find(|(_, node)| node.author_id() == Some("application-menu-file"))
+        .expect("File menu opener").0;
+    let open = app.handle_input(AppInput::AccessibilityAction {
+        request: accesskit::ActionRequest {
+            action: accesskit::Action::Click,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: file_opener,
+            data: None,
+        },
+        now_ns: 10,
+    });
+    assert!(open.dirty.rebuild);
+    let built = app.build_scene(vp, 1., 11);
+    app.on_scene_submitted(2);
+    app.notify(AppEvent::ScenePresented { scene_seq: 2, retain_from: 2, scroll_offsets: Arc::from([]), pointer: None, now_ns: 12 });
+
+    let open_tree = app.build_frame_a11y(app.native_popup_a11y().as_ref());
+    let mut seen = std::collections::HashSet::new();
+    for (id, _) in &open_tree.nodes {
+        assert!(seen.insert(*id), "duplicate a11y node id {id:?} when menu is open");
+    }
+    assert!(open_tree.nodes.iter().any(|(_, n)| n.role() == accesskit::Role::Menu));
+    assert_ne!(open_tree.focus, file_opener, "opening menu moves focus into menu cascade");
+
+    let shared = Arc::new(RuntimeCore::default());
+    shared.ui.publish_presented_hits(2, built.scene.hit_regions.clone());
+    let (ui_tx, ui_rx) = mpsc::channel();
+    let mut router = InputRouter::new(
+        Arc::clone(&shared),
+        CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+        ShellUiSender::from_channel(ui_tx),
+    );
+    let pen_device = Arc::new(test_pen_device(7, 0, 0, "Pen", 0, 0));
+    let mut normalizer = content_input::ContactNormalizer::new();
+    let sample = content_input::Sample {
+        position: [700.0, 500.0], pressure: 0.0, tilt: [0.0; 2], twist: 0.0, distance: 0.2,
+        time_ns: 100, phase: PenPhase::Hover, estimate: None,
+    };
+    let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, 100);
+    let batch = normalizer.normalize_real(meta, &[sample]).pop().unwrap();
+    router.handle(RouterInput::Contact(ContactInput { batch, scale: 1.0, modifiers: Default::default(), press_grant: None }), |_| {});
+
+    let mut actions = Vec::new();
+    router.handle(RouterInput::Touch {
+        scale: 1.0,
+        contacts: vec![TouchInput {
+            slot: 1, phase: ctk::PointerPhase::Down, position_logical: Some([700.0, 500.0]),
+            press_grant: None, time: InputTimestamp::same(110),
+        }],
+    }, |a| actions.push(a));
+    assert!(actions.is_empty() && !ui_rx.try_iter().any(|m| matches!(m, ShellUiMsg::MenuDismissed { .. })),
+        "palm landing during pen hover must be rejected and keep the menu open");
+
+    router.handle(RouterInput::ContactLeave { contact: 7, time_ns: 120 }, |_| {});
+    router.handle(RouterInput::Touch {
+        scale: 1.0,
+        contacts: vec![TouchInput {
+            slot: 2, phase: ctk::PointerPhase::Down, position_logical: Some([700.0, 500.0]),
+            press_grant: None, time: InputTimestamp::same(130),
+        }],
+    }, |a| actions.push(a));
+    router.handle(RouterInput::Touch {
+        scale: 1.0,
+        contacts: vec![TouchInput {
+            slot: 2, phase: ctk::PointerPhase::Up, position_logical: Some([700.0, 500.0]),
+            press_grant: None, time: InputTimestamp::same(140),
+        }],
+    }, |a| actions.push(a));
+    assert!(!actions.iter().any(|a| matches!(a, RouterAction::ContentTouch(_))),
+        "dismissal tap must not start a canvas touch");
+    let dismissed: Vec<u64> = ui_rx.try_iter().filter_map(|m| match m {
+        ShellUiMsg::MenuDismissed { generation } => Some(generation),
+        _ => None,
+    }).collect();
+    assert_eq!(dismissed, [built.scene.hit_regions.menu().unwrap().generation]);
+
+    app.handle_input(AppInput::MenuDismissed { generation: dismissed[0] });
+    let closed = app.build_scene(vp, 1., 150);
+    app.on_scene_submitted(3);
+    app.notify(AppEvent::ScenePresented { scene_seq: 3, retain_from: 3, scroll_offsets: Arc::from([]), pointer: None, now_ns: 151 });
+    let closed_tree = app.build_frame_a11y(app.native_popup_a11y().as_ref());
+    assert!(!closed_tree.nodes.iter().any(|(_, n)| n.role() == accesskit::Role::Menu));
+    assert_eq!(closed_tree.focus, file_opener, "closing the menu restores opener focus");
+
+    shared.ui.publish_presented_hits(3, closed.scene.hit_regions);
+    let mut next_actions = Vec::new();
+    router.handle(RouterInput::Touch {
+        scale: 1.0,
+        contacts: vec![TouchInput {
+            slot: 3, phase: ctk::PointerPhase::Down, position_logical: Some([700.0, 500.0]),
+            press_grant: None, time: InputTimestamp::same(160),
+        }],
+    }, |a| next_actions.push(a));
+    assert!(next_actions.iter().any(|a| matches!(a, RouterAction::ContentTouch(_))),
+        "the next touch after dismissal reaches the canvas");
+}
+
+#[test]
+fn wheeled_menu_rejects_stale_router_click_before_present_and_runs_new_row_after_present() {
+    use ctk_runtime::router::{InputRouter, InputTimestamp, RouterInput};
+    use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
+
+    let (_session, snap) = make_test_session_and_snap();
+    let flat_actions: Vec<Option<layer_ui::UiAction>> = snap.document.layer_tools.blend_menu
+        .as_ref().expect("blend menu").sections.iter().flatten()
+        .map(|item| item.action.clone()).collect();
+    let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+    let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+    let vp = [1440., 900.];
+    app.set_accessibility_active(true);
+    app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 0 });
+    let _ = app.build_scene(vp, 1., 1);
+    let r = app.host.target_rect(TargetQuery::LayerBlend).expect("mounted LayerBlend button");
+    let trigger = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+    for (phase, now_ns) in [(ctk::PointerPhase::Down, 10), (ctk::PointerPhase::Up, 11)] {
+        app.handle_input(AppInput::Pointer {
+            phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+            pos: trigger, viewport: vp, modifiers: Default::default(), press_grant: None,
+            presentation: None, input_ns: now_ns, now_ns, window_leave: false,
+        });
+    }
+    let _ = app.build_scene(vp, 1., 12);
+    let settled = app.build_scene(vp, 1., 500_000_000);
+    let menu = settled.scene.hit_regions.menu().expect("open blend menu").clone();
+    let pane = &menu.panes[0];
+    let (row_idx_before, row_rect) = pane.rows[1];
+    let pos = [row_rect.x + row_rect.width * 0.5, row_rect.y + row_rect.height * 0.5];
+
+    let shared = Arc::new(RuntimeCore::default());
+    shared.ui.set_hit_regions(settled.scene.hit_regions.clone());
+    let (ui_tx, ui_rx) = mpsc::channel();
+    let mut router = InputRouter::new(
+        Arc::clone(&shared),
+        CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+        ShellUiSender::from_channel(ui_tx),
+    );
+    let mods = ctk::KeyModifiers::default();
+    let route_click = |router: &mut InputRouter, ui_rx: &mpsc::Receiver<ShellUiMsg>, app: &mut CapyCtkApp, now_ns: u64| {
+        router.handle(RouterInput::PointerEnter { position_logical: pos }, |_| {});
+        router.handle(RouterInput::PointerButton {
+            button: ctk::MouseButton::Primary, pressed: true, scale: 1., modifiers: mods,
+            press_grant: None, time: InputTimestamp::same(now_ns),
+        }, |_| {});
+        router.handle(RouterInput::PointerButton {
+            button: ctk::MouseButton::Primary, pressed: false, scale: 1., modifiers: mods,
+            press_grant: None, time: InputTimestamp::same(now_ns + 1),
+        }, |_| {});
+        let mut actions = Vec::new();
+        for msg in ui_rx.try_iter() {
+            if let ShellUiMsg::MenuPointerClick { generation, rows_id, row, source, position_logical, input_ns } = msg {
+                let out = app.handle_input(AppInput::MenuClick {
+                    generation, rows_id, row, source, pos: position_logical, now_ns: input_ns,
+                });
+                for op in out.ops {
+                    if let ctk_runtime::ui::OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, .. })) = op {
+                        actions.push(action);
+                    }
+                }
+            }
+        }
+        actions
+    };
+
+    let scrolled = app.handle_input(AppInput::MenuGesture {
+        generation: menu.generation,
+        rows_id: pane.rows_id,
+        gesture: ctk_runtime::state::PopupGesture::Scroll { pos, delta_y: 96.0 },
+        input_ns: 600_000_000,
+        now_ns: 600_000_000,
+    });
+    assert!(scrolled.dirty.rebuild);
+
+    let stale_actions = route_click(&mut router, &ui_rx, &mut app, 600_000_010);
+    assert!(stale_actions.is_empty() && app.menu_live(),
+        "stale press routed against pre-scroll hits must not activate a shifted row: {stale_actions:?}");
+
+    let after_scroll = app.build_scene(vp, 1., 600_000_020);
+    let scrolled_menu = after_scroll.scene.hit_regions.menu().expect("scrolled blend menu");
+    let row_idx_after = scrolled_menu.panes[0].hit_row(pos).expect("new visible row under cursor");
+    assert_ne!(row_idx_after, row_idx_before, "scroll must bring a different row under the cursor");
+    shared.ui.set_hit_regions(after_scroll.scene.hit_regions);
+
+    let expected_before = flat_actions.get(row_idx_before).cloned().flatten().expect("pre-scroll row action");
+    let expected_after = flat_actions.get(row_idx_after).cloned().flatten().expect("post-scroll row action");
+    assert_ne!(expected_after, expected_before, "scroll must bring a distinct blend value under the cursor");
+    let fresh_actions = route_click(&mut router, &ui_rx, &mut app, 600_000_030);
+    assert_eq!(fresh_actions, vec![expected_after],
+        "fresh press after presentation must execute the exact newly visible blend value");
+    assert!(!app.menu_live());
+}
+
+#[test]
+fn both_bar_more_editors_with_nested_dropdown_dismiss_and_consume_through_release_and_cancel() {
+    use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, PenPhase, RouterAction, RouterInput, TouchInput};
+    use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
+
+    let vp = [1440., 900.];
+    let extent = [1440, 900];
+    let make_app = |preset: layer_ui::WorkspacePreset, command: layer_ui::CommandId| {
+        let mut session = layer_ui::UiSession::blank_localized(
+            TestDummyRenderer,
+            [1440, 900],
+            layer_ui::Platform::Gtk,
+            layer_ui::Localizer::shared(layer_ui::UiLanguage::English),
+        ).unwrap();
+        session.set_host_attention(true);
+        let layout = preset.layout(layer_ui::Platform::Gtk);
+        let prepared = layer_ui::PreparedWorkspace::new(
+            layer_ui::WorkspaceCapture::from_template(&layout).unwrap(),
+        ).unwrap();
+        let _ = session.adopt_workspace(prepared).unwrap();
+        let _ = session.finish_workspace_startup();
+        let _ = session.set_viewport(vp, extent);
+        let mut change = session.dispatch(layer_ui::UiAction::Invoke { command }).unwrap();
+        for tick in 1..=3 {
+            change.regions |= session.frame(tick, tick).unwrap().regions;
+        }
+        change.regions |= layer_ui::regions::ALL;
+        let mut snap = UiSnapshot::from_state(session.state(), change, 0).publish_session(&mut session, change, 1);
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.set_accessibility_active(true);
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1 });
+        for step in 1..=3u64 {
+            let built = app.build_scene(vp, 1., step * 10_000_000);
+            let mut follow: Vec<layer_ui::UiAction> = built.actions.into_iter().filter_map(|CapyAction(msg)| match msg {
+                OwnerMsg::DispatchAsync { action, .. } => Some(action),
+                _ => None,
+            }).collect();
+            if let Some(p) = session.canvas_bar_presentation().copied().filter(|p| p.layout.is_none() && p.suppressed) {
+                follow.push(layer_ui::UiAction::RevealCanvasBar { context: p.context, hold: p.hold });
+            }
+            if follow.is_empty() {
+                break;
+            }
+            for action in follow {
+                let c = session.dispatch(action).unwrap();
+                snap = snap.publish_session(&mut session, c, step + 1);
+            }
+            app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: step * 10_000_000 + 1 });
+        }
+        let _ = app.build_scene(vp, 1., 40_000_000);
+        (session, app)
+    };
+    let click_a11y = |app: &mut CapyCtkApp, target_node: accesskit::NodeId, now_ns: u64| {
+        app.handle_input(AppInput::AccessibilityAction {
+            request: accesskit::ActionRequest {
+                action: accesskit::Action::Click,
+                target_tree: accesskit::TreeId::ROOT,
+                target_node,
+                data: None,
+            },
+            now_ns,
+        })
+    };
+    let find_node = |app: &mut CapyCtkApp, what: &str, pred: &dyn Fn(&accesskit::Node) -> bool| -> accesskit::NodeId {
+        let tree = app.build_frame_a11y(app.native_popup_a11y().as_ref());
+        tree.nodes.iter().find(|(_, node)| pred(node)).unwrap_or_else(|| panic!("expected a11y node: {what}")).0
+    };
+    let pen_batch = |device: &Arc<content_input::InputDevice>, normalizer: &mut content_input::ContactNormalizer, phase: PenPhase, pos: [f32; 2], time_ns: u64| {
+        let pressure = if matches!(phase, PenPhase::Down | PenPhase::Move) { 0.5 } else { 0.0 };
+        let sample = content_input::Sample { position: pos, pressure, tilt: [0.0; 2], twist: 0.0, distance: 0.0, time_ns, phase, estimate: None };
+        let meta = content_input::BatchMeta::new(Arc::clone(device), 9, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, time_ns);
+        normalizer.normalize_real(meta, &[sample]).pop().unwrap()
+    };
+
+    let (_session_fill, mut fill_app) = make_app(layer_ui::WorkspacePreset::Painter, layer_ui::CommandId::Fill);
+    let settings_more = find_node(&mut fill_app, "settings-bar-more", &|n| n.author_id() == Some("settings-bar-more"));
+    let _ = click_a11y(&mut fill_app, settings_more, 100_000_000);
+    let _ = fill_app.build_scene(vp, 1., 100_000_001);
+    let mid_enter = fill_app.build_scene(vp, 1., 175_000_000);
+    let enter_cls = ctk_render::classify_glass(&mid_enter.scene, extent);
+    let enter_strengths: Vec<f32> = enter_cls.elevated.iter().flat_map(|l| l.masks.iter().map(|m| m.strength)).collect();
+    assert!(enter_strengths.iter().any(|&s| s > 0.05 && s < 0.95),
+        "mounted Settings More editor must emit fractional elevated blur strength mid-entrance: {enter_strengths:?}");
+
+    let settled_editor = fill_app.build_scene(vp, 1., 400_000_000);
+    assert!(settled_editor.scene.hit_regions.1.is_some_and(|r| r.consume_outside));
+    let close_gaps = find_node(&mut fill_app, "settings-bar-popover dropdown", &|n| {
+        n.author_id().is_some_and(|id| id.starts_with("settings-bar-popover-")) && n.has_popup().is_some()
+    });
+    let _ = click_a11y(&mut fill_app, close_gaps, 450_000_000);
+    let nested_open = fill_app.build_scene(vp, 1., 500_000_000);
+    let editor_receipt = nested_open.scene.hit_regions.1.expect("Settings More consuming editor");
+    assert!(editor_receipt.consume_outside);
+    assert!(nested_open.scene.hit_regions.menu().is_some(), "nested Close gaps menu");
+
+    fill_app.handle_input(AppInput::WindowFocus { focused: false, now_ns: 520_000_000 });
+    let after_blur = fill_app.build_scene(vp, 1., 520_000_001);
+    assert!(after_blur.scene.hit_regions.menu().is_none() && after_blur.scene.hit_regions.1.is_none() && !fill_app.menu_live(),
+        "window focus loss must close both the nested dropdown and consuming editor immediately");
+    let mid_exit = fill_app.build_scene(vp, 1., 570_000_000);
+    let exit_cls = ctk_render::classify_glass(&mid_exit.scene, extent);
+    let editor_rect = editor_receipt.bounds.rect;
+    let editor_exit_strengths: Vec<f32> = exit_cls.elevated.iter().flat_map(|l| l.masks.iter())
+        .filter(|m| matches!(m.shape, ctk_render::BackdropMaskShape::Rounded { bounds, .. }
+            if (bounds[0] - editor_rect.x).abs() < 24.0
+                && (bounds[2] - editor_rect.width).abs() < 32.0
+                && (bounds[3] - editor_rect.height).abs() < 32.0))
+        .map(|m| m.strength)
+        .collect();
+    assert!(editor_exit_strengths.iter().any(|&s| s > 0.05 && s < 0.95),
+        "closing the mounted editor must keep fractional elevated blur strength on the editor mask itself: {editor_exit_strengths:?}");
+    assert!(mid_exit.scene.hit_regions.1.is_none(), "hits stay dropped during exit fade");
+
+    let open_case = |nested_settings: bool| {
+        if nested_settings {
+            let (_s, mut owner_app) = make_app(layer_ui::WorkspacePreset::Painter, layer_ui::CommandId::Fill);
+            let more = find_node(&mut owner_app, "settings-bar-more", &|n| n.author_id() == Some("settings-bar-more"));
+            let _ = click_a11y(&mut owner_app, more, 100_000_000);
+            let _ = owner_app.build_scene(vp, 1., 400_000_000);
+            let dd = find_node(&mut owner_app, "settings-bar-popover dropdown", &|n| {
+                n.author_id().is_some_and(|id| id.starts_with("settings-bar-popover-")) && n.has_popup().is_some()
+            });
+            let _ = click_a11y(&mut owner_app, dd, 450_000_000);
+            let open_scene = owner_app.build_scene(vp, 1., 500_000_000);
+            let ed_gen = open_scene.scene.hit_regions.1.expect("Settings editor").generation;
+            let menu_gen = open_scene.scene.hit_regions.menu().expect("nested dropdown").generation;
+            (owner_app, open_scene.scene.hit_regions, ed_gen, Some(menu_gen))
+        } else {
+            let (s_crop, mut owner_app) = make_app(layer_ui::WorkspacePreset::Painter, layer_ui::CommandId::Crop);
+            let bar_more = find_node(&mut owner_app, "canvas-bar-more", &|n| n.author_id() == Some("canvas-bar-more"));
+            let _ = click_a11y(&mut owner_app, bar_more, 100_000_000);
+            let _ = owner_app.build_scene(vp, 1., 110_000_000);
+            let size_label = layer_ui::CanvasBarEditorGroup::CropSize.label(s_crop.localization());
+            let size_item = find_node(&mut owner_app, "CropSize menu item", &|n| {
+                n.role() == accesskit::Role::MenuItem && n.label() == Some(size_label.as_ref())
+            });
+            let _ = click_a11y(&mut owner_app, size_item, 120_000_000);
+            let open_scene = owner_app.build_scene(vp, 1., 300_000_000);
+            let ed_gen = open_scene.scene.hit_regions.1.expect("Command bar Size editor").generation;
+            assert!(open_scene.scene.hit_regions.1.unwrap().consume_outside);
+            (owner_app, open_scene.scene.hit_regions, ed_gen, None)
+        }
+    };
+    let outside = [200.0, 200.0];
+    let mods = ctk::KeyModifiers::default();
+    let pen_device = Arc::new(test_pen_device(9, 0, 0, "Pen", 0, 0));
+
+    for (label, nested_settings) in [("settings-more + close-gaps", true), ("command-bar-more size", false)] {
+        for end_with_cancel in [false, true] {
+            let (mut owner_app, regions, editor_gen, menu_gen) = open_case(nested_settings);
+            assert!(!regions.1.unwrap().contains(outside), "{label}: test point must be outside the editor");
+            assert!(regions.menu().is_none_or(|m| !m.contains(outside)), "{label}: test point must be outside the menu");
+            assert!(!regions.opaque_at(outside), "{label}: test point must be over the canvas");
+            let shared = Arc::new(RuntimeCore::default());
+            let (ui_tx, ui_rx) = mpsc::channel();
+            let mut router = InputRouter::new(
+                Arc::clone(&shared),
+                CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+                ShellUiSender::from_channel(ui_tx),
+            );
+            let publish = |shared: &Arc<RuntimeCore>| {
+                shared.ui.set_hit_regions(regions.clone());
+            };
+            let check_dismissals = |ui_rx: &mpsc::Receiver<ShellUiMsg>, kind: &str| {
+                let msgs: Vec<_> = ui_rx.try_iter().collect();
+                let transient_count = msgs.iter().filter(|m| matches!(m, ShellUiMsg::TransientDismissed { generation, .. } if *generation == editor_gen)).count();
+                let menu_count = msgs.iter().filter(|m| matches!(m, ShellUiMsg::MenuDismissed { generation } if Some(*generation) == menu_gen)).count();
+                let pointer_count = msgs.iter().filter(|m| matches!(m, ShellUiMsg::Pointer { .. } | ShellUiMsg::PointerSecondary { .. })).count();
+                assert_eq!(transient_count, 1, "{label} {kind}: expected 1 transient dismissal");
+                assert_eq!(menu_count, usize::from(menu_gen.is_some()), "{label} {kind}: expected menu dismissal count");
+                assert_eq!(pointer_count, 0, "{label} {kind}: dismissal must not reach underlying UI");
+                msgs
+            };
+
+            publish(&shared);
+            let mut actions = Vec::new();
+            router.handle(RouterInput::PointerEnter { position_logical: outside }, |a| actions.push(a));
+            router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(10) }, |a| actions.push(a));
+            router.handle(RouterInput::PointerMove { buttons: None, position_logical: [outside[0] + 12., outside[1]], scale: 1., modifiers: mods, time: InputTimestamp::same(11) }, |a| actions.push(a));
+            if end_with_cancel {
+                router.handle(RouterInput::PointerCancel { scale: 1., time: InputTimestamp::same(12) }, |a| actions.push(a));
+            } else {
+                router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(12) }, |a| actions.push(a));
+            }
+            assert!(!actions.iter().any(|a| matches!(a, RouterAction::ContentPointer { .. })), "{label} mouse dismissal leaked to canvas");
+            let mouse_msgs = check_dismissals(&ui_rx, if end_with_cancel { "mouse cancel" } else { "mouse up" });
+            let mut next = Vec::new();
+            router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(13) }, |a| next.push(a));
+            router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale: 1., modifiers: mods, press_grant: None, time: InputTimestamp::same(14) }, |a| next.push(a));
+            assert!(next.iter().any(|a| matches!(a, RouterAction::ContentPointer { phase: ctk::PointerPhase::Down, .. })),
+                "{label} next mouse stroke must reach canvas");
+
+            for msg in mouse_msgs {
+                match msg {
+                    ShellUiMsg::TransientDismissed { generation, input_ns } => {
+                        owner_app.handle_input(AppInput::TransientDismissed { generation, now_ns: input_ns });
+                    }
+                    ShellUiMsg::MenuDismissed { generation } => {
+                        owner_app.handle_input(AppInput::MenuDismissed { generation });
+                    }
+                    _ => {}
+                }
+            }
+            let closed = owner_app.build_scene(vp, 1., 510_000_000);
+            assert!(closed.scene.hit_regions.menu().is_none() && closed.scene.hit_regions.1.is_none() && !owner_app.menu_live(),
+                "{label} cancel={end_with_cancel}: feeding unchanged router dismissals back to the originating owner must close all levels");
+
+            let shared_t = Arc::new(RuntimeCore::default());
+            let (ui_tx_t, ui_rx_t) = mpsc::channel();
+            let mut router_t = InputRouter::new(
+                Arc::clone(&shared_t),
+                CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+                ShellUiSender::from_channel(ui_tx_t),
+            );
+            publish(&shared_t);
+            let end_phase = if end_with_cancel { ctk::PointerPhase::Cancel } else { ctk::PointerPhase::Up };
+            let mut actions = Vec::new();
+            for (phase, pos, ns) in [
+                (ctk::PointerPhase::Down, outside, 20),
+                (ctk::PointerPhase::Move, [outside[0] + 15., outside[1]], 21),
+                (end_phase, [outside[0] + 15., outside[1]], 22),
+            ] {
+                router_t.handle(RouterInput::Touch { scale: 1., contacts: vec![TouchInput {
+                    slot: 1, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(ns),
+                }] }, |a| actions.push(a));
+            }
+            assert!(!actions.iter().any(|a| matches!(a, RouterAction::ContentTouch(_))), "{label} touch dismissal leaked to canvas");
+            check_dismissals(&ui_rx_t, if end_with_cancel { "touch cancel" } else { "touch up" });
+            let mut next = Vec::new();
+            router_t.handle(RouterInput::Touch { scale: 1., contacts: vec![TouchInput {
+                slot: 2, phase: ctk::PointerPhase::Down, position_logical: Some(outside), press_grant: None, time: InputTimestamp::same(23),
+            }] }, |a| next.push(a));
+            assert!(next.iter().any(|a| matches!(a, RouterAction::ContentTouch(_))),
+                "{label} next touch after dismissal must reach canvas");
+
+            let shared_p = Arc::new(RuntimeCore::default());
+            let (ui_tx_p, ui_rx_p) = mpsc::channel();
+            let mut router_p = InputRouter::new(
+                Arc::clone(&shared_p),
+                CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+                ShellUiSender::from_channel(ui_tx_p),
+            );
+            publish(&shared_p);
+            let mut normalizer = content_input::ContactNormalizer::new();
+            let pen_end = if end_with_cancel { PenPhase::Cancel } else { PenPhase::Up };
+            let mut actions = Vec::new();
+            for (phase, pos, ns) in [
+                (PenPhase::Down, outside, 30),
+                (PenPhase::Move, [outside[0] + 15., outside[1]], 31),
+                (pen_end, [outside[0] + 15., outside[1]], 32),
+            ] {
+                let batch = pen_batch(&pen_device, &mut normalizer, phase, pos, ns);
+                router_p.handle(RouterInput::Contact(ContactInput { batch, scale: 1., modifiers: mods, press_grant: None }), |a| actions.push(a));
+            }
+            assert!(!actions.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })), "{label} pen dismissal leaked to canvas");
+            check_dismissals(&ui_rx_p, if end_with_cancel { "pen cancel" } else { "pen up" });
+            let mut next = Vec::new();
+            let batch = pen_batch(&pen_device, &mut normalizer, PenPhase::Down, outside, 33);
+            router_p.handle(RouterInput::Contact(ContactInput { batch, scale: 1., modifiers: mods, press_grant: None }), |a| next.push(a));
+            assert!(next.iter().any(|a| matches!(a, RouterAction::ContentContact { .. })),
+                "{label} next pen stroke after dismissal must reach canvas");
+
+            if !end_with_cancel {
+                let shared_s = Arc::new(RuntimeCore::default());
+                let (ui_tx_s, ui_rx_s) = mpsc::channel();
+                let mut router_s = InputRouter::new(
+                    Arc::clone(&shared_s),
+                    CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+                    ShellUiSender::from_channel(ui_tx_s),
+                );
+                publish(&shared_s);
+                assert!(router_s.try_secondary_click(ctk::PointerSource::Pen { tool_id: 9 }, Some(outside), mods, 40, |_| {}));
+                check_dismissals(&ui_rx_s, "pen side-button");
+            }
+        }
+    }
 }

@@ -59,7 +59,7 @@ const control = (pattern, barOnly = true) => `(() => {
 const escape = async () => {
   for (const type of ['keyDown', 'keyUp']) await cdp.call('Input.dispatchKeyEvent', {type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
 };
-const state = () => cdp.evaluate(`({menu: getComputedStyle(document.querySelector('canvas.ctk-menu')).display !== 'none',
+const state = () => cdp.evaluate(`({menu: Boolean(document.querySelector('.ctk-a11y [role="menu"]')),
   presents: window.presents.get(document.querySelector('canvas.ctk-content')) || 0})`);
 const step = async (action, menu, name) => {
   const before = await state();

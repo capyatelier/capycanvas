@@ -66,7 +66,7 @@ class GpuActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        CtkShell.focusChanged(this, hasFocus)
+        CtkShell.focusChanged(this, presence, hasFocus)
     }
 
     @Deprecated("Deprecated in Java")

@@ -84,7 +84,7 @@ const RECT_LOOKUP_ALLOW: [(&str, usize, &str); 8] = [
     ("layer-ui-app/src/calibration.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
     ("layer-ui-app/src/header.rs", 1, "audit 7: rect lookups use the scroll-aware rect_of"),
     ("layer-ui-app/src/host.rs", 2, "audit 7: rect lookups use the scroll-aware rect_of"),
-    ("layer-ui-app/src/overlays.rs", 6, "audit 7: rect lookups use the scroll-aware rect_of"),
+    ("layer-ui-app/src/overlays.rs", 4, "audit 7: rect lookups use the scroll-aware rect_of"),
     ("layer-ui-app/src/workspace.rs", 2, "audit 7: rect lookups use the scroll-aware rect_of"),
 ];
 

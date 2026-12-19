@@ -470,7 +470,22 @@ impl PopupShell {
     }
 
     fn surface(&self, slot: PopupSlot) -> u32 {
-        self.surfaces[match slot { PopupSlot::Menu => 1, PopupSlot::Tooltip => 2 }]
+        let PopupSlot::Tooltip = slot;
+        self.surfaces[1]
+    }
+
+    fn present_menu(&self, generation: u64, rect: ctk_scene::Rect) {
+        let mut regions = (*self.shell.shared.ui.presented_hits().regions).clone();
+        regions.4 = Some(ctk_scene::PresentedMenu {
+            generation,
+            panes: vec![ctk_scene::PresentedMenuPane {
+                id: generation,
+                rows_id: generation,
+                outline: ctk_scene::PopupOutline::rectangular(rect),
+                rows: vec![].into(),
+            }].into(),
+        });
+        self.shell.shared.ui.set_hit_regions(regions);
     }
 
     fn open(&mut self, slot: PopupSlot, generation: u64) {
@@ -524,20 +539,9 @@ impl PopupShell {
 #[test]
 fn a_reopened_popup_takes_its_role_only_after_the_compositor_clears_the_slot_surface() {
     let mut popups = PopupShell::new();
-    popups.open(PopupSlot::Menu, 3);
-    assert_eq!(popups.role(), popups.surface(PopupSlot::Menu));
-    popups.reopen_waits_for_the_compositor(PopupSlot::Menu, 3, 4);
-    popups.close();
-}
-
-#[test]
-fn a_tooltip_closed_by_an_opening_menu_takes_its_role_again_only_after_the_compositor_clears_it() {
-    let mut popups = PopupShell::new();
-    popups.open(PopupSlot::Tooltip, 5);
+    popups.open(PopupSlot::Tooltip, 3);
     assert_eq!(popups.role(), popups.surface(PopupSlot::Tooltip));
-    popups.open(PopupSlot::Menu, 7);
-    assert_eq!(popups.role(), popups.surface(PopupSlot::Menu), "the menu's own slot is clear, so it maps at once");
-    popups.reopen_waits_for_the_compositor(PopupSlot::Tooltip, 5, 6);
+    popups.reopen_waits_for_the_compositor(PopupSlot::Tooltip, 3, 4);
     popups.close();
 }
 
@@ -616,6 +620,103 @@ fn touches_and_clicks_on_the_window_shadow_resize_from_the_edge_they_are_outside
 }
 
 #[test]
+fn frame_strip_and_resize_edge_presses_dismiss_open_menus_and_consuming_editors_without_resizing() {
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    server.frame = true;
+    let (content_tx, content_rx) = mpsc::channel();
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(content_tx, mpsc::channel().0)));
+    let (mut xdg, mut top) = (0, 0);
+    while server.devices.contains(&0) || server.slices.len() < 8 || top == 0 {
+        let (object, opcode, args) = server.request();
+        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { xdg = args[0]; }
+        if object == xdg && opcode == xdg_surface::REQ_GET_TOPLEVEL_OPCODE { top = args[0]; }
+    }
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[600, 500, 0]);
+    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[7]);
+    server.roundtrip(8);
+
+    let assert_no_resize = |server: &mut SeatServer, serial: u32| {
+        server.event(server.globals[1], xdg_wm_base::EVT_PING_OPCODE, &[serial]);
+        loop {
+            let (object, opcode, args) = server.request();
+            assert!(!(object == top && opcode == xdg_toplevel::REQ_RESIZE_OPCODE),
+                "unexpected interactive resize while a consuming popup was open: {args:?}");
+            if object == server.globals[1] && opcode == xdg_wm_base::REQ_PONG_OPCODE {
+                assert_eq!(args, [serial]);
+                break;
+            }
+        }
+    };
+
+    let mut menu_regions = ctk_scene::HitRegionBuilder::new().build();
+    menu_regions.4 = Some(ctk_scene::PresentedMenu {
+        generation: 11,
+        panes: Arc::from([ctk_scene::PresentedMenuPane {
+            id: 1,
+            rows_id: 1,
+            outline: ctk_scene::PopupOutline::rectangular(ctk_scene::Rect::new(100.0, 50.0, 140.0, 120.0)),
+            rows: Arc::from([]),
+        }]),
+    });
+    shell.shared.ui.set_hit_regions(menu_regions);
+    shell.ui_rx.try_iter().for_each(drop);
+
+    let (right, bottom_left) = (server.slices[5], server.slices[3]);
+    let (pointer, touch, main) = (server.devices[0], server.devices[2], server.surface);
+    server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[30, bottom_left, 14 << 8, 18 << 8]);
+    server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[31, 100, 272, 1]);
+    server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[32, 110, 272, 0]);
+    server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    assert_no_resize(&mut server, 41);
+    let msgs: Vec<_> = shell.ui_rx.try_iter().collect();
+    assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::MenuDismissed { generation: 11 })),
+        "frame-strip mouse press must dismiss the open menu");
+
+    let publish_editor = |generation| {
+        let mut regions = ctk_scene::HitRegionBuilder::new().build();
+        regions.1 = Some(ctk_scene::NonmodalTransient {
+            generation,
+            opener: ctk_scene::Rect::new(200.0, 440.0, 40.0, 40.0),
+            bounds: ctk_scene::PopupOutline::rectangular(ctk_scene::Rect::new(180.0, 220.0, 180.0, 160.0)),
+            consume_outside: true,
+        });
+        shell.shared.ui.set_hit_regions(regions);
+    };
+
+    publish_editor(12);
+    shell.ui_rx.try_iter().for_each(drop);
+    server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[33, bottom_left]);
+    server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[34, main, 598 << 8, 200 << 8]);
+    server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[35, 120, 272, 1]);
+    server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[36, 130, 272, 0]);
+    server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
+    assert_no_resize(&mut server, 42);
+    let msgs: Vec<_> = shell.ui_rx.try_iter().collect();
+    assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::TransientDismissed { generation: 12, .. })),
+        "inner resize-edge click must dismiss the consuming editor");
+
+    publish_editor(13);
+    shell.ui_rx.try_iter().for_each(drop);
+    let ms = (monotonic_ns() / 1_000_000) as u32;
+    server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[37, ms, right, 3, 6 << 8, 200 << 8]);
+    server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+    server.event(touch, wl_touch::EVT_UP_OPCODE, &[38, ms + 5, 3]);
+    server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
+    assert_no_resize(&mut server, 43);
+    let msgs: Vec<_> = shell.ui_rx.try_iter().collect();
+    assert!(msgs.iter().any(|m| matches!(m, ShellUiMsg::TransientDismissed { generation: 13, .. })),
+        "frame-strip touch must dismiss the consuming editor");
+
+    assert_eq!(content_rx.try_iter().collect::<Vec<_>>(), [], "dismissal presses never reach the canvas");
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
+}
+
+#[test]
 fn a_protocol_error_ends_the_shell_loop_and_closes_the_window() {
     let mut shell = PopupShell::new();
     let mut error = vec![shell.server.globals[1], 4];
@@ -634,136 +735,22 @@ fn a_protocol_error_ends_the_shell_loop_and_closes_the_window() {
 }
 
 #[test]
-fn transparent_menu_surface_keeps_native_parent_input_and_grabbed_replacement_owns_input() {
-    use wayland_client::protocol::{wl_region, wl_surface};
-    let (client, socket) = UnixStream::pair().unwrap();
-    let mut server = SeatServer::new(socket);
-    let (contact_tx, _contact_rx) = mpsc::channel();
-    let (time_tx, _time_rx) = mpsc::channel();
-    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(contact_tx, time_tx)));
-    let mut surfaces = Vec::new();
-    let xdg = loop {
-        let (object, opcode, args) = server.request();
-        if object == server.globals[0] && opcode == wl_compositor::REQ_CREATE_SURFACE_OPCODE { surfaces.push(args[0]); }
-        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { break args[0]; }
-    };
-    let top = server.wait_request(xdg, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
-    while server.devices.contains(&0) { server.request(); }
-    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[600, 500, 0]);
-    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[100]);
-    server.roundtrip(101);
-    let mut hits = ctk_scene::HitRegionBuilder::new();
-    hits.push(ctk_scene::Rect::new(20., 20., 300., 200.), true, None);
-    shell.shared.ui.publish_presented_hits(17, hits.build());
-    let open = |generation, grab, input_region| ready.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
-        slot: PopupSlot::Menu, generation, grab, input_region: Some(input_region), opened_input_ns: 1000,
-        anchor_rect: ctk_scene::Rect::new(50., 50., 10., 10.), placed_origin: Some([60., 60.]), logical_size: [120, 120],
-    }));
-    let menu = surfaces[1];
-    let grab_serial = |server: &mut SeatServer| {
-        let xdg = server.wait_request(server.globals[1], xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE)[0];
-        let popup = server.wait_request(xdg, xdg_surface::REQ_GET_POPUP_OPCODE)[0];
-        let mut grab = None;
-        loop {
-            let (object, opcode, args) = server.request();
-            if object == popup && opcode == xdg_popup::REQ_GRAB_OPCODE { grab = Some(args[1]); }
-            if object == menu && opcode == wl_surface::REQ_COMMIT_OPCODE { break grab; }
-        }
-    };
-    server.pointer_down(170);
-    server.event(server.devices[0], wl_pointer::EVT_BUTTON_OPCODE, &[172, 100, 272, 0]);
-    server.event(server.devices[0], wl_pointer::EVT_LEAVE_OPCODE, &[173, server.surface]);
-    server.roundtrip(174);
-    shell.ui_rx.try_iter().for_each(drop);
-    open(3, false, ctk_scene::HitTestRegions::default());
-    let region = server.wait_request(server.globals[0], wl_compositor::REQ_CREATE_REGION_OPCODE)[0];
-    let (surface, opcode, args) = server.request();
-    assert_eq!((surface, opcode, args.as_slice()), (menu, wl_surface::REQ_SET_INPUT_REGION_OPCODE, [region].as_slice()),
-        "a non-null, empty native input region must reach the compositor");
-    assert_eq!(grab_serial(&mut server), None, "an available opener serial must not grab this seat");
-    server.pointer_down(200);
-    server.event(server.devices[0], wl_pointer::EVT_MOTION_OPCODE, &[110, 275 << 8, 130 << 8]);
-    server.event(server.devices[0], wl_pointer::EVT_BUTTON_OPCODE, &[203, 120, 272, 0]);
-    server.event(server.devices[0], wl_pointer::EVT_AXIS_OPCODE, &[130, 0, 12 << 8]);
-    server.event(server.devices[0], wl_pointer::EVT_FRAME_OPCODE, &[]);
-    server.roundtrip(204);
-    let mut parent = Vec::new();
-    let mut scrolled = false;
-    for msg in shell.ui_rx.try_iter() {
-        match msg {
-            ShellUiMsg::Pointer { phase, position_logical, press_grant, .. } =>
-                parent.push((phase, position_logical, press_grant.and_then(|grant| grant.serial()))),
-            ShellUiMsg::Scroll { .. } => scrolled = true,
-            ShellUiMsg::PopupDismissed { .. } => panic!("the paint surface stole the parent's press"),
-            _ => {}
-        }
-    }
-    assert_eq!(parent, [(PointerPhase::Down, [100., 100.], Some(201)), (PointerPhase::Move, [275., 130.], None),
-        (PointerPhase::Up, [275., 130.], None)]);
-    assert!(scrolled);
-    let mut menu_hits = ctk_scene::HitRegionBuilder::new();
-    menu_hits.push(ctk_scene::Rect::new(0., 0., 120., 120.), true, None);
-    open(4, true, menu_hits.build());
-    let closed = shell.comp_rx.iter().find_map(|msg| match msg {
-        CompMsg::PopupClose { slot: PopupSlot::Menu, generation } => Some(generation),
-        _ => None,
-    });
-    assert_eq!(closed, Some(3));
-    ready.compositor.popup_closed(PopupSlot::Menu, 3);
-    let region = server.wait_request(server.globals[0], wl_compositor::REQ_CREATE_REGION_OPCODE)[0];
-    assert_eq!(server.wait_request(region, wl_region::REQ_ADD_OPCODE), [0, 0, 120, 120]);
-    assert_eq!(server.wait_request(menu, wl_surface::REQ_SET_INPUT_REGION_OPCODE), [region]);
-    assert_eq!(grab_serial(&mut server), Some(201));
-    server.event(server.devices[0], wl_pointer::EVT_ENTER_OPCODE, &[206, menu, 20 << 8, 22 << 8]);
-    server.event(server.devices[0], wl_pointer::EVT_BUTTON_OPCODE, &[207, 150, 272, 1]);
-    server.roundtrip(208);
-    assert!(shell.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::PopupPointerClick {
-        slot: PopupSlot::Menu, generation: 4, position_logical: [20., 22.], ..
-    })));
-    ready.shell.send(ShellCmd::CloseWindow);
-    shell.shell.join().unwrap().unwrap();
-}
-
-#[test]
 fn a_pointer_entering_a_live_menu_waits_for_a_touch_on_the_menu_that_came_first() {
-    use wayland_client::protocol::wl_surface;
-    let (client, socket) = UnixStream::pair().unwrap();
-    let mut server = SeatServer::new(socket);
-    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Sources(mpsc::channel().0)));
-    let mut surfaces = Vec::new();
-    let xdg = loop {
-        let (object, opcode, args) = server.request();
-        if object == server.globals[0] && opcode == wl_compositor::REQ_CREATE_SURFACE_OPCODE { surfaces.push(args[0]); }
-        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { break args[0]; }
-    };
-    let top = server.wait_request(xdg, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
-    while server.devices.contains(&0) { server.request(); }
-    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[600, 500, 0]);
-    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[100]);
-    server.roundtrip(101);
-    let mut menu_hits = ctk_scene::HitRegionBuilder::new();
-    menu_hits.push(ctk_scene::Rect::new(0., 0., 120., 120.), true, None);
-    ready.shell.send(ShellCmd::OpenPopup(PopupOpenSpec {
-        slot: PopupSlot::Menu, generation: 5, grab: false, input_region: Some(menu_hits.build()), opened_input_ns: 1000,
-        anchor_rect: ctk_scene::Rect::new(50., 50., 10., 10.), placed_origin: Some([60., 60.]), logical_size: [120, 120],
-    }));
-    let menu = surfaces[1];
-    server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
-    shell.ui_rx.try_iter().for_each(drop);
+    let mut popups = PopupShell::new();
+    popups.present_menu(5, ctk_scene::Rect::new(60., 60., 120., 120.));
+    popups.shell.ui_rx.try_iter().for_each(drop);
     let ms = (monotonic_ns() / 1_000_000) as u32;
-    server.event(server.devices[2], wl_touch::EVT_DOWN_OPCODE, &[110, ms, menu, 0, 20 << 8, 20 << 8]);
-    server.event(server.devices[0], wl_pointer::EVT_ENTER_OPCODE, &[111, menu, 20 << 8, 60 << 8]);
-    server.roundtrip(112);
-    let order: Vec<_> = shell.ui_rx.try_iter().filter_map(|msg| match msg {
-        ShellUiMsg::PopupGesture { .. } => Some("touch"),
-        ShellUiMsg::PopupPointerMotion { .. } => Some("pointer"),
+    let surface = popups.server.surface;
+    popups.server.event(popups.server.devices[2], wl_touch::EVT_DOWN_OPCODE, &[110, ms, surface, 0, 80 << 8, 80 << 8]);
+    popups.server.event(popups.server.devices[0], wl_pointer::EVT_ENTER_OPCODE, &[111, surface, 80 << 8, 120 << 8]);
+    popups.server.roundtrip(112);
+    let order: Vec<_> = popups.shell.ui_rx.try_iter().filter_map(|msg| match msg {
+        ShellUiMsg::MenuGesture { .. } => Some("touch"),
+        ShellUiMsg::MenuPointerMotion { .. } => Some("pointer"),
         _ => None,
     }).collect();
     assert_eq!(order.first(), Some(&"touch"), "the menu sees the earlier touch before the pointer that entered after it: {order:?}");
-    ready.shell.send(ShellCmd::CloseWindow);
-    shell.shell.join().unwrap().unwrap();
+    popups.close();
 }
 
 #[test]
@@ -804,26 +791,24 @@ fn a_pen_leaving_before_a_touch_cancel_does_not_deliver_the_cancelled_tap() {
 
 fn popup_touch_order(shell: &WireShell) -> Vec<&'static str> {
     shell.ui_rx.try_iter().filter_map(|msg| match msg {
-        ShellUiMsg::PopupGesture { gesture: ctk_runtime::state::PopupGesture::Touch { .. }, .. } => Some("touch"),
-        ShellUiMsg::PopupGesture { gesture: ctk_runtime::state::PopupGesture::Scroll { .. }, .. } => Some("scroll"),
-        ShellUiMsg::PopupDismissed { .. } => Some("dismissed"),
+        ShellUiMsg::MenuGesture { gesture: ctk_runtime::state::PopupGesture::Touch { .. }, .. } => Some("touch"),
+        ShellUiMsg::MenuGesture { gesture: ctk_runtime::state::PopupGesture::Scroll { .. }, .. } => Some("scroll"),
+        ShellUiMsg::MenuDismissed { .. } => Some("dismissed"),
         _ => None,
     }).collect()
 }
 
 #[test]
 fn a_menu_tap_reaches_the_menu_before_a_second_finger_on_the_border_closes_it() {
-    use wayland_client::protocol::wl_surface;
     let mut popups = PopupShell::new();
-    popups.open(PopupSlot::Menu, 6);
-    let menu = popups.surface(PopupSlot::Menu);
-    popups.server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
+    popups.present_menu(6, ctk_scene::Rect::new(60., 60., 120., 120.));
     popups.shell.ui_rx.try_iter().for_each(drop);
     let ms = (monotonic_ns() / 1_000_000) as u32;
-    let touch = popups.server.devices[2];
-    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[120, ms, menu, 0, 20 << 8, 20 << 8]);
+    let (touch, surface) = (popups.server.devices[2], popups.server.surface);
+    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[120, ms, surface, 0, 80 << 8, 80 << 8]);
     popups.server.event(touch, wl_touch::EVT_UP_OPCODE, &[121, ms + 1, 0]);
-    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[122, ms + 2, popups.server.surface, 1, 1 << 8, 250 << 8]);
+    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[122, ms + 2, surface, 1, 1 << 8, 250 << 8]);
+    popups.server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
     popups.server.roundtrip(123);
     let order = popup_touch_order(&popups.shell);
     assert!(order.contains(&"dismissed"), "the border touch closes the menu: {order:?}");
@@ -833,11 +818,8 @@ fn a_menu_tap_reaches_the_menu_before_a_second_finger_on_the_border_closes_it() 
 
 #[test]
 fn motion_while_the_button_that_dismissed_a_menu_is_held_does_not_deliver_a_cancelled_tap() {
-    use wayland_client::protocol::wl_surface;
     let mut popups = PopupShell::new();
-    popups.open(PopupSlot::Menu, 7);
-    let menu = popups.surface(PopupSlot::Menu);
-    popups.server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
+    popups.present_menu(7, ctk_scene::Rect::new(60., 60., 120., 120.));
     popups.shell.ui_rx.try_iter().for_each(drop);
     let ms = (monotonic_ns() / 1_000_000) as u32;
     let (pointer, touch, surface) = (popups.server.devices[0], popups.server.devices[2], popups.server.surface);
@@ -858,14 +840,11 @@ fn motion_while_the_button_that_dismissed_a_menu_is_held_does_not_deliver_a_canc
 
 #[test]
 fn a_chrome_press_after_a_tap_that_dismisses_a_menu_keeps_its_move_grant() {
-    use wayland_client::protocol::wl_surface;
     let mut popups = PopupShell::new();
     let mut chrome = ctk_scene::HitRegionBuilder::new();
     chrome.push(ctk_scene::Rect::new(0.0, 0.0, 600.0, 40.0), true, None);
     popups.shell.shared.ui.set_hit_regions(chrome.build());
-    popups.open(PopupSlot::Menu, 8);
-    let menu = popups.surface(PopupSlot::Menu);
-    popups.server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
+    popups.present_menu(8, ctk_scene::Rect::new(60., 60., 120., 120.));
     popups.shell.ui_rx.try_iter().for_each(drop);
     let ms = (monotonic_ns() / 1_000_000) as u32;
     let (pointer, touch, surface) = (popups.server.devices[0], popups.server.devices[2], popups.server.surface);
@@ -876,104 +855,12 @@ fn a_chrome_press_after_a_tap_that_dismisses_a_menu_keeps_its_move_grant() {
     popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
     popups.server.roundtrip(214);
     let presses: Vec<_> = popups.shell.ui_rx.try_iter().filter_map(|msg| match msg {
-        ShellUiMsg::PopupDismissed { .. } => Some("dismissed"),
+        ShellUiMsg::MenuDismissed { .. } => Some("dismissed"),
         ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Mouse { .. }, press_grant, .. } =>
             Some(if press_grant.is_some() { "granted press" } else { "press" }),
         _ => None,
     }).collect();
     assert_eq!(presses, ["dismissed", "granted press"], "the chrome press after the tap that closed the menu can still move the window");
-    popups.close();
-}
-
-#[test]
-fn input_on_a_menu_that_an_earlier_tap_closes_never_reaches_the_canvas_until_the_pointer_enters_it() {
-    use wayland_client::protocol::wl_surface;
-    for moved in [false, true] {
-        let mut popups = PopupShell::new();
-        popups.open(PopupSlot::Menu, 9);
-        let menu = popups.surface(PopupSlot::Menu);
-        popups.server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
-        let (pointer, touch, surface) = (popups.server.devices[0], popups.server.devices[2], popups.server.surface);
-        popups.server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[220, menu, 20 << 8, 60 << 8]);
-        popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-        popups.server.roundtrip(221);
-        popups.shell.ui_rx.try_iter().for_each(drop);
-        let ms = (monotonic_ns() / 1_000_000) as u32;
-        popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[222, ms, surface, 0, 400 << 8, 300 << 8]);
-        popups.server.event(touch, wl_touch::EVT_UP_OPCODE, &[223, ms + 1, 0]);
-        if moved {
-            popups.server.event(pointer, wl_pointer::EVT_MOTION_OPCODE, &[ms + 2, 21 << 8, 60 << 8]);
-            popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-        }
-        popups.server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[224, ms + 3, 272, 1]);
-        popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-        popups.server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[225, ms + 4, 272, 0]);
-        popups.server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[226, ms + 5, 273, 1]);
-        popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-        popups.server.roundtrip(227);
-        assert_eq!(popup_touch_order(&popups.shell), ["dismissed"], "the earlier tap outside closes the menu");
-        assert!(popups.canvas.try_iter().all(|source| source != "mouse"),
-            "motion {moved}: input on the closed menu is discarded, not sent to the canvas at its menu coordinates");
-        popups.server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[228, menu]);
-        popups.server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[229, surface, 400 << 8, 300 << 8]);
-        popups.server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[230, ms + 6, 272, 1]);
-        popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-        popups.server.roundtrip(231);
-        assert_eq!(popups.canvas.try_iter().collect::<Vec<_>>(), ["mouse"], "after the pointer enters the window its press reaches the canvas");
-        popups.close();
-    }
-}
-
-#[test]
-fn a_queued_enter_on_a_menu_closed_before_it_keeps_its_press_off_the_canvas() {
-    use wayland_client::protocol::wl_surface;
-    let mut popups = PopupShell::new();
-    popups.open(PopupSlot::Menu, 10);
-    let menu = popups.surface(PopupSlot::Menu);
-    popups.server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
-    let (pointer, touch, surface) = (popups.server.devices[0], popups.server.devices[2], popups.server.surface);
-    popups.server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[240, surface, 400 << 8, 300 << 8]);
-    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-    popups.server.roundtrip(241);
-    let ms = (monotonic_ns() / 1_000_000) as u32;
-    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[242, ms, surface, 0, 400 << 8, 200 << 8]);
-    popups.server.event(touch, wl_touch::EVT_UP_OPCODE, &[243, ms + 1, 0]);
-    popups.server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
-    popups.server.event(pointer, wl_pointer::EVT_LEAVE_OPCODE, &[244, surface]);
-    popups.server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[245, menu, 20 << 8, 60 << 8]);
-    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-    popups.server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[246, ms + 2, 272, 1]);
-    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-    popups.server.roundtrip(247);
-    assert!(popups.shell.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::PopupDismissed { .. })), "the tap closes the menu");
-    assert!(popups.canvas.try_iter().all(|source| source != "mouse"), "a press after entering the closed menu stays off the canvas");
-    popups.close();
-}
-
-#[test]
-fn a_press_on_a_closed_menu_keeps_a_later_tap_buffered_for_its_cancel() {
-    use wayland_client::protocol::wl_surface;
-    let mut popups = PopupShell::new();
-    popups.open(PopupSlot::Menu, 11);
-    let menu = popups.surface(PopupSlot::Menu);
-    popups.server.wait_request(menu, wl_surface::REQ_COMMIT_OPCODE);
-    let (pointer, touch, surface) = (popups.server.devices[0], popups.server.devices[2], popups.server.surface);
-    popups.server.event(pointer, wl_pointer::EVT_ENTER_OPCODE, &[250, menu, 20 << 8, 60 << 8]);
-    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-    let ms = (monotonic_ns() / 1_000_000) as u32;
-    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[251, ms, surface, 0, 400 << 8, 300 << 8]);
-    popups.server.event(touch, wl_touch::EVT_UP_OPCODE, &[252, ms + 1, 0]);
-    popups.server.event(touch, wl_touch::EVT_FRAME_OPCODE, &[]);
-    popups.server.roundtrip(253);
-    assert!(popups.shell.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::PopupDismissed { .. })), "the first tap closes the menu");
-    popups.server.event(touch, wl_touch::EVT_DOWN_OPCODE, &[254, ms + 2, surface, 0, 400 << 8, 200 << 8]);
-    popups.server.event(touch, wl_touch::EVT_UP_OPCODE, &[255, ms + 3, 0]);
-    popups.server.event(pointer, wl_pointer::EVT_BUTTON_OPCODE, &[256, ms + 4, 272, 1]);
-    popups.server.event(pointer, wl_pointer::EVT_FRAME_OPCODE, &[]);
-    popups.server.event(touch, wl_touch::EVT_CANCEL_OPCODE, &[]);
-    popups.server.roundtrip(257);
-    assert!(popups.canvas.try_iter().all(|source| source != "touch" && source != "mouse"),
-        "the press the closed menu discards does not end the tap's frame, so its cancel drops it");
     popups.close();
 }
 

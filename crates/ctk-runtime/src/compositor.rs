@@ -631,11 +631,8 @@ impl PooledPopupState {
     }
 
     fn publish_shown(&self, telemetry: &SharedTelemetry) {
-        let mapped = match self.slot {
-            PopupSlot::Menu => &telemetry.menu_popup_mapped,
-            PopupSlot::Tooltip => &telemetry.tooltip_popup_mapped,
-        };
-        mapped.store(self.tracker.shows(), Ordering::Release);
+        let PopupSlot::Tooltip = self.slot;
+        telemetry.tooltip_popup_mapped.store(self.tracker.shows(), Ordering::Release);
     }
 }
 
@@ -822,7 +819,6 @@ fn pick_alpha_mode(caps: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaMode
 struct CompositorLoop<App: CtkApp> {
     texture_pools: TexturePoolManager,
     _app_textures: Vec<wgpu::Texture>,
-    menu_popup: PooledPopupState,
     tooltip_popup: PooledPopupState,
     driver: CompositorDriver,
     pipelines: PipelineHost,
@@ -1010,8 +1006,6 @@ impl<App: CtkApp> CompositorLoop<App> {
         let (ui_renderer, app_textures, font_epoch) = open_ui_renderer::<App>(&device, &queue, pipelines.clone(), prewarm.as_ref(), &ui_tx);
         let driver = CompositorDriver::new(&device, &queue, ui_renderer);
 
-        let menu_popup =
-            PooledPopupState::new(&instance, &adapter, platform.as_ref(), PopupSlot::Menu)?;
         let tooltip_popup =
             PooledPopupState::new(&instance, &adapter, platform.as_ref(), PopupSlot::Tooltip)?;
 
@@ -1020,7 +1014,6 @@ impl<App: CtkApp> CompositorLoop<App> {
         Ok(Self {
             texture_pools: TexturePoolManager::default(),
             _app_textures: app_textures,
-            menu_popup,
             tooltip_popup,
             driver,
             pipelines,
@@ -1079,10 +1072,8 @@ impl<App: CtkApp> CompositorLoop<App> {
         for texture_id in std::mem::take(&mut self.texture_pools).direct.into_keys() {
             let _ = self.ui_tx.send(UiMsg::TextureReleased { texture_id });
         }
-        for popup in [&mut self.menu_popup, &mut self.tooltip_popup] {
-            popup.composition.reopen();
-            popup.tracker.reopen();
-        }
+        self.tooltip_popup.composition.reopen();
+        self.tooltip_popup.tracker.reopen();
         (self.device, self.queue, self._adapter) = (gpu.device, gpu.queue, gpu.adapter);
         self.awaiting_pipelines = false;
         self.frame_callback_inflight = false;
@@ -1147,9 +1138,10 @@ impl<App: CtkApp> CompositorLoop<App> {
                         self.dirty = true;
                     }
                 }
-                Some(slot) => {
-                    let popup = match slot { PopupSlot::Menu => &mut self.menu_popup, PopupSlot::Tooltip => &mut self.tooltip_popup };
-                    if popup.output.update(&mut popup.composition, space, preferred) { popup.tracker.dirty = true; }
+                Some(PopupSlot::Tooltip) => {
+                    if self.tooltip_popup.output.update(&mut self.tooltip_popup.composition, space, preferred) {
+                        self.tooltip_popup.tracker.dirty = true;
+                    }
                 }
             },
             CompMsg::Scene {
@@ -1238,19 +1230,15 @@ impl<App: CtkApp> CompositorLoop<App> {
             }
             CompMsg::HostTexturesChanged => self.sync_host_textures(),
             CompMsg::PopupScene {
-                slot,
+                slot: PopupSlot::Tooltip,
                 generation,
                 scene,
                 opened_input_ns,
             } => {
-                let target = match slot {
-                    PopupSlot::Menu => &mut self.menu_popup,
-                    PopupSlot::Tooltip => &mut self.tooltip_popup,
-                };
-                target.tracker.on_scene(generation, scene, opened_input_ns);
+                self.tooltip_popup.tracker.on_scene(generation, scene, opened_input_ns);
             }
             CompMsg::PopupConfigure {
-                slot,
+                slot: PopupSlot::Tooltip,
                 generation,
                 serial,
                 ack,
@@ -1258,11 +1246,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 scale,
                 opened_input_ns,
             } => {
-                let target = match slot {
-                    PopupSlot::Menu => &mut self.menu_popup,
-                    PopupSlot::Tooltip => &mut self.tooltip_popup,
-                };
-                target.tracker.on_configure(
+                self.tooltip_popup.tracker.on_configure(
                     generation,
                     PendingPopupConfigure {
                         serial,
@@ -1273,22 +1257,14 @@ impl<App: CtkApp> CompositorLoop<App> {
                     },
                 );
             }
-            CompMsg::PopupClose { slot, generation } => {
-                let target = match slot {
-                    PopupSlot::Menu => &mut self.menu_popup,
-                    PopupSlot::Tooltip => &mut self.tooltip_popup,
-                };
-                target.close(generation, &self.shared.telemetry);
-                self.platform.popup_closed(slot, generation);
+            CompMsg::PopupClose { slot: PopupSlot::Tooltip, generation } => {
+                self.tooltip_popup.close(generation, &self.shared.telemetry);
+                self.platform.popup_closed(PopupSlot::Tooltip, generation);
             }
-            CompMsg::PopupDetach { slot, generation } => {
-                let target = match slot {
-                    PopupSlot::Menu => &mut self.menu_popup,
-                    PopupSlot::Tooltip => &mut self.tooltip_popup,
-                };
-                target.tracker.on_detach();
-                target.publish_shown(&self.shared.telemetry);
-                self.platform.popup_closed(slot, generation);
+            CompMsg::PopupDetach { slot: PopupSlot::Tooltip, generation } => {
+                self.tooltip_popup.tracker.on_detach();
+                self.tooltip_popup.publish_shown(&self.shared.telemetry);
+                self.platform.popup_closed(PopupSlot::Tooltip, generation);
             }
             CompMsg::Barrier(reply) => { let _ = reply.send(()); }
             CompMsg::Lifecycle(_) | CompMsg::Shutdown => {}
@@ -1401,12 +1377,10 @@ impl<App: CtkApp> CompositorLoop<App> {
             self.pending_damage.mark_full();
             self.dirty = true;
         }
-        for popup in [&mut self.menu_popup, &mut self.tooltip_popup] {
-            if popup.awaits_pipelines(&mut self.driver.renderer, &self.device, self.prewarm.as_ref()) {
-                self.awaiting_pipelines = true;
-            } else {
-                popup.render_if_ready(&self.device, &self.queue, &mut self.driver.renderer, self.platform.as_ref(), &self.shared);
-            }
+        if self.tooltip_popup.awaits_pipelines(&mut self.driver.renderer, &self.device, self.prewarm.as_ref()) {
+            self.awaiting_pipelines = true;
+        } else {
+            self.tooltip_popup.render_if_ready(&self.device, &self.queue, &mut self.driver.renderer, self.platform.as_ref(), &self.shared);
         }
 
         let now_ns = self.shared.now_ns();
@@ -1841,7 +1815,7 @@ fn register_popup_presentation_feedback(
             .lock()
             .unwrap()
             .push(PopupFrameSample {
-                is_menu: pending.slot == PopupSlot::Menu,
+                is_menu: false,
                 generation: pending.generation,
                 opened_input_ns: pending.opened_input_ns,
                 presented_ns: pending.presented_fallback_ns,
@@ -2071,7 +2045,7 @@ mod tests {
                     .lock()
                     .unwrap()
                     .push(PopupFrameSample {
-                        is_menu: pending.slot == PopupSlot::Menu,
+                        is_menu: false,
                         generation: pending.generation,
                         opened_input_ns: pending.opened_input_ns,
                         presented_ns,
@@ -2194,7 +2168,7 @@ mod tests {
             &telemetry,
             &immediate,
             PendingPopupFeedback {
-                slot: PopupSlot::Menu,
+                slot: PopupSlot::Tooltip,
                 generation: 3,
                 opened_input_ns: 41_000_000,
                 presented_fallback_ns: 42_000_000,
@@ -2421,7 +2395,7 @@ mod tests {
         let (raw, comp_rx) = std::sync::mpsc::channel();
         let comp_tx = crate::state::CompSender::new(raw, Arc::new(ctk_loop::CondvarWaker::new(Arc::new(crate::platform::StdMonotonicClock))));
         let spec = crate::state::PopupOpenSpec {
-            input_region: None, slot: PopupSlot::Menu, generation: 4, anchor_rect: Rect::new(0., 0., 1., 1.),
+            input_region: None, slot: PopupSlot::Tooltip, generation: 4, anchor_rect: Rect::new(0., 0., 1., 1.),
             placed_origin: Some([40., 30.]), logical_size: [180, 120], grab: true, opened_input_ns: 0,
         };
         let popups = crate::shell::InWindowPopups::new(layers.clone());
@@ -2446,7 +2420,7 @@ mod tests {
         popups.open(&crate::state::PopupOpenSpec { generation: 5, placed_origin: Some([90., 30.]), ..spec }, [800, 600], 1.0, &comp_tx);
         configure(&mut tracker);
         let late = tracker.prepare_render(false).expect("the next popup is ready");
-        popups.close(PopupSlot::Menu);
+        popups.close(PopupSlot::Tooltip);
         tracker.finish_render(&late);
         assert_eq!(*layers.0.lock().unwrap(), [placed], "a frame that presents after its popup closed leaves the layer hidden");
     }

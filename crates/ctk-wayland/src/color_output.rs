@@ -17,12 +17,13 @@ impl Drop for ReadyImage {
 pub(super) struct ColorOutputs {
     pub support: OnceLock<(manager::WpColorManagerV1, manager::TransferFunction)>,
     fallback: OnceLock<Option<Arc<ReadyImage>>>,
-    surfaces: [OnceLock<Surface>; 2],
+    tooltip: OnceLock<Surface>,
 }
 
 impl ColorOutputs {
     fn surface(&self, slot: PopupSlot) -> &OnceLock<Surface> {
-        &self.surfaces[match slot { PopupSlot::Menu => 0, PopupSlot::Tooltip => 1 }]
+        let PopupSlot::Tooltip = slot;
+        &self.tooltip
     }
 
     pub(super) fn prepare(self: &Arc<Self>, slot: PopupSlot, wl_surface: &WlSurface,
@@ -46,9 +47,7 @@ impl ColorOutputs {
 
 impl Drop for ColorOutputs {
     fn drop(&mut self) {
-        for surface in &mut self.surfaces {
-            if let Some(surface) = surface.take() { surface.destroy(); }
-        }
+        if let Some(surface) = self.tooltip.take() { surface.destroy(); }
         if let Some((manager, _)) = self.support.take() { manager.destroy(); }
     }
 }

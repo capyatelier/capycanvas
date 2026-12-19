@@ -3057,9 +3057,8 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
     shell.popups.set_viewport(Rect::new(0.0, 0.0, 800.0, 600.0));
     shell.popups.open_menu("Type", "Type".into(), vec![vec![item]], rect, &menu_style, due + 10);
     let pane = shell.popups.root_menu().unwrap().placed_rect(Rect::new(0.0, 0.0, 800.0, 600.0));
-    let bounds = shell.popups.menu_bounds().unwrap();
     let row = shell.popups.root_menu().unwrap().items[0].rect;
-    let pt = [pane.x - bounds.x + row.x + row.width * 0.5, pane.y - bounds.y + row.y + row.height * 0.5];
+    let pt = [pane.x + row.x + row.width * 0.5, pane.y + row.y + row.height * 0.5];
     shell.popup_pointer_motion(pt, &style, due + 20);
     assert!(shell.popups.tick_tooltip(due + 20 + crate::TOOLTIP_DELAY_NS, &style));
     assert!(shell.popups.tooltip().is_some());
@@ -5554,4 +5553,47 @@ fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() 
         let want_below = if rtl { -pane.width } else { pane.width };
         assert_eq!(comp_motion.live_translation(below_key), Some([want_below, 0.0]));
     }
+}
+
+#[test]
+fn offscreen_focus_registration_applies_to_popovers_only_and_uses_scroll_binding_axis() {
+    use crate::paint::{MountedControl, MountedFocus, MountedHitShape, PaintCtx, ScrollSpec};
+    use crate::{FocusScopeId, FocusScopeKind, GestureAxis, LocalHit, MountGeneration, MountId, StableTransformPool, WidgetId};
+
+    let pool = StableTransformPool::<u64>::new();
+    let vp = Rect::new(20.0, 40.0, 120.0, 60.0);
+    let offscreen = Rect::new(260.0, 48.0, 44.0, 24.0);
+    let hit = LocalHit::probe(MountId::new(WidgetId::next(), MountGeneration::INITIAL), 7);
+    let spec = MountedFocus::Button.control(accesskit::NodeId(99), ctk_scene::CursorIcon::Pointer);
+
+    let mut modal_tree: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, crate::InteractionSnapshot::empty());
+    {
+        let mut ctx = PaintCtx::from_builder(&mut modal_tree);
+        ctx.with_focus_scope(FocusScopeId::modal(accesskit::NodeId(5)), FocusScopeKind::ModalDialog, |ctx| {
+            ctx.with_scroll(&pool, ScrollSpec { key: 1, viewport: vp, content_height: 400.0, offset_y: 0.0, axis: GestureAxis::Horizontal }, |_, _| hit, |ctx, _| {
+                let bound = MountedControl { hit, spec: MountedFocus::Button.control(accesskit::NodeId(99), ctk_scene::CursorIcon::Pointer), shape: MountedHitShape::Rect }
+                    .bind(ctx, 1, offscreen, vp);
+                assert!(bound.is_none());
+            });
+        });
+    }
+    let mut modal_entries = Vec::new();
+    modal_tree.finish(1, None, Rect::ZERO, false, |_| 1).emit_focus_entries_with(|entry, _| modal_entries.push(entry));
+    assert!(modal_entries.is_empty(), "modal dialogs must not register offscreen controls early");
+
+    let mut pop_tree: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, crate::InteractionSnapshot::empty());
+    {
+        let mut ctx = PaintCtx::from_builder(&mut pop_tree);
+        ctx.with_focus_scope(FocusScopeId::popover(11), FocusScopeKind::Popover, |ctx| {
+            ctx.with_scroll(&pool, ScrollSpec { key: 1, viewport: vp, content_height: 400.0, offset_y: 0.0, axis: GestureAxis::Horizontal }, |_, _| hit, |ctx, _| {
+                let bound = MountedControl { hit, spec, shape: MountedHitShape::Rect }.bind(ctx, 1, offscreen, vp);
+                assert!(bound.is_none());
+            });
+        });
+    }
+    let mut pop_entries = Vec::new();
+    pop_tree.finish(1, None, Rect::ZERO, false, |_| 1).emit_focus_entries_with(|entry, _| pop_entries.push(entry));
+    assert_eq!(pop_entries.len(), 1, "scrollable popover registers offscreen control for focus reveal");
+    let (_, start, size) = pop_entries[0].scroll_reveal.expect("horizontal scroll_reveal");
+    assert_eq!((start, size), (240, 44), "scroll_reveal must use the horizontal scroll axis");
 }

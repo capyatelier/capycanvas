@@ -7,7 +7,7 @@ use crate::pacing::FrameTimeline;
 use crate::motion::{self, Contact, MotionEvent, Sample, Tool};
 use crate::services::AndroidServices;
 use content_input::PenPhase;
-use ctk::{KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities, WindowLogical};
+use ctk::{KeyModifiers, OutputScale, PhysicalPx, Point, PointerPhase, TiledEdges, WindowCapabilities};
 use ctk_runtime::linux::thread_cpu_ms;
 use ctk_runtime::shell::{AccessibilitySource, ContentSinkSlot, InWindowPopups, InactiveAccessibility, PopupLayers};
 use ctk_runtime::platform::{
@@ -18,10 +18,10 @@ use ctk_runtime::router::{
     ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput, ScrollMotion, TouchInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ScreenMetrics, ShellCmd, ShellLayout,
+    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, RuntimeCore, ScreenMetrics, ShellCmd, ShellLayout,
     ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
-use ctk_scene::{HitTestRegions, Rect};
+use ctk_scene::Rect;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -149,10 +149,8 @@ impl CompositorPlatform for AndroidCompositorPlatform {
 }
 
 fn popup_layer(slot: PopupSlot) -> Layer {
-    match slot {
-        PopupSlot::Menu => Layer::Menu,
-        PopupSlot::Tooltip => Layer::Tooltip,
-    }
+    let PopupSlot::Tooltip = slot;
+    Layer::Tooltip
 }
 
 struct AndroidPopupLayers(&'static Host);
@@ -167,9 +165,7 @@ impl PopupLayers for AndroidPopupLayers {
 }
 
 struct PlacedPopup {
-    input_region: Option<HitTestRegions>,
     generation: u64,
-    rect_logical: [f32; 4],
 }
 
 struct ShellState {
@@ -183,10 +179,10 @@ struct ShellState {
     stopped: Arc<AtomicBool>,
     view: ViewState,
     activity: ctk_runtime::lifecycle::Lifecycle,
+    window_focus: crate::lifecycle::WindowFocusState,
     buffer_quarter_turns: Arc<AtomicU32>,
     configure_serial: u32,
     popups: InWindowPopups,
-    menu: Option<PlacedPopup>,
     tooltip: Option<PlacedPopup>,
     pens: HashMap<(i32, bool), Arc<content_input::InputDevice>>,
     pen_normalizer: content_input::ContactNormalizer,
@@ -207,9 +203,7 @@ impl ShellState {
     }
 
     fn dispatch_router_action(&mut self, action: RouterAction) {
-        if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content.sink(), action) {
-            self.close_popup(surface.slot, Some(surface.generation), false);
-        }
+        ctk_runtime::router::dispatch_content_action(self.content.sink(), action);
     }
 
     fn route_input(&mut self, input: RouterInput) {
@@ -236,6 +230,7 @@ impl ShellState {
         let state = crate::lifecycle::presented(self.activity, self.view.visible);
         let time = InputTimestamp::same(ctk_runtime::linux::monotonic_ns());
         self.route_input(RouterInput::Lifecycle { state, scale: self.scale() as f32, time });
+        self.window_focus.publish_lifecycle(state, &self.ui_tx);
     }
 
     fn publish_layout(&mut self, input_ns: u64) {
@@ -283,41 +278,20 @@ impl ShellState {
         self.content.send_geometry(&self.shared);
     }
 
-    fn popup_hit(&self, position: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
-        let menu = self.menu.as_ref()?;
-        let [x, y, width, height] = menu.rect_logical;
-        let rect = Rect::new(x, y, width, height);
-        if !rect.contains(position) {
-            return None;
-        }
-        let local = Point::<WindowLogical>::from_array(position).to_popup_local(rect).to_array();
-        if menu.input_region.as_ref().is_some_and(|hits| hits.hit_test(local).is_none()) {
-            return None;
-        }
-        Some((PopupSurface { slot: PopupSlot::Menu, generation: menu.generation }, local))
-    }
-
     fn open_popup(&mut self, spec: PopupOpenSpec) {
-        let rect = self.popups.open(&spec, self.shared.shell.layout.load().logical_size(), self.scale(), &self.comp_tx);
-        self.router.set_popup_generation(spec.slot, spec.input_generation());
-        let placed = PlacedPopup { input_region: spec.input_region, generation: spec.generation, rect_logical: [rect.x, rect.y, rect.width, rect.height] };
-        match spec.slot {
-            PopupSlot::Menu => self.menu = Some(placed),
-            PopupSlot::Tooltip => self.tooltip = Some(placed),
-        }
+        let PopupSlot::Tooltip = spec.slot;
+        self.popups.open(&spec, self.shared.shell.layout.load().logical_size(), self.scale(), &self.comp_tx);
+        self.tooltip = Some(PlacedPopup { generation: spec.generation });
     }
 
     fn close_popup(&mut self, slot: PopupSlot, expected_generation: Option<u64>, notify_ui: bool) {
-        let popup = match slot {
-            PopupSlot::Menu => &mut self.menu,
-            PopupSlot::Tooltip => &mut self.tooltip,
-        };
+        let PopupSlot::Tooltip = slot;
+        let popup = &mut self.tooltip;
         if expected_generation.is_some_and(|expected| popup.as_ref().map(|p| p.generation) != Some(expected)) {
             return;
         }
         let previous = popup.take();
         self.popups.close(slot);
-        self.router.set_popup_generation(slot, None);
         self.host.place(popup_layer(slot), [0, 0], [1, 1], false);
         if let Some(previous) = previous {
             let _ = self.comp_tx.send(CompMsg::PopupClose { slot, generation: previous.generation });
@@ -386,6 +360,10 @@ impl ShellState {
                     self.route_input(RouterInput::Drop(input));
                 }
                 ShellEvent::Locales => self.services.locales_changed(),
+                ShellEvent::Focus(focused) => {
+                    let state = crate::lifecycle::presented(self.activity, self.view.visible);
+                    self.window_focus.publish_focus(focused, state, &self.ui_tx);
+                }
                 ShellEvent::Back => self.route_input(RouterInput::Back { time_ns: ctk_runtime::linux::monotonic_ns() }),
                 ShellEvent::BackGesture(phase) => self.route_input(RouterInput::BackGesture {
                     phase,
@@ -491,40 +469,19 @@ impl ShellState {
             self.pen_normalizer.normalize_real_into(meta, &content, |batch| batches.push(batch));
         }
         for batch in batches {
-            let last = *batch.last();
-            let popup = self.popup_hit(self.logical(last.position));
-            let batch = match popup {
-                Some((_, local)) => {
-                    let offset = [local[0] * scale - last.position[0], local[1] * scale - last.position[1]];
-                    let Some(shifted) = batch.translated(offset) else { continue };
-                    shifted
-                }
-                None => batch,
-            };
-            let surface = popup.map(|(surface, _)| surface);
-            self.route_input(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers, press_grant: None }));
+            self.route_input(RouterInput::Contact(ContactInput { batch, scale, modifiers, press_grant: None }));
         }
     }
 
     fn touch_input(&mut self, pointer_id: i32, phase: PointerPhase, sample: &Sample, receipt_ns: u64) -> TouchInput {
         let position_logical = self.logical(sample.position);
-        let popup = if phase == PointerPhase::Down {
-            self.popup_hit(position_logical)
-        } else {
-            self.router.touch_popup(pointer_id).and_then(|surface| {
-                let menu = self.menu.as_ref().filter(|menu| menu.generation == surface.generation)?;
-                Some((surface, [position_logical[0] - menu.rect_logical[0], position_logical[1] - menu.rect_logical[1]]))
-            })
-        };
-        let (surface, position) = popup.map_or((None, position_logical), |(surface, local)| (Some(surface), local));
-        TouchInput { slot: pointer_id, surface, phase, position_logical: Some(position), press_grant: None, time: InputTimestamp::new(sample.time_ns.min(receipt_ns), receipt_ns) }
+        TouchInput { slot: pointer_id, phase, position_logical: Some(position_logical), press_grant: None, time: InputTimestamp::new(sample.time_ns.min(receipt_ns), receipt_ns) }
     }
 
     fn route_wheel(&mut self, motion: ScrollMotion, sample: &Sample, modifiers: KeyModifiers) {
         let position_logical = self.logical(sample.position);
-        let (surface, position) = self.popup_hit(position_logical).map_or((None, position_logical), |(surface, local)| (Some(surface), local));
         let scale = self.scale() as f32;
-        self.route_input(RouterInput::Scroll { surface, position_logical: Some(position), scale, motion, modifiers, time_ns: sample.time_ns });
+        self.route_input(RouterInput::Scroll { position_logical: Some(position_logical), scale, motion, modifiers, time_ns: sample.time_ns });
     }
 
     fn route_mouse(&mut self, contact: Contact, buttons: i32, sample: &Sample, modifiers: KeyModifiers) {
@@ -537,16 +494,6 @@ impl ShellState {
         }
         self.route_input(RouterInput::PointerMove { buttons: None, position_logical, scale, modifiers, time });
         for (button, pressed) in motion::button_changes(std::mem::replace(&mut self.mouse_buttons, buttons), buttons) {
-            if pressed && button == MouseButton::Primary && let Some((popup, local)) = self.popup_hit(position_logical) {
-                self.route_input(RouterInput::PopupPointerClick {
-                    slot: popup.slot,
-                    generation: popup.generation,
-                    source: ctk::PointerSource::Mouse { button },
-                    position_logical: local,
-                    time_ns: sample.time_ns,
-                });
-                continue;
-            }
             self.route_input(RouterInput::PointerButton { button, pressed, scale, modifiers, press_grant: None, time });
         }
     }
@@ -611,10 +558,10 @@ fn spawn_shell_thread(
                 stopped,
                 view: ViewState::default(),
                 activity,
+                window_focus: crate::lifecycle::WindowFocusState::default(),
                 buffer_quarter_turns,
                 configure_serial: 0,
                 popups: InWindowPopups::new(Arc::new(AndroidPopupLayers(host))),
-                menu: None,
                 tooltip: None,
                 pens: HashMap::new(),
                 pen_normalizer: content_input::ContactNormalizer::new(),

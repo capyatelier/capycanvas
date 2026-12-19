@@ -342,6 +342,8 @@ mod tests {
             snap.workspace_manager = Some(Arc::new(view));
             let mut mounted = Self { host: WorkspaceHost::new(), snap, t: 0 };
             mounted.show(|_| {});
+            mounted.t += 600_000_000;
+            let _ = mounted.host.build_scene(VIEWPORT, 1.0, Some(false), mounted.t);
             mounted
         }
         fn show(&mut self, edit: impl FnOnce(&mut WorkspaceView)) {

@@ -180,6 +180,10 @@ impl<T> HitRegistry<T> {
         self.targets.len()
     }
 
+    pub(crate) fn transform_range(&mut self, range: std::ops::Range<usize>, translation: [f32; 2], scale: f32) {
+        self.regions.transform_range(range, translation, scale);
+    }
+
     pub(crate) fn mark_last(&mut self, targeting: HitTargeting) {
         if let Some(last) = self.targeting.last_mut() { *last = targeting; }
     }

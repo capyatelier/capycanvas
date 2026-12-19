@@ -375,7 +375,6 @@ impl<K: Eq + Hash + Clone> SemanticLayout<K> {
 
 pub struct Components<C: Component> {
     entries: Vec<C>,
-    surface_ranges: Vec<(u64, std::ops::Range<usize>)>,
     transient: Option<ctk_scene::NonmodalTransient>,
     popup_triggers: Vec<(C::Key, crate::PopupTrigger)>,
     pen_surfaces: Vec<Rect>,
@@ -411,7 +410,7 @@ impl<C: Component> Default for Components<C> {
 impl<C: Component> Components<C> {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
+            entries: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
@@ -825,7 +824,16 @@ impl<C: Component> Components<C> {
         ctx: &mut C::EventCtx<'p>,
         backwards: bool,
     ) -> (Option<NodeId>, Update<C::Msg>) {
-        let Some(next) = self.focus.peek_traverse(backwards) else {
+        self.traverse_focus_in(ctx, None, backwards)
+    }
+
+    pub fn traverse_focus_in<'p>(
+        &mut self,
+        ctx: &mut C::EventCtx<'p>,
+        scope: Option<crate::FocusScopeId>,
+        backwards: bool,
+    ) -> (Option<NodeId>, Update<C::Msg>) {
+        let Some(next) = self.focus.peek_traverse_in(scope, backwards) else {
             return (None, Update::ignored());
         };
         let (_, upd) = self.transition_focus(ctx, Some(next), FocusModality::Keyboard);
@@ -1014,7 +1022,6 @@ impl<C: Component> Components<C> {
             static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             VERIFY.get_or_init(|| std::env::var_os("CTK_VERIFY_RETAINED").is_some())
         };
-        self.surface_ranges.clear();
         self.transient = None;
         self.popup_triggers.clear();
         self.pen_surfaces.clear();
@@ -1103,7 +1110,7 @@ impl<C: Component> Components<C> {
             on_spliced(&*component, subtree, translation);
         }
         for (key, translation, offsets, live) in overlays {
-            self.caches[&key].subtree.splice_overlays(offsets, translation, live, target, |_| key.clone(), &mut self.surface_ranges);
+            self.caches[&key].subtree.splice_overlays(offsets, translation, live, target, |_| key.clone());
         }
         self.input_mounts.clear();
         for (_, hit) in target.hits.iter() {
@@ -1167,15 +1174,6 @@ impl<C: Component> Components<C> {
         let members: Vec<_> = self.popup_triggers.iter().filter(|(_, t)| t.group == group).collect();
         let at = members.iter().position(|(_, t)| t.node == node)?;
         members.get((at + if forward { 1 } else { members.len() - 1 }) % members.len()).copied()
-    }
-
-    pub fn take_overlay_surface(&mut self, generation: u64, scene: &mut ctk_scene::SceneTransaction) -> Option<(Rect, ctk_scene::SceneTransaction)> {
-        let mut ranges = self.surface_ranges.iter().filter(|(id, _)| *id == generation);
-        let commands = ranges.next()?.1.clone();
-        if ranges.next().is_some() { return None; }
-        let surface = crate::retained::take_surface_commands(scene, commands)?;
-        self.surface_ranges.clear();
-        Some(surface)
     }
 
     pub fn build_accessibility<'p>(
@@ -2237,7 +2235,13 @@ impl ScrollView {
 
     pub fn reveal<Msg>(&mut self, start: f32, size: f32, binding: ScrollBinding) -> Update<Msg> {
         let delta = crate::widget::scrollbar::reveal_delta(start, size, self.offset_y, binding.length());
-        if delta == 0. { Update::consumed() } else { self.handle_wheel(delta, binding.max_scroll_y) }
+        if delta == 0. { return Update::consumed(); }
+        let mut resp = self.handle_wheel(delta, binding.max_scroll_y);
+        if !resp.rebuild {
+            self.revision = self.revision.wrapping_add(1);
+            resp.rebuild = true;
+        }
+        resp
     }
 
     pub fn handle_wheel<Msg>(

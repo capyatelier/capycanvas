@@ -383,18 +383,17 @@ impl MatrixRig {
 
     fn click_menu(&mut self, _source: PointerSource, item_index: usize, now_ns: u64) {
         let viewport = self.shell.popups.viewport();
-        let bounds = self.shell.popups.menu_bounds().expect("menu bounds");
         let menu = self.shell.popups.top_menu().expect("menu open");
         let placed = menu.placed_rect(viewport);
         let rect = menu.items[item_index].rect;
-        let local = [
-            placed.x + rect.x + rect.width * 0.5 - bounds.x,
-            placed.y + rect.y + rect.height * 0.5 - bounds.y,
+        let world = [
+            placed.x + rect.x + rect.width * 0.5,
+            placed.y + rect.y + rect.height * 0.5,
         ];
         let out = popup_pointer_click(
             &mut self.components,
             &mut self.shell,
-            local,
+            world,
             now_ns,
             MatrixMsg::MenuItemClicked,
             |_| MatrixCtx::default(),

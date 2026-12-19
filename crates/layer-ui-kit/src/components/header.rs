@@ -68,7 +68,7 @@ pub struct HeaderModel<'a> {
 pub fn header_top_inset(chrome: WindowChromeState) -> f32 {
     chrome
         .insets
-        .safe_area
+        .header_clearance()
         .top
         .max(chrome.insets.system_bars.top)
         .max(chrome.insets.cutout.top)
@@ -130,7 +130,8 @@ impl HeaderModel<'_> {
             },
         }).collect();
         let native = window_control_metrics(size).insets_for(chrome, order);
-        let safe_area = [chrome.insets.safe_area.left, chrome.insets.safe_area.right];
+        let clear = chrome.insets.header_clearance();
+        let safe_area = [clear.left, clear.right];
         let mut insets: [f32; 2] = std::array::from_fn(|i| self.insets[i].max(native[i]).max(safe_area[i]));
         if projected.needs_recovery(editing) { insets[1] += size.recovery_inset(); }
         (projected, item_metrics, insets)

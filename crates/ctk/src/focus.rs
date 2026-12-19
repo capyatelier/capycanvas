@@ -17,6 +17,7 @@ pub struct FocusScopeId(pub u64);
 impl FocusScopeId {
     pub const ROOT: Self = Self(0);
     pub fn modal(dialog: NodeId) -> Self { Self(crate::hash_key(("modal-dialog", dialog.0))) }
+    pub fn popover(generation: u64) -> Self { Self(crate::hash_key(("popover-scope", generation))) }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +58,7 @@ pub struct FocusEntry {
     pub scope: FocusScopeId,
     pub takes_text: bool,
     pub takes_space: bool,
+    pub scroll_reveal: Option<(ctk_scene::TransformId, i32, i32)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,12 +338,17 @@ impl FocusManager {
     }
 
     pub fn peek_traverse(&self, backwards: bool) -> Option<NodeId> {
+        self.peek_traverse_in(None, backwards)
+    }
+
+    pub fn peek_traverse_in(&self, scope: Option<FocusScopeId>, backwards: bool) -> Option<NodeId> {
         let trap_scope = self
             .scopes
             .iter()
             .rev()
             .find(|scope| scope.kind.traps_traversal())
-            .map(|scope| scope.id);
+            .map(|scope| scope.id)
+            .or(scope);
         let candidates: Vec<NodeId> = self
             .entries
             .iter()
@@ -362,7 +369,7 @@ impl FocusManager {
     }
 
     pub fn traverse(&mut self, backwards: bool) -> Option<NodeId> {
-        let next = self.peek_traverse(backwards)?;
+        let next = self.peek_traverse_in(None, backwards)?;
         let mount = self.mount_of(next);
         self.focused = Some(next);
         self.focused_mount = mount;
@@ -427,7 +434,7 @@ mod tests {
             let mut focus = FocusManager::new();
             focus.set_primary_input(input);
             for (node, takes_text) in [(field, true), (close, false)] {
-                focus.register(FocusEntry { node, mount, part_key: node.0, scope, takes_text, takes_space: !takes_text });
+                focus.register(FocusEntry { node, mount, part_key: node.0, scope, takes_text, takes_space: !takes_text, scroll_reveal: None });
             }
             assert!(focus.sync_modal(Some(ModalFocus { scope, initial: field }), &mounts));
             assert_eq!(focus.focused(), Some(expected));
@@ -456,6 +463,7 @@ mod tests {
             scope: FocusScopeId::ROOT,
             takes_text: false,
             takes_space: true,
+            scroll_reveal: None,
         });
         fm.set_focus(Some(opener_node), FocusModality::Keyboard);
         assert!(fm.focus_visible());
@@ -473,6 +481,7 @@ mod tests {
             scope: menu_scope,
             takes_text: false,
             takes_space: true,
+            scroll_reveal: None,
         });
         fm.register(FocusEntry {
             node: item_b,
@@ -481,6 +490,7 @@ mod tests {
             scope: menu_scope,
             takes_text: false,
             takes_space: true,
+            scroll_reveal: None,
         });
 
         assert_eq!(fm.traverse(false), Some(item_a));
@@ -497,7 +507,7 @@ mod tests {
     fn tab_moves_focus_from_a_focused_control_or_inside_a_dialog_and_otherwise_stays_a_shortcut() {
         let mut mounts = MountRegistry::new();
         let (panel, dialog) = (mounts.mount(&"panel"), mounts.mount(&"dialog"));
-        let entry = |node, mount, scope, takes_text| FocusEntry { node: NodeId(node), mount, part_key: node, scope, takes_text, takes_space: !takes_text };
+        let entry = |node, mount, scope, takes_text| FocusEntry { node: NodeId(node), mount, part_key: node, scope, takes_text, takes_space: !takes_text, scroll_reveal: None };
         let mut fm = FocusManager::new();
         for node in [10, 11] { fm.register(entry(node, panel, FocusScopeId::ROOT, false)); }
         let tab = KeyPress { keysym: KEYSYM_TAB, utf8: String::new(), modifiers: KeyModifiers::default() };

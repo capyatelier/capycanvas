@@ -189,6 +189,10 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts)));
 }
 
+pub(crate) fn canvas_bar_more_node(context: CanvasBarContext) -> Option<accesskit::NodeId> {
+    canvas_bar_part(context, CanvasBarTarget::Menu(CanvasBarMenuId::More), true).node()
+}
+
 fn canvas_bar_part(context: CanvasBarContext, target: CanvasBarTarget<'_>, enabled: bool) -> OverlayPart {
     use std::mem::discriminant;
     let key = match target {
@@ -846,10 +850,10 @@ pub(crate) fn handle_popups_key(
         return match s.popups.handle_menu_key(key, &style, vp, now_ns) {
             MenuKeyOutcome::Moved(_)
             | MenuKeyOutcome::OpenedSubmenu | MenuKeyOutcome::ClosedSubmenu | MenuKeyOutcome::ClosedAll => {
-                Update::consumed()
+                Update::consumed().with_rebuild()
             }
             MenuKeyOutcome::Activated { action, .. } => {
-                let mut upd = Update::consumed();
+                let mut upd = Update::consumed().with_rebuild();
                 if let Some(a) = action { upd.push_intent(AppIntent::from(a)); }
                 upd
             }
@@ -889,15 +893,27 @@ pub(crate) fn is_active_menu_valid(
     state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>, snap: &layer_ui::UiSnapshot,
     check_hits: bool,
 ) -> bool {
-    state.popups.open_menu_key().is_none_or(|key| menu_is_live(state, mounts, snap, key, state.popups.opener(), check_hits))
+    let checked = check_hits.then_some((&*state.layout.hits, &state.layout.parts));
+    state.popups.open_menu_key().is_none_or(|key| menu_is_live(state, mounts, snap, key, state.popups.opener(), checked))
+}
+pub(crate) fn is_active_menu_valid_in(
+    state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>, snap: &layer_ui::UiSnapshot,
+    hits: &ctk::OwnedHits<LocalHit, ComponentKey>, parts: &crate::targets::ScenePartTables,
+) -> bool {
+    state.popups.open_menu_key().is_none_or(|key| menu_is_live(state, mounts, snap, key, state.popups.opener(), Some((hits, parts))))
 }
 fn menu_is_live(
     state: &HostState, mounts: &ctk::MountRegistry<ComponentKey>, snap: &layer_ui::UiSnapshot,
-    key: &AppPopupKey, opener: Option<(MountId, Option<NodeId>)>, check_hits: bool,
+    key: &AppPopupKey, opener: Option<(MountId, Option<NodeId>)>,
+    checked: Option<(&ctk::OwnedHits<LocalHit, ComponentKey>, &crate::targets::ScenePartTables)>,
 ) -> bool {
     use crate::header::HeaderPart as H;
     if opener.is_some_and(|(mount, _)| !mounts.is_live(mount)) { return false; }
-    let opener_live = |part: &dyn Fn(&H) -> bool| !check_hits || opener.is_none() || state.layout.find_header_rect(part).is_some();
+    let opener_live = |part: &dyn Fn(&H) -> bool| match checked {
+        None => true,
+        Some(_) if opener.is_none() => true,
+        Some((hits, parts)) => hits.iter().any(|(_, h)| parts.with_header(*h, part) == Some(true)),
+    };
     let same_document = || state.snapshot.as_deref().and_then(active_document_id_str) == active_document_id_str(snap);
     match key {
         AppPopupKey::Application(menu) => !snap.layout.workspace.zen_mode &&
@@ -922,17 +938,23 @@ fn menu_is_live(
         }
         AppPopupKey::LayerBlend { document_id, layer_id, opener_mount } => key.published_model(snap).is_some()
             && opener.is_some_and(|(mount, _)| mount == *opener_mount)
-            && (!check_hits || state.layout.hits.iter().any(|(_, h)| matches!(
-                state.layout.parts.panel_for_mount(*opener_mount, *h), Some(PanelPart::LayerBlendButton { document_id: doc, layer_id: id, .. })
-                    if id == *layer_id && doc == *document_id))),
+            && match checked {
+                None => true,
+                Some((hits, parts)) => hits.iter().any(|(_, h)| matches!(
+                    parts.panel_for_mount(*opener_mount, *h), Some(PanelPart::LayerBlendButton { document_id: doc, layer_id: id, .. })
+                        if id == *layer_id && doc == *document_id)),
+            },
         AppPopupKey::CanvasBarMenu { context, id } => {
             same_document()
                 && snap.canvas_bar_menu(*context, *id).is_some()
-                && (!check_hits || state.layout.hits.iter().any(|(_, h)|
-                    state.layout.parts.with_overlay(*h, |p| matches!(p,
-                        OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)
-                    || state.layout.parts.with_panel(*h, |_, p| matches!(p,
-                        PanelPart::Menu { key, .. } if key.canvas_bar == Some((*context, *id)))) == Some(true)))
+                && match checked {
+                    None => true,
+                    Some((hits, parts)) => hits.iter().any(|(_, h)|
+                        parts.with_overlay(*h, |p| matches!(p,
+                            OverlayPart::CanvasBarMenu { context: c, id: key, enabled: true, .. } if c == context && key == id)) == Some(true)
+                        || parts.with_panel(*h, |_, p| matches!(p,
+                            PanelPart::Menu { key, .. } if key.canvas_bar == Some((*context, *id)))) == Some(true)),
+                }
         }
         AppPopupKey::BrushSettings { preset, .. } => snap.brush_settings.as_ref().is_some_and(|view| {
             view.page == layer_ui::LibraryPage::Library || (view.available && view.preset == *preset)
@@ -975,7 +997,7 @@ pub(crate) fn open_menu(
         MenuSource::Frozen(key, model) => (key, std::borrow::Cow::Borrowed(model.as_ref())),
         MenuSource::Published(key) => { let Some(model) = key.model(snap, None) else { return false }; (key, model) }
     };
-    if !menu_is_live(state, components.mounts(), snap, key, opener, matches!(key, AppPopupKey::LayerBlend { .. })) { return false; }
+    if !menu_is_live(state, components.mounts(), snap, key, opener, matches!(key, AppPopupKey::LayerBlend { .. }).then_some((&*state.layout.hits, &state.layout.parts))) { return false; }
     let sections = menu_sections(&model, snap.settings.platform, &snap.settings.localization);
     let style = menu_style_for_state(state, Some(key));
     let pages = matches!(key, AppPopupKey::WorkspaceSwitcher | AppPopupKey::WorkspaceOptions | AppPopupKey::WorkspaceOptionsAt);
@@ -1333,11 +1355,11 @@ mod tests {
         host.update_snapshot(Arc::new(dark_snap), 0);
         let _ = host.build_scene([1200.0, 800.0], 1.0, Some(true), 1_000);
         assert!(host.open_menu_popup(ApplicationMenu::File, Rect::new(20.0, 40.0, 50.0, 26.0), 1_000));
-        let dark_scene = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.0).unwrap();
+        let dark_scene = host.menu_scene(Some(true), 1.0).unwrap();
 
         host.update_snapshot(Arc::new(light_snap), 2_000);
         let _ = host.build_scene([1200.0, 800.0], 1.0, Some(false), 2_000);
-        let light_scene = host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.0).unwrap();
+        let light_scene = host.menu_scene(Some(false), 1.0).unwrap();
 
         let surface_fill = |scene: &ctk_scene::SceneTransaction| {
             scene.display_list.commands.iter().find_map(|c| match c {

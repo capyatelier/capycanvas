@@ -118,12 +118,24 @@ impl Hash for CornerRadii {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Hash)]
 pub struct WindowInsets {
     pub safe_area: EdgeInsets,
+    pub titlebar_controls: EdgeInsets,
     pub cutout: EdgeInsets,
     pub system_bars: EdgeInsets,
     pub keyboard: EdgeInsets,
     pub system_gestures: EdgeInsets,
     pub corners: CornerRadii,
     pub system_bars_visible: bool,
+}
+
+impl WindowInsets {
+    pub fn header_clearance(self) -> EdgeInsets {
+        EdgeInsets {
+            top: self.safe_area.top.max(self.titlebar_controls.top),
+            right: self.safe_area.right.max(self.titlebar_controls.right),
+            bottom: self.safe_area.bottom.max(self.titlebar_controls.bottom),
+            left: self.safe_area.left.max(self.titlebar_controls.left),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

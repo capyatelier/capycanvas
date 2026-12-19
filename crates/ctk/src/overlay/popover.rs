@@ -45,6 +45,8 @@ pub enum PopoverBlock<A> {
 
 pub struct PopoverMenu<A> {
     pub surface: PopoverSurface,
+    pub viewport: Rect,
+    pub content_height: f32,
     pub rows: Vec<PopupItemLayout<A>>,
     pub content: Vec<Rect>,
     separators: Vec<Rect>,
@@ -80,24 +82,29 @@ impl<A> PopoverMenu<A> {
         }
         let surface = PopoverSurface::place(anchor, Size::new(width, y + style.pad_y), viewport, margin, style);
         let pane = surface.outline.rect;
+        let body = Rect::new(pane.x, pane.y + style.pad_y, pane.width, (pane.height - style.pad_y * 2.).max(0.));
+        let content_height = (y - style.pad_y).max(0.);
         let inner = |y: f32, height: f32| Rect::new(pane.x + style.pad_x, pane.y + y, (pane.width - style.pad_x * 2.).max(0.), height);
         for row in &mut rows { row.rect = inner(row.rect.y, row.rect.height); }
         Self {
             content: content.into_iter().map(|(y, height)| inner(y, height)).collect(),
             separators: lines.into_iter().map(|y| inner(y - 0.5, 1.)).collect(),
-            surface, rows,
+            surface, viewport: body, content_height, rows,
         }
     }
 
     pub fn transient(&self, generation: u64, opener: Rect) -> NonmodalTransient {
-        NonmodalTransient { generation, opener, bounds: self.surface.outline }
+        NonmodalTransient { generation, opener, bounds: self.surface.outline, consume_outside: true }
     }
 
-    pub fn paint<C: Copy, T, O, Th: MenuCatalog<Class = C>>(
+    pub fn paint_surface<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, style: &MenuStyle) {
+        ctx.with_tone(SurfaceTone::Opaque, |ctx| self.surface.paint(ctx, style));
+    }
+
+    pub fn paint_body<C: Copy, T, O, Th: MenuCatalog<Class = C>>(
         &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, class: C, style: &MenuStyle, row_state: impl Fn(usize) -> Interaction,
     ) {
         ctx.with_tone(SurfaceTone::Opaque, |ctx| {
-            self.surface.paint(ctx, style);
             for line in &self.separators {
                 ctx.declare(*line).radii(Radii::uniform(0.5)).fill(style.separator_color).finish();
             }
@@ -106,6 +113,13 @@ impl<A> PopoverMenu<A> {
                 super::menu::paint_menu_item(ctx, class, row, [0., 0.], state, state.contains(Interaction::FOCUS_VISIBLE), theme);
             }
         });
+    }
+
+    pub fn paint<C: Copy, T, O, Th: MenuCatalog<Class = C>>(
+        &self, ctx: &mut PaintCtx<'_, T, O>, theme: &Th, class: C, style: &MenuStyle, row_state: impl Fn(usize) -> Interaction,
+    ) {
+        self.paint_surface(ctx, style);
+        self.paint_body(ctx, theme, class, style, row_state);
     }
 }
 

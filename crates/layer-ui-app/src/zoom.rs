@@ -1,5 +1,5 @@
 use accesskit::{NodeId, Role};
-use ctk::{Interaction, PointerEvent, PointerPhase, Popover, SliderGroup, SliderHit, Update};
+use ctk::{GestureAxis, Interaction, PointerEvent, PointerPhase, Popover, ScrollAreaKey, ScrollSpec, ScrollView, SliderGroup, SliderHit, Update, paint::MountedFocus};
 use ctk_scene::Rect;
 use layer_ui::{Camera, NumericControl, UiAction, UiSnapshot};
 use layer_ui_kit::components::menu::ZoomPopover;
@@ -28,19 +28,33 @@ impl CameraField {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct ZoomPopoverState {
     popover: Popover<()>,
     sliders: SliderGroup<CameraField, NumericControl>,
+    scroll: ScrollView,
+}
+
+impl Default for ZoomPopoverState {
+    fn default() -> Self {
+        Self {
+            popover: Popover::default(),
+            sliders: SliderGroup::default(),
+            scroll: ScrollView::new(ScrollAreaKey(ctk::hash_key("zoom-popover-scroll"))),
+        }
+    }
 }
 
 impl ZoomPopoverState {
     pub(crate) fn is_open(&self) -> bool { self.popover.open_key().is_some() }
     pub(crate) fn generation(&self) -> u64 { self.popover.generation(OWNER) }
     pub(crate) fn has_active_interaction(&self) -> bool { self.sliders.is_dragging() }
+    pub(crate) fn scroll(&self) -> &ScrollView { &self.scroll }
+    pub(crate) fn scroll_mut(&mut self) -> &mut ScrollView { &mut self.scroll }
 
     pub(crate) fn toggle(&mut self) -> Update<AppIntent> {
         self.popover.toggle(());
+        self.scroll.sync_offset(0.0, Some(0.0));
         Update::consumed().with_rebuild()
     }
 
@@ -49,7 +63,9 @@ impl ZoomPopoverState {
     }
 
     pub(crate) fn dismiss(&mut self, generation: Option<u64>) -> bool {
-        self.popover.dismiss(OWNER, generation)
+        let closed = self.popover.dismiss(OWNER, generation);
+        if closed { self.scroll.sync_offset(0.0, Some(0.0)); }
+        closed
     }
 
     fn value(&self, field: CameraField, camera: &Camera) -> f32 {
@@ -78,6 +94,7 @@ impl ZoomPopoverState {
     }
 
     pub(crate) fn activate(&mut self, part: WorkspacePart, snap: &UiSnapshot) -> Option<Update<AppIntent>> {
+        if !self.is_open() { return None; }
         let menu = snap.zoom_menu.as_deref()?;
         match part {
             WorkspacePart::ZoomItem(index) => {
@@ -90,6 +107,14 @@ impl ZoomPopoverState {
                 .map(|button| Update::intent(AppIntent::from(UiAction::Invoke { command: button.id }))),
             _ => None,
         }
+    }
+
+    pub(crate) fn handle_key(&mut self, key: &ctk::KeyPress, part: WorkspacePart, snap: &UiSnapshot) -> Option<Update<AppIntent>> {
+        if !self.is_open() { return None; }
+        let WorkspacePart::ZoomField(field) = part else { return None };
+        let policy = layer_ui_kit::components::number_row::NumericControlPolicy(field.numeric());
+        let next = ctk::step_numeric_key(key, field.value(&snap.camera), &policy)?;
+        Some(Update::intent(AppIntent::from(field.action(next))).with_rebuild())
     }
 }
 
@@ -109,46 +134,75 @@ pub(crate) fn build(
     let Some(menu) = snap.zoom_menu.as_deref() else { return };
     let theme = frame.frame().theme;
     let loc = &snap.settings.localization;
-    let popover = ZoomPopover::place(menu, snap.settings.platform, loc, &theme, opener, Rect::from_size(frame.frame().viewport), |item| item.action.clone());
-    let scope = out.begin_overlay();
-    let surface = reg(table, mount, WorkspacePart::ZoomSurface);
-    popover.menu.surface.outline.input_rects(|rect| { out.hit_unconditional(rect, surface); });
-    let mut part_hit = |out: &mut CapyPaintCtx<'_>, part: WorkspacePart, rect: Rect, label: &str, role: Role| {
-        let hit = reg(table, mount, part);
-        let node = node(part);
-        let state = out.interaction_for_owned(&ComponentKey::Workspace, &hit, node);
-        if let Some(node) = node {
-            out.a11y_owned(Some(a11y::CANVAS_VIEW_INFO_NODE_ID), node, ComponentKey::Canvas, || {
-                ctk::a11y::focusable_node(role, format!("zoom-menu-{}", part.part_key()), label, rect)
-            });
-        }
-        (hit, state)
-    };
-    let rows: Vec<Interaction> = popover.menu.rows.iter().map(|row| if row.is_interactive() {
-        let (hit, state) = part_hit(out, WorkspacePart::ZoomItem(row.index), row.rect, &row.label, Role::MenuItem);
-        out.hit_unconditional(row.rect, hit);
-        state
-    } else { Interaction::NONE }).collect();
-    popover.paint(out, &theme, |index| rows.get(index).copied().unwrap_or_default());
-    for (field, rect) in CameraField::ALL.into_iter().zip(popover.fields) {
-        let label = loc.text(match field { CameraField::Zoom => layer_ui::MessageId::MENU_ZOOM, CameraField::Rotation => layer_ui::MessageId::MENU_ROTATION });
-        let (hit, state) = part_hit(out, WorkspacePart::ZoomField(field), rect, &label, Role::Slider);
-        let allocator = &frame.state().allocator;
-        let layout = layer_ui_kit::components::number_row::paint_inline_slider(out, &theme,
-            layer_ui_kit::components::number_row::InlineSlider { rect, numeric: &field.numeric(), value: zoom.value(field, &snap.camera), state, scale: true },
-            |ctx, track, fill| ctx.slider_thumb(allocator, PropertyTarget::CameraSlider(field), track, false, fill));
-        out.hit_unconditional(layout.hit_rect, hit);
-    }
-    for (index, (command, rect)) in popover.buttons.iter().enumerate() {
-        let Some(button) = menu.buttons.get(index) else { continue };
-        let (hit, state) = part_hit(out, WorkspacePart::ZoomButton(index), *rect, &button.label, Role::Button);
-        out.hit_unconditional(*rect, hit);
-        let state = state.with(Interaction::DISABLED, !button.enabled);
-        if let Some(icon) = command.icon() {
-            layer_ui_kit::components::charts::paint_flat_icon_button(out, &theme, *rect, icon, theme.metrics.icon.md, state);
-        }
-    }
+    let usable = frame.frame().usable_viewport;
+    let popover = ZoomPopover::place(menu, snap.settings.platform, loc, &theme, opener, usable, |item| item.action.clone());
     let generation = zoom.generation();
-    out.end_surface_overlay(scope, generation);
-    out.nonmodal(popover.menu.transient(generation, opener));
+    let scope = out.begin_overlay();
+    let pivot = [
+        (opener.x + opener.width * 0.5).clamp(usable.x, usable.max_x()),
+        (opener.y + opener.height * 0.5).clamp(usable.y, usable.max_y()),
+    ];
+    let transform = frame.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_VIEW_INFO_NODE_ID));
+    out.popover_surface(("zoom-popover", generation), theme.metrics.motion.menu(), transform, pivot, |out| {
+        out.with_focus_scope(ctk::FocusScopeId::popover(generation), ctk::FocusScopeKind::Popover, |out| {
+            out.record_damage(popover.menu.surface.outline.bounds());
+            popover.paint_surface(out);
+            let surface = reg(table, mount, WorkspacePart::ZoomSurface);
+            popover.menu.surface.outline.input_rects(|rect| { out.hit_unconditional(rect, surface); });
+            let body = popover.menu.viewport;
+            let scroll_key = zoom.scroll.key();
+            let spec = ScrollSpec {
+                key: PropertyTarget::Scroll(scroll_key),
+                viewport: body,
+                content_height: popover.menu.content_height,
+                offset_y: zoom.scroll.offset_y(),
+                axis: GestureAxis::Vertical,
+            };
+            let allocator = &frame.state().allocator;
+            let scroll_hit = reg(table, mount, WorkspacePart::ZoomScroll(scroll_key));
+            out.with_scroll(allocator, spec, |_, _| scroll_hit, |out, _| {
+                let mut part_hit = |out: &mut CapyPaintCtx<'_>, part: WorkspacePart, rect: Rect, label: &str, role: Role, focus: Option<MountedFocus>| {
+                    let hit = reg(table, mount, part);
+                    let node = node(part);
+                    let state = out.interaction_for_owned(&ComponentKey::Workspace, &hit, node);
+                    if let (Some(node), Some(focus)) = (node, focus) {
+                        focus.register_in_rect(out, ComponentKey::Workspace, hit, node, Some(rect));
+                    }
+                    if let Some(node) = node {
+                        out.a11y_owned_scrolled(Some(a11y::CANVAS_VIEW_INFO_NODE_ID), node, ComponentKey::Canvas, rect, body, || {
+                            ctk::a11y::focusable_node(role, format!("zoom-menu-{}", part.part_key()), label, rect)
+                        });
+                    }
+                    (hit, state)
+                };
+                let rows: Vec<Interaction> = popover.menu.rows.iter().map(|row| if row.is_interactive() {
+                    let focus = row.enabled.then_some(MountedFocus::Button);
+                    let (hit, state) = part_hit(out, WorkspacePart::ZoomItem(row.index), row.rect, &row.label, Role::MenuItem, focus);
+                    out.hit(row.rect, hit);
+                    state
+                } else { Interaction::NONE }).collect();
+                popover.paint_body(out, &theme, |index| rows.get(index).copied().unwrap_or_default());
+                for (field, rect) in CameraField::ALL.into_iter().zip(popover.fields) {
+                    let label = loc.text(match field { CameraField::Zoom => layer_ui::MessageId::MENU_ZOOM, CameraField::Rotation => layer_ui::MessageId::MENU_ROTATION });
+                    let (hit, state) = part_hit(out, WorkspacePart::ZoomField(field), rect, &label, Role::Slider, Some(MountedFocus::Numeric));
+                    let layout = layer_ui_kit::components::number_row::paint_inline_slider(out, &theme,
+                        layer_ui_kit::components::number_row::InlineSlider { rect, numeric: &field.numeric(), value: zoom.value(field, &snap.camera), state, scale: true },
+                        |ctx, track, fill| ctx.slider_thumb(allocator, PropertyTarget::CameraSlider(field), track, false, fill));
+                    out.hit(layout.hit_rect, hit);
+                }
+                for (index, (command, rect)) in popover.buttons.iter().enumerate() {
+                    let Some(button) = menu.buttons.get(index) else { continue };
+                    let focus = button.enabled.then_some(MountedFocus::Button);
+                    let (hit, state) = part_hit(out, WorkspacePart::ZoomButton(index), *rect, &button.label, Role::Button, focus);
+                    out.hit(*rect, hit);
+                    let state = state.with(Interaction::DISABLED, !button.enabled);
+                    if let Some(icon) = command.icon() {
+                        layer_ui_kit::components::charts::paint_flat_icon_button(out, &theme, *rect, icon, theme.metrics.icon.md, state);
+                    }
+                }
+            });
+            out.nonmodal(popover.menu.transient(generation, opener));
+        });
+    });
+    out.end_overlay(scope);
 }

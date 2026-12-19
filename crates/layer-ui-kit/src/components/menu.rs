@@ -62,8 +62,12 @@ impl<A> ZoomPopover<A> {
         Self { menu, fields: [zoom_field, rotation_field], buttons, style }
     }
 
-    pub fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row_state: impl Fn(usize) -> Interaction) {
-        self.menu.paint(ctx, theme, CapyMenu::Context, &self.style, row_state);
+    pub fn paint_surface<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>) {
+        self.menu.paint_surface(ctx, &self.style);
+    }
+
+    pub fn paint_body<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row_state: impl Fn(usize) -> Interaction) {
+        self.menu.paint_body(ctx, theme, CapyMenu::Context, &self.style, row_state);
     }
 }
 
@@ -91,7 +95,7 @@ mod tests {
         stack.open_menu((), "Layer".into(), vec![vec![PopupItemSpec::command("New", Some(()))]], Rect::new(0., 0., 40., 24.), &style, 0);
         let key = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_HOME, utf8: String::new(), modifiers: ctk::KeyModifiers::default() };
         stack.handle_menu_key(&key, &style, Rect::new(0., 0., 400., 300.), 1);
-        let scene = stack.surface_scene(ctk::PopupSlot::Menu, CapyMenu::Context, 1., &theme).unwrap();
+        let scene = stack.menu_scene(CapyMenu::Context, 1., &theme).unwrap();
         let hover = theme.menu_style(CapyMenu::Context, SurfaceTone::Opaque, Interaction::HOVER).item_fill;
         assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, .. } if *fill == hover.0)));
         assert!(!scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
@@ -114,7 +118,7 @@ mod tests {
     #[test]
     fn hoverable_kit_components_resolve_single_consistent_hover_state_in_light_and_dark() {
         use ctk::{
-            ButtonCatalog, CheckboxCatalog, InlineMenu, MenuButtonCatalog, PopupSlot, PopupStack,
+            ButtonCatalog, CheckboxCatalog, InlineMenu, MenuButtonCatalog, PopupStack,
             ScrollbarCatalog, SegmentedCatalog, SliderCatalog, TabBarCatalog, ToggleCatalog,
         };
         use crate::{
@@ -153,21 +157,20 @@ mod tests {
                 }).collect()
             };
 
-            let open_scene = stack.surface_scene(PopupSlot::Menu, CapyMenu::Button, 1., &theme).unwrap();
+            let open_scene = stack.menu_scene(CapyMenu::Button, 1., &theme).unwrap();
             assert!(row_fills(&open_scene).is_empty(), "anchor highlight must not paint hover fill");
 
-            let bounds_origin = stack.surface_spec(PopupSlot::Menu, 1., || 0).unwrap().placed_origin.unwrap();
             let pane_rect = stack.top_menu().unwrap().placed_rect(Rect::new(0., 0., 400., 300.));
-            let row_pt = |rect: Rect| [pane_rect.x - bounds_origin[0] + rect.x + rect.width * 0.5, pane_rect.y - bounds_origin[1] + rect.y + rect.height * 0.5];
+            let row_pt = |rect: Rect| [pane_rect.x + rect.x + rect.width * 0.5, pane_rect.y + rect.y + rect.height * 0.5];
 
             let disabled_rect = stack.top_menu().unwrap().items[2].rect;
             stack.pointer_moved(row_pt(disabled_rect));
-            let disabled_scene = stack.surface_scene(PopupSlot::Menu, CapyMenu::Button, 1., &theme).unwrap();
+            let disabled_scene = stack.menu_scene(CapyMenu::Button, 1., &theme).unwrap();
             assert!(row_fills(&disabled_scene).is_empty(), "disabled row must never paint hover fill");
 
             let second_rect = stack.top_menu().unwrap().items[3].rect;
             stack.pointer_moved(row_pt(second_rect));
-            let hovered_scene = stack.surface_scene(PopupSlot::Menu, CapyMenu::Button, 1., &theme).unwrap();
+            let hovered_scene = stack.menu_scene(CapyMenu::Button, 1., &theme).unwrap();
             assert_eq!(row_fills(&hovered_scene), vec![hover.item_fill.0]);
 
             let paint_cmds = |paint_fn: &mut dyn FnMut(&mut PaintCtx<'_, (), u8>)| -> Vec<DrawCmd> {

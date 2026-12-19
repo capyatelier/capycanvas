@@ -1,9 +1,9 @@
 use crate::platform::{AccessibilityAction, AccessibilityActivated, AccessibilityPlatform, PopupAck};
 use crate::router::{
-    ContentEventSink, InWindowMenu, InputRouter, InputTimestamp, RoutedContentEvent, RouterInput, ScrollMotion, TouchInput, dispatch_content_action,
+    ContentEventSink, InputRouter, InputTimestamp, RoutedContentEvent, RouterInput, ScrollMotion, TouchInput, dispatch_content_action,
 };
 use crate::state::{
-    CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellLayout, ShellUiMsg,
+    CompMsg, CompSender, PopupOpenSpec, PopupSlot, RuntimeCore, ShellLayout, ShellUiMsg,
     ShellUiSender, SurfaceConfigure,
 };
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
@@ -84,12 +84,10 @@ impl ShellLink {
         self.content.sync(&self.core);
     }
 
-    pub fn route(&mut self, router: &mut InputRouter, input: RouterInput) -> Vec<PopupSurface> {
+    pub fn route(&mut self, router: &mut InputRouter, input: RouterInput) {
         self.sync_sink();
-        let mut dismissed = Vec::new();
         let sink = self.content.sink();
-        router.handle(input, |action| dismissed.extend(dispatch_content_action(sink, action)));
-        dismissed
+        router.handle(input, |action| dispatch_content_action(sink, action));
     }
 
     pub fn sink(&self) -> Option<&Arc<dyn ContentEventSink>> {
@@ -219,7 +217,7 @@ pub trait PopupLayers: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct InWindowPopups {
     layers: Arc<dyn PopupLayers>,
-    open: Arc<Mutex<[Option<u64>; 2]>>,
+    open: Arc<Mutex<Option<u64>>>,
 }
 
 impl InWindowPopups {
@@ -228,12 +226,13 @@ impl InWindowPopups {
     }
 
     pub fn open(&self, spec: &PopupOpenSpec, window: [u32; 2], scale: f64, comp_tx: &CompSender) -> Rect {
+        let PopupSlot::Tooltip = spec.slot;
         let size = Size::new(spec.logical_size[0].max(1) as f32, spec.logical_size[1].max(1) as f32);
         let rect = match spec.placed_origin {
             Some([x, y]) => Rect::new(x, y, size.width, size.height),
             None => place_anchored(PlacementRequest::new(spec.anchor_rect, size, Rect::new(0.0, 0.0, window[0].max(1) as f32, window[1].max(1) as f32))).rect,
         };
-        self.open.lock().unwrap()[spec.slot as usize] = Some(spec.generation);
+        *self.open.lock().unwrap() = Some(spec.generation);
         let ack = PlaceWhenPresented { popups: self.clone(), slot: spec.slot, generation: spec.generation, rect_logical: rect, scale };
         let _ = comp_tx.send(CompMsg::PopupConfigure {
             slot: spec.slot,
@@ -248,7 +247,8 @@ impl InWindowPopups {
     }
 
     pub fn close(&self, slot: PopupSlot) {
-        self.open.lock().unwrap()[slot as usize] = None;
+        let PopupSlot::Tooltip = slot;
+        *self.open.lock().unwrap() = None;
     }
 }
 
@@ -264,8 +264,7 @@ impl PopupAck for PlaceWhenPresented {
     fn ack(&self, _serial: u32, _logical: [u32; 2]) {}
 
     fn presented(&self) {
-        let open = self.popups.open.lock().unwrap();
-        if open[self.slot as usize] == Some(self.generation) {
+        if *self.popups.open.lock().unwrap() == Some(self.generation) {
             self.popups.layers.place(self.slot, self.rect_logical, self.scale);
         }
     }
@@ -280,7 +279,6 @@ pub struct InWindowShell {
     pub router: InputRouter,
     pub grants: PressGrants,
     popups: InWindowPopups,
-    menu: Option<PlacedPopup>,
     tooltip: Option<PlacedPopup>,
 }
 
@@ -289,41 +287,29 @@ const MOUSE_CONTACT: u64 = 1;
 impl InWindowShell {
     pub fn new(link: ShellLink, layers: Arc<dyn PopupLayers>) -> Self {
         let router = InputRouter::new(link.core.clone(), link.comp_tx.clone(), link.ui_tx.clone());
-        Self { link, router, grants: PressGrants::default(), popups: InWindowPopups::new(layers), menu: None, tooltip: None }
+        Self { link, router, grants: PressGrants::default(), popups: InWindowPopups::new(layers), tooltip: None }
     }
 
-    pub fn route(&mut self, input: RouterInput) -> Vec<PopupSlot> {
-        let dismissed = self.link.route(&mut self.router, input);
-        dismissed.into_iter().filter(|surface| self.close_popup(surface.slot, Some(surface.generation), false)).map(|surface| surface.slot).collect()
+    pub fn route(&mut self, input: RouterInput) {
+        self.link.route(&mut self.router, input);
     }
 
     pub fn open_popup(&mut self, spec: PopupOpenSpec, scale: f64) {
-        let rect = self.popups.open(&spec, self.link.core.shell.layout.load().logical_size(), scale, &self.link.comp_tx);
+        let PopupSlot::Tooltip = spec.slot;
+        let _ = self.popups.open(&spec, self.link.core.shell.layout.load().logical_size(), scale, &self.link.comp_tx);
         self.router.set_popup_generation(spec.slot, spec.input_generation());
-        if spec.slot == PopupSlot::Menu {
-            self.router.place_in_window_menu(Some(InWindowMenu { generation: spec.generation, rect, input_region: spec.input_region }));
-        }
-        let placed = PlacedPopup { generation: spec.generation };
-        *self.slot(spec.slot) = Some(placed);
+        self.tooltip = Some(PlacedPopup { generation: spec.generation });
     }
 
     pub fn close_popup(&mut self, slot: PopupSlot, expected_generation: Option<u64>, notify_ui: bool) -> bool {
-        let placed = self.slot(slot);
-        if expected_generation.is_some_and(|expected| placed.as_ref().map(|p| p.generation) != Some(expected)) {
+        let PopupSlot::Tooltip = slot;
+        if expected_generation.is_some_and(|expected| self.tooltip.as_ref().map(|p| p.generation) != Some(expected)) {
             return false;
         }
-        let Some(previous) = placed.take() else { return false };
+        let Some(previous) = self.tooltip.take() else { return false };
         self.popups.close(slot);
-        if slot == PopupSlot::Menu {
-            self.router.place_in_window_menu(None);
-        }
         self.router.set_popup_generation(slot, None);
-        let telemetry = &self.link.core.telemetry;
-        let mapped = match slot {
-            PopupSlot::Menu => &telemetry.menu_popup_mapped,
-            PopupSlot::Tooltip => &telemetry.tooltip_popup_mapped,
-        };
-        mapped.store(false, Ordering::Release);
+        self.link.core.telemetry.tooltip_popup_mapped.store(false, Ordering::Release);
         let _ = self.link.comp_tx.send(CompMsg::PopupClose { slot, generation: previous.generation });
         if notify_ui {
             self.link.ui_tx.send(ShellUiMsg::PopupDismissed { slot, generation: previous.generation });
@@ -331,94 +317,39 @@ impl InWindowShell {
         true
     }
 
-    pub fn popup_hit(&self, position: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
-        self.router.in_window_menu_hit(position)
+    pub fn touch(&mut self, slot: i32, phase: PointerPhase, position: [f32; 2], scale: f32, time: InputTimestamp) {
+        let contact = TouchInput { slot, phase, position_logical: Some(position), press_grant: None, time };
+        self.route(RouterInput::TouchSample { scale, contact });
     }
 
-    pub fn pointer_target(&self, position: [f32; 2]) -> (Option<PopupSurface>, [f32; 2]) {
-        self.popup_hit(position).map_or((None, position), |(surface, local)| (Some(surface), local))
+    pub fn touch_frame(&mut self) {
+        self.route(RouterInput::TouchFrame);
     }
 
-    pub fn touch(&mut self, slot: i32, phase: PointerPhase, position: [f32; 2], scale: f32, time: InputTimestamp) -> Vec<PopupSlot> {
-        let contact = TouchInput { slot, surface: None, phase, position_logical: Some(position), press_grant: None, time };
-        self.route(RouterInput::TouchSample { scale, contact })
+    pub fn mouse_move(&mut self, position: [f32; 2], scale: f32, modifiers: KeyModifiers, buttons: Option<crate::router::MouseButtons>, time_ns: u64) {
+        self.touch_frame();
+        self.route(RouterInput::PointerMove { buttons, position_logical: position, scale, modifiers, time: InputTimestamp::same(time_ns) });
     }
 
-    pub fn touch_frame(&mut self) -> Vec<PopupSlot> {
-        self.route(RouterInput::TouchFrame)
-    }
-
-    pub fn mouse_move(&mut self, position: [f32; 2], scale: f32, modifiers: KeyModifiers, buttons: Option<crate::router::MouseButtons>, time_ns: u64) -> Vec<PopupSlot> {
-        let mut closed = self.touch_frame();
-        closed.extend(match self.popup_hover(position) {
-            Some(hover) => hover,
-            None => self.route(RouterInput::PointerMove { buttons, position_logical: position, scale, modifiers, time: InputTimestamp::same(time_ns) }),
-        });
-        closed
-    }
-
-    pub fn mouse_button(&mut self, button: MouseButton, pressed: bool, position: [f32; 2], scale: f32, modifiers: KeyModifiers, time_ns: u64) -> Vec<PopupSlot> {
-        let mut closed = self.touch_frame();
-        closed.extend(self.route_mouse_button(button, pressed, position, scale, modifiers, time_ns));
-        closed
-    }
-
-    fn route_mouse_button(&mut self, button: MouseButton, pressed: bool, position: [f32; 2], scale: f32, modifiers: KeyModifiers, time_ns: u64) -> Vec<PopupSlot> {
+    pub fn mouse_button(&mut self, button: MouseButton, pressed: bool, position: [f32; 2], scale: f32, modifiers: KeyModifiers, time_ns: u64) {
+        self.touch_frame();
         let time = InputTimestamp::same(time_ns);
-        if pressed && !self.router.has_pointer_capture() && let Some((popup, local)) = self.popup_hit(position) {
-            return self.route(RouterInput::PopupPointerClick {
-                slot: popup.slot,
-                generation: popup.generation,
-                source: PointerSource::Mouse { button },
-                position_logical: local,
-                time_ns,
-            });
-        }
         let press_grant = (pressed && button == MouseButton::Primary).then(|| self.grants.issue(MOUSE_CONTACT));
-        let mut closed = self.route(RouterInput::PointerMove { buttons: None, position_logical: position, scale, modifiers, time });
-        if pressed && button == MouseButton::Secondary && self.router.pointer_surface().is_none() {
-            let mut dismissed = Vec::new();
+        self.route(RouterInput::PointerMove { buttons: None, position_logical: position, scale, modifiers, time });
+        if pressed && button == MouseButton::Secondary {
             let sink = self.link.sink();
-            let handled = self.router.try_secondary_click(PointerSource::Mouse { button }, Some(position), modifiers, time_ns, |action| {
-                dismissed.extend(dispatch_content_action(sink, action));
-            });
-            for surface in dismissed {
-                if self.close_popup(surface.slot, Some(surface.generation), false) {
-                    closed.push(surface.slot);
-                }
-            }
-            if handled {
-                return closed;
+            if self.router.try_secondary_click(PointerSource::Mouse { button }, Some(position), modifiers, time_ns, |action| {
+                dispatch_content_action(sink, action);
+            }) {
+                return;
             }
         }
-        let released_capture = !pressed && self.router.has_pointer_capture();
-        closed.extend(self.route(RouterInput::PointerButton { button, pressed, scale, modifiers, press_grant, time }));
-        if released_capture {
-            closed.extend(self.popup_hover(position).unwrap_or_default());
-        }
-        closed
+        self.route(RouterInput::PointerButton { button, pressed, scale, modifiers, press_grant, time });
     }
 
-    pub fn scroll(&mut self, position: [f32; 2], scale: f32, motion: ScrollMotion, modifiers: KeyModifiers, time_ns: u64) -> Vec<PopupSlot> {
-        let mut closed = self.touch_frame();
-        let (surface, position) = self.pointer_target(position);
-        closed.extend(self.route(RouterInput::Scroll { surface, position_logical: Some(position), scale, motion, modifiers, time_ns }));
-        closed
-    }
-
-    fn popup_hover(&mut self, position: [f32; 2]) -> Option<Vec<PopupSlot>> {
-        if self.router.has_pointer_capture() {
-            return None;
-        }
-        let (popup, local) = self.popup_hit(position)?;
-        Some(self.route(RouterInput::PopupPointerMotion { slot: popup.slot, generation: popup.generation, position_logical: local }))
-    }
-
-    fn slot(&mut self, slot: PopupSlot) -> &mut Option<PlacedPopup> {
-        match slot {
-            PopupSlot::Menu => &mut self.menu,
-            PopupSlot::Tooltip => &mut self.tooltip,
-        }
+    pub fn scroll(&mut self, position: [f32; 2], scale: f32, motion: ScrollMotion, modifiers: KeyModifiers, time_ns: u64) {
+        self.touch_frame();
+        self.route(RouterInput::Scroll { position_logical: Some(position), scale, motion, modifiers, time_ns });
     }
 }
 
@@ -465,11 +396,12 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct MenuLayer(Mutex<Option<Rect>>);
+    struct TooltipLayer(Mutex<Option<Rect>>);
 
-    impl PopupLayers for MenuLayer {
+    impl PopupLayers for TooltipLayer {
         fn place(&self, slot: PopupSlot, rect_logical: Rect, _scale: f64) {
-            if slot == PopupSlot::Menu { *self.0.lock().unwrap() = Some(rect_logical); }
+            let PopupSlot::Tooltip = slot;
+            *self.0.lock().unwrap() = Some(rect_logical);
         }
     }
 
@@ -484,68 +416,8 @@ mod tests {
     }
 
     #[test]
-    fn a_menu_switch_shows_its_popup_over_the_menus_on_every_frame_from_the_switch_to_settle() {
-        use ctk::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, PopupItemSpec, PopupStack, SurfaceTone};
-        let theme = DefaultTheme::light();
-        let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
-        let rows = |labels: &[&str]| vec![labels.iter().map(|label| PopupItemSpec::command(*label, Some(()))).collect()];
-        let pane = |scene: &ctk_scene::SceneTransaction, origin: Rect| scene.display_list.commands.iter().find_map(|command| match command {
-            ctk_scene::DrawCmd::Popover { outline, .. } => Some(outline.rect.translate(origin.x, origin.y)),
-            _ => None,
-        }).expect("a menu pane");
-        let ms = 1_000_000;
-        for (from, to) in [(Rect::new(10., 0., 40., 30.), Rect::new(60., 0., 40., 30.)), (Rect::new(420., 0., 60., 30.), Rect::new(60., 0., 40., 30.))] {
-            let layer = Arc::new(MenuLayer::default());
-            let (mut shell, _events, _ui_rx, comp_rx) = test_shell(layer.clone());
-            let mut tracker = crate::compositor::PopupSlotTracker::new();
-            let mut menus = PopupStack::<u8, ()>::new();
-            menus.set_viewport(Rect::new(0., 0., 1200., 800.));
-            menus.open_menu(1, "File".into(), rows(&["New", "Open", "Save"]), from, &style, 0);
-            let (mut built, mut shown, mut panes, mut switched) = (None::<ctk::PopupSurfaceSpec>, None, Vec::new(), false);
-            for (frame, now) in (0..).map(|frame| (frame, 500 * ms + frame * 16_666_667)) {
-                if now >= 600 * ms && !std::mem::replace(&mut switched, true) {
-                    menus.open_menu(2, "Edit".into(), rows(&["Undo", "Redo", "Cut", "Copy", "Paste", "Paste Special"]), to, &style, now);
-                }
-                let moving = menus.step_motion(now);
-                let spec = menus.surface_spec(PopupSlot::Menu, 1., || 0).expect("the menu stays open");
-                let scene = Arc::new(menus.surface_scene(PopupSlot::Menu, DefaultClass, 1., &theme).unwrap());
-                let [x, y] = spec.placed_origin.unwrap();
-                let wanted = pane(&scene, Rect::new(x, y, 0., 0.));
-                if built.is_none_or(|prior| spec.surface_changed(&prior)) {
-                    shell.open_popup(PopupOpenSpec {
-                        input_region: Some(scene.hit_regions.clone()), slot: PopupSlot::Menu, generation: spec.id, anchor_rect: spec.anchor_rect,
-                        placed_origin: spec.placed_origin, logical_size: spec.logical_size, grab: spec.grab, opened_input_ns: spec.opened_input_ns,
-                    }, 1.);
-                }
-                if built.is_none_or(|prior| spec.content_changed(&prior)) { tracker.on_scene(spec.id, scene, 0); }
-                built = Some(spec);
-                for message in comp_rx.try_iter() {
-                    if let CompMsg::PopupConfigure { generation, serial, ack, logical_size, scale, opened_input_ns, .. } = message {
-                        tracker.on_configure(generation, crate::compositor::PendingPopupConfigure { serial, ack, logical_size, scale, opened_input_ns });
-                    }
-                }
-                let warming = frame == 6;
-                if !warming && let Some(prepared) = tracker.prepare_render(false) {
-                    if let Some(configure) = &prepared.configure { configure.ack.ack(configure.serial, configure.logical_size); }
-                    tracker.finish_render(&prepared);
-                    shown = Some((prepared.scene.clone(), wanted));
-                }
-                let placed = layer.0.lock().unwrap().expect("the menu is placed once its first frame is presented");
-                let (scene, presented) = shown.clone().expect("a presented menu frame");
-                let size = scene.display_list.viewport;
-                assert_eq!([size.width, size.height], [placed.width, placed.height], "frame {frame}: the layer shows content drawn for its placement");
-                assert_eq!(pane(&scene, placed), presented, "frame {frame}: the layer shows the pane of the last presented frame where it was built");
-                if !warming { assert_eq!(presented, wanted, "frame {frame}: a presented frame shows the pane the UI built for it"); }
-                if panes.last() != Some(&presented) { panes.push(presented); }
-                if !moving && switched { break; }
-            }
-            assert!(panes.len() > 3, "the pane slides from the old menu to the new one: {panes:?}");
-        }
-    }
-
-    #[test]
     fn a_touch_frame_reaches_content_as_one_batch_with_every_coalesced_sample_in_time_order() {
-        let (mut shell, events, _ui_rx, _comp_rx) = test_shell(Arc::new(MenuLayer::default()));
+        let (mut shell, events, _ui_rx, _comp_rx) = test_shell(Arc::new(TooltipLayer::default()));
         let at = |event_ns| InputTimestamp::new(event_ns, 100);
         shell.touch(1, PointerPhase::Down, [10., 10.], 1., at(20));
         shell.touch_frame();
@@ -561,21 +433,30 @@ mod tests {
     }
 
     #[test]
-    fn a_stationary_tap_on_a_menu_row_delivers_the_same_local_point_for_down_and_up_in_one_frame() {
-        let (mut shell, _events, ui_rx, _comp_rx) = test_shell(Arc::new(MenuLayer::default()));
-        shell.open_popup(PopupOpenSpec {
-            input_region: None, slot: PopupSlot::Menu, generation: 3, anchor_rect: Rect::new(0., 0., 1., 1.),
-            placed_origin: Some([100., 80.]), logical_size: [200, 120], grab: true, opened_input_ns: 0,
-        }, 1.);
+    fn a_stationary_tap_on_a_menu_row_delivers_the_same_window_point_for_down_and_up_in_one_frame() {
+        let (mut shell, _events, ui_rx, _comp_rx) = test_shell(Arc::new(TooltipLayer::default()));
+        let regions = ctk_scene::HitTestRegions {
+            4: Some(ctk_scene::PresentedMenu {
+                generation: 3,
+                panes: Arc::from([ctk_scene::PresentedMenuPane {
+                    id: 1,
+                    rows_id: 9,
+                    outline: ctk_scene::PopupOutline::rectangular(Rect::new(100., 80., 200., 120.)),
+                    rows: Arc::from([]),
+                }]),
+            }),
+            ..Default::default()
+        };
+        shell.link.core.ui.publish_presented_hits(1, regions);
         let at = |event_ns| InputTimestamp::new(event_ns, 100);
         shell.touch(1, PointerPhase::Down, [110., 90.], 1., at(10));
         shell.touch(1, PointerPhase::Up, [110., 90.], 1., at(20));
         shell.touch_frame();
         let taps: Vec<_> = ui_rx.try_iter().filter_map(|msg| match msg {
-            ShellUiMsg::PopupGesture { gesture: crate::state::PopupGesture::Touch { phase, pos, .. }, .. } => Some((phase, pos)),
+            ShellUiMsg::MenuGesture { generation: 3, rows_id: 9, gesture: crate::state::PopupGesture::Touch { phase, pos, .. }, .. } => Some((phase, pos)),
             _ => None,
         }).collect();
-        assert_eq!(taps, [(PointerPhase::Down, [10., 10.]), (PointerPhase::Up, [10., 10.])]);
+        assert_eq!(taps, [(PointerPhase::Down, [110., 90.]), (PointerPhase::Up, [110., 90.])]);
     }
 
     #[test]

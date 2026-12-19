@@ -10527,7 +10527,6 @@ mod tests {
             scale,
             contacts: vec![TouchInput {
                 slot: 1,
-                surface: None,
                 phase: PointerPhase::Down,
                 position_logical: Some([600.0, 500.0]),
                 press_grant: None,
@@ -10548,7 +10547,6 @@ mod tests {
             let meta = BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, flags, sample.time_ns);
             for batch in normalizer.normalize_real(meta, &[sample]) {
                 route_owner(&mut owner, &mut router, RouterInput::Contact(ContactInput {
-                    surface: None,
                     batch,
                     scale,
                     modifiers: KeyModifiers::default(),
@@ -10573,7 +10571,6 @@ mod tests {
             let meta = BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, sample.time_ns);
             for batch in normalizer.normalize_real(meta, &[sample]) {
                 route_owner(&mut owner, &mut router, RouterInput::Contact(ContactInput {
-                    surface: None,
                     batch,
                     scale,
                     modifiers: KeyModifiers::default(),

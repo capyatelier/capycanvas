@@ -48,7 +48,7 @@ extern "C" {
     fn predicted_events(this: &PrecisePointerEvent) -> js_sys::Array;
 }
 
-const LAYERS: [&str; 3] = ["content", "menu", "tooltip"];
+const LAYERS: [&str; 2] = ["content", "tooltip"];
 
 struct ResizeWatch {
     observer: web_sys::ResizeObserver,
@@ -137,7 +137,7 @@ impl WebEmbedded {
 
 struct WebShell {
     root: web_sys::HtmlElement,
-    layers: [web_sys::HtmlCanvasElement; 3],
+    layers: [web_sys::HtmlCanvasElement; 2],
     input: InWindowShell,
     scale: f64,
     physical: [u32; 2],
@@ -575,8 +575,7 @@ impl WebShell {
         match event.type_().as_str() {
             "dragleave" => {
                 if let Some(session) = self.drag.take() {
-                    let closed = self.input.route(RouterInput::Drop(session.input(DropPhase::Leave, position, None, time_ns)));
-                    self.hide_popups(closed);
+                    self.input.route(RouterInput::Drop(session.input(DropPhase::Leave, position, None, time_ns)));
                 }
             }
             "drop" => {
@@ -586,14 +585,12 @@ impl WebShell {
                     .filter_map(|index| list.as_ref()?.get(index))
                     .map(|file| crate::files::from_file(file, None))
                     .collect();
-                let closed = self.input.route(RouterInput::Drop(session.input(DropPhase::Drop, position, Some(files), time_ns)));
-                self.hide_popups(closed);
+                self.input.route(RouterInput::Drop(session.input(DropPhase::Drop, position, Some(files), time_ns)));
             }
             kind => {
                 let phase = if self.drag.is_none() || kind == "dragenter" { DropPhase::Enter } else { DropPhase::Move };
                 let session = self.drag.get_or_insert_with(|| DragSession::new(DataKinds::FILES)).clone();
-                let closed = self.input.route(RouterInput::Drop(session.input(phase, position, None, time_ns)));
-                self.hide_popups(closed);
+                self.input.route(RouterInput::Drop(session.input(phase, position, None, time_ns)));
                 transfer.set_drop_effect(if session.accepts() { "copy" } else { "none" });
             }
         }
@@ -615,10 +612,9 @@ impl WebShell {
             }
             _ => (GesturePhase::End, None, 0.0),
         };
-        let closed = self.input.route(RouterInput::Pinch {
+        self.input.route(RouterInput::Pinch {
             phase, origin_logical: None, delta_logical: [0.0, 0.0], scale_factor: self.scale as f32, gesture_scale, rotation_radians,
         });
-        self.hide_popups(closed);
     }
 
     fn set_fullscreen(&self, fullscreen: bool) {
@@ -638,8 +634,7 @@ impl WebShell {
         if !state.presents() {
             self.cancel_active_pen(now_ns());
         }
-        let closed = self.input.route(RouterInput::Lifecycle { state, scale: self.scale as f32, time: InputTimestamp::same(now_ns()) });
-        self.hide_popups(closed);
+        self.input.route(RouterInput::Lifecycle { state, scale: self.scale as f32, time: InputTimestamp::same(now_ns()) });
         host::set_visible(state.presents());
     }
 
@@ -689,14 +684,12 @@ impl WebShell {
 
     fn cancel_active_pen(&mut self, receipt_ns: u64) {
         let Some(batch) = self.pointers.cancel_active_pen(receipt_ns) else { return };
-        let closed = self.input.route(RouterInput::Contact(ContactInput {
-            surface: None,
+        self.input.route(RouterInput::Contact(ContactInput {
             batch,
             scale: self.scale as f32,
             modifiers: KeyModifiers::default(),
             press_grant: None,
         }));
-        self.hide_popups(closed);
     }
 
     fn surface_event(&mut self, event: web_sys::Event) {
@@ -747,7 +740,7 @@ impl WebShell {
     fn mouse(&mut self, kind: &str, event: &web_sys::PointerEvent) {
         let Some(position) = self.mouse_logical(event.as_ref()) else { return };
         let (scale, modifiers, time_ns) = (self.scale as f32, modifiers(self.keyboard, event), event_ns(event.time_stamp()));
-        let closed = match kind {
+        match kind {
             "pointermove" => self.input.mouse_move(position, scale, modifiers, Some(ctk_runtime::router::MouseButtons(crate::browser::held_mouse_buttons(event.buttons(), self.control_click))), time_ns),
             "pointerdown" | "pointerup" => {
                 let pressed = kind == "pointerdown";
@@ -771,32 +764,27 @@ impl WebShell {
             "pointercancel" | "lostpointercapture" if event.buttons() != 0 => {
                 self.input.route(RouterInput::PointerCancel { scale, time: InputTimestamp::same(time_ns) })
             }
-            _ => Vec::new(),
-        };
-        self.hide_popups(closed);
+            _ => {}
+        }
     }
 
     fn touch(&mut self, kind: &str, event: &web_sys::PointerEvent) {
         let Some(pointer_kind) = WebPointerKind::from_dom(kind) else { return };
         let raw = self.raw_pointer_event(pointer_kind, event, false, now_ns());
-        let closed = self.pointers.route_touch(&mut self.input, &raw);
-        self.hide_popups(closed);
+        self.pointers.route_touch(&mut self.input, &raw);
         host::wake();
     }
 
     fn flush_touches(&mut self) {
-        let closed = self.input.touch_frame();
-        self.hide_popups(closed);
+        self.input.touch_frame();
     }
 
     fn pen(&mut self, kind: &str, event: &web_sys::PointerEvent) {
         let Some(pointer_kind) = WebPointerKind::from_dom(kind) else { return };
         let raw = self.raw_pointer_event(pointer_kind, event, true, now_ns());
-        let (closed, capture) = self.pointers.route_pen(&mut self.input, &raw, modifiers(self.keyboard, event));
-        if let Some(pointer_id) = capture {
+        if let Some(pointer_id) = self.pointers.route_pen(&mut self.input, &raw, modifiers(self.keyboard, event)) {
             let _ = self.root.set_pointer_capture(pointer_id);
         }
-        self.hide_popups(closed);
     }
 
     fn wheel(&mut self, event: web_sys::Event) {
@@ -810,8 +798,7 @@ impl WebShell {
         };
         let Some(position) = self.mouse_logical(event.as_ref()) else { return };
         let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);
-        let closed = self.input.scroll(position, self.scale as f32, motion, modifiers, event_ns(event.time_stamp()));
-        self.hide_popups(closed);
+        self.input.scroll(position, self.scale as f32, motion, modifiers, event_ns(event.time_stamp()));
     }
 
     fn composition(&mut self, event: web_sys::Event) {
@@ -861,8 +848,7 @@ impl WebShell {
             None => None,
         };
         if let Some(input) = routed {
-            let closed = self.input.route(input);
-            self.hide_popups(closed);
+            self.input.route(input);
         }
     }
 
@@ -928,12 +914,6 @@ impl WebShell {
         false
     }
 
-    fn hide_popups(&mut self, closed: Vec<PopupSlot>) {
-        for slot in closed {
-            self.place_popup(slot, None);
-        }
-    }
-
     fn apply_history(&mut self, effect: crate::back_history::HistoryEffect) {
         if !apply_history_effect(effect) {
             self.back_history.reconcile_failed(effect, has_back_marker());
@@ -946,16 +926,14 @@ impl WebShell {
                 self.apply_history(effect);
             }
             crate::back_history::PopstateOutcome::NavigateBack => {
-                let closed = self.input.route(RouterInput::BackGesture {
+                self.input.route(RouterInput::BackGesture {
                     phase: ctk_runtime::router::BackGesturePhase::CommittedImmediate,
                     time_ns: now_ns(),
                 });
-                self.hide_popups(closed);
                 host::wake();
             }
         }
     }
-
     fn place_popup(&self, slot: PopupSlot, rect: Option<ctk_scene::Rect>) {
         let style = self.layers[popup_layer(slot)].style();
         let Some(rect) = rect else {
@@ -970,7 +948,8 @@ impl WebShell {
 }
 
 fn popup_layer(slot: PopupSlot) -> usize {
-    match slot { PopupSlot::Menu => 1, PopupSlot::Tooltip => 2 }
+    let PopupSlot::Tooltip = slot;
+    1
 }
 
 fn apply_history_effect(effect: crate::back_history::HistoryEffect) -> bool {

@@ -101,7 +101,6 @@ pub(crate) struct HeadlessWindowState {
     pub(crate) configured: bool,
     pub(crate) closed: bool,
     configure_serial: u32,
-    active_menu: Option<ActivePopupState>,
     active_tooltip: Option<ActivePopupState>,
     pub(crate) ime_state: ImeState,
     pub(crate) cursor: CursorIcon,
@@ -126,7 +125,6 @@ impl HeadlessWindowState {
             configured: false,
             closed: false,
             configure_serial: 0,
-            active_menu: None,
             active_tooltip: None,
             ime_state: ImeState::default(),
             cursor: CursorIcon::Default,
@@ -186,17 +184,13 @@ impl HeadlessWindowState {
     }
 
     pub(crate) fn popup(&self, slot: PopupSlot) -> Option<ActivePopupState> {
-        match slot {
-            PopupSlot::Menu => self.active_menu,
-            PopupSlot::Tooltip => self.active_tooltip,
-        }
+        let PopupSlot::Tooltip = slot;
+        self.active_tooltip
     }
 
     pub(crate) fn popup_mut(&mut self, slot: PopupSlot) -> &mut Option<ActivePopupState> {
-        match slot {
-            PopupSlot::Menu => &mut self.active_menu,
-            PopupSlot::Tooltip => &mut self.active_tooltip,
-        }
+        let PopupSlot::Tooltip = slot;
+        &mut self.active_tooltip
     }
 
     pub(crate) fn open_popup(
@@ -208,9 +202,6 @@ impl HeadlessWindowState {
         opened_input_ns: u64,
     ) -> (Vec<(PopupSlot, u64)>, u32, [u32; 2]) {
         let mut closed = Vec::new();
-        if slot == PopupSlot::Menu && let Some(prev) = self.active_tooltip.take() {
-            closed.push((PopupSlot::Tooltip, prev.generation));
-        }
         if let Some(prev) = self.popup_mut(slot).take()
             && prev.generation != generation
         {
@@ -234,9 +225,6 @@ impl HeadlessWindowState {
         let mut closed = Vec::new();
         if let Some(tip) = self.active_tooltip.take() {
             closed.push((PopupSlot::Tooltip, tip));
-        }
-        if let Some(menu) = self.active_menu.take() {
-            closed.push((PopupSlot::Menu, menu));
         }
         closed
     }

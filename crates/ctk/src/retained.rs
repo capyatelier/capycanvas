@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use ctk_scene::{
     ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree, Rect, RetainedLayer,
-    SceneExtract, SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, Size, TransformId, TransformTree,
+    SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, Size, TransformId, TransformTree,
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
@@ -92,13 +92,14 @@ pub struct ScrollA11yBounds {
     pub clip: Rect,
     pub offset_y: f32,
     pub axis: contact_gestures::Axis,
+    pub scale: f32,
 }
 impl ScrollA11yBounds {
     fn translated(mut self, dx: f32, dy: f32) -> Self {
         self.rect = self.rect.translate(dx, dy); self.clip = self.clip.translate(dx, dy); self
     }
     pub fn apply(&self, node: &mut accesskit::Node, offset_y: f32) {
-        let [dx, dy] = self.axis.vector(-offset_y);
+        let [dx, dy] = self.axis.vector(-offset_y * self.scale);
         let rect = self.rect.translate(dx, dy).intersect(self.clip);
         if rect.is_empty() { node.clear_bounds(); }
         else { node.set_bounds(crate::a11y::ak_rect(rect)); }
@@ -130,7 +131,7 @@ pub(crate) struct PaintPosition { pub commands: usize, pub hits: usize }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PaintOverlay {
-    pub start: PaintPosition, pub end: PaintPosition, pub generation: Option<u64>,
+    pub start: PaintPosition, pub end: PaintPosition,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,20 +172,21 @@ impl SurfaceExit {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PaintedSurface {
-    pub key: u64, pub commands: std::ops::Range<usize>, pub base: TransformId, pub exit: SurfaceExit, pub pivot: [f32; 2],
+    pub key: u64, pub commands: std::ops::Range<usize>, pub base: TransformId, pub base_effect: EffectId, pub exit: SurfaceExit, pub pivot: [f32; 2],
 }
 
 pub(crate) struct RetiredSurface<K> {
     pub owner: K, pub bounds: Rect, pub key: u64, start_ns: u64,
-    base: TransformId, exit: SurfaceExit, pivot: [f32; 2],
+    base: TransformId, base_effect: EffectId, exit: SurfaceExit, pivot: [f32; 2],
     commands: Vec<DrawCmd>, clips: Vec<ClipNode>, effects: Vec<(EffectId, f32)>, transforms: Vec<SubtreeTransform>,
 }
 
 impl<K> RetiredSurface<K> {
     fn retire<T, O>(owner: K, subtree: &RetainedSubtree<T, O>, surface: &PaintedSurface, now_ns: u64) -> Self {
+        let base_effect = surface.base_effect;
         let effect = |id: EffectId| match id.local_index() {
             Some(index) => EffectId::local(index + 1),
-            None if id == EffectId::ROOT => EffectId::local(0),
+            None if id == base_effect || id == EffectId::ROOT => EffectId::local(0),
             None => id,
         };
         let commands: Vec<DrawCmd> = subtree.commands[surface.commands.clone()].iter().map(|cmd| {
@@ -199,7 +201,7 @@ impl<K> RetiredSurface<K> {
         let base = subtree.content_damage_base.iter().fold(subtree.base_rect, |b, r| b.union(*r));
         let bounds = commands.iter().map(|c| c.world_bounds(&resolved)).filter(|r| !r.is_empty()).fold(base, |a, r| a.union(r)).expand(surface.exit.reach());
         Self {
-            owner, key: surface.key, start_ns: now_ns, base: surface.base, exit: surface.exit, pivot: surface.pivot,
+            owner, key: surface.key, start_ns: now_ns, base: surface.base, base_effect, exit: surface.exit, pivot: surface.pivot,
             bounds,
             commands, clips: subtree.clips.clone(), effects: subtree.effects.iter().map(|&(parent, opacity)| (effect(parent), opacity)).collect(),
             transforms: subtree.transforms.iter().filter(|st| st.id != surface.base).copied().collect(),
@@ -221,7 +223,7 @@ impl<K> RetiredSurface<K> {
         let transform = |id| transforms.get(&id).copied().unwrap_or(id);
         let clips: Vec<_> = self.clips.iter().map(|clip| ClipNode { transform: transform(clip.transform), ..*clip }).collect();
         let clip = target.clips.splice(&clips);
-        let effects: Vec<_> = std::iter::once((EffectId::ROOT, frame.opacity)).chain(self.effects.iter().copied()).collect();
+        let effects: Vec<_> = std::iter::once((self.base_effect, frame.opacity)).chain(self.effects.iter().copied()).collect();
         let effect = target.effects.splice(&effects);
         for cmd in &self.commands {
             let mut cmd = cmd.clone();
@@ -437,6 +439,27 @@ impl<T, O> SubtreeBuilder<T, O> {
             scroll.apply(&mut node, scroll.offset_y);
             node
         }, Some(owner), Some(scroll));
+    }
+
+    pub(crate) fn a11y_len(&self) -> usize {
+        self.a11y_nodes.len()
+    }
+
+    pub(crate) fn transform_a11y_range(&mut self, range: std::ops::Range<usize>, translation: [f32; 2], scale: f32) {
+        let Some(slice) = self.a11y_nodes.get_mut(range) else { return };
+        let (tx, ty, s) = (f64::from(translation[0]), f64::from(translation[1]), f64::from(scale));
+        for entry in slice {
+            if let Some(b) = entry.node.bounds() {
+                entry.node.set_bounds(accesskit::Rect::new(
+                    b.x0 * s + tx, b.y0 * s + ty, b.x1 * s + tx, b.y1 * s + ty,
+                ));
+            }
+            if let Some(scroll) = &mut entry.scroll {
+                scroll.rect = scroll.rect.scale(scale).translate(translation[0], translation[1]);
+                scroll.clip = scroll.clip.scale(scale).translate(translation[0], translation[1]);
+                scroll.scale *= scale;
+            }
+        }
     }
 
     pub fn request_a11y_focus(&mut self, priority: FocusPriority, id: accesskit::NodeId) {
@@ -852,12 +875,9 @@ impl<T, O> RetainedSubtree<T, O> {
 
     pub(crate) fn splice_overlays(&self, offsets: SpliceOffsets, translation: [f32; 2], takes_input: bool,
         target: &mut SubtreeSpliceTarget<'_, T, O>, mut fallback_owner: impl FnMut(&T) -> O,
-        surface_ranges: &mut Vec<(u64, std::ops::Range<usize>)>,
     ) where T: Clone, O: Clone {
         for range in &self.overlays {
-            let start = target.list.commands.len();
             self.splice_paint(range.start..range.end, offsets, translation, takes_input, target, &mut fallback_owner);
-            if let Some(generation) = range.generation { surface_ranges.push((generation, start..target.list.commands.len())); }
         }
     }
 
@@ -896,171 +916,4 @@ fn rebase_draw_cmd(cmd: &DrawCmd, offsets: SpliceOffsets) -> DrawCmd {
     *clip = clip.map(|id| offsets.clip.rebase(id));
     *effect = offsets.effect.rebase(*effect);
     copy
-}
-
-pub(crate) fn take_surface_commands(scene: &mut SceneTransaction, range: std::ops::Range<usize>) -> Option<(Rect, SceneTransaction)> {
-    let list = &scene.display_list;
-    let window = Rect::new(0., 0., list.viewport.width, list.viewport.height);
-    let visible = |cmd: &DrawCmd| {
-        let bounds = cmd.world_bounds(&scene.transforms).intersect(window);
-        cmd.clip().and_then(|id| scene.clips.resolved(id, &scene.transforms))
-            .map_or(bounds, |(clip, _)| bounds.intersect(clip))
-    };
-    let paint = list.commands.get(range.clone())?.iter().try_fold(Rect::ZERO, |bounds, cmd| {
-        match cmd {
-            DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. }
-                if *mode == ctk_scene::GlassMode::ElevatedBlur => None,
-            DrawCmd::GlassPanel { .. } | DrawCmd::GlassPath { .. } | DrawCmd::GlassArc { .. }
-                if {
-                    let b = visible(cmd);
-                    !b.is_empty()
-                        && list.commands[..range.start]
-                            .iter()
-                            .any(|prev| !matches!(prev, DrawCmd::ShadowSdf { .. }) && !visible(prev).intersect(b).is_empty())
-                } => None,
-            _ => Some(bounds.union(visible(cmd))),
-        }
-    })?;
-    if paint.is_empty() { return None; }
-    let bounds = Rect::from_min_max(paint.x.floor(), paint.y.floor(), paint.max_x().ceil(), paint.max_y().ceil()).intersect(window);
-    if list.commands[range.end..].iter().any(|cmd| !bounds.intersect(visible(cmd)).is_empty()) { return None; }
-    let list = Arc::make_mut(&mut scene.display_list);
-    list.layers.retain(|layer| layer.end <= range.start);
-    let commands: Vec<DrawCmd> = list.commands.drain(range).collect();
-    let mut child = SceneExtract::new(scene, [bounds.x, bounds.y], Size::new(bounds.width, bounds.height));
-    commands.into_iter().for_each(|cmd| child.push(cmd));
-    Some((bounds, child.finish()))
-}
-
-#[cfg(test)]
-mod overlay_surface_tests {
-    use super::*;
-    use accesskit::{Node, NodeId, Role};
-    use crate::{BuildInputs, Component, Components, PaintCtx, StableTransformPool};
-    use ctk_scene::{Color, EffectId, Radii};
-
-    struct Panel { overlaps: bool }
-
-    impl Component for Panel {
-        type Key = u8;
-        type Target = u8;
-        type Msg = ();
-        type BuildCtx<'a> = ();
-        type EventCtx<'a> = ();
-
-        fn key(&self) -> u8 { 1 }
-
-        fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
-            out.declare(Rect::new(0., 0., 80., 40.)).fill(Color::WHITE).finish();
-            let scope = out.begin_overlay();
-            let tx = out.alloc_transform(&StableTransformPool::new(), 1, [69.25, 5.5], [2., 1.]);
-            out.with_transform(tx, |out| {
-                out.with_clip(Rect::new(2., 1., 20., 14.), Radii::uniform(2.), |out| {
-                    out.declare(Rect::new(0., 0., 20., 20.)).fill(Color::WHITE).finish();
-                });
-            });
-            out.hit_raw(Rect::new(74., 8., 5., 4.), None, 7);
-            out.a11y(Some(NodeId(1)), NodeId(7), || Node::new(Role::Button));
-            out.end_surface_overlay(scope, 10);
-            let scope = out.begin_overlay();
-            let x = if self.overlaps { 75. } else { 2. };
-            out.declare(Rect::new(x, 8., 3., 2.)).fill(Color::WHITE).finish();
-            out.end_overlay(scope);
-        }
-    }
-
-    fn assemble(components: &mut Components<Panel>, size: [f32; 2]) -> SceneTransaction {
-        let mut assembly = SceneAssembly::new(TransformTree::new(), size, 1.25, 0.);
-        components.build_scene(&(), size, 1.25, &mut assembly.splice_target());
-        let (scene, hits) = assembly.finalize(size, 1, true, 0, &mut PodDamageTracker::new(), &mut CompositorMotionState::new());
-        assert_eq!(hits.hit_test_owned([75., 9.]).map(|(_, owner, target, _)| (owner, *target)), Some((1, 7)));
-        scene
-    }
-
-    #[test]
-    fn retained_surface_rebases_only_its_visible_paint_and_keeps_mounted_input() {
-        let mut components = Components::new();
-        components.push(Panel { overlaps: false });
-        let mut previous = None;
-        for frame in 0..2 {
-            let mut parent = assemble(&mut components, [80., 40.]);
-            if frame == 1 {
-                parent.transforms.push(None, [20., 10.], [1., 1.]);
-                parent.transforms.resolve();
-                parent.dirty_rects.push(Rect::new(1., 2., 3., 4.));
-                parent.full_redraw = false;
-            }
-            let before = parent.clone();
-            assert!(components.take_overlay_surface(9, &mut parent).is_none());
-            let (rect, surface) = components.take_overlay_surface(10, &mut parent).expect("native surface");
-            assert_eq!(rect, Rect::new(73., 6., 7., 15.));
-            assert_eq!(surface.display_list.viewport, Size::new(7., 15.));
-            assert_eq!(surface.display_list.scale, 1.25);
-            assert_eq!(surface.display_list.commands.len(), 1);
-            assert_eq!(parent.display_list.commands, [before.display_list.commands[0].clone(), before.display_list.commands[2].clone()]);
-            let local = &surface.display_list.commands[0];
-            let original = &before.display_list.commands[1];
-            assert_eq!(local.world_bounds(&surface.transforms), original.world_bounds(&parent.transforms).translate(-rect.x, -rect.y));
-            let (clip, radii) = before.clips.resolved(original.clip().unwrap(), &before.transforms).unwrap();
-            assert_eq!(surface.clips.resolved(local.clip().unwrap(), &surface.transforms), Some((clip.translate(-rect.x, -rect.y), radii)));
-            assert_eq!(parent.hit_regions, before.hit_regions);
-            assert!(!parent.hit_regions.0.is_empty());
-            assert_eq!(surface.hit_regions, Default::default());
-            assert!(surface.dirty_rects.is_empty() && surface.full_redraw);
-            let semantics = components.build_accessibility(&(), TreeBuilder::new(NodeId(1), NodeId(1)), Node::new(Role::Window));
-            assert!(semantics.nodes.iter().any(|(id, node)| *id == NodeId(7) && node.role() == Role::Button));
-            if let Some(previous) = &previous { assert_eq!(previous, &surface); }
-            previous = Some(surface);
-        }
-    }
-
-
-    #[test]
-    fn mounted_native_surface_covers_fractional_parent_edge_and_damages_its_vacated_pixels() {
-        let mut components = Components::new();
-        components.push(Panel { overlaps: false });
-        let mut stack = crate::PopupStack::<(), ()>::new();
-        let mut parent = assemble(&mut components, [79.5, 40.]);
-        let rect = Rect::new(73., 6., 6.5, 15.);
-        parent.hit_regions.1 = Some(ctk_scene::NonmodalTransient {
-            generation: 10, opener: Rect::new(3., 2., 5., 4.), bounds: ctk_scene::PopupOutline::rectangular(rect),
-        });
-        parent.full_redraw = false;
-        parent.dirty_rects.clear();
-        stack.sync_mounted_surface(&mut components, &mut parent, crate::MotionTokens::DEFAULT.popup(), 0);
-        let spec = stack.surface_spec(crate::PopupSlot::Menu, 1.25, || panic!("mounted paint owns its theme")).unwrap();
-        assert_eq!(spec.placed_origin, Some([73., 6.]));
-        assert_eq!(spec.logical_size, [7, 15]);
-        assert_eq!(parent.dirty_rects, [rect]);
-        parent.hit_regions.1 = None;
-        parent.dirty_rects.clear();
-        stack.sync_mounted_surface(&mut components, &mut parent, crate::MotionTokens::DEFAULT.popup(), 0);
-        assert_eq!(parent.dirty_rects, [rect]);
-        assert!(stack.mounted_surface_generation().is_none());
-    }
-
-    #[test]
-    fn parent_destination_reads_stay_in_the_original_surface() {
-        let mut components = Components::new();
-        components.push(Panel { overlaps: false });
-        let mut parent = assemble(&mut components, [80., 40.]);
-        let cmd = &mut Arc::make_mut(&mut parent.display_list).commands[1];
-        *cmd = DrawCmd::GlassPanel { rect: Rect::new(73., 7., 6., 12.), radii: Radii::ZERO, shape: ctk_scene::ShapeKind::Squircle,
-            tint: [0.; 4], border_color: [0.; 4], border_width: 0., mode: ctk_scene::GlassMode::ElevatedBlur,
-            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, contrast: None };
-        let before = parent.clone();
-        assert!(components.take_overlay_surface(10, &mut parent).is_none());
-        assert_eq!(parent, before);
-    }
-
-    #[test]
-    fn later_overlapping_overlay_keeps_original_scene_and_z_order() {
-        let mut components = Components::new();
-        components.push(Panel { overlaps: true });
-        let mut parent = assemble(&mut components, [80., 40.]);
-        let original = parent.clone();
-        assert!(components.take_overlay_surface(10, &mut parent).is_none());
-        assert_eq!(parent, original);
-        assert!(Arc::ptr_eq(&parent.display_list, &original.display_list));
-    }
 }

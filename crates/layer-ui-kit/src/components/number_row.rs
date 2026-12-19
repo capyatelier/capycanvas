@@ -459,7 +459,9 @@ impl PanelPopover {
             m.typography.header.line_height,
         );
         paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
-        let body = Rect::new(c.x + 10.0, c.y + 10.0 + header_h + m.spacing.md, (c.width - 20.0).max(0.0), clamped);
+        let body_y = c.y + 10.0 + header_h + m.spacing.md;
+        let body_h = (c.max_y() - body_y - 10.0).max(0.0).min(clamped);
+        let body = Rect::new(c.x + 10.0, body_y, (c.width - 20.0).max(0.0), body_h);
         (surface, body)
     }
 }
@@ -520,10 +522,12 @@ pub struct SettingsBarPopover {
     pub outline: ctk_scene::PopupOutline,
     pub reset: Rect,
     pub list: Rect,
+    pub divider: Option<Rect>,
     pub position_row: Option<Rect>,
     pub toggle: Option<Rect>,
     pub footer: Option<Rect>,
     pub content_height: f32,
+    pub body_height: f32,
     pub pitch: f32,
     row_height: f32,
 }
@@ -542,23 +546,23 @@ impl SettingsBarPopover {
         let toggle_h = if options.has_toggle { m.control_height } else { 0.0 };
         let footer_h = if options.has_footer { m.spacing.md + m.control_height } else { 0.0 };
         let bottom_h = divider_h + pos_h + between_h + toggle_h + footer_h;
-        let max_list = (viewport.height - 120.0 - bottom_h).max(row_height * 2.0);
-        let list_h = content_height.min(max_list).max(row_height);
+        let body_height = content_height + bottom_h;
         let width = (364.0_f32).min((viewport.width - 24.0).max(240.0));
-        let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, 10.0 + header_h + m.spacing.md + list_h + bottom_h + 10.0);
+        let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, 10.0 + header_h + m.spacing.md + body_height + 10.0);
         let c = surface.content;
         let reset_w = theme.button_natural_width(crate::CapyButton::Ghost, ctx.tone, |s| ctx.measure_text(reset_label, s, None).width.ceil());
         let reset = Rect::new(c.max_x() - 10.0 - reset_w, c.y + 10.0 + (header_h - m.control_height) * 0.5, reset_w, m.control_height);
         let heading = Rect::new(c.x + 10.0, c.y + 10.0 + (header_h - m.typography.header.line_height) * 0.5, (reset.x - m.spacing.sm - (c.x + 10.0)).max(0.0), m.typography.header.line_height);
         paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
-        let list = Rect::new(c.x + 8.0, c.y + 10.0 + header_h + m.spacing.md, (c.width - 16.0).max(0.0), list_h);
-        let mut cursor_y = list.max_y();
-        if has_section {
+        let body_y = c.y + 10.0 + header_h + m.spacing.md;
+        let list = Rect::new(c.x + 8.0, body_y, (c.width - 16.0).max(0.0), (c.max_y() - body_y - 10.0).max(0.0));
+        let mut cursor_y = list.y + content_height;
+        let divider = has_section.then(|| {
             let div_y = cursor_y + m.spacing.md;
             let div = Rect::new(c.x + 10.0, div_y, (c.width - 20.0).max(0.0), 1.0);
-            ctx.declare(div).fill(theme.palette.divider).finish();
             cursor_y = div_y + 1.0 + m.spacing.sm;
-        }
+            div
+        });
         let position_row = options.has_position.then(|| {
             let r = Rect::new(c.x + 8.0, cursor_y, (c.width - 16.0).max(0.0), pos_h);
             cursor_y = r.max_y();
@@ -573,7 +577,13 @@ impl SettingsBarPopover {
             r
         });
         let footer = options.has_footer.then(|| Rect::new(c.x + 10.0, cursor_y + m.spacing.md, (c.width - 20.0).max(0.0), m.control_height));
-        Self { outline: surface.outline, reset, list, position_row, toggle, footer, content_height, pitch, row_height }
+        Self { outline: surface.outline, reset, list, divider, position_row, toggle, footer, content_height, body_height, pitch, row_height }
+    }
+
+    pub fn paint_divider<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme) {
+        if let Some(div) = self.divider {
+            ctx.declare(div).fill(theme.palette.divider).finish();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

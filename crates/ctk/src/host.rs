@@ -543,6 +543,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
             components.clear_hover_for(&self.popup_key);
             out.popup_changed = true;
             out.a11y_changed = true;
+            out.needs_rebuild = true;
         }
         out
     }
@@ -738,6 +739,7 @@ where
         if closed {
             out.popup_changed = true;
             out.a11y_changed = true;
+            out.needs_rebuild = true;
         }
         closed
     };

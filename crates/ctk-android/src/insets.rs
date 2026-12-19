@@ -22,6 +22,7 @@ pub(crate) fn window_insets(raw: RawInsets, scale: f64) -> WindowInsets {
     let [top_left, top_right, bottom_right, bottom_left] = raw.corners_px;
     WindowInsets {
         safe_area: edges(raw.safe_area_px),
+        titlebar_controls: EdgeInsets::default(),
         cutout: edges(raw.cutout_px),
         system_bars: edges(raw.system_bars_px),
         keyboard: EdgeInsets { bottom: logical(raw.keyboard_px), ..EdgeInsets::default() },

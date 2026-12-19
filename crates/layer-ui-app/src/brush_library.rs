@@ -2784,4 +2784,66 @@ mod tests {
         let land_open = phone_host.resolved_layout().unwrap().phone.as_ref().unwrap().sheet_layout(false).open;
         assert!((land_rect.width - land_open.width).abs() < 1.5);
     }
+
+    #[test]
+    fn brush_settings_entrance_keeps_settled_back_and_close_targets_clickable_across_frames() {
+        use crate::brush_settings::BrushItem;
+        use crate::dialogs::DialogItem;
+        use layer_ui_kit::components::form::FormPart;
+        let node_bounds = |host: &WorkspaceHost, item: DialogItem, target: FormTarget| -> accesskit::Rect {
+            let node = OverlayPart::Form(FormPart { item, target }).node().expect("dialog button node");
+            host.build_accessibility_tree()
+                .nodes
+                .into_iter()
+                .find(|(id, _)| *id == node)
+                .and_then(|(_, n)| n.bounds())
+                .expect("mounted dialog button bounds")
+        };
+
+        let vp = [1400.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1400, 900], WorkspacePreset::Painter);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let snap0 = apply_host_measurements(&mut session, vp, 1.0, 1);
+        host.update_snapshot(snap0, 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+        let snap_brush = apply_host_measurements(&mut session, vp, 1.0, 2);
+        host.update_snapshot(snap_brush, 10_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 10_000_000);
+        host.record_submitted_scene(2);
+        host.ack_scene_presented(2);
+        let back_bounds = node_bounds(&host, DialogItem::Brush(BrushItem::Library(LibraryItem::Back)), FormTarget::Activate);
+        let back_pt = [((back_bounds.x0 + back_bounds.x1) * 0.5) as f32, ((back_bounds.y0 + back_bounds.y1) * 0.5) as f32];
+
+        let _ = host.build_scene(vp, 1.0, Some(true), 60_000_000);
+        host.record_submitted_scene(3);
+        host.ack_scene_presented(3);
+        let down = host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, back_pt, vp, 60_000_001);
+        let _ = host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, back_pt, vp, 76_000_000);
+        let back_action = down.into_ui_actions().find(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::BackToLibrary }));
+        assert!(back_action.is_some(), "Back click from entrance a11y bounds must activate Back after 50 ms spring advance (pt={back_pt:?})");
+
+        session.dispatch(back_action.unwrap()).unwrap();
+        let snap_lib = apply_host_measurements(&mut session, vp, 1.0, 3);
+        host.update_snapshot(snap_lib, 76_000_001);
+        let _ = host.build_scene(vp, 1.0, Some(true), 76_000_001);
+        host.record_submitted_scene(4);
+        host.ack_scene_presented(4);
+        let close_bounds = node_bounds(&host, DialogItem::Brush(BrushItem::Close), FormTarget::Activate);
+        let close_pt = [((close_bounds.x0 + close_bounds.x1) * 0.5) as f32, ((close_bounds.y0 + close_bounds.y1) * 0.5) as f32];
+
+        let _ = host.build_scene(vp, 1.0, Some(true), 126_000_000);
+        host.record_submitted_scene(5);
+        host.ack_scene_presented(5);
+        let down = host.pointer_event(layer_ui::ContactPhase::Down, layer_ui::PointerButton::Primary, close_pt, vp, 126_000_001);
+        let _ = host.pointer_event(layer_ui::ContactPhase::Up, layer_ui::PointerButton::Primary, close_pt, vp, 142_000_000);
+        assert!(
+            down.into_ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close })),
+            "Close click from Library a11y bounds must activate Close after 50 ms spring advance (pt={close_pt:?})"
+        );
+    }
 }

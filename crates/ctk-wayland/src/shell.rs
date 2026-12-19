@@ -20,7 +20,7 @@ use ctk_runtime::router::{
     RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource, TouchInput, dispatch_content_action,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupOpenSpec, PopupSlot, PopupSurface,
+    CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupOpenSpec, PopupSlot,
     RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
 use raw_window_handle::{
@@ -946,14 +946,6 @@ pub(crate) struct PopupTag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PopupGrabSource {
-    Pointer,
-    Keyboard,
-    Touch(i32),
-    Pen(u64),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ActiveMoveDevice {
     Pointer,
     Touch(i32),
@@ -996,7 +988,6 @@ pub(crate) struct InputSerials {
     keyboard: Option<u32>,
     latest: Option<u32>,
     last_menu_source: Option<MenuSerialSource>,
-    last_popup_grab: Option<(u32, PopupGrabSource)>,
 }
 
 impl InputSerials {
@@ -1032,12 +1023,7 @@ impl InputSerials {
         }
         let (press_gen, grant) = self.issue_grant(seat_id, ActiveMoveDevice::Pointer, serial);
         self.pointer_primary_gen = Some(press_gen);
-        self.last_popup_grab = Some((serial, PopupGrabSource::Pointer));
         grant
-    }
-
-    pub(crate) fn record_pointer_popup_grab(&mut self, serial: u32) {
-        self.last_popup_grab = Some((serial, PopupGrabSource::Pointer));
     }
 
     pub(crate) fn clear_pointer_primary(&mut self) {
@@ -1050,7 +1036,6 @@ impl InputSerials {
         self.pointer_secondary = Some(serial);
         self.latest = Some(serial);
         self.last_menu_source = Some(MenuSerialSource::Pointer);
-        self.last_popup_grab = Some((serial, PopupGrabSource::Pointer));
     }
 
     pub(crate) fn record_touch_down(&mut self, seat_id: u32, slot: i32, serial: u32) -> PressGrant {
@@ -1059,7 +1044,6 @@ impl InputSerials {
         }
         let (press_gen, grant) = self.issue_grant(seat_id, ActiveMoveDevice::Touch(slot), serial);
         self.touch_down_gens.insert(slot, press_gen);
-        self.last_popup_grab = Some((serial, PopupGrabSource::Touch(slot)));
         grant
     }
 
@@ -1067,17 +1051,11 @@ impl InputSerials {
         if let Some(prev) = self.touch_down_gens.remove(&slot) {
             self.active_grants.remove(&prev);
         }
-        if matches!(self.last_popup_grab, Some((_, PopupGrabSource::Touch(id))) if id == slot) {
-            self.last_popup_grab = None;
-        }
     }
 
     pub(crate) fn clear_all_touches(&mut self) {
         for (_, prev) in self.touch_down_gens.drain() {
             self.active_grants.remove(&prev);
-        }
-        if matches!(self.last_popup_grab, Some((_, PopupGrabSource::Touch(_)))) {
-            self.last_popup_grab = None;
         }
     }
 
@@ -1093,7 +1071,6 @@ impl InputSerials {
         let (press_gen, grant) =
             self.issue_grant(seat_id, ActiveMoveDevice::Pen(device_id), serial);
         self.pen_down_gens.insert(device_id, press_gen);
-        self.last_popup_grab = Some((serial, PopupGrabSource::Pen(device_id)));
         grant
     }
 
@@ -1101,21 +1078,16 @@ impl InputSerials {
         if let Some(prev) = self.pen_down_gens.remove(&device_id) {
             self.active_grants.remove(&prev);
         }
-        if matches!(self.last_popup_grab, Some((_, PopupGrabSource::Pen(id))) if id == device_id) {
-            self.last_popup_grab = None;
-        }
     }
 
-    pub(crate) fn record_pen_secondary(&mut self, device_id: u64, serial: u32) {
+    pub(crate) fn record_pen_secondary(&mut self, serial: u32) {
         self.pen_secondary = Some(serial);
         self.last_menu_source = Some(MenuSerialSource::Pen);
-        self.last_popup_grab = Some((serial, PopupGrabSource::Pen(device_id)));
     }
 
     pub(crate) fn record_keyboard(&mut self, serial: u32) {
         self.keyboard = Some(serial);
         self.latest = Some(serial);
-        self.last_popup_grab = Some((serial, PopupGrabSource::Keyboard));
     }
 
     pub(crate) fn latest_input(&self) -> Option<u32> { self.latest }
@@ -1151,13 +1123,6 @@ impl InputSerials {
             None => self.pointer_secondary.or(self.pen_secondary),
         }
     }
-
-    pub(crate) fn popup_grab_serial(&self) -> Option<u32> {
-        match self.last_popup_grab {
-            Some((serial, PopupGrabSource::Pointer | PopupGrabSource::Keyboard)) => Some(serial),
-            _ => None,
-        }
-    }
 }
 
 pub(crate) struct ActivePopupMapping<S, P> {
@@ -1178,11 +1143,9 @@ pub(crate) trait PopupSurfaceOps<S, P> {
 }
 
 pub(crate) struct WaylandPopupSlots<S, P> {
-    menu: Option<ActivePopupMapping<S, P>>,
     tooltip: Option<ActivePopupMapping<S, P>>,
-    draining: [Option<u64>; 2],
-    retired: [Option<u64>; 2],
-    deferred: [Option<PopupOpenSpec>; 2],
+    draining: Option<u64>,
+    deferred: Option<PopupOpenSpec>,
     next_mapping_id: u64,
     next_reposition_token: u32,
 }
@@ -1190,47 +1153,24 @@ pub(crate) struct WaylandPopupSlots<S, P> {
 impl<S, P> Default for WaylandPopupSlots<S, P> {
     fn default() -> Self {
         Self {
-            menu: None,
             tooltip: None,
-            draining: [None; 2],
-            retired: [None; 2],
-            deferred: [None, None],
+            draining: None,
+            deferred: None,
             next_mapping_id: 1,
             next_reposition_token: 1,
         }
     }
 }
 
-fn slot_index(slot: PopupSlot) -> usize {
-    match slot {
-        PopupSlot::Menu => 0,
-        PopupSlot::Tooltip => 1,
-    }
-}
-
 impl<S, P> WaylandPopupSlots<S, P> {
     fn slot(&self, slot: PopupSlot) -> &Option<ActivePopupMapping<S, P>> {
-        match slot {
-            PopupSlot::Menu => &self.menu,
-            PopupSlot::Tooltip => &self.tooltip,
-        }
+        let PopupSlot::Tooltip = slot;
+        &self.tooltip
     }
 
     fn slot_mut(&mut self, slot: PopupSlot) -> &mut Option<ActivePopupMapping<S, P>> {
-        match slot {
-            PopupSlot::Menu => &mut self.menu,
-            PopupSlot::Tooltip => &mut self.tooltip,
-        }
-    }
-
-    pub(crate) fn is_menu_open(&self) -> bool {
-        self.menu.is_some()
-    }
-
-    pub(crate) fn surface(&self, slot: PopupSlot) -> Option<PopupSurface> {
-        let index = slot_index(slot);
-        let generation = self.slot(slot).as_ref().map(|active| active.generation).or(self.draining[index]).or(self.retired[index]);
-        generation.map(|generation| PopupSurface { slot, generation })
+        let PopupSlot::Tooltip = slot;
+        &mut self.tooltip
     }
 
     fn alloc_mapping_id(&mut self) -> u64 {
@@ -1253,12 +1193,10 @@ impl<S, P> WaylandPopupSlots<S, P> {
         notify_ui: bool,
         comp_tx: &CompSender,
         ui_tx: &ShellUiSender,
-        router: &mut InputRouter,
         mut set_mapped: impl FnMut(PopupSlot, bool),
         ops: &mut impl PopupSurfaceOps<S, P>,
     ) {
-        let index = slot_index(slot);
-        let deferred = self.deferred[index].as_ref().map(|spec| spec.generation);
+        let deferred = self.deferred.as_ref().map(|spec| spec.generation);
         if let Some(expected) = expected_generation
             && self.slot(slot).as_ref().is_none_or(|active| active.generation != expected)
             && deferred != Some(expected)
@@ -1267,8 +1205,7 @@ impl<S, P> WaylandPopupSlots<S, P> {
         }
         let removed = self.slot_mut(slot).take();
         set_mapped(slot, false);
-        router.set_popup_generation(slot, None);
-        if let Some(generation) = self.deferred[index].take().map(|spec| spec.generation)
+        if let Some(generation) = self.deferred.take().map(|spec| spec.generation)
             && notify_ui
         {
             ui_tx.send(ShellUiMsg::PopupDismissed { slot, generation });
@@ -1279,7 +1216,7 @@ impl<S, P> WaylandPopupSlots<S, P> {
                 generation: active.generation,
             });
             ops.destroy_popup(slot, active.xdg_surface, active.xdg_popup);
-            self.draining[index] = Some(active.generation);
+            self.draining = Some(active.generation);
             if notify_ui {
                 ui_tx.send(ShellUiMsg::PopupDismissed {
                     slot,
@@ -1297,17 +1234,16 @@ impl<S, P> WaylandPopupSlots<S, P> {
         configured: bool,
         comp_tx: &CompSender,
         ui_tx: &ShellUiSender,
-        router: &mut InputRouter,
         set_mapped: impl FnMut(PopupSlot, bool),
         ops: &mut impl PopupSurfaceOps<S, P>,
     ) {
-        let index = slot_index(slot);
-        if self.draining[index] != Some(generation) {
+        let PopupSlot::Tooltip = slot;
+        if self.draining != Some(generation) {
             return;
         }
-        self.retired[index] = self.draining[index].take();
-        if let Some(spec) = self.deferred[index].take() {
-            self.open_popup(spec, configured, comp_tx, ui_tx, router, set_mapped, ops);
+        self.draining = None;
+        if let Some(spec) = self.deferred.take() {
+            self.open_popup(spec, configured, comp_tx, ui_tx, set_mapped, ops);
         }
     }
 
@@ -1318,22 +1254,9 @@ impl<S, P> WaylandPopupSlots<S, P> {
         configured: bool,
         comp_tx: &CompSender,
         ui_tx: &ShellUiSender,
-        router: &mut InputRouter,
         mut set_mapped: impl FnMut(PopupSlot, bool),
         ops: &mut impl PopupSurfaceOps<S, P>,
     ) {
-        if spec.slot == PopupSlot::Menu {
-            self.close_if_generation(
-                PopupSlot::Tooltip,
-                None,
-                false,
-                comp_tx,
-                ui_tx,
-                router,
-                &mut set_mapped,
-                ops,
-            );
-        }
         if !configured {
             self.close_if_generation(
                 spec.slot,
@@ -1341,7 +1264,6 @@ impl<S, P> WaylandPopupSlots<S, P> {
                 false,
                 comp_tx,
                 ui_tx,
-                router,
                 &mut set_mapped,
                 ops,
             );
@@ -1364,13 +1286,12 @@ impl<S, P> WaylandPopupSlots<S, P> {
                     active.logical_size = size;
                     active.opened_input_ns = active.opened_input_ns.max(spec.opened_input_ns);
                 }
-                router.set_popup_generation(spec.slot, spec.input_generation());
                 return;
             }
             if let Some(old) = self.slot_mut(spec.slot).take() {
                 let _ = comp_tx.send(CompMsg::PopupDetach { slot: spec.slot, generation: old.generation });
                 ops.destroy_popup(spec.slot, old.xdg_surface, old.xdg_popup);
-                self.draining[slot_index(spec.slot)] = Some(old.generation);
+                self.draining = Some(old.generation);
             }
         } else if self.slot(spec.slot).is_some() {
             self.close_if_generation(
@@ -1379,15 +1300,12 @@ impl<S, P> WaylandPopupSlots<S, P> {
                 false,
                 comp_tx,
                 ui_tx,
-                router,
                 &mut set_mapped,
                 ops,
             );
         }
-        let index = slot_index(spec.slot);
-        if self.draining[index].is_some() {
-            router.set_popup_generation(spec.slot, None);
-            self.deferred[index] = Some(spec);
+        if self.draining.is_some() {
+            self.deferred = Some(spec);
             return;
         }
         let mapping_id = self.alloc_mapping_id();
@@ -1406,7 +1324,6 @@ impl<S, P> WaylandPopupSlots<S, P> {
             logical_size: size,
             opened_input_ns: spec.opened_input_ns,
         });
-        router.set_popup_generation(spec.slot, spec.input_generation());
     }
 
     pub(crate) fn on_popup_configure(&mut self, tag: PopupTag, width: i32, height: i32) {
@@ -1457,19 +1374,14 @@ struct WaylandPopupBackend<'a> {
     wm_base: &'a XdgWmBase,
     qh: &'a QueueHandle<ShellState>,
     parent_xdg: &'a XdgSurface,
-    menu_surface: &'a WlSurface,
     tooltip_surface: &'a WlSurface,
-    seat: Option<&'a WlSeat>,
-    grab_serial: Option<u32>,
     conn: &'a Connection,
 }
 
 impl WaylandPopupBackend<'_> {
     fn surface_for(&self, slot: PopupSlot) -> &WlSurface {
-        match slot {
-            PopupSlot::Menu => self.menu_surface,
-            PopupSlot::Tooltip => self.tooltip_surface,
-        }
+        let PopupSlot::Tooltip = slot;
+        self.tooltip_surface
     }
 
     fn set_input_region(&self, spec: &PopupOpenSpec) {
@@ -1522,11 +1434,6 @@ impl PopupSurfaceOps<XdgSurface, XdgPopup> for WaylandPopupBackend<'_> {
         let xdg_surface = self.wm_base.get_xdg_surface(surf, self.qh, tag);
         let xdg_popup = xdg_surface.get_popup(Some(self.parent_xdg), &pos, self.qh, tag);
         pos.destroy();
-        if spec.grab
-            && let (Some(serial), Some(seat)) = (self.grab_serial, self.seat)
-        {
-            xdg_popup.grab(seat, serial);
-        }
         surf.commit();
         let _ = self.conn.flush();
         (xdg_surface, xdg_popup)
@@ -1630,8 +1537,6 @@ struct WaylandCompositorPlatform {
     surface: WlSurface,
     xdg_surface: XdgSurface,
     presentation: Option<WpPresentation>,
-    menu_surface: WlSurface,
-    menu_viewport: Option<WpViewport>,
     tooltip_surface: WlSurface,
     tooltip_viewport: Option<WpViewport>,
     popup_cleared: calloop::channel::Sender<(PopupSlot, u64)>,
@@ -1640,9 +1545,8 @@ struct WaylandCompositorPlatform {
 
 impl CompositorPlatform for WaylandCompositorPlatform {
     fn srgb_description(&self, slot: Option<PopupSlot>) -> Option<ctk_runtime::platform::DescribeSurface> {
-        let slot = slot?;
-        let surface = match slot { PopupSlot::Menu => &self.menu_surface, PopupSlot::Tooltip => &self.tooltip_surface };
-        self.colors.prepare(slot, surface, &self.conn, &self.qh)
+        let slot @ PopupSlot::Tooltip = slot?;
+        self.colors.prepare(slot, &self.tooltip_surface, &self.conn, &self.qh)
     }
 
     fn composed_configure_committer(&self) -> Option<Arc<dyn ctk_runtime::platform::CommitConfigure>> {
@@ -1672,10 +1576,8 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         instance: &wgpu::Instance,
         slot: PopupSlot,
     ) -> Result<wgpu::Surface<'static>, String> {
-        let wl_surface = match slot {
-            PopupSlot::Menu => &self.menu_surface,
-            PopupSlot::Tooltip => &self.tooltip_surface,
-        };
+        let PopupSlot::Tooltip = slot;
+        let wl_surface = &self.tooltip_surface;
         let raw_display_handle = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
             NonNull::new(self.conn.backend().display_ptr().cast())
                 .ok_or("null Wayland display pointer")?,
@@ -1704,37 +1606,28 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         source: (f64, f64, f64, f64),
         dest: (i32, i32),
     ) {
-        let viewport = match slot {
-            PopupSlot::Menu => &self.menu_viewport,
-            PopupSlot::Tooltip => &self.tooltip_viewport,
-        };
-        if let Some(viewport) = viewport {
+        let PopupSlot::Tooltip = slot;
+        if let Some(viewport) = &self.tooltip_viewport {
             viewport.set_source(source.0, source.1, source.2, source.3);
             viewport.set_destination(dest.0, dest.1);
         }
     }
 
     fn popup_closed(&self, slot: PopupSlot, generation: u64) {
-        let surface = match slot {
-            PopupSlot::Menu => &self.menu_surface,
-            PopupSlot::Tooltip => &self.tooltip_surface,
-        };
-        surface.attach(None, 0, 0);
-        surface.commit();
+        let PopupSlot::Tooltip = slot;
+        self.tooltip_surface.attach(None, 0, 0);
+        self.tooltip_surface.commit();
         let _ = self.conn.flush();
         let _ = self.popup_cleared.send((slot, generation));
     }
 
     fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool {
+        let PopupSlot::Tooltip = slot;
         let Some(pres) = &self.presentation else {
             return false;
         };
-        let surface = match slot {
-            PopupSlot::Menu => &self.menu_surface,
-            PopupSlot::Tooltip => &self.tooltip_surface,
-        };
         let _ = pres.feedback(
-            surface,
+            &self.tooltip_surface,
             &self.qh,
             FeedbackTag {
                 seq,
@@ -1825,9 +1718,7 @@ struct ShellState {
     surface: WlSurface,
     xdg_surface: XdgSurface,
     xdg_toplevel: XdgToplevel,
-    menu_surface: WlSurface,
     tooltip_surface: WlSurface,
-    menu_viewport: Option<WpViewport>,
     tooltip_viewport: Option<WpViewport>,
     popups: WaylandPopupSlots<XdgSurface, XdgPopup>,
     seat: Option<WlSeat>,
@@ -1907,13 +1798,14 @@ impl ShellState {
         let Some(pointer) = self.pointer.as_ref() else {
             return;
         };
-        let on_popup = self.frame_pointer.is_none() && self.router.pointer_surface().is_some();
+        let on_menu = self.frame_pointer.is_none() && self.router.has_active_menu();
+        let consuming_popup = self.router.has_consuming_popup();
         let resize_edge = match self.frame_pointer {
+            _ if consuming_popup || self.router.has_pointer_capture() => None,
             Some(frame) => self.resize_edge_at(self.frame_position(frame.slice, frame.local)),
-            None if on_popup || self.router.has_pointer_capture() => None,
             None => self.resize_edge_at(self.router.pointer_logical()),
         };
-        let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor.for_device(ctk::CursorDevice::Pointer));
+        let next = resolve_effective_cursor(on_menu, resize_edge, self.desired_cursor.for_device(ctk::CursorDevice::Pointer));
         let mut target = WaylandPointerCursorTarget {
             pointer,
             shape_device: self.cursor_shape_device.as_ref(),
@@ -1941,32 +1833,23 @@ impl ShellState {
         self.frame_shadow.as_ref().map_or(local, |shadow| shadow.window_position(slice, local, self.shared.shell.layout.load().logical_size()))
     }
 
-    fn classify_popup_surface(&self, surface: &WlSurface) -> Option<PopupSurface> {
-        if *surface == self.menu_surface {
-            self.popups.surface(PopupSlot::Menu)
-        } else if *surface == self.tooltip_surface {
-            self.popups.surface(PopupSlot::Tooltip)
-        } else {
-            None
-        }
-    }
-
     fn apply_tablet_cursors(&mut self, conn: &Connection) {
         let layout = self.shared.shell.layout.load();
         let mut last_applied = None;
+        let on_menu = self.router.has_active_menu();
+        let consuming_popup = self.router.has_consuming_popup();
         for (id, tc) in &mut self.tablet_cursors {
             if !tc.surface.is_active() {
                 continue;
             }
-            let on_popup = tc.surface.popup().is_some();
             let tool = self.tablet.tools.get(id);
-            let resize_edge = if on_popup {
+            let resize_edge = if consuming_popup {
                 None
             } else {
                 tool.and_then(|tool| tool.hover_position()).and_then(|pos| resize_edge_for_layout(&layout, pos))
             };
             let desired = tool.map_or(self.desired_cursor.idle, |tool| self.desired_cursor.for_device(ctk::CursorDevice::Pen(tool.device_id)));
-            let next = resolve_effective_cursor(on_popup, resize_edge, desired);
+            let next = resolve_effective_cursor(on_menu, resize_edge, desired);
             let mut target = WaylandTabletCursorTarget {
                 tool: &tc.proxy,
                 shape_device: tc.shape_device.as_ref(),
@@ -2018,7 +1901,6 @@ impl ShellState {
     fn route_scroll_frame(&mut self, conn: &Connection) {
         let Some((motion, time_ns)) = self.scroll_frame.take() else { return };
         let input = RouterInput::Scroll {
-            surface: self.router.pointer_surface(),
             position_logical: None,
             scale: self.scale as f32,
             motion,
@@ -2058,18 +1940,11 @@ impl ShellState {
         true
     }
 
-    fn with_router<R>(&mut self, conn: &Connection, route: impl FnOnce(&mut InputRouter, &mut dyn FnMut(RouterAction)) -> R) -> R {
-        let mut dismiss = None;
+    fn with_router<R>(&mut self, _conn: &Connection, route: impl FnOnce(&mut InputRouter, &mut dyn FnMut(RouterAction)) -> R) -> R {
         let sink = self.content_sink.as_ref();
-        let result = route(&mut self.router, &mut |action| {
-            if let Some(surface) = dispatch_content_action(sink, action) {
-                dismiss = Some(surface);
-            }
-        });
-        if let Some(surface) = dismiss {
-            self.close_popup_if_generation(surface.slot, Some(surface.generation), conn, false);
-        }
-        result
+        route(&mut self.router, &mut |action| {
+            dispatch_content_action(sink, action);
+        })
     }
 
     fn route_input(&mut self, input: RouterInput, conn: &Connection) {
@@ -2091,10 +1966,8 @@ impl ShellState {
         if let Some(batch) = committed.batch {
             self.end_touch_frame(conn);
             let phase = batch.last().phase;
-            let popup_surface = committed.surface.popup();
             if phase == PenPhase::Down
-                && popup_surface.is_none()
-                && self.router.popup_generation(PopupSlot::Menu).is_none()
+                && !self.router.has_consuming_popup()
                 && let (Some(edge), Some(serial)) = (
                     self.resize_edge_at(committed.logical_position),
                     committed.down_serial,
@@ -2105,8 +1978,7 @@ impl ShellState {
                 return;
             }
             let press_grant = if phase == PenPhase::Down
-                && popup_surface.is_none()
-                && self.router.popup_generation(PopupSlot::Menu).is_none()
+                && !self.router.has_consuming_popup()
                 && self.router.hits_ui(committed.logical_position)
             {
                 let seat_id = self.seat_id();
@@ -2116,31 +1988,19 @@ impl ShellState {
             } else {
                 None
             };
-            let mut dismiss = None;
             let modifiers = self.current_modifiers();
             let sink = self.content_sink.as_ref();
             let mut deliver_to_content = false;
-            let contact = ContactInput { surface: popup_surface, batch, scale, modifiers, press_grant };
+            let contact = ContactInput { batch, scale, modifiers, press_grant };
             self.router.handle(RouterInput::Contact(contact), |action| {
                 deliver_to_content |= matches!(action, RouterAction::ContentContact { .. });
-                if let Some(surface) = dispatch_content_action(sink, action) {
-                    dismiss = Some(surface);
-                }
+                dispatch_content_action(sink, action);
             });
-            if let Some(surface) = dismiss {
-                self.close_popup_if_generation(
-                    surface.slot,
-                    Some(surface.generation),
-                    conn,
-                    false,
-                );
-            }
             if phase == PenPhase::Hover {
                 self.apply_tablet_cursors(conn);
             }
             if !deliver_to_content {
                 if let Some(serial) = pen_secondary_serial
-                    && popup_surface.is_none()
                     && self.try_secondary_click(
                         PointerSource::Pen { tool_id },
                         Some(committed.logical_position),
@@ -2149,7 +2009,7 @@ impl ShellState {
                         conn,
                     )
                 {
-                    self.serials.record_pen_secondary(tool_id, serial);
+                    self.serials.record_pen_secondary(serial);
                 }
                 if matches!(phase, PenPhase::Up | PenPhase::Cancel) {
                     self.serials.clear_pen_down(tool_id);
@@ -2159,7 +2019,7 @@ impl ShellState {
             self.serials.clear_pen_down(tool_id);
             let sink = self.content_sink.as_ref();
             self.router.handle(RouterInput::ContactLeave { contact: tool_id, time_ns: now }, |action| {
-                let _ = dispatch_content_action(sink, action);
+                dispatch_content_action(sink, action);
             });
         } else if let Some(serial) = pen_secondary_serial {
             let modifiers = self.current_modifiers();
@@ -2170,7 +2030,7 @@ impl ShellState {
                 now,
                 conn,
             ) {
-                self.serials.record_pen_secondary(tool_id, serial);
+                self.serials.record_pen_secondary(serial);
             }
         }
     }
@@ -2251,10 +2111,7 @@ impl ShellState {
             wm_base: &self.wm_base,
             qh: &self.qh,
             parent_xdg: &self.xdg_surface,
-            menu_surface: &self.menu_surface,
             tooltip_surface: &self.tooltip_surface,
-            seat: self.seat.as_ref(),
-            grab_serial: None,
             conn,
         };
         self.popups.close_if_generation(
@@ -2263,28 +2120,20 @@ impl ShellState {
             notify_ui,
             &self.comp_tx,
             &self.ui_tx,
-            &mut self.router,
-            |s, mapped| match s {
-                PopupSlot::Menu => telemetry.menu_popup_mapped.store(mapped, Ordering::Release),
-                PopupSlot::Tooltip => telemetry.tooltip_popup_mapped.store(mapped, Ordering::Release),
-            },
+            |PopupSlot::Tooltip, mapped| telemetry.tooltip_popup_mapped.store(mapped, Ordering::Release),
             &mut backend,
         );
     }
 
     fn popup_cleared(&mut self, slot: PopupSlot, generation: u64, conn: &Connection) {
         let configured = self.shared.shell.layout.load().configured;
-        let grab_serial = self.serials.popup_grab_serial();
         let telemetry = Arc::clone(&self.shared.telemetry);
         let mut backend = WaylandPopupBackend {
             compositor: &self.wl_compositor,
             wm_base: &self.wm_base,
             qh: &self.qh,
             parent_xdg: &self.xdg_surface,
-            menu_surface: &self.menu_surface,
             tooltip_surface: &self.tooltip_surface,
-            seat: self.seat.as_ref(),
-            grab_serial,
             conn,
         };
         self.popups.on_popup_cleared(
@@ -2293,33 +2142,24 @@ impl ShellState {
             configured,
             &self.comp_tx,
             &self.ui_tx,
-            &mut self.router,
-            |s, mapped| match s {
-                PopupSlot::Menu => telemetry.menu_popup_mapped.store(mapped, Ordering::Release),
-                PopupSlot::Tooltip => telemetry.tooltip_popup_mapped.store(mapped, Ordering::Release),
-            },
+            |PopupSlot::Tooltip, mapped| telemetry.tooltip_popup_mapped.store(mapped, Ordering::Release),
             &mut backend,
         );
     }
 
     fn close_all_popups(&mut self, conn: &Connection, notify_ui: bool) {
         self.close_popup(PopupSlot::Tooltip, conn, notify_ui);
-        self.close_popup(PopupSlot::Menu, conn, notify_ui);
     }
 
     fn open_popup(&mut self, spec: PopupOpenSpec, conn: &Connection) {
         let configured = self.shared.shell.layout.load().configured;
-        let grab_serial = spec.grab.then(|| self.serials.popup_grab_serial()).flatten();
         let telemetry = Arc::clone(&self.shared.telemetry);
         let mut backend = WaylandPopupBackend {
             compositor: &self.wl_compositor,
             wm_base: &self.wm_base,
             qh: &self.qh,
             parent_xdg: &self.xdg_surface,
-            menu_surface: &self.menu_surface,
             tooltip_surface: &self.tooltip_surface,
-            seat: self.seat.as_ref(),
-            grab_serial,
             conn,
         };
         self.popups.open_popup(
@@ -2327,11 +2167,7 @@ impl ShellState {
             configured,
             &self.comp_tx,
             &self.ui_tx,
-            &mut self.router,
-            |s, mapped| match s {
-                PopupSlot::Menu => telemetry.menu_popup_mapped.store(mapped, Ordering::Release),
-                PopupSlot::Tooltip => telemetry.tooltip_popup_mapped.store(mapped, Ordering::Release),
-            },
+            |PopupSlot::Tooltip, mapped| telemetry.tooltip_popup_mapped.store(mapped, Ordering::Release),
             &mut backend,
         );
     }
@@ -2556,11 +2392,7 @@ fn run_shell(
     let _color_manager = globals.bind::<color_feedback::ColorManager, _, _>(&qh, 1..=3, ()).ok();
     let mut event_queue = event_queue;
     let surface = wl_compositor.create_surface(&qh, ());
-    let menu_surface = wl_compositor.create_surface(&qh, PopupSlot::Menu);
     let tooltip_surface = wl_compositor.create_surface(&qh, PopupSlot::Tooltip);
-    let menu_viewport = viewporter
-        .as_ref()
-        .map(|vp| vp.get_viewport(&menu_surface, &qh, ()));
     let tooltip_viewport = viewporter
         .as_ref()
         .map(|vp| vp.get_viewport(&tooltip_surface, &qh, ()));
@@ -2639,8 +2471,6 @@ fn run_shell(
         surface: surface.clone(),
         xdg_surface: xdg_surface.clone(),
         presentation,
-        menu_surface: menu_surface.clone(),
-        menu_viewport: menu_viewport.clone(),
         tooltip_surface: tooltip_surface.clone(),
         tooltip_viewport: tooltip_viewport.clone(),
         popup_cleared,
@@ -2675,9 +2505,7 @@ fn run_shell(
         surface: surface.clone(),
         xdg_surface,
         xdg_toplevel,
-        menu_surface,
         tooltip_surface,
-        menu_viewport,
         tooltip_viewport,
         popups: WaylandPopupSlots::default(),
         seat,
@@ -2812,16 +2640,12 @@ fn run_shell(
     }
     state.xdg_toplevel.destroy();
     state.xdg_surface.destroy();
-    if let Some(vp) = state.menu_viewport.take() {
-        vp.destroy();
-    }
     if let Some(vp) = state.tooltip_viewport.take() {
         vp.destroy();
     }
     if let Some(fs) = state.fractional_scale.take() {
         fs.destroy();
     }
-    state.menu_surface.destroy();
     state.tooltip_surface.destroy();
     state.surface.destroy();
     let _ = conn.flush();
@@ -3227,7 +3051,7 @@ impl Dispatch<WpPresentationFeedback, FeedbackTag> for ShellState {
                             .lock()
                             .unwrap()
                             .push(PopupFrameSample {
-                                is_menu: meta.slot == PopupSlot::Menu,
+                                is_menu: false,
                                 generation: meta.generation,
                                 opened_input_ns: meta.opened_input_ns,
                                 presented_ns,
@@ -3289,9 +3113,6 @@ impl Dispatch<WlSeat, ()> for ShellState {
                 state.pointer_cursor.on_leave();
                 state.serials.clear_pointer_primary();
                 state.serials.pointer_secondary = None;
-                if matches!(state.serials.last_popup_grab, Some((_, PopupGrabSource::Pointer))) {
-                    state.serials.last_popup_grab = None;
-                }
                 state.route_input(RouterInput::PointerCancel { scale: state.scale as f32, time: InputTimestamp::same(now) }, conn);
                 state.route_input(RouterInput::PointerLeave { scale: state.scale as f32, time_ns: now }, conn);
                 release_seat_device(pointer, wl_pointer::REQ_RELEASE_SINCE, WlPointer::release, conn);
@@ -3302,9 +3123,6 @@ impl Dispatch<WlSeat, ()> for ShellState {
                 state.key_repeat = None;
                 state.cached_modifiers = KeyModifiers::default();
                 state.serials.keyboard = None;
-                if matches!(state.serials.last_popup_grab, Some((_, PopupGrabSource::Keyboard))) {
-                    state.serials.last_popup_grab = None;
-                }
                 state.route_input(RouterInput::Key { key: ctk::KeyEvent::End(ctk::KeyEnd::Cancel), time_ns: now }, conn);
                 release_seat_device(keyboard, wl_keyboard::REQ_RELEASE_SINCE, WlKeyboard::release, conn);
             }
@@ -3343,6 +3161,15 @@ impl Dispatch<WlSeat, ()> for ShellState {
     }
 }
 
+fn wayland_mouse_button(button: u32) -> MouseButton {
+    match button {
+        272 => MouseButton::Primary,
+        273 => MouseButton::Secondary,
+        274 => MouseButton::Middle,
+        _ => MouseButton::Other,
+    }
+}
+
 impl Dispatch<WlPointer, ()> for ShellState {
     fn event(
         state: &mut Self,
@@ -3377,9 +3204,43 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 state.pointer_cursor.on_leave();
             }
             wl_pointer::Event::Button { serial, time, button, state: WEnum::Value(btn_state) } if let Some(frame) = state.frame_pointer => {
-                let event_ns = state.pointer_clock.timestamp_ns(time, monotonic_ns());
-                if btn_state == wl_pointer::ButtonState::Pressed && button == 272
-                    && let Some(edge) = state.resize_edge_at(state.frame_position(frame.slice, frame.local))
+                let now = monotonic_ns();
+                let event_ns = state.pointer_clock.timestamp_ns(time, now);
+                let pos = state.frame_position(frame.slice, frame.local);
+                let pressed = btn_state == wl_pointer::ButtonState::Pressed;
+                if state.router.has_consuming_popup() || state.router.has_pointer_capture() {
+                    let mapped_button = wayland_mouse_button(button);
+                    let scale = state.scale as f32;
+                    let modifiers = state.current_modifiers();
+                    let time = InputTimestamp::new(event_ns, now);
+                    state.route_input(
+                        RouterInput::PointerMove {
+                            buttons: None,
+                            position_logical: pos,
+                            scale,
+                            modifiers,
+                            time,
+                        },
+                        conn,
+                    );
+                    state.route_input(
+                        RouterInput::PointerButton {
+                            button: mapped_button,
+                            pressed,
+                            scale,
+                            modifiers,
+                            press_grant: None,
+                            time,
+                        },
+                        conn,
+                    );
+                    if !pressed && !state.router.has_pointer_capture() {
+                        state.apply_pointer_cursor(conn);
+                    }
+                    return;
+                }
+                if pressed && button == 272
+                    && let Some(edge) = state.resize_edge_at(pos)
                 {
                     state.start_interactive_resize(edge, serial, event_ns, conn);
                 }
@@ -3391,17 +3252,14 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 surface_y,
             } => {
                 let is_known_surface = surface == state.surface
-                    || surface == state.menu_surface
                     || surface == state.tooltip_surface;
                 if is_known_surface {
                     state.pointer_cursor.on_enter(serial);
                 } else {
                     state.pointer_cursor.on_leave();
                 }
-                let surface = state.classify_popup_surface(&surface);
                 state.route_input(
                     RouterInput::PointerEnter {
-                        surface,
                         position_logical: [surface_x as f32, surface_y as f32],
                     },
                     conn,
@@ -3416,7 +3274,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 let now = monotonic_ns();
                 let event_ns = state.pointer_clock.timestamp_ns(time, now);
                 let position_logical = [surface_x as f32, surface_y as f32];
-                if state.router.pointer_surface().is_none()
+                if !state.router.has_consuming_popup()
                     && (state.pending_resizing || state.resize_edge_at(position_logical).is_some())
                 {
                     state.router.note_ui_input(event_ns);
@@ -3460,26 +3318,23 @@ impl Dispatch<WlPointer, ()> for ShellState {
                 let event_ns = state.pointer_clock.timestamp_ns(time, now);
                 let pressed = btn_state == wl_pointer::ButtonState::Pressed;
                 let modifiers = state.current_modifiers();
-                if pressed {
-                    state.serials.record_pointer_popup_grab(serial);
-                } else if button == 272 {
+                if !pressed && button == 272 {
                     state.serials.clear_pointer_primary();
                 }
                 let mut press_grant = None;
-                if state.router.pointer_surface().is_none() && pressed {
+                if pressed {
                     if button == 272 {
-                        if let Some(edge) = state.resize_edge_at(state.router.pointer_logical()) {
+                        if !state.router.has_consuming_popup()
+                            && let Some(edge) = state.resize_edge_at(state.router.pointer_logical())
+                        {
                             state.end_touch_frame(conn);
-                            if state.popups.is_menu_open() {
-                                state.close_popup(PopupSlot::Menu, conn, true);
-                            }
                             if state.start_interactive_resize(edge, serial, event_ns, conn) {
                                 return;
                             }
                         }
                         if state.with_router(conn, |router, emit| router.begin_mouse_press(emit))
                             && state.router.hits_ui(state.router.pointer_logical())
-                            && state.router.popup_generation(PopupSlot::Menu).is_none()
+                            && !state.router.has_consuming_popup()
                         {
                             let seat_id = state.seat_id();
                             press_grant = Some(state.serials.record_pointer_primary(seat_id, serial));
@@ -3497,12 +3352,7 @@ impl Dispatch<WlPointer, ()> for ShellState {
                         return;
                     }
                 }
-                let mapped_button = match button {
-                    272 => MouseButton::Primary,
-                    273 => MouseButton::Secondary,
-                    274 => MouseButton::Middle,
-                    _ => MouseButton::Other,
-                };
+                let mapped_button = wayland_mouse_button(button);
                 let scale = state.scale as f32;
                 state.route_input(
                     RouterInput::PointerButton {
@@ -3567,29 +3417,33 @@ impl Dispatch<WlTouch, ()> for ShellState {
                     Some(slice) => state.frame_position(slice, [x as f32, y as f32]),
                     None => [x as f32, y as f32],
                 };
-                let popup_surface = state.classify_popup_surface(&surface);
                 let mut press_grant = None;
-                if popup_surface.is_none() {
-                    if let Some(edge) = state.resize_edge_at(pos) {
-                        state.end_touch_frame(conn);
-                        if state.popups.is_menu_open() {
-                            state.close_popup(PopupSlot::Menu, conn, true);
-                        }
-                        if state.start_interactive_resize(edge, serial, event_ns, conn) {
-                            return;
-                        }
-                    }
-                    if frame_slice.is_some() {
+                if !state.router.has_consuming_popup()
+                    && let Some(edge) = state.resize_edge_at(pos)
+                {
+                    state.end_touch_frame(conn);
+                    if state.start_interactive_resize(edge, serial, event_ns, conn) {
                         return;
                     }
-                    if state.router.hits_ui(pos) && state.router.popup_generation(PopupSlot::Menu).is_none() {
-                        let seat_id = state.seat_id();
-                        press_grant = Some(state.serials.record_touch_down(seat_id, id, serial));
+                }
+                if frame_slice.is_some() {
+                    if state.router.has_consuming_popup() {
+                        state.route_input(RouterInput::TouchSample { scale, contact: TouchInput {
+                            slot: id,
+                            phase: PointerPhase::Down,
+                            position_logical: Some(pos),
+                            press_grant: None,
+                            time: InputTimestamp::new(event_ns, now),
+                        } }, conn);
                     }
+                    return;
+                }
+                if state.router.hits_ui(pos) && !state.router.has_consuming_popup() {
+                    let seat_id = state.seat_id();
+                    press_grant = Some(state.serials.record_touch_down(seat_id, id, serial));
                 }
                 state.route_input(RouterInput::TouchSample { scale, contact: TouchInput {
                     slot: id,
-                    surface: popup_surface,
                     phase: PointerPhase::Down,
                     position_logical: Some(pos),
                     press_grant,
@@ -3600,7 +3454,6 @@ impl Dispatch<WlTouch, ()> for ShellState {
                 let event_ns = state.touch_clock.timestamp_ns(time, now);
                 state.route_input(RouterInput::TouchSample { scale, contact: TouchInput {
                     slot: id,
-                    surface: None,
                     phase: PointerPhase::Move,
                     position_logical: Some([x as f32, y as f32]),
                     press_grant: None,
@@ -3612,7 +3465,6 @@ impl Dispatch<WlTouch, ()> for ShellState {
                 let event_ns = state.touch_clock.timestamp_ns(time, now);
                 state.route_input(RouterInput::TouchSample { scale, contact: TouchInput {
                     slot: id,
-                    surface: None,
                     phase: PointerPhase::Up,
                     position_logical: None,
                     press_grant: None,
@@ -3985,9 +3837,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                 tablet,
                 surface,
             } => {
-                let target_surface = if let Some(popup) = state.classify_popup_surface(&surface) {
-                    TabletSurface::Popup(popup)
-                } else if surface == state.surface {
+                let target_surface = if surface == state.surface {
                     TabletSurface::Toplevel
                 } else {
                     TabletSurface::None
@@ -4083,7 +3933,7 @@ impl Dispatch<ZwpTabletToolV2, ()> for ShellState {
                     state.serials.clear_pen_down(removed.device_id);
                     let sink = state.content_sink.as_ref();
                     state.router.handle(RouterInput::ContactLeave { contact: removed.device_id, time_ns: monotonic_ns() }, |action| {
-                        let _ = dispatch_content_action(sink, action);
+                        dispatch_content_action(sink, action);
                     });
                 }
                 tool.destroy();
@@ -4376,7 +4226,6 @@ mod tests {
 
         let touch_grant = serials.record_touch_down(seat, 3, 101);
         serials.record_keyboard(102);
-        assert_eq!(serials.popup_grab_serial(), Some(102));
         let pen_grant = serials.record_pen_down(seat, 7, 201);
         assert_eq!(serials.consume_move_grant(seat, touch_grant), Some(101));
 
@@ -4396,7 +4245,7 @@ mod tests {
         assert_eq!(serials.consume_move_grant(seat, touch_a), None);
         assert_eq!(serials.consume_move_grant(seat, touch_b), Some(502));
 
-        serials.record_pen_secondary(7, 203);
+        serials.record_pen_secondary(203);
         serials.record_keyboard(204);
         assert_eq!(serials.window_menu_serial(), Some(203));
         serials.record_pointer_secondary(301);
@@ -4801,33 +4650,30 @@ mod tests {
         };
 
         for supports_reposition in [true, false] {
-            let shared = Arc::new(RuntimeCore::default());
             let (raw_comp_tx, comp_rx) = mpsc::channel();
             let comp_tx = CompSender::new(raw_comp_tx, Arc::new(NoopWaker));
             let (ui_tx_raw, _ui_rx) = mpsc::channel();
             let ui_tx = ShellUiSender::from_channel(ui_tx_raw);
-            let mut router = InputRouter::new(Arc::clone(&shared), comp_tx.clone(), ui_tx.clone());
             let mut slots: WaylandPopupSlots<PopupTag, PopupTag> = WaylandPopupSlots::default();
             let mut ops = RecordingPopupOps { supports_reposition, ops: Vec::new() };
             let mut tracker = PopupSlotTracker::new();
 
             let spec1 = PopupOpenSpec {
                 input_region: None,
-                slot: PopupSlot::Menu,
+                slot: PopupSlot::Tooltip,
                 generation: 7,
                 anchor_rect: Rect::new(100.0, 40.0, 80.0, 24.0),
                 placed_origin: None,
                 logical_size: [200, 140],
-                grab: true,
+                grab: false,
                 opened_input_ns: 1_000,
             };
-            slots.open_popup(spec1, true, &comp_tx, &ui_tx, &mut router, |_, _| {}, &mut ops);
-            let tag1 = PopupTag { slot: PopupSlot::Menu, generation: 7, mapping_id: 1 };
+            slots.open_popup(spec1, true, &comp_tx, &ui_tx, |_, _| {}, &mut ops);
+            let tag1 = PopupTag { slot: PopupSlot::Tooltip, generation: 7, mapping_id: 1 };
             assert!(slots.matches_active(tag1));
-            assert_eq!(router.popup_generation(PopupSlot::Menu), Some(7));
 
             let _ = comp_tx.send(CompMsg::PopupScene {
-                slot: PopupSlot::Menu,
+                slot: PopupSlot::Tooltip,
                 generation: 7,
                 scene: Arc::new(SceneTransaction::empty(Size::new(200.0, 140.0), 1.0)),
                 opened_input_ns: 1_000,
@@ -4843,20 +4689,19 @@ mod tests {
 
             let spec2 = PopupOpenSpec {
                 input_region: None,
-                slot: PopupSlot::Menu,
+                slot: PopupSlot::Tooltip,
                 generation: 7,
                 anchor_rect: Rect::new(140.0, 60.0, 80.0, 24.0),
                 placed_origin: Some([12.0, 40.0]),
                 logical_size: [220, 160],
-                grab: true,
+                grab: false,
                 opened_input_ns: 2_000,
             };
-            slots.open_popup(spec2, true, &comp_tx, &ui_tx, &mut router, |_, _| {}, &mut ops);
+            slots.open_popup(spec2, true, &comp_tx, &ui_tx, |_, _| {}, &mut ops);
             if !supports_reposition {
                 drain_into_tracker(&comp_rx, &mut tracker);
-                slots.on_popup_cleared(PopupSlot::Menu, 7, true, &comp_tx, &ui_tx, &mut router, |_, _| {}, &mut ops);
+                slots.on_popup_cleared(PopupSlot::Tooltip, 7, true, &comp_tx, &ui_tx, |_, _| {}, &mut ops);
             }
-            assert_eq!(router.popup_generation(PopupSlot::Menu), Some(7));
 
             let active_tag = if supports_reposition {
                 assert!(
@@ -4871,7 +4716,7 @@ mod tests {
                 );
                 tag1
             } else {
-                let tag2 = PopupTag { slot: PopupSlot::Menu, generation: 7, mapping_id: 2 };
+                let tag2 = PopupTag { slot: PopupSlot::Tooltip, generation: 7, mapping_id: 2 };
                 assert!(!slots.matches_active(tag1), "retired mapping tag must not match remapped popup");
                 assert!(slots.matches_active(tag2));
                 slots.on_surface_configure(tag1, 11, Box::new(NoopAck), 1.0, &comp_tx);
@@ -4879,7 +4724,7 @@ mod tests {
             };
 
             let _ = comp_tx.send(CompMsg::PopupScene {
-                slot: PopupSlot::Menu,
+                slot: PopupSlot::Tooltip,
                 generation: 7,
                 scene: Arc::new(SceneTransaction::empty(Size::new(220.0, 160.0), 2.0)),
                 opened_input_ns: 2_000,

@@ -1163,31 +1163,28 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.paste_text(node, text, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::PopupGesture { surface, gesture, input_ns: _, now_ns } if surface.slot == PopupSlot::Menu => {
+            AppInput::MenuGesture { generation, rows_id, gesture, input_ns: _, now_ns } => {
                 match gesture {
-                    ctk_runtime::state::PopupGesture::Scroll { pos, delta_y } =>
-                        AppDirty { a11y: self.host.popup_scroll(pos, delta_y), ..Default::default() }.into(),
-                    ctk_runtime::state::PopupGesture::Touch { id, phase, pos } => {
-                        let out = self.host.popup_touch(id, phase, pos, now_ns);
+                    ctk_runtime::state::PopupGesture::Scroll { pos, delta_y } => {
+                        let changed = self.host.menu_scroll(generation, rows_id, pos, delta_y);
+                        AppDirty { rebuild: changed, a11y: changed }.into()
+                    }
+                    ctk_runtime::state::PopupGesture::Touch { id, phase, row, pos } => {
+                        let out = self.host.menu_touch((generation, rows_id, row), id, phase, pos, now_ns);
                         self.convert_outcome(out, now_ns)
                     }
                 }
             }
-            AppInput::PopupGesture { .. } => InputOutcome::default(),
-            AppInput::PopupMotion { slot, pos, now_ns, .. } => {
-                let a11y = slot == PopupSlot::Menu && self.host.popup_pointer_motion(pos, now_ns);
-                AppDirty { a11y, ..Default::default() }.into()
+            AppInput::MenuMotion { generation, pos, now_ns } => {
+                let changed = self.host.menu_pointer_motion(generation, pos, now_ns);
+                AppDirty { rebuild: changed, a11y: changed }.into()
             }
-            AppInput::PopupClick { slot, pos, now_ns, .. } => {
-                if slot == PopupSlot::Menu {
-                    let out = self.host.popup_pointer_click(pos);
-                    self.convert_outcome(out, now_ns)
-                } else {
-                    InputOutcome::default()
-                }
+            AppInput::MenuClick { generation, rows_id, row, pos, now_ns, .. } => {
+                let out = self.host.menu_pointer_click(generation, rows_id, row, pos);
+                self.convert_outcome(out, now_ns)
             }
-            AppInput::PopupDismissed { slot: PopupSlot::Menu, generation } => {
-                let result = self.host.dismiss_native_menu(generation);
+            AppInput::MenuDismissed { generation } => {
+                let result = self.host.dismiss_menu(generation);
                 self.convert_outcome(result, 0)
             }
             AppInput::PopupDismissed { slot: PopupSlot::Tooltip, .. } => {
@@ -1506,7 +1503,7 @@ impl CtkApp for CapyCtkApp {
         }
         let built = self
             .host
-            .build_native_scene(vp, scale, self.env_dark_override, now_ns);
+            .build_scene(vp, scale, self.env_dark_override, now_ns);
         let chrome = built.chrome.map(|(event, facts, viewport)| CapyAction(OwnerMsg::Chrome { event, facts, viewport }));
         let mut actions: Vec<CapyAction> = chrome.into_iter().chain(built
             .actions
@@ -1632,8 +1629,8 @@ impl CtkApp for CapyCtkApp {
         self.host.popup_surface(slot, self.env_dark_override, scale)
     }
 
-    fn menu_takes_input(&self) -> bool {
-        self.host.menu_takes_input()
+    fn menu_live(&self) -> bool {
+        self.host.menu_live()
     }
 
     fn build_popup_scene(&mut self, slot: PopupSlot, scale: f32) -> Option<SceneTransaction> {
@@ -1877,7 +1874,7 @@ mod tests {
         use ctk_runtime::platform::{AccessibilityPlatform, LoopWaker, ShellHandle};
         use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, PenPhase, RouterAction, RouterInput, TouchInput};
         use ctk_runtime::state::{
-            CompSender, Delivery, PopupOpenSpec, PopupSlot, PopupSurface, SharedState, ShellCmd,
+            CompSender, Delivery, SharedState, ShellCmd,
             ShellUiSender, UiMsg,
         };
         use ctk_runtime::ui::start_ui_loop;
@@ -1889,7 +1886,6 @@ mod tests {
             TargetQuery, measure_column_drawers_action, measure_header_action,
             measure_panel_batch,
         };
-        use std::sync::Mutex;
         use std::time::Duration;
 
         #[derive(Default)]
@@ -1927,20 +1923,9 @@ mod tests {
         }
 
         #[derive(Default)]
-        struct TestShell {
-            opened: Mutex<Vec<PopupOpenSpec>>,
-            closed: Mutex<Vec<(PopupSlot, u64)>>,
-        }
+        struct TestShell;
         impl ShellHandle for TestShell {
-            fn send(&self, cmd: ShellCmd) {
-                match cmd {
-                    ShellCmd::OpenPopup(spec) => self.opened.lock().unwrap().push(spec),
-                    ShellCmd::ClosePopup { slot, generation } => {
-                        self.closed.lock().unwrap().push((slot, generation));
-                    }
-                    _ => {}
-                }
-            }
+            fn send(&self, _: ShellCmd) {}
             fn stop(&self) {}
         }
 
@@ -2025,7 +2010,7 @@ mod tests {
         let (raw_comp_tx, comp_rx) = mpsc::channel();
         let (action_tx, action_rx) = mpsc::channel();
         let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(NoopWaker));
-        let shell = Arc::new(TestShell::default());
+        let shell = Arc::new(TestShell);
         let non_canvas = Arc::new(AtomicBool::new(false));
         let chrome = Arc::new(CapyChrome::default());
         let app = CapyCtkApp::new(non_canvas, owner, chrome);
@@ -2046,7 +2031,7 @@ mod tests {
             ShellUiSender::from_ui_tx(ui_tx.clone()),
         );
 
-        let menu_scene = std::cell::RefCell::new(None);
+        let latest_scene: std::cell::RefCell<Option<ctk_scene::SceneTransaction>> = std::cell::RefCell::new(None);
         let sync_ui = |tx: &CapyUiSender| {
             loop {
                 let (reply_tx, reply_rx) = mpsc::channel();
@@ -2054,14 +2039,10 @@ mod tests {
                 reply_rx.recv_timeout(Duration::from_secs(2)).expect("ui sync");
                 let mut presented = None;
                 for msg in comp_rx.try_iter() {
-                    match msg {
-                        ctk_runtime::state::CompMsg::Scene { frame, .. } => {
-                            shared.ui.present_frame(&frame);
-                            presented = Some(frame.scene_seq);
-                        }
-                        ctk_runtime::state::CompMsg::PopupScene { slot: PopupSlot::Menu, generation, scene, .. } =>
-                            *menu_scene.borrow_mut() = Some((generation, scene)),
-                        _ => {}
+                    if let ctk_runtime::state::CompMsg::Scene { frame, .. } = msg {
+                        *latest_scene.borrow_mut() = Some(frame.scene.clone());
+                        shared.ui.present_frame(&frame);
+                        presented = Some(frame.scene_seq);
                     }
                 }
                 let Some(scene_seq) = presented else { break };
@@ -2108,13 +2089,20 @@ mod tests {
             ui_actions
         };
 
-        let row_point = |generation: u64, label: &str| -> Option<[f32; 2]> {
-            let scene = menu_scene.borrow();
-            let (id, scene) = scene.as_ref()?;
-            if *id != generation { return None; }
-            scene.display_list.commands.iter().find_map(|c| match c {
-                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == label =>
-                    Some([run.rect.x + run.rect.width * 0.5, run.rect.y + run.rect.height * 0.5]),
+        let presented_menu = || -> Option<ctk_scene::PresentedMenu> {
+            latest_scene.borrow().as_ref()?.hit_regions.menu().cloned()
+        };
+        let row_point = |label: &str| -> Option<[f32; 2]> {
+            let scene = latest_scene.borrow();
+            let scene = scene.as_ref()?;
+            let menu = scene.hit_regions.menu()?;
+            let layer = scene.display_list.layers.iter().rev().find(|l| l.reserved_elevated)?;
+            scene.display_list.commands[layer.start..layer.end].iter().find_map(|c| match c {
+                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == label => {
+                    let rect = scene.transforms.transform_rect(run.transform, run.rect);
+                    let pt = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                    menu.contains(pt).then_some(pt)
+                }
                 _ => None,
             })
         };
@@ -2140,15 +2128,23 @@ mod tests {
             |_| {},
         );
         sync_ui(&ui_tx);
-        let spec_m = shell.opened.lock().unwrap().last().cloned().expect("mouse opened blend menu");
-        router.set_popup_generation(PopupSlot::Menu, Some(spec_m.generation));
-        let pop_m = PopupSurface { slot: PopupSlot::Menu, generation: spec_m.generation };
-        let click_m = row_point(spec_m.generation, label_m).expect("first available painted blend row");
+        let menu_m = presented_menu().expect("mouse opened blend menu");
+        let click_m = row_point(label_m).expect("first available painted blend row");
         router.handle(
-            RouterInput::PopupPointerClick {
-                slot: pop_m.slot, generation: pop_m.generation,
-                source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
-                position_logical: click_m, time_ns: 30,
+            RouterInput::PointerMove { buttons: None, position_logical: click_m, scale: 1.0, modifiers: mods, time: InputTimestamp::same(28) },
+            |_| {},
+        );
+        router.handle(
+            RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers: mods,
+                press_grant: None, time: InputTimestamp::same(30),
+            },
+            |_| {},
+        );
+        router.handle(
+            RouterInput::PointerButton {
+                button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers: mods,
+                press_grant: None, time: InputTimestamp::same(35),
             },
             |_| {},
         );
@@ -2160,37 +2156,34 @@ mod tests {
         )));
         let accepted_m = session.state().layers.iter().find(|l| l.id == target_layer).unwrap().blend;
         assert_ne!(accepted_m, initial_blend);
-        let _ = val_m;
+        let _ = (val_m, menu_m);
         let c_undo = session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
         seq += 1;
         snap = snap.publish_session(&mut session, c_undo, seq);
         assert_eq!(session.state().layers.iter().find(|l| l.id == target_layer).unwrap().blend, initial_blend);
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_ui(&ui_tx);
-        router.set_popup_generation(PopupSlot::Menu, None);
 
         let (_, label_p, _) = &blend_choices[1];
         let pen_device = Arc::new(test_pen_device(7, 0, 0, "Pen", 0, 0));
         let mut normalizer = content_input::ContactNormalizer::new();
-        let mut pen = |router: &mut InputRouter, surface: Option<PopupSurface>, phase, position: [f32; 2], time_ns| {
+        let mut pen = |router: &mut InputRouter, phase, position: [f32; 2], time_ns| {
             let sample = content_input::Sample { position, pressure: 0.5, tilt: [0.; 2], twist: 0., distance: 0., time_ns, phase, estimate: None };
             let meta = content_input::BatchMeta::new(Arc::clone(&pen_device), 7, content_input::ToolKind::Pen, content_input::SampleFlags::NONE, time_ns);
             let batch = normalizer.normalize_real(meta, &[sample]).pop().unwrap();
             let mut to_content = false;
-            router.handle(RouterInput::Contact(ContactInput { surface, batch, scale: 1., modifiers: mods, press_grant: None }), |action| {
+            router.handle(RouterInput::Contact(ContactInput { batch, scale: 1., modifiers: mods, press_grant: None }), |action| {
                 to_content |= matches!(action, RouterAction::ContentContact { .. });
             });
             to_content
         };
-        assert!(!pen(&mut router, None, PenPhase::Down, bc, 100));
-        assert!(!pen(&mut router, None, PenPhase::Up, bc, 110));
+        assert!(!pen(&mut router, PenPhase::Down, bc, 100));
+        assert!(!pen(&mut router, PenPhase::Up, bc, 110));
         sync_ui(&ui_tx);
-        let spec_p = shell.opened.lock().unwrap().last().cloned().expect("pen opened blend menu");
-        router.set_popup_generation(PopupSlot::Menu, Some(spec_p.generation));
-        let pop_p = PopupSurface { slot: PopupSlot::Menu, generation: spec_p.generation };
-        let click_p = row_point(spec_p.generation, label_p).expect("second available painted blend row");
-        assert!(!pen(&mut router, Some(pop_p), PenPhase::Down, click_p, 120));
-        assert!(!pen(&mut router, Some(pop_p), PenPhase::Up, click_p, 130));
+        let _menu_p = presented_menu().expect("pen opened blend menu");
+        let click_p = row_point(label_p).expect("second available painted blend row");
+        assert!(!pen(&mut router, PenPhase::Down, click_p, 120));
+        assert!(!pen(&mut router, PenPhase::Up, click_p, 130));
         sync_ui(&ui_tx);
         let acts_p = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(acts_p.iter().any(|a| matches!(
@@ -2203,7 +2196,6 @@ mod tests {
         assert_eq!(session.state().layers.iter().find(|l| l.id == target_layer).unwrap().blend, initial_blend);
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_ui(&ui_tx);
-        router.set_popup_generation(PopupSlot::Menu, None);
 
         ui_tx
             .send(UiMsg::AccessibilityAction(accesskit::ActionRequest {
@@ -2222,8 +2214,7 @@ mod tests {
             |_| {},
         );
         sync_ui(&ui_tx);
-        let spec_k = shell.opened.lock().unwrap().last().cloned().expect("keyboard opened blend menu");
-        router.set_popup_generation(PopupSlot::Menu, Some(spec_k.generation));
+        let menu_k = presented_menu().expect("keyboard opened blend menu");
         for step in 0..2 {
             router.handle(
                 RouterInput::Key {
@@ -2252,7 +2243,6 @@ mod tests {
         assert_eq!(session.state().layers.iter().find(|l| l.id == target_layer).unwrap().blend, initial_blend);
         ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
         sync_ui(&ui_tx);
-        router.set_popup_generation(PopupSlot::Menu, None);
 
         ui_tx
             .send(UiMsg::AccessibilityAction(accesskit::ActionRequest {
@@ -2263,9 +2253,8 @@ mod tests {
             }))
             .unwrap();
         sync_ui(&ui_tx);
-        let spec_a = shell.opened.lock().unwrap().last().cloned().expect("a11y opened blend menu");
-        assert_ne!(spec_a.generation, spec_k.generation, "AT must open a fresh native menu");
-        router.set_popup_generation(PopupSlot::Menu, Some(spec_a.generation));
+        let menu_a = presented_menu().expect("a11y opened blend menu");
+        assert_ne!(menu_a.generation, menu_k.generation, "AT must open a fresh menu");
         let _ = action_rx.try_iter().count();
         let mut outside_actions = Vec::new();
         router.handle(
@@ -2291,22 +2280,23 @@ mod tests {
         );
         assert_eq!(
             outside_actions,
-            vec![RouterAction::DismissPopup { slot: PopupSlot::Menu, generation: spec_a.generation },
-                RouterAction::ContentPointerHover(Some(([800.0, 500.0], 320)))],
+            vec![
+                RouterAction::ContentPointerHover(None),
+                RouterAction::ContentPointerHover(Some(([800.0, 500.0], 320))),
+            ],
             "a click outside only closes the menu, and its release hands the canvas its hover and cursor back"
         );
         sync_ui(&ui_tx);
-        assert!(shell.closed.lock().unwrap().contains(&(PopupSlot::Menu, spec_a.generation)));
+        assert!(presented_menu().is_none());
         assert!(
             !action_rx.try_iter().any(|a| matches!(a, CapyAction(OwnerMsg::DispatchAsync { .. }) | CapyAction(OwnerMsg::DispatchProofAsync { .. }))),
             "outside press must emit zero UI or paint actions"
         );
 
-        router.set_popup_generation(PopupSlot::Menu, None);
         let menu = layer_ui::ApplicationMenu::Edit;
         let edit = query_rect(&ui_tx, TargetQuery::Menu(menu));
         let opener = [edit.x + edit.width * 0.5, edit.y + edit.height * 0.5];
-        router.handle(RouterInput::PointerEnter { surface: None, position_logical: opener }, |_| {});
+        router.handle(RouterInput::PointerEnter { position_logical: opener }, |_| {});
         for pressed in [true, false] {
             router.handle(RouterInput::PointerButton {
                 button: MouseButton::Primary, pressed, scale: 1.0, modifiers: mods,
@@ -2314,39 +2304,38 @@ mod tests {
             }, |_| {});
         }
         sync_ui(&ui_tx);
-        let before_resize = shell.opened.lock().unwrap().last().cloned().unwrap();
-        assert_ne!(before_resize.generation, spec_a.generation);
+        let before_resize = presented_menu().unwrap();
+        assert_ne!(before_resize.generation, menu_a.generation);
         ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(), display_id: 0, rotation: Some(ctk_runtime::state::DisplayRotation::R0) })).unwrap();
         sync_ui(&ui_tx);
         let resize_actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(resize_actions.iter().all(|a| matches!(a, UiAction::MeasureHeader { .. } | UiAction::MeasureCanvasBar { .. })), "resize emitted {resize_actions:?}");
-        let short = shell.opened.lock().unwrap().last().cloned().unwrap();
+        let short = presented_menu().unwrap();
         assert_eq!(short.generation, before_resize.generation);
-        assert!(short.logical_size[1] <= 480, "native bounds {short:?} after resizing {before_resize:?}");
-        let surface = PopupSurface { slot: short.slot, generation: short.generation };
-        router.set_popup_generation(short.slot, Some(short.generation));
+        let pane_rect = short.panes[0].outline.rect;
+        assert!(pane_rect.max_y() <= 480.0, "menu bounds {pane_rect:?} after resizing");
         let menu_item = snap.application_menu(menu).unwrap().sections.iter().flatten()
             .rfind(|item| item.enabled && item.action.is_some()).unwrap();
         let last_label = menu_item.label.to_string();
         let last_action = menu_item.action.clone().unwrap();
-        let point = [short.logical_size[0] as f32 * 0.5, short.logical_size[1] as f32 * 0.5];
-        let wheel = |dy| RouterInput::Scroll { surface: Some(surface), position_logical: Some(point), scale: 1.0,
+        let point = [pane_rect.x + pane_rect.width * 0.5, pane_rect.y + pane_rect.height * 0.5];
+        let wheel = |dy| RouterInput::Scroll { position_logical: Some(point), scale: 1.0,
             motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Wheel, [0.0, dy]),
             modifiers: mods, time_ns: 330 };
-        assert!(row_point(short.generation, &last_label).is_none());
+        assert!(row_point(&last_label).is_none());
         router.handle(wheel(10_000.0), |_| {});
         sync_ui(&ui_tx);
-        assert!(row_point(short.generation, &last_label).is_some());
+        assert!(row_point(&last_label).is_some());
         router.handle(wheel(-10_000.0), |_| {});
         sync_ui(&ui_tx);
-        let touch = |phase, pos: [f32; 2], time_ns| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 7, surface: (phase == ctk::PointerPhase::Down).then_some(surface), phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(time_ns) }] };
+        let touch = |phase, pos: [f32; 2], time_ns| RouterInput::Touch { scale: 1.0, contacts: vec![TouchInput { slot: 7, phase, position_logical: Some(pos), press_grant: None, time: InputTimestamp::same(time_ns) }] };
         router.handle(touch(ctk::PointerPhase::Down, point, 340), |_| {});
         let outside = [point[0], -1000.0];
         router.handle(touch(ctk::PointerPhase::Move, outside, 350), |_| {});
         router.handle(touch(ctk::PointerPhase::Up, outside, 360), |_| {});
         sync_ui(&ui_tx);
         assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction(OwnerMsg::DispatchAsync { .. }))));
-        let bottom = row_point(short.generation, &last_label).expect("drag reveals the last enabled menu row");
+        let bottom = row_point(&last_label).expect("drag reveals the last enabled menu row");
         router.handle(touch(ctk::PointerPhase::Down, bottom, 370), |_| {});
         sync_ui(&ui_tx);
         assert!(!action_rx.try_iter().any(|a| matches!(a, CapyAction(OwnerMsg::DispatchAsync { .. }))));
@@ -2548,13 +2537,13 @@ mod tests {
         }
         render(&mut app, 4);
         let generation = app
-            .active_popup(PopupSlot::Menu, 1.)
+            .build_scene(viewport, 1., 4)
+            .scene
+            .hit_regions
+            .menu()
             .expect("the tapped menu is open")
-            .id;
-        deliver(app.handle_input(AppInput::PopupDismissed {
-            slot: PopupSlot::Menu,
-            generation,
-        }));
+            .generation;
+        deliver(app.handle_input(AppInput::MenuDismissed { generation }));
         render(&mut app, 5);
         render(&mut app, 6);
         let popup_open = inbox
@@ -2727,7 +2716,7 @@ mod tests {
         for (slot, phase, event_ms, receipt_ms) in [(0, Down, 1000, 1000), (1, Down, 1010, 1010),
             (0, Up, 1075, 1075), (1, Up, 1090, 1540)] {
             assert_eq!(session.state().layers.len(), initial);
-            router.handle(RouterInput::Touch { scale: 1., contacts: vec![TouchInput { slot, surface: None, phase, press_grant: None, position_logical: (phase == Down).then_some([750. + 100. * slot as f32, 500.]), time: InputTimestamp::new(event_ms * 1_000_000, receipt_ms * 1_000_000) }] }, |a| { dispatch_content_action(Some(&sink), a); });
+            router.handle(RouterInput::Touch { scale: 1., contacts: vec![TouchInput { slot, phase, press_grant: None, position_logical: (phase == Down).then_some([750. + 100. * slot as f32, 500.]), time: InputTimestamp::new(event_ms * 1_000_000, receipt_ms * 1_000_000) }] }, |a| { dispatch_content_action(Some(&sink), a); });
             let OwnerMsg::Touch(contacts) = inbox.try_recv().unwrap() else { panic!("expected canvas contact") };
             for contact in contacts { contact.apply(&mut session, viewport, 1.).unwrap(); }
         }
@@ -2752,7 +2741,7 @@ mod tests {
         let (owner, inbox) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner, Arc::new(wayland_pen_device_info)));
         let scroll = |pos, motion, modifiers| RouterInput::Scroll {
-            surface: None, position_logical: Some(pos), scale, motion, modifiers, time_ns: 40 };
+            position_logical: Some(pos), scale, motion, modifiers, time_ns: 40 };
         let (plain, ctrl, shift) = (KeyModifiers::default(), KeyModifiers { ctrl: true, ..Default::default() },
             KeyModifiers { shift: true, ..Default::default() });
         for (motion, modifiers, gtk_amount) in [
@@ -2795,7 +2784,7 @@ mod tests {
         let sink: Arc<dyn ContentEventSink> = Arc::new(CapyContentSink::new(owner, Arc::new(wayland_pen_device_info)));
         let mut samples = Vec::new();
         for (phase, dx, ms) in [(ctk::PointerPhase::Down, 0., 1), (ctk::PointerPhase::Move, 48., 20), (ctk::PointerPhase::Up, 64., 180)] {
-            router.handle(RouterInput::Touch { scale: 1., contacts: vec![TouchInput { slot: 0, surface: None, phase, position_logical: Some([start[0] + dx, start[1]]), press_grant: None, time: InputTimestamp::same(ms * 1_000_000) }] }, |a| { dispatch_content_action(Some(&sink), a); });
+            router.handle(RouterInput::Touch { scale: 1., contacts: vec![TouchInput { slot: 0, phase, position_logical: Some([start[0] + dx, start[1]]), press_grant: None, time: InputTimestamp::same(ms * 1_000_000) }] }, |a| { dispatch_content_action(Some(&sink), a); });
             for message in inbox.try_iter() {
                 let OwnerMsg::Touch(contacts) = message else { panic!("unexpected touch owner") };
                 for contact in contacts {
@@ -3132,7 +3121,7 @@ mod tests {
         sync();
         let _ = action_rx.try_iter().count();
 
-        router.handle(RouterInput::Scroll { surface: None, position_logical: Some(pos), scale: 1.,
+        router.handle(RouterInput::Scroll { position_logical: Some(pos), scale: 1.,
             motion: ctk_runtime::router::ScrollMotion::pixels(ctk_runtime::router::ScrollSource::Touchpad, [0., delta]),
             modifiers: mods, time_ns: 20 }, |_| {});
         for msg in staged_rx.try_iter() { ui_tx.send(UiMsg::from(msg)).unwrap(); }
@@ -3790,7 +3779,7 @@ mod tests {
         for (t, phase) in [DropPhase::Enter, DropPhase::Move, DropPhase::Drop].into_iter().enumerate() {
             let feedback = DropFeedback::default();
             let payload = (phase == DropPhase::Drop).then(|| DataPayload { files: vec![file.clone()], ..Default::default() });
-            let input = DropInput { phase, surface: None, position_logical: at, kinds: DataKinds::FILES, payload, feedback: feedback.clone(), time_ns: t as u64 };
+            let input = DropInput { phase, position_logical: at, kinds: DataKinds::FILES, payload, feedback: feedback.clone(), time_ns: t as u64 };
             for op in app.handle_input(AppInput::Drop { input, presentation: None, now_ns: 2 + t as u64 }).ops {
                 if let OutcomeOp::Action(action) = op { ctk_runtime::state::ActionSink::send_action(&sink, action); }
             }
@@ -5317,7 +5306,6 @@ mod tests {
                     scale,
                     contacts: vec![TouchInput {
                         slot,
-                        surface: None,
                         phase: PointerPhase::Down,
                         position_logical: Some(down_pos),
                         press_grant: None,
@@ -5334,7 +5322,6 @@ mod tests {
                         scale,
                         contacts: vec![TouchInput {
                             slot,
-                            surface: None,
                             phase: PointerPhase::Move,
                             position_logical: Some(pos),
                             press_grant: None,
@@ -5352,7 +5339,6 @@ mod tests {
                     scale,
                     contacts: vec![TouchInput {
                         slot,
-                        surface: None,
                         phase: PointerPhase::Up,
                         position_logical: Some(lift.1),
                         press_grant: None,

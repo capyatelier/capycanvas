@@ -714,9 +714,9 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
     if let Some(header) = frame.header { paint_layers_header(ctx, header, doc_id_arc.as_ref(), state.numbers, opacity_anchor.is_none()); }
     if let Some(footer) = frame.footer { paint_layers_footer(ctx, footer); }
     if let (Some(generation), Some((anchor, layer))) = (open, opacity_anchor) {
-        ctx.with_overlay(Some(generation), |ctx| {
+        ctx.with_overlay(|ctx| {
             let popup = layer_ui_kit::components::number_row::PanelPopover::number(&mut ctx.paint, ctx.theme, anchor, Rect::from_size(ctx.viewport));
-            ctx.bind_popover(popup.outline, anchor, generation, generation);
+            ctx.bind_popover(popup.outline, anchor, generation, generation, false);
             let label = snapshot.settings.localization.text(MessageId::RESOURCES_OPACITY);
             state.numbers.paint_number(ctx, popup.content, super::tool_settings::BoundNumber {
                 id: SliderId::LayerOpacity(layer.id), label: &label, tooltip: &label, numeric: &NumericControl::layer_opacity(), value: layer.opacity,

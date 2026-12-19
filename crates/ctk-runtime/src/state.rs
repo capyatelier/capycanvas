@@ -25,16 +25,10 @@ pub enum GesturePhase {
 
 pub use ctk::PopupSlot;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct PopupSurface {
-    pub slot: PopupSlot,
-    pub generation: u64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PopupGesture {
     Scroll { pos: [f32; 2], delta_y: f32 },
-    Touch { id: u64, phase: PointerPhase, pos: [f32; 2] },
+    Touch { id: u64, phase: PointerPhase, row: Option<usize>, pos: [f32; 2] },
 }
 
 #[derive(Clone, Debug)]
@@ -304,7 +298,6 @@ pub struct SharedTelemetry {
     pub(crate) settled_scene_seq: AtomicU64,
     pub(crate) host_textures: Mutex<Option<Arc<dyn crate::platform::HostTextureSource>>>,
     pub(crate) synced_host_textures: Mutex<HashMap<u64, u64>>,
-    pub menu_popup_mapped: AtomicBool,
     pub tooltip_popup_mapped: AtomicBool,
     pub ui_parked: AtomicBool,
     pub closed: WindowClosed,
@@ -386,7 +379,6 @@ impl Default for SharedTelemetry {
             settled_scene_seq: AtomicU64::new(0),
             host_textures: Mutex::new(None),
             synced_host_textures: Mutex::new(HashMap::new()),
-            menu_popup_mapped: AtomicBool::new(false),
             tooltip_popup_mapped: AtomicBool::new(false),
             ui_parked: AtomicBool::new(false),
             closed: WindowClosed::default(),
@@ -559,7 +551,7 @@ pub struct UiOwned {
     pub(crate) input_pins: Mutex<Vec<(u64, u32)>>,
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
     caption_band: Mutex<CaptionBandWatch>,
-    menu_takes_input: AtomicBool,
+    menu_live: AtomicBool,
 }
 
 #[derive(Default)]
@@ -569,12 +561,16 @@ struct CaptionBandWatch {
 }
 
 impl UiOwned {
-    pub(crate) fn publish_menu_input(&self, takes_input: bool) {
-        self.menu_takes_input.store(takes_input, Ordering::Release);
+    pub fn menu_open(&self) -> bool {
+        self.presented_hits.load().regions.menu().is_some()
     }
 
-    pub(crate) fn menu_takes_input(&self) -> bool {
-        self.menu_takes_input.load(Ordering::Acquire)
+    pub(crate) fn set_menu_live(&self, live: bool) {
+        self.menu_live.store(live, Ordering::Release);
+    }
+
+    pub(crate) fn menu_live(&self) -> bool {
+        self.menu_live.load(Ordering::Acquire)
     }
 
     pub fn on_caption_band_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
@@ -655,22 +651,35 @@ impl UiOwned {
         self.route_presented_scene_at(pos, is_touch, |_| ()).ok()
     }
 
-    pub(crate) fn route_presented_scene_at<T>(&self, pos: [f32; 2], is_touch: bool, content: impl FnOnce(&PresentedHitSnapshot) -> T)
-        -> Result<Arc<PresentedHitSnapshot>, T> {
+    pub(crate) fn classify_presented_scene<T>(
+        &self,
+        classify: impl FnOnce(&Arc<PresentedHitSnapshot>) -> (T, bool),
+    ) -> T {
         let mut pins = self.input_pins.lock().unwrap();
-        let snap = self.presented_hits.load();
-        if !snap.regions.opaque_at_for(pos, is_touch) {
-            return Err(content(&snap));
-        }
-        let seq = snap.scene_seq;
-        if seq != 0 {
-            if let Some((_, count)) = pins.iter_mut().find(|(s, _)| *s == seq) {
-                *count = count.saturating_add(1);
-            } else {
-                pins.push((seq, 1));
+        let snap = self.presented_hits.load_full();
+        let (result, pin) = classify(&snap);
+        if pin {
+            let seq = snap.scene_seq;
+            if seq != 0 {
+                if let Some((_, count)) = pins.iter_mut().find(|(s, _)| *s == seq) {
+                    *count = count.saturating_add(1);
+                } else {
+                    pins.push((seq, 1));
+                }
             }
         }
-        Ok(Arc::clone(&snap))
+        result
+    }
+
+    pub(crate) fn route_presented_scene_at<T>(&self, pos: [f32; 2], is_touch: bool, content: impl FnOnce(&PresentedHitSnapshot) -> T)
+        -> Result<Arc<PresentedHitSnapshot>, T> {
+        self.classify_presented_scene(|snap| {
+            if snap.regions.opaque_at_for(pos, is_touch) {
+                (Ok(Arc::clone(snap)), true)
+            } else {
+                (Err(content(snap)), false)
+            }
+        })
     }
 
     pub(crate) fn unpin_scene(&self, scene_seq: u64, count: u32) {
@@ -759,7 +768,7 @@ impl RuntimeCore {
                 input_pins: Mutex::new(Vec::new()),
                 direct_scrolls: Mutex::new(DirectScrollState::default()),
                 caption_band: Mutex::default(),
-                menu_takes_input: AtomicBool::new(true),
+                menu_live: AtomicBool::new(true),
             },
             compositor: CompositorOwned {
                 ui_clock,
@@ -820,7 +829,7 @@ impl RuntimeCore {
         }
         let mut pending = self.telemetry.pending_popup_feedback.lock().unwrap();
         let samples: Vec<_> = popups.into_iter().filter_map(|frame| pending.remove(&frame.seq).map(|meta| PopupFrameSample {
-            is_menu: meta.slot == PopupSlot::Menu,
+            is_menu: false,
             generation: meta.generation,
             opened_input_ns: meta.opened_input_ns,
             presented_ns: frame.presented_ns,
@@ -1024,18 +1033,21 @@ pub enum ShellUiMsg {
         modifiers: KeyModifiers,
         input_ns: u64,
     },
-    PopupGesture { surface: PopupSurface, gesture: PopupGesture, input_ns: u64 },
-    PopupPointerMotion {
-        slot: PopupSlot,
+    MenuGesture { generation: u64, rows_id: u64, gesture: PopupGesture, input_ns: u64 },
+    MenuPointerMotion {
         generation: u64,
         position_logical: [f32; 2],
     },
-    PopupPointerClick {
-        slot: PopupSlot,
+    MenuPointerClick {
         generation: u64,
+        rows_id: u64,
+        row: Option<usize>,
         source: PointerSource,
         position_logical: [f32; 2],
         input_ns: u64,
+    },
+    MenuDismissed {
+        generation: u64,
     },
     PopupDismissed {
         slot: PopupSlot,
@@ -1154,29 +1166,32 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 modifiers,
                 input_ns,
             },
-            ShellUiMsg::PopupGesture { surface, gesture, input_ns } => UiMsg::PopupGesture { surface, gesture, input_ns },
-            ShellUiMsg::PopupPointerMotion {
-                slot,
+            ShellUiMsg::MenuGesture { generation, rows_id, gesture, input_ns } => {
+                UiMsg::MenuGesture { generation, rows_id, gesture, input_ns }
+            }
+            ShellUiMsg::MenuPointerMotion {
                 generation,
                 position_logical,
-            } => UiMsg::PopupPointerMotion {
-                slot,
+            } => UiMsg::MenuPointerMotion {
                 generation,
                 position_logical,
             },
-            ShellUiMsg::PopupPointerClick {
-                slot,
+            ShellUiMsg::MenuPointerClick {
                 generation,
+                rows_id,
+                row,
                 source,
                 position_logical,
                 input_ns,
-            } => UiMsg::PopupPointerClick {
-                slot,
+            } => UiMsg::MenuPointerClick {
                 generation,
+                rows_id,
+                row,
                 source,
                 position_logical,
                 input_ns,
             },
+            ShellUiMsg::MenuDismissed { generation } => UiMsg::MenuDismissed { generation },
             ShellUiMsg::PopupDismissed { slot, generation } => {
                 UiMsg::PopupDismissed { slot, generation }
             }
@@ -1239,18 +1254,21 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         modifiers: KeyModifiers,
         input_ns: u64,
     },
-    PopupGesture { surface: PopupSurface, gesture: PopupGesture, input_ns: u64 },
-    PopupPointerMotion {
-        slot: PopupSlot,
+    MenuGesture { generation: u64, rows_id: u64, gesture: PopupGesture, input_ns: u64 },
+    MenuPointerMotion {
         generation: u64,
         position_logical: [f32; 2],
     },
-    PopupPointerClick {
-        slot: PopupSlot,
+    MenuPointerClick {
         generation: u64,
+        rows_id: u64,
+        row: Option<usize>,
         source: PointerSource,
         position_logical: [f32; 2],
         input_ns: u64,
+    },
+    MenuDismissed {
+        generation: u64,
     },
     PopupDismissed {
         slot: PopupSlot,

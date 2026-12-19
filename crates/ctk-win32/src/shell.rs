@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use ctk::{
     DoubleClickPolicy, KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase,
-    PointerSource, PressAuthority, PressGrant, WindowCapabilities, WindowLogical,
+    PointerSource, PressAuthority, PressGrant, WindowCapabilities,
 };
 use ctk_scene::{CursorIcon, Rect, WindowPart};
 use ctk_runtime::ime::{ComposedKeys, ImeComposer, ImeEdit};
@@ -24,7 +24,7 @@ use ctk_runtime::router::{
     ScrollSource, TouchInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
+    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, RuntimeCore,
     ScreenMetrics, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
 use windows::Win32::Foundation::{
@@ -616,7 +616,7 @@ struct Win32CompositorPlatform {
     dcomp: Arc<Mutex<DCompTree>>,
     vblank: Arc<VBlankPacer>,
     vblank_thread: Option<JoinHandle<()>>,
-    last_popup_clip: Mutex<[[u32; 2]; 2]>,
+    last_popup_clip: Mutex<[u32; 2]>,
 }
 
 impl Drop for Win32CompositorPlatform {
@@ -634,12 +634,9 @@ impl CompositorPlatform for Win32CompositorPlatform {
         instance: &wgpu::Instance,
         slot: PopupSlot,
     ) -> Result<wgpu::Surface<'static>, String> {
-        let role = match slot {
-            PopupSlot::Menu => VisualRole::MenuPopup,
-            PopupSlot::Tooltip => VisualRole::TooltipPopup,
-        };
+        let PopupSlot::Tooltip = slot;
         let mut tree = self.dcomp.lock().unwrap();
-        let raw = tree.visual_raw(role);
+        let raw = tree.visual_raw(VisualRole::TooltipPopup);
         tree.mark_dirty();
         drop(tree);
         unsafe { instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(raw)) }
@@ -651,22 +648,15 @@ impl CompositorPlatform for Win32CompositorPlatform {
     }
 
     fn set_popup_viewport(&self, slot: PopupSlot, source: (f64, f64, f64, f64), _dest: (i32, i32)) {
-        let idx = match slot {
-            PopupSlot::Menu => 0,
-            PopupSlot::Tooltip => 1,
-        };
+        let PopupSlot::Tooltip = slot;
         let w = source.2.round().max(1.0) as u32;
         let h = source.3.round().max(1.0) as u32;
         let mut prev = self.last_popup_clip.lock().unwrap();
-        if prev[idx] != [w, h] {
-            prev[idx] = [w, h];
+        if *prev != [w, h] {
+            *prev = [w, h];
             drop(prev);
-            let role = match slot {
-                PopupSlot::Menu => VisualRole::MenuPopup,
-                PopupSlot::Tooltip => VisualRole::TooltipPopup,
-            };
             let mut tree = self.dcomp.lock().unwrap();
-            let _ = tree.set_clip(role, w as f32, h as f32);
+            let _ = tree.set_clip(VisualRole::TooltipPopup, w as f32, h as f32);
         }
     }
 
@@ -785,9 +775,7 @@ impl Drop for Win32CursorCache {
 }
 
 struct ActivePopupRect {
-    input_region: Option<ctk_scene::HitTestRegions>,
     generation: u64,
-    rect_logical: [f32; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -881,7 +869,6 @@ struct ShellState {
     dcomp: Arc<Mutex<DCompTree>>,
     a11y: Win32ShellA11y,
     open_paths: Option<(usize, OpenFileHandler)>,
-    menu_popup: Option<ActivePopupRect>,
     tooltip_popup: Option<ActivePopupRect>,
     pen_devices: HashMap<(usize, Option<Arc<str>>), PenDevice>,
     pen_keys: HashMap<u32, Option<Arc<str>>>,
@@ -1097,9 +1084,7 @@ impl ShellState {
     }
 
     fn dispatch_router_action(&mut self, action: RouterAction) {
-        if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content.sink(), action) {
-            self.close_popup_if_generation(surface.slot, Some(surface.generation), false);
-        }
+        ctk_runtime::router::dispatch_content_action(self.content.sink(), action);
     }
 
     fn route_input(&mut self, input: RouterInput) {
@@ -1122,27 +1107,6 @@ impl ShellState {
         let mut local = pt;
         let _ = unsafe { ScreenToClient(self.hwnd, &mut local) };
         [local.x as f32, local.y as f32]
-    }
-
-    fn popup_hit(&self, pos_logical: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
-        if let Some(menu) = &self.menu_popup {
-            let r = menu.rect_logical;
-            let rect = Rect::new(r[0], r[1], r[2], r[3]);
-            if rect.contains(pos_logical) {
-                let local = Point::<WindowLogical>::from_array(pos_logical)
-                    .to_popup_local(rect)
-                    .to_array();
-                if menu.input_region.as_ref().is_some_and(|hits| hits.hit_test(local).is_none()) { return None; }
-                return Some((
-                    PopupSurface {
-                        slot: PopupSlot::Menu,
-                        generation: menu.generation,
-                    },
-                    local,
-                ));
-            }
-        }
-        None
     }
 
     fn publish_layout(&mut self, input_ns: u64) {
@@ -1229,16 +1193,8 @@ impl ShellState {
             let _ = tree.set_popup_placement(spec.slot, offset_phys, size_phys, true);
         }
         self.commit_popup_placement();
-        self.router.set_popup_generation(spec.slot, spec.input_generation());
-        let active = ActivePopupRect {
-            input_region: spec.input_region,
-            generation: spec.generation,
-            rect_logical: rect,
-        };
-        match spec.slot {
-            PopupSlot::Menu => self.menu_popup = Some(active),
-            PopupSlot::Tooltip => self.tooltip_popup = Some(active),
-        }
+        let PopupSlot::Tooltip = spec.slot;
+        self.tooltip_popup = Some(ActivePopupRect { generation: spec.generation });
         let _ = self.comp_tx.send(CompMsg::PopupConfigure {
             slot: spec.slot,
             generation: spec.generation,
@@ -1256,37 +1212,22 @@ impl ShellState {
         expected_generation: Option<u64>,
         notify_ui: bool,
     ) {
-        if let Some(expected) = expected_generation {
-            let active_gen = match slot {
-                PopupSlot::Menu => self.menu_popup.as_ref().map(|p| p.generation),
-                PopupSlot::Tooltip => self.tooltip_popup.as_ref().map(|p| p.generation),
-            };
-            if active_gen != Some(expected) {
-                return;
-            }
+        let PopupSlot::Tooltip = slot;
+        if let Some(expected) = expected_generation
+            && self.tooltip_popup.as_ref().map(|p| p.generation) != Some(expected)
+        {
+            return;
         }
-        let prev = match slot {
-            PopupSlot::Menu => self.menu_popup.take(),
-            PopupSlot::Tooltip => self.tooltip_popup.take(),
-        };
-        self.router.set_popup_generation(slot, None);
+        let prev = self.tooltip_popup.take();
         {
             let mut tree = self.dcomp.lock().unwrap();
             let _ = tree.set_popup_placement(slot, [0.0, 0.0], [0.0, 0.0], false);
         }
         self.commit_popup_placement();
-        match slot {
-            PopupSlot::Menu => self
-                .shared
-                .telemetry
-                .menu_popup_mapped
-                .store(false, Ordering::Release),
-            PopupSlot::Tooltip => self
-                .shared
-                .telemetry
-                .tooltip_popup_mapped
-                .store(false, Ordering::Release),
-        }
+        self.shared
+            .telemetry
+            .tooltip_popup_mapped
+            .store(false, Ordering::Release);
         if let Some(active) = prev {
             let _ = self.comp_tx.send(CompMsg::PopupClose {
                 slot,
@@ -1491,7 +1432,6 @@ impl ShellState {
         self.contact_cursor_input(msg, Some(ctk::CursorDevice::Pen(device_id)));
         let scale = self.scale.max(0.5) as f32;
         struct PendingPenRun {
-            surface: Option<PopupSurface>,
             in_contact: bool,
             tool: content_input::ToolKind,
             button: content_input::PressButton,
@@ -1547,12 +1487,7 @@ impl ShellState {
                 PenPhase::Hover
             };
 
-            let (popup_surface, position) = match self.popup_hit(pos_logical) {
-                Some((ps, local)) => (Some(ps), [local[0] * scale, local[1] * scale]),
-                None => (None, pos_phys),
-            };
             let press_grant = if phase == PenPhase::Down
-                && popup_surface.is_none()
                 && self.router.hits_ui(pos_logical)
             {
                 self.clear_pointer_grant(pointer_id);
@@ -1571,7 +1506,7 @@ impl ShellState {
             let has_tilt = (pen.penMask & (PEN_MASK_TILT_X | PEN_MASK_TILT_Y)) != 0;
             let has_rotation = (pen.penMask & PEN_MASK_ROTATION) != 0;
             let sample = content_input::Sample {
-                position,
+                position: pos_phys,
                 pressure: if matches!(phase, PenPhase::Down | PenPhase::Move) {
                     normalize_pen_pressure(pen.pressure, has_pressure)
                 } else {
@@ -1594,8 +1529,7 @@ impl ShellState {
             let tool = if is_eraser { content_input::ToolKind::Eraser } else { content_input::ToolKind::Pen };
             let button = if (pen.penFlags & PEN_FLAG_BARREL) != 0 { content_input::PressButton::Middle } else { content_input::PressButton::Primary };
             let joins = pending.as_mut().filter(|run| {
-                run.surface == popup_surface
-                    && run.in_contact == contact_active
+                run.in_contact == contact_active
                     && run.tool == tool
                     && run.button == button
                     && run.flags == flags
@@ -1614,11 +1548,10 @@ impl ShellState {
                 self.pen_normalizer.normalize_real_into(meta, &run.samples[..run.len], |batch| batches.push(batch));
                 let mut grant = run.press_grant;
                 for batch in batches {
-                    self.route_input(RouterInput::Contact(ContactInput { surface: run.surface, batch, scale, modifiers, press_grant: grant.take() }));
+                    self.route_input(RouterInput::Contact(ContactInput { batch, scale, modifiers, press_grant: grant.take() }));
                 }
             }
             pending = Some(PendingPenRun {
-                surface: popup_surface,
                 in_contact: contact_active,
                 tool,
                 button,
@@ -1635,7 +1568,7 @@ impl ShellState {
             self.pen_normalizer.normalize_real_into(meta, &run.samples[..run.len], |batch| batches.push(batch));
             let mut grant = run.press_grant;
             for batch in batches {
-                self.route_input(RouterInput::Contact(ContactInput { surface: run.surface, batch, scale, modifiers, press_grant: grant.take() }));
+                self.route_input(RouterInput::Contact(ContactInput { batch, scale, modifiers, press_grant: grant.take() }));
             }
         }
         if let Some(time_ns) = leave {
@@ -1685,16 +1618,7 @@ impl ShellState {
         let pointer_id = info.pointerId;
         let pos_logical = self.client_point_logical(self.screen_to_client_phys(info.ptPixelLocation));
         let time = pointer_timestamp(info);
-        let popup = if phase == PointerPhase::Down {
-            self.popup_hit(pos_logical)
-        } else {
-            self.router.touch_popup(pointer_id as i32).and_then(|ps| {
-                let active = self.menu_popup.as_ref().filter(|p| p.generation == ps.generation)?;
-                Some((ps, [pos_logical[0] - active.rect_logical[0], pos_logical[1] - active.rect_logical[1]]))
-            })
-        };
-        let (surface, routed_pos) = popup.map_or((None, Some(pos_logical)), |(ps, local)| (Some(ps), Some(local)));
-        let press_grant = if phase == PointerPhase::Down && surface.is_none() {
+        let press_grant = if phase == PointerPhase::Down {
             self.clear_pointer_grant(pointer_id);
             let (press_gen, grant) = self.issue_win32_grant(u64::from(pointer_id));
             self.pointer_grant_gens.insert(pointer_id, press_gen);
@@ -1705,16 +1629,7 @@ impl ShellState {
             }
             None
         };
-        TouchInput { slot: pointer_id as i32, surface, phase, position_logical: routed_pos, press_grant, time }
-    }
-
-    fn route_popup_hover(&mut self, pos: [f32; 2]) -> bool {
-        if self.router.has_pointer_capture() { return false; }
-        let Some((popup, local)) = self.popup_hit(pos) else { return false };
-        self.route_input(RouterInput::PopupPointerMotion {
-            slot: popup.slot, generation: popup.generation, position_logical: local,
-        });
-        true
+        TouchInput { slot: pointer_id as i32, phase, position_logical: Some(pos_logical), press_grant, time }
     }
 
     fn handle_mouse_move(&mut self, lparam: LPARAM, nonclient: bool) {
@@ -1733,7 +1648,6 @@ impl ShellState {
         let scale = self.scale.max(0.5) as f32;
         let modifiers = self.cached_modifiers;
         self.mouse_client_input();
-        if self.route_popup_hover(pos_logical) { return; }
         self.route_input(RouterInput::PointerMove {
             buttons: None,
             position_logical: pos_logical,
@@ -1762,16 +1676,6 @@ impl ShellState {
                 unsafe { SetCapture(self.hwnd) };
             }
             self.mouse_buttons_down = self.mouse_buttons_down.saturating_add(1);
-            if !self.router.has_pointer_capture() && let Some((ps, local)) = self.popup_hit(pos_logical) {
-                self.route_input(RouterInput::PopupPointerClick {
-                    slot: ps.slot,
-                    generation: ps.generation,
-                    source: PointerSource::Mouse { button },
-                    position_logical: local,
-                    time_ns: now,
-                });
-                return;
-            }
             if button == MouseButton::Primary {
                 if let Some(prev) = self.mouse_primary_grant_gen.take() {
                     self.active_win32_grants.remove(&prev);
@@ -1798,10 +1702,7 @@ impl ShellState {
             modifiers,
             time: InputTimestamp::same(now),
         });
-        if pressed
-            && button == MouseButton::Secondary
-            && self.router.pointer_surface().is_none()
-        {
+        if pressed && button == MouseButton::Secondary {
             let mut actions = Vec::new();
             let handled = self.router.try_secondary_click(
                 PointerSource::Mouse { button: MouseButton::Secondary },
@@ -1817,7 +1718,6 @@ impl ShellState {
                 return;
             }
         }
-        let released_capture = !pressed && self.router.has_pointer_capture();
         self.route_input(RouterInput::PointerButton {
             button,
             pressed,
@@ -1826,7 +1726,6 @@ impl ShellState {
             press_grant,
             time: InputTimestamp::same(now),
         });
-        if released_capture { self.route_popup_hover(pos_logical); }
     }
 
     fn handle_mouse_wheel(&mut self, horizontal: bool, wparam: WPARAM, lparam: LPARAM) {
@@ -1844,9 +1743,8 @@ impl ShellState {
             phase: ScrollPhase::Unknown,
         };
         let modifiers = self.refresh_modifiers();
-        let (surface, pos) = self.popup_hit(pos_logical).map_or((None, pos_logical), |(ps, local)| (Some(ps), local));
         self.route_input(RouterInput::Scroll {
-            surface, position_logical: Some(pos), scale: self.scale.max(0.5) as f32,
+            position_logical: Some(pos_logical), scale: self.scale.max(0.5) as f32,
             motion,
             modifiers,
             time_ns: qpc_now_ns(),
@@ -2436,7 +2334,7 @@ fn spawn_win32_shell_thread(
                     dcomp: Arc::clone(&dcomp),
                     vblank,
                     vblank_thread: Some(vblank_thread),
-                    last_popup_clip: Mutex::new([[0, 0], [0, 0]]),
+                    last_popup_clip: Mutex::new([0, 0]),
                 });
 
                 hwnd_for_shell.store(hwnd.0 as usize, Ordering::Release);
@@ -2493,7 +2391,6 @@ fn spawn_win32_shell_thread(
                         .as_ref()
                         .zip(on_open_file)
                         .map(|(i, cb)| (i.open_paths_tag, cb)),
-                    menu_popup: None,
                     tooltip_popup: None,
                     pen_devices: HashMap::new(),
                     pen_keys: HashMap::new(),

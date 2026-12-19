@@ -317,7 +317,7 @@ const runJourney = async (theme, checkStalledReadback) => {
     const uiBefore = await cdp.evaluate(`window.__liveProbe.uiPresents()`);
     await tap(73, 23);
     await sleep(300);
-    const menuOpen = await cdp.evaluate(`getComputedStyle(document.querySelector('canvas.ctk-menu')).display !== 'none'`);
+    const menuOpen = await cdp.evaluate(`Boolean(document.querySelector('.ctk-a11y [role="menu"]'))`);
     for (const type of ['keyDown', 'keyUp']) {
       await cdp.call('Input.dispatchKeyEvent', {type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
     }

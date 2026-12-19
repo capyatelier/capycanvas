@@ -8,8 +8,8 @@ use crate::text_input::{KeyCode, TextInput};
 use ctk_runtime::ime::{ComposedKeys, ImeComposer};
 use crate::vsync::{self, DisplayTiming, Vsync};
 use ctk::{
-    PlacementRequest, Point, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
-    WindowInsets, WindowLogical, place_anchored,
+    PlacementRequest, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
+    WindowInsets, place_anchored,
 };
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{
@@ -23,10 +23,10 @@ use ctk_runtime::router::{
 use content_input::ContentBatch;
 use ctk_runtime::router::ContactInput;
 use ctk_runtime::state::{
-    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
+    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, RuntimeCore,
     ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
-use ctk_scene::{CursorIcon, HitTestRegions, Rect, Size};
+use ctk_scene::{CursorIcon, Rect, Size};
 use dispatch2::DispatchQueue;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -107,14 +107,14 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
         let parts = ShellParts { shared: Arc::clone(&shared), comp_tx, ui_tx, router, cmd_rx, vsync: Arc::clone(&vsync), display: Arc::clone(&display) };
         let opened = dispatch2::run_on_main(move |mtm| open_shell(mtm, config, parts))?;
         vsync::spawn(Arc::clone(&vsync), opened.link, exit_notice)?;
-        let [canvas_presented, menu, tooltip] = opened.feedback;
-        for feedback in [&menu, &tooltip] {
+        let [canvas_presented, tooltip] = opened.feedback;
+        {
             let vsync = Arc::clone(&vsync);
-            feedback.set_sink(Arc::new(move |seq, presented_ns, _| vsync.record_presented(seq, (presented_ns > 0).then_some(presented_ns), true)));
+            tooltip.set_sink(Arc::new(move |seq, presented_ns, _| vsync.record_presented(seq, (presented_ns > 0).then_some(presented_ns), true)));
         }
         let compositor = Box::new(AppleCompositorPlatform {
             layers: opened.layers.clone(),
-            feedback: [menu, tooltip],
+            feedback: tooltip,
             vsync: Arc::clone(&vsync),
         });
         std::thread::Builder::new()
@@ -161,7 +161,7 @@ struct ShellParts {
 
 struct OpenedShell {
     layers: LayerHandles,
-    feedback: [Arc<PresentationFeedback>; 3],
+    feedback: [Arc<PresentationFeedback>; 2],
     link: Option<vsync::DetachedLink>,
     scale: f64,
     screen_extent: Option<[u32; 2]>,
@@ -195,7 +195,6 @@ fn open_shell(mtm: objc2::MainThreadMarker, config: ShellLaunchConfig, parts: Sh
         lifecycle: Lifecycle::Active,
         configure_serial: 0,
         published: None,
-        menu_popup: None,
         tooltip_popup: None,
         desired_cursor: CursorIcon::Default,
         pointer_inside: false,
@@ -368,7 +367,7 @@ impl PopupAck for NoPopupAck {
 
 struct AppleCompositorPlatform {
     layers: LayerHandles,
-    feedback: [Arc<PresentationFeedback>; 2],
+    feedback: Arc<PresentationFeedback>,
     vsync: Arc<Vsync>,
 }
 
@@ -396,16 +395,15 @@ impl CompositorPlatform for AppleCompositorPlatform {
     fn set_popup_viewport(&self, _slot: PopupSlot, _source: (f64, f64, f64, f64), _dest: (i32, i32)) {}
 
     fn request_popup_presentation_feedback(&self, slot: PopupSlot, seq: u64) -> bool {
-        self.feedback[match slot { PopupSlot::Menu => 0, PopupSlot::Tooltip => 1 }].tag_latest(seq)
+        let PopupSlot::Tooltip = slot;
+        self.feedback.tag_latest(seq)
     }
 
     fn flush(&self) {}
 }
 
 struct ActivePopup {
-    input_region: Option<HitTestRegions>,
     generation: u64,
-    rect_logical: [f32; 4],
 }
 
 pub(crate) struct ShellState {
@@ -421,7 +419,6 @@ pub(crate) struct ShellState {
     lifecycle: Lifecycle,
     configure_serial: u32,
     published: Option<(SurfaceSize, u64, WindowState)>,
-    menu_popup: Option<ActivePopup>,
     tooltip_popup: Option<ActivePopup>,
     desired_cursor: CursorIcon,
     pointer_inside: bool,
@@ -505,9 +502,7 @@ impl ShellState {
     }
 
     fn dispatch_router_action(&mut self, action: RouterAction) {
-        if let Some(surface) = ctk_runtime::router::dispatch_content_action(self.content_sink.as_ref(), action) {
-            self.close_popup(surface.slot, Some(surface.generation), false);
-        }
+        ctk_runtime::router::dispatch_content_action(self.content_sink.as_ref(), action);
     }
 
     pub(crate) fn ime(&self) -> &ImeComposer {
@@ -563,21 +558,8 @@ impl ShellState {
         pressed
     }
 
-    fn popup_hit(&self, position: [f32; 2]) -> Option<(PopupSurface, [f32; 2])> {
-        let menu = self.menu_popup.as_ref()?;
-        let [x, y, w, h] = menu.rect_logical;
-        let rect = Rect::new(x, y, w, h);
-        if !rect.contains(position) {
-            return None;
-        }
-        let local = Point::<WindowLogical>::from_array(position).to_popup_local(rect).to_array();
-        if menu.input_region.as_ref().is_some_and(|hits| hits.hit_test(local).is_none()) {
-            return None;
-        }
-        Some((PopupSurface { slot: PopupSlot::Menu, generation: menu.generation }, local))
-    }
-
     fn open_popup(&mut self, spec: PopupOpenSpec) {
+        let PopupSlot::Tooltip = spec.slot;
         let rect = match spec.placed_origin {
             Some([x, y]) => [x, y, spec.logical_size[0] as f32, spec.logical_size[1] as f32],
             None => {
@@ -592,12 +574,7 @@ impl ShellState {
             }
         };
         self.native.layers().place_popup(spec.slot, Some(rect));
-        self.router.set_popup_generation(spec.slot, spec.input_generation());
-        let active = ActivePopup { input_region: spec.input_region, generation: spec.generation, rect_logical: rect };
-        match spec.slot {
-            PopupSlot::Menu => self.menu_popup = Some(active),
-            PopupSlot::Tooltip => self.tooltip_popup = Some(active),
-        }
+        self.tooltip_popup = Some(ActivePopup { generation: spec.generation });
         let _ = self.comp_tx.send(CompMsg::PopupConfigure {
             slot: spec.slot,
             generation: spec.generation,
@@ -610,15 +587,12 @@ impl ShellState {
     }
 
     fn close_popup(&mut self, slot: PopupSlot, expected_generation: Option<u64>, notify_ui: bool) {
-        let active = match slot {
-            PopupSlot::Menu => &mut self.menu_popup,
-            PopupSlot::Tooltip => &mut self.tooltip_popup,
-        };
+        let PopupSlot::Tooltip = slot;
+        let active = &mut self.tooltip_popup;
         if expected_generation.is_some_and(|expected| active.as_ref().map(|p| p.generation) != Some(expected)) {
             return;
         }
         let previous = active.take();
-        self.router.set_popup_generation(slot, None);
         self.native.layers().place_popup(slot, None);
         if let Some(active) = previous {
             let _ = self.comp_tx.send(CompMsg::PopupClose { slot, generation: active.generation });
@@ -631,15 +605,6 @@ impl ShellState {
 }
 
 impl ShellState {
-    fn route_popup_hover(&mut self, position: [f32; 2]) -> bool {
-        if self.router.has_pointer_capture() {
-            return false;
-        }
-        let Some((popup, local)) = self.popup_hit(position) else { return false };
-        self.route(RouterInput::PopupPointerMotion { slot: popup.slot, generation: popup.generation, position_logical: local });
-        true
-    }
-
     #[cfg(target_os = "macos")]
     pub(crate) fn pointer_entered(&mut self) -> CursorIcon {
         self.pointer_inside = true;
@@ -648,9 +613,6 @@ impl ShellState {
 
     pub(crate) fn pointer_move(&mut self, position: [f32; 2], modifiers: ctk::KeyModifiers, time_ns: u64) {
         self.pointer_inside = true;
-        if self.route_popup_hover(position) {
-            return;
-        }
         let scale = self.scale();
         self.route(RouterInput::PointerMove { buttons: None, position_logical: position, scale, modifiers, time: InputTimestamp::new(time_ns, uptime_ns()) });
     }
@@ -668,16 +630,6 @@ impl ShellState {
         let mut press_grant = None;
         if pressed {
             self.mouse_buttons_down = self.mouse_buttons_down.saturating_add(1);
-            if !self.router.has_pointer_capture() && let Some((popup, local)) = self.popup_hit(position) {
-                self.route(RouterInput::PopupPointerClick {
-                    slot: popup.slot,
-                    generation: popup.generation,
-                    source: ctk::PointerSource::Mouse { button },
-                    position_logical: local,
-                    time_ns,
-                });
-                return;
-            }
             if button == ctk::MouseButton::Primary {
                 press_grant = Some(self.press(MOUSE_CONTACT));
             }
@@ -688,7 +640,7 @@ impl ShellState {
             }
         }
         self.route(RouterInput::PointerMove { buttons: None, position_logical: position, scale, modifiers, time });
-        if pressed && button == ctk::MouseButton::Secondary && self.router.pointer_surface().is_none() {
+        if pressed && button == ctk::MouseButton::Secondary {
             let mut actions = Vec::new();
             let handled = self.router.try_secondary_click(
                 ctk::PointerSource::Mouse { button: ctk::MouseButton::Secondary },
@@ -704,34 +656,17 @@ impl ShellState {
                 return;
             }
         }
-        let released_capture = !pressed && self.router.has_pointer_capture();
         self.route(RouterInput::PointerButton { button, pressed, scale, modifiers, press_grant, time });
-        if released_capture {
-            self.route_popup_hover(position);
-        }
     }
 
     pub(crate) fn scroll(&mut self, position: [f32; 2], motion: ctk_runtime::router::ScrollMotion, modifiers: ctk::KeyModifiers, time_ns: u64) {
-        let (surface, position) = self.popup_hit(position).map_or((None, position), |(popup, local)| (Some(popup), local));
         let scale = self.scale();
-        self.route(RouterInput::Scroll { surface, position_logical: Some(position), scale, motion, modifiers, time_ns });
+        self.route(RouterInput::Scroll { position_logical: Some(position), scale, motion, modifiers, time_ns });
     }
-
 
     pub(crate) fn contact(&mut self, batch: ContentBatch) {
         let scale = self.scale();
-        let [x, y] = batch.last().position;
-        let popup = self.popup_hit([x / scale, y / scale]);
-        let batch = match popup {
-            Some((_, [local_x, local_y])) => {
-                let offset = [local_x * scale - x, local_y * scale - y];
-                let Some(shifted) = batch.translated(offset) else { return };
-                shifted
-            }
-            None => batch,
-        };
-        let surface = popup.map(|(surface, _)| surface);
-        self.route(RouterInput::Contact(ContactInput { surface, batch, scale, modifiers: crate::text_input::no_modifiers(), press_grant: None }));
+        self.route(RouterInput::Contact(ContactInput { batch, scale, modifiers: crate::text_input::no_modifiers(), press_grant: None }));
     }
 }
 
@@ -744,20 +679,11 @@ impl ShellState {
     }
 
     fn touch(&mut self, slot: i32, phase: ctk::PointerPhase, position: [f32; 2], time_ns: u64) -> ctk_runtime::router::TouchInput {
-        let popup = if phase == ctk::PointerPhase::Down {
-            self.popup_hit(position)
-        } else {
-            self.router.touch_popup(slot).and_then(|surface| {
-                let active = self.menu_popup.as_ref().filter(|popup| popup.generation == surface.generation)?;
-                Some((surface, [position[0] - active.rect_logical[0], position[1] - active.rect_logical[1]]))
-            })
-        };
-        let (surface, position) = popup.map_or((None, position), |(surface, local)| (Some(surface), local));
         let contact = u64::from(slot as u32) + 2;
         if matches!(phase, ctk::PointerPhase::Up | ctk::PointerPhase::Cancel) {
             self.presses.remove(&contact);
         }
-        let press_grant = (phase == ctk::PointerPhase::Down && surface.is_none()).then(|| self.press(contact));
-        ctk_runtime::router::TouchInput { slot, surface, phase, position_logical: Some(position), press_grant, time: InputTimestamp::new(time_ns, uptime_ns()) }
+        let press_grant = (phase == ctk::PointerPhase::Down).then(|| self.press(contact));
+        ctk_runtime::router::TouchInput { slot, phase, position_logical: Some(position), press_grant, time: InputTimestamp::new(time_ns, uptime_ns()) }
     }
 }

@@ -300,13 +300,8 @@ impl Session {
         let hits = HitMap::query(&self.app, self.size);
         let (extent, bgra) = self.pixels(&hits).ok_or("no main frame")?;
         write_png(&dir.join(format!("{state}.png")), extent, &bgra)?;
-        for (slot, mapped, tag) in [
-            (PopupSlot::Menu, self.app.app().menu_popup_mapped(), "menu"),
-            (PopupSlot::Tooltip, self.app.app().tooltip_popup_mapped(), "tooltip"),
-        ] {
-            if let Some(frame) = mapped.then(|| self.app.presentation().last_popup_frame(slot)).flatten() {
-                write_png(&dir.join(format!("{state}.{tag}.png")), frame.extent, &frame.readback_bgra8())?;
-            }
+        if let Some(frame) = self.app.app().tooltip_popup_mapped().then(|| self.app.presentation().last_popup_frame(PopupSlot::Tooltip)).flatten() {
+            write_png(&dir.join(format!("{state}.tooltip.png")), frame.extent, &frame.readback_bgra8())?;
         }
         std::fs::write(dir.join(format!("{state}.a11y.txt")), dump_a11y(&self.app)).map_err(|e| e.to_string())?;
         std::fs::write(dir.join(format!("{state}.hits.txt")), hits.encode()).map_err(|e| e.to_string())

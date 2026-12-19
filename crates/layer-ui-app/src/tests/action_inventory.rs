@@ -329,7 +329,7 @@ impl LiveRig {
     fn click(&mut self, at: [f32; 2]) -> crate::UiEventOutcome {
         self.now += 300_000_000;
         match self.host.menu_placement().filter(|(_, menu)| menu.contains(at)) {
-            Some((_, menu)) => self.host.popup_pointer_click([at[0] - menu.x, at[1] - menu.y]),
+            Some(_) => self.host.popup_pointer_click(at),
             None if self.finger => {
                 let mut down = self.press(ContactPhase::Down, at, true);
                 let up = self.host.touch_event(5, ContactPhase::Up, at, self.viewport, self.now + 40_000_000);
@@ -453,8 +453,8 @@ impl LiveRig {
             "scroll" => {
                 self.now += 300_000_000;
                 match self.host.menu_placement().filter(|(_, menu)| menu.contains(at)) {
-                    Some((_, menu)) => {
-                        let _ = self.host.popup_scroll([at[0] - menu.x, at[1] - menu.y], vector()[1]);
+                    Some(_) => {
+                        let _ = self.host.popup_scroll(at, vector()[1]);
                         self.settle();
                     }
                     None => {

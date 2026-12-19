@@ -129,7 +129,7 @@ pub use tree::{
 };
 pub use update::{NativeSerial, OutcomeOp, PressAuthority, PressGrant, Update, UpdateOp};
 pub use widget::number_field::{
-    NumberFieldPolicy, NumericBarGesture, NumericControlAction, NumericControlsState, NumericControlsUpdate,
+    NumberFieldPolicy, NumericBarGesture, NumericControlAction, NumericControlsState, NumericControlsUpdate, step_numeric_key,
     NumericDialBegin, NumericFieldBegin, NumericRangeBegin,
 };
 pub use widget::{

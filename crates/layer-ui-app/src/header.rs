@@ -1634,4 +1634,92 @@ mod tests {
                 "the next {device:?} press on a workspace choice switches, got {ops:?}");
         }
     }
+
+    #[test]
+    fn mac_titlebar_safe_area_does_not_shift_left_side_menus_right() {
+        let vp = [1400.0_f32, 900.0_f32];
+        let mut session = test_session_for_viewport(Platform::Mac, [1400, 900]);
+        let snap = Arc::new(snapshot_of(&mut session));
+
+        let mut host = WorkspaceHost::with_platform(Platform::Mac);
+        let mut chrome = WindowChromeState::default();
+        chrome.insets.titlebar_controls = ctk::EdgeInsets { left: 78.0, top: 0.0, right: 0.0, bottom: 0.0 };
+        host.set_window_chrome(chrome);
+        host.update_snapshot(snap, 1);
+        let _ = host.build_scene(vp, 1.0, Some(true), 10);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let capy = host.target_rect(TargetQuery::Zen).expect("Mac Capy icon in header");
+        assert!(capy.x >= 78.0, "Mac Capy icon must clear titlebar controls: {capy:?}");
+        let center = [capy.x + capy.width * 0.5, capy.y + capy.height * 0.5];
+        let out = host.secondary_click_for_scene(
+            ctk::SecondaryClickEvent {
+                source: PointerSource::Mouse { button: MouseButton::Secondary },
+                pos: center,
+                modifiers: ctk::KeyModifiers::default(),
+                now_ns: 20,
+            },
+            1,
+            None,
+        );
+        assert!(out.consumed);
+        let built = host.build_scene(vp, 1.0, Some(true), 500_000_000);
+        let pane = built.scene.hit_regions.menu().expect("Capy context menu").panes[0].outline.rect;
+        let expected = host.active_menu_popup().unwrap().placed_rect(Rect::from_size(vp));
+        assert_eq!(host.popup_viewport(), Rect::from_size(vp), "titlebar controls must not inset popup viewport (pane={pane:?}, expected={expected:?}, capy={capy:?})");
+        assert!((pane.x - expected.x).abs() < 0.5, "Capy menu shifted right by titlebar controls: got {pane:?}, expected {expected:?} (capy={capy:?})");
+    }
+
+    #[test]
+    fn mac_header_and_gallery_bar_clear_titlebar_controls() {
+        use layer_ui::gallery::{GalleryRoute, GalleryView, ScreenMode};
+        use layer_ui_kit::components::gallery::GalleryPart;
+
+        let vp = [1400.0_f32, 900.0_f32];
+        let mut session = test_session_for_viewport(Platform::Mac, [1400, 900]);
+        let editor_snap = Arc::new(snapshot_of(&mut session));
+        let mut gallery_snap = (*editor_snap).clone();
+        gallery_snap.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            ..GalleryView::default()
+        });
+        let gallery_snap = Arc::new(gallery_snap);
+
+        let mut bare = WorkspaceHost::with_platform(Platform::Mac);
+        bare.set_accessibility_active(true);
+        bare.update_snapshot(Arc::clone(&editor_snap), 1);
+        let _ = bare.build_scene(vp, 1.0, Some(true), 10);
+        let bare_header_capy = bare.target_rect(TargetQuery::Zen).expect("bare Mac header Capy");
+        assert!(bare_header_capy.x < 78.0, "bare header starts left of traffic lights: {bare_header_capy:?}");
+
+        let mut host = WorkspaceHost::with_platform(Platform::Mac);
+        host.set_accessibility_active(true);
+        let mut chrome = WindowChromeState::default();
+        chrome.insets.titlebar_controls = ctk::EdgeInsets { left: 78.0, top: 0.0, right: 0.0, bottom: 0.0 };
+        host.set_window_chrome(chrome);
+        host.update_snapshot(editor_snap, 1);
+        let _ = host.build_scene(vp, 1.0, Some(true), 10);
+        let inset_header_capy = host.target_rect(TargetQuery::Zen).expect("inset Mac header Capy");
+        assert!(inset_header_capy.x >= 78.0, "Mac header must clear titlebar_controls.left: {inset_header_capy:?}");
+
+        let gallery_capy_x = |h: &mut WorkspaceHost| {
+            h.update_snapshot(Arc::clone(&gallery_snap), 2);
+            let _ = h.build_scene(vp, 1.0, Some(true), 500_000_000);
+            let tree = h.build_accessibility_tree();
+            let node = GalleryPart::Capy.node();
+            tree.nodes
+                .into_iter()
+                .find(|(id, _)| *id == node)
+                .and_then(|(_, n)| n.bounds())
+                .expect("gallery Capy button bounds")
+                .x0 as f32
+        };
+        let bare_gallery_x = gallery_capy_x(&mut bare);
+        let inset_gallery_x = gallery_capy_x(&mut host);
+        assert!(bare_gallery_x < 78.0, "bare gallery bar starts left of traffic lights: {bare_gallery_x}");
+        assert!(inset_gallery_x >= 78.0, "Mac gallery bar must clear titlebar_controls.left: {inset_gallery_x}");
+        assert_eq!(host.popup_viewport(), Rect::from_size(vp));
+    }
 }

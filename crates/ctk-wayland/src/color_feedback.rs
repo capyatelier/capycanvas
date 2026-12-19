@@ -126,14 +126,13 @@ impl Dispatch<ColorManager, ()> for ShellState {
             }
             manager::Event::Done => {
                 let color = &mut state.color_feedback;
-                for (slot, surface) in [(PopupSlot::Menu, &state.menu_surface), (PopupSlot::Tooltip, &state.tooltip_surface)] {
-                    let mut watch = SurfaceFeedback {
-                        feedback: manager.get_surface_feedback(surface, qh, slot),
-                        image: None, color: PreferredColor::default(), applied: (ChromeWorkingSpace::Srgb, None),
-                    };
-                    watch.request(slot, color.parametric, qh);
-                    color.surfaces.insert(slot, watch);
-                }
+                let slot = PopupSlot::Tooltip;
+                let mut watch = SurfaceFeedback {
+                    feedback: manager.get_surface_feedback(&state.tooltip_surface, qh, slot),
+                    image: None, color: PreferredColor::default(), applied: (ChromeWorkingSpace::Srgb, None),
+                };
+                watch.request(slot, color.parametric, qh);
+                color.surfaces.insert(slot, watch);
                 if color.parametric && color.perceptual && color.srgb_primaries && let Some(tf) = color.srgb {
                     let _ = color.outputs.support.set((manager.clone(), tf));
                 } else { manager.destroy(); }

@@ -120,7 +120,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             snapshot, group, theme, drawers: f.drawers,
             optimistic_sdr: f.optimistic_sdr, scroll_state: None,
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
-            output, panel_clip: body, viewport: f.viewport, scrollbars: f.scrollbars,
+            output, panel_clip: body, viewport: f.viewport, usable_viewport: f.usable_viewport, scrollbars: f.scrollbars,
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
             document_stand_in_texture: f.document_stand_in_texture,
             settings_bar_fit: slot.is_settings_bar().then(|| f.settings_bar.map(|(_, fit)| fit)).flatten(),
@@ -227,7 +227,7 @@ pub struct PanelContentContext<'a> {
     pub optimistic_sdr: Option<SdrRendition>, pub(crate) scroll_state: Option<&'a ScrollView>,
     pub(crate) slider_overrides: Option<&'a AppSliderGroup>, pub allocator: &'a StableTransformPool<PropertyTarget>,
     pub a11y_parent: NodeId, pub output: &'a mut PanelRenderOutput,
-    pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
+    pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub(crate) usable_viewport: Rect, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) file_drop: Option<layer_ui::LayerDropHint>,
     pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) document_stand_in_texture: Option<u64>,
@@ -298,14 +298,17 @@ impl<'a> PanelContentContext<'a> {
     pub(crate) fn button_node(&self, key: &PanelPartKey) -> Option<NodeId> {
         panel_button_base_node(self.panel, key).map(|node| self.scoped_node(node))
     }
-    fn register_focus(&mut self, node: NodeId, hit: LocalHit, focus: MountedFocus) {
+    fn register_focus(&mut self, node: NodeId, hit: LocalHit, focus: MountedFocus, rect: Option<Rect>) {
         let owner = self.component_key();
-        focus.register(&mut self.paint, owner, hit, node);
+        focus.register_in_rect(&mut self.paint, owner, hit, node, rect);
     }
     pub(crate) fn mount_control(&mut self, rect: Rect, part: PanelPart, spec: MountedControlSpec,
         shape: Option<ctk::paint::MountedHitShape>,
     ) -> Option<(LocalHit, Rect)> {
-        self.paint.resolve_hit_rect(rect)?;
+        let in_popover_scroll = self.paint.in_popover_scroll();
+        if !in_popover_scroll {
+            self.paint.resolve_hit_rect(rect)?;
+        }
         use ctk::paint::MountedHitShape;
         let shape = shape.unwrap_or(if matches!(part, PanelPart::CircleAction { .. }) { MountedHitShape::Circle } else { MountedHitShape::Rect });
         let hit = self.register_part(part);
@@ -379,12 +382,12 @@ impl<'a> PanelContentContext<'a> {
         let (sy, scroll_id) = (self.paint.scroll_y(), self.paint.active_scroll().map(|s| s.scroll_id));
         let node = self.scoped_node(slider_node_id(self.panel, &id));
         let part = PanelPart::Slider {
-            id: id.clone(), tx, track_offset: track.translate(-rect.x, -rect.y), vertical, surface, numeric: numeric.clone(), value,
+            id: id.clone(), tx, track_offset: track.translate(-rect.x, -rect.y).scale(self.paint.surface_scale()), vertical, surface, numeric: numeric.clone(), value,
         };
         let hit = self.register_part(part);
         self.declare_numeric(node, &id, numeric, value, rect, NumericNode::Slider { track: accessible_track, hit, index: 0 });
         if matches!(self.panel, Panel::ToolSettings | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_) | Panel::Layers | Panel::Properties) {
-            self.register_focus(node, hit, MountedFocus::Numeric);
+            self.register_focus(node, hit, MountedFocus::Numeric, Some(rect));
         }
         self.paint.hit_raw(rect.translate(0.0, -sy), scroll_id, hit);
         Some(hit)
@@ -434,7 +437,7 @@ impl<'a> PanelContentContext<'a> {
 
     fn bind_numeric_readout(&mut self, node: NodeId, part: PanelPart, rect: Rect, editing: bool) -> LocalHit {
         let hit = self.register_part(part);
-        self.register_focus(node, hit, if editing { MountedFocus::NumericText } else { MountedFocus::Numeric });
+        self.register_focus(node, hit, if editing { MountedFocus::NumericText } else { MountedFocus::Numeric }, Some(rect));
         self.paint.hit_cursor(rect, ctk::CursorRole::NumericReadout { editing }.icon(), hit);
         hit
     }
@@ -451,7 +454,7 @@ impl<'a> PanelContentContext<'a> {
         for (i, handle) in [layout.slider.low_handle, layout.slider.high_handle].into_iter().enumerate() {
             let id = &ids[i];
             let node = self.scoped_node(slider_input_node_id(self.panel, id));
-            self.register_focus(node, hit, MountedFocus::Numeric);
+            self.register_focus(node, hit, MountedFocus::Numeric, Some(handle));
             self.declare_numeric(node, id, &numerics[i], values[i], handle, NumericNode::Slider { track: Rect::ZERO, hit, index: i as u8 });
         }
         self.paint.hit(layout.slider_rect, hit);
@@ -488,20 +491,18 @@ impl<'a> PanelContentContext<'a> {
     pub fn visible_clip(&self) -> Rect {
         self.paint.active_scroll().map_or(self.panel_clip, |scroll| scroll.viewport)
     }
-    pub fn bind_popover(&mut self, outline: ctk_scene::PopupOutline, opener: Rect, generation: u64, key: u64) {
-        self.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline });
+    pub fn bind_popover(&mut self, outline: ctk_scene::PopupOutline, opener: Rect, generation: u64, key: u64, consume_outside: bool) {
+        self.paint.record_damage(outline.bounds());
+        self.paint.nonmodal(ctk_scene::NonmodalTransient { generation, opener, bounds: outline, consume_outside });
         let hit = self.register_part(PanelPart::Local { key });
         outline.input_rects(|rect| self.paint.hit_raw_cursor(rect, None, CursorIcon::Default, hit));
     }
-    pub fn with_overlay(&mut self, surface: Option<u64>, paint: impl FnOnce(&mut Self)) {
+    pub fn with_overlay(&mut self, paint: impl FnOnce(&mut Self)) {
         let scope = self.paint.begin_overlay();
         let clip = std::mem::replace(&mut self.panel_clip, Rect::from_size(self.viewport));
         paint(self);
         self.panel_clip = clip;
-        match surface {
-            Some(generation) => self.paint.end_surface_overlay(scope, generation),
-            None => self.paint.end_overlay(scope),
-        }
+        self.paint.end_overlay(scope);
     }
 
     pub fn with_scroll<R>(

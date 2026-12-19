@@ -75,6 +75,7 @@ pub enum WorkspacePart {
     PhoneSheetFilterAction { context: layer_ui::CanvasBarContext, target: layer_ui_kit::components::header::PhoneFooterTarget, enabled: bool },
     CanvasViewInfo,
     ZoomSurface,
+    ZoomScroll(ctk::ScrollAreaKey),
     ZoomItem(usize),
     ZoomField(crate::zoom::CameraField),
     ZoomButton(usize),
@@ -96,6 +97,7 @@ impl WorkspacePart {
             Self::PhoneSheetGrip { id } => hash_key((17u8, *id)),
             Self::PhoneSheetFilterAction { context, target, .. } => hash_key((18u8, *context, *target)),
             Self::ZoomSurface => hash_key(13u8),
+            Self::ZoomScroll(key) => hash_key((17u8, *key)),
             Self::ZoomItem(index) => hash_key((14u8, *index)),
             Self::ZoomField(field) => hash_key((15u8, *field)),
             Self::ZoomButton(index) => hash_key((16u8, *index)),
@@ -531,7 +533,7 @@ impl WorkspaceController {
                     }
                     cust(CA::ToggleColumnDrawer { group, panel })
                 }
-                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::PhoneSheetGrip { .. } | P::PhoneSheetFilterAction { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
+                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::PhoneSheetGrip { .. } | P::PhoneSheetFilterAction { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomScroll(_) | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
                 None => Update::ignored(),
             },
             PointerPhase::Move | PointerPhase::Up => {
@@ -1059,7 +1061,7 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
             }
         });
         out.set_base_rect(pill_rect, false);
-        if !zen_mode && inputs.read(|ctx| ctx.state().workspace.zoom.is_open()) {
+        if !zen_mode && inputs.read(|ctx| (ctx.state().workspace.zoom.is_open(), ctx.state().workspace.zoom.scroll().offset_y().to_bits())).0 {
             crate::zoom::build(inputs.current_frame(), out, &mut table, mount, pill_rect);
         }
     }
@@ -2481,7 +2483,8 @@ mod tests {
 
         let _ = host.pointer_hover(None, 30_000_000);
         let _ = host.build_scene(vp, 1.0, Some(true), 30_000_000);
-        let idle = host.build_scene(vp, 1.0, Some(true), 40_000_000);
+        let _ = host.build_scene(vp, 1.0, Some(true), 300_000_000);
+        let idle = host.build_scene(vp, 1.0, Some(true), 310_000_000);
         assert!(!idle.scene.full_redraw && idle.scene.dirty_rects.is_empty());
     }
 
@@ -2656,6 +2659,7 @@ mod tests {
             s_bs = snap(&mut session, Some(&s_bs), 2);
             host.update_snapshot(s_bs.clone(), 1);
             let _ = host.build_scene(vp, 1.0, Some(true), 1);
+            let _ = host.build_scene(vp, 1.0, Some(true), 600_000_000);
             let grip_rect = |h: &WorkspaceHost| {
                 h.latest_layout().hits.iter().find_map(|(r, hit)| h.latest_layout().parts.with_overlay(*hit, |p| matches!(p, crate::overlays::OverlayPart::Form(f) if f.item == crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::Grip) && f.target == layer_ui_kit::components::form::FormTarget::Activate)).unwrap_or(false).then_some(*r)).expect("brush settings grip")
             };

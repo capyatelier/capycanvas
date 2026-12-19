@@ -16,7 +16,6 @@ pub(crate) struct LayerTree {
 
 struct LayerLease {
     canvas: Retained<ObservedMetalLayer>,
-    menu: Retained<ObservedMetalLayer>,
     tooltip: Retained<ObservedMetalLayer>,
 }
 
@@ -32,11 +31,8 @@ impl LayerHandles {
     }
 
     pub(crate) fn popup(&self, slot: PopupSlot) -> *mut c_void {
-        let layer = match slot {
-            PopupSlot::Menu => &self.0.menu,
-            PopupSlot::Tooltip => &self.0.tooltip,
-        };
-        Retained::as_ptr(layer).cast_mut().cast()
+        let PopupSlot::Tooltip = slot;
+        Retained::as_ptr(&self.0.tooltip).cast_mut().cast()
     }
 }
 
@@ -66,7 +62,6 @@ impl LayerTree {
         };
         let tree = without_animation_returning(|| LayerLease {
             canvas: make(0.0, false),
-            menu: make(2.0, true),
             tooltip: make(3.0, true),
         });
         tree.canvas.setOpaque(true);
@@ -77,14 +72,14 @@ impl LayerTree {
         LayerHandles(Arc::clone(&self.lease))
     }
 
-    pub(crate) fn feedback(&self) -> [Arc<PresentationFeedback>; 3] {
-        [&self.lease.canvas, &self.lease.menu, &self.lease.tooltip].map(|layer| layer.feedback())
+    pub(crate) fn feedback(&self) -> [Arc<PresentationFeedback>; 2] {
+        [&self.lease.canvas, &self.lease.tooltip].map(|layer| layer.feedback())
     }
 
     pub(crate) fn detach(&self) {
         if !self.attached.replace(false) { return; }
         without_animation(|| {
-            for layer in [&self.lease.canvas, &self.lease.menu, &self.lease.tooltip] {
+            for layer in [&self.lease.canvas, &self.lease.tooltip] {
                 layer.removeFromSuperlayer();
             }
         });
@@ -93,17 +88,15 @@ impl LayerTree {
     pub(crate) fn resize(&self, size: [f64; 2], scale: f64) {
         without_animation(|| {
             self.lease.canvas.setFrame(rect([0.0, 0.0], size));
-            for layer in [&self.lease.canvas, &self.lease.menu, &self.lease.tooltip] {
+            for layer in [&self.lease.canvas, &self.lease.tooltip] {
                 layer.setContentsScale(scale);
             }
         });
     }
 
     pub(crate) fn place_popup(&self, slot: PopupSlot, placement: Option<[f32; 4]>) {
-        let layer = match slot {
-            PopupSlot::Menu => &self.lease.menu,
-            PopupSlot::Tooltip => &self.lease.tooltip,
-        };
+        let PopupSlot::Tooltip = slot;
+        let layer = &self.lease.tooltip;
         without_animation(|| match placement {
             Some([x, y, w, h]) => {
                 layer.setFrame(rect([f64::from(x), f64::from(y)], [f64::from(w), f64::from(h)]));
@@ -133,15 +126,14 @@ mod tests {
         objc2::rc::autoreleasepool(|_| {
             let lease = Arc::new(LayerLease {
                 canvas: ObservedMetalLayer::new(Arc::default()),
-                menu: ObservedMetalLayer::new(Arc::default()),
                 tooltip: ObservedMetalLayer::new(Arc::default()),
             });
             let handles = LayerHandles(Arc::clone(&lease));
             let weak = Arc::downgrade(&lease);
-            let expected = [handles.canvas(), handles.popup(PopupSlot::Menu), handles.popup(PopupSlot::Tooltip)];
+            let expected = [handles.canvas(), handles.popup(PopupSlot::Tooltip)];
             drop(lease);
             assert!(weak.upgrade().is_some());
-            assert_eq!(expected, [handles.canvas(), handles.popup(PopupSlot::Menu), handles.popup(PopupSlot::Tooltip)]);
+            assert_eq!(expected, [handles.canvas(), handles.popup(PopupSlot::Tooltip)]);
             drop(handles);
             assert!(weak.upgrade().is_none());
         });

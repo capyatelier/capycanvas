@@ -4,7 +4,6 @@ use content_input::{
 use ctk::{KeyModifiers, PointerPhase};
 use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput};
 use ctk_runtime::shell::InWindowShell;
-use ctk_runtime::state::PopupSlot;
 use std::sync::Arc;
 
 pub(crate) const ORIGIN_OFFSET_MS: f64 = 1_000.0;
@@ -374,31 +373,28 @@ impl WebPointerNormalizer {
         output
     }
 
-    pub(crate) fn route_pen(&mut self, input: &mut InWindowShell, event: &RawWebPointerEvent, modifiers: KeyModifiers) -> (Vec<PopupSlot>, Option<i32>) {
+    pub(crate) fn route_pen(&mut self, input: &mut InWindowShell, event: &RawWebPointerEvent, modifiers: KeyModifiers) -> Option<i32> {
         let output = self.normalize_pen(event);
-        let mut closed = Vec::new();
         for batch in output.batches {
-            closed.extend(input.route(RouterInput::Contact(ContactInput { surface: None, batch, scale: event.scale as f32, modifiers, press_grant: None })));
+            input.route(RouterInput::Contact(ContactInput { batch, scale: event.scale as f32, modifiers, press_grant: None }));
         }
         if let Some((contact, time_ns)) = output.leave {
-            closed.extend(input.route(RouterInput::ContactLeave { contact, time_ns }));
+            input.route(RouterInput::ContactLeave { contact, time_ns });
         }
-        (closed, output.capture_pointer)
+        output.capture_pointer
     }
 
-    pub(crate) fn route_touch(&mut self, input: &mut InWindowShell, event: &RawWebPointerEvent) -> Vec<PopupSlot> {
-        let mut closed = Vec::new();
+    pub(crate) fn route_touch(&mut self, input: &mut InWindowShell, event: &RawWebPointerEvent) {
         let mut time_ns = event.receipt_ns;
         for sample in self.normalize_touch(event) {
             time_ns = sample.event_ns;
             let time = InputTimestamp::new(sample.event_ns, sample.receipt_ns);
-            closed.extend(input.touch(sample.pointer_id, sample.phase, sample.position_logical, event.scale as f32, time));
+            input.touch(sample.pointer_id, sample.phase, sample.position_logical, event.scale as f32, time);
         }
         if let Some(pen) = self.hover_unreported_since_touches(event) {
-            closed.extend(input.touch_frame());
-            closed.extend(input.route(RouterInput::ContactLeave { contact: crate::formats::pen_contact(pen), time_ns }));
+            input.touch_frame();
+            input.route(RouterInput::ContactLeave { contact: crate::formats::pen_contact(pen), time_ns });
         }
-        closed
     }
 
     fn hover_unreported_since_touches(&mut self, event: &RawWebPointerEvent) -> Option<i32> {
@@ -707,7 +703,7 @@ mod tests {
     struct UnplacedLayers;
 
     impl ctk_runtime::shell::PopupLayers for UnplacedLayers {
-        fn place(&self, _slot: PopupSlot, _rect_logical: ctk_scene::Rect, _scale: f64) {}
+        fn place(&self, _slot: ctk_runtime::state::PopupSlot, _rect_logical: ctk_scene::Rect, _scale: f64) {}
     }
 
     #[derive(Default)]
@@ -726,22 +722,38 @@ mod tests {
         }
     }
 
-    fn shell() -> (InWindowShell, Arc<ContentLog>) {
+    fn shell() -> (InWindowShell, Arc<ContentLog>, std::sync::mpsc::Receiver<ctk_runtime::state::ShellUiMsg>) {
         let (comp, _) = std::sync::mpsc::channel();
         let comp_tx = ctk_runtime::state::CompSender::new(comp, Arc::new(ctk_loop::CondvarWaker::new(Arc::new(ctk_loop::StdMonotonicClock))));
-        let (ui, _) = std::sync::mpsc::channel();
+        let (ui, ui_rx) = std::sync::mpsc::channel();
         let core = Arc::new(ctk_runtime::state::RuntimeCore::default());
         let (link, bind) = ctk_runtime::shell::ShellLink::new(core, comp_tx, ctk_runtime::state::ShellUiSender::from_channel(ui));
         let content = Arc::new(ContentLog::default());
         bind.send(content.clone()).unwrap();
-        (InWindowShell::new(link, Arc::new(UnplacedLayers)), content)
+        (InWindowShell::new(link, Arc::new(UnplacedLayers)), content, ui_rx)
     }
 
     fn open_menu(shell: &mut InWindowShell, generation: u64) {
-        shell.open_popup(ctk_runtime::state::PopupOpenSpec {
-            input_region: None, slot: PopupSlot::Menu, generation, anchor_rect: ctk_scene::Rect::new(600.0, 900.0, 40.0, 40.0),
-            placed_origin: Some([560.0, 600.0]), logical_size: [240, 280], grab: true, opened_input_ns: 0,
-        }, 2.0);
+        let regions = ctk_scene::HitTestRegions {
+            4: Some(ctk_scene::PresentedMenu {
+                generation,
+                panes: vec![ctk_scene::PresentedMenuPane {
+                    id: generation,
+                    rows_id: generation,
+                    outline: ctk_scene::PopupOutline::rectangular(ctk_scene::Rect::new(560.0, 600.0, 240.0, 280.0)),
+                    rows: vec![].into(),
+                }].into(),
+            }),
+            ..Default::default()
+        };
+        shell.link.core.ui.publish_presented_hits(generation, regions);
+    }
+
+    fn dismissed(rx: &std::sync::mpsc::Receiver<ctk_runtime::state::ShellUiMsg>) -> Vec<u64> {
+        rx.try_iter().filter_map(|msg| match msg {
+            ctk_runtime::state::ShellUiMsg::MenuDismissed { generation } => Some(generation),
+            _ => None,
+        }).collect()
     }
 
     fn event(kind: WebPointerKind, pointer_id: i32, pointer_type: &str, buttons: u16, ms: f64) -> RawWebPointerEvent {
@@ -756,40 +768,45 @@ mod tests {
         }
     }
 
-    fn touch(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, kind: WebPointerKind, pointer_id: i32, ms: f64) -> Vec<PopupSlot> {
-        let mut closed = norm.route_touch(shell, &event(kind, pointer_id, "touch", u16::from(kind == WebPointerKind::Down), ms));
-        closed.extend(shell.touch_frame());
-        closed
+    fn touch(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, kind: WebPointerKind, pointer_id: i32, ms: f64) {
+        norm.route_touch(shell, &event(kind, pointer_id, "touch", u16::from(kind == WebPointerKind::Down), ms));
+        shell.touch_frame();
     }
 
-    fn press(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, pointer_id: i32, ms: f64) -> Vec<PopupSlot> {
-        let mut closed = norm.route_touch(shell, &event(WebPointerKind::Down, pointer_id, "touch", 1, ms));
-        closed.extend(touch(norm, shell, WebPointerKind::Up, pointer_id, ms + 8.0));
-        closed
+    fn press(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, pointer_id: i32, ms: f64) {
+        norm.route_touch(shell, &event(WebPointerKind::Down, pointer_id, "touch", 1, ms));
+        touch(norm, shell, WebPointerKind::Up, pointer_id, ms + 8.0);
     }
 
-    fn pen(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, kind: WebPointerKind, buttons: u16, ms: f64) -> Vec<PopupSlot> {
-        norm.route_pen(shell, &event(kind, 1, "pen", buttons, ms), KeyModifiers::default()).0
+    fn pen(norm: &mut WebPointerNormalizer, shell: &mut InWindowShell, kind: WebPointerKind, buttons: u16, ms: f64) {
+        norm.route_pen(shell, &event(kind, 1, "pen", buttons, ms), KeyModifiers::default());
     }
 
     #[test]
     fn the_last_finger_lift_ends_a_pencil_hover_whose_end_safari_withheld_during_the_touch() {
-        let (mut norm, (mut shell, _)) = (pen_normalizer(), shell());
+        let (mut norm, (mut shell, _, ui_rx)) = (pen_normalizer(), shell());
         open_menu(&mut shell, 3);
-        assert!(pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 100.0).is_empty());
-        assert!(press(&mut norm, &mut shell, 2, 200.0).is_empty(), "a palm landing while the pencil hovers keeps the menu open");
-        assert_eq!(press(&mut norm, &mut shell, 3, 400.0), [PopupSlot::Menu], "a finger closes the menu after the pencil left hover range during the last touch");
+        pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 100.0);
+        assert!(dismissed(&ui_rx).is_empty());
+        press(&mut norm, &mut shell, 2, 200.0);
+        assert!(dismissed(&ui_rx).is_empty(), "a palm landing while the pencil hovers keeps the menu open");
+        press(&mut norm, &mut shell, 3, 400.0);
+        assert_eq!(dismissed(&ui_rx), [3], "a finger closes the menu after the pencil left hover range during the last touch");
 
         open_menu(&mut shell, 4);
-        assert!(pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 500.0).is_empty());
-        assert!(press(&mut norm, &mut shell, 4, 600.0).is_empty(), "a pencil hover reported after the lift rejects the next palm");
-        assert!(pen(&mut norm, &mut shell, WebPointerKind::Leave, 0, 700.0).is_empty());
-        assert_eq!(press(&mut norm, &mut shell, 5, 800.0), [PopupSlot::Menu]);
+        pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 500.0);
+        assert!(dismissed(&ui_rx).is_empty());
+        press(&mut norm, &mut shell, 4, 600.0);
+        assert!(dismissed(&ui_rx).is_empty(), "a pencil hover reported after the lift rejects the next palm");
+        pen(&mut norm, &mut shell, WebPointerKind::Leave, 0, 700.0);
+        assert!(dismissed(&ui_rx).is_empty());
+        press(&mut norm, &mut shell, 5, 800.0);
+        assert_eq!(dismissed(&ui_rx), [4]);
     }
 
     #[test]
     fn a_palm_lifting_during_a_pen_stroke_never_ends_the_pen_and_a_later_withheld_hover_still_ends_on_the_last_lift() {
-        let (mut norm, (mut shell, content)) = (pen_normalizer(), shell());
+        let (mut norm, (mut shell, content, ui_rx)) = (pen_normalizer(), shell());
         pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 100.0);
         pen(&mut norm, &mut shell, WebPointerKind::Down, 1, 110.0);
         pen(&mut norm, &mut shell, WebPointerKind::Move, 1, 120.0);
@@ -803,8 +820,10 @@ mod tests {
 
         open_menu(&mut shell, 3);
         pen(&mut norm, &mut shell, WebPointerKind::Move, 0, 200.0);
-        assert!(press(&mut norm, &mut shell, 4, 300.0).is_empty(), "a palm landing while the pencil hovers keeps the menu open");
-        assert_eq!(press(&mut norm, &mut shell, 5, 400.0), [PopupSlot::Menu], "a finger closes the menu after the pencil left hover range during the last touch");
+        press(&mut norm, &mut shell, 4, 300.0);
+        assert!(dismissed(&ui_rx).is_empty(), "a palm landing while the pencil hovers keeps the menu open");
+        press(&mut norm, &mut shell, 5, 400.0);
+        assert_eq!(dismissed(&ui_rx), [3], "a finger closes the menu after the pencil left hover range during the last touch");
     }
 
     #[test]

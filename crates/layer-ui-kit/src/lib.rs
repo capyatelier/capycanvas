@@ -253,7 +253,7 @@ mod tests {
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn popup_body_and_both_pointer_slopes_share_one_stroked_outline() {
-        use ctk::{PopupItemSpec, PopupSlot, PopupStack};
+        use ctk::{PopupItemSpec, PopupStack};
         use ctk_scene::{DrawCmd, Rect};
         let opaque_theme = |kind: layer_ui::Theme| {
             let pal = layer_ui::Settings { transparency: layer_ui::Transparency::Off, ..layer_ui::Settings::default() }
@@ -267,13 +267,12 @@ mod tests {
             let mut menus = PopupStack::new();
             menus.set_viewport(Rect::new(0., 0., 300., 200.));
             menus.open_menu((), String::new(), vec![vec![PopupItemSpec::command("Open", Some(()))]], anchor, &style, 1);
-            let bounds = menus.menu_bounds().unwrap();
-            let cx = (anchor.x + anchor.width/2.).floor() - bounds.x;
-            let base = anchor.max_y() + style.anchor_gap - bounds.y;
+            let cx = (anchor.x + anchor.width/2.).floor();
+            let base = anchor.max_y() + style.anchor_gap;
             let monitor = ctk_render::ChromeOutput { primaries: ctk_render::OutputPrimaries::Srgb, transfer: ctk_render::OutputTransfer::Gamma22 };
             for (scale, output) in [(1., Some(monitor)), (1., None), (1.25, None), (2., None)] {
-                let tx = menus.surface_scene(PopupSlot::Menu, class, scale, &theme).unwrap();
-                let extent = [bounds.width, bounds.height].map(|v| (v*scale).ceil() as u32);
+                let tx = menus.menu_scene(class, scale, &theme).unwrap();
+                let extent = [300.0, 200.0].map(|v| (v*scale).ceil() as u32);
                 let pixels = crate::color_shaders::gpu_tests::render_scene(extent, &tx, output);
                 let at = |x: f32, y: f32| {
                     let i = (((y*scale) as usize)*extent[0] as usize+(x*scale) as usize)*4;

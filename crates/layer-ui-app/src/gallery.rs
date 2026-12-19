@@ -703,7 +703,7 @@ impl GalleryScreenComponent {
         });
         let content = GalleryScreenContent {
             viewport: f.viewport,
-            safe_area: f.chrome.insets.safe_area,
+            safe_area: f.chrome.insets.header_clearance(),
             keyboard_height: f.chrome.insets.keyboard.bottom,
             phone,
             rtl,

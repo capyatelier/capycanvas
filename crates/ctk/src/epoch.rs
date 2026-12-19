@@ -100,7 +100,6 @@ impl ShellEpochs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PopupSlot {
-    Menu,
     Tooltip,
 }
 
@@ -138,7 +137,6 @@ impl PopupSurfaceSpec {
 pub struct DesiredPlatformState {
     pub cursor: CursorDecision,
     pub ime: Option<ImeCursorState>,
-    pub menu_popup: Option<PopupSurfaceSpec>,
     pub tooltip_popup: Option<PopupSurfaceSpec>,
     pub a11y_epoch: Epoch,
 }
@@ -147,7 +145,6 @@ pub struct DesiredPlatformState {
 pub struct PlatformDiff {
     pub cursor: Option<CursorDecision>,
     pub ime: Option<Option<ImeCursorState>>,
-    pub menu_popup: Option<Option<PopupSurfaceSpec>>,
     pub tooltip_popup: Option<Option<PopupSurfaceSpec>>,
     pub a11y_changed: bool,
 }
@@ -156,7 +153,6 @@ impl PlatformDiff {
     pub fn is_empty(&self) -> bool {
         self.cursor.is_none()
             && self.ime.is_none()
-            && self.menu_popup.is_none()
             && self.tooltip_popup.is_none()
             && !self.a11y_changed
     }
@@ -182,7 +178,6 @@ impl PlatformReconciler {
             return PlatformDiff {
                 cursor: Some(desired.cursor),
                 ime: Some(desired.ime.clone()),
-                menu_popup: desired.menu_popup.map(Some),
                 tooltip_popup: desired.tooltip_popup.map(Some),
                 a11y_changed: true,
             };
@@ -190,7 +185,6 @@ impl PlatformReconciler {
         let diff = PlatformDiff {
             cursor: (prev.cursor != desired.cursor).then_some(desired.cursor),
             ime: (prev.ime != desired.ime).then_some(desired.ime.clone()),
-            menu_popup: (prev.menu_popup != desired.menu_popup).then_some(desired.menu_popup),
             tooltip_popup: (prev.tooltip_popup != desired.tooltip_popup)
                 .then_some(desired.tooltip_popup),
             a11y_changed: prev.a11y_epoch != desired.a11y_epoch,

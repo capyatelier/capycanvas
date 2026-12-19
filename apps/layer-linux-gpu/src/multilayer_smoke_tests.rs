@@ -376,7 +376,6 @@ fn native_brush_library_and_stroke() {
     let local = app.observed_pointer().expect("pointer inside private window");
     let origin = [800.0 - local[0], 500.0 - local[1]];
 
-    app.clear_popup_frames();
     let win_menu = app.target_rect(TargetQuery::Menu(ApplicationMenu::Window)).expect("Window menu");
     click_desktop(&mut input, origin, [win_menu[0] + win_menu[2] * 0.5, win_menu[1] + win_menu[3] * 0.5]);
 
@@ -384,7 +383,6 @@ fn native_brush_library_and_stroke() {
     let menu_row = loop {
         app.sync_ui();
         if app.menu_popup_mapped()
-            && app.popup_frames().iter().any(|f| f.is_menu)
             && let Some(r) = app.target_rect(TargetQuery::PopupRow("Brush Library…"))
         {
             break r;

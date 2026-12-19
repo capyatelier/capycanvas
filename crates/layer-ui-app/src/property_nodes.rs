@@ -27,6 +27,7 @@ pub(crate) enum PropertyTarget {
     FormSlider(u64),
     ListRow(MountId, u64),
     Surface(accesskit::NodeId),
+    BarEditor,
     DialogPage(accesskit::NodeId),
     PageLayer(u64),
     PhoneSheet,

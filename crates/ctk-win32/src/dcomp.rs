@@ -12,7 +12,6 @@ use windows::core::Interface;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VisualRole {
     Content,
-    MenuPopup,
     TooltipPopup,
 }
 
@@ -21,7 +20,6 @@ pub(crate) struct DCompTree {
     _target: IDCompositionTarget,
     _root: IDCompositionVisual2,
     content: IDCompositionVisual2,
-    menu_popup: IDCompositionVisual2,
     tooltip_popup: IDCompositionVisual2,
     dirty: bool,
 }
@@ -38,17 +36,12 @@ impl DCompTree {
             .map_err(|e| format!("CreateVisual(root) failed: {e}"))?;
         let content = unsafe { device.CreateVisual() }
             .map_err(|e| format!("CreateVisual(content) failed: {e}"))?;
-        let menu_popup = unsafe { device.CreateVisual() }
-            .map_err(|e| format!("CreateVisual(menu_popup) failed: {e}"))?;
         let tooltip_popup = unsafe { device.CreateVisual() }
             .map_err(|e| format!("CreateVisual(tooltip_popup) failed: {e}"))?;
 
         let content_v: IDCompositionVisual = content
             .cast()
             .map_err(|e| format!("cast content visual failed: {e}"))?;
-        let menu_v: IDCompositionVisual = menu_popup
-            .cast()
-            .map_err(|e| format!("cast menu visual failed: {e}"))?;
         let tooltip_v: IDCompositionVisual = tooltip_popup
             .cast()
             .map_err(|e| format!("cast tooltip visual failed: {e}"))?;
@@ -56,9 +49,7 @@ impl DCompTree {
         unsafe {
             root.AddVisual(&content_v, false, None)
                 .map_err(|e| format!("AddVisual(content) failed: {e}"))?;
-            root.AddVisual(&menu_v, true, Some(&content_v))
-                .map_err(|e| format!("AddVisual(menu) failed: {e}"))?;
-            root.AddVisual(&tooltip_v, true, Some(&menu_v))
+            root.AddVisual(&tooltip_v, true, Some(&content_v))
                 .map_err(|e| format!("AddVisual(tooltip) failed: {e}"))?;
             let zero_clip = D2D_RECT_F {
                 left: 0.0,
@@ -66,7 +57,6 @@ impl DCompTree {
                 right: 0.0,
                 bottom: 0.0,
             };
-            let _ = menu_v.SetClip2(&zero_clip);
             let _ = tooltip_v.SetClip2(&zero_clip);
             target
                 .SetRoot(&root)
@@ -81,7 +71,6 @@ impl DCompTree {
             _target: target,
             _root: root,
             content,
-            menu_popup,
             tooltip_popup,
             dirty: false,
         })
@@ -90,7 +79,6 @@ impl DCompTree {
     fn visual(&self, role: VisualRole) -> &IDCompositionVisual2 {
         match role {
             VisualRole::Content => &self.content,
-            VisualRole::MenuPopup => &self.menu_popup,
             VisualRole::TooltipPopup => &self.tooltip_popup,
         }
     }
@@ -124,11 +112,8 @@ impl DCompTree {
         size_phys: [f32; 2],
         visible: bool,
     ) -> Result<(), String> {
-        let role = match slot {
-            PopupSlot::Menu => VisualRole::MenuPopup,
-            PopupSlot::Tooltip => VisualRole::TooltipPopup,
-        };
-        let visual = self.visual(role);
+        let PopupSlot::Tooltip = slot;
+        let visual = self.visual(VisualRole::TooltipPopup);
         unsafe {
             visual
                 .SetOffsetX2(offset_phys[0])

@@ -703,7 +703,7 @@ impl NativeWindow for AppKitWindow {
 
     fn window_state(&self) -> WindowState {
         WindowState {
-            insets: WindowInsets { safe_area: self.titlebar_buttons(), ..WindowInsets::default() },
+            insets: WindowInsets { titlebar_controls: self.titlebar_buttons(), ..WindowInsets::default() },
             maximized: self.window.isZoomed(),
             fullscreen: self.fullscreen(),
             tiled: NATIVE_FRAME,

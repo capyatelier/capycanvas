@@ -1,5 +1,4 @@
 use content_input::{Axes, BatchMeta, ContactNormalizer, ContentBatch, DeviceFeatures, DeviceIdentity, InputDevice, PenPhase, PressButton, Sample, SampleFlags, ToolKind};
-use ctk_runtime::state::PopupSurface;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -11,17 +10,9 @@ pub(crate) enum TabletSurface {
     #[default]
     None,
     Toplevel,
-    Popup(PopupSurface),
 }
 
 impl TabletSurface {
-    pub(crate) fn popup(self) -> Option<PopupSurface> {
-        match self {
-            Self::Popup(ps) => Some(ps),
-            Self::None | Self::Toplevel => None,
-        }
-    }
-
     pub(crate) fn is_active(self) -> bool {
         !matches!(self, Self::None)
     }
@@ -159,7 +150,6 @@ pub(crate) struct TabletRegistry {
 
 pub(crate) struct CommittedPenFrame {
     pub(crate) device_id: u64,
-    pub(crate) surface: TabletSurface,
     pub(crate) logical_position: [f32; 2],
     pub(crate) batch: Option<ContentBatch>,
     pub(crate) button_serials: Vec<(u32, bool, u32)>,
@@ -246,7 +236,6 @@ impl TabletRegistry {
             None
         };
 
-        let surface = tool.surface;
         tool.pending_down = false;
         tool.pending_up = false;
         tool.pending_leave = false;
@@ -281,7 +270,6 @@ impl TabletRegistry {
 
         Some(CommittedPenFrame {
             device_id,
-            surface,
             logical_position,
             batch,
             button_serials,

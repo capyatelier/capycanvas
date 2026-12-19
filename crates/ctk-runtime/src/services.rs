@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 
 use crate::platform::{Job, MaybeSend, MaybeSync};
-use crate::state::PopupSurface;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub type Completion<T> = Box<dyn FnOnce(Result<T, ServiceError>) + Send>;
@@ -524,14 +523,13 @@ impl DragSession {
 
     pub fn input(&self, phase: DropPhase, position_logical: [f32; 2], files: Option<Vec<FileHandle>>, time_ns: u64) -> DropInput {
         let payload = files.map(|files| DataPayload { files, ..DataPayload::default() });
-        DropInput { phase, surface: None, position_logical, kinds: self.kinds, payload, feedback: self.feedback.clone(), time_ns }
+        DropInput { phase, position_logical, kinds: self.kinds, payload, feedback: self.feedback.clone(), time_ns }
     }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DropInput {
     pub phase: DropPhase,
-    pub surface: Option<PopupSurface>,
     pub position_logical: [f32; 2],
     pub kinds: DataKinds,
     pub payload: Option<DataPayload>,

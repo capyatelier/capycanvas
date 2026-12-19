@@ -106,14 +106,14 @@ impl WorkspaceHost {
     }
     pub(crate) fn menu_row_center(&self, row: ctk_scene::Rect) -> [f32; 2] {
         let body = self.target_rect(TargetQuery::PopupMenu).unwrap();
-        let surface = self.menu_placement().unwrap().1;
-        [body.x - surface.x + row.x + row.width * 0.5, body.y - surface.y + row.y + row.height * 0.5]
+        [body.x + row.x + row.width * 0.5, body.y + row.y + row.height * 0.5]
     }
     fn menu_placement(&self) -> Option<(u64, ctk_scene::Rect)> {
-        let surface = self.popup_surface(ctk::PopupSlot::Menu, None, 1.)?;
-        let [x, y] = surface.placed_origin?;
-        let [w, h] = surface.logical_size;
-        Some((surface.id, ctk_scene::Rect::new(x, y, w as f32, h as f32)))
+        let menu = self.presented_menu()?;
+        let bounds = menu.panes.iter().fold(None, |acc: Option<ctk_scene::Rect>, pane| {
+            Some(acc.map_or(pane.outline.rect, |u| u.union(pane.outline.rect)))
+        })?;
+        Some((menu.generation, bounds))
     }
     fn target_arr(&self, target: TargetQuery) -> Option<[f32; 4]> {
         self.target_rect(target).map(|r| r.to_array())
@@ -971,7 +971,7 @@ fn panel_tab_secondary_click_and_long_press_open_its_contact_menu() {
         assert!(matches!(&popup.kind, ctk::PopupKind::Menu { title, .. } if *title == expected.title));
         assert!(popup.items.iter().map(|i| (&i.label, &i.action)).eq(expected.sections.iter().flatten().map(|i| (&i.label, &i.action))));
         assert_eq!(popup.anchor_rect, ctk::overlay::pointer_anchor(point));
-        let scene = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.0).unwrap();
+        let scene = host.menu_scene(Some(true), 1.0).unwrap();
         assert!(scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Popover { outline, .. } if outline.pointer.is_some())));
     };
     assert!(host.secondary_click(point, 1).popup_changed);
@@ -1177,9 +1177,8 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
     let (_, option) = tree.nodes.iter().find(|(_, n)| n.label() == Some("Open individual panels")).unwrap();
     assert_eq!(option.toggled(), Some(accesskit::Toggled::False));
     let bounds = option.bounds().unwrap();
-    let (_, menu) = host.menu_placement().unwrap();
-    let pick = host.popup_pointer_click([(0.5 * (bounds.x0 + bounds.x1)) as f32 - menu.x,
-                                       (0.5 * (bounds.y0 + bounds.y1)) as f32 - menu.y]);
+    let pick = host.popup_pointer_click([(0.5 * (bounds.x0 + bounds.x1)) as f32,
+                                       (0.5 * (bounds.y0 + bounds.y1)) as f32]);
     assert!(pick.consumed);
     for action in pick.into_ui_actions() { session.dispatch(action).unwrap(); }
     assert!(session.state().workspace.layout.column_stack(column).drawers);
@@ -2211,16 +2210,12 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
         host.pointer_event(ContactPhase::Up, PointerButton::Primary, point, viewport, t + 1)
     };
     assert!(click(&mut host, point, 1).consumed);
-    let view = host.build_native_scene(viewport, 1., Some(true), 3);
+    let view = host.build_scene(viewport, 1., Some(true), 3);
     let first = view.scene.hit_regions.1.expect("presented pen dynamics popover");
-    let spec = host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.).expect("separate panel surface");
-    let child = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.).unwrap();
-    assert!(!spec.grab && child.hit_regions.0.is_empty() && host.native_popup_a11y().is_none());
-    assert!(!view.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Popover { .. })));
-    let [sx, sy] = spec.placed_origin.unwrap();
-    let pointer = child.display_list.commands.iter().find_map(|cmd| match cmd {
+    assert!(!first.consume_outside && host.native_popup_a11y().is_none());
+    let pointer = view.scene.display_list.commands.iter().find_map(|cmd| match cmd {
         DrawCmd::Popover { outline, transform, .. } =>
-            outline.pointer.map(|pointer| world_rect_of_cmd(&child, pointer.bounds(), *transform).translate(sx, sy)), _ => None,
+            outline.pointer.map(|pointer| world_rect_of_cmd(&view.scene, pointer.bounds(), *transform)), _ => None,
     }).expect("Pen dynamics uses the anchored popup pointer");
     let body = first.bounds.rect;
     assert_eq!(body.width, 322., "280px native content plus the widget margins, padding and border");
@@ -2264,25 +2259,16 @@ fn tool_panel_places_clickable_dynamics_after_the_numeric_captions() {
     assert!(host.build_scene(viewport, 1., Some(true), 15).scene.hit_regions.1.is_none());
     assert_eq!(host.focused_a11y_node(), Some(opener));
     assert!(a11y_action(&mut host, accesskit::Action::Click, opener, None, 16).consumed);
-    let second = host.build_native_scene(viewport, 1.25, Some(true), 17).scene.hit_regions.1.unwrap();
+    let second = host.build_scene(viewport, 1.25, Some(true), 17).scene.hit_regions.1.unwrap();
     assert_ne!(first.generation, second.generation);
-    let old = host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap();
-    host.build_native_scene(viewport, 1.25, Some(true), 18);
-    assert_eq!(old, host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap());
     assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(80., 10., 35., 20.), 19));
-    let menu = host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap();
-    assert!(menu.grab && menu.id > old.id);
-    assert!(!host.dismiss_native_menu(old.id).consumed);
-    assert!(!host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap().hit_regions.0.is_empty());
-    assert!(host.close_menu_popup());
-    assert!(!host.dismiss_native_menu(menu.id).consumed);
-    assert!(host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).is_none());
-    host.build_native_scene(viewport, 1.25, Some(true), 20);
-    let restored = host.popup_surface(ctk::PopupSlot::Menu, Some(true), 1.25).unwrap();
-    assert!(!restored.grab && restored.id > menu.id);
-    assert!(!host.dismiss_native_menu(menu.id).consumed);
+    let menu = host.build_scene(viewport, 1.25, Some(true), 19).scene.hit_regions.4.expect("in-window menu");
+    assert!(!host.dismiss_menu(menu.generation + 99).consumed);
+    assert!(host.dismiss_menu(menu.generation).consumed);
+    assert!(!host.dismiss_menu(menu.generation).consumed);
+    assert!(host.build_scene(viewport, 1.25, Some(true), 20).scene.hit_regions.4.is_none());
     assert!(!host.dismiss_transient(Some(first.generation)).consumed);
-    assert!(host.dismiss_native_menu(restored.id).consumed);
+    assert!(host.dismiss_transient(Some(second.generation)).consumed);
 }
 
 #[test]
@@ -3242,15 +3228,15 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     assert!(open.popup_changed);
     let popup = host.active_menu_popup().expect("active menu popup").clone();
     assert!(popup.grab && !popup.items.is_empty());
-    let popup_scene = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.0).unwrap();
+    let popup_scene = host.menu_scene(Some(true), 1.0).unwrap();
     assert!(!popup_scene.display_list.commands.is_empty());
     let enabled_item = popup.items.iter().find(|i| i.enabled).expect("enabled menu item");
     let item_center = host.menu_row_center(enabled_item.rect);
     assert!(host.popup_pointer_motion(item_center, 0));
-    let hovered_tree = host.native_popup_a11y().expect("native menu");
+    let hovered_tree = host.build_accessibility_tree();
     let hovered = hovered_tree.nodes.iter().find(|(id, _)| *id == hovered_tree.focus).unwrap();
     assert_eq!((hovered.1.role(), hovered.1.label()), (accesskit::Role::MenuItem, Some(enabled_item.label.as_str())));
-    let hovered_popup_scene = host.popup_scene(ctk::PopupSlot::Menu, Some(true), 1.0).unwrap();
+    let hovered_popup_scene = host.menu_scene(Some(true), 1.0).unwrap();
     assert!(hovered_popup_scene.display_list.commands.len() > popup_scene.display_list.commands.len());
     assert!(!host.popup_pointer_motion(item_center, 1));
 
@@ -3264,7 +3250,7 @@ fn l1d_popup_tooltip_inline_rename_ime_and_accesskit_tree() {
     );
     assert!(esc.popup_changed);
     assert!(host.active_menu_popup().is_none());
-    assert!(host.native_popup_a11y().is_none());
+    assert!(!host.build_accessibility_tree().nodes.iter().any(|(_, n)| n.role() == accesskit::Role::Menu));
 
     let zen = host.target_arr(TargetQuery::Zen).expect("zen");
     let zc = [zen[0] + zen[2] * 0.5, zen[1] + zen[3] * 0.5];
@@ -6691,6 +6677,7 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
     h.host.set_accessibility_active(false);
     h.sync(vec![UiAction::Invoke { command: CommandId::SearchCommands }]);
     h.time_ns += dialog_spring_ns(true);
+    let _ = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
     let state = h.host.ime_state();
     assert!(state.enabled && !state.cursor_rect.is_empty());
     let t = h.tick();
@@ -7247,7 +7234,7 @@ fn sentinel_theme_swap_leaks_zero_layer_ui_palette_colors() {
         viewport,
         10_000_000,
     );
-    if let Some(popup_tx) = host.popup_scene(ctk::PopupSlot::Menu, None, 1.0) {
+    if let Some(popup_tx) = host.menu_scene(None, 1.0) {
         check_list("menu-popup", &popup_tx.display_list);
     }
 
@@ -8405,19 +8392,16 @@ fn menu_bar_pointer_follows_each_opener_without_shifting_menu_rows() {
         let item = menu.items.iter().find(|i| i.enabled && i.action.is_some() && i.submenu.is_empty()).unwrap();
         let row = item.rect;
         let action = item.action.clone().unwrap();
-        let popup = h.host.popup_surface(ctk::PopupSlot::Menu, None, 1.).unwrap();
-        let [sx, sy] = popup.placed_origin.unwrap();
-        assert!(sy <= body.y - 12., "native surface must include the pointer above the menu body: surface={sy}, body={body:?}");
-        let point = [anchor.x + anchor.width * 0.5 - sx, body.y - sy - 5.];
-        let scene = h.host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap();
+        let point = [anchor.x + anchor.width * 0.5, body.y - 5.];
+        let scene = h.host.menu_scene(Some(false), 1.).unwrap();
         assert!(scene.display_list.commands.iter().any(|c| matches!(c,
             ctk_scene::DrawCmd::Popover { outline, .. } if outline.pointer.is_some_and(|p| p.bounds().contains(point))
         )), "the actual popup scene must point to {opener}");
-        assert!(scene.hit_regions.opaque_at(point));
+        assert!(scene.hit_regions.menu().unwrap().contains(point));
         let neighboring_opener = [point[0] + 35., point[1]];
-        assert!(!scene.hit_regions.opaque_at(neighboring_opener), "the shadow must pass input to the neighboring opener");
+        assert!(!scene.hit_regions.menu().unwrap().contains(neighboring_opener), "the shadow must pass input to the neighboring opener");
         h.host.popup_pointer_motion(point, 0);
-        let result = h.host.popup_pointer_click([body.x - sx + row.x + 4., body.y - sy + row.max_y() - 1.]);
+        let result = h.host.popup_pointer_click([body.x + row.x + 4., body.y + row.max_y() - 1.]);
         assert!(result.ui_actions().any(|a| *a == action));
         assert!(h.host.active_menu_popup().is_none());
     }
@@ -8512,7 +8496,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     let child_id = child.id;
     let child_bounds = child.placed_rect(Rect::new(0.0, 0.0, h.viewport[0], h.viewport[1]));
     assert_eq!(child_bounds.max_x(), root_bounds.x);
-    let scene = h.host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.0).unwrap();
+    let scene = h.host.menu_scene(Some(false), 1.0).unwrap();
     let labels: Vec<_> = scene.display_list.commands.iter().filter_map(|c| match c {
         ctk_scene::DrawCmd::TextRun(run) => Some(run.text.as_ref()),
         _ => None,
@@ -8529,7 +8513,7 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     let _ = h.host.build_scene(h.viewport, 1.0, Some(false), 2);
     assert_eq!(row(&h.host.build_accessibility_tree(), &first).unwrap().0, old_leaf);
     assert_eq!(bounds, ctk::a11y::ak_rect(opener_rect));
-    let at = center(opener_rect.translate(-wide.x, -wide.y));
+    let at = center(opener_rect);
     assert!(!h.host.popup_pointer_motion(at, 3));
     assert_eq!(h.host.active_menu_popup().unwrap().id, child_id);
     assert!(h.a11y(accesskit::Action::Collapse, opener_id, None).popup_changed);
@@ -8564,9 +8548,9 @@ fn desktop_menu_surface_cascades_flips_and_switches_to_back_pages() {
     assert_eq!(h.host.active_menu_popup().unwrap().id, generation);
     assert!(h.host.key_event(&escape, 12).popup_changed);
     assert!(h.host.active_menu_popup().is_none());
-    assert!(h.host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap().hit_regions.0.is_empty());
+    assert!(h.host.menu_scene(Some(false), 1.).unwrap().hit_regions.4.is_none());
     for now_ns in [1_000_000_000, 2_000_000_000] { let _ = h.host.build_scene(h.viewport, 1.0, Some(false), now_ns); }
-    assert!(h.host.menu_placement().is_none());
+    assert!(h.host.menu_scene(Some(false), 1.).is_none());
 }
 
 #[test]
@@ -9519,10 +9503,15 @@ fn presented_layout_keeps_semantics_and_popup_anchor_on_the_prior_frame() {
     let next = host.target_rect(TargetQuery::LayerBlend).expect("frame B blend");
     assert_ne!(next, blend, "both geometry reads must follow the presentation");
     assert_eq!(host.target_rect(TargetQuery::PopupMenu).unwrap(), host.active_menu_popup().unwrap().placed_rect(b_bounds));
-    let popup = host.native_popup_a11y().expect("applied popup receipt");
-    let leaf = popup.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::MenuItemRadio).unwrap().0;
+    let _ = host.build_scene(b_view, 1., Some(true), 2_500_000);
+    host.record_submitted_scene(3);
+    host.ack_scene_presented_retaining(3, 3);
+    let leaf = host.build_accessibility_tree().nodes.into_iter().find(|(_, n)| n.role() == accesskit::Role::MenuItemRadio).unwrap().0;
     host.close_menu_popup();
-    assert!(host.build_frame_a11y(Some(&popup)).nodes.iter().any(|(id, _)| *id == leaf));
+    assert!(host.build_frame_a11y(None).nodes.iter().any(|(id, _)| *id == leaf));
+    let _ = host.build_scene(b_view, 1., Some(true), 2_600_000);
+    host.record_submitted_scene(4);
+    host.ack_scene_presented_retaining(4, 4);
     assert!(!host.build_frame_a11y(None).nodes.iter().any(|(id, _)| *id == leaf));
     let (_, shown) = read(&host);
     assert_ne!(shown.bounds(), old.bounds());
@@ -10194,7 +10183,7 @@ fn p6_properties_filter_button_opens_shared_menu_not_workspace_edit() {
     assert!(matches!(&popup.kind, ctk::PopupKind::Menu { menu: crate::popup::AppPopupKey::PanelContext(_), .. }));
     let light = layer_ui_kit::CapyTheme::light_default();
     host.build_scene_with_theme([1600., 1000.], 1., light, 1_500_000);
-    let scene = host.popup_scene(ctk::PopupSlot::Menu, None, 1.).unwrap();
+    let scene = host.menu_scene(None, 1.).unwrap();
     assert!(scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Popover { fill, glass, .. } if fill == &light.popup_menu_style(layer_ui_kit::CapyMenu::Button, None).surface_fill.0 && *glass == Some(ctk_scene::GlassMode::ElevatedBlur))));
     let popup = host.active_menu_popup().unwrap();
     assert_eq!(popup.id, id);
@@ -10413,13 +10402,12 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
         doc.layer_tools.opacity_surface = surface;
         doc.layer_tools.opacity_generation = time;
         host.update_snapshot(Arc::new(snap.clone()), time);
-        host.build_native_scene(vp, 1., Some(false), time).scene.hit_regions.1
+        host.build_scene(vp, 1., Some(false), time).scene.hit_regions.1
     };
     assert!(publish(&mut host, &mut snap, 0, 1).is_none());
     assert!(!host.dismiss_transient(None).consumed);
     let receipt = publish(&mut host, &mut snap, ctk::hash_key(mount), 2).expect("matching mounted layer opens its opacity number");
-    let native = host.popup_surface(ctk::PopupSlot::Menu, Some(false), 1.).unwrap();
-    assert!(!native.grab && host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap().hit_regions == Default::default());
+    assert!(!receipt.consume_outside);
     let tree = host.build_accessibility_tree();
     let in_popup = |name| tree.nodes.iter().filter(move |(_, node)| node.author_id() == Some(name)
         && node.bounds().is_some_and(|r| receipt.bounds.contains([((r.x0+r.x1)*0.5) as f32, ((r.y0+r.y1)*0.5) as f32])));
@@ -10438,7 +10426,6 @@ fn layer_opacity_popover_binds_only_the_current_mount_layer_and_owner_receipt() 
     assert!(value.ui_actions().any(|a| matches!(a, UiAction::SetLayerOpacity { id: Some(id), opacity } if *id == layer && (*opacity-0.37).abs()<0.001)));
     let next = publish(&mut host, &mut snap, ctk::hash_key(mount), 4).unwrap();
     assert_ne!(receipt.generation, next.generation);
-    assert!(!host.dismiss_native_menu(native.id).consumed);
     assert!(!host.dismiss_transient(Some(receipt.generation)).consumed);
     assert!(host.dismiss_transient(Some(next.generation)).ui_actions().any(|a|
         matches!(a, UiAction::Layer { action: LayerAction::CloseOpacity { generation: Some(4) } })));
@@ -10462,8 +10449,7 @@ fn mounted_scope_dropdown_uses_the_label_list_and_opener_width() {
     let point = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
     host.pointer_event(ContactPhase::Down, PointerButton::Primary, point, vp, 1);
     let body = host.target_rect(TargetQuery::PopupMenu).unwrap();
-    let (_, surface) = host.menu_placement().unwrap();
-    let scene = host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.).unwrap();
+    let scene = host.menu_scene(Some(false), 1.).unwrap();
     let labels: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
         DrawCmd::TextRun(run) => Some(world_rect_of_cmd(&scene, run.rect, run.transform)), _ => None,
     }).collect();
@@ -10471,7 +10457,7 @@ fn mounted_scope_dropdown_uses_the_label_list_and_opener_width() {
         DrawCmd::ShadowSdf { rect, offset, blur_radius, spread, color, .. } => {
             assert_eq!(rect.width, body.width);
             let ink = rect.shadow_bounds(*offset, *blur_radius, *spread);
-            assert!(ink.max_x() <= surface.width);
+            assert!(ink.max_x() <= vp[0]);
             Some((offset[1], *blur_radius, *spread, color[3]))
         }
         _ => None,
@@ -10482,7 +10468,7 @@ fn mounted_scope_dropdown_uses_the_label_list_and_opener_width() {
     assert!(body.width >= rect.width.ceil(), "popup width {} is below opener width {}", body.width, rect.width);
     assert!(labels.len() >= 2);
     assert_eq!(labels[1].y - labels[0].y, 36.);
-    assert!(labels[0].x + surface.x - body.x > 19., "active source indicator precedes the label");
+    assert!(labels[0].x - body.x > 19., "active source indicator precedes the label");
     assert!(!scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { .. })));
 }
 
@@ -11944,8 +11930,8 @@ fn mounted_tool_dropdown_paints_and_announces_only_the_selected_sample_size() {
                 _ => None,
             }).expect("mounted Sample size field");
             assert!(a11y_click(&mut host, opener, t + 1).popup_changed);
-            let scene = host.popup_scene(ctk::PopupSlot::Menu, Some(dark), 1.).unwrap();
-            let tree = host.native_popup_a11y().unwrap();
+            let scene = host.menu_scene(Some(dark), 1.).unwrap();
+            let tree = host.build_accessibility_tree();
             let rows = &host.active_menu_popup().unwrap().items;
             let label = |width| rows.iter().find(|row| matches!(&row.action, Some(UiAction::ToolbarEdit { action, .. }) if **action == UiAction::SetColorSampleSize { width })).unwrap().label.as_str();
             let (active, target) = (label(current), label(next));
@@ -11969,9 +11955,13 @@ fn mounted_tool_dropdown_paints_and_announces_only_the_selected_sample_size() {
             assert!(rings.iter().all(|ring| ring.width == 18. && ring.height == 18.));
             assert!(rings.iter().any(|ring| ring.max_x() + 6. == text.x), "the outline ends one GTK indicator margin before its label");
             assert!(dots[0].width == 8. && rings.iter().any(|ring| ring.x + 5. == dots[0].x && ring.y + 5. == dots[0].y));
+            let menu_items: Vec<_> = tree.nodes.iter()
+                .find(|(_, node)| node.role() == accesskit::Role::Menu)
+                .map(|(_, node)| node.children().to_vec())
+                .unwrap_or_default();
             let mut activate = None;
             let mut rows = 0;
-            for (id, node) in &tree.nodes {
+            for (id, node) in tree.nodes.iter().filter(|(id, _)| menu_items.contains(id)) {
                 let Some(checked) = node.toggled() else { continue };
                 rows += 1;
                 assert_eq!(node.role(), accesskit::Role::MenuItemRadio);
@@ -13136,12 +13126,14 @@ fn panel_transparency_choices_are_inline_glass_circles_that_pick_a_level() {
     let mut snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
     host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let settled = dialog_spring_ns(true);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), settled);
     let tree = host.build_accessibility_tree();
     let circle = |index| tree.nodes.iter().find(|(node, _)| *node == dialog_node(D::Preference(PreferenceId::Transparency), T::Option(index))).and_then(|(_, node)| node.bounds()).expect("transparency circle");
     let [first, second] = [circle(0), circle(1)];
     assert_eq!((first.width(), first.height()), (28.0, 28.0), "each level is a 28 px circle like GTK's transparency choice");
     assert_eq!(first.y0, second.y0, "the circles sit in one row");
-    click_dialog(&mut host, &mut session, dialog_node(D::Preference(PreferenceId::Transparency), T::Option(3)), &mut snap, 1_000_000);
+    click_dialog(&mut host, &mut session, dialog_node(D::Preference(PreferenceId::Transparency), T::Option(3)), &mut snap, settled + 1_000_000);
     let selected = session.preferences().unwrap().pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows)
         .find(|row| row.id == PreferenceId::Transparency).and_then(|row| match row.kind { PreferenceKind::Choice { selected, .. } => Some(selected), _ => None });
     assert_eq!(selected, Some(3));
@@ -13693,29 +13685,31 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(section)), &mut snap, 6_000_000);
     assert_eq!(session.state().brush_settings.as_ref().unwrap().section, view.sections[section].section);
 
+    let t = 7_000_000 + dialog_spring_ns(true);
+    let _ = host.build_scene(viewport, 1.0, Some(true), t);
     let before = session.state().brush_settings.as_ref().unwrap().bounds;
     let grip = node_center(&mut host, layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node());
     let grip = [grip[0], before.y + 12.0];
-    let mut drag: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, grip, viewport, 7_000_000).into_ui_actions().collect();
-    drag.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [grip[0] - 40.0, grip[1] + 30.0], viewport, 7_100_000).into_ui_actions());
-    drag.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [grip[0] - 40.0, grip[1] + 30.0], viewport, 7_200_000).into_ui_actions());
+    let mut drag: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, grip, viewport, t + 100_000).into_ui_actions().collect();
+    drag.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [grip[0] - 40.0, grip[1] + 30.0], viewport, t + 200_000).into_ui_actions());
+    drag.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [grip[0] - 40.0, grip[1] + 30.0], viewport, t + 300_000).into_ui_actions());
     for action in drag { session.dispatch(action).unwrap(); }
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 8_000_000);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, t + 1_000_000);
     let after = session.state().brush_settings.as_ref().unwrap().bounds;
     assert_ne!([after.x, after.y], [before.x, before.y], "the header moves the panel");
     let outside = if after.x > 200.0 { [after.x - 100.0, 450.0] } else { [after.x + after.width + 100.0, 450.0] };
-    let canvas = host.pointer_event(ContactPhase::Down, PointerButton::Primary, outside, viewport, 9_000_000);
+    let canvas = host.pointer_event(ContactPhase::Down, PointerButton::Primary, outside, viewport, t + 2_000_000);
     assert!(!canvas.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { .. })), "outside the panel input is not taken by it");
-    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, outside, viewport, 9_100_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, outside, viewport, t + 2_100_000);
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Duplicate }).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 10_000_000);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, t + 3_000_000);
     assert!(session.state().brush_settings.as_ref().unwrap().naming);
     let name = node(B::Name, T::Field);
     assert_eq!(host.focused_a11y_node(), Some(name), "the copy's name opens for typing in place");
-    let _ = a11y_action(&mut host, accesskit::Action::SetValue, name, Some(accesskit::ActionData::Value("Soft copy".into())), 10_100_000);
-    let renamed = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", 10_200_000);
-    publish_dialog(&mut host, &mut session, renamed, &mut snap, 10_300_000);
+    let _ = a11y_action(&mut host, accesskit::Action::SetValue, name, Some(accesskit::ActionData::Value("Soft copy".into())), t + 3_100_000);
+    let renamed = key(&mut host, ctk::text_edit::KEYSYM_RETURN, "\r", t + 3_200_000);
+    publish_dialog(&mut host, &mut session, renamed, &mut snap, t + 3_300_000);
     let view = session.state().brush_settings.clone().unwrap();
     assert!(!view.naming && &*view.title == "Soft copy");
 
@@ -14879,7 +14873,9 @@ impl PrefsDialog {
         let snap = snap_from(&mut session, None, 1);
         host.update_snapshot(snap.clone(), 0);
         host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
-        Self { session, host, snap, t: 10_000_000 }
+        let t = dialog_spring_ns(true);
+        host.build_scene([1200.0, 900.0], 1.0, Some(true), t);
+        Self { session, host, snap, t: t + 10_000_000 }
     }
     fn view(&self) -> &layer_ui::PreferencesView { self.snap.preferences.as_ref().as_ref().unwrap() }
     fn row(&self, id: layer_ui::PreferenceId) -> layer_ui::PreferenceRow {
@@ -15379,7 +15375,7 @@ fn bs8_the_wide_brush_settings_rail_is_gtks_fixed_sidebar_pane() {
     let built = host.build_scene(viewport, 1.0, Some(true), 0);
     let measure = built.actions.iter().find(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } })).unwrap().clone();
     session.dispatch(measure).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
     assert!(!session.state().brush_settings.as_ref().unwrap().narrow, "a wide brush settings panel");
     let layout = host.latest_layout();
     let entry = layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part|
@@ -15447,7 +15443,7 @@ fn bs1_brush_settings_pen_section_edits_and_resets_each_input_curve() {
     let built = host.build_scene(viewport, 1.0, Some(true), 0);
     let measure = built.actions.iter().find(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } })).unwrap().clone();
     session.dispatch(measure).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
     let view = session.state().brush_settings.clone().unwrap();
     let pen = view.sections.iter().position(|group| group.section == BrushSettingsSection::Pen).expect("a Pen section");
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(pen)), &mut snap, 2_000_000);
@@ -15491,7 +15487,7 @@ fn brush_settings_curve_menu_gives_a_setting_its_own_pressure_curve_and_rejoins_
     let built = host.build_scene(viewport, 1.0, Some(true), 0);
     let measure = built.actions.iter().find(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } })).unwrap().clone();
     session.dispatch(measure).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, dialog_spring_ns(true));
     let pen = session.state().brush_settings.as_ref().unwrap().sections.iter().position(|group| group.section == BrushSettingsSection::Pen).expect("a Pen section");
     click_dialog(&mut host, &mut session, node(B::Sections, T::Option(pen)), &mut snap, 2_000_000);
     let pressure = |session: &UiSession<DummyRenderer>| session.state().brush_settings.as_ref().unwrap().pen.active.iter()
@@ -15815,12 +15811,12 @@ impl ClaimRig {
                 record(&mut seen, out, false);
                 t += 600_000_000;
                 let _ = host.build_scene(vp, self.scale, Some(true), t);
-                seen.menu_surfaces.push(host.popup_surface(ctk::PopupSlot::Menu, None, self.scale).map(|spec| spec.id));
+                seen.menu_surfaces.push(host.presented_menu().map(|m| m.generation));
                 let _ = host.pointer_hover(Some([at[0] + delta[0], at[1] + delta[1]]), t + 1);
                 for _ in 0..60 {
                     t += 8_000_000;
                     let _ = host.build_scene(vp, self.scale, Some(true), t);
-                    seen.menu_surfaces.push(host.popup_surface(ctk::PopupSlot::Menu, None, self.scale).map(|spec| spec.id));
+                    seen.menu_surfaces.push(host.presented_menu().map(|m| m.generation));
                 }
                 seen.settled = !host.has_active_transitions();
             }
@@ -18060,7 +18056,8 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
     }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
     session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SelectSet { set: layer_ui::SetKey::Builtin(layer_ui::ToolGroup::Charcoal) } }).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_050_000);
+    let t0 = dialog_spring_ns(true);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, t0 + 1_050_000);
 
     let lib = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().clone();
     let set_key = lib.active_set().unwrap();
@@ -18074,20 +18071,20 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
     let b_rect = node_rect(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(b_id))), T::Activate));
     let a_pt = [a_rect.x + a_rect.width * 0.5, a_rect.y + a_rect.height * 0.5];
     let above_b = [b_rect.x + b_rect.width * 0.5, b_rect.y + 4.0];
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, a_pt, viewport, 2_000_000);
-    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, above_b, viewport, 2_100_000);
-    let drop_above_b = host.pointer_event(ContactPhase::Up, PointerButton::Primary, above_b, viewport, 2_200_000);
-    publish_dialog(&mut host, &mut session, drop_above_b, &mut snap, 2_300_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, a_pt, viewport, t0 + 2_000_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, above_b, viewport, t0 + 2_100_000);
+    let drop_above_b = host.pointer_event(ContactPhase::Up, PointerButton::Primary, above_b, viewport, t0 + 2_200_000);
+    publish_dialog(&mut host, &mut session, drop_above_b, &mut snap, t0 + 2_300_000);
     let after_above_b: Vec<u32> = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap()
         .brushes.iter().map(|b| b.id).collect();
     assert_eq!(after_above_b, initial_order, "dragging A above B must keep [A, B, C]");
 
     let last_rect = node_rect(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(last_id))), T::Activate));
     let below_last = [last_rect.x + last_rect.width * 0.5, last_rect.y + last_rect.height - 4.0];
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, a_pt, viewport, 3_100_000);
-    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, below_last, viewport, 3_200_000);
-    let end_drop = host.pointer_event(ContactPhase::Up, PointerButton::Primary, below_last, viewport, 3_300_000);
-    publish_dialog(&mut host, &mut session, end_drop, &mut snap, 3_400_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, a_pt, viewport, t0 + 3_100_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, below_last, viewport, t0 + 3_200_000);
+    let end_drop = host.pointer_event(ContactPhase::Up, PointerButton::Primary, below_last, viewport, t0 + 3_300_000);
+    publish_dialog(&mut host, &mut session, end_drop, &mut snap, t0 + 3_400_000);
     let after_end = ResolvedLibrary::of(&session.editing_state().tools).brushes_of(set_key).to_vec();
     assert_eq!(after_end.last().copied(), Some(a_id), "dragging brush below last row must land at the end: {after_end:?}");
 
@@ -18097,10 +18094,10 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
     let s1_rect = node_rect(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(sets_before[1]))), T::Activate));
     let s0_pt = [s0_rect.x + s0_rect.width * 0.5, s0_rect.y + s0_rect.height * 0.5];
     let above_s1 = [s1_rect.x + s1_rect.width * 0.5, s1_rect.y + 4.0];
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, s0_pt, viewport, 4_000_000);
-    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, above_s1, viewport, 4_100_000);
-    let set_drop = host.pointer_event(ContactPhase::Up, PointerButton::Primary, above_s1, viewport, 4_200_000);
-    publish_dialog(&mut host, &mut session, set_drop, &mut snap, 4_300_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, s0_pt, viewport, t0 + 4_000_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, above_s1, viewport, t0 + 4_100_000);
+    let set_drop = host.pointer_event(ContactPhase::Up, PointerButton::Primary, above_s1, viewport, t0 + 4_200_000);
+    publish_dialog(&mut host, &mut session, set_drop, &mut snap, t0 + 4_300_000);
     let sets_after: Vec<_> = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().sets.iter().map(|s| s.key).collect();
     assert_eq!(sets_after, sets_before, "dragging set S0 above S1 must keep [S0, S1, ...]");
 
@@ -18108,31 +18105,31 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
     let first_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(first_now))), T::Activate));
 
     let outside = [viewport[0] - 80.0, viewport[1] * 0.5];
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, first_pt, viewport, 6_000_000);
-    let out_move = host.pointer_event(ContactPhase::Move, PointerButton::Primary, outside, viewport, 6_100_000);
-    publish_dialog(&mut host, &mut session, out_move, &mut snap, 6_150_000);
-    let back_move = host.pointer_event(ContactPhase::Move, PointerButton::Primary, first_pt, viewport, 6_200_000);
-    publish_dialog(&mut host, &mut session, back_move, &mut snap, 6_250_000);
-    let back_up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, first_pt, viewport, 6_300_000);
-    publish_dialog(&mut host, &mut session, back_up, &mut snap, 6_350_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, first_pt, viewport, t0 + 6_000_000);
+    let out_move = host.pointer_event(ContactPhase::Move, PointerButton::Primary, outside, viewport, t0 + 6_100_000);
+    publish_dialog(&mut host, &mut session, out_move, &mut snap, t0 + 6_150_000);
+    let back_move = host.pointer_event(ContactPhase::Move, PointerButton::Primary, first_pt, viewport, t0 + 6_200_000);
+    publish_dialog(&mut host, &mut session, back_move, &mut snap, t0 + 6_250_000);
+    let back_up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, first_pt, viewport, t0 + 6_300_000);
+    publish_dialog(&mut host, &mut session, back_up, &mut snap, t0 + 6_350_000);
 
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, first_pt, viewport, 7_000_000);
-    let second_tear = host.pointer_event(ContactPhase::Move, PointerButton::Primary, outside, viewport, 7_100_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, first_pt, viewport, t0 + 7_000_000);
+    let second_tear = host.pointer_event(ContactPhase::Move, PointerButton::Primary, outside, viewport, t0 + 7_100_000);
     for a in second_tear.ui_actions().cloned() {
         session.dispatch(a).expect("second bubble grab must succeed after return-inside-library release");
     }
-    let esc = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 7_200_000);
+    let esc = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, t0 + 7_200_000);
     for a in esc.ui_actions().cloned() {
         session.dispatch(a).expect("escape cancels torn-off bubble drag");
     }
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 7_300_000);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, t0 + 7_300_000);
 
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, first_pt, viewport, 8_000_000);
-    let third_tear = host.pointer_event(ContactPhase::Move, PointerButton::Primary, outside, viewport, 8_100_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, first_pt, viewport, t0 + 8_000_000);
+    let third_tear = host.pointer_event(ContactPhase::Move, PointerButton::Primary, outside, viewport, t0 + 8_100_000);
     for a in third_tear.ui_actions().cloned() {
         session.dispatch(a).expect("third bubble grab must succeed after Escape cancels torn-off drag");
     }
-    let third_up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, outside, viewport, 8_200_000);
+    let third_up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, outside, viewport, t0 + 8_200_000);
     for a in third_up.ui_actions().cloned() {
         let _ = session.dispatch(a);
     }
@@ -18140,7 +18137,7 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
     session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
     session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Brush } }).unwrap();
     session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 9_000_000);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, t0 + 9_000_000);
     let groups_before: Vec<_> = snap.brush.tool_set.groups.iter().filter_map(|g| g.set_key()).collect();
     assert!(groups_before.len() >= 2);
     let chip_rects: Vec<_> = host.build_accessibility_tree().nodes.into_iter().filter_map(|(_, n)| {
@@ -18155,10 +18152,10 @@ fn brush_library_drag_reorder_semantics_spring_load_timer_and_tear_off_recovery(
     let (_, c1) = chip_rects.iter().find(|(i, _)| *i == 1).expect("second tool set chip rect");
     let c0_pt = [c0.x + c0.width * 0.5, c0.y + c0.height * 0.5];
     let before_c1 = [c1.x + 4.0, c1.y + c1.height * 0.5];
-    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, c0_pt, viewport, 9_100_000);
-    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, before_c1, viewport, 9_200_000);
-    let chip_drop = host.pointer_event(ContactPhase::Up, PointerButton::Primary, before_c1, viewport, 9_300_000);
-    publish_dialog(&mut host, &mut session, chip_drop, &mut snap, 9_400_000);
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, c0_pt, viewport, t0 + 9_100_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, before_c1, viewport, t0 + 9_200_000);
+    let chip_drop = host.pointer_event(ContactPhase::Up, PointerButton::Primary, before_c1, viewport, t0 + 9_300_000);
+    publish_dialog(&mut host, &mut session, chip_drop, &mut snap, t0 + 9_400_000);
     let groups_after: Vec<_> = snap.brush.tool_set.groups.iter().filter_map(|g| g.set_key()).collect();
     assert_eq!(groups_after, groups_before, "dragging chip C0 before C1 must keep [C0, C1, ...]");
 }
@@ -18347,7 +18344,7 @@ fn every_non_bubble_circle_corner_draw_command_is_a_true_circle_or_pill() {
             let _ = host.build_scene(viewport, 1.0, Some(dark), 0);
             assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(40.0, 4.0, 40.0, 28.0), 10));
             let popup = host
-                .popup_scene(ctk::PopupSlot::Menu, Some(dark), 1.0)
+                .menu_scene(Some(dark), 1.0)
                 .expect("open File popup menu scene");
             check_scene(&format!("FileMenuPopover ({theme})"), &popup);
             assert!(
@@ -18596,7 +18593,7 @@ fn dialog_open_zoom_keeps_rigid_uniform_transform_and_constant_interior_layout()
         .into_iter()
         .map(|dt| {
             let _ = host.build_scene(menu_vp, 1.0, Some(false), open_ns + dt * ms);
-            (dt, host.popup_scene(ctk::PopupSlot::Menu, Some(false), 1.0).unwrap())
+            (dt, host.menu_scene(Some(false), 1.0).unwrap())
         })
         .collect();
     let settled_popup = &popup_frames.last().unwrap().1;
@@ -20620,6 +20617,7 @@ fn brush_drawer_scales_with_opener_tile_across_small_sketch_medium_and_large() {
     snap = snap_from(&mut session, Some(&snap), 11);
     host.update_snapshot(snap.clone(), now + 700_000_000);
     let _ = host.build_scene(viewport, 1.0, Some(true), now + 800_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), now + 800_000_000 + dialog_spring_ns(true));
     let floating_lib = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
     let floating_set_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(floating_lib.sets[0].key))), T::Activate));
     let floating_brush_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Brush(floating_lib.brushes[0].id))), T::Activate));

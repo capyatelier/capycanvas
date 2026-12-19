@@ -49,17 +49,28 @@ impl PopupFade {
         (opacity.to_bits(), scale.to_bits(), travel.to_bits())
     }
 
-    pub(crate) fn apply(&self, scene: &mut SceneTransaction, anchor: Rect, bounds: Rect) {
+    fn frame_in(&self, anchor: Rect, bounds: Rect, local: bool) -> (f32, [f32; 2], [f32; 2]) {
         let (opacity, scale, travel) = self.sample();
+        let origin = if local { [bounds.x, bounds.y] } else { [0.0, 0.0] };
         let pivot = [
-            (anchor.x + anchor.width * 0.5 - bounds.x).clamp(0.0, bounds.width),
-            (anchor.y + anchor.height * 0.5 - bounds.y).clamp(0.0, bounds.height),
+            (anchor.x + anchor.width * 0.5).clamp(bounds.x, bounds.max_x()) - origin[0],
+            (anchor.y + anchor.height * 0.5).clamp(bounds.y, bounds.max_y()) - origin[1],
         ];
-        let toward_anchor = if pivot[1] * 2.0 < bounds.height { -travel } else { travel };
+        let toward_anchor = if (pivot[1] + origin[1] - bounds.y) * 2.0 < bounds.height { -travel } else { travel };
+        let (translation, scale) = crate::SurfaceFrame { opacity, scale, offset: [0.0, toward_anchor] }.transform(pivot);
+        (opacity, translation, scale)
+    }
+
+    pub(crate) fn window_frame(&self, anchor: Rect, bounds: Rect) -> (f32, [f32; 2], [f32; 2]) {
+        self.frame_in(anchor, bounds, false)
+    }
+
+    pub(crate) fn apply(&self, scene: &mut SceneTransaction, anchor: Rect, bounds: Rect) {
+        let (opacity, translation, scale) = self.frame_in(anchor, bounds, true);
         if self.exit { scene.hit_regions = HitTestRegions::default(); }
         scene.effects.set_opacity(EffectId::ROOT, opacity);
         scene.effects.resolve();
-        scene.transforms.set_node(TransformId::ROOT, None, [pivot[0] * (1.0 - scale), pivot[1] * (1.0 - scale) + toward_anchor], [scale, scale]);
+        scene.transforms.set_node(TransformId::ROOT, None, translation, scale);
         scene.transforms.resolve();
     }
 }

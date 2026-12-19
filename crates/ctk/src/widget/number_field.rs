@@ -616,6 +616,16 @@ impl<K, P> Default for NumericControlsState<K, P> {
     }
 }
 
+pub fn step_numeric_key<P: NumberFieldPolicy>(key: &KeyPress, value: f32, policy: &P) -> Option<f32> {
+    use crate::text_edit::{KEYSYM_END, KEYSYM_HOME};
+    if key.modifiers.chorded() { return None; }
+    Some(match key.keysym {
+        KEYSYM_HOME => policy.value_at(f64::from(value), 0.0),
+        KEYSYM_END => policy.value_at(f64::from(value), 1.0),
+        _ => policy.step(f64::from(value), slider_key_steps(key)?, false),
+    } as f32)
+}
+
 impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
     pub const fn new() -> Self {
         Self {
@@ -708,11 +718,7 @@ impl<K: Clone + PartialEq, P: NumberFieldPolicy> NumericControlsState<K, P> {
         let edit = crate::text_edit::activation_key(key);
         if !edit && !matches!(key.keysym, KEYSYM_HOME | KEYSYM_END) && slider_key_steps(key).is_none() { return None; }
         let step_slider = |id: K, value: f32, policy: &P| -> Option<NumericControlsUpdate<K>> {
-            let value = match key.keysym {
-                KEYSYM_HOME => policy.value_at(f64::from(value), 0.0),
-                KEYSYM_END => policy.value_at(f64::from(value), 1.0),
-                _ => policy.step(f64::from(value), slider_key_steps(key)?, false),
-            } as f32;
+            let value = step_numeric_key(key, value, policy)?;
             Some(Update::intent(NumericControlAction::DirectValue { id, value }).with_rebuild())
         };
         match target(edit)? {

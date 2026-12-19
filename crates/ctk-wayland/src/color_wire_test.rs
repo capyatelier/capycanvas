@@ -43,7 +43,7 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
             feedback::REQ_GET_PREFERRED_PARAMETRIC_OPCODE
         };
         server.event(manager, manager::EVT_DONE_OPCODE, &[]);
-        assert_eq!(surfaces.len(), 3);
+        assert_eq!(surfaces.len(), 2);
         let mut watches = Vec::new();
         let mut images = Vec::new();
         for &surface in &surfaces[1..] {
@@ -78,39 +78,38 @@ fn preferred_color_changes_repaint_only_the_current_native_surface_on_v1_and_v3(
             _ => None,
         }).collect::<Vec<_>>();
 
-        let menu = open_info(&mut server, images[0], 11);
-        let tip = open_info(&mut server, images[1], 12);
-        fields(&mut server, menu, P::Srgb, T::Srgb);
+        let tip = open_info(&mut server, images[0], 11);
         fields(&mut server, tip, P::Bt2020, T::St2084Pq);
         server.event(tip, info::EVT_DONE_OPCODE, &[]);
         server.roundtrip(1);
         assert_eq!(updates(), [(Some(PopupSlot::Tooltip), Rec2100Pq)]);
 
         let next = change(&mut server, 0, 13);
-        let next_menu = open_info(&mut server, next, 13);
-        fields(&mut server, next_menu, P::DisplayP3, T::ExtSrgb);
-        server.event(next_menu, info::EVT_DONE_OPCODE, &[]);
-        server.event(menu, info::EVT_DONE_OPCODE, &[]);
+        let next_tip = open_info(&mut server, next, 13);
+        fields(&mut server, next_tip, P::DisplayP3, T::ExtSrgb);
+        server.event(next_tip, info::EVT_DONE_OPCODE, &[]);
         server.event(toplevel, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[700, 500, 0]);
         server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[100]);
         server.roundtrip(2);
-        assert_eq!(updates(), [(Some(PopupSlot::Menu), Rec2100Pq)]);
+        assert_eq!(updates(), []);
 
         let unknown = change(&mut server, 0, 15);
         let unknown = open_info(&mut server, unknown, 15);
         server.event(unknown, info::EVT_TF_NAMED_OPCODE, &[99]);
         server.event(unknown, info::EVT_DONE_OPCODE, &[]);
-        let failed = change(&mut server, 1, 16);
-        server.event(failed, description::EVT_FAILED_OPCODE, &[0, 1, 0]);
         server.roundtrip(3);
-        assert_eq!(updates(), [(Some(PopupSlot::Menu), Srgb), (Some(PopupSlot::Tooltip), Srgb)]);
+        assert_eq!(updates(), [(Some(PopupSlot::Tooltip), Srgb)]);
+        let failed = change(&mut server, 0, 16);
+        server.event(failed, description::EVT_FAILED_OPCODE, &[0, 1, 0]);
+        server.roundtrip(4);
+        assert_eq!(updates(), []);
         assert!(ready.compositor.srgb_description(None).is_none());
         if version == 3 {
             use wayland_protocols::wp::color_management::v1::client::{
                 wp_color_management_surface_v1 as surface, wp_image_description_creator_params_v1 as params,
             };
             let compositor = ready.compositor;
-            let slot = Some(PopupSlot::Menu);
+            let slot = Some(PopupSlot::Tooltip);
             let init = std::thread::spawn(move || {
                 let fallback = compositor.srgb_description(slot).unwrap();
                 compositor.flush();

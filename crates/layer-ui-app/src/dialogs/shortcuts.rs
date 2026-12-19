@@ -432,7 +432,12 @@ mod tests {
         fn open(page: SettingsPage, viewport: [f32; 2]) -> Self {
             let mut m = Mounted { session: test_session_for_viewport(Platform::Gtk, viewport.map(|v| v as u32)), host: WorkspaceHost::new(), t: 0, viewport };
             m.sync([UiAction::OpenSettings { page }]);
+            m.settle();
             m
+        }
+        fn settle(&mut self) {
+            self.t += 600_000_000;
+            let _ = self.host.build_scene(self.viewport, 1.0, Some(true), self.t);
         }
         fn sync(&mut self, actions: impl IntoIterator<Item = UiAction>) {
             for action in actions { self.session.dispatch(action).unwrap(); }
@@ -698,6 +703,7 @@ mod tests {
     fn d11_the_action_picker_search_stays_pinned_while_its_list_scrolls() {
         let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         m.sync([preference(PreferenceAction::OpenActionPicker { trigger: "touch.tap.2".into() })]);
+        m.settle();
         let before = m.hit(D::PickerSearch, FormTarget::Field).expect("the picker search");
         let card = m.sheet();
         assert!(before.width <= layer_ui_kit::CapyTheme::light_default().metrics.form.top_bar_width, "GTK clamps the search bar to 400 px");
@@ -903,20 +909,25 @@ mod tests {
         let mut m = Mounted::open(SettingsPage::Shortcuts, VIEWPORT);
         let [width, tallest] = layer_ui::SHORTCUT_SHEET_SIZE;
         m.sync([preference(PreferenceAction::EditShortcut { id: layer_ui::CommandId::Redo.shortcut_id() })]);
+        m.settle();
         assert!(!m.view().shortcut_editor.as_ref().unwrap().gestures.is_empty());
         let editor = m.sheet();
         let id = m.view().shortcuts.iter().find(|row| !row.bindings.is_empty() && row.id != layer_ui::CommandId::Redo.shortcut_id()
             && !row.shortcut.contains('·')).unwrap().id.clone();
         m.sync([PreferenceAction::CloseShortcutEditor, PreferenceAction::EditShortcut { id }].map(preference));
+        m.settle();
         let plain = m.sheet();
         assert_eq!([editor.width, plain.width], [width; 2]);
         assert!(plain.height < editor.height && editor.height < tallest, "the editor grows with its gesture group: {plain:?} {editor:?}");
         m.sync([PreferenceAction::CloseShortcutEditor, PreferenceAction::AddModifierKey].map(preference));
+        m.settle();
         let capture = m.sheet();
         assert!(capture.width == width && capture.height < plain.height, "the modifier recorder is only its prompt: {capture:?}");
         m.sync([PreferenceAction::CloseModifierKey, PreferenceAction::OpenActionPicker { trigger: "touch.tap.2".into() }].map(preference));
+        m.settle();
         assert_eq!([m.sheet().width, m.sheet().height], [width, tallest], "the action list fills the shared sheet size");
         m.sync([PreferenceAction::CloseActionPicker, PreferenceAction::KeymapDetails { open: true }].map(preference));
+        m.settle();
         assert_eq!([m.sheet().width, m.sheet().height], [width, tallest]);
     }
 

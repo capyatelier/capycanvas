@@ -1,4 +1,5 @@
 use std::hash::Hash;
+use std::sync::Arc;
 
 use accesskit::{Action, HasPopup, Node, NodeId, Role};
 use ctk_scene::{IconId, PopupOutline, PopupPointer, Radii, Rect, SceneTransaction, Size};
@@ -452,6 +453,10 @@ impl<M, A> PopupModel<M, A> {
         Rect::new(0., inset, w, h - 2. * inset)
     }
 
+    pub(super) fn row_clip(&self, pane: Rect) -> Rect {
+        self.row_viewport().translate(pane.x, pane.y).intersect(pane)
+    }
+
     fn hit_item(&self, pos: [f32; 2]) -> Option<usize> {
         if !self.row_viewport().contains(pos) { return None; }
         self.items
@@ -527,19 +532,17 @@ struct MenuTouchTarget {
     has_tooltip: bool,
 }
 
-#[derive(Clone, Debug)]
-struct MountedSurface {
-    generation: u64,
-    spec: crate::PopupSurfaceSpec,
-    scene: SceneTransaction,
-    bounds: Rect,
+#[derive(Clone, Copy, Debug)]
+struct MenuPaneFrame {
+    level: usize,
+    placed: Rect,
+    outline: PopupOutline,
+    translation: [f32; 2],
+    scale: f32,
 }
 
 #[derive(Clone, Debug)]
-enum ExitContent<M, A> { Menus(Vec<PopupModel<M, A>>), Surface(Box<MountedSurface>) }
-
-#[derive(Clone, Debug)]
-struct PopupExit<M, A> { content: ExitContent<M, A>, fade: PopupFade }
+struct PopupExit<M, A> { menus: Vec<PopupModel<M, A>>, fade: PopupFade }
 
 #[derive(Clone, Copy, Debug)]
 struct PopupMorph { from: Rect, bounds: Rect, travel: f32, settle: crate::DragSettle, now_ns: u64 }
@@ -571,7 +574,6 @@ pub struct PopupStack<M, A> {
     entrance: Option<PopupFade>,
     morph: Option<PopupMorph>,
     exit: Option<PopupExit<M, A>>,
-    dismissed_surface: Option<u64>,
     hint: Option<PopupFade>,
     reduced_motion: bool,
     tooltip: TooltipPhase<M, A>,
@@ -581,7 +583,6 @@ pub struct PopupStack<M, A> {
     last_viewport: Option<Rect>,
     next_id: u64,
     menu_surface_id: u64,
-    mounted_surface: Option<MountedSurface>,
     content_rev: u64,
 }
 
@@ -596,7 +597,6 @@ impl<M, A> Default for PopupStack<M, A> {
             entrance: None,
             morph: None,
             exit: None,
-            dismissed_surface: None,
             hint: None,
             reduced_motion: false,
             tooltip: TooltipPhase::Idle,
@@ -606,7 +606,6 @@ impl<M, A> Default for PopupStack<M, A> {
             last_viewport: None,
             next_id: 1,
             menu_surface_id: 0,
-            mounted_surface: None,
             content_rev: 1,
         }
     }
@@ -926,14 +925,57 @@ impl<M, A> PopupStack<M, A> {
         true
     }
 
-    pub(crate) fn hit_pane(&self, pos: [f32; 2]) -> Option<(usize, Option<usize>)> {
-        let bounds = self.menu_bounds()?;
-        let viewport = self.viewport();
-        let world = [pos[0] + bounds.x, pos[1] + bounds.y];
-        self.visible_menus().rev().find_map(|(level, pane)| {
-            let at = pane.placement(viewport);
-            let surface = PopoverSurface::new(at.rect, self.pane_pointer(level, pane, at), self.last_style.as_ref()?);
-            surface.outline.contains(world).then(|| (level, pane.hit_item([world[0] - at.rect.x, world[1] - at.rect.y])))
+    fn menu_frame_transform(
+        &self,
+        menus: &[PopupModel<M, A>],
+        fade: Option<PopupFade>,
+        morph: Option<PopupMorph>,
+    ) -> Option<(Rect, f32, [f32; 2], f32)> {
+        let bounds = morph.map(|m| m.bounds).or_else(|| self.panes_bounds(menus))?;
+        let (opacity, translation, scale) = match (fade, menus.first()) {
+            (Some(fade), Some(root)) => {
+                let (opacity, translation, [scale, _]) = fade.window_frame(root.anchor_rect, bounds);
+                (opacity, translation, scale)
+            }
+            _ => (1.0, [0.0, 0.0], 1.0),
+        };
+        Some((bounds, opacity, translation, scale))
+    }
+
+    fn pane_frames(
+        &self,
+        menus: &[PopupModel<M, A>],
+        fade: Option<PopupFade>,
+        morph: Option<PopupMorph>,
+    ) -> Option<(Rect, f32, Vec<MenuPaneFrame>)> {
+        let (bounds, opacity, translation, scale) = self.menu_frame_transform(menus, fade, morph)?;
+        let vp = self.viewport();
+        let style = self.last_style.as_ref();
+        let frames = visible_panes(menus).map(|(level, pane)| {
+            let settled = pane.placement(vp);
+            let at = PopupMorph::placed(morph, level, settled);
+            let outline = style.map_or_else(
+                || PopupOutline::rectangular(at.rect),
+                |style| PopoverSurface::new(at.rect, self.pane_pointer(level, pane, at), style).outline,
+            );
+            MenuPaneFrame { level, placed: at.rect, outline, translation, scale }
+        }).collect();
+        Some((bounds, opacity, frames))
+    }
+
+    pub(crate) fn hit_pane(&self, world: [f32; 2]) -> Option<(usize, Option<usize>)> {
+        self.last_style.as_ref()?;
+        let (_, _, frames) = self.pane_frames(&self.menus, self.entrance, self.morph)?;
+        frames.into_iter().rev().find_map(|frame| {
+            let pane = &self.menus[frame.level];
+            frame.outline.transformed(frame.translation, frame.scale).contains(world).then(|| {
+                let inv = if frame.scale > 0.0 { 1.0 / frame.scale } else { 1.0 };
+                let local = [
+                    (world[0] - frame.translation[0]) * inv - frame.placed.x,
+                    (world[1] - frame.translation[1]) * inv - frame.placed.y,
+                ];
+                (frame.level, pane.hit_item(local))
+            })
         })
     }
 
@@ -969,18 +1011,18 @@ impl<M, A> PopupStack<M, A> {
         scrolled | self.follow_pointer()
     }
 
-    pub fn pointer_moved(&mut self, pos: [f32; 2]) -> bool
+    pub fn pointer_moved(&mut self, world: [f32; 2]) -> bool
     where M: Clone, A: Clone,
     {
-        self.pointer = self.menu_bounds().map(|bounds| [pos[0] + bounds.x, pos[1] + bounds.y]);
-        self.hover_menu_item(self.hit_pane(pos))
+        self.pointer = (!self.menus.is_empty()).then_some(world);
+        self.hover_menu_item(self.hit_pane(world))
     }
 
-    pub fn pointer_moved_at(&mut self, pos: [f32; 2], tooltip_style: &TooltipStyle, now_ns: u64) -> bool
+    pub fn pointer_moved_at(&mut self, world: [f32; 2], tooltip_style: &TooltipStyle, now_ns: u64) -> bool
     where M: Clone, A: Clone,
     {
-        self.pointer = self.menu_bounds().map(|bounds| [pos[0] + bounds.x, pos[1] + bounds.y]);
-        let hit = self.hit_pane(pos);
+        self.pointer = (!self.menus.is_empty()).then_some(world);
+        let hit = self.hit_pane(world);
         let hovered = self.hover_menu_item(hit);
         let tip = self.derive_menu_tooltip(hit, tooltip_style, now_ns);
         hovered | tip
@@ -1058,21 +1100,20 @@ impl<M, A> PopupStack<M, A> {
     where M: Clone, A: Clone,
     {
         let pointer_last = self.menus.last().is_some_and(|top| !top.highlight.keyboard());
-        match self.pointer.filter(|_| pointer_last).zip(self.menu_bounds()) {
-            Some(([x, y], bounds)) => self.hover_menu_item(self.hit_pane([x - bounds.x, y - bounds.y])),
+        match self.pointer.filter(|_| pointer_last) {
+            Some(world) => self.hover_menu_item(self.hit_pane(world)),
             None => false,
         }
     }
 
-    pub fn touch_menu(&mut self, contact: u64, phase: PointerPhase, pos: [f32; 2], device_ns: u64, policy: Policy) -> Option<[f32; 2]> {
-        let bounds = self.menu_bounds()?;
-        let world = [pos[0] + bounds.x, pos[1] + bounds.y];
+    pub fn touch_menu(&mut self, contact: u64, phase: PointerPhase, world: [f32; 2], device_ns: u64, policy: Policy) -> Option<[f32; 2]> {
+        if self.menus.is_empty() { return None; }
         if phase == PointerPhase::Down {
             if self.tooltip_from_menu {
                 self.close_tooltip();
             }
             if self.touch.is_none() {
-                let target = self.hit_pane(pos).map(|(level, row)| {
+                let target = self.hit_pane(world).map(|(level, row)| {
                     let pane = &self.menus[level];
                     let has_tooltip = row.and_then(|idx| pane.items.get(idx))
                         .is_some_and(|item| item.is_interactive() && item.tooltip.as_ref().is_some_and(|tip| !tip.is_empty()));
@@ -1106,7 +1147,7 @@ impl<M, A> PopupStack<M, A> {
             self.touch = Some(touch);
         } else if touch.contacts.stationary() && touch.contacts.decided() != Some(Intent::Hold) {
             let initial_hit = pane.map(|(level, target)| (level, target.row));
-            if self.hit_pane(pos) == initial_hit { return Some(pos); }
+            if self.hit_pane(world) == initial_hit { return Some(world); }
         }
         None
     }
@@ -1271,9 +1312,8 @@ impl<M, A> PopupStack<M, A> {
             self.close_tooltip();
         }
         let menus = std::mem::take(&mut self.menus);
-        let dismissed = menus.first().is_some_and(|root| Some(root.id) == self.dismissed_surface);
-        self.exit = self.last_style.filter(|_| !dismissed).and_then(|style| PopupFade::exit(style.motion, self.reduced_motion, self.entrance))
-            .map(|fade| PopupExit { content: ExitContent::Menus(menus), fade });
+        self.exit = self.last_style.and_then(|style| PopupFade::exit(style.motion, self.reduced_motion, self.entrance))
+            .map(|fade| PopupExit { menus, fade });
         self.touch = None;
         self.pointer = None;
         self.opener = None;
@@ -1303,9 +1343,54 @@ impl<M, A> PopupStack<M, A> {
 
     pub fn is_animating(&self) -> bool { self.entrance.is_some() || self.morph.is_some() || self.exit.is_some() || self.hint.is_some() }
 
-    pub fn surface_dismissed(&mut self, surface_id: u64) -> bool {
-        self.dismissed_surface = Some(surface_id);
-        self.exit.take_if(|exit| exit.surface_id() == surface_id).is_some()
+    pub fn menu_generation(&self) -> Option<u64> {
+        (!self.menus.is_empty()).then_some(self.menu_surface_id)
+    }
+
+    pub fn menu_matches(&self, generation: u64, rows_id: Option<u64>, pos: Option<[f32; 2]>) -> bool {
+        if self.menu_generation() != Some(generation) { return false; }
+        let Some(rows_id) = rows_id else { return true };
+        match pos {
+            Some(pos) => self.hit_pane(pos).is_some_and(|(level, _)| self.menus[level].rows_id == rows_id),
+            None => self.visible_menus().any(|(_, pane)| pane.rows_id == rows_id),
+        }
+    }
+
+    pub fn menu_matches_row(&self, generation: u64, rows_id: u64, row: Option<usize>, pos: [f32; 2]) -> bool {
+        if self.menu_generation() != Some(generation) { return false; }
+        self.hit_pane(pos).is_some_and(|(level, live_row)| self.menus[level].rows_id == rows_id && live_row == row)
+    }
+
+    pub fn menu_matches_touch(&self, generation: u64, rows_id: u64, phase: PointerPhase, row: Option<usize>, pos: [f32; 2]) -> bool {
+        if phase == PointerPhase::Down {
+            self.menu_matches_row(generation, rows_id, row, pos)
+        } else {
+            self.menu_generation() == Some(generation)
+        }
+    }
+
+    pub fn presented_menu(&self) -> Option<ctk_scene::PresentedMenu> {
+        if self.menus.is_empty() { return None; }
+        self.last_style.as_ref()?;
+        let (_, _, frames) = self.pane_frames(&self.menus, self.entrance, self.morph)?;
+        let panes: Vec<ctk_scene::PresentedMenuPane> = frames.into_iter().map(|frame| {
+            let pane = &self.menus[frame.level];
+            let clip = pane.row_clip(frame.placed);
+            let rows: Arc<[(usize, Rect)]> = pane.items.iter().filter(|item| item.is_interactive()).filter_map(|item| {
+                let row = item.rect.translate(frame.placed.x, frame.placed.y - pane.scroll_y).intersect(clip);
+                (!row.is_empty()).then(|| (item.index, row.scale(frame.scale).translate(frame.translation[0], frame.translation[1])))
+            }).collect();
+            ctk_scene::PresentedMenuPane {
+                id: pane.id,
+                rows_id: pane.rows_id,
+                outline: frame.outline.transformed(frame.translation, frame.scale),
+                rows,
+            }
+        }).collect();
+        (!panes.is_empty()).then(|| ctk_scene::PresentedMenu {
+            generation: self.menu_surface_id,
+            panes: panes.into(),
+        })
     }
 
     pub(crate) fn opener_node(&self) -> Option<NodeId> {
@@ -1488,122 +1573,122 @@ impl<M, A> PopupStack<M, A> {
         out
     }
 
-    fn mounted_surface(&self, slot: crate::PopupSlot) -> Option<&MountedSurface> {
-        self.mounted_surface.as_ref().filter(|s| slot == crate::PopupSlot::Menu && s.spec.id == self.menu_surface_id)
-    }
-
     pub fn menu_takes_input(&self) -> bool {
-        !self.menus.is_empty() || self.mounted_surface(crate::PopupSlot::Menu).is_some()
-    }
-
-    pub fn mounted_surface_generation(&self) -> Option<u64> {
-        self.mounted_surface(crate::PopupSlot::Menu).map(|s| s.generation)
-    }
-
-    pub fn sync_mounted_surface<C: crate::Component>(
-        &mut self, components: &mut crate::Components<C>, parent: &mut SceneTransaction, motion: crate::PopupMotion, now_ns: u64,
-    ) {
-        let old = self.mounted_surface.take();
-        self.mounted_surface = parent.hit_regions.1.filter(|_| self.menus.is_empty()).and_then(|receipt| {
-            let (bounds, scene) = components.take_overlay_surface(receipt.generation, parent)?;
-            let previous = old.as_ref().filter(|s| s.generation == receipt.generation && s.spec.id == self.menu_surface_id);
-            if previous.is_none() {
-                self.entrance = PopupFade::enter(motion, self.reduced_motion, now_ns);
-                self.exit = None;
-                self.step_motion(now_ns);
-            }
-            let id = previous.map_or_else(|| self.reserve_menu_surface(), |s| s.spec.id);
-            let content_rev = previous.map_or(1, |s| s.spec.content_rev.saturating_add(u64::from(s.scene != scene)));
-            let spec = crate::PopupSurfaceSpec {
-                id, anchor_rect: receipt.opener, placed_origin: Some([bounds.x, bounds.y]),
-                logical_size: [bounds.width.ceil() as u32, bounds.height.ceil() as u32],
-                grab: false, opened_input_ns: 0, content_rev, scale_bits: scene.display_list.scale.to_bits(),
-            };
-            Some(MountedSurface { generation: receipt.generation, spec, scene, bounds })
-        });
-        if self.mounted_surface.is_none() && self.menus.is_empty() && let Some(old) = old.clone().filter(|old| Some(old.spec.id) != self.dismissed_surface) {
-            self.exit = PopupFade::exit(motion, self.reduced_motion, self.entrance.take())
-                .map(|fade| PopupExit { content: ExitContent::Surface(Box::new(old)), fade });
-        }
-        let before = old.as_ref().map(|s| s.bounds);
-        let after = self.mounted_surface.as_ref().map(|s| s.bounds);
-        if before != after && !parent.full_redraw {
-            parent.dirty_rects.extend(before.into_iter().chain(after));
-        }
+        !self.menus.is_empty()
     }
 
     pub fn surface_spec(&self, slot: crate::PopupSlot, scale: f32, theme_revision: impl FnOnce() -> u64) -> Option<crate::PopupSurfaceSpec> {
-        let exiting = self.exit.as_ref().filter(|_| slot == crate::PopupSlot::Menu && self.menus.is_empty() && self.mounted_surface.is_none());
-        if let Some(surface) = self.mounted_surface(slot).or_else(|| exiting.and_then(PopupExit::surface)) {
-            let fade = self.entrance.or(exiting.map(|exit| exit.fade)).map(|fade| fade.revision());
-            return Some(crate::PopupSurfaceSpec { content_rev: crate::hash_key((surface.spec.content_rev, fade)), ..surface.spec });
-        }
-        let (model, bounds, fade) = match slot {
-            crate::PopupSlot::Menu => match exiting.and_then(PopupExit::menus) {
-                Some(menus) => (menus.first()?, self.panes_bounds(menus)?, exiting.map(|exit| exit.fade)),
-                None => (self.root_menu()?, self.menu_bounds()?, self.entrance),
-            },
-            crate::PopupSlot::Tooltip => {
-                let tip = self.tooltip()?;
-                (tip, tip.placed_rect(self.viewport()), self.hint)
-            }
-        };
+        let crate::PopupSlot::Tooltip = slot;
+        let tip = self.tooltip()?;
+        let bounds = tip.placed_rect(self.viewport());
         Some(crate::PopupSurfaceSpec {
-            id: model.id, anchor_rect: model.anchor_rect, opened_input_ns: model.opened_input_ns,
+            id: tip.id, anchor_rect: tip.anchor_rect, opened_input_ns: tip.opened_input_ns,
             placed_origin: Some([bounds.x, bounds.y]),
             logical_size: [bounds.width.ceil() as u32, bounds.height.ceil() as u32],
-            grab: model.grab, scale_bits: scale.to_bits(),
-            content_rev: crate::hash_key((self.content_rev(), theme_revision(), fade.map(|fade| fade.revision()))),
+            grab: tip.grab, scale_bits: scale.to_bits(),
+            content_rev: crate::hash_key((self.content_rev(), theme_revision(), self.hint.map(|fade| fade.revision()))),
         })
     }
 
-    pub fn surface_scene<C: Copy, Th>(&self, slot: crate::PopupSlot, class: C, scale: f32, theme: &Th) -> Option<SceneTransaction>
+    pub fn surface_scene<C: Copy, Th>(&self, slot: crate::PopupSlot, _class: C, scale: f32, theme: &Th) -> Option<SceneTransaction>
     where Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog + crate::style::TooltipCatalog {
-        let exiting = self.exit.as_ref().filter(|_| slot == crate::PopupSlot::Menu && self.menus.is_empty() && self.mounted_surface.is_none());
-        if let Some(surface) = self.mounted_surface(slot).or_else(|| exiting.and_then(PopupExit::surface)) {
-            let mut scene = surface.scene.clone();
-            if let Some(fade) = self.entrance.or(exiting.map(|exit| exit.fade)) { fade.apply(&mut scene, surface.spec.anchor_rect, surface.bounds); }
-            return Some(scene);
-        }
-        match slot {
-            crate::PopupSlot::Menu => match exiting {
-                Some(exit) => self.panes_scene(exit.menus()?, Some(exit.fade), None, class, scale, theme),
-                None => self.panes_scene(&self.menus, self.entrance, self.morph, class, scale, theme),
-            },
-            crate::PopupSlot::Tooltip => {
-                let tip = self.tooltip()?;
-                let mut scene = super::TooltipPopup { class: Default::default(), popup: tip, scale }.scene(theme);
-                if let Some(fade) = self.hint { fade.apply(&mut scene, tip.anchor_rect, tip.placed_rect(self.viewport())); }
-                Some(scene)
-            }
-        }
+        let crate::PopupSlot::Tooltip = slot;
+        let tip = self.tooltip()?;
+        let mut scene = super::TooltipPopup { class: Default::default(), popup: tip, scale }.scene(theme);
+        if let Some(fade) = self.hint { fade.apply(&mut scene, tip.anchor_rect, tip.placed_rect(self.viewport())); }
+        Some(scene)
     }
 
-    fn panes_scene<C: Copy, Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog>(
-        &self, menus: &[PopupModel<M, A>], fade: Option<PopupFade>, morph: Option<PopupMorph>, class: C, scale: f32, theme: &Th,
-    ) -> Option<SceneTransaction> {
-        let bounds = match morph { Some(morph) => morph.bounds, None => self.panes_bounds(menus)? };
-        let viewport = self.viewport();
-        let size = [bounds.width.ceil() as u32, bounds.height.ceil() as u32];
+    pub fn paint_menus_in_window<C: Copy, Th, T, O>(
+        &self,
+        target: &mut crate::retained::SubtreeSpliceTarget<'_, T, O>,
+        viewport: [f32; 2],
+        scale: f32,
+        class: C,
+        theme: &Th,
+    ) -> Option<(Rect, u64)>
+    where
+        Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog,
+    {
+        let (menus, fade, morph) = if !self.menus.is_empty() {
+            (&self.menus, self.entrance, self.morph)
+        } else if let Some(exit) = &self.exit {
+            (&exit.menus, Some(exit.fade), None)
+        } else {
+            return None;
+        };
         let style = self.last_style.as_ref()?;
-        let mut scene = super::popup_scene(size, scale, |ctx, input| {
-            for (level, popup) in visible_panes(menus) {
-                let settled = popup.placement(viewport);
-                let at = PopupMorph::placed(morph, level, settled);
-                let outline = |at: Placement| PopoverSurface::new(at.rect, self.pane_pointer(level, popup, at), style).outline.translated(-bounds.x, -bounds.y);
-                outline(settled).input_rects(|rect| { input.push(rect, true, None); });
-                let outline = outline(at);
-                let pane = outline.rect;
-                MenuPopup { class, popup, scale }.paint_pane(
-                    ctx, theme, &PopoverSurface { outline }, style, level + 1 == menus.len() && popup.keyboard_focus(),
-                );
-                if popup.natural_size[1] > popup.logical_size[1] {
-                    crate::Scrollbar { class: Default::default(), viewport: pane, content_height: popup.natural_size[1] as f32,
-                        offset_y: popup.scroll_y, state: crate::Interaction::NONE }.paint(ctx, theme, crate::widget::ScrollbarPresentation::Always);
-                }
+        let (bounds, opacity, frames) = self.pane_frames(menus, fade, morph)?;
+        let (transform, effect) = match (fade, frames.first()) {
+            (Some(_), Some(first)) => {
+                let tx = target.transforms.push(Some(ctk_scene::TransformId::ROOT), first.translation, [first.scale, first.scale]);
+                let ef = target.effects.push(Some(ctk_scene::EffectId::ROOT), opacity);
+                (tx, ef)
             }
-        });
-        if let (Some(fade), Some(root)) = (fade, menus.first()) { fade.apply(&mut scene, root.anchor_rect, bounds); }
+            _ => (ctk_scene::TransformId::ROOT, ctk_scene::EffectId::ROOT),
+        };
+        let mut builder: crate::retained::SubtreeBuilder<(), ()> = crate::retained::SubtreeBuilder::new(
+            viewport, scale.max(0.5), false, crate::interaction::InteractionSnapshot::empty(),
+        );
+        {
+            let mut ctx = crate::paint::PaintCtx::from_builder(&mut builder);
+            ctx.with_transform(transform, |ctx| {
+                ctx.with_effect(effect, |ctx| {
+                    for frame in &frames {
+                        let popup = &menus[frame.level];
+                        let pane = frame.outline.rect;
+                        MenuPopup { class, popup, scale }.paint_pane(
+                            ctx, theme, &PopoverSurface { outline: frame.outline }, style,
+                            frame.level + 1 == menus.len() && popup.keyboard_focus(),
+                        );
+                        if popup.natural_size[1] > popup.logical_size[1] {
+                            crate::Scrollbar {
+                                class: Default::default(), viewport: pane, content_height: popup.natural_size[1] as f32,
+                                offset_y: popup.scroll_y, state: crate::Interaction::NONE,
+                            }.paint(ctx, theme, crate::widget::ScrollbarPresentation::Always);
+                        }
+                    }
+                });
+            });
+        }
+        let start = target.list.commands.len();
+        let clip_off = target.clips.splice(builder.clips.nodes());
+        for mut cmd in builder.list.commands {
+            let (_, clip, _) = cmd.properties_mut();
+            *clip = clip.map(|id| clip_off.rebase(id));
+            target.list.push(cmd);
+        }
+        let end = target.list.commands.len();
+        let revision = crate::hash_key((
+            self.menu_surface_id,
+            self.content_rev,
+            fade.as_ref().map(PopupFade::revision),
+            morph.map(|m| m.now_ns),
+        ));
+        if end > start {
+            target.list.layers.push(ctk_scene::RetainedLayer {
+                id: crate::hash_key("popup-menu-cascade"),
+                revision,
+                start,
+                end,
+                transform,
+                clip: None,
+                effect,
+                reserved_elevated: true,
+            });
+        }
+        Some((bounds, revision))
+    }
+
+    pub fn menu_scene<C: Copy, Th>(&self, class: C, scale: f32, theme: &Th) -> Option<SceneTransaction>
+    where
+        Th: MenuCatalog<Class = C> + crate::style::ScrollbarCatalog,
+    {
+        let vp = [self.viewport().max_x().max(1.0), self.viewport().max_y().max(1.0)];
+        let mut assembly = crate::SceneAssembly::<(), ()>::new(ctk_scene::TransformTree::new(), vp, scale, 0.0);
+        self.paint_menus_in_window(&mut assembly.splice_target(), vp, scale, class, theme)?;
+        let (mut scene, _) = assembly.finalize(vp, 0, true, 0, &mut crate::PodDamageTracker::default(), &mut crate::CompositorMotionState::default());
+        scene.hit_regions.4 = self.presented_menu();
         Some(scene)
     }
 }
@@ -1657,7 +1742,7 @@ impl PopupA11yIds {
                 }
                 _ => return None,
             }
-            return Some(Update::consumed());
+            return Some(Update::consumed().with_rebuild());
         }
         let (level, index) = self.visible_item(stack, node)?;
         let expanded = stack.expanded_row(level) == Some(index);
@@ -1667,7 +1752,7 @@ impl PopupA11yIds {
                 stack.close_to_depth(level + 1);
                 stack.bump_content_rev();
             }
-            return Some(Update::consumed());
+            return Some(Update::consumed().with_rebuild());
         }
         if !item.is_interactive() { return Some(Update::ignored()); }
         match action {
@@ -1687,16 +1772,16 @@ impl PopupA11yIds {
             }
             _ => return None,
         }
-        Some(Update::consumed())
+        Some(Update::consumed().with_rebuild())
     }
 
     fn emit_menu_items<M,A>(
-        self, popup: &PopupModel<M,A>, placed: Rect,
+        self, popup: &PopupModel<M,A>, frame: &MenuPaneFrame,
         open_row: Option<usize>,
         item_author_id: &impl Fn(&PopupItemLayout<A>) -> String,
         tree: &mut TreeBuilder<()>,
     ) -> Vec<NodeId> {
-        let view = popup.row_viewport().translate(placed.x, placed.y);
+        let view = popup.row_clip(frame.placed);
         let mut item_ids = Vec::with_capacity(popup.items.len());
         for item in &popup.items {
             let iid = self.item_node(popup.rows_id, item.index);
@@ -1709,7 +1794,10 @@ impl PopupA11yIds {
             let mut node = Node::new(role);
             node.set_author_id(item_author_id(item));
             node.set_label(item.label.as_str());
-            node.set_bounds(ak_rect(item.rect.translate(placed.x, placed.y-popup.scroll_y).intersect(view)));
+            let bounds = item.rect.translate(frame.placed.x, frame.placed.y - popup.scroll_y).intersect(view);
+            if !bounds.is_empty() {
+                node.set_bounds(ak_rect(bounds.scale(frame.scale).translate(frame.translation[0], frame.translation[1])));
+            }
             if !item.heading {
                 set_click_enabled(&mut node, item.enabled);
                 node.add_action(Action::ScrollIntoView);
@@ -1737,23 +1825,23 @@ impl PopupA11yIds {
         item_ids
     }
 
-    pub fn tree<M, A>(
+    pub fn menu_tree<M, A>(
         self, stack: &PopupStack<M, A>, focus: NodeId,
         item_author_id: impl Fn(&PopupItemLayout<A>) -> String,
     ) -> Option<accesskit::TreeUpdate> {
-        if stack.top_menu().is_none() && stack.tooltip().is_none() { return None; }
+        stack.top_menu()?;
+        let (_, _, frames) = stack.pane_frames(&stack.menus, stack.entrance, stack.morph)?;
         let mut tree = TreeBuilder::<()>::new(self.root, focus);
-        let vp_rect = stack.viewport();
         let mut parent_node = self.root;
-        for (level, popup) in stack.visible_menus() {
-            let placed = popup.placed_rect(vp_rect);
-            let is_top = level + 1 == stack.depth();
+        for frame in frames {
+            let popup = &stack.menus[frame.level];
+            let is_top = frame.level + 1 == stack.depth();
             let open_row = if is_top { None } else { popup.highlight.index() };
-            let item_ids = self.emit_menu_items(popup, placed, open_row, &item_author_id, &mut tree);
+            let item_ids = self.emit_menu_items(popup, &frame, open_row, &item_author_id, &mut tree);
             let PopupKind::Menu { title, .. } = &popup.kind else { continue };
             let mut menu = Node::new(Role::Menu);
             menu.set_label(title.as_str());
-            menu.set_bounds(ak_rect(placed));
+            menu.set_bounds(ak_rect(frame.placed.scale(frame.scale).translate(frame.translation[0], frame.translation[1])));
             menu.set_clips_children();
             if popup.natural_size[1] > popup.logical_size[1] {
                 menu.set_scroll_y(f64::from(popup.scroll_y));
@@ -1772,15 +1860,29 @@ impl PopupA11yIds {
                 tree.request_focus(FocusPriority::POPUP, popup.highlight.index().map_or(id, |i| self.item_node(popup.rows_id, i)));
             }
         }
-        if let Some(tip) = stack.tooltip()
-            && let PopupKind::Tooltip(content) = &tip.kind
-        {
-            let mut tooltip = Node::new(Role::Tooltip);
-            tooltip.set_label(content.plain());
-            tooltip.set_bounds(ak_rect(tip.placed_rect(vp_rect)));
-            tree.push_child(self.root, self.tooltip, tooltip);
-        }
         Some(tree.finish_update(Node::new(Role::Window)))
+    }
+
+    pub fn tooltip_tree<M, A>(self, stack: &PopupStack<M, A>, focus: NodeId) -> Option<accesskit::TreeUpdate> {
+        let tip = stack.tooltip()?;
+        let PopupKind::Tooltip(content) = &tip.kind else { return None };
+        let mut tree = TreeBuilder::<()>::new(self.root, focus);
+        let mut tooltip = Node::new(Role::Tooltip);
+        tooltip.set_label(content.plain());
+        tooltip.set_bounds(ak_rect(tip.placed_rect(stack.viewport())));
+        tree.push_child(self.root, self.tooltip, tooltip);
+        Some(tree.finish_update(Node::new(Role::Window)))
+    }
+
+    pub fn tree<M, A>(
+        self, stack: &PopupStack<M, A>, focus: NodeId,
+        item_author_id: impl Fn(&PopupItemLayout<A>) -> String,
+    ) -> Option<accesskit::TreeUpdate> {
+        match (self.menu_tree(stack, focus, item_author_id), self.tooltip_tree(stack, focus)) {
+            (Some(mut menu), Some(tip)) => { self.attach(&mut menu, &tip); Some(menu) }
+            (Some(menu), None) => Some(menu),
+            (None, tip) => tip,
+        }
     }
 
     pub fn attach(self, frame: &mut accesskit::TreeUpdate, popup: &accesskit::TreeUpdate) {
@@ -1807,23 +1909,6 @@ impl PopupA11yIds {
 fn visible_panes<M, A>(menus: &[PopupModel<M, A>]) -> impl DoubleEndedIterator<Item = (usize, &PopupModel<M, A>)> {
     let first = menus.iter().rposition(|m| m.page).unwrap_or(0);
     menus.iter().enumerate().skip(first)
-}
-
-impl<M, A> PopupExit<M, A> {
-    fn menus(&self) -> Option<&[PopupModel<M, A>]> {
-        match &self.content { ExitContent::Menus(menus) => Some(menus), ExitContent::Surface(_) => None }
-    }
-
-    fn surface(&self) -> Option<&MountedSurface> {
-        match &self.content { ExitContent::Surface(surface) => Some(surface), ExitContent::Menus(_) => None }
-    }
-
-    fn surface_id(&self) -> u64 {
-        match &self.content {
-            ExitContent::Menus(menus) => menus.first().map_or(0, |root| root.id),
-            ExitContent::Surface(surface) => surface.spec.id,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1868,8 +1953,7 @@ mod tests {
         assert!(pane.logical_size[1] < pane.natural_size[1]);
         let row = pane.items[2].rect;
         let at = pane.placement(viewport).rect;
-        let surface = stack.menu_bounds().unwrap();
-        let start = [at.x - surface.x + row.x + 10., at.y - surface.y + row.y + row.height / 2.];
+        let start = [at.x + row.x + 10., at.y + row.y + row.height / 2.];
         assert_eq!(stack.hit_pane(start), Some((0, Some(2))));
         stack.touch_menu(7, PointerPhase::Down, start, 1, Policy::logical(1.));
         let horizontal = [start[0] + 30., start[1] - 8.];
@@ -1911,23 +1995,19 @@ mod tests {
         let visible = expected.intersect(viewport);
         let bounds = menus.menu_bounds().unwrap();
         assert_eq!(bounds, visible);
-        let spec = menus.surface_spec(crate::PopupSlot::Menu, 1.5, || 0).unwrap();
-        assert_eq!(spec.placed_origin, Some([bounds.x, bounds.y]));
-        assert_eq!(spec.logical_size, [bounds.width as u32, bounds.height as u32]);
-        let scene = menus.surface_scene(crate::PopupSlot::Menu, DefaultClass, 1.5, &theme).unwrap();
+        let scene = menus.menu_scene(DefaultClass, 1.5, &theme).unwrap();
         let actual: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| {
             let DrawCmd::ShadowSdf { offset, .. } = cmd else { return None; };
-            Some((*offset, cmd.world_bounds(&scene.transforms).translate(bounds.x, bounds.y)))
+            Some((*offset, cmd.world_bounds(&scene.transforms)))
         }).collect();
         let expected: Vec<_> = style.surface_shadows.into_iter().flatten().map(|(s, spread)|
             (s.offset, at.rect.shadow_bounds(s.offset, s.blur_radius, spread))).collect();
         assert_eq!(actual, expected);
-        let local = |x, y| [x - bounds.x, y - bounds.y];
         for (point, inside) in [
-            (local(pointer.base[0], pointer.bounds().max_y()-2.), true),
-            (local(at.rect.max_x()+3., at.rect.y+15.), false),
+            ([pointer.base[0], pointer.bounds().max_y() - 2.], true),
+            ([at.rect.max_x() + 3., at.rect.y + 15.], false),
         ] {
-            assert_eq!(scene.hit_regions.opaque_at(point), inside);
+            assert_eq!(scene.hit_regions.menu().unwrap().contains(point), inside);
             assert_eq!(menus.hit_pane(point).is_some(), inside);
         }
     }
@@ -1995,20 +2075,18 @@ mod tests {
         assert_eq!(pointer.bounds().max_y(), anchor.y);
         assert!(pointer.bounds().x >= at.rect.x + style.surface_radius);
         let surface = stack.menu_bounds().unwrap();
-        let local = |x, y| [x - surface.x, y - surface.y];
-        assert_eq!(stack.hit_pane(local(pointer.bounds().x + pointer.bounds().width / 2., anchor.y - 2.)), Some((0, None)));
-        assert_eq!(stack.hit_pane(local(at.rect.max_x() + 1., at.rect.y + 20.)), None);
+        assert_eq!(stack.hit_pane([pointer.bounds().x + pointer.bounds().width / 2., anchor.y - 2.]), Some((0, None)));
+        assert_eq!(stack.hit_pane([at.rect.max_x() + 1., at.rect.y + 20.]), None);
         assert!(surface.max_x() > at.rect.max_x());
-        let native = stack.surface_scene(crate::PopupSlot::Menu, DefaultClass, 1., &DefaultTheme::dark()).unwrap().hit_regions;
-        for (world, expected) in [
-            ([at.rect.x+0.5, at.rect.y+0.5], false),
-            ([at.rect.max_x()+0.5, at.rect.y+20.5], false),
-            ([pointer.bounds().x+pointer.bounds().width/2., anchor.y-2.], true),
-            ([at.rect.x+at.rect.width/2., at.rect.y+15.], true),
+        let hits = stack.menu_scene(DefaultClass, 1., &DefaultTheme::dark()).unwrap().hit_regions;
+        for (point, expected) in [
+            ([at.rect.x + 0.5, at.rect.y + 0.5], false),
+            ([at.rect.max_x() + 0.5, at.rect.y + 20.5], false),
+            ([pointer.bounds().x + pointer.bounds().width / 2., anchor.y - 2.], true),
+            ([at.rect.x + at.rect.width / 2., at.rect.y + 15.], true),
         ] {
-            let point = local(world[0],world[1]);
-            assert_eq!(native.opaque_at(point), expected, "native surface at {world:?}");
-            assert_eq!(stack.hit_pane(point).is_some(), expected, "routed input at {world:?}");
+            assert_eq!(hits.menu().unwrap().contains(point), expected, "window menu at {point:?}");
+            assert_eq!(stack.hit_pane(point).is_some(), expected, "routed input at {point:?}");
         }
         assert!(stack.pane_pointer(1, pane, at).is_none());
         style.has_pointer = false;
@@ -2024,8 +2102,7 @@ mod tests {
         stack.set_viewport(viewport);
         stack.open_menu((), "Menu".into(), vec![(0..12).map(|i| PopupItemSpec::command(i.to_string(), Some(i))).collect()],
             Rect::new(35., 6., 40., 12.), &style, 1);
-        let bounds = stack.menu_bounds().unwrap();
-        let at = stack.root_menu().unwrap().placed_rect(viewport).translate(-bounds.x, -bounds.y);
+        let at = stack.root_menu().unwrap().placed_rect(viewport);
         let still = [at.x + 40., at.y + 60.];
         let under = |stack: &PopupStack<(), u32>| stack.hit_pane(still).and_then(|(_, row)| row);
         assert!(stack.pointer_moved(still));
@@ -2052,11 +2129,10 @@ mod tests {
         stack.set_viewport(viewport);
         stack.open_menu((), "Menu".into(), vec![(0..8).map(|i| PopupItemSpec::command(i.to_string(), Some(i))).collect()],
             Rect::new(35., 6., 40., 12.), &style, 1);
-        let bounds = stack.menu_bounds().unwrap();
-        let at = stack.root_menu().unwrap().placed_rect(viewport).translate(-bounds.x, -bounds.y);
-        assert!(stack.scroll_menu([at.x+40., at.y+20.], 12.));
+        let at = stack.root_menu().unwrap().placed_rect(viewport);
+        assert!(stack.scroll_menu([at.x + 40., at.y + 20.], 12.));
         assert!(stack.set_highlighted_with_mode(Some(0), false));
-        let scene = stack.surface_scene(crate::PopupSlot::Menu, DefaultClass, 1., &theme).unwrap();
+        let scene = stack.menu_scene(DefaultClass, 1., &theme).unwrap();
         let first = scene.display_list.commands.iter().find_map(|cmd| match cmd {
             ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == "0" => run.clip, _ => None,
         }).expect("visible part of the hovered row");
@@ -2091,7 +2167,7 @@ mod tests {
         assert_eq!(frame.focus, ids.item_node(menu.rows_id, 0));
         let theme = DefaultTheme::dark();
         let hover = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::HOVER.with(Interaction::SELECTED, true)).item_fill;
-        let lit = |menus: &PopupStack<(), ()>| menus.surface_scene(crate::PopupSlot::Menu, DefaultClass, 1., &theme).unwrap().display_list.commands.iter()
+        let lit = |menus: &PopupStack<(), ()>| menus.menu_scene(DefaultClass, 1., &theme).unwrap().display_list.commands.iter()
             .any(|c| matches!(c, ctk_scene::DrawCmd::QuadSdf { fill, .. } if *fill == hover.0));
         assert!(!lit(&menus), "a pointer-opened menu paints no highlight on its checked row");
         assert!(menus.set_highlighted_with_mode(Some(0), false));
@@ -2107,16 +2183,15 @@ mod tests {
         let rows = |labels: &[&str]| vec![labels.iter().map(|label| PopupItemSpec::command(*label, Some(()))).collect()];
         let covers = |outer: Rect, inner: Rect| inner.x >= outer.x - 0.01 && inner.y >= outer.y - 0.01 && inner.max_x() <= outer.max_x() + 0.01 && inner.max_y() <= outer.max_y() + 0.01;
         let frame = |menus: &PopupStack<u8, ()>| {
-            let spec = menus.surface_spec(crate::PopupSlot::Menu, 1., || 0).expect("a menu surface on every frame");
-            let scene = menus.surface_scene(crate::PopupSlot::Menu, DefaultClass, 1., &theme).unwrap();
-            let [x, y] = spec.placed_origin.unwrap();
-            let surface = Rect::new(x, y, spec.logical_size[0] as f32, spec.logical_size[1] as f32);
+            let bounds = menus.menu_bounds().expect("menu bounds on every frame");
+            let scene = menus.menu_scene(DefaultClass, 1., &theme).unwrap();
+            let layer = scene.display_list.layers.last().expect("reserved menu layer");
             let pane = scene.display_list.commands.iter().find_map(|command| match command {
                 ctk_scene::DrawCmd::Popover { outline, .. } => Some(outline.rect),
                 _ => None,
-            }).expect("the pane fill").translate(x, y);
-            let input = scene.hit_regions.0.iter().map(|hit| hit.rect).reduce(Rect::union).unwrap().translate(x, y);
-            (spec.id, surface, pane, scene.effects.effective_opacity(ctk_scene::EffectId::ROOT), input)
+            }).expect("the pane fill");
+            let input = scene.hit_regions.menu().unwrap().panes.iter().map(|p| p.outline.rect).reduce(Rect::union).unwrap();
+            (menus.menu_surface_id(), bounds, pane, scene.effects.effective_opacity(layer.effect), input)
         };
         for reduced in [false, true] {
             for step in [16_666_667, 8_333_333, 23 * ms] {
@@ -2138,7 +2213,25 @@ mod tests {
                     let moving = menus.step_motion(now);
                     let (shown, surface, pane, opacity, input) = frame(&menus);
                     assert_eq!((shown, opacity), (id, 1.0), "one opaque surface on every frame of the switch");
-                    assert!((input.x - new_pane.x).abs() < 1.0, "input targets the new menu while it morphs: {input:?}");
+                    assert!((input.x - pane.x).abs() < 0.5 && (input.width - pane.width).abs() < 0.5,
+                        "input matches the painted morphing pane: {input:?} vs {pane:?}");
+                    let presented = menus.presented_menu().unwrap();
+                    for &(_, row_rect) in presented.panes[0].rows.iter() {
+                        assert!(row_rect.max_y() <= pane.max_y() + 0.5 && row_rect.y >= pane.y - 0.5,
+                            "published row must clip to moving pane: {row_rect:?} vs {pane:?}");
+                    }
+                    let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 100, tooltip: NodeId(3) };
+                    let a11y_tree = ids.menu_tree(&menus, NodeId(1), |item| item.label.clone()).unwrap();
+                    for (_, node) in &a11y_tree.nodes {
+                        if node.role() == Role::MenuItem && let Some(b) = node.bounds() {
+                            assert!(b.y1 as f32 <= pane.max_y() + 0.5 && b.y0 as f32 >= pane.y - 0.5,
+                                "a11y menu item must clip to moving pane: {b:?} vs {pane:?}");
+                        }
+                    }
+                    let (row_idx, row_rect) = presented.panes[0].rows[0];
+                    let center = [row_rect.x + row_rect.width * 0.5, row_rect.y + row_rect.height * 0.5];
+                    assert_eq!(menus.hit_pane(center), Some((0, Some(row_idx))));
+                    assert!(menus.menu_matches_row(presented.generation, presented.panes[0].rows_id, Some(row_idx), center));
                     assert!(covers(surface, pane) && covers(old_surface.union(new_surface), surface), "the surface covers the morphing pane: {surface:?} {pane:?}");
                     panes.push(pane);
                     if !moving { break; }
@@ -2163,35 +2256,53 @@ mod tests {
         let mut menus = PopupStack::<u8, ()>::new();
         menus.set_viewport(Rect::new(0., 0., 800., 600.));
         let root = |menus: &PopupStack<u8, ()>| {
-            let scene = menus.surface_scene(crate::PopupSlot::Menu, DefaultClass, 1., &theme).unwrap();
-            (scene.effects.effective_opacity(ctk_scene::EffectId::ROOT), scene.transforms.get(ctk_scene::TransformId::ROOT).unwrap().scale[0], scene.hit_regions)
+            let scene = menus.menu_scene(DefaultClass, 1., &theme).unwrap();
+            let layer = scene.display_list.layers.last().expect("reserved menu layer");
+            let painted = scene.display_list.commands.iter().find_map(|command| match command {
+                ctk_scene::DrawCmd::Popover { outline, .. } => Some(scene.transforms.transform_rect(layer.transform, outline.rect)),
+                _ => None,
+            });
+            (scene.effects.effective_opacity(layer.effect), scene.transforms.get(layer.transform).unwrap().scale[0], scene.hit_regions, painted)
         };
         menus.open_menu(1, "A".into(), vec![vec![PopupItemSpec::command("Row", Some(()))]], Rect::new(100., 10., 40., 20.), &style, 1_000 * ms);
         assert!(menus.step_motion(1_000 * ms));
-        let (opacity, scale, first_hits) = root(&menus);
+        let (opacity, scale, first_hits, first_painted) = root(&menus);
         assert_eq!((opacity, scale), (0., motion.scale));
-        assert!(!first_hits.0.is_empty());
+        let first_pane = &first_hits.menu().expect("open menu").panes[0];
+        let first_painted = first_painted.expect("painted popover");
+        assert!((first_pane.outline.rect.x - first_painted.x).abs() < 0.5 && (first_pane.outline.rect.width - first_painted.width).abs() < 0.5);
         assert!(menus.step_motion(1_000 * ms + motion.open.as_nanos() as u64 / 2));
-        let (opacity, scale, hits) = root(&menus);
+        let (opacity, scale, hits, mid_painted) = root(&menus);
         assert!(opacity > 0.5 && opacity < 1. && scale > motion.scale && scale < 1., "{opacity} {scale}");
-        assert_eq!(hits, first_hits);
+        let mid_pane = &hits.menu().expect("mid-fade menu").panes[0];
+        let mid_painted = mid_painted.expect("mid-fade painted popover");
+        assert!((mid_pane.outline.rect.x - mid_painted.x).abs() < 0.5 && (mid_pane.outline.rect.width - mid_painted.width).abs() < 0.5);
+        assert!(mid_pane.outline.rect.width > first_pane.outline.rect.width, "transformed hits grow with entrance scale");
+        let ids = PopupA11yIds { root: NodeId(1), menu: NodeId(2), item_base: 100, tooltip: NodeId(3) };
+        let a11y_tree = ids.menu_tree(&menus, NodeId(1), |item| item.label.clone()).unwrap();
+        let a11y_menu = a11y_tree.nodes.iter().find(|(_, n)| n.role() == Role::Menu).unwrap().1.bounds().unwrap();
+        assert!((a11y_menu.x0 as f32 - mid_painted.x).abs() < 0.5 && ((a11y_menu.x1 - a11y_menu.x0) as f32 - mid_painted.width).abs() < 0.5);
+        let (row_idx, row_rect) = mid_pane.rows[0];
+        let press = [row_rect.x + row_rect.width * 0.5, row_rect.y + row_rect.height * 0.5];
+        assert!(menus.menu_matches_row(hits.menu().unwrap().generation, mid_pane.rows_id, Some(row_idx), press));
+        assert_eq!(menus.hit_pane(press), Some((0, Some(row_idx))));
         assert!(!menus.step_motion(1_000 * ms + motion.open.as_nanos() as u64));
         assert_eq!((root(&menus).0, root(&menus).1), (1., 1.));
         menus.open_menu(2, "B".into(), vec![vec![PopupItemSpec::command("Row", Some(()))]], Rect::new(150., 10., 40., 20.), &style, 2_000 * ms);
         assert!(menus.step_motion(2_000 * ms));
         assert_eq!((root(&menus).0, root(&menus).1), (1., 1.), "a switch never fades");
         assert!(!menus.step_motion(2_000 * ms + 400 * ms));
-        let id = menus.surface_spec(crate::PopupSlot::Menu, 1., || 0).unwrap().id;
         assert!(menus.menu_takes_input());
         assert!(menus.close_menu() && menus.top_menu().is_none());
-        assert_eq!(menus.surface_spec(crate::PopupSlot::Menu, 1., || 0).unwrap().id, id);
+        assert!(menus.menu_scene(DefaultClass, 1., &theme).is_some());
         assert!(!menus.menu_takes_input(), "a fading menu takes no input from the moment it closes");
+        assert!(menus.presented_menu().is_none(), "hits drop immediately on close");
         assert!(menus.step_motion(2_500 * ms));
-        let (opacity, _, hits) = root(&menus);
-        assert!(opacity == 1. && hits.0.is_empty());
+        let (opacity, _, hits, _) = root(&menus);
+        assert!(opacity == 1. && hits.menu().is_none());
         assert!(menus.step_motion(2_500 * ms + motion.close.as_nanos() as u64 / 2) && root(&menus).0 < 1.);
         assert!(!menus.step_motion(2_500 * ms + motion.close.as_nanos() as u64));
-        assert!(menus.surface_spec(crate::PopupSlot::Menu, 1., || 0).is_none());
+        assert!(menus.menu_scene(DefaultClass, 1., &theme).is_none());
         let tip_style = theme.tooltip_style(Default::default(), SurfaceTone::Opaque);
         let tip = |menus: &PopupStack<u8, ()>| {
             let scene = menus.surface_scene(crate::PopupSlot::Tooltip, DefaultClass, 1., &theme).unwrap();
@@ -2208,7 +2319,7 @@ mod tests {
         menus.open_menu(1, "A".into(), vec![vec![PopupItemSpec::command("Row", Some(()))]], Rect::new(100., 10., 40., 20.), &style, 4_000 * ms);
         assert!(!menus.step_motion(4_000 * ms) && !menus.is_animating());
         assert_eq!((root(&menus).0, root(&menus).1), (1., 1.));
-        assert!(menus.close_menu() && menus.surface_spec(crate::PopupSlot::Menu, 1., || 0).is_none());
+        assert!(menus.close_menu() && menus.menu_scene(DefaultClass, 1., &theme).is_none());
         menus.derive_tooltip(Some(("Tip".into(), Rect::new(100., 10., 40., 20.))), false, &tip_style, 5_000 * ms);
         assert!(menus.tick_tooltip(5_000 * ms + TOOLTIP_DELAY_NS, &tip_style));
         assert!(!menus.is_animating() && tip(&menus) == (1., 0.));
@@ -2409,17 +2520,13 @@ mod tests {
         let tree = ids.tree(&stack, ids.root, |row| row.label.clone()).unwrap();
         let grid = &tree.nodes.iter().find(|(_, node)| node.label() == Some("Show Grid")).unwrap().1;
         assert_eq!((grid.role(), grid.toggled()), (Role::MenuItemCheckBox, Some(toggled(true))));
-        let menu = stack.surface_spec(crate::PopupSlot::Menu, 2., || 9).unwrap();
+        let presented = stack.presented_menu().unwrap();
         let bounds = stack.menu_bounds().unwrap();
         let pane = stack.root_menu().unwrap().placed_rect(stack.viewport());
-        assert_eq!((menu.id, menu.anchor_rect, menu.scale_bits), (stack.root_menu().unwrap().id, anchor, 2_f32.to_bits()));
-        assert_eq!(menu.logical_size, [bounds.width as u32, bounds.height as u32]);
-        assert_eq!(menu.placed_origin, Some([bounds.x, bounds.y]));
+        assert_eq!((presented.generation, presented.panes.len()), (stack.root_menu().unwrap().id, 1));
+        assert_eq!(presented.panes[0].outline.rect, pane);
         assert_eq!(pane.intersect(bounds), pane);
         assert!(stack.surface_spec(crate::PopupSlot::Tooltip, 2., || panic!("empty slot read theme")).is_none());
-        let themed = stack.surface_spec(crate::PopupSlot::Menu, 2., || 10).unwrap();
-        assert!(themed.content_changed(&menu));
-        assert!(!themed.surface_changed(&menu));
         let sub_row = {
             let root = stack.top_menu().unwrap();
             assert!(!root.items[0].indicator_gutter);
@@ -2433,7 +2540,7 @@ mod tests {
         assert_eq!(upd.intents_iter().copied().collect::<Vec<_>>(), vec![10]);
         assert!(stack.top_menu().is_some());
 
-        let hit_pt = [pane.x - bounds.x + sub_row.x + sub_row.width * 0.5, pane.y - bounds.y + sub_row.y + sub_row.height * 0.5];
+        let hit_pt = [pane.x + sub_row.x + sub_row.width * 0.5, pane.y + sub_row.y + sub_row.height * 0.5];
         assert!(stack.hover_menu_item(stack.hit_pane(hit_pt)));
         assert_eq!(stack.depth(), 1);
         assert_eq!(stack.hit_pane(hit_pt), Some((0, Some(3))));
@@ -2469,10 +2576,9 @@ mod tests {
 
         let pane = stack.root_menu().unwrap();
         let placed = pane.placed_rect(viewport);
-        let surface = stack.menu_bounds().unwrap();
         let row_pt = |idx: usize| {
             let r = pane.items[idx].rect;
-            [placed.x - surface.x + r.x + r.width * 0.5, placed.y - surface.y + r.y + r.height * 0.5]
+            [placed.x + r.x + r.width * 0.5, placed.y + r.y + r.height * 0.5]
         };
         let (p0, p1, p2) = (row_pt(0), row_pt(1), row_pt(2));
 
@@ -2502,5 +2608,75 @@ mod tests {
 
         assert!(stack.close_menu());
         assert!(stack.tooltip().is_none());
+    }
+
+    #[test]
+    fn wheel_scroll_before_click_rejects_mismatched_presented_row_until_next_present() {
+        let theme = DefaultTheme::dark();
+        let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let mut stack = PopupStack::<u8, usize>::new();
+        stack.set_viewport(Rect::new(0., 0., 800., 180.));
+        stack.set_reduced_motion(true);
+        let items: Vec<_> = (0..12).map(|i| PopupItemSpec::command(format!("Row {i}"), Some(i))).collect();
+        stack.open_menu(1, "Long".into(), vec![items], Rect::new(80., 10., 40., 20.), &style, 0);
+        let presented = stack.presented_menu().expect("presented menu");
+        let pane = &presented.panes[0];
+        let (row0, rect0) = pane.rows[0];
+        assert_eq!(row0, 0);
+        let pt = [rect0.x + rect0.width * 0.5, rect0.y + rect0.height * 0.5];
+        assert_eq!(pane.hit_row(pt), Some(0));
+        assert!(stack.menu_matches_row(presented.generation, pane.rows_id, Some(0), pt));
+
+        assert!(stack.scroll_menu(pt, rect0.height));
+        assert!(!stack.menu_matches_row(presented.generation, pane.rows_id, Some(0), pt),
+            "click captured against the pre-scroll frame must not activate the newly scrolled-in row");
+        assert!(!stack.menu_matches_touch(presented.generation, pane.rows_id, PointerPhase::Down, Some(0), pt));
+
+        let next = stack.presented_menu().expect("post-scroll presented menu");
+        let next_pane = &next.panes[0];
+        let new_row = next_pane.hit_row(pt).expect("row visible after scroll");
+        assert_ne!(new_row, 0);
+        assert!(stack.menu_matches_row(next.generation, next_pane.rows_id, Some(new_row), pt));
+    }
+
+    #[test]
+    fn closing_a_submenu_under_a_finger_clears_touch_on_up_and_cancel_so_parent_taps_still_work() {
+        let theme = DefaultTheme::dark();
+        let style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, Interaction::NONE);
+        let policy = Policy::logical(1.0);
+        for end_phase in [PointerPhase::Up, PointerPhase::Cancel] {
+            let mut stack = PopupStack::<u8, usize>::new();
+            stack.set_viewport(Rect::new(0., 0., 800., 600.));
+            stack.set_reduced_motion(true);
+            let mut sub = PopupItemSpec::command("Submenu", None);
+            sub.submenu = vec![vec![PopupItemSpec::command("Child", Some(2))]];
+            let parent_item = PopupItemSpec::command("Parent", Some(1));
+            stack.open_menu(1, "Root".into(), vec![vec![sub, parent_item]], Rect::new(40., 20., 60., 24.), &style, 0);
+            assert!(stack.open_submenu_with_mode(0, false, false));
+            assert_eq!(stack.depth(), 2);
+
+            let presented = stack.presented_menu().expect("open parent + child");
+            let child_pane = &presented.panes[1];
+            let (child_row, child_rect) = child_pane.rows[0];
+            let child_pt = [child_rect.x + child_rect.width * 0.5, child_rect.y + child_rect.height * 0.5];
+            assert!(stack.menu_matches_touch(presented.generation, child_pane.rows_id, PointerPhase::Down, Some(child_row), child_pt));
+            assert_eq!(stack.touch_menu(11, PointerPhase::Down, child_pt, 100, policy), None);
+
+            assert!(stack.close_submenu());
+            assert_eq!(stack.depth(), 1);
+            assert!(stack.menu_matches_touch(presented.generation, child_pane.rows_id, end_phase, None, child_pt),
+                "{end_phase:?} must still reach touch_menu after child submenu closes");
+            assert_eq!(stack.touch_menu(11, end_phase, child_pt, 200, policy), None);
+
+            let parent_presented = stack.presented_menu().expect("parent still open");
+            let parent_pane = &parent_presented.panes[0];
+            let (parent_row, parent_rect) = parent_pane.rows[1];
+            let parent_pt = [parent_rect.x + parent_rect.width * 0.5, parent_rect.y + parent_rect.height * 0.5];
+            assert!(stack.menu_matches_touch(parent_presented.generation, parent_pane.rows_id, PointerPhase::Down, Some(parent_row), parent_pt));
+            assert_eq!(stack.touch_menu(12, PointerPhase::Down, parent_pt, 300, policy), None);
+            assert!(stack.menu_matches_touch(parent_presented.generation, parent_pane.rows_id, PointerPhase::Up, None, parent_pt));
+            assert_eq!(stack.touch_menu(12, PointerPhase::Up, parent_pt, 320, policy), Some(parent_pt),
+                "a tap on the parent menu must still activate after child {end_phase:?}");
+        }
     }
 }

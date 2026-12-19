@@ -86,7 +86,7 @@ fn recorded_surface_pro_contacts_activate_select_and_reveal_the_stored_rail_mode
         for &(_, wparam, _, pixel, ticks, received_ns, decoded) in contact.messages {
             let Some(phase) = decoded else { continue };
             let point = [pixel[0] as f32 / scale + origin[0], pixel[1] as f32 / scale + origin[1]];
-            router.handle(RouterInput::Touch { scale, contacts: vec![TouchInput { slot: (wparam & 0xffff) as i32, surface: None, phase, position_logical: Some(point), press_grant: None, time: InputTimestamp::new(ticks * 100, received_ns) }] },
+            router.handle(RouterInput::Touch { scale, contacts: vec![TouchInput { slot: (wparam & 0xffff) as i32, phase, position_logical: Some(point), press_grant: None, time: InputTimestamp::new(ticks * 100, received_ns) }] },
                 |a| assert!(!matches!(a, RouterAction::ContentTouch(_)), "mounted contact escaped to canvas: {a:?}"));
             present();
             let actions: Vec<_> = action_rx.try_iter().filter_map(|a| match a {
@@ -199,7 +199,7 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
                     router.handle(RouterInput::Touch {
                         scale,
                         contacts: vec![TouchInput {
-                            slot, surface: None, phase, position_logical: Some(pos),
+                            slot, phase, position_logical: Some(pos),
                             press_grant: None, time: stamp(),
                         }],
                     }, |a| assert!(!matches!(a, RouterAction::ContentTouch(_)), "UI touch leaked to canvas: {a:?}"));
@@ -370,7 +370,7 @@ fn settings_bar_router_leave_springs_to_nearest_slot_while_true_cancels_revert()
     assert_eq!(session.state().workspace.layout.settings_bar_position, P::TopLeft);
 
     ts += 8_000_000;
-    router.handle(RouterInput::PointerEnter { surface: None, position_logical: [1200.0, 800.0] }, |_| {});
+    router.handle(RouterInput::PointerEnter { position_logical: [1200.0, 800.0] }, |_| {});
     router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(ts) }, |_| {});
     present();
     assert!(pump_actions(&mut session, &mut snap, &mut seq).is_empty(), "later release after leave does nothing");

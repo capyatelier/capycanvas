@@ -156,10 +156,9 @@ mod tests {
         assert!(closed.is_empty());
         assert!(serial > 0);
         assert_eq!(size, [120, 32]);
-        let (closed, _, _) = state.open_popup(PopupSlot::Menu, 2, [0.0, 0.0], [220, 300], 200);
+        let (closed, _, _) = state.open_popup(PopupSlot::Tooltip, 2, [0.0, 0.0], [140, 32], 200);
         assert_eq!(closed, vec![(PopupSlot::Tooltip, 1)]);
-        assert!(state.popup(PopupSlot::Tooltip).is_none());
-        assert_eq!(state.popup(PopupSlot::Menu).unwrap().generation, 2);
+        assert_eq!(state.popup(PopupSlot::Tooltip).unwrap().generation, 2);
     }
 
     #[test]

@@ -16,12 +16,11 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Layer {
     Canvas,
-    Menu,
     Tooltip,
 }
 
 impl Layer {
-    const ALL: [Self; 3] = [Self::Canvas, Self::Menu, Self::Tooltip];
+    const ALL: [Self; 2] = [Self::Canvas, Self::Tooltip];
 
     fn index(self) -> usize {
         self as usize
@@ -85,6 +84,7 @@ pub(crate) enum ShellEvent {
     Key(ctk::KeyEvent),
     Locales,
     Platform(ctk_runtime::lifecycle::PlatformEvent),
+    Focus(bool),
     Back,
     BackGesture(ctk_runtime::router::BackGesturePhase),
 }
@@ -935,6 +935,20 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeBack(_: JNIEnv, _:
     crate::jni_entry((), || {
         if let Some(host) = HOST.get() {
             host.post(ShellEvent::Back);
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeFocusChanged(
+    _: JNIEnv,
+    _: JClass,
+    activity: jint,
+    focused: jboolean,
+) {
+    crate::jni_entry((), || {
+        if let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) {
+            host.post(ShellEvent::Focus(focused != JNI_FALSE));
         }
     })
 }

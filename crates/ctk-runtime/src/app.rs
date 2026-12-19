@@ -143,10 +143,7 @@ impl<App: CtkApp> CtkAppHost<App> {
     }
 
     pub fn menu_popup_mapped(&self) -> bool {
-        self.shared
-            .telemetry
-            .menu_popup_mapped
-            .load(Ordering::Acquire)
+        self.shared.ui.menu_open()
     }
 
     pub fn tooltip_popup_mapped(&self) -> bool {

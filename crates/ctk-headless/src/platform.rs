@@ -22,7 +22,7 @@ use ctk_runtime::router::{
 };
 use ctk_runtime::state::{
     CompMsg, CompSender, GesturePhase, PopupFrameSample, PopupSlot,
-    PopupSurface, RuntimeCore, SharedTelemetry, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
+    RuntimeCore, SharedTelemetry, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -214,7 +214,7 @@ fn apply_completion(
                 .lock()
                 .unwrap()
                 .push(PopupFrameSample {
-                    is_menu: meta.slot == PopupSlot::Menu,
+                    is_menu: false,
                     generation: meta.generation,
                     opened_input_ns: meta.opened_input_ns,
                     presented_ns: stamp,
@@ -645,30 +645,11 @@ impl ShellBridge {
         self.active_grants.retain(|_, (cid, _, _)| *cid != contact_id);
     }
 
-    fn menu_position(&self, pos: [f32; 2], captured: Option<PopupSurface>) -> Option<(PopupSurface, [f32; 2])> {
-        let menu = self.window.popup(PopupSlot::Menu)?;
-        let surface = PopupSurface { slot: PopupSlot::Menu, generation: self.router.popup_generation(PopupSlot::Menu)? };
-        let rect = ctk_scene::Rect::new(menu.origin[0], menu.origin[1], menu.logical_size[0] as f32, menu.logical_size[1] as f32);
-        if captured.map_or_else(|| rect.contains(pos), |owner| owner == surface) {
-            Some((surface, [pos[0] - rect.x, pos[1] - rect.y]))
-        } else { None }
-    }
-
     fn route_input(&mut self, input: RouterInput) {
-        let mut dismiss = None;
         let sink = self.content_sink.as_ref();
         self.router.handle(input, |action| {
-            if let Some(surface) = dispatch_content_action(sink, action) {
-                dismiss = Some(surface);
-            }
+            dispatch_content_action(sink, action);
         });
-        if let Some(surface) = dismiss {
-            self.close_popup_if_generation(
-                surface.slot,
-                Some(surface.generation),
-                false,
-            );
-        }
     }
 
     fn publish_layout(&self, advance: bool) {
@@ -743,7 +724,6 @@ impl ShellBridge {
             return;
         }
         let removed = self.window.close_popup(slot);
-        self.router.set_popup_generation(slot, None);
         if let Some(active) = removed {
             let _ = self.comp_tx.send(CompMsg::PopupClose {
                 slot,
@@ -760,7 +740,6 @@ impl ShellBridge {
 
     fn close_all_popups(&mut self, notify_ui: bool) {
         for (slot, active) in self.window.close_all_popups() {
-            self.router.set_popup_generation(slot, None);
             let _ = self.comp_tx.send(CompMsg::PopupClose {
                 slot,
                 generation: active.generation,
@@ -827,14 +806,11 @@ impl ShellBridge {
                     spec.opened_input_ns,
                 );
                 for (closed_slot, generation) in closed {
-                    self.router.set_popup_generation(closed_slot, None);
                     let _ = self.comp_tx.send(CompMsg::PopupClose {
                         slot: closed_slot,
                         generation,
                     });
                 }
-                self.router
-                    .set_popup_generation(spec.slot, spec.input_generation());
                 let _ = self.comp_tx.send(CompMsg::PopupConfigure {
                     slot: spec.slot,
                     generation: spec.generation,
@@ -896,30 +872,15 @@ impl ShellBridge {
                 });
             }
             HeadlessEvent::PointerButton { button, pressed } => {
-                if pressed
-                    && button == HeadlessMouseButton::Secondary
-                    && self.router.pointer_surface().is_none()
-                {
-                    let mut dismiss = None;
+                if pressed && button == HeadlessMouseButton::Secondary {
                     let sink = self.content_sink.as_ref();
                     if self.router.try_secondary_click(
                         PointerSource::Mouse { button: CtkMouseButton::Secondary },
                         None,
                         self.modifiers,
                         now,
-                        |action| {
-                            if let Some(surface) = dispatch_content_action(sink, action) {
-                                dismiss = Some(surface);
-                            }
-                        },
+                        |action| dispatch_content_action(sink, action),
                     ) {
-                        if let Some(surface) = dismiss {
-                            self.close_popup_if_generation(
-                                surface.slot,
-                                Some(surface.generation),
-                                false,
-                            );
-                        }
                         return;
                     }
                 }
@@ -944,60 +905,6 @@ impl ShellBridge {
                 self.route_input(RouterInput::PointerLeave { scale: self.window.scale as f32, time_ns: now });
             }
             HeadlessEvent::Drop(input) => self.route_input(RouterInput::Drop(input)),
-            HeadlessEvent::PopupPointerMove {
-                slot,
-                position_logical,
-            } => {
-                if let Some(active) = self.window.popup(slot) {
-                    self.route_input(RouterInput::PopupPointerMotion {
-                        slot,
-                        generation: active.generation,
-                        position_logical,
-                    });
-                }
-            }
-            HeadlessEvent::PopupPointerClick {
-                slot,
-                position_logical,
-            } => {
-                if let Some(active) = self.window.popup(slot) {
-                    self.route_input(RouterInput::PopupPointerClick {
-                        slot,
-                        generation: active.generation,
-                        source: PointerSource::Mouse {
-                            button: CtkMouseButton::Primary,
-                        },
-                        position_logical,
-                        time_ns: now,
-                    });
-                }
-            }
-            HeadlessEvent::PopupPen {
-                slot,
-                phase,
-                position_logical,
-            } => {
-                let popup_surface = self.window.popup(slot).map(|active| PopupSurface {
-                    slot,
-                    generation: active.generation,
-                });
-                let mut dismiss = None;
-                let Some(batch) = self.pen_batch(to_pen_phase(phase), [position_logical[0] * scale, position_logical[1] * scale], 0.5, [0.; 2], 0., 0., PenTool::Pen, now) else { return };
-                let sink = self.content_sink.as_ref();
-                let contact = ContactInput { surface: popup_surface, batch, scale, modifiers: self.modifiers, press_grant: None };
-                self.router.handle(RouterInput::Contact(contact), |action| {
-                    if let Some(surface) = dispatch_content_action(sink, action) {
-                        dismiss = Some(surface);
-                    }
-                });
-                if let Some(surface) = dismiss {
-                    self.close_popup_if_generation(
-                        surface.slot,
-                        Some(surface.generation),
-                        false,
-                    );
-                }
-            }
             HeadlessEvent::PopupConfigure { slot, logical_size } => {
                 let serial = self.window.next_serial();
                 let info = self.window.popup_mut(slot).as_mut().map(|active| {
@@ -1028,11 +935,8 @@ impl ShellBridge {
                 position_logical,
             } => {
                 let p = to_pointer_phase(phase);
-                let captured = self.router.touch_popup(slot);
-                let popup = if p == PointerPhase::Down || captured.is_some() { self.menu_position(position_logical, captured) } else { None };
-                let (surface, pos) = popup.map_or((None, position_logical), |(ps, local)| (Some(ps), local));
                 let contact_id = (1u64 << 62) | (slot as u32 as u64);
-                let press_grant = if p == PointerPhase::Down && surface.is_none() {
+                let press_grant = if p == PointerPhase::Down {
                     Some(self.issue_grant(contact_id))
                 } else {
                     if matches!(p, PointerPhase::Up | PointerPhase::Cancel) {
@@ -1040,7 +944,7 @@ impl ShellBridge {
                     }
                     None
                 };
-                self.route_input(RouterInput::Touch { scale, contacts: vec![TouchInput { slot, surface, phase: p, position_logical: Some(pos), press_grant, time }] });
+                self.route_input(RouterInput::Touch { scale, contacts: vec![TouchInput { slot, phase: p, position_logical: Some(position_logical), press_grant, time }] });
             }
             HeadlessEvent::Pen {
                 phase,
@@ -1061,43 +965,25 @@ impl ShellBridge {
                     }
                     None
                 };
-                let mut dismiss = None;
                 let Some(batch) = self.pen_batch(pen_phase, [position_logical[0] * scale, position_logical[1] * scale], pressure, tilt_radians, twist_radians, distance, tool, now) else { return };
-                let sink = self.content_sink.as_ref();
-                let contact = ContactInput { surface: None, batch, scale, modifiers: self.modifiers, press_grant };
-                self.router.handle(RouterInput::Contact(contact), |action| {
-                    if let Some(surface) = dispatch_content_action(sink, action) {
-                        dismiss = Some(surface);
-                    }
-                });
-                if let Some(surface) = dismiss {
-                    self.close_popup_if_generation(
-                        surface.slot,
-                        Some(surface.generation),
-                        false,
-                    );
-                }
+                let contact = ContactInput { batch, scale, modifiers: self.modifiers, press_grant };
+                self.route_input(RouterInput::Contact(contact));
             }
             HeadlessEvent::Contact(batch) => {
-                self.route_input(RouterInput::Contact(ContactInput { surface: None, batch: *batch, scale, modifiers: self.modifiers, press_grant: None }));
+                self.route_input(RouterInput::Contact(ContactInput { batch: *batch, scale, modifiers: self.modifiers, press_grant: None }));
             }
             HeadlessEvent::Delayed { by_ns, event } => {
                 self.handle_event(*event, InputTimestamp::new(now.saturating_sub(by_ns), time.receipt_ns));
             }
             HeadlessEvent::PenLeave => {
-                let sink = self.content_sink.as_ref();
-                self.router.handle(RouterInput::ContactLeave { contact: self.pen_device.id, time_ns: now }, |action| {
-                    let _ = dispatch_content_action(sink, action);
-                });
+                self.route_input(RouterInput::ContactLeave { contact: self.pen_device.id, time_ns: now });
             }
             HeadlessEvent::Scroll {
                 position_logical,
                 delta_logical,
             } => {
-                let (surface, pos) = self.menu_position(position_logical, None)
-                    .map_or((None, position_logical), |(ps, local)| (Some(ps), local));
                 self.route_input(RouterInput::Scroll {
-                    surface, position_logical: Some(pos), scale,
+                    position_logical: Some(position_logical), scale,
                     motion: ScrollMotion::pixels(ScrollSource::Wheel, delta_logical),
                     modifiers: self.modifiers,
                     time_ns: now,
