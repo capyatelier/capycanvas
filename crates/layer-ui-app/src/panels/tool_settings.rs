@@ -24,7 +24,7 @@ use layer_ui_kit::components::header::{
     canvas_bar_count_rects, canvas_bar_tile_rect, canvas_bar_tone_rects, levels_t_for_x,
     paint_bar_page_dots, paint_canvas_bar_button, paint_canvas_bar_caption,
     paint_canvas_bar_color_dot, paint_canvas_bar_color_swatch, paint_canvas_bar_levels_plot,
-    paint_canvas_bar_tone_swatch, paint_canvas_bar_track_pill,
+    paint_canvas_bar_separator, paint_canvas_bar_tone_swatch, paint_canvas_bar_track_pill,
 };
 use layer_ui_kit::components::number_row::{
     NumberRow, NumberRowLayout, NumberRowMode, SettingsBarPopover, paint_numeric_readout_aligned,
@@ -344,6 +344,9 @@ impl ToolSettingsPanel {
         for (idx, entry) in fit.completion.iter().enumerate() {
             let slot_rect = layer_ui_kit::bounds_to_rect(entry.bounds).translate(body.x, body.y);
             if let Some(item) = bar.completion.iter().find(|i| i.setting_id() == Some(entry.id.as_str())) {
+                if item.separated {
+                    paint_canvas_bar_separator(&mut ctx.paint, ctx.theme, slot_rect.x, slot_rect.y, slot_rect.height, 1.0);
+                }
                 self.paint_bar_entry(ctx, bar.context, BarEntrySlot { bar: body, rect: slot_rect, compact: entry.compact, row_idx: fit.items.len() + idx }, item);
             }
         }
@@ -3526,5 +3529,82 @@ mod tests {
             }
         }
         assert!(total_checked > 100, "checked numeric accessible names across all 57 programs: {total_checked}");
+    }
+
+    #[test]
+    fn filter_bar_cancel_button_divider_a11y_and_fit() {
+        let desktop_vp = [1366.0, 1024.0];
+        let (mut s, mut host, mut snap, mut rev) = sketch_host(desktop_vp);
+        s.set_viewport(desktop_vp, [1366, 1024]).unwrap();
+        let adj_id = s.state().workspace.layout.header.entries()
+            .find(|t| t.item == layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Adjustments } })
+            .expect("Filters header button").id;
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, [
+            UiAction::MeasureHeader {
+                height: 60.0,
+                items: vec![layer_ui::HeaderItemBounds { id: adj_id, bounds: layer_ui::Bounds { x: 80.0, y: 0.0, width: 40.0, height: 60.0 } }],
+            },
+            UiAction::ActivateHeaderItem { id: adj_id },
+            UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } },
+        ]);
+        let tree = host.build_accessibility_tree();
+        let cancel_node = tree.nodes.iter()
+            .find_map(|(_, n)| (n.author_id() == Some("settings-bar-filter-cancel")).then_some(n))
+            .expect("filter cancel button in a11y tree");
+        assert_eq!(cancel_node.role(), accesskit::Role::Button);
+        assert_eq!(cancel_node.label(), Some("Cancel"));
+
+        let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("More button");
+        let (_, cancel_r) = a11y_bounds(&mut host, "settings-bar-filter-cancel").expect("Cancel ✕ button");
+        let (_, apply_r) = a11y_bounds(&mut host, "settings-bar-filter-apply").expect("Apply ✓ button");
+        assert!(cancel_r.x > more_r.x + more_r.width, "✕ sits right of ⋮");
+        assert!(apply_r.x > cancel_r.x + cancel_r.width, "✓ sits right of ✕");
+        let gap_before_cancel = cancel_r.x - (more_r.x + more_r.width);
+        let gap_before_apply = apply_r.x - (cancel_r.x + cancel_r.width);
+        assert!(
+            (gap_before_cancel - (layer_ui::TILE_GAP * 2.0 + layer_ui::TOOLBAR_DIVIDER_SIZE)).abs() < 1.0,
+            "divider gap left of ✕: {gap_before_cancel}"
+        );
+        assert!(
+            (gap_before_apply - layer_ui::TILE_GAP).abs() < 1.0,
+            "no divider gap between ✕ and ✓: {gap_before_apply}"
+        );
+        let click = click_center(&mut host, cancel_r, 200);
+        sync_sketch(&mut s, &mut host, &mut snap, &mut rev, desktop_vp, click.into_ui_actions());
+        assert!(!s.has_filter_trial(), "clicking ✕ ends trial");
+        assert!(s.state().customization.drawer.is_none(), "clicking ✕ closes Filters list");
+
+        let phone_vp = [390.0, 844.0];
+        let (mut ps, mut phost, mut psnap, mut prev) = sketch_host(phone_vp);
+        ps.set_viewport(phone_vp, [390, 844]).unwrap();
+        let all_filters: Vec<_> = layer_core::bundled_effect_catalog().filters()
+            .iter().map(|e| e.program.id.clone()).collect();
+        for (label, s, host, snap, rev, vp) in [
+            ("desktop", &mut s, &mut host, &mut snap, &mut rev, desktop_vp),
+            ("phone", &mut ps, &mut phost, &mut psnap, &mut prev, phone_vp),
+        ] {
+            for pid in &all_filters {
+                sync_sketch(s, host, snap, rev, vp, [
+                    UiAction::Effect { action: EffectAction::TryFilter { effect: pid.clone() } },
+                ]);
+                let fit = snap.settings_bar_fit.as_ref().as_ref()
+                    .unwrap_or_else(|| panic!("{label}/{pid}: missing settings_bar_fit"));
+                let bar_bounds = snap.bar_presentation(layer_ui::CanvasBarSlot::Settings)
+                    .and_then(|p| p.layout)
+                    .map(|l| l.bounds)
+                    .unwrap_or_else(|| panic!("{label}/{pid}: missing settings bar layout"));
+                assert_eq!(fit.completion.len(), 2, "{label}/{pid}: completion buttons");
+                let max_x = fit.completion[1].bounds.x + fit.completion[1].bounds.width;
+                assert!(
+                    max_x <= bar_bounds.width + 0.5 && bar_bounds.x >= -0.5 && bar_bounds.x + bar_bounds.width <= vp[0] + 0.5,
+                    "{label}/{pid}: bar overflows viewport={vp:?} bounds={bar_bounds:?} max_x={max_x}"
+                );
+                let (_, cr) = a11y_bounds(host, "settings-bar-filter-cancel")
+                    .unwrap_or_else(|| panic!("{label}/{pid}: missing ✕"));
+                let (_, ar) = a11y_bounds(host, "settings-bar-filter-apply")
+                    .unwrap_or_else(|| panic!("{label}/{pid}: missing ✓"));
+                assert!(cr.x + cr.width <= ar.x + 0.5 && ar.x + ar.width <= vp[0] + 0.5, "{label}/{pid}: completion overlap or clip");
+            }
+        }
     }
 }

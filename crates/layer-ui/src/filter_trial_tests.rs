@@ -940,8 +940,11 @@ fn all_57_bundled_filters_project_every_applicable_parameter_and_branch() {
         try_filter(&mut s, pid);
         let bar = s.state.settings_bar.clone().unwrap_or_else(|| panic!("{pid}: missing settings bar"));
         assert_eq!(bar.key.as_deref(), Some(format!("filter/{pid}").as_str()));
-        assert_eq!(bar.completion.len(), 1, "{pid}: expected apply completion button");
-        assert_eq!(bar.completion[0].setting_id(), Some("filter-apply"));
+        assert_eq!(bar.completion.len(), 2, "{pid}: expected cancel and apply completion buttons");
+        assert_eq!(bar.completion[0].setting_id(), Some("filter-cancel"));
+        assert!(bar.completion[0].separated && !bar.completion[0].accent && bar.completion[0].icon == Some("close"));
+        assert_eq!(bar.completion[1].setting_id(), Some("filter-apply"));
+        assert!(!bar.completion[1].separated && bar.completion[1].accent && bar.completion[1].icon == Some("check"));
         let has_scope = bar.items.iter().any(|i| i.setting_id() == Some("filter-scope"));
         assert_eq!(has_scope, pid != "paper", "{pid}: scope visibility");
         let has_upper = bar.items.iter().any(|i| i.setting.as_ref().is_some_and(|st| st.row == CanvasBarRow::Upper));
@@ -1275,7 +1278,7 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
             Some(CanvasBarFace::ColorTrack(_)) => 160.,
             _ => 74.,
         }).collect(),
-        completion: vec![36.], more: 36., height: 36., gap: 2., padding: 0.,
+        completion: vec![36.; sc_bar.completion.len()], more: 36., height: 36., gap: 2., padding: 0.,
     };
     let wide = fit_settings_bar_in(&sc_bar, &sc_measure, 900., false);
     assert!(wide.paged_upper.is_empty(), "wide desktop lays out 2x2 selective color tracks");
@@ -1283,10 +1286,12 @@ fn filter_trial_bar_edits_callbacks_histogram_and_narrow_fit() {
     let narrow = fit_settings_bar_in(&sc_bar, &sc_measure, 300., true);
     assert_eq!(narrow.paged_upper.len(), 4, "phone pages all 4 paired tracks");
     assert!(narrow.items.iter().any(|r| r.id == "filter-page" && r.compact), "phone collapses 9 color dots to 1 menu");
-    assert!(narrow.completion[0].bounds.x + narrow.completion[0].bounds.width <= 300.5);
-    let tight = fit_settings_bar_in(&sc_bar, &sc_measure, 180., true);
+    let last_narrow = narrow.completion.last().unwrap();
+    assert!(last_narrow.bounds.x + last_narrow.bounds.width <= 300.5);
+    let tight = fit_settings_bar_in(&sc_bar, &sc_measure, 220., true);
     assert!(tight.items.iter().any(|r| r.id == "filter-scope" && r.compact), "tight width collapses scope to 1 menu");
-    assert!(tight.completion[0].bounds.x + tight.completion[0].bounds.width <= 180.5);
+    let last_tight = tight.completion.last().unwrap();
+    assert!(last_tight.bounds.x + last_tight.bounds.width <= 220.5);
     let _ = s.discard_filter_trial();
 
     let paper_before = s.state.settings.new_document.paper.clone();
@@ -1580,4 +1585,69 @@ fn levels_bar_model_round_trips_midpoint_at_limits_and_respects_marker_enable() 
         .unwrap();
     assert_eq!(lv_dots.color_dot_role(0), ColorDotRole::Tone);
     assert_eq!(lv_dots.color_dot_role(1), ColorDotRole::Red);
+}
+
+#[test]
+fn filter_bar_cancel_button_discards_closes_list_and_checks_serial() {
+    let mut s = sketch_session();
+    let adj_id = s.state.workspace.layout.header.entries()
+        .find(|t| t.item == HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Adjustments } })
+        .expect("Filters header button").id;
+    s.dispatch(UiAction::MeasureHeader {
+        height: 60.,
+        items: vec![HeaderItemBounds { id: adj_id, bounds: Bounds { x: 80., y: 0., width: 40., height: 60. } }],
+    }).unwrap();
+    s.dispatch(UiAction::ActivateHeaderItem { id: adj_id }).unwrap();
+    assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
+
+    let before_layers = s.state.layers.len();
+    let before_can_undo = s.command(CommandId::Undo).enabled;
+    let before_rev = s.engine.document().revision;
+    try_filter(&mut s, "gaussian_blur");
+    let serial = trial_serial(&s);
+    let trial_layer = s.filter_trial.as_ref().unwrap().properties.layer.unwrap();
+    s.dispatch(UiAction::Effect {
+        action: EffectAction::Set { layer: trial_layer, key: "sigma".into(), value: EffectValue::Number(12.0) },
+    }).unwrap();
+
+    let bar = s.state.settings_bar.as_ref().unwrap().clone();
+    assert_eq!(
+        bar.completion.iter().filter_map(|i| i.setting_id()).collect::<Vec<_>>(),
+        vec!["filter-cancel", "filter-apply"]
+    );
+    assert!(bar.completion[0].separated && !bar.completion[1].separated);
+    let measure = CanvasBarMeasure {
+        context: bar.context, label: 0.,
+        items: vec![120.; bar.items.len()],
+        completion: vec![36.; bar.completion.len()],
+        more: 36., height: 36., gap: 2., padding: 0.,
+    };
+    let fit = fit_settings_bar_in(&bar, &measure, 800., false);
+    assert_eq!(fit.completion.len(), 2);
+    let cancel_gap = fit.completion[0].bounds.x - (fit.more.x + fit.more.width);
+    let apply_gap = fit.completion[1].bounds.x - (fit.completion[0].bounds.x + fit.completion[0].bounds.width);
+    assert!((cancel_gap - (2. + TOOLBAR_DIVIDER_SIZE + 2.)).abs() < 1e-3, "divider gap left of ✕: {cancel_gap}");
+    assert!((apply_gap - 2.).abs() < 1e-3, "no divider between ✕ and ✓: {apply_gap}");
+
+    s.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial: serial + 99 } }).unwrap();
+    assert!(s.has_filter_trial(), "stale serial leaves trial active");
+    assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters), "stale serial leaves Filters list open");
+
+    s.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial } }).unwrap();
+    assert!(!s.has_filter_trial(), "✕ ends filter trial");
+    assert!(s.state.customization.drawer.is_none(), "✕ closes Filters list");
+    assert!(s.state.brush_settings.is_none(), "✕ closes anchored picker state");
+    assert_eq!(s.state.layers.len(), before_layers, "✕ adds no Layers row");
+    assert_eq!(s.command(CommandId::Undo).enabled, before_can_undo, "✕ leaves undo history unchanged");
+    assert_eq!(s.engine.document().revision, before_rev, "✕ restores drawing revision");
+
+    let mut phone = sketch_session();
+    phone.set_viewport([390., 844.], [390, 844]).unwrap();
+    phone.dispatch(UiAction::Phone { action: PhoneAction::Picker { picker: DrawerPicker::Filters } }).unwrap();
+    assert_eq!(phone.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
+    try_filter(&mut phone, "gaussian_blur");
+    let pserial = trial_serial(&phone);
+    phone.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial: pserial } }).unwrap();
+    assert!(!phone.has_filter_trial());
+    assert!(phone.state.customization.drawer.is_none(), "✕ closes phone Filters list");
 }

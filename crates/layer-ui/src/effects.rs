@@ -304,6 +304,9 @@ pub enum EffectAction {
     ApplyTrial {
         serial: u64,
     },
+    DiscardTrial {
+        serial: u64,
+    },
     LayerOpacity { layer: u64, opacity: f32 },
     Set {
         layer: u64,
@@ -2090,7 +2093,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             EffectAction::TryFilter { .. }
             | EffectAction::TrialScope { .. }
-            | EffectAction::ApplyTrial { .. } => Ok(()),
+            | EffectAction::ApplyTrial { .. }
+            | EffectAction::DiscardTrial { .. } => Ok(()),
             other => Ok(self.effect_action_ungated(other)?),
         }
     }
@@ -2380,7 +2384,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             | EffectAction::InsertAttached { .. }
             | EffectAction::TryFilter { .. }
             | EffectAction::TrialScope { .. }
-            | EffectAction::ApplyTrial { .. } => {
+            | EffectAction::ApplyTrial { .. }
+            | EffectAction::DiscardTrial { .. } => {
                 unreachable!("EffectAction::Insert is routed through effect_action")
             }
             EffectAction::Set {

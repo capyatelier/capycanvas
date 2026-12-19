@@ -300,9 +300,12 @@ pub fn fit_settings_bar_in(
     let (outer_padding, row_gap) = if has_upper { (TWO_ROW_OUTER_PADDING, TWO_ROW_GAP) } else { (0., 0.) };
     let inner_limit = (max_width - 2. * outer_padding).max(0.);
     let mut scope_compact = false;
+    let completion_gap = |item: &CanvasBarItem| {
+        gap + if item.separated { TOOLBAR_DIVIDER_SIZE + gap } else { 0. }
+    };
     let mut completion_w = 0.0_f32;
-    for index in 0..bar.completion.len() {
-        completion_w += gap + measure.completion.get(index).copied().unwrap_or(0.);
+    for (index, item) in bar.completion.iter().enumerate() {
+        completion_w += completion_gap(item) + measure.completion.get(index).copied().unwrap_or(0.);
     }
     let scope_w_for = |compact: bool| scope_natural.map(|w| if compact { bottom_height.min(w) } else { w });
     let reserved_for = |compact: bool| measure.more.max(0.) + completion_w + scope_w_for(compact).map_or(0., |w| w + gap);
@@ -470,7 +473,7 @@ pub fn fit_settings_bar_in(
     let completion = bar.completion.iter().enumerate().filter_map(|(index, item)| {
         let id = item.setting_id()?;
         let width = measure.completion.get(index).copied().unwrap_or(0.);
-        right_cursor += gap;
+        right_cursor += completion_gap(item);
         let rect = FittedBarRect { id: id.into(), bounds: Bounds { x: right_cursor, y: bottom_y, width, height: bottom_height }, compact: false };
         right_cursor += width;
         Some(rect)
@@ -1479,10 +1482,16 @@ impl<R: CanvasRenderer> UiSession<R> {
             }.with_setting("filter-scope", CanvasBarFace::ChoiceMode, CanvasBarRow::Bottom));
         }
 
-        let completion = vec![bar_action_item(
+        let mut cancel = bar_action_item(
+            "filter-cancel", loc.text(MessageId::COMMON_CANCEL), "close",
+            UiAction::Effect { action: EffectAction::DiscardTrial { serial } }, true, false,
+        );
+        cancel.separated = true;
+        let apply = bar_action_item(
             "filter-apply", loc.text(MessageId::COMMON_APPLY), "check",
             UiAction::Effect { action: EffectAction::ApplyTrial { serial } }, true, true,
-        )];
+        );
+        let completion = vec![cancel, apply];
 
         Some(SettingsBarSource { key, label: title, items, entries, completion })
     }

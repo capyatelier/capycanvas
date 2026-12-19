@@ -4283,6 +4283,19 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::Effect { action: EffectAction::ApplyTrial { serial } } => {
                 (self.finish_filter_trial(filter_trial::FilterTrialEnd::Apply { serial })?, true)
             }
+            UiAction::Effect { action: EffectAction::DiscardTrial { serial } } => {
+                if self.filter_trial.as_ref().is_none_or(|t| t.serial != serial) {
+                    (0, false)
+                } else {
+                    let mut regions = self.finish_filter_trial(filter_trial::FilterTrialEnd::Discard)?;
+                    if self.state.customization.drawer.as_ref().is_some_and(|d| d.picker == Some(DrawerPicker::Filters)) {
+                        self.state.customization.expanded = None;
+                        self.state.customization.drawer = None;
+                        regions |= CUSTOMIZATION | LAYOUT;
+                    }
+                    (regions, true)
+                }
+            }
             UiAction::Effect { action } if self.hold_scrub_value(&action) => (0, true),
             UiAction::Effect { action } => {
                 let trial_target = action.property_owner().is_some_and(|(layer, _)| self.is_filter_trial_target(layer));

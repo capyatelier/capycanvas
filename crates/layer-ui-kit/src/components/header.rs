@@ -1482,6 +1482,23 @@ pub fn paint_canvas_bar_button<T, O>(
     }
 }
 
+pub fn paint_canvas_bar_separator<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    item_left: f32,
+    row_y: f32,
+    row_height: f32,
+    scale: f32,
+) {
+    let separator = Rect::new(
+        item_left - (CANVAS_BAR_GAP + layer_ui::TOOLBAR_DIVIDER_SIZE * 0.5) * scale,
+        row_y + (row_height - layer_ui::DIVIDER_LENGTH) * 0.5,
+        scale,
+        layer_ui::DIVIDER_LENGTH,
+    );
+    ctx.declare(separator).fill(theme.palette.border).finish();
+}
+
 pub fn paint_canvas_action_bar<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -1515,9 +1532,7 @@ pub fn paint_canvas_action_bar<T, O>(
         x += item.space_before(first) * scale;
         first = false;
         if item.separated {
-            let separator = Rect::new(x - (CANVAS_BAR_GAP + layer_ui::TOOLBAR_DIVIDER_SIZE * 0.5) * scale,
-                bar_rect.y + (bar_rect.height - layer_ui::DIVIDER_LENGTH) * 0.5, scale, layer_ui::DIVIDER_LENGTH);
-            ctx.declare(separator).fill(c.border).finish();
+            paint_canvas_bar_separator(ctx, theme, x, bar_rect.y, bar_rect.height, scale);
         }
         let (left, right) = item.outer();
         x += left * scale;
