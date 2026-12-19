@@ -1307,14 +1307,11 @@ pub(crate) fn gallery_canvas_bounds(
         .map(|r| layer_ui_kit::bounds_to_rect(r.work_area))
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| Rect::from_size(viewport));
-    let live_camera = use_live_camera.then(|| snap.map(|s| s.camera.as_ref())).flatten();
-    layer_ui_kit::components::gallery::canvas_hero_bounds(
-        area,
-        viewport,
-        scale,
-        active_document_size(state, snap),
-        live_camera,
-    )
+    let doc = active_document_size(state, snap);
+    let opening = snap.zip(doc).filter(|_| !use_live_camera)
+        .map(|(s, doc)| s.camera.opening(doc, s.layout_input.canvas_fit(viewport)));
+    let camera = opening.as_ref().or_else(|| snap.map(|s| s.camera.as_ref()));
+    layer_ui_kit::components::gallery::canvas_hero_bounds(area, viewport, scale, doc, camera)
 }
 
 fn gallery_layout(

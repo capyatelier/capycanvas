@@ -1607,9 +1607,9 @@ mod tests {
         CloudState, FolderId, GalleryAction, GalleryDrawing, GalleryEntryId, GalleryItem, GalleryItemKey,
         GalleryRef, GalleryRoute, GalleryStack, GalleryView, RenameTarget, ScreenMode,
     };
-    use layer_ui::{Platform, UiAction, UiSnapshot, WorkspacePreset};
+    use layer_ui::{CommandId, Platform, UiAction, UiSnapshot, WorkspacePreset};
 
-    use crate::tests::{apply_host_measurements, test_session_with_preset};
+    use crate::tests::{apply_host_measurements, snap_from, test_opened_drawing, test_session_with_preset};
     use crate::{AppOutputOp, SessionCommand, WorkspaceHost};
     use layer_ui_kit::components::gallery::GalleryPart;
 
@@ -2143,6 +2143,96 @@ mod tests {
             assert!((width - previous).abs() <= travel * 0.5, "hero jumped {previous} to {width} at +{ms}ms toward {landed:?}");
             assert!(sample.hide_live_canvas || ms == 160, "live canvas stays hidden until the hero arrives: +{ms}ms {sample:?}");
             previous = width;
+        }
+    }
+
+    #[test]
+    fn cold_open_flies_straight_to_where_the_opened_drawing_lands() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let platform = Platform::Web;
+        let cases = [
+            (WorkspacePreset::Painter, [1280.0_f32, 800.0_f32], 2.0_f32, [1920, 1080]),
+            (WorkspacePreset::Painter, [1280.0, 800.0], 2.0, [1536, 2048]),
+            (WorkspacePreset::Painter, [400.0, 860.0], 3.0, [1920, 1080]),
+            (WorkspacePreset::Illustrator, [1280.0, 800.0], 2.0, [1920, 1080]),
+            (WorkspacePreset::Photographer, [1440.0, 900.0], 1.0, [1536, 2048]),
+        ];
+        let beta = sample_ref("Beta");
+        let edges = |r: ctk_scene::Rect| [r.x, r.y, r.x + r.width, r.y + r.height];
+        let period = 16_666_667u64;
+        let flight_ns = layer_ui_kit::CAPY_METRICS.motion.shared_element().open.as_nanos() as u64;
+        for (preset, viewport, scale, size) in cases {
+            for turned_drawing_behind in [false, true] {
+                let case = format!("{preset:?} {viewport:?}@{scale} {size:?} turned drawing behind: {turned_drawing_behind}");
+                let mut window = test_session_with_preset(platform, viewport.map(|v| (v * scale).round() as u32), preset);
+                let mut base = apply_host_measurements(&mut window, viewport, scale, 1);
+                let mut beta_item = sample_drawing("Beta", false, false);
+                if let GalleryItem::Drawing(d) = &mut beta_item {
+                    d.canvas_size = Some(size);
+                }
+                let mut view = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![beta_item], ..GalleryView::default() };
+                if turned_drawing_behind {
+                    for command in [CommandId::ZoomIn, CommandId::ZoomIn, CommandId::RotateRight, CommandId::FlipHorizontal] {
+                        window.dispatch(UiAction::Invoke { command }).unwrap();
+                    }
+                    base = snap_from(&mut window, Some(&base), 3);
+                    assert!(base.camera.rotation != 0.0 && base.camera.flipped[0], "{case}");
+                    view.items.insert(0, sample_drawing("Alpha", true, false));
+                    view.active_drawing = Some(sample_ref("Alpha"));
+                    view.active_canvas_size = Some(window.engine().document().composition().size);
+                    view.can_return_to_canvas = true;
+                }
+                let mut opened_session = test_opened_drawing(&window, size);
+                let opened = snap_from(&mut opened_session, Some(&base), 4);
+                let lands = layer_ui_kit::components::gallery::canvas_hero_bounds(
+                    ctk_scene::Rect::from_size(viewport), viewport, scale, Some(size), Some(&opened.camera)).clip_rect;
+
+                let beta_index = view.items.len() - 1;
+                let mut host = WorkspaceHost::with_platform(platform);
+                host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+                let frame = |host: &mut WorkspaceHost, at: u64| {
+                    host.note_animation_tick();
+                    let _ = host.build_scene(viewport, scale, Some(true), at);
+                    switch_sample(host, at).hero_rect
+                };
+                let _ = frame(&mut host, 1_000_000_000);
+                let tap_at = 2_000_000_000u64;
+                let tile = gallery_part_rect(&host, GalleryPart::Item(beta_index));
+                let out = host.pointer_click(rect_center(tile), viewport, tap_at);
+                assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::OpenDrawing { target: beta.clone() }], "{case}");
+                owner_answers(&mut host, &base, GalleryView { opening: Some(beta.clone()), ..view.clone() }, tap_at + 4_000_000);
+
+                let loaded_at = tap_at + 700_000_000;
+                let ready_at = loaded_at + 100_000_000;
+                let mut loaded_view = view.clone();
+                loaded_view.screen = ScreenMode::Canvas;
+                loaded_view.active_drawing = Some(beta.clone());
+                loaded_view.active_canvas_size = Some(size);
+                if let Some(GalleryItem::Drawing(d)) = loaded_view.items.last_mut() {
+                    d.open_tab = Some(2);
+                }
+                let mut landed = Vec::new();
+                for n in 1..120u64 {
+                    let at = tap_at + n * period;
+                    if (at - period..at).contains(&loaded_at) {
+                        owner_answers(&mut host, &opened, loaded_view.clone(), at);
+                    }
+                    if (at - period..at).contains(&ready_at) {
+                        host.note_canvas_ready(at);
+                    }
+                    let Some(rect) = frame(&mut host, at) else { break };
+                    if at >= tap_at + flight_ns + 2 * period {
+                        landed.push((at - tap_at, rect));
+                    }
+                }
+                assert!(landed.last().is_some_and(|(elapsed, _)| tap_at + elapsed > ready_at), "{case}: the drawing stays up until it is ready: {landed:?}");
+                for (elapsed, rect) in landed {
+                    assert!(
+                        edges(rect).into_iter().zip(edges(lands)).all(|(a, b)| (a - b).abs() <= 0.5),
+                        "{case}: {}ms after the tap the drawing shows at {rect:?}, but it opens at {lands:?}", elapsed / 1_000_000
+                    );
+                }
+            }
         }
     }
 

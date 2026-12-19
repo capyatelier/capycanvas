@@ -10680,6 +10680,88 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_opened_from_the_gallery_lands_on_the_opening_view_the_gallery_published() {
+        type Latest = Option<Arc<layer_ui::UiSnapshot>>;
+        fn pump(owner: &mut OwnerFixture, latest: &mut Latest, done: impl Fn(&OwnerFixture, &layer_ui::UiSnapshot) -> bool) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            loop {
+                owner.turn();
+                for msg in owner.ui_messages() {
+                    if let UiMsg::Snapshot(snap) = msg { *latest = Some(snap); }
+                }
+                if latest.as_deref().is_some_and(|snap| done(owner, snap) && *snap.camera == owner.session().state().camera) { return; }
+                assert!(std::time::Instant::now() < deadline, "the owner never settled; the published camera is {:?}, the session's {:?}",
+                    latest.as_ref().map(|snap| snap.camera.clone()), owner.session().state().camera);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        fn switch_workspace(owner: &mut OwnerFixture, latest: &mut Latest, id: &str) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            owner.send(OwnerMsg::SwitchWorkspace(id.into(), tx));
+            let switched = std::cell::Cell::new(false);
+            pump(owner, latest, |_, _| {
+                switched.set(switched.get() || rx.try_recv().is_ok_and(|reply| reply.is_ok()));
+                switched.get()
+            });
+        }
+        fn show_gallery(owner: &mut OwnerFixture, latest: &mut Latest) {
+            owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+            pump(owner, latest, |_, snap| snap.gallery.screen == ScreenMode::Gallery);
+        }
+        fn open(owner: &mut OwnerFixture, latest: &mut Latest, name: &str, size: [u32; 2]) -> layer_ui::Fit {
+            let gallery = latest.clone().unwrap();
+            assert_eq!(gallery.gallery.screen, ScreenMode::Gallery);
+            let target = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == name).unwrap().id.clone();
+            let fit = gallery.layout_input.canvas_fit([1280.0, 800.0]);
+            let predicted = gallery.camera.opening(size, fit);
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: target.clone() } });
+            pump(owner, latest, |_, snap| snap.gallery.screen == ScreenMode::Canvas
+                && snap.gallery.active_drawing.as_ref() == Some(&target) && snap.gallery.active_canvas_size == Some(size));
+            let landed = latest.as_ref().unwrap().camera.clone();
+            let [p, l] = [&predicted, &*landed].map(|camera| camera.document_to_surface());
+            assert!(p.iter().zip(l).all(|(p, l)| (p - l).abs() <= 1.0e-3 * p.abs().max(1.0)),
+                "{name}: the gallery flew to {predicted:?} but the drawing opened at {landed:?}");
+            fit
+        }
+        let (dir, roots) = temp_roots("opening-view");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let drawings = [("Wide", [1920, 1080]), ("Tall", [1536, 2048]), ("Square", [1200, 1200])];
+        for (name, size) in drawings {
+            write_capy(&primary.join(format!("{name}.capy")), size, true);
+        }
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        let mut latest = None;
+        owner.report_launch_presented();
+        pump(&mut owner, &mut latest, |owner, snap| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && snap.gallery.screen == ScreenMode::Gallery
+                && drawings.iter().all(|(name, _)| owner.runtime().gallery.state.drawings.iter().any(|d| d.name == *name))
+        });
+        let launch = latest.clone().unwrap();
+        assert_eq!(launch.camera.viewport, [1280, 800], "a fresh launch publishes the window's camera behind the gallery");
+        assert!(launch.camera.work_area[2] > 0.0 && launch.camera.work_area[3] > 0.0, "{:?}", launch.camera);
+
+        let mut fits = vec![open(&mut owner, &mut latest, "Wide", [1920, 1080])];
+        switch_workspace(&mut owner, &mut latest, "painter");
+        for command in [CommandId::ZoomIn, CommandId::ZoomIn, CommandId::RotateRight, CommandId::FlipHorizontal] {
+            owner.dispatch(UiAction::Invoke { command });
+        }
+        pump(&mut owner, &mut latest, |_, snap| snap.camera.rotation != 0.0 && snap.camera.flipped[0]);
+        show_gallery(&mut owner, &mut latest);
+        assert!(latest.as_ref().unwrap().camera.rotation != 0.0, "the gallery keeps the open drawing's turned view behind it");
+        fits.push(open(&mut owner, &mut latest, "Tall", [1536, 2048]));
+        show_gallery(&mut owner, &mut latest);
+        switch_workspace(&mut owner, &mut latest, "photo");
+        fits.push(open(&mut owner, &mut latest, "Square", [1200, 1200]));
+        assert_eq!(fits, [layer_ui::Fit::WorkArea, layer_ui::Fit::Screen, layer_ui::Fit::WorkArea]);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn owner_fixture_and_gallery_lifecycle_fit_in_one_mib_stack() {
         std::thread::Builder::new()
             .name("owner-stack-budget".into())

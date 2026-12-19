@@ -5952,7 +5952,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.workspace_read_only() && !self.state.workspace_ready { return false; }
         self.initial_fit = false;
         let fit = self.canvas_fit();
-        self.state.camera.fit_document(self.engine.document().composition().size, fit);
+        self.state.camera = self.state.camera.opening(self.engine.document().composition().size, fit);
         true
     }
 

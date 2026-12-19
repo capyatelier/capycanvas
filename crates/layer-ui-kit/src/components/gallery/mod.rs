@@ -973,38 +973,22 @@ pub fn canvas_hero_bounds(
     viewport: [f32; 2],
     scale: f32,
     doc: Option<[u32; 2]>,
-    live_camera: Option<&layer_ui::Camera>,
+    camera: Option<&layer_ui::Camera>,
 ) -> CanvasHeroBounds {
-    let Some([w, h]) = doc else {
-        let fallback = Rect::new(
-            area.x + area.width * 0.05,
-            area.y + area.height * 0.05,
-            area.width * 0.9,
-            area.height * 0.9,
-        );
-        return CanvasHeroBounds {
-            clip_rect: fallback,
-            paper_rect: Some(fallback),
-        };
-    };
-    if let Some(camera) = live_camera
-        && let Some(live) = camera_hero_bounds(camera, [w, h], viewport, scale)
-    {
-        return live;
-    }
-    let zoom = (area.width / w as f32).min(area.height / h as f32) * 0.9;
-    let fitted_w = w as f32 * zoom;
-    let fitted_h = h as f32 * zoom;
-    let fitted = Rect::new(
-        area.x + (area.width - fitted_w) * 0.5,
-        area.y + (area.height - fitted_h) * 0.5,
-        fitted_w,
-        fitted_h,
-    );
-    CanvasHeroBounds {
-        clip_rect: fitted,
-        paper_rect: Some(fitted),
-    }
+    doc.zip(camera)
+        .and_then(|(doc, camera)| camera_hero_bounds(camera, doc, viewport, scale))
+        .unwrap_or_else(|| {
+            let fallback = Rect::new(
+                area.x + area.width * 0.05,
+                area.y + area.height * 0.05,
+                area.width * 0.9,
+                area.height * 0.9,
+            );
+            CanvasHeroBounds {
+                clip_rect: fallback,
+                paper_rect: Some(fallback),
+            }
+        })
 }
 
 fn camera_hero_bounds(

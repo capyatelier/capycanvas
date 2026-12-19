@@ -180,6 +180,16 @@ pub(super) fn test_session_with_preset(platform: Platform, viewport: [u32; 2], p
     session
 }
 
+pub(super) fn test_opened_drawing(window: &UiSession<DummyRenderer>, size: [u32; 2]) -> UiSession<DummyRenderer> {
+    let document = layer_core::Document::new(layer_core::PortableId::random(), size[0], size[1],
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let state = window.state();
+    let mut session = UiSession::new_localized(DummyRenderer::default(), document, state.camera.viewport, state.platform,
+        Localizer::shared(UiLanguage::English)).unwrap();
+    session.inherit_window_state(window).unwrap();
+    session
+}
+
 fn test_session() -> UiSession<DummyRenderer> {
     test_session_for(Platform::Gtk)
 }

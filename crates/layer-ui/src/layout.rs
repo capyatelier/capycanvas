@@ -1302,6 +1302,13 @@ impl<'a> LayoutResolveInput<'a> {
     pub fn phone_presentation(&self, viewport: [f32; 2]) -> Option<crate::PhoneLayout> {
         self.phone_state.resolve(&self.layout, viewport)
     }
+    pub fn canvas_fit(&self, viewport: [f32; 2]) -> crate::Fit {
+        if self.layout.bands.iter().any(|band| band.alignment.is_none()) && self.phone_presentation(viewport).is_none() {
+            crate::Fit::WorkArea
+        } else {
+            crate::Fit::Screen
+        }
+    }
     pub fn into_owned(self) -> LayoutResolveInput<'static> {
         LayoutResolveInput { layout: std::borrow::Cow::Owned(self.layout.into_owned()),
             phone_state: self.phone_state, zen_peek_edge: self.zen_peek_edge, cache: self.cache }

@@ -679,7 +679,7 @@ impl UiSnapshot {
             } else {
                 Arc::clone(&self.settings)
             },
-            camera: if has(regions::CAMERA) {
+            camera: if has(regions::CAMERA) || self.camera.work_area != state.camera.work_area {
                 Arc::new(state.camera.clone())
             } else {
                 Arc::clone(&self.camera)

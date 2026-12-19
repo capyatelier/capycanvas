@@ -233,7 +233,7 @@ pub use session::{
 };
 pub use stats::{StatRow, StatsView, stroke_recording_label};
 
-pub use camera::{Camera, MAX_ZOOM, MIN_ZOOM, TouchGesture};
+pub use camera::{Camera, Fit, MAX_ZOOM, MIN_ZOOM, TouchGesture};
 pub use layer_core::PortableId;
 pub use cursor::{BrushOutline, CanvasCursor, CanvasSystemCursor, CursorShape};
 pub use customization::{ToolbarNameRefusal,

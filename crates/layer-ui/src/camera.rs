@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 pub const MIN_ZOOM: f32 = 0.01;
 pub const MAX_ZOOM: f32 = 16.0;
 
-#[derive(Clone, Copy)]
-pub(crate) enum Fit { WorkArea, Screen, Width, Fill }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit { WorkArea, Screen, Width, Fill }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
@@ -50,6 +50,12 @@ impl Camera {
 
     pub(crate) fn fit_document(&mut self, document: [u32; 2], fit: Fit) {
         self.fit_bounds([0., 0., document[0] as f32, document[1] as f32], fit);
+    }
+
+    pub fn opening(&self, document: [u32; 2], fit: Fit) -> Self {
+        let mut camera = Self { rotation: 0.0, flipped: [false; 2], ..self.clone() };
+        camera.fit_document(document, fit);
+        camera
     }
 
     fn fit_area(&self, fit: Fit) -> [f32; 4] {

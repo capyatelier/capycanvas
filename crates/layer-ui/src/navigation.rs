@@ -274,11 +274,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(true)
     }
     pub(super) fn canvas_fit(&self) -> Fit {
-        if self.state.workspace.layout.bands.iter().any(|band| band.alignment.is_none()) && self.phone_layout().is_none() {
-            Fit::WorkArea
-        } else {
-            Fit::Screen
-        }
+        self.layout_presentation_input().canvas_fit(self.workspace_viewport())
     }
 
     pub(super) fn quick_pinch(&mut self, outward: bool, start_ns: u64) -> Option<UiChange> {
