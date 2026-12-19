@@ -204,7 +204,7 @@ fn pulling_a_bubble_closes_the_tool_drawer_on_every_platform() {
                 let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool { control }).unwrap().id;
                 s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
                     id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. },
-                }] }).unwrap();
+                }], menu: None }).unwrap();
                 s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
                 if s.state.customization.drawer.is_none() { s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap(); }
                 assert!(s.state.customization.drawer.is_some());
@@ -260,7 +260,7 @@ fn pending_bubble_pickup_publishes_the_closed_drawer_with_the_bubble() {
             let id = s.state.workspace.layout.header.entries().find(|entry| entry.item == HeaderItem::Tool { control }).unwrap().id;
             s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
                 id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. },
-            }] }).unwrap();
+            }], menu: None }).unwrap();
             s.dispatch(UiAction::Customize { action: CustomizationAction::ToggleHeaderDrawer { id } }).unwrap();
             assert!(s.state.customization.drawer.is_some());
             let grab = BubbleGrab::Header { id };
@@ -3402,7 +3402,7 @@ fn pulling_bubble_from_full_height_brush_drawer_clears_stale_drawer_bounds_and_s
         .unwrap().id;
     s.dispatch(UiAction::MeasureHeader {
         height: 60.,
-        items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } }],
+        items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } }], menu: None,
     }).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
     if s.state.customization.drawer.is_none() {

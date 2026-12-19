@@ -85,7 +85,67 @@ pub type ChromeChange = (layer_ui::ChromeEvent, layer_ui::ChromeFacts, [f32; 2])
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar(layer_ui::CanvasBarSlot), BubbleCard }
 
-pub(crate) type SettingsBarPendingKey = (layer_ui::CanvasBarContext, [u32; 6], bool);
+pub(crate) type SettingsBarPendingKey = (layer_ui::CanvasBarContext, [u32; 6], bool, layer_ui::SettingsBarPosition);
+
+#[derive(Default)]
+pub(crate) struct SettingsBarMotion {
+    pub(crate) drag: Option<ctk::DirectDrag<([f32; 2], bool)>>,
+    settle: ctk::style::RetainedTweens<u8, f32>,
+    pending: Option<(layer_ui::SettingsBarPosition, [f32; 2], u64)>,
+    last: Option<(layer_ui::SettingsBarPosition, [f32; 2])>,
+}
+
+impl SettingsBarMotion {
+    pub(crate) fn is_dragging(&self) -> bool { self.drag.is_some() }
+    pub(crate) fn is_drag_moving(&self) -> bool { self.drag.as_ref().is_some_and(|d| d.payload.1) }
+    pub(crate) fn is_settling(&self) -> bool { self.settle.active().next().is_some() }
+    pub(crate) fn is_moving(&self) -> bool { self.is_drag_moving() || self.is_settling() }
+    pub(crate) fn layout_origin(&self) -> Option<[f32; 2]> { self.last.map(|(_, origin)| origin) }
+    pub(crate) fn clear_pending(&mut self) { self.pending = None; }
+    fn offset_at(&self, now_ns: u64) -> [f32; 2] {
+        [self.settle.sample_at(&0, 0.0, now_ns), self.settle.sample_at(&1, 0.0, now_ns)]
+    }
+    pub(crate) fn start_settle(&mut self, from: [f32; 2], to: [f32; 2], now_ns: u64, reduced: bool) {
+        self.pending = None;
+        self.settle.clear();
+        let delta = [from[0] - to[0], from[1] - to[1]];
+        if reduced || delta == [0.0, 0.0] { return; }
+        let m = &layer_ui_kit::CAPY_METRICS.motion;
+        let tr = ctk::Transition::new(ctk::AnimProp::Translation, m.ease_out, m.slide_sheet);
+        for (axis, initial) in delta.into_iter().enumerate() {
+            self.settle.set_target(axis as u8, 0.0, initial, tr, now_ns, reduced);
+        }
+    }
+    pub(crate) fn hold_release(&mut self, from_pos: layer_ui::SettingsBarPosition, from: [f32; 2], ack_floor: u64) {
+        self.settle.clear();
+        self.pending = Some((from_pos, from, ack_floor));
+    }
+    pub(crate) fn translation(&self, layout_origin: [f32; 2], now_ns: u64) -> [f32; 2] {
+        let held = self.drag.as_ref().map(|d| if d.payload.1 { d.target() } else { d.anchor() })
+            .or_else(|| self.pending.map(|(_, release, _)| release));
+        held.map_or_else(|| self.offset_at(now_ns), |p| [p[0] - layout_origin[0], p[1] - layout_origin[1]])
+    }
+    pub(crate) fn sync_layout(&mut self, pos: layer_ui::SettingsBarPosition, origin: [f32; 2], acked_action_seq: u64, now_ns: u64, reduced: bool) {
+        self.settle.step(now_ns);
+        if self.drag.is_some() {
+            self.last = Some((pos, origin));
+            return;
+        }
+        if let Some((from_pos, release, ack_floor)) = self.pending {
+            if pos != from_pos || acked_action_seq >= ack_floor {
+                self.last = Some((pos, origin));
+                self.start_settle(release, origin, now_ns, reduced);
+            }
+            return;
+        }
+        let prev = self.last.replace((pos, origin));
+        if let Some((prev_pos, prev_origin)) = prev && prev_pos != pos {
+            let off = self.offset_at(now_ns);
+            self.start_settle([prev_origin[0] + off[0], prev_origin[1] + off[1]], origin, now_ns, reduced);
+        }
+    }
+    pub(crate) fn clear(&mut self) { self.drag = None; self.settle.clear(); self.pending = None; self.last = None; }
+}
 
 #[derive(Default)]
 pub(crate) struct SessionReports {
@@ -169,6 +229,7 @@ pub(crate) struct HostState {
     pub(crate) system_status: SystemStatus,
     pub(crate) window_control_order: ctk::WindowControlOrder,
     pub(crate) reports: SessionReports,
+    pub(crate) settings_bar_motion: SettingsBarMotion,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
@@ -218,7 +279,7 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating()
@@ -250,6 +311,7 @@ impl HostState {
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
             reports: SessionReports::default(),
+            settings_bar_motion: SettingsBarMotion::default(),
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
             strip_corner: Cell::default(),
@@ -1277,6 +1339,7 @@ impl WorkspaceHost {
     pub fn has_active_drag(&self) -> bool {
         self.edge_back.is_claimed() || self.components.has_capture() || self.state.workspace.has_active_interaction()
             || self.state.bubbles.interaction.has_active_interaction() || self.state.panels.has_any_active_interaction()
+            || self.state.settings_bar_motion.is_dragging()
             || self.state.brush_settings.library.has_active_drag()
     }
     fn fill_scroll_offsets(&mut self, layout: &LayoutTree, presented: bool) {

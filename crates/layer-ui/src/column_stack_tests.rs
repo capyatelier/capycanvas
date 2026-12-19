@@ -3,7 +3,7 @@ const STACK_VIEW: [f32; 2] = [1800., 1100.];
 fn measured_divider_session() -> UiSession<Recorder> {
     let mut s = session(Platform::Gtk);
     s.mutate_session(|m| m.workspace.layout.bands.iter_mut().find(|band| band.id == 3).unwrap().extent = 420.).unwrap();
-    s.dispatch(UiAction::MeasureHeader { height: HEADER_HEIGHT + 24., items: Vec::new() }).unwrap();
+    s.dispatch(UiAction::MeasureHeader { height: HEADER_HEIGHT + 24., items: Vec::new(), menu: None }).unwrap();
     s
 }
 
@@ -1023,7 +1023,7 @@ fn layout_resolve_input_roundtrips_runtime_geometry_and_zen_across_viewports() {
             layout.fit_tab_groups=ids.clone();layout.fit_height_groups=ids;
             layout.header_presentation=HeaderPresentation {height:HEADER_HEIGHT+18.,items:vec![HeaderItemBounds {
                 id:42,bounds:Bounds{x:30.,y:4.,width:250.,height:32.},
-            }]};
+            }], menu: None};
             layout.column_scroll=vec![(layout.collapsed.first().map_or(group,|c|c.root),17.)];
             layout.measurements=vec![PanelMeasurement {minimum_height: None, panel:Panel::Layers,tab_widths:[173.,36.],content_height:463.,
                 scroll:Some(PanelScrollMeasurement {fixed_height:13.,unit_height:25.})}];
@@ -1348,7 +1348,7 @@ fn replacing_the_workspace_keeps_host_measurements_and_follows_the_header_size()
         .map(|(panel, content_height)| PanelMeasurement { minimum_height: None, panel, tab_widths:[0.;2], content_height, scroll: None })
         .to_vec();
     s.dispatch(UiAction::MeasurePanels { measurements:measured_batch(&s,STACK_VIEW,measurements) }).unwrap();
-    s.dispatch(UiAction::MeasureHeader { height: paint.header.size.height(), items: Vec::new() }).unwrap();
+    s.dispatch(UiAction::MeasureHeader { height: paint.header.size.height(), items: Vec::new(), menu: None }).unwrap();
     let fitted = |s: &UiSession<Recorder>| {
         let resolved = s.layout(STACK_VIEW);
         [Panel::Color, Panel::Navigator].map(|panel| {
@@ -2228,7 +2228,7 @@ fn open_column_divider_drag_with_gtk_layout_grid_returns_to_origin() {
         let prepared = PreparedWorkspace::new(capture).unwrap();
         s.adopt_workspace(prepared).unwrap();
         let _ = s.finish_workspace_startup();
-        s.dispatch(UiAction::MeasureHeader { height: HEADER_HEIGHT, items: Vec::new() }).unwrap();
+        s.dispatch(UiAction::MeasureHeader { height: HEADER_HEIGHT, items: Vec::new(), menu: None }).unwrap();
         s.dispatch(UiAction::MeasurePanels {
             measurements: PanelMeasurementBatch {
                 context: PanelMetricContext {
@@ -2375,7 +2375,7 @@ fn paint_left_column_widen_is_pure_monotonic_with_fixed_minimum_and_frozen_non_a
         let prepared = PreparedWorkspace::new(capture).unwrap();
         s.adopt_workspace(prepared).unwrap();
         let _ = s.finish_workspace_startup();
-        s.dispatch(UiAction::MeasureHeader { height: HEADER_HEIGHT, items: Vec::new() }).unwrap();
+        s.dispatch(UiAction::MeasureHeader { height: HEADER_HEIGHT, items: Vec::new(), menu: None }).unwrap();
         let context = PanelMetricContext { generation: 1, scale: 1., layout_grid: 1., text_scale: 1., style: "gtk:test".into() };
         let requests = s.layout_resolve_input().panel_measurement_requests(viewport, &context).unwrap();
         let batch = PanelMeasurementBatch::measure(context.clone(), requests, |panel, width| {

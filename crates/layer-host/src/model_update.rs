@@ -245,7 +245,7 @@ mod tests {
         let mut workspace=host.session.state().workspace.clone();
         workspace.layout.bands[0].extent+=0.25;
         host.dispatch(UiAction::RestoreWorkspace {workspace:Box::new(workspace)}).unwrap();
-        host.dispatch(UiAction::MeasureHeader {height:40.25,items:Vec::new()}).unwrap();
+        host.dispatch(UiAction::MeasureHeader {height:40.25,items:Vec::new(), menu: None}).unwrap();
         let group=host.session.state().workspace.layout.panel_group(Panel::Brushes).unwrap();
         host.dispatch(UiAction::Customize {action:CustomizationAction::SetColumnCollapsed {group,collapsed:true}}).unwrap();
         let column=host.session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
@@ -335,7 +335,7 @@ mod tests {
             host.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(workspace) }).unwrap();
             host.dispatch(UiAction::MeasureHeader { height: 40., items: vec![layer_ui::HeaderItemBounds {
                 id: tools_header, bounds: layer_ui::Bounds { x: 800., y: 0., width: 40., height: 40. },
-            }] }).unwrap();
+            }], menu: None }).unwrap();
             for phase in [ContactPhase::Down, ContactPhase::Move, ContactPhase::Up] {
                 host.dispatch(UiAction::Bubble { action: BubbleAction::Drag {
                     grab: BubbleGrab::Header { id: layers_header }, phase, position: [640., 520.], viewport: [1600., 1000.], velocity: None,

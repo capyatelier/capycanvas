@@ -31,7 +31,7 @@ crate::variants! {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum LayoutChange {
-    Automatic, Starting, HeaderSize { size: crate::HeaderSize }, HeaderAdded { item: crate::HeaderItem }, HeaderRemoved { item: crate::HeaderItem }, HeaderRearranged, CanvasInfo, CanvasBar, Restored, RestoredEarlier,
+    Automatic, Starting, HeaderSize { size: crate::HeaderSize }, HeaderAdded { item: crate::HeaderItem }, HeaderRemoved { item: crate::HeaderItem }, HeaderRearranged, CanvasInfo, CanvasBar, ToolSettingsBar, Restored, RestoredEarlier,
     Panels { action: LayoutPanelAction, #[serde(default, deserialize_with = "crate::lenient::vec")] panels: Vec<LayoutPanelName> },
     Renamed { before: LayoutPanelName, after: LayoutPanelName },
     Bubble { action: LayoutPanelAction, source: crate::BubbleSource },
@@ -66,6 +66,7 @@ impl LayoutChange {
             Self::HeaderRearranged => MessageId::WORKSPACE_HISTORY_HEADER_REARRANGED,
             Self::CanvasInfo => MessageId::WORKSPACE_HISTORY_CANVAS_INFO,
             Self::CanvasBar => MessageId::WORKSPACE_HISTORY_CANVAS_BAR,
+            Self::ToolSettingsBar => MessageId::WORKSPACE_HISTORY_TOOL_SETTINGS_BAR,
             Self::Restored => MessageId::WORKSPACE_HISTORY_RESTORED,
             Self::RestoredEarlier => MessageId::WORKSPACE_HISTORY_RESTORED_EARLIER,
             Self::Renamed { before, after } => { args.set("before", before.display(localization)); args.set("after", after.title(localization)); MessageId::WORKSPACE_HISTORY_RENAMED },
@@ -158,6 +159,9 @@ pub fn layout_change_description(before: &DockLayout, after: &DockLayout) -> Lay
     }
     if before.canvas_bar != after.canvas_bar || before.bar_settings != after.bar_settings {
         return LayoutChange::CanvasBar;
+    }
+    if before.tool_settings_bar != after.tool_settings_bar || before.settings_bar_position != after.settings_bar_position {
+        return LayoutChange::ToolSettingsBar;
     }
     let added: Vec<_> = after
         .panels

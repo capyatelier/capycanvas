@@ -1574,7 +1574,7 @@ mod tests {
         let id = layout.header.entries().find(|entry| entry.item == HeaderItem::Tool { control }).unwrap().id;
         for height in [64., 100.] {
             layout.header_presentation = HeaderPresentation {
-                height, items: vec![HeaderItemBounds { id, bounds: Bounds { x: 58., y: 10., width: 40., height: 46. } }],
+                height, items: vec![HeaderItemBounds { id, bounds: Bounds { x: 58., y: 10., width: 40., height: 46. } }], menu: None,
             };
             let p = ContentDrawer::for_header(&layout, id).unwrap().placement(&layout, VIEWPORT, &[195.]).unwrap();
             assert_eq!(p.direction, Edge::Bottom);
@@ -1597,7 +1597,7 @@ mod tests {
             let tile = size.tile();
             layout.header_presentation = HeaderPresentation {
                 height: tile + 12.0,
-                items: vec![HeaderItemBounds { id, bounds: Bounds { x: 600., y: 6., width: tile, height: tile } }],
+                items: vec![HeaderItemBounds { id, bounds: Bounds { x: 600., y: 6., width: tile, height: tile } }], menu: None,
             };
             let drawer = ContentDrawer::for_header(&layout, id).unwrap();
             let scale = drawer.tile_scale(&layout, [1366., 1024.]).unwrap();
@@ -1974,7 +1974,7 @@ mod tests {
             let tile = size.tile();
             layout.header_presentation = HeaderPresentation {
                 height: tile + 12.0,
-                items: vec![HeaderItemBounds { id: header_layers, bounds: Bounds { x: 600., y: 6., width: tile, height: tile } }],
+                items: vec![HeaderItemBounds { id: header_layers, bounds: Bounds { x: 600., y: 6., width: tile, height: tile } }], menu: None,
             };
             let scale = header_drawer.tile_scale(&layout, VIEWPORT).expect("header Layers scale");
             assert_eq!(scale.layer_row_height(), expected_row);

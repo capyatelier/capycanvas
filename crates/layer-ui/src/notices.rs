@@ -44,6 +44,17 @@ pub struct NoticeAction {
     pub reason: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum HiddenBar { CanvasAction, ToolSettings }
+
+#[derive(Clone, Copy)]
+enum BarRestorePath {
+    View,
+    MainMenuView,
+    OverflowView { zone: crate::HeaderZone, labels: bool },
+    CommandSearch,
+}
+
 #[derive(Clone)]
 enum NoticeCopy {
     Drawing(DrawingRefusal), Stroke(StrokeRefusal), Message(MessageId), Reference { message: MessageId, name: std::sync::Arc<str> },
@@ -53,6 +64,7 @@ enum NoticeCopy {
     BrushTypeDropped { brush_type: crate::BrushType, dropped: Vec<std::sync::Arc<str>> },
     PsdImportedClean { name: String },
     PsdFirstSaved { location: String },
+    BarHidden { bar: HiddenBar, path: BarRestorePath },
 }
 
 #[derive(Clone)]
@@ -116,6 +128,38 @@ impl NoticeCopy {
                 args.set("location", location.as_str());
                 return localization.format(MessageId::DOCUMENTS_PSD_FIRST_SAVE_NOTICE, &args);
             }
+            Self::BarHidden { bar, path } => {
+                let bar_name = localization.text(match bar {
+                    HiddenBar::CanvasAction => MessageId::WORKSPACE_BAR_CANVAS_ACTION,
+                    HiddenBar::ToolSettings => MessageId::WORKSPACE_BAR_TOOL_SETTINGS,
+                });
+                let view = localization.text(MessageId::MENU_VIEW);
+                let join = |parent: &str, child: &str| {
+                    let mut p = FluentArgs::new();
+                    p.set("path", parent);
+                    p.set("label", child);
+                    localization.format(MessageId::COMMANDS_PATH, &p)
+                };
+                let menu_path = match path {
+                    BarRestorePath::View => view.to_string(),
+                    BarRestorePath::MainMenuView => join(localization.text(MessageId::MENU_MAIN_MENU).as_ref(), view.as_ref()),
+                    BarRestorePath::OverflowView { zone, labels } => {
+                        let menu_label = if *labels {
+                            HeaderItem::MenuLabels.localized_label(localization)
+                        } else {
+                            HeaderItem::Menu.localized_label(localization)
+                        };
+                        join(zone.overflow_label(localization).as_ref(), &join(&menu_label, view.as_ref()))
+                    }
+                    BarRestorePath::CommandSearch => {
+                        localization.text(MessageId::COMMAND_SEARCH_COMMANDS).trim_end_matches('…').to_string()
+                    }
+                };
+                let mut args = FluentArgs::new();
+                args.set("bar", bar_name.to_string());
+                args.set("path", menu_path);
+                return localization.format(MessageId::WORKSPACE_BAR_HIDDEN_NOTICE, &args);
+            }
         }.to_string()
     }
     fn action_label(&self, id: NoticeActionId, localization: &Localizer, tools: &ToolMemory) -> String {
@@ -157,6 +201,7 @@ pub(super) enum NoticeRun {
     Bake(layer_core::MergeKind),
     PaintLayerUnder,
     UndoBrushWindow(u64),
+    UndoWorkspace { workspace: Option<String>, generation: Option<u64> },
     ExportPsd(String),
 }
 
@@ -475,6 +520,59 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.notices.copy = Some(copy);
     }
 
+    pub(super) fn retire_workspace_notice(&mut self) {
+        let current_workspace = self.managed_workspace.as_ref().map(|w| w.id.as_str());
+        let current_generation = self.workspace_history.generation();
+        let stale = self.notices.actions.iter().any(|(_, run)| {
+            matches!(run, NoticeRun::UndoWorkspace { workspace, generation } if workspace.as_deref() != current_workspace || *generation != current_generation)
+        });
+        if stale {
+            self.notices.actions.retain(|(_, run)| !matches!(run, NoticeRun::UndoWorkspace { .. }));
+            for notice in [self.state.notice.as_mut(), self.notices.held.as_mut()].into_iter().flatten() {
+                notice.actions.retain(|action| action.id != NoticeActionId::Undo);
+            }
+            self.notices.changed = true;
+        }
+    }
+
+    pub(super) fn notify_bar_hidden(&mut self, bar: HiddenBar) {
+        let path = if self.state.platform == Platform::Mac {
+            BarRestorePath::View
+        } else if self.phone_layout().is_some() {
+            BarRestorePath::MainMenuView
+        } else {
+            let menu = self.state.workspace.layout.header_presentation.menu.unwrap_or_else(|| {
+                let projected = self.state.workspace.layout.header.projected_for_host(self.state.platform, self.state.gallery_available);
+                if projected.entries().any(|e| e.item == HeaderItem::MenuLabels) {
+                    crate::HeaderMenuPresentation::MenuBar
+                } else if projected.entries().any(|e| e.item == HeaderItem::Menu) || projected.needs_recovery(false) {
+                    crate::HeaderMenuPresentation::MainMenu
+                } else {
+                    crate::HeaderMenuPresentation::None
+                }
+            });
+            match menu {
+                crate::HeaderMenuPresentation::MenuBar => BarRestorePath::View,
+                crate::HeaderMenuPresentation::MainMenu => BarRestorePath::MainMenuView,
+                crate::HeaderMenuPresentation::Overflow { zone, labels } => BarRestorePath::OverflowView { zone, labels },
+                crate::HeaderMenuPresentation::None => BarRestorePath::CommandSearch,
+            }
+        };
+        let copy = NoticeCopy::BarHidden { bar, path };
+        let text = copy.text(self.localization(), &self.tools);
+        let undo = self.notice_choice(
+            &copy,
+            NoticeActionId::Undo,
+            NoticeRun::UndoWorkspace {
+                workspace: self.managed_workspace.as_ref().map(|w| w.id.clone()),
+                generation: self.workspace_history.generation(),
+            },
+            None,
+        );
+        self.raise_notice(text, vec![undo]);
+        self.notices.copy = Some(copy);
+    }
+
     pub(super) fn dismiss_other_brush_refusal(&mut self, brush: u32) {
         if matches!(&self.notices.copy, Some(NoticeCopy::Vector { reason: VectorRefusal::Setting { pen, .. }, .. }) if *pen != brush) { self.dismiss_notice(); }
     }
@@ -502,6 +600,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn notice_regions(&mut self) -> u32 {
         self.release_held_notice();
+        self.retire_workspace_notice();
         if !self.notices.window && self.notices.epoch != self.state.document_file.epoch {
             self.dismiss_notice();
             self.notices.epoch = self.state.document_file.epoch;
@@ -570,10 +669,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             }).map_err(GateError::Failed),
             NoticeRun::UndoBrushWindow(step_id) => {
                 if self.brush_history.latest_step_id() != Some(step_id) {
-                    Err("This undo step is no longer the latest change".into())
+                    Ok(self.changed(0, false))
                 } else {
                     self.apply_brush_window_step(false)
                         .map(|extra| self.changed(regions::BRUSH | regions::COMMANDS | regions::HOST | extra, false))
+                }
+            }
+            NoticeRun::UndoWorkspace { workspace, generation } => {
+                let current_workspace = self.managed_workspace.as_ref().map(|w| w.id.as_str());
+                if current_workspace != workspace.as_deref() || self.workspace_history.generation() != generation {
+                    Ok(self.changed(0, false))
+                } else {
+                    self.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).map_err(GateError::Failed)
                 }
             }
             NoticeRun::ExportPsd(suggested_name) => self.request_psd_export(suggested_name).map(|()| self.changed(regions::DOCUMENT | regions::HOST, false)).map_err(GateError::Failed),
@@ -899,7 +1006,7 @@ mod localization_tests {
     #[test]
     fn malformed_host_reports_keep_their_error_result() {
         let mut s=session(Platform::Windows);
-        assert!(s.dispatch_user_action(UiAction::MeasureHeader {height:f32::NAN,items:Vec::new()}).is_err());
+        assert!(s.dispatch_user_action(UiAction::MeasureHeader {height:f32::NAN,items:Vec::new(), menu: None}).is_err());
         assert!(s.state.notice.is_none());
     }
 

@@ -3647,7 +3647,7 @@ mod tests {
                 host.resize(viewport[0] as u32,viewport[1] as u32,1.).unwrap();
                 let column=if let Some(id)=header {
                     host.dispatch(UiAction::MeasureHeader {height:48.,items:vec![layer_ui::HeaderItemBounds {id,
-                        bounds:Bounds {x:viewport[0]-60.,y:0.,width:36.,height:48.}}]}).unwrap();
+                        bounds:Bounds {x:viewport[0]-60.,y:0.,width:36.,height:48.}}], menu: None}).unwrap();
                     host.dispatch(UiAction::ActivateHeaderItem {id}).unwrap();
                     None
                 } else {

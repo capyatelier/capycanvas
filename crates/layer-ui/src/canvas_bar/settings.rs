@@ -493,18 +493,99 @@ pub(crate) fn settings_bar_area(resolved: &ResolvedLayout) -> Bounds {
     area
 }
 
-pub fn place_settings_bar(
-    bar: &CanvasBarView,
-    measure: &CanvasBarMeasure,
-    resolved: &ResolvedLayout,
-) -> (CanvasBarLayout, SettingsBarFit) {
-    let area = settings_bar_area(resolved);
-    let fit = fit_settings_bar_in(bar, measure, area.width - 2. * CANVAS_BAR_MARGIN, resolved.phone.is_some());
-    let (mut bounds, side) = place_canvas_bar(area, &[], None, fit.size, CanvasBarPlacement::BottomEdge);
-    if bar.items.iter().any(|item| item.setting.as_ref().is_some_and(|s| s.row == CanvasBarRow::Upper)) {
-        bounds.y = (bounds.y + TWO_ROW_OUTER_PADDING).min(area.y + area.height - bounds.height);
+fn place_settings_bar_rect(area: Bounds, obstacles: &[Bounds], size: [f32; 2], two_row: bool, position: SettingsBarPosition) -> Bounds {
+    let margin = CANVAS_BAR_MARGIN;
+    let [width, height] = [size[0].min(area.width - 2. * margin).max(0.), size[1]];
+    let (min_x, max_x) = (area.x + margin, (area.x + area.width - margin - width).max(area.x + margin));
+    let limit = area.x + area.width - margin;
+    let ideal_x = match position.horizontal() {
+        0 => min_x,
+        1 => (area.x + (area.width - width) * 0.5).clamp(min_x, max_x),
+        _ => max_x,
+    };
+    let (min_y, max_y) = (area.y + margin, (area.y + area.height - margin - height).max(area.y + margin));
+    let base_y = if position.is_top() {
+        min_y
+    } else if two_row {
+        (max_y + TWO_ROW_OUTER_PADDING).min(area.y + area.height - height).max(min_y)
+    } else {
+        max_y
+    };
+    let best_x = |y: f32, pad: f32| -> Option<f32> {
+        crate::layout::uncovered_spans(min_x, limit, y, y + height, pad, obstacles)
+            .into_iter()
+            .filter(|(s, e)| e - s + 0.01 >= width)
+            .map(|(s, e)| {
+                let left_pad = if pad == 0. && s > min_x { margin } else { 0. };
+                let right_pad = if pad == 0. && e < limit { margin } else { 0. };
+                let scale = if left_pad + right_pad > 0. { ((e - s - width).max(0.) / (left_pad + right_pad)).min(1.) } else { 0. };
+                let lo = s + left_pad * scale;
+                ideal_x.clamp(lo, (e - width - right_pad * scale).max(lo))
+            })
+            .min_by(|a, b| (a - ideal_x).abs().total_cmp(&(b - ideal_x).abs()))
+    };
+    let mut ys = vec![base_y];
+    ys.extend(obstacles.iter()
+        .flat_map(|o| [o.y + o.height + margin, o.y - margin - height])
+        .filter(|&cy| cy >= min_y && cy <= max_y));
+    ys[1..].sort_by(|a, b| (a - base_y).abs().total_cmp(&(b - base_y).abs()));
+    for &y in &ys {
+        if let Some(x) = best_x(y, margin) {
+            return Bounds { x, y, width, height };
+        }
     }
-    (CanvasBarLayout { bounds, items: fit.items.len(), side }, fit)
+    ys.extend([min_y, max_y]);
+    ys.extend(obstacles.iter()
+        .flat_map(|o| [o.y + o.height, o.y - height])
+        .filter(|&cy| cy >= min_y && cy <= max_y));
+    ys[1..].sort_by(|a, b| (a - base_y).abs().total_cmp(&(b - base_y).abs()));
+    for &y in &ys {
+        if let Some(x) = best_x(y, 0.) {
+            return Bounds { x, y, width, height };
+        }
+    }
+    let mut xs = vec![ideal_x, min_x, max_x];
+    for o in obstacles {
+        xs.extend([(o.x - width).clamp(min_x, max_x), (o.x + o.width).clamp(min_x, max_x)]);
+    }
+    let score = |b: Bounds| {
+        let overlap: f32 = obstacles.iter().filter_map(|o| b.intersection(*o)).map(|i| i.width * i.height).sum();
+        (overlap, (b.x - ideal_x).powi(2) + (b.y - base_y).powi(2))
+    };
+    xs.into_iter().flat_map(|x| ys.iter().map(move |&y| Bounds { x, y, width, height }))
+        .min_by(|a, b| { let (oa, da) = score(*a); let (ob, db) = score(*b); oa.total_cmp(&ob).then_with(|| da.total_cmp(&db)) })
+        .unwrap_or(Bounds { x: ideal_x, y: base_y, width, height })
+}
+
+fn bar_has_upper_row(bar: &CanvasBarView) -> bool {
+    bar.items.iter().any(|item| item.setting.as_ref().is_some_and(|s| s.row == CanvasBarRow::Upper))
+}
+
+pub fn place_settings_bar_at(bar: &CanvasBarView, measure: &CanvasBarMeasure, resolved: &ResolvedLayout, position: SettingsBarPosition) -> (CanvasBarLayout, SettingsBarFit) {
+    let position = if resolved.phone.is_some() { SettingsBarPosition::BottomCenter } else { position };
+    let area = if position.is_top() { resolved.work_area } else { settings_bar_area(resolved) };
+    let fit = fit_settings_bar_in(bar, measure, area.width - 2. * CANVAS_BAR_MARGIN, resolved.phone.is_some());
+    let obstacles = super::floating_obstacles(resolved);
+    let bounds = place_settings_bar_rect(area, &obstacles, fit.size, bar_has_upper_row(bar), position);
+    (CanvasBarLayout { bounds, items: fit.items.len(), side: CanvasBarSide::BottomEdge }, fit)
+}
+
+pub fn place_settings_bar(bar: &CanvasBarView, measure: &CanvasBarMeasure, resolved: &ResolvedLayout) -> (CanvasBarLayout, SettingsBarFit) {
+    place_settings_bar_at(bar, measure, resolved, resolved.settings_bar_position)
+}
+
+pub fn nearest_settings_bar_position(bar: &CanvasBarView, measure: &CanvasBarMeasure, resolved: &ResolvedLayout, center: [f32; 2]) -> (SettingsBarPosition, Bounds) {
+    let top_area = resolved.work_area;
+    let bottom_area = settings_bar_area(resolved);
+    let fit = fit_settings_bar_in(bar, measure, top_area.width - 2. * CANVAS_BAR_MARGIN, resolved.phone.is_some());
+    let obstacles = super::floating_obstacles(resolved);
+    let two_row = bar_has_upper_row(bar);
+    SettingsBarPosition::ALL.into_iter().map(|pos| {
+        let area = if pos.is_top() { top_area } else { bottom_area };
+        let b = place_settings_bar_rect(area, &obstacles, fit.size, two_row, pos);
+        ((pos, b), (b.x + b.width * 0.5 - center[0]).hypot(b.y + b.height * 0.5 - center[1]))
+    }).min_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or_else(|| (SettingsBarPosition::BottomCenter, place_settings_bar_rect(bottom_area, &obstacles, fit.size, two_row, SettingsBarPosition::BottomCenter)), |(slot, _)| slot)
 }
 
 impl CanvasBarItem {

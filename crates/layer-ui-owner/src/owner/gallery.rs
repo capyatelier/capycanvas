@@ -8219,7 +8219,7 @@ mod tests {
         owner.dispatch(UiAction::SetGalleryLastView { view: view.clone() });
         assert!(settle_until(&mut owner, |owner| owner.session().state().settings.last_view == view));
         let height = owner.session().state().workspace.layout.header_presentation.height + 7.0;
-        owner.dispatch(UiAction::MeasureHeader { height, items: Vec::new() });
+        owner.dispatch(UiAction::MeasureHeader { height, items: Vec::new(), menu: None });
         for _ in 0..8 {
             owner.turn();
         }

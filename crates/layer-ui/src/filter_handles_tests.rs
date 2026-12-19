@@ -487,7 +487,7 @@ fn escape_during_handle_drag_cancels_only_the_drag_while_filters_list_stays_open
     }).unwrap().id;
     s.dispatch(UiAction::MeasureHeader {
         height: 60.,
-        items: vec![HeaderItemBounds { id: adj_id, bounds: Bounds { x: 80., y: 0., width: 40., height: 60. } }],
+        items: vec![HeaderItemBounds { id: adj_id, bounds: Bounds { x: 80., y: 0., width: 40., height: 60. } }], menu: None,
     }).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id: adj_id }).unwrap();
     assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));

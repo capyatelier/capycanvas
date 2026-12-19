@@ -47,7 +47,7 @@ fn add_group_header(s: &mut UiSession<Recorder>, control: ToolbarControl) -> Dra
         entry.item == HeaderItem::Tool { control }).last().unwrap().id;
     s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
         id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. },
-    }] }).unwrap();
+    }], menu: None }).unwrap();
     DrawerAnchor::Header { id }
 }
 
@@ -410,7 +410,7 @@ fn tool_group_sketch_markers_memory_and_drawer_origins() {
             if let Some(DrawerAnchor::Header { id }) = header {
                 s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
                     id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. },
-                }] }).unwrap();
+                }], menu: None }).unwrap();
             }
             assert!(s.panel_view(panel).unwrap().tiles.iter().find(|tile| tile.id == Some(id)).unwrap().has_variants);
             if let Some(DrawerAnchor::Header { id }) = header {
@@ -559,19 +559,19 @@ fn queued_header_measurements_cannot_overwrite_a_replaced_header() {
         s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(workspace) }).unwrap();
         let current_items = vec![HeaderItemBounds { id: old_items[0].id,
             bounds: Bounds { x: 20., y: 0., width: 40., height: 48. } }];
-        s.dispatch(UiAction::MeasureHeader { height: 48., items: current_items }).unwrap();
+        s.dispatch(UiAction::MeasureHeader { height: 48., items: current_items, menu: None }).unwrap();
         let current = s.state().workspace.layout.header_presentation.clone();
         let revision = s.state().revision;
-        let stale = UiAction::MeasureHeader { height: 60., items: old_items.clone() };
+        let stale = UiAction::MeasureHeader { height: 60., items: old_items.clone(), menu: None };
         let change = s.dispatch(stale.clone()).unwrap();
         assert_eq!(change.regions, 0);
         assert_eq!(s.state().revision, revision);
         assert_eq!(s.state().workspace.layout.header_presentation, current);
         let mut malformed = old_items.clone();
         malformed[0].bounds.x = -1.;
-        assert!(s.dispatch(UiAction::MeasureHeader { height: 60., items: malformed }).is_err());
-        assert!(s.dispatch(UiAction::MeasureHeader { height: f32::NAN, items: old_items.clone() }).is_err());
-        assert!(s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![old_items[0], old_items[0]] }).is_err());
+        assert!(s.dispatch(UiAction::MeasureHeader { height: 60., items: malformed, menu: None }).is_err());
+        assert!(s.dispatch(UiAction::MeasureHeader { height: f32::NAN, items: old_items.clone(), menu: None }).is_err());
+        assert!(s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![old_items[0], old_items[0]], menu: None }).is_err());
         assert_eq!(s.state().workspace.layout.header_presentation, current);
     }
 }
@@ -792,7 +792,7 @@ fn title_bar_slots_use_the_same_choices_and_resolved_presentation() {
         assert!(!item.label.is_empty());
         s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
             id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. },
-        }] }).unwrap();
+        }], menu: None }).unwrap();
         invoke(&mut s, CommandId::Eraser);
         activate_slot(&mut s, anchor);
         assert!(s.command(CommandId::Airbrush).selected);
@@ -1237,7 +1237,7 @@ fn sketch_fill_header_remembers_its_tool_opens_tools_and_takes_a_bubble() {
         let id = s.state().workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool { control }).unwrap().id;
         s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
             id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. },
-        }] }).unwrap();
+        }], menu: None }).unwrap();
         let anchor = DrawerAnchor::Header { id };
         for command in [CommandId::LassoFill, CommandId::EncloseFill] {
             invoke(&mut s, command);
@@ -1285,7 +1285,7 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
     }).expect("Sketch header Fill button");
     s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
         id: fill_id, bounds: Bounds { x: 800., y: 0., width: 48., height: 48. },
-    }] }).unwrap();
+    }], menu: None }).unwrap();
     let anchor = DrawerAnchor::Header { id: fill_id };
     let header_item = |s: &UiSession<Recorder>| s.header_view().items.into_iter().find(|i| i.id == fill_id).unwrap();
 
@@ -1498,7 +1498,7 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
         items: vec![HeaderItemBounds {
             id: select_id,
             bounds: Bounds { x: 400., y: 6., width: 48., height: 48. },
-        }],
+        }], menu: None,
     })
     .unwrap();
     let header_item = |s: &UiSession<Recorder>| {
@@ -1662,7 +1662,7 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
         items: vec![HeaderItemBounds {
             id: lasso_id,
             bounds: Bounds { x: 400., y: 6., width: 48., height: 48. },
-        }],
+        }], menu: None,
     }).unwrap();
     activate_slot(&mut legacy, lasso_anchor);
     activate_slot(&mut legacy, lasso_anchor);

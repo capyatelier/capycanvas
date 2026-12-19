@@ -2151,7 +2151,7 @@ impl OwnerRuntime {
         let height = layout.header.size.height();
         if layout.header_presentation.height != height
             && let Ok(change) = self.session.dispatch(layer_ui::UiAction::MeasureHeader {
-                height, items: layout.header_presentation.items.clone(),
+                height, items: layout.header_presentation.items.clone(), menu: layout.header_presentation.menu,
             })
         {
             regions |= change.regions;
@@ -5742,7 +5742,7 @@ mod tests {
         let _ = session
             .dispatch(layer_ui::UiAction::MeasureHeader {
                 height: layer_ui::HEADER_HEIGHT,
-                items: Vec::new(),
+                items: Vec::new(), menu: None,
             })
             .unwrap();
         let viewport = [1600.0_f32, 1000.0_f32];

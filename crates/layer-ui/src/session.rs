@@ -179,7 +179,7 @@ pub use source_edit::SourceUse;
 pub use clipboard::{clipboard_document, clipboard_color_changes, ClipboardCapture, LARGE_CLIP_PIXELS, PasteMode, PixelClip};
 pub use notices::{Notice, NoticeAction, NoticeActionId, refusal_message};
 pub(crate) use canvas_bar::brush_bar_key_id;
-pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, option_setting_id, place_canvas_bar, place_settings_bar, property_menu_id, resolve_bar_entries, setting_face, tool_option_face, tool_option_icon};
+pub use canvas_bar::{CANVAS_BAR_REAPPEAR_MS, CanvasBarActionState, CanvasBarContext, CanvasBarDropdown, CanvasBarEditorGroup, CanvasBarFace, CanvasBarMenuId, CanvasBarItem, CanvasBarKind, CanvasBarMenu, CanvasBarLayout, CanvasBarPresentation, CanvasBarMeasure, CanvasBarPlacement, CanvasBarRow, CanvasBarSetting, CanvasBarSide, CanvasBarSlot, CanvasBarView, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_canvas_bar, place_settings_bar, place_settings_bar_at, property_menu_id, resolve_bar_entries, setting_face, tool_option_face, tool_option_icon};
 pub(crate) use canvas_bar::{CANVAS_BAR_MARGIN, TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, settings_bar_area};
 pub use art_layers::{
     GradientToolSettings, ImageLayerDestination, ImagePlacementContext, LayerAction, LayerCanvasTool, LayerControls, LayerDropBand, LayerDropHint, LayerDropPosition, LayerDropProbe, LayerDropReceipt, LayerDropSurface, LayerFooterButton, LayerFooterSlot, LayersView, RegionSource, image_drop_position, layer_footer_overflow, layer_footer_overflow_for,
@@ -3383,6 +3383,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.crop_selected(id)
             || (id == CommandId::ZenMode && self.phone_layout().map_or(self.state.workspace.zen_mode, |_| self.state.phone.hidden))
             || (id == CommandId::ShowCanvasActionBar && self.state.workspace.layout.canvas_bar)
+            || (id == CommandId::ShowToolSettingsBar && self.state.workspace.layout.tool_settings_bar)
             || (id == CommandId::Fullscreen && self.state.fullscreen)
             || (id == CommandId::PreviewSdr && self.state.preview_sdr)
             || (id == CommandId::SoftProof && (self.state.soft_proof || self.state.preview_sdr))
@@ -3766,7 +3767,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::ResetColumnWidth { .. }
                 | UiAction::NudgeDivider { .. }
                 | UiAction::Invoke {
-                    command: CommandId::ResetLayout | CommandId::ZenMode | CommandId::NewToolbar | CommandId::ShowCanvasActionBar
+                    command: CommandId::ResetLayout | CommandId::ZenMode | CommandId::NewToolbar | CommandId::ShowCanvasActionBar | CommandId::ShowToolSettingsBar
                 }
         )
         .then(|| {
@@ -4448,7 +4449,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 self.mutate_runtime_layout(|rt| replace_if_changed(rt.titlebar_insets, insets))
             }
-            UiAction::MeasureHeader { height, items } => {
+            UiAction::MeasureHeader { height, items, menu } => {
                 if !measured(height)
                     || items.len() > 128
                     || items.iter().enumerate().any(|(i, m)| {
@@ -4463,7 +4464,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if items.iter().any(|m| self.state.workspace.layout.header.entry(m.id).is_err()) {
                     (0, false)
                 } else {
-                    self.mutate_runtime_layout(|rt| replace_if_changed(rt.header_presentation, HeaderPresentation { height, items }))
+                    self.mutate_runtime_layout(|rt| replace_if_changed(rt.header_presentation, HeaderPresentation { height, items, menu }))
                 }
             }
             UiAction::MeasurePanels { measurements } => {
@@ -4597,7 +4598,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let is_bar_settings = matches!(
                     &action,
-                    CustomizationAction::SetBarSettings { .. } | CustomizationAction::ResetBarSettings { .. }
+                    CustomizationAction::SetBarSettings { .. }
+                        | CustomizationAction::ResetBarSettings { .. }
+                        | CustomizationAction::SetSettingsBarPosition { .. }
                 );
                 let editing_header = matches!(
                     &action,
@@ -4725,6 +4728,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             | CommandId::ResetLayout
                             | CommandId::NewToolbar
                             | CommandId::ShowCanvasActionBar
+                            | CommandId::ShowToolSettingsBar
                             | CommandId::ZenMode
                             | CommandId::PutBackBubbles
                     )
@@ -7096,6 +7100,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.mutate_session(|m| m.workspace.layout.canvas_bar ^= true)?;
                 Ok((LAYOUT | COMMANDS, false))
             }
+            CommandId::ShowToolSettingsBar => {
+                self.mutate_session(|m| m.workspace.layout.tool_settings_bar ^= true)?;
+                Ok((LAYOUT | COMMANDS, false))
+            }
             CommandId::Website | CommandId::SourceCode => {
                 self.request(HostRequestKind::OpenLink {
                     link: if command == CommandId::Website {
@@ -7161,7 +7169,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.workspace_drag = None;
                 self.workspace_tab_drag = None;
                 self.interaction.keep_chrome_until_contact = self.state.workspace.zen_mode;
-                let mut changed = LAYOUT | CUSTOMIZATION;
+                let mut changed = LAYOUT | CUSTOMIZATION | COMMANDS;
                 if let Some(session) = self.brush_settings.as_mut() {
                     session.frame.bounds = None;
                     self.refresh_brush_settings();
@@ -9413,7 +9421,7 @@ mod tests {
         let initial = s.preferences_revision();
         let view = serde_json::to_value(s.preferences()).unwrap();
         s.set_viewport([1024., 768.], [1024, 768]).unwrap();
-        s.dispatch(UiAction::MeasureHeader { height: 60., items: Vec::new() }).unwrap();
+        s.dispatch(UiAction::MeasureHeader { height: 60., items: Vec::new(), menu: None }).unwrap();
         s.dispatch(UiAction::SetZoom { zoom: 1.5 }).unwrap();
         assert_eq!(s.preferences_revision(), initial);
         assert_eq!(serde_json::to_value(s.preferences()).unwrap(), view);
@@ -10190,7 +10198,7 @@ mod tests {
         assert_eq!(s.capture_workspace().unwrap().history, original.history);
         s.dispatch(UiAction::MeasureHeader {
             height: 60.,
-            items: vec![],
+            items: vec![], menu: None,
         })
         .unwrap();
         assert_eq!(s.capture_workspace().unwrap().history, original.history);
@@ -12745,7 +12753,7 @@ mod tests {
                 e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } }).unwrap().id;
             s.dispatch(UiAction::MeasureHeader {
                 height: 60.,
-                items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } }],
+                items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } }], menu: None,
             }).unwrap();
             s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
             let drawer = s.state.customization.drawer.clone().unwrap();
@@ -12809,7 +12817,7 @@ mod tests {
                 e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Sculpt } }).unwrap().id;
             s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
                 id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. }
-            }] }).unwrap();
+            }], menu: None }).unwrap();
             invoke(&mut s, CommandId::Pencil);
             s.dispatch(UiAction::SetBrushSize { value: 23. }).unwrap();
             let drawing = s.state.brush.preset;
@@ -12843,7 +12851,7 @@ mod tests {
                 e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Eraser } }).unwrap().id;
             s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
                 id: eraser, bounds: Bounds { x: 850., y: 0., width: 40., height: 60. }
-            }] }).unwrap();
+            }], menu: None }).unwrap();
             s.dispatch(UiAction::ActivateHeaderItem { id: eraser }).unwrap();
             assert_eq!(s.state.customization.drawer.as_ref().unwrap().brush_family(), Some(crate::BrushSetFamily::Eraser));
             assert_eq!(s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap().eyebrow.as_ref(), "Erasers");
@@ -13193,7 +13201,7 @@ mod tests {
             for report in [
                 UiAction::MeasureDrawerTiles { measurements: vec![] },
                 UiAction::MeasureColumnDrawers { measurements: vec![] },
-                UiAction::MeasureHeader { height: 48., items: vec![] },
+                UiAction::MeasureHeader { height: 48., items: vec![], menu: None },
                 UiAction::SystemThemeChanged { theme: Theme::Dark, accent: None },
             ] {
                 assert!(report.is_host_report());
@@ -19203,7 +19211,7 @@ mod tests {
                 ["reset_view", "previous_view"],
                 ["flip_horizontal", "flip_vertical"],
                 ["show_rulers", "snap_rulers"],
-                ["show_canvas_action_bar", "zen_mode", "fullscreen"],
+                ["show_canvas_action_bar", "show_tool_settings_bar", "zen_mode", "fullscreen"],
                 ["reset_layout", "put_back_bubbles"]
             ])
         );
@@ -19735,7 +19743,7 @@ mod tests {
             for control in [ToolbarControl::Color, ToolbarControl::Panel { panel: Panel::Layers }] {
                 let id = s.state.workspace.layout.header.zones.iter().flatten().find(|e|
                     e.item == HeaderItem::Tool { control }).unwrap().id;
-                s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } }] }).unwrap();
+                s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } }], menu: None }).unwrap();
                 s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
                 assert_eq!(s.state.customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::OutsideContact);
                 let reply = chrome(&mut s, ChromeEvent::Contact { position: [700., 500.], canvas: Some(PointerKind::Mouse) }, ChromeFacts::default());

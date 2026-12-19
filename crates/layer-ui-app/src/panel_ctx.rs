@@ -124,6 +124,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
             document_stand_in_texture: f.document_stand_in_texture,
             settings_bar_fit: slot.is_settings_bar().then(|| f.settings_bar.map(|(_, fit)| fit)).flatten(),
+            settings_bar_floating: slot.is_settings_bar() && f.resolved.is_some_and(|r| r.phone.is_none()),
             bar_editor_generation: bar_editor.map(|(generation, _)| generation),
             bar_editor_group: bar_editor.and_then(|(_, target)| match target {
                 crate::panels::tool_settings::BarPopoverTarget::CommandGroup { context, group } => Some((context, group)),
@@ -231,6 +232,7 @@ pub struct PanelContentContext<'a> {
     pub(crate) copied: Option<crate::panels::CopyTarget>,
     pub(crate) document_stand_in_texture: Option<u64>,
     pub(crate) settings_bar_fit: Option<&'a layer_ui::SettingsBarFit>,
+    pub(crate) settings_bar_floating: bool,
     pub(crate) bar_editor_generation: Option<u64>,
     pub(crate) bar_editor_group: Option<(layer_ui::CanvasBarContext, layer_ui::CanvasBarEditorGroup)>,
 }

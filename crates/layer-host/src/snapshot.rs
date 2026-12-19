@@ -849,7 +849,7 @@ mod tests {
         let has_properties = |snapshot:&Value| snapshot["panels"].as_array().unwrap().iter().any(|panel| panel["id"] == "properties");
         assert!(!has_properties(&host.take_value().unwrap()));
         let id = host.session.state().workspace.layout.header.entries().find(|entry| entry.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
-        host.dispatch(UiAction::MeasureHeader {height:60., items:vec![HeaderItemBounds {id,bounds:Bounds {x:800.,y:0.,width:40.,height:60.}}]}).unwrap();
+        host.dispatch(UiAction::MeasureHeader {height:60., items:vec![HeaderItemBounds {id,bounds:Bounds {x:800.,y:0.,width:40.,height:60.}}], menu: None}).unwrap();
         host.dispatch(UiAction::Customize {action:CustomizationAction::ToggleHeaderDrawer {id}}).unwrap();
         assert!(has_properties(&host.take_value().unwrap()), "Layers retains the hidden Properties body");
         host.dispatch(UiAction::Customize {action:CustomizationAction::ToggleLayerDrawerProperties}).unwrap();
@@ -1233,7 +1233,7 @@ mod tests {
             let id = host.session.state().workspace.layout.header.entries().next().unwrap().id;
             let measurement = |x, height| UiAction::MeasureHeader { height, items: vec![layer_ui::HeaderItemBounds {
                 id, bounds: layer_ui::Bounds { x, y: 0., width: 80., height },
-            }] };
+            }], menu: None };
             host.dispatch(measurement(100., 48.)).unwrap();
             let initial = layout_update(&mut host);
             for x in [120., 140., 160.] {

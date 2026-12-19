@@ -1388,8 +1388,10 @@ pub fn handle_scroll_view_pointer(
 
 pub fn measure_header_action(snapshot: &UiSnapshot, viewport_width: f32) -> UiAction {
     let g = resolve_header_geometry(snapshot, viewport_width);
-    let items = g.measured_items(&snapshot.layout.workspace.layout.header).collect();
-    UiAction::MeasureHeader { height: g.size.height(), items }
+    let model = &snapshot.layout.workspace.layout.header;
+    let items = g.measured_items(model).collect();
+    let menu = Some(g.menu_presentation(model, layer_ui_kit::CAPY_METRICS.header_compact_menu_threshold));
+    UiAction::MeasureHeader { height: g.size.height(), items, menu }
 }
 
 pub fn measure_panel_batch(

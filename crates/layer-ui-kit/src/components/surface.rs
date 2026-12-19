@@ -1146,7 +1146,7 @@ mod tests {
             items: vec![layer_ui::HeaderItemBounds {
                 id: select_id,
                 bounds: Bounds { x: 240.0, y: 4.0, width: 36.0, height: 36.0 },
-            }],
+            }], menu: None,
         };
         layout.measurements = vec![
             layer_ui::PanelMeasurement {
@@ -1359,7 +1359,7 @@ mod tests {
             items: vec![layer_ui::HeaderItemBounds {
                 id: select_id,
                 bounds: Bounds { x: 400.0, y: 6.0, width: 48.0, height: 48.0 },
-            }],
+            }], menu: None,
         };
         let drawer = ContentDrawer {
             picker: Some(layer_ui::DrawerPicker::Select),
@@ -1397,7 +1397,7 @@ mod tests {
             items: vec![layer_ui::HeaderItemBounds {
                 id: select_id,
                 bounds: Bounds { x: 400.0, y: 6.0, width: 36.0, height: 36.0 },
-            }],
+            }], menu: None,
         };
         let small_input = layer_ui::LayoutResolveInput::from(small_hdr);
         let small = resolve_drawer_placement(&drawer, &small_input, [1440.0, 900.0], false, &crate::CAPY_METRICS, content)

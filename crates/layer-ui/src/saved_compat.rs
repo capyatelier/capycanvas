@@ -543,19 +543,20 @@ fn saved_names(english:&Localizer)->Value {
     assert_eq!(sources.iter().map(source_kind).collect::<std::collections::BTreeSet<_>>(),(0..=1).collect());
     let name=|panel,custom_name:Option<&str>|LayoutPanelName{panel,custom_name:custom_name.map(Into::into)};
     let changes=[LayoutChange::Starting,LayoutChange::HeaderSize{size:HeaderSize::Large},LayoutChange::HeaderAdded{item:HeaderItem::Clock},
-        LayoutChange::HeaderRemoved{item:HeaderItem::Clock},LayoutChange::HeaderRearranged,LayoutChange::CanvasInfo,LayoutChange::CanvasBar,LayoutChange::Restored,
+        LayoutChange::HeaderRemoved{item:HeaderItem::Clock},LayoutChange::HeaderRearranged,LayoutChange::CanvasInfo,LayoutChange::CanvasBar,LayoutChange::ToolSettingsBar,LayoutChange::Restored,
         LayoutChange::RestoredEarlier,LayoutChange::panels(LayoutPanelAction::Moved,vec![name(Panel::Layers,None)]),
         LayoutChange::Renamed{before:name(Panel::Toolbar,None),after:name(Panel::Toolbar,Some("Tools"))},LayoutChange::Bubble{action:LayoutPanelAction::Added,source:sources[0]}];
     let change_kind=|change:&LayoutChange|match change {LayoutChange::Automatic=>usize::MAX,LayoutChange::Starting=>0,LayoutChange::HeaderSize{..}=>1,LayoutChange::HeaderAdded{..}=>2,
-        LayoutChange::HeaderRemoved{..}=>3,LayoutChange::HeaderRearranged=>4,LayoutChange::CanvasInfo=>5,LayoutChange::CanvasBar=>6,LayoutChange::Restored=>7,
-        LayoutChange::RestoredEarlier=>8,LayoutChange::Panels{..}=>9,LayoutChange::Renamed{..}=>10,LayoutChange::Bubble{..}=>11};
-    assert_eq!(changes.iter().map(change_kind).collect::<std::collections::BTreeSet<_>>(),(0..=11).collect());
+        LayoutChange::HeaderRemoved{..}=>3,LayoutChange::HeaderRearranged=>4,LayoutChange::CanvasInfo=>5,LayoutChange::CanvasBar=>6,LayoutChange::ToolSettingsBar=>7,LayoutChange::Restored=>8,
+        LayoutChange::RestoredEarlier=>9,LayoutChange::Panels{..}=>10,LayoutChange::Renamed{..}=>11,LayoutChange::Bubble{..}=>12};
+    assert_eq!(changes.iter().map(change_kind).collect::<std::collections::BTreeSet<_>>(),(0..=12).collect());
     let mut panels=Panel::ALL.to_vec();panels.push(Panel::CustomToolbar(1));
     json!({
         "command":CommandId::ALL.to_vec(),"tool_slot":ToolSlotId::ALL.to_vec(),"tool_group":ToolGroup::ALL.to_vec(),"panel":panels,"panel_control":crate::PanelControl::ALL.to_vec(),
         "tile_style":TileStyle::ALL.to_vec(),"tab_style":crate::TabStyle::ALL.to_vec(),"header_size":HeaderSize::ALL.to_vec(),"edge":Edge::ALL.to_vec(),"axis":Axis::ALL.to_vec(),
         "edge_alignment":crate::EdgeAlignment::ALL.to_vec(),"floating_toolbar_layout":crate::FloatingToolbarLayout::ALL.to_vec(),"layout_panel_action":LayoutPanelAction::ALL.to_vec(),
         "corner":crate::Corner::ALL.to_vec(),"header_item":items,"toolbar_control":controls,"bubble_source":sources,"layout_change":changes,
+        "settings_bar_position":crate::SettingsBarPosition::ALL.to_vec(),
         "brush":brush_ids().collect::<Vec<_>>(),"tool_setting":tool_setting_ids(english),
     })
 }
@@ -572,6 +573,7 @@ fn check_saved_names(names:&Value) {
     for control in read::<ToolbarControl>(names,"toolbar_control") {assert!(control.validate_admission().is_ok(),"toolbar control {control:?} no longer opens");}
     for source in read::<BubbleSource>(names,"bubble_source") {assert!(source.validate().is_ok(),"bubble {source:?} no longer opens");}
     for change in read::<LayoutChange>(names,"layout_change") {assert!(change.validate().is_ok(),"history entry {change:?} no longer opens");}
+    if names.get("settings_bar_position").is_some() { read::<crate::SettingsBarPosition>(names, "settings_bar_position"); }
     for id in read::<u32>(names,"brush") {assert!(preset(id).is_ok(),"brush {id} no longer opens");}
     for id in read::<String>(names,"tool_setting") {assert!(crate::tool_settings::defined(&id),"tool setting {id} no longer opens");}
 }
@@ -627,6 +629,7 @@ fn complete_layout(english:&Localizer)->DockLayout {
     layout["brush_settings_position"]=json!([280.,72.]);
     layout["settings_presentation"]=json!("fixed_bar");
     layout["bar_settings"]=json!({"fill":[{"id":"tolerance","visible":true}]});
+    layout["settings_bar_position"]=json!("top_left");
     layout["next_id"]=json!(next);layout["next_tile_id"]=json!(tile);
     let layout:DockLayout=serde_json::from_value(layout).unwrap();
     layout.validate().unwrap();
@@ -638,7 +641,7 @@ fn complete_history(english:&Localizer)->LayoutHistory {
     let changes:Vec<LayoutChange>=serde_json::from_value(saved_names(english)["layout_change"].clone()).unwrap();
     let actions=LayoutPanelAction::ALL.into_iter().map(|action|LayoutChange::panels(action,vec![LayoutPanelName{panel:Panel::Layers,custom_name:None}]));
     for (index,change) in changes.into_iter().chain(actions).enumerate() {
-        layout.canvas_bar = !layout.canvas_bar;layout.header.size=HeaderSize::ALL[index%HeaderSize::ALL.len()];
+        layout.canvas_bar = !layout.canvas_bar;layout.tool_settings_bar = !layout.tool_settings_bar;layout.settings_bar_position=crate::SettingsBarPosition::ALL[index%crate::SettingsBarPosition::ALL.len()];layout.header.size=HeaderSize::ALL[index%HeaderSize::ALL.len()];
         edit.append(&layout,change);
     }
     let history=edit.into_history();
@@ -680,7 +683,8 @@ fn generated_fixtures_cover_every_saved_name() {
                         if field["kind"]=="panel" {add(found,"panel",&field["panel"]);}
                     }
                     "item"=>add(found,"header_item",field),"source"=>add(found,"bubble_source",field),
-                    "description"=>add(found,"layout_change",field),
+                    "description"=>add(found,"layout_change",field),"settings_bar_position"=>add(found,"settings_bar_position",field),
+                    "canvas_bar" if !fields.contains_key("settings_bar_position") => add(found, "settings_bar_position", &json!("bottom_center")),
                     _=>{},
                 }
                 collect(field,found);

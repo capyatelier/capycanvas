@@ -423,6 +423,7 @@ fn action_description(action: &UiAction, l: &Localizer) -> String {
             RedoWorkspace => l.text(MessageId::COMMANDS_HELP_REDO_WORKSPACE).to_string(),
             ZenMode => l.text(MessageId::COMMANDS_HELP_ZEN_MODE).to_string(),
             ShowCanvasActionBar => l.text(MessageId::COMMANDS_HELP_SHOW_CANVAS_ACTION_BAR).to_string(),
+            ShowToolSettingsBar => l.text(MessageId::COMMANDS_HELP_SHOW_TOOL_SETTINGS_BAR).to_string(),
             TransformFlipHorizontal | TransformFlipVertical => l.text(MessageId::COMMANDS_HELP_TRANSFORM_FLIP_HORIZONTAL).to_string(),
             TransformRotateLeft | TransformRotateRight => l.text(MessageId::COMMANDS_HELP_TRANSFORM_ROTATE_LEFT).to_string(),
             ResetTransform => l.text(MessageId::COMMANDS_HELP_RESET_TRANSFORM).to_string(),

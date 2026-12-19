@@ -2009,7 +2009,10 @@ fn m34_kept_bar_more_editor_groups_and_stale_context() {
     let more = s.canvas_bar_menu(tx_ctx, s.state.canvas_bar.as_ref().unwrap().items.len()).unwrap();
     assert_eq!(
         more.sections.last().and_then(|sec| sec.last()).and_then(|item| item.action.as_ref()),
-        Some(&UiAction::Invoke { command: CommandId::ShowCanvasActionBar })
+        Some(&UiAction::CanvasBarEdit {
+            context: tx_ctx,
+            action: Box::new(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
+        })
     );
     for group in [
         CanvasBarEditorGroup::TransformPosition,
@@ -2491,6 +2494,457 @@ fn toolbar_header_and_settings_bar_resolve_one_icon_per_command() {
         .find(|v| v.resolved_control == Some(ToolbarControl::Command { command: CommandId::Lasso }))
         .expect("resolved select group in Sketch header");
     assert_eq!(header_select.icon, select_group);
+}
+
+#[test]
+fn show_bar_switches_publish_matching_checkmarks_everywhere() {
+    let find_in_menu = |sections: &[Vec<ContextMenuItem>], cmd: CommandId| -> Option<bool> {
+        sections.iter().flatten().find_map(|item| match &item.action {
+            Some(UiAction::Invoke { command }) if *command == cmd => item.selected,
+            Some(UiAction::CanvasBarEdit { action, .. }) if matches!(action.as_ref(), UiAction::Invoke { command } if *command == cmd) => item.selected,
+            _ => None,
+        })
+    };
+    let find_in_primary = |menu: &ContextMenu, cmd: CommandId| -> Option<bool> {
+        let view = menu.sections.iter().flatten().find(|i| i.page == Some(MenuPageId::Application(ApplicationMenu::View)))?;
+        find_in_menu(&view.sections, cmd)
+    };
+    let find_in_search = |s: &mut UiSession<Recorder>, query: &str| -> bool {
+        invoke(s, CommandId::SearchCommands);
+        s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Query { text: query.into() } }).unwrap();
+        let selected = s.state.command_search.as_ref().unwrap().results.iter()
+            .find(|r| r.label == query)
+            .expect("command in search")
+            .selected;
+        s.dispatch(UiAction::CommandSearch { action: CommandSearchAction::Close }).unwrap();
+        selected
+    };
+
+    let mut paint = session(Platform::Gtk);
+    paint.set_viewport([1400., 900.], [1400, 900]).unwrap();
+    let mut sketch = sketch_session();
+    let mut phone = sketch_session();
+    phone.set_viewport([390., 844.], [390, 844]).unwrap();
+
+    for cmd in [CommandId::ShowCanvasActionBar, CommandId::ShowToolSettingsBar] {
+        let query = cmd.label().to_string();
+        for expected in [true, false, true] {
+            assert_eq!(find_in_menu(&paint.application_menu(ApplicationMenu::View).sections, cmd), Some(expected), "desktop View {cmd:?}={expected}");
+            assert_eq!(find_in_primary(&sketch.application_menu(ApplicationMenu::Primary), cmd), Some(expected), "Sketch Capy menu {cmd:?}={expected}");
+            assert_eq!(find_in_primary(&phone.phone_menu().unwrap().list, cmd), Some(expected), "phone menu {cmd:?}={expected}");
+            assert_eq!(find_in_search(&mut paint, &query), expected, "command search {cmd:?}={expected}");
+            if cmd == CommandId::ShowCanvasActionBar {
+                invoke(&mut paint, CommandId::ScaleRotate);
+                let bar_ctx = paint.state.canvas_bar.as_ref().unwrap().context;
+                let more = paint.canvas_bar_menu(bar_ctx, paint.state.canvas_bar.as_ref().unwrap().items.len()).unwrap();
+                assert_eq!(find_in_menu(&more.sections, cmd), Some(expected), "canvas bar More {cmd:?}={expected}");
+                invoke(&mut paint, CommandId::CancelTransform);
+            }
+            invoke(&mut paint, cmd);
+            invoke(&mut sketch, cmd);
+            invoke(&mut phone, cmd);
+        }
+    }
+}
+
+#[test]
+fn show_tool_settings_bar_hides_tool_and_brush_bars_keeps_filter_trials_and_notifies_from_more() {
+    let mut s = sketch_session();
+    assert!(s.state.workspace.layout.tool_settings_bar);
+    assert!(s.state.settings_bar.is_some(), "brush bar visible by default");
+
+    invoke(&mut s, CommandId::ShowToolSettingsBar);
+    assert!(!s.state.workspace.layout.tool_settings_bar);
+    assert!(s.state.settings_bar.is_none(), "Off hides brush bar");
+    assert!(s.state.notice.is_none(), "View menu toggle shows no notice");
+
+    invoke(&mut s, CommandId::Fill);
+    assert!(s.state.settings_bar.is_none(), "Off hides tool settings bar");
+
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+    assert!(s.state.settings_bar.is_some(), "filter trial still shows bar when tool_settings_bar is off");
+    let filter_ctx = s.state.settings_bar.as_ref().unwrap().context;
+    assert!(
+        s.dispatch(UiAction::CanvasBarEdit {
+            context: filter_ctx,
+            action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
+        }).is_err(),
+        "filter trial rejects ShowToolSettingsBar from bar menu"
+    );
+    let serial = s.state.settings_bar.as_ref().unwrap().items.iter().find_map(|i| match &i.option {
+        ToolOption::Property { trial_serial, .. } => *trial_serial,
+        _ => None,
+    }).expect("trial serial");
+    s.dispatch(UiAction::Effect { action: EffectAction::DiscardTrial { serial } }).unwrap();
+    assert!(s.state.settings_bar.is_none());
+
+    invoke(&mut s, CommandId::ShowToolSettingsBar);
+    assert!(s.state.workspace.layout.tool_settings_bar);
+    assert!(s.state.settings_bar.is_some(), "On restores tool settings bar");
+
+    let settings_ctx = s.state.settings_bar.as_ref().unwrap().context;
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: settings_ctx,
+        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
+    }).unwrap();
+    assert!(!s.state.workspace.layout.tool_settings_bar);
+    assert!(s.state.settings_bar.is_none());
+    let notice = s.state.notice.clone().expect("hiding settings bar from More shows notice");
+    assert!(notice.text.contains("Tool settings bar"), "notice names bar: {}", notice.text);
+    assert!(notice.text.contains("Main Menu › View"), "Sketch notice uses Capy/Main Menu path: {}", notice.text);
+    assert_eq!(notice.actions.len(), 1);
+    assert_eq!(notice.actions[0].id, NoticeActionId::Undo);
+    s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert!(s.state.workspace.layout.tool_settings_bar, "Undo on notice restores tool settings bar");
+    assert!(s.state.settings_bar.is_some());
+    assert!(s.state.notice.is_none());
+
+    let mut paint = session(Platform::Gtk);
+    paint.set_viewport([1400., 900.], [1400, 900]).unwrap();
+    invoke(&mut paint, CommandId::ScaleRotate);
+    let tx_ctx = paint.state.canvas_bar.as_ref().unwrap().context;
+    paint.dispatch(UiAction::CanvasBarEdit {
+        context: tx_ctx,
+        action: Box::new(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
+    }).unwrap();
+    assert!(!paint.state.workspace.layout.canvas_bar);
+    let cnotice = paint.state.notice.clone().expect("hiding canvas bar from More shows notice");
+    assert!(cnotice.text.contains("Canvas action bar"), "notice names bar: {}", cnotice.text);
+    assert!(cnotice.text.contains("View") && !cnotice.text.contains("Main Menu"), "desktop notice uses View path: {}", cnotice.text);
+    paint.dispatch(UiAction::Notice { id: cnotice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert!(paint.state.workspace.layout.canvas_bar, "Undo restores canvas action bar");
+
+    let mut raw = serde_json::to_value(&s.state.workspace.layout).unwrap();
+    raw.as_object_mut().unwrap().remove("tool_settings_bar");
+    let missing: DockLayout = serde_json::from_value(raw.clone()).unwrap();
+    assert!(missing.tool_settings_bar, "missing tool_settings_bar defaults to true");
+    raw["tool_settings_bar"] = serde_json::json!("bogus");
+    let bogus: DockLayout = serde_json::from_value(raw).unwrap();
+    assert!(bogus.tool_settings_bar, "unreadable tool_settings_bar defaults to true");
+}
+
+#[test]
+fn bar_hidden_notice_undo_retires_on_newer_workspace_edit_and_workspace_switch() {
+    let mut s = sketch_session();
+    let ctx = s.state.settings_bar.as_ref().unwrap().context;
+    s.dispatch(UiAction::CanvasBarEdit {
+        context: ctx,
+        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
+    }).unwrap();
+    assert!(!s.state.workspace.layout.tool_settings_bar);
+    let notice = s.state.notice.clone().expect("hide notice");
+    assert_eq!(notice.actions.len(), 1);
+    assert_eq!(notice.actions[0].id, NoticeActionId::Undo);
+
+    invoke(&mut s, CommandId::ShowCanvasActionBar);
+    assert!(!s.state.workspace.layout.canvas_bar);
+    let updated = s.state.notice.as_ref().expect("notice stays without stale Undo");
+    assert!(updated.actions.is_empty(), "later workspace edit retires Undo action on notice: {:?}", updated.actions);
+    assert!(
+        s.dispatch(UiAction::Notice { id: notice.id, accept: true, action: Some(NoticeActionId::Undo) }).is_err(),
+        "stale Undo action must be rejected"
+    );
+    assert!(!s.state.workspace.layout.canvas_bar, "unrelated action bar toggle must not be reversed");
+    assert!(!s.state.workspace.layout.tool_settings_bar);
+
+    let managed = |id: &str, name: &str, baseline: DockLayout| crate::ManagedWorkspace {
+        id: id.into(),
+        name: name.into(),
+        baseline,
+        choices: Vec::new(),
+        switcher: Vec::new(),
+    };
+    let mut ws = sketch_session();
+    let baseline = ws.state.workspace.layout.clone();
+    ws.configure_workspace_manager(managed("ws-a", "A", baseline.clone())).unwrap();
+    let wctx = ws.state.settings_bar.as_ref().unwrap().context;
+    ws.dispatch(UiAction::CanvasBarEdit {
+        context: wctx,
+        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
+    }).unwrap();
+    let ws_gen = ws.workspace_history.generation();
+    let ws_notice = ws.state.notice.clone().expect("workspace hide notice");
+    ws.configure_workspace_manager(managed("ws-b", "B", baseline)).unwrap();
+    assert_eq!(ws.workspace_history.generation(), ws_gen, "switch keeps equal history generation");
+    assert!(ws.state.notice.as_ref().unwrap().actions.is_empty(), "switching workspace retires Undo even with equal generation");
+    assert!(
+        ws.dispatch(UiAction::Notice { id: ws_notice.id, accept: true, action: Some(NoticeActionId::Undo) }).is_err(),
+        "retired Undo after workspace switch cannot run"
+    );
+    assert!(!ws.state.workspace.layout.tool_settings_bar);
+
+    let mut late = sketch_session();
+    let lctx = late.state.settings_bar.as_ref().unwrap().context;
+    late.dispatch(UiAction::CanvasBarEdit {
+        context: lctx,
+        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
+    }).unwrap();
+    let late_notice = late.state.notice.clone().expect("late notice");
+    late.managed_workspace = Some(managed("ws-late", "Late", late.state.workspace.layout.clone()));
+    late.dispatch(UiAction::Notice { id: late_notice.id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+    assert!(late.state.notice.is_none(), "stale Undo consumes silently without raising an error notice");
+    assert!(!late.state.workspace.layout.tool_settings_bar, "stale Undo must not revert layout");
+}
+
+#[test]
+fn bar_hidden_notice_uses_resolved_menu_presentation_overflow_and_command_search_fallback() {
+    use crate::{HeaderMenuPresentation as M, HeaderZone};
+
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1400., 900.], [1400, 900]).unwrap();
+    let hide_action_bar_text = |s: &mut UiSession<Recorder>, menu: Option<M>| -> String {
+        s.dispatch(UiAction::MeasureHeader { height: 48.0, items: Vec::new(), menu }).unwrap();
+        invoke(s, CommandId::ScaleRotate);
+        let ctx = s.state.canvas_bar.as_ref().unwrap().context;
+        s.dispatch(UiAction::CanvasBarEdit {
+            context: ctx,
+            action: Box::new(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
+        }).unwrap();
+        let text = s.state.notice.as_ref().expect("hide notice").text.clone();
+        let id = s.state.notice.as_ref().unwrap().id;
+        s.dispatch(UiAction::Notice { id, accept: true, action: Some(NoticeActionId::Undo) }).unwrap();
+        invoke(s, CommandId::CancelTransform);
+        text
+    };
+
+    let wide = hide_action_bar_text(&mut s, Some(M::MenuBar));
+    assert!(wide.contains("View") && !wide.contains("Main Menu"), "wide MenuLabels uses View: {wide}");
+
+    let collapsed = hide_action_bar_text(&mut s, Some(M::MainMenu));
+    assert!(collapsed.contains("Main Menu › View"), "collapsed MenuLabels uses Main Menu › View: {collapsed}");
+
+    let overflow_labels = hide_action_bar_text(&mut s, Some(M::Overflow { zone: HeaderZone::Left, labels: true }));
+    assert!(
+        overflow_labels.contains("More left title-bar items › Menu Labels › View"),
+        "overflowed MenuLabels names overflow menu: {overflow_labels}"
+    );
+
+    let overflow_menu = hide_action_bar_text(&mut s, Some(M::Overflow { zone: HeaderZone::Right, labels: false }));
+    assert!(
+        overflow_menu.contains("More right title-bar items › Main Menu › View"),
+        "overflowed Main Menu names overflow menu: {overflow_menu}"
+    );
+
+    let removed = hide_action_bar_text(&mut s, Some(M::None));
+    assert!(
+        removed.contains("Search Commands") && !removed.contains("View"),
+        "removed menu launcher falls back to command search: {removed}"
+    );
+
+    let mut mac = session(Platform::Mac);
+    mac.set_viewport([1400., 900.], [1400, 900]).unwrap();
+    let mac_text = hide_action_bar_text(&mut mac, Some(M::None));
+    assert!(mac_text.contains("View") && !mac_text.contains("Main Menu"), "Mac native menu bar always uses View: {mac_text}");
+
+    let mut phone = sketch_session();
+    phone.set_viewport([390., 844.], [390, 844]).unwrap();
+    let pctx = phone.state.settings_bar.as_ref().unwrap().context;
+    phone.dispatch(UiAction::CanvasBarEdit {
+        context: pctx,
+        action: Box::new(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }),
+    }).unwrap();
+    let phone_text = phone.state.notice.as_ref().expect("phone notice").text.clone();
+    assert!(phone_text.contains("Main Menu › View"), "phone uses Main Menu › View: {phone_text}");
+
+    let mut rec = session(Platform::Gtk);
+    rec.set_viewport([1400., 900.], [1400, 900]).unwrap();
+    let mut rec_layout = rec.state.workspace.layout.clone();
+    let remove_ids: Vec<u32> = rec_layout.header.entries()
+        .filter(|e| matches!(e.item, HeaderItem::Capy | HeaderItem::Workspaces | HeaderItem::Menu | HeaderItem::MenuLabels))
+        .map(|e| e.id)
+        .collect();
+    for id in remove_ids {
+        rec_layout.header.remove(id).unwrap();
+    }
+    rec.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: rec_layout, ..rec.state.workspace.clone() }) }).unwrap();
+    let projected = rec.state.workspace.layout.header.projected_for_host(Platform::Gtk, rec.state.gallery_available);
+    assert!(projected.needs_recovery(false), "removing Capy, Workspaces, and menu items triggers recovery button");
+    let inset = projected.size.recovery_inset();
+    let mut geom = projected.resolve(1400., [0., inset], &[], false);
+    geom.recovery = projected.needs_recovery(false).then(|| projected.size.recovery_bounds(1400., inset));
+    assert!(geom.recovery.is_some_and(|b| b.width > 0. && b.height > 0.), "recovery bounds must be visible");
+    assert_eq!(geom.menu_presentation(&projected, 200.0), M::MainMenu, "visible recovery button reports MainMenu");
+    let rec_text = hide_action_bar_text(&mut rec, Some(geom.menu_presentation(&projected, 200.0)));
+    assert!(rec_text.contains("Main Menu › View"), "recovery button layout uses Main Menu › View: {rec_text}");
+    let rec_fallback = hide_action_bar_text(&mut rec, None);
+    assert!(rec_fallback.contains("Main Menu › View"), "unmeasured recovery layout also uses Main Menu › View: {rec_fallback}");
+}
+
+#[test]
+fn workspace_history_labels_tool_settings_bar_edits_separately_from_action_bar() {
+    use crate::{LayoutChange, SettingsBarPosition};
+    let mut s = sketch_session();
+    let loc = s.state.localization.clone();
+
+    invoke(&mut s, CommandId::ShowToolSettingsBar);
+    let desc = s.workspace_history.snapshot().capture(&s.state.workspace).head.current.description;
+    assert_eq!(desc, LayoutChange::ToolSettingsBar);
+    assert_eq!(desc.display(&loc), "Changed tool settings bar");
+
+    s.dispatch(UiAction::Customize {
+        action: CustomizationAction::SetSettingsBarPosition { position: SettingsBarPosition::TopRight },
+    }).unwrap();
+    let pos_desc = s.workspace_history.snapshot().capture(&s.state.workspace).head.current.description;
+    assert_eq!(pos_desc, LayoutChange::ToolSettingsBar);
+    assert_eq!(pos_desc.display(&loc), "Changed tool settings bar");
+
+    invoke(&mut s, CommandId::ShowCanvasActionBar);
+    let action_desc = s.workspace_history.snapshot().capture(&s.state.workspace).head.current.description;
+    assert_eq!(action_desc, LayoutChange::CanvasBar);
+    assert_eq!(action_desc.display(&loc), "Changed canvas action bar");
+}
+
+#[test]
+fn settings_bar_six_positions_clear_docks_and_floating_panels_round_trip_and_fallback() {
+    use crate::SettingsBarPosition as P;
+    let mut s = sketch_session();
+    s.set_viewport([1440., 960.], [1440, 960]).unwrap();
+    let mut layout = WorkspacePreset::Photographer.layout(Platform::Gtk);
+    layout.settings_presentation = Some(SettingsPresentation::FixedBar);
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout, ..s.state.workspace.clone() }) }).unwrap();
+    s.dispatch(UiAction::MovePanel {
+        panel: Panel::Histogram,
+        target: DockTarget::Float { position: [260., 120.] },
+        viewport: [1440., 960.],
+    }).unwrap();
+    invoke(&mut s, CommandId::Fill);
+    let bar = s.state.settings_bar.clone().expect("Fill settings bar");
+    let m = CanvasBarMeasure {
+        context: bar.context,
+        items: vec![80.; bar.items.len()],
+        completion: Vec::new(),
+        label: 0.,
+        more: 36.,
+        height: 36.,
+        gap: 6.,
+        padding: 8.,
+    };
+    let resolved_base = s.layout([1440., 960.]);
+    let floating: Vec<_> = resolved_base.groups.iter().filter(|g| g.floating).map(|g| g.bounds).collect();
+    assert!(!floating.is_empty(), "desktop fixture has a floating panel");
+    assert!(resolved_base.work_area.y > 0.0, "desktop fixture has top chrome/toolbar");
+
+    let mut rects = Vec::new();
+    for pos in P::ALL {
+        s.dispatch(UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: pos } }).unwrap();
+        let resolved = s.layout([1440., 960.]);
+        let (placed, _) = place_settings_bar(&bar, &m, &resolved);
+        let b = placed.bounds;
+        assert!(b.x >= resolved.work_area.x - 0.5 && b.x + b.width <= resolved.work_area.x + resolved.work_area.width + 0.5, "{pos:?} inside work_area X: {b:?}");
+        assert!(b.y >= resolved.work_area.y - 0.5 && b.y + b.height <= resolved.work_area.y + resolved.work_area.height + 0.5, "{pos:?} inside work_area Y: {b:?}");
+        for f in &floating {
+            let overlap = b.x < f.x + f.width && b.x + b.width > f.x && b.y < f.y + f.height && b.y + b.height > f.y;
+            assert!(!overlap, "{pos:?} overlaps floating panel {f:?}: {b:?}");
+        }
+        rects.push((pos, b));
+    }
+    let at = |p: P| rects.iter().find(|(k, _)| *k == p).unwrap().1;
+    assert!(at(P::TopCenter).y + at(P::TopCenter).height < at(P::BottomCenter).y, "top sits above bottom");
+    assert!(at(P::BottomLeft).x < at(P::BottomCenter).x && at(P::BottomCenter).x < at(P::BottomRight).x, "left < center < right");
+
+    s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+    s.dispatch(UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: P::TopRight } }).unwrap();
+    let fbar = s.state.settings_bar.clone().expect("filter trial bar");
+    let fm = CanvasBarMeasure { context: fbar.context, items: vec![80.; fbar.items.len()], completion: vec![36.; fbar.completion.len()], label: 0., more: 36., height: 36., gap: 6., padding: 8. };
+    let (fplaced, _) = place_settings_bar(&fbar, &fm, &s.layout([1440., 960.]));
+    assert!(fplaced.bounds.y < 300.0, "filter trial follows TopRight position: {:?}", fplaced.bounds);
+
+    let saved = serde_json::to_value(&s.state.workspace.layout).unwrap();
+    assert_eq!(saved["settings_bar_position"], serde_json::json!("top_right"));
+    let round_trip: DockLayout = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(round_trip.settings_bar_position, P::TopRight);
+
+    let mut unknown = saved.clone();
+    unknown["settings_bar_position"] = serde_json::json!("middle_east");
+    assert_eq!(serde_json::from_value::<DockLayout>(unknown).unwrap().settings_bar_position, P::BottomCenter);
+    let mut missing = saved;
+    missing.as_object_mut().unwrap().remove("settings_bar_position");
+    assert_eq!(serde_json::from_value::<DockLayout>(missing).unwrap().settings_bar_position, P::BottomCenter);
+}
+
+#[test]
+fn settings_bar_placement_reduces_panel_padding_before_overlap_and_minimizes_unavoidable_overlap() {
+    use crate::SettingsBarPosition as P;
+    let mut s = sketch_session();
+    s.set_viewport([800., 600.], [800, 600]).unwrap();
+    invoke(&mut s, CommandId::Fill);
+    let bar = s.state.settings_bar.clone().expect("Fill bar");
+    let item_w = 120.0;
+    let m = CanvasBarMeasure {
+        context: bar.context,
+        items: vec![item_w; bar.items.len()],
+        completion: Vec::new(),
+        label: 0.,
+        more: 36.,
+        height: 36.,
+        gap: 6.,
+        padding: 8.,
+    };
+    let bar_w = fit_settings_bar_in(&bar, &m, 800. - 24., false).size[0];
+    let panel_w = (800. - 12. - bar_w - 8.).round();
+    let mut layout = WorkspacePreset::Photographer.layout(Platform::Gtk);
+    layout.settings_presentation = Some(SettingsPresentation::FixedBar);
+    s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout, ..s.state.workspace.clone() }) }).unwrap();
+    s.dispatch(UiAction::MovePanel {
+        panel: Panel::Histogram,
+        target: DockTarget::Float { position: [0., 0.] },
+        viewport: [800., 600.],
+    }).unwrap();
+    let mut resolved = s.layout([800., 600.]);
+    resolved.work_area = Bounds { x: 0., y: 0., width: 800., height: 600. };
+    resolved.status = Bounds::default();
+    resolved.groups.retain(|g| g.floating);
+    resolved.groups[0].bounds = Bounds { x: 0., y: 0., width: panel_w, height: 600. };
+    let (placed, _) = place_settings_bar_at(&bar, &m, &resolved, P::BottomLeft);
+    let b = placed.bounds;
+    assert!(b.x >= panel_w, "reduced panel padding avoids overlap completely: {b:?} vs panel_w={panel_w}");
+    assert!((b.x - (panel_w + 8.0)).abs() < 1.5, "keeps maximal 8px gap from panel and 12px from right edge: {b:?} vs panel_w={panel_w}");
+
+    resolved.groups[0].bounds.width = panel_w + 120.0;
+    let (tight, _) = place_settings_bar_at(&bar, &m, &resolved, P::BottomLeft);
+    let tb = tight.bounds;
+    let overlap_w = (tb.x + tb.width).min(panel_w + 120.0) - tb.x.max(0.0);
+    assert!(overlap_w < bar_w - 50.0, "unavoidable overlap shifts right to minimize overlap area: {tb:?} overlap_w={overlap_w} bar_w={bar_w}");
+
+    let mut vgap_m = m.clone();
+    vgap_m.height = 40.0;
+    let mut vgap_resolved = resolved.clone();
+    let template_group = vgap_resolved.groups[0].clone();
+    let mut top_panel = template_group.clone();
+    top_panel.bounds = Bounds { x: 0., y: 0., width: 500., height: 260. };
+    let mut bottom_panel = template_group;
+    bottom_panel.bounds = Bounds { x: 0., y: 304., width: 500., height: 296. };
+    vgap_resolved.groups = vec![top_panel.clone(), bottom_panel.clone()];
+    let (vgap_placed, _) = place_settings_bar_at(&bar, &vgap_m, &vgap_resolved, P::TopLeft);
+    let vb = vgap_placed.bounds;
+    assert!(
+        vb.intersection(top_panel.bounds).is_none() && vb.intersection(bottom_panel.bounds).is_none(),
+        "vertical gap fallback clears both panels using unpadded edges: {vb:?}"
+    );
+
+    let mut tighter_bottom = bottom_panel;
+    tighter_bottom.bounds = Bounds { x: 0., y: 290., width: 500., height: 310. };
+    vgap_resolved.groups = vec![top_panel.clone(), tighter_bottom.clone()];
+    let (vtight, _) = place_settings_bar_at(&bar, &vgap_m, &vgap_resolved, P::TopLeft);
+    let vtb = vtight.bounds;
+    let overlap_area = |b: Bounds| -> f32 {
+        [top_panel.bounds, tighter_bottom.bounds].into_iter()
+            .filter_map(|o| b.intersection(o))
+            .map(|i| i.width * i.height)
+            .sum()
+    };
+    let padded_only = Bounds { x: vtb.x, y: 272., width: vtb.width, height: vtb.height };
+    assert!(
+        overlap_area(vtb) < overlap_area(padded_only),
+        "tight vertical gap least-overlap fallback uses unpadded edges: {vtb:?} vs padded y=272"
+    );
+
+    resolved.groups.clear();
+    for pos in P::ALL {
+        let b = place_settings_bar_at(&bar, &m, &resolved, pos).0.bounds;
+        let center = [b.x + b.width * 0.5, b.y + b.height * 0.5];
+        assert_eq!(nearest_settings_bar_position(&bar, &m, &resolved, center), (pos, b), "slot center resolves back to {pos:?} with matching bounds");
+    }
 }
 
 

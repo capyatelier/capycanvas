@@ -261,6 +261,7 @@ command-close-window = Tutup Jendela
 command-drawings = Gambar…
 
 command-show-canvas-action-bar = Tampilkan bilah tindakan kanvas
+command-show-tool-settings-bar = Tampilkan bilah pengaturan alat
 
 command-transform-flip-horizontal = Balik secara horizontal
 
@@ -558,6 +559,7 @@ commands-help-redo-workspace = Terapkan kembali perubahan tata letak ruang kerja
 commands-help-zen-mode = Sembunyikan atau pulihkan kontrol ruang kerja untuk memberi lebih banyak ruang bagi kanvas.
 
 commands-help-show-canvas-action-bar = Tampilkan langkah berikutnya di samping seleksi, transformasi, dan gambar yang ditempatkan.
+commands-help-show-tool-settings-bar = Tampilkan bilah mengambang untuk alat atau kuas yang aktif.
 
 commands-help-transform-flip-horizontal = Cerminkan isi yang ditransformasi terhadap pusat kotaknya.
 

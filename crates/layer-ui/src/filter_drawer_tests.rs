@@ -14,7 +14,7 @@ fn filters() -> (UiSession<Recorder>, u32) {
     }).unwrap().id;
     s.dispatch(UiAction::MeasureHeader { height: 60., items: vec![HeaderItemBounds {
         id, bounds: Bounds { x: 80., y: 0., width: 40., height: 60. }
-    }] }).unwrap();
+    }], menu: None }).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
     (s, id)
 }

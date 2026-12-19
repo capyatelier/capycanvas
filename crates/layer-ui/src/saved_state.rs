@@ -85,6 +85,15 @@ pub mod lenient {
     pub fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(deserializer: D) -> Result<T, D::Error> {
         Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
     }
+    pub const fn default_true() -> bool {
+        true
+    }
+    pub const fn is_true(value: &bool) -> bool {
+        *value
+    }
+    pub fn or_true<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+        Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or(true))
+    }
     pub fn u32_map_ser<S: serde::Serializer, V: Serialize>(
         map: &BTreeMap<u32, V>,
         serializer: S,

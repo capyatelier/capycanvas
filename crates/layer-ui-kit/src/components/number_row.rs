@@ -508,10 +508,20 @@ impl SettingsBarPopoverRow {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct SettingsBarPopoverOptions {
+    pub has_position: bool,
+    pub touch_targets: bool,
+    pub has_toggle: bool,
+    pub has_footer: bool,
+}
+
 pub struct SettingsBarPopover {
     pub outline: ctk_scene::PopupOutline,
     pub reset: Rect,
     pub list: Rect,
+    pub position_row: Option<Rect>,
+    pub toggle: Option<Rect>,
     pub footer: Option<Rect>,
     pub content_height: f32,
     pub pitch: f32,
@@ -520,24 +530,83 @@ pub struct SettingsBarPopover {
 
 impl SettingsBarPopover {
     #[allow(clippy::too_many_arguments)]
-    pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, title: &str, reset_label: &str, count: usize, has_footer: bool) -> Self {
+    pub fn paint<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, opener: Rect, viewport: Rect, title: &str, reset_label: &str, count: usize, options: SettingsBarPopoverOptions) -> Self {
         let m = &theme.metrics;
         let (row_height, pitch) = (m.control_height + m.spacing.sm + 2.0, m.control_height + m.spacing.md + 2.0);
         let content_height = if count == 0 { 0.0 } else { count as f32 * pitch - (pitch - row_height) };
         let header_h = m.typography.header.line_height.max(m.control_height);
-        let footer_h = if has_footer { m.spacing.md + m.control_height } else { 0.0 };
-        let max_list = (viewport.height - 120.0 - footer_h).max(row_height * 2.0);
+        let has_section = options.has_position || options.has_toggle;
+        let divider_h = if has_section { m.spacing.md + 1.0 + m.spacing.sm } else { 0.0 };
+        let pos_h = if !options.has_position { 0.0 } else if options.touch_targets { 88.0 } else { m.control_height };
+        let between_h = if options.has_position && options.has_toggle { m.spacing.xs } else { 0.0 };
+        let toggle_h = if options.has_toggle { m.control_height } else { 0.0 };
+        let footer_h = if options.has_footer { m.spacing.md + m.control_height } else { 0.0 };
+        let bottom_h = divider_h + pos_h + between_h + toggle_h + footer_h;
+        let max_list = (viewport.height - 120.0 - bottom_h).max(row_height * 2.0);
         let list_h = content_height.min(max_list).max(row_height);
         let width = (364.0_f32).min((viewport.width - 24.0).max(240.0));
-        let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, 10.0 + header_h + m.spacing.md + list_h + footer_h + 10.0);
+        let surface = PanelPopover::paint(ctx, theme, opener, viewport, width, 10.0 + header_h + m.spacing.md + list_h + bottom_h + 10.0);
         let c = surface.content;
         let reset_w = theme.button_natural_width(crate::CapyButton::Ghost, ctx.tone, |s| ctx.measure_text(reset_label, s, None).width.ceil());
         let reset = Rect::new(c.max_x() - 10.0 - reset_w, c.y + 10.0 + (header_h - m.control_height) * 0.5, reset_w, m.control_height);
         let heading = Rect::new(c.x + 10.0, c.y + 10.0 + (header_h - m.typography.header.line_height) * 0.5, (reset.x - m.spacing.sm - (c.x + 10.0)).max(0.0), m.typography.header.line_height);
         paint_text_styled(ctx, heading, title, m.typography.header, theme.palette.text, TextAlign::Start, Some(1));
         let list = Rect::new(c.x + 8.0, c.y + 10.0 + header_h + m.spacing.md, (c.width - 16.0).max(0.0), list_h);
-        let footer = has_footer.then(|| Rect::new(c.x + 10.0, list.max_y() + m.spacing.md, (c.width - 20.0).max(0.0), m.control_height));
-        Self { outline: surface.outline, reset, list, footer, content_height, pitch, row_height }
+        let mut cursor_y = list.max_y();
+        if has_section {
+            let div_y = cursor_y + m.spacing.md;
+            let div = Rect::new(c.x + 10.0, div_y, (c.width - 20.0).max(0.0), 1.0);
+            ctx.declare(div).fill(theme.palette.divider).finish();
+            cursor_y = div_y + 1.0 + m.spacing.sm;
+        }
+        let position_row = options.has_position.then(|| {
+            let r = Rect::new(c.x + 8.0, cursor_y, (c.width - 16.0).max(0.0), pos_h);
+            cursor_y = r.max_y();
+            r
+        });
+        if options.has_position && options.has_toggle {
+            cursor_y += m.spacing.xs;
+        }
+        let toggle = options.has_toggle.then(|| {
+            let r = Rect::new(c.x + 8.0, cursor_y, (c.width - 16.0).max(0.0), m.control_height);
+            cursor_y = r.max_y();
+            r
+        });
+        let footer = options.has_footer.then(|| Rect::new(c.x + 10.0, cursor_y + m.spacing.md, (c.width - 20.0).max(0.0), m.control_height));
+        Self { outline: surface.outline, reset, list, position_row, toggle, footer, content_height, pitch, row_height }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_position_row<T, O>(
+        ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, row: Rect, label: &str, active: usize, states: [Interaction; 6], touch_targets: bool,
+    ) -> [Rect; 6] {
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let (gap, mark_w) = (2.0, 18.0);
+        let mark_h = ((m.control_height - gap) * 0.5).floor().max(6.0);
+        let (hit_w, hit_h, hit_gap) = if touch_targets { (44.0, 44.0, 0.0) } else { (mark_w, mark_h, gap) };
+        let x0 = (row.max_x() - if touch_targets { 0.0 } else { 2.0 } - (3.0 * hit_w + 2.0 * hit_gap)).max(row.x);
+        let y0 = row.y + (row.height - (2.0 * hit_h + hit_gap)) * 0.5;
+        let hits = std::array::from_fn(|i| Rect::new(x0 + (i % 3) as f32 * (hit_w + hit_gap), y0 + (i / 3) as f32 * (hit_h + hit_gap), hit_w, hit_h));
+        let text_x = row.x + m.form.eye_width + m.spacing.sm;
+        let lh = m.typography.body.line_height.min(row.height);
+        let text_r = Rect::new(text_x, row.y + (row.height - lh) * 0.5, (hits[0].x - m.spacing.md - text_x).max(0.0), lh);
+        paint_text_styled(ctx, text_r, label, m.typography.body, c.text, TextAlign::Start, Some(1));
+        for (i, (&hit, state)) in hits.iter().zip(states).enumerate() {
+            let cell = if touch_targets {
+                Rect::new(hit.x + ((hit.width - mark_w) * 0.5).floor(), hit.y + ((hit.height - mark_h) * 0.5).floor(), mark_w, mark_h)
+            } else {
+                hit
+            };
+            let selected = i == active;
+            let fill = if selected { c.accent } else if state.is_pressed() { c.control_active } else if state.is_hovered() { c.control_hover } else { c.control_fill };
+            let border = if selected && theme.high_contrast { Border::new(c.accent_fg, m.border.standard) }
+                else if theme.high_contrast { theme.high_contrast_border() }
+                else if selected { Border::NONE } else { Border::new(c.border, m.border.standard) };
+            let focus = ctk::ButtonCatalog::button_style(theme, crate::CapyButton::Ghost, ctx.tone, state).focus_ring;
+            let radius = m.radius.control.min(cell.height * 0.35);
+            ctx.declare(cell).radius(radius).fill(fill).border(border).focus_ring(focus).finish();
+        }
+        hits
     }
 
     pub fn paint_footer_action<T, O>(

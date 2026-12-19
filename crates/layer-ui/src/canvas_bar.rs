@@ -2,7 +2,7 @@
 #[path = "canvas_bar/settings.rs"]
 mod settings;
 pub(crate) use settings::brush_bar_key_id;
-pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, option_setting_id, place_settings_bar, property_menu_id, resolve_bar_entries, setting_face, tool_option_face, tool_option_icon};
+pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, property_menu_id, resolve_bar_entries, setting_face, tool_option_face, tool_option_icon};
 pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height, settings_bar_area};
 
 use super::*;
@@ -1333,6 +1333,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(filter) = self.filter_settings_bar() {
             return Some(filter);
         }
+        if !self.state.workspace.layout.tool_settings_bar {
+            return None;
+        }
         if self.state.workspace.layout.fixed_settings()
             && let Some((key, entries)) = self.state.settings_bar_items()
         {
@@ -1589,10 +1592,33 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    fn hide_bar_from_menu(&mut self, bar: notices::HiddenBar, action: UiAction) -> Result<UiChange, String> {
+        let shown = |s: &Self| match bar {
+            notices::HiddenBar::CanvasAction => s.state.workspace.layout.canvas_bar,
+            notices::HiddenBar::ToolSettings => s.state.workspace.layout.tool_settings_bar,
+        };
+        let was_on = shown(self);
+        let mut change = self.dispatch(action)?;
+        if was_on && !shown(self) {
+            self.notify_bar_hidden(bar);
+            let regions = self.notice_regions();
+            if regions != 0 {
+                change = change.merged(self.changed(regions, false));
+            }
+        }
+        Ok(change)
+    }
+
     pub(super) fn canvas_bar_edit(&mut self, context: CanvasBarContext, action: UiAction) -> Result<UiChange, String> {
         if context.kind.is_settings() {
             let filter_bar = self.state.settings_bar.as_ref()
                 .is_some_and(|bar| bar.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
+            if !filter_bar
+                && matches!(action, UiAction::Invoke { command: CommandId::ShowToolSettingsBar })
+                && self.state.settings_bar.as_ref().is_some_and(|bar| bar.context == context)
+            {
+                return self.hide_bar_from_menu(notices::HiddenBar::ToolSettings, action);
+            }
             let allowed = self.state.settings_bar.as_ref().is_some_and(|bar| {
                 bar.context == context
                     && (bar.entries.iter().filter_map(|e| e.item.as_ref()).any(|item| item.accepts_action(&action))
@@ -1625,6 +1651,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             return self.dispatch(forwarded);
         }
         let current = self.state.canvas_bar.as_ref();
+        if matches!(action, UiAction::Invoke { command: CommandId::ShowCanvasActionBar })
+            && current.is_some_and(|bar| bar.context == context)
+        {
+            return self.hide_bar_from_menu(notices::HiddenBar::CanvasAction, action);
+        }
         let editor_allowed = self.state.workspace.layout.fixed_settings()
             && current.is_some_and(|bar| {
                 bar.context == context
@@ -1733,6 +1764,7 @@ struct CanvasBarGeometry {
     settings_rect: Option<Bounds>,
     protected: Vec<[f32; 2]>,
     placement: CanvasBarPlacement,
+    position: SettingsBarPosition,
     measure: CanvasBarMeasure,
 }
 
@@ -1830,13 +1862,13 @@ fn bar_width(measure: &CanvasBarMeasure, shown: usize) -> f32 {
         + measure.completion.iter().map(|w| w + gap).sum::<f32>()
 }
 
+pub(crate) fn floating_obstacles(resolved: &ResolvedLayout) -> Vec<Bounds> {
+    resolved.groups.iter().filter(|g| g.floating).map(|g| g.bounds).collect()
+}
+
 impl<R: CanvasRenderer> UiSession<R> {
     fn canvas_bar_area(&self, layout: &ResolvedLayout, viewport: [f32; 2], widen_to: Option<f32>) -> Bounds {
-        let mut area = layout.work_area;
-        let status = layout.status;
-        if status.height > 0. && status.y < area.y + area.height {
-            area.height = (status.y - area.y).max(0.);
-        }
+        let mut area = settings_bar_area(layout);
         if let Some(width) = widen_to && area.width < width + 2. * CANVAS_BAR_MARGIN {
             area.x = 0.;
             area.width = viewport[0];
@@ -1954,7 +1986,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let widen_to = (!slot.is_settings()).then(|| bar_width(&measure, measure.items.len().min(1)));
                 let area = self.canvas_bar_area(resolved, viewport, widen_to);
                 let widened = !slot.is_settings() && area.width > resolved.work_area.width;
-                let obstacles = resolved.groups.iter().filter(|g| g.floating).map(|g| g.bounds).collect();
+                let obstacles = floating_obstacles(resolved);
                 (area, widened, obstacles)
             };
             Some(CanvasBarGeometry {
@@ -1972,6 +2004,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                     CanvasBarPlacement::BottomEdge
                 } else {
                     placement
+                },
+                position: if slot.is_settings() {
+                    self.state.workspace.layout.settings_bar_position
+                } else {
+                    SettingsBarPosition::BottomCenter
                 },
                 measure,
             })
@@ -2144,7 +2181,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             selected: Some(self.state.workspace.layout.canvas_bar),
             ..ContextMenuItem::command(
                 CommandId::ShowCanvasActionBar.localized_label(self.localization()).as_ref(),
-                UiAction::Invoke { command: CommandId::ShowCanvasActionBar },
+                wrap(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
             )
         };
         let extras = self.canvas_bar_more_sections(bar.context);

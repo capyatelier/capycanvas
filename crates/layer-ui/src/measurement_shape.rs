@@ -224,7 +224,7 @@ mod tests {
             .unwrap().id;
         session.dispatch(UiAction::MeasureHeader {
             height: 48.0,
-            items: vec![HeaderItemBounds { id: layers_id, bounds: Bounds { x: 900.0, y: 4.0, width: 40.0, height: 40.0 } }],
+            items: vec![HeaderItemBounds { id: layers_id, bounds: Bounds { x: 900.0, y: 4.0, width: 40.0, height: 40.0 } }], menu: None,
         }).unwrap();
         session.dispatch(UiAction::ActivateHeaderItem { id: layers_id }).unwrap();
         let open_change = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();

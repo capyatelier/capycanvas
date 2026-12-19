@@ -703,7 +703,7 @@ fn sketch_transform_button_toggles_remembers_mode_and_skips_untouched_warp_and_d
             items: vec![
                 HeaderItemBounds { id: select_id, bounds: Bounds { x: 350., y: 6., width: 48., height: 48. } },
                 HeaderItemBounds { id: transform_id, bounds: Bounds { x: 410., y: 6., width: 48., height: 48. } },
-            ],
+            ], menu: None,
         }).unwrap();
         (transform_id, select_id)
     };

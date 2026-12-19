@@ -737,7 +737,7 @@ mod preparation_tests {
             items: vec![crate::HeaderItemBounds {
                 id,
                 bounds: crate::Bounds { x: 80., y: 0., width: 40., height: 60. },
-            }],
+            }], menu: None,
         }).unwrap();
 
         for close_action in [

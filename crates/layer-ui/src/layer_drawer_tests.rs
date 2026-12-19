@@ -63,7 +63,7 @@ fn layer_drawer_sizes_each_page_immediately_within_the_viewport() {
     let mut s = session(Platform::Gtk);
     s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
-    s.dispatch(UiAction::MeasureHeader {height:60., items:vec![HeaderItemBounds {id, bounds:Bounds {x:800., y:0., width:40., height:60.}}]}).unwrap();
+    s.dispatch(UiAction::MeasureHeader {height:60., items:vec![HeaderItemBounds {id, bounds:Bounds {x:800., y:0., width:40., height:60.}}], menu: None}).unwrap();
     customize(&mut s, CustomizationAction::ToggleHeaderDrawer {id});
     let drawer = s.state.customization.drawer.as_ref().unwrap();
     let large = drawer.placement(&s.state.workspace.layout, [1000., 1000.], &[10000.]).unwrap();
@@ -81,7 +81,7 @@ fn layer_drawer_bridges_centered_header_buttons() {
     let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
     for height in [36., 60., 84.] {
         let anchor = Bounds {x:800., y:(height-36.)/2., width:36., height:36.};
-        s.dispatch(UiAction::MeasureHeader {height, items:vec![HeaderItemBounds {id, bounds:anchor}]}).unwrap();
+        s.dispatch(UiAction::MeasureHeader {height, items:vec![HeaderItemBounds {id, bounds:anchor}], menu: None}).unwrap();
         let drawer = crate::ContentDrawer::for_header(&s.state.workspace.layout, id).unwrap();
         let placement = drawer.placement(&s.state.workspace.layout, [1000., 1000.], &[395.]).unwrap();
         let bridge = placement.connection().unwrap();
@@ -109,7 +109,7 @@ fn layer_drawer_reveals_changed_targets_and_allows_return_from_empty_properties(
     assert!(s.state.layer_properties.drawer_toggle_enabled(false));
     s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
     let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
-    s.dispatch(UiAction::MeasureHeader {height:60., items:vec![HeaderItemBounds {id, bounds:Bounds {x:800., y:12., width:36., height:36.}}]}).unwrap();
+    s.dispatch(UiAction::MeasureHeader {height:60., items:vec![HeaderItemBounds {id, bounds:Bounds {x:800., y:12., width:36., height:36.}}], menu: None}).unwrap();
     customize(&mut s, CustomizationAction::ToggleHeaderDrawer {id});
     customize(&mut s, CustomizationAction::ToggleLayerDrawerProperties);
     s.dispatch(UiAction::Layer {action:LayerAction::SelectAllLayers {selected:true}}).unwrap();
@@ -153,7 +153,7 @@ fn sketch_layer_drawer_properties_scope_and_dismissal() {
         let mut s = session(platform);
         s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(platform)).unwrap();
         let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
-        s.dispatch(UiAction::MeasureHeader {height:60.,items:vec![HeaderItemBounds {id,bounds:Bounds {x:800.,y:0.,width:40.,height:60.}}]}).unwrap();
+        s.dispatch(UiAction::MeasureHeader {height:60.,items:vec![HeaderItemBounds {id,bounds:Bounds {x:800.,y:0.,width:40.,height:60.}}], menu: None}).unwrap();
         customize(&mut s, CustomizationAction::ToggleHeaderDrawer {id});
         assert_eq!(s.state.customization.drawer.as_ref().unwrap().layer_properties, Some(false));
         let layout = s.state.workspace.clone();
@@ -184,7 +184,7 @@ fn sketch_layer_drawer_properties_scope_and_dismissal() {
             m.workspace.layout.header = HeaderLayout::painter_for_platform(Platform::Gtk);
         }).unwrap();
         let id = s.state.workspace.layout.header.entries().find(|e| e.item == HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
-        s.dispatch(UiAction::MeasureHeader {height:60.,items:vec![HeaderItemBounds {id,bounds:Bounds {x:800.,y:0.,width:40.,height:60.}}]}).unwrap();
+        s.dispatch(UiAction::MeasureHeader {height:60.,items:vec![HeaderItemBounds {id,bounds:Bounds {x:800.,y:0.,width:40.,height:60.}}], menu: None}).unwrap();
         customize(&mut s, CustomizationAction::ToggleHeaderDrawer {id});
         assert_eq!(s.state.customization.drawer.as_ref().unwrap().layer_properties, Some(false));
     }

@@ -89,7 +89,7 @@ fn picker_cancellation_replies_release_zen_chrome_and_keep_capy() {
         }).unwrap();
         let id = s.state.workspace.layout.header.entries().map(|entry| entry.id).max().unwrap();
         s.dispatch(UiAction::MeasureHeader { height: 48., items: vec![HeaderItemBounds {
-            id, bounds: Bounds { x: 6., y: 6., width: 36., height: 36. } }] }).unwrap();
+            id, bounds: Bounds { x: 6., y: 6., width: 36., height: 36. } }], menu: None }).unwrap();
         invoke(&mut s, CommandId::Eyedropper);
         s.dispatch(UiAction::ColorPicker { action: ColorPickerAction::Settings { anchor: DrawerAnchor::Header { id } } }).unwrap();
         assert!(s.state.customization.drawer.as_ref().unwrap().compact);

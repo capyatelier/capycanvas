@@ -1238,13 +1238,13 @@ pub(crate) mod tests {
         let painter=||crate::PreparedWorkspace::new(crate::WorkspaceCapture::from_template(&crate::WorkspacePreset::Painter.layout(Platform::Windows)).unwrap()).unwrap();
         let [window_size,maximized]=[[1418u32,988],[2560,1528]];let logical=|size:[u32;2]|size.map(|v|v as f32/1.5);
         let mut source=session(Platform::Windows);source.adopt_workspace(painter()).unwrap();source.set_viewport(logical(maximized),maximized).unwrap();
-        source.dispatch(UiAction::MeasureHeader {height:64.,items:Vec::new()}).unwrap();source.frame(0,0).unwrap();
+        source.dispatch(UiAction::MeasureHeader {height:64.,items:Vec::new(), menu: None}).unwrap();source.frame(0,0).unwrap();
         source.state.camera.zoom_to(1.).unwrap();source.state.camera.center_on([1334.5,800.5]);
         let expected=source.session_stamp().state.camera;let saved=checkpoint(&source);
         for workspace_adopted in [true,false] { for provisional_header in [None,Some(48.)] {
             let mut window=session(Platform::Windows);window.set_viewport(logical(window_size),window_size).unwrap();window.frame(0,0).unwrap();
             if workspace_adopted {window.adopt_workspace(painter()).unwrap();}
-            if let Some(height)=provisional_header {window.dispatch(UiAction::MeasureHeader {height,items:Vec::new()}).unwrap();}
+            if let Some(height)=provisional_header {window.dispatch(UiAction::MeasureHeader {height,items:Vec::new(), menu: None}).unwrap();}
             let mut restored=restore(&saved,false);restored.inherit_restored_window_state(&window).unwrap();
             if !workspace_adopted {
                 let navigation=restored.camera_navigation_revision();let bounds=restored.state.camera.work_area;
@@ -1253,7 +1253,7 @@ pub(crate) mod tests {
                 assert!(change.canvas_wake);assert_eq!(restored.camera_navigation_revision(),navigation);
             }
             let navigation=restored.camera_navigation_revision();let bounds=restored.state.camera.work_area;
-            let change=restored.dispatch(UiAction::MeasureHeader {height:64.,items:Vec::new()}).unwrap();
+            let change=restored.dispatch(UiAction::MeasureHeader {height:64.,items:Vec::new(), menu: None}).unwrap();
             let actual=restored.session_stamp().state.camera;
             assert_eq!((actual.zoom,actual.rotation),(expected.zoom,expected.rotation));
             assert!((0..2).all(|axis|(actual.center[axis]-expected.center[axis]).abs()<0.001),
@@ -1288,7 +1288,7 @@ pub(crate) mod tests {
             }
             let before=restored.state.camera.translation;
             let bounds=restored.state.camera.work_area;
-            restored.dispatch(UiAction::MeasureHeader {height:64.,items:Vec::new()}).unwrap();
+            restored.dispatch(UiAction::MeasureHeader {height:64.,items:Vec::new(), menu: None}).unwrap();
             assert_ne!(restored.state.camera.work_area,bounds);
             assert_eq!(restored.state.camera.translation,before,"navigation {navigate} ends the restored view hold");
         }

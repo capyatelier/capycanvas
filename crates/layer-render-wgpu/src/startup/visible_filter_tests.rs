@@ -38,7 +38,7 @@ fn picker() -> UiSession<WgpuRasterizer> {
     }).unwrap().id;
     session.dispatch(UiAction::MeasureHeader { height: 60., items: vec![layer_ui::HeaderItemBounds {
         id, bounds: layer_ui::Bounds { x: 80., y: 0., width: 40., height: 60. }
-    }] }).unwrap();
+    }], menu: None }).unwrap();
     session.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
     let document = session.engine().document().clone();
     let brush = session.engine().brush().clone();

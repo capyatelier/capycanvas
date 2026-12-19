@@ -1071,7 +1071,7 @@ mod tests {
         assert!(session.state().document_file.close_ready);
         session.park_document().unwrap();
         let document = session.engine().document().clone();
-        session.dispatch(UiAction::MeasureHeader { height: 48., items: vec![] }).unwrap();
+        session.dispatch(UiAction::MeasureHeader { height: 48., items: vec![], menu: None }).unwrap();
         assert_eq!(session.state().workspace.layout.header_presentation.height, 48.);
         assert_eq!(session.engine().document(), &document);
         assert!(session.state().document_file.close_ready);

@@ -621,11 +621,22 @@ impl Default for CanvasInfoLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderMenuPresentation {
+    None,
+    MenuBar,
+    MainMenu,
+    Overflow { zone: HeaderZone, labels: bool },
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HeaderPresentation {
     /// Zero until the host implements this header projection.
     pub height: f32,
     pub items: Vec<HeaderItemBounds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub menu: Option<HeaderMenuPresentation>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HeaderItemBounds {
@@ -691,6 +702,35 @@ impl HeaderGeometry {
             bounds.into_iter().flat_map(move |bounds| ids.iter().map(move |&id| HeaderItemBounds { id, bounds }))
         });
         self.items.iter().copied().chain(hidden).filter(|item| model.entry(item.id).is_ok())
+    }
+
+    pub fn menu_presentation(&self, model: &HeaderLayout, compact_threshold: f32) -> HeaderMenuPresentation {
+        let item_kind = |id: u32| model.entry(id).ok().map(|e| e.item);
+        if self.items.iter().any(|item| {
+            item_kind(item.id) == Some(HeaderItem::MenuLabels)
+                && !self.compact.contains(&item.id)
+                && item.bounds.width >= compact_threshold
+        }) {
+            return HeaderMenuPresentation::MenuBar;
+        }
+        if self.items.iter().any(|item| matches!(item_kind(item.id), Some(HeaderItem::Menu | HeaderItem::MenuLabels)))
+            || self.recovery.is_some_and(|b| b.width > 0. && b.height > 0.)
+        {
+            return HeaderMenuPresentation::MainMenu;
+        }
+        for (zone, hidden) in self.hidden.iter().enumerate() {
+            if self.overflow[zone].is_none() { continue; }
+            if let Some(item) = hidden.iter().find_map(|&id| match item_kind(id) {
+                Some(item @ (HeaderItem::Menu | HeaderItem::MenuLabels)) => Some(item),
+                _ => None,
+            }) {
+                return HeaderMenuPresentation::Overflow {
+                    zone: HeaderZone::ALL[zone],
+                    labels: item == HeaderItem::MenuLabels,
+                };
+            }
+        }
+        HeaderMenuPresentation::None
     }
 
     pub fn role_at(&self, point: [f32; 2]) -> Option<TitleBarRole> {
@@ -1998,7 +2038,7 @@ mod tests {
                     width: 48.,
                     height: 48.,
                 },
-            }],
+            }], menu: None,
         };
         let history = LayoutHistory::new(&layout);
         history.validate().unwrap();

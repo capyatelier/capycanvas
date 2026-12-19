@@ -483,7 +483,7 @@ fn document_interaction_admits_only_existing_reports_and_phone_metrics() {
     }
     for action in [
         UiAction::Invoke { command: CommandId::Undo },
-        UiAction::MeasureHeader { height: 0., items: Vec::new() },
+        UiAction::MeasureHeader { height: 0., items: Vec::new(), menu: None },
         UiAction::SystemThemeChanged { theme: Theme::Light, accent: None },
         UiAction::WindowFullscreen { fullscreen: false },
         UiAction::RestoreSettings { settings: Box::default() }, UiAction::CloseSettings,

@@ -622,7 +622,7 @@ fn eraser_drawer_layout_choice_separates_sketch_from_paint_and_photo_and_resolve
         items: vec![HeaderItemBounds {
             id: eraser_header_id,
             bounds: Bounds { x: 850., y: 6., width: 48., height: 48. },
-        }],
+        }], menu: None,
     }).unwrap();
 
     s.dispatch(UiAction::SelectBrush { id: charcoal }).unwrap();

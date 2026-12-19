@@ -1214,6 +1214,15 @@ mod tests {
         }));
         let snap = Arc::new(snap);
         let geom = resolve_header_geometry(&snap, 480.0);
+        let threshold = layer_ui_kit::CAPY_METRICS.header_compact_menu_threshold;
+        assert_eq!(
+            resolve_header_geometry(&snap, 3000.0).menu_presentation(&snap.layout.workspace.layout.header, threshold),
+            layer_ui::HeaderMenuPresentation::MenuBar
+        );
+        assert!(matches!(
+            geom.menu_presentation(&snap.layout.workspace.layout.header, threshold),
+            layer_ui::HeaderMenuPresentation::MainMenu | layer_ui::HeaderMenuPresentation::Overflow { .. }
+        ));
         let zone = geom.hidden.iter().position(|ids| ids.iter().any(|id| {
             snap.layout.workspace.layout.header.entry(*id).is_ok_and(|e| matches!(e.item, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::FitCanvas } }))
         })).expect("hidden fit tool");

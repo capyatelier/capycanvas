@@ -236,6 +236,7 @@ impl ResolvedLayout {
         }
         let mut layout=Self {
             phone: self.phone.clone(),
+            settings_bar_position: self.settings_bar_position,
             measurement_requests:Vec::new(),
             groups:self.groups.iter().filter(|g|groups.contains(&g.id)).cloned().collect(),
             collapsed:self.collapsed.iter().filter(|c|columns.contains(&c.id)).cloned().collect(),

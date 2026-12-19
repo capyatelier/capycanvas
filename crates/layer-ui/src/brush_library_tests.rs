@@ -1585,7 +1585,7 @@ fn sketch_brush_and_sculpt_drawers_use_full_window_height_across_sets_and_pages(
         items: vec![
             HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } },
             HeaderItemBounds { id: sculpt_id, bounds: Bounds { x: 850.0, y: 4.0, width: 40.0, height: 40.0 } },
-        ],
+        ], menu: None,
     }).unwrap();
 
     s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
@@ -1661,7 +1661,7 @@ fn set_order_is_unified_with_scoped_reorder_undo_backup_and_legacy_upgrade() {
         .unwrap().id;
     s.dispatch(UiAction::MeasureHeader {
         height: 48.0,
-        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }],
+        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }], menu: None,
     }).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
 
@@ -1728,7 +1728,7 @@ fn anchored_brush_drawer_dismissal_changes_by_page_and_escape() {
         .unwrap().id;
     s.dispatch(UiAction::MeasureHeader {
         height: 48.0,
-        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }],
+        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }], menu: None,
     }).unwrap();
 
     s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
@@ -1889,7 +1889,7 @@ fn issue_28_brush_library_state_persists_across_quit_and_reopen() {
         .unwrap().id;
     s.dispatch(UiAction::MeasureHeader {
         height: 48.0,
-        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }],
+        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }], menu: None,
     }).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
 
@@ -2019,7 +2019,7 @@ fn undo_set_reorder_restores_all_displaced_sets() {
         .unwrap().id;
     s.dispatch(UiAction::MeasureHeader {
         height: 48.0,
-        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }],
+        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }], menu: None,
     }).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
 
@@ -2451,7 +2451,7 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
         items: vec![
             HeaderItemBounds { id: brush_hdr, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } },
             HeaderItemBounds { id: sculpt_hdr, bounds: Bounds { x: 850.0, y: 4.0, width: 40.0, height: 40.0 } },
-        ],
+        ], menu: None,
     }).unwrap();
     sketch.dispatch(UiAction::ActivateHeaderItem { id: brush_hdr }).unwrap();
     assert_eq!(sketch.state.customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Drawing));
@@ -2822,7 +2822,7 @@ fn retyping_brush_keeps_set_family_and_sculpt_always_opens() {
             items: vec![
                 HeaderItemBounds { id: brush_id, bounds: Bounds { x: 750., y: 0., width: 40., height: 60. } },
                 HeaderItemBounds { id: sculpt_id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } },
-            ],
+            ], menu: None,
         }).unwrap();
         (s, brush_id, sculpt_id)
     };

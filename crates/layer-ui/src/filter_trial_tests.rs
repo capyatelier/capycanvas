@@ -649,7 +649,7 @@ fn m42_trial_exit_table_matches_baseline_without_trial() {
         items: vec![
             HeaderItemBounds { id: brush_id, bounds: Bounds { x: 40., y: 0., width: 40., height: 60. } },
             HeaderItemBounds { id: layers_id, bounds: Bounds { x: 80., y: 0., width: 40., height: 60. } },
-        ],
+        ], menu: None,
     })
     .unwrap();
     esc.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
@@ -1094,7 +1094,7 @@ fn filters_picker_clearance_outside_contact_and_phone_orientations() {
         .expect("Filters header button").id;
     s.dispatch(UiAction::MeasureHeader {
         height: 60.,
-        items: vec![HeaderItemBounds { id: adj_id, bounds: Bounds { x: 80., y: 0., width: 40., height: 60. } }],
+        items: vec![HeaderItemBounds { id: adj_id, bounds: Bounds { x: 80., y: 0., width: 40., height: 60. } }], menu: None,
     }).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id: adj_id }).unwrap();
     assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));
@@ -1597,7 +1597,7 @@ fn filter_bar_cancel_button_discards_closes_list_and_checks_serial() {
         .expect("Filters header button").id;
     s.dispatch(UiAction::MeasureHeader {
         height: 60.,
-        items: vec![HeaderItemBounds { id: adj_id, bounds: Bounds { x: 80., y: 0., width: 40., height: 60. } }],
+        items: vec![HeaderItemBounds { id: adj_id, bounds: Bounds { x: 80., y: 0., width: 40., height: 60. } }], menu: None,
     }).unwrap();
     s.dispatch(UiAction::ActivateHeaderItem { id: adj_id }).unwrap();
     assert_eq!(s.state.customization.drawer.as_ref().and_then(|d| d.picker), Some(DrawerPicker::Filters));

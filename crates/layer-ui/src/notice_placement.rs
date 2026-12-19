@@ -90,28 +90,32 @@ impl NoticePlacement {
     }
 }
 
-fn widest_uncovered_span(x: f32, width: f32, band_top: f32, floor: f32, avoid: &[Bounds]) -> (f32, f32) {
-    let end = x + width;
+pub(crate) fn uncovered_spans(x: f32, end: f32, band_top: f32, band_bottom: f32, pad: f32, avoid: &[Bounds]) -> Vec<(f32, f32)> {
     let mut covered: Vec<(f32, f32)> = avoid.iter()
-        .filter(|r| r.width > 0. && r.height > 0. && r.y < floor && r.y + r.height > band_top)
+        .filter(|r| r.width > 0. && r.height > 0. && r.y - pad < band_bottom && r.y + r.height + pad > band_top)
         .filter_map(|r| {
-            let s = r.x.max(x);
-            let e = (r.x + r.width).min(end);
+            let s = (r.x - pad).max(x);
+            let e = (r.x + r.width + pad).min(end);
             (e > s).then_some((s, e))
         })
         .collect();
     covered.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let (mut cursor, mut best_start, mut best_w) = (x, x, 0.0_f32);
+    let mut cursor = x;
+    let mut spans = Vec::with_capacity(covered.len() + 1);
     for (s, e) in covered {
-        if s > cursor && s - cursor > best_w {
-            (best_start, best_w) = (cursor, s - cursor);
-        }
+        if s > cursor { spans.push((cursor, s)); }
         cursor = cursor.max(e);
     }
-    if end > cursor && end - cursor > best_w {
-        (best_start, best_w) = (cursor, end - cursor);
-    }
-    (best_start, best_w)
+    if end > cursor { spans.push((cursor, end)); }
+    spans
+}
+
+fn widest_uncovered_span(x: f32, width: f32, band_top: f32, floor: f32, avoid: &[Bounds]) -> (f32, f32) {
+    uncovered_spans(x, x + width, band_top, floor, 0., avoid)
+        .into_iter()
+        .map(|(s, e)| (s, e - s))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or((x, 0.))
 }
 
 #[cfg(test)]

@@ -585,6 +585,9 @@ pub enum CustomizationAction {
     ResetBarSettings {
         key: String,
     },
+    SetSettingsBarPosition {
+        position: crate::SettingsBarPosition,
+    },
     ToggleHeaderDrawer {
         id: u32,
     },
@@ -1526,6 +1529,7 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::Drawings => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_DRAWINGS).to_string(),
                 CommandId::Gallery => localization.text(MessageId::GALLERY_DESCRIPTION).to_string(),
                 CommandId::ShowCanvasActionBar => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SHOW_CANVAS_ACTION_BAR).to_string(),
+                CommandId::ShowToolSettingsBar => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_SHOW_TOOL_SETTINGS_BAR).to_string(),
                 CommandId::TransformFlipHorizontal => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TRANSFORM_FLIP_HORIZONTAL).to_string(),
                 CommandId::TransformFlipVertical => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TRANSFORM_FLIP_VERTICAL).to_string(),
                 CommandId::TransformRotateLeft => localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_TRANSFORM_ROTATE_LEFT).to_string(),
@@ -2322,6 +2326,13 @@ impl CustomizationState {
                 layout.reset_bar_settings(&key);
                 return Ok(regions::LAYOUT | regions::COMMANDS | regions::SETTINGS_BAR);
             }
+            SetSettingsBarPosition { position } => {
+                if layout.settings_bar_position == position {
+                    return Ok(0);
+                }
+                layout.settings_bar_position = position;
+                return Ok(regions::LAYOUT | regions::SETTINGS_BAR);
+            }
             _ => {}
         }
         let mut changed = regions::CUSTOMIZATION;
@@ -2353,7 +2364,7 @@ impl CustomizationState {
                     *open = !*open;
                 }
             }
-            SetBarSettings { .. } | ResetBarSettings { .. } => unreachable!(),
+            SetBarSettings { .. } | ResetBarSettings { .. } | SetSettingsBarPosition { .. } => unreachable!(),
             Header { action } => {
                 use HeaderAction as H;
                 match action {

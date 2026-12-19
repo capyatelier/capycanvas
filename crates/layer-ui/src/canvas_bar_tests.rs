@@ -393,7 +393,10 @@ fn canvas_bar_layout_fits_items_and_clears_the_transform_handles() {
         .sections
         .iter()
         .flatten()
-        .any(|item| item.action == Some(UiAction::Invoke { command: CommandId::ShowCanvasActionBar })));
+        .any(|item| item.action == Some(UiAction::CanvasBarEdit {
+            context: bar.context,
+            action: Box::new(UiAction::Invoke { command: CommandId::ShowCanvasActionBar }),
+        })));
 }
 
 #[test]

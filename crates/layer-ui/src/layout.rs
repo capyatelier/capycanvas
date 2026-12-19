@@ -16,6 +16,7 @@ pub use edge_grab::{EdgeContact, EdgeGrab, EdgeGrabProgress, EdgeMotion, EdgeTar
 mod columns;
 #[path = "notice_placement.rs"]
 mod notice_placement;
+pub(crate) use notice_placement::uncovered_spans;
 pub use notice_placement::NoticePlacement;
 pub use column_stacks::{ColumnStack, OpenColumn};
 pub use columns::{CollapsedColumn, CollapsedColumnPlacement, CollapsedGroup, ColumnIcon};
@@ -1192,6 +1193,41 @@ pub struct BarEntry {
     pub visible: bool,
 }
 
+crate::variants! {
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SettingsBarPosition {
+        TopLeft,
+        TopCenter,
+        TopRight,
+        BottomLeft,
+        #[default]
+        BottomCenter,
+        BottomRight,
+    }
+}
+
+impl SettingsBarPosition {
+    pub const fn is_default(&self) -> bool { matches!(self, Self::BottomCenter) }
+    pub const fn is_top(self) -> bool { matches!(self, Self::TopLeft | Self::TopCenter | Self::TopRight) }
+    pub const fn horizontal(self) -> u8 {
+        match self { Self::TopLeft | Self::BottomLeft => 0, Self::TopCenter | Self::BottomCenter => 1, Self::TopRight | Self::BottomRight => 2 }
+    }
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left", Self::TopCenter => "top-center", Self::TopRight => "top-right",
+            Self::BottomLeft => "bottom-left", Self::BottomCenter => "bottom-center", Self::BottomRight => "bottom-right",
+        }
+    }
+    pub fn localized_label(self, localization: &crate::Localizer) -> std::sync::Arc<str> {
+        use crate::MessageId as M;
+        localization.text(match self {
+            Self::TopLeft => M::WORKSPACE_BAR_POSITION_TOP_LEFT, Self::TopCenter => M::WORKSPACE_BAR_POSITION_TOP_CENTER, Self::TopRight => M::WORKSPACE_BAR_POSITION_TOP_RIGHT,
+            Self::BottomLeft => M::WORKSPACE_BAR_POSITION_BOTTOM_LEFT, Self::BottomCenter => M::WORKSPACE_BAR_POSITION_BOTTOM_CENTER, Self::BottomRight => M::WORKSPACE_BAR_POSITION_BOTTOM_RIGHT,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DockLayout {
     #[serde(default, deserialize_with = "crate::lenient::optional_vec")]
@@ -1205,6 +1241,10 @@ pub struct DockLayout {
     #[serde(default, deserialize_with = "crate::lenient::or_default")]
     pub canvas_info: crate::CanvasInfoLayout,
     pub canvas_bar: bool,
+    #[serde(default = "crate::lenient::default_true", skip_serializing_if = "crate::lenient::is_true", deserialize_with = "crate::lenient::or_true")]
+    pub tool_settings_bar: bool,
+    #[serde(default, skip_serializing_if = "SettingsBarPosition::is_default", deserialize_with = "crate::lenient::or_default")]
+    pub settings_bar_position: SettingsBarPosition,
     #[serde(skip)]
     pub header_presentation: crate::HeaderPresentation,
     /// Outermost first. Reordering changes corner ownership explicitly.
@@ -1348,6 +1388,7 @@ impl<'a> LayoutResolveInput<'a> {
         if let Some(phone) = self.phone_presentation(viewport) {
             return ResolvedLayout { viewport, work_area: phone.work_area,
                 phone: Some(phone),
+                settings_bar_position: SettingsBarPosition::BottomCenter,
                 vector_surfaces: Vec::new(), measurement_requests: Vec::new(), tab_bar_height: TAB_BAR_HEIGHT,
                 status: Bounds::default(), groups: Vec::new(), collapsed: Vec::new(), dividers: Vec::new() };
         }
@@ -1708,6 +1749,8 @@ pub struct Divider {
 pub struct ResolvedLayout {
     #[serde(default)]
     pub phone: Option<crate::PhoneLayout>,
+    #[serde(default, skip_serializing_if = "SettingsBarPosition::is_default")]
+    pub settings_bar_position: SettingsBarPosition,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vector_surfaces: Vec<crate::PanelVectorSurface>,
     #[serde(default,skip_serializing_if="Vec::is_empty")]
@@ -2088,6 +2131,8 @@ impl Default for DockLayout {
             header: Default::default(),
             canvas_info: Default::default(),
             canvas_bar: true,
+            tool_settings_bar: true,
+            settings_bar_position: SettingsBarPosition::BottomCenter,
             header_presentation: Default::default(),
             floating: Vec::new(),
             collapsed: Vec::new(),
@@ -4080,6 +4125,7 @@ impl DockLayout {
         };
         let mut result = ResolvedLayout {
             phone: None,
+            settings_bar_position: self.settings_bar_position,
             vector_surfaces: Vec::new(),
             measurement_requests: Vec::new(),
             viewport: [width, height],
@@ -4166,13 +4212,15 @@ impl DockLayout {
         self.layout_grid = from.layout_grid;
         self.titlebar_insets = from.titlebar_insets;
         self.bottom_inset = from.bottom_inset;
+        let same_header = self.header == from.header;
         self.header_presentation = crate::HeaderPresentation {
             height: if from.header_presentation.height > 0. && self.header.size != from.header.size {
                 self.header.size.height()
             } else {
                 from.header_presentation.height
             },
-            items: if self.header == from.header { from.header_presentation.items.clone() } else { Vec::new() },
+            items: if same_header { from.header_presentation.items.clone() } else { Vec::new() },
+            menu: same_header.then_some(from.header_presentation.menu).flatten(),
         };
     }
 

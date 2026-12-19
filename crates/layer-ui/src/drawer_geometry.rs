@@ -174,7 +174,7 @@ fn layer_drawer_width_is_stable_across_scaled_viewports() {
     let id=layout.header.entries().find(|e| e.item==HeaderItem::Tool {control:ToolbarControl::Panel {panel:Panel::Layers}}).unwrap().id;
     layout.header_presentation=HeaderPresentation {
         height:48.,
-        items:vec![HeaderItemBounds {id,bounds:Bounds {x:400.,y:6.,width:36.,height:36.}}],
+        items:vec![HeaderItemBounds {id,bounds:Bounds {x:400.,y:6.,width:36.,height:36.}}], menu: None,
     };
     let drawer=ContentDrawer::for_header(&layout,id).unwrap();
     let input=LayoutResolveInput::new(&layout,None);
@@ -259,7 +259,7 @@ fn brush_family_drawer_geometry_accepts_empty_columns() {
         .unwrap().id;
     layout.header_presentation = HeaderPresentation {
         height: 60.,
-        items: vec![HeaderItemBounds { id, bounds: Bounds { x: 300., y: 0., width: 40., height: 60. } }],
+        items: vec![HeaderItemBounds { id, bounds: Bounds { x: 300., y: 0., width: 40., height: 60. } }], menu: None,
     };
     let model = ContentDrawer::for_header(&layout, id).unwrap();
     assert_eq!(model.picker, Some(DrawerPicker::Brush { family: BrushSetFamily::Drawing }));

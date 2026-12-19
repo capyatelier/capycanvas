@@ -221,6 +221,8 @@ impl Component for CapyComponent {
                     } else { G::NONE }
                 }
                 P::PaletteSwatch { .. } => G::TAP | G::HOLD | G::DRAG,
+                P::Local { key } if *key == crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY
+                    && layout.resolved.as_ref().is_some_and(|r| r.phone.is_none()) => ctk::Pickup::Immediate.offers(),
                 P::ToolbarTile { control, .. } if control.slider().is_none() =>
                     ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { G::DRAG } else { G::NONE },
                 P::ToolChoice { .. } => G::TAP | G::DRAG_OR_SCROLL,
@@ -286,6 +288,7 @@ impl Component for CapyComponent {
             Self::Group(id, _) => workspace::group_translation(ctx, *id),
             Self::CollapsedColumn(id, _) => workspace::collapsed_column_translation(*id, ctx),
             Self::Bubble(b) => bubbles::bubble_translation(b.id, ctx),
+            Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => settings_bar_translation(ctx),
             _ => [0.0, 0.0],
         }
     }
@@ -309,7 +312,10 @@ impl Component for CapyComponent {
             Self::Calibration => with_chrome_effect(inputs, out, crate::calibration::build),
             Self::Popups => build_popups_overlay(inputs, out),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => {
-                let (effect, moving) = inputs.read(|ctx| (ctx.frame().zen_effect, ctx.frame().canvas_chrome_moving));
+                let (effect, moving) = inputs.read(|ctx| (
+                    ctx.frame().zen_effect,
+                    ctx.frame().canvas_chrome_moving || ctx.state().settings_bar_motion.is_moving(),
+                ));
                 out.with_surface_motion(moving, |out| out.with_effect(effect, |out| build_settings_bar(inputs.current_frame(), out)));
             }
             Self::Panel(_, _) => {}
@@ -456,6 +462,11 @@ impl CapyComponent {
                     .or_else(|| ctx.state().panels.mount_for(*slot, *panel))
                 else { return Update::ignored() };
                 if let I::Pointer(ev, _) = input {
+                    if *slot == PanelSlot::SettingsBar
+                        && let Some(update) = handle_settings_bar_drag(ctx, mount, ev, down_hit, hit_rect)
+                    {
+                        return update;
+                    }
                     let layout = ctx.layout_arc();
                     let tile = down_hit.and_then(|hit| layout.parts.panel_for_mount(mount, hit)).and_then(|p| match p {
                         PanelPart::ToolbarTile { tile_id, control } if control.slider().is_none() => Some((tile_id, control)), _ => None });
@@ -1025,7 +1036,7 @@ pub(crate) fn build_scene_inner(
         let resolved = resolved_owned.as_deref()?;
         let (_, measure) = state.reports.settings_bar_cache.as_ref().filter(|((ctx, _), _)| *ctx == bar.context)?;
         let key = (bar.context, [resolved.work_area.x.to_bits(), resolved.work_area.y.to_bits(), resolved.work_area.width.to_bits(),
-            resolved.work_area.height.to_bits(), resolved.status.y.to_bits(), resolved.status.height.to_bits()], resolved.phone.is_some());
+            resolved.work_area.height.to_bits(), resolved.status.y.to_bits(), resolved.status.height.to_bits()], resolved.phone.is_some(), resolved.settings_bar_position);
         if state.reports.settings_bar_pending.as_ref().is_none_or(|(k, _)| *k != key) {
             state.reports.settings_bar_pending = Some((key, layer_ui::place_settings_bar(bar, measure, resolved)));
         }
@@ -1041,6 +1052,16 @@ pub(crate) fn build_scene_inner(
             .map(|(layout, fit)| (layer_ui_kit::bounds_to_rect(layout.bounds), fit))
             .or_else(|| settings_bar_fallback.as_ref().map(|(rect, fit)| (*rect, fit)))
     });
+    if let (Some((rect, _)), Some(resolved)) = (settings_bar, resolved_owned.as_deref())
+        && resolved.phone.is_none()
+        && !zen_hidden
+    {
+        let reduced = state.motion.reduced_motion();
+        let acked_seq = snapshot.as_deref().map_or(0, |s| s.acked_action_seq);
+        state.settings_bar_motion.sync_layout(resolved.settings_bar_position, [rect.x, rect.y], acked_seq, now_ns, reduced);
+    } else {
+        state.settings_bar_motion.clear();
+    }
 
     let expansion = if repaint.is_some() { state.layout.expansion.clone() } else {
         effective_layout.and_then(|layout| state.expansion.presented(layout, &theme, viewport, now_ns))
@@ -1231,10 +1252,12 @@ pub(crate) fn build_scene_inner(
         });
         let already_reported = same_source && previous.header_geometry.as_ref().is_some_and(|last| Arc::ptr_eq(last, header));
         let header_height = header.size.height() + header::header_editor_height(snap, viewport[0], &theme.metrics);
-        if !already_reported && (header_height != model.header_presentation.height ||
-            !header.measured_items(&model.header).eq(model.header_presentation.items.iter().copied())) {
+        let menu = Some(header.menu_presentation(&model.header, theme.metrics.header_compact_menu_threshold));
+        if !already_reported && (header_height != model.header_presentation.height
+            || menu != model.header_presentation.menu
+            || !header.measured_items(&model.header).eq(model.header_presentation.items.iter().copied())) {
             actions.push(layer_ui::UiAction::MeasureHeader {
-                height: header_height, items: header.measured_items(&model.header).collect(),
+                height: header_height, items: header.measured_items(&model.header).collect(), menu,
             });
         }
     }
@@ -1460,6 +1483,98 @@ fn settings_bar_page_claim(
         }
         ctk::ClaimProgress::Accepted((RoutedHit { owner, target: surface }, rect))
     }) })
+}
+
+fn settings_bar_translation(ctx: &CapyCtx<'_>) -> [f32; 2] {
+    let Some((rect, _)) = ctx.frame().settings_bar else { return [0.0, 0.0] };
+    ctx.state().settings_bar_motion.translation([rect.x, rect.y], ctx.frame().now_ns)
+}
+
+fn handle_settings_bar_drag(
+    ctx: &mut CapyEventCtx<'_>,
+    mount: ctk::MountId,
+    ev: &ctk::PointerEvent,
+    down_hit: Option<LocalHit>,
+    hit_rect: Rect,
+) -> Option<Update<AppIntent>> {
+    let layout = ctx.layout_arc();
+    let resolved = layout.resolved.as_ref().filter(|r| r.phone.is_none())?;
+    if ctx.state().settings_bar_motion.drag.as_ref().is_some_and(|d| !d.accepts(ev.source)) {
+        return Some(Update::consumed().with_capture());
+    }
+    let prev_pos = ctx.state().settings_bar_motion.drag.as_ref().map(ctk::DirectDrag::target);
+    let paged_swipe = ev.gesture == Some(ctk::GestureIntent::Drag(ctk::GestureAxis::Vertical))
+        && paged_bar_surface(ctx, mount, ev.pos).is_some();
+    let step = ctk::DirectDrag::track_slot(
+        &mut ctx.state_mut().settings_bar_motion.drag,
+        || {
+            if ev.source.contact_device().is_none() || paged_swipe {
+                return None;
+            }
+            let on_surface = down_hit
+                .and_then(|h| layout.parts.panel_for_mount(mount, h))
+                .is_some_and(|p| matches!(p, PanelPart::Local { key } if key == crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY));
+            on_surface.then_some((([hit_rect.width, hit_rect.height], false), [hit_rect.x, hit_rect.y]))
+        },
+        ev,
+        || 0,
+    )?;
+    match step {
+        ctk::DirectStep::Down => {
+            ctx.state_mut().settings_bar_motion.clear_pending();
+            Some(Update::consumed().with_capture())
+        }
+        ctk::DirectStep::Move => {
+            let drag = ctx.state_mut().settings_bar_motion.drag.as_mut()?;
+            if !drag.payload.1 && ev.moved_past(drag.origin()) {
+                drag.payload.1 = true;
+                ctx.state_mut().panels.dismiss_transient(None);
+            }
+            if ctx.state().settings_bar_motion.is_drag_moving() {
+                Some(Update::consumed().with_capture().with_rebuild())
+            } else {
+                Some(Update::consumed().with_capture())
+            }
+        }
+        ctk::DirectStep::Up => {
+            let drag = ctx.state_mut().settings_bar_motion.drag.take()?;
+            let ([w, h], moved) = drag.payload;
+            if !moved {
+                let dst = ctx.state().settings_bar_motion.layout_origin().unwrap_or(drag.anchor());
+                if drag.anchor() != dst {
+                    let reduced = ctx.state().motion.reduced_motion();
+                    ctx.state_mut().settings_bar_motion.start_settle(drag.anchor(), dst, ev.now_ns, reduced);
+                    return Some(Update::consumed().with_rebuild());
+                }
+                return Some(Update::consumed());
+            }
+            let cur = drag.target();
+            let snap = layout.snapshot.as_deref()?;
+            let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings)?;
+            let measure = ctx.state().reports.settings_bar_cache.as_ref().filter(|((c, _), _)| *c == bar.context)?.1.clone();
+            let (target, dst) = layer_ui::nearest_settings_bar_position(bar, &measure, resolved, [cur[0] + w * 0.5, cur[1] + h * 0.5]);
+            let from_pos = snap.layout.workspace.layout.settings_bar_position;
+            if target != from_pos {
+                let ack_floor = ctx.state_mut().shell.next_action_seq().max(snap.acked_action_seq.saturating_add(1));
+                ctx.state_mut().settings_bar_motion.hold_release(from_pos, cur, ack_floor);
+                Some(Update::intent(AppIntent::from(layer_ui::UiAction::Customize {
+                    action: layer_ui::CustomizationAction::SetSettingsBarPosition { position: target },
+                })).with_rebuild())
+            } else {
+                let reduced = ctx.state().motion.reduced_motion();
+                ctx.state_mut().settings_bar_motion.start_settle(cur, [dst.x, dst.y], ev.now_ns, reduced);
+                Some(Update::consumed().with_rebuild())
+            }
+        }
+        ctk::DirectStep::Cancel => {
+            let drag = ctx.state_mut().settings_bar_motion.drag.take()?;
+            let from = if drag.payload.1 { prev_pos.unwrap_or(drag.anchor()) } else { drag.anchor() };
+            let dst = ctx.state().settings_bar_motion.layout_origin().unwrap_or(drag.anchor());
+            let reduced = ctx.state().motion.reduced_motion();
+            ctx.state_mut().settings_bar_motion.start_settle(from, dst, ev.now_ns, reduced);
+            Some(Update::consumed().with_rebuild())
+        }
+    }
 }
 
 fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
