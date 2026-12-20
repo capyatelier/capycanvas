@@ -322,9 +322,11 @@ fn hidden_overview_and_picker_stay_optional() {
     let quarter = backdrop.quarter_pipelines().map(Clone::clone);
     assert!(quarter.iter().all(|p| !p.ready()));
     assert!(presenter.pipelines_ready(&r), "quarter glass variants must not hold ordinary glass readiness");
-    r.shader_idle(true, true);
+    assert!(quarter.iter().all(|p| crate::compile::tests::requested(&r.compilation, p, crate::startup::ORDERED)),
+        "quarter glass variants join ordered warm-up so first menus do not wait for idle");
+    r.shader_idle(false, false);
     drop(batch);
-    crate::test_support::wait_until("quarter glass variants warm in the background with nothing elevated", || {
+    crate::test_support::wait_until("quarter glass variants warm immediately after startup without waiting for idle", || {
         if quarter.iter().all(crate::Deferred::ready) { return Ok(()); }
         r.compilation.check().unwrap();
         Err(())

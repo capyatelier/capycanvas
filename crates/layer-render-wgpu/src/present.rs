@@ -1094,9 +1094,11 @@ impl ViewportPresenter {
             .chain(elevated.into_iter().flat_map(|e|e.blur.pipelines().chain(e.blur.quarter_pipelines())))
             .chain(self.panels.iter().flat_map(|panels|[&panels.pipeline,&panels.mask_pipeline])),crate::startup::DOCUMENT);
         for pipeline in self.overview_pipeline.iter().filter(|_| !overview)
-            .chain(self.recipes.overviews[1].get().filter(|_| !self.standalone_overview))
-            .chain(self.backdrop.iter().filter(|_| elevated.is_none()).flat_map(|b| b.quarter_pipelines())) {
+            .chain(self.recipes.overviews[1].get().filter(|_| !self.standalone_overview)) {
             renderer.compilation.warm(pipeline, crate::startup::OTHER, renderer.compilation.generation());
+        }
+        for pipeline in self.backdrop.iter().filter(|_| elevated.is_none()).flat_map(|b| b.quarter_pipelines()) {
+            renderer.compilation.warm(pipeline, crate::startup::ORDERED, renderer.compilation.generation());
         }
         self.picker.prepare(&renderer.compilation);
         ready && (!lit || renderer.paper_shade().is_some())
