@@ -267,3 +267,139 @@ fn sketch_brush_slider_preview_bookmark_end_to_end_through_input_router() {
         handle.join();
     }
 }
+
+#[test]
+fn settings_bar_router_leave_springs_to_nearest_slot_while_true_cancels_revert() {
+    use layer_ui::{CommandId, CustomizationAction, SettingsBarPosition as P};
+    let viewport = [1440., 912.];
+    let scale = 1.0f32;
+    let (mut session, mut snap, mut seq) = measured_preset(viewport, Platform::Gtk, WorkspacePreset::Painter, scale);
+    session.set_viewport(viewport, [1440, 912]).unwrap();
+    for action in [
+        UiAction::SystemMotionChanged { reduced: true },
+        UiAction::Invoke { command: CommandId::Fill },
+    ] {
+        let change = session.dispatch(action).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, change, seq);
+    }
+
+    let shared = Arc::new(SharedState::<UiSnapshot>::default());
+    shared.shell.layout.store(Arc::new(ShellLayout {
+        geometry_epoch: 1, size: SurfaceSize::Logical([1440, 912]),
+        scale: f64::from(scale), configured: true, maximized: true, ..Default::default()
+    }));
+    let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+    let (comp_tx, comp_rx) = mpsc::channel();
+    let (action_tx, action_rx) = mpsc::channel();
+    let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+    let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+    app.host = WorkspaceHost::with_platform(Platform::Gtk);
+    let handle = start_ui_loop(ui_slot, app, shared.clone(), ui_tx.clone(), ui_rx,
+        CompSender::new(comp_tx, Arc::new(TestNoopWaker)), Box::new(|_, _, _| Box::new(TestNoopA11y)),
+        Arc::new(TestActionSink(action_tx)), Arc::new(TestNoopShell),
+        Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+    ).unwrap();
+    let mut router = InputRouter::new(shared.runtime_core(), CompSender::new(mpsc::channel().0, Arc::new(TestNoopWaker)),
+        ShellUiSender::from_ui_tx(ui_tx.clone()));
+    let present = || loop {
+        let (tx, rx) = mpsc::channel();
+        ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+        rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let latest = comp_rx.try_iter().filter_map(|m| match m { CompMsg::Scene { frame, .. } => Some(frame), _ => None }).last();
+        let Some(frame) = latest else { break };
+        shared.ui.present_frame(&frame);
+        ui_tx.send(UiMsg::ScenePresented { scene_seq: frame.scene_seq }).unwrap();
+    };
+    let pump_actions = |session: &mut layer_ui::UiSession<TestDummyRenderer>, snap: &mut UiSnapshot, seq: &mut u64| {
+        let mut dispatched = Vec::new();
+        for msg in action_rx.try_iter() {
+            if let CapyAction(OwnerMsg::DispatchAsync { action, .. }) = msg {
+                dispatched.push(action.clone());
+                let change = session.dispatch(action).unwrap();
+                *seq += 1;
+                *snap = snap.publish_session(session, change, *seq);
+                ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+            }
+        }
+        dispatched
+    };
+    let set_bar_slot = |session: &mut layer_ui::UiSession<TestDummyRenderer>, snap: &mut UiSnapshot, seq: &mut u64, position: P| {
+        let change = session.dispatch(UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position } }).unwrap();
+        *seq += 1;
+        *snap = snap.publish_session(session, change, *seq);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+    };
+    let bar_grab = |snap: &UiSnapshot| {
+        let bar_layout = snap.bar_presentation(layer_ui::CanvasBarSlot::Settings).and_then(|p| p.layout).expect("bar layout");
+        let fit = snap.settings_bar_fit.as_ref().as_ref().expect("bar fit");
+        let b = bar_layout.bounds;
+        let x = fit.items.last().map_or(b.x + 2.0, |i| b.x + (i.bounds.x + i.bounds.width + fit.more.x) * 0.5);
+        [x, b.y + b.height * 0.5]
+    };
+
+    ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
+    ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+    present();
+    pump_actions(&mut session, &mut snap, &mut seq);
+    present();
+
+    let mut ts = 10_000_000u64;
+    let start_drag = |router: &mut InputRouter, ts: &mut u64, grab: [f32; 2], dest: [f32; 2]| {
+        *ts += 10_000_000;
+        router.handle(RouterInput::PointerMove { buttons: None, position_logical: grab, scale, modifiers: Default::default(), time: InputTimestamp::same(*ts) }, |_| {});
+        router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(*ts) }, |_| {});
+        for i in 1..=4 {
+            *ts += 8_000_000;
+            let f = i as f32 / 4.0;
+            let pos = [grab[0] + (dest[0] - grab[0]) * f, grab[1] + (dest[1] - grab[1]) * f];
+            router.handle(RouterInput::PointerMove { buttons: None, position_logical: pos, scale, modifiers: Default::default(), time: InputTimestamp::same(*ts) }, |_| {});
+        }
+        present();
+    };
+
+    let grab = bar_grab(&snap);
+    start_drag(&mut router, &mut ts, grab, [grab[0] - 400.0, grab[1] - 500.0]);
+    ts += 8_000_000;
+    router.handle(RouterInput::PointerLeave { scale, time_ns: ts }, |_| {});
+    present();
+    let fired = pump_actions(&mut session, &mut snap, &mut seq);
+    present();
+    assert_eq!(fired, [UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: P::TopLeft } }],
+        "PointerLeave mid-drag springs to and saves nearest slot");
+    assert_eq!(session.state().workspace.layout.settings_bar_position, P::TopLeft);
+
+    ts += 8_000_000;
+    router.handle(RouterInput::PointerEnter { surface: None, position_logical: [1200.0, 800.0] }, |_| {});
+    router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(ts) }, |_| {});
+    present();
+    assert!(pump_actions(&mut session, &mut snap, &mut seq).is_empty(), "later release after leave does nothing");
+
+    for case in ["pointer_cancel", "lifecycle_inactive", "second_mouse_press"] {
+        set_bar_slot(&mut session, &mut snap, &mut seq, P::BottomCenter);
+        present();
+        let grab = bar_grab(&snap);
+        start_drag(&mut router, &mut ts, grab, [grab[0] - 400.0, grab[1] - 500.0]);
+        ts += 8_000_000;
+        match case {
+            "pointer_cancel" => router.handle(RouterInput::PointerCancel { scale, time: InputTimestamp::same(ts) }, |_| {}),
+            "second_mouse_press" => {
+                router.handle(RouterInput::PointerMove { buttons: None, position_logical: [500.0, 500.0], scale, modifiers: Default::default(), time: InputTimestamp::same(ts) }, |_| {});
+                router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: true, scale, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(ts) }, |_| {});
+                router.handle(RouterInput::PointerButton { button: ctk::MouseButton::Primary, pressed: false, scale, modifiers: Default::default(), press_grant: None, time: InputTimestamp::same(ts + 1_000_000) }, |_| {});
+            }
+            _ => {
+                router.handle(RouterInput::Lifecycle { state: ctk_runtime::lifecycle::Lifecycle::Inactive, scale, time: InputTimestamp::same(ts) }, |_| {});
+                router.handle(RouterInput::Lifecycle { state: ctk_runtime::lifecycle::Lifecycle::Active, scale, time: InputTimestamp::same(ts + 1_000_000) }, |_| {});
+            }
+        }
+        present();
+        let fired = pump_actions(&mut session, &mut snap, &mut seq);
+        present();
+        assert!(fired.is_empty(), "{case}: true cancel must not change bar slot, got {fired:?}");
+        assert_eq!(session.state().workspace.layout.settings_bar_position, P::BottomCenter, "{case}: stays at BottomCenter");
+    }
+
+    ui_tx.send(UiMsg::Shutdown).unwrap();
+    handle.join();
+}

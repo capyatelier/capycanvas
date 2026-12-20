@@ -83,10 +83,11 @@ where
 
     fn handle_input(&mut self, input: AppInput) -> InputOutcome {
         let outcome = match input {
-            AppInput::Pointer { phase, source, pos, viewport, modifiers, press_grant, input_ns, now_ns, .. } => {
+            AppInput::Pointer { phase, source, pos, viewport, modifiers, press_grant, input_ns, now_ns, window_leave, .. } => {
                 let event = PointerEvent::from_source(source, phase, pos, viewport, now_ns)
                     .with_modifiers(modifiers)
                     .with_device_ns(input_ns)
+                    .with_window_leave(window_leave)
                     .with_press_grant(press_grant);
                 dispatch_pointer_event(&mut self.components, &self.hits, &mut self.shell, &[], event, |_, _, _, _, _| false, |_, _| ())
             }
@@ -203,6 +204,7 @@ mod tests {
             input_ns: t0,
             now_ns: t0,
             presentation: None,
+            window_leave: false,
         });
         let built = app.build_scene(vp, 1.0, t0);
         assert_eq!(built.motion.declared_scales().len(), 1);

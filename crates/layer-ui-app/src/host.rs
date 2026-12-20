@@ -1502,7 +1502,8 @@ impl WorkspaceHost {
         self.finish_outcome(win, now_ns)
     }
     pub fn pointer_leave(&mut self, viewport: [f32; 2], now_ns: u64) -> UiEventOutcome {
-        let win = dispatch_leave(&mut self.components, &mut self.state, viewport, now_ns, empty_event_ctx);
+        let focused = self.components.focused_node();
+        let win = dispatch_leave(&mut self.components, &mut self.state, viewport, now_ns, |s| CapyEventCtx::new(s, &[], focused, now_ns));
         self.finish_outcome(win, now_ns)
     }
 

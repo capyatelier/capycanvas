@@ -25,7 +25,7 @@ fn pen_file_and_reopened_pen_ignore_retired_native_scenes_configures_and_dismiss
     let click = |app: &mut CapyCtkApp, pos, time| {
         for (phase, now_ns) in [(ctk::PointerPhase::Down, time), (ctk::PointerPhase::Up, time + 1)] {
             app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
-                pos, viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: now_ns, now_ns });
+                pos, viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: now_ns, now_ns, window_leave: false });
         }
     };
     let surface = |app: &mut CapyCtkApp| {

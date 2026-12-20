@@ -987,6 +987,7 @@ pub enum ShellUiMsg {
         presentation: Option<Arc<PresentedHitSnapshot>>,
         input_ns: u64,
         input_seq: u64,
+        window_leave: bool,
     },
     PointerSecondary {
         source: PointerSource,
@@ -1095,6 +1096,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 presentation,
                 input_ns,
                 input_seq,
+                window_leave,
             } => UiMsg::Pointer {
                 phase,
                 source,
@@ -1104,6 +1106,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 presentation,
                 input_ns,
                 input_seq,
+                window_leave,
             },
             ShellUiMsg::PointerSecondary {
                 source,
@@ -1199,6 +1202,7 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         presentation: Option<Arc<PresentedHitSnapshot>>,
         input_ns: u64,
         input_seq: u64,
+        window_leave: bool,
     },
     PointerSecondary {
         source: PointerSource,

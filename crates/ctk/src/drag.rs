@@ -233,6 +233,25 @@ impl<K> DirectDrag<K> {
         event: &PointerEvent,
         ack_floor: impl FnOnce() -> u64,
     ) -> Option<DirectStep> {
+        Self::track_slot_with(slot, start, event, false, ack_floor)
+    }
+
+    pub fn track_slot_settle_on_leave(
+        slot: &mut Option<Self>,
+        start: impl FnOnce() -> Option<(K, [f32; 2])>,
+        event: &PointerEvent,
+        ack_floor: impl FnOnce() -> u64,
+    ) -> Option<DirectStep> {
+        Self::track_slot_with(slot, start, event, true, ack_floor)
+    }
+
+    fn track_slot_with(
+        slot: &mut Option<Self>,
+        start: impl FnOnce() -> Option<(K, [f32; 2])>,
+        event: &PointerEvent,
+        settle_on_leave: bool,
+        ack_floor: impl FnOnce() -> u64,
+    ) -> Option<DirectStep> {
         match event.phase {
             PointerPhase::Down => {
                 let (payload, anchor) = start()?;
@@ -245,6 +264,10 @@ impl<K> DirectDrag<K> {
             }
             PointerPhase::Up => {
                 let handoff = slot.as_mut().filter(|d| d.is_held())?.release_free_at(event.pos, event.device_ns, event.now_ns, ack_floor());
+                Some(DirectStep::Up(handoff))
+            }
+            PointerPhase::Cancel | PointerPhase::Leave if settle_on_leave && event.is_window_leave() => {
+                let handoff = slot.as_mut().filter(|d| d.is_held())?.release_at(None, &GlideSpec::FREE, event.device_ns, event.now_ns, false, ack_floor());
                 Some(DirectStep::Up(handoff))
             }
             PointerPhase::Cancel | PointerPhase::Leave => {

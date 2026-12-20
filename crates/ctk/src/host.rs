@@ -629,6 +629,29 @@ impl<PK, PM, T, O> AsMut<Self> for WindowShell<PK, PM, T, O> {
     }
 }
 
+fn cancel_active_capture_with<C, S, PK, PM>(
+    components: &mut Components<C>,
+    state: &mut S,
+    now_ns: u64,
+    window_leave: bool,
+    out: &mut WindowOutcome<C::Msg>,
+    make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
+) where
+    C: Component,
+    C::Target: Clone + PartialEq + Hash,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
+{
+    let before = components.interaction_snapshot();
+    let (upd, transition) = {
+        let mut ctx = make_ctx(state);
+        components.cancel_capture_with(&mut ctx, now_ns, window_leave)
+    };
+    let shell = state.as_mut();
+    shell.apply_capture_transition(transition, None, out);
+    shell.invalidate_pointer_paint(components, &before, out);
+    shell.apply_update(components, upd, out);
+}
+
 pub fn cancel_active_capture<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
@@ -640,15 +663,7 @@ pub fn cancel_active_capture<C, S, PK, PM>(
     C::Target: Clone + PartialEq + Hash,
     S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
-    let before = components.interaction_snapshot();
-    let (upd, transition) = {
-        let mut ctx = make_ctx(state);
-        components.cancel_capture_now(&mut ctx, now_ns)
-    };
-    let shell = state.as_mut();
-    shell.apply_capture_transition(transition, None, out);
-    shell.invalidate_pointer_paint(components, &before, out);
-    shell.apply_update(components, upd, out);
+    cancel_active_capture_with(components, state, now_ns, false, out, make_ctx);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1058,7 +1073,7 @@ where
         }
         shell.cursor_decision()
     };
-    cancel_active_capture(components, state, now_ns, &mut out, make_ctx);
+    cancel_active_capture_with(components, state, now_ns, true, &mut out, make_ctx);
     let before = components.interaction_snapshot();
     components.route_hover(None);
     let shell = state.as_mut();

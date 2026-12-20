@@ -1076,9 +1076,11 @@ impl CtkApp for CapyCtkApp {
                 presentation,
                 input_ns,
                 now_ns,
+                window_leave,
             } => {
                 let ev = PointerEvent::from_source(source, phase, pos, viewport, now_ns)
                     .with_device_ns(input_ns)
+                    .with_window_leave(window_leave)
                     .with_modifiers(modifiers)
                     .with_press_grant(press_grant);
                 let (scene_seq, captured) = input_geometry(presentation.as_deref());
@@ -2532,6 +2534,7 @@ mod tests {
                 presentation: None,
                 input_ns: now_ns,
                 now_ns,
+                window_leave: false,
             }));
         }
         render(&mut app, 4);
@@ -3463,7 +3466,7 @@ mod tests {
         let mut drag = |phase, step: u64| {
             let t = (step + 1) * 8_000_000;
             app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
-                pos: at(step), viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t });
+                pos: at(step), viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false });
             app.build_scene(vp, 1., t)
         };
         for step in 0..3 { drag(if step == 0 { PointerPhase::Down } else { PointerPhase::Move }, step); }
@@ -3513,7 +3516,7 @@ mod tests {
         let t_sw = 5_000_000u64;
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Down, source: touch, pos: swipe_start, viewport: vp,
-            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_sw, now_ns: t_sw,
+            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_sw, now_ns: t_sw, window_leave: false,
         });
         let _ = app.build_scene(vp, scale, t_sw);
         let mut swiped_open = false;
@@ -3524,7 +3527,7 @@ mod tests {
             let pos = [swipe_start[0] - step as f32 * 14.0, swipe_start[1]];
             let outcome = app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Move, source: touch, pos, viewport: vp,
-                modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t,
+                modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false,
             });
             for op in outcome.ops {
                 if let ctk::OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, .. })) = op {
@@ -3551,7 +3554,7 @@ mod tests {
         let t_rel = t_sw + 15 * 8_000_000;
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Up, source: touch, pos: [swipe_start[0] - 196.0, swipe_start[1]], viewport: vp,
-            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_rel, now_ns: t_rel,
+            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_rel, now_ns: t_rel, window_leave: false,
         });
         let mut swipe_settled = None;
         for step in 0..80u64 {
@@ -3671,7 +3674,7 @@ mod tests {
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Down, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
             pos: start, viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None,
-            input_ns: t_drag, now_ns: t_drag,
+            input_ns: t_drag, now_ns: t_drag, window_leave: false,
         });
         let _ = app.build_scene(vp, scale, t_drag);
         for step in 1..=20u64 {
@@ -3679,7 +3682,7 @@ mod tests {
             app.handle_input(AppInput::Pointer {
                 phase: PointerPhase::Move, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
                 pos: [start[0], start[1] - step as f32 * 3.0], viewport: vp, modifiers: Default::default(),
-                press_grant: None, presentation: None, input_ns: t, now_ns: t,
+                press_grant: None, presentation: None, input_ns: t, now_ns: t, window_leave: false,
             });
             let built = app.build_scene(vp, scale, t);
             assert!(!has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID),
@@ -3695,7 +3698,7 @@ mod tests {
         app.handle_input(AppInput::Pointer {
             phase: PointerPhase::Up, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
             pos: [start[0], start[1] - 60.0], viewport: vp, modifiers: Default::default(),
-            press_grant: None, presentation: None, input_ns: t_up, now_ns: t_up,
+            press_grant: None, presentation: None, input_ns: t_up, now_ns: t_up, window_leave: false,
         });
         let mut final_resize_bake = None;
         for step in 0..40u64 {
@@ -3851,7 +3854,7 @@ mod tests {
             let t = (step + 1) * 8_000_000;
             let outcome = app.handle_input(AppInput::Pointer { phase, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
                 pos: [start[0] - 7.3 * step as f32, start[1]], viewport: vp, modifiers: Default::default(), press_grant: None,
-                presentation: None, input_ns: t, now_ns: t });
+                presentation: None, input_ns: t, now_ns: t, window_leave: false });
             for op in outcome.ops {
                 let OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, seq, .. })) = op else { continue };
                 let change = session.dispatch(action).unwrap();
@@ -3958,7 +3961,7 @@ mod tests {
             app.handle_input(AppInput::Pointer {
                 phase, source: ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
                 pos, viewport, modifiers: ctk::KeyModifiers::default(), press_grant: None,
-                presentation: None, input_ns: now_ns, now_ns,
+                presentation: None, input_ns: now_ns, now_ns, window_leave: false,
             });
         }
         assert!(app.ime_state().enabled);

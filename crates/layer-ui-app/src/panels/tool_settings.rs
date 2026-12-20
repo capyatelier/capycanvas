@@ -4845,4 +4845,135 @@ mod tests {
         let after_slider = active_slider(&host).expect("mounted paged slider after swipe");
         assert_ne!(before_slider, after_slider, "vertical swipe on paged non-phone bar must step page");
     }
+
+    #[test]
+    fn settings_bar_leave_springs_to_nearest_slot_with_velocity_while_true_cancels_return_to_start() {
+        use layer_ui::SettingsBarPosition as P;
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let spring = ctk::settle::CAROUSEL_SPRING.curve();
+        let (step, dt_ns) = ([-50.0f32, -40.0f32], 8_000_000u64);
+        let velocity = step.map(|d| d * 1e9 / dt_ns as f32);
+        let device_offset = 500_000_000u64;
+        let mut t = 1_000_000_000u64;
+
+        for (context, start) in [
+            ("tool", UiAction::Invoke { command: CommandId::Fill }),
+            ("filter try", UiAction::Effect { action: EffectAction::TryFilter { effect: "hue_saturation".into() } }),
+        ] {
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![start]);
+            for mode in ["router_leave", "zero_pos_leave", "host_leave"] {
+                t += 50_000_000;
+                let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+                let slot = settings_bar_slot(&s, &snap, vp, P::BottomLeft);
+                let grab = settings_bar_gap(&snap, rest);
+                let event = |phase, pos: [f32; 2], now: u64, dev: u64| {
+                    PointerEvent::mouse(MouseButton::Primary, phase, pos, vp, now).with_device_ns(dev)
+                };
+                let dev_for = |now: u64| if mode == "host_leave" { now } else { now - device_offset };
+                let mut actions: Vec<UiAction> = host
+                    .dispatch_pointer(event(PointerPhase::Down, grab, t, dev_for(t)))
+                    .into_ui_actions()
+                    .collect();
+                let mut last_pos = grab;
+                for i in 1..=6u64 {
+                    let shift = step.map(|d| d * i as f32);
+                    last_pos = [grab[0] + shift[0], grab[1] + shift[1]];
+                    let ti = t + i * dt_ns;
+                    actions.extend(host.dispatch_pointer(event(PointerPhase::Move, last_pos, ti, dev_for(ti))).into_ui_actions());
+                    let shown = shown_settings_bar(&mut host, &snap, vp, ti, [0.0, 0.0]);
+                    assert_eq!(shown, rest.translate(shift[0], shift[1]), "{context} {mode}: follows move {i}");
+                }
+                let t_leave = t + 7 * dt_ns;
+                let from = [rest.x + step[0] * 6.0, rest.y + step[1] * 6.0];
+                let leave_out = match mode {
+                    "router_leave" => host.dispatch_pointer(event(PointerPhase::Cancel, last_pos, t_leave, dev_for(t_leave)).with_window_leave(true)),
+                    "zero_pos_leave" => host.dispatch_pointer(PointerEvent::leave(vp, t_leave).with_device_ns(dev_for(t_leave))),
+                    _ => host.pointer_leave(vp, t_leave),
+                };
+                actions.extend(leave_out.into_ui_actions());
+                assert!(!host.has_pointer_capture(), "{context} {mode}: leave ends capture");
+                assert_eq!(actions, set_slot(P::BottomLeft), "{context} {mode}: leave saves nearest slot");
+                let lead_s = dt_ns as f32 * 1e-9;
+                let early = shown_settings_bar(&mut host, &snap, vp, t_leave + 16_000_000, grab);
+                t = t_leave + 24_000_000;
+                sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+                let after_ack = shown_settings_bar(&mut host, &snap, vp, t_leave + 32_000_000, grab);
+                t = t_leave + 700_000_000;
+                assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), slot, "{context} {mode}: settles in nearest slot");
+                assert!(!host.has_active_transitions(), "{context} {mode}: comes to rest");
+                assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomLeft, "{context} {mode}: slot saved");
+                let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(&s.layout(vp)));
+                let inside = [(area.x, area.max_x() - slot.width), (area.y, area.max_y() - slot.height)];
+                for (at, ms) in [(early, 16.0f32), (after_ack, 32.0)] {
+                    for (axis, (at, slot)) in [(at.x, slot.x), (at.y, slot.y)].into_iter().enumerate() {
+                        let sprung = (slot + spring.spring_state(from[axis] - slot, velocity[axis], ms * 1e-3 + lead_s).unwrap().0)
+                            .clamp(inside[axis].0, inside[axis].1);
+                        let still = slot + spring.spring_state(from[axis] - slot, 0.0, ms * 1e-3).unwrap().0;
+                        assert!((at - sprung).abs() < 0.5, "{context} {mode}: axis {axis} at {ms} ms springs from drawn pos with last velocity: {at} vs {sprung}");
+                        assert!((sprung - still).abs() > 5.0, "{context} {mode}: last velocity affects path on axis {axis}");
+                    }
+                }
+            }
+
+            t += 50_000_000;
+            let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+            let grab = settings_bar_gap(&snap, rest);
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, grab, vp, t));
+            let leave_before_slop = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, grab, vp, t + dt_ns).with_window_leave(true));
+            assert!(leave_before_slop.into_ui_actions().next().is_none(), "{context}: leave before slop saves nothing");
+            assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter);
+
+            let slider_rect = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+                (host.latest_layout().parts.with_panel(*hit, |_, part| matches!(part, PanelPart::Slider { .. })) == Some(true)).then_some(*rect)
+            });
+            if let Some(slider_rect) = slider_rect {
+                let s_start = [slider_rect.x + slider_rect.width * 0.5, slider_rect.y + slider_rect.height * 0.5];
+                t += 50_000_000;
+                let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, s_start, vp, t));
+                let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [s_start[0] + 40.0, s_start[1]], vp, t + dt_ns));
+                assert!(host.has_pointer_capture(), "{context}: slider owns capture");
+                let slider_cancel = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, [s_start[0] + 40.0, s_start[1]], vp, t + 2 * dt_ns).with_window_leave(true));
+                assert!(!host.has_pointer_capture(), "{context}: window-leave cancel still releases slider capture immediately");
+                t += 3 * dt_ns;
+                sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, slider_cancel.into_ui_actions().collect());
+                assert!(!host.has_active_drag(), "{context}: window-leave cancel leaves no stuck slider drag");
+            }
+
+            for cancel_kind in ["escape", "pointer_cancel", "second_contact_pen_over_touch"] {
+                t += 50_000_000;
+                let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+                let grab = settings_bar_gap(&snap, rest);
+                let touch_drag = cancel_kind == "second_contact_pen_over_touch";
+                let contact = |phase, pos, now| if touch_drag {
+                    PointerEvent::touch(7, phase, pos, vp, now)
+                } else {
+                    PointerEvent::mouse(MouseButton::Primary, phase, pos, vp, now)
+                };
+                let _ = host.dispatch_pointer(contact(PointerPhase::Down, grab, t));
+                let mut at = grab;
+                for i in 1..=6u64 {
+                    let shift = step.map(|d| d * i as f32);
+                    at = [grab[0] + shift[0], grab[1] + shift[1]];
+                    let _ = host.dispatch_pointer(contact(PointerPhase::Move, at, t + i * dt_ns));
+                }
+                let t_cancel = t + 7 * dt_ns;
+                let out = match cancel_kind {
+                    "escape" => host.key_press(&key_press(ctk::text_edit::KEYSYM_ESCAPE, ""), ctk::KeyPhase::Down(None), t_cancel),
+                    "pointer_cancel" => host.dispatch_pointer(contact(PointerPhase::Cancel, at, t_cancel)),
+                    _ => {
+                        let out = host.dispatch_pointer(PointerEvent::pen(2, PointerPhase::Down, [500.0, 500.0], vp, t_cancel));
+                        let _ = host.dispatch_pointer(PointerEvent::pen(2, PointerPhase::Up, [500.0, 500.0], vp, t_cancel + 1));
+                        out
+                    }
+                };
+                let actions: Vec<_> = out.into_ui_actions().collect();
+                assert!(actions.is_empty(), "{context} {cancel_kind}: true cancel saves no slot, got {actions:?}");
+                t = t_cancel + 700_000_000;
+                assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), rest, "{context} {cancel_kind}: returns to start slot");
+                assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter, "{context} {cancel_kind}: position unchanged");
+            }
+        }
+    }
 }

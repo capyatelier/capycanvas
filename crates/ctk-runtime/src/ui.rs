@@ -64,6 +64,7 @@ pub enum AppInput {
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         input_ns: u64,
         now_ns: u64,
+        window_leave: bool,
     },
     PointerSecondary {
         source: PointerSource,
@@ -862,6 +863,7 @@ impl<App: CtkApp> UiLoop<App> {
                 presentation,
                 input_ns,
                 input_seq,
+                window_leave,
             } => {
                 let scene_seq = presentation.as_ref().map_or(0, |receipt| receipt.scene_seq);
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
@@ -876,6 +878,7 @@ impl<App: CtkApp> UiLoop<App> {
                         presentation,
                         input_ns,
                         now_ns: now,
+                        window_leave,
                     },
                     input_ns,
                     input_seq,
@@ -1435,6 +1438,7 @@ pub(crate) mod tests {
             presentation: None,
             input_ns: ns,
             input_seq: ns,
+            window_leave: false,
         };
         let touch_move = |id, x, ns| pointer(PointerPhase::Move, PointerSource::Touch { id }, x, ns);
         let scroll = |dy, ns| UiMsg::Scroll {
@@ -2178,6 +2182,7 @@ pub(crate) mod tests {
             presentation: None,
             input_ns: 100,
             input_seq: 1,
+            window_leave: false,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         ui_tx.send(UiMsg::Pointer {
@@ -2189,6 +2194,7 @@ pub(crate) mod tests {
             presentation: None,
             input_ns: 110,
             input_seq: 2,
+            window_leave: false,
         }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         for msg in [
@@ -2232,6 +2238,7 @@ pub(crate) mod tests {
                 presentation: None,
                 input_ns: 150,
                 input_seq: 3,
+                window_leave: false,
             },
             UiMsg::Scroll {
                 presentation: None,
@@ -2908,6 +2915,7 @@ pub(crate) mod tests {
                 presentation: None,
                 input_ns: 100,
                 input_seq: 1,
+                window_leave: false,
             })
             .unwrap();
         let _ = sync_ui_barrier(&ui_tx);

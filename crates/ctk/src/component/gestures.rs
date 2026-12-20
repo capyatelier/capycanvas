@@ -456,7 +456,8 @@ impl<C: Component> Components<C> {
         if !live || phase == Phase::Cancel || g.suppressed && g.winner.is_some() {
             out.merge(g.cancel(ctx, &mut self.entries, &self.index));
             if self.dispatcher.has_lane_capture(lane) {
-                let (cancel, change) = self.cancel_lane_now(lane, ctx, event.now_ns);
+                let leave = live && !g.suppressed && event.is_window_leave();
+                let (cancel, change) = self.cancel_lane_with(lane, ctx, event.device_ns, event.now_ns, leave);
                 out.merge(cancel);
                 transition = change;
             }

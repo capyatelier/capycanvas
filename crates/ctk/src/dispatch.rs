@@ -81,6 +81,7 @@ pub struct PointerEvent {
     pub gesture: Option<contact_gestures::Intent>,
     pub now_ns: u64,
     slop: f32,
+    window_leave: bool,
     activation: Option<Activation>,
     container: Option<ContainerDrag>,
     click_count: u8,
@@ -152,7 +153,7 @@ impl PointerEvent {
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false, primary_modifier: crate::text_edit::PrimaryModifier::Control },
             press_grant: Cell::new(None),
             device_ns: now_ns, gesture: None,
-            now_ns, slop: contact_gestures::Policy::logical(1.).slop, activation: None, container: None, click_count: 0,
+            now_ns, slop: contact_gestures::Policy::logical(1.).slop, window_leave: false, activation: None, container: None, click_count: 0,
         }
     }
 
@@ -191,7 +192,7 @@ impl PointerEvent {
     }
 
     pub const fn leave(viewport: [f32; 2], now_ns: u64) -> Self {
-        Self::mouse(MouseButton::Primary, PointerPhase::Leave, [0.0, 0.0], viewport, now_ns)
+        Self::mouse(MouseButton::Primary, PointerPhase::Leave, [0.0, 0.0], viewport, now_ns).with_window_leave(true)
     }
 
     pub fn drag_axis(&self, origin: [f32; 2]) -> Option<contact_gestures::Axis> {
@@ -209,6 +210,10 @@ impl PointerEvent {
     pub(crate) const fn with_slop(mut self, slop: f32) -> Self { self.slop = slop; self }
 
     pub const fn with_device_ns(mut self, device_ns: u64) -> Self { self.device_ns = device_ns; self }
+
+    pub const fn with_window_leave(mut self, window_leave: bool) -> Self { self.window_leave = window_leave; self }
+
+    pub const fn is_window_leave(&self) -> bool { self.window_leave || matches!(self.phase, PointerPhase::Leave) }
 
     pub const fn with_modifiers(mut self, modifiers: KeyModifiers) -> Self {
         self.modifiers = modifiers;
@@ -255,7 +260,7 @@ impl PointerEvent {
             modifiers: self.modifiers,
             press_grant: Cell::new(None),
             now_ns: self.now_ns, device_ns: self.device_ns, gesture: self.gesture,
-            slop: self.slop, activation: None, container: None, click_count: 0,
+            slop: self.slop, window_leave: false, activation: None, container: None, click_count: 0,
         }
     }
 }
@@ -744,7 +749,7 @@ pub(crate) struct ActiveCapture<K> {
 }
 
 impl<K> ActiveCapture<K> {
-    pub(crate) fn cancel_event(&self, now_ns: u64) -> PointerEvent {
+    pub(crate) fn cancel_event_at(&self, device_ns: u64, now_ns: u64, window_leave: bool) -> PointerEvent {
         PointerEvent::from_source(
             self.source,
             PointerPhase::Cancel,
@@ -752,7 +757,13 @@ impl<K> ActiveCapture<K> {
             self.viewport,
             now_ns,
         )
+        .with_device_ns(device_ns)
+        .with_window_leave(window_leave)
         .with_modifiers(self.modifiers)
+    }
+
+    pub(crate) fn cancel_event(&self, now_ns: u64) -> PointerEvent {
+        self.cancel_event_at(now_ns, now_ns, false)
     }
 }
 
@@ -831,6 +842,25 @@ impl<K> InputDispatcher<K> {
         cleared
     }
 
+    pub(crate) fn cancel_lane_with<I>(
+        &mut self,
+        lane: ContactLane,
+        device_ns: u64,
+        now_ns: u64,
+        window_leave: bool,
+        cancel_fn: impl FnOnce(K, &PointerEvent) -> Update<I>,
+    ) -> (Update<I>, CaptureTransition)
+    where
+        K: Clone,
+    {
+        let Some(cap) = self.captures[lane.index()].take() else {
+            return (Update::ignored(), CaptureTransition::Unchanged);
+        };
+        let ev = cap.cancel_event_at(device_ns, now_ns, window_leave);
+        (cancel_fn(cap.owner, &ev), CaptureTransition::Cancelled(cap.source))
+    }
+
+    #[cfg(test)]
     pub(crate) fn cancel_lane<I>(
         &mut self,
         lane: ContactLane,
@@ -840,11 +870,7 @@ impl<K> InputDispatcher<K> {
     where
         K: Clone,
     {
-        let Some(cap) = self.captures[lane.index()].take() else {
-            return (Update::ignored(), CaptureTransition::Unchanged);
-        };
-        let ev = cap.cancel_event(now_ns);
-        (cancel_fn(cap.owner, &ev), CaptureTransition::Cancelled(cap.source))
+        self.cancel_lane_with(lane, now_ns, now_ns, false, cancel_fn)
     }
 
     #[cfg(test)]
@@ -978,6 +1004,8 @@ impl<K> InputDispatcher<K> {
                     event.viewport,
                     event.now_ns,
                 )
+                .with_device_ns(event.device_ns)
+                .with_window_leave(true)
                 .with_modifiers(event.modifiers);
                 (route_fn(cap.owner, &leave_ev), CaptureTransition::Cancelled(cap.source))
             }

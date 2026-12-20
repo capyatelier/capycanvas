@@ -1513,7 +1513,7 @@ fn handle_settings_bar_drag(
         .map(|snap| ctx.state().settings_bar_motion.request(snap.layout.workspace.layout.settings_bar_position, snap.acked_action_seq));
     let paged_swipe = ev.gesture == Some(ctk::GestureIntent::Drag(ctk::GestureAxis::Vertical))
         && paged_bar_surface(ctx, mount, ev.pos).is_some();
-    let step = ctk::DirectDrag::track_slot(
+    let step = ctk::DirectDrag::track_slot_settle_on_leave(
         &mut ctx.state_mut().settings_bar_motion.drag,
         || {
             if ev.source.contact_device().is_none() || paged_swipe {

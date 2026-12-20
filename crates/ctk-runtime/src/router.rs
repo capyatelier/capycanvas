@@ -726,6 +726,21 @@ impl InputRouter {
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         input_ns: u64,
     ) {
+        self.deliver_ui_pointer_with(phase, source, position_logical, modifiers, press_grant, presentation, input_ns, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_ui_pointer_with(
+        &self,
+        phase: PointerPhase,
+        source: PointerSource,
+        position_logical: [f32; 2],
+        modifiers: KeyModifiers,
+        press_grant: Option<PressGrant>,
+        presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
+        input_ns: u64,
+        window_leave: bool,
+    ) {
         self.note_ui_input(input_ns);
         let input_seq = self.shared.shell.alloc_input_seq();
         self.ui_tx.send(ShellUiMsg::Pointer {
@@ -737,13 +752,16 @@ impl InputRouter {
             presentation,
             input_ns,
             input_seq,
+            window_leave,
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_pointer(
         &self,
         (target, button): (CaptureTarget, MouseButton),
         phase: PointerPhase,
+        window_leave: bool,
         scale: f32,
         modifiers: KeyModifiers,
         time: InputTimestamp,
@@ -751,8 +769,8 @@ impl InputRouter {
     ) {
         let pos = self.pointer_logical;
         match target {
-            CaptureTarget::Ui => self.deliver_ui_pointer(
-                phase, PointerSource::Mouse { button }, pos, modifiers, None, None, time.event_ns,
+            CaptureTarget::Ui => self.deliver_ui_pointer_with(
+                phase, PointerSource::Mouse { button }, pos, modifiers, None, None, time.event_ns, window_leave,
             ),
             CaptureTarget::Content => emit(RouterAction::ContentPointer {
                 id: 1, phase, button,
@@ -1035,7 +1053,7 @@ impl InputRouter {
             }
             RouterInput::PointerCancel { scale, time } => {
                 if let Some(capture) = self.pointer_capture.take() {
-                    self.finish_pointer(capture, PointerPhase::Cancel, scale, KeyModifiers::default(), time, &mut emit);
+                    self.finish_pointer(capture, PointerPhase::Cancel, false, scale, KeyModifiers::default(), time, &mut emit);
                 }
                 if let Some(scale) = self.pinch_scale.take() {
                     emit(RouterAction::ContentPinch {
@@ -1046,7 +1064,7 @@ impl InputRouter {
             }
             RouterInput::PointerLeave { scale, time_ns } => {
                 if let Some(capture) = self.pointer_capture.take() {
-                    self.finish_pointer(capture, PointerPhase::Cancel, scale, KeyModifiers::default(), InputTimestamp::same(time_ns), &mut emit);
+                    self.finish_pointer(capture, PointerPhase::Cancel, true, scale, KeyModifiers::default(), InputTimestamp::same(time_ns), &mut emit);
                 }
                 self.shared.shell.clear_hover_source(PointerSource::Mouse { button: MouseButton::Primary });
                 self.pointer_over_chrome = false;
@@ -1071,7 +1089,7 @@ impl InputRouter {
                 if let Some((active_target, active_button)) = self.pointer_capture
                     && pressed && button == active_button {
                     self.pointer_capture = None;
-                    self.finish_pointer((active_target, button), PointerPhase::Cancel, scale, modifiers, time, &mut emit);
+                    self.finish_pointer((active_target, button), PointerPhase::Cancel, false, scale, modifiers, time, &mut emit);
                 }
                 if let Some((active_target, active_button)) = self.pointer_capture {
                     if pressed || button != active_button {
@@ -1083,7 +1101,7 @@ impl InputRouter {
                     if matches!(active_target, CaptureTarget::Ui | CaptureTarget::Content) && self.pointer_surface.is_none() {
                         self.remember_hover(pos, PointerSource::Mouse { button }, modifiers);
                     }
-                    self.finish_pointer((active_target, button), PointerPhase::Up, scale, modifiers, time, &mut emit);
+                    self.finish_pointer((active_target, button), PointerPhase::Up, false, scale, modifiers, time, &mut emit);
                     match active_target {
                         CaptureTarget::Content => {
                             self.content_hover = Some(MOUSE_HOVER);
@@ -2095,7 +2113,10 @@ mod tests {
     #[test]
     fn a_leave_during_a_mouse_capture_cancels_it_and_the_later_release_activates_nothing() {
         let modifiers = KeyModifiers::default();
-        for (name, at) in [("a header press handed to the compositor's move", [100.0, 20.0]), ("a canvas stroke", [500.0, 500.0])] {
+        for (name, at, is_ui) in [
+            ("a header press handed to the compositor's move", [100.0, 20.0], true),
+            ("a canvas stroke", [500.0, 500.0], false),
+        ] {
             let mut f = RouterFixture::new();
             let button = |pressed, ns| RouterInput::PointerButton {
                 button: MouseButton::Primary, pressed, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(ns),
@@ -2105,20 +2126,38 @@ mod tests {
             f.ui_rx.try_iter().for_each(drop);
             let left = f.send(RouterInput::PointerLeave { scale: 1.0, time_ns: 30 });
             let ui: Vec<_> = f.ui_rx.try_iter().filter_map(|msg| match msg {
-                ShellUiMsg::Pointer { phase, .. } => Some(phase),
+                ShellUiMsg::Pointer { phase, window_leave, .. } => Some((phase, window_leave)),
                 _ => None,
             }).collect();
             let content: Vec<_> = left.iter().filter_map(|action| match action {
                 RouterAction::ContentPointer { phase, .. } => Some(*phase),
                 _ => None,
             }).collect();
-            assert_eq!([ui, content].concat(), [PointerPhase::Cancel], "{name}: the leave ends the capture once, as a cancel");
+            if is_ui {
+                assert_eq!(ui, [(PointerPhase::Cancel, true)], "{name}: UI leave sends a window-leave cancel");
+                assert!(content.is_empty(), "{name}");
+            } else {
+                assert!(ui.is_empty(), "{name}");
+                assert_eq!(content, [PointerPhase::Cancel], "{name}: canvas leave sends a cancel");
+            }
             assert!(!f.router.has_pointer_capture(), "{name}");
             f.send(RouterInput::PointerEnter { surface: None, position_logical: at });
             let released = f.send(button(false, 40));
             assert!(!released.iter().any(|action| matches!(action, RouterAction::ContentPointer { .. })), "{name}: the later release reaches nothing");
             assert!(!f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { .. })), "{name}: the later release activates nothing");
         }
+        let mut f = RouterFixture::new();
+        f.send(RouterInput::PointerMove { buttons: None, position_logical: [100.0, 20.0], scale: 1.0, modifiers, time: InputTimestamp::same(10) });
+        f.send(RouterInput::PointerButton {
+            button: MouseButton::Primary, pressed: true, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(20),
+        });
+        f.ui_rx.try_iter().for_each(drop);
+        f.send(RouterInput::PointerCancel { scale: 1.0, time: InputTimestamp::same(30) });
+        let cancelled: Vec<_> = f.ui_rx.try_iter().filter_map(|msg| match msg {
+            ShellUiMsg::Pointer { phase, window_leave, .. } => Some((phase, window_leave)),
+            _ => None,
+        }).collect();
+        assert_eq!(cancelled, [(PointerPhase::Cancel, false)], "PointerCancel is not marked as a window leave");
     }
 
     #[test]

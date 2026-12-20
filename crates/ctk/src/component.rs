@@ -1457,17 +1457,19 @@ impl<C: Component> Components<C> {
         self.cancel_capture_now(ctx, event.now_ns).0
     }
 
-    pub fn cancel_lane_now<'p>(
+    pub(crate) fn cancel_lane_with<'p>(
         &mut self,
         lane: ContactLane,
         ctx: &mut C::EventCtx<'p>,
+        device_ns: u64,
         now_ns: u64,
+        window_leave: bool,
     ) -> (Update<C::Msg>, CaptureTransition) {
         let entries = &mut self.entries;
         let index = &self.index;
         let interaction = &mut self.interaction;
         let mounted = self.gestures[lane.index()].take();
-        let (mut resp, mut transition) = self.dispatcher.cancel_lane(lane, now_ns, |owner, cancel_ev| {
+        let (mut resp, mut transition) = self.dispatcher.cancel_lane_with(lane, device_ns, now_ns, window_leave, |owner, cancel_ev| {
             let Some(&idx) = index.get(&owner) else { return Update::ignored() };
             let routed = interaction.take_pressed_routed_in(lane);
             entries[idx].handle(
@@ -1498,21 +1500,39 @@ impl<C: Component> Components<C> {
         (resp, transition)
     }
 
-    pub fn cancel_capture_now<'p>(
+    pub fn cancel_lane_now<'p>(
+        &mut self,
+        lane: ContactLane,
+        ctx: &mut C::EventCtx<'p>,
+        now_ns: u64,
+    ) -> (Update<C::Msg>, CaptureTransition) {
+        self.cancel_lane_with(lane, ctx, now_ns, now_ns, false)
+    }
+
+    pub(crate) fn cancel_capture_with<'p>(
         &mut self,
         ctx: &mut C::EventCtx<'p>,
         now_ns: u64,
+        window_leave: bool,
     ) -> (Update<C::Msg>, CaptureTransition) {
         let mut resp = Update::ignored();
         let mut transition = CaptureTransition::Unchanged;
         for lane in ContactLane::PRIORITY {
-            let (upd, tr) = self.cancel_lane_now(lane, ctx, now_ns);
+            let (upd, tr) = self.cancel_lane_with(lane, ctx, now_ns, now_ns, window_leave);
             resp.merge(upd);
             if transition == CaptureTransition::Unchanged && tr != CaptureTransition::Unchanged {
                 transition = tr;
             }
         }
         (resp, transition)
+    }
+
+    pub fn cancel_capture_now<'p>(
+        &mut self,
+        ctx: &mut C::EventCtx<'p>,
+        now_ns: u64,
+    ) -> (Update<C::Msg>, CaptureTransition) {
+        self.cancel_capture_with(ctx, now_ns, false)
     }
 
     pub fn route_accessibility_action<'p>(
