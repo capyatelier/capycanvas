@@ -336,6 +336,20 @@ pub(super) fn texture_strength_control() -> NumericControl {
     NumericControl { max: 2., soft_max: 2., ..NumericControl::percent() }
 }
 
+fn mask_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
+    if brush.wet_mix.pull > 0.0 {
+        &["pull", "grain_depth"]
+    } else if brush.grain.is_some() {
+        &["grain_depth"]
+    } else if brush.path.jitter_across > 0.0 {
+        &["scatter_across", "spacing"]
+    } else if brush.spacing >= 0.15 {
+        &["spacing"]
+    } else {
+        &[]
+    }
+}
+
 fn default_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
     if brush.contact.is_some_and(|c| c.dry.is_some()) {
         &["grain_depth", "material_hardness"]
@@ -348,6 +362,7 @@ fn default_primary(brush: &BrushSnapshot) -> &'static [&'static str] {
             BrushExecution::Watercolor => &["water_load"],
             BrushExecution::Smudge => &["pull", "spread"],
             BrushExecution::Liquify => &[],
+            _ if matches!(brush.tip, BrushTip::Mask(_)) => mask_primary(brush),
             _ => &["hardness"],
         }
     }
@@ -1348,13 +1363,17 @@ pub(crate) fn readable(id: &str) -> bool {
 
 pub(crate) fn ring_defaults(preset: u32, brush: &BrushSnapshot, controls: &[ToolSetting]) -> Vec<&'static str> {
     let shown = |id: &&str| controls.iter().any(|c| c.id == *id);
-    if let Some(profile) = crate::tools::control_profile_for(preset, brush) {
+    let mut ids: Vec<&'static str> = if let Some(profile) = crate::tools::control_profile_for(preset, brush) {
         profile.primary().filter(shown).collect()
     } else if brush.execution == BrushExecution::Liquify {
         ["momentum", "distortion"].into_iter().find(shown).into_iter().collect()
     } else {
         default_primary(brush).iter().copied().filter(shown).collect()
+    };
+    if ids.is_empty() && shown(&"smoothing_strength") {
+        ids.push("smoothing_strength");
     }
+    ids
 }
 
 const GROUP_ORDER: &[MessageId] = &[

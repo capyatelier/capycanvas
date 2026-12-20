@@ -3133,3 +3133,58 @@ fn corner_settings_bar_reaches_edge_beside_centered_compact_toolbar_without_osci
     let (phone_center, _) = place_settings_bar_at(&bar, &narrow, &phone_res, P::BottomCenter);
     assert_eq!(phone_corner.bounds, phone_center.bounds, "phone keeps bottom center");
 }
+
+
+#[test]
+fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
+    use layer_core::DefaultBrushPreset;
+
+    for (host, vp) in [("desktop", [1400.0, 900.0]), ("phone", [390.0, 844.0])] {
+        let mut s = sketch_session();
+        s.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
+        let presets: Vec<_> = crate::tools::brush_catalog().map(|b| (b.id, b.label)).collect();
+        assert!(!presets.is_empty());
+        let mut dots_only = Vec::new();
+        for (id, label) in presets {
+            s.dispatch(UiAction::SelectBrush { id }).unwrap();
+            let bar = s.state.settings_bar.clone().unwrap_or_else(|| panic!("{host} id={id} {label:?} hid the bar"));
+            if bar.items.is_empty() {
+                dots_only.push(format!("{host} id={id} {label:?}"));
+                continue;
+            }
+            admit_settings_bar(&mut s, 96.0);
+            let fit = s.settings_bar_fit().unwrap_or_else(|| panic!("{host} id={id} {label:?} missing fit"));
+            assert!(!fit.items.is_empty(), "{host} id={id} {label:?} fitted zero visible items");
+            assert!(fit.size[0] <= vp[0], "{host} id={id} {label:?} overflows width: {:?}", fit.size);
+        }
+        assert!(dots_only.is_empty(), "stock brushes with dots-only settings bar:\n{}", dots_only.join("\n"));
+
+        for (preset, expected) in [
+            (DefaultBrushPreset::HogFlat, &["pull"][..]),
+            (DefaultBrushPreset::Bright, &["pull"][..]),
+            (DefaultBrushPreset::OilStick, &["pull", "grain_depth"][..]),
+            (DefaultBrushPreset::Sketcher, &["grain_depth"][..]),
+            (DefaultBrushPreset::SprayCan, &["spacing"][..]),
+            (DefaultBrushPreset::Spatter, &["scatter_across", "spacing"][..]),
+            (DefaultBrushPreset::BulletTip, &["smoothing_strength"][..]),
+            (DefaultBrushPreset::LiquifyReconstruct, &["smoothing_strength"][..]),
+        ] {
+            s.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+            let bar = s.state.settings_bar.as_ref().unwrap();
+            let ids: Vec<&str> = bar.entries.iter().filter(|e| e.visible).map(|e| e.id.as_str()).collect();
+            assert_eq!(ids, expected, "{host} {preset:?}");
+            assert_eq!(bar.items.len(), expected.len(), "{host} {preset:?}");
+        }
+
+        s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::HogFlat as u32 }).unwrap();
+        let key = s.state.settings_bar.as_ref().unwrap().key.as_deref().unwrap().to_owned();
+        let all_off: Vec<_> = s.state.settings_bar.as_ref().unwrap().entries.iter()
+            .map(|e| BarEntry { id: e.id.clone(), visible: false }).collect();
+        s.dispatch(UiAction::Customize {
+            action: CustomizationAction::SetBarSettings { key, entries: all_off },
+        }).unwrap();
+        let bar = s.state.settings_bar.as_ref().expect("explicitly cleared bar keeps the overflow pill");
+        assert!(bar.items.is_empty(), "{host} user-cleared bar stays dots-only");
+        assert!(!bar.entries.is_empty(), "{host} overflow popover keeps brush controls");
+    }
+}
