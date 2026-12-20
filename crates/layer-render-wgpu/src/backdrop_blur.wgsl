@@ -398,20 +398,26 @@ struct BlurAndBodies {
     @location(3) third: vec4<f32>,
 };
 
-fn contrast_body_of(blurred: vec4<f32>, slot: u32) -> vec4<f32> {
+fn contrast_body_of(blurred: vec4<f32>, slot: u32, pixel: vec2<f32>) -> vec4<f32> {
     let rule = pass_data.bodies[2u * slot];
     let options = pass_data.bodies[2u * slot + 1u];
     if options.y < 0.5 {
         return vec4<f32>(0.);
     }
     let direction = glass_contrast_fixed_direction(rule, options.y);
-    return vec4<f32>(contrast_output(blurred, rule, options, direction, 1.0) * blurred.a, blurred.a);
+    var step_weight = 1.0;
+    if options.y > 2.5 {
+        let pt = glass_contrast_paper_t(pixel, pass_data.paper_x, pass_data.paper_y);
+        step_weight = glass_contrast_surround_weight_t(pt, vec2<f32>(pass_data.paper_x.w, pass_data.paper_y.w));
+    }
+    return vec4<f32>(contrast_output(blurred, rule, options, direction, step_weight) * blurred.a, blurred.a);
 }
 
 @fragment
 fn up_bodies(@builtin(position) position: vec4<f32>) -> BlurAndBodies {
     let blurred = upsample((position.xy + pass_data.uv_origin) * pass_data.inverse_target);
-    return BlurAndBodies(blurred, contrast_body_of(blurred, 0u), contrast_body_of(blurred, 1u), contrast_body_of(blurred, 2u));
+    let pixel = position.xy * 4.0;
+    return BlurAndBodies(blurred, contrast_body_of(blurred, 0u, pixel), contrast_body_of(blurred, 1u, pixel), contrast_body_of(blurred, 2u, pixel));
 }
 
 struct Fallback {

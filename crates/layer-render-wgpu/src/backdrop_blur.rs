@@ -68,7 +68,7 @@ impl BackdropRegion {
 
     fn has_contrast(&self) -> bool { self.shape[0] != -1. && self.contrast_options[1] > 0. }
     fn probes(&self) -> bool { self.has_contrast() && self.contrast[3] != 0. && self.contrast_options[1] < 1.5 }
-    fn surround_step(&self) -> bool { self.has_contrast() && self.contrast_options[1] > 2.5 && self.contrast_options[1] < 3.5 }
+    fn surround_step(&self) -> bool { self.has_contrast() && is_surround_step(self.contrast_options) }
     fn is_arc(&self) -> bool { self.shape[0] > -0.75 && self.shape[0] < 0.5 }
     fn has_clip(&self) -> bool { self.clip_rect[2] > 0. && self.clip_rect[3] > 0. }
     fn clipped(&self, area: PixelRect, extent: [u32; 2]) -> PixelRect {
@@ -215,9 +215,13 @@ pub struct InteriorFill {
 
 type ContrastRule = [[f32; 4]; 2];
 
+fn is_surround_step(options: [f32; 4]) -> bool {
+    options[1] > 2.5 && options[1] < 3.5
+}
+
 fn still_rules_by_area(regions: &[BackdropRegion]) -> Vec<ContrastRule> {
     let mut areas: Vec<(ContrastRule, f32)> = Vec::new();
-    for region in regions.iter().filter(|region| region.has_contrast() && !region.probes() && !region.surround_step()) {
+    for region in regions.iter().filter(|region| region.has_contrast() && !region.probes()) {
         let rule = [region.contrast, region.contrast_options];
         let area = region.bounds[2] * region.bounds[3];
         match areas.iter_mut().find(|(known, _)| *known == rule) {
@@ -1139,7 +1143,8 @@ impl BackdropBlur {
         };
         let slack = if damage.is_none() && self.moving && !settled { MOTION_SLACK } else { SLACK };
         self.moving = damage.is_none();
-        let old = if damage.is_some() { std::mem::take(&mut self.valid) } else { Vec::new() };
+        let cached_surround = self.body_rules.iter().any(|slot| slot.is_some_and(|[_, o]| is_surround_step(o)));
+        let old = if damage.is_some() && !(axes_changed && cached_surround) { std::mem::take(&mut self.valid) } else { Vec::new() };
         let cached_before = |b: &PixelRect| old.iter().any(|v| contains(*v, *b));
         let (local, stale): (Vec<PixelRect>, Vec<PixelRect>) = damage.into_iter().flatten().partition(|d| {
             bounds.iter().any(|b| cached_before(b) && !d.expand(reach, extent).intersect(*b).is_empty())
@@ -1189,7 +1194,7 @@ impl BackdropBlur {
     }
 
     fn patch_pass_field(&mut self, offset: usize, values: &[f32]) {
-        for slot in std::iter::once(0usize).chain(QUARTER_PASS_BASE as usize..QUARTER_PASS_BASE as usize + 9) {
+        for slot in [0usize, self.style.levels as usize - 1].into_iter().chain(QUARTER_PASS_BASE as usize..QUARTER_PASS_BASE as usize + 9) {
             let dst = &mut self.passes[slot * PASS_STRIDE as usize + offset..];
             for (chunk, v) in dst.as_chunks_mut::<4>().0.iter_mut().zip(values) {
                 *chunk = v.to_ne_bytes();

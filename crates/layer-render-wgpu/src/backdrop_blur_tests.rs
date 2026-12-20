@@ -472,16 +472,19 @@ fn a_chroma_cut_greys_glass_alike_whether_precomputed_or_per_pixel() {
 #[test]
 fn the_largest_unprobed_rules_are_the_ones_computed_at_blur_resolution() {
     let panel = ([0.302748, 0.32, 0.32, -0.1635], [0.6, 2., 0., 0.]);
+    let switcher = ([0.985383, -0.32, 0.32, 0.0199], SURROUND_ONLY);
     let pill = (LIGHT, [0.6, 1., 0., 0.]);
     let regions = [
         region([0., 0., 400., 40.], [8.; 4]).with_contrast(pill.0, pill.1),
         region([0., 0., 300., 300.], [8.; 4]).with_contrast([0.302748, 0.32, 0.32, 0.0812], PROBED),
         region([0., 50., 100., 200.], [8.; 4]).with_contrast(panel.0, panel.1),
         region([200., 50., 100., 200.], [8.; 4]).with_contrast(panel.0, panel.1),
+        BackdropRegion::rounded([0., 300., 180., 180.], [90.; 4], BackdropRegion::CIRCULAR).with_contrast(switcher.0, switcher.1),
         region([0., 260., 500., 40.], [8.; 4]),
     ];
-    assert_eq!(still_rules_by_area(&regions), [[panel.0, panel.1], [pill.0, pill.1]], "probed glass picks its step per frame, so it cannot share a precomputed body");
-    assert_eq!(still_rules_by_area(&regions[4..]), Vec::<[[f32; 4]; 2]>::new());
+    assert_eq!(still_rules_by_area(&regions), [[panel.0, panel.1], [switcher.0, switcher.1], [pill.0, pill.1]],
+        "unprobed fixed, surround-step and unstepped rules share precomputed bodies; probed glass stays per pixel");
+    assert_eq!(still_rules_by_area(&regions[5..]), Vec::<[[f32; 4]; 2]>::new());
 }
 
 #[test]
@@ -1889,4 +1892,181 @@ fn contrast_glass_arc_renders_the_same_body_as_a_rounded_region_over_the_same_ba
         assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2),
             "surround-only ({x},{y}): contrast arc {got:?} must match rounded region {want:?}");
     }
+}
+
+#[test]
+fn cached_surround_step_body_matches_per_pixel_across_paper_edge_and_ramps() {
+    let size = [256u32, 256u32];
+    let doc_size = [128u32, 128u32];
+    let mut artwork = Artwork::new(doc_size).unwrap();
+    let (layer, _) = crate::test_support::add_paint(&mut artwork, "Ramp", doc_size);
+    let ramp = layer_core::color::source::rgba8_source(doc_size, |x, y| {
+        let r = (x * 255 / (doc_size[0] - 1)) as u8;
+        let g = (60 + y * 150 / (doc_size[1] - 1)) as u8;
+        let b = (220 - x * 160 / (doc_size[0] - 1)) as u8;
+        [r, g, b, 255]
+    });
+    let OccurrenceContent::Paint(paint) = artwork.occurrences.get(layer).unwrap().content else { unreachable!() };
+    artwork.paint.get_mut(paint).unwrap().base = Some(PaintBase::new(ramp.into()));
+    let index = Arc::new(SceneIndex::build(&artwork).unwrap());
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket {
+        view: view(size, 0.),
+        reset_layers: true,
+        ..packet(SceneView::new(&artwork, &index), doc_size)
+    });
+    let surface = texture(&r, size);
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    let light_surround = [decode(184), decode(184), decode(184), 1.];
+    let dark_surround = [decode(51), decode(51), decode(51), 1.];
+    let half = std::f32::consts::FRAC_PI_2;
+    let angle = 0.45f32;
+    let (cs, sn) = (angle.cos(), angle.sin());
+    let cameras: [(&str, [f32; 6]); 4] = [
+        ("paper-ramp", [2., 0., 0., 2., 0., 0.]),
+        ("surround", [1., 0., 0., 1., -4096., 0.]),
+        ("vertical-edge", [1., 0., 0., 1., 0., 0.]),
+        ("rotated-edge", [cs, sn, -sn, cs, 96., -20.]),
+    ];
+
+    for (theme, rule, surround, min_step) in [
+        ("light", [0.302748, 0.32, 0.32, -0.0812], light_surround, 10u8),
+        ("dark", [0.985383, -0.32, 0.32, 0.0199], dark_surround, 4u8),
+    ] {
+        let pill = region([48., 16., 160., 40.], [12.; 4]).with_contrast(rule, SURROUND_ONLY);
+        let bubble = BackdropRegion::rounded([64., 68., 56., 56.], [28.; 4], BackdropRegion::CIRCULAR)
+            .with_contrast(rule, SURROUND_ONLY);
+        let arc = BackdropRegion::arc([152., 96.], 20., 14., -half, 2. * half)
+            .with_contrast(rule, SURROUND_ONLY);
+        let cached_regions = vec![pill, bubble, arc];
+        let mut probe_slots = [None; BODY_LAYERS];
+        let mut check = cached_regions.clone();
+        assign_body_slots(&mut probe_slots, &mut check, true);
+        assert!(check.iter().all(|reg| reg.contrast_options[1] >= 4.),
+            "{theme}: surround-step regions must enter a body slot: {:?}", check.iter().map(|r| r.contrast_options[1]).collect::<Vec<_>>());
+
+        let mut per_pixel_regions = cached_regions.clone();
+        for i in 0..BODY_LAYERS {
+            per_pixel_regions.push(region([8., 144., 240., 104.], [8.; 4])
+                .with_contrast(LIGHT, [0.6 + 0.01 * i as f32, 1., 0., 0.]));
+        }
+        let render = |regions: &[BackdropRegion], mat: [f32; 6]| -> Vec<u8> {
+            let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+            presenter.set_backdrop(&r, regions, Default::default(), false);
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            let v = ViewState { width_px: size[0], height_px: size[1], document_to_surface: mat };
+            presenter.present(&r, &surface.create_view(&Default::default()), v, surround).unwrap();
+            crate::layer_tests::page_bytes(&r, &surface)
+        };
+        let px = |bytes: &[u8], x: u32, y: u32| -> [u8; 3] {
+            bytes[((y * size[0] + x) * 4) as usize..][..3].try_into().unwrap()
+        };
+        let samples = [
+            (64, 36), (104, 36), (128, 36), (152, 36), (192, 36),
+            (78, 96), (92, 96), (106, 96),
+            (152, 76), (172, 96), (152, 116),
+        ];
+        let mut paper_center = [0u8; 3];
+        let mut surround_center = [0u8; 3];
+        for (label, mat) in cameras {
+            let cached = render(&cached_regions, mat);
+            let per_pixel = render(&per_pixel_regions, mat);
+            if label == "paper-ramp" { paper_center = px(&cached, 128, 36); }
+            if label == "surround" { surround_center = px(&cached, 128, 36); }
+            for (x, y) in samples {
+                let (c, p) = (px(&cached, x, y), px(&per_pixel, x, y));
+                let diff = (0..3).map(|k| c[k].abs_diff(p[k])).max().unwrap();
+                assert!(diff <= 3,
+                    "{theme} {label} ({x},{y}): cached {c:?} differs from per-pixel {p:?} by {diff}");
+            }
+        }
+        let step_diff = (0..3).map(|k| paper_center[k].abs_diff(surround_center[k])).max().unwrap();
+        assert!(step_diff >= min_step,
+            "{theme}: cached surround {surround_center:?} and paper {paper_center:?} must differ by >= {min_step}");
+    }
+}
+
+#[test]
+fn cached_surround_step_body_refreshes_on_camera_move_hold_settle_and_extent_change() {
+    let size = [256u32, 128u32];
+    let r = solid_paper_doc([1., 1., 1., 1.]);
+    let surface = texture(&r, size);
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    let surround = [decode(184), decode(184), decode(184), 1.];
+    let light_sw = [0.302748, 0.32, 0.32, -0.0812];
+    let bubble = BackdropRegion::rounded([48., 32., 64., 64.], [32.; 4], BackdropRegion::CIRCULAR)
+        .with_contrast(light_sw, SURROUND_ONLY);
+    let pill = region([132., 40., 96., 40.], [12.; 4]).with_contrast(light_sw, SURROUND_ONLY);
+    let regions = [bubble, pill];
+
+    let fresh_at = |mat: [f32; 6]| -> Vec<u8> {
+        let mut p = ViewportPresenter::for_renderer(&r, FORMAT);
+        p.set_backdrop(&r, &regions, Default::default(), false);
+        pollster::block_on(p.prepare(&r)).unwrap();
+        p.present(&r, &surface.create_view(&Default::default()),
+            ViewState { width_px: size[0], height_px: size[1], document_to_surface: mat }, surround).unwrap();
+        crate::layer_tests::page_bytes(&r, &surface)
+    };
+    let present_mat = |p: &mut ViewportPresenter, mat: [f32; 6]| -> Vec<u8> {
+        pollster::block_on(p.prepare(&r)).unwrap();
+        p.present(&r, &surface.create_view(&Default::default()),
+            ViewState { width_px: size[0], height_px: size[1], document_to_surface: mat }, surround).unwrap();
+        crate::layer_tests::page_bytes(&r, &surface)
+    };
+    let px = |bytes: &[u8], x: u32, y: u32| -> [u8; 3] {
+        bytes[((y * size[0] + x) * 4) as usize..][..3].try_into().unwrap()
+    };
+    let mut continuous = ViewportPresenter::for_renderer(&r, FORMAT);
+    continuous.set_backdrop(&r, &regions, Default::default(), false);
+    let start = [1., 0., 0., 1., 0., 0.];
+    let _ = present_mat(&mut continuous, start);
+    for step in [12., 24., 36., 48.] {
+        let _ = present_mat(&mut continuous, [1., 0., 0., 1., step, 0.]);
+    }
+    let pinched = [0.6, 0., 0., 0.6, 120., 0.];
+    let _ = present_mat(&mut continuous, pinched);
+    let settled_pinch = present_mat(&mut continuous, pinched);
+    let expected_pinch = fresh_at(pinched);
+    for (x, y) in [(80, 64), (180, 60)] {
+        let (got, want) = (px(&settled_pinch, x, y), px(&expected_pinch, x, y));
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3),
+            "pinch settle ({x},{y}): got {got:?}, want {want:?}");
+    }
+    let angle = 0.35f32;
+    let rotated = [angle.cos(), angle.sin(), -angle.sin(), angle.cos(), 110., -10.];
+    let _ = present_mat(&mut continuous, rotated);
+    continuous.set_backdrop(&r, &regions, Default::default(), true);
+    let _ = present_mat(&mut continuous, [1., 0., 0., 1., 180., 0.]);
+    continuous.set_backdrop(&r, &regions, Default::default(), false);
+    let released = present_mat(&mut continuous, [1., 0., 0., 1., 180., 0.]);
+    let expected_rel = fresh_at([1., 0., 0., 1., 180., 0.]);
+    for (x, y) in [(80, 64), (180, 60)] {
+        let (got, want) = (px(&released, x, y), px(&expected_rel, x, y));
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3),
+            "hold release ({x},{y}): got {got:?}, want {want:?}");
+    }
+
+    let mut blur = BackdropBlur::new(&r.device, FORMAT);
+    pollster::block_on(r.compilation.prepare_all(blur.pipelines())).unwrap();
+    blur.set_regions(&[bubble]);
+    let mut uploads = crate::Uploads::new(&r.device, 64 * 1024);
+    let mut run_ext = |blur: &mut BackdropBlur, doc_ext: [u32; 2], damage: Option<&[PixelRect]>| -> Vec<PixelRect> {
+        let mut enc = r.device().create_command_encoder(&Default::default());
+        let mut repaint = Vec::new();
+        blur.encode(&r, &mut enc, &mut uploads, size, 0, layer_core::Affine::IDENTITY, doc_ext, false, damage,
+            |_, pass, _| {
+                pass.set_scissor_rect(0, 0, 1, 1);
+            }, None, &mut repaint).unwrap();
+        uploads.finish_raw(&enc);
+        r.queue().submit([enc.finish()]);
+        let _ = r.device().poll(wgpu::PollType::wait_indefinitely());
+        repaint
+    };
+    let _ = run_ext(&mut blur, [256, 128], None);
+    assert_eq!(blur.frames(), [1, 0]);
+    assert!(blur.body_rules.iter().any(Option::is_some), "surround-step bubble must occupy a body slot");
+    let repaint = run_ext(&mut blur, [16, 128], Some(&[]));
+    assert_eq!(blur.frames(), [2, 0], "changing document_extent at the same camera must rebake cached surround body");
+    assert!(repaint.iter().any(|rect| !rect.intersect(PixelRect::new(48, 32, 112, 96)).is_empty()),
+        "rebaked surround bubble must be marked for repaint: {repaint:?}");
 }
