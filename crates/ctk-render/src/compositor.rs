@@ -2453,9 +2453,12 @@ impl UiRenderer {
                 } => {
                     let is_glass_arc = matches!(cmd, DrawCmd::GlassArc { .. });
                     let opacity = tx.effects.effective_opacity(*effect);
-                    let punch_overlap = (main_pass && is_glass_arc)
+                    let (punch_strength, color_rgba) = match cmd {
+                        DrawCmd::GlassArc { contrast: Some(_), .. } => (opacity * color[3], [0.0; 4]),
+                        _ => (opacity, scale_alpha(*color, opacity)),
+                    };
+                    let punch_overlap = (main_pass && is_glass_arc && punch_strength > 0.0)
                         .then(|| self.punch_overlap(cmd_idx)).flatten();
-                    let color_rgba = scale_alpha(*color, opacity);
                     if opacity <= 0.0
                         || (color_rgba[3] <= 0.0 && punch_overlap.is_none())
                         || *thickness <= 0.0
@@ -2503,7 +2506,7 @@ impl UiRenderer {
                         let start = self.strokes.push_one(StrokeInstance {
                             bounds: arc_bounds,
                             radii: arc_radii,
-                            color: [0.0, 0.0, 0.0, opacity],
+                            color: [0.0, 0.0, 0.0, punch_strength],
                             clip_rect,
                             clip_radii,
                             params: [full_circle, f32::from(*round_caps), 0.0, 1.0],

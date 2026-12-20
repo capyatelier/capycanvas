@@ -4,7 +4,7 @@ pub use contact::{BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, 
 pub use motion::BubbleMotionFrame;
 
 use accesskit::{NodeId, Role};
-use ctk::{Update, Border, GlassArcSpec, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog, TypeStyle, hash_key};
+use ctk::{Update, Border, ContrastFill, GlassArcSpec, GlassSurfaceStyle, Interaction, PaintCtx, RingArcSpec, Shadow, SurfaceCatalog, TypeStyle, hash_key};
 use ctk::a11y::{labeled_button, labeled_node};
 use ctk_scene::{
     Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign,
@@ -152,6 +152,23 @@ fn mul_alpha(color: Color, factor: f32) -> Color {
     color.with_alpha(color.0[3] * factor)
 }
 
+fn faded(style: GlassSurfaceStyle, alpha: f32) -> (Color, Option<ContrastFill>) {
+    (mul_alpha(style.tint, alpha), style.contrast.map(|fill| ContrastFill { fallback: mul_alpha(fill.fallback, alpha), ..fill }))
+}
+
+fn bubble_glass<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, rect: Rect, shape: ShapeKind, radii: Radii, style: GlassSurfaceStyle, overlay: Color, alpha: f32,
+) {
+    let (tint, contrast) = faded(style, alpha);
+    let overlay = mul_alpha(overlay, alpha);
+    if overlay.0[3] > 0.0 {
+        ctx.declare(rect).shape(shape).radii(radii).glass_or_contrast(tint, contrast, GlassMode::CanvasBlur).finish();
+        ctx.declare(rect).shape(shape).radii(radii).fill(overlay).border(style.border).finish();
+    } else {
+        ctx.declare(rect).shape(shape).radii(radii).glass_or_contrast(tint, contrast, GlassMode::CanvasBlur).border(style.border).finish();
+    }
+}
+
 pub fn bubble_face(bubble: &BubblePresentation, theme: &CapyTheme) -> (Rect, Radii, ShapeKind) {
     let [fw, fh] = bubble.view.face;
     let (radius, shape) = match bubble.view.kind {
@@ -264,13 +281,15 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let outer = r_scaled + band_scaled * 0.5;
         bounds = bounds.union(Rect::new(-outer, -outer, outer * 2.0, outer * 2.0));
 
+        let (tint, contrast) = faded(halo_style, ring_alpha);
         ctx.glass_arc(GlassArcSpec {
             center: [0.0, 0.0],
             radius: r_scaled,
             start_angle: band_start_deg.to_radians(),
             sweep_angle: band_sweep_deg.to_radians(),
             thickness: band_scaled,
-            tint: mul_alpha(halo_style.tint, ring_alpha),
+            tint,
+            contrast,
             mode,
             round_caps: true,
             align: StrokeAlign::Center,
@@ -323,20 +342,21 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         }
     }
 
-    let face_class = if bubble.view.selected_face() {
-        CapySurface::BubbleFaceSelected
-    } else {
-        CapySurface::BubbleFace
+    let selected = bubble.view.selected_face();
+    let face_class = match bubble.view.kind {
+        BubbleKind::Layers => CapySurface::LayersBubbleFace,
+        _ if selected => CapySurface::BubbleFaceSelected,
+        _ => CapySurface::BubbleFace,
     };
     let face_style = theme.surface_style(face_class, ctx.tone);
     let face_state = if bubble.view.highlights(BubbleHit::Face) { state.face } else { state.face.with(Interaction::HOVER, false).with(Interaction::PRESSED, false) };
-    let face_tint = mul_alpha(theme.state_tint(face_style.tint, face_state, 0.07, 0.14), alpha);
     if let Some(layout) = color && let Some(arc) = layout.intensity {
         let angle = arc.end_angle();
+        let (tint, contrast) = faded(face_style, alpha);
         ctx.glass_arc(GlassArcSpec {
             center: [0.; 2], radius: arc.radius * scale, start_angle: angle,
             sweep_angle: std::f32::consts::PI - angle * 2., thickness: (arc.width + layout.margin() * 2.) * scale,
-            tint: face_tint, mode, round_caps: true, align: StrokeAlign::Center,
+            tint, contrast, mode, round_caps: true, align: StrokeAlign::Center,
         });
     }
     let [spread, drop_y, shadow_alpha] = bubble_shadow(state.lifted);
@@ -345,14 +365,8 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         offset: [0.0, drop_y * scale],
         blur_radius: spread * scale,
     };
-    ctx.declare(face_rect)
-        .shape(shape)
-        .radii(radii)
-        .shadow(face_shadow)
-        .shadow_cutout(ShadowCutout { rect: face_rect, radii, shape })
-        .glass(face_tint, mode)
-        .border(face_style.border)
-        .finish();
+    ctx.declare(face_rect).shape(shape).radii(radii).shadow(face_shadow).shadow_cutout(ShadowCutout { rect: face_rect, radii, shape }).finish();
+    bubble_glass(ctx, face_rect, shape, radii, face_style, theme.bubble_state_fill(selected, face_state), alpha);
 
     let history = bubble.view.kind == BubbleKind::History && bubble.view.buttons.len() >= 2;
     if !history && let Some(a11y) = a11y {
@@ -373,10 +387,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             let hr = square_at(hc, btn_sz);
             let hr_radii = Radii::uniform(btn_sz * 0.5);
             if btn.enabled {
-                let half_fill = mul_alpha(
-                    theme.state_tint(Color::TRANSPARENT, state.history_halves[idx], 0.07, 0.14),
-                    alpha,
-                );
+                let half_fill = mul_alpha(theme.bubble_state_fill(false, state.history_halves[idx]), alpha);
                 if half_fill.0[3] > 0.0 {
                     ctx.declare(hr)
                         .shape(m.radius.corner_shape)
@@ -449,9 +460,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let (at, size) = layer_ui::count_badge([ctx.measure_text(&label, text, None).width.ceil(), COUNT_BADGE_HEIGHT]);
         let badge = Rect::new((at[0] - size[0] * 0.5) * scale, (at[1] - size[1] * 0.5) * scale, size[0] * scale, size[1] * scale);
         let badge_radii = Radii::uniform(badge.height * 0.5);
-        let badge_tint = mul_alpha(theme.surface_style(CapySurface::BubbleFace, ctx.tone).tint, alpha);
-        ctx.declare(badge).shape(ShapeKind::Circle).radii(badge_radii).glass(badge_tint, mode)
-            .border(face_style.border).finish();
+        bubble_glass(ctx, badge, ShapeKind::Circle, badge_radii, face_style, Color::TRANSPARENT, alpha);
         ctx.declare(badge).text(label, text, c.text.with_alpha(alpha), TextAlign::Center).max_lines(Some(1)).finish();
         bounds = bounds.union(badge);
     } else if !bubble.view.icon.is_empty() {
@@ -531,7 +540,8 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let radii = Radii::uniform(h * 0.5);
         let style = theme.surface_style(if item.selected { CapySurface::BubbleFaceSelected } else { CapySurface::BubbleFace }, ctx.tone);
         let item_alpha = alpha * shown * if item.enabled { 1. } else { BUBBLE_DISABLED_ALPHA };
-        ctx.declare(r).shape(ShapeKind::Circle).radii(radii).glass(mul_alpha(style.tint, item_alpha), mode).border(style.border).finish();
+        let item_overlay = if item.selected { c.switcher_selection_glass } else { Color::TRANSPARENT };
+        bubble_glass(ctx, r, ShapeKind::Circle, radii, style, item_overlay, item_alpha);
         if item.kind == ChooserKind::Brush {
             if let Some(swatch) = item.preview.and_then(&brush_swatch) {
                 let preview = super::controls::fit_swatch_rect(Rect::new(x - w * 0.38, r.y + 3. * scale, w * 0.76, 22. * scale));
@@ -547,8 +557,8 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             if item.shown && shown >= 1. {
                 let tag = item.tag;
                 let tag = Rect::new(tag.x, tag.y, tag.width, tag.height).scale(scale);
-                ctx.declare(tag).shape(ShapeKind::Circle).radii(Radii::uniform(m.bubble_tag_radius * scale)).glass(mul_alpha(style.tint, item_alpha), mode)
-                    .text(item.label.as_str(), m.typography.body, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
+                bubble_glass(ctx, tag, ShapeKind::Circle, Radii::uniform(m.bubble_tag_radius * scale), style, item_overlay, item_alpha);
+                ctx.declare(tag).text(item.label.as_str(), m.typography.body, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
                 bounds = bounds.union(tag);
             }
         }
@@ -562,8 +572,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let pill = Rect::new(x - b.width * 0.5, y - b.height * 0.5, b.width, b.height).scale(scale);
         let style = theme.surface_style(CapySurface::BubbleReadout, ctx.tone);
         let ink = c.text.with_alpha(alpha);
-        ctx.declare(pill).shape(ShapeKind::Circle).radii(Radii::uniform(pill.height * 0.5))
-            .glass(mul_alpha(style.tint, alpha), mode).border(style.border).finish();
+        bubble_glass(ctx, pill, ShapeKind::Circle, Radii::uniform(pill.height * 0.5), style, Color::TRANSPARENT, alpha);
         let side = pill.height;
         for (step, x, icon) in [(-1, pill.x, "go-previous-symbolic"), (1, pill.max_x() - side, "go-next-symbolic")] {
             let button = Rect::new(x, pill.y, side, side);
@@ -583,12 +592,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let pw = (measured.width + READOUT_PAD_X * 2.0).max(ph) * scale;
         let pill = Rect::new(rc[0] - pw * 0.5, rc[1] - ph * 0.5, pw, ph);
         let pill_style = theme.surface_style(CapySurface::BubbleReadout, ctx.tone);
-        ctx.declare(pill)
-            .shape(ShapeKind::Circle)
-            .radii(Radii::uniform(ph * 0.5))
-            .glass(mul_alpha(pill_style.tint, alpha), mode)
-            .border(pill_style.border)
-            .finish();
+        bubble_glass(ctx, pill, ShapeKind::Circle, Radii::uniform(ph * 0.5), pill_style, Color::TRANSPARENT, alpha);
         let pad_x = READOUT_PAD_X * scale;
         let lh = m.typography.body.line_height;
         let text_rect = Rect::new(
@@ -944,6 +948,106 @@ mod tests {
                     assert!(drawn.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3),
                         "hdr {hdr}, {size} × {pinch}: command {kind} drew {drawn:?}, the committed bubble draws {expected:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn bubble_faces_show_selection_hover_and_press_over_switcher_glass() {
+        for (name, theme) in [("light", CapyTheme::light_default()), ("dark", CapyTheme::dark_default())] {
+            let switcher = theme.surface_style(CapySurface::HeaderWorkspaces, ctk::SurfaceTone::Glass);
+            let fill = switcher.contrast.expect("switcher contrast");
+            let paint = |selected: bool, face: Interaction| {
+                let mut bubble = sample_bubble();
+                bubble.view.selected = selected;
+                let state = BubbleVisualState {
+                    face, history_halves: [Interaction::default(); 2], lifted: false,
+                    homing: false, lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true,
+                };
+                let (res, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None,
+                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, test_hit));
+                let glass = cmds.iter().find_map(|c| match *c {
+                    DrawCmd::GlassPanel { rect, tint, contrast, .. } if rect == res.face_rect => Some((tint, contrast)),
+                    _ => None,
+                }).expect("face glass");
+                let overlay = cmds.iter().find_map(|c| match *c {
+                    DrawCmd::QuadSdf { rect, fill, .. } if rect == res.face_rect => Some(fill),
+                    _ => None,
+                }).unwrap_or([0.0; 4]);
+                let ring = cmds.iter().find_map(|c| match *c {
+                    DrawCmd::GlassArc { contrast, .. } => Some(contrast),
+                    _ => None,
+                }).expect("ring arc");
+                (glass, overlay, ring)
+            };
+            let cases = [
+                ("rest", paint(false, Interaction::NONE)),
+                ("hover", paint(false, Interaction::HOVER)),
+                ("press", paint(false, Interaction::PRESSED)),
+                ("selected", paint(true, Interaction::NONE)),
+            ];
+            for (label, (glass, _, ring)) in &cases {
+                assert_eq!(*glass, (fill.fallback.0, Some(fill.rule)), "{name} {label}: face keeps switcher glass");
+                assert_eq!(*ring, Some(fill.rule), "{name} {label}: halo ring carries switcher rule");
+            }
+            assert_eq!(cases[0].1.1, [0.0; 4], "{name}: rest draws no overlay");
+            assert_eq!(cases[3].1.1, theme.palette.switcher_selection_glass.0, "{name}: selected draws switcher_selection_glass");
+            for i in 0..cases.len() {
+                for j in (i + 1)..cases.len() {
+                    assert_ne!(cases[i].1.1, cases[j].1.1, "{name}: {} and {} overlays must differ", cases[i].0, cases[j].0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selected_bubble_high_contrast_border_draws_above_the_selection_overlay() {
+        for dark in [false, true] {
+            for transparency in [layer_ui::Transparency::Off, layer_ui::Transparency::Medium] {
+                let kind = if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light };
+                let palette = layer_ui::Settings { transparency, ..layer_ui::Settings::default() }
+                    .palette(kind, layer_ui::Platform::Gtk, None);
+                let theme = CapyTheme::from_palette(&palette, dark).with_high_contrast(true);
+                let mut bubble = sample_bubble();
+                bubble.view.selected = true;
+                let item = layer_ui::ChooserItem {
+                    kind: ChooserKind::Tool, center: [0., -60.], label: "Pen".into(), icon: "brush-symbolic",
+                    preview: None, selected: true, shown: false, enabled: true, tag: layer_ui::Bounds::default(),
+                };
+                let [iw, ih] = item.size();
+                let item_rect = Rect::new(-iw * 0.5, -60. - ih * 0.5, iw, ih);
+                bubble.view.chooser = vec![item];
+                let state = BubbleVisualState {
+                    face: Interaction::NONE, history_halves: [Interaction::default(); 2], lifted: false,
+                    homing: false, lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true,
+                };
+                let (res, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None,
+                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, test_hit));
+                for (part, target) in [("face", res.face_rect), ("chooser item", item_rect)] {
+                    let glass_bw = cmds.iter().find_map(|c| match *c {
+                        DrawCmd::GlassPanel { rect, border_width, .. } if rect == target => Some(border_width),
+                        _ => None,
+                    }).expect("glass panel");
+                    let overlay_idx = cmds.iter().position(|c| matches!(*c,
+                        DrawCmd::QuadSdf { rect, fill, .. } if rect == target && fill == theme.palette.switcher_selection_glass.0
+                    )).expect("selection overlay");
+                    let border_idx = cmds.iter().rposition(|c| match *c {
+                        DrawCmd::GlassPanel { rect, border_color, border_width, .. }
+                        | DrawCmd::QuadSdf { rect, border_color, border_width, .. } => {
+                            rect == target && border_width > 0.0 && border_color == theme.palette.accent.0
+                        }
+                        _ => false,
+                    }).expect("high-contrast accent border");
+                    assert_eq!(glass_bw, 0.0, "dark={dark} {transparency:?} {part}: glass must not draw border under overlay");
+                    assert!(border_idx >= overlay_idx,
+                        "dark={dark} {transparency:?} {part}: accent border ({border_idx}) must not precede selection overlay ({overlay_idx})");
+                }
+                bubble.view.selected = false;
+                bubble.view.chooser.clear();
+                let (rest_res, rest_cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None,
+                    (0., SdrRendition::default()), state, &BubbleMotionFrame::still(&bubble), None, test_hit));
+                assert!(!rest_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, .. } if rect == rest_res.face_rect)),
+                    "dark={dark} {transparency:?}: unselected rest face adds no extra QuadSdf command");
             }
         }
     }

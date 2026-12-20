@@ -3201,6 +3201,7 @@ fn glass_arc_renders_tint_stroke_in_sweep_with_round_caps() {
             round_caps: true,
             align: StrokeAlign::Center,
             tint,
+            contrast: None,
             mode: GlassMode::CanvasBlur,
             transform: TransformId::ROOT,
             clip: None,
@@ -3389,6 +3390,30 @@ fn classify_glass_splits_elevated_layers_and_lists_contrast_fallbacks() {
         shape: crate::BackdropMaskShape::Rounded { bounds: [800.0, 120.0, 300.0, 300.0], radii: [24.0; 4], circle: false },
         color: [0.9, 0.9, 0.9, 1.0]
     });
+}
+
+#[test]
+fn contrast_glass_arcs_record_their_rule_and_fallback_and_leave_no_tint_ink() {
+    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, Some((0.0199, ctk_scene::StepDirection::TowardInk)));
+    let arc = |tint: [f32; 4], contrast| DrawCmd::GlassArc {
+        center: [40., 40.], radius: 20., thickness: 8., start_angle: 0., sweep_angle: 2., round_caps: true, align: StrokeAlign::Center,
+        tint, contrast, mode: GlassMode::CanvasBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    };
+    let classify = |first: DrawCmd| {
+        let mut list = DisplayList::new(Size::new(80., 80.), 1.);
+        list.push(first);
+        list.push(contrast_panel(Rect::new(30., 30., 40., 40.), GlassMode::CanvasBlur, [0.5; 4], rule));
+        crate::classify_glass(&empty_tx(list, ClipTree::new()), [80, 80])
+    };
+    let plain = classify(arc([0.2, 0.2, 0.2, 0.5], None));
+    assert_eq!((plain.masks[0].contrast, plain.masks[0].strength, plain.fallbacks.len()), (None, 1.0, 1));
+    assert_eq!(plain.punches.iter().map(|p| p.cmd_idx).collect::<Vec<_>>(), [1], "the plain arc's tint is ink the panel above punches");
+    let lens = classify(arc([0.3, 0.3, 0.3, 0.5], Some(rule)));
+    assert_eq!((lens.masks[0].contrast, lens.masks[0].strength), (Some(rule), 0.5));
+    assert_eq!(lens.fallbacks[0], crate::GlassFallback { shape: lens.masks[0].shape, color: [0.3, 0.3, 0.3, 0.5] });
+    assert!(lens.punches.is_empty(), "a contrast arc draws its body, not its tint: {:?}", lens.punches);
+    let hidden = classify(arc([0.3, 0.3, 0.3, 0.0], Some(rule)));
+    assert_eq!((hidden.masks.len(), hidden.fallbacks.len()), (1, 1), "a contrast arc with no strength leaves no glass");
 }
 
 fn filled_texture(device: &wgpu::Device, queue: &wgpu::Queue, extent: [u32; 2], format: wgpu::TextureFormat, usage: wgpu::TextureUsages, texel: impl Fn(u32, u32) -> [u8; 4]) -> wgpu::Texture {

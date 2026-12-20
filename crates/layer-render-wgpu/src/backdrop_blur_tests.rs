@@ -1850,3 +1850,43 @@ fn moving_picture_with_ordinary_glass_issues_one_uniform_copy_per_change() {
     let (axes_writes, _) = run(12., false, None);
     assert_eq!(axes_writes, 1, "updating paper axes must issue one uniform copy");
 }
+
+#[test]
+fn contrast_glass_arc_renders_the_same_body_as_a_rounded_region_over_the_same_backdrop() {
+    let size = [256, 128];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    let at = |bytes: &[u8], x: u32, y: u32| -> [u8; 3] { bytes[((y * size[0] + x) * 4) as usize..][..3].try_into().unwrap() };
+    let raw = present(&r, &mut presenter, &surface, 0.);
+    let half = std::f32::consts::FRAC_PI_2;
+    let arc_shape = BackdropRegion::arc([128., 64.], 24., 16., -half, 2. * half);
+    let rule = [0.302748, 0.32, 0.32, -0.1635];
+    let fixed = [0.6, 2., 0.35, 0.04];
+    presenter.set_backdrop(&r, &[arc_shape], Default::default(), false);
+    let plain_arc = present(&r, &mut presenter, &surface, 0.);
+    presenter.set_backdrop(&r, &[region([64., 32., 128., 64.], [12.; 4]).with_contrast(rule, fixed)], Default::default(), false);
+    let rounded = present(&r, &mut presenter, &surface, 0.);
+    presenter.set_backdrop(&r, &[arc_shape.with_contrast(rule, fixed)], Default::default(), false);
+    let contrast_arc = present(&r, &mut presenter, &surface, 0.);
+    for (x, y) in [(128, 40), (152, 64), (128, 88)] {
+        let (got, want, plain) = (at(&contrast_arc, x, y), at(&rounded, x, y), at(&plain_arc, x, y));
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2),
+            "fixed ({x},{y}): contrast arc {got:?} must match rounded region {want:?}");
+        assert!(got.iter().zip(plain).any(|(a, b)| a.abs_diff(b) > 10),
+            "fixed ({x},{y}): contrast arc {got:?} must differ from plain arc {plain:?}");
+    }
+    for (x, y) in [(104, 64), (128, 64)] {
+        assert_eq!(at(&contrast_arc, x, y), at(&raw, x, y), "({x},{y}) is outside the arc");
+    }
+    let switcher = [0.97, 0.32, 0.32, 0.0199];
+    presenter.set_backdrop(&r, &[region([64., 32., 128., 64.], [12.; 4]).with_contrast(switcher, SURROUND_ONLY)], Default::default(), false);
+    let rounded_sw = present(&r, &mut presenter, &surface, -4096.);
+    presenter.set_backdrop(&r, &[arc_shape.with_contrast(switcher, SURROUND_ONLY)], Default::default(), false);
+    let arc_sw = present(&r, &mut presenter, &surface, -4096.);
+    for (x, y) in [(128, 40), (152, 64), (128, 88)] {
+        let (got, want) = (at(&arc_sw, x, y), at(&rounded_sw, x, y));
+        assert!(got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2),
+            "surround-only ({x},{y}): contrast arc {got:?} must match rounded region {want:?}");
+    }
+}

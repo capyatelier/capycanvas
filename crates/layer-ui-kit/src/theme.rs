@@ -1573,6 +1573,7 @@ pub enum CapySurface {
     BubbleFaceSelected,
     BubbleHalo,
     BubbleReadout,
+    LayersBubbleFace,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1865,6 +1866,11 @@ impl CapyTheme {
 
     pub fn state_tint(&self, base: Color, state: Interaction, hover_alpha: f32, press_alpha: f32) -> Color {
         self.tinted(base, Self::state_amount(state, hover_alpha, press_alpha))
+    }
+
+    pub fn bubble_state_fill(&self, selected: bool, state: Interaction) -> Color {
+        let base = if selected { self.palette.switcher_selection_glass } else { Color::TRANSPARENT };
+        self.state_tint(base, state, 0.07, 0.14)
     }
 
     pub fn press(&self) -> ctk::PressStyle {
@@ -2880,7 +2886,7 @@ impl SurfaceCatalog for CapyTheme {
         match class {
             CapySurface::Panel | CapySurface::CollapsedColumn => s.contrast = panel,
             CapySurface::PanelElevated => s.shadow = self.shadow(true),
-            CapySurface::Overlay | CapySurface::Sheet | CapySurface::BubbleFace => {}
+            CapySurface::Overlay | CapySurface::Sheet | CapySurface::LayersBubbleFace => {}
             CapySurface::HeaderBar => {
                 s.tint = c.surface_subtle;
                 s.shadow = NO_SHADOW;
@@ -2890,30 +2896,19 @@ impl SurfaceCatalog for CapyTheme {
                 s.tint = c.document_tab_glass;
                 s.shadow = NO_SHADOW;
             }
-            CapySurface::HeaderWorkspaces | CapySurface::MenuWorkspaces => {
+            CapySurface::HeaderWorkspaces | CapySurface::MenuWorkspaces | CapySurface::BubbleFace | CapySurface::BubbleFaceSelected
+            | CapySurface::BubbleHalo | CapySurface::BubbleReadout => {
                 s.tint = c.switcher_glass;
                 s.shadow = NO_SHADOW;
-                s.contrast = glass.filter(|_| class == CapySurface::HeaderWorkspaces)
+                s.contrast = glass.filter(|_| class != CapySurface::MenuWorkspaces)
                     .map(|glass| ContrastFill { rule: glass.switcher, fallback: glass.switcher_fallback });
+                if class == CapySurface::BubbleFaceSelected {
+                    s.border = if self.high_contrast { Border::new(c.accent, m.border.thumb) } else { Border::NONE };
+                }
             }
             CapySurface::Bridge => {
                 s.shadow = NO_SHADOW;
                 s.radius = 0.0;
-            }
-            CapySurface::BubbleFaceSelected => {
-                s.tint = alpha_over(c.surface, c.selection, c.selection.0[3]);
-                s.border = if self.high_contrast {
-                    Border::new(c.accent, m.border.thumb)
-                } else {
-                    Border::NONE
-                };
-            }
-            CapySurface::BubbleHalo => {
-                s.shadow = NO_SHADOW;
-            }
-            CapySurface::BubbleReadout => {
-                s.border = hc_border;
-                s.shadow = NO_SHADOW;
             }
         }
         s

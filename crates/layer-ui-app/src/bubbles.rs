@@ -2096,4 +2096,87 @@ mod tests {
         assert!(!settled_modes.is_empty() && settled_modes.iter().all(|&m| m == ctk_scene::GlassMode::CanvasBlur),
             "settled neighbor bubble B stays CanvasBlur: {settled_modes:?}");
     }
+
+    #[test]
+    fn brush_and_color_bubbles_draw_the_switcher_glass_and_the_layers_bubble_keeps_the_panels() {
+        use layer_ui::{Panel, PreferenceAction, PreferenceId, PreferenceValue, Theme, Transparency};
+        let vp = [1600., 1000.];
+        let mut doc = layer_core::Document::new(layer_core::PortableId::random(), 32, 32,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() });
+        doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color.depth = layer_core::color::SampleDepth::F16;
+        let mut session = UiSession::new(StubRenderer { color: doc.composition().color }, doc, [1600, 1000], Platform::Gtk).unwrap();
+        let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+        let layers_ctrl = ToolbarControl::Panel { panel: Panel::Layers };
+        layout.insert_tools(Panel::Toolbar, None, &[layers_ctrl]).unwrap();
+        let tile_grab = |match_ctrl: &dyn Fn(ToolbarControl) -> bool| layout.panels.iter().find_map(|cfg| {
+            let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else { return None };
+            let tile = tiles.iter().find(|t| match_ctrl(t.control))?;
+            Some(BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+        });
+        let brush_grab = BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id: layer_core::DefaultBrushPreset::Charcoal as u32 } };
+        let color_grab = tile_grab(&|c| c == ToolbarControl::Color).expect("color tile");
+        let layers_grab = tile_grab(&|c| c == layers_ctrl).expect("layers tile");
+        session.adopt_workspace(PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
+
+        let brush_id = spawn_bubble(&mut session, brush_grab, [500., 450.]);
+        let color_id = spawn_bubble(&mut session, color_grab, [800., 450.]);
+        let layers_id = spawn_bubble(&mut session, layers_grab, [1100., 450.]);
+
+        let mut seq = 1u64;
+        for (choice, transparency) in [(2, Transparency::Medium), (0, Transparency::Off)] {
+            session.dispatch(UiAction::Preferences {
+                action: PreferenceAction::Edit { id: PreferenceId::Transparency, value: PreferenceValue::Choice(choice) },
+            }).unwrap();
+            assert_eq!(session.state().settings.transparency, transparency);
+            for dark in [false, true] {
+                seq += 1;
+                let mut snapshot = (*snap(&mut session, None, seq)).clone();
+                if let Some(layers) = std::sync::Arc::make_mut(&mut snapshot.bubbles).iter_mut().find(|b| b.view.id == layers_id) {
+                    layers.view.card = None;
+                }
+                let mut host = WorkspaceHost::new();
+                host.update_snapshot(std::sync::Arc::new(snapshot), 0);
+                let (built, inventory) = host.build_scene_with_inventory(vp, 1.0, Some(dark), 1);
+                let scene = &built.scene;
+                let world = |rect, transform| crate::tests::world_rect_of_cmd(scene, rect, transform);
+                let panel_at = |target: ctk_scene::Rect| {
+                    scene.display_list.commands.iter().find_map(|c| match *c {
+                        DrawCmd::GlassPanel { rect, transform, tint, contrast, .. }
+                            if (world(rect, transform).x - target.x).abs() < 0.05
+                                && (world(rect, transform).y - target.y).abs() < 0.05
+                                && (world(rect, transform).width - target.width).abs() < 0.05
+                                && (world(rect, transform).height - target.height).abs() < 0.05 => Some((tint, contrast)),
+                        _ => None,
+                    })
+                };
+                let switcher_rect = ctk_scene::Rect::from_array(inventory.header.workspace_switcher.expect("workspace switcher"));
+                let switcher = panel_at(switcher_rect).expect("switcher glass panel");
+                if transparency == Transparency::Medium {
+                    assert!(switcher.1.is_some(), "dark={dark} {transparency:?}: switcher must carry a contrast rule");
+                }
+                let brush_face = panel_at(crate::targets::bubble_face_rect(host.latest_layout(), brush_id).expect("brush face")).expect("brush glass");
+                let color_rect = crate::targets::bubble_face_rect(host.latest_layout(), color_id).expect("color face");
+                let color_face = panel_at(color_rect).expect("color glass");
+                let layers_face = panel_at(crate::targets::bubble_face_rect(host.latest_layout(), layers_id).expect("layers face")).expect("layers glass");
+                assert_eq!(brush_face, switcher, "dark={dark} {transparency:?}: brush bubble face must match switcher");
+                assert_eq!(color_face, switcher, "dark={dark} {transparency:?}: color bubble face must match switcher");
+                let color_center = [color_rect.x + color_rect.width * 0.5, color_rect.y + color_rect.height * 0.5];
+                let color_arc = scene.display_list.commands.iter().find_map(|c| match *c {
+                    DrawCmd::GlassArc { center, transform, tint, contrast, .. } => {
+                        let [tx, ty] = scene.transforms.world_offset(transform);
+                        let p = [center[0] + tx, center[1] + ty];
+                        ((p[0] - color_center[0]).hypot(p[1] - color_center[1]) < 1.0).then_some((tint, contrast))
+                    }
+                    _ => None,
+                }).expect("HDR color bubble intensity band GlassArc");
+                assert_eq!(color_arc, switcher, "dark={dark} {transparency:?}: HDR color band GlassArc must match switcher");
+                let kind = if dark { Theme::Dark } else { Theme::Light };
+                let palette = session.state().settings.palette(kind, Platform::Gtk, None);
+                let panel_tint = layer_ui_kit::theme::color_from_glass(palette.glass.panel).0;
+                assert_eq!(layers_face, (panel_tint, None), "dark={dark} {transparency:?}: layers bubble face must keep plain panel glass");
+            }
+        }
+    }
 }

@@ -4,7 +4,7 @@ use ctk::widget::TextFieldKind;
 use ctk_scene::{Color, ShapeKind};
 use layer_ui::{CORNER_FIT, UI_TEXT_PX};
 
-use super::{Ctx, Have, OWNER_SQUIRCLE, OWNER_SWITCHER, Row, c, eff, n, s};
+use super::{Ctx, Have, OWNER_BUBBLE_GLASS, OWNER_SQUIRCLE, OWNER_SWITCHER, Row, c, eff, n, s};
 use crate::theme::{CapyButton, CapyCheckbox, CapyDialog, CapyMenu, CapySegmented, CapySurface, CapyTabBar, CapyTextInput, CapyToggle};
 
 const REST: Interaction = Interaction::NONE;
@@ -15,7 +15,7 @@ const DIS: Interaction = Interaction::DISABLED;
 const FOCUS: Interaction = Interaction::FOCUSED;
 
 pub(super) const PINNED: &[(&str, usize)] = &[];
-pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("button", 2), ("dialog", 2), ("form", 3), ("menu", 1), ("surface", 1)];
+pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("bubble", 1), ("button", 2), ("dialog", 2), ("form", 3), ("menu", 1), ("surface", 4)];
 
 fn btn(d: &Ctx, class: CapyButton, state: Interaction) -> ButtonStyle {
     d.theme.button_style(class, SurfaceTone::Opaque, state)
@@ -204,9 +204,9 @@ fn surfaces() -> Vec<Row> {
         row!("surface.zenbutton.tint", ".zen-capy glass sets its own body; without a backdrop it shows the window background", |d| c(d.hex(d.pal.bg)), |d| c(without_backdrop(d, HeaderBar))),
         row!("surface.zenbutton.radius", ".zen-capy border-radius var(--header-radius)", |_d| n(18.0 * CORNER_FIT), |d| n(eff(surface(d, HeaderBar).radius, ShapeKind::Squircle))),
         row!("surface.collapsedcolumn.tint", "window.glass .dock-panel.collapsed-column background var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(surface(d, CollapsedColumn).tint)),
-        row!("surface.bubbleface.tint", "window.glass .tool-bubble background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(surface(d, BubbleFace).tint)),
-        row!("surface.bubbleselected.tint", "window.glass .tool-bubble.selected-tool glass-panel + image(--glass-selection)", |d| c(d.over(d.glass(d.pal.glass.panel), d.glass(d.pal.glass.selection))), |d| c(surface(d, BubbleFaceSelected).tint)),
-        row!("surface.bubblereadout.tint", "window.glass .bubble-readout background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(surface(d, BubbleReadout).tint)),
+        deliberate!("surface.bubbleface.tint", "window.glass .tool-bubble background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), OWNER_BUBBLE_GLASS, |d| c(surface(d, BubbleFace).tint)),
+        deliberate!("surface.bubbleselected.tint", "window.glass .tool-bubble.selected-tool glass-panel + image(--glass-selection)", |d| c(d.over(d.glass(d.pal.glass.panel), d.glass(d.pal.glass.selection))), OWNER_BUBBLE_GLASS, |d| c(surface(d, BubbleFaceSelected).tint)),
+        deliberate!("surface.bubblereadout.tint", "window.glass .bubble-readout background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), OWNER_BUBBLE_GLASS, |d| c(surface(d, BubbleReadout).tint)),
         row!("surface.bubblehalo.shadow", ".tool-bubble box-shadow none", |_d| n(0.0), |d| n(surface(d, BubbleHalo).shadow.blur_radius)),
         row!("surface.bridge.tint", "window.glass .drawer-connection color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(surface(d, Bridge).tint)),
         row!("surface.bridge.radius", ".drawer-connection joins panel edges (no radius)", |_d| n(0.0), |d| n(surface(d, Bridge).radius)),

@@ -66,7 +66,7 @@ impl BackdropRegion {
     pub fn with_clip(self, clip_rect: [f32; 4], clip_radii: [f32; 4]) -> Self { Self { clip_rect, clip_radii, ..self } }
     pub fn with_mesh_id(self, mesh_id: u64) -> Self { Self { mesh_id, ..self } }
 
-    fn has_contrast(&self) -> bool { (self.shape[0] > 0. || self.shape[0] <= -2.) && self.contrast_options[1] > 0. }
+    fn has_contrast(&self) -> bool { self.shape[0] != -1. && self.contrast_options[1] > 0. }
     fn probes(&self) -> bool { self.has_contrast() && self.contrast[3] != 0. && self.contrast_options[1] < 1.5 }
     fn surround_step(&self) -> bool { self.has_contrast() && self.contrast_options[1] > 2.5 && self.contrast_options[1] < 3.5 }
     fn is_arc(&self) -> bool { self.shape[0] > -0.75 && self.shape[0] < 0.5 }

@@ -630,6 +630,7 @@ pub enum DrawCmd {
         round_caps: bool,
         align: StrokeAlign,
         tint: [f32; 4],
+        contrast: Option<GlassContrast>,
         mode: GlassMode,
         transform: TransformId,
         clip: Option<ClipId>,

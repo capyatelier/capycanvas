@@ -86,7 +86,7 @@ pub struct RingArcSpec {
 pub struct GlassArcSpec {
     pub center: [f32; 2], pub radius: f32, pub thickness: f32,
     pub start_angle: f32, pub sweep_angle: f32,
-    pub round_caps: bool, pub align: StrokeAlign, pub tint: Color, pub mode: GlassMode,
+    pub round_caps: bool, pub align: StrokeAlign, pub tint: Color, pub contrast: Option<crate::style::ContrastFill>, pub mode: GlassMode,
 }
 
 pub struct RetainedLayerScope(ctk_scene::RetainedLayer);
@@ -1015,10 +1015,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     }
 
     pub fn glass_arc(&mut self, s: GlassArcSpec) {
+        let (tint, contrast) = crate::style::ContrastFill::over_canvas(s.contrast, s.mode).map_or((s.tint, None), |fill| (fill.fallback, Some(fill.rule)));
         self.out.list.push(DrawCmd::GlassArc {
             center: s.center, radius: s.radius, thickness: s.thickness,
             start_angle: s.start_angle, sweep_angle: s.sweep_angle,
-            round_caps: s.round_caps, align: s.align, tint: s.tint.0, mode: s.mode,
+            round_caps: s.round_caps, align: s.align, tint: tint.0, contrast, mode: s.mode,
             transform: self.transform, clip: self.clip, effect: self.effect,
         });
     }

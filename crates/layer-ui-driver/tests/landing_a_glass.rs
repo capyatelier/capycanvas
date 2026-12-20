@@ -178,7 +178,7 @@ fn moving_panel_bridge_hover_bubble_and_crossfade_emit_presenter_masks_without_u
     };
     plain_and_hover.push(DrawCmd::GlassArc {
         center: [32.0, 32.0], radius: 16.0, thickness: 8.0, start_angle: 0.0, sweep_angle: 2.0,
-        round_caps: true, align: StrokeAlign::Center, tint: [0.2, 0.2, 0.2, 0.15],
+        round_caps: true, align: StrokeAlign::Center, tint: [0.2, 0.2, 0.2, 0.15], contrast: None,
         mode: GlassMode::CanvasBlur, transform: TransformId::ROOT, clip: None, effect: half_eff,
     });
     plain_and_hover.push(DrawCmd::GlassPanel {
@@ -708,6 +708,7 @@ fn plain_bubble_face_and_arc_punch_earlier_panel_ink_in_light_and_dark() {
                 round_caps: true,
                 align: StrokeAlign::Center,
                 tint: halo_style.tint.0,
+                contrast: None,
                 mode: GlassMode::CanvasBlur,
                 transform: TransformId::ROOT,
                 clip: None,
@@ -829,6 +830,7 @@ fn plain_bubble_face_and_arc_punch_earlier_panel_ink_in_light_and_dark() {
                 round_caps: true,
                 align: StrokeAlign::Center,
                 tint: halo_style.tint.0,
+                contrast: None,
                 mode: GlassMode::CanvasBlur,
                 transform: TransformId::ROOT,
                 clip: None,

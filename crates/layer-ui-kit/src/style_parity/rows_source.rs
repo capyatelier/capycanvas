@@ -2,7 +2,7 @@ use ctk::{DialogCatalog, Interaction, ScrollbarCatalog, SliderCatalog, SurfaceCa
 use ctk_scene::{Color, ShapeKind};
 use layer_ui::{CORNER_FIT, UI_TEXT_PX};
 
-use super::{Have, OWNER_SQUIRCLE, Row, c, fit, n, s};
+use super::{Have, OWNER_BUBBLE_GLASS, OWNER_SQUIRCLE, Row, c, fit, n, s};
 use crate::metrics::layers as lm;
 use crate::theme::{CapyClass, CapySlider};
 
@@ -58,8 +58,8 @@ fn header() -> Vec<Row> {
 fn bubbles() -> Vec<Row> {
     const B: &str = "components/bubble.rs";
     vec![
-        src!("bubble.face.hover", ".tool-bubble.hovered background-image alpha(window-fg,.07)", |_d| n(0.07), B, "theme.state_tint(face_style.tint, face_state, 0.07, 0.14)", |_d| n(0.07)),
-        src!("bubble.face.press", ".tool-bubble.pressed background-image alpha(window-fg,.14)", |_d| n(0.14), B, "theme.state_tint(face_style.tint, face_state, 0.07, 0.14)", |_d| n(0.14)),
+        src!("bubble.face.hover", ".tool-bubble.hovered background-image alpha(window-fg,.07)", |_d| n(0.07), "theme.rs", "self.state_tint(base, state, 0.07, 0.14)", |_d| n(0.07)),
+        src!("bubble.face.press", ".tool-bubble.pressed background-image alpha(window-fg,.14)", |_d| n(0.14), "theme.rs", "self.state_tint(base, state, 0.07, 0.14)", |_d| n(0.14)),
         src!("bubble.readout.pad_x", ".bubble-readout padding 2px 7px", |_d| n(7.0), B, "const READOUT_PAD_X: f32 = 7.0;", |_d| n(7.0)),
         src!("bubble.readout.pad_y", ".bubble-readout padding 2px 7px", |_d| n(2.0), B, "const READOUT_PAD_Y: f32 = 2.0;", |_d| n(2.0)),
         src!("bubble.count.height", ".bubble-count min-height 22px", |_d| n(22.0), B, "const COUNT_BADGE_HEIGHT: f32 = 22.0;", |_d| n(22.0)),
@@ -67,7 +67,7 @@ fn bubbles() -> Vec<Row> {
         src!("bubble.brushname.alpha", ".bubble-brush-name opacity .8", |_d| n(0.8), B, "const BRUSH_NAME_ALPHA: f32 = 0.8;", |_d| n(0.8)),
         row!("bubble.tag.radius", ".bubble-tag border-radius 9px", |_d| n(9.0), |d| n(d.theme.metrics.bubble_tag_radius)),
         row!("bubble.layers.radius", ".tool-bubble.squircle-bubble border-radius calc(20px*fit)", |_d| n(fit(20.0)), |d| n(fit(d.theme.metrics.bubble_layers_radius))),
-        row!("bubble.readout.fill", "window.glass .bubble-readout background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(d.theme.surface_style(crate::theme::CapySurface::BubbleReadout, SurfaceTone::Glass).tint)),
+        deliberate!("bubble.readout.fill", "window.glass .bubble-readout background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), OWNER_BUBBLE_GLASS, |d| c(d.theme.surface_style(crate::theme::CapySurface::BubbleReadout, SurfaceTone::Glass).tint)),
         row!("bubble.thumbnail.fill", ".bubble-thumbnail background-color white", |_d| c(Color::WHITE), |d| c(d.theme.palette.layer_thumb_backdrop)),
         row!("bubble.thumbnail.ring", ".bubble-thumbnail box-shadow 0 0 0 1px alpha(gray,.28)", |_d| c(Color::rgba(0.5, 0.5, 0.5, 0.28)), |d| c(d.theme.palette.thumbnail_ring)),
         row!("bubble.swatch.ring", ".swatch-selector button box-shadow inset 0 0 0 1px alpha(window-fg,.15)", |_d| n(0.15), |d| n(d.theme.metrics.form.swatch_ring_opacity)),

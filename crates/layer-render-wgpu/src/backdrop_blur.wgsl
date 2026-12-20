@@ -172,7 +172,7 @@ fn contrast_direction(bounds: vec4<f32>, probe: vec4<f32>, radii: vec4<f32>, sha
         for (var column = 0.; column < counts.x; column += 1.) {
             let p = box_rect.xy + (vec2<f32>(column, row) + .5) / counts * size;
             var cov = 1.;
-            if shape.x <= -2. {
+            if shape.x < 0.5 {
                 if !has_probe {
                     cov = region_coverage(p, bounds, radii, shape);
                 }

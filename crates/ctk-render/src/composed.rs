@@ -893,7 +893,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 }
                 if contrast.is_none() && tint[3] * opacity > 0.0 { out.ink.push(vis); }
             }
-            DrawCmd::GlassArc { center, radius, thickness, start_angle, sweep_angle, round_caps, align, tint, transform, clip, .. } => {
+            DrawCmd::GlassArc { center, radius, thickness, start_angle, sweep_angle, round_caps, align, tint, contrast, transform, clip, .. } => {
                 if *thickness <= 0.0 || sweep_angle.abs() <= 1e-6 { continue; }
                 let (off, wscale) = (device_offset(&scene.transforms, *transform, scale), scene.transforms.world_scale(*transform));
                 let (cx, cy) = ((center[0] * wscale[0] + off[0]) * scale, (center[1] * wscale[1] + off[1]) * scale);
@@ -912,9 +912,16 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                     center: [cx, cy], radius: (r_inner + r_outer) * 0.5, band: r_outer - r_inner,
                     start: *start_angle, sweep: *sweep_angle, round_caps: *round_caps,
                 };
-                push_layer_mask(out, layer, BackdropMask { shape, strength: if covered { 1.0 } else { opacity }, contrast: None, probe: outer.to_array(), clip_rect, clip_radii, mesh_id: 0 });
-                record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis);
-                if tint[3] * opacity > 0.0 { out.ink.push(vis); }
+                let strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
+                if strength > 0.0 {
+                    let body = if covered { 1.0 } else { strength };
+                    push_layer_mask(out, layer, BackdropMask { shape, strength: body, contrast: *contrast, probe: outer.to_array(), clip_rect, clip_radii, mesh_id: 0 });
+                    if contrast.is_some() {
+                        out.fallbacks.push(GlassFallback { shape, color: [tint[0], tint[1], tint[2], body] });
+                    }
+                    record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis);
+                }
+                if contrast.is_none() && tint[3] * opacity > 0.0 { out.ink.push(vis); }
             }
         }
     }
