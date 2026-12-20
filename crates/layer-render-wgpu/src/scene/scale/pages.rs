@@ -3886,9 +3886,9 @@ pub(super) mod query_tests {
             crate::scene::scale::tests::prepare_fixture_frame(renderer,frame,&scene);
             cache.prepare_graph(renderer,frame,&scene).unwrap();
             for coordinate in coordinates(cache.plan.bounds,cache.plan.level).take(cells).collect::<Vec<_>>() {
-                let key=cache.page_key(cache.graph.root.clone().unwrap(),bounds(coordinate,0,extent));
+                let key=cache.page_key(cache.graph.root.clone().unwrap(),bounds(coordinate,cache.plan.level,extent));
                 let image=cache.pages.lock().unwrap().claim(renderer,key.clone(),u64::MAX,WindowId::default(),crate::residency::Class::Visible).unwrap();
-                let write=cache.pages.lock().unwrap().prepare_write(key,image.plan.bounds,Accuracy::Display,0).unwrap();
+                let write=cache.pages.lock().unwrap().prepare_write(key,image.plan.bounds,Accuracy::Display,cache.required_input_level()).unwrap();
                 drop(encoder.color_pass("written cell",&image.view,wgpu::LoadOp::Clear(wgpu::Color::WHITE)));
                 cache.pages.lock().unwrap().commit(write,0,encoder);
             }
@@ -3910,6 +3910,23 @@ pub(super) mod query_tests {
             assert!(next.previous.is_none(),"complete {complete}: the replaced window is released once the new window commits");
             assert_eq!(next.presentable().map(|cache|cache.plan.bounds),Some(plan.bounds),"complete {complete}: the new window presents once it commits");
         }
+        let plan=display_mips::Plan::window(extent,1,PixelRect::new(0,0,1024,512));
+        let mut shown=Cache::new(&renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
+        write_cells(&mut shown,&mut renderer,&mut encoder,&mut commands,1);
+        assert!(shown.pixels.committed_root().is_some_and(|root|!root.complete()));
+        let plan=display_mips::Plan::window(extent,0,PixelRect::new(3072,1024,4096,2048));
+        let mut active=Cache::new(&renderer,Request {plan,evaluation:Evaluation::Display},document.scene().order().len());
+        active.overview.as_mut().unwrap().stand_in_for(&renderer,Box::new(shown));
+        let before=active.presented_page(PixelRect::full(extent)).unwrap();
+        let geometry=crate::test_support::coverage_hash(before.geometry());
+        let coverage=before.storm_coverage(frame.view,false);
+        assert!(coverage.known && coverage.presented>0.);
+        let request=Request {plan:display_mips::Plan::at(extent,1),evaluation:Evaluation::Display};
+        let (next,replaced)=Cache::select(Some(active),&renderer,frame,request);
+        assert!(replaced && next.pixels.committed_root().is_none());
+        let after=next.presented_page(PixelRect::full(extent)).expect("rebuilding retains the only presented descendant of the old overview");
+        assert_eq!(crate::test_support::coverage_hash(after.geometry()),geometry);
+        assert_eq!(after.storm_coverage(frame.view,false).presented,coverage.presented);
         renderer.uploads.finish(&encoder);encoder.submit(&renderer.queue);crate::test_support::complete(&renderer);
     }
 

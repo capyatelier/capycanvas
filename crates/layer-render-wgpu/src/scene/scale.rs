@@ -765,7 +765,7 @@ impl Cache {
         if let Some(overview)=&mut next.overview {
             overview.pages=next.pages.clone();overview.window=next.window;
             let previous=if old.as_ref().is_some_and(|old|old.plan==overview.plan) {old.take()}
-                else {old.as_mut().and_then(|old|old.overview.take()).filter(|cache|cache.plan==overview.plan)};
+                else {old.as_mut().filter(|old|old.overview.as_ref().is_some_and(|cache|cache.plan==overview.plan)).and_then(|old|old.overview.take())};
             if let Some(mut previous)=previous {
                 previous.exit_contact();
                 previous.pages=next.pages.clone();previous.window=next.window;previous.evaluation=Evaluation::Display;
@@ -802,7 +802,9 @@ impl Cache {
         }
     }
 
-    fn stand_in_for(&mut self,r:&WgpuRasterizer,old:Box<Self>) {self.previous=Some(old.standing_by(r));}
+    fn stand_in_for(&mut self,r:&WgpuRasterizer,old:Box<Self>) {
+        self.previous=Some(if old.standing.is_some() {old}else {old.standing_by(r)});
+    }
     fn standing_by(mut self:Box<Self>,r:&WgpuRasterizer)->Box<Self> {
         self.previous=None;self.neighbour=None;self.parked_scene=None;
         let lease=r.scene_tiers.display.heap().lease(&Arc::default());lease.offer(self.window_bytes(),0);
@@ -815,10 +817,23 @@ impl Cache {
         self.neighbour=Some(level);
     }
 
-    fn keep_shown(&mut self,r:&WgpuRasterizer,old:Box<Self>,owed:bool)->Option<Box<Self>> {
-        if owed || self.pixels.committed_root().is_some() || self.previous.as_deref().is_some_and(|previous|previous.picture().is_some())
-            || old.pixels.committed_root().is_none() || old.plan.extent!=self.plan.extent || old.layer_count!=self.layer_count {return Some(old);}
+    fn keep_shown(&mut self,r:&WgpuRasterizer,mut old:Box<Self>,owed:bool)->Option<Box<Self>> {
+        if self.pixels.committed_root().is_some() || self.previous.as_deref().is_some_and(|previous|previous.picture().is_some())
+            || old.plan.extent!=self.plan.extent || old.layer_count!=self.layer_count {return Some(old);}
+        if old.pixels.committed_root().is_none() {
+            if self.presentable().is_none() && let Some(geometry)=old.presentable().map(|cache|cache.geometry.clone())
+                && let Some(shown)=old.take_presented_link(&geometry) {self.stand_in_for(r,shown);}
+            return Some(old);
+        }
+        if owed {return Some(old);}
         self.stand_in_for(r,old);
+        None
+    }
+    fn take_presented_link(&mut self,geometry:&wgpu::Buffer)->Option<Box<Self>> {
+        for link in [&mut self.previous,&mut self.overview] {
+            if link.as_deref().is_some_and(|cache|cache.geometry==*geometry) {return link.take();}
+            if let Some(shown)=link.as_deref_mut().and_then(|cache|cache.take_presented_link(geometry)) {return Some(shown);}
+        }
         None
     }
 
