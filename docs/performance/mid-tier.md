@@ -635,7 +635,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | Canvas action bar show, hide and move | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |
 | Tool Options or panel content change | 90 | Current presented cadence unmeasured at 90 Hz; older UI phase timings do not qualify. | `cbfad9e5`, 2026-09-26 |
 | List scrolling: layers, brushes, filters | 90 | Not yet measured on the ctk client | |
-| Menu open and close | 90 | Application menu heading switching unmeasured on the tier canvas | [Menu interaction](../ui/window-bar.md); mouse and pen functional checks do not qualify presented frame rate |
+| Menu open and close | 90 | **Not met.** Main Menu open 72.6 fps, close 77.4, "…" open 76.6 (main 82.2), "…" close 78.4; p99 22.4–22.5 ms | [Menu open and close](#menu-open-and-close), 2026-12-20; "…" open is 3–8 fps below main; application menu heading switching unmeasured |
 | G-Pen 1536 px stroke with a pending language change | 90 | **Not met.** 56.80 fresh updates/s (52.40–56.99), completion-gap p99 32.08–34.97 ms | Language-change diagnostic below; synthetic owner replay, no scanout qualification |
 
 ## Reference Fill completion
@@ -2804,6 +2804,29 @@ another A B B A on the same tablet: 14 → 14 new interface frames per open and
 54.38 → 56.58 presents/s with the same 50.00 ms p99 gap.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/milestone-a-amended/tcl_9491g/`.
+
+## Menu open and close
+
+Measured 2026-12-20 on the MovinkPad 11 (DTHA116, 90 Hz): main `8290b99a83`
+(menus on their own popup surface) → in-window glass menus `3b58aa5857`, which
+landed rebased with this change. Release APKs with a one-line damage probe,
+four ABBA passes of six cycles each, 24 taps per motion per build, factory
+density, thermal status 0, empty 24 MP drawing. Only frames that change the
+visible menu count: main's popup surface, and in-window canvas presents with
+menu damage. Counting every surface the app presents adds main's unchanged
+canvas frames and overstates it by about 6 fps.
+
+| Motion | fps, main → glass | p99 ms | Late frames |
+| --- | ---: | ---: | ---: |
+| Main Menu open | 72.5 → 72.6 | 22.4 → 22.5 | 23% → 23% |
+| Main Menu close | one frame → 77.4 | – → 22.5 | – → 15% |
+| "…" open | 82.2 → 76.6 | 22.3 → 22.4 | 9% → 16% |
+| "…" close | 78.7 → 78.4 | 22.3 → 22.4 | 14% → 14% |
+
+"…" open is lower in all four passes (3.1–7.9 fps). Late frames on both builds
+follow late animation-frame requests on the UI thread, not GPU time; removing
+most of the canvas redraw did not raise the rate. Raw runs:
+`/mnt/localssd/menu-attr-r10/runs/r12-mp11/`.
 
 ## Renderer memory fixes
 

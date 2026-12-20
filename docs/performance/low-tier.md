@@ -617,7 +617,7 @@ optimized APK SHA-256 `e74cd6b9b8f0dc15e1beb2f5e6ff6348bae20025ebc6e1f6adbd9dca7
 | List scrolling: layers, brushes, filters | 60 | Not yet measured on the ctk client | |
 | Workspace choices: horizontal scroll | 60 | Not yet measured on the ctk client | |
 | Workspace visibility checklist: vertical scroll | 60 | Not yet measured on the ctk client | |
-| Menu open and close | 60 | Not yet measured on the ctk client | |
+| Menu open and close | 60 | **Not met.** Main Menu open 59.7 fps, close 47.8, "…" open 44.4 (main 41.6), "…" close 52.4 (main 42.1); p99 16.9–33.5 ms | [Menu open and close](#menu-open-and-close), 2026-12-20 |
 | Interface language change | 60 | Not yet measured on the ctk client | |
 
 ## Reference Fill completion
@@ -3798,6 +3798,22 @@ Gallery open and close and the rapid pinch stayed level in the same blocks:
 49.03 → 49.03, 54.80 → 54.57 and 54.18 → 54.18 presents/s.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/milestone-a-amended/tcl/`.
+
+## Menu open and close
+
+Measured 2026-12-20 on the TCL 9491G (60 Hz) with the method of the
+[mid tier](mid-tier.md#menu-open-and-close): main `8290b99a83` → in-window
+glass menus `3b58aa5857`, four ABBA passes, 24 taps per motion per build.
+
+| Motion | fps, main → glass | p99 ms | Late frames |
+| --- | ---: | ---: | ---: |
+| Main Menu open | 60.0 → 59.7 | 16.8 → 16.9 | 0% → 0% |
+| Main Menu close | one frame → 47.8 | – → 33.5 | – → 25% |
+| "…" open | 41.6 → 44.4 | 33.5 → 33.4 | 43% → 35% |
+| "…" close | 42.1 → 52.4 | 83.3 → 33.3 | 30% → 15% |
+
+Every glass pass beats every main pass on "…". Raw runs:
+`/mnt/localssd/menu-attr-r10/runs/r12-tcl/`.
 
 ## Renderer memory fixes
 
