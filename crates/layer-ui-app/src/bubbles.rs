@@ -1248,6 +1248,91 @@ mod tests {
         assert!(after.bubble_placements.iter().find(|b| b.id == id).unwrap().center[0] > c[0] + 15., "two fingers move the ring");
     }
 
+    #[test]
+    fn a_lifted_pinch_keeps_its_size_until_the_resize_is_acked() {
+        let vp = [1600., 1000.];
+        for reduced in [false, true] {
+            let mut session = make_session();
+            let grab = color_tile(&mut session);
+            let (mut host, id, c, size) = mounted_bubble(&mut session, grab);
+            host.set_reduced_motion(reduced);
+            let face = |host: &mut WorkspaceHost, now: u64| {
+                let _ = host.build_scene(vp, 1., Some(true), now);
+                crate::targets::bubble_face_rect(host.latest_layout(), id).unwrap().width
+            };
+            let mut now = 1_000_000_000;
+            let mut actions = Vec::new();
+            for step in 0..=6 {
+                for (finger, x) in [(1, -24.), (2, 24.)] {
+                    now += 8_000_000;
+                    let phase = if step == 0 { ContactPhase::Down } else { ContactPhase::Move };
+                    actions.extend(host.touch_event(finger, phase, [c[0] + x * (1. + step as f32 * 0.05) + step as f32 * 6., c[1]], vp, now).into_ui_actions());
+                }
+                let _ = face(&mut host, now);
+            }
+            let burned = host.peek_action_seq();
+            for (finger, x) in [(1, -24.), (2, 24.)] {
+                now += 8_000_000;
+                actions.extend(host.touch_event(finger, ContactPhase::Up, [c[0] + x * 1.3 + 36., c[1]], vp, now).into_ui_actions());
+            }
+            let drag_up = host.peek_action_seq();
+            assert_eq!(drag_up, burned + 1, "reduced={reduced}: lift reserves one action number before drag and resize");
+            let resize = actions.pop().filter(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Resize { .. } })).expect("the lift resizes the ring");
+            let mut held = vec![face(&mut host, now), face(&mut host, now + 8_000_000)];
+            for action in actions { session.dispatch(action).unwrap(); }
+            host.update_snapshot(snap(&mut session, None, drag_up), now + 16_000_000);
+            held.push(face(&mut host, now + 16_000_000));
+            session.dispatch(resize).unwrap();
+            let resized = snap(&mut session, None, drag_up + 1);
+            let diameter = resized.bubbles.iter().find(|b| b.view.id == id).unwrap().view.diameter;
+            assert!(diameter > size + 40., "reduced={reduced}: the pinch enlarges the ring ({size} -> {diameter})");
+            host.update_snapshot(resized, now + 16_000_000);
+            let committed = face(&mut host, now + 16_000_000);
+            for width in &held {
+                assert!(*width >= diameter - 0.01 && *width <= diameter * layer_ui_kit::components::bubble::BUBBLE_LIFTED_SCALE + 0.01,
+                    "reduced={reduced}: every frame before the resize is acked draws the pinched {diameter}, not {size}: {held:?}");
+            }
+            assert!((held[2] - committed).abs() < 0.01, "reduced={reduced}: the acked frame draws the same face: {} -> {committed}", held[2]);
+
+            let mut session = make_session();
+            let grab = color_tile(&mut session);
+            let (mut host, id, c, size) = mounted_bubble(&mut session, grab);
+            host.set_reduced_motion(reduced);
+            let face = |host: &mut WorkspaceHost, now: u64| {
+                let _ = host.build_scene(vp, 1., Some(true), now);
+                crate::targets::bubble_face_rect(host.latest_layout(), id).unwrap().width
+            };
+            let mut now = 2_000_000_000;
+            let mut actions = Vec::new();
+            for step in 0..=6 {
+                let spread = 60. - step as f32 * 5.;
+                for (finger, sign) in [(1, -1.), (2, 1.)] {
+                    now += 8_000_000;
+                    let phase = if step == 0 { ContactPhase::Down } else { ContactPhase::Move };
+                    actions.extend(host.touch_event(finger, phase, [c[0] + sign * spread, c[1]], vp, now).into_ui_actions());
+                }
+                let _ = face(&mut host, now);
+            }
+            for (finger, sign) in [(1, -1.), (2, 1.)] {
+                now += 8_000_000;
+                actions.extend(host.touch_event(finger, ContactPhase::Up, [c[0] + sign * 30., c[1]], vp, now).into_ui_actions());
+            }
+            let drag_up = host.peek_action_seq();
+            for action in actions { session.dispatch(action).unwrap(); }
+            let resized_pre_ack = snap(&mut session, None, drag_up);
+            let diameter = resized_pre_ack.bubbles.iter().find(|b| b.view.id == id).unwrap().view.diameter;
+            assert!(diameter < size - 70., "reduced={reduced}: shrink pinch reaches near min ({size} -> {diameter})");
+            host.update_snapshot(resized_pre_ack, now + 16_000_000);
+            let pre_ack = face(&mut host, now + 16_000_000);
+            host.update_snapshot(snap(&mut session, None, drag_up + 1), now + 16_000_000);
+            let committed = face(&mut host, now + 16_000_000);
+            assert!(pre_ack >= diameter - 0.01 && pre_ack <= diameter * layer_ui_kit::components::bubble::BUBBLE_LIFTED_SCALE + 0.01,
+                "reduced={reduced}: pre-ack snapshot with new diameter draws {diameter}, got {pre_ack}");
+            assert!((pre_ack - committed).abs() < 0.01,
+                "reduced={reduced}: pre-ack snapshot with new diameter matches acked frame: {pre_ack} -> {committed}");
+        }
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Device { Mouse, Touch, Pen }
     #[derive(Clone, Copy, Debug)]

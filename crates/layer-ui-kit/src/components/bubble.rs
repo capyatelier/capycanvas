@@ -9,7 +9,7 @@ use ctk::a11y::{labeled_button, labeled_node};
 use ctk_scene::{
     Color, CursorIcon, GlassMode, HitArc, Radii, Rect, ShadowCutout, ShapeKind, StrokeAlign, TextAlign,
 };
-use layer_ui::{Bead, BubbleHit, BubbleKind, BubblePresentation, ChooserKind, RING_TRACK, bubble_shadow};
+use layer_ui::{Bead, BubbleHit, BubbleKind, BubblePresentation, ChooserKind, ColorBubbleLayout, RING_TRACK, bubble_shadow};
 use layer_core::color::hdr::SdrRendition;
 use super::charts::{ColorWheelHold, paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
 use super::surface::dock_panel_shell;
@@ -55,6 +55,7 @@ pub struct BubbleVisualState {
     pub lifted: bool,
     pub homing: bool,
     pub lift_scale: f32,
+    pub diameter: Option<f32>,
     pub opacity: f32,
     pub targetable: bool,
 }
@@ -225,10 +226,23 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
     let scale = state.scale();
     let alpha = state.alpha(bubble.view.enabled);
     let sp = |pt: [f32; 2]| [pt[0] * scale, pt[1] * scale];
+    let target = state.diameter.filter(|&d| (d - bubble.view.diameter).abs() > 1e-4);
+    let pinch_ratio = target.map_or(1., |d| d / bubble.view.diameter.max(1.));
+    let color = bubble.view.color.map(|layout| match target {
+        Some(diameter) => ColorBubbleLayout::new(diameter, layout.intensity.is_some()),
+        None => layout,
+    });
+    let outward = |p: [f32; 2]| match (bubble.view.color, color) {
+        (Some(from), Some(to)) if target.is_some() => {
+            let grow = 1. + (to.radius_at(p, 0.) - from.radius_at(p, 0.)) / p[0].hypot(p[1]).max(f32::EPSILON);
+            p.map(|v| v * grow)
+        }
+        _ => p,
+    };
     let fw = bubble.view.face[0] * scale;
     let (base_face_rect, base_radii, shape) = bubble_face(bubble, theme);
-    let face_rect = base_face_rect.scale(scale);
-    let radii = base_radii.scale(scale);
+    let face_rect = base_face_rect.scale(scale * pinch_ratio);
+    let radii = base_radii.scale(scale * pinch_ratio);
     let mut bounds = face_rect;
     let halo_style = theme.surface_style(CapySurface::BubbleHalo, ctx.tone);
     let face_target = hit(face);
@@ -317,8 +331,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
     let face_style = theme.surface_style(face_class, ctx.tone);
     let face_state = if bubble.view.highlights(BubbleHit::Face) { state.face } else { state.face.with(Interaction::HOVER, false).with(Interaction::PRESSED, false) };
     let face_tint = mul_alpha(theme.state_tint(face_style.tint, face_state, 0.07, 0.14), alpha);
-    if let (Some(layout), Some(color)) = (bubble.view.color, &bubble.color) {
-        let arc = color.intensity.geometry;
+    if let Some(layout) = color && let Some(arc) = layout.intensity {
         let angle = arc.end_angle();
         ctx.glass_arc(GlassArcSpec {
             center: [0.; 2], radius: arc.radius * scale, start_angle: angle,
@@ -392,16 +405,17 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
                 });
             }
         }
-    } else if let (Some(layout), Some(colors)) = (bubble.view.color, &bubble.wheel) {
+    } else if let (Some(layout), Some(colors)) = (color, &bubble.wheel) {
         let (headroom, rendition) = wheel_display;
         let wheel_size = layout.wheel_size() * scale;
         let wheel = square_at([0.; 2], wheel_size);
         let hold = ColorWheelHold { key: ctk::hash_key(("bubble-wheel", id)), hold: bubble.hold.as_ref() };
         let intensity_thumb = paint_color_wheel(ctx, theme, wheel, colors, headroom, rendition, hold);
         ctx.shaped_hit(wheel, ShapeKind::Circle, Radii::uniform(wheel_size * 0.5), idle_cursor, hit(BubblePart::Wheel { id }));
-        if let Some(color) = &bubble.color {
+        if let (Some(color), Some(arc)) = (&bubble.color, layout.intensity) {
             let intensity = &color.intensity;
-            let arc = intensity.geometry;
+            let zero = if target.is_none() { intensity.zero } else { arc.zero_tick(intensity.range) };
+            let marker = if target.is_none() { intensity.point } else { arc.point(intensity.geometry.fraction(intensity.point)) };
             let extent = (arc.radius + arc.width * 0.5 + 3.) * scale;
             let rect = square_at([0.; 2], extent * 2.);
             let angle = arc.end_angle();
@@ -410,9 +424,9 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             let shift = if headroom > 0. && headroom <= 1. { rendition.exposure } else { 0. };
             paint_hdr_arc_cmd(ctx, rect, [base[0], base[1], base[2], intensity.range[0] + shift, intensity.range[1] + shift,
                 arc.radius * scale, arc.width * scale, angle, extent, extent, headroom, rendition.headroom]);
-            paint_hdr_zero_tick_segment(ctx, theme, sp(intensity.zero[0]), sp(intensity.zero[1]));
+            paint_hdr_zero_tick_segment(ctx, theme, sp(zero[0]), sp(zero[1]));
             let gain = intensity.stops.exp2();
-            paint_color_marker(ctx, theme, sp(intensity.point), arc.marker_radius * scale * intensity_thumb,
+            paint_color_marker(ctx, theme, sp(marker), arc.marker_radius * scale * intensity_thumb,
                 [base[0] * gain, base[1] * gain, base[2] * gain, 1.], headroom, rendition);
             let b = layout.bounds();
             bounds = bounds.union(Rect::new(b.x, b.y, b.width, b.height).scale(scale));
@@ -467,7 +481,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             continue;
         }
         let bead_alpha = p.alpha * alpha;
-        let bead_rect = square_at(sp(p.center), p.size * scale);
+        let bead_rect = square_at(sp(outward(p.center)), p.size * scale);
         let halo_w = (if bead.selected || p.bead == Bead::Foreground {
             BEAD_HALO_SELECTED
         } else {
@@ -544,7 +558,8 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
 
     if let Some(name) = &bubble.view.pill {
         let b = bubble.pill;
-        let pill = Rect::new(b.x, b.y, b.width, b.height).scale(scale);
+        let [x, y] = outward([b.x + b.width * 0.5, b.y + b.height * 0.5]);
+        let pill = Rect::new(x - b.width * 0.5, y - b.height * 0.5, b.width, b.height).scale(scale);
         let style = theme.surface_style(CapySurface::BubbleReadout, ctx.tone);
         let ink = c.text.with_alpha(alpha);
         ctx.declare(pill).shape(ShapeKind::Circle).radii(Radii::uniform(pill.height * 0.5))
@@ -740,6 +755,7 @@ mod tests {
             lifted: false,
             homing: false,
             lift_scale: 1.0,
+            diameter: None,
             opacity: 1.0,
             targetable: true,
         };
@@ -802,7 +818,7 @@ mod tests {
             layer_ui::ChooserItem { kind: ChooserKind::Brush, center: [0., 60.], label: "Ink".into(), icon: "brush-symbolic",
             preview: None, selected: false, shown: false, enabled: true, tag: layer_ui::Bounds::default() }];
         let state = BubbleVisualState { face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: false,
-            homing: false, lift_scale: 1.0, opacity: 1.0, targetable: true };
+            homing: false, lift_scale: 1.0, diameter: None, opacity: 1.0, targetable: true };
         let (_, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, (0., SdrRendition::default()),
             state, &BubbleMotionFrame::still(&bubble), None, test_hit));
         let tag = Rect::new(-30., -100., 60., 26.);
@@ -824,6 +840,7 @@ mod tests {
             lifted: false,
             homing: true,
             lift_scale: 1.0,
+            diameter: None,
             opacity: 1.0,
             targetable: true,
         };
@@ -853,6 +870,7 @@ mod tests {
             lifted: true,
             homing: false,
             lift_scale: BUBBLE_LIFTED_SCALE,
+            diameter: None,
             opacity: 1.0,
             targetable: true,
         };
@@ -877,6 +895,57 @@ mod tests {
                 if (blur_radius - bubble_shadow(true)[0] * BUBBLE_LIFTED_SCALE).abs() < 0.05
                     && (color[3] - bubble_shadow(true)[2]).abs() < 0.01
         )));
+    }
+
+    fn color_bubble(size: f32, hdr: bool) -> BubblePresentation {
+        let layout = layer_ui::ColorBubbleLayout::new(size, hdr);
+        let mut bubble = sample_bubble();
+        bubble.view = BubbleView { kind: BubbleKind::Color, diameter: size, face: [size; 2], color: Some(layout), pill: Some("Palette".into()),
+            rings: Vec::new(), readout: None, dots: Vec::new(), beads: Vec::new(), ..bubble.view };
+        (bubble.rings, bubble.dots, bubble.pill, bubble.wheel) = (Vec::new(), Vec::new(), layout.palette_bounds(), Some(layer_ui::ColorState::default()));
+        bubble.color = layout.intensity.map(|geometry| layer_ui::BubbleColorPresentation {
+            bounds: layout.bounds(), outline: Vec::new(), glass: [0.; 4],
+            intensity: layer_ui::BubbleIntensityPresentation { geometry, path: Vec::new(), point: geometry.point(0.4), zero: geometry.zero_tick([-2., 6.]),
+                range: [-2., 6.], stops: 1.2, ramp: Vec::new(), marker: [1.; 4], label: String::new(), text: String::new(), enabled: true },
+        });
+        bubble
+    }
+
+    fn drawn_geometry(bubble: &BubblePresentation, diameter: Option<f32>) -> Vec<(u8, Vec<f32>)> {
+        let theme = CapyTheme::dark_default();
+        let state = BubbleVisualState { face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: true,
+            homing: false, lift_scale: BUBBLE_LIFTED_SCALE, diameter, opacity: 1.0, targetable: true };
+        let (_, cmds) = capture([800.0, 800.0], |ctx| paint_bubble(ctx, &theme, bubble, BubbleTextures::default(), |_| None,
+            (1., SdrRendition::default()), state, &BubbleMotionFrame::still(bubble), None, test_hit));
+        cmds.iter().map(|c| match c {
+            DrawCmd::QuadSdf { rect, .. } => (0, rect.to_array().to_vec()),
+            DrawCmd::ShadowSdf { rect, offset, blur_radius, .. } => (1, [&rect.to_array()[..], offset, &[*blur_radius]].concat()),
+            DrawCmd::GlassPanel { rect, .. } => (2, rect.to_array().to_vec()),
+            DrawCmd::GlassArc { radius, thickness, start_angle, sweep_angle, .. } => (3, vec![*radius, *thickness, *start_angle, *sweep_angle]),
+            DrawCmd::StrokeQuad { rect, width, .. } => (4, [&rect.to_array()[..], &[*width]].concat()),
+            DrawCmd::Custom(draw) => (5, draw.rect.to_array().to_vec()),
+            DrawCmd::Icon { rect, .. } => (6, rect.to_array().to_vec()),
+            DrawCmd::TextRun(run) => (7, run.rect.to_array().to_vec()),
+            DrawCmd::Polyline { vertices, .. } => (8, vertices.iter().flat_map(|v| [v.pos[0], v.pos[1], v.width]).collect()),
+            other => panic!("unexpected bubble command {other:?}"),
+        }).collect()
+    }
+
+    #[test]
+    fn a_pinched_color_bubble_paints_the_layout_it_commits() {
+        for hdr in [false, true] {
+            for (size, pinch) in [(216., 1.6), (216., 0.62), (344., 1.02)] {
+                let target = layer_ui::pinched_size(size, pinch);
+                let pinched = drawn_geometry(&color_bubble(size, hdr), Some(target));
+                let committed = drawn_geometry(&color_bubble(target, hdr), None);
+                assert_eq!(pinched.len(), committed.len(), "hdr {hdr}, {size} × {pinch}: the same commands as the committed bubble");
+                for ((kind, drawn), (expected_kind, expected)) in pinched.iter().zip(&committed) {
+                    assert_eq!(kind, expected_kind, "hdr {hdr}, {size} × {pinch}");
+                    assert!(drawn.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3),
+                        "hdr {hdr}, {size} × {pinch}: command {kind} drew {drawn:?}, the committed bubble draws {expected:?}");
+                }
+            }
+        }
     }
 
     #[test]

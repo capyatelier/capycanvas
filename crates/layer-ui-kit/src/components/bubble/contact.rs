@@ -26,11 +26,11 @@ pub trait BubbleBinding: Sized {
 #[derive(Clone, Copy, Debug)]
 enum Contact {
     Face(BubbleHit), Drag, Rim, Adjust(BubbleHit, BubbleAdjustment), Reset(BubbleHit, [f32; 2]), Button(BubblePart),
-    Pair { spread: f32, pinch: Option<f32> }, Pull { grab: BubbleGrab, pull: PullOut },
+    Pair { spread: f32, pinch: Option<(f32, f32)> }, Pull { grab: BubbleGrab, pull: PullOut },
 }
 impl Contact {
     fn moves_bubble(self) -> bool { matches!(self, Self::Drag | Self::Rim | Self::Pair { .. }) || matches!(self, Self::Pull { pull, .. } if pull.is_pulled()) }
-    fn pinch(self) -> f32 { if let Self::Pair { pinch: Some(pinch), .. } = self { pinch } else { 1. } }
+    fn pinch(self) -> Option<(f32, f32)> { if let Self::Pair { pinch, .. } = self { pinch } else { None } }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +60,7 @@ pub struct BubbleInteraction {
     fade: RetainedTweens<u32, f32>,
     motion: BubbleMotions,
     last_adjust_click: DoubleClickTracker<BubblePart>,
+    released_pinch: Option<(u32, f32, u64)>,
     acked: u64, now_ns: u64, work_area: Option<Bounds>, reduced: bool,
 }
 
@@ -154,8 +155,14 @@ impl BubbleInteraction {
         }
     }
     pub fn reconcile(&mut self, acked: u64) -> bool {
-        self.acked = self.acked.max(acked);
-        DirectDrag::reconcile_slot(&mut self.contact, self.now_ns, self.acked) | self.glides.reconcile(self.acked)
+        let acked = self.acked.max(acked);
+        self.acked = acked;
+        DirectDrag::reconcile_slot(&mut self.contact, self.now_ns, acked) | self.glides.reconcile(acked)
+            | self.released_pinch.take_if(|&mut (_, _, floor)| acked >= floor).is_some()
+    }
+    fn preview_diameter(&self, id: u32, press: Option<Contact>) -> Option<f32> {
+        press.and_then(Contact::pinch).map(|(_, diameter)| diameter)
+            .or_else(|| self.released_pinch.filter(|&(held, _, floor)| held == id && self.acked < floor).map(|(_, diameter, _)| diameter))
     }
     fn active_press(&self, placement: BubblePlacement) -> Option<&DirectDrag<BubblePress>> {
         self.contact.as_ref().filter(|d| d.payload.id == Some(placement.id) || (d.payload.id.is_none() && d.payload.contact.moves_bubble() && placement.lifted))
@@ -210,7 +217,8 @@ impl BubbleInteraction {
             face: state_of(BubblePart::Face { id }, ids.root),
             history_halves: [0, 1].map(|index| state_of(BubblePart::HistoryHalf { id, index }, ids.half(index))),
             lifted: p.lifted, homing: p.homing,
-            lift_scale: self.lift.sample(&id, if p.lifted { super::BUBBLE_LIFTED_SCALE } else { 1.0 }) * press.map_or(1., Contact::pinch) * (0.6 + 0.4 * face_in),
+            lift_scale: self.lift.sample(&id, if p.lifted { super::BUBBLE_LIFTED_SCALE } else { 1.0 }) * (0.6 + 0.4 * face_in),
+            diameter: self.preview_diameter(id, press),
             opacity: opacity * face_in, targetable: self.fade.target(&id).is_none_or(|target| target >= 1.) && opacity > FADED_BUBBLE,
         }
     }
@@ -230,7 +238,8 @@ impl BubbleInteraction {
         let mut update = Update::consumed();
         if gesture.first && let Some(pair) = gesture.pair {
             let (center, scale) = super::bubble_pose(down.face, down.presented);
-            let (pinch, origin) = ((down.presented.view.kind == BubbleKind::Color).then_some(1.), pair_center(pair.origins));
+            let size = down.presented.view.diameter.max(1.);
+            let (pinch, origin) = ((down.presented.view.kind == BubbleKind::Color).then_some((size, size)), pair_center(pair.origins));
             self.glides.retain(|key| *key != Some(id));
             let press = BubblePress { id: Some(id), center, scale, contact: Contact::Pair { spread: pair_spread(pair.origins), pinch } };
             self.contact = Some(DirectDrag::start(press, origin, center, None, gesture.device_ns, gesture.now_ns));
@@ -238,9 +247,8 @@ impl BubbleInteraction {
         }
         let Some(drag) = self.contact.as_mut().filter(|d| d.payload.id == Some(id) && d.is_held() && d.payload.contact.moves_bubble()) else { return update };
         let point = if let Some(pair) = gesture.pair {
-            if let Contact::Pair { spread, pinch: Some(pinch) } = &mut drag.payload.contact {
-                let size = down.presented.view.diameter.max(1.);
-                *pinch = pinched_size(size, pair_spread(pair.current) / *spread) / size;
+            if let Contact::Pair { spread, pinch: Some((start, target)) } = &mut drag.payload.contact {
+                *target = pinched_size(*start, pair_spread(pair.current) / *spread);
             }
             pair_center(pair.current)
         } else { drag.current() };
@@ -250,11 +258,15 @@ impl BubbleInteraction {
                 update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Move, point, viewport, None)).with_rebuild()
             }
             PointerPhase::Up => {
-                let scale = drag.payload.contact.pinch();
-                let resized = (scale - 1.).abs() > 0.01;
-                let velocity = self.release_contact(point, &spec, gesture.device_ns, gesture.now_ns, placements, next_action_seq() + u64::from(resized));
+                let resize = drag.payload.contact.pinch().and_then(|(start, target)| {
+                    let scale = target / start;
+                    ((scale - 1.).abs() > 0.01).then_some((target, scale))
+                });
+                let floor = next_action_seq() + 1 + u64::from(resize.is_some());
+                if let Some((diameter, _)) = resize { self.released_pinch = Some((id, diameter, floor)); }
+                let velocity = self.release_contact(point, &spec, gesture.device_ns, gesture.now_ns, placements, floor);
                 let update = update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Up, point, viewport, Some(velocity))).with_rebuild();
-                if resized { update.with_intent(I::resize(id, scale)) } else { update }
+                if let Some((_, scale)) = resize { update.with_intent(I::resize(id, scale)) } else { update }
             }
             _ => { self.contact = None; update.with_intent(I::drag(BubbleGrab::Bubble { id }, C::Cancel, point, viewport, None)).with_rebuild() }
         }
