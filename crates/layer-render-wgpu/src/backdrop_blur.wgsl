@@ -246,6 +246,7 @@ fn region_contrast_vertex(
             options.y = 2.0;
         } else if state == 2 {
             options.y = 1.0;
+            options.z = 0.0;
             direction = 0.0;
         } else {
             let pixel = region_pixel(index, area);

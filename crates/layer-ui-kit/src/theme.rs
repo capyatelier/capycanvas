@@ -353,7 +353,7 @@ pub struct HeaderGlass {
 }
 
 impl HeaderGlass {
-    fn new(contrast: layer_ui::GlassContrast, surround: Color, [tabbar, switcher, panel]: [Color; 3], text: Color) -> Self {
+    fn new(contrast: layer_ui::GlassContrast, surround: Color, [tabbar, panel]: [Color; 2], text: Color) -> Self {
         let pill = GlassContrast {
             ink: contrast.ink,
             side: if contrast.lighter { ContrastSide::Lighter } else { ContrastSide::Darker },
@@ -366,11 +366,19 @@ impl HeaderGlass {
         };
         let stepped = |magnitude, prefer, mode| GlassContrast { step: Some(ContrastStep { magnitude, prefer, mode }), ..pill };
         let panel_prefer = if contrast.panel_toward > 0.0 { StepDirection::TowardInk } else { StepDirection::AwayFromInk };
-        let switcher_prefer = if contrast.lighter { StepDirection::AwayFromInk } else { StepDirection::TowardInk };
+        let switcher = if contrast.lighter {
+            stepped(contrast.switcher, StepDirection::AwayFromInk, StepMode::SurroundOnly)
+        } else {
+            GlassContrast {
+                headroom: contrast.panel_headroom,
+                chroma_cut: contrast.panel_chroma_cut,
+                ..stepped(contrast.panel_toward.abs(), panel_prefer, StepMode::SurroundOnly)
+            }
+        };
         Self {
             pill,
             hover: stepped(contrast.hover, StepDirection::TowardInk, StepMode::Probed),
-            switcher: stepped(contrast.switcher, switcher_prefer, StepMode::SurroundOnly),
+            switcher,
             strip: GlassContrast { floor: contrast.strip_floor, headroom: contrast.strip_headroom, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.switcher, StepDirection::AwayFromInk, StepMode::Fixed) },
             tab_hover: GlassContrast { headroom: contrast.strip_headroom + contrast.hover, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.hover, StepDirection::TowardInk, StepMode::Fixed) },
             panel: GlassContrast {
@@ -381,7 +389,7 @@ impl HeaderGlass {
                 ..pill
             },
             hover_fallback: alpha_over(surround, text, HEADER_HOVER_TINT),
-            switcher_fallback: switcher,
+            switcher_fallback: if contrast.lighter { tabbar } else { panel },
             strip_fallback: tabbar,
             panel_fallback: panel,
         }
@@ -587,7 +595,7 @@ impl CapyPalette {
             card_far_shadow: color_from_glass(palette.lines.settings.card_far_shadow),
             dialog_highlight: color_from_glass(palette.lines.settings.highlight),
             header_glass: palette.glass.contrast.map(|contrast| HeaderGlass::new(
-                contrast, color_from_hex(palette.bg, 1.0), [color_from_hex(palette.tabbar, 1.0), color_from_hex(palette.switcher, 1.0), opaque_over(palette.glass.panel, palette.bg)], color_from_hex(palette.text, 1.0))),
+                contrast, color_from_hex(palette.bg, 1.0), [color_from_hex(palette.tabbar, 1.0), opaque_over(palette.glass.panel, palette.bg)], color_from_hex(palette.text, 1.0))),
             blur_levels: palette.glass.blur.levels,
             blur_offset: palette.glass.blur.offset,
         }

@@ -260,7 +260,6 @@ pub struct ThemePalette {
     pub bg: HexColor,
     pub panel: HexColor,
     pub tabbar: HexColor,
-    pub switcher: HexColor,
     pub input: HexColor,
     pub view: HexColor,
     pub settings: HexColor,
@@ -348,7 +347,6 @@ impl Settings {
         let input = surface([51; 3], [250; 3]);
         let view = surface([43; 3], [228; 3]);
         let tabbar = surface([46; 3], [210; 3]);
-        let switcher = surface([56; 3], [210; 3]);
         let selection = surface([82; 3], [213; 3]).tint(accent, 0.0);
         let header_selection = header.tint(accent, 0.0);
         let settings = surface([51; 3], if android { [250; 3] } else { [250, 250, 251] });
@@ -361,7 +359,6 @@ impl Settings {
             bg,
             panel,
             tabbar,
-            switcher,
             input,
             view,
             settings,
@@ -387,7 +384,7 @@ impl Settings {
             checker_dark: TRANSPARENCY_CHECKER[1],
             lines: Lines::new(dark, [settings, bg, panel, sidebar], text),
             surround_linear: bg.linear(),
-            glass: crate::GlassPalette::new(self.transparency, dark, bg, panel, [tabbar, switcher], selection, header_selection, text),
+            glass: crate::GlassPalette::new(self.transparency, dark, bg, panel, tabbar, selection, header_selection, text),
         }
     }
 }

@@ -29,7 +29,7 @@ macro_rules! deliberate {
 }
 
 pub(super) const OWNER_SQUIRCLE: &str = "owner 12-08: \"change any remaining circle border radii to squircle such as dialog corners paper preview box, etc, note this is departure from gtk. only keep circle radii where intentional like te bubbles shoudl keep the circle motif\"";
-pub(super) const OWNER_SWITCHER: &str = "owner 12-19: \"in dark mode, the default bg color of workspace switcher is a bit darker than bg color, change it to be a bit lighter\"";
+pub(super) const OWNER_SWITCHER: &str = "owner 12-20: \"in dark mode, make the workspace switch bg and related glass elements default color over bg same as panel over bg, lightmode unchanged\"";
 pub(super) const OWNER_BUBBLE_GLASS: &str = "owner 12-19: \"update the bubbles themselves (specifically brush and color picker bubbles) to adopt this same glass scheme as the workspace switcher. Now I think they follow panels. keep the layers bubble following panel glass for now.\"";
 
 mod rows;

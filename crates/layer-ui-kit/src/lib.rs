@@ -465,7 +465,11 @@ mod tests {
         assert!(header_glass.switcher.step.is_some_and(|step| step.mode == ctk_scene::StepMode::SurroundOnly && step.prefer == ctk_scene::StepDirection::AwayFromInk));
         assert!(!header_glass.switcher.probes());
         assert!(header_glass.hover.probes());
-        assert!(dark.palette.header_glass.unwrap().switcher.step.is_some_and(|step| step.mode == ctk_scene::StepMode::SurroundOnly && step.prefer == ctk_scene::StepDirection::TowardInk));
+        let dark_glass = dark.palette.header_glass.unwrap();
+        assert_eq!((dark_glass.switcher.headroom, dark_glass.switcher.chroma_cut, dark_glass.switcher.floor),
+            (dark_glass.panel.headroom, dark_glass.panel.chroma_cut, dark_glass.pill.floor));
+        assert!(dark_glass.switcher.step.is_some_and(|step| step.mode == ctk_scene::StepMode::SurroundOnly
+            && dark_glass.panel.step.is_some_and(|panel| (step.magnitude, step.prefer) == (panel.magnitude, panel.prefer))));
         assert_eq!((glass_doc.tab_fill, glass_doc.selected_contrast.map(|fill| fill.rule)), (Color::TRANSPARENT, Some(header_glass.panel)));
         assert_eq!(glass_doc.text.weight, 600.0, "the selected drawing tab is told apart by its semibold title too");
         let strip = |theme: &CapyTheme| theme.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Opaque, Interaction::NONE).strip_contrast;
@@ -474,42 +478,97 @@ mod tests {
     }
 
     #[test]
-    fn workspace_switcher_glass_rests_lighter_than_the_surround_and_the_dock_strip_keeps_the_tab_bar_side() {
-        use layer_ui::Transparency;
-        let lightness = |c: Color| layer_core::color::oklab::to_lab([0, 1, 2].map(|i| layer_core::color::RgbSpace::Srgb.decode(f64::from(c.0[i]))))[0] as f32;
-        let over_surround = |rule: ctk_scene::GlassContrast, surround: f32| {
-            let [ink, signed_gap, floor, toward] = rule.rule();
-            let side = signed_gap.signum();
-            let limit = if side > 0.0 { 1.0 - ink } else { ink } - rule.headroom;
-            ink + side * ((side * (surround - ink)).max(signed_gap.abs()) - toward).clamp(floor, limit)
-        };
-        for theme in [Theme::Light, Theme::Dark] {
-            for base in theme.base_choices() {
+    fn dark_switcher_glass_matches_panel_over_background_while_light_and_dock_strip_stay_unchanged() {
+        use layer_ui::{HexColor, Transparency};
+        let close3 = |a: [f32; 3], b: [f32; 3], tol: f32| (0..3).all(|i| (a[i] - b[i]).abs() <= tol);
+        let dark_bases = [
+            Theme::Dark.base_choices()[0],
+            Theme::Dark.base_choices()[1],
+            Theme::Dark.base_choices()[2],
+            Theme::Dark.base_choices()[3],
+            HexColor([0; 3]),
+            HexColor([0x20, 0x30, 0x48]),
+        ];
+        for (theme, bases) in [(Theme::Dark, dark_bases.as_slice()), (Theme::Light, Theme::Light.base_choices().as_slice())] {
+            for &base in bases {
                 for transparency in [Transparency::Off, Transparency::Low, Transparency::Medium, Transparency::High] {
                     let mut settings = Settings { transparency, ..Settings::default() };
                     if theme == Theme::Dark { settings.dark_base = base } else { settings.light_base = base }
-                    let t = CapyTheme::for_theme(&settings, theme, Platform::Gtk);
-                    let c = t.palette;
-                    let surround = lightness(c.surround);
-                    let switcher = t.surface_style(CapySurface::HeaderWorkspaces, SurfaceTone::Glass);
-                    let menu = t.surface_style(CapySurface::MenuWorkspaces, SurfaceTone::Glass).tint;
-                    let strip = t.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Glass, Interaction::NONE).strip_contrast;
-                    let case = format!("{theme:?} {base:?} {transparency:?}");
-                    let mut rests = vec![lightness(c.surround.alpha_over(menu, menu.0[3]))];
-                    match (switcher.contrast, strip) {
-                        (Some(fill), Some(strip)) => {
-                            rests.extend([over_surround(fill.rule, surround), lightness(fill.fallback)]);
-                            let [step, strip_step] = [fill.rule, strip.rule].map(|rule| rule.step.expect("stepped"));
-                            assert_eq!((strip_step.prefer, strip.fallback), (ctk_scene::StepDirection::AwayFromInk, c.tabbar_opaque), "{case}: the dock strip rests on the tab bar's side");
-                            assert_eq!(step.magnitude, strip_step.magnitude, "{case}");
-                            if theme == Theme::Light {
-                                assert_eq!((step.prefer, fill.fallback), (strip_step.prefer, c.tabbar_opaque), "{case}: light keeps the tab bar's step");
+                    let pal = settings.palette(theme, Platform::Gtk, None);
+                    for hc in [false, true] {
+                        let t = CapyTheme::from_palette(&pal, theme == Theme::Dark).with_high_contrast(hc);
+                        let c = t.palette;
+                        let case = format!("{theme:?} {base} {transparency:?} hc={hc}");
+                        let panel = t.surface_style(CapySurface::Panel, SurfaceTone::Glass);
+                        let switcher = t.surface_style(CapySurface::HeaderWorkspaces, SurfaceTone::Glass);
+                        let menu = t.surface_style(CapySurface::MenuWorkspaces, SurfaceTone::Glass);
+                        let strip = t.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Glass, Interaction::NONE).strip_contrast;
+                        for related in [CapySurface::BubbleFace, CapySurface::BubbleHalo, CapySurface::BubbleReadout] {
+                            let style = t.surface_style(related, SurfaceTone::Glass);
+                            assert_eq!((style.tint, style.contrast), (switcher.tint, switcher.contrast), "{case}: {related:?} shares switcher glass");
+                        }
+                        if theme == Theme::Dark {
+                            assert_eq!(switcher.tint, panel.tint, "{case}: dark switcher tint matches panel");
+                            assert_eq!(menu.tint, panel.tint, "{case}: dark menu switcher tint matches panel");
+                            let sw_comp = c.surround.alpha_over(switcher.tint, switcher.tint.0[3]);
+                            let panel_comp = c.surround.alpha_over(panel.tint, panel.tint.0[3]);
+                            assert_eq!(sw_comp, panel_comp, "{case}: dark switcher glass composite matches panel");
+                            match (switcher.contrast, panel.contrast, strip) {
+                                (Some(sw_fill), Some(panel_fill), Some(strip_fill)) => {
+                                    assert_eq!(sw_fill.fallback, panel_fill.fallback, "{case}: dark switcher fallback matches panel");
+                                    assert_eq!(sw_fill.rule.floor, c.header_glass.unwrap().pill.floor, "{case}: dark switcher keeps the pill floor");
+                                    assert_eq!(sw_fill.rule.step.unwrap().mode, ctk_scene::StepMode::SurroundOnly, "{case}");
+                                    assert_eq!(panel_fill.rule.step.unwrap().mode, ctk_scene::StepMode::Fixed, "{case}");
+                                    let expected = ctk_scene::GlassContrast {
+                                        floor: sw_fill.rule.floor,
+                                        step: panel_fill.rule.step.map(|step| ctk_scene::ContrastStep { mode: ctk_scene::StepMode::SurroundOnly, ..step }),
+                                        ..panel_fill.rule
+                                    };
+                                    assert_eq!(sw_fill.rule, expected, "{case}: dark switcher rule matches panel except mode and floor");
+                                    let contrast = pal.glass.contrast.unwrap();
+                                    let resting = (contrast.ink - pal.bg.oklab()[0] as f32).max(contrast.gap);
+                                    let panel_depth = resting - contrast.panel_toward;
+                                    assert!(panel_depth >= sw_fill.rule.floor && panel_depth >= panel_fill.rule.floor,
+                                        "{case}: panel resting depth {panel_depth} must sit at or above both floors ({}, {})", sw_fill.rule.floor, panel_fill.rule.floor);
+                                    let strip_step = strip_fill.rule.step.expect("strip stepped");
+                                    assert_eq!((strip_step.prefer, strip_fill.fallback), (ctk_scene::StepDirection::AwayFromInk, c.tabbar_opaque), "{case}: dock strip keeps tab bar side");
+                                }
+                                (None, None, None) => {
+                                    assert_eq!(switcher.tint, c.panel_opaque, "{case}: dark Off switcher is opaque panel");
+                                }
+                                other => panic!("{case}: mismatched contrast presence: {other:?}"),
+                            }
+                        } else {
+                            let bg = pal.bg.0.map(|v| f32::from(v) / 255.0);
+                            let tabbar = pal.tabbar.0.map(|v| f32::from(v) / 255.0);
+                            let want_mix = if transparency.enabled() {
+                                [0, 1, 2].map(|i| tabbar[i] * 0.75 + bg[i] * 0.25)
+                            } else {
+                                tabbar
+                            };
+                            let sw_comp = c.surround.alpha_over(switcher.tint, switcher.tint.0[3]);
+                            assert!(close3([sw_comp.0[0], sw_comp.0[1], sw_comp.0[2]], want_mix, 1.0 / 255.0),
+                                "{case}: light switcher composite {sw_comp:?} != {want_mix:?}");
+                            match (switcher.contrast, strip) {
+                                (Some(sw_fill), Some(strip_fill)) => {
+                                    let sw_step = sw_fill.rule.step.expect("light switcher stepped");
+                                    let strip_step = strip_fill.rule.step.expect("light strip stepped");
+                                    assert_eq!(sw_step, ctk_scene::ContrastStep {
+                                        magnitude: pal.glass.contrast.unwrap().switcher,
+                                        prefer: ctk_scene::StepDirection::AwayFromInk,
+                                        mode: ctk_scene::StepMode::SurroundOnly,
+                                    }, "{case}: light switcher keeps tab bar step");
+                                    assert_eq!((sw_fill.rule.headroom, sw_fill.rule.chroma_cut, sw_fill.fallback), (0.0, 0.0, c.tabbar_opaque), "{case}: light switcher unchanged");
+                                    assert_eq!((strip_step.prefer, strip_step.magnitude, strip_fill.fallback),
+                                        (ctk_scene::StepDirection::AwayFromInk, sw_step.magnitude, c.tabbar_opaque), "{case}: light dock strip unchanged");
+                                }
+                                (None, None) => {
+                                    assert_eq!(switcher.tint, c.tabbar_opaque, "{case}: light Off switcher is opaque tab bar");
+                                }
+                                other => panic!("{case}: mismatched light contrast presence: {other:?}"),
                             }
                         }
-                        (None, None) => rests.push(lightness(switcher.tint)),
-                        other => panic!("{case}: the switcher and dock strip share the glass mode: {other:?}"),
                     }
-                    assert!(rests.iter().all(|&rest| rest > surround + 0.01), "{case}: the switcher rests lighter than the surround {surround}: {rests:?}");
                 }
             }
         }

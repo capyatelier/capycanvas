@@ -28,7 +28,7 @@ in the table is transformed per channel using the same rule as a grey.
 | Canvas surround, GPU-unavailable background | `#333333` = B | `#b8b8b8` = B | Chosen base |
 | Panel bodies, selected tabs and concave joins, tool ribbons, expanded drawers, popovers/menus | `#414141` = mix(B,W,14/204) | `#ededed` = mix(B,W,53/71) | Regenerate |
 | Inactive tab bar | `#2e2e2e` = mix(B,K,5/51) | `#d2d2d2` = mix(B,W,26/71) | Regenerate |
-| Workspace switcher well | mix(S, B, 25%), S = `#383838` = mix(B,W,5/204) | mix(tab bar, B, 25%), S = tab bar | Glass chip, S at transparency Off; see [panel transparency](panel-transparency.md) |
+| Workspace switcher well | Panel body (`#414141` = mix(B,W,14/204)) | mix(tab bar, B, 25%), tab bar at Off | Glass surface; see [panel transparency](panel-transparency.md) |
 | Title-bar controls, bars, menu labels, drawing-tab strip, readouts, Zen Capy, footer zoom/HDR/proof status | B | B | Glass chip: opaque at transparency Off, translucent otherwise |
 | Selected workspace and title-bar tool | Accent tint of reference grey 82 (`#40546e` from `#3584e4`) | Accent tint of reference grey 196 (`#afc6e5`) | See [Accent color](#accent-color); stays visible on the light title-bar well |
 | Selected drawing tab | Panel body, opaque | Same | Matches selected panel tabs |

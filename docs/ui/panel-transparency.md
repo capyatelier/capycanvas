@@ -104,8 +104,9 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     against it.
   - Hover steps a title-bar control's whole body toward the text by a fixed
     amount that gives the hover color over the base. The switcher well rests
-    lighter than the base by the tab bar's amount: away from the text in light
-    themes, toward it in dark ones. One direction holds for the whole control: it
+    at the panel color over the base in dark themes and lighter than the base by
+    the tab bar's amount in light themes; over paper it drops that step and the
+    panel's chroma cut. One direction holds for the whole control: it
     takes the other when its own would pass the .32 floor or the color range at
     any of up to 16 × 8 probes of the blurred artwork under it. Each pixel then
     clamps its own step to that floor and range, so a dip between probes keeps
@@ -132,9 +133,10 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     soft edges never meet. A selected tab scrolled narrower than the strip's
     corner shows the strip there.
   - Without a canvas behind them they show the base color, tab strips show the
-    tab bar color, the switcher, the floating bars, toolbars docked at an
-    edge's start, center or end and tool bubbles other than layers show the
-    switcher color, and panel bodies the panel color.
+    tab bar color, panel bodies show the panel color, and the switcher, the
+    floating bars, toolbars docked at an edge's start, center or end and tool
+    bubbles other than layers show the panel color in dark themes and the tab
+    bar color in light themes.
   - When a drawing opens, its panels fade in as glass over one picture of the
     drawing at its final place, so they look the same once the canvas replaces
     it. The fade waits until the glass shaders are ready.

@@ -150,7 +150,7 @@ fn glass_contrast_body(linear_srgb: vec3<f32>, rule: vec4<f32>, chroma_falloff: 
     }
     let lightness = rule.x + side * depth;
     let ratio = lightness / max(base, 1e-4);
-    let keep = min(clamp(1.0 - abs(lightness - base) / chroma_falloff, 0.0, 1.0), 1.0 - chroma_cut) * min(ratio, GLASS_CONTRAST_MAX_GAIN) * min(0.5 + 0.5 * ratio, 1.0);
+    let keep = min(clamp(1.0 - abs(lightness - base) / chroma_falloff, 0.0, 1.0), 1.0 - chroma_cut * step_weight) * min(ratio, GLASS_CONTRAST_MAX_GAIN) * min(0.5 + 0.5 * ratio, 1.0);
     let a = dot(roots, GLASS_CONTRAST_A) * keep;
     let b = dot(roots, GLASS_CONTRAST_B) * keep;
     let grey = vec3<f32>(lightness * lightness * lightness);

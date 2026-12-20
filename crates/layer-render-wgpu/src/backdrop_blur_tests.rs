@@ -2070,3 +2070,82 @@ fn cached_surround_step_body_refreshes_on_camera_move_hold_settle_and_extent_cha
     assert!(repaint.iter().any(|rect| !rect.intersect(PixelRect::new(48, 32, 112, 96)).is_empty()),
         "rebaked surround bubble must be marked for repaint: {repaint:?}");
 }
+
+#[test]
+fn surround_step_chroma_cut_applies_only_over_the_surround_whether_cached_or_per_pixel() {
+    let size = [256u32, 128u32];
+    let r = solid_paper_doc([0.9, 0.2, 0.1, 1.0]);
+    let surface = texture(&r, size);
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    let surround = [decode(32), decode(48), decode(72), 1.];
+    let rule = [0.985383, -0.32, 0.32, 0.056];
+    let cut_opts = [0.6, 3., 0.65, 0.];
+    let clear_opts = SURROUND_ONLY;
+    let bar = |opts| region([16., 16., 224., 48.], [12.; 4]).with_contrast(rule, opts);
+    let regions_for = |opts, larger: usize| -> Vec<BackdropRegion> {
+        std::iter::once(bar(opts))
+            .chain((0..larger).map(|i| region([0., 80., 256., 48.], [8.; 4]).with_contrast(LIGHT, [0.6 + 0.01 * i as f32, 1., 0., 0.])))
+            .collect()
+    };
+    let mut slots = [None; BODY_LAYERS];
+    let mut cached_check = regions_for(cut_opts, 0);
+    assign_body_slots(&mut slots, &mut cached_check, true);
+    assert!(cached_check[0].contrast_options[1] >= 4., "target region must enter a cached body slot");
+    let mut slots = [None; BODY_LAYERS];
+    let mut per_pixel_check = regions_for(cut_opts, BODY_LAYERS);
+    assign_body_slots(&mut slots, &mut per_pixel_check, true);
+    assert_eq!(per_pixel_check[0].contrast_options[1], 3., "evicted region must stay per-pixel SurroundOnly");
+
+    let render = |opts, larger: usize, mat: [f32; 6]| -> Vec<u8> {
+        let regions = regions_for(opts, larger);
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_backdrop(&r, &regions, Default::default(), false);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        let v = ViewState { width_px: size[0], height_px: size[1], document_to_surface: mat };
+        presenter.present(&r, &surface.create_view(&Default::default()), v, surround).unwrap();
+        crate::layer_tests::page_bytes(&r, &surface)
+    };
+    let px = |bytes: &[u8], x: u32, y: u32| -> [u8; 3] {
+        bytes[((y * size[0] + x) * 4) as usize..][..3].try_into().unwrap()
+    };
+    let spread = |rgb: [u8; 3]| rgb.into_iter().max().unwrap() - rgb.into_iter().min().unwrap();
+    let max_diff = |a: [u8; 3], b: [u8; 3]| (0..3).map(|i| a[i].abs_diff(b[i])).max().unwrap();
+
+    let surround_mat = [1., 0., 0., 1., -4096., 0.];
+    let paper_mat = [2., 0., 0., 2., -128., -128.];
+    let straddle_mat = [2., 0., 0., 2., 128., -128.];
+
+    for (mode, larger) in [("cached", 0), ("per-pixel", BODY_LAYERS)] {
+        let cut_sur = px(&render(cut_opts, larger, surround_mat), 128, 40);
+        let clear_sur = px(&render(clear_opts, larger, surround_mat), 128, 40);
+        assert!(spread(cut_sur) * 2 < spread(clear_sur),
+            "{mode}: surround chroma cut must mute tinted surround: cut {cut_sur:?} vs clear {clear_sur:?}");
+
+        let cut_pap = px(&render(cut_opts, larger, paper_mat), 128, 40);
+        let clear_pap = px(&render(clear_opts, larger, paper_mat), 128, 40);
+        assert!(max_diff(cut_pap, clear_pap) <= 2,
+            "{mode}: full-paper pixels must match chroma_cut 0: cut {cut_pap:?} vs clear {clear_pap:?}");
+        assert!(spread(cut_pap) > 80, "{mode}: red paper behind switcher must keep its colour: {cut_pap:?}");
+
+        let cut_str = render(cut_opts, larger, straddle_mat);
+        let clear_str = render(clear_opts, larger, straddle_mat);
+        let (cut_left, clear_left) = (px(&cut_str, 40, 40), px(&clear_str, 40, 40));
+        let (cut_right, clear_right) = (px(&cut_str, 216, 40), px(&clear_str, 216, 40));
+        assert!(spread(cut_left) * 2 < spread(clear_left),
+            "{mode}: straddled surround side must cut chroma: cut {cut_left:?} vs clear {clear_left:?}");
+        assert!(max_diff(cut_right, clear_right) <= 2,
+            "{mode}: straddled paper side must match chroma_cut 0: cut {cut_right:?} vs clear {clear_right:?}");
+    }
+
+    for (label, mat, sample) in [
+        ("surround", surround_mat, (128, 40)),
+        ("paper", paper_mat, (128, 40)),
+        ("straddle-surround", straddle_mat, (40, 40)),
+        ("straddle-paper", straddle_mat, (216, 40)),
+    ] {
+        let cached = px(&render(cut_opts, 0, mat), sample.0, sample.1);
+        let per_pixel = px(&render(cut_opts, BODY_LAYERS, mat), sample.0, sample.1);
+        assert!(max_diff(cached, per_pixel) <= 3,
+            "{label}: cached {cached:?} differs from per-pixel {per_pixel:?}");
+    }
+}

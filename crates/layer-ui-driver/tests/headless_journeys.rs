@@ -8830,9 +8830,12 @@ fn switcher_keeps_surround_step_and_drops_step_over_paper_in_1px_steps() {
         let half_left = sample_rect(&bgra, ext, sw_left);
         let half_right = sample_rect(&bgra, ext, sw_right);
 
+        let palette = snapshot(&headless).settings.palette_for(theme);
+        let bg = palette.bg.0.map(|v| f32::from(v) / 255.0);
+        let panel_rest = palette.glass.panel.composite(bg)[0] * 255.0;
         let (want_surround, want_paper) = match theme {
             Theme::Light => (210.0f32, 255.0f32),
-            Theme::Dark => (56.0f32, 148.0f32),
+            Theme::Dark => (panel_rest, 148.0f32),
         };
         if (over_surround[0] - want_surround).abs() > 3.0 {
             failures.push(format!("{theme:?} surround shifted: {over_surround:.1?} (want {want_surround:.0})"));
