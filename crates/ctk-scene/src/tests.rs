@@ -770,3 +770,148 @@ fn fixed_press_slots_sit_below_allocator_and_resolve_with_parent_and_child() {
     assert!((nested.width - 19.0).abs() < 1e-4);
     assert!((nested.x - (100.0 + pivot[0] * (1.0 - scale) + 10.0 * scale)).abs() < 1e-4);
 }
+
+#[test]
+fn world_bounds_uses_effective_scale_and_matches_main_on_uniform_scale() {
+    let mut transforms = TransformTree::new();
+    let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 3.0]);
+    let reflected = transforms.push(Some(TransformId::ROOT), [352.0, 0.0], [-1.0, 1.0]);
+    transforms.resolve();
+
+    let stroke = DrawCmd::StrokeQuad {
+        rect: Rect::new(100.0, 20.0, 16.0, 16.0),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
+        color: [1.0; 4],
+        width: 20.0,
+        offset: 0.0,
+        align: crate::StrokeAlign::Outside,
+        transform: tx,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    let sb = stroke.paint_world_bounds(&transforms);
+    assert!(sb.x <= 60.0 && sb.max_x() >= 156.0, "(1,3)-scaled stroke paint_world_bounds reaches x=60..156, got {sb:?}");
+    assert_eq!(sb, Rect::new(60.0, 0.0, 96.0, 168.0));
+    assert_eq!(stroke.world_bounds(&transforms), Rect::new(80.0, 0.0, 56.0, 168.0));
+
+    let distant_poly = DrawCmd::Polyline {
+        vertices: std::sync::Arc::from([crate::PolylineVertex::new([64.0, 85.0], 80.0, [1.0; 4])]),
+        closed: false,
+        transform: tx,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    let pb = distant_poly.paint_world_bounds(&transforms);
+    assert_eq!(pb, Rect::new(-16.0, 135.0, 160.0, 240.0), "(1,3)-scaled polyline paint_world_bounds ends at x=144: {pb:?}");
+    assert_eq!(distant_poly.world_bounds(&transforms), Rect::new(24.0, 135.0, 80.0, 240.0));
+
+    let ring = DrawCmd::RingArc {
+        center: [100.0, 20.0],
+        radius: 10.0,
+        thickness: 20.0,
+        start_angle: 0.0,
+        sweep_angle: std::f32::consts::TAU,
+        round_caps: false,
+        align: crate::StrokeAlign::Outside,
+        color: [1.0; 4],
+        transform: tx,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    let rb = ring.paint_world_bounds(&transforms);
+    assert_eq!(rb, Rect::new(40.0, -30.0, 120.0, 180.0));
+
+    let glass_arc = DrawCmd::GlassArc {
+        center: [100.0, 20.0],
+        radius: 10.0,
+        thickness: 20.0,
+        start_angle: 0.0,
+        sweep_angle: std::f32::consts::PI,
+        round_caps: true,
+        align: crate::StrokeAlign::Outside,
+        tint: [1.0; 4],
+        contrast: None,
+        mode: crate::GlassMode::CanvasBlur,
+        transform: tx,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    assert_eq!(glass_arc.paint_world_bounds(&transforms), rb);
+
+    let reflected_ring = DrawCmd::RingArc {
+        center: [176.0, 256.0],
+        radius: 8.0,
+        thickness: 2.0,
+        start_angle: 0.0,
+        sweep_angle: std::f32::consts::TAU,
+        round_caps: false,
+        align: crate::StrokeAlign::Center,
+        color: [1.0; 4],
+        transform: reflected,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    assert!(reflected_ring.world_bounds(&transforms).is_empty() && reflected_ring.paint_world_bounds(&transforms).is_empty());
+
+    let reflected_glass = DrawCmd::GlassArc {
+        center: [176.0, 256.0],
+        radius: 8.0,
+        thickness: 2.0,
+        start_angle: 0.0,
+        sweep_angle: std::f32::consts::TAU,
+        round_caps: false,
+        align: crate::StrokeAlign::Center,
+        tint: [1.0; 4],
+        contrast: None,
+        mode: crate::GlassMode::ElevatedBlur,
+        transform: reflected,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    assert!(reflected_glass.world_bounds(&transforms).is_empty() && reflected_glass.paint_world_bounds(&transforms).is_empty());
+
+    let shadow_nonuniform = DrawCmd::ShadowSdf {
+        rect: Rect::new(200.0, 20.0, 40.0, 40.0),
+        radii: Radii::ZERO,
+        shape: ShapeKind::Squircle,
+        color: [0.0, 0.0, 0.0, 1.0],
+        offset: [4.0, 10.0],
+        blur_radius: 20.0,
+        spread: 10.0,
+        cutout: None,
+        transform: tx,
+        clip: None,
+        effect: EffectId::ROOT,
+    };
+    let shb = shadow_nonuniform.paint_world_bounds(&transforms);
+    assert!(shb.x <= 82.0 && shb.max_x() >= 366.0, "(1,3)-scaled shadow paint_world_bounds expands past x=82..366, got {shb:?}");
+
+    let panel_rect = Rect::new(120.0, 118.0, 176.0, 176.0);
+    let pivot = [208.0, 206.0];
+    for s in [0.96_f32, 0.97, 0.98, 1.0, 2.0] {
+        let mut uniform = TransformTree::new();
+        let utx = uniform.push(Some(TransformId::ROOT), [pivot[0] * (1.0 - s), pivot[1] * (1.0 - s)], [s, s]);
+        uniform.resolve();
+        let shadow = DrawCmd::ShadowSdf {
+            rect: panel_rect,
+            radii: Radii::uniform(12.0),
+            shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.3],
+            offset: [0.0, 2.0],
+            blur_radius: 8.0,
+            spread: 0.0,
+            cutout: None,
+            transform: utx,
+            clip: None,
+            effect: EffectId::ROOT,
+        };
+        let got = shadow.paint_world_bounds(&uniform);
+        let main_expected = uniform.transform_rect(utx, panel_rect.shadow_bounds([0.0, 2.0], 8.0, 0.0));
+        assert_eq!(
+            [got.x.to_bits(), got.y.to_bits(), got.width.to_bits(), got.height.to_bits()],
+            [main_expected.x.to_bits(), main_expected.y.to_bits(), main_expected.width.to_bits(), main_expected.height.to_bits()],
+            "uniform scale {s} shadow paint_world_bounds must be byte-identical to main: got {got:?}, expected {main_expected:?}"
+        );
+    }
+}

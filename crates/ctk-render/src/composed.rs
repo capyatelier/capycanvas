@@ -171,7 +171,7 @@ pub fn chrome_coverage_range(scene: &SceneTransaction, range: std::ops::Range<us
     let end = range.end.min(scene.display_list.commands.len());
     let start = range.start.min(end);
     for cmd in &scene.display_list.commands[start..end] {
-        let r = cmd.world_bounds(&scene.transforms).expand(SHADOW_REACH).to_pixel_rect(scale, extent);
+        let r = cmd.paint_world_bounds(&scene.transforms).expand(SHADOW_REACH).to_pixel_rect(scale, extent);
         if r.is_empty() { continue; }
         let tiles = |from: u32, len: u32| (from / COVERAGE_TILE) as usize..(from + len).div_ceil(COVERAGE_TILE) as usize;
         for row in tiles(r.y, r.height) {
@@ -957,7 +957,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                 if *thickness <= 0.0 || sweep_angle.abs() <= 1e-6 { continue; }
                 let (off, wscale) = (device_offset(&scene.transforms, *transform, scale), scene.transforms.world_scale(*transform));
                 let (cx, cy) = ((center[0] * wscale[0] + off[0]) * scale, (center[1] * wscale[1] + off[1]) * scale);
-                let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                let r_scale = avg_world_scale(&scene.transforms, *transform, scale);
                 let (r_px, t_px) = (radius.max(0.0) * r_scale, thickness.max(0.0) * r_scale);
                 let (r_inner, r_outer) = match align {
                     StrokeAlign::Inside => ((r_px - t_px).max(0.0), r_px),

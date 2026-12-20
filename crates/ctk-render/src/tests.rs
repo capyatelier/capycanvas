@@ -3106,6 +3106,238 @@ fn overlapping_glass_keeps_its_tint_along_every_soft_edge() {
 }
 
 #[test]
+fn recheck7_nonuniform_and_reflected_primitives_keep_main_punch_and_split_behavior() {
+    let (device, queue) = headless_device();
+    let extent = [512u32, 512];
+
+    let render_alpha = |cmd_fn: &dyn Fn(&mut TransformTree, &mut DisplayList)| -> u8 {
+        let mut transforms = TransformTree::new();
+        let mut list = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect: Rect::new(178.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 0.0], blur_radius: 0.0, spread: 2.0, cutout: None,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        cmd_fn(&mut transforms, &mut list);
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(160.0, 160.0, 192.0, 192.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            tint: [0.2, 0.2, 0.2, 0.5], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        transforms.resolve();
+        let tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        let (tex, view) = create_target(&device, extent);
+        let mut driver = CompositorDriver::new(
+            &device, &queue, UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+        );
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        px_at(&readback_rgba8(&device, &queue, &tex, extent), extent[0], 176, 256)[3]
+    };
+
+    let distant_poly_alpha = render_alpha(&|transforms, list| {
+        let tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 3.0]);
+        list.push(DrawCmd::Polyline {
+            vertices: Arc::from([ctk_scene::PolylineVertex::new([64.0, 85.0], 80.0, [1.0; 4])]),
+            closed: false, transform: tx, clip: None, effect: EffectId::ROOT,
+        });
+    });
+    let reflected_arc_alpha = render_alpha(&|transforms, list| {
+        let tx = transforms.push(Some(TransformId::ROOT), [352.0, 0.0], [-1.0, 1.0]);
+        list.push(DrawCmd::RingArc {
+            center: [176.0, 256.0], radius: 8.0, thickness: 2.0,
+            start_angle: 0.0, sweep_angle: std::f32::consts::TAU, round_caps: false, align: ctk_scene::StrokeAlign::Center,
+            color: [1.0; 4], transform: tx, clip: None, effect: EffectId::ROOT,
+        });
+    });
+    assert!(
+        distant_poly_alpha >= 185 && reflected_arc_alpha >= 185,
+        "distant (1,3) polyline (alpha={distant_poly_alpha}) and reflected (-1,1) ring arc (alpha={reflected_arc_alpha}) must not punch shadow under glass"
+    );
+}
+
+#[test]
+fn recheck7_reflected_arc_and_uniform_shadow_do_not_add_split() {
+    let extent = [512u32, 512];
+    let mut transforms = TransformTree::new();
+    let reflected = transforms.push(Some(TransformId::ROOT), [352.0, 0.0], [-1.0, 1.0]);
+    transforms.resolve();
+    let mut list = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(0.0, 0.0, 512.0, 512.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+        fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    });
+    list.push(DrawCmd::GlassArc {
+        center: [176.0, 256.0], radius: 8.0, thickness: 2.0,
+        start_angle: 0.0, sweep_angle: std::f32::consts::TAU, round_caps: false, align: ctk_scene::StrokeAlign::Center,
+        tint: [0.3, 0.4, 0.7, 0.55], contrast: None, mode: GlassMode::ElevatedBlur,
+        transform: reflected, clip: None, effect: EffectId::ROOT,
+    });
+    let reflected_tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+    let reflected_splits = crate::classify_glass(&reflected_tx, extent).elevated.len();
+
+    let mut uniform = TransformTree::new();
+    let s = 0.98_f32;
+    let utx = uniform.push(Some(TransformId::ROOT), [208.0 * (1.0 - s), 206.0 * (1.0 - s)], [s, s]);
+    uniform.resolve();
+    let mut ulist = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+    ulist.push(DrawCmd::ShadowSdf {
+        rect: Rect::new(120.0, 118.0, 176.0, 176.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+        color: [0.0, 0.0, 0.0, 0.3], offset: [0.0, 2.0], blur_radius: 8.0, spread: 0.0, cutout: None,
+        transform: utx, clip: None, effect: EffectId::ROOT,
+    });
+    ulist.push(DrawCmd::QuadSdf {
+        rect: Rect::new(120.0, 118.0, 176.0, 176.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+        fill: [0.2, 0.2, 0.24, 1.0], border_color: [0.0; 4], border_width: 0.0,
+        transform: utx, clip: None, effect: EffectId::ROOT,
+    });
+    ulist.push(DrawCmd::GlassPanel {
+        rect: Rect::new(374.0, 160.0, 64.0, 64.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+        tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+        mode: GlassMode::ElevatedBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    });
+    let uniform_tx = SceneTransaction { transforms: uniform, ..empty_tx(ulist, ClipTree::new()) };
+    let uniform_splits = crate::classify_glass(&uniform_tx, extent).elevated.len();
+    assert_eq!((reflected_splits, uniform_splits), (0, 0), "reflected GlassArc and 0.98 uniform shadow must not add splits");
+}
+
+#[test]
+fn recheck8_scaled_thickness_and_border_match_main_bit_for_bit() {
+    let mut t1 = TransformTree::new();
+    let s08 = t1.push(Some(TransformId::ROOT), [0.0, 0.0], [0.8, 0.8]);
+    let s09 = t1.push(Some(TransformId::ROOT), [0.0, 0.0], [0.9, 0.9]);
+    t1.resolve();
+    let got_16 = crate::compositor::scaled_thickness(&t1, s08, 6.25, 1.6);
+    let main_16 = 6.25_f32 * 1.6_f32 * (0.8_f32 + 0.8_f32) * 0.5_f32;
+    let got_175 = crate::compositor::scaled_thickness(&t1, s09, 1.25, 1.75);
+    let main_175 = 1.25_f32 * 1.75_f32 * (0.9_f32 + 0.9_f32) * 0.5_f32;
+    assert_eq!(
+        (got_16.to_bits(), got_175.to_bits()),
+        (main_16.to_bits(), main_175.to_bits()),
+        "scaled_thickness must be bit-identical to main: 1.6x got={got_16:?} ({:#x}) vs {main_16:?} ({:#x}); 1.75x0.9 got={got_175:?} ({:#x}) vs {main_175:?} ({:#x})",
+        got_16.to_bits(), main_16.to_bits(), got_175.to_bits(), main_175.to_bits(),
+    );
+
+    let (device, queue) = headless_device();
+    {
+        let extent = [512u32, 512];
+        let mut transforms = TransformTree::new();
+        let tx08 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [0.8, 0.8]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(320.0, 320.0), 1.6);
+        list.push(DrawCmd::ShadowSdf {
+            rect: Rect::new(7.5, 60.0, 10.0, 10.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 0.0], blur_radius: 0.0, spread: 1.25, cutout: None,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 200.0, 200.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.0; 4], border_color: [1.0; 4], border_width: 6.25,
+            transform: tx08, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(5.625, 20.0, 100.0, 100.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            tint: [0.2, 0.2, 0.2, 0.5], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        let (tex, view) = create_target(&device, extent);
+        let mut driver = CompositorDriver::new(
+            &device, &queue, UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+        );
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        let alpha = px_at(&readback_rgba8(&device, &queue, &tex, extent), extent[0], 10, 104)[3];
+        assert!(alpha >= 185, "1.6x 0.8 border must end at 9 px and not punch glass at (10,104): alpha={alpha}");
+    }
+    {
+        let extent = [32u32, 32];
+        let mut transforms = TransformTree::new();
+        let tx09 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [0.9, 0.9]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(32.0, 32.0), 1.75);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 10.0, 10.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.0; 4], border_color: [1.0; 4], border_width: 1.25,
+            transform: tx09, clip: None, effect: EffectId::ROOT,
+        });
+        let tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        let (tex, view) = create_target(&device, extent);
+        let mut driver = CompositorDriver::new(
+            &device, &queue, UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+        );
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        let alpha = px_at(&readback_rgba8(&device, &queue, &tex, extent), extent[0], 1, 7)[3];
+        assert_eq!(alpha, 255, "1.75x 0.9 border width 1.96875 must pack to 32/16 and keep (1,7) opaque: alpha={alpha}");
+    }
+}
+
+#[test]
+fn recheck8_empty_corner_polyline_transparent_vertex_and_arc_split_match_main() {
+    let (device, queue) = headless_device();
+    let extent = [512u32, 512];
+
+    let render_alpha = |shadow_rect: Rect, vertex: ctk_scene::PolylineVertex, probe: (u32, u32)| -> u8 {
+        let mut transforms = TransformTree::new();
+        let tx13 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 3.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect: shadow_rect, radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 0.0], blur_radius: 0.0, spread: 2.0, cutout: None,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::Polyline {
+            vertices: Arc::from([vertex]), closed: false, transform: tx13, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(160.0, 160.0, 192.0, 192.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            tint: [0.2, 0.2, 0.2, 0.5], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        let (tex, view) = create_target(&device, extent);
+        let mut driver = CompositorDriver::new(
+            &device, &queue, UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+        );
+        driver.render(&device, &queue, &view, extent, 0, Some(&tx));
+        px_at(&readback_rgba8(&device, &queue, &tex, extent), extent[0], probe.0, probe.1)[3]
+    };
+
+    let empty_corner_alpha = render_alpha(
+        Rect::new(178.0, 160.0, 16.0, 16.0),
+        ctk_scene::PolylineVertex::new([112.0, 20.0], 80.0, [1.0; 4]),
+        (176, 168),
+    );
+    let transparent_vertex_alpha = render_alpha(
+        Rect::new(178.0, 248.0, 16.0, 16.0),
+        ctk_scene::PolylineVertex::new([112.0, 85.0], 80.0, [1.0, 1.0, 1.0, 0.0]),
+        (176, 256),
+    );
+
+    let mut transforms = TransformTree::new();
+    let tx13 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 3.0]);
+    transforms.resolve();
+    let mut list = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+    list.push(DrawCmd::QuadSdf {
+        rect: Rect::new(224.0, 216.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+        fill: [0.2, 0.2, 0.24, 1.0], border_color: [0.0; 4], border_width: 0.0,
+        transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+    });
+    list.push(DrawCmd::GlassArc {
+        center: [112.0, 20.0], radius: 36.0, thickness: 8.0,
+        start_angle: 0.0, sweep_angle: std::f32::consts::TAU, round_caps: false, align: ctk_scene::StrokeAlign::Center,
+        tint: [0.3, 0.4, 0.7, 0.55], contrast: None, mode: GlassMode::ElevatedBlur,
+        transform: tx13, clip: None, effect: EffectId::ROOT,
+    });
+    let arc_splits = crate::classify_glass(&SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) }, extent).elevated.len();
+
+    assert!(
+        empty_corner_alpha >= 185 && transparent_vertex_alpha >= 185 && arc_splits == 0,
+        "empty corner (alpha={empty_corner_alpha}), transparent vertex (alpha={transparent_vertex_alpha}), and (1,3) GlassArc (splits={arc_splits}) must match main"
+    );
+}
+
+#[test]
 fn glass_panel_negative_radii_renders_concave_corners() {
     let (device, queue) = headless_device();
     let extent = [160u32, 128];

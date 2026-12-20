@@ -200,6 +200,11 @@ impl TransformTree {
         self.world_scales.get(id.0 as usize).copied().unwrap_or([1.0, 1.0])
     }
 
+    pub fn effective_scale(&self, id: TransformId) -> f32 {
+        let [sx, sy] = self.world_scale(id);
+        (sx + sy) * 0.5
+    }
+
     pub fn transform_rect(&self, id: TransformId, rect: Rect) -> Rect {
         let (offset, scale) = (self.world_offset(id), self.world_scale(id));
         Rect::new(rect.x * scale[0] + offset[0], rect.y * scale[1] + offset[1], rect.width * scale[0], rect.height * scale[1])
@@ -311,9 +316,8 @@ impl ClipTree {
 
     pub fn resolved(&self, id: ClipId, transforms: &TransformTree) -> Option<(Rect, Radii)> {
         let node = self.get(id)?;
-        let scale = transforms.world_scale(node.transform);
         let mut rect = transforms.transform_rect(node.transform, node.rect);
-        let radii = node.radii.scale((scale[0] + scale[1]) * 0.5);
+        let radii = node.radii.scale(transforms.effective_scale(node.transform));
         let (mut parent, mut depth) = (node.parent, 0usize);
         while let Some(pid) = parent {
             if depth >= self.nodes.len() { break; }

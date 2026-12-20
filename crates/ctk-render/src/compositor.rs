@@ -2009,8 +2009,7 @@ impl UiRenderer {
                 continue;
             }
             let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
-            let wscale = tx.transforms.world_scale(*transform);
-            let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+            let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
             let r_px = radii.scale(r_scale).clamped(px_bounds.width, px_bounds.height).0;
             let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
             let max_r = r_px[0].max(r_px[1]).max(r_px[2]).max(r_px[3]);
@@ -2073,8 +2072,7 @@ impl UiRenderer {
                     if matches!(resolved_clip, ResolvedClip::Culled) {
                         continue;
                     }
-                    let wscale = tx.transforms.world_scale(*transform);
-                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
                     let r_px = radii.scale(r_scale).0;
                     let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
                     let fill_rgba = [fill[0], fill[1], fill[2], fill[3] * opacity];
@@ -2120,8 +2118,7 @@ impl UiRenderer {
                         else { [cy, tail.height/2., tail.width, 4.] }
                     });
                     let padding_box = *background_clip == ctk_scene::BackgroundClip::PaddingBox;
-                    let [sx, sy] = tx.transforms.world_scale(*transform);
-                    let metric = (sx+sy)*0.5*scale;
+                    let metric = avg_world_scale(&tx.transforms, *transform, scale);
                     if glass.is_some()
                         && let Some(overlap) = main_pass.then(|| self.punch_overlap(cmd_idx)).flatten()
                     {
@@ -2186,7 +2183,7 @@ impl UiRenderer {
                         continue;
                     }
                     let wscale = tx.transforms.world_scale(*transform);
-                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
                     let px_bounds = surface_pixels(&tx.transforms, *transform, *rect, scale);
                     let blur_px = blur_radius.max(0.0) * r_scale;
                     let blur_reach = shadow_spread_px(blur_px, eff_alpha, cutoff);
@@ -2490,7 +2487,7 @@ impl UiRenderer {
                         (center[0] * wscale[0] + off[0]) * scale,
                         (center[1] * wscale[1] + off[1]) * scale,
                     );
-                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
                     let (r_px, t_px) = (radius.max(0.0) * r_scale, thickness.max(0.0) * r_scale);
                     let (r_inner, r_outer) = match align {
                         StrokeAlign::Inside => ((r_px - t_px).max(0.0), r_px),
@@ -2571,7 +2568,7 @@ impl UiRenderer {
                     let opacity = tx.effects.effective_opacity(*effect);
                     if opacity <= 0.0 || vertices.is_empty() { continue; }
                     let (off, wscale) = (device_offset(&tx.transforms, *transform, scale), tx.transforms.world_scale(*transform));
-                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
                     let map_v = |v: ctk_scene::PolylineVertex| {
                         let p = [(v.pos[0] * wscale[0] + off[0]) * scale, (v.pos[1] * wscale[1] + off[1]) * scale];
                         (p, v.width.max(0.0) * 0.5 * r_scale, scale_alpha(v.color, opacity),
@@ -2830,8 +2827,7 @@ impl UiRenderer {
                     {
                         continue;
                     }
-                    let wscale = tx.transforms.world_scale(*transform);
-                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_scale = avg_world_scale(&tx.transforms, *transform, scale);
                     let Some((clip_rect, clip_radii)) = resolved_clip.to_shader_clip() else {
                         continue;
                     };
@@ -2866,7 +2862,7 @@ impl UiRenderer {
                         continue;
                     }
                     let wscale = tx.transforms.world_scale(draw.transform);
-                    let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                    let r_scale = avg_world_scale(&tx.transforms, draw.transform, scale);
                     let rest_px = draw.rect.scale(scale);
                     let cw = rest_px.width.ceil().max(1.0) as u32 + 2;
                     let ch = rest_px.height.ceil().max(1.0) as u32 + 2;
@@ -3264,14 +3260,12 @@ fn snap_to_pixel_grid(r: Rect) -> Rect {
 fn snap_thickness(px: f32) -> f32 { if px < 1.0 { px } else { px.round() } }
 
 pub(crate) fn scaled_thickness(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, width: f32, scale: f32) -> f32 {
-    let w = transforms.world_scale(id);
-    let px = width.max(0.0) * scale * (w[0] + w[1]) * 0.5;
-    if w == [1.0, 1.0] { snap_thickness(px) } else { px }
+    let px = width.max(0.0) * scale * transforms.effective_scale(id);
+    if transforms.world_scale(id) == [1.0, 1.0] { snap_thickness(px) } else { px }
 }
 
 pub(crate) fn avg_world_scale(transforms: &ctk_scene::TransformTree, id: ctk_scene::TransformId, scale: f32) -> f32 {
-    let w = transforms.world_scale(id);
-    scale * (w[0] + w[1]) * 0.5
+    scale * transforms.effective_scale(id)
 }
 
 fn pack_gradient_stops(stops: &[ctk_scene::GradientStop], opacity: f32) -> ([f32; 4], [f32; 4], [[f32; 4]; 8]) {

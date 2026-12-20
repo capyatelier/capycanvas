@@ -760,22 +760,11 @@ impl DrawCmd {
             Self::Custom(draw) => draw.rect,
             Self::TextRun(run) => run.rect,
             Self::StrokeQuad { rect, width, offset, align, .. } => {
-                let w = width.max(0.0);
-                let expand = match align {
-                    StrokeAlign::Inside => *offset,
-                    StrokeAlign::Center => *offset + w * 0.5,
-                    StrokeAlign::Outside => *offset + w,
-                };
-                rect.expand(expand.max(0.0))
+                rect.expand(stroke_expand(*width, *offset, *align).max(0.0))
             }
             Self::RingArc { center, radius, thickness, align, .. }
             | Self::GlassArc { center, radius, thickness, align, .. } => {
-                let (r, t) = (radius.max(0.0), thickness.max(0.0));
-                let outer = match align {
-                    StrokeAlign::Inside => r,
-                    StrokeAlign::Center => r + t * 0.5,
-                    StrokeAlign::Outside => r + t,
-                };
+                let outer = stroke_expand(*thickness, radius.max(0.0), *align);
                 Rect::new(center[0] - outer, center[1] - outer, outer * 2.0, outer * 2.0)
             }
             Self::Polyline { vertices, .. } => vertices.iter().fold(Rect::ZERO, |b, v| {
@@ -796,6 +785,42 @@ impl DrawCmd {
             _ => world,
         }
     }
+
+    pub fn paint_world_bounds(&self, transforms: &TransformTree) -> Rect {
+        let world = self.world_bounds(transforms);
+        let tx = self.transform();
+        let (off, sc, eff) = (transforms.world_offset(tx), transforms.world_scale(tx), transforms.effective_scale(tx));
+        if sc[0] == sc[1] || eff <= 0.0 {
+            return world;
+        }
+        let rendered = match self {
+            Self::StrokeQuad { rect, width, offset, align, .. } if *width > 0.0 => {
+                transforms.transform_rect(tx, *rect).expand((stroke_expand(*width, *offset, *align) * eff).max(0.0))
+            }
+            Self::RingArc { center, radius, thickness, sweep_angle, align, .. }
+            | Self::GlassArc { center, radius, thickness, sweep_angle, align, .. }
+                if *thickness > 0.0 && sweep_angle.abs() > 1e-6 =>
+            {
+                let outer = stroke_expand(*thickness * eff, radius.max(0.0) * eff, *align);
+                let (cx, cy) = (center[0] * sc[0] + off[0], center[1] * sc[1] + off[1]);
+                Rect::new(cx - outer, cy - outer, outer * 2.0, outer * 2.0)
+            }
+            Self::Polyline { vertices, .. } => vertices.iter().fold(Rect::ZERO, |b, v| {
+                let (px, py, r) = (v.pos[0] * sc[0] + off[0], v.pos[1] * sc[1] + off[1], v.bounds_radius() * eff);
+                b.union(Rect::new(px - r, py - r, r * 2.0, r * 2.0))
+            }),
+            Self::ShadowSdf { rect, offset, blur_radius, spread, .. } => transforms
+                .transform_rect(tx, *rect)
+                .shadow_bounds([offset[0] * sc[0], offset[1] * sc[1]], *blur_radius * eff, *spread * eff),
+            _ => return world,
+        };
+        world.union(rendered)
+    }
+}
+
+fn stroke_expand(width: f32, base: f32, align: StrokeAlign) -> f32 {
+    let w = width.max(0.0);
+    match align { StrokeAlign::Inside => base, StrokeAlign::Center => base + w * 0.5, StrokeAlign::Outside => base + w }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

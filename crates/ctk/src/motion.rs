@@ -839,7 +839,7 @@ fn bounds_for_transform(scene: &SceneTransaction, id: TransformId) -> Rect {
     let mut union = Rect::ZERO;
     for cmd in scene.display_list.commands.iter() {
         if transform_is_descendant(&scene.transforms, cmd.transform(), id) {
-            union = union.union(cmd.world_bounds(&scene.transforms));
+            union = union.union(cmd.paint_world_bounds(&scene.transforms));
         }
     }
     if union.is_empty() {

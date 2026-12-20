@@ -199,7 +199,7 @@ impl<K> RetiredSurface<K> {
         for st in &subtree.transforms { resolved.set_node(st.id, st.parent, st.translation, st.scale); }
         resolved.resolve();
         let base = subtree.content_damage_base.iter().fold(subtree.base_rect, |b, r| b.union(*r));
-        let bounds = commands.iter().map(|c| c.world_bounds(&resolved)).filter(|r| !r.is_empty()).fold(base, |a, r| a.union(r)).expand(surface.exit.reach());
+        let bounds = commands.iter().map(|c| c.paint_world_bounds(&resolved)).filter(|r| !r.is_empty()).fold(base, |a, r| a.union(r)).expand(surface.exit.reach());
         Self {
             owner, key: surface.key, start_ns: now_ns, base: surface.base, base_effect, exit: surface.exit, pivot: surface.pivot,
             bounds,
