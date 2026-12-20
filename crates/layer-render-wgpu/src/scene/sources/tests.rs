@@ -1164,6 +1164,100 @@ fn cold_restores_own_their_source_before_decode_completion() {
 }
 
 #[test]
+fn promoted_unencoded_source_prepares_its_native_dependency_for_restore() {
+    use crate::frame_demand::{Allowance, Input, Outstanding};
+    use crate::layer_tests::placement::{paint_document, paint_mut, target};
+    use crate::residency::Class;
+    use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileKey};
+
+    let mut document = paint_document([PAGE_SIZE; 2], "Promoted unencoded restore");
+    let color = document.composition().color;
+    let blob = TileBlob::encode(
+        RasterPlane::Color.descriptor(color),
+        &[255, 0, 0, 255].repeat((PAGE_SIZE * PAGE_SIZE) as usize),
+    ).unwrap();
+    paint_mut(&mut document).raster = RasterRevision::backed(RasterData {
+        tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0; 2] }, RasterTile::backed(blob))].into(),
+        ..Default::default()
+    });
+    let stored = paint_mut(&mut document).raster.try_data().unwrap().unwrap()
+        .tiles[&TileKey { plane: RasterPlane::Color, coordinate: [0; 2] }]
+        .try_backing().unwrap().unwrap();
+    let mut renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+    let store = crate::test_support::GatedStore::new(&layer_core::Editor::new(document.clone()).retained_tiles(), false);
+
+    let mut native_req = Inputs::default();
+    native_req.raster_for(stored.clone(), color.space, color.space, SourceUse::Native);
+    let held_native = native_req.accept_query(&mut renderer, None, Class::Visible, Allowance::Fresh).unwrap();
+    let native_read = accepted_raster(&held_native, &stored, color.space, color.space).unwrap();
+    assert_eq!(native_read.pending.len(), 1);
+    assert_eq!(native_read.pending[0].texture.format(), wgpu::TextureFormat::Rgba8Unorm);
+    assert!(!native_read.pending[0].recorded());
+
+    let mut first_exact_req = Inputs::default();
+    first_exact_req.raster_for(stored.clone(), color.space, color.space, SourceUse::Exact);
+    let first_exact = first_exact_req.accept_query(&mut renderer, None, Class::Visible, Allowance::Fresh).unwrap();
+    let first_read = accepted_raster(&first_exact, &stored, color.space, color.space).unwrap();
+    assert_eq!(first_read.pending.len(), 2);
+    let promoted_view = first_read.pending[1].view.clone();
+    assert_eq!(first_read.pending[1].texture.format(), wgpu::TextureFormat::Rgba32Float);
+    drop(first_exact);
+
+    let mut second_exact_req = Inputs::default();
+    second_exact_req.raster_for(stored.clone(), color.space, color.space, SourceUse::Exact);
+    let second_exact = second_exact_req.accept_query(&mut renderer, None, Class::Visible, Allowance::Fresh).unwrap();
+    let second_read = accepted_raster(&second_exact, &stored, color.space, color.space).unwrap();
+    assert_eq!(second_read.pending.len(), 1);
+    assert!(second_read.pending[0].dependency().is_some());
+    assert!(second_read.pending[0].matches_raster(&stored, color.space, color.space));
+    assert_eq!(second_read.pending[0].view, promoted_view);
+    let decode_key = second_read.pending[0].decode().expect("promoted tile exposes its dependency decode key");
+    assert!(!renderer.decoding(&decode_key));
+    drop(second_exact);
+
+    let mut dab = crate::layer_tests::dab([0.; 4]);
+    dab.center = layer_core::Point { x: 128., y: 128. };
+    let batch = crate::test_support::dab_batch(target(&document), crate::tests::unfed_erase_style(), dab.bounds());
+    let frame = layer_render::FramePacket {
+        dabs: std::slice::from_ref(&dab),
+        dab_batches: std::slice::from_ref(&batch),
+        reset_layers: true,
+        ..crate::test_support::packet(document.scene(), [PAGE_SIZE; 2])
+    };
+    wait_until("restore pipelines did not finish compiling", || {
+        assert!(!renderer.raster_dependencies_ready(frame, None));
+        if matches!(renderer.restore_preparation(), Some(state) if state != Outstanding::Blocked(Input::Compile)) {
+            Ok(())
+        } else {
+            Err(())
+        }
+    });
+    for _ in 0..8 {
+        assert!(!renderer.raster_dependencies_ready(frame, None));
+    }
+    assert_eq!(
+        renderer.restore_preparation(),
+        Some(Outstanding::Blocked(Input::Decode)),
+        "unready promoted source must request its native dependency instead of staying Runnable"
+    );
+    assert!(renderer.decoding(&decode_key));
+
+    wait_until("decode worker did not read stored raster bytes", || {
+        if store.gate.reads.load(Ordering::Acquire) != 0 { Ok(()) } else { Err(()) }
+    });
+    store.gate.release();
+    crate::test_support::submit_settled(&mut renderer, frame);
+    assert!(renderer.restore_preparation().is_none());
+    let page = renderer.paint_layers.iter().find(|layer| layer.id == target(&document)).unwrap()
+        .pages.iter().find(|page| page.coordinate == [0; 2]).unwrap();
+    let expected = renderer.current_raster_version(target(&document), RasterPlane::Color, page.coordinate).unwrap();
+    let read = renderer.read_layer_color(target(&document), page.coordinate, &expected, None).unwrap();
+    assert!(crate::test_support::float_pixels(&renderer, &read.value().texture).iter().all(|pixel| *pixel == [1., 0., 0., 1.]));
+    assert!(renderer.source_tiles.borrow().lease(&promoted_view).is_some());
+    drop(held_native);
+}
+
+#[test]
 fn same_encoder_preview_pages_are_accepted_without_waiting_for_submission() {
     use crate::{scene::{Declared,PreviewDeclaration,PreviewPass,PreviewQuality,PreviewStage,SignatureFrame},submission::ColorPass};
     let mut artwork=layer_core::Artwork::new([256;2]).unwrap();

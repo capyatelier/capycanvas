@@ -1341,17 +1341,24 @@ impl PendingTile {
         else if let Some(format)=self.input_format() {Some(pipelines.for_format(format))}
         else { None }
     }
-    pub fn matches_image(&self,source:&Arc<SourceImage>,coordinate:[u32;2])->bool {matches!(&self.pixels,Pixels::Image(stored,c) if Arc::ptr_eq(stored,source) && *c==coordinate)}
-    pub fn matches_raster(&self,blob:&Arc<TileBlob>,space:RgbSpace,destination:RgbSpace)->bool {matches!(&self.pixels,Pixels::Raster(stored,from,to) if Arc::ptr_eq(stored,blob) && *from==space && *to==destination)}
+    pub fn matches_image(&self,source:&Arc<SourceImage>,coordinate:[u32;2])->bool {
+        if let Some(input)=self.dependency() {return input.matches_image(source,coordinate);}
+        matches!(&self.pixels,Pixels::Image(stored,c) if Arc::ptr_eq(stored,source) && *c==coordinate)
+    }
+    pub fn matches_raster(&self,blob:&Arc<TileBlob>,space:RgbSpace,destination:RgbSpace)->bool {
+        if let Some(input)=self.dependency() {return input.matches_raster(blob,space,destination);}
+        matches!(&self.pixels,Pixels::Raster(stored,from,to) if Arc::ptr_eq(stored,blob) && *from==space && *to==destination)
+    }
     pub fn accept_image(&self,source:&Arc<SourceImage>,coordinate:[u32;2],pixels:&PreparedSourcePixels)->bool {
         if !self.matches_image(source,coordinate) {return false;}
-        *self.receipt.lock().unwrap()=Some(pixels.clone());true
+        self.set_prepared(Some(pixels.clone()));true
     }
     pub fn accept_raster(&self,blob:&Arc<TileBlob>,space:RgbSpace,destination:RgbSpace,pixels:&PreparedSourcePixels)->bool {
         if !self.matches_raster(blob,space,destination) {return false;}
-        *self.receipt.lock().unwrap()=Some(pixels.clone());true
+        self.set_prepared(Some(pixels.clone()));true
     }
     pub fn prepare(&self,r:&mut WgpuRasterizer,class:crate::residency::Class)->Result<(),GpuRasterError> {
+        if let Some(input)=self.dependency() {input.prepare(r,class)?;}
         if self.input.is_some() || self.prepared().is_some() {return Ok(());}
         if let Some(pixels)=liquify_pixels(r,&self.pixels) {*self.receipt.lock().unwrap()=Some(pixels);return Ok(());}
         self.pixels.request(r,self.texture.format()==wgpu::TextureFormat::Rgba32Float,class).map(drop)
