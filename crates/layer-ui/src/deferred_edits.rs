@@ -578,7 +578,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let engine = &self.engine;
         engine.backend().paint_ready(engine.document(), engine.brush(), engine.transform_preview().is_some())
     }
-    fn brush_unavailable(&self) -> bool {
+    pub(super) fn brush_unavailable(&self) -> bool {
         let engine = &self.engine;
         engine.backend().brush_unavailable(engine.document(), engine.brush(), engine.transform_preview().is_some())
     }

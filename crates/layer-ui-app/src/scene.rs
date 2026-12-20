@@ -275,6 +275,7 @@ impl Component for CapyComponent {
             Self::Popups => live(popups_overlay_visible(ctx)),
             Self::Panel(PanelSlot::SettingsBar, Panel::ToolSettings) => chrome(
                 (ctx.frame().settings_bar.is_some()
+                    || ctx.frame().brush_loading_bar.is_some()
                     || ctx.frame().snapshot.is_some_and(|snap| ctx.state().panels.bar_editor_target(snap).is_some()))
                     && !ctx.frame().zen_hidden,
             ),
@@ -1047,15 +1048,34 @@ pub(crate) fn build_scene_inner(
         let (layout, fit) = &state.reports.settings_bar_pending.as_ref()?.1;
         Some((layer_ui_kit::bounds_to_rect(layout.bounds), fit.clone()))
     });
-    let settings_bar = snapshot.as_deref().and_then(|snap| {
-        let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings)?;
-        let pres = snap.bar_presentation(layer_ui::CanvasBarSlot::Settings);
-        if pres.is_some_and(|p| p.suppressed) { return None; }
-        pres.filter(|p| p.context == bar.context).and_then(|p| p.layout)
-            .zip(snap.settings_bar_fit.as_ref().as_ref())
-            .map(|(layout, fit)| (layer_ui_kit::bounds_to_rect(layout.bounds), fit))
-            .or_else(|| settings_bar_fallback.as_ref().map(|(rect, fit)| (*rect, fit)))
-    });
+    let brush_loading_bar = snapshot
+        .as_deref()
+        .filter(|snap| {
+            state.brush_loading_notice == crate::host::BrushLoadingNotice::Visible
+                && !snap.launch.visible
+                && snap.gallery.screen == layer_ui::gallery::ScreenMode::Canvas
+        })
+        .and_then(|snap| snap.brush_loading.map(|loading| (snap, loading)))
+        .zip(resolved_owned.as_deref())
+        .map(|((snap, loading), resolved)| {
+            let text = snap.settings.localization.text(layer_ui::MessageId::COMMON_LOADING_BRUSH);
+            let size = layer_ui_kit::components::header::brush_loading_bar_size(&text, &theme, loading.progress.is_some());
+            let rect = layer_ui_kit::bounds_to_rect(layer_ui::place_settings_bar_box(size, resolved));
+            (rect, loading.progress)
+        });
+    let settings_bar = if brush_loading_bar.is_some() {
+        None
+    } else {
+        snapshot.as_deref().and_then(|snap| {
+            let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings)?;
+            let pres = snap.bar_presentation(layer_ui::CanvasBarSlot::Settings);
+            if pres.is_some_and(|p| p.suppressed) { return None; }
+            pres.filter(|p| p.context == bar.context).and_then(|p| p.layout)
+                .zip(snap.settings_bar_fit.as_ref().as_ref())
+                .map(|(layout, fit)| (layer_ui_kit::bounds_to_rect(layout.bounds), fit))
+                .or_else(|| settings_bar_fallback.as_ref().map(|(rect, fit)| (*rect, fit)))
+        })
+    };
     if let (Some((rect, _)), Some(resolved)) = (settings_bar, resolved_owned.as_deref())
         && resolved.phone.is_none()
         && !zen_hidden
@@ -1114,6 +1134,7 @@ pub(crate) fn build_scene_inner(
         transition_backdrop, transition_backdrop_fill,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
         settings_bar,
+        brush_loading_bar,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
     let mut live_tab_groups = Vec::new();
@@ -1594,7 +1615,14 @@ fn build_settings_bar(ctx: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx
     let Some(snap) = f.snapshot else { return };
     let key = ComponentKey::Panel(PanelSlot::SettingsBar, Panel::ToolSettings);
     let mut output = PanelRenderOutput::default();
-    if let Some((rect, _)) = f.settings_bar && !rect.is_empty() {
+    if let Some((rect, progress)) = f.brush_loading_bar && !rect.is_empty() {
+        out.set_base_rect(rect, false);
+        let label = snap.settings.localization.text(layer_ui::MessageId::COMMON_LOADING_BRUSH);
+        layer_ui_kit::components::header::paint_brush_loading_bar(out, &f.theme, rect, &label, progress);
+        out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::SETTINGS_BAR_NODE_ID, key, || {
+            ctk::a11y::labeled_node(accesskit::Role::Status, "brush-loading-bar", label.as_ref(), Some(rect))
+        });
+    } else if let Some((rect, _)) = f.settings_bar && !rect.is_empty() {
         out.set_base_rect(rect, false);
         layer_ui_kit::components::header::paint_canvas_bar_surface(out, &f.theme, rect);
         let label = snap.settings.localization.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);

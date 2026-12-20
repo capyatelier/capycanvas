@@ -1518,10 +1518,18 @@ impl OwnerRuntime {
         !self.session.launch_state(self.launch_readiness()).finished && self.startup_shaders() > self.launch_progress
     }
 
+    fn brush_loading_due(&self) -> bool {
+        self.session.brush_loading() != self.snapshot.brush_loading
+    }
+
     fn publish_launch_progress(&mut self) {
         if self.launch_progress_due() {
             self.launch_progress = self.startup_shaders();
             let change = UiChange { revision: self.session.state().revision, regions: layer_ui::regions::HOST, ..Default::default() };
+            self.publish_snapshot(change, SnapshotSource::Change);
+        }
+        if self.brush_loading_due() {
+            let change = UiChange { revision: self.session.state().revision, regions: layer_ui::regions::SETTINGS_BAR, ..Default::default() };
             self.publish_snapshot(change, SnapshotSource::Change);
         }
     }
@@ -1556,6 +1564,7 @@ impl OwnerRuntime {
         if self.needs_present
             || self.launch_request_due()
             || self.launch_progress_due()
+            || self.brush_loading_due()
             || self.session.holding_input()
             || self
                 .awaiting_document_frame
@@ -5384,6 +5393,50 @@ mod tests {
             seen.push(owner.runtime().snapshot.launch.progress);
         }
         assert_eq!(seen, [0.0, 0.25, 0.5, 0.5, 0.75, layer_ui::LAUNCH_PROGRESS_CAP]);
+    }
+
+    #[test]
+    fn brush_loading_progress_publishes_through_existing_startup_report_and_clears_on_ready() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.show_drawing();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.settle(64);
+        assert_eq!(owner.runtime().snapshot.brush_loading, None);
+
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress {
+            canvas_ready: true,
+            brush_ready: false,
+            complete: false,
+            brush_done: 2,
+            brush_total: 6,
+            ..layer_render_wgpu::StartupProgress::COMPLETE
+        });
+        owner.deliver();
+        assert_eq!(owner.frame_demand(), Demand::Work);
+        owner.settle(64);
+        assert_eq!(
+            owner.runtime().snapshot.brush_loading,
+            Some(layer_ui::BrushLoadingView { progress: Some(2.0 / 6.0) }),
+        );
+
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress {
+            canvas_ready: true,
+            brush_ready: false,
+            complete: false,
+            brush_done: 5,
+            brush_total: 6,
+            ..layer_render_wgpu::StartupProgress::COMPLETE
+        });
+        owner.settle(64);
+        assert_eq!(
+            owner.runtime().snapshot.brush_loading,
+            Some(layer_ui::BrushLoadingView { progress: Some(5.0 / 6.0) }),
+        );
+
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.settle(64);
+        assert_eq!(owner.runtime().snapshot.brush_loading, None);
     }
 
     #[test]

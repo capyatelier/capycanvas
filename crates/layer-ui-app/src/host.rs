@@ -224,6 +224,15 @@ impl LayoutTree {
 fn notice_timer(id: Option<u64>) -> u64 { ctk::hash_key(("notice", id)) }
 fn copy_timer() -> u64 { ctk::hash_key("copy-confirmation") }
 fn spring_load_timer() -> u64 { ctk::hash_key("brush-library-spring-load") }
+fn brush_loading_timer() -> u64 { ctk::hash_key("brush-loading-bar") }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum BrushLoadingNotice {
+    #[default]
+    Idle,
+    Pending,
+    Visible,
+}
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, CapyTheme);
 
 pub(crate) struct HostState {
@@ -254,6 +263,7 @@ pub(crate) struct HostState {
     pub(crate) window_control_order: ctk::WindowControlOrder,
     pub(crate) reports: SessionReports,
     pub(crate) settings_bar_motion: SettingsBarMotion,
+    pub(crate) brush_loading_notice: BrushLoadingNotice,
     pub(crate) file_drop: ctk::DropHover<layer_ui::FileDropHint>,
     pub(crate) cached_theme: RefCell<Option<CachedTheme>>,
     pub(crate) strip_corner: Cell<layer_ui::ColorStripCorner>,
@@ -336,6 +346,7 @@ impl HostState {
             window_control_order: ctk::WindowControlOrder::default(),
             reports: SessionReports::default(),
             settings_bar_motion: SettingsBarMotion::default(),
+            brush_loading_notice: BrushLoadingNotice::Idle,
             file_drop: ctk::DropHover::default(),
             cached_theme: RefCell::new(None),
             strip_corner: Cell::default(),
@@ -497,6 +508,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) hero_effect: EffectId,
     pub(crate) hero_backing: Option<ctk_scene::Color>,
     pub(crate) settings_bar: Option<(Rect, &'a layer_ui::SettingsBarFit)>,
+    pub(crate) brush_loading_bar: Option<(Rect, Option<f32>)>,
 }
 
 pub(crate) struct CapyCtx<'a> {
@@ -1890,6 +1902,30 @@ impl WorkspaceHost {
         for slot in layer_ui::CanvasBarSlot::ALL {
             self.schedule_bar_reveal(slot, &next, now_ns);
         }
+        let brush_loading_active = next.brush_loading.is_some()
+            && !next.launch.visible
+            && next.gallery.screen == layer_ui::gallery::ScreenMode::Canvas;
+        match (brush_loading_active, self.state.brush_loading_notice) {
+            (true, BrushLoadingNotice::Idle) => {
+                self.state.brush_loading_notice = BrushLoadingNotice::Pending;
+                self.components.schedule(
+                    brush_loading_timer(),
+                    Some((
+                        now_ns.saturating_add(layer_ui::BRUSH_LOADING_DELAY_NS),
+                        ctk::Update::intent(AppIntent::BrushLoadingRevealed),
+                    )),
+                );
+            }
+            (false, BrushLoadingNotice::Pending | BrushLoadingNotice::Visible) => {
+                let was_visible = self.state.brush_loading_notice == BrushLoadingNotice::Visible;
+                self.state.brush_loading_notice = BrushLoadingNotice::Idle;
+                self.components.schedule(brush_loading_timer(), None);
+                if was_visible {
+                    self.state.pending_full_redraw = true;
+                }
+            }
+            _ => {}
+        }
         let workspace_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
         let toolbar_context_changed = self.state.snapshot.as_ref().is_some_and(|prev| prev.brush.toolbar_context != next.brush.toolbar_context);
         let captured = self.components.captured_owner();
@@ -2216,6 +2252,20 @@ impl WorkspaceHost {
                         self.state.pending_full_redraw = true;
                         out.needs_rebuild = true;
                         out.a11y_changed = true;
+                    }
+                    AppIntent::BrushLoadingRevealed => {
+                        if self.state.brush_loading_notice == BrushLoadingNotice::Pending
+                            && self.state.snapshot.as_deref().is_some_and(|s| {
+                                s.brush_loading.is_some()
+                                    && !s.launch.visible
+                                    && s.gallery.screen == layer_ui::gallery::ScreenMode::Canvas
+                            })
+                        {
+                            self.state.brush_loading_notice = BrushLoadingNotice::Visible;
+                            self.state.pending_full_redraw = true;
+                            out.needs_rebuild = true;
+                            out.a11y_changed = true;
+                        }
                     }
                     AppIntent::OpenMenu { source, anchor, opener } => {
                         let mut nested = WindowOutcome::default();

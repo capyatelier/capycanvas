@@ -561,6 +561,13 @@ fn bar_has_upper_row(bar: &CanvasBarView) -> bool {
     bar.items.iter().any(|item| item.setting.as_ref().is_some_and(|s| s.row == CanvasBarRow::Upper))
 }
 
+pub fn place_settings_bar_box(size: [f32; 2], resolved: &ResolvedLayout) -> Bounds {
+    let position = if resolved.phone.is_some() { SettingsBarPosition::BottomCenter } else { resolved.settings_bar_position };
+    let area = if position.is_top() { resolved.work_area } else { settings_bar_area(resolved) };
+    let obstacles = super::floating_obstacles(resolved);
+    place_settings_bar_rect(area, &obstacles, size, false, position)
+}
+
 pub fn place_settings_bar_at(bar: &CanvasBarView, measure: &CanvasBarMeasure, resolved: &ResolvedLayout, position: SettingsBarPosition) -> (CanvasBarLayout, SettingsBarFit) {
     let position = if resolved.phone.is_some() { SettingsBarPosition::BottomCenter } else { position };
     let area = if position.is_top() { resolved.work_area } else { settings_bar_area(resolved) };

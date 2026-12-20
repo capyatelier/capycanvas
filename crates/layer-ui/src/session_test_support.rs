@@ -100,6 +100,7 @@ pub(crate) struct Recorder {
     pub(crate) rebuilds: usize,
     pub(crate) painting_unready: bool,
     pub(crate) brush_unavailable: bool,
+    pub(crate) brush_progress: Option<(u16, u16)>,
     pub(crate) prepare_asset_fails: bool,
     pub(crate) released_assets: Vec<AssetId>,
     pub(crate) raster_dependencies_blocked: bool,
@@ -158,6 +159,9 @@ impl CanvasRenderer for Recorder {
     }
     fn paint_ready(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool { !self.painting_unready }
     fn brush_unavailable(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> bool { self.brush_unavailable }
+    fn brush_loading_progress(&self, _document: &Document, _brush: &layer_core::BrushSnapshot, _transform: bool) -> Option<(u16, u16)> {
+        self.painting_unready.then_some(self.brush_progress).flatten()
+    }
     fn next_frame(&self) -> layer_render::FrameDemand {
         self.pending_root_publishes_on_scan.set(false);
         if self.refining || self.settling { layer_render::FrameDemand::Work } else { layer_render::FrameDemand::Wait }

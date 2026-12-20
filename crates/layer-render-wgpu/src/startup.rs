@@ -29,9 +29,19 @@ pub struct StartupProgress {
     pub brush_unavailable: bool,
     pub complete: bool,
     pub shaders: f32,
+    pub brush_done: u16,
+    pub brush_total: u16,
 }
 impl StartupProgress {
-    pub const COMPLETE: Self = Self { canvas_ready: true, brush_ready: true, brush_unavailable: false, complete: true, shaders: 1.0 };
+    pub const COMPLETE: Self = Self {
+        canvas_ready: true,
+        brush_ready: true,
+        brush_unavailable: false,
+        complete: true,
+        shaders: 1.0,
+        brush_done: 0,
+        brush_total: 0,
+    };
 }
 /// Only changes that can require different pipelines invalidate readiness.
 /// Ordinary raster/parameter edits reuse their prepared dependencies. The
@@ -399,6 +409,8 @@ pub(super) struct Startup {
     pub(super) finished: bool,
     pub(super) brush_ready: bool,
     pub(super) brush_unavailable: bool,
+    pub(super) brush_done: u16,
+    pub(super) brush_total: u16,
     shader_peak: usize,
     shaders: f32,
 }
@@ -479,6 +491,8 @@ impl Startup {
             finished: false,
             brush_ready: false,
             brush_unavailable: false,
+            brush_done: 0,
+            brush_total: 0,
             shader_peak: 0,
             shaders: 0.0,
         })
@@ -489,6 +503,22 @@ impl Startup {
         self.compiler.require(compute, BRUSH);
         self.current.render.extend(render.iter().cloned());
         self.current.compute.extend(compute.iter().cloned());
+    }
+    fn brush_remaining(&self, papers: &paper::Papers) -> u16 {
+        let mut seen = Vec::new();
+        let mut add = |id: usize, ready: bool| {
+            if !ready && !seen.contains(&id) {
+                seen.push(id);
+            }
+        };
+        for needs in [&self.document, &self.current, &self.strokes] {
+            for r in &needs.render { add(r.identity(), r.ready()); }
+            for c in &needs.compute { add(c.identity(), c.ready()); }
+        }
+        let effects = usize::from(!self.effects_ready);
+        let masks = self.masks.remaining();
+        let papers = self.papers.iter().filter(|(_, id)| papers.view(id).is_none()).count();
+        (seen.len() + effects + masks + papers).min(u16::MAX as usize) as u16
     }
 }
 impl WgpuRasterizer {
@@ -779,6 +809,8 @@ impl WgpuRasterizer {
         startup.strokes = strokes;
         startup.brush = Some(ShaderBrushKey::new(document, brush));
         startup.transform = transform;
+        startup.brush_total = startup.brush_remaining(&self.papers);
+        startup.brush_done = 0;
         Ok(())
     }
     pub fn poll_startup(&mut self) -> Result<StartupProgress, GpuRasterError> {
@@ -864,12 +896,22 @@ impl WgpuRasterizer {
         if startup.shader_peak > 0 {
             startup.shaders = startup.shaders.max(1.0 - pending as f32 / startup.shader_peak as f32);
         }
+        if brush_ready {
+            startup.brush_done = startup.brush_total;
+        } else {
+            let brush_remaining = startup.brush_remaining(&self.papers);
+            startup.brush_total = startup.brush_total.max(brush_remaining);
+            let done = startup.brush_total.saturating_sub(brush_remaining);
+            startup.brush_done = startup.brush_done.max(done).min(startup.brush_total.saturating_sub(1));
+        }
         let progress = StartupProgress {
             canvas_ready,
             brush_ready,
             brush_unavailable: startup.brush_unavailable,
             complete: startup.finished,
             shaders: if startup.finished || startup.brush_unavailable && pending == 0 { 1.0 } else { startup.shaders },
+            brush_done: startup.brush_done,
+            brush_total: startup.brush_total,
         };
         if canvas_ready && self.scene.is_none() {
             self.scene = Some(scene::Scene::new(self)?);

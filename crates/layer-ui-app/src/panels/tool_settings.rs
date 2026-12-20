@@ -5250,4 +5250,141 @@ mod tests {
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, ptap.into_ui_actions());
         assert!(popover_open(&phost), "phone tap on ... still opens menu");
     }
+
+    #[test]
+    fn brush_loading_bar_waits_150ms_shows_with_bar_on_off_and_phone_and_restores_normal_bar_on_ready() {
+        #[derive(Default)]
+        struct LoadingRenderer {
+            unready: bool,
+            progress: Option<(u16, u16)>,
+        }
+        impl layer_render::CanvasRenderer for LoadingRenderer {
+            type Error = std::io::Error;
+            fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+            fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+            fn set_display_rate(&mut self, _: u32) {}
+            fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+            fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn release_asset(&mut self, _: &layer_core::AssetId) {}
+            fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+            fn paint_ready(&self, _: &layer_core::Document, _: &layer_core::BrushSnapshot, _: bool) -> bool { !self.unready }
+            fn brush_loading_progress(&self, _: &layer_core::Document, _: &layer_core::BrushSnapshot, _: bool) -> Option<(u16, u16)> {
+                self.unready.then_some(self.progress).flatten()
+            }
+        }
+
+        let loc = Localizer::shared(UiLanguage::English);
+        let expected_text = loc.text(layer_ui::MessageId::COMMON_LOADING_BRUSH);
+        let sketch = || {
+            let layout = layer_ui::WorkspacePreset::Painter.layout(Platform::Gtk);
+            layer_ui::PreparedWorkspace::new(layer_ui::WorkspaceCapture::from_template(&layout).unwrap()).unwrap()
+        };
+        let sync = |s: &mut UiSession<LoadingRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, t: u64, vp: [f32; 2], dark: bool| {
+            let change = UiChange { revision: s.state().revision + 1, regions: regions::SETTINGS_BAR, ..Default::default() };
+            *snap = Arc::new(snap.publish_session(s, change, t));
+            host.update_snapshot(snap.clone(), t);
+            let mut built = host.build_scene(vp, 1.0, Some(dark), t);
+            for step in 1..=3u64 {
+                if built.actions.is_empty() { break; }
+                for action in built.actions {
+                    let c = s.dispatch(action).unwrap();
+                    *snap = Arc::new(snap.publish_session(s, c, t + step));
+                }
+                host.update_snapshot(snap.clone(), t + step);
+                built = host.build_scene(vp, 1.0, Some(dark), t + step);
+            }
+            built
+        };
+        let loading_texts = |built: &crate::BuiltScene| -> Vec<String> {
+            built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == expected_text.as_ref() => Some(run.text.to_string()),
+                _ => None,
+            }).collect()
+        };
+        let progress_fills = |built: &crate::BuiltScene, bar: Rect| -> Vec<Rect> {
+            built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::QuadSdf { rect, .. }
+                    if rect.height <= 3.0 && rect.height >= 1.5 && rect.x >= bar.x && rect.max_x() <= bar.max_x() && rect.y >= bar.y && rect.max_y() <= bar.max_y() => Some(*rect),
+                _ => None,
+            }).collect()
+        };
+
+        for (label, vp, bar_on, pos, dark) in [
+            ("desktop bar on dark", [1400.0f32, 900.0], true, layer_ui::SettingsBarPosition::BottomCenter, true),
+            ("desktop bar off light", [1400.0, 900.0], false, layer_ui::SettingsBarPosition::TopLeft, false),
+            ("phone bar on light", [390.0, 844.0], true, layer_ui::SettingsBarPosition::BottomCenter, false),
+            ("phone bar off dark", [390.0, 844.0], false, layer_ui::SettingsBarPosition::BottomCenter, true),
+        ] {
+            let phys = vp.map(|v| v as u32);
+            let mut s = UiSession::blank_localized(LoadingRenderer::default(), phys, Platform::Gtk, loc.clone()).unwrap();
+            s.set_viewport(vp, phys).unwrap();
+            s.adopt_workspace(sketch()).unwrap();
+            let _ = s.finish_workspace_startup();
+            s.set_host_attention(true);
+            if !bar_on {
+                s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+            }
+            if pos != layer_ui::SettingsBarPosition::BottomCenter {
+                s.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetSettingsBarPosition { position: pos } }).unwrap();
+            }
+
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_accessibility_active(true);
+            let mut snap = Arc::new(UiSnapshot::from_state(s.state(), UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() }, 0));
+            let base = sync(&mut s, &mut host, &mut snap, 10_000_000, vp, dark);
+            assert!(loading_texts(&base).is_empty(), "{label}: ready brush shows no loading bar");
+            assert_eq!(a11y_bounds(&mut host, "settings-bar").is_some(), bar_on, "{label}: initial bar visibility");
+
+            let t0 = 100_000_000u64;
+            s.renderer_mut().unready = true;
+            let quick = sync(&mut s, &mut host, &mut snap, t0, vp, dark);
+            assert!(loading_texts(&quick).is_empty(), "{label}: no flash immediately at t0");
+            assert_eq!(host.next_timer_ns(), Some(t0 + layer_ui::BRUSH_LOADING_DELAY_NS), "{label}: schedules 150ms delay timer");
+
+            let early_tick = host.tick_timers(t0 + 80_000_000);
+            assert!(!early_tick.needs_rebuild, "{label}: timer does not fire before 150ms");
+            s.renderer_mut().unready = false;
+            let cleared = sync(&mut s, &mut host, &mut snap, t0 + 90_000_000, vp, dark);
+            assert!(loading_texts(&cleared).is_empty(), "{label}: quick switch never flashes loading bar");
+            let late_tick = host.tick_timers(t0 + layer_ui::BRUSH_LOADING_DELAY_NS + 10_000_000);
+            assert!(!late_tick.needs_rebuild, "{label}: cancelled timer does not fire after brush is ready");
+
+            let t1 = 400_000_000u64;
+            s.renderer_mut().unready = true;
+            s.renderer_mut().progress = None;
+            let _ = sync(&mut s, &mut host, &mut snap, t1, vp, dark);
+            let fired = host.tick_timers(t1 + layer_ui::BRUSH_LOADING_DELAY_NS);
+            assert!(fired.needs_rebuild && fired.a11y_changed, "{label}: 150ms timer reveals loading bar");
+            let text_only = host.build_scene(vp, 1.0, Some(dark), t1 + layer_ui::BRUSH_LOADING_DELAY_NS);
+            assert_eq!(loading_texts(&text_only).len(), 1, "{label}: Loading brush... renders after delay");
+            let (_, bar_rect) = a11y_bounds(&mut host, "brush-loading-bar").unwrap_or_else(|| panic!("{label}: brush-loading-bar a11y node"));
+            let has_glass = text_only.scene.display_list.commands.iter().any(|cmd| matches!(
+                cmd,
+                ctk_scene::DrawCmd::GlassPanel { rect, .. } if (rect.x - bar_rect.x).abs() < 1.0 && (rect.y - bar_rect.y).abs() < 1.0
+            ));
+            assert!(has_glass, "{label}: loading bar uses the same glass surface");
+            assert!(progress_fills(&text_only, bar_rect).is_empty(), "{label}: text-only mode draws no progress line");
+            assert!(a11y_bounds(&mut host, "settings-bar").is_none(), "{label}: normal bar replaced while loading");
+
+            s.renderer_mut().progress = Some((1, 4));
+            let p1 = sync(&mut s, &mut host, &mut snap, t1 + 200_000_000, vp, dark);
+            let (_, bar_p1) = a11y_bounds(&mut host, "brush-loading-bar").expect("progress bar rect 1");
+            let fills_p1 = progress_fills(&p1, bar_p1);
+            assert_eq!(fills_p1.len(), 2, "{label}: progress mode draws track + fill");
+
+            s.renderer_mut().progress = Some((3, 4));
+            let p2 = sync(&mut s, &mut host, &mut snap, t1 + 260_000_000, vp, dark);
+            let (_, bar_p2) = a11y_bounds(&mut host, "brush-loading-bar").expect("progress bar rect 2");
+            let fills_p2 = progress_fills(&p2, bar_p2);
+            assert_eq!(fills_p2.len(), 2, "{label}: updated progress draws track + fill");
+            assert!(fills_p2[1].width > fills_p1[1].width * 2.0, "{label}: progress fill grows from 25% to 75%");
+
+            s.renderer_mut().unready = false;
+            s.renderer_mut().progress = None;
+            let done = sync(&mut s, &mut host, &mut snap, t1 + 320_000_000, vp, dark);
+            assert!(loading_texts(&done).is_empty(), "{label}: ready brush clears loading bar");
+            assert!(a11y_bounds(&mut host, "brush-loading-bar").is_none(), "{label}: brush-loading-bar a11y clears");
+            assert_eq!(a11y_bounds(&mut host, "settings-bar").is_some(), bar_on, "{label}: normal bar returns iff enabled");
+        }
+    }
 }

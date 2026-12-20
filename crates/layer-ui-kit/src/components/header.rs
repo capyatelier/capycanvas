@@ -1090,6 +1090,58 @@ pub fn paint_canvas_bar_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &Capy
     ctx.record_damage(rect);
 }
 
+pub fn brush_loading_bar_size(label: &str, theme: &CapyTheme, with_progress: bool) -> [f32; 2] {
+    let text_w = ctk::with_shared_measurer(|measurer| {
+        measurer.measure(ctk_scene::TextMeasureRequest::new(label, theme.metrics.typography.label.into())).width
+    });
+    let pad_x = (CANVAS_BAR_HEIGHT * 0.5).max(CANVAS_BAR_TEXT_PAD_X);
+    let min_w = if with_progress { 148.0 } else { CANVAS_BAR_HEIGHT };
+    [(text_w + pad_x * 2.0).max(min_w).ceil(), CANVAS_BAR_HEIGHT]
+}
+
+pub fn paint_brush_loading_bar<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    label: &str,
+    progress: Option<f32>,
+) {
+    paint_canvas_bar_surface(ctx, theme, rect);
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let style = m.typography.label;
+    let pad_x = (rect.height * 0.5).min(rect.width * 0.25);
+    let inner_w = (rect.width - pad_x * 2.0).max(0.0);
+    if let Some(progress) = progress {
+        let track_h = 2.0;
+        let track_y = rect.max_y() - 5.0;
+        let track = Rect::new(rect.x + pad_x, track_y, inner_w, track_h);
+        let radii = Radii::uniform(track_h * 0.5);
+        ctx.declare(track).radii(radii).fill(c.text.with_alpha(0.16)).finish();
+        let fill_w = track.width * progress.clamp(0.0, 1.0);
+        if fill_w > 0.0 {
+            ctx.declare(Rect::new(track.x, track.y, fill_w, track.height))
+                .radii(radii)
+                .fill(c.accent)
+                .finish();
+        }
+        let text_r = Rect::new(
+            rect.x + pad_x,
+            rect.y + ((track_y - rect.y - style.line_height) * 0.5).max(0.0),
+            inner_w,
+            style.line_height,
+        );
+        ctx.declare(text_r).text(label, style, c.text, TextAlign::Center).max_lines(Some(1)).finish();
+    } else {
+        let text_r = Rect::new(
+            rect.x + pad_x,
+            rect.y + ((rect.height - style.line_height) * 0.5).max(0.0),
+            inner_w,
+            style.line_height,
+        );
+        ctx.declare(text_r).text(label, style, c.text, TextAlign::Center).max_lines(Some(1)).finish();
+    }
+}
+
 pub fn canvas_bar_control_rect(slot: Rect, theme: &CapyTheme) -> Rect {
     let h = theme.metrics.control_height.min(slot.height);
     let pad_y = ((slot.height - h) * 0.5).max(0.0);

@@ -176,6 +176,7 @@ pub struct UiSnapshot {
     pub canvas_bar: Arc<Option<CanvasBarView>>,
     pub settings_bar: Arc<Option<CanvasBarView>>,
     pub settings_bar_fit: Arc<Option<crate::SettingsBarFit>>,
+    pub brush_loading: Option<crate::BrushLoadingView>,
     pub histograms: Arc<HistogramSnapshot>,
     pub pressure_calibration: Arc<Option<PressureCalibrationView>>,
     pub tilt_calibration: Arc<Option<TiltCalibrationView>>,
@@ -503,6 +504,7 @@ impl UiSnapshot {
             canvas_bar: Arc::new(state.canvas_bar.clone()),
             settings_bar: Arc::new(state.settings_bar.clone()),
             settings_bar_fit: Arc::new(None),
+            brush_loading: None,
             histograms: Arc::new(HistogramSnapshot {
                 histogram: state.histogram.clone(),
                 waveform: state.waveform.clone(),
@@ -717,6 +719,7 @@ impl UiSnapshot {
                 Arc::clone(&self.settings_bar)
             },
             settings_bar_fit: Arc::clone(&self.settings_bar_fit),
+            brush_loading: self.brush_loading,
             histograms: if has(regions::HISTOGRAM) {
                 Arc::new(HistogramSnapshot {
                     histogram: state.histogram.clone(),
@@ -858,6 +861,7 @@ impl UiSnapshot {
             if *self.bubble_menus != *menus { next.bubble_menus = menus.into(); }
         }
         next.proof_mode = session.proof_panel_mode();
+        next.brush_loading = session.brush_loading();
         let document = session.engine().document();
         let output = document.shared_output();
         let inputs = PrintProofInputs {

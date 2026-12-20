@@ -2,13 +2,20 @@
 #[path = "canvas_bar/settings.rs"]
 mod settings;
 pub(crate) use settings::brush_bar_key_id;
-pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, tool_option_face, tool_option_icon};
+pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, tool_option_face, tool_option_icon};
 pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
 
 use super::*;
 use layer_core::authored::SourceTarget;
 use layer_core::{Point, Rect};
 use serde::{Deserialize, Serialize};
+
+pub const BRUSH_LOADING_DELAY_NS: u64 = 150_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct BrushLoadingView {
+    pub progress: Option<f32>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1460,6 +1467,43 @@ impl<R: CanvasRenderer> UiSession<R> {
             anchor: None,
         });
         retired | regions::SETTINGS_BAR
+    }
+
+    pub fn brush_loading(&self) -> Option<BrushLoadingView> {
+        if self.paint_ready()
+            || self.brush_unavailable()
+            || self.rendering_suspended
+            || self.workspace_read_only()
+            || self.drawing_switch_pending
+            || self.state.layer_tools.tool != LayerCanvasTool::Paint
+            || self.state.workspace.zen_mode
+            || self.state.phone.hidden
+            || self.filter_trial.is_some()
+            || self.operation.active()
+            || self.cropping()
+            || self.content_bounds.baking()
+            || self.targeted_curve.is_some()
+            || self.eyedropper.calibration.is_some()
+            || self.state.canvas_bar.as_ref().is_some_and(|bar| {
+                matches!(bar.context.kind, CanvasBarKind::Guide | CanvasBarKind::VectorPaths)
+            })
+        {
+            return None;
+        }
+        let assets_pending = self.brush_assets_pending(self.paints_second_tip(self.selected_stroke_tool()));
+        let progress = (!assets_pending)
+            .then(|| {
+                let engine = &self.engine;
+                engine.backend().brush_loading_progress(
+                    engine.document(),
+                    engine.brush(),
+                    engine.transform_preview().is_some(),
+                )
+            })
+            .flatten()
+            .filter(|&(_, total)| total >= 2)
+            .map(|(done, total)| (f32::from(done) / f32::from(total)).clamp(0.0, 1.0));
+        Some(BrushLoadingView { progress })
     }
 
     pub(super) fn inherit_canvas_bar_generations(&mut self, previous: &Self) {

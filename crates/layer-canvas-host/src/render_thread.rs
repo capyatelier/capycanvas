@@ -1985,6 +1985,13 @@ impl CanvasRenderer for RenderWorker {
     fn brush_unavailable(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> bool {
         self.startup.brush_unavailable && !self.startup_needs_update(document, brush, transform)
     }
+    fn brush_loading_progress(&self, document: &layer_core::Document, brush: &layer_core::BrushSnapshot, transform: bool) -> Option<(u16, u16)> {
+        (!self.startup.brush_ready
+            && !self.startup_needs_update(document, brush, transform)
+            && self.startup.brush_total > 0
+            && self.startup.brush_done < self.startup.brush_total)
+            .then_some((self.startup.brush_done, self.startup.brush_total))
+    }
     fn document_color(&self) -> layer_core::color::DocumentColor { self.color }
     fn adopt_prepared_color(&mut self, color: layer_core::color::DocumentColor) -> Result<bool, Self::Error> { self.adopt_color(color) }
     fn supports_tiled_sources(&self) -> bool { true }

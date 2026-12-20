@@ -50,6 +50,7 @@ impl Masks {
         self.0.iter().any(|mask| mask.id == *id)
     }
     pub fn ready(&self) -> bool { self.0.iter().all(|m| !m.requested || m.uploaded) }
+    pub fn remaining(&self) -> usize { self.0.iter().filter(|m| m.requested && !m.uploaded).count() }
     pub fn take_ready(&mut self) -> Result<Vec<(AssetId, Pixels)>, GpuRasterError> {
         let mut ready = Vec::new();
         for mask in &mut self.0 {
