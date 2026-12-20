@@ -2785,3 +2785,27 @@ another A B B A on the same tablet: 14 → 14 new interface frames per open and
 54.38 → 56.58 presents/s with the same 50.00 ms p99 gap.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/milestone-a-amended/tcl_9491g/`.
+
+## Renderer memory fixes
+
+Measured 2026-12-20: `c70a20b131` → `58d979c5c3` (display ledger owner,
+closing stroke footprint, evicted window release, object source seats,
+presented descendant windows). 24 MP tier document at Fit, Sketch workspace,
+90 Hz, thermal 0, release Rust profile in a debuggable APK. Interleaved ABBA
+passes: four per build, six for pinch and zoom. Rates count SurfaceFlinger
+presents; stroke rows count presented frames, not completed updates.
+
+| Row | Presents/s | Gap p99, ms | Late intervals |
+| --- | ---: | ---: | ---: |
+| Pan | 88.65 → 88.65 | 11.2 → 11.2 | 0.1% → 0.1% |
+| Rapid pinch | 71.18 → 71.48 | 78.1 → 78.1 | 10.2% → 10.1% |
+| Zoom in and out, 8×, four cycles | 81.93 → 82.05 | 22.3 → 22.3 | 2.7% → 2.7% |
+| Zoom in and out, 61 MP drawing | 70.68 → 65.49 | 55.8 → 55.8 | 17.1% → 19.6% |
+| G-Pen 1536 px | 35.40 → 35.49 | 44.7 → 44.7 | 99.9% → 99.9% |
+| Round Watercolor 512 px | 9.95 → 10.00 | 156 → 151 | 99.2% → 99.3% |
+
+No row moved beyond the spread between passes. The 61 MP zoom difference has
+a 95% interval of −13.9 to +11.8 presents/s; control pass medians alone span
+59.5–72.6.
+
+Raw runs: `artifacts/flaky/motion-rows/`.

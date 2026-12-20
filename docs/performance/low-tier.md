@@ -3778,3 +3778,25 @@ Gallery open and close and the rapid pinch stayed level in the same blocks:
 49.03 → 49.03, 54.80 → 54.57 and 54.18 → 54.18 presents/s.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/milestone-a-amended/tcl/`.
+
+## Renderer memory fixes
+
+Measured 2026-12-20: `c70a20b131` → `58d979c5c3` (display ledger owner,
+closing stroke footprint, evicted window release, object source seats,
+presented descendant windows). 12 MP tier document at Fit, Sketch workspace,
+60 Hz, thermal 0, release Rust profile in a debuggable APK. Interleaved ABBA
+passes: four per build, six for pinch and zoom. Rates count SurfaceFlinger
+presents; stroke rows count presented frames, not completed updates.
+
+| Row | Presents/s | Gap p99, ms | Late intervals |
+| --- | ---: | ---: | ---: |
+| Pan | 59.32 → 59.32 | 16.9 → 16.7 | 0.0% → 0.0% |
+| Rapid pinch | 57.57 → 57.78 | 33.3 → 33.3 | 4.7% → 4.6% |
+| Zoom in and out, 8×, four cycles | 57.87 → 57.74 | 16.9 → 16.9 | 0.4% → 0.6% |
+| G-Pen 1024 px | 50.80 → 50.88 | 33.4 → 33.4 | 16.7% → 16.4% |
+| Round Watercolor 512 px | 7.50 → 7.60 | 183 → 200 | 98.6% → 98.5% |
+
+No row moved beyond the spread between passes. The 61 MP drawing was not
+measured on this tablet.
+
+Raw runs: `artifacts/flaky/motion-rows/`.
