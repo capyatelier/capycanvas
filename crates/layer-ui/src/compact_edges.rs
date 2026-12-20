@@ -255,7 +255,8 @@ impl DockLayout {
             remaining.width
         };
         let extent = (cross + WORKSPACE_SPACING).min(capacity.max(0.));
-        let mut strip = remaining.strip(edge, extent);
+        let band = remaining.strip(edge, extent);
+        let mut strip = band;
         strip.strip(
             match edge {
                 Edge::Top => Edge::Bottom,
@@ -268,6 +269,7 @@ impl DockLayout {
         if strip.width <= 0. || strip.height <= 0. {
             return;
         }
+        let mut placed = Vec::new();
         for (alignment, toolbars) in runs {
             let size = sizes[alignment.index()];
             let gap = gap.min(size / (toolbars.len() as f32 * 2.).max(1.));
@@ -288,11 +290,17 @@ impl DockLayout {
                     }
                     b.height = height;
                 }
+                if matches!(edge, Edge::Top | Edge::Bottom) {
+                    placed.push(b);
+                }
                 result
                     .groups
                     .push(tabs_placement(toolbar.node, b, axis, self, toolbar.style));
                 offset += toolbar.length + gap;
             }
+        }
+        if !placed.is_empty() {
+            result.compact_edges.push(CompactEdgeStrip { edge, band, toolbars: placed });
         }
     }
 

@@ -240,7 +240,7 @@ impl ResolvedLayout {
             measurement_requests:Vec::new(),
             groups:self.groups.iter().filter(|g|groups.contains(&g.id)).cloned().collect(),
             collapsed:self.collapsed.iter().filter(|c|columns.contains(&c.id)).cloned().collect(),
-            vector_surfaces:Vec::new(),dividers:Vec::new(),viewport:self.viewport,
+            vector_surfaces:Vec::new(),dividers:Vec::new(),compact_edges:self.compact_edges.clone(),viewport:self.viewport,
             tab_bar_height:self.tab_bar_height,work_area:self.work_area,status:self.status,
         };
         layout.groups.retain_mut(|group| {

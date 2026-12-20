@@ -2998,3 +2998,138 @@ fn brush_loading_view_reports_real_progress_or_text_only_and_hides_when_ready_or
     s.renderer_mut().painting_unready = false;
     assert_eq!(s.brush_loading(), None);
 }
+
+#[test]
+fn corner_settings_bar_reaches_edge_beside_centered_compact_toolbar_without_oscillation() {
+    use crate::{DockTarget, Edge, EdgeAlignment, SettingsBarPosition as P};
+
+    let vp = [1440., 900.];
+    let make_session = |edge: Option<(Edge, EdgeAlignment)>, status_on: bool| {
+        let mut s = sketch_session();
+        s.set_viewport(vp, [1440, 900]).unwrap();
+        let mut ws = s.state.workspace.clone();
+        ws.layout.canvas_info.visible = status_on;
+        if let Some((edge, alignment)) = edge {
+            let panel = ws.layout.add_toolbar(None, "EdgeBar", &[ToolbarControl::Color; 3]).unwrap();
+            ws.layout.move_panel(vp, panel, DockTarget::CompactEdge { edge, alignment }).unwrap();
+        }
+        s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+        s.mutate_runtime_layout(|rt| rt.header_presentation.height = 56.);
+        s
+    };
+
+    let bar_measure = |bar: &CanvasBarView, item_w: f32| CanvasBarMeasure {
+        context: bar.context,
+        label: 0.,
+        items: vec![item_w; bar.items.len()],
+        completion: vec![36.; bar.completion.len()],
+        more: 36.,
+        height: 36.,
+        gap: 6.,
+        padding: 6.,
+    };
+
+    let base_s = make_session(None, false);
+    let base_resolved = base_s.layout(vp);
+    assert_eq!(base_resolved.status.height, 0.);
+    let bar = base_s.state.settings_bar.clone().expect("settings bar");
+    let narrow = bar_measure(&bar, 80.);
+    let wide = bar_measure(&bar, 650.);
+
+    for (edge, corners, center_slot) in [
+        (Edge::Bottom, [P::BottomLeft, P::BottomRight], P::BottomCenter),
+        (Edge::Top, [P::TopLeft, P::TopRight], P::TopCenter),
+    ] {
+        let centered_s = make_session(Some((edge, EdgeAlignment::Center)), false);
+        let centered = centered_s.layout(vp);
+        assert_ne!(centered.work_area, base_resolved.work_area, "{edge:?} compact toolbar shrinks work_area");
+
+        let (center_placed, center_fit) = place_settings_bar_at(&bar, &narrow, &centered, center_slot);
+        let center_expected_y = if edge == Edge::Top {
+            centered.work_area.y + CANVAS_BAR_MARGIN
+        } else {
+            centered.work_area.y + centered.work_area.height - CANVAS_BAR_MARGIN - center_fit.size[1]
+        };
+        assert!((center_placed.bounds.y - center_expected_y).abs() < 0.5, "{center_slot:?} stays lifted");
+
+        for corner in corners {
+            let (base_placed, _) = place_settings_bar_at(&bar, &narrow, &base_resolved, corner);
+            let (placed, fit) = place_settings_bar_at(&bar, &narrow, &centered, corner);
+            let (placed_again, fit_again) = place_settings_bar_at(&bar, &narrow, &centered, corner);
+            assert_eq!(placed, placed_again, "idempotent placement for {corner:?}");
+            assert_eq!(fit.size, fit_again.size);
+            assert_eq!(fit.size, center_fit.size, "fit width does not depend on slot");
+            assert_eq!(placed.bounds, base_placed.bounds, "{corner:?} reaches exact no-toolbar edge rect");
+
+            let center_pt = [placed.bounds.x + placed.bounds.width * 0.5, placed.bounds.y + placed.bounds.height * 0.5];
+            assert_eq!(nearest_settings_bar_position(&bar, &narrow, &centered, center_pt), (corner, placed.bounds));
+
+            let (too_wide, wide_fit) = place_settings_bar_at(&bar, &wide, &centered, corner);
+            assert!((too_wide.bounds.y - center_expected_y).abs() < 0.5,
+                "too-wide bar ({}px) stays lifted in {corner:?}: {:?}", wide_fit.size[0], too_wide.bounds);
+            let (back_narrow, _) = place_settings_bar_at(&bar, &narrow, &centered, corner);
+            assert_eq!(back_narrow.bounds, base_placed.bounds, "width change moves cleanly in one step");
+
+            let same_corner_align = if corner.horizontal() == 0 { EdgeAlignment::Start } else { EdgeAlignment::End };
+            let occupied_s = make_session(Some((edge, same_corner_align)), false);
+            let occupied = occupied_s.layout(vp);
+            let (lifted, _) = place_settings_bar_at(&bar, &narrow, &occupied, corner);
+            assert!((lifted.bounds.y - center_expected_y).abs() < 0.5,
+                "toolbar in {corner:?} keeps bar lifted: {:?}", lifted.bounds);
+        }
+
+        let mut req_center = make_session(Some((edge, EdgeAlignment::Center)), false);
+        req_center.dispatch(UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: center_slot } }).unwrap();
+        let mut req_corner = make_session(Some((edge, EdgeAlignment::Center)), false);
+        req_corner.dispatch(UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position: corners[0] } }).unwrap();
+        assert_eq!(req_center.layout(vp).measurement_requests, req_corner.layout(vp).measurement_requests);
+    }
+
+    for (label, native_header) in [("native header", 56.0f32), ("non-native header", 0.0f32)] {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport(vp, [1440, 900]).unwrap();
+        assert!(s.state.workspace.layout.canvas_info.visible, "default desktop layout shows canvas info");
+        let mut ws = s.state.workspace.clone();
+        let panel = ws.layout.add_toolbar(None, "EdgeBar", &[ToolbarControl::Color; 3]).unwrap();
+        ws.layout.move_panel(vp, panel, DockTarget::CompactEdge { edge: Edge::Bottom, alignment: EdgeAlignment::Center }).unwrap();
+        s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+        s.mutate_runtime_layout(|rt| rt.header_presentation.height = native_header);
+        let res = s.layout(vp);
+        assert!(res.status.height > 0., "{label}: status strip visible");
+        let expected_y = vp[1] - crate::WORKSPACE_SPACING - CANVAS_BAR_MARGIN - 36.;
+
+        let (left_placed, _) = place_settings_bar_at(&bar, &narrow, &res, P::BottomLeft);
+        assert!((left_placed.bounds.y - expected_y).abs() < 0.5,
+            "{label} BottomLeft reaches edge beside default-tile toolbar with canvas info visible: bar={:?} status={:?}",
+            left_placed.bounds, res.status);
+
+        let (right_placed, _) = place_settings_bar_at(&bar, &narrow, &res, P::BottomRight);
+        assert!(right_placed.bounds.y + right_placed.bounds.height <= res.status.y - CANVAS_BAR_MARGIN + 0.5,
+            "{label} BottomRight stays lifted above status strip for trailing canvas info pill: bar={:?} status={:?}",
+            right_placed.bounds, res.status);
+
+        for corner in [P::BottomLeft, P::BottomRight] {
+            let (too_wide, _) = place_settings_bar_at(&bar, &wide, &res, corner);
+            assert!(too_wide.bounds.y + too_wide.bounds.height <= res.status.y - CANVAS_BAR_MARGIN + 0.5,
+                "{label} {corner:?}: too-wide bar respects status above: bar={:?} status={:?}", too_wide.bounds, res.status);
+        }
+    }
+
+    let mut filter_s = make_session(Some((Edge::Bottom, EdgeAlignment::Center)), false);
+    filter_s.dispatch(UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }).unwrap();
+    let filter_bar = filter_s.state.settings_bar.clone().expect("filter bar");
+    let filter_m = bar_measure(&filter_bar, 80.);
+    let (filter_base, _) = place_settings_bar_at(&filter_bar, &filter_m, &base_resolved, P::BottomLeft);
+    let (filter_edge, _) = place_settings_bar_at(&filter_bar, &filter_m, &filter_s.layout(vp), P::BottomLeft);
+    assert_eq!(filter_edge.bounds, filter_base.bounds, "filter bar shares corner edge placement");
+
+    let centered_bottom = make_session(Some((Edge::Bottom, EdgeAlignment::Center)), false).layout(vp);
+    assert_eq!(settings_bar_area(&centered_bottom), centered_bottom.work_area, "other canvas bars stay inside work_area");
+
+    let mut phone_s = make_session(Some((Edge::Bottom, EdgeAlignment::Center)), false);
+    phone_s.set_viewport([390., 844.], [390, 844]).unwrap();
+    let phone_res = phone_s.layout([390., 844.]);
+    let (phone_corner, _) = place_settings_bar_at(&bar, &narrow, &phone_res, P::BottomLeft);
+    let (phone_center, _) = place_settings_bar_at(&bar, &narrow, &phone_res, P::BottomCenter);
+    assert_eq!(phone_corner.bounds, phone_center.bounds, "phone keeps bottom center");
+}

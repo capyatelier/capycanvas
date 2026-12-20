@@ -493,6 +493,10 @@ pub fn settings_bar_area(resolved: &ResolvedLayout) -> Bounds {
     area
 }
 
+fn canvas_info_pill_trailing_status_obstacle(resolved: &ResolvedLayout, position: SettingsBarPosition) -> Option<Bounds> {
+    (resolved.status.height > 0. && position == SettingsBarPosition::BottomRight).then_some(resolved.status)
+}
+
 fn place_settings_bar_rect(area: Bounds, obstacles: &[Bounds], size: [f32; 2], two_row: bool, position: SettingsBarPosition) -> Bounds {
     let margin = CANVAS_BAR_MARGIN;
     let [width, height] = [size[0].min(area.width - 2. * margin).max(0.), size[1]];
@@ -561,19 +565,80 @@ fn bar_has_upper_row(bar: &CanvasBarView) -> bool {
     bar.items.iter().any(|item| item.setting.as_ref().is_some_and(|s| s.row == CanvasBarRow::Upper))
 }
 
+fn corner_edge_area(resolved: &ResolvedLayout, position: SettingsBarPosition) -> Option<(Bounds, &[Bounds])> {
+    if resolved.phone.is_some() || position.horizontal() == 1 {
+        return None;
+    }
+    let work = resolved.work_area;
+    let edge = if position.is_top() { crate::Edge::Top } else { crate::Edge::Bottom };
+    let bottom_anchor = if resolved.status.height > 0. {
+        (work.y + work.height).max(resolved.status.y + resolved.status.height)
+    } else {
+        work.y + work.height
+    };
+    let strip = resolved.compact_edges.iter().find(|s| {
+        s.edge == edge && if position.is_top() {
+            ((s.band.y + s.band.height) - work.y).abs() <= 0.5
+        } else {
+            (s.band.y - bottom_anchor).abs() <= 0.5
+        }
+    })?;
+    let y = if position.is_top() { strip.band.y } else { work.y };
+    let bottom = if position.is_top() { work.y + work.height } else { strip.band.y + strip.band.height };
+    Some((Bounds { x: work.x, y, width: work.width, height: (bottom - y).max(0.) }, strip.toolbars.as_slice()))
+}
+
+fn place_settings_bar_corner(
+    edge_area: Bounds, obstacles: &[Bounds], edge_toolbars: &[Bounds], status: Option<Bounds>, size: [f32; 2], two_row: bool, position: SettingsBarPosition,
+) -> Option<Bounds> {
+    let m = CANVAS_BAR_MARGIN;
+    let [width, height] = [size[0].min(edge_area.width - 2. * m).max(0.), size[1]];
+    let (min_x, max_x) = (edge_area.x + m, (edge_area.x + edge_area.width - m - width).max(edge_area.x + m));
+    let (min_y, max_y) = (edge_area.y + m, (edge_area.y + edge_area.height - m - height).max(edge_area.y + m));
+    let x = if position.horizontal() == 0 { min_x } else { max_x };
+    let y = if position.is_top() { min_y } else if two_row { (max_y + TWO_ROW_OUTER_PADDING).min(edge_area.y + edge_area.height - height).max(min_y) } else { max_y };
+    let candidate = Bounds { x, y, width, height };
+    let pad = (m - 0.01).max(0.);
+    obstacles.iter().chain(edge_toolbars).chain(status.as_ref()).all(|o| {
+        candidate.intersection(Bounds { x: o.x - pad, y: o.y - pad, width: o.width + 2. * pad, height: o.height + 2. * pad }).is_none()
+    }).then_some(candidate)
+}
+
+fn place_settings_bar_in(resolved: &ResolvedLayout, obstacles: &[Bounds], size: [f32; 2], two_row: bool, position: SettingsBarPosition) -> Bounds {
+    let status = canvas_info_pill_trailing_status_obstacle(resolved, position);
+    if let Some((edge_area, toolbars)) = corner_edge_area(resolved, position)
+        && let Some(corner) = place_settings_bar_corner(edge_area, obstacles, toolbars, status, size, two_row, position)
+    {
+        return corner;
+    }
+    let area = if position.is_top() { resolved.work_area } else { settings_bar_area(resolved) };
+    place_settings_bar_rect(area, obstacles, size, two_row, position)
+}
+
+pub fn settings_bar_slot_area(resolved: &ResolvedLayout) -> Bounds {
+    let mut area = settings_bar_area(resolved);
+    if let Some((top, _)) = corner_edge_area(resolved, SettingsBarPosition::TopLeft) {
+        let bottom = area.y + area.height;
+        area.y = area.y.min(top.y);
+        area.height = (bottom - area.y).max(0.);
+    }
+    if let Some((bottom, _)) = corner_edge_area(resolved, SettingsBarPosition::BottomLeft) {
+        area.height = ((bottom.y + bottom.height) - area.y).max(area.height);
+    }
+    area
+}
+
 pub fn place_settings_bar_box(size: [f32; 2], resolved: &ResolvedLayout) -> Bounds {
     let position = if resolved.phone.is_some() { SettingsBarPosition::BottomCenter } else { resolved.settings_bar_position };
-    let area = if position.is_top() { resolved.work_area } else { settings_bar_area(resolved) };
     let obstacles = super::floating_obstacles(resolved);
-    place_settings_bar_rect(area, &obstacles, size, false, position)
+    place_settings_bar_in(resolved, &obstacles, size, false, position)
 }
 
 pub fn place_settings_bar_at(bar: &CanvasBarView, measure: &CanvasBarMeasure, resolved: &ResolvedLayout, position: SettingsBarPosition) -> (CanvasBarLayout, SettingsBarFit) {
     let position = if resolved.phone.is_some() { SettingsBarPosition::BottomCenter } else { position };
-    let area = if position.is_top() { resolved.work_area } else { settings_bar_area(resolved) };
-    let fit = fit_settings_bar_in(bar, measure, area.width - 2. * CANVAS_BAR_MARGIN, resolved.phone.is_some());
+    let fit = fit_settings_bar_in(bar, measure, resolved.work_area.width - 2. * CANVAS_BAR_MARGIN, resolved.phone.is_some());
     let obstacles = super::floating_obstacles(resolved);
-    let bounds = place_settings_bar_rect(area, &obstacles, fit.size, bar_has_upper_row(bar), position);
+    let bounds = place_settings_bar_in(resolved, &obstacles, fit.size, bar_has_upper_row(bar), position);
     (CanvasBarLayout { bounds, items: fit.items.len(), side: CanvasBarSide::BottomEdge }, fit)
 }
 
@@ -582,17 +647,14 @@ pub fn place_settings_bar(bar: &CanvasBarView, measure: &CanvasBarMeasure, resol
 }
 
 pub fn nearest_settings_bar_position(bar: &CanvasBarView, measure: &CanvasBarMeasure, resolved: &ResolvedLayout, center: [f32; 2]) -> (SettingsBarPosition, Bounds) {
-    let top_area = resolved.work_area;
-    let bottom_area = settings_bar_area(resolved);
-    let fit = fit_settings_bar_in(bar, measure, top_area.width - 2. * CANVAS_BAR_MARGIN, resolved.phone.is_some());
+    let fit = fit_settings_bar_in(bar, measure, resolved.work_area.width - 2. * CANVAS_BAR_MARGIN, resolved.phone.is_some());
     let obstacles = super::floating_obstacles(resolved);
     let two_row = bar_has_upper_row(bar);
     SettingsBarPosition::ALL.into_iter().map(|pos| {
-        let area = if pos.is_top() { top_area } else { bottom_area };
-        let b = place_settings_bar_rect(area, &obstacles, fit.size, two_row, pos);
+        let b = place_settings_bar_in(resolved, &obstacles, fit.size, two_row, pos);
         ((pos, b), (b.x + b.width * 0.5 - center[0]).hypot(b.y + b.height * 0.5 - center[1]))
     }).min_by(|a, b| a.1.total_cmp(&b.1))
-        .map_or_else(|| (SettingsBarPosition::BottomCenter, place_settings_bar_rect(bottom_area, &obstacles, fit.size, two_row, SettingsBarPosition::BottomCenter)), |(slot, _)| slot)
+        .map_or_else(|| (SettingsBarPosition::BottomCenter, place_settings_bar_in(resolved, &obstacles, fit.size, two_row, SettingsBarPosition::BottomCenter)), |(slot, _)| slot)
 }
 
 impl CanvasBarItem {

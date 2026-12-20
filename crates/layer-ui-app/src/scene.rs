@@ -1040,8 +1040,12 @@ pub(crate) fn build_scene_inner(
         if pres.is_some_and(|p| p.suppressed) || (pres.is_some_and(|p| p.context == bar.context && p.layout.is_some()) && snap.settings_bar_fit.is_some()) { return None; }
         let resolved = resolved_owned.as_deref()?;
         let (_, measure) = state.reports.settings_bar_cache.as_ref().filter(|((ctx, _), _)| *ctx == bar.context)?;
+        let compact_hash = resolved.compact_edges.iter().fold(0u64, |h, s| {
+            let b = |r: layer_ui::Bounds| [r.x.to_bits(), r.y.to_bits(), r.width.to_bits(), r.height.to_bits()];
+            s.toolbars.iter().fold(hash_key((h, s.edge as u8, b(s.band))), |h, t| hash_key((h, b(*t))))
+        });
         let key = (bar.context, [resolved.work_area.x.to_bits(), resolved.work_area.y.to_bits(), resolved.work_area.width.to_bits(),
-            resolved.work_area.height.to_bits(), resolved.status.y.to_bits(), resolved.status.height.to_bits()], resolved.phone.is_some(), resolved.settings_bar_position);
+            resolved.work_area.height.to_bits(), resolved.status.y.to_bits(), resolved.status.height.to_bits()], resolved.phone.is_some(), resolved.settings_bar_position, compact_hash);
         if state.reports.settings_bar_pending.as_ref().is_none_or(|(k, _)| *k != key) {
             state.reports.settings_bar_pending = Some((key, layer_ui::place_settings_bar(bar, measure, resolved)));
         }
@@ -1085,7 +1089,7 @@ pub(crate) fn build_scene_inner(
         let bar = snapshot.as_deref().and_then(|snap| snap.bar_view(layer_ui::CanvasBarSlot::Settings));
         let measure = state.reports.settings_bar_cache.as_ref().filter(|((context, _), _)| bar.is_some_and(|bar| bar.context == *context));
         let place = |slot| measure.zip(bar).map(|((_, measure), bar)| layer_ui::place_settings_bar_at(bar, measure, resolved, slot).0.bounds).map(|b| [b.x, b.y]);
-        let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(resolved));
+        let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_slot_area(resolved));
         state.settings_bar_motion.sync_layout((resolved.settings_bar_position, rect), area, place, acked_seq, now_ns, reduced);
     } else {
         state.settings_bar_motion.clear();

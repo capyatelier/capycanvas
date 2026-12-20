@@ -85,7 +85,7 @@ pub type ChromeChange = (layer_ui::ChromeEvent, layer_ui::ChromeFacts, [f32; 2])
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MeasuredSurface { Floating(FloatingPanelId), BrushPad, Phone, CanvasBar(layer_ui::CanvasBarSlot), BubbleCard }
 
-pub(crate) type SettingsBarPendingKey = (layer_ui::CanvasBarContext, [u32; 6], bool, layer_ui::SettingsBarPosition);
+pub(crate) type SettingsBarPendingKey = (layer_ui::CanvasBarContext, [u32; 6], bool, layer_ui::SettingsBarPosition, u64);
 
 pub(crate) type SettingsBarRequest = (layer_ui::SettingsBarPosition, u64);
 pub(crate) type SettingsBarGrab = ([f32; 2], bool, SettingsBarRequest);

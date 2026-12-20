@@ -2,7 +2,7 @@
 #[path = "canvas_bar/settings.rs"]
 mod settings;
 pub(crate) use settings::brush_bar_key_id;
-pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, tool_option_face, tool_option_icon};
+pub use settings::{CanvasBarFace, CanvasBarRow, CanvasBarSetting, ColorDotRole, ColorTrackKind, FittedBarRect, LevelsBarModel, LevelsMarker, LevelsMarkerRole, SettingsBarEntry, SettingsBarFit, fit_settings_bar_in, format_bar_count, is_settings_bar_key, nearest_settings_bar_position, option_setting_id, place_settings_bar, place_settings_bar_at, place_settings_bar_box, property_menu_id, resolve_bar_entries, setting_face, settings_bar_area, settings_bar_slot_area, tool_option_face, tool_option_icon};
 pub(crate) use settings::{TWO_ROW_OUTER_PADDING, max_two_row_settings_bar_height};
 
 use super::*;
@@ -1814,6 +1814,7 @@ struct CanvasBarGeometry {
     area: Bounds,
     widened: bool,
     obstacles: Vec<Bounds>,
+    compact_edges: Vec<crate::CompactEdgeStrip>,
     settings_rect: Option<Bounds>,
     protected: Vec<[f32; 2]>,
     placement: CanvasBarPlacement,
@@ -2020,7 +2021,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let ready_measure = self.canvas_bar.slot(slot).measured_when_ready(Clone::clone);
         let geometry = ready_measure.and_then(|measure| {
             let viewport = self.logical_viewport?;
-            let (area, widened, obstacles) = if !layout_changed
+            let (area, widened, obstacles, compact_edges) = if !layout_changed
                 && resolved.is_none()
                 && previous.and_then(|value| value.layout).is_some()
                 && let Some(prev) = self
@@ -2030,7 +2031,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .as_ref()
                     .filter(|prev| prev.viewport == viewport && prev.measure == measure)
             {
-                (prev.area, prev.widened, prev.obstacles.clone())
+                (prev.area, prev.widened, prev.obstacles.clone(), prev.compact_edges.clone())
             } else {
                 let resolved = match resolved {
                     Some(layout) => layout,
@@ -2040,13 +2041,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let area = self.canvas_bar_area(resolved, viewport, widen_to);
                 let widened = !slot.is_settings() && area.width > resolved.work_area.width;
                 let obstacles = floating_obstacles(resolved);
-                (area, widened, obstacles)
+                let compact_edges = if slot.is_settings() { resolved.compact_edges.clone() } else { Vec::new() };
+                (area, widened, obstacles, compact_edges)
             };
             Some(CanvasBarGeometry {
                 viewport,
                 area,
                 widened,
                 obstacles,
+                compact_edges,
                 settings_rect: (!slot.is_settings()).then_some(settings_rect).flatten(),
                 protected: if !slot.is_settings() && placement == CanvasBarPlacement::NearObject {
                     self.canvas_bar_protected_points(context.kind)

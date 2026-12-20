@@ -1390,7 +1390,8 @@ impl<'a> LayoutResolveInput<'a> {
                 phone: Some(phone),
                 settings_bar_position: SettingsBarPosition::BottomCenter,
                 vector_surfaces: Vec::new(), measurement_requests: Vec::new(), tab_bar_height: TAB_BAR_HEIGHT,
-                status: Bounds::default(), groups: Vec::new(), collapsed: Vec::new(), dividers: Vec::new() };
+                status: Bounds::default(), groups: Vec::new(), collapsed: Vec::new(), dividers: Vec::new(),
+                compact_edges: Vec::new() };
         }
         let mut result=if self.cache.is_some(){self.sized_layout(viewport).resolved(viewport)}else{self.layout.resolved(viewport)};
         if let Some(cache)=&self.cache {
@@ -1745,6 +1746,13 @@ pub struct Divider {
     pub parent: Bounds,
     pub reversed: bool,
 }
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompactEdgeStrip {
+    pub edge: Edge,
+    pub band: Bounds,
+    pub toolbars: Vec<Bounds>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ResolvedLayout {
     #[serde(default)]
@@ -1764,6 +1772,8 @@ pub struct ResolvedLayout {
     pub groups: Vec<GroupPlacement>,
     pub collapsed: Vec<CollapsedColumnPlacement>,
     pub dividers: Vec<Divider>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compact_edges: Vec<CompactEdgeStrip>,
 }
 
 /// Transient two-column presentation; coordinates of the columns are local to
@@ -4136,6 +4146,7 @@ impl DockLayout {
             groups: Vec::new(),
             collapsed: Vec::new(),
             dividers: Vec::new(),
+            compact_edges: Vec::new(),
         };
         for (band_index, band) in bands.iter().enumerate() {
             if band.alignment.is_some() {
@@ -4301,6 +4312,12 @@ impl DockLayout {
         for divider in &mut result.dividers {
             offset(&mut divider.bounds);
             offset(&mut divider.parent);
+        }
+        for strip in &mut result.compact_edges {
+            offset(&mut strip.band);
+            for toolbar in &mut strip.toolbars {
+                offset(toolbar);
+            }
         }
         for floating in &self.floating {
             let DockNode::Tabs {

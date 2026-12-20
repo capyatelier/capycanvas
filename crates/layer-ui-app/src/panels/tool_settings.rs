@@ -5387,4 +5387,95 @@ mod tests {
             assert_eq!(a11y_bounds(&mut host, "settings-bar").is_some(), bar_on, "{label}: normal bar returns iff enabled");
         }
     }
+
+    #[test]
+    fn dragging_settings_bar_springs_into_corner_edge_beside_centered_toolbar_without_clamping_short() {
+        use layer_ui::SettingsBarPosition as P;
+        let vp = [1440.0, 900.0];
+        let (mut s, _, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1440, 900]).unwrap();
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        let mut t = 100_000_000u64;
+        let mut ws = s.state().workspace.clone();
+        ws.layout.canvas_info.visible = true;
+        let bottom_tb = ws.layout.add_toolbar(None, "BottomCenterTb", &[layer_ui::ToolbarControl::Color; 3]).unwrap();
+        ws.layout.move_panel(
+            vp,
+            bottom_tb,
+            layer_ui::DockTarget::CompactEdge { edge: layer_ui::Edge::Bottom, alignment: layer_ui::EdgeAlignment::Center },
+        ).unwrap();
+        let top_tb = ws.layout.add_toolbar(None, "TopCenterTb", &[layer_ui::ToolbarControl::Color; 3]).unwrap();
+        ws.layout.move_panel(
+            vp,
+            top_tb,
+            layer_ui::DockTarget::CompactEdge { edge: layer_ui::Edge::Top, alignment: layer_ui::EdgeAlignment::Center },
+        ).unwrap();
+        sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![UiAction::RestoreWorkspace { workspace: Box::new(ws) }]);
+
+        let resolved = s.layout(vp);
+        assert!(resolved.status.height > 0.0);
+        let bl = settings_bar_slot(&s, &snap, vp, P::BottomLeft);
+        let br = settings_bar_slot(&s, &snap, vp, P::BottomRight);
+        let tl = settings_bar_slot(&s, &snap, vp, P::TopLeft);
+        assert!(bl.max_y() > resolved.work_area.y + resolved.work_area.height,
+            "BottomLeft reaches bottom compact edge beside default-tile toolbar: {bl:?} vs work_area {:?}", resolved.work_area);
+        assert!(br.max_y() <= resolved.status.y - 11.5,
+            "BottomRight stays lifted above trailing canvas info pill: {br:?} vs status {:?}", resolved.status);
+        assert!(tl.y < resolved.work_area.y,
+            "TopLeft rises into top compact edge: {tl:?} vs work_area {:?}", resolved.work_area);
+
+        let theme = layer_ui_kit::CapyTheme::dark_default();
+        for (label, native_header) in [("native", Some(resolved.clone())), ("non-native", {
+            let mut r = s.state().workspace.layout.clone();
+            r.header_presentation.height = 0.0;
+            Some(r.workspace(vp[0], vp[1], layer_ui::HEADER_HEIGHT, layer_ui::STATUS_HEIGHT))
+        })] {
+            let res = native_header.unwrap();
+            let status_area = layer_ui_kit::bounds_to_rect(res.work_area).union(layer_ui_kit::bounds_to_rect(res.status));
+            let pill = layer_ui_kit::components::surface::canvas_view_info_rect_for(
+                &theme,
+                status_area,
+                "1600% 45°",
+                |req| ctk::with_shared_measurer(|m| m.measure(req)),
+            );
+            let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).unwrap();
+            let measure = layer_ui_kit::components::header::canvas_bar_measure(bar, &theme, &snap.settings.localization);
+            for slot in [P::BottomLeft, P::BottomRight] {
+                let rect = layer_ui_kit::bounds_to_rect(layer_ui::place_settings_bar_at(bar, &measure, &res, slot).0.bounds);
+                assert!(rect.intersect(pill).is_empty(), "{label} {slot:?}: bar {rect:?} must not overlap canvas info pill {pill:?}");
+            }
+        }
+
+        for (target_slot, target_rect, release_offset_y) in [
+            (P::BottomLeft, bl, -60.0f32),
+            (P::TopLeft, tl, 60.0f32),
+        ] {
+            let start = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+            let grab = settings_bar_gap(&snap, start);
+            let delta = [target_rect.x - start.x, target_rect.y - start.y + release_offset_y];
+            let actions = drop_settings_bar(&mut host, vp, grab, &[delta, delta], &mut t);
+            let set_pos = actions.iter().find_map(|a| match a {
+                UiAction::Customize { action: CustomizationAction::SetSettingsBarPosition { position } } => Some(*position),
+                _ => None,
+            });
+            assert_eq!(set_pos, Some(target_slot), "release targets {target_slot:?}");
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+
+            t += 120_000_000;
+            let mid = shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]);
+            if target_slot == P::BottomLeft {
+                assert!(mid.max_y() > resolved.work_area.y + resolved.work_area.height + 1.0,
+                    "BottomLeft mid-spring must not clamp short at work_area bottom: mid={mid:?} work_area={:?}", resolved.work_area);
+            } else {
+                assert!(mid.y < resolved.work_area.y - 1.0,
+                    "TopLeft mid-spring must not clamp short at work_area top: mid={mid:?} work_area={:?}", resolved.work_area);
+            }
+
+            t += 800_000_000;
+            let settled = shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]);
+            assert!((settled.x - target_rect.x).abs() < 1.0 && (settled.y - target_rect.y).abs() < 1.0,
+                "{target_slot:?} settled at {settled:?}, expected {target_rect:?}");
+        }
+    }
 }
