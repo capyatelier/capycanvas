@@ -5022,3 +5022,44 @@ fn press_keys_are_scoped_per_owner_and_reconcile_end_schedules_return_repaint() 
     assert_ne!(ui_motion.declared_scales()[0].transform, left_slot);
     assert_eq!(settled.display_list.commands[0].transform(), TransformId::ROOT);
 }
+
+#[test]
+fn fixed_capture_cursor_policy_applies_to_hovering_sources_only() {
+    let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
+    );
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let pen = PointerSource::Pen { tool_id: 1 };
+    let touch = PointerSource::Touch { id: 1 };
+
+    let mut disp = InputDispatcher::new();
+    let (_, tr) = disp.dispatch_pointer(
+        &PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, [10.0, 10.0], [100.0, 100.0], 0),
+        Some(ToyKey::Button),
+        |_, _| Update::<()>::consumed().with_capture_cursor(CursorIcon::Grabbing),
+    );
+    assert_eq!(tr, crate::CaptureTransition::Started(mouse, crate::CaptureCursorPolicy::Fixed(CursorIcon::Grabbing)));
+
+    let mut out = crate::WindowOutcome::<ToyMsg>::default();
+    shell.apply_capture_transition(tr, Some(CursorIcon::Default), &mut out);
+    assert!(out.cursor_changed);
+    assert_eq!(shell.desired_cursor(), CursorIcon::Grabbing);
+    shell.apply_capture_transition(crate::CaptureTransition::Released(mouse), None, &mut out);
+    assert_eq!(shell.desired_cursor(), CursorIcon::Default);
+
+    shell.apply_capture_transition(
+        crate::CaptureTransition::Started(pen, crate::CaptureCursorPolicy::Fixed(CursorIcon::Grabbing)),
+        Some(CursorIcon::Default),
+        &mut out,
+    );
+    assert_eq!(shell.desired_cursor(), CursorIcon::Grabbing);
+    shell.apply_capture_transition(crate::CaptureTransition::Cancelled(pen), None, &mut out);
+    assert_eq!(shell.desired_cursor(), CursorIcon::Default);
+
+    shell.apply_capture_transition(
+        crate::CaptureTransition::Started(touch, crate::CaptureCursorPolicy::Fixed(CursorIcon::Grabbing)),
+        None,
+        &mut out,
+    );
+    assert_eq!(shell.desired_cursor(), CursorIcon::Default);
+}

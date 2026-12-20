@@ -1,5 +1,7 @@
 use std::cell::Cell;
 
+use ctk_scene::CursorIcon;
+
 use crate::motion::ScrollFlingAnim;
 use crate::text_edit::KeyModifiers;
 use crate::update::{PressGrant, Update};
@@ -400,6 +402,7 @@ pub(crate) enum CaptureAction {
     None,
     Request,
     FollowPointerCursor,
+    FixedCursor(CursorIcon),
     Scroll,
     Release,
 }
@@ -526,7 +529,7 @@ pub fn button_pointer_update<I>(event: &PointerEvent, on_click: impl FnOnce() ->
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureCursorPolicy { PressedTarget, UnderPointer }
+pub enum CaptureCursorPolicy { PressedTarget, UnderPointer, Fixed(CursorIcon) }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CaptureTransition {
@@ -945,9 +948,11 @@ impl<K> InputDispatcher<K> {
                         modifiers: event.modifiers,
                         deferred_touch_press: event.source.is_touch() && resp.capture == CaptureAction::Scroll,
                     });
-                    CaptureTransition::Started(event.source, if resp.capture == CaptureAction::FollowPointerCursor {
-                        CaptureCursorPolicy::UnderPointer
-                    } else { CaptureCursorPolicy::PressedTarget })
+                    CaptureTransition::Started(event.source, match resp.capture {
+                        CaptureAction::FollowPointerCursor => CaptureCursorPolicy::UnderPointer,
+                        CaptureAction::FixedCursor(icon) => CaptureCursorPolicy::Fixed(icon),
+                        _ => CaptureCursorPolicy::PressedTarget,
+                    })
                 } else {
                     cancelled_stale
                         .map_or(CaptureTransition::Unchanged, CaptureTransition::Cancelled)

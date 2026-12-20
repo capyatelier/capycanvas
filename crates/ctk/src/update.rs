@@ -1,4 +1,5 @@
 use accesskit::NodeId;
+use ctk_scene::CursorIcon;
 
 use crate::dispatch::{CaptureAction, Effect};
 use crate::window_chrome::WindowCommand;
@@ -203,6 +204,12 @@ impl<I> Update<I> {
         self
     }
 
+    pub fn with_capture_cursor(mut self, cursor: CursorIcon) -> Self {
+        self.capture = CaptureAction::FixedCursor(cursor);
+        self.consumed = true;
+        self
+    }
+
     pub fn with_long_press(mut self) -> Self {
         self.long_press = true;
         self
@@ -260,7 +267,13 @@ impl<I> Update<I> {
     }
 
     pub fn requests_capture(&self) -> bool {
-        matches!(self.capture, CaptureAction::Request | CaptureAction::FollowPointerCursor | CaptureAction::Scroll)
+        matches!(
+            self.capture,
+            CaptureAction::Request
+                | CaptureAction::FollowPointerCursor
+                | CaptureAction::FixedCursor(_)
+                | CaptureAction::Scroll
+        )
     }
 
     pub fn releases_capture(&self) -> bool {

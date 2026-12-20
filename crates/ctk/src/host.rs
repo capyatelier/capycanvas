@@ -363,6 +363,7 @@ impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
                 }
                 let cursor = match policy {
                     CaptureCursorPolicy::UnderPointer if allows_hover(source) => Some(CaptureCursor::UnderPointer(source)),
+                    CaptureCursorPolicy::Fixed(icon) => allows_hover(source).then_some(CaptureCursor::Fixed(Some(source), icon)),
                     _ => down_cursor.or(self.hovered_cursor).map(|icon| CaptureCursor::Fixed(Some(source), icon)),
                 };
                 if self.set_capture_cursor_mode(cursor) {

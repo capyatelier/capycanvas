@@ -5092,4 +5092,162 @@ mod tests {
         let cmd_gen_b = cmd_b.state().canvas_bar.as_ref().expect("cmd_b bar").context.generation;
         assert!(cmd_gen_b > cmd_gen_a, "inherited session must bump command bar generation ({cmd_gen_b} > {cmd_gen_a})");
     }
+
+    #[test]
+    fn settings_bar_drags_from_more_button_keeping_default_hover_cursor_and_tap_menu() {
+        use ctk_scene::CursorIcon;
+        use layer_ui::SettingsBarPosition as P;
+        let vp = [1400.0, 900.0];
+        let (mut s, mut host, mut snap, _) = sketch_host(vp);
+        s.set_viewport(vp, [1400, 900]).unwrap();
+        let spring = ctk::settle::CAROUSEL_SPRING.curve();
+        let (step, dt_ns) = ([-50.0f32, -40.0f32], 8_000_000u64);
+        let velocity = step.map(|d| d * 1e9 / dt_ns as f32);
+        let mut t = 100_000_000u64;
+        let mouse_src = Some(ctk::PointerSource::Mouse { button: MouseButton::Primary });
+
+        for (context, start) in [
+            ("tool", UiAction::Invoke { command: CommandId::Fill }),
+            ("filter try", UiAction::Effect { action: EffectAction::TryFilter { effect: "hue_saturation".into() } }),
+        ] {
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, vec![start]);
+            t += 50_000_000;
+            let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+            let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+            let more_center = [more_r.x + more_r.width * 0.5, more_r.y + more_r.height * 0.5];
+            let gap = settings_bar_gap(&snap, rest);
+
+            let _ = host.pointer_hover_with(Some(more_center), mouse_src, Default::default(), t);
+            assert_eq!(host.desired_cursor(), CursorIcon::Default, "{context}: hovering ... keeps the normal arrow");
+            let _ = host.pointer_hover_with(Some(gap), mouse_src, Default::default(), t + 1_000_000);
+            assert_eq!(host.desired_cursor(), CursorIcon::Grab, "{context}: hovering the gap keeps Grab");
+
+            for device in ["mouse", "pen", "touch"] {
+                let contact = |phase, pos: [f32; 2], t_ns: u64| match device {
+                    "mouse" => PointerEvent::mouse(MouseButton::Primary, phase, pos, vp, t_ns),
+                    "pen" => PointerEvent::pen(1, phase, pos, vp, t_ns),
+                    _ => PointerEvent::touch(9, phase, pos, vp, t_ns),
+                };
+
+                t += 50_000_000;
+                let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+                let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+                let grab = [more_r.x + more_r.width * 0.5, more_r.y + more_r.height * 0.5];
+                let _ = host.dispatch_pointer(contact(PointerPhase::Down, grab, t));
+                let tap_up = host.dispatch_pointer(contact(PointerPhase::Up, grab, t + dt_ns));
+                t += 2 * dt_ns;
+                sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, tap_up.into_ui_actions().collect());
+                assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_some(), "{context} {device}: tap on ... opens menu");
+                assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomCenter, "{context} {device}: tap does not move bar");
+
+                let slot = settings_bar_slot(&s, &snap, vp, P::BottomLeft);
+                t += 50_000_000;
+                if device == "mouse" {
+                    let _ = host.pointer_hover_with(Some(grab), mouse_src, Default::default(), t);
+                    assert_eq!(host.desired_cursor(), CursorIcon::Default, "{context}: hovering ... with menu open keeps normal arrow");
+                }
+                let mut actions: Vec<UiAction> = host.dispatch_pointer(contact(PointerPhase::Down, grab, t)).into_ui_actions().collect();
+                if device == "mouse" {
+                    assert_eq!(host.desired_cursor(), CursorIcon::Default, "{context}: pressing ... before slop keeps normal arrow");
+                }
+                for i in 1..=5u64 {
+                    let shift = step.map(|d| d * i as f32);
+                    actions.extend(host.dispatch_pointer(contact(PointerPhase::Move, [grab[0] + shift[0], grab[1] + shift[1]], t + i * dt_ns)).into_ui_actions());
+                    let shown = shown_settings_bar(&mut host, &snap, vp, t + i * dt_ns, [0.0, 0.0]);
+                    assert_eq!(shown, rest.translate(shift[0], shift[1]), "{context} {device}: ... drag follows move {i}");
+                    if i == 1 {
+                        assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context} {device}: drag from ... dismisses open menu");
+                        match device {
+                            "mouse" | "pen" => assert_eq!(host.desired_cursor(), CursorIcon::Grabbing, "{context} {device}: drag from ... shows Grabbing"),
+                            _ => assert_eq!(host.desired_cursor(), CursorIcon::Default, "{context}: touch drag from ... does not change hover cursor"),
+                        }
+                    }
+                }
+                let t_up = t + 6 * dt_ns;
+                let from = [rest.x + step[0] * 6.0, rest.y + step[1] * 6.0];
+                actions.extend(host.dispatch_pointer(contact(PointerPhase::Up, [grab[0] + step[0] * 6.0, grab[1] + step[1] * 6.0], t_up)).into_ui_actions());
+                assert_eq!(actions, set_slot(P::BottomLeft), "{context} {device}: releasing ... drag saves nearest slot");
+                let early = shown_settings_bar(&mut host, &snap, vp, t_up + 16_000_000, grab);
+                t = t_up + 24_000_000;
+                sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, actions);
+                let after_ack = shown_settings_bar(&mut host, &snap, vp, t_up + 32_000_000, grab);
+                t = t_up + 700_000_000;
+                assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), slot, "{context} {device}: settles in nearest slot");
+                assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context} {device}: release after ... drag does not open menu");
+                assert_eq!(s.state().workspace.layout.settings_bar_position, P::BottomLeft);
+                let area = layer_ui_kit::bounds_to_rect(layer_ui::settings_bar_area(&s.layout(vp)));
+                let inside = [(area.x, area.max_x() - slot.width), (area.y, area.max_y() - slot.height)];
+                for (at, ms) in [(early, 16.0f32), (after_ack, 32.0)] {
+                    for (axis, (at, slot)) in [(at.x, slot.x), (at.y, slot.y)].into_iter().enumerate() {
+                        let sprung = (slot + spring.spring_state(from[axis] - slot, velocity[axis], ms * 1e-3).unwrap().0)
+                            .clamp(inside[axis].0, inside[axis].1);
+                        let still = slot + spring.spring_state(from[axis] - slot, 0.0, ms * 1e-3).unwrap().0;
+                        assert!((at - sprung).abs() < 0.5, "{context} {device}: axis {axis} at {ms} ms follows carousel spring: {at} vs {sprung}");
+                        assert!((sprung - still).abs() > 5.0, "{context} {device}: release velocity affects path on axis {axis}");
+                    }
+                }
+                if device == "mouse" {
+                    let (_, new_more) = a11y_bounds(&mut host, "settings-bar-more").expect("more after drag");
+                    let _ = host.pointer_hover_with(Some([new_more.x + new_more.width * 0.5, new_more.y + new_more.height * 0.5]), mouse_src, Default::default(), t + 1_000_000);
+                    assert_eq!(host.desired_cursor(), CursorIcon::Default, "{context}: hover cursor returns to normal arrow after ... drag");
+                }
+            }
+
+            t += 50_000_000;
+            let rest = move_settings_bar(&mut s, &mut host, &mut snap, &mut t, vp, P::BottomCenter);
+            let (_, more_r) = a11y_bounds(&mut host, "settings-bar-more").expect("more button");
+            let grab = [more_r.x + more_r.width * 0.5, more_r.y + more_r.height * 0.5];
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, grab, vp, t));
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [grab[0] - 80.0, grab[1]], vp, t + dt_ns));
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, grab, vp, t + 2 * dt_ns));
+            let same_up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, grab, vp, t + 3 * dt_ns));
+            assert!(same_up.into_ui_actions().next().is_none(), "{context}: dragging ... out and back to same slot saves nothing");
+            t += 700_000_000;
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+            assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context}: releasing back on ... after drag does not open menu");
+
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, grab, vp, t));
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [grab[0] - 300.0, grab[1] - 240.0], vp, t + dt_ns));
+            let esc = host.key_press(&key_press(ctk::text_edit::KEYSYM_ESCAPE, ""), ctk::KeyPhase::Down(None), t + 2 * dt_ns);
+            assert!(esc.consumed && esc.into_ui_actions().next().is_none(), "{context}: Escape cancels ... drag");
+            assert_ne!(host.desired_cursor(), CursorIcon::Grabbing, "{context}: Escape clears Grabbing cursor");
+            t += 700_000_000;
+            assert_eq!(shown_settings_bar(&mut host, &snap, vp, t, [0.0, 0.0]), rest, "{context}: Escape returns bar to start");
+            assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context}: Escape does not open menu");
+
+            let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, grab, vp, t));
+            let mut last = grab;
+            for i in 1..=6u64 {
+                last = [grab[0] + step[0] * i as f32, grab[1] + step[1] * i as f32];
+                let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, last, vp, t + i * dt_ns));
+            }
+            let leave_out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Cancel, last, vp, t + 7 * dt_ns).with_window_leave(true));
+            let leave_actions: Vec<_> = leave_out.into_ui_actions().collect();
+            assert_eq!(leave_actions, set_slot(P::BottomLeft), "{context}: window leave during ... drag saves nearest slot");
+            t += 20_000_000;
+            sync_sketch_at(&mut s, &mut host, &mut snap, &mut t, vp, leave_actions);
+            assert!(a11y_bounds(&mut host, "settings-bar-position-top-left").is_none(), "{context}: window leave during ... drag does not open menu");
+        }
+
+        let phone_vp = [390.0, 844.0];
+        let (mut ps, mut phost, mut psnap, mut prev) = sketch_host(phone_vp);
+        ps.set_viewport(phone_vp, [390, 844]).unwrap();
+        sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, [
+            UiAction::Invoke { command: CommandId::Fill },
+        ]);
+        let (_, pmore) = a11y_bounds(&mut phost, "settings-bar-more").expect("phone more button");
+        let pgrab = [pmore.x + pmore.width * 0.5, pmore.y + pmore.height * 0.5];
+        let _ = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, pgrab, phone_vp, 100_000_000));
+        let _ = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Move, [pgrab[0] - 120.0, 200.0], phone_vp, 120_000_000));
+        let pup = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Up, [pgrab[0] - 120.0, 200.0], phone_vp, 140_000_000));
+        sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, pup.into_ui_actions());
+        assert_eq!(ps.state().workspace.layout.settings_bar_position, P::BottomCenter, "phone never drags bar from ...");
+        let popover_open = |h: &crate::WorkspaceHost| h.latest_layout().hits.iter().any(|(_, hit)| {
+            matches!(h.latest_layout().parts.panel(*hit), Some((_, PanelPart::Local { key: BAR_EDITOR_SURFACE_KEY })))
+        });
+        assert!(!popover_open(&phost), "phone drag off ... does not open menu");
+        let ptap = click_center(&mut phost, pmore, 200_000_000);
+        sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, ptap.into_ui_actions());
+        assert!(popover_open(&phost), "phone tap on ... still opens menu");
+    }
 }

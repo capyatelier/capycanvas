@@ -223,6 +223,8 @@ impl Component for CapyComponent {
                 P::PaletteSwatch { .. } => G::TAP | G::HOLD | G::DRAG,
                 P::Local { key } if *key == crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY
                     && layout.resolved.as_ref().is_some_and(|r| r.phone.is_none()) => ctk::Pickup::Immediate.offers(),
+                P::LocalButton { key } if *key == crate::panels::tool_settings::SETTINGS_BAR_MORE_KEY
+                    && layout.resolved.as_ref().is_some_and(|r| r.phone.is_none()) => ctk::Pickup::Immediate.offers(),
                 P::ToolbarTile { control, .. } if control.slider().is_none() =>
                     ctk::Pickup::Hold.offers() | if layer_ui::BubbleSource::tears_without_hold(*control) { G::DRAG } else { G::NONE },
                 P::ToolChoice { .. } => G::TAP | G::DRAG_OR_SCROLL,
@@ -1514,22 +1516,31 @@ fn handle_settings_bar_drag(
         .map(|snap| ctx.state().settings_bar_motion.request(snap.layout.workspace.layout.settings_bar_position, snap.acked_action_seq));
     let paged_swipe = ev.gesture == Some(ctk::GestureIntent::Drag(ctk::GestureAxis::Vertical))
         && paged_bar_surface(ctx, mount, ev.pos).is_some();
+    let start_rect = (!paged_swipe && ev.source.contact_device().is_some())
+        .then(|| down_hit.and_then(|h| layout.parts.panel_for_mount(mount, h)))
+        .flatten()
+        .and_then(|part| match part {
+            PanelPart::Local { key } if key == crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY => Some(hit_rect),
+            PanelPart::LocalButton { key }
+                if key == crate::panels::tool_settings::SETTINGS_BAR_MORE_KEY
+                    && ctk::Pickup::Immediate.lifts(ev) =>
+            {
+                let surface = layout.parts.panel_hit(
+                    mount,
+                    &crate::panels::PanelPartKey::Local(crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY),
+                )?;
+                ctx.rect_of(surface)
+            }
+            _ => None,
+        });
     let step = ctk::DirectDrag::track_slot_settle_on_leave(
         &mut ctx.state_mut().settings_bar_motion.drag,
-        || {
-            if ev.source.contact_device().is_none() || paged_swipe {
-                return None;
-            }
-            let on_surface = down_hit
-                .and_then(|h| layout.parts.panel_for_mount(mount, h))
-                .is_some_and(|p| matches!(p, PanelPart::Local { key } if key == crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY));
-            on_surface.then_some((([hit_rect.width, hit_rect.height], false, request?), [hit_rect.x, hit_rect.y]))
-        },
+        || start_rect.zip(request).map(|(r, req)| (([r.width, r.height], false, req), [r.x, r.y])),
         ev,
         || 0,
     )?;
     match step {
-        ctk::DirectStep::Down => Some(Update::consumed().with_capture()),
+        ctk::DirectStep::Down => Some(Update::consumed().with_capture_cursor(ctk_scene::CursorIcon::Grabbing)),
         ctk::DirectStep::Move => {
             let drag = ctx.state_mut().settings_bar_motion.drag.as_mut()?;
             if !drag.payload.1 && ev.moved_past(drag.origin()) {
