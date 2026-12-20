@@ -1903,17 +1903,17 @@ fn floating_brush_settings_places_drags_persists_per_workspace_and_adapts_to_nar
     assert!(narrow.narrow && !narrow.phone, "narrow free width switches sidebar to chip row: {narrow:?}");
 
     s.set_viewport([412., 880.], [412, 880]).unwrap();
+    assert!(s.state.brush_settings.is_none(), "crossing desktop-to-phone breakpoint cancels floating Brush Settings");
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     let phone = s.state.brush_settings.as_ref().unwrap();
-    assert!(phone.phone && phone.narrow, "phone viewport uses bottom sheet: {phone:?}");
-    let phone_area = s.phone_layout().unwrap().work_area;
-    assert!((phone.bounds.height / phone_area.height - crate::BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION).abs() < 0.03);
-    assert!(phone.bounds.y > phone_area.y + phone_area.height * 0.45, "canvas remains drawable above the phone sheet");
+    assert!(phone.phone && !phone.narrow, "phone viewport uses two-column bottom sheet: {phone:?}");
+    let phone_layout = s.phone_layout().unwrap();
+    let sheet = phone_layout.sheet_layout(true);
+    assert!((phone.bounds.height - sheet.open.height).abs() < 1.0);
+    assert!(phone.bounds.y > phone_layout.grid.y + phone_layout.grid.height, "canvas remains drawable above the phone sheet");
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
-    let layers_tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
-        .find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers })
-        .unwrap().id;
-    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: layers_tile } }).unwrap();
-    assert!(s.state.customization.drawer.is_some(), "phone Layers tile opens its drawer");
+    s.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }).unwrap();
+    assert!(s.state.customization.drawer.is_some(), "phone Layers panel opens its drawer");
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     assert!(s.state.customization.drawer.is_none(), "opening Brush Settings on a phone dismisses an open drawer");
 }
@@ -2326,16 +2326,23 @@ fn escape_closes_focused_panel_between_pen_pressure_and_brush_settings() {
 #[test]
 fn short_multiwindow_viewport_fits_brush_settings_inside_work_area() {
     use crate::BrushSettingsAction;
-    let mut s = session(Platform::Android);
-    s.set_viewport([800., 140.], [800, 140]).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
-    s.dispatch(UiAction::BrushSettings {
+    let mut desktop = session(Platform::Windows);
+    desktop.set_viewport([800., 140.], [800, 140]).unwrap();
+    desktop.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    desktop.dispatch(UiAction::BrushSettings {
         action: BrushSettingsAction::Measure { extent: [560., 620.], viewport: [800., 140.] },
     })
     .unwrap();
-    let bounds = s.state.brush_settings.as_ref().unwrap().bounds;
+    let bounds = desktop.state.brush_settings.as_ref().unwrap().bounds;
     assert!(bounds.height < 120., "short multiwindow fits below 120 dp: {bounds:?}");
     assert!(bounds.y >= 0. && bounds.y + bounds.height <= 140. + 0.5, "stays inside viewport: {bounds:?}");
+
+    let mut phone = session(Platform::Android);
+    phone.set_viewport([800., 140.], [800, 140]).unwrap();
+    phone.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let pview = phone.state.brush_settings.as_ref().unwrap();
+    assert!(pview.phone && !pview.narrow);
+    assert!(pview.bounds.y >= 0. && pview.bounds.y + pview.bounds.height <= 140. + 0.5, "phone full-page fits viewport: {:?}", pview.bounds);
 }
 
 #[test]
@@ -2671,7 +2678,10 @@ fn brush_settings_opens_below_the_header_in_small_desktop_and_phone_windows() {
     let layout = s.layout([360., 640.]);
     let top = layout.groups.iter().map(|group| group.bounds.y).fold(layout.work_area.y, f32::min);
     match s.phone_layout() {
-        Some(phone) => assert!(view.phone && (view.bounds.height / phone.work_area.height - crate::BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION).abs() < 0.03, "phone windows keep the bottom sheet: {view:?}"),
+        Some(phone) => {
+            let sheet = phone.sheet_layout(true);
+            assert!(view.phone && !view.narrow && (view.bounds.height - sheet.open.height).abs() < 1.0, "phone windows keep the bottom sheet: {view:?}");
+        }
         None => assert!((view.bounds.y - top - 12.).abs() < 0.5 && view.bounds.height >= (layout.status.y - top - 24.).min(crate::BRUSH_SETTINGS_HEIGHT) - 0.5,
             "a 360x640 desktop window gives Brush Settings the height below the header: {:?}", view.bounds),
     }

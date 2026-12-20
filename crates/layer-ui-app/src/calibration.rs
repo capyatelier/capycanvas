@@ -69,7 +69,12 @@ fn button(calibration_item: CalibrationItem, label: &str, class: CapyButton, ena
 }
 fn part(calibration: CalibrationItem, target: FormTarget) -> FormPart<DialogItem> { FormPart { item: item(calibration), target } }
 
-pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool { Calibration::of(ctx.frame().snapshot).is_some() }
+pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool {
+    if ctx.frame().resolved.is_some_and(|r| r.phone.is_some()) {
+        return ctx.state().phone.sheet.owns(|kind| kind == layer_ui::PhoneSheetKind::Calibration);
+    }
+    Calibration::of(ctx.frame().snapshot).is_some()
+}
 
 pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Option<accesskit::NodeId>, font_size: f32) {
     let page = Calibration::of(snap).map_or(0, |calibration| ctk::hash_key(("calibration", calibration.tilt().is_some())));
@@ -101,9 +106,93 @@ fn form<'a>(calibration: Calibration<'a>) -> Form<'a, DialogItem> {
 
 pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
     let Some(mount) = out.mount_id(&ComponentKey::Calibration) else { return };
+    if let Some(phone) = inputs.read(|ctx| ctx.frame().resolved.and_then(|r| r.phone.clone())) {
+        if !inputs.read(|ctx| ctx.state().phone.sheet.owns(|k| k == layer_ui::PhoneSheetKind::Calibration)) { return; }
+        let _cal_pressure = inputs.read_shared(|ctx| {
+            let s = ctx.state().phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::Calibration).or(ctx.frame().snapshot)?;
+            Some(s.pressure_calibration.clone())
+        });
+        let _cal_tilt = inputs.read_shared(|ctx| {
+            let s = ctx.state().phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::Calibration).or(ctx.frame().snapshot)?;
+            Some(s.tilt_calibration.clone())
+        });
+        let _snap_key = inputs.read(|ctx| {
+            let s = ctx.state().phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::Calibration).or(ctx.frame().snapshot)?;
+            Some((
+                s.revision,
+                crate::phone::filter_try_bar(s).map(|b| (b.context, b.key.clone(), b.items.len(), b.completion.len())),
+            ))
+        });
+        let _layout_ext = inputs.read(move |ctx| {
+            crate::phone::sheet_retained_key(ctx, &phone, layer_ui::PhoneSheetKind::Calibration, ctx.state().phone.keyboard_focused)
+        });
+        let _theme = inputs.read(|ctx| ctx.frame().theme);
+        let _scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
+        let _open_footer_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
+        inputs.publish((out, mount), |ctx, (out, mount)| {
+            let (frame, state) = (ctx.frame(), ctx.state());
+            let Some(phone) = frame.resolved.and_then(|r| r.phone.as_ref()) else { return };
+            let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::Calibration).or(frame.snapshot) else { return };
+            let Some(calibration) = Calibration::of(Some(snap)) else { return };
+            let panel = calibration.panel();
+            let base_policy = state.phone.sheet.policy(phone, layer_ui::PhoneSheetKind::Calibration, state.phone.keyboard_focused);
+            let base_rect = layer_ui_kit::bounds_to_rect(base_policy.layout.open);
+            let probe = FloatingPanel {
+                id: FloatingPanelId::Calibration,
+                motion: ctk::DialogMotion { transform: state.allocator.id_for(PropertyTarget::Surface(FloatingPanelId::Calibration.node())), present: ctk::Presented::Panel, pull: None },
+                page: state.calibration.form.page(state.allocator.id_for(PropertyTarget::DialogPage(FloatingPanelId::Calibration.node()))),
+                bounds: base_rect, narrow: true, modal: false, start: None,
+                eyebrow: calibration.tilt().map_or("", |tilt| &tilt.device), title: &panel.title, title_tooltip: "", title_part: None, name: None, name_error: None, rename: None, search: None, search_clear: None,
+                grip: part(CalibrationItem::Grip, FormTarget::Activate),
+                tools: vec![PageButton { icon: Some("layer-window-close-symbolic"), ..button(CalibrationItem::Close, &panel.close, CapyButton::Standard, true) }],
+                tool_rule_before: None, side: None, form: form(calibration), form_style: layer_ui_kit::components::form::FormStyle::Panel, scroll: state.calibration.form.scroll(), rail_scroll: None, strip: None, pool: &state.allocator,
+                scroll_key: PropertyTarget::Scroll(OverlayScroll::Calibration.key()), slider_key: PropertyTarget::FormSlider, pad: None, toggle_bar: None,
+                scrollbars: frame.scrollbars, stack: None,
+                footer: PanelFooter { lead: 1, buttons: vec![button(CalibrationItem::Reset, &panel.reset, CapyButton::Standard, true),
+                    button(CalibrationItem::Cancel, &panel.cancel, CapyButton::Standard, true),
+                    button(CalibrationItem::Apply, &panel.apply, CapyButton::Accent, calibration.tilt().is_none_or(|tilt| tilt.ready))] },
+            };
+            let content_w = probe.form.natural_width(out, &frame.theme, probe.form_style);
+            let content_h = probe.natural_height(out, &frame.theme);
+            let natural = layer_ui_kit::components::phone_sheet::sheet_natural_extent(&base_policy, content_w, content_h, 0.0, &frame.theme);
+            let loc = &snap.settings.localization;
+            let open_menu = crate::overlays::open_canvas_menu(state);
+            let (presented, parts) = crate::phone::paint_phone_sheet(
+                out, state, &frame.theme, phone, layer_ui::PhoneSheetKind::Calibration, snap, frame.now_ns, true,
+                |out, _, local, content, filter_footer| {
+                    out.pen_surface(content);
+                    let embedded = FloatingPanel { bounds: content, ..probe };
+                    let mut missing = Vec::new();
+                    let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &frame.theme, &embedded, PanelHost::Embedded { parent: FloatingPanelId::Calibration.node() }, &mut missing);
+                    if let Some((bar, footer)) = filter_footer {
+                        layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
+                            out, &mut parts, ComponentKey::Calibration, mount, &frame.theme, footer, bar, open_menu,
+                            FloatingPanelId::Calibration.node(), crate::phone::bind_phone_footer_part,
+                        );
+                    }
+                    if let Some(grip_hit) = crate::phone::clear_grip_hit(local) {
+                        let grip = OverlayPart::Form(part(CalibrationItem::Grip, FormTarget::Activate));
+                        let hit = parts.register_hit(mount, grip.part_key(), grip);
+                        out.hit_unconditional_cursor(grip_hit, ctk_scene::CursorIcon::Grab, hit);
+                    }
+                    parts
+                },
+            );
+            if !presented.retiring {
+                out.a11y_owned(Some(layer_ui_kit::components::header::ids::ROOT_NODE_ID), FloatingPanelId::Calibration.node(), ComponentKey::Calibration, || {
+                    ctk::a11y::container_node(accesskit::Role::Dialog, "floating-panel", &panel.title, ctk::a11y::ak_rect(presented.sample.open_rect), Vec::new())
+                });
+            }
+            state.phone.sheet.set_natural_open(layer_ui::PhoneSheetKind::Calibration, natural);
+            state.reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), natural);
+            state.parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
+        });
+        return;
+    }
     let ctx = inputs.current_frame();
     let (frame, state) = (ctx.frame(), ctx.state());
-    let Some(calibration) = Calibration::of(frame.snapshot) else { return };
+    let Some(snap) = frame.snapshot else { return };
+    let Some(calibration) = Calibration::of(Some(snap)) else { return };
     let panel = calibration.panel();
     let rect = layer_ui_kit::bounds_to_rect(panel.bounds);
     let floating = FloatingPanel {
@@ -199,10 +288,28 @@ fn click(ctx: &CapyEventCtx<'_>, node: accesskit::NodeId) -> Option<Update<AppIn
 }
 
 pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent) -> Update<AppIntent> {
-    let pressed = hit.filter(|_| ev.phase == PointerPhase::Down).and_then(|h| {
+    if let Some(h) = hit && let Some(upd) = crate::phone::overlay_footer_pointer_update(ctx, h, ev) {
+        return upd;
+    }
+    let down_hit = hit.filter(|_| ev.phase == PointerPhase::Down);
+    let pressed = down_hit.and_then(|h| {
         let part = ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten()?;
         Some((part, ctx.rect_of(h)?))
     });
+    let pressed_card = down_hit
+        .is_some_and(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::DialogCard)) == Some(true));
+    if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
+        let on_grip = pressed.is_some_and(|(part, _)| part.item == item(CalibrationItem::Grip))
+            || (pressed_card && {
+                let theme = ctx.state().frame_theme(None);
+                let header_h = theme.metrics.form.header_height;
+                crate::phone::sheet_title_drag_hit(ctx.state(), ctx.layout(), ev.pos, header_h)
+            });
+        if ctx.state().phone.sheet.is_held() || on_grip {
+            let layout = ctx.layout_arc();
+            return crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false);
+        }
+    }
     let viewport = ctx.layout().viewport;
     let snap = ctx.state().snapshot.clone();
     let Some(calibration) = Calibration::of(snap.as_deref()) else { return Update::ignored() };

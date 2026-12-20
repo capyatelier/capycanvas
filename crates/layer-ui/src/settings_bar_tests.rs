@@ -733,9 +733,8 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
 
         let phone = s.phone_layout().is_some();
         let fill_drawer_openable = if phone {
-            s.state.workspace.layout.phone.as_ref().is_some_and(|tiles| {
-                tiles.iter().any(|t| t.control.drawer_picker_in(true) == Some(DrawerPicker::FillAndShape))
-            })
+            s.state.effective_phone_grid().tiles.iter()
+                .any(|t| t.kind.control().and_then(|c| c.drawer_picker_in(true)) == Some(DrawerPicker::FillAndShape))
         } else {
             s.state.workspace.layout.header.entries().any(|e| match e.item {
                 HeaderItem::Tool { control } => control.drawer_picker_in(true) == Some(DrawerPicker::FillAndShape),
@@ -819,24 +818,24 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
         if brush_drawer {
             let phone = s.phone_layout().is_some();
             if phone {
-                let tiles = s.state.workspace.layout.phone.as_ref().unwrap().clone();
-                let open_control = if s.is_erasing() {
-                    ToolbarControl::Command { command: CommandId::Eraser }
-                } else if crate::BrushSetFamily::of_tool(s.state.brush.tool) == Some(crate::BrushSetFamily::Sculpt) {
-                    ToolbarControl::Command { command: CommandId::Sculpt }
-                } else if s.state.brush.tool == Tool::Pen {
-                    ToolbarControl::Command { command: CommandId::Pen }
-                } else if s.state.brush.tool == Tool::Pencil {
-                    ToolbarControl::Command { command: CommandId::Pencil }
+                let tiles = s.state.effective_phone_grid().tiles.clone();
+                if crate::BrushSetFamily::of_tool(s.state.brush.tool) == Some(crate::BrushSetFamily::Sculpt) {
+                    s.dispatch(UiAction::Phone {
+                        action: PhoneAction::Picker { picker: DrawerPicker::Brush { family: crate::BrushSetFamily::Sculpt } },
+                    }).unwrap();
                 } else {
-                    ToolbarControl::ToolSlot { slot: ToolSlotId::Paint }
-                };
-                let tile = tiles.iter().find(|t| t.control == open_control)
-                    .unwrap_or_else(|| panic!("{tag}: phone Sketch missing {open_control:?}"))
-                    .id;
-                s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
-                if s.state.customization.drawer.is_none() {
+                    let open_control = if s.is_erasing() {
+                        ToolbarControl::Command { command: CommandId::Eraser }
+                    } else {
+                        ToolbarControl::Command { command: CommandId::DrawingBrush }
+                    };
+                    let tile = tiles.iter().find(|t| t.kind == crate::PhoneTileKind::Control(open_control))
+                        .unwrap_or_else(|| panic!("{tag}: phone Sketch missing {open_control:?}"))
+                        .id;
                     s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+                    if s.state.customization.drawer.is_none() {
+                        s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+                    }
                 }
                 let drawer = s.state.customization.drawer.as_ref().unwrap_or_else(|| panic!("{tag}: phone brush drawer failed to open"));
                 let pres = s.state.tool_panel_presentation(Panel::Brushes, Some(drawer));
@@ -937,6 +936,14 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
         s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
         if phone {
             s.set_viewport([412., 891.], [412, 891]).unwrap();
+            s.try_mutate_session(|m| {
+                m.workspace.layout.set_phone_tool_settings_bar(WorkspacePreset::Painter, true);
+                m.workspace.layout.insert_phone_tools(
+                    WorkspacePreset::Painter,
+                    None,
+                    &[ToolbarControl::ToolSlot { slot: ToolSlotId::Fill }],
+                )
+            }).unwrap();
         } else {
             s.set_viewport([1280., 800.], [1280, 800]).unwrap();
         }
@@ -985,11 +992,11 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
     for phone in [false, true] {
         let host_tag = if phone { "phone" } else { "desktop" };
         if phone {
-            let mut s = make_sketch(true, false);
-            let p = s.phone_layout().unwrap();
-            assert_eq!(p.settings, Bounds::default());
-            assert_eq!(p.settings_hit, Bounds::default());
-            assert!(s.dispatch(UiAction::Phone { action: PhoneAction::ToolSettings }).is_err());
+            let mut s = session(Platform::Gtk);
+            s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
+            s.set_viewport([412., 891.], [412, 891]).unwrap();
+            assert!(!s.tool_settings_bar_shown());
+            assert!(s.state.settings_bar.is_none());
         }
         for vector in [false, true] {
             let layer_tag = if vector { "vector" } else { "paint" };
@@ -1158,14 +1165,16 @@ fn sketch_selection_tools_reach_every_setting_on_bar_and_retire_tool_settings_bo
     for preset in [WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
         let mut s = session(Platform::Gtk);
         s.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Gtk)).unwrap();
+        s.state.phone.preset = preset;
         assert!(!s.state.workspace.layout.fixed_settings());
         invoke(&mut s, CommandId::Fill);
         assert!(s.state.settings_bar.is_none());
         invoke(&mut s, CommandId::Lasso);
         assert!(s.state.settings_bar.is_none());
         s.set_viewport([412., 891.], [412, 891]).unwrap();
-        assert!(s.phone_layout().unwrap().settings.width > 0.);
-        s.dispatch(UiAction::Phone { action: PhoneAction::ToolSettings }).unwrap();
+        assert!(s.tool_settings_bar_shown());
+        assert!(s.state.settings_bar.is_some());
+        s.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::ToolSettings } }).unwrap();
         assert_eq!(s.state.customization.drawer.as_ref().map(|d| d.columns.clone()), Some(vec![vec![Panel::ToolSettings]]));
     }
 }
@@ -1959,10 +1968,15 @@ fn selection_settings_bar_defaults_and_two_bars_after_selecting() {
     }).unwrap();
     invoke(&mut s, CommandId::DrawingBrush);
     assert!(s.state.settings_bar.as_ref().and_then(|b| b.key.as_deref()).is_some_and(|k| k.starts_with("brush/")));
+    let selection_brush_before = s.selection_tools.options.brush.clone();
+    let brush_size_before = s.state.brush.diameter;
     assert!(s.dispatch(UiAction::CanvasBarEdit {
         context: brush_ctx,
         action: Box::new(UiAction::ToolSettingContact { id: "selection_brush_size".into(), value: Some(120.), phase: ContactPhase::Move, gesture_id: gid }),
-    }).is_err());
+    }).is_ok());
+    assert!(s.state.notice.is_none());
+    assert_eq!(s.selection_tools.options.brush, selection_brush_before);
+    assert_eq!(s.state.brush.diameter, brush_size_before);
 
     invoke(&mut s, CommandId::PolygonSelect);
     admit_settings_bar(&mut s, 96.);
@@ -2257,6 +2271,7 @@ fn brush_settings_bar_visibility_matrix_covers_workspace_halo_panel_strip_zen_an
         let layout = preset.layout(Platform::Gtk);
         let capture = WorkspaceCapture::from_template(&layout).unwrap();
         s.adopt_workspace(PreparedWorkspace::new(capture).unwrap()).unwrap();
+        s.state.phone.preset = preset;
         let _ = s.finish_workspace_startup();
         invoke(&mut s, CommandId::DrawingBrush);
         s
@@ -2353,6 +2368,10 @@ fn brush_settings_bar_visibility_matrix_covers_workspace_halo_panel_strip_zen_an
     for preset in [WorkspacePreset::Painter, WorkspacePreset::Illustrator, WorkspacePreset::Photographer] {
         let mut phone = make_preset(preset, true);
         assert!(phone.phone_layout().is_some());
+        if preset == WorkspacePreset::Painter {
+            assert!(phone.state.settings_bar.is_none(), "phone Sketch hides tool settings bar by default");
+            invoke(&mut phone, CommandId::ShowToolSettingsBar);
+        }
         assert!(phone.state.settings_bar.is_some(), "phone {preset:?} shows brush bar");
         invoke(&mut phone, CommandId::ZenMode);
         assert!(phone.state.settings_bar.is_none(), "phone {preset:?} zen hides brush bar");
@@ -2523,8 +2542,13 @@ fn show_bar_switches_publish_matching_checkmarks_everywhere() {
     let mut paint = session(Platform::Gtk);
     paint.set_viewport([1400., 900.], [1400, 900]).unwrap();
     let mut sketch = sketch_session();
-    let mut phone = sketch_session();
+    let mut phone = session(Platform::Gtk);
+    phone.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
+    phone.state.phone.preset = WorkspacePreset::Illustrator;
     phone.set_viewport([390., 844.], [390, 844]).unwrap();
+    let mut phone_sketch = sketch_session();
+    phone_sketch.set_viewport([390., 844.], [390, 844]).unwrap();
+    assert_eq!(find_in_primary(&phone_sketch.phone_menu().unwrap().list, CommandId::ShowToolSettingsBar), Some(false));
 
     for cmd in [CommandId::ShowCanvasActionBar, CommandId::ShowToolSettingsBar] {
         let query = cmd.label().to_string();
@@ -2653,6 +2677,7 @@ fn bar_hidden_notice_undo_retires_on_newer_workspace_edit_and_workspace_switch()
         baseline,
         choices: Vec::new(),
         switcher: Vec::new(),
+        switcher_phone_grids: Default::default(),
     };
     let mut ws = sketch_session();
     let baseline = ws.state.workspace.layout.clone();
@@ -2736,7 +2761,9 @@ fn bar_hidden_notice_uses_resolved_menu_presentation_overflow_and_command_search
     let mac_text = hide_action_bar_text(&mut mac, Some(M::None));
     assert!(mac_text.contains("View") && !mac_text.contains("Main Menu"), "Mac native menu bar always uses View: {mac_text}");
 
-    let mut phone = sketch_session();
+    let mut phone = session(Platform::Gtk);
+    phone.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Gtk)).unwrap();
+    phone.state.phone.preset = WorkspacePreset::Illustrator;
     phone.set_viewport([390., 844.], [390, 844]).unwrap();
     let pctx = phone.state.settings_bar.as_ref().unwrap().context;
     phone.dispatch(UiAction::CanvasBarEdit {
@@ -3142,6 +3169,9 @@ fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
     for (host, vp) in [("desktop", [1400.0, 900.0]), ("phone", [390.0, 844.0])] {
         let mut s = sketch_session();
         s.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
+        if host == "phone" && s.state.settings_bar.is_none() {
+            s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
+        }
         let presets: Vec<_> = crate::tools::brush_catalog().map(|b| (b.id, b.label)).collect();
         assert!(!presets.is_empty());
         let mut dots_only = Vec::new();
@@ -3187,4 +3217,93 @@ fn every_stock_brush_shows_items_in_settings_bar_on_phone_and_desktop() {
         assert!(bar.items.is_empty(), "{host} user-cleared bar stays dots-only");
         assert!(!bar.entries.is_empty(), "{host} overflow popover keeps brush controls");
     }
+}
+
+#[test]
+fn stale_brush_size_move_with_other_gesture_id_preserves_vector_width_scrub() {
+    use layer_core::authored::vector::{
+        Anchor, ItemId, Paint, PaintEntry, PathGeometry, PathItem, Record, Stroke, Style, Subpath,
+        VectorObject,
+    };
+
+    let mut s = sketch_session();
+    admit_settings_bar(&mut s, 96.);
+    let brush_ctx = s.state.settings_bar.as_ref().expect("brush settings bar").context;
+
+    layer(&mut s, LayerAction::NewVector);
+    let handle = s.engine.document().working.occurrence.expect("vector layer");
+    let geom = PathGeometry::new(vec![Subpath::new(
+        &[Anchor::corner([150., 220.]), Anchor::corner([450., 220.])],
+        false,
+    )])
+    .unwrap();
+    let style = Style::new(vec![PaintEntry::Stroke(Stroke::new(
+        Paint::color(layer_core::color::RgbColor::BLACK),
+        24.,
+    ))]);
+    let path = PathItem::new(ItemId(1), Arc::new(geom), Arc::new(style));
+    let edit = s
+        .engine
+        .document()
+        .vector_object_edit(handle, VectorObject::from_records(vec![Record::Path(path)]))
+        .unwrap();
+    s.engine.apply_edit(edit).unwrap();
+    s.refresh_document();
+
+    invoke(&mut s, CommandId::Move);
+    let on_path = surface_at(&s, [300., 220.]);
+    press(&mut s, 10, &[on_path, on_path]);
+    assert_eq!(s.selected_vector_outline_width(), Some(24.));
+    let doc_rev_before = s.engine.document().revision;
+
+    let gid_a = 901_u64;
+    let gid_b = 902_u64;
+    s.dispatch(UiAction::ToolSettingContact {
+        id: "size".into(),
+        value: Some(40.),
+        phase: ContactPhase::Down,
+        gesture_id: gid_b,
+    })
+    .unwrap();
+    assert!(s.vector_moves.width_scrub.is_some());
+    assert_eq!(s.engine.document().revision, doc_rev_before);
+    assert_eq!(s.selected_vector_outline_width(), Some(40.));
+
+    assert!(s
+        .dispatch(UiAction::CanvasBarEdit {
+            context: brush_ctx,
+            action: Box::new(UiAction::ToolSettingContact {
+                id: "size".into(),
+                value: Some(80.),
+                phase: ContactPhase::Move,
+                gesture_id: gid_a,
+            }),
+        })
+        .is_ok());
+    assert!(s.state.notice.is_none());
+    assert!(s.vector_moves.width_scrub.is_some());
+    assert_eq!(s.engine.document().revision, doc_rev_before);
+    assert_eq!(s.selected_vector_outline_width(), Some(40.));
+
+    s.dispatch(UiAction::ToolSettingContact {
+        id: "size".into(),
+        value: Some(55.),
+        phase: ContactPhase::Move,
+        gesture_id: gid_b,
+    })
+    .unwrap();
+    assert!(s.vector_moves.width_scrub.is_some());
+    assert_eq!(s.engine.document().revision, doc_rev_before);
+    assert_eq!(s.selected_vector_outline_width(), Some(55.));
+
+    s.dispatch(UiAction::ToolSettingContact {
+        id: "size".into(),
+        value: Some(55.),
+        phase: ContactPhase::Up,
+        gesture_id: gid_b,
+    })
+    .unwrap();
+    assert!(s.vector_moves.width_scrub.is_none());
+    assert!(s.engine.document().revision > doc_rev_before);
+    assert_eq!(s.selected_vector_outline_width(), Some(55.));
 }

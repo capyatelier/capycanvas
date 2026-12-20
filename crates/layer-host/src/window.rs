@@ -1493,7 +1493,7 @@ mod tests {
             fill(&mut host);
             host.resize(412,891,1.).unwrap();
             assert!(window.request(&mut host,TabRequest::PhoneMenu).unwrap().is_null());
-            host.dispatch(UiAction::Phone { action:layer_ui::PhoneAction::Capy }).unwrap();
+            host.dispatch(UiAction::Phone { action:layer_ui::PhoneAction::Menu }).unwrap();
             let menu = window.request(&mut host,TabRequest::PhoneMenu).unwrap();
             let drawings = menu["pages"].as_array().unwrap().iter().find(|page|page["id"]["page"]["kind"]=="drawings").unwrap();
             let rows = drawings["sections"][0].as_array().unwrap();
@@ -1506,7 +1506,7 @@ mod tests {
                 assert_eq!(row["close"]["action"]["action"]["id"],json!(id));
                 assert_eq!(row["close"]["action"]["action"]["close"],true);
             }
-            host.dispatch(UiAction::Phone { action:layer_ui::PhoneAction::Capy }).unwrap();
+            host.dispatch(UiAction::Phone { action:layer_ui::PhoneAction::Menu }).unwrap();
             let mut activation = switch(&mut window,&mut host,1);
             activation.work().unwrap();
             resume(&mut window,&mut host,&mut activation);

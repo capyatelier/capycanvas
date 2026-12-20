@@ -425,7 +425,7 @@ fn catalog_reaches_tool_variants_layer_properties_workspaces_and_paint_slots() {
         id: "w0".into(),
         name: "Workspace 0".into(),
         baseline: durable_layout(&s.state.workspace.layout),
-        switcher: Vec::new(), choices: (0..8)
+        switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: (0..8)
             .map(|i| WorkspaceChoice { id: format!("w{i}"), name: format!("Workspace {i}") })
             .collect(),
     })
@@ -613,6 +613,7 @@ fn managed_session(platform: Platform) -> UiSession<Recorder> {
         name: "Workspace 0".into(),
         baseline: durable_layout(&s.state.workspace.layout),
         switcher: Vec::new(),
+        switcher_phone_grids: Default::default(),
         choices: (0..3).map(|i| WorkspaceChoice { id: format!("w{i}"), name: format!("Workspace {i}") }).collect(),
     }).unwrap();
     s.frame(1, 1).unwrap();
@@ -891,7 +892,7 @@ fn static_refusal_providers_retain_cached_reasons_before_published_comparison() 
 #[test]
 fn toolbar_visibility_search_projects_default_and_literal_custom_titles() {
     let localization = Localizer::shared(UiLanguage::Japanese);
-    let mut session = UiSession::blank_localized(Recorder::default(), [256, 256], Platform::Gtk, localization.clone()).unwrap();
+    let mut session = UiSession::blank_localized(Recorder::default(), [1280, 800], Platform::Gtk, localization.clone()).unwrap();
     let descriptor = |session: &UiSession<Recorder>| {
         let identity = command_catalog::identity(&UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Toolbar, visible: true } });
         session.command_catalog().into_iter().find(|entry| entry.id == identity).unwrap().label

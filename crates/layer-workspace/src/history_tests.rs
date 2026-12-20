@@ -566,7 +566,7 @@ fn restoring_a_workspace_layout_appends_to_the_stored_history() {
 fn undo_and_redo_of_stored_revisions_return_exactly_the_layouts_they_left() {
     let store = Web::default();
     let base = DockLayout::default();
-    assert!(base.phone.is_none());
+    assert!(base.phone_grid.is_none());
     let mut history = LayoutHistory::new(&base);
     let mut edit = LayoutEdit::starting(&base);
     edit.append(&shifted(10.), LayoutChange::Restored);
@@ -587,10 +587,10 @@ fn undo_and_redo_of_stored_revisions_return_exactly_the_layouts_they_left() {
         window.invoke(CommandId::RedoWorkspace);
         assert_eq!(window.layout(), after, "Redo returns the gesture");
     };
-    assert!(window.layout().phone.is_some());
+    assert!(window.layout().phone_grid.is_none());
     gesture(&mut window, [480., 220.]);
     window.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(layer_ui::WorkspaceState { layout: base.clone(), ..Default::default() }) });
     window.save();
-    assert!(window.layout().phone.is_none());
+    assert!(window.layout().phone_grid.is_none());
     gesture(&mut window, [520., 260.]);
 }

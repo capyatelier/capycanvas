@@ -438,10 +438,20 @@ impl UiState {
             UiAction::ToggleSliderBookmark { control } => control.slider()
                 .is_some_and(|binding| binding.field(self).is_some()),
             UiAction::SetBrushSize { .. } => {
-                self.layer_tools.tool == LayerCanvasTool::Paint && !self.toolbar_context().operation
+                !self.toolbar_context().operation
+                    && (self.layer_tools.tool == LayerCanvasTool::Paint
+                        || matches!(
+                            self.layer_tools.tool,
+                            LayerCanvasTool::PaintUnfilled { .. }
+                                | LayerCanvasTool::Selection { kind: SelectionTool::Brush }
+                        )
+                        || crate::tool_settings::shown(&self.tool_settings, "size").is_some())
             }
             UiAction::SetBrushOpacity { .. } => {
-                self.layer_tools.tool == LayerCanvasTool::Paint && !self.toolbar_context().operation
+                !self.toolbar_context().operation
+                    && (self.layer_tools.tool == LayerCanvasTool::Paint
+                        || self.layer_tools.tool == LayerCanvasTool::Selection { kind: SelectionTool::Brush }
+                        || crate::tool_settings::shown(&self.tool_settings, "opacity").is_some())
             }
             UiAction::SetBrushStrength { .. } => ToolbarNumericBinding::BrushStrength.field(self).is_some(),
             UiAction::BrushSettings { action } => {

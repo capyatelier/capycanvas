@@ -332,3 +332,49 @@ impl<C: Copy> TextFieldView<'_, C> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ime_preedit_changes_bump_revision_without_committing() {
+        let mut field = TextField::new(TextFieldKind::Search);
+        field.open("", 14.0, 1.0);
+        let rev0 = field.revision();
+
+        let u1 = field.ime(&ImeEvent {
+            preedit: Some("x".to_owned()),
+            preedit_cursor: Some((1, 1)),
+            ..ImeEvent::default()
+        });
+        let rev1 = field.revision();
+        assert!(u1.consumed && u1.ime_changed && u1.ops.is_empty());
+        assert_ne!(rev1, rev0);
+        assert!(field.is_composing());
+        assert_eq!(field.text(), "x");
+        assert_eq!(field.value(), "");
+
+        let u2 = field.ime(&ImeEvent {
+            preedit: Some("xy".to_owned()),
+            preedit_cursor: Some((2, 2)),
+            ..ImeEvent::default()
+        });
+        let rev2 = field.revision();
+        assert!(u2.consumed && u2.ime_changed && u2.ops.is_empty());
+        assert_ne!(rev2, rev1);
+        assert!(field.is_composing());
+        assert_eq!(field.text(), "xy");
+        assert_eq!(field.value(), "");
+
+        let u3 = field.ime(&ImeEvent {
+            commit: Some("xy".to_owned()),
+            ..ImeEvent::default()
+        });
+        let rev3 = field.revision();
+        assert_ne!(rev3, rev2);
+        assert!(!field.is_composing());
+        assert_eq!(field.value(), "xy");
+        assert_eq!(u3.ops, vec![crate::UpdateOp::Intent(TextFieldEvent::Edited("xy".to_owned()))]);
+    }
+}

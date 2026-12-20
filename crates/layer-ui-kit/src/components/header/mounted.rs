@@ -57,7 +57,7 @@ impl ChromeControl for HeaderPart {
     fn focus_node(&self) -> Option<NodeId> { Some(part_node(self)) }
 }
 
-pub(super) struct ChromeMount<O, P> { pub owner: O, id: MountId, pub parts: PartTable<P> }
+pub(super) struct ChromeMount<O, P> { pub owner: O, pub(super) id: MountId, pub parts: PartTable<P> }
 impl<O: Copy, P: ChromeControl> ChromeMount<O, P> {
     pub fn new(owner: O, id: MountId) -> Self { Self { owner, id, parts: PartTable::new() } }
     pub fn hit(&mut self, part: P) -> LocalHit { self.parts.register_hit(self.id, part.key(), part) }
@@ -230,8 +230,9 @@ pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
     let mut controls = ChromeMount::new(owner, mount);
     let mut ch = Vec::new();
     let size = content.as_ref().map_or(HeaderSize::Small, |c| c.geometry.size);
+    let top = header_top_inset(f.chrome);
     let mut painted = HeaderPaintBounds {
-        rect: Rect::new(0.0, 0.0, f.viewport[0], size.height()),
+        rect: Rect::new(0.0, top, f.viewport[0], size.height()),
         ..Default::default()
     };
     let bounds = if let Some(content) = content.as_ref() {
@@ -488,7 +489,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             for y in [zone.y, zone.max_y() - 1.0] { out.declare(Rect::new(zone.x, y, zone.width, 1.0)).fill(color).finish(); }
         }
     }
-    if let Some(editor) = model.editor_layout(f.viewport[0], m) {
+    if let Some(editor) = model.editor_layout_with_top(f.viewport[0], header_top_inset(f.chrome), m) {
         let capacity = model.header.entries().count() < 128;
         let paint = super::editor::HeaderEditorPaint { layout: &editor, size, canvas_info: content.canvas_info, capacity };
         union_bounds = union_bounds.union(super::editor::paint_header_editor(out, controls, theme, &paint, loc, ch));

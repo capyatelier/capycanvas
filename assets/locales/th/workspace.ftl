@@ -684,7 +684,7 @@ workspace-phone-swap-sides = สลับด้าน
 workspace-phone-title-bar-unavailable = ไม่สามารถแก้ไขแถบชื่อเรื่องในรูปแบบโทรศัพท์ได้
 workspace-launch-window-size = ขนาดหน้าต่างเริ่มต้น
 
-workspace-phone-tool-limit = แถบเครื่องมือบนโทรศัพท์มีเครื่องมือได้สูงสุดสิบรายการ
+workspace-phone-tool-limit = แถบเครื่องมือบนโทรศัพท์มีเครื่องมือได้สูงสุด 21 รายการ
 
 workspace-reset-phone-confirm = คืนค่าแถบเครื่องมือบนโทรศัพท์เริ่มต้นของพื้นที่ทำงานนี้ เลิกทำการคืนค่าได้ด้วย { $menu } → { $undo }
 workspace-tool-description-duplicate-vector-paths = ทำซ้ำเส้นทางที่เลือกบนเลเยอร์เวกเตอร์ที่ใช้งานอยู่

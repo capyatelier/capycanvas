@@ -5,7 +5,7 @@ use layer_ui::{CommandId, PhoneAction};
 fn phone_restore_is_undone_by_the_command_named_in_its_confirmation() {
     let mut f = Fixture::for_platform(Platform::Gtk);
     f.host.session.set_viewport([412., 891.], [412, 891]).unwrap();
-    let first = f.host.session.state().workspace.layout.phone.as_ref().unwrap()[0].id;
+    let first = f.host.session.state().effective_phone_grid().tiles[0].id;
     f.action(serde_json::to_value(UiAction::Phone { action: PhoneAction::RemoveTool { tile: first } }).unwrap());
     f.save();
     let before = f.host.session.capture_workspace().unwrap();
@@ -61,7 +61,7 @@ fn restore_prompt_keeps_its_opening_scope_across_resize_and_language_change() {
         f.action(serde_json::json!({ "type": "move_panel", "panel": "toolbar", "viewport": [1200, 900],
             "target": { "kind": "float", "position": [480, 220] } }));
         f.host.session.set_viewport([412., 891.], [412, 891]).unwrap();
-        let first = f.host.session.state().workspace.layout.phone.as_ref().unwrap()[0].id;
+        let first = f.host.session.state().effective_phone_grid().tiles[0].id;
         f.action(serde_json::to_value(UiAction::Phone { action: PhoneAction::RemoveTool { tile: first } }).unwrap());
         f.save();
         let opening = if phone { [412, 891] } else { [1200, 900] };

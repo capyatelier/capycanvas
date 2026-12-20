@@ -174,10 +174,10 @@ final class SmokeTests: XCTestCase {
             var dismissX: CGFloat = 0.25
             if phone {
                 let drawer = elements.matching(identifier:"tool-drawer").firstMatch
-                let slider = elements.matching(identifier:"phone-slider-0").firstMatch
-                XCTAssertTrue(drawer.exists && slider.exists)
-                XCTAssertGreaterThan(drawer.frame.minX,slider.frame.maxX)
-                dismissX = ((drawer.frame.minX + slider.frame.maxX) / 2 - appFrame.minX) / appFrame.width
+                let capy = elements.matching(identifier:"phone-capy").firstMatch
+                XCTAssertTrue(drawer.exists && capy.exists)
+                XCTAssertGreaterThan(drawer.frame.minX,capy.frame.maxX)
+                dismissX = ((drawer.frame.minX + capy.frame.maxX) / 2 - appFrame.minX) / appFrame.width
             }
             app.coordinate(withNormalizedOffset:CGVector(dx:dismissX,dy:0.32)).tap()
             XCTAssertTrue(keyboard.waitForNonExistence(timeout:10), "canvas contact must dismiss the keyboard")
@@ -272,9 +272,9 @@ final class SmokeTests: XCTestCase {
             XCTAssertTrue(bounds.contains(controls.menu), "phone menu outside viewport")
             XCTAssertTrue(bounds.contains(controls.color), "phone color outside viewport")
             if f.width < f.height {
-                XCTAssertLessThan(controls.color.midY,controls.menu.midY)
-            } else {
                 XCTAssertGreaterThan(controls.color.midX,controls.menu.midX)
+            } else {
+                XCTAssertGreaterThan(controls.color.midY,controls.menu.midY)
             }
         }
         func safeArea(_ orientation: UIDeviceOrientation, matching frame: Frame) throws -> [CGFloat] {

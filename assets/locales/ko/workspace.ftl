@@ -722,7 +722,7 @@ workspace-phone-swap-sides = 좌우 바꾸기
 workspace-phone-title-bar-unavailable = 휴대폰 레이아웃에서는 제목 표시줄을 편집할 수 없습니다
 workspace-launch-window-size = 시작 창 크기
 
-workspace-phone-tool-limit = 휴대폰 도구 모음에는 도구를 최대 10개까지 넣을 수 있습니다.
+workspace-phone-tool-limit = 휴대폰 도구 모음에는 도구를 최대 21개까지 넣을 수 있습니다.
 
 workspace-reset-phone-confirm = 이 작업 영역의 초기 휴대폰 도구 모음을 복원합니다. { $menu } → { $undo }로 복원을 되돌릴 수 있습니다.
 workspace-tool-description-duplicate-vector-paths = 현재 벡터 레이어에서 선택한 패스를 복제합니다.

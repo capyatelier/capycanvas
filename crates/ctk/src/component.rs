@@ -139,6 +139,7 @@ pub trait Component: Sized {
     fn can_reuse(&self) -> bool { true }
     fn presence(&self, _ctx: &Self::BuildCtx<'_>) -> Presence { Presence::Live }
     fn translation(&self, _ctx: &Self::BuildCtx<'_>) -> [f32; 2] { [0.0, 0.0] }
+    fn live_scalar(&self, _ctx: &Self::BuildCtx<'_>, _key: u64) -> Option<f32> { None }
     fn build(&mut self, ctx: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, Self::Target, Self::Key>);
     #[cfg(debug_assertions)]
     fn verify_cached(&self, _ctx: &mut BuildInputs<'_, '_, Self>, _out: &mut PaintCtx<'_, Self::Target, Self::Key>) -> bool { false }
@@ -1022,10 +1023,13 @@ impl<C: Component> Components<C> {
         for (component, presence) in self.entries.iter_mut().zip(presences) {
             let animate = !self.transitions.borrow().reduced_motion();
             if presence == Presence::Hidden {
-                if let Some(cache) = self.caches.get_mut(&component.key()).filter(|cache| !cache.subtree.surfaces.is_empty()) {
-                    if animate { cache.subtree.retire_surfaces(&component.key(), &[], now_ns, &mut self.retired); }
-                    cache.subtree.surfaces.clear();
-                    cache.key = None;
+                if let Some(cache) = self.caches.get_mut(&component.key()) {
+                    cache.last_live_scalars.clear();
+                    if !cache.subtree.surfaces.is_empty() {
+                        if animate { cache.subtree.retire_surfaces(&component.key(), &[], now_ns, &mut self.retired); }
+                        cache.subtree.surfaces.clear();
+                        cache.key = None;
+                    }
                 }
                 continue;
             }
@@ -1076,11 +1080,12 @@ impl<C: Component> Components<C> {
                     let mut paint = PaintCtx::from_builder(&mut builder).with_mounts(&self.mounts).with_transitions(&preview_transitions, now_ns);
                     if component.verify_cached(&mut inputs, &mut paint) {
                         let check = builder.finish_owned(cache.subtree.revision, key.clone());
-                        assert!(inputs.reusable && check == cache.subtree, "cached component differs from fresh output");
+                        assert!(inputs.reusable && cache.subtree.matches_cached(&check), "cached component differs from fresh output");
                     }
                 }
             }
-            let (subtree, live) = (&cache.subtree, cache.live);
+            let SubtreeCache { subtree, last_live_scalars, live, .. } = cache;
+            let live = *live;
             if live {
                 modal = subtree.modal().or(modal);
                 subtree.emit_focus_entries_with(|entry, hit_owner| {
@@ -1093,6 +1098,7 @@ impl<C: Component> Components<C> {
                 self.pen_surfaces.extend(subtree.pen_surfaces.iter().map(|rect| rect.translate(translation[0], translation[1])));
             }
             let offsets = subtree.splice_into(translation, dragged, live, target, |_| key.clone());
+            subtree.apply_live_translations(translation, last_live_scalars, |k| component.live_scalar(ctx, k), target);
             if !subtree.overlays.is_empty() { overlays.push((key, translation, offsets, live)); }
             on_spliced(&*component, subtree, translation);
         }
@@ -1217,13 +1223,13 @@ impl<C: Component> Components<C> {
         let lane = ContactLane::of(event.source);
         if event.phase == PointerPhase::Move && !self.dispatcher.has_lane_capture(lane) {
             let next =
-                hits.hit_test_owned(event.pos).map(|(_, owner, target, _)| (owner, target.clone()));
+                hits.hit_test_owned_for(event.pos, event.source).map(|(_, owner, target, _)| (owner, target.clone()));
             self.route_hover(next);
             return Update::ignored();
         }
         let hit = matches!(event.phase, PointerPhase::Down | PointerPhase::Move | PointerPhase::Up)
             .then(|| {
-                hits.hit_test_owned(event.pos)
+                hits.hit_test_owned_for(event.pos, event.source)
                     .map(|(_, owner, target, rect)| (RoutedHit { owner, target: target.clone() }, rect))
             })
             .flatten();

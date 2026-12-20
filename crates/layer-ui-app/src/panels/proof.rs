@@ -263,7 +263,7 @@ mod tests {
         let mut panel = ProofPanel::default();
         let (mut seq, mut bubbles, parts, hits, nodes) = (1u64, layer_ui_kit::components::bubble::BubbleInteraction::default(), crate::targets::ScenePartTables::default(), crate::hit::SceneHits::new(), crate::targets::ScrollBindings::default());
         let mut pctx = crate::panels::PanelEventCtx {
-            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, snapshot: None,
+            panel_mount: MountId::new(WidgetId::next(), MountGeneration::INITIAL), is_primary: true, phone_active: false, snapshot: None,
             hits: &hits, parts: &parts, scroll_offsets: &[], scroll_bindings: &nodes, scale: 1.0, double_click: ctk::DoubleClickPolicy::default(), next_action_seq: &mut seq, bubbles: &mut bubbles,
         };
         let geom = ParameterDialGeometry::new(200.0).unwrap();

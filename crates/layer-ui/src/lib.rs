@@ -8,7 +8,7 @@
 mod numeric_labels;
 pub use numeric_labels::NumericLabels;
 pub mod snapshot;
-pub use snapshot::UiSnapshot;
+pub use snapshot::{PhoneWorkspacePage, UiSnapshot};
 mod battery;
 pub use battery::{Battery, BatteryCharge, BatteryReading};
 mod document_delivery_copy;
@@ -42,8 +42,17 @@ mod phone;
 mod dialog_presentation;
 mod menu_presentation;
 pub use menu_presentation::{MenuAnchor, MenuPresentation, MenuTarget};
-pub use dialog_presentation::{dialog_ui, DialogFrame, DialogRole, DialogPresentation, DialogEscape, DialogPrimary, DialogIntent, DialogHeader, DialogHeaderAction, dialog_escape, alert_responses_stacked, AlertMetrics, AlertLayout, ALERT_RESPONSE_GAP, alert_dialog_padding, alert_dialog_short, alert_dialog_sheet, alert_dialog_layout, dialog_presentation_in, dialog_panes_fit, calibration_extent, floating_dialog_width, comparison_layout, ComparisonLayout, color_editor_layout, ColorEditorLayout, preferences_content_width, NewDrawingLayout, new_drawing_layout, NEW_DRAWING_DIALOG_SIZE, NEW_DRAWING_PANES, NEW_DRAWING_COLOR_SPANS, COLOR_EDITOR_PANES, PREFERENCES_DIALOG_SIZE, SHORTCUT_SHEET_SIZE, TOOL_PICKER_DIALOG_SIZE, TOOLBAR_MANAGER_DIALOG_SIZE, EXPORT_DIALOG_SIZE, DOCUMENT_PROPERTIES_DIALOG_SIZE, WORKSPACE_MANAGER_DIALOG_SIZE, WORKSPACE_TOOLBARS_DIALOG_SIZE, COLOR_EDITOR_DIALOG_SIZE, PAPER_PICKER_DIALOG_SIZE};
-pub use phone::{phone_ui, phone_window, phone_bar_begin, phone_bar_valid, phone_bar_step, PhoneBarInput, PhoneBarReply, CommandSearchPlacement, PhoneAction, PhoneBarContact, PhoneBarView, PhoneBarOutcome, PhoneLayout, PhoneMenu, PhoneMenuGeometry, PhoneMenuNavigation, PhoneMenuContact, PhoneMenuSwipe, PhoneMenuHit, PhoneMenuSettle, PhoneMenuInput, PhoneMenuReply, PhoneMenuRoute, PhoneMenuRow, PhoneMenuEllipsis, PhoneMenuClose, PhoneMenuPageView, PhoneMenuSwitcher, PhoneMenuView, PhoneState};
+pub use dialog_presentation::{dialog_ui, DialogFrame, DialogRole, DialogPresentation, DialogEscape, DialogPrimary, DialogIntent, DialogHeader, DialogHeaderAction, dialog_escape, alert_responses_stacked, AlertMetrics, AlertLayout, ALERT_RESPONSE_GAP, alert_dialog_padding, alert_dialog_short, alert_dialog_sheet, alert_dialog_layout, dialog_presentation_for_phone, dialog_presentation_in, dialog_panes_fit, calibration_extent, floating_dialog_width, comparison_layout, ComparisonLayout, color_editor_layout, ColorEditorLayout, preferences_content_width, NewDrawingLayout, new_drawing_layout, NEW_DRAWING_DIALOG_SIZE, NEW_DRAWING_PANES, NEW_DRAWING_COLOR_SPANS, COLOR_EDITOR_PANES, PREFERENCES_DIALOG_SIZE, SHORTCUT_SHEET_SIZE, TOOL_PICKER_DIALOG_SIZE, TOOLBAR_MANAGER_DIALOG_SIZE, EXPORT_DIALOG_SIZE, DOCUMENT_PROPERTIES_DIALOG_SIZE, WORKSPACE_MANAGER_DIALOG_SIZE, WORKSPACE_TOOLBARS_DIALOG_SIZE, COLOR_EDITOR_DIALOG_SIZE, PAPER_PICKER_DIALOG_SIZE};
+pub use phone::{
+    CommandSearchPlacement, PHONE_SLIDER_TOUCH_HIT, PhoneAction, PhoneBarView, PhoneCanvasPanel,
+    PhoneEdgeMask, PhoneEdgeSliderHitGeometry,
+    PhoneGridLayout, PhoneGridTile, PhoneLayout, PhoneMenu, PhoneMenuClose, PhoneMenuEllipsis,
+    PhoneMenuNavigation, PhoneMenuPageView, PhoneMenuRoute, PhoneMenuRow, PhoneMenuSwitcher,
+    PhoneMenuView, PhonePagerNeighbors, PhonePagerPending, PhoneSheetKind, PhoneSheetLayout,
+    PhoneSheetPolicy, PhoneState, PhoneTileKind, PhoneTileView, PhoneWorkspaceSwitchEvent,
+    PhoneWorkspaceSwitchOutcome, phone_grid_cell_position, phone_grid_shape, phone_pager_eligible,
+    phone_pager_neighbors, phone_window,
+};
 pub use document_tabs::{DocumentTabDrag, DocumentTabHit, DocumentTabSlide, DocumentTabs};
 mod document_sessions;
 pub use document_sessions::{DocumentSessionError, DocumentTransportRefusal, document_storage_retained, document_recovery_unavailable, DocumentAdmission, DocumentBudget, DocumentSessions, DocumentTabLabel, DrawingSelector, ParkedDocument, RetainedClipboard, TrimWait, StoragePressure};
@@ -138,7 +147,7 @@ pub use brush_settings::{
     BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption, TipTarget,
     BrushTypeView, BrushValues, CurveChoice, CurveOverrides, PenInput, same_curve_points, SavedBrushImages, SavedBrushTexture, SavedBrushTip,
     BRUSH_SETTINGS_COLUMN_WIDTH, BRUSH_SETTINGS_HEIGHT, BRUSH_SETTINGS_MIN_WIDTH,
-    BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION, BRUSH_SETTINGS_SIDEBAR_WIDTH, BRUSH_SETTINGS_STRIP_HEIGHT,
+    BRUSH_SETTINGS_SIDEBAR_WIDTH, BRUSH_SETTINGS_STRIP_HEIGHT,
     BRUSH_SETTINGS_WIDTH, DOCUMENT_PAPER_TEXTURE,
 };
 pub use layer_core::{BrushTipOrder, WatercolorDrying};
@@ -239,7 +248,7 @@ pub use cursor::{BrushOutline, CanvasCursor, CanvasSystemCursor, CursorShape};
 pub use customization::{ToolbarNameRefusal,
     workspace_name_valid, workspace_name_validation, ContextMenu, ContextMenuItem, ContextTarget, CustomizationAction, CustomizationState,
     PanelConfig, PanelContent, PanelControl, PanelControlView, PanelView, TabPresentation,
-    TabStyle, TilePresentation, TileStyle, TileView, ToolChoice, ToolPickerView, ToolbarManagerView, ToolbarPromptView, ToolbarTile,
+    PhoneGridInsertPreview, TabStyle, TilePresentation, TileStyle, TileView, ToolChoice, ToolPickerView, ToolbarManagerView, ToolbarPromptView, ToolbarTile,
     canonical_tool_choice, tool_choice_localized,
 };
 pub use interaction::{

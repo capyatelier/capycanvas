@@ -51,8 +51,8 @@ fn page_slide() -> super::Have {
     have(tween(slide.enter.curve, slide.enter.duration), if slide.from.offset[1] == -100.0 && slide.to.offset[1] == -100.0 { T::FullSlide } else { T::Offset(slide.from.offset[1]) })
 }
 fn sheet_drag() -> super::Have {
-    let spec = ctk::SwipeSpec::new(100.0, CAPY_METRICS.motion.bottom_sheet).overshooting();
-    super::Have { overshoot: spec.before != ctk::settle::Zone::Locked, ..bottom_sheet() }
+    let spec = ctk::SettleSpec::stops(vec![0.0, 100.0], CAPY_METRICS.motion.bottom_sheet, 300.0).overshooting_below(10.0);
+    super::Have { overshoot: spec.below != ctk::settle::Zone::Locked, ..bottom_sheet() }
 }
 fn slide_sheet() -> super::Have { let t = ctk::StackTransition::Sheet.progress(&CAPY_METRICS.motion); have(tween(t.curve, t.duration), T::FullSlide) }
 fn stack_slide() -> super::Have { have(tween(CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.emphasized), T::FullSlide) }

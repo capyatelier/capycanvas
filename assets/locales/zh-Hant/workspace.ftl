@@ -722,7 +722,7 @@ workspace-phone-swap-sides = 交換兩側
 workspace-phone-title-bar-unavailable = 手機版面配置中無法編輯標題列
 workspace-launch-window-size = 初始視窗大小
 
-workspace-phone-tool-limit = 手機工具列最多可容納十個工具。
+workspace-phone-tool-limit = 手機工具列最多可容納 21 個工具。
 
 workspace-reset-phone-confirm = 恢復此工作區起始的手機工具列。可透過{ $menu } → { $undo }來復原此次恢復。
 workspace-tool-description-duplicate-vector-paths = 複製目前向量圖層上選取的路徑。

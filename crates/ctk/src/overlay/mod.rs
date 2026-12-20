@@ -21,9 +21,9 @@ pub use dialog::{
     dialog_key,
 };
 pub use group::{PopupGroup, PopupTrigger, TriggerPress};
-pub use inline_nav::{InlineMenuKey, InlineMenuNav, InlineMenuRelease, InlineMenuSample};
+pub use inline_nav::{InlineMenuKey, InlineMenuNav};
 pub use menu::MenuPopup;
-pub use popover::{InlineMenu, PageReveal, Popover, PopoverBlock, PopoverMenu};
+pub use popover::{InlineMenu, Popover, PopoverBlock, PopoverMenu};
 pub use shared_element::{ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample};
 pub use stack::{
     MenuKeyOutcome, PopupA11yIds, PopupItemLayout, PopupItemSpec, ChoiceIndicator, PopupKind, PopupModel,

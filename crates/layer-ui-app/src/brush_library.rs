@@ -22,7 +22,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::brush_library::{
     LibraryDesktopLayout, LibraryEmptyLayout, LibraryMainLayout, LibraryNarrowLayout,
-    SingleColumnPickerLayout, default_row_width, default_set_width,
+    LibraryPhoneLayout, SingleColumnPickerLayout, default_row_width, default_set_width,
     library_narrow_rename_field_rect, library_set_rename_field_rect, narrow_chip_width,
     paint_library_button, paint_library_drag_overlay, paint_library_error_pill,
     paint_library_set_row,
@@ -428,10 +428,13 @@ impl BrushLibraryHost {
         self.row_rects.borrow_mut().clear();
         self.set_rects.borrow_mut().clear();
         self.visible_swatches.borrow_mut().clear();
-        let narrow = view.narrow || view.phone;
+        let narrow = view.narrow;
         let (main, strip_vp, sets_vp) = if narrow {
             let l = LibraryNarrowLayout::compute(rect, theme);
             (l.main, Some(l.strip_viewport), None)
+        } else if view.phone {
+            let l = LibraryPhoneLayout::compute(rect, theme);
+            (l.main, None, Some(l.sets_viewport))
         } else {
             let l = LibraryDesktopLayout::compute(rect, theme);
             (l.main, None, Some(l.sets_viewport))
@@ -1248,10 +1251,10 @@ pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>,
     match item {
         LibraryItem::Brush(_) if !allows_drag_scroll(ev.source) => Some(GestureOffers::TAP | GestureOffers::DRAG),
         LibraryItem::Brush(_) => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL | GestureOffers::HOLD_DRAG),
-        LibraryItem::Set(set) if set_fixed(set) && allows_drag_scroll(ev.source) && !(view.narrow || view.phone) => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL),
+        LibraryItem::Set(set) if set_fixed(set) && allows_drag_scroll(ev.source) && !view.narrow => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL),
         LibraryItem::Set(set) if set_fixed(set) => Some(GestureOffers::TAP),
         LibraryItem::Set(_) if !allows_drag_scroll(ev.source) => Some(GestureOffers::TAP | GestureOffers::DRAG),
-        LibraryItem::Set(_) if view.narrow || view.phone => Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG),
+        LibraryItem::Set(_) if view.narrow => Some(GestureOffers::TAP | GestureOffers::HOLD_DRAG),
         LibraryItem::Set(_) => Some(GestureOffers::TAP | GestureOffers::HORIZONTAL | GestureOffers::HOLD_DRAG),
         _ => None,
     }
@@ -1507,7 +1510,7 @@ fn begin_set_drag(ctx: &mut CapyEventCtx<'_>, set: SetKey, ev: &PointerEvent) ->
     host.set_swipe.close_unless(|open, _| *open == set);
     let set_rect = host.set_rects.borrow().iter().find(|(_, s, _)| *s == set).map(|(_, _, rect)| *rect).unwrap_or_default();
     let policy = BrushSwipePolicy::for_actions(&row.swipe_actions, if set_rect.width > 0.0 { set_rect.width } else { default_set_width() });
-    if allows_drag_scroll(ev.source) && ev.gesture == Some(GestureIntent::Drag(GestureAxis::Horizontal)) && !(view.narrow || view.phone) && policy.can_reveal() {
+    if allows_drag_scroll(ev.source) && ev.gesture == Some(GestureIntent::Drag(GestureAxis::Horizontal)) && !view.narrow && policy.can_reveal() {
         let origin = policy.offset(0.0, -host.set_swipe.grab(set)).max(0.0);
         host.drag = Some(LibraryDrag::SetSwipe(SwipeDrag { reorder: ReorderDrag::pickup(set, ev, set_rect), origin, policy }));
         return Update::consumed().with_capture();
@@ -1518,7 +1521,7 @@ fn begin_set_drag(ctx: &mut CapyEventCtx<'_>, set: SetKey, ev: &PointerEvent) ->
     }
     host.drag = Some(LibraryDrag::SetReorder {
         reorder: ReorderDrag::pickup(set, ev, set_rect), from_index, label: row.label.to_string(),
-        horizontal: view.narrow || view.phone, drop: None,
+        horizontal: view.narrow, drop: None,
     });
     with_item_focus(Update::consumed().with_capture().with_pointer_cursor_capture().with_rebuild(), LibraryItem::Set(set), FormTarget::Activate)
 }
@@ -2562,9 +2565,25 @@ mod tests {
 
         let phone_vp = [390.0_f32, 844.0_f32];
         let mut phone_session = test_session_with_preset(Platform::Android, [390, 844], WorkspacePreset::Painter);
-        let _ = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 0);
-        let bucket_id = phone_session.state().workspace.layout.phone.as_ref().unwrap().iter()
-            .find(|t| t.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }).unwrap().id;
+        let mut phone_layout = WorkspacePreset::Painter.layout(Platform::Android);
+        phone_layout
+            .insert_phone_tools(WorkspacePreset::Painter, None, &[ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }])
+            .unwrap();
+        phone_session
+            .dispatch(UiAction::RestoreWorkspace {
+                workspace: Box::new(layer_ui::WorkspaceState { layout: phone_layout, ..layer_ui::WorkspaceState::default() }),
+            })
+            .unwrap();
+        let init_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 0);
+        let bucket_id = init_snap
+            .phone_bar
+            .as_deref()
+            .unwrap()
+            .tiles
+            .iter()
+            .find(|t| t.kind == layer_ui::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }))
+            .unwrap()
+            .id;
         phone_session.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::Tool { tile: bucket_id } }).unwrap();
         phone_session.dispatch(UiAction::Phone { action: layer_ui::PhoneAction::Tool { tile: bucket_id } }).unwrap();
         let phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 1);
@@ -2573,12 +2592,12 @@ mod tests {
         phone_host.update_snapshot(phone_snap, 0);
         let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 2_000_000_000);
         let ptree = phone_host.build_accessibility_tree();
-        let pshape = node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolSet(ToolSlotId::Figure))), FormTarget::Activate).expect("narrow Shape chip");
-        let pfill = node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Fill }))), FormTarget::Activate).expect("narrow Fill row");
-        assert!(pshape.y1 <= pfill.y0 + 1.0, "narrow layout puts chips above rows");
+        let pshape = node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolSet(ToolSlotId::Figure))), FormTarget::Activate).expect("phone Shape rail row");
+        let pfill = node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Fill }))), FormTarget::Activate).expect("phone Fill row");
+        assert!(pshape.x1 <= pfill.x0 + 1.0, "phone two-column layout puts set rail left of rows");
         assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::NewSet)), FormTarget::Activate).is_none());
         let pruler = node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolSet(ToolSlotId::Ruler))), FormTarget::Activate);
-        assert!(pruler.is_some(), "all phone chips emit a11y nodes including tail sets");
+        assert!(pruler.is_some(), "all phone rail sets emit a11y nodes");
     }
 
     #[test]
@@ -2724,12 +2743,20 @@ mod tests {
         let phone_vp = [390.0_f32, 844.0_f32];
         let mut phone_session = test_session_with_preset(Platform::Android, [390, 844], WorkspacePreset::Painter);
         let mut phone_layout = WorkspacePreset::Painter.layout(Platform::Android);
-        phone_layout.phone = Some(Vec::new());
-        phone_layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::Select }]).unwrap();
+        phone_layout.insert_phone_tools(WorkspacePreset::Painter, None, &[ToolbarControl::Command { command: CommandId::Select }]).unwrap();
         phone_session.dispatch(UiAction::RestoreWorkspace {
             workspace: Box::new(WorkspaceState { layout: phone_layout, ..WorkspaceState::default() }),
         }).unwrap();
-        let phone_tile = phone_session.state().workspace.layout.phone.as_ref().unwrap()[0].id;
+        let init_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 0);
+        let phone_tile = init_snap
+            .phone_bar
+            .as_deref()
+            .unwrap()
+            .tiles
+            .iter()
+            .find(|t| t.kind == layer_ui::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Select }))
+            .unwrap()
+            .id;
         let _ = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 0);
         phone_session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_tile } }).unwrap();
         phone_session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_tile } }).unwrap();
@@ -2742,10 +2769,10 @@ mod tests {
         assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::SearchToggle), FormTarget::Activate).is_none());
         assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Add), FormTarget::Activate).is_none());
         assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Lasso }))), FormTarget::Activate).is_some());
-        assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::Crop }))), FormTarget::Activate).is_some());
+        assert!(node_bounds(&ptree, DialogItem::Brush(BrushItem::Library(LibraryItem::ToolRow(ToolVariant::Command { command: CommandId::RectangleSelect }))), FormTarget::Activate).is_some());
         let portrait_rect = phone_host.target_rect(crate::TargetQuery::Drawer).expect("phone portrait Select drawer");
-        let phone_rows = &phone_snap.brush_settings.as_deref().unwrap().drawer_picker.as_deref().unwrap().rows;
-        assert!((portrait_rect.height - picker_drawer_height(phone_rows, &layer_ui_kit::CAPY_METRICS)).abs() < 1.5);
+        let portrait_open = phone_host.resolved_layout().unwrap().phone.as_ref().unwrap().sheet_layout(false).open;
+        assert!((portrait_rect.height - portrait_open.height).abs() < 1.5);
 
         let land_vp = [844.0_f32, 390.0_f32];
         phone_session.set_viewport(land_vp, [844, 390]).unwrap();
@@ -2754,6 +2781,7 @@ mod tests {
         phone_host.update_snapshot(land_snap, 2_100_000_000);
         let _ = phone_host.build_scene(land_vp, 1.0, Some(false), 3_500_000_000);
         let land_rect = phone_host.target_rect(crate::TargetQuery::Drawer).expect("phone landscape Select drawer");
-        assert!((land_rect.width - layer_ui::SELECT_DRAWER_WIDTH).abs() < 1.5);
+        let land_open = phone_host.resolved_layout().unwrap().phone.as_ref().unwrap().sheet_layout(false).open;
+        assert!((land_rect.width - land_open.width).abs() < 1.5);
     }
 }

@@ -249,14 +249,14 @@ struct FloatingResize {
 #[derive(Clone, PartialEq)]
 struct CustomizationLayoutKey {
     panels: Vec<(Panel, customization::PanelContent, bool)>,
-    phone: Option<Vec<ToolbarTile>>,
+    phone_grid: Option<Option<crate::PhoneGridLayout>>,
     header_entries: Option<[Vec<u32>; 3]>,
     target_validity: Option<Result<(), String>>,
 }
 impl CustomizationLayoutKey {
     fn matches(&self, layout: &DockLayout) -> bool {
         self.panels.len() == layout.panels.len()
-            && self.phone.as_ref().is_none_or(|phone| layout.phone.as_ref() == Some(phone))
+            && self.phone_grid.as_ref().is_none_or(|grid| &layout.phone_grid == grid)
             && self.panels.iter().zip(&layout.panels).all(|((id, content, visible), panel)|
                 *id == panel.id && content == &panel.content && *visible == layout.panel_group(panel.id).is_some())
             && self.header_entries.as_ref().is_none_or(|zones| zones.iter().zip(&layout.header.zones).all(|(ids, entries)|
@@ -266,7 +266,7 @@ impl CustomizationLayoutKey {
         Self {
             panels: layout.panels.iter().map(|p| (p.id, p.content.clone(), layout.panel_group(p.id).is_some())).collect(),
             header_entries: Default::default(),
-            phone: None,
+            phone_grid: None,
             target_validity: None,
         }
     }
@@ -956,6 +956,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let scope = crate::customization::MenuScope {
             header_editing: self.state.customization.header_editing, managed: self.managed_workspace.is_some(),
             settings: &self.state.settings, platform: self.state.platform, localization: self.localization(),
+            phone_preset: self.state.phone.preset,
         };
         self.state.workspace.context_menu(target, scope, |target| Some(match target {
             ContextTarget::ToolVariants { anchor } => self.tool_variants_menu(anchor),
@@ -1084,7 +1085,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if matches!(picker.destination, customization::ToolDestination::Header { .. }) {
                 key.header_entries = Some(self.state.workspace.layout.header.zones.each_ref().map(|zone| zone.iter().map(|entry| entry.id).collect()));
             }
-            if matches!(picker.destination, customization::ToolDestination::Phone { .. }) { key.phone = self.state.workspace.layout.phone.clone(); }
+            if matches!(picker.destination, customization::ToolDestination::Phone { .. }) { key.phone_grid = Some(self.state.workspace.layout.phone_grid.clone()); }
             copy.picker = Some((picker.clone(), key, std::sync::Arc::new(picker.view_localized(&self.state.workspace.layout, self.state.platform, self.localization()))));
         }
         Some(copy.picker.as_ref().unwrap().2.as_ref().clone())
@@ -1432,8 +1433,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && self.state.phone.menu
                     && !facts.content_drawer.is_some_and(|b| b.contains(position[0], position[1]))
                     && !facts.drawer_connection.is_some_and(|b| b.contains(position[0], position[1]))
-                    && !self.phone_layout().and_then(|p| p.anchor_hit(&self.state.workspace.layout, crate::PhoneDrawerAnchor::Capy))
-                        .is_some_and(|bounds| bounds.contains(position[0], position[1])) {
+                    && !self.phone_layout().is_some_and(|p| p.grid.contains(position[0], position[1])) {
                     self.state.phone.menu = false;
                     reply.change = self.changed(regions::CUSTOMIZATION, false);
                     reply.handled |= canvas.is_some();
@@ -1543,10 +1543,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && !facts
                         .drawer_connection
                         .is_some_and(|b| b.contains(position[0], position[1]))
-                    && !self.phone_layout().and_then(|phone| match drawer.anchor {
-                        DrawerAnchor::Phone { anchor } => phone.anchor_hit(&self.state.workspace.layout, anchor),
-                        _ => None,
-                    }).is_some_and(|bounds| bounds.contains(position[0], position[1]))
+                    && !self.phone_layout().is_some_and(|phone| {
+                        matches!(drawer.anchor, DrawerAnchor::Phone { .. })
+                            && phone.grid.contains(position[0], position[1])
+                    })
                     && !self
                         .state
                         .customization
@@ -1562,8 +1562,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .layout(viewport)
                         .tile_at(&self.state.workspace.layout, position)
                         .or_else(|| self.state.customization.drawer_tile_at(position));
-                    // Preserve the open drawer until an eligible button in its
-                    // toolbar activates on release (or the contact is cancelled).
                     let header_item = self
                         .state
                         .workspace
@@ -1576,12 +1574,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let fixed_settings = self.state.workspace.layout.fixed_settings();
                     let switches_header = matches!(drawer.anchor, DrawerAnchor::Header { .. })
                         && header_item.is_some_and(|e| matches!(e.item, HeaderItem::Tool { control } if control.selectable() && control.has_drawer_in(fixed_settings)));
-                    let switches_phone = matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) | PhoneDrawerAnchor::ToolSettings })
-                        && self.phone_layout().and_then(|phone| phone.anchor_at(&self.state.workspace.layout, position))
-                            .and_then(|anchor| self.state.workspace.layout.anchor_control(DrawerAnchor::Phone { anchor }))
-                            .is_some_and(|control| control.has_drawer_in(fixed_settings));
                     if !switches_header
-                        && !switches_phone
                         && !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor))
                     {
                         let filters_with_trial = drawer.picker == Some(DrawerPicker::Filters) && self.filter_trial.is_some();
@@ -1944,7 +1937,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiInput::ReleaseKeys => reply.change = self.release_keys()?,
             UiInput::Blur => {
-                self.state.phone.capy_drag = false;
                 for contact in self.pen_input.take_held() {
                     self.pen(PenEvent { phase: PenPhase::Cancel, ..contact });
                 }
@@ -2071,7 +2063,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.phone_layout().is_none()
             && self.state.workspace.layout.any_presented_panel(changed)
     }
-    fn surface_scale(&self) -> f32 {
+    pub(crate) fn surface_scale(&self) -> f32 {
         self.logical_viewport.map_or(1., |v| (self.state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON))
     }
     pub(crate) fn document_scale(&self) -> f32 {
@@ -2930,7 +2922,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !slider_matches {
             return Ok(());
         }
-        self.edit_last_stroke.phone_slider_gesture = 0;
+        let old_gesture = std::mem::replace(&mut self.edit_last_stroke.phone_slider_gesture, 0);
+        if old_gesture != 0 {
+            self.edit_last_stroke.retire_gesture(old_gesture);
+        }
         if let Some((control, value, context)) = self.state.phone.slider.take()
             && context == self.state.toolbar_context()
         {
@@ -2939,11 +2934,91 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(())
     }
+    pub(crate) fn close_phone_sheet_for_tool_change(&mut self) -> u32 {
+        let is_tool_sheet = self.state.customization.drawer.as_ref().is_some_and(|drawer| {
+            matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) })
+        });
+        if !is_tool_sheet {
+            return 0;
+        }
+        self.close_phone_sheets_except(None)
+    }
+
+    pub(super) fn close_phone_sheets_except(&mut self, keep: Option<PhoneSheetKind>) -> u32 {
+        let keep_menu = matches!(keep, Some(PhoneSheetKind::Menu));
+        let keep_drawer = matches!(keep, Some(PhoneSheetKind::Drawer(_)));
+        let keep_brush = matches!(keep, Some(PhoneSheetKind::BrushSettings))
+            || (keep_drawer && self.brush_settings.as_ref().is_some_and(|s| s.anchored));
+        let keep_search = matches!(keep, Some(PhoneSheetKind::CommandSearch));
+        let keep_calibration = matches!(keep, Some(PhoneSheetKind::Calibration));
+        let keep_refine = matches!(keep, Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Refine)));
+        let keep_separation = matches!(keep, Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Separation)));
+        let keep_simplify = matches!(keep, Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Simplify)));
+        let mut extra = 0;
+        if !keep_menu && std::mem::take(&mut self.state.phone.menu) {
+            extra |= regions::LAYOUT | regions::CUSTOMIZATION;
+        }
+        if !keep_drawer && self.state.customization.drawer.take().is_some() {
+            if self.filter_list_open() {
+                self.filter_previews.visible.clear();
+            }
+            extra |= regions::LAYOUT | regions::CUSTOMIZATION;
+        }
+        if !keep_brush && self.brush_settings.take().is_some() {
+            self.state.brush_settings = None;
+            self.cancel_active_live_slider();
+            self.cancel_active_live_curve();
+            extra |= regions::BRUSH | regions::COMMANDS;
+        }
+        if !keep_search && self.state.command_search.take().is_some() {
+            extra |= regions::COMMAND_SEARCH;
+        }
+        if !keep_calibration {
+            if self.tilt_calibration.editor.source().is_some() {
+                self.tilt_action(TiltCalibrationAction::Panel { action: PressureCalibrationAction::Cancel });
+                extra |= regions::TILT_CALIBRATION;
+            }
+            if self.pressure_calibration.source().is_some() {
+                self.pressure_action(PressureCalibrationAction::Cancel);
+                extra |= regions::PRESSURE_CALIBRATION;
+            }
+        }
+        if !keep_refine && self.selection_masks.refine.is_some() {
+            let _ = self.cancel_refine();
+            self.state.layer_tools.selection_resize = self.selection_masks.refine_view();
+            extra |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
+        }
+        if !keep_separation && self.frequency_separation.is_some() {
+            let _ = self.frequency_separation_action(FrequencySeparationAction::Cancel);
+            self.state.layer_tools.frequency_separation = self.frequency_separation_view();
+            extra |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
+        }
+        if !keep_simplify && self.vector_simplify.is_some() {
+            let _ = self.simplify_paths_action(SimplifyPathsAction::Cancel);
+            self.state.layer_tools.simplify_paths = self.simplify_paths_view();
+            extra |= regions::DOCUMENT | regions::BRUSH | regions::COMMANDS;
+        }
+        extra
+    }
+    pub(crate) fn tool_settings_bar_shown(&self) -> bool {
+        if self.phone_layout().is_some() {
+            self.state.workspace.layout.phone_tool_settings_bar(self.state.phone.preset)
+        } else {
+            self.state.workspace.layout.tool_settings_bar
+        }
+    }
     pub(crate) fn toggle_phone_drawer(&mut self, control: ToolbarControl, anchor: DrawerAnchor) -> Result<UiChange, String> {
+        let keep = match anchor {
+            DrawerAnchor::Phone { anchor } => Some(PhoneSheetKind::Drawer(anchor)),
+            _ => Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)),
+        };
+        let extra = self.close_phone_sheets_except(keep);
         self.state.customization.drawer = if self.state.customization.drawer.as_ref().is_some_and(|d| d.anchor == anchor) {
             None
-        } else { Some(ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings())?) };
-        Ok(self.changed(regions::CUSTOMIZATION, false))
+        } else {
+            Some(ContentDrawer::for_control_in(control, anchor, self.state.workspace.layout.fixed_settings())?)
+        };
+        Ok(self.changed(regions::CUSTOMIZATION | extra, false))
     }
     pub fn capy_action(&self) -> UiAction {
         if self.phone_layout().is_some() { UiAction::Phone { action: PhoneAction::Capy } }
@@ -3383,7 +3458,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.crop_selected(id)
             || (id == CommandId::ZenMode && self.phone_layout().map_or(self.state.workspace.zen_mode, |_| self.state.phone.hidden))
             || (id == CommandId::ShowCanvasActionBar && self.state.workspace.layout.canvas_bar)
-            || (id == CommandId::ShowToolSettingsBar && self.state.workspace.layout.tool_settings_bar)
+            || (id == CommandId::ShowToolSettingsBar && self.tool_settings_bar_shown())
             || (id == CommandId::Fullscreen && self.state.fullscreen)
             || (id == CommandId::PreviewSdr && self.state.preview_sdr)
             || (id == CommandId::SoftProof && (self.state.soft_proof || self.state.preview_sdr))
@@ -3486,14 +3561,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::Customize { action: CustomizationAction::Header { action: HeaderAction::Edit { editing: true } } }) {
                 return Err(self.localization().text(MessageId::WORKSPACE_PHONE_TITLE_BAR_UNAVAILABLE).to_string().into());
             }
-            if matches!(action, UiAction::Invoke { command: CommandId::ZenMode }) {
+            if matches!(action, UiAction::Invoke { command: CommandId::ZenMode }) && !self.gallery_shown {
                 self.state.phone.hidden = !self.state.phone.hidden;
-                self.state.phone.menu = false;
-                if self.filter_list_open() { self.filter_previews.visible.clear(); }
-                self.state.customization.drawer = None;
+                let extra = self.close_phone_sheets_except(None);
                 self.refresh_chrome();
                 self.refresh_commands();
-                return Ok(self.changed(regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS, false));
+                return Ok(self.changed(regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | extra, false));
             }
         }
         let Some(swap) = color_history_session::paint_edit(&action).filter(|_| !self.defers(&action)) else {
@@ -3597,7 +3670,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                     0
                 }
             }
-            UiAction::ToolSettingContact { id, phase: ContactPhase::Cancel, gesture_id, .. } => {
+            UiAction::ToolSettingContact {
+                id,
+                phase: phase @ (ContactPhase::Move | ContactPhase::Up | ContactPhase::Cancel),
+                gesture_id,
+                ..
+            } if *phase == ContactPhase::Cancel || *gesture_id != 0 => {
                 let mut regions = 0;
                 if *gesture_id != 0 {
                     if self.edit_last_stroke.active_gesture.as_ref().is_some_and(|g| !g.legacy_zero && g.gesture_id == *gesture_id) {
@@ -3612,8 +3690,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.edit_last_stroke.retire_gesture(*gesture_id);
                         self.engine.cancel_live_edit_preview(Some(*gesture_id));
                     }
+                    if self.edit_last_stroke.phone_slider_gesture == *gesture_id {
+                        self.edit_last_stroke.phone_slider_gesture = 0;
+                        self.state.phone.slider = None;
+                    }
                 }
-                if id == "size" && self.cancel_vector_width_scrub() {
+                if id == "size" && self.cancel_vector_width_scrub_for(*gesture_id) {
                     regions |= regions::BRUSH | regions::DOCUMENT;
                 }
                 regions
@@ -3633,7 +3715,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(self.command_search_action(action)?);
         }
         if let UiAction::ToolbarEdit { context, action } = action {
-            if context != self.state.toolbar_context() || !(self.state.toolbar_edit_allowed(&action) || self.toolbar_binding_allowed(&action)) {
+            if context != self.state.toolbar_context()
+                || !(self.state.toolbar_edit_allowed(&action)
+                    || self.toolbar_binding_allowed(&action)
+                    || self.phone_toolbar_edit_allowed(&action))
+            {
                 if let Some(change) = self.retire_stale_tool_setting_cancel(&action) {
                     return Ok(change);
                 }
@@ -3874,7 +3960,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         self.state.phone.menu = true;
                         self.state.phone.hidden = false;
-                        self.state.customization.drawer = None;
+                        cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Menu));
                     }
                     PhoneAction::Drawing { id, close } => {
                         if id == 0 { return Err("Invalid drawing identity".into()); }
@@ -3886,7 +3972,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     PhoneAction::Slider { control, phase, gesture_id } => {
                         let binding = control.slider().ok_or("Not a slider")?;
                         if binding == ToolbarNumericBinding::BrushSize
-                            && let Some((regions, wake)) = self.edit_selected_vector_width(None, Some(phase))?
+                            && let Some((regions, wake)) = self.edit_selected_vector_width(None, Some(phase), gesture_id)?
                         {
                             match phase {
                                 ContactPhase::Down => {
@@ -3923,10 +4009,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     PhoneAction::Panel { panel } => {
                         self.state.workspace.layout.panel(panel)?;
-                        self.state.phone.menu = false;
+                        cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
                         self.state.customization.drawer = Some(ContentDrawer::for_control_in(
                             ToolbarControl::Panel { panel },
-                            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy },
+                            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet },
                             false,
                         )?);
                     }
@@ -3934,83 +4020,210 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if picker != DrawerPicker::Filters && !self.state.workspace.layout.fixed_settings() {
                             return Err(self.localization().text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET).to_string().into());
                         }
-                        self.state.phone.menu = false;
+                        cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(PhoneDrawerAnchor::Sheet)));
                         self.state.customization.drawer = Some(ContentDrawer::for_picker(
                             picker,
-                            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy },
+                            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet },
                         ));
                     }
-                    PhoneAction::Tool { tile } => {
-                        let control = self.state.workspace.layout.anchor_control(DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) }).ok_or("The tool no longer exists")?;
-                        return self.activate_tool(control, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) });
+                    PhoneAction::Tool { tile } | PhoneAction::ActivateTile { id: tile } => {
+                        let kind = self
+                            .state
+                            .effective_phone_grid()
+                            .tiles
+                            .iter()
+                            .find(|t| t.id == tile)
+                            .map(|t| t.kind)
+                            .ok_or("The tool no longer exists")?;
+                        match kind {
+                            PhoneTileKind::Capy => {
+                                self.state.phone.hidden = !self.state.phone.hidden;
+                                cancelled |= self.close_phone_sheets_except(None);
+                            }
+                            PhoneTileKind::Menu => {
+                                self.state.phone.menu = !self.state.phone.menu;
+                                cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Menu));
+                            }
+                            PhoneTileKind::Control(control) => {
+                                if control.opens_menu()
+                                    && self.state.phone.menu
+                                    && self.state.phone.menu_navigation.current().page == Some(MenuPageId::OneFingerDrag)
+                                {
+                                    self.state.phone.menu = false;
+                                    self.refresh_chrome();
+                                    return Ok(self.changed(LAYOUT | CUSTOMIZATION, false));
+                                }
+                                let closed = self.close_phone_sheets_except(Some(PhoneSheetKind::Drawer(
+                                    PhoneDrawerAnchor::Tool(tile),
+                                )));
+                                let mut change = self.activate_tool(
+                                    control,
+                                    DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) },
+                                )?;
+                                change.regions |= closed;
+                                return Ok(change);
+                            }
+                        }
                     }
-                    PhoneAction::RemoveTool { tile } => self.try_mutate_session(|m| m.workspace.layout.remove_phone_tool(tile))?,
-                    PhoneAction::MoveTool { tile, before } => self.try_mutate_session(|m| m.workspace.layout.move_phone_tool(tile, before))?,
-                    PhoneAction::InsertTools { before } => {
-                        if self.state.workspace.layout.phone.is_none() { return Err("The phone toolbar isn't resolved".into()); }
-                        self.state.phone.menu = false;
-                        self.state.customization.picker = Some(customization::ToolPicker {
-                            destination: customization::ToolDestination::Phone { before }, query: String::new(), selected: Vec::new(), error: None,
+                    PhoneAction::DismissSheet => {
+                        let had_canvas_panel = matches!(
+                            self.state.active_phone_sheet(),
+                            Some(PhoneSheetKind::CanvasPanel(_))
+                        );
+                        let closed = self.close_phone_sheets_except(None);
+                        if closed != 0 {
+                            self.refresh_chrome();
+                            self.refresh_commands();
+                        }
+                        return Ok(self.changed(closed, had_canvas_panel));
+                    }
+                    PhoneAction::BeginWorkspaceSwitch { target } => {
+                        if self.state.phone.pending_workspace_switch.is_some() {
+                            return Ok(UiChange::default());
+                        }
+                        let (from, from_index, target_index) = match self.managed_workspace.as_ref() {
+                            Some(ws) => (
+                                Some(ws.id.clone()),
+                                ws.switcher.iter().position(|c| c.id == ws.id),
+                                ws.switcher.iter().position(|c| c.id == target),
+                            ),
+                            None => (None, None, None),
+                        };
+                        let Some((from, from_index, target_index)) =
+                            from.zip(from_index).zip(target_index).map(|((f, fi), ti)| (f, fi, ti)).filter(|(f, _, _)| *f != target)
+                        else {
+                            self.state.phone.workspace_switch_seq = self.state.phone.workspace_switch_seq.wrapping_add(1);
+                            self.state.phone.last_workspace_switch = Some(PhoneWorkspaceSwitchEvent {
+                                seq: self.state.phone.workspace_switch_seq,
+                                from_index: from_index.unwrap_or(0),
+                                target_index: target_index.unwrap_or(0),
+                                outcome: PhoneWorkspaceSwitchOutcome::Refused,
+                            });
+                            return Ok(self.changed(LAYOUT, false));
+                        };
+                        self.state.phone.workspace_switch_seq = self.state.phone.workspace_switch_seq.wrapping_add(1);
+                        let seq = self.state.phone.workspace_switch_seq;
+                        if self.require_workspace_idle().is_err()
+                            || self.request(HostRequestKind::Workspace {
+                                command: WorkspaceCommand::Switch { id: target.clone() },
+                            }).is_err()
+                        {
+                            self.state.phone.last_workspace_switch = Some(PhoneWorkspaceSwitchEvent {
+                                seq,
+                                from_index,
+                                target_index,
+                                outcome: PhoneWorkspaceSwitchOutcome::Refused,
+                            });
+                            return Ok(self.changed(LAYOUT, false));
+                        }
+                        self.state.phone.pending_workspace_switch = Some(PhonePagerPending {
+                            seq,
+                            from,
+                            target,
+                            from_index,
+                            target_index,
                         });
-                        self.state.customization.drawer = None;
+                        return Ok(self.changed(LAYOUT | HOST, false));
                     }
-                    PhoneAction::ToolSettings => {
-                        if self.state.workspace.layout.fixed_settings() {
-                            return Err(self
-                                .localization()
-                                .text(MessageId::COMMANDS_UNAVAILABLE_IN_THE_CURRENT_TOOL_OR_EDIT_TARGET)
-                                .to_string()
-                                .into());
-                        }
-                        return self.activate_tool(PhoneLayout::SETTINGS, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::ToolSettings });
+                    PhoneAction::ClearPendingWorkspaceSwitch => {
+                        return Ok(self.refuse_phone_workspace_switch());
                     }
-                    PhoneAction::CapyHold => {
-                        self.state.phone.capy_drag = self.phone_layout().is_some();
-                        return Ok(UiChange::default());
+                    PhoneAction::RemoveTool { tile } => {
+                        let preset = self.state.phone.preset;
+                        self.try_mutate_session(|m| m.workspace.layout.remove_phone_tool(preset, tile))?;
                     }
-                    PhoneAction::CapyDrop { position } => {
-                        if std::mem::take(&mut self.state.phone.capy_drag)
-                            && let Some(phone) = self.phone_layout() {
-                            let viewport = self.workspace_viewport();
-                            let inside = position.iter().zip(viewport).all(|(v, max)| v.is_finite() && *v >= 0. && *v <= max);
-                            let target = match phone.edge {
-                                Edge::Left => position[0] <= phone.bars[0].x + phone.tile,
-                                Edge::Right => position[0] >= phone.bars[0].x,
-                                _ => position[1] <= phone.bars[0].y + phone.tile,
-                            };
-                            if inside && target { return Ok(self.dispatch(UiAction::Phone { action: PhoneAction::SwapSides })?); }
-                        }
-                        return Ok(UiChange::default());
+                    PhoneAction::MoveTool { tile, before } => {
+                        let preset = self.state.phone.preset;
+                        self.try_mutate_session(|m| m.workspace.layout.move_phone_tool(preset, tile, before))?;
+                    }
+                    PhoneAction::InsertTools { before } => {
+                        let preset = self.state.phone.preset;
+                        cancelled |= self.close_phone_sheets_except(None);
+                        self.state.customization.picker = Some(customization::ToolPicker {
+                            destination: customization::ToolDestination::Phone { before, preset },
+                            query: String::new(),
+                            selected: Vec::new(),
+                            error: None,
+                        });
                     }
                     PhoneAction::Capy => {
-                        let state = &mut self.state.phone;
-                        if state.hidden { state.hidden = false; } else { state.menu = !state.menu; }
-                        self.state.customization.drawer = None;
+                        self.state.phone.hidden = !self.state.phone.hidden;
+                        cancelled |= self.close_phone_sheets_except(None);
+                    }
+                    PhoneAction::Menu => {
+                        self.state.phone.menu = !self.state.phone.menu;
+                        cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Menu));
                     }
                     PhoneAction::SwapSides => {
                         self.state.settings.phone_swap_sides = !self.state.settings.phone_swap_sides;
                         self.state.phone.swapped = self.state.settings.phone_swap_sides;
-                        self.state.customization.drawer = None;
+                        cancelled |= self.close_phone_sheets_except(Some(PhoneSheetKind::Menu));
                         save_settings = true;
                     }
-                    PhoneAction::Metrics { native, native_counts, insets, corners, safe_area, movable, keyboard } => {
-                        if native.iter().chain(&insets).chain(&corners).chain([&keyboard]).any(|v| !v.is_finite() || *v < 0.) || native_counts.iter().any(|n| *n > 4) {
+                    PhoneAction::Metrics {
+                        native,
+                        native_counts,
+                        insets,
+                        corners,
+                        safe_area,
+                        gesture_insets,
+                        bars_visible,
+                        movable,
+                        keyboard,
+                    } => {
+                        if native
+                            .iter()
+                            .chain(&insets)
+                            .chain(&corners)
+                            .chain(&safe_area)
+                            .chain(&gesture_insets)
+                            .chain([&keyboard])
+                            .any(|v| !v.is_finite() || *v < 0.)
+                            || native_counts.iter().any(|n| *n > 4)
+                        {
                             return Err("Invalid native control metrics".into());
                         }
-                        let before = self.phone_layout().map(|p| p.edge);
+                        let before = self.phone_layout().map(|p| p.landscape);
                         let viewport = self.workspace_viewport();
                         let movable = movable && self.finger.device == DeviceClass::Desktop;
                         let state = &mut self.state.phone;
-                        if (state.native, state.native_counts, state.insets, state.corners, state.safe_area, state.movable, state.keyboard) == (native, native_counts, insets, corners, safe_area, movable, keyboard) { return Ok(UiChange::default()); }
-                        state.keyboard_phone = (keyboard > 0.).then(|| state.keyboard_phone.unwrap_or_else(|| crate::phone_window(viewport)));
+                        if (
+                            state.native,
+                            state.native_counts,
+                            state.insets,
+                            state.corners,
+                            state.safe_area,
+                            state.gesture_insets,
+                            state.bars_visible,
+                            state.movable,
+                            state.keyboard,
+                        ) == (
+                            native,
+                            native_counts,
+                            insets,
+                            corners,
+                            safe_area,
+                            gesture_insets,
+                            bars_visible,
+                            movable,
+                            keyboard,
+                        ) {
+                            return Ok(UiChange::default());
+                        }
+                        state.keyboard_phone = (keyboard > 0.)
+                            .then(|| state.keyboard_phone.unwrap_or_else(|| crate::phone_window(viewport)));
                         state.native = native;
                         state.native_counts = native_counts;
                         state.insets = insets;
                         state.corners = corners;
                         state.safe_area = safe_area;
+                        state.gesture_insets = gesture_insets;
+                        state.bars_visible = bars_visible;
                         state.movable = movable;
                         state.keyboard = keyboard;
-                        if self.phone_layout().map(|p| p.edge) != before { cancelled = self.cancel_phone_presentation()?; }
+                        if self.phone_layout().map(|p| p.landscape) != before {
+                            cancelled = self.cancel_phone_presentation()?;
+                        }
                     }
                 }
                 self.refresh_chrome();
@@ -4746,8 +4959,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             action @ (UiAction::SelectBrush { id } | UiAction::SelectEraserBrush { id }) => {
                 let resolved_id = if self.tools.exists(id) { id } else { self.state.library_faces.fallback_brush(id).unwrap_or(id) };
                 self.select_brush_for_painting(resolved_id, matches!(action, UiAction::SelectEraserBrush { .. }))?;
-                let closed = self.close_phone_tool_drawer();
-                (BRUSH | if closed { CUSTOMIZATION } else { 0 }, false)
+                let closed = self.close_phone_sheet_for_tool_change();
+                (BRUSH | closed, false)
             }
             UiAction::BrushSettings { action } => return self.brush_settings_action(action),
             UiAction::BrushLibrary { action } => return self.brush_library_action(action),
@@ -4811,7 +5024,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH,true)
             }
             UiAction::SetBrushSize { value } if self.selected_vector_outline_width().is_some() => {
-                self.edit_selected_vector_width(Some(value), None)?.unwrap_or((BRUSH, false))
+                self.edit_selected_vector_width(Some(value), None, 0)?.unwrap_or((BRUSH, false))
             }
             UiAction::SetBrushSize { value } if self.set_vector_figure_width(value)? => {
                 (BRUSH, false)
@@ -5034,7 +5247,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         save_settings = true;
                     }
                     (if changed_drying || save_settings { BRUSH | SETTINGS } else { 0 }, false)
-                } else if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(value, Some(phase))? {
+                } else if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(value, Some(phase), gesture_id)? {
                     return Ok(self.changed(regions, wake));
                 } else if id != "liquify_amount" {
                     return self.handle_live_tool_setting_contact(id, phase, value, gesture_id);
@@ -5329,22 +5542,40 @@ impl<R: CanvasRenderer> UiSession<R> {
                         _ => None,
                     })
                 });
+                let failed_switch = error.as_ref().and_then(|_| {
+                    self.state.requests.iter().find_map(|r| match &r.kind {
+                        HostRequestKind::Workspace { command: WorkspaceCommand::Switch { id: target } } if r.id == id => Some(target.clone()),
+                        _ => None,
+                    })
+                });
                 self.retire_host_request(id)?;
                 self.papers.retire_import(id);
+                let switch_refused = failed_switch.as_deref().is_some_and(|target| {
+                    self.state.phone.pending_workspace_switch.as_ref().is_some_and(|p| p.target == target)
+                });
+                let switch_regions = if switch_refused { self.refuse_phone_workspace_switch().regions } else { 0 };
                 let handled = failed_paper.as_ref().is_some_and(|req| self.note_paper_request_failed(req));
                 if let Some(error) = error && !handled { self.raise_request_failure(error); }
-                (HOST | if handled { COMMANDS } else { 0 }, false)
+                (HOST | switch_regions | if handled { COMMANDS } else { 0 }, false)
             }
             UiAction::CompleteRequestFailure { id, reason } => {
                 let failed_paper = self.state.requests.iter().find_map(|r| match &r.kind {
                     HostRequestKind::Paper { request } if r.id == id => Some(request.clone()),
                     _ => None,
                 });
+                let failed_switch = self.state.requests.iter().find_map(|r| match &r.kind {
+                    HostRequestKind::Workspace { command: WorkspaceCommand::Switch { id: target } } if r.id == id => Some(target.clone()),
+                    _ => None,
+                });
                 self.retire_host_request(id)?;
                 self.papers.retire_import(id);
+                let switch_refused = failed_switch.as_deref().is_some_and(|target| {
+                    self.state.phone.pending_workspace_switch.as_ref().is_some_and(|p| p.target == target)
+                });
+                let switch_regions = if switch_refused { self.refuse_phone_workspace_switch().regions } else { 0 };
                 let handled = failed_paper.as_ref().is_some_and(|req| self.note_paper_request_failed(req));
                 if !handled { self.raise_message_notice(reason.message_id()); }
-                (HOST | if handled { COMMANDS } else { 0 }, false)
+                (HOST | switch_regions | if handled { COMMANDS } else { 0 }, false)
             }
             UiAction::CloseSettings => {
                 self.state.settings_open = false;
@@ -5418,7 +5649,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                                 || !layout.header_presentation.items.iter().any(|m| m.id == id)
                         } else if let DrawerAnchor::Phone { anchor } = d.anchor {
                             self.phone_layout().is_none()
-                                || anchor != PhoneDrawerAnchor::Capy && layout.anchor_control(d.anchor).is_none()
+                                || anchor != PhoneDrawerAnchor::Sheet && self.state.anchor_control(d.anchor).is_none()
                         } else {
                             d.anchor.tile().is_none_or(|a| {
                                 layout.active_panel(a.panel) != Some(a.panel)
@@ -5922,9 +6153,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         {
             return Ok(self.changed(0, false));
         }
-        let before = self.phone_layout().map(|p| p.edge);
-        let after = self.state.phone_presentation(logical).map(|p| p.edge);
-        let transition = if before != after { self.cancel_phone_presentation()? } else { 0 };
+        let before = self.phone_layout().map(|p| p.landscape);
+        let after = self.state.phone_presentation(logical).map(|p| p.landscape);
+        let phone_transition = before != after || (rotated && (before.is_some() || after.is_some()));
+        let transition = if phone_transition { self.cancel_phone_presentation()? } else { 0 };
         let old_scale = self.surface_scale();
         let new_scale = physical[0] as f32 / logical[0];
         let resized = self.state.camera.viewport != physical;
@@ -5939,6 +6171,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.restored_view = None;
         }
         self.logical_viewport = Some(logical);
+        if phone_transition {
+            self.refresh_chrome();
+            self.refresh_commands();
+        }
         if let Some(event) = self.cursor.event.as_mut() {
             event.surface_position.x *= new_scale / old_scale;
             event.surface_position.y *= new_scale / old_scale;
@@ -5961,6 +6197,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(self.changed(
             (if resized || rotated || fit || bounds_changed { regions::CAMERA } else { 0 })
                 | if brush_resized { regions::BRUSH } else { 0 }
+                | if phone_transition { regions::COMMANDS } else { 0 }
                 | transition,
             resized || rotated || fit || followed,
         ))
@@ -5968,8 +6205,16 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn cancel_phone_presentation(&mut self) -> Result<u32, String> {
         self.cancel_phone_slider(None)?;
-        self.state.phone.capy_drag = false;
         self.state.toolbar_context_generation += 1;
+        self.state.phone.turn_generation = self.state.phone.turn_generation.wrapping_add(1);
+        if let Some(pending) = self.state.phone.pending_workspace_switch.take() {
+            self.state.phone.last_workspace_switch = Some(PhoneWorkspaceSwitchEvent {
+                seq: pending.seq,
+                from_index: pending.from_index,
+                target_index: pending.target_index,
+                outcome: PhoneWorkspaceSwitchOutcome::Refused,
+            });
+        }
         let _ = self.mutate_session(|m| {
             m.workspace_history.cancel(m.workspace);
             m.customization.cancel_header(&mut m.workspace.layout);
@@ -5978,11 +6223,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.workspace_tab_drag = None;
         self.divider_drag = None;
         self.floating_resize = None;
-        if self.filter_list_open() { self.filter_previews.visible.clear(); }
-        self.state.customization.drawer = None;
         self.state.customization.column_drawers.clear();
-        self.state.phone.menu = false;
-        Ok(regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BUBBLES | regions::BRUSH)
+        let closed = self.close_phone_sheets_except(None);
+        Ok(regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BUBBLES | regions::BRUSH | closed)
     }
 
     fn fit_initial_view(&mut self) -> bool {
@@ -6335,8 +6578,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         match command {
             CommandId::SearchCommands => {
-                self.open_command_search()?;
-                Ok((COMMAND_SEARCH, false))
+                let closed = self.open_command_search()?;
+                Ok((COMMAND_SEARCH | closed, false))
             }
             CommandId::QuickMask | CommandId::ReturnToArtwork | CommandId::NewSelectionLayer | CommandId::SaveSelectionLayer | CommandId::Reselect | CommandId::SelectionOutline | CommandId::MaskOverlay | CommandId::MaskOverlayProtected | CommandId::ResetMaskColors | CommandId::SwapMaskColors | CommandId::FillSelectionMask | CommandId::ClearSelectionMask
             | CommandId::LoadSelectionLayer | CommandId::InvertSelectionLayer => {
@@ -6580,8 +6823,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::EraseTouchedPart | CommandId::EraseWholePaths | CommandId::EraseToIntersection => {
                 self.state.settings.vector_eraser = vector_eraser(command).unwrap_or_default();
                 self.refresh_tools();
-                let closed = self.close_phone_tool_drawer();
-                Ok((SETTINGS | BRUSH | COMMANDS | if closed { CUSTOMIZATION } else { 0 }, false))
+                let closed = self.close_phone_sheet_for_tool_change();
+                Ok((SETTINGS | BRUSH | COMMANDS | closed, false))
             }
             CommandId::WarpSplitVertical | CommandId::WarpSplitHorizontal | CommandId::WarpSplitCross | CommandId::WarpSelectPoints | CommandId::WarpResetGrid => {
                 self.warp_command(command)?;
@@ -7020,17 +7263,27 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::PenTilt => {
                 if let Some(session) = self.brush_settings.as_mut() { session.focused = false; }
+                let closed = if self.phone_layout().is_some() {
+                    self.close_phone_sheets_except(Some(PhoneSheetKind::Calibration))
+                } else {
+                    0
+                };
                 self.open_tilt_calibration();
-                Ok((SETTINGS|PRESSURE_CALIBRATION|TILT_CALIBRATION,false))
+                Ok((SETTINGS | PRESSURE_CALIBRATION | TILT_CALIBRATION | closed, false))
             }
             CommandId::PenPressure => {
                 if let Some(session) = self.brush_settings.as_mut() { session.focused = false; }
+                let closed = if self.phone_layout().is_some() {
+                    self.close_phone_sheets_except(Some(PhoneSheetKind::Calibration))
+                } else {
+                    0
+                };
                 if self.tilt_calibration.editor.source().is_some() {self.tilt_action(TiltCalibrationAction::Panel{action:PressureCalibrationAction::Cancel});}
                 self.state.settings_open = false;
                 self.state.preferences = PreferencesState::default();
                 self.pressure_calibration.open(&self.state.settings.pressure_curve);
                 self.refresh_pressure_calibration();
-                Ok((SETTINGS | PRESSURE_CALIBRATION | TILT_CALIBRATION, false))
+                Ok((SETTINGS | PRESSURE_CALIBRATION | TILT_CALIBRATION | closed, false))
             }
             CommandId::OneFingerDrag => {
                 let change = self.dispatch(UiAction::Preferences { action: PreferenceAction::Reveal { id: PreferenceId::FingerDrawing } })?;
@@ -7120,7 +7373,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 Ok((LAYOUT | COMMANDS, false))
             }
             CommandId::ShowToolSettingsBar => {
-                self.mutate_session(|m| m.workspace.layout.tool_settings_bar ^= true)?;
+                if self.phone_layout().is_some() {
+                    let preset = self.state.phone.preset;
+                    self.try_mutate_session(|m| m.workspace.layout.toggle_phone_tool_settings_bar(preset))?;
+                } else {
+                    self.mutate_session(|m| m.workspace.layout.tool_settings_bar ^= true)?;
+                }
                 Ok((LAYOUT | COMMANDS, false))
             }
             CommandId::Website | CommandId::SourceCode => {
@@ -7461,14 +7719,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    fn close_phone_tool_drawer(&mut self) -> bool {
-        let closes = self.state.customization.drawer.as_ref().is_some_and(|drawer| {
-            matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) | PhoneDrawerAnchor::ToolSettings })
-        });
-        if closes { self.state.customization.drawer = None; }
-        closes
-    }
-
     pub(super) fn select_brush_for_painting(&mut self, id: u32, erasing: bool) -> GateResult<()> {
         self.select_brush_preserving_recent(id, erasing)?;
         if !self.temporary_tool() {
@@ -7565,15 +7815,54 @@ impl<R: CanvasRenderer> UiSession<R> {
         match action {
             UiAction::SetToolSetting { id, .. } | UiAction::ResetToolSetting { id } | UiAction::ToolSettingContact { id, .. }
                 | UiAction::StepToolSetting { id, .. } => self.bound_brush_setting(id).is_some(),
+            UiAction::SetBrushOpacity { .. } => self.bound_brush_setting("opacity").is_some(),
             UiAction::Invoke { command } => tool_settings::color_mixing(*command).is_some() && self.layer_interaction.tool == LayerCanvasTool::Paint
                 && tool_settings::color_mixing_available_for(self.state.brush.base, self.engine.configured_brush()),
             _ => false,
         }
     }
 
+    fn phone_toolbar_edit_allowed(&self, action: &UiAction) -> bool {
+        let Some(phone) = self.phone_layout() else {
+            return false;
+        };
+        let grid = self.state.effective_phone_grid();
+        match action {
+            UiAction::Phone { action: PhoneAction::Tool { tile } | PhoneAction::ActivateTile { id: tile } } => {
+                grid.tiles.iter().any(|t| t.id == *tile)
+            }
+            UiAction::Phone { action: PhoneAction::Capy } => {
+                grid.tiles.iter().any(|t| t.kind == PhoneTileKind::Capy)
+            }
+            UiAction::Phone { action: PhoneAction::Menu } => {
+                grid.tiles.iter().any(|t| t.kind == PhoneTileKind::Menu)
+            }
+            UiAction::Phone { action: PhoneAction::Slider { control, .. } } => {
+                !phone.hidden && PhoneLayout::SLIDERS.contains(control)
+            }
+            UiAction::Phone { action: PhoneAction::Panel { panel } } => {
+                grid.tiles.iter().any(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: *panel }))
+            }
+            _ => grid.tiles.iter().any(|tile| {
+                let Some(control) = tile.kind.control() else {
+                    return false;
+                };
+                if control.action().as_ref() == Some(action) {
+                    return true;
+                }
+                if let ToolbarControl::ToolSlot { slot } = control {
+                    let variant = self.state.slot_variant(slot);
+                    return variant.control().action().as_ref() == Some(action)
+                        || *action == UiAction::Invoke { command: variant.command_in(&self.state.library_faces) };
+                }
+                false
+            }),
+        }
+    }
+
     pub(super) fn apply_tool_setting(&mut self, id: String, value: f32, record_history: bool) -> GateResult<(u32, bool, bool)> {
         use regions::{BRUSH, COMMANDS, DOCUMENT, SETTINGS};
-        if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None)? {
+        if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None, 0)? {
             return Ok((regions, wake, false));
         }
         if id == "size" && self.set_vector_figure_width(value)? {
@@ -8443,7 +8732,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut controls = Vec::new();
         if self.phone_layout().is_some() {
             if !self.state.phone.hidden {
-                controls.extend(self.state.workspace.layout.phone.iter().flatten().map(|tile| tile.control));
+                controls.extend(
+                    self.state
+                        .effective_phone_grid()
+                        .tiles
+                        .iter()
+                        .filter_map(|tile| tile.kind.control()),
+                );
             }
         } else {
             let layout = self.layout(self.workspace_viewport());
@@ -8479,7 +8774,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.last_toolbar_context = Some(target);
             self.state.toolbar_context_generation += 1;
             self.state.phone.slider = None;
-            self.edit_last_stroke.phone_slider_gesture = 0;
+            let old_gesture = std::mem::replace(&mut self.edit_last_stroke.phone_slider_gesture, 0);
+            if old_gesture != 0 {
+                self.edit_last_stroke.retire_gesture(old_gesture);
+            }
         }
     }
     fn refresh_commands(&mut self) -> bool {
@@ -10547,7 +10845,7 @@ mod tests {
             id: "test".into(),
             name: "Painting".into(),
             baseline: durable_layout(&s.state.workspace.layout),
-            switcher: Vec::new(), choices: Vec::new(),
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
         })
         .unwrap();
         let menu = s.workspace_menu();
@@ -10700,6 +10998,7 @@ mod tests {
             name: "Painting".into(),
             baseline: durable_layout(&s.state.workspace.layout),
             switcher: Vec::new(),
+            switcher_phone_grids: Default::default(),
             choices: Vec::new(),
         }).unwrap();
 
@@ -20360,7 +20659,6 @@ mod tests {
         for platform in [Platform::Gtk, Platform::Web] {
             use crate::PreferencesRoute as Route;
             let mut s = session(platform);
-            s.mutate_session(|m| m.workspace.layout.phone = Some(Vec::new())).unwrap();
             let close = crate::DialogIntent::editor(Some(crate::DialogPrimary::Close));
             invoke(&mut s, CommandId::Settings);
             let root = s.preferences().unwrap();

@@ -317,14 +317,60 @@ impl<R: CanvasRenderer> UiSession<R> {
             ),
         ))
     }
+    pub fn refuse_phone_workspace_switch(&mut self) -> UiChange {
+        let Some(pending) = self.state.phone.pending_workspace_switch.take() else {
+            return UiChange::default();
+        };
+        self.state.phone.last_workspace_switch = Some(crate::PhoneWorkspaceSwitchEvent {
+            seq: pending.seq,
+            from_index: pending.from_index,
+            target_index: pending.target_index,
+            outcome: crate::PhoneWorkspaceSwitchOutcome::Refused,
+        });
+        self.changed(regions::LAYOUT, false)
+    }
+
     pub fn configure_workspace_manager(
         &mut self,
         workspace: ManagedWorkspace,
     ) -> Result<UiChange, String> {
         workspace.baseline.validate()?;
+        let preset = WorkspacePreset::for_workspace_id(&workspace.id);
+        let preset_changed = self.state.phone.preset != preset;
+        self.state.phone.preset = preset;
+        let pending_resolved = if let Some(pending) = self.state.phone.pending_workspace_switch.as_ref() {
+            if pending.target == workspace.id {
+                let pending = self.state.phone.pending_workspace_switch.take().unwrap();
+                self.state.phone.last_workspace_switch = Some(crate::PhoneWorkspaceSwitchEvent {
+                    seq: pending.seq,
+                    from_index: pending.from_index,
+                    target_index: pending.target_index,
+                    outcome: crate::PhoneWorkspaceSwitchOutcome::Committed,
+                });
+                true
+            } else if workspace.id != pending.from || !workspace.switcher.iter().any(|c| c.id == pending.target) {
+                let pending = self.state.phone.pending_workspace_switch.take().unwrap();
+                self.state.phone.last_workspace_switch = Some(crate::PhoneWorkspaceSwitchEvent {
+                    seq: pending.seq,
+                    from_index: pending.from_index,
+                    target_index: pending.target_index,
+                    outcome: crate::PhoneWorkspaceSwitchOutcome::Refused,
+                });
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         self.managed_workspace = Some(workspace);
         self.refresh_commands();
-        Ok(self.changed(regions::COMMANDS, false))
+        Ok(self.changed(
+            regions::COMMANDS
+                | if preset_changed { regions::LAYOUT | regions::CUSTOMIZATION } else { 0 }
+                | if pending_resolved { regions::LAYOUT } else { 0 },
+            false,
+        ))
     }
     pub fn begin_workspace_transition(&mut self) -> Result<(), String> {
         self.require_workspace_idle()?;
@@ -379,6 +425,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     pub fn end_workspace_transition(&mut self) {
         self.workspace_transition = false;
+        let refused = self.refuse_phone_workspace_switch();
+        if refused.regions != 0 {
+            self.defer_publication(refused);
+        }
     }
     pub(super) fn workspace_gestures_idle(&self)->bool {
         self.workspace_history.gesture_start().is_none() && !self.bubble_state.moving()
@@ -725,6 +775,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             workspace::WorkspaceHistory::restore(capture.history),
         );
         self.tool_origin = None;
+        let phone_closed = if self.phone_layout().is_some() {
+            self.close_phone_sheets_except(None)
+        } else {
+            self.state.phone.menu = false;
+            0
+        };
         self.state.customization = CustomizationState::default();
         self.eyedropper.cancel();
         self.eyedropper.picking = Default::default();
@@ -736,13 +792,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if self.brush_settings.as_ref().is_some_and(|s| s.anchored) {
             self.brush_settings = None;
+            self.state.brush_settings = None;
         }
         self.reconcile_eraser_for_layout(prior_library)?;
         self.refresh_tools();
         let (_, followed) = self.sync_work_area();
         self.refresh_commands();
         Ok(self.changed(
-            regions::LAYOUT | regions::CUSTOMIZATION | regions::BRUSH | regions::COMMANDS | if followed { regions::CAMERA } else { 0 },
+            regions::LAYOUT | regions::CUSTOMIZATION | regions::BRUSH | regions::COMMANDS | phone_closed | if followed { regions::CAMERA } else { 0 },
             true,
         ))
     }

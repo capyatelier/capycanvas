@@ -43,7 +43,7 @@ TLB-10|toolbar|compact number field reset (double click)|dtap|resets the tool se
 TLB-11|toolbar|compact number field (value, edit phase)|fdrag:20,0|sets the tool setting while scrubbing|toolbar_components.rs:1379/1395|phone|id:phone-slider-0|A:ToolSettingContact
 TLB-12|toolbar|toolbar choice dropdown|tap|selects an option and runs its action|toolbar_components.rs:1464|-:the default toolbars hold no dropdown control|-|-
 TLB-13|toolbar|toolbar check button|tap|invokes the command|toolbar_components.rs:1478|-:the default toolbars hold no check control|-|-
-TLB-14|toolbar|source tile activate from phone bar|tap|activates the source panel tile|toolbar_components.rs:792|phone|id:phone-tool-28|*
+TLB-14|toolbar|source tile activate from phone bar|tap|activates the source panel tile|toolbar_components.rs:792|phone|id:phone-tool-*@3|*
 TPL-01|tool panel|tool group tab (Pencil, Pastel)|tap|selects the tool group|tool_panels.rs:201|workspace|id:tool-group-1|*
 TPL-02|tool panel|subtool row (Pencil, Pointy Pencil, Shading Pencil)|tap|selects the subtool and activates the brush|tool_panels.rs:201|workspace|id:tool-subtool-1|*
 TPL-03|tool panel|subtool row|hold|touch or pen hold opens the brush menu|tool_panels.rs:133|workspace|id:tool-subtool-1|M
@@ -229,9 +229,9 @@ BUB-05|bubbles|bubble palette choose button|tap|opens the palette menu|workspace
 BUB-06|bubbles|bubble|drag:60,40|moves the bubble|workspace_bubbles.rs:1374/1396/1439|bubbles|id:bubble-25|A:Bubble
 BUB-07|bubbles|bubble touch|hold|touch contacts on the bubble|workspace_bubbles.rs:1476|bubbles|id:bubble-25|*
 BUB-08|bubbles|bubble second finger beside the face|pair:100,0|a second finger within the bubble's reach plus 90 px joins the first and moves the bubble|workspace_bubbles.rs:296-308|bubbles|id:bubble-25|A:Bubble
-PHN-01|phone|phone hold on the chrome|hold|touch hold on phone chrome|workspace_phone.rs:54/242|phone|id:phone-tool-22|M
-PHN-02|phone|phone pointer press|tap|routes the contact to the phone bar|workspace_phone.rs:71/117|phone|id:phone-tool-23|*
-PHN-03|phone|phone Escape or deactivate|key:Escape|cancels the pending phone contact|workspace_phone.rs:259/268|phone>down@id:phone-tool-23|-|A:Shortcut Escape
+PHN-01|phone|phone hold on the chrome|hold|touch hold on phone chrome|workspace_phone.rs:54/242|phone|id:phone-tool-*@1|M
+PHN-02|phone|phone pointer press|tap|routes the contact to the phone bar|workspace_phone.rs:71/117|phone|id:phone-tool-*@2|*
+PHN-03|phone|phone Escape or deactivate|key:Escape|cancels the pending phone contact|workspace_phone.rs:259/268|phone>down@id:phone-tool-*@2|-|A:Shortcut Escape
 PHN-04|phone|phone menu strip button|tap|opens the strip page or runs its action|workspace_phone_menu.rs:173|phonemenu|id:phone-menu-strip-0|A:Gallery
 PHN-05|phone|phone menu options button|tap|opens the workspace switcher options|workspace_phone_menu.rs:277|phoneswitcher|id:phone-menu-switcher-options|A:Workspace
 PHN-06|phone|phone menu row|tap|selects the workspace|workspace_phone_menu.rs:296|phoneswitcher|id:phone-menu-switch-1|A:Switch

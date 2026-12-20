@@ -1438,11 +1438,8 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
         .host
         .session
         .state()
-        .workspace
-        .layout
-        .phone
-        .as_ref()
-        .unwrap()
+        .effective_phone_grid()
+        .tiles
         .iter()
         .map(|t| t.id)
         .collect();
@@ -1458,7 +1455,7 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
     phone.dispatch_without_pump(UiAction::Phone {
         action: layer_ui::PhoneAction::MoveTool { tile: moved_phone, before: Some(phone_before) },
     });
-    assert_eq!(phone.host.session.state().workspace.layout.phone.as_ref().unwrap()[0].id, moved_phone);
+    assert_eq!(phone.host.session.state().effective_phone_grid().tiles[0].id, moved_phone);
     phone_tx.try_send(()).unwrap();
     phone.pump();
     phone.flush_save();
@@ -1469,9 +1466,10 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
         .state()
         .workspace
         .layout
-        .phone
+        .phone_grid
         .as_ref()
         .unwrap()
+        .tiles
         .iter()
         .map(|t| t.id)
         .collect();
@@ -1482,7 +1480,7 @@ fn gated_reset_move_tile_and_phone_move_tool_survive_pending_ops() {
         panic!()
     };
     let HeadContent::Workspace { head, .. } = stored.entity.content else { panic!() };
-    let stored_phone: Vec<u32> = head.current.layout.phone.as_ref().unwrap().iter().map(|t| t.id).collect();
+    let stored_phone: Vec<u32> = head.current.layout.phone_grid.as_ref().unwrap().tiles.iter().map(|t| t.id).collect();
     assert_eq!(stored_phone, after_phone);
     assert!(ResolvedLibrary::of(&phone.editing().tools).all_sets().iter().any(|s| s.is_own()));
 }

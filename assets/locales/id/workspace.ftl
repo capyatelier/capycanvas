@@ -1273,7 +1273,7 @@ workspace-phone-swap-sides = Tukar Sisi
 workspace-phone-title-bar-unavailable = Bilah judul tidak dapat diedit dalam tata letak ponsel
 workspace-launch-window-size = Ukuran awal jendela
 
-workspace-phone-tool-limit = Bilah alat ponsel dapat memuat hingga sepuluh alat.
+workspace-phone-tool-limit = Bilah alat ponsel dapat memuat hingga 21 alat.
 
 workspace-reset-phone-confirm = Pulihkan bilah alat ponsel awal ruang kerja ini. Anda dapat mengurungkan pemulihan dengan { $menu } → { $undo }.
 workspace-tool-description-duplicate-vector-paths = Gandakan jalur yang dipilih pada lapisan vektor aktif.

@@ -192,8 +192,9 @@ fn live_notice_message(notice: LiveEditNotice, l: &Localizer) -> String {
 impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn panel_visible(&self, panel: Panel) -> bool {
         let layout = &self.state.workspace.layout;
-        let zen = self.state.workspace.zen_mode;
-        let docked = self.phone_layout().is_none()
+        let phone = self.phone_layout().is_some();
+        let zen = if phone { self.state.phone.hidden } else { self.state.workspace.zen_mode };
+        let docked = !phone
             && layout.active_panel(panel) == Some(panel)
             && layout.panel_group(panel).is_some_and(|group| {
                 (!zen || self.zen_keeps(group))

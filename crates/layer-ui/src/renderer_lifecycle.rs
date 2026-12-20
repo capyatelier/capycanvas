@@ -345,7 +345,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.state.reduced_motion != previous.state.reduced_motion {
             self.set_reduced_motion(previous.state.reduced_motion)?;
         }
-        self.state.phone = PhoneState { menu: false, menu_navigation: Default::default(), capy_drag: false, slider: None, ..previous.state.phone.clone() };
+        self.state.phone = PhoneState { menu: false, menu_navigation: Default::default(), slider: None, ..previous.state.phone.clone() };
         self.state.workspace_ready = previous.state.workspace_ready;
         self.region_tools.last_fill = previous.region_tools.last_fill.or(self.region_tools.last_fill);
         let active_preset = self.state.brush.preset;

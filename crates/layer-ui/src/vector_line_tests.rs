@@ -3485,19 +3485,21 @@ fn transform_selects_lines_on_vector_layers_and_tap_narrows_selection() {
     let header_tile = s.header_view().items.into_iter().find(|item| item.resolved_control == Some(scale_rotate)).unwrap();
     assert_eq!(header_tile.label, select_paths);
 
-    let phone_controls = WorkspacePreset::Painter.phone_controls();
-    assert_eq!(phone_controls.len(), 9);
-    assert_eq!(phone_controls[6], scale_rotate);
+    let paint_tiles = WorkspacePreset::Illustrator.phone_grid_tiles();
+    assert_eq!(paint_tiles.len(), 12);
+    assert_eq!(paint_tiles[5], crate::PhoneTileKind::Control(scale_rotate));
+    s.state.phone.preset = WorkspacePreset::Illustrator;
     let phone_tile = s.state.phone_tools().into_iter().find(|tile| tile.resolved_control == scale_rotate).unwrap();
     assert_eq!(phone_tile.choice.label, select_paths);
 
-    let mut saved_layout = WorkspacePreset::Painter.layout(Platform::Gtk);
-    saved_layout.phone.as_mut().unwrap().retain(|tile| tile.control != scale_rotate);
+    let mut saved_layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+    let remove_id = saved_layout.effective_phone_grid(WorkspacePreset::Illustrator).tiles.iter()
+        .find(|tile| tile.kind == crate::PhoneTileKind::Control(scale_rotate)).unwrap().id;
+    saved_layout.remove_phone_tool(WorkspacePreset::Illustrator, remove_id).unwrap();
     let saved_json = serde_json::to_string(&saved_layout).unwrap();
-    let mut restored_layout: DockLayout = serde_json::from_str(&saved_json).unwrap();
-    restored_layout.resolve_phone_defaults(WorkspacePreset::Painter).unwrap();
-    assert_eq!(restored_layout.phone.as_ref().unwrap().len(), 8);
-    assert!(restored_layout.phone.as_ref().unwrap().iter().all(|tile| tile.control != scale_rotate));
+    let restored_layout: DockLayout = serde_json::from_str(&saved_json).unwrap();
+    assert_eq!(restored_layout.phone_grid.as_ref().unwrap().tiles.len(), 11);
+    assert!(restored_layout.phone_grid.as_ref().unwrap().tiles.iter().all(|tile| tile.kind != crate::PhoneTileKind::Control(scale_rotate)));
 
     s.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Gtk), ..WorkspaceState::default() }) }).unwrap();
     let op_tile = s.panel_view(Panel::Toolbar).unwrap().tiles.into_iter()
@@ -4289,8 +4291,8 @@ fn phone_drawer_closes_on_vector_eraser_mode_and_brush_choice() {
     s.set_viewport([412., 891.], [412, 891]).unwrap();
     invoke(&mut s, CommandId::NewVectorLayer);
 
-    let eraser_tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
-        .find(|t| t.control == ToolbarControl::Command { command: CommandId::Eraser }).unwrap().id;
+    let eraser_tile = s.state.effective_phone_grid().tiles.iter()
+        .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Eraser })).unwrap().id;
     s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: eraser_tile } }).unwrap();
     s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: eraser_tile } }).unwrap();
     assert!(s.state.customization.drawer.is_some(), "second tap opens phone eraser drawer");
@@ -4299,10 +4301,12 @@ fn phone_drawer_closes_on_vector_eraser_mode_and_brush_choice() {
     assert!(s.state.customization.drawer.is_none(), "picking eraser mode closes phone drawer");
     assert_ne!(change.regions & regions::CUSTOMIZATION, 0);
 
-    let pen_tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
-        .find(|t| t.control == ToolbarControl::Command { command: CommandId::Pen }).unwrap().id;
-    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: pen_tile } }).unwrap();
-    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: pen_tile } }).unwrap();
+    let brush_tile = s.state.effective_phone_grid().tiles.iter()
+        .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush })).unwrap().id;
+    s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: brush_tile } }).unwrap();
+    if s.state.customization.drawer.is_none() {
+        s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: brush_tile } }).unwrap();
+    }
     assert!(s.state.customization.drawer.is_some());
     let change = s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Monoline as u32 }).unwrap();
     assert!(s.state.customization.drawer.is_none(), "picking a brush closes phone drawer");

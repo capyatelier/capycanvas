@@ -27,8 +27,8 @@ const SCENE_ALIASES: &[(&str, &str)] = &[
     ("ownbrush", "brushfull>tap@label:More>tap@id:menu-duplicate>key:Escape@id:floating-panel"),
     ("modifierpicker", "shortcuts>tap@button:Modifier keys*>tap@button:Alt>tap@button:Drawing tools*"),
     ("modifieradd", "shortcuts>tap@button:Modifier keys*>tap@button:Add Modifier Key"),
-    ("phonemenu", "phone>tap@id:phone-capy"),
-    ("phoneswitcher", "phoneswitch>tap@id:phone-capy"),
+    ("phonemenu", "phone>tap@id:phone-menu-tile"),
+    ("phoneswitcher", "phoneswitch>tap@id:phone-menu-tile"),
     ("exportfit", "export>tap@button:Size>tap@label:Size>tap@id:menu-fit-within-bounds"),
     ("feather", "workspace>tap@id:application-menu-select>tap@id:select_all>tap@id:application-menu-select>tap@id:feather_selection"),
     ("paletteprompt", "workspace>tap@id:panel-tab-palettes>tap@id:palette-chooser>tap@label:New or import palette>tap@id:menu-new-palette"),
@@ -89,7 +89,13 @@ fn inventory_scene(key: &str) -> Option<Scene> {
         "brushfull" => desktop(&[invoke(CommandId::EditBrush)], None),
         "brush" => Scene { viewport: [px(1000), px(500)], ..desktop(&[invoke(CommandId::EditBrush)], None) },
         "brushnarrow" => Scene { viewport: [px(480), px(1400)], ..desktop(&[invoke(CommandId::EditBrush)], None) },
-        "calibration" => Scene { viewport: [DESKTOP[0] as f32, px(220)], ..desktop(&[invoke(CommandId::PenPressure)], None) },
+        "calibration" => {
+            let mut scene = desktop(&[], None);
+            let viewport = [DESKTOP[0] as f32, px(220)];
+            scene.session.set_viewport(viewport, [DESKTOP[0], 220]).unwrap();
+            scene.session.dispatch(invoke(CommandId::PenPressure)).unwrap();
+            Scene { viewport, ..scene }
+        }
         "paper" => {
             let mut scene = desktop(&[], None);
             let layer = paper_layer(&mut scene.session);
@@ -138,7 +144,7 @@ fn inventory_scene(key: &str) -> Option<Scene> {
             if key == "phoneswitch" {
                 let switcher = ["sketch", "paint"].map(|id| layer_ui::WorkspaceChoice { id: id.into(), name: id.into() }).to_vec();
                 let baseline = session.state().workspace.layout.clone();
-                session.configure_workspace_manager(layer_ui::ManagedWorkspace { id: "sketch".into(), name: "sketch".into(), baseline, choices: vec![], switcher }).unwrap();
+                session.configure_workspace_manager(layer_ui::ManagedWorkspace { id: "sketch".into(), name: "sketch".into(), baseline, choices: vec![], switcher, switcher_phone_grids: Default::default() }).unwrap();
             }
             Scene { session, viewport, scale, layers: None, phone: true, tabs: 0, float: false }
         }

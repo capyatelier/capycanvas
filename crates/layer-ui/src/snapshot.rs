@@ -145,6 +145,22 @@ pub struct RecordingButton {
     pub saving: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PhonePagesCacheKey {
+    workspace_id: Option<String>,
+    layout_revision: u64,
+    language: crate::UiLanguage,
+    switcher: Vec<(String, String, Option<crate::PhoneGridLayout>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct PhoneWorkspacePage {
+    pub id: String,
+    pub name: String,
+    pub active: bool,
+    pub tiles: Vec<crate::PhoneTileView>,
+}
+
 #[derive(Clone, Debug)]
 pub struct UiSnapshot {
     pub revision: u64,
@@ -204,6 +220,15 @@ pub struct UiSnapshot {
     pub header_items: Arc<[crate::HeaderItemView]>,
     pub phone_bar: Option<Arc<crate::PhoneBarView>>,
     pub phone_menu: Option<Arc<crate::PhoneMenuView>>,
+    pub active_phone_sheet: Option<crate::PhoneSheetKind>,
+    pub phone_turn_generation: u64,
+    pub phone_editor_edge_back_enabled: bool,
+    pub phone_exclusions_enabled: bool,
+    pub phone_edge_mask: crate::PhoneEdgeMask,
+    pub phone_android_exclusions: Vec<crate::Bounds>,
+    pub stroke_active: bool,
+    pub phone_workspace_pages: Arc<[PhoneWorkspacePage]>,
+    phone_pages_key: Option<Arc<PhonePagesCacheKey>>,
     toolbar_tiles: Arc<ToolbarTiles>,
     pub workspace_switcher_menu: Option<Arc<crate::ContextMenu>>,
     pub workspace_switcher_options: Option<Arc<crate::ContextMenu>>,
@@ -343,12 +368,37 @@ impl UiSnapshot {
         crate::brush_library::build_set_context_menu(&row, share_preferred, loc)
     }
 
+    pub fn phone_workspace_index(&self) -> Option<usize> {
+        self.phone_workspace_pages.iter().position(|page| page.active)
+    }
+
+    pub fn phone_neighbor_workspace(&self, delta: isize) -> Option<&PhoneWorkspacePage> {
+        let index = self.phone_workspace_index()?;
+        let target = index.checked_add_signed(delta)?;
+        self.phone_workspace_pages.get(target)
+    }
+
+    pub fn dialog_presentation(
+        &self,
+        role: crate::DialogRole,
+        viewport: [f32; 2],
+        phone: Option<&crate::PhoneLayout>,
+    ) -> crate::DialogPresentation {
+        crate::dialog_presentation_for_phone(
+            role,
+            viewport,
+            phone,
+            crate::Bounds { x: 0.0, y: 0.0, width: viewport[0], height: viewport[1] },
+        )
+    }
+
     pub fn context_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {
         use crate::ContextTarget as T;
         let settings = &self.settings;
         let scope = crate::customization::MenuScope {
             header_editing: self.customization.header_editing, managed: self.layout.workspace_id.is_some(),
             settings: &settings.settings, platform: settings.platform, localization: &settings.localization,
+            phone_preset: self.layout.phone.preset,
         };
         let unavailable = || Err(String::new());
         self.layout.workspace.context_menu(target, scope, |target| match target {
@@ -543,6 +593,15 @@ impl UiSnapshot {
             header_items: Arc::from([]),
             phone_bar: None,
             phone_menu: None,
+            active_phone_sheet: state.active_phone_sheet(),
+            phone_turn_generation: state.phone.turn_generation,
+            phone_editor_edge_back_enabled: state.platform.presents_editor_edge_back(),
+            phone_exclusions_enabled: state.platform.reports_system_gesture_exclusions(),
+            phone_edge_mask: crate::PhoneEdgeMask::default(),
+            phone_android_exclusions: Vec::new(),
+            stroke_active: false,
+            phone_workspace_pages: Arc::from([]),
+            phone_pages_key: None,
             toolbar_tiles: Self::resolve_toolbar_tiles(state),
             workspace_switcher_menu: None,
             workspace_switcher_options: None,
@@ -581,7 +640,8 @@ impl UiSnapshot {
             || self.workspace_ready != state.workspace_ready
             || self.fullscreen != state.fullscreen
             || self.layout.gallery_available != state.gallery_available;
-        let toolbar_context_changed = self.toolbar_context_generation != state.toolbar_context_generation;
+        let toolbar_context_changed = self.toolbar_context_generation != state.toolbar_context_generation
+            || self.brush.toolbar_context != state.toolbar_context();
         let brush_dirty = has(regions::BRUSH | regions::COLOR_PREVIEW) || toolbar_context_changed;
         let doc_dirty = has(regions::DOCUMENT) || self.filter_catalog_revision != state.filter_catalog_revision
             || (has(regions::HOST) && self.document.new_drawing != state.new_drawing);
@@ -774,6 +834,15 @@ impl UiSnapshot {
             header_items: self.header_items.clone(),
             phone_bar: self.phone_bar.clone(),
             phone_menu: self.phone_menu.clone(),
+            active_phone_sheet: state.active_phone_sheet(),
+            phone_turn_generation: state.phone.turn_generation,
+            phone_editor_edge_back_enabled: state.platform.presents_editor_edge_back(),
+            phone_exclusions_enabled: state.platform.reports_system_gesture_exclusions(),
+            phone_edge_mask: self.phone_edge_mask,
+            phone_android_exclusions: self.phone_android_exclusions.clone(),
+            stroke_active: self.stroke_active,
+            phone_workspace_pages: self.phone_workspace_pages.clone(),
+            phone_pages_key: self.phone_pages_key.clone(),
             toolbar_tiles: if toolbar_context_changed || has(regions::LAYOUT | regions::COMMANDS | regions::BRUSH | regions::SETTINGS | regions::CUSTOMIZATION) {
                 Self::resolve_toolbar_tiles(state)
             } else { self.toolbar_tiles.clone() },
@@ -825,8 +894,9 @@ impl UiSnapshot {
             .as_ref()
             .map(|w| w.switcher.as_slice())
             .unwrap_or(&[]);
-        if next.layout.workspace_id.as_deref() != next_ws_id
-            || next.layout.workspace_switcher.as_slice() != next_ws_switcher
+        let ws_changed = next.layout.workspace_id.as_deref() != next_ws_id
+            || next.layout.workspace_switcher.as_slice() != next_ws_switcher;
+        if ws_changed
         {
             let layout = Arc::make_mut(&mut next.layout);
             layout.workspace_id = next_ws_id.map(str::to_owned);
@@ -889,6 +959,7 @@ impl UiSnapshot {
             next.sdr_rendition = session.effective_sdr_rendition();
             next.is_float_document = session.engine().document().composition().color.depth.is_float();
         }
+        next.stroke_active = session.engine().has_active_stroke() || session.engine().has_pending_input();
         if mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS) != 0
             && !session.engine().has_active_stroke() && !session.engine().has_pending_input() {
             next.refresh_renderer_stats(session);
@@ -910,14 +981,87 @@ impl UiSnapshot {
         if next.zoom_menu.is_none() || (mask & (regions::COMMANDS | regions::SETTINGS)) != 0 || locks(&self.camera) != locks(&next.camera) {
             next.zoom_menu = Some(Arc::new(session.zoom_menu()));
         }
-        if self.header_items.is_empty() || (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BRUSH | regions::SETTINGS)) != 0 {
+        if self.header_items.is_empty() || ws_changed || (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::BRUSH | regions::SETTINGS)) != 0 {
             next.header_items = session.header_view_with(None).items.into();
-            next.phone_bar = session.state().phone_bar().map(Arc::new);
-            let layout = &session.state().workspace.layout;
+            let phone_active = session.phone_layout().is_some();
+            next.phone_bar = if phone_active { session.state().phone_bar().map(Arc::new) } else { None };
+            if phone_active {
+                if let Some(bar) = next.phone_bar.as_ref() {
+                    let saved_grids = session
+                        .managed_workspace
+                        .as_ref()
+                        .map(|w| &w.switcher_phone_grids);
+                    let key = PhonePagesCacheKey {
+                        workspace_id: next.layout.workspace_id.clone(),
+                        layout_revision: next.edge_workspace_revision,
+                        language: next.settings.localization.language(),
+                        switcher: next
+                            .layout
+                            .workspace_switcher
+                            .iter()
+                            .map(|choice| {
+                                (
+                                    choice.id.clone(),
+                                    choice.name.clone(),
+                                    saved_grids.and_then(|grids| grids.get(&choice.id)).cloned(),
+                                )
+                            })
+                            .collect(),
+                    };
+                    let needs_rebuild = ws_changed
+                        || self.phone_pages_key.as_deref() != Some(&key)
+                        || (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS)) != 0;
+                    if needs_rebuild {
+                        next.phone_workspace_pages = next
+                            .layout
+                            .workspace_switcher
+                            .iter()
+                            .map(|choice| {
+                                let active = next.layout.workspace_id.as_deref() == Some(choice.id.as_str());
+                                let tiles = if active {
+                                    bar.tiles.clone()
+                                } else {
+                                    session.state().phone_tiles_for_workspace(
+                                        &choice.id,
+                                        saved_grids.and_then(|grids| grids.get(&choice.id)),
+                                    )
+                                };
+                                PhoneWorkspacePage {
+                                    id: choice.id.clone(),
+                                    name: choice.name.clone(),
+                                    active,
+                                    tiles,
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .into();
+                        next.phone_pages_key = Some(Arc::new(key));
+                    }
+                } else if !next.phone_workspace_pages.is_empty() || next.phone_pages_key.is_some() {
+                    next.phone_workspace_pages = Arc::from([]);
+                    next.phone_pages_key = None;
+                }
+            } else if !next.phone_workspace_pages.is_empty() || next.phone_pages_key.is_some() {
+                next.phone_workspace_pages = Arc::from([]);
+                next.phone_pages_key = None;
+            }
+            let state = session.state();
+            let layout = &state.workspace.layout;
+            let phone_anchors: Vec<crate::DrawerAnchor> = if phone_active {
+                state
+                    .effective_phone_grid()
+                    .tiles
+                    .iter()
+                    .filter(|tile| tile.kind.control().is_some())
+                    .map(|tile| crate::DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile.id) })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let anchors = layout.header.entries().map(|entry| crate::DrawerAnchor::Header { id: entry.id })
                 .chain(layout.panels.iter().flat_map(|panel| panel.tiles().iter().map(|tile| crate::DrawerAnchor::Tile { panel: panel.id, tile: tile.id })))
-                .chain(layout.phone.iter().flatten().map(|tile| crate::DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile.id) }));
-            next.tool_menus = anchors.filter(|anchor| layout.anchor_control(*anchor).is_some_and(|control| control.opens_menu() || control.has_variants()))
+                .chain(phone_anchors);
+            next.tool_menus = anchors.filter(|anchor| state.anchor_control(*anchor).is_some_and(|control| control.opens_menu() || control.has_variants()))
                 .filter_map(|anchor| session.tool_variants_menu(anchor).ok().map(|menu| (anchor, menu))).collect::<Vec<_>>().into();
         }
         if mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::COMMANDS | regions::SETTINGS) != 0 {
@@ -997,6 +1141,54 @@ impl UiSnapshot {
                 }
             } else if !next.settings_bar_menus.is_empty() {
                 next.settings_bar_menus = Arc::from([]);
+            }
+        }
+        if let Some(phone) = session.phone_layout() {
+            let state = session.state();
+            let filter_trial = state
+                .settings_bar
+                .as_ref()
+                .is_some_and(|bar| bar.key.as_deref().is_some_and(|k| k.starts_with("filter/")));
+            let sliders_visible = !phone.hidden
+                && !crate::PhoneLayout::sliders_suppressed(
+                    state.canvas_bar.as_ref().map(|bar| bar.context.kind),
+                    filter_trial,
+                );
+            let fills = state.phone_slider_fills();
+            next.phone_edge_mask = phone.edge_mask_for_fills(sliders_visible, fills);
+            if next.phone_exclusions_enabled {
+                let blocked = next.active_phone_sheet.is_some()
+                    || next.settings_open
+                    || next.gallery.screen == crate::gallery::ScreenMode::Gallery
+                    || next.document.new_drawing.is_some()
+                    || next.tool_picker.is_some()
+                    || next.toolbar_manager.is_some()
+                    || next.panel_configuration.is_some()
+                    || next.toolbar_prompt.is_some()
+                    || next.export_dialog.is_some()
+                    || next.document_properties.is_some()
+                    || next.import_report.is_some()
+                    || next.import_prompt.is_some()
+                    || next.profile_manager.is_some()
+                    || next.source_dialog.is_some()
+                    || next.color_change_dialog.is_some()
+                    || next.color_editor.is_some()
+                    || next.palette_prompt.is_some()
+                    || next.paper_picker.is_some()
+                    || next.workspace_manager.as_ref().is_some_and(|w| w.page.is_some() || w.prompt.is_some());
+                next.phone_android_exclusions = phone.android_exclusion_rects_for_fills(
+                    blocked,
+                    sliders_visible,
+                    fills,
+                    session.surface_scale().max(0.5),
+                );
+            } else if !next.phone_android_exclusions.is_empty() {
+                next.phone_android_exclusions = Vec::new();
+            }
+        } else {
+            next.phone_edge_mask = crate::PhoneEdgeMask::default();
+            if !next.phone_android_exclusions.is_empty() {
+                next.phone_android_exclusions = Vec::new();
             }
         }
         next
@@ -1428,6 +1620,7 @@ mod tests {
             baseline: session.state().workspace.layout.clone(),
             choices: switcher.clone(),
             switcher: switcher.clone(),
+            switcher_phone_grids: Default::default(),
         });
         let initial = UiSnapshot::from_state(
             session.state(),

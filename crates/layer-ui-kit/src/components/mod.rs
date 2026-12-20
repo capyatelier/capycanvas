@@ -16,6 +16,7 @@ pub mod menu;
 pub mod number_row;
 pub mod panel_configuration;
 pub mod panel_layout;
+pub mod phone_sheet;
 pub mod progress;
 pub mod surface;
 pub mod swipe;

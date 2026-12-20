@@ -146,6 +146,11 @@ impl StoredWorkspace {
         baseline.retain_admitted();
         Ok((head, baseline))
     }
+    pub(crate) fn phone_grid(&self, read: &mut impl FnMut(&str) -> Result<String>) -> Option<layer_ui::PhoneGridLayout> {
+        let mut revision = self.revision(&self.history.current, read).ok()?;
+        revision.layout.retain_admitted();
+        revision.layout.phone_grid
+    }
     pub(crate) fn revision(&self, id: &str, read: &mut impl FnMut(&str) -> Result<String>) -> Result<LayoutRevision> {
         let missing = || no_longer_retained(StoreError::invalid("Missing layout history revision"));
         let revision: LayoutRevision = decode(self.history.revisions.get(id).ok_or_else(missing)?, read).map_err(no_longer_retained)?;

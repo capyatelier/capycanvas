@@ -65,6 +65,20 @@ pub struct HeaderModel<'a> {
     pub has_options: bool,
 }
 
+pub fn header_top_inset(chrome: WindowChromeState) -> f32 {
+    chrome
+        .insets
+        .safe_area
+        .top
+        .max(chrome.insets.system_bars.top)
+        .max(chrome.insets.cutout.top)
+        .max(0.0)
+}
+
+pub fn header_measured_height(geometry: &HeaderGeometry, chrome: WindowChromeState) -> f32 {
+    geometry.size.height() + geometry.top_inset.max(header_top_inset(chrome))
+}
+
 impl HeaderModel<'_> {
     pub fn resolve(&self, viewport_width: f32, chrome: WindowChromeState, m: &CapyMetrics,
         status: Option<&SystemStatus>, order: WindowControlOrder,
@@ -72,12 +86,20 @@ impl HeaderModel<'_> {
         let (projected, item_metrics, insets) = self.measured(chrome, m, status, order);
         let mut geometry = projected.resolve_documents(viewport_width, insets, &item_metrics, self.editing, self.tabs.len().max(1));
         geometry.recovery = projected.needs_recovery(self.editing).then(|| projected.size.recovery_bounds(viewport_width, insets[1]));
+        let top = header_top_inset(chrome);
+        if top > 0.0 {
+            geometry.offset_y(top);
+        }
         geometry
     }
 
     pub fn editor_layout(&self, viewport_width: f32, m: &CapyMetrics) -> Option<editor::HeaderEditorLayout> {
+        self.editor_layout_with_top(viewport_width, 0.0, m)
+    }
+
+    pub fn editor_layout_with_top(&self, viewport_width: f32, top_inset: f32, m: &CapyMetrics) -> Option<editor::HeaderEditorLayout> {
         let projected = self.header.projected_for_host(self.platform, self.gallery_available);
-        self.editing.then(|| editor::HeaderEditorLayout::resolve(&projected, self.platform, self.loc, m, viewport_width, projected.size.height()))
+        self.editing.then(|| editor::HeaderEditorLayout::resolve(&projected, self.platform, self.loc, m, viewport_width, projected.size.height() + top_inset.max(0.0)))
     }
 
     pub fn measured(&self, chrome: WindowChromeState, m: &CapyMetrics, status: Option<&SystemStatus>, order: WindowControlOrder,
@@ -158,8 +180,8 @@ const TAB_DIVIDER_ALPHA: f32 = 0.15;
 const CANVAS_BAR_HEIGHT: f32 = 36.0;
 const CANVAS_BAR_CLEARANCE: f32 = 5.0;
 pub(super) const BAR_CLEARANCE: f32 = CANVAS_BAR_CLEARANCE;
-const CANVAS_BAR_GAP: f32 = layer_ui::TILE_GAP;
-const CANVAS_BAR_TEXT_PAD_X: f32 = 10.0;
+pub(crate) const CANVAS_BAR_GAP: f32 = layer_ui::TILE_GAP;
+pub(crate) const CANVAS_BAR_TEXT_PAD_X: f32 = 10.0;
 const CANVAS_BAR_CAPTION_LEADING: f32 = 12.0;
 const CANVAS_BAR_CAPTION_TRAILING: f32 = 8.0;
 const NOTICE_PAD_X: f32 = 12.0;
@@ -649,33 +671,57 @@ pub struct HeaderToolTileSpec {
     pub on_title_bar: bool,
 }
 
+pub(crate) fn paint_tile_face<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    rect: Rect,
+    glyph: ControlGlyph,
+    icon_size: f32,
+    state: Interaction,
+    group_marker: Option<(Rect, Color)>,
+) {
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let tint = if state.is_disabled() {
+        c.text.with_alpha(m.field.disabled_opacity)
+    } else {
+        c.text
+    };
+    let glyph_box = rect.inset(Edges::all(m.header_tool_pad));
+    let icon_sz = icon_size.min(glyph_box.height).max(m.icon.sm);
+    match glyph {
+        ControlGlyph::Divider => paint_header_divider(ctx, theme, rect),
+        ControlGlyph::Colors(_) => {
+            glyph.paint_in(ctx, theme, rect, icon_sz, tint, state);
+        }
+        glyph => {
+            glyph.paint_in(ctx, theme, glyph_box, icon_sz, tint, state);
+        }
+    }
+    if let Some((marker_rect, color)) = group_marker {
+        paint_tool_group_marker(ctx, theme, marker_rect, color);
+    }
+}
+
 pub fn paint_header_tool_tile<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     spec: &HeaderToolTileSpec,
 ) {
-    let (m, c) = (&theme.metrics, &theme.palette);
     let r = spec.rect.height * 0.5;
     let radii = connected_tile_radii(spec.rect, r, spec.drawer_source);
     paint_bar_button_surface(ctx, theme, spec.rect, BarButtonStyle {
         radii,
         surface: BarButtonSurface::Header { on_title_bar: spec.on_title_bar, drawer_source: spec.drawer_source },
     }, spec.state);
-    let tint = if spec.state.is_disabled() {
-        c.text.with_alpha(theme.metrics.field.disabled_opacity)
-    } else {
-        c.text
-    };
-    let glyph_box = spec.rect.inset(Edges::all(m.header_tool_pad));
-    let icon_sz = spec.icon_size.min(glyph_box.height).max(m.icon.sm);
-    match spec.glyph {
-        ControlGlyph::Divider => paint_header_divider(ctx, theme, spec.rect),
-        ControlGlyph::Colors(_) => { spec.glyph.paint_in(ctx, theme, spec.rect, icon_sz, tint, spec.state); }
-        glyph => { glyph.paint_in(ctx, theme, glyph_box, icon_sz, tint, spec.state); }
-    }
-    if let Some(content) = spec.group_marker_content {
-        paint_tool_group_marker(ctx, theme, content, c.text);
-    }
+    paint_tile_face(
+        ctx,
+        theme,
+        spec.rect,
+        spec.glyph,
+        spec.icon_size,
+        spec.state,
+        spec.group_marker_content.map(|content| (content, theme.palette.text)),
+    );
 }
 
 pub(crate) fn paint_header_divider<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect) {
@@ -799,11 +845,28 @@ pub fn paint_battery_glyph<T, O>(
     BatteryGlyph { rect, battery, icon_size }.paint(ctx, theme);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PhoneFooterTarget {
+    Command(CommandId),
+    Segment { group: &'static str, index: usize },
+    Menu(CanvasBarMenuId),
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum CanvasBarTarget<'a> {
     Command(CommandId),
     Segment { group: &'static str, index: usize, last: bool, choice: &'a layer_ui::ToolSetItem },
     Menu(CanvasBarMenuId),
+}
+
+impl CanvasBarTarget<'_> {
+    pub fn footer_target(self) -> PhoneFooterTarget {
+        match self {
+            Self::Command(command) => PhoneFooterTarget::Command(command),
+            Self::Segment { group, index, .. } => PhoneFooterTarget::Segment { group, index },
+            Self::Menu(menu) => PhoneFooterTarget::Menu(menu),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -890,10 +953,83 @@ impl<'a> CanvasBarControlSpec<'a> {
         group_gap + if self.separated { layer_ui::TOOLBAR_DIVIDER_SIZE + CANVAS_BAR_GAP } else { 0.0 }
     }
 
-    fn width(&self, theme: &CapyTheme, first: bool) -> f32 {
+    pub fn label(&self) -> &'a str { self.label }
+    pub fn icon(&self) -> Option<&'static str> { self.icon }
+    pub fn icon_only(&self) -> bool { self.icon_only }
+    pub fn accent(&self) -> bool { self.accent }
+
+    pub fn bar_button_draw(&self, transition_key: u64) -> CanvasBarButtonDraw<'a> {
+        CanvasBarButtonDraw {
+            label: self.label,
+            icon: self.icon,
+            icon_only: self.icon_only,
+            accent: self.accent,
+            selected: self.checked == Some(true),
+            enabled: self.enabled,
+            has_menu: matches!(self.target, CanvasBarTarget::Menu(_)),
+            menu_marker: false,
+            text_padding: self.text_padding(),
+            transition_key,
+        }
+    }
+
+    pub fn width(&self, theme: &CapyTheme, first: bool) -> f32 {
         let (left, right) = self.outer();
         self.space_before(first) + left + self.measured_width(theme) + right
     }
+}
+
+pub fn canvas_bar_completion_controls(bar: &CanvasBarView) -> Vec<CanvasBarControlSpec<'_>> {
+    let mut controls = Vec::with_capacity(bar.completion.len());
+    for item in &bar.completion {
+        CanvasBarControlSpec::visit(item, |control| controls.push(control));
+    }
+    controls
+}
+
+pub fn canvas_bar_has_footer_controls(bar: &CanvasBarView) -> bool {
+    if !canvas_bar_completion_controls(bar).is_empty() {
+        return true;
+    }
+    let mut found = false;
+    for item in &bar.items {
+        CanvasBarControlSpec::visit(item, |_| found = true);
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn canvas_bar_fitted_footer_controls<'a>(
+    bar: &'a CanvasBarView,
+    theme: &CapyTheme,
+    avail_width: f32,
+) -> (Vec<CanvasBarControlSpec<'a>>, Vec<CanvasBarControlSpec<'a>>) {
+    let completion = canvas_bar_completion_controls(bar);
+    let gap = theme.metrics.spacing.sm;
+    let btn_h = theme.metrics.control_height;
+    let completion_w = completion.iter().enumerate().fold(0.0_f32, |acc, (i, c)| {
+        acc + if i > 0 { gap } else { 0.0 } + c.width(theme, true).max(btn_h)
+    });
+    let mut remaining = (avail_width - completion_w - if completion.is_empty() { 0.0 } else { gap }).max(0.0);
+    let mut leading = Vec::new();
+    for item in &bar.items {
+        let mut group = Vec::new();
+        CanvasBarControlSpec::visit(item, |control| group.push(control));
+        if group.is_empty() {
+            continue;
+        }
+        let group_w = group.iter().enumerate().fold(0.0_f32, |acc, (i, c)| {
+            acc + if i > 0 { CANVAS_BAR_GAP } else { 0.0 } + c.width(theme, i == 0).max(btn_h)
+        });
+        let needed = group_w + if leading.is_empty() { 0.0 } else { gap };
+        if needed <= remaining + 0.5 {
+            remaining = (remaining - needed).max(0.0);
+            leading.extend(group);
+        }
+    }
+    (leading, completion)
 }
 
 pub fn canvas_bar_controls<'a>(bar: &'a CanvasBarView, shown: usize, more: Option<&'a str>) -> Vec<CanvasBarControlSpec<'a>> {
@@ -1204,14 +1340,24 @@ pub fn paint_canvas_bar_tone_swatch<T, O>(
     }
 }
 
+const BAR_PAGE_DOT_SIZE: f32 = 3.0;
+const BAR_PAGE_DOT_GAP: f32 = 2.5;
+
+pub(crate) fn bar_page_dots_width(count: usize) -> f32 {
+    if count < 2 {
+        0.0
+    } else {
+        count as f32 * BAR_PAGE_DOT_SIZE + (count - 1) as f32 * BAR_PAGE_DOT_GAP
+    }
+}
+
 pub fn paint_bar_page_dots<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, slot: Rect, active: usize, count: usize) {
     if count < 2 { return; }
-    let (dot, gap) = (3.0, 2.5);
-    let mut x = slot.x + (slot.width - (count as f32 * dot + (count - 1) as f32 * gap)) * 0.5;
+    let mut x = slot.x + (slot.width - bar_page_dots_width(count)) * 0.5;
     let y = slot.max_y() - 4.0;
     for i in 0..count {
-        ctx.declare(Rect::new(x, y, dot, dot)).circle().fill(theme.palette.text.with_alpha(if i == active { 0.85 } else { 0.30 })).finish();
-        x += dot + gap;
+        ctx.declare(Rect::new(x, y, BAR_PAGE_DOT_SIZE, BAR_PAGE_DOT_SIZE)).circle().fill(theme.palette.text.with_alpha(if i == active { 0.85 } else { 0.30 })).finish();
+        x += BAR_PAGE_DOT_SIZE + BAR_PAGE_DOT_GAP;
     }
 }
 
@@ -2437,6 +2583,47 @@ mod tests {
                 assert!(!bar_cmds.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { color, .. } if color[3] > 0.0)), "{label} has no drop shadow");
                 assert_eq!(bar_cmds, switcher_cmds, "{label}");
             }
+        }
+    }
+
+    #[test]
+    fn tablet_header_respects_top_safe_area_inset_without_changing_desktop() {
+        let header = layer_ui::HeaderLayout::painter_for_platform(layer_ui::Platform::Android);
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let workspaces = [layer_ui::WorkspaceChoice { id: "Sketch".into(), name: "Sketch".into() }];
+        let model = HeaderModel {
+            header: &header,
+            loc: &loc,
+            tabs: &[],
+            workspaces: &workspaces,
+            platform: layer_ui::Platform::Android,
+            insets: [0.; 3],
+            fullscreen: false,
+            gallery_available: true,
+            editing: false,
+            has_options: false,
+        };
+        let desktop_chrome = WindowChromeState::default();
+        let mut tablet_chrome = WindowChromeState::default();
+        tablet_chrome.insets.system_bars.top = 28.0;
+
+        let base = model.resolve(1200.0, desktop_chrome, &CAPY_METRICS, None, WindowControlOrder::default());
+        let shifted = model.resolve(1200.0, tablet_chrome, &CAPY_METRICS, None, WindowControlOrder::default());
+
+        assert_eq!(base.top_inset, 0.0);
+        assert_eq!(shifted.top_inset, 28.0);
+        assert_eq!(base.total_height(), base.size.height());
+        assert_eq!(shifted.total_height(), base.size.height() + 28.0);
+        assert_eq!(header_measured_height(&base, desktop_chrome), base.total_height());
+        assert_eq!(header_measured_height(&shifted, tablet_chrome), shifted.total_height());
+        assert!(!base.items.is_empty());
+        assert_eq!(base.items.len(), shifted.items.len());
+        for (a, b) in base.items.iter().zip(&shifted.items) {
+            assert_eq!(b.bounds.y, a.bounds.y + 28.0);
+        }
+        assert_eq!(shifted.zen_button.y, base.zen_button.y + 28.0);
+        for (a, b) in base.bars.iter().zip(&shifted.bars) {
+            assert_eq!(b.bounds.y, a.bounds.y + 28.0);
         }
     }
 }

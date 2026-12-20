@@ -23,6 +23,8 @@ impl Platform {
     pub const ALL: [Self; 7] = [Self::Gtk, Self::Web, Self::WebApple, Self::Windows, Self::Mac, Self::Ios, Self::Android];
     pub const fn web(self) -> bool { matches!(self, Self::Web | Self::WebApple) }
     pub const fn presents_phone_layout(self) -> bool { matches!(self, Self::Gtk | Self::Android | Self::Ios) || self.web() }
+    pub const fn presents_editor_edge_back(self) -> bool { matches!(self, Self::Ios) }
+    pub const fn reports_system_gesture_exclusions(self) -> bool { matches!(self, Self::Android) }
     pub fn apple(self) -> bool {
         matches!(self, Self::Mac | Self::Ios | Self::WebApple)
     }

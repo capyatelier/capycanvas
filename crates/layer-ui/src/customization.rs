@@ -746,26 +746,27 @@ pub(crate) struct MenuScope<'a> {
     pub settings: &'a Settings,
     pub platform: Platform,
     pub localization: &'a Localizer,
+    pub phone_preset: WorkspacePreset,
 }
 impl WorkspaceState {
     pub(crate) fn context_menu(
         &self, target: ContextTarget, scope: MenuScope<'_>,
         session_menu: impl Fn(ContextTarget) -> Option<Result<ContextMenu, String>>,
     ) -> Result<ContextMenu, String> {
-        let MenuScope { header_editing, managed, settings, platform, localization } = scope;
+        let MenuScope { header_editing, managed, settings, platform, localization, phone_preset } = scope;
         let mut menu = match session_menu(target) {
             Some(menu) => menu,
             None => match target {
                 ContextTarget::ZenMode => self.layout.header.capy_context_menu(self.zen_mode, localization),
                 ContextTarget::Header { id } => self.layout.header.projected_for(platform).context_menu_localized(id, header_editing, localization),
-                _ => self.layout.context_menu_localized_on(target, platform, localization),
+                _ => self.layout.context_menu_localized_on(target, platform, phone_preset, localization),
             },
         }?;
         let anchor = match target {
             ContextTarget::Tile { panel, tile } => Some(DrawerAnchor::Tile { panel, tile }),
             ContextTarget::Header { id: Some(id) } => Some(DrawerAnchor::Header { id }),
             _ => None,
-        }.filter(|anchor| !header_editing && !self.layout.anchor_control(*anchor).is_some_and(ToolbarControl::opens_menu));
+        }.filter(|anchor| !header_editing && !self.layout.anchor_control_in(*anchor, phone_preset).is_some_and(ToolbarControl::opens_menu));
         if let Some(Ok(variants)) = anchor.and_then(|anchor| session_menu(ContextTarget::ToolVariants { anchor })) {
             menu.title = variants.title;
             menu.sections.splice(0..0, variants.sections);
@@ -916,9 +917,9 @@ impl DockLayout {
         target: ContextTarget,
         platform: Platform,
     ) -> Result<ContextMenu, String> {
-        self.context_menu_localized_on(target, platform, &Localizer::shared(UiLanguage::English))
+        self.context_menu_localized_on(target, platform, WorkspacePreset::Painter, &Localizer::shared(UiLanguage::English))
     }
-    pub(crate) fn context_menu_localized_on(&self, target: ContextTarget, platform: Platform, localization: &Localizer) -> Result<ContextMenu, String> {
+    pub(crate) fn context_menu_localized_on(&self, target: ContextTarget, platform: Platform, phone_preset: WorkspacePreset, localization: &Localizer) -> Result<ContextMenu, String> {
         let entry = ContextMenuItem::edit;
         let (title, sections) = match target {
             ContextTarget::ToolVariants { .. } | ContextTarget::Bubble { .. } | ContextTarget::BubblePalettes { .. } | ContextTarget::ColorSlot { .. } | ContextTarget::ColorWheel
@@ -976,14 +977,32 @@ impl DockLayout {
                 (localization.text(MessageId::WORKSPACE_GROUP_TITLE).to_string(), sections)
             }
             ContextTarget::PhoneTile { .. } | ContextTarget::PhoneToolbar => {
+                let grid = self.effective_phone_grid(phone_preset);
                 let tile = if let ContextTarget::PhoneTile { tile } = target {
-                    Some(self.phone.iter().flatten().find(|t| t.id == tile).ok_or("The tool no longer exists")?)
-                } else { None };
+                    Some(grid.tiles.iter().find(|t| t.id == tile).ok_or("The tool no longer exists")?)
+                } else {
+                    None
+                };
                 let mut items = Vec::new();
-                if let Some(tile) = tile { items.push(ContextMenuItem::command(localization.text(MessageId::WORKSPACE_REMOVE_TOOL_MENU).to_string(), UiAction::Phone { action: crate::PhoneAction::RemoveTool { tile: tile.id } })); }
-                items.push(ContextMenuItem::command(localization.text(if tile.is_some() { MessageId::WORKSPACE_INSERT_TOOLS_MENU } else { MessageId::WORKSPACE_ADD_TOOLS_MENU }).to_string(),
-                    UiAction::Phone { action: crate::PhoneAction::InsertTools { before: tile.map(|t| t.id) } }));
-                (tile.map_or_else(String::new, |t| tool_choice_localized(t.control, localization).label), vec![items])
+                if let Some(tile) = tile
+                    && tile.kind.removable()
+                {
+                    items.push(ContextMenuItem::command(
+                        localization.text(MessageId::WORKSPACE_REMOVE_TOOL_MENU).to_string(),
+                        UiAction::Phone { action: crate::PhoneAction::RemoveTool { tile: tile.id } },
+                    ));
+                }
+                items.push(ContextMenuItem::command(
+                    localization.text(MessageId::WORKSPACE_INSERT_TOOLS_MENU).to_string(),
+                    UiAction::Phone { action: crate::PhoneAction::InsertTools { before: tile.map(|t| t.id) } },
+                ));
+                let title = match tile.map(|t| t.kind) {
+                    Some(crate::PhoneTileKind::Menu) => localization.text(MessageId::MENU_MAIN_MENU).to_string(),
+                    Some(crate::PhoneTileKind::Capy) => localization.text(MessageId::WORKSPACE_HEADER_CAPY).to_string(),
+                    Some(crate::PhoneTileKind::Control(control)) => tool_choice_localized(control, localization).label,
+                    None => String::new(),
+                };
+                (title, vec![items])
             }
             ContextTarget::Tile { panel, tile } => {
                 let p = self.panel(panel)?;
@@ -1704,7 +1723,7 @@ pub enum ToolDestination {
         panel: Panel,
         before: Option<u32>,
     },
-    Phone { before: Option<u32> },
+    Phone { before: Option<u32>, preset: WorkspacePreset },
     Header {
         zone: HeaderZone,
         before: Option<u32>,
@@ -1751,6 +1770,29 @@ pub struct ToolPicker {
     pub selected: Vec<ToolbarControl>,
     pub error: Option<CustomizationError>,
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PhoneGridInsertPreview {
+    pub cols: usize,
+    pub rows: usize,
+    pub tiles: Vec<crate::PhoneTileKind>,
+    pub insert_index: usize,
+    pub inserted_count: usize,
+}
+
+impl PhoneGridInsertPreview {
+    pub fn shape_for_max_cols(&self, max_cols: usize) -> (usize, usize) {
+        crate::phone_grid_shape(self.tiles.len(), max_cols)
+    }
+
+    pub fn visual_dimensions(&self, landscape: bool) -> (usize, usize) {
+        if landscape { (self.rows, self.cols) } else { (self.cols, self.rows) }
+    }
+
+    pub fn cell_position(&self, index: usize, landscape: bool, swapped: bool) -> (usize, usize) {
+        crate::phone_grid_cell_position(index, self.cols, self.rows, landscape, swapped)
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ToolPickerView {
     pub dialog: crate::DialogIntent,
@@ -1767,6 +1809,8 @@ pub struct ToolPickerView {
     pub selected_label: String,
     pub can_confirm: bool,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone_preview: Option<PhoneGridInsertPreview>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1919,7 +1963,7 @@ pub(crate) fn control_view(state: &UiState, control: ToolbarControl, anchor: Opt
     };
     TileView {
         slider_style,
-        menu: resolved_control.opens_menu(),
+        menu: resolved_control.opens_menu() && !matches!(anchor, Some(DrawerAnchor::Phone { .. })),
         double_click: anchor.and_then(|anchor| resolved_control.double_click_action(anchor)),
         tears_bubble: crate::BubbleSource::tears_without_hold(control),
         has_variants: control.has_variants(),
@@ -1973,13 +2017,27 @@ pub(crate) fn panel_view(state: &UiState, panel: Panel, copy: &PanelCopy) -> Res
 }
 impl ToolPicker {
     fn remaining(&self, layout: &DockLayout) -> Option<usize> {
-        matches!(self.destination, ToolDestination::Phone { .. }).then(||
-            crate::PhoneLayout::MAX_TOOLS.saturating_sub(layout.phone.iter().flatten().filter(|t| t.control != ToolbarControl::Divider).count()))
+        match self.destination {
+            ToolDestination::Phone { preset, .. } => {
+                Some(crate::PhoneLayout::MAX_TILES.saturating_sub(layout.effective_phone_grid(preset).tiles.len()))
+            }
+            _ => None,
+        }
+    }
+    fn phone_has_capy(&self, layout: &DockLayout) -> bool {
+        match self.destination {
+            ToolDestination::Phone { preset, .. } => {
+                layout.effective_phone_grid(preset).tiles.iter().any(|t| t.kind == crate::PhoneTileKind::Capy)
+            }
+            _ => false,
+        }
     }
     fn accepts(&self, layout: &DockLayout, control: ToolbarControl) -> bool {
-        self.remaining(layout).is_none_or(|remaining| crate::phone::tool_allowed(control)
-            && (control == ToolbarControl::Divider || self.selected.contains(&control)
-                || self.selected.iter().filter(|c| **c != ToolbarControl::Divider).count() < remaining))
+        self.remaining(layout).is_none_or(|remaining| {
+            crate::phone::tool_allowed(control)
+                && (crate::phone::picker_control_to_phone_tile(control) != crate::PhoneTileKind::Capy || !self.phone_has_capy(layout))
+                && (self.selected.contains(&control) || self.selected.len() < remaining)
+        })
     }
     pub(crate) fn validate(&self, layout: &DockLayout, localization: &Localizer) -> Result<(), String> {
         self.validate_refusal(layout).map_err(|reason| reason.message(localization))
@@ -2001,14 +2059,19 @@ impl ToolPicker {
                     return Err(CustomizationErrorSource::Message(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TARGET_TOOL_NO_LONGER_EXISTS));
                 }
             }
-            ToolDestination::Phone { before } => {
-                if before.is_some_and(|id| !layout.phone.iter().flatten().any(|t| t.id == id)) {
+            ToolDestination::Phone { before, preset } => {
+                let grid = layout.effective_phone_grid(*preset);
+                if before.is_some_and(|id| !grid.tiles.iter().any(|t| t.id == id)) {
                     return Err(CustomizationErrorSource::Message(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THE_TARGET_TOOL_NO_LONGER_EXISTS));
                 }
-                if self.selected.iter().any(|control| !crate::phone::tool_allowed(*control)) {
+                if self.selected.iter().any(|control| {
+                    !crate::phone::tool_allowed(*control)
+                        || (crate::phone::picker_control_to_phone_tile(*control) == crate::PhoneTileKind::Capy
+                            && grid.tiles.iter().any(|t| t.kind == crate::PhoneTileKind::Capy))
+                }) {
                     return Err(CustomizationErrorSource::Message(MessageId::WORKSPACE_REFUSAL_CUSTOMIZATION_THIS_TOOL_IS_NOT_AVAILABLE));
                 }
-                if self.selected.iter().filter(|c| **c != ToolbarControl::Divider).count() > self.remaining(layout).unwrap() {
+                if self.selected.len() > self.remaining(layout).unwrap() {
                     return Err(CustomizationErrorSource::Message(MessageId::WORKSPACE_PHONE_TOOL_LIMIT));
                 }
             }
@@ -2036,11 +2099,20 @@ impl ToolPicker {
             _ => None,
         };
         let words = crate::search::normalize(&self.query);
+        let phone = matches!(self.destination, ToolDestination::Phone { .. });
+        let phone_has_capy = self.phone_has_capy(layout);
         let choices: Vec<_> = tool_catalog_localized(platform, localization)
             .into_iter()
             .filter(|c| !matches!(self.destination, ToolDestination::Header { .. }) || !c.control.is_component())
-            .filter(|c| !matches!(self.destination, ToolDestination::Phone { .. }) || crate::phone::tool_allowed(c.control))
+            .filter(|c| {
+                !phone
+                    || (crate::phone::tool_allowed(c.control)
+                        && (!phone_has_capy || crate::phone::picker_control_to_phone_tile(c.control) != crate::PhoneTileKind::Capy))
+            })
             .filter_map(|mut choice| {
+                if phone && crate::phone::picker_control_to_phone_tile(choice.control) == crate::PhoneTileKind::Capy {
+                    choice.label = localization.text(MessageId::WORKSPACE_HEADER_CAPY).to_string();
+                }
                 choice.selected = self.selected.contains(&choice.control);
                 let english = canonical_tool_choice(choice.control);
                 let text = crate::search::normalize(&format!("{} {} {} {}", choice.label, choice.description, english.label, english.description));
@@ -2050,6 +2122,37 @@ impl ToolPicker {
                     .then_some(choice)
             })
             .collect();
+        let phone_preview = match &self.destination {
+            ToolDestination::Phone { before, preset } => {
+                let grid = layout.effective_phone_grid(*preset);
+                let insert_index = before
+                    .and_then(|id| grid.tiles.iter().position(|t| t.id == id))
+                    .unwrap_or(grid.tiles.len());
+                let room = crate::PhoneLayout::MAX_TILES.saturating_sub(grid.tiles.len());
+                let inserted: Vec<crate::PhoneTileKind> = self
+                    .selected
+                    .iter()
+                    .copied()
+                    .take(room)
+                    .map(crate::phone::picker_control_to_phone_tile)
+                    .collect();
+                let inserted_count = inserted.len();
+                let mut tiles: Vec<crate::PhoneTileKind> =
+                    Vec::with_capacity(grid.tiles.len() + inserted_count);
+                tiles.extend(grid.tiles[..insert_index].iter().map(|t| t.kind));
+                tiles.extend(inserted);
+                tiles.extend(grid.tiles[insert_index..].iter().map(|t| t.kind));
+                let (cols, rows) = crate::phone_grid_shape(tiles.len(), 7);
+                Some(PhoneGridInsertPreview {
+                    cols,
+                    rows,
+                    tiles,
+                    insert_index,
+                    inserted_count,
+                })
+            }
+            _ => None,
+        };
         ToolPickerView {
             dialog: crate::DialogIntent::editor(Some(crate::DialogPrimary::Action)),
             title: if matches!(self.destination, ToolDestination::Header { .. }) {
@@ -2071,7 +2174,7 @@ impl ToolPicker {
             disabled: choices.iter().filter(|choice| !self.accepts(layout, choice.control)).map(|choice| choice.control).collect(),
             choices,
             selected_count: self.selected.len(),
-            selected_label: if self.remaining(layout).is_some_and(|remaining| self.selected.iter().filter(|c| **c != ToolbarControl::Divider).count() >= remaining) {
+            selected_label: if self.remaining(layout).is_some_and(|remaining| self.selected.len() >= remaining) {
                 localization.text(MessageId::WORKSPACE_PHONE_TOOL_LIMIT).to_string()
             } else { let mut args = crate::FluentArgs::new(); args.set("count", self.selected.len()); localization.format(MessageId::WORKSPACE_PICKER_SELECTED, &args) },
             can_confirm: self.validate(layout, localization).is_ok(),
@@ -2082,6 +2185,7 @@ impl ToolPicker {
                 _ if !self.selected.is_empty() => self.validate(layout, localization).err(),
                 _ => None,
             }),
+            phone_preview,
         }
     }
 }
@@ -2811,7 +2915,7 @@ impl CustomizationState {
                         ToolDestination::Insert { panel, before } => {
                             layout.insert_tools(*panel, *before, &picker.selected)
                         }
-                        ToolDestination::Phone { before } => layout.insert_phone_tools(*before, &picker.selected),
+                        ToolDestination::Phone { before, preset } => layout.insert_phone_tools(*preset, *before, &picker.selected),
                         ToolDestination::Header { zone, before } => layout.header.add(
                             *zone,
                             *before,

@@ -49,7 +49,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.brush_history.seed(preset, &self.tools.values(preset));
                 let dismiss_drawer = self.phone_layout().is_some()
                     || self.state.customization.drawer.as_ref().is_some_and(ContentDrawer::is_picker);
-                if !anchored && dismiss_drawer && self.state.customization.drawer.take().is_some() {
+                if self.phone_layout().is_some() {
+                    let keep = if anchored {
+                        Some(crate::PhoneSheetKind::Drawer(crate::PhoneDrawerAnchor::Sheet))
+                    } else {
+                        Some(crate::PhoneSheetKind::BrushSettings)
+                    };
+                    extra_regions |= self.close_phone_sheets_except(keep);
+                } else if !anchored && dismiss_drawer && self.state.customization.drawer.take().is_some() {
                     extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
                 }
                 self.refresh_commands();
@@ -1349,21 +1356,20 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn compute_brush_settings_bounds(&self, extent: [f32; 2], viewport: [f32; 2], available: bool) -> (Bounds, bool, bool) {
         if let Some(phone) = self.state.phone_presentation(viewport) {
-            let area = phone.work_area;
-            let height = if available {
-                (area.height * brush_settings::BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION)
-                    .round()
-                    .clamp(160.0_f32.min(area.height), area.height)
+            let sheet = phone.sheet_layout(true);
+            let bounds = if available {
+                sheet.open
             } else {
-                extent[1].clamp(48.0, 96.0).min(area.height)
+                let area = sheet.open;
+                let height = extent[1].clamp(48.0, 96.0).min(area.height);
+                Bounds {
+                    x: area.x,
+                    y: area.y + area.height - height,
+                    width: area.width,
+                    height,
+                }
             };
-            let bounds = Bounds {
-                x: area.x,
-                y: area.y + area.height - height,
-                width: area.width,
-                height,
-            };
-            return (bounds, true, true);
+            return (bounds, false, true);
         }
         let layout = self.layout(viewport);
         let area = self.brush_settings_drag_area(viewport);
@@ -1447,9 +1453,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && let Some(placed) = self.state.customization.drawer_placement(drawer, &self.layout_resolve_input(), viewport, &[])
                 {
                     let phone = self.state.phone_presentation(viewport).is_some();
-                    let narrow = phone
-                        || (!drawer.picker.is_some_and(DrawerPicker::is_single_column)
-                            && placed.bounds.width < brush_settings::BRUSH_SETTINGS_MIN_WIDTH);
+                    let narrow = !phone
+                        && !drawer.picker.is_some_and(DrawerPicker::is_single_column)
+                        && placed.bounds.width < brush_settings::BRUSH_SETTINGS_MIN_WIDTH;
                     tile_scale = (!phone).then_some(placed.tile_scale).flatten();
                     let session = self.brush_settings.as_mut().unwrap();
                     session.frame.bounds = Some(placed.bounds);

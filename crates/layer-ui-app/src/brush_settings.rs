@@ -123,6 +123,9 @@ fn choice_items(option: &ToolOption) -> &[layer_ui::ToolSetItem] {
 }
 
 pub(crate) fn floating_visible(ctx: &CapyCtx<'_>) -> bool {
+    if ctx.frame().resolved.is_some_and(|r| r.phone.is_some()) {
+        return ctx.state().phone.sheet.owns(|kind| kind == layer_ui::PhoneSheetKind::BrushSettings);
+    }
     ctx.frame().snapshot.is_some_and(|snap| snap.brush_settings.as_ref().is_some_and(|v| !v.anchored))
 }
 
@@ -492,6 +495,68 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
 
 pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
     let Some(mount) = out.mount_id(&ComponentKey::BrushSettings) else { return };
+    if let Some(phone) = inputs.read(|ctx| ctx.frame().resolved.and_then(|r| r.phone.clone())) {
+        if !inputs.read(|ctx| ctx.state().phone.sheet.owns(|k| k == layer_ui::PhoneSheetKind::BrushSettings)) { return; }
+        let _bs_view = inputs.read_shared(|ctx| {
+            let s = ctx.state().phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::BrushSettings).or(ctx.frame().snapshot)?;
+            s.brush_settings.clone()
+        });
+        let _snap_key = inputs.read(|ctx| {
+            let s = ctx.state().phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::BrushSettings).or(ctx.frame().snapshot)?;
+            Some((
+                s.revision,
+                crate::phone::filter_try_bar(s).map(|b| (b.context, b.key.clone(), b.items.len(), b.completion.len())),
+            ))
+        });
+        let _layout_ext = inputs.read(move |ctx| {
+            crate::phone::sheet_retained_key(ctx, &phone, layer_ui::PhoneSheetKind::BrushSettings, ctx.state().phone.keyboard_focused)
+        });
+        let _theme = inputs.read(|ctx| ctx.frame().theme);
+        let _scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
+        let _open_footer_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
+        let _bs_key = inputs.read(|ctx| (
+            ctx.state().brush_settings.search_open,
+            ctx.state().brush_settings.library.search_open,
+            ctx.state().brush_settings.pad,
+            ctx.state().brush_settings.dynamics.open_key(),
+            ctx.state().brush_settings.numeric.editing_id().copied(),
+            ctx.state().brush_settings.form.has_contact(),
+        ));
+        inputs.publish((out, mount), |ctx, (out, mount)| {
+            let (frame, state) = (ctx.frame(), ctx.state());
+            let Some(phone) = frame.resolved.and_then(|r| r.phone.as_ref()) else { return };
+            let Some(snap) = state.phone.sheet.retiring_snapshot(|k| k == layer_ui::PhoneSheetKind::BrushSettings).or(frame.snapshot) else { return };
+            let open_menu = crate::overlays::open_canvas_menu(state);
+            let (presented, built) = crate::phone::paint_phone_sheet(
+                out, state, &frame.theme, phone, layer_ui::PhoneSheetKind::BrushSettings, snap, frame.now_ns, true,
+                |out, _, local, content, filter_footer| {
+                    let (mut parts, tile_requests) = paint_panel(ctx, snap, out, mount, &frame.theme, PanelHost::Embedded { parent: FloatingPanelId::BrushSettings.node() }, Some(content))?;
+                    if let Some((bar, footer)) = filter_footer {
+                        layer_ui_kit::components::header::overlays::mount_edge_sheet_filter_footer(
+                            out, &mut parts, ComponentKey::BrushSettings, mount, &frame.theme, footer, bar, open_menu,
+                            FloatingPanelId::BrushSettings.node(), crate::phone::bind_phone_footer_part,
+                        );
+                    }
+                    if let Some(grip_hit) = crate::phone::clear_grip_hit(local) {
+                        let grip = OverlayPart::Form(part(BrushItem::Grip, FormTarget::Activate));
+                        let hit = parts.register_hit(mount, grip.part_key(), grip);
+                        out.hit_unconditional_cursor(grip_hit, ctk_scene::CursorIcon::Grab, hit);
+                    }
+                    Some((parts, tile_requests))
+                },
+            );
+            if !presented.retiring {
+                out.a11y_owned(Some(layer_ui_kit::components::header::ids::ROOT_NODE_ID), FloatingPanelId::BrushSettings.node(), ComponentKey::BrushSettings, || {
+                    let label = snap.brush_settings.as_deref().map_or("", |v| v.title.as_ref());
+                    ctk::a11y::container_node(accesskit::Role::Dialog, "floating-panel", label, ctk::a11y::ak_rect(presented.sample.open_rect), Vec::new())
+                });
+            }
+            let Some((parts, tile_requests)) = built else { return };
+            state.requested_tile_images.borrow_mut().extend(tile_requests);
+            state.parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
+        });
+        return;
+    }
     let ctx = inputs.current_frame();
     let frame = ctx.frame();
     let Some(snap) = frame.snapshot else { return };
@@ -579,7 +644,7 @@ fn paint_panel(
             })
     }).flatten();
     if let Some((title, lib_search, show_add)) = library_header {
-        let compact = view.narrow || view.phone;
+        let compact = view.narrow;
         let add_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_ADD_MENU);
         let search_open = lib_search.is_some() && state.brush_settings.library.search_open;
         let search_clear = search_open.then(|| tool(
@@ -1254,8 +1319,25 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
 }
 
 fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent, down: bool) -> Update<AppIntent> {
+    if let Some(h) = hit && let Some(upd) = crate::phone::overlay_footer_pointer_update(ctx, h, ev) {
+        return upd;
+    }
     let pressed = hit.filter(|_| down)
         .and_then(|h| ctx.parts().with_overlay(h, |p| match p { OverlayPart::Form(part) => Some(*part), _ => None }).flatten());
+    let pressed_card = hit.filter(|_| down)
+        .is_some_and(|h| ctx.parts().with_overlay(h, |p| matches!(p, OverlayPart::DialogCard)) == Some(true));
+    if ctx.layout().resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
+        let on_grip = pressed.is_some_and(|part| part.item == item(BrushItem::Grip))
+            || (pressed_card && {
+                let theme = ctx.state().frame_theme(None);
+                let header_h = FloatingPanel::<DialogItem, PropertyTarget>::brush_header_height(&theme);
+                crate::phone::sheet_title_drag_hit(ctx.state(), ctx.layout(), ev.pos, header_h)
+            });
+        if ctx.state().phone.sheet.is_held() || on_grip {
+            let layout = ctx.layout_arc();
+            return crate::phone::handle_sheet_grip_pointer(ctx.state_mut(), &layout, ev, on_grip, false);
+        }
+    }
     let viewport = ctx.layout().viewport;
     let scale = ctx.layout().scale;
     let grip = pressed.filter(|part| part.item == item(BrushItem::Grip))

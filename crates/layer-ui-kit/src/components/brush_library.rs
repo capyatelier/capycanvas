@@ -59,6 +59,24 @@ impl LibraryDesktopLayout {
     }
 }
 
+pub struct LibraryPhoneLayout;
+
+impl LibraryPhoneLayout {
+    pub const SIDEBAR_FRACTION: f32 = 0.36;
+    pub const SIDEBAR_MIN: f32 = 104.0;
+    pub const SIDEBAR_MAX: f32 = 144.0;
+
+    pub fn compute(rect: Rect, _theme: &CapyTheme) -> LibraryDesktopLayout {
+        let side_w = (rect.width * Self::SIDEBAR_FRACTION)
+            .clamp(Self::SIDEBAR_MIN, Self::SIDEBAR_MAX)
+            .round()
+            .min(rect.width.max(0.0));
+        let sidebar = Rect::new(rect.x, rect.y, side_w, rect.height);
+        let main = Rect::new(sidebar.max_x(), rect.y, (rect.width - side_w).max(0.0), rect.height);
+        LibraryDesktopLayout { sidebar, sets_viewport: sidebar, main }
+    }
+}
+
 pub struct LibraryNarrowLayout {
     pub strip_viewport: Rect,
     pub main: Rect,
@@ -244,4 +262,32 @@ pub fn paint_library_drag_overlay<T, O>(
 ) {
     let ghost = Rect::new(pos[0] + 10.0, pos[1] - 14.0, bl::DRAG_GHOST_WIDTH, 32.0);
     paint_layer_drag_ghost(out, theme, ghost, label);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phone_library_layout_uses_compact_two_columns_without_changing_desktop() {
+        let theme = CapyTheme::dark_default();
+        for (width, expected_side, expected_main) in [
+            (304.0_f32, 109.0_f32, 195.0_f32),
+            (374.0_f32, 135.0_f32, 239.0_f32),
+            (450.0_f32, 144.0_f32, 306.0_f32),
+            (240.0_f32, 104.0_f32, 136.0_f32),
+        ] {
+            let rect = Rect::new(8.0, 20.0, width, 360.0);
+            let phone = LibraryPhoneLayout::compute(rect, &theme);
+            assert_eq!(phone.sidebar, Rect::new(8.0, 20.0, expected_side, 360.0));
+            assert_eq!(phone.sets_viewport, phone.sidebar);
+            assert_eq!(phone.main, Rect::new(8.0 + expected_side, 20.0, expected_main, 360.0));
+        }
+
+        let desktop_rect = Rect::new(0.0, 0.0, 600.0, 480.0);
+        let desktop = LibraryDesktopLayout::compute(desktop_rect, &theme);
+        let expected_desktop_side = theme.metrics.drawer.sidebar_width.min((600.0_f32 * 0.42).max(120.0));
+        assert_eq!(desktop.sidebar.width, expected_desktop_side);
+        assert_eq!(desktop.main.width, 600.0 - expected_desktop_side);
+    }
 }

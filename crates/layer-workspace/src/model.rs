@@ -534,8 +534,11 @@ pub(crate) fn admit_revision(revision: &mut LayoutRevision) -> Result<(), StoreE
     revision.retain_admitted();
     revision.validate(&revision.id).map_err(|_| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::ThisLayoutVersionIsNoLongerRetained))
 }
-pub(crate) fn resolve_phone(workspace: &str, layout: &mut DockLayout) -> Result<(), StoreError> {
-    layout.resolve_phone_defaults(phone_preset(workspace)).map_err(StoreError::invalid)
+pub(crate) fn resolve_phone(_workspace: &str, layout: &mut DockLayout) -> Result<(), StoreError> {
+    if layout.phone_grid.is_some() {
+        layout.validate().map_err(StoreError::invalid)?;
+    }
+    Ok(())
 }
 pub(crate) fn resolve_gallery(workspace: &str, layout: &mut DockLayout) -> Result<(), StoreError> {
     if let Some((_, preset)) = DEFAULT_WORKSPACES.iter().find(|(key, _)| *key == workspace) {
@@ -547,12 +550,6 @@ pub(crate) fn resolve_settings_presentation(workspace: &str, layout: &mut DockLa
     if let Some((_, preset)) = DEFAULT_WORKSPACES.iter().find(|(key, _)| *key == workspace) {
         layout.resolve_settings_defaults(*preset);
     }
-}
-fn phone_preset(id: &str) -> layer_ui::WorkspacePreset {
-    DEFAULT_WORKSPACES
-        .iter()
-        .find(|(key, _)| *key == id)
-        .map_or(layer_ui::WorkspacePreset::Painter, |(_, preset)| *preset)
 }
 fn validate_item(id: &str, metadata: &Metadata, kind: ItemKind, working: Option<&WorkspaceWorkingState>) -> Result<(), StoreError> {
     if id.is_empty() || id.len() > 128 {
@@ -842,6 +839,8 @@ pub struct ItemSummary {
     pub metadata: Metadata,
     pub generations: Generations,
     pub claim: Option<Claim>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_grid: Option<layer_ui::PhoneGridLayout>,
 }
 
 impl ItemSummary {

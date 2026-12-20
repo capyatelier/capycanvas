@@ -1432,17 +1432,20 @@ impl<R: CanvasRenderer> UiSession<R> {
         view.refresh_detail();
     }
 
-    pub(super) fn open_command_search(&mut self) -> Result<(), String> {
+    pub(super) fn open_command_search(&mut self) -> Result<u32, String> {
         self.require_idle()?;
+        let closed = if self.phone_layout().is_some() {
+            self.close_phone_sheets_except(Some(crate::PhoneSheetKind::CommandSearch))
+        } else {
+            0
+        };
         self.command_search.entries = self.catalog_entries();
         self.command_search.epoch = self.state.document_file.epoch;
-        // Popup keyboard grabs may own the opener's release. A new native
-        // focus owner must not inherit the canvas's pressed-key repeat set.
         self.interaction.keys.clear();
         self.interaction.navigation = None;
         self.state.command_search = Some(CommandSearchView::default());
         self.search_commands(String::new());
-        Ok(())
+        Ok(closed)
     }
 
     fn search_commands(&mut self, query: String) {

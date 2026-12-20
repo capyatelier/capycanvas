@@ -225,7 +225,7 @@ pub(crate) fn measure_bubble_card(snapshot: &UiSnapshot, card: &layer_ui::Bubble
     (layers_height(snapshot, !card.full, metrics).1, properties_height(snapshot, width, metrics))
 }
 pub(crate) struct PanelEventCtx<'a> {
-    pub panel_mount: MountId, pub is_primary: bool,
+    pub panel_mount: MountId, pub is_primary: bool, pub phone_active: bool,
     pub snapshot: Option<&'a UiSnapshot>, pub hits: &'a SceneHits, pub parts: &'a ScenePartTables,
     pub scroll_offsets: &'a [ScrollHitOffset], pub scroll_bindings: &'a ScrollBindings,
     pub scale: f32, pub double_click: ctk::DoubleClickPolicy, pub next_action_seq: &'a mut u64,

@@ -74,8 +74,8 @@ fn escape_cancels_pending_transform_and_retires_its_drawer_together() {
         invoke(&mut s, CommandId::ScaleRotate);
         s.set_transform_control("transform_angle", 0.3).unwrap();
         let anchor = if viewport[0] < 480 {
-            s.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(None, &[control])).unwrap();
-            let tile = s.state.workspace.layout.phone.as_ref().unwrap().iter().find(|tile| tile.control == control).unwrap().id;
+            s.try_mutate_session(|m| m.workspace.layout.insert_phone_tools(WorkspacePreset::Painter, None, &[control])).unwrap();
+            let tile = s.state.effective_phone_grid().tiles.iter().find(|tile| tile.kind == crate::PhoneTileKind::Control(control)).unwrap().id;
             DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) }
         } else {
             let panel = s.state.workspace.layout.panel(Panel::Commands).unwrap();
@@ -402,6 +402,7 @@ fn canvas_bar_layout_fits_items_and_clears_the_transform_handles() {
 #[test]
 fn canvas_bar_stays_in_the_window_when_docks_leave_no_work_area() {
     let mut s = filled_selection_session();
+    s.state.phone.platform = Some(Platform::Windows);
     s.set_viewport([360., 640.], [360, 640]).unwrap();
     assert!(s.layout([360., 640.]).work_area.width < 200., "the docks fill a phone-width window");
     invoke(&mut s, CommandId::ScaleRotate);

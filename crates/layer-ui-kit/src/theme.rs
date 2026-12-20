@@ -1147,6 +1147,76 @@ impl DrawerMetrics {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhoneMotionTokens {
+    pub edge_sheet_spring: ctk::SpringParams,
+    pub edge_sheet_fling: f32,
+    pub edge_slider_in: ctk::SpringParams,
+    pub edge_slider_out: ctk::SpringParams,
+    pub workspace_pager_spring: ctk::SpringParams,
+    pub workspace_pager_fling: f32,
+    pub workspace_pager_resistance: f32,
+    pub menu_back_fling: f32,
+    pub name_bar_hold_ns: u64,
+}
+
+impl PhoneMotionTokens {
+    pub const DEFAULT: Self = Self {
+        edge_sheet_spring: ctk::SpringParams::new(0.9, 1.0, 700.0),
+        edge_sheet_fling: 800.0,
+        edge_slider_in: ctk::SpringParams::new(1.0, 1.0, 580.0),
+        edge_slider_out: ctk::SpringParams::new(1.0, 1.0, 240.0),
+        workspace_pager_spring: ctk::settle::CAROUSEL_SPRING,
+        workspace_pager_fling: 300.0,
+        workspace_pager_resistance: 0.10,
+        menu_back_fling: 300.0,
+        name_bar_hold_ns: 700_000_000,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PhoneSliderChannelTokens {
+    pub backing_expand: f32,
+    pub backing_alpha_light: f32,
+    pub backing_alpha_dark: f32,
+    pub size_alpha_light: f32,
+    pub size_alpha_dark: f32,
+    pub strength_low_alpha_light: f32,
+    pub strength_high_alpha_light: f32,
+    pub strength_low_alpha_dark: f32,
+    pub strength_high_alpha_dark: f32,
+}
+
+impl PhoneSliderChannelTokens {
+    pub const DEFAULT: Self = Self {
+        backing_expand: 1.4,
+        backing_alpha_light: 0.64,
+        backing_alpha_dark: 0.70,
+        size_alpha_light: 0.46,
+        size_alpha_dark: 0.46,
+        strength_low_alpha_light: 0.40,
+        strength_high_alpha_light: 0.56,
+        strength_low_alpha_dark: 0.38,
+        strength_high_alpha_dark: 0.56,
+    };
+
+    pub const fn backing_alpha(self, dark: bool) -> f32 {
+        if dark { self.backing_alpha_dark } else { self.backing_alpha_light }
+    }
+
+    pub const fn size_alpha(self, dark: bool) -> f32 {
+        if dark { self.size_alpha_dark } else { self.size_alpha_light }
+    }
+
+    pub const fn strength_alphas(self, dark: bool) -> (f32, f32) {
+        if dark {
+            (self.strength_low_alpha_dark, self.strength_high_alpha_dark)
+        } else {
+            (self.strength_low_alpha_light, self.strength_high_alpha_light)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapyMetrics {
     pub typography: TypographyTokens,
     pub display: DisplayType,
@@ -1158,6 +1228,8 @@ pub struct CapyMetrics {
     pub icons: IconNames,
     pub elevation: ElevationTokens,
     pub motion: MotionTokens,
+    pub phone_motion: PhoneMotionTokens,
+    pub phone_slider_channel: PhoneSliderChannelTokens,
     pub tab_bar_height: f32,
     pub tile_size: f32,
     pub tile_gap: f32,
@@ -1369,6 +1441,8 @@ impl CapyMetrics {
                 expanded_opacity: m.expanded_shadow_opacity,
             },
             motion: MotionTokens { emphasized: Duration::from_millis(PANEL_EXPANSION_MS as u64), shared_element_radius: SURFACE_RADIUS, ..MotionTokens::DEFAULT },
+            phone_motion: PhoneMotionTokens::DEFAULT,
+            phone_slider_channel: PhoneSliderChannelTokens::DEFAULT,
             tab_bar_height: TAB_BAR_HEIGHT,
             tile_size: TILE_SIZE,
             tile_gap: TILE_GAP,

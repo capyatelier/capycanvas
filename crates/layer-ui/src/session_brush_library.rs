@@ -408,12 +408,26 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .then(|| crate::ContentDrawer::for_control_in(control, crate::DrawerAnchor::Header { id: entry.id }, fixed).ok())
                     .flatten()
             }),
-            crate::DrawerAnchor::Phone { .. } => layout.phone.as_deref().and_then(|tiles| tiles.iter().find_map(|tile| {
-                let control = self.state.resolve_group(tile.control).map_or(tile.control, |(_, _, _, resolved)| resolved);
-                (control.drawer_brush_family_in(fixed) == Some(family))
-                    .then(|| crate::ContentDrawer::for_control_in(control, crate::DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile.id) }, fixed).ok())
-                    .flatten()
-            })),
+            crate::DrawerAnchor::Phone { .. } => {
+                let grid = self.state.effective_phone_grid();
+                let tile_anchor = grid.tiles.iter().find_map(|tile| {
+                    let raw = tile.kind.control()?;
+                    let control = self.state.resolve_group(raw).map_or(raw, |(_, _, _, resolved)| resolved);
+                    let matches = control.drawer_brush_family_in(fixed) == Some(family)
+                        || (family == BrushSetFamily::Sculpt
+                            && matches!(raw, crate::ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Blend }));
+                    matches.then_some(crate::DrawerAnchor::Phone {
+                        anchor: crate::PhoneDrawerAnchor::Tool(tile.id),
+                    })
+                });
+                let next_anchor = tile_anchor.unwrap_or(crate::DrawerAnchor::Phone {
+                    anchor: crate::PhoneDrawerAnchor::Sheet,
+                });
+                Some(crate::ContentDrawer::for_picker(
+                    crate::DrawerPicker::Brush { family },
+                    next_anchor,
+                ))
+            }
             crate::DrawerAnchor::Tile { panel, .. } => layout.panel(*panel).ok().and_then(|p| p.tiles().iter().find_map(|tile| {
                 let control = self.state.resolve_group(tile.control).map_or(tile.control, |(_, _, _, resolved)| resolved);
                 (control.drawer_brush_family_in(fixed) == Some(family))
@@ -455,8 +469,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             None => {
-                if self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
-                    extra |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
+                if self.phone_layout().is_some() {
+                    extra |= self.close_phone_sheets_except(Some(crate::PhoneSheetKind::BrushSettings));
                 }
                 false
             }
@@ -630,7 +644,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                         (s.page, s.browsing_tool, s.family, s.source, s.focused, s.undo_focus) =
                             (LibraryPage::Library, tool, family, LibrarySource::Set { set }, true, true);
                         (s.naming, s.renaming_set, s.search_return_source, s.highlight_brush, s.highlight_set) = (false, None, None, None, None);
-                        if self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
+                        if self.phone_layout().is_some()
+                            && (self.state.customization.drawer.take().is_some() || std::mem::take(&mut self.state.phone.menu))
+                        {
                             extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
                         }
                         self.refresh_commands();
@@ -656,7 +672,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                         (s.page, s.focused, s.undo_focus, s.naming, s.renaming_set, s.highlight_brush, s.highlight_set) =
                             (LibraryPage::Brush, true, true, false, None, None, None);
                         self.brush_history.seed(id, &self.tools.values(id));
-                        if !anchored && self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
+                        if !anchored
+                            && self.phone_layout().is_some()
+                            && (self.state.customization.drawer.take().is_some() || std::mem::take(&mut self.state.phone.menu))
+                        {
                             extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
                         }
                         self.refresh_commands();

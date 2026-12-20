@@ -1075,8 +1075,9 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
         let radius = m.f.list_radius;
         for card in &layout.cards {
             let card = card.translate(rect.x, rect.y);
-            if card.intersect(visible.expand(radius)).is_empty() { continue; }
-            paint_card(ctx, theme, card, radius);
+            if let Some((clipped, radii)) = clip_card_to_viewport(card, visible, radius) {
+                paint_card_radii(ctx, theme, clipped, radii);
+            }
         }
         let row_motion = binding.rows;
         let rows = row_motion.map(|motion| {
@@ -1320,8 +1321,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let mut top = area.y;
                     let mut cells = Vec::with_capacity(rows.len());
                     let mut states = Vec::with_capacity(rows.len());
-                    if !m.panel && !rows.is_empty() {
-                        ctx.declare(area).radius(theme.metrics.radius.control).fill(c.card).finish();
+                    if !m.panel && !rows.is_empty()
+                        && let Some((clipped, radii)) = clip_card_to_viewport(area, visible, theme.metrics.radius.control)
+                    {
+                        ctx.declare(clipped).radii(radii).fill(c.card).finish();
                     }
                     for (index, row) in rows.iter().enumerate() {
                         let cell = Rect::new(area.x, top, area.width, m.ordered_height(&row.entry));
@@ -2616,10 +2619,14 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
 ) {
     let mut top = area.y;
     let last = entries.len().saturating_sub(1);
+    let visible = binding.clip.translate(0.0, ctx.scroll_y());
     for (index, entry) in entries.iter().enumerate() {
         let height = if trailing == Trailing::Next { m.boxed_entry_height(&FormEntry { detail: "", ..*entry }) } else { m.boxed_entry_height(entry) };
         let cell = Rect::new(area.x, top, area.width, height);
         top = cell.max_y();
+        if !visible.is_empty() && !ctx.declares_a11y() && cell.intersect(visible).is_empty() {
+            continue;
+        }
         if m.boxed && index > 0 {
             ctx.declare(Rect::new(cell.x, cell.y, cell.width, 1.0)).fill(theme.palette.card_shade).finish();
         }
@@ -2714,14 +2721,40 @@ fn paint_chips<O: Copy + Eq + Hash, I: Copy + Hash>(ctx: &mut PaintCtx<'_, Local
     }
 }
 
+fn clip_card_to_viewport(card: Rect, visible: Rect, radius: f32) -> Option<(Rect, Radii)> {
+    if visible.is_empty() {
+        return Some((card, Radii::uniform(radius)));
+    }
+    if card.intersect(visible.expand(radius)).is_empty() {
+        return None;
+    }
+    let top_clipped = card.y < visible.y - radius;
+    let top = if top_clipped { visible.y } else { card.y };
+    let top_r = if top_clipped { 0.0 } else { radius };
+    let max_bottom = top + visible.height + radius;
+    let bot_clipped = card.max_y() > visible.max_y() + radius || card.max_y() > max_bottom;
+    let bottom = if bot_clipped {
+        card.max_y().min(visible.max_y().max(top)).min(max_bottom)
+    } else {
+        card.max_y()
+    };
+    let bot_r = if bot_clipped { 0.0 } else { radius };
+    let height = (bottom - top).max(0.0);
+    (height > 0.0).then_some((Rect::new(card.x, top, card.width, height), Radii::new(top_r, top_r, bot_r, bot_r)))
+}
+
 pub(crate) fn paint_card<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, card: Rect, radius: f32) {
+    paint_card_radii(ctx, theme, card, Radii::uniform(radius));
+}
+
+fn paint_card_radii<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, card: Rect, radii: Radii) {
     let c = &theme.palette;
-    ctx.box_shadows(card, Radii::uniform(radius), &[
+    ctx.box_shadows(card, radii, &[
         BoxShadow { color: c.card_ring, offset: [0.0; 2], blur: 0.0, spread: 1.0 },
         BoxShadow { color: c.card_shadow, offset: [0.0, 1.0], blur: 3.0, spread: 1.0 },
         BoxShadow { color: c.card_far_shadow, offset: [0.0, 2.0], blur: 6.0, spread: 2.0 },
     ]);
-    ctx.declare(card).radius(radius).fill(c.card).finish();
+    ctx.declare(card).radii(radii).fill(c.card).finish();
 }
 
 fn paint_chip<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, chip: &FormChip<'_>, cell: Rect, state: Interaction, layout: SwatchLayout) {
@@ -2939,8 +2972,8 @@ pub struct FormHost<I: Eq + Hash> {
     swipe: Option<PageSwipeBack>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PageSwipeBack { swipe: ctk::DirectSwipe<u64>, spec: ctk::SwipeSpec, vertical: bool, back: Option<bool> }
+#[derive(Clone, Debug)]
+struct PageSwipeBack { swipe: ctk::DirectSwipe<u64>, spec: ctk::SettleSpec, vertical: bool, back: Option<bool> }
 
 impl<I: Eq + Hash> Default for FormHost<I> {
     fn default() -> Self {
@@ -2975,7 +3008,7 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
         if self.page.0 != page {
             self.direction = depth.cmp(&self.page.1);
             self.scroll = page_scroll("form", page);
-            self.swipe = self.swipe.filter(|swipe| swipe.back == Some(true) && swipe.swipe.payload == self.page.0);
+            self.swipe = self.swipe.take().filter(|swipe| swipe.back == Some(true) && swipe.swipe.payload == self.page.0);
         }
         if self.rail_page != rail_page {
             self.layer_scroll = page_scroll("form-layer", rail_page);
@@ -3051,26 +3084,34 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
 
     pub fn press_swipe(&mut self, origin: [f32; 2], travel: f32, sheet: bool, device_ns: u64, now_ns: u64) {
         let motion = crate::theme::CAPY_METRICS.motion;
-        let spec = if sheet { ctk::SwipeSpec::new(travel, motion.bottom_sheet).overshooting() } else { ctk::SwipeSpec::new(travel, motion.navigation) };
+        let spec = if sheet {
+            ctk::SettleSpec::stops(vec![0.0, travel], motion.bottom_sheet, 300.0).overshooting_below(travel * 0.1)
+        } else {
+            ctk::SettleSpec::stops(vec![0.0, travel], motion.navigation, 300.0)
+        };
         let swipe = ctk::DirectSwipe::press(self.page.0, origin[usize::from(sheet)], 1.0, 0.0, device_ns, now_ns);
         self.swipe = Some(PageSwipeBack { swipe, spec, vertical: sheet, back: None });
     }
 
     pub fn drag_swipe(&mut self, at: [f32; 2], device_ns: u64, now_ns: u64, reduced: bool) -> bool {
-        self.swipe.as_mut().is_some_and(|s| s.swipe.drag_swipe(&s.spec, at[usize::from(s.vertical)], device_ns, now_ns, reduced))
+        self.swipe.as_mut().is_some_and(|s| s.swipe.drag(&s.spec, at[usize::from(s.vertical)], device_ns, now_ns, reduced).is_some())
     }
 
     pub fn swipe_pointer(&mut self, event: &ctk::PointerEvent, reduced: bool) -> ctk::SwipeStep {
         let Some(swipe) = self.swipe.as_mut() else { return ctk::SwipeStep::Ignored };
-        let step = swipe.swipe.pointer(&swipe.spec, event, event.pos[usize::from(swipe.vertical)], reduced);
-        if let ctk::SwipeStep::Released(back) = step { swipe.back = Some(back); }
+        let step = swipe.swipe.pointer_immediate_cancel(&swipe.spec, event, event.pos[usize::from(swipe.vertical)], reduced);
+        match step {
+            ctk::SwipeStep::Released { index, .. } => swipe.back = Some(index > 0),
+            ctk::SwipeStep::Cancelled => swipe.back = Some(false),
+            ctk::SwipeStep::Ignored | ctk::SwipeStep::Held | ctk::SwipeStep::Moved => {}
+        }
         step
     }
 
-    pub fn swiping(&self) -> bool { self.swipe.is_some_and(|swipe| swipe.swipe.is_held()) }
+    pub fn swiping(&self) -> bool { self.swipe.as_ref().is_some_and(|swipe| swipe.swipe.is_held()) }
 
     pub fn page_swipe(&self) -> ctk::PageSwipe {
-        match self.swipe {
+        match self.swipe.as_ref() {
             None => ctk::PageSwipe::Rest,
             Some(swipe) => ctk::PageSwipe::Active {
                 settle: swipe.swipe.settle(),
@@ -3704,5 +3745,234 @@ mod tests {
         scroll.sync_offset(40.0, Some(200.0));
         let mut scrolled_bar = OrderedListDrag::pickup(0, &down, grab, bar_geo);
         assert_eq!(scrolled_bar.track::<()>(&at_mid, &mut scroll).1, Some(OrderedListStep::Dropped { from: 0, to: 2 }));
+    }
+
+    #[test]
+    fn dialog_page_and_bottom_sheet_swipes_cancel_immediately_without_spring_or_back() {
+        const MS: u64 = 1_000_000;
+        let vp = [400.0, 800.0];
+        let touch = |phase, pos, t| {
+            PointerEvent::from_source(ctk::PointerSource::Touch { id: 1 }, phase, pos, vp, t).with_device_ns(t)
+        };
+        for sheet in [false, true] {
+            for terminal in [PointerPhase::Cancel, PointerPhase::Leave] {
+                let mut host = FormHost::<u8>::default();
+                let origin = [40.0, 120.0];
+                host.press_swipe(origin, 400.0, sheet, 0, 0);
+                let pulled = if sheet { [origin[0], origin[1] + 100.0] } else { [origin[0] + 100.0, origin[1]] };
+                assert!(host.drag_swipe(pulled, 200 * MS, 200 * MS, false));
+                assert!(host.swiping());
+                let ctk::PageSwipe::Active { settle: before, back: None, .. } = host.page_swipe() else {
+                    panic!("expected active swipe");
+                };
+                assert!((before.sample(200 * MS) - 100.0).abs() < 1e-3);
+
+                let step = host.swipe_pointer(&touch(terminal, pulled, 216 * MS), false);
+                assert_eq!(step, ctk::SwipeStep::Cancelled);
+                assert!(!host.swiping());
+                let ctk::PageSwipe::Active { settle, back, left } = host.page_swipe() else {
+                    panic!("expected cancelled swipe state");
+                };
+                assert_eq!((back, left), (Some(false), false));
+                assert_eq!(settle.sample(216 * MS), 0.0);
+                assert_eq!(settle.sample(250 * MS), 0.0);
+                assert!(!settle.settling(216 * MS));
+                assert!(!settle.is_moving());
+            }
+        }
+    }
+
+    #[test]
+    fn sheet_insert_tools_card_contains_first_choice_text_bounds_quads_and_landscape_fits_four_choices() {
+        use ctk_scene::DrawCmd;
+        let theme = CapyTheme::light_default();
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let preview = layer_ui::PhoneGridInsertPreview {
+            cols: 7,
+            rows: 1,
+            tiles: vec![
+                layer_ui::PhoneTileKind::Control(layer_ui::ToolbarControl::Command {
+                    command: layer_ui::CommandId::DrawingBrush,
+                });
+                7
+            ],
+            insert_index: 6,
+            inserted_count: 1,
+        };
+        let pad = theme.metrics.form.sheet_margin;
+        let body_top = theme.metrics.form.header_height + theme.metrics.spacing.sm;
+        let portrait_body = Rect::new(pad, body_top, 390.0 - pad * 2.0, 844.0 - body_top);
+        let (_, portrait_form_r) = crate::components::phone_sheet::PhoneGridPreviewLayout::insert_tools_split(
+            portrait_body, &preview, 6, false, false, &theme,
+        );
+        let land_body = Rect::new(pad, body_top, 844.0 - pad * 2.0, 390.0 - body_top);
+        let (_, land_form_r) = crate::components::phone_sheet::PhoneGridPreviewLayout::insert_tools_split(
+            land_body, &preview, 7, true, false, &theme,
+        );
+
+        let mut labels: Vec<String> = Vec::with_capacity(130);
+        labels.push("Search Commands…".to_owned());
+        for i in 1..130 {
+            labels.push(format!("Tool {i}"));
+        }
+
+        struct PickerProbe<'a> {
+            theme: &'a CapyTheme,
+            loc: &'a layer_ui::Localizer,
+            rect: Rect,
+            scroll_y: f32,
+            labels: &'a [String],
+            pool: ctk::StableTransformPool<u64>,
+        }
+        impl Component for PickerProbe<'_> {
+            type Key = u8;
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = ();
+            type Target = LocalHit;
+            type Msg = ();
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+                let entries: Vec<FormEntry<'_>> = self.labels.iter().map(|label| FormEntry {
+                    label: label.as_str(),
+                    detail: "",
+                    icon: Some("tool-brush"),
+                    swatch: None,
+                    image: None,
+                    image_key: None,
+                    mask: false,
+                    selected: false,
+                    enabled: true,
+                    marked: false,
+                    warning: false,
+                }).collect();
+                let form = Form {
+                    blocks: vec![
+                        FormBlock::Row(FormRow {
+                            id: 1u8,
+                            label: "",
+                            description: "",
+                            control: FormControl::Field { field: None, placeholder: "Search tools", unit: "", steps: false },
+                            enabled: true,
+                        }),
+                        FormBlock::Break,
+                        FormBlock::Checks { id: 2u8, entries },
+                    ],
+                };
+                let mount = out.mount_id(&1).unwrap();
+                let mut bind = |part: FormPart<u8>, _: &str| (LocalHit::probe(mount, hash_key(part)), NodeId(hash_key(part) | 1));
+                let mut thumb = |_: &mut PaintCtx<'_, LocalHit, u8>, _: FormPart<u8>, _: Rect, _: f32| TransformId::ROOT;
+                let form_h = form.height(out, self.theme, self.rect.width, FormStyle::Sheet);
+                let mut scroll = ScrollView::new(ctk::ScrollAreaKey(7));
+                scroll.sync_offset(self.scroll_y, Some((form_h - self.rect.height).max(0.0)));
+                let reveal = ctk::ScrollbarReveal::default();
+                let area = ctk::DialogScrollArea {
+                    pool: &self.pool,
+                    key: 7u64,
+                    class: crate::CapyClass,
+                    viewport: self.rect,
+                    content_height: form_h,
+                    scrollbars: &reveal,
+                };
+                let scroll_hit = LocalHit::probe(mount, 999);
+                scroll.paint(out, self.theme, area, scroll_hit, |out, inner| {
+                    form.paint(out, self.theme, inner, FormStyle::Sheet, &mut FormBinding {
+                        owner: 1u8,
+                        parent: NodeId(1),
+                        clip: self.rect,
+                        bind: &mut bind,
+                        thumb: &mut thumb,
+                        rows: None,
+                        strip: None,
+                        loc: self.loc,
+                        missing_images: None,
+                        top_fade: false,
+                    });
+                });
+            }
+        }
+
+        let radius = theme.metrics.form.list_radius;
+        let scale = 3.0_f32;
+        for (name, vp, form_r) in [
+            ("portrait", [390.0, 844.0], portrait_form_r),
+            ("landscape", [844.0, 390.0], land_form_r),
+        ] {
+            for scroll_y in [0.0_f32, 10.0, 2500.0, 6200.0] {
+                let mut comps = Components::new();
+                comps.push(PickerProbe {
+                    theme: &theme,
+                    loc: &loc,
+                    rect: form_r,
+                    scroll_y,
+                    labels: &labels,
+                    pool: ctk::StableTransformPool::default(),
+                });
+                let mut assembly = SceneAssembly::new(TransformTree::new(), vp, scale, 0.0);
+                comps.build_scene(&(), vp, scale, &mut assembly.splice_target());
+                let max_h = form_r.height + radius + 0.5;
+                for cmd in &assembly.list.commands {
+                    match *cmd {
+                        DrawCmd::QuadSdf { rect, .. } | DrawCmd::ShadowSdf { rect, .. } => {
+                            assert!(
+                                rect.height <= max_h,
+                                "{name} scroll={scroll_y}: quad height {} exceeded viewport+radius ({max_h})",
+                                rect.height
+                            );
+                            assert!(
+                                rect.height * scale < 16_382.0,
+                                "{name} scroll={scroll_y}: physical quad height {} exceeded pack_half_u16 limit",
+                                rect.height * scale
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                if scroll_y == 0.0 {
+                    let cards: Vec<(Rect, Radii)> = assembly
+                        .list
+                        .commands
+                        .iter()
+                        .filter_map(|cmd| match *cmd {
+                            DrawCmd::QuadSdf { rect, radii, fill, .. } if fill == theme.palette.card.0 => Some((rect, radii)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(cards.len(), 2, "{name}: expected search card and choices card, got {cards:?}");
+                    let (choices_card, choices_radii) = cards[1];
+                    assert!(choices_radii.0[0] > 0.0 && choices_radii.0[1] > 0.0);
+                    let first_text = assembly
+                        .list
+                        .commands
+                        .iter()
+                        .find_map(|cmd| match cmd {
+                            DrawCmd::TextRun(run) if run.text.as_ref() == "Search Commands…" => Some(run.rect),
+                            _ => None,
+                        })
+                        .expect("first choice row text");
+                    assert!(
+                        choices_card.x <= first_text.x
+                            && first_text.max_x() <= choices_card.max_x()
+                            && choices_card.y <= first_text.y
+                            && first_text.max_y() <= choices_card.max_y(),
+                        "{name}: choices card {choices_card:?} must contain first choice text {first_text:?}"
+                    );
+                    let visible_rows = labels
+                        .iter()
+                        .filter(|label| {
+                            assembly.list.commands.iter().any(|cmd| match cmd {
+                                DrawCmd::TextRun(run) if run.text.as_ref() == label.as_str() => {
+                                    run.rect.y >= form_r.y && run.rect.max_y() <= form_r.max_y()
+                                }
+                                _ => false,
+                            })
+                        })
+                        .count();
+                    assert!(
+                        visible_rows >= 4,
+                        "{name}: expected at least 4 visible choice rows inside {form_r:?}, got {visible_rows}"
+                    );
+                }
+            }
+        }
     }
 }

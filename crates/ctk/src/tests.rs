@@ -630,6 +630,9 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         list: &mut list,
         hits: &mut hits,
         declared_scales: &mut Vec::new(),
+            declared_translations: &mut Vec::new(),
+            declared_settle_translations: &mut Vec::new(),
+            declared_opacities: &mut Vec::new(),
     };
     let offsets = subtree.splice_into([100.0, 50.0], false, true, &mut target, |_| Owner::PanelB);
     assert!(!offsets.clip.is_zero());
@@ -1046,6 +1049,9 @@ fn splice_toy_scene(
         list: &mut list,
         hits: &mut hits,
         declared_scales: &mut Vec::new(),
+            declared_translations: &mut Vec::new(),
+            declared_settle_translations: &mut Vec::new(),
+            declared_opacities: &mut Vec::new(),
     };
     host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target);
     (transforms, list, hits)
@@ -1639,6 +1645,9 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
             list: &mut list,
             hits: &mut hits,
             declared_scales: &mut Vec::new(),
+            declared_translations: &mut Vec::new(),
+            declared_settle_translations: &mut Vec::new(),
+            declared_opacities: &mut Vec::new(),
         };
         host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target);
     };
@@ -1710,6 +1719,9 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
             list: &mut list,
             hits: &mut hits,
             declared_scales: &mut Vec::new(),
+            declared_translations: &mut Vec::new(),
+            declared_settle_translations: &mut Vec::new(),
+            declared_opacities: &mut Vec::new(),
         };
         host.build_scene(&ctx, [400.0, 300.0], 1.0, &mut target);
     };
@@ -1786,6 +1798,9 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
         list: &mut list,
         hits: &mut hits,
         declared_scales: &mut Vec::new(),
+            declared_translations: &mut Vec::new(),
+            declared_settle_translations: &mut Vec::new(),
+            declared_opacities: &mut Vec::new(),
     };
     host.build_scene(&ctx, [300.0, 100.0], 1.0, &mut target);
     let _ = host.build_accessibility(
@@ -4520,6 +4535,9 @@ fn capture_displaced_subtree_flags_root_transform_moving() {
         let mut target = SubtreeSpliceTarget {
             transforms: &mut transforms, clips: &mut clips, effects: &mut effects, damage: &mut Vec::new(),
             scrolls: &mut scrolls, list: &mut list, hits: &mut hits, declared_scales: &mut Vec::new(),
+            declared_translations: &mut Vec::new(),
+            declared_settle_translations: &mut Vec::new(),
+            declared_opacities: &mut Vec::new(),
         };
         subtree.splice_into([20.0, 10.0], moving, true, &mut target, |_| ());
         transforms.resolve();
@@ -5064,4 +5082,476 @@ fn fixed_capture_cursor_policy_applies_to_hovering_sources_only() {
         &mut out,
     );
     assert_eq!(shell.desired_cursor(), CursorIcon::Default);
+}
+
+#[test]
+fn hit_touch_only_and_hit_non_touch_survive_retained_splicing() {
+    let mut b = SubtreeBuilder::<u8, u8>::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::default());
+    {
+        let mut ctx = crate::PaintCtx::from_builder(&mut b);
+        ctx.hit_touch_only(Rect::new(0.0, 40.0, 48.0, 48.0), 1);
+        ctx.hit_non_touch(Rect::new(0.0, 54.0, 20.0, 20.0), 2);
+    }
+    let mut asm = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
+    b.finish_owned(1, 0u8).splice_into([0.0, 0.0], false, true, &mut asm.splice_target(), |_| 0u8);
+    let (scene, hits) = asm.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &mut CompositorMotionState::new());
+
+    let halo_only = [36.0, 64.0];
+    let thumb = [10.0, 64.0];
+    let touch = PointerSource::Touch { id: 1 };
+    let pen = PointerSource::Pen { tool_id: 1 };
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+
+    assert!(scene.hit_regions.opaque_at_for(halo_only, true));
+    assert!(!scene.hit_regions.opaque_at_for(halo_only, false));
+    assert_eq!(hits.hit_test_owned_for(halo_only, touch).map(|(_, _, t, _)| *t), Some(1));
+    assert_eq!(hits.hit_test_owned_for(halo_only, pen), None);
+    assert_eq!(hits.hit_test_owned_for(halo_only, mouse), None);
+    assert_eq!(hits.hit_and_cursor(halo_only, &[], Some(touch)).map(|(h, _, _)| h.target), Some(1));
+    assert_eq!(hits.hit_and_cursor(halo_only, &[], Some(pen)), None);
+
+    assert!(scene.hit_regions.opaque_at_for(thumb, true));
+    assert!(scene.hit_regions.opaque_at_for(thumb, false));
+    assert_eq!(hits.hit_test_owned_for(thumb, touch).map(|(_, _, t, _)| *t), Some(1));
+    assert_eq!(hits.hit_test_owned_for(thumb, pen).map(|(_, _, t, _)| *t), Some(2));
+    assert_eq!(hits.hit_test_owned_for(thumb, mouse).map(|(_, _, t, _)| *t), Some(2));
+}
+
+#[test]
+fn page_stack_slide_opacity_fade_and_cached_translation_run_with_zero_rebuilds_and_exact_damage() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+    use crate::{
+        AnimProp, BuildInputs, Component, Components, CompositorMotionState, Curve, DialogPage,
+        MotionTokens, PageStack, PageSwipe, PaintCtx, PodDamageTracker, SceneAssembly,
+        StableTransformPool, StackLook, Tokens, Transition,
+    };
+    use ctk_scene::{Color, DrawCmd, Radii, Rect, TransformId, TransformTree};
+
+    const MS: u64 = 1_000_000;
+    let viewport = [390.0, 844.0];
+    let pane = Rect::new(12.0, 460.0, 366.0, 340.0);
+    let badge = Rect::new(115.0, 12.0, 160.0, 28.0);
+    let sheet_rect = Rect::new(0.0, 444.0, 390.0, 400.0);
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Env {
+        page: u64,
+        dir: std::cmp::Ordering,
+        fade_epoch: u64,
+        sheet_y: f32,
+        sibling_rev: u64,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Key { Menu, Badge, Sheet, Sibling }
+
+    enum Comp {
+        Menu { pool: StableTransformPool<u64>, builds: Rc<Cell<usize>>, pane: Rect },
+        Badge { builds: Rc<Cell<usize>>, rect: Rect },
+        Sheet { pool: StableTransformPool<u8>, builds: Rc<Cell<usize>>, rect: Rect },
+        Sibling { builds: Rc<Cell<usize>> },
+    }
+
+    impl Component for Comp {
+        type Key = Key;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = Env;
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> Key {
+            match self {
+                Self::Menu { .. } => Key::Menu,
+                Self::Badge { .. } => Key::Badge,
+                Self::Sheet { .. } => Key::Sheet,
+                Self::Sibling { .. } => Key::Sibling,
+            }
+        }
+
+        fn translation(&self, ctx: &Env) -> [f32; 2] {
+            match self {
+                Self::Sheet { .. } => [0.0, ctx.sheet_y],
+                _ => [0.0, 0.0],
+            }
+        }
+
+        fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, Key>) {
+            match self {
+                Self::Menu { pool, builds, pane } => {
+                    builds.set(builds.get() + 1);
+                    let page = inputs.read(|e| e.page);
+                    let dir = inputs.read(|e| e.dir);
+                    out.set_base_rect(*pane, false);
+                    let stack = PageStack {
+                        stack: 42,
+                        page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
+                        swipe: PageSwipe::Rest,
+                        look: StackLook::Slide { vertical: false, radii: Radii::ZERO },
+                        pool,
+                        key: |k| k,
+                    };
+                    stack.paint(out, &MotionTokens::DEFAULT, *pane, |ctx, _| {
+                        let fill = if page == 1 { Color::rgba(0.2, 0.4, 0.8, 1.0) } else { Color::rgba(0.8, 0.3, 0.2, 1.0) };
+                        ctx.declare(*pane).fill(fill).finish();
+                    });
+                }
+                Self::Badge { builds, rect } => {
+                    builds.set(builds.get() + 1);
+                    let fade_epoch = inputs.read(|e| e.fade_epoch);
+                    out.set_base_rect(*rect, false);
+                    if fade_epoch > 0 {
+                        let effect = out.alloc_effect(1.0);
+                        out.animate_opacity(
+                            "name-bar",
+                            effect,
+                            1.0,
+                            0.0,
+                            *rect,
+                            Transition::new(AnimProp::Opacity, Curve::EASE_OUT_CUBIC, Duration::from_millis(160)),
+                        );
+                        out.with_effect(effect, |ctx| {
+                            ctx.declare(*rect).fill(Color::WHITE).finish();
+                        });
+                    } else {
+                        out.declare(*rect).fill(Color::WHITE).finish();
+                    }
+                }
+                Self::Sheet { pool, builds, rect } => {
+                    builds.set(builds.get() + 1);
+                    let root = pool.id_for(1);
+                    out.set_root_transform(root);
+                    out.set_base_rect(*rect, false);
+                    out.with_transform(root, |ctx| {
+                        ctx.declare(*rect).fill(Color::rgba(0.1, 0.1, 0.1, 1.0)).finish();
+                    });
+                }
+                Self::Sibling { builds } => {
+                    builds.set(builds.get() + 1);
+                    let rev = inputs.read(|e| e.sibling_rev);
+                    let r = Rect::new(4.0, 4.0, 20.0, 20.0);
+                    out.set_base_rect(r, false);
+                    out.declare(r).fill(Color::rgba(0.1 * rev as f32, 0.5, 0.5, 1.0)).finish();
+                }
+            }
+        }
+    }
+
+    let menu_builds = Rc::new(Cell::new(0));
+    let badge_builds = Rc::new(Cell::new(0));
+    let sheet_builds = Rc::new(Cell::new(0));
+    let sibling_builds = Rc::new(Cell::new(0));
+
+    let mut comps = Components::new();
+    comps.push(Comp::Menu { pool: StableTransformPool::new(), builds: menu_builds.clone(), pane });
+    comps.push(Comp::Badge { builds: badge_builds.clone(), rect: badge });
+    comps.push(Comp::Sheet { pool: StableTransformPool::new(), builds: sheet_builds.clone(), rect: sheet_rect });
+    comps.push(Comp::Sibling { builds: sibling_builds.clone() });
+
+    let elevation = Tokens::dark().elevation;
+    let mut damage = PodDamageTracker::new();
+    let mut ui_motion = CompositorMotionState::new();
+    let mut comp_motion = CompositorMotionState::new();
+
+    let build_frame = |comps: &mut Components<Comp>, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, comp_motion: &mut CompositorMotionState, env: Env, now_ns: u64, force_full: bool| {
+        damage.begin_frame();
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        comps.build_selected(
+            &env,
+            (viewport, 1.0),
+            now_ns,
+            &mut assembly.splice_target(),
+            |_| true,
+            |comp, subtree, translation| {
+                damage.record_subtree(comp.key(), subtree, translation, &elevation, 0.0);
+            },
+        );
+        let (scene, _) = assembly.finalize(viewport, 1, force_full, now_ns, damage, ui_motion);
+        comp_motion.sync_from(ui_motion);
+        scene
+    };
+
+    let mut env = Env { page: 1, dir: std::cmp::Ordering::Equal, fade_epoch: 0, sheet_y: 0.0, sibling_rev: 1 };
+    let _ = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 0, true);
+    assert_eq!((menu_builds.get(), badge_builds.get(), sheet_builds.get()), (1, 1, 1));
+
+    env.page = 2;
+    env.dir = std::cmp::Ordering::Greater;
+    let mut scene = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 1_000 * MS, false);
+    assert_eq!(menu_builds.get(), 2);
+    assert_eq!(ui_motion.declared_translations().len(), 2);
+    assert!(comp_motion.is_active());
+
+    let below_key = crate::hash_key((42u64, "below"));
+    let layer_key = crate::hash_key((42u64, "layer"));
+    let mut prev_layer_x = 366.0f32;
+    let mut prev_below_x = 0.0f32;
+    for step in 1..=12u64 {
+        let now = 1_000 * MS + step * 16 * MS;
+        let out = comp_motion.apply_and_step(now, &mut scene);
+        assert!(out.changed && out.any_active);
+        assert_eq!(out.dirty_rects, vec![pane, pane]);
+        let lx = comp_motion.live_translation(layer_key).unwrap()[0];
+        let bx = comp_motion.live_translation(below_key).unwrap()[0];
+        assert!(lx < prev_layer_x && bx < prev_below_x);
+        prev_layer_x = lx;
+        prev_below_x = bx;
+        let _ = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, now, false);
+        assert_eq!(menu_builds.get(), 2);
+    }
+    let settled = comp_motion.apply_and_step(1_250 * MS, &mut scene);
+    assert!(settled.changed && !settled.any_active);
+    assert_eq!(settled.dirty_rects, vec![pane, pane]);
+    assert_eq!(comp_motion.live_translation(layer_key), Some([0.0, 0.0]));
+    assert_eq!(comp_motion.live_translation(below_key), Some([-366.0, 0.0]));
+
+    env.sibling_rev = 2;
+    let after_sibling = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 1_500 * MS, false);
+    assert_eq!(menu_builds.get(), 2);
+    assert!(!comp_motion.is_active());
+    let layer_tx = ui_motion.declared_translations().iter().find(|d| d.key == layer_key).unwrap().transform;
+    let below_tx = ui_motion.declared_translations().iter().find(|d| d.key == below_key).unwrap().transform;
+    assert_eq!(after_sibling.transforms.get(layer_tx).unwrap().translation, [0.0, 0.0]);
+    assert_eq!(after_sibling.transforms.get(below_tx).unwrap().translation, [-366.0, 0.0]);
+
+    env.page = 1;
+    env.dir = std::cmp::Ordering::Less;
+    let mut back_scene = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 2_000 * MS, false);
+    assert_eq!(menu_builds.get(), 3);
+    assert_eq!(ui_motion.declared_translations().len(), 2);
+    let back_mid = comp_motion.apply_and_step(2_080 * MS, &mut back_scene);
+    assert!(back_mid.changed && back_mid.any_active);
+    assert_eq!(back_mid.dirty_rects, vec![pane, pane]);
+    let back_lx = comp_motion.live_translation(layer_key).unwrap()[0];
+    let back_bx = comp_motion.live_translation(below_key).unwrap()[0];
+    assert!(back_lx < 0.0 && back_lx > -366.0 && back_bx > 0.0 && back_bx < 366.0);
+    let _ = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 2_080 * MS, false);
+    assert_eq!(menu_builds.get(), 3);
+    let back_done = comp_motion.apply_and_step(2_250 * MS, &mut back_scene);
+    assert!(back_done.changed && !back_done.any_active);
+
+    env.fade_epoch = 1;
+    let mut fade_scene = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 3_000 * MS, false);
+    assert_eq!(badge_builds.get(), 2);
+    assert_eq!(ui_motion.declared_opacities().len(), 1);
+    let badge_eff = ui_motion.declared_opacities()[0].effect;
+    assert!(fade_scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, effect, .. } if *rect == badge && *effect == badge_eff)));
+    let fade_mid = comp_motion.apply_and_step(3_080 * MS, &mut fade_scene);
+    assert!(fade_mid.changed && fade_mid.any_active);
+    assert_eq!(fade_mid.dirty_rects, vec![badge]);
+    let mid_op = fade_scene.effects.effective_opacity(badge_eff);
+    assert!(mid_op > 0.0 && mid_op < 1.0, "{mid_op}");
+    let _ = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 3_080 * MS, false);
+    assert_eq!(badge_builds.get(), 2);
+    let fade_done = comp_motion.apply_and_step(3_200 * MS, &mut fade_scene);
+    assert!(fade_done.changed && !fade_done.any_active);
+    assert_eq!(fade_scene.effects.effective_opacity(badge_eff), 0.0);
+
+    env.sheet_y = 300.0;
+    let moved_scene = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 3_300 * MS, false);
+    assert_eq!(sheet_builds.get(), 1);
+    assert!(!moved_scene.full_redraw);
+    let expected_old = elevation.shadow_bounds(sheet_rect, false).intersect(Rect::from_size(viewport));
+    let expected_new = elevation.shadow_bounds(sheet_rect.translate(0.0, 300.0), false).intersect(Rect::from_size(viewport));
+    assert_eq!(moved_scene.dirty_rects, vec![expected_old, expected_new]);
+
+    ui_motion.set_reduced_motion(true);
+    comp_motion.set_reduced_motion(true);
+    env.fade_epoch = 2;
+    let reduced_scene = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, env, 4_000 * MS, false);
+    assert!(!comp_motion.is_active());
+    let reduced_eff = ui_motion.declared_opacities()[0].effect;
+    assert_eq!(reduced_scene.effects.effective_opacity(reduced_eff), 0.0);
+}
+
+#[test]
+fn page_stack_swipe_back_settle_runs_with_zero_rebuilds_and_exact_pane_damage() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use crate::{
+        BuildInputs, Component, Components, CompositorMotionState, DialogPage, MotionTokens,
+        PageStack, PageSwipeTrack, PaintCtx, PodDamageTracker, PointerEvent, PointerPhase,
+        PointerSource, SceneAssembly, SettleSpec, StableTransformPool, StackLook, SwipeStep,
+        Tokens,
+    };
+    use ctk_scene::{Color, Radii, Rect, TransformId, TransformTree};
+
+    const MS: u64 = 1_000_000;
+    let viewport = [390.0, 844.0];
+    let pane = Rect::new(12.0, 460.0, 366.0, 340.0);
+
+    struct Env {
+        page: u64,
+        dir: std::cmp::Ordering,
+        rtl: bool,
+        now_ns: u64,
+        track: RefCell<PageSwipeTrack<u64>>,
+    }
+
+    struct MenuComp {
+        pool: Rc<StableTransformPool<u64>>,
+        builds: Rc<Cell<usize>>,
+        pane: Rect,
+    }
+
+    impl Component for MenuComp {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = Env;
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+
+        fn live_scalar(&self, ctx: &Env, key: u64) -> Option<f32> {
+            (key == 77).then(|| ctx.track.borrow().sample(ctx.now_ns))
+        }
+
+        fn build(&mut self, inputs: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, u8, u8>) {
+            self.builds.set(self.builds.get() + 1);
+            let page = inputs.read(|e| e.page);
+            let dir = inputs.read(|e| e.dir);
+            let rtl = inputs.read(|e| e.rtl);
+            let _swipe_key = inputs.read(|e| e.track.borrow().reuse_key(e.now_ns));
+            inputs.publish((out, &mut *self, page, dir, rtl), |env, (out, this, page, dir, rtl)| {
+                let swipe = env.track.borrow().page_swipe_with_rtl(&page, rtl);
+                out.set_base_rect(this.pane, false);
+                let stack = PageStack {
+                    stack: 77,
+                    page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
+                    swipe,
+                    look: StackLook::Slide { vertical: false, radii: Radii::ZERO },
+                    pool: &this.pool,
+                    key: |k| k,
+                };
+                stack.paint(out, &MotionTokens::DEFAULT, this.pane, |ctx, _| {
+                    let fill = if page == 1 { Color::rgba(0.2, 0.4, 0.8, 1.0) } else { Color::rgba(0.8, 0.3, 0.2, 1.0) };
+                    ctx.declare(this.pane).fill(fill).finish();
+                });
+            });
+        }
+    }
+
+    let builds = Rc::new(Cell::new(0));
+    let pool = Rc::new(StableTransformPool::<u64>::new());
+    let mut comps = Components::new();
+    comps.push(MenuComp { pool: pool.clone(), builds: builds.clone(), pane });
+    let elevation = Tokens::dark().elevation;
+    let mut damage = PodDamageTracker::new();
+    let mut ui_motion = CompositorMotionState::new();
+    let mut comp_motion = CompositorMotionState::new();
+    let motion_tokens = MotionTokens::DEFAULT;
+    let spec = SettleSpec::stops(vec![0.0, pane.width], motion_tokens.navigation, 300.0);
+
+    let build_frame = |comps: &mut Components<MenuComp>, damage: &mut PodDamageTracker, ui_motion: &mut CompositorMotionState, comp_motion: &mut CompositorMotionState, env: &Env, force_full: bool| {
+        damage.begin_frame();
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        comps.build_selected(
+            env,
+            (viewport, 1.0),
+            env.now_ns,
+            &mut assembly.splice_target(),
+            |_| true,
+            |comp, subtree, translation| {
+                damage.record_subtree(comp.key(), subtree, translation, &elevation, 0.0);
+            },
+        );
+        let (scene, _) = assembly.finalize(viewport, 1, force_full, env.now_ns, damage, ui_motion);
+        comp_motion.sync_from(ui_motion);
+        scene
+    };
+
+    for rtl in [false, true] {
+        let base_t = if rtl { 5_000 * MS } else { 0 };
+        let mut env = Env {
+            page: 1,
+            dir: std::cmp::Ordering::Equal,
+            rtl,
+            now_ns: base_t,
+            track: RefCell::new(PageSwipeTrack::new()),
+        };
+        let _ = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, &env, true);
+        env.page = 2;
+        env.dir = std::cmp::Ordering::Greater;
+        env.now_ns = base_t + 500 * MS;
+        let _ = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, &env, false);
+
+        let sign = if rtl { -1.0 } else { 1.0 };
+        let start_x = if rtl { 340.0 } else { 40.0 };
+        let t0 = base_t + 1_000 * MS;
+        let layer_key = crate::hash_key((77u64, "layer"));
+        let below_key = crate::hash_key((77u64, "below"));
+        env.track.borrow_mut().press(2, start_x, sign, t0, t0);
+        let mut builds_during_hold = None;
+        for (step, delta) in [(1u64, 40.0_f32), (2u64, 190.0_f32)] {
+            let now = t0 + step * 16 * MS;
+            let x = start_x + sign * delta;
+            let mv = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Move, [x, 550.0], viewport, now).with_device_ns(now);
+            assert_eq!(env.track.borrow_mut().pointer(&spec, &mv, x, false), SwipeStep::Moved);
+            env.now_ns = now;
+            let held = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, &env, false);
+            let layer_tx = pool.id_for(layer_key);
+            let below_tx = pool.id_for(below_key);
+            let lx = held.transforms.get(layer_tx).unwrap().translation[0];
+            let bx = held.transforms.get(below_tx).unwrap().translation[0];
+            assert!((lx - sign * delta).abs() < 1e-2, "held layer at {delta}: {lx}");
+            assert!((bx - sign * (delta - pane.width)).abs() < 1e-2, "held below at {delta}: {bx}");
+            assert!(!held.full_redraw);
+            assert!(held.dirty_rects.iter().any(|r| r.x <= pane.x + 1e-3 && r.y <= pane.y + 1e-3 && r.max_x() >= pane.max_x() - 1e-3 && r.max_y() >= pane.max_y() - 1e-3));
+            match builds_during_hold {
+                None => builds_during_hold = Some(builds.get()),
+                Some(expected) => assert_eq!(builds.get(), expected),
+            }
+        }
+        let still_ns = t0 + 3 * 16 * MS;
+        env.now_ns = still_ns;
+        let still = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, &env, false);
+        assert_eq!(builds.get(), builds_during_hold.unwrap());
+        assert!((still.transforms.get(pool.id_for(layer_key)).unwrap().translation[0] - sign * 190.0).abs() < 1e-2);
+        assert!(still.dirty_rects.is_empty());
+
+        let release_ns = t0 + 4 * 16 * MS;
+        let release_x = start_x + sign * 200.0;
+        let up = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Up, [release_x, 550.0], viewport, release_ns).with_device_ns(release_ns);
+        assert_eq!(env.track.borrow_mut().pointer(&spec, &up, release_x, false), SwipeStep::Released { target: pane.width, index: 1 });
+        env.page = 1;
+        env.dir = std::cmp::Ordering::Less;
+        env.now_ns = release_ns;
+        let mut scene = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, &env, false);
+        let builds_at_release = builds.get();
+        assert_eq!(ui_motion.declared_settle_translations().len(), 2);
+        assert!(comp_motion.is_active());
+
+        let mut prev_layer = comp_motion.apply_and_step(release_ns, &mut scene);
+        assert!(prev_layer.changed && prev_layer.any_active);
+        assert_eq!(prev_layer.dirty_rects, vec![pane, pane]);
+        let mut last_lx = comp_motion.live_translation(layer_key).unwrap()[0];
+        let mut last_bx = comp_motion.live_translation(below_key).unwrap()[0];
+        let mut settled = false;
+        for frame in 1..=60u64 {
+            let now = release_ns + frame * 16 * MS;
+            env.now_ns = now;
+            let _ = build_frame(&mut comps, &mut damage, &mut ui_motion, &mut comp_motion, &env, false);
+            assert_eq!(builds.get(), builds_at_release);
+            prev_layer = comp_motion.apply_and_step(now, &mut scene);
+            assert_eq!(prev_layer.dirty_rects, vec![pane, pane]);
+            let lx = comp_motion.live_translation(layer_key).unwrap()[0];
+            let bx = comp_motion.live_translation(below_key).unwrap()[0];
+            if rtl {
+                assert!(lx <= last_lx + 1e-3 && bx <= last_bx + 1e-3);
+            } else {
+                assert!(lx >= last_lx - 1e-3 && bx >= last_bx - 1e-3);
+            }
+            (last_lx, last_bx) = (lx, bx);
+            if !prev_layer.any_active {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(comp_motion.live_translation(layer_key), Some([0.0, 0.0]));
+        let want_below = if rtl { -pane.width } else { pane.width };
+        assert_eq!(comp_motion.live_translation(below_key), Some([want_below, 0.0]));
+    }
 }

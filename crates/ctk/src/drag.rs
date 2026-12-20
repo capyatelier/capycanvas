@@ -2,7 +2,7 @@ use ctk_scene::Rect;
 use crate::dispatch::{PointerEvent, PointerPhase, PointerSource};
 use crate::reorder::{PullOut, PullStep};
 use crate::anim::SpringParams;
-use crate::settle::{DragGlide, DragSettle, GlideSpec, ReleaseHandoff, SettleSpec, SwipeSpec, SwipeStep};
+use crate::settle::{DragGlide, DragSettle, GlideSpec, ReleaseHandoff, SettleSpec, SwipeStep, free_spec};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum DirectStep { Down, Move, Up(ReleaseHandoff), Cancel }
@@ -386,65 +386,555 @@ impl<K, M> DirectGlides<K, M> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+enum SwipeOrigin {
+    Released,
+    Pending { press: f32, shown: f32 },
+    Seeded(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectSwipe<K> {
     pub payload: K,
-    origin: Option<f32>,
+    origin: SwipeOrigin,
+    start: f32,
     sign: f32,
     settle: DragSettle,
 }
 
 impl<K> DirectSwipe<K> {
     pub fn press(payload: K, origin: f32, sign: f32, initial: f32, device_ns: u64, now_ns: u64) -> Self {
-        let mut settle = DragSettle::at(initial);
-        let offset = settle.press_at(device_ns, now_ns);
-        let sign = if sign < 0.0 { -1.0 } else { 1.0 };
-        Self { payload, origin: Some(origin - offset * sign), sign, settle }
+        Self::press_with_cancel(payload, origin, sign, initial, initial, device_ns, now_ns)
     }
 
-    pub fn accepts_source(source: PointerSource) -> bool { crate::settle::SwipeTrack::accepts(source) }
-    pub fn is_held(&self) -> bool { self.origin.is_some() && self.settle.is_held() }
+    pub fn press_with_cancel(
+        payload: K,
+        origin: f32,
+        sign: f32,
+        initial: f32,
+        cancel_target: f32,
+        device_ns: u64,
+        now_ns: u64,
+    ) -> Self {
+        let mut settle = DragSettle::at(initial);
+        let shown = settle.press_at(device_ns, now_ns);
+        let sign = if sign < 0.0 { -1.0 } else { 1.0 };
+        Self { payload, origin: SwipeOrigin::Pending { press: origin, shown }, start: cancel_target, sign, settle }
+    }
+
+    pub fn accepts_source(source: PointerSource) -> bool { source.is_touch() }
+    pub fn is_held(&self) -> bool { !matches!(self.origin, SwipeOrigin::Released) && self.settle.is_held() }
     pub fn is_moving(&self) -> bool { self.settle.is_moving() }
     pub fn settling(&self, now_ns: u64) -> bool { self.settle.settling(now_ns) }
     pub fn position(&self, now_ns: u64) -> f32 { self.settle.sample(now_ns) }
     pub fn target(&self) -> f32 { self.settle.target() }
+    pub fn start(&self) -> f32 { self.start }
     pub fn settle(&self) -> DragSettle { self.settle }
 
-    pub fn drag(&mut self, spec: &SettleSpec, along: f32, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
-        let origin = self.origin?;
-        Some(self.settle.drag_at(spec, (along - origin) * self.sign, device_ns, now_ns, reduced))
-    }
-
-    pub fn drag_swipe(&mut self, spec: &SwipeSpec, along: f32, device_ns: u64, now_ns: u64, reduced: bool) -> bool {
-        self.drag(&spec.settle(), along, device_ns, now_ns, reduced).is_some()
-    }
-
-    pub fn release(&mut self, spec: &SettleSpec, along: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
-        let origin = self.origin.take()?;
-        let raw = along.map(|value| (value - origin) * self.sign);
-        Some(self.settle.release_at(spec, raw, device_ns, now_ns, reduced))
-    }
-
-    pub fn pointer(&mut self, spec: &SwipeSpec, event: &PointerEvent, along: f32, reduced: bool) -> SwipeStep {
-        if !self.is_held() { return SwipeStep::Ignored; }
-        let settle_spec = spec.settle();
-        match event.phase {
-            PointerPhase::Down => SwipeStep::Held,
-            PointerPhase::Move => {
-                self.drag(&settle_spec, along, event.device_ns, event.now_ns, reduced);
-                SwipeStep::Moved
-            }
-            PointerPhase::Up => {
-                let target = self.release(&settle_spec, Some(along), event.device_ns, event.now_ns, reduced).unwrap_or(0.0);
-                SwipeStep::Released(target >= spec.travel)
-            }
-            PointerPhase::Cancel | PointerPhase::Leave => {
-                self.release(&settle_spec, None, event.device_ns, event.now_ns, true);
-                SwipeStep::Released(false)
+    fn resolve_origin(&mut self, spec: &SettleSpec) -> Option<f32> {
+        match self.origin {
+            SwipeOrigin::Released => None,
+            SwipeOrigin::Seeded(origin) => Some(origin),
+            SwipeOrigin::Pending { press, shown } => {
+                let seeded = press - spec.raw(shown) * self.sign;
+                self.origin = SwipeOrigin::Seeded(seeded);
+                Some(seeded)
             }
         }
     }
 
+    pub fn drag(&mut self, spec: &SettleSpec, along: f32, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
+        let origin = self.resolve_origin(spec)?;
+        Some(self.settle.drag_at(spec, (along - origin) * self.sign, device_ns, now_ns, reduced))
+    }
+
+    pub fn release(&mut self, spec: &SettleSpec, along: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
+        let origin = self.resolve_origin(spec)?;
+        self.origin = SwipeOrigin::Released;
+        let raw = along.map(|value| (value - origin) * self.sign);
+        Some(self.settle.release_at(spec, raw, device_ns, now_ns, reduced))
+    }
+
+    pub fn cancel(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) -> f32 {
+        self.origin = SwipeOrigin::Released;
+        let from = self.settle.sample(now_ns);
+        self.settle.snap(from);
+        self.settle.spring_to(spec, from, self.start, 0.0, now_ns, reduced);
+        self.start
+    }
+
+    pub fn cancel_immediate(&mut self, spec: &SettleSpec, now_ns: u64) -> f32 {
+        self.cancel(spec, now_ns, true)
+    }
+
+    pub fn pointer(&mut self, spec: &SettleSpec, event: &PointerEvent, along: f32, reduced: bool) -> SwipeStep {
+        if !self.is_held() { return SwipeStep::Ignored; }
+        match event.phase {
+            PointerPhase::Down => SwipeStep::Held,
+            PointerPhase::Move => {
+                self.drag(spec, along, event.device_ns, event.now_ns, reduced);
+                SwipeStep::Moved
+            }
+            PointerPhase::Up => {
+                let target = self.release(spec, Some(along), event.device_ns, event.now_ns, reduced).unwrap_or(self.start);
+                SwipeStep::Released { target, index: spec.stop_index(target) }
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                self.cancel(spec, event.now_ns, reduced);
+                SwipeStep::Cancelled
+            }
+        }
+    }
+
+    pub fn pointer_immediate_cancel(&mut self, spec: &SettleSpec, event: &PointerEvent, along: f32, reduced: bool) -> SwipeStep {
+        let cancel_reduced = reduced || matches!(event.phase, PointerPhase::Cancel | PointerPhase::Leave);
+        self.pointer(spec, event, along, cancel_reduced)
+    }
+
     pub fn finish(&mut self, now_ns: u64) -> bool { self.settle.finish(now_ns) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SheetTrackStep {
+    Ignored,
+    Held,
+    Tapped,
+    Moved,
+    Released { target: f32, stop: usize },
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SheetTrack<K> {
+    settle: DragSettle,
+    swipe: Option<DirectSwipe<K>>,
+    stop: usize,
+    closed: f32,
+    open: f32,
+    contact: Option<PointerSource>,
+    press_pos: [f32; 2],
+    moved: bool,
+    axis: usize,
+}
+
+impl<K> SheetTrack<K> {
+    pub fn new(initial: f32, stop: usize) -> Self {
+        Self {
+            settle: DragSettle::at(initial),
+            swipe: None,
+            stop,
+            closed: 0.0,
+            open: initial.max(1.0),
+            contact: None,
+            press_pos: [0.0; 2],
+            moved: false,
+            axis: 1,
+        }
+    }
+
+    pub fn is_held(&self) -> bool { self.swipe.as_ref().is_some_and(DirectSwipe::is_held) }
+    pub fn settling(&self, now_ns: u64) -> bool { self.settle().settling(now_ns) }
+    pub fn sample(&self, now_ns: u64) -> f32 { self.settle().sample(now_ns) }
+    pub fn target(&self) -> f32 { self.settle().target() }
+    pub fn stop(&self) -> usize { self.stop }
+    pub fn settle(&self) -> DragSettle { self.swipe.as_ref().map_or(self.settle, DirectSwipe::settle) }
+    pub fn contact(&self) -> Option<PointerSource> { self.contact }
+    pub fn moved(&self) -> bool { self.moved }
+
+    pub fn progress(&self, now_ns: u64) -> f32 {
+        ((self.sample(now_ns) - self.closed) / (self.open - self.closed).max(1.0)).clamp(0.0, 1.0)
+    }
+
+    pub fn set_reference_stops(&mut self, closed: f32, open: f32) {
+        self.closed = closed;
+        self.open = open;
+    }
+
+    pub fn animate_to(&mut self, stop: usize, target: f32, spring: SpringParams, now_ns: u64, reduced: bool) {
+        if let Some(swipe) = self.swipe.take() {
+            self.settle = swipe.settle();
+        }
+        self.contact = None;
+        self.moved = false;
+        self.stop = stop;
+        if reduced {
+            self.settle.snap(target);
+        } else {
+            self.settle.retarget(&free_spec(spring), target, now_ns, false);
+        }
+    }
+
+    pub fn snap_to(&mut self, stop: usize, target: f32) {
+        self.swipe = None;
+        self.contact = None;
+        self.moved = false;
+        self.stop = stop;
+        self.settle.snap(target);
+    }
+
+    pub fn press(&mut self, payload: K, origin: f32, sign: f32, device_ns: u64, now_ns: u64) {
+        let initial = self.sample(now_ns);
+        let cancel_target = self.swipe.as_ref().map_or_else(|| self.settle.target(), DirectSwipe::start);
+        let swipe = DirectSwipe::press_with_cancel(payload, origin, sign, initial, cancel_target, device_ns, now_ns);
+        self.settle = swipe.settle();
+        self.swipe = Some(swipe);
+        self.contact = None;
+        self.moved = false;
+    }
+
+    pub fn begin_grip(&mut self, payload: K, event: &PointerEvent, axis: usize, sign: f32) {
+        let axis = axis.min(1);
+        self.press(payload, event.pos[axis], sign, event.device_ns, event.now_ns);
+        self.contact = Some(event.source);
+        self.press_pos = event.pos;
+        self.axis = axis;
+    }
+
+    pub fn grip_pointer(&mut self, spec: &SettleSpec, event: &PointerEvent, reduced: bool) -> SheetTrackStep {
+        if self.contact.is_some_and(|contact| contact != event.source) {
+            return SheetTrackStep::Ignored;
+        }
+        let Some(swipe) = self.swipe.as_mut() else { return SheetTrackStep::Ignored };
+        if !swipe.is_held() {
+            return SheetTrackStep::Ignored;
+        }
+        let along = event.pos[self.axis];
+        match event.phase {
+            PointerPhase::Down => SheetTrackStep::Held,
+            PointerPhase::Move => {
+                if !self.moved {
+                    if !event.moved_past(self.press_pos) {
+                        return SheetTrackStep::Held;
+                    }
+                    self.moved = true;
+                }
+                swipe.drag(spec, along, event.device_ns, event.now_ns, reduced);
+                self.settle = swipe.settle();
+                SheetTrackStep::Moved
+            }
+            PointerPhase::Up => {
+                self.contact = None;
+                let was_moved = std::mem::take(&mut self.moved);
+                if !was_moved {
+                    swipe.cancel(spec, event.now_ns, reduced);
+                    self.settle = swipe.settle();
+                    self.swipe = None;
+                    return SheetTrackStep::Tapped;
+                }
+                let step = swipe.pointer(spec, event, along, reduced);
+                self.settle = swipe.settle();
+                self.swipe = None;
+                match step {
+                    SwipeStep::Released { target, index } => {
+                        self.stop = index;
+                        SheetTrackStep::Released { target, stop: index }
+                    }
+                    _ => SheetTrackStep::Ignored,
+                }
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                self.contact = None;
+                self.moved = false;
+                swipe.cancel(spec, event.now_ns, reduced);
+                self.settle = swipe.settle();
+                self.swipe = None;
+                SheetTrackStep::Cancelled
+            }
+        }
+    }
+
+    pub fn cancel_active(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) -> bool {
+        self.contact = None;
+        self.moved = false;
+        let Some(mut swipe) = self.swipe.take() else { return false };
+        swipe.cancel(spec, now_ns, reduced);
+        self.settle = swipe.settle();
+        true
+    }
+
+    pub fn pointer(&mut self, spec: &SettleSpec, event: &PointerEvent, along: f32, reduced: bool) -> SwipeStep {
+        let Some(swipe) = self.swipe.as_mut() else { return SwipeStep::Ignored };
+        let step = swipe.pointer(spec, event, along, reduced);
+        self.settle = swipe.settle();
+        match step {
+            SwipeStep::Released { index, .. } => {
+                self.stop = index;
+                self.swipe = None;
+                self.contact = None;
+                self.moved = false;
+            }
+            SwipeStep::Cancelled => {
+                self.swipe = None;
+                self.contact = None;
+                self.moved = false;
+            }
+            SwipeStep::Ignored | SwipeStep::Held | SwipeStep::Moved => {}
+        }
+        step
+    }
+
+    pub fn finish(&mut self, now_ns: u64) -> bool {
+        if let Some(swipe) = self.swipe.as_mut() {
+            let done = swipe.finish(now_ns);
+            self.settle = swipe.settle();
+            done
+        } else {
+            self.settle.finish(now_ns)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SwipeDirection {
+    Both,
+    Positive,
+    Negative,
+}
+
+impl SwipeDirection {
+    pub const fn from_rtl_back(rtl: bool) -> Self {
+        if rtl { Self::Negative } else { Self::Positive }
+    }
+
+    pub const fn matches(self, delta: f32) -> bool {
+        match self {
+            Self::Both => true,
+            Self::Positive => delta > 0.0,
+            Self::Negative => delta < 0.0,
+        }
+    }
+
+    pub const fn sign(self) -> f32 {
+        match self {
+            Self::Negative => -1.0,
+            Self::Both | Self::Positive => 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SwipeClaimStart {
+    pub origin: [f32; 2],
+    pub lane: crate::ContactLane,
+    pub device_ns: u64,
+    pub now_ns: u64,
+}
+
+pub fn directional_swipe_claim<C: crate::Component>(
+    leaf: &crate::RoutedHit<C::Target, C::Key>,
+    rect: ctk_scene::Rect,
+    down: &PointerEvent,
+    axis: contact_gestures::Axis,
+    direction: SwipeDirection,
+    mut on_accept: impl for<'a> FnMut(&mut C::EventCtx<'a>, SwipeClaimStart, &PointerEvent) -> bool + Send + 'static,
+) -> Option<crate::DirectionalClaim<C>>
+where
+    C::Target: Clone + Send + 'static,
+    C::Key: Clone + Send + 'static,
+{
+    if !DirectSwipe::<()>::accepts_source(down.source) {
+        return None;
+    }
+    let start = SwipeClaimStart {
+        origin: down.pos,
+        lane: crate::ContactLane::of(down.source),
+        device_ns: down.device_ns,
+        now_ns: down.now_ns,
+    };
+    let pressed = leaf.clone();
+    Some(crate::DirectionalClaim {
+        track: Box::new(move |ctx, ev, moved_axis| {
+            if moved_axis != axis {
+                return crate::ClaimProgress::Declined;
+            }
+            let delta = match axis {
+                contact_gestures::Axis::Horizontal => ev.pos[0] - start.origin[0],
+                contact_gestures::Axis::Vertical => ev.pos[1] - start.origin[1],
+            };
+            if !direction.matches(delta) {
+                return crate::ClaimProgress::Declined;
+            }
+            if on_accept(ctx, start, ev) {
+                crate::ClaimProgress::Accepted((pressed.clone(), rect))
+            } else {
+                crate::ClaimProgress::Declined
+            }
+        }),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageSwipeTrack<K> {
+    settle: DragSettle,
+    swipe: Option<DirectSwipe<()>>,
+    payload: Option<K>,
+    committed: Option<bool>,
+    generation: u64,
+}
+
+impl<K> Default for PageSwipeTrack<K> {
+    fn default() -> Self { Self::new() }
+}
+
+impl<K> PageSwipeTrack<K> {
+    pub fn new() -> Self {
+        Self { settle: DragSettle::at(0.0), swipe: None, payload: None, committed: None, generation: 0 }
+    }
+
+    pub fn is_held(&self) -> bool { self.swipe.as_ref().is_some_and(DirectSwipe::is_held) }
+    pub fn settling(&self, now_ns: u64) -> bool { self.settle().settling(now_ns) }
+    pub fn is_active(&self) -> bool { self.payload.is_some() || self.is_held() || self.settle.is_moving() }
+    pub fn sample(&self, now_ns: u64) -> f32 { self.settle().sample(now_ns) }
+    pub fn target(&self) -> f32 { self.settle().target() }
+    pub fn settle(&self) -> DragSettle { self.swipe.as_ref().map_or(self.settle, DirectSwipe::settle) }
+    pub fn payload(&self) -> Option<&K> { self.payload.as_ref() }
+    pub fn committed(&self) -> Option<bool> { self.committed }
+
+    pub fn reuse_key(&self, _now_ns: u64) -> (u64, u32) {
+        (self.generation, u32::from(self.is_held()))
+    }
+
+    pub fn press(&mut self, payload: K, origin: f32, sign: f32, device_ns: u64, now_ns: u64) {
+        let initial = self.sample(now_ns);
+        self.press_from(payload, origin, sign, initial, device_ns, now_ns);
+    }
+
+    pub fn press_from(&mut self, payload: K, origin: f32, sign: f32, initial: f32, device_ns: u64, now_ns: u64) {
+        let swipe = DirectSwipe::press_with_cancel((), origin, sign, initial, 0.0, device_ns, now_ns);
+        self.settle = swipe.settle();
+        self.swipe = Some(swipe);
+        self.payload = Some(payload);
+        self.committed = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub fn drag(&mut self, spec: &SettleSpec, along: f32, device_ns: u64, now_ns: u64, reduced: bool) -> Option<f32> {
+        let swipe = self.swipe.as_mut()?;
+        let shown = swipe.drag(spec, along, device_ns, now_ns, reduced)?;
+        self.settle = swipe.settle();
+        Some(shown)
+    }
+
+    pub fn pointer(&mut self, spec: &SettleSpec, event: &PointerEvent, along: f32, reduced: bool) -> SwipeStep {
+        let Some(swipe) = self.swipe.as_mut() else { return SwipeStep::Ignored };
+        let step = swipe.pointer(spec, event, along, reduced);
+        self.settle = swipe.settle();
+        match step {
+            SwipeStep::Released { target, .. } => {
+                self.committed = Some(target != 0.0);
+                self.swipe = None;
+                self.generation = self.generation.wrapping_add(1);
+            }
+            SwipeStep::Cancelled => {
+                self.committed = Some(false);
+                self.swipe = None;
+                self.generation = self.generation.wrapping_add(1);
+            }
+            SwipeStep::Ignored | SwipeStep::Held | SwipeStep::Moved => {}
+        }
+        step
+    }
+
+    pub fn cancel(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) -> bool {
+        let Some(mut swipe) = self.swipe.take() else { return false };
+        swipe.cancel(spec, now_ns, reduced);
+        self.settle = swipe.settle();
+        self.committed = Some(false);
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
+    pub fn retarget_home(&mut self, spec: &SettleSpec, now_ns: u64, reduced: bool) {
+        let was_held = self.is_held();
+        if let Some(swipe) = self.swipe.take() {
+            self.settle = swipe.settle();
+        }
+        self.committed = Some(false);
+        self.generation = self.generation.wrapping_add(1);
+        if reduced {
+            self.settle.snap(0.0);
+        } else if was_held {
+            let from = self.settle.sample(now_ns);
+            self.settle.snap(from);
+            self.settle.spring_to(spec, from, 0.0, 0.0, now_ns, false);
+        } else {
+            self.settle.retarget(spec, 0.0, now_ns, false);
+        }
+    }
+
+    pub fn rebase_after_commit(&mut self, delta: f32, spec: &SettleSpec, now_ns: u64, reduced: bool) {
+        if let Some(swipe) = self.swipe.take() {
+            self.settle = swipe.settle();
+        }
+        let rebased = self.settle.sample(now_ns) + delta;
+        let velocity = self.settle.motion_velocity(now_ns);
+        self.payload = None;
+        self.committed = None;
+        self.generation = self.generation.wrapping_add(1);
+        if reduced {
+            self.settle.snap(0.0);
+        } else {
+            self.settle.snap(rebased);
+            self.settle.spring_to(&free_spec(spec.spring), rebased, 0.0, velocity, now_ns, false);
+        }
+    }
+
+    pub fn snap_home(&mut self) {
+        self.swipe = None;
+        self.payload = None;
+        self.committed = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.settle.snap(0.0);
+    }
+
+    pub fn finish(&mut self, now_ns: u64) -> bool {
+        if self.is_held() || self.settling(now_ns) {
+            return false;
+        }
+        let settled = self.settle.finish(now_ns);
+        let had_payload = self.payload.take().is_some();
+        self.committed = None;
+        if settled || had_payload {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        settled || had_payload
+    }
+
+    pub fn page_swipe(&self, current_page: &K) -> crate::overlay::PageSwipe
+    where
+        K: PartialEq,
+    {
+        match self.payload.as_ref() {
+            None => crate::overlay::PageSwipe::Rest,
+            Some(page) => crate::overlay::PageSwipe::Active {
+                settle: self.settle(),
+                back: self.committed,
+                left: page != current_page,
+            },
+        }
+    }
+
+    pub fn page_swipe_with_rtl(&self, current_page: &K, rtl: bool) -> crate::overlay::PageSwipe
+    where
+        K: PartialEq,
+    {
+        match self.payload.as_ref() {
+            None => crate::overlay::PageSwipe::Rest.with_rtl(rtl),
+            Some(page) if !self.is_held() && let Some(back) = self.committed => {
+                crate::overlay::PageSwipe::Settling {
+                    settle: self.settle(),
+                    back,
+                    left: page != current_page,
+                    rtl,
+                }
+            }
+            Some(page) => crate::overlay::PageSwipe::Active {
+                settle: self.settle(),
+                back: self.committed,
+                left: page != current_page,
+            }
+            .with_rtl(rtl),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -538,5 +1028,531 @@ mod tests {
         assert_eq!(target, 240.0);
         assert!(swipe.settling(32 * MS));
         assert!(swipe.position(40 * MS) > swipe.position(24 * MS));
+    }
+
+    #[test]
+    fn direct_swipe_three_stop_handles_nearest_fling_cancel_and_rubber_band() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let spec = SettleSpec::stops(vec![0.0, 180.0, 420.0], spring, 300.0)
+            .overshooting_below(48.0)
+            .overshooting_above(48.0);
+        let touch = |phase, y: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [200.0, y], [400.0, 800.0], t).with_device_ns(t)
+        };
+
+        assert!(DirectSwipe::<()>::accepts_source(PointerSource::Touch { id: 1 }));
+        assert!(!DirectSwipe::<()>::accepts_source(PointerSource::Mouse { button: crate::MouseButton::Primary }));
+        assert!(!DirectSwipe::<()>::accepts_source(PointerSource::Pen { tool_id: 1 }));
+
+        let mut slow_low = DirectSwipe::press((), 500.0, -1.0, 0.0, 0, 0);
+        assert_eq!(slow_low.pointer(&spec, &touch(PointerPhase::Move, 420.0, 200 * MS), 420.0, false), SwipeStep::Moved);
+        assert_eq!(
+            slow_low.pointer(&spec, &touch(PointerPhase::Up, 420.0, 400 * MS), 420.0, false),
+            SwipeStep::Released { target: 0.0, index: 0 }
+        );
+
+        let mut slow_mid = DirectSwipe::press((), 500.0, -1.0, 0.0, 0, 0);
+        assert_eq!(slow_mid.pointer(&spec, &touch(PointerPhase::Move, 390.0, 200 * MS), 390.0, false), SwipeStep::Moved);
+        assert_eq!(
+            slow_mid.pointer(&spec, &touch(PointerPhase::Up, 390.0, 400 * MS), 390.0, false),
+            SwipeStep::Released { target: 180.0, index: 1 }
+        );
+
+        let mut fling_up = DirectSwipe::press((), 500.0, -1.0, 0.0, 0, 0);
+        for step in 1..=3u64 {
+            let y = 500.0 - step as f32 * 20.0;
+            assert_eq!(fling_up.pointer(&spec, &touch(PointerPhase::Move, y, step * 16 * MS), y, false), SwipeStep::Moved);
+        }
+        assert_eq!(
+            fling_up.pointer(&spec, &touch(PointerPhase::Up, 440.0, 56 * MS), 440.0, false),
+            SwipeStep::Released { target: 180.0, index: 1 }
+        );
+
+        let mut fling_top = DirectSwipe::press((), 400.0, -1.0, 180.0, 0, 0);
+        for step in 1..=3u64 {
+            let y = 400.0 - step as f32 * 20.0;
+            assert_eq!(fling_top.pointer(&spec, &touch(PointerPhase::Move, y, step * 16 * MS), y, false), SwipeStep::Moved);
+        }
+        assert_eq!(
+            fling_top.pointer(&spec, &touch(PointerPhase::Up, 340.0, 56 * MS), 340.0, false),
+            SwipeStep::Released { target: 420.0, index: 2 }
+        );
+
+        let mut cancelled = DirectSwipe::press((), 400.0, -1.0, 180.0, 0, 0);
+        assert_eq!(cancelled.pointer(&spec, &touch(PointerPhase::Move, 270.0, 16 * MS), 270.0, false), SwipeStep::Moved);
+        assert_eq!(cancelled.position(16 * MS), 310.0);
+        assert_eq!(cancelled.pointer(&spec, &touch(PointerPhase::Cancel, 270.0, 32 * MS), 270.0, false), SwipeStep::Cancelled);
+        assert!(!cancelled.is_held());
+        assert_eq!(cancelled.target(), 180.0);
+        assert!(cancelled.settling(32 * MS));
+        assert!((cancelled.position(32 * MS) - 310.0).abs() < 1e-3);
+        assert!(cancelled.position(64 * MS) < 310.0 && cancelled.position(64 * MS) > 180.0);
+        assert_eq!(cancelled.position(2_000 * MS), 180.0);
+        assert_eq!(cancelled.pointer(&spec, &touch(PointerPhase::Move, 200.0, 48 * MS), 200.0, false), SwipeStep::Ignored);
+
+        let mut reduced_cancel = DirectSwipe::press((), 400.0, -1.0, 180.0, 0, 0);
+        assert_eq!(reduced_cancel.pointer(&spec, &touch(PointerPhase::Move, 270.0, 16 * MS), 270.0, true), SwipeStep::Moved);
+        assert_eq!(reduced_cancel.pointer(&spec, &touch(PointerPhase::Leave, 270.0, 32 * MS), 270.0, true), SwipeStep::Cancelled);
+        assert!(!reduced_cancel.settling(32 * MS));
+        assert_eq!(reduced_cancel.position(32 * MS), 180.0);
+
+        let mut band = DirectSwipe::press((), 500.0, -1.0, 0.0, 0, 0);
+        let below = band.drag(&spec, 700.0, 16 * MS, 16 * MS, false).unwrap();
+        assert!(below < 0.0 && below > -48.0, "{below}");
+        let above = band.drag(&spec, -120.0, 32 * MS, 32 * MS, false).unwrap();
+        assert!(above > 420.0 && above < 468.0, "{above}");
+        assert_eq!(
+            band.pointer(&spec, &touch(PointerPhase::Up, -120.0, 48 * MS), -120.0, false),
+            SwipeStep::Released { target: 420.0, index: 2 }
+        );
+    }
+
+    #[test]
+    fn sheet_track_reports_progress_retargets_mid_flight_and_honours_reduced_motion() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let spec = SettleSpec::stops(vec![0.0, 160.0, 320.0], spring, 300.0).overshooting_above(32.0);
+        let touch = |phase, y: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 2 }, phase, [180.0, y], [390.0, 844.0], t).with_device_ns(t)
+        };
+
+        let mut track = SheetTrack::<u8>::new(0.0, 0);
+        track.set_reference_stops(0.0, 320.0);
+        assert!(!track.is_held() && !track.settling(0));
+        assert_eq!((track.stop(), track.target(), track.progress(0)), (0, 0.0, 0.0));
+
+        track.animate_to(1, 160.0, spring, 0, false);
+        assert_eq!((track.stop(), track.target()), (1, 160.0));
+        assert!(track.settling(0));
+        let mid_t = 40 * MS;
+        let mid = track.sample(mid_t);
+        assert!(mid > 0.0 && mid < 160.0, "{mid}");
+        assert!((track.progress(mid_t) - mid / 320.0).abs() < 1e-5);
+
+        track.animate_to(2, 320.0, spring, mid_t, false);
+        assert_eq!((track.stop(), track.target()), (2, 320.0));
+        assert!((track.sample(mid_t) - mid).abs() < 1e-3);
+        assert!(track.sample(mid_t + 32 * MS) > mid);
+        assert!(track.finish(2_000 * MS));
+        assert!(!track.settling(2_000 * MS));
+        assert_eq!((track.sample(2_000 * MS), track.progress(2_000 * MS)), (320.0, 1.0));
+
+        track.press(7, 300.0, -1.0, 2_100 * MS, 2_100 * MS);
+        assert!(track.is_held());
+        assert_eq!(track.pointer(&spec, &touch(PointerPhase::Move, 440.0, 2_140 * MS), 440.0, false), SwipeStep::Moved);
+        assert_eq!(track.sample(2_140 * MS), 180.0);
+        assert_eq!(track.pointer(&spec, &touch(PointerPhase::Cancel, 440.0, 2_160 * MS), 440.0, false), SwipeStep::Cancelled);
+        assert!(!track.is_held() && track.stop() == 2 && track.target() == 320.0);
+
+        track.press(8, 300.0, -1.0, 3_000 * MS, 3_000 * MS);
+        assert_eq!(track.pointer(&spec, &touch(PointerPhase::Move, 460.0, 3_200 * MS), 460.0, false), SwipeStep::Moved);
+        assert_eq!(
+            track.pointer(&spec, &touch(PointerPhase::Up, 460.0, 3_400 * MS), 460.0, false),
+            SwipeStep::Released { target: 160.0, index: 1 }
+        );
+        assert_eq!((track.stop(), track.target()), (1, 160.0));
+
+        track.animate_to(0, 0.0, spring, 3_500 * MS, true);
+        assert!(!track.settling(3_500 * MS));
+        assert_eq!((track.stop(), track.sample(3_500 * MS), track.progress(3_500 * MS)), (0, 0.0, 0.0));
+
+        track.snap_to(1, 160.0);
+        assert_eq!((track.stop(), track.sample(3_500 * MS), track.progress(3_500 * MS)), (1, 160.0, 0.5));
+    }
+
+    #[test]
+    fn sheet_track_mid_flight_grab_cancel_returns_to_pre_grab_destination_stop() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let spec = SettleSpec::stops(vec![0.0, 160.0, 320.0], spring, 300.0);
+        let touch = |phase, y: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 3 }, phase, [180.0, y], [390.0, 844.0], t).with_device_ns(t)
+        };
+
+        let mut track = SheetTrack::<u8>::new(0.0, 0);
+        track.animate_to(1, 160.0, spring, 0, false);
+        let grab_t = 35 * MS;
+        let grabbed = track.sample(grab_t);
+        assert!(grabbed > 20.0 && grabbed < 130.0, "{grabbed}");
+
+        track.press(1, 500.0, -1.0, grab_t, grab_t);
+        assert!(track.is_held());
+        assert!((track.sample(grab_t) - grabbed).abs() < 1e-3);
+        assert_eq!(track.pointer(&spec, &touch(PointerPhase::Move, 480.0, grab_t + 16 * MS), 480.0, false), SwipeStep::Moved);
+        assert!((track.sample(grab_t + 16 * MS) - (grabbed + 20.0)).abs() < 1e-3);
+
+        let cancel_t = grab_t + 32 * MS;
+        assert_eq!(track.pointer(&spec, &touch(PointerPhase::Cancel, 480.0, cancel_t), 480.0, false), SwipeStep::Cancelled);
+        assert!(!track.is_held());
+        assert_eq!(track.stop(), 1);
+        assert_eq!(track.target(), 160.0);
+        assert!(track.settling(cancel_t));
+        assert!((track.sample(cancel_t) - (grabbed + 20.0)).abs() < 1e-3);
+        assert_eq!(track.sample(cancel_t + 2_000 * MS), 160.0);
+
+        let mut reduced = SheetTrack::<u8>::new(0.0, 0);
+        reduced.animate_to(1, 160.0, spring, 0, false);
+        let reduced_grab = reduced.sample(grab_t);
+        assert!(reduced_grab > 20.0 && reduced_grab < 130.0, "{reduced_grab}");
+        reduced.press(2, 500.0, -1.0, grab_t, grab_t);
+        assert_eq!(reduced.pointer(&spec, &touch(PointerPhase::Move, 485.0, grab_t + 16 * MS), 485.0, true), SwipeStep::Moved);
+        assert_eq!(reduced.pointer(&spec, &touch(PointerPhase::Leave, 485.0, cancel_t), 485.0, true), SwipeStep::Cancelled);
+        assert_eq!((reduced.stop(), reduced.target(), reduced.sample(cancel_t)), (1, 160.0, 160.0));
+        assert!(!reduced.settling(cancel_t));
+
+        let mut direct = DirectSwipe::press_with_cancel((), 500.0, -1.0, 60.0, 160.0, 0, 0);
+        assert_eq!(direct.start(), 160.0);
+        assert_eq!(direct.pointer(&spec, &touch(PointerPhase::Move, 490.0, 16 * MS), 490.0, false), SwipeStep::Moved);
+        assert_eq!(direct.position(16 * MS), 70.0);
+        assert_eq!(direct.pointer(&spec, &touch(PointerPhase::Cancel, 490.0, 32 * MS), 490.0, false), SwipeStep::Cancelled);
+        assert_eq!(direct.target(), 160.0);
+        assert_eq!(direct.position(2_000 * MS), 160.0);
+    }
+
+    #[test]
+    fn regrab_in_resistance_zone_preserves_shown_position_and_display_velocity() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let spec = SettleSpec::stops(vec![0.0, 160.0, 320.0], spring, 300.0)
+            .overshooting_below(32.0)
+            .overshooting_above(32.0);
+        let touch = |phase, y: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 4 }, phase, [180.0, y], [390.0, 844.0], t).with_device_ns(t)
+        };
+
+        let mut swipe = DirectSwipe::press((), 500.0, -1.0, 336.0, 0, 0);
+        let zero_move = swipe.drag(&spec, 500.0, 16 * MS, 16 * MS, false).unwrap();
+        assert!((zero_move - 336.0).abs() < 1e-3, "zero movement must stay at 336, got {zero_move}");
+        assert!(swipe.settle().velocity(16 * MS).abs() < 1e-2);
+
+        let outward = swipe.drag(&spec, 480.0, 32 * MS, 32 * MS, false).unwrap();
+        assert!(outward > 336.0 && outward < 352.0, "outward drag moves smoothly past 336: {outward}");
+        let expected_v = (outward - 336.0) / 0.016 * 0.6;
+        let measured_v = swipe.settle().velocity(32 * MS);
+        assert!((measured_v - expected_v).abs() < 1.0 && measured_v < 200.0, "velocity uses display coordinates: {measured_v} vs {expected_v}");
+
+        let back = swipe.drag(&spec, 500.0, 48 * MS, 48 * MS, false).unwrap();
+        assert!((back - 336.0).abs() < 1e-3, "{back}");
+
+        let mut tap_release = DirectSwipe::press((), 500.0, -1.0, 336.0, 0, 0);
+        assert_eq!(
+            tap_release.pointer(&spec, &touch(PointerPhase::Up, 500.0, 8 * MS), 500.0, false),
+            SwipeStep::Released { target: 320.0, index: 2 }
+        );
+        assert!((tap_release.position(8 * MS) - 336.0).abs() < 1e-3);
+
+        let mut below = DirectSwipe::press((), 500.0, -1.0, -16.0, 0, 0);
+        let zero_below = below.drag(&spec, 500.0, 16 * MS, 16 * MS, false).unwrap();
+        assert!((zero_below - (-16.0)).abs() < 1e-3, "{zero_below}");
+
+        let mut track = SheetTrack::<u8>::new(320.0, 2);
+        track.press(1, 500.0, -1.0, 0, 0);
+        assert_eq!(track.pointer(&spec, &touch(PointerPhase::Move, 440.0, 16 * MS), 440.0, false), SwipeStep::Moved);
+        let stretched = track.sample(16 * MS);
+        assert!(stretched > 330.0 && stretched < 352.0, "{stretched}");
+        assert_eq!(
+            track.pointer(&spec, &touch(PointerPhase::Up, 440.0, 80 * MS), 440.0, false),
+            SwipeStep::Released { target: 320.0, index: 2 }
+        );
+        let regrab_t = 96 * MS;
+        let shown = track.sample(regrab_t);
+        assert!(shown > 322.0 && shown < stretched, "{shown}");
+        track.press(2, 400.0, -1.0, regrab_t, regrab_t);
+        assert_eq!(track.pointer(&spec, &touch(PointerPhase::Move, 400.0, regrab_t + 16 * MS), 400.0, false), SwipeStep::Moved);
+        assert!((track.sample(regrab_t + 16 * MS) - shown).abs() < 1e-3, "sheet regrab stays at {shown}, got {}", track.sample(regrab_t + 16 * MS));
+        assert_eq!(track.pointer(&spec, &touch(PointerPhase::Cancel, 400.0, regrab_t + 32 * MS), 400.0, false), SwipeStep::Cancelled);
+        assert_eq!((track.stop(), track.target()), (2, 320.0));
+    }
+
+    #[test]
+    fn sheet_track_grip_handles_tap_slop_pointer_identity_cancel_and_invalidation() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let spec = SettleSpec::stops(vec![0.0, 160.0, 320.0], spring, 300.0).overshooting_above(32.0);
+        let touch = |id, phase, y: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id }, phase, [180.0, y], [390.0, 844.0], t).with_device_ns(t)
+        };
+
+        let mut track = SheetTrack::<u8>::new(160.0, 1);
+        track.set_reference_stops(0.0, 320.0);
+
+        let down = touch(1, PointerPhase::Down, 500.0, 0);
+        track.begin_grip(1, &down, 1, -1.0);
+        assert!(track.is_held() && !track.moved() && track.contact() == Some(PointerSource::Touch { id: 1 }));
+        assert_eq!(track.grip_pointer(&spec, &touch(2, PointerPhase::Move, 400.0, 8 * MS), false), SheetTrackStep::Ignored);
+        assert_eq!(track.grip_pointer(&spec, &touch(1, PointerPhase::Move, 497.0, 16 * MS), false), SheetTrackStep::Held);
+        assert_eq!(track.sample(16 * MS), 160.0);
+        assert_eq!(track.grip_pointer(&spec, &touch(1, PointerPhase::Up, 497.0, 32 * MS), false), SheetTrackStep::Tapped);
+        assert!(!track.is_held() && !track.settling(32 * MS) && track.contact().is_none());
+        assert_eq!((track.stop(), track.sample(32 * MS)), (1, 160.0));
+
+        track.begin_grip(2, &touch(3, PointerPhase::Down, 500.0, 100 * MS), 1, -1.0);
+        assert_eq!(track.grip_pointer(&spec, &touch(3, PointerPhase::Move, 370.0, 260 * MS), false), SheetTrackStep::Moved);
+        assert!(track.moved());
+        assert_eq!(track.sample(260 * MS), 290.0);
+        assert_eq!(
+            track.grip_pointer(&spec, &touch(3, PointerPhase::Up, 370.0, 400 * MS), false),
+            SheetTrackStep::Released { target: 320.0, stop: 2 }
+        );
+        assert_eq!((track.stop(), track.target()), (2, 320.0));
+        assert!(track.finish(2_500 * MS));
+
+        track.begin_grip(3, &touch(4, PointerPhase::Down, 300.0, 2_600 * MS), 1, -1.0);
+        assert_eq!(track.grip_pointer(&spec, &touch(4, PointerPhase::Move, 380.0, 2_620 * MS), false), SheetTrackStep::Moved);
+        assert_eq!(track.sample(2_620 * MS), 240.0);
+        assert_eq!(track.grip_pointer(&spec, &touch(4, PointerPhase::Cancel, 380.0, 2_640 * MS), false), SheetTrackStep::Cancelled);
+        assert!(!track.is_held() && track.contact().is_none());
+        assert_eq!((track.stop(), track.target()), (2, 320.0));
+        assert!(track.settling(2_640 * MS) && (track.sample(2_640 * MS) - 240.0).abs() < 1e-3);
+        assert_eq!(track.sample(4_600 * MS), 320.0);
+
+        track.begin_grip(4, &touch(5, PointerPhase::Down, 300.0, 5_000 * MS), 1, -1.0);
+        assert_eq!(track.grip_pointer(&spec, &touch(5, PointerPhase::Move, 360.0, 5_020 * MS), false), SheetTrackStep::Moved);
+        assert!(track.cancel_active(&spec, 5_040 * MS, false));
+        assert!(!track.is_held() && track.contact().is_none() && track.target() == 320.0);
+        assert!(!track.cancel_active(&spec, 5_060 * MS, false));
+    }
+
+    #[test]
+    fn page_swipe_track_springs_home_on_refusal_regrab_and_menu_page_swipe() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let pager_spec = SettleSpec::stops(vec![-390.0, 0.0, 390.0], spring, 300.0)
+            .overshooting_below(39.0)
+            .overshooting_above(39.0);
+        let touch = |phase, x: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [x, 400.0], [390.0, 844.0], t).with_device_ns(t)
+        };
+
+        let mut pager = PageSwipeTrack::<usize>::new();
+        assert!(!pager.is_active() && pager.sample(0) == 0.0);
+        pager.press(0, 300.0, -1.0, 0, 0);
+        assert_eq!(pager.drag(&pager_spec, 160.0, 16 * MS, 16 * MS, false), Some(140.0));
+        assert_eq!(
+            pager.pointer(&pager_spec, &touch(PointerPhase::Up, 80.0, 32 * MS), 80.0, false),
+            SwipeStep::Released { target: 390.0, index: 2 }
+        );
+        assert_eq!(pager.committed(), Some(true));
+        let mid_t = 56 * MS;
+        let mid = pager.sample(mid_t);
+        assert!(mid > 220.0 && mid < 390.0, "{mid}");
+
+        pager.retarget_home(&pager_spec, mid_t, false);
+        assert_eq!((pager.target(), pager.committed()), (0.0, Some(false)));
+        assert!(pager.settling(mid_t) && (pager.sample(mid_t) - mid).abs() < 1e-3);
+        let returning = pager.sample(mid_t + 32 * MS);
+        assert!(returning > 0.0 && returning < mid, "{returning} vs {mid}");
+
+        pager.press(0, 200.0, -1.0, mid_t + 32 * MS, mid_t + 32 * MS);
+        assert!(pager.is_held());
+        assert_eq!(pager.pointer(&pager_spec, &touch(PointerPhase::Cancel, 200.0, mid_t + 48 * MS), 200.0, false), SwipeStep::Cancelled);
+        assert_eq!(pager.target(), 0.0);
+        assert!(pager.finish(mid_t + 2_000 * MS));
+        assert!(!pager.is_active() && pager.sample(mid_t + 2_000 * MS) == 0.0);
+
+        let edge_spec = SettleSpec::stops(vec![0.0, 390.0], spring, 300.0).overshooting_below(39.0);
+        pager.press_from(0, 200.0, -1.0, -19.5, 0, 0);
+        let held = pager.drag(&edge_spec, 200.0, 16 * MS, 16 * MS, false).unwrap();
+        assert!((held - (-19.5)).abs() < 1e-3, "regrab in resistance zone stays at -19.5, got {held}");
+        pager.snap_home();
+        assert!(!pager.is_active() && pager.sample(16 * MS) == 0.0);
+
+        let menu_spec = SettleSpec::stops(vec![0.0, 360.0], spring, 300.0);
+        let mut menu = PageSwipeTrack::<u64>::new();
+        assert_eq!(menu.page_swipe(&2), crate::overlay::PageSwipe::Rest);
+        menu.press(2, 40.0, 1.0, 0, 0);
+        assert_eq!(menu.pointer(&menu_spec, &touch(PointerPhase::Move, 240.0, 16 * MS), 240.0, false), SwipeStep::Moved);
+        assert!(matches!(menu.page_swipe(&2), crate::overlay::PageSwipe::Active { back: None, left: false, .. }));
+        assert_eq!(
+            menu.pointer(&menu_spec, &touch(PointerPhase::Up, 260.0, 32 * MS), 260.0, false),
+            SwipeStep::Released { target: 360.0, index: 1 }
+        );
+        assert!(matches!(menu.page_swipe(&2), crate::overlay::PageSwipe::Active { back: Some(true), left: false, .. }));
+        assert!(matches!(menu.page_swipe(&1), crate::overlay::PageSwipe::Active { back: Some(true), left: true, .. }));
+        assert!(!menu.finish(48 * MS));
+        assert!(menu.finish(2_000 * MS));
+        assert_eq!(menu.page_swipe(&1), crate::overlay::PageSwipe::Rest);
+    }
+
+    #[test]
+    fn direct_swipe_cancel_immediate_snaps_back_without_a_spring() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let spec = SettleSpec::stops(vec![0.0, 400.0], spring, 300.0);
+        let touch = |phase, x: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [x, 200.0], [400.0, 600.0], t).with_device_ns(t)
+        };
+
+        let mut swipe = DirectSwipe::press(1u64, 40.0, 1.0, 0.0, 0, 0);
+        assert_eq!(swipe.pointer_immediate_cancel(&spec, &touch(PointerPhase::Move, 140.0, 16 * MS), 140.0, false), SwipeStep::Moved);
+        assert_eq!(swipe.position(16 * MS), 100.0);
+        assert_eq!(swipe.pointer_immediate_cancel(&spec, &touch(PointerPhase::Cancel, 140.0, 32 * MS), 140.0, false), SwipeStep::Cancelled);
+        assert!(!swipe.is_held() && !swipe.settling(32 * MS));
+        assert_eq!((swipe.position(32 * MS), swipe.target()), (0.0, 0.0));
+
+        let mut direct = DirectSwipe::press(2u64, 40.0, 1.0, 0.0, 0, 0);
+        let _ = direct.drag(&spec, 140.0, 16 * MS, 16 * MS, false);
+        assert_eq!(direct.cancel_immediate(&spec, 32 * MS), 0.0);
+        assert!(!direct.is_held() && !direct.settling(32 * MS));
+        assert_eq!(direct.position(32 * MS), 0.0);
+    }
+
+    #[test]
+    fn page_swipe_track_rebase_after_commit_shifts_smoothly_without_jump() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let stride = 322.0;
+        let spec = SettleSpec::stops(vec![-stride, 0.0, stride], spring, 300.0)
+            .overshooting_below(32.0)
+            .overshooting_above(32.0);
+        let touch = |phase, x: f32, t: u64| {
+            PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, [x, 400.0], [322.0, 844.0], t).with_device_ns(t)
+        };
+
+        let mut pager = PageSwipeTrack::<usize>::new();
+        pager.press(0, 300.0, 1.0, 0, 0);
+        assert_eq!(pager.drag(&spec, 220.0, 16 * MS, 16 * MS, false), Some(-80.0));
+        assert_eq!(
+            pager.pointer(&spec, &touch(PointerPhase::Up, 200.0, 32 * MS), 200.0, false),
+            SwipeStep::Released { target: -stride, index: 0 }
+        );
+        assert_eq!(pager.committed(), Some(true));
+
+        let mid_t = 40 * MS;
+        let before = pager.sample(mid_t);
+        let velocity = pager.settle().motion_velocity(mid_t);
+        assert!(before < -90.0 && before > -stride, "{before}");
+        assert!(velocity < -100.0, "{velocity}");
+
+        pager.rebase_after_commit(stride, &spec, mid_t, false);
+        assert!(pager.payload().is_none() && pager.committed().is_none());
+        assert_eq!(pager.target(), 0.0);
+        assert!(pager.is_active() && pager.settling(mid_t));
+        assert!((pager.sample(mid_t) - (before + stride)).abs() < 1e-3);
+
+        let rebased = before + stride;
+        let mut zero_vel = DragSettle::at(rebased);
+        zero_vel.spring_to(&free_spec(spring), rebased, 0.0, 0.0, mid_t, false);
+        let next = pager.sample(mid_t + 16 * MS);
+        assert!(next < rebased && next < zero_vel.sample(mid_t + 16 * MS), "{next} vs {}", zero_vel.sample(mid_t + 16 * MS));
+        assert!(pager.finish(mid_t + 2_000 * MS));
+        assert!(!pager.is_active() && pager.sample(mid_t + 2_000 * MS) == 0.0);
+
+        let mut reduced = PageSwipeTrack::<usize>::new();
+        reduced.press(0, 300.0, 1.0, 0, 0);
+        assert_eq!(reduced.drag(&spec, 220.0, 16 * MS, 16 * MS, false), Some(-80.0));
+        assert_eq!(
+            reduced.pointer(&spec, &touch(PointerPhase::Up, 200.0, 32 * MS), 200.0, false),
+            SwipeStep::Released { target: -stride, index: 0 }
+        );
+        reduced.rebase_after_commit(stride, &spec, 40 * MS, true);
+        assert!(!reduced.is_active() && !reduced.settling(40 * MS) && reduced.sample(40 * MS) == 0.0);
+        assert_eq!(reduced.page_swipe_with_rtl(&0, true), crate::overlay::PageSwipe::RestRtl);
+    }
+
+    #[test]
+    fn directional_swipe_claim_gates_source_axis_direction_and_hands_off_start_timing() {
+        use std::sync::{Arc, Mutex};
+        use crate::{BuildInputs, ClaimProgress, Component, ContactLane, PaintCtx, RoutedHit};
+        use contact_gestures::Axis;
+        use ctk_scene::Rect;
+
+        struct Dummy;
+        impl Component for Dummy {
+            type Key = u8;
+            type Target = u8;
+            type Msg = ();
+            type BuildCtx<'a> = ();
+            type EventCtx<'a> = bool;
+            fn key(&self) -> u8 { 1 }
+            fn build(&mut self, _: &mut BuildInputs<'_, '_, Self>, _: &mut PaintCtx<'_, u8, u8>) {}
+        }
+
+        let leaf = RoutedHit { owner: 1u8, target: 7u8 };
+        let rect = Rect::new(0.0, 0.0, 390.0, 844.0);
+        let mouse_down = PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [100.0, 200.0], [390.0, 844.0], 10 * MS);
+        assert!(directional_swipe_claim::<Dummy>(&leaf, rect, &mouse_down, Axis::Horizontal, SwipeDirection::Both, |_, _, _| true).is_none());
+
+        let touch_down = PointerEvent::from_source(PointerSource::Touch { id: 3 }, PointerPhase::Down, [100.0, 200.0], [390.0, 844.0], 12 * MS)
+            .with_device_ns(10 * MS);
+        let seen = Arc::new(Mutex::new(None));
+        let seen_cb = seen.clone();
+        let mut claim = directional_swipe_claim::<Dummy>(
+            &leaf,
+            rect,
+            &touch_down,
+            Axis::Horizontal,
+            SwipeDirection::from_rtl_back(false),
+            move |allow, start, ev| {
+                if !*allow {
+                    return false;
+                }
+                *seen_cb.lock().unwrap() = Some((start, ev.pos));
+                true
+            },
+        )
+        .expect("touch down creates claim");
+
+        let mut allow = true;
+        let move_up = PointerEvent::from_source(PointerSource::Touch { id: 3 }, PointerPhase::Move, [100.0, 150.0], [390.0, 844.0], 20 * MS);
+        assert!(matches!((claim.track)(&mut allow, &move_up, Axis::Vertical), ClaimProgress::Declined));
+
+        let move_left = PointerEvent::from_source(PointerSource::Touch { id: 3 }, PointerPhase::Move, [70.0, 200.0], [390.0, 844.0], 22 * MS);
+        assert!(matches!((claim.track)(&mut allow, &move_left, Axis::Horizontal), ClaimProgress::Declined));
+
+        allow = false;
+        let move_right = PointerEvent::from_source(PointerSource::Touch { id: 3 }, PointerPhase::Move, [140.0, 200.0], [390.0, 844.0], 24 * MS);
+        assert!(matches!((claim.track)(&mut allow, &move_right, Axis::Horizontal), ClaimProgress::Declined));
+
+        allow = true;
+        let accepted = (claim.track)(&mut allow, &move_right, Axis::Horizontal);
+        assert!(matches!(accepted, ClaimProgress::Accepted((ref hit, r)) if *hit == leaf && r == rect));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some((
+                SwipeClaimStart {
+                    origin: [100.0, 200.0],
+                    lane: ContactLane::Touch,
+                    device_ns: 10 * MS,
+                    now_ns: 12 * MS,
+                },
+                [140.0, 200.0],
+            ))
+        );
+
+        let mut rtl_claim = directional_swipe_claim::<Dummy>(
+            &leaf,
+            rect,
+            &touch_down,
+            Axis::Horizontal,
+            SwipeDirection::from_rtl_back(true),
+            |_, _, _| true,
+        )
+        .unwrap();
+        assert!(matches!((rtl_claim.track)(&mut allow, &move_right, Axis::Horizontal), ClaimProgress::Declined));
+        assert!(matches!((rtl_claim.track)(&mut allow, &move_left, Axis::Horizontal), ClaimProgress::Accepted(_)));
+
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let spec = SettleSpec::stops(vec![0.0, 360.0], spring, 300.0);
+        let mut menu = PageSwipeTrack::<u64>::new();
+        let k_rest = menu.reuse_key(0);
+        menu.press(2, 40.0, 1.0, 0, 0);
+        let k_drag1 = menu.reuse_key(0);
+        assert_ne!(k_drag1, k_rest);
+        let mv1 = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Move, [80.0, 200.0], [360.0, 800.0], 16 * MS).with_device_ns(16 * MS);
+        assert_eq!(menu.pointer(&spec, &mv1, 80.0, false), SwipeStep::Moved);
+        let k_drag2 = menu.reuse_key(16 * MS);
+        assert_eq!(k_drag2, k_drag1);
+        let mv2 = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Move, [230.0, 200.0], [360.0, 800.0], 32 * MS).with_device_ns(32 * MS);
+        assert_eq!(menu.pointer(&spec, &mv2, 230.0, false), SwipeStep::Moved);
+        let k_drag3 = menu.reuse_key(32 * MS);
+        assert_eq!(k_drag3, k_drag1);
+        let up = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Up, [240.0, 200.0], [360.0, 800.0], 48 * MS).with_device_ns(48 * MS);
+        assert_eq!(menu.pointer(&spec, &up, 240.0, false), SwipeStep::Released { target: 360.0, index: 1 });
+        let k_settle1 = menu.reuse_key(48 * MS);
+        let k_settle2 = menu.reuse_key(80 * MS);
+        let k_settle3 = menu.reuse_key(112 * MS);
+        assert_ne!(k_settle1, k_drag3);
+        assert_eq!(k_settle1, k_settle2);
+        assert_eq!(k_settle2, k_settle3);
+        assert!(matches!(
+            menu.page_swipe_with_rtl(&1, true),
+            crate::overlay::PageSwipe::Settling { back: true, left: true, rtl: true, .. }
+        ));
+        assert!(menu.finish(2_000 * MS));
+        assert_ne!(menu.reuse_key(2_000 * MS), k_settle3);
     }
 }

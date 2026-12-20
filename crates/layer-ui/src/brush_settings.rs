@@ -131,7 +131,6 @@ pub const BRUSH_SETTINGS_SIDEBAR_WIDTH: f32 = 176.0;
 pub const BRUSH_SETTINGS_COLUMN_WIDTH: f32 = 384.0;
 pub const BRUSH_SETTINGS_HEIGHT: f32 = 620.0;
 pub const BRUSH_SETTINGS_STRIP_HEIGHT: f32 = 64.0;
-pub const BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION: f32 = 0.45;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

@@ -1078,7 +1078,6 @@ fn starting_layout_dialog_previews_without_saving_and_restore_is_undoable() {
             }).unwrap();
             *f.backend.database.borrow_mut() = BrowserDatabase::decode(&database.to_string()).unwrap();
             f.input(serde_json::json!({"type":"switch", "id":id}));
-            old.resolve_phone_defaults(preset).unwrap();
             old.resolve_gallery_defaults(preset).unwrap();
             old.resolve_settings_defaults(preset);
             assert_eq!(f.host.session.capture_workspace().unwrap().history.layout(), &old);

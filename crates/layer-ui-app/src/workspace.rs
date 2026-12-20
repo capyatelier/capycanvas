@@ -71,6 +71,8 @@ pub enum WorkspacePart {
     Divider { id: u32, band: bool, axis: Axis },
     FloatingResize { group: u32, edge: ResizeEdge },
     DrawerBody { id: crate::hit::DrawerId, transform_id: TransformId },
+    PhoneSheetGrip { id: crate::hit::DrawerId },
+    PhoneSheetFilterAction { context: layer_ui::CanvasBarContext, target: layer_ui_kit::components::header::PhoneFooterTarget, enabled: bool },
     CanvasViewInfo,
     ZoomSurface,
     ZoomItem(usize),
@@ -91,6 +93,8 @@ impl WorkspacePart {
             Self::FloatingResize { group, edge } => hash_key((8u8, *group, std::mem::discriminant(edge))),
             Self::CanvasViewInfo => hash_key(10u8),
             Self::DrawerBody { id, .. } => hash_key((11u8, *id)),
+            Self::PhoneSheetGrip { id } => hash_key((17u8, *id)),
+            Self::PhoneSheetFilterAction { context, target, .. } => hash_key((18u8, *context, *target)),
             Self::ZoomSurface => hash_key(13u8),
             Self::ZoomItem(index) => hash_key((14u8, *index)),
             Self::ZoomField(field) => hash_key((15u8, *field)),
@@ -404,7 +408,7 @@ impl WorkspaceController {
         }) })
     }
     pub(crate) fn handle_pointer_in(
-        state: &mut HostState, layout: &crate::host::LayoutTree, ev: &PointerEvent, hit: Option<LocalHit>,
+        state: &mut HostState, layout: &crate::host::LayoutTree, ev: &PointerEvent, hit: Option<LocalHit>, hit_rect: Rect,
     ) -> Update<AppIntent> {
         use {
             ContactPhase as C, CustomizationAction as CA, WorkspaceClickTarget as CT,
@@ -445,6 +449,15 @@ impl WorkspaceController {
             _ => ev.pos,
         });
         let target = hit.and_then(|h| layout.parts.workspace(h));
+        let on_phone_grip = matches!(target, Some(P::PhoneSheetGrip { .. }))
+            || (matches!(target, Some(P::DrawerBody { id: crate::hit::DrawerId::Phone, .. }))
+                && crate::phone::sheet_title_drag_hit(state, layout, ev.pos, layer_ui_kit::CAPY_METRICS.form.header_height));
+        if state.phone.sheet.is_held() || on_phone_grip {
+            return crate::phone::handle_sheet_grip_pointer(state, layout, ev, on_phone_grip, false);
+        }
+        if let Some(P::PhoneSheetFilterAction { context, target, enabled }) = target {
+            return crate::phone::footer_target_pointer_update(state.snapshot.as_deref(), context, target, enabled, ev, hit, hit_rect);
+        }
         if matches!(target, Some(P::CanvasViewInfo)) { return ctk::button_pointer_update(ev, || state.workspace.zoom.toggle()); }
         if let Some(snap) = state.snapshot.clone() {
             let rect = hit.and_then(|h| layout.hits.iter().find_map(|(r, x)| (*x == h).then_some(*r)));
@@ -518,7 +531,7 @@ impl WorkspaceController {
                     }
                     cust(CA::ToggleColumnDrawer { group, panel })
                 }
-                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
+                Some(P::GroupBody { .. } | P::DrawerBody { .. } | P::PhoneSheetGrip { .. } | P::PhoneSheetFilterAction { .. } | P::CanvasViewInfo | P::ZoomSurface | P::ZoomItem(_) | P::ZoomField(_) | P::ZoomButton(_)) => Update::consumed(),
                 None => Update::ignored(),
             },
             PointerPhase::Move | PointerPhase::Up => {
@@ -609,7 +622,7 @@ impl WorkspaceController {
             return Some(Update::intent(intent).with_capture().with_rebuild());
         }
         state.workspace.dragged_tile()?;
-        (ev.phase != PointerPhase::Down).then(|| Self::handle_pointer_in(state, layout, ev, None))
+        (ev.phase != PointerPhase::Down).then(|| Self::handle_pointer_in(state, layout, ev, None, Rect::ZERO))
     }
     fn dragged_tile(&self) -> Option<(Panel, u32, Rect)> {
         let drag = self.drag.as_ref().filter(|d| d.is_held())?;
@@ -1147,7 +1160,7 @@ mod tests {
         let prepared = PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap();
         session.adopt_workspace(prepared).unwrap();
         session.configure_workspace_manager(layer_ui::ManagedWorkspace {
-            id: id.into(), name: preset.name().into(), baseline: layout, choices: vec![], switcher: vec![],
+            id: id.into(), name: preset.name().into(), baseline: layout, choices: vec![], switcher: vec![], switcher_phone_grids: Default::default(),
         }).unwrap();
     }
 

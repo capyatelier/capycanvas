@@ -1229,61 +1229,138 @@ impl SettingsBarPosition {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "DecodedDockLayout")]
 pub struct DockLayout {
-    #[serde(default, deserialize_with = "crate::lenient::optional_vec")]
-    pub phone: Option<Vec<ToolbarTile>>,
+    #[serde(default)]
+    pub phone: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_grid: Option<crate::PhoneGridLayout>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gallery_placed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::or_default")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_presentation: Option<SettingsPresentation>,
-    #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    #[serde(default)]
     pub header: crate::HeaderLayout,
-    #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    #[serde(default)]
     pub canvas_info: crate::CanvasInfoLayout,
     pub canvas_bar: bool,
-    #[serde(default = "crate::lenient::default_true", skip_serializing_if = "crate::lenient::is_true", deserialize_with = "crate::lenient::or_true")]
+    #[serde(default = "crate::lenient::default_true", skip_serializing_if = "crate::lenient::is_true")]
     pub tool_settings_bar: bool,
-    #[serde(default, skip_serializing_if = "SettingsBarPosition::is_default", deserialize_with = "crate::lenient::or_default")]
+    #[serde(default, skip_serializing_if = "SettingsBarPosition::is_default")]
     pub settings_bar_position: SettingsBarPosition,
     #[serde(skip)]
     pub header_presentation: crate::HeaderPresentation,
-    /// Outermost first. Reordering changes corner ownership explicitly.
-    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    #[serde(default)]
     pub bands: Vec<DockBand>,
-    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    #[serde(default)]
     pub panels: Vec<PanelConfig>,
-    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    #[serde(default)]
     pub floating: Vec<FloatingGroup>,
-    /// Collapsing preserves the underlying dock tree and its expanded width.
-    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    #[serde(default)]
     pub collapsed: Vec<CollapsedColumn>,
-    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    #[serde(default)]
     pub column_stacks: Vec<ColumnStack>,
     #[serde(skip)]
     pub column_scroll: Vec<(u32, f32)>,
-    /// Adding tabs opts a group into natural width; manual width resize opts out.
-    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    #[serde(default)]
     pub fit_tab_groups: Vec<u32>,
-    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    #[serde(default)]
     pub fit_height_groups: Vec<u32>,
     #[serde(skip)]
     pub measurements: Vec<PanelMeasurement>,
     #[serde(skip)]
     pub layout_grid: f32,
-    /// Transient native caption bounds: left width, right width, height.
     #[serde(skip)]
     pub titlebar_insets: [f32; 3],
-    /// Runtime native window-control clearance; the canvas viewport stays full size.
     #[serde(skip)]
     pub bottom_inset: f32,
-    #[serde(default, skip_serializing_if = "BubbleLayout::is_empty", deserialize_with = "crate::lenient::fields")]
+    #[serde(default, skip_serializing_if = "BubbleLayout::is_empty")]
     pub bubbles: BubbleLayout,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::lenient::or_default")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brush_settings_position: Option<[f32; 2]>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty", deserialize_with = "crate::lenient::map_of_vecs")]
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub bar_settings: std::collections::BTreeMap<String, Vec<BarEntry>>,
     next_tile_id: u32,
     next_id: u32,
+}
+
+#[derive(Deserialize)]
+struct DecodedDockLayout {
+    #[serde(default)]
+    phone: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "crate::phone::deserialize_optional_phone_grid")]
+    phone_grid: Option<crate::PhoneGridLayout>,
+    #[serde(default)]
+    gallery_placed: bool,
+    #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    settings_presentation: Option<SettingsPresentation>,
+    #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    header: crate::HeaderLayout,
+    #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    canvas_info: crate::CanvasInfoLayout,
+    canvas_bar: bool,
+    #[serde(default = "crate::lenient::default_true", deserialize_with = "crate::lenient::or_true")]
+    tool_settings_bar: bool,
+    #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    settings_bar_position: SettingsBarPosition,
+    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    bands: Vec<DockBand>,
+    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    panels: Vec<PanelConfig>,
+    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    floating: Vec<FloatingGroup>,
+    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    collapsed: Vec<CollapsedColumn>,
+    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    column_stacks: Vec<ColumnStack>,
+    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    fit_tab_groups: Vec<u32>,
+    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    fit_height_groups: Vec<u32>,
+    #[serde(default, deserialize_with = "crate::lenient::fields")]
+    bubbles: BubbleLayout,
+    #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    brush_settings_position: Option<[f32; 2]>,
+    #[serde(default, deserialize_with = "crate::lenient::map_of_vecs")]
+    bar_settings: std::collections::BTreeMap<String, Vec<BarEntry>>,
+    next_tile_id: u32,
+    next_id: u32,
+}
+
+impl From<DecodedDockLayout> for DockLayout {
+    fn from(raw: DecodedDockLayout) -> Self {
+        let mut layout = Self {
+            phone: raw.phone,
+            phone_grid: raw.phone_grid,
+            gallery_placed: raw.gallery_placed,
+            settings_presentation: raw.settings_presentation,
+            header: raw.header,
+            canvas_info: raw.canvas_info,
+            canvas_bar: raw.canvas_bar,
+            tool_settings_bar: raw.tool_settings_bar,
+            settings_bar_position: raw.settings_bar_position,
+            header_presentation: Default::default(),
+            bands: raw.bands,
+            panels: raw.panels,
+            floating: raw.floating,
+            collapsed: raw.collapsed,
+            column_stacks: raw.column_stacks,
+            column_scroll: Vec::new(),
+            fit_tab_groups: raw.fit_tab_groups,
+            fit_height_groups: raw.fit_height_groups,
+            measurements: Vec::new(),
+            layout_grid: 0.0,
+            titlebar_insets: [0.0; 3],
+            bottom_inset: 0.0,
+            bubbles: raw.bubbles,
+            brush_settings_position: raw.brush_settings_position,
+            bar_settings: raw.bar_settings,
+            next_tile_id: raw.next_tile_id,
+            next_id: raw.next_id,
+        };
+        layout.discard_conflicting_phone_grid();
+        layout
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1374,26 +1451,38 @@ impl<'a> LayoutResolveInput<'a> {
         }
         layout
     }
-    pub(crate) fn sized_layout(&self,viewport:[f32;2])->DockLayout {
-        let mut layout=self.layout.as_ref().clone();
-        if let Some(cache)=self.cache.as_ref().filter(|cache|cache.context.is_some()) {
-            layout.layout_grid=cache.context.as_ref().unwrap().layout_grid;
-            layout.measurements=cache.project(&cache.identities.iter().map(|identity|cache.request(identity,0.)).collect::<Vec<_>>());
-            let requests=self.requests(cache,&layout.resolved(viewport));
-            layout.measurements=cache.project(&requests);
+    pub(crate) fn sized_layout(&self, viewport: [f32; 2]) -> DockLayout {
+        let mut layout = self.layout.as_ref().clone();
+        if let Some(cache) = self.cache.as_ref().filter(|cache| cache.context.is_some()) {
+            layout.layout_grid = cache.context.as_ref().unwrap().layout_grid;
+            layout.measurements = cache.project(&cache.identities.iter().map(|identity| cache.request(identity, 0.)).collect::<Vec<_>>());
+            let top_inset = self.phone_state.insets[1].max(self.phone_state.safe_area[1]).max(0.0);
+            let top = if top_inset > 0.0 { layout.header.size.height() + top_inset } else { crate::HEADER_HEIGHT };
+            let requests = self.requests(cache, &layout.workspace_in(viewport[0], viewport[1], top, top_inset, crate::STATUS_HEIGHT));
+            layout.measurements = cache.project(&requests);
         }
         layout
     }
-    pub fn resolve(&self,viewport:[f32;2])->ResolvedLayout {
+    pub fn resolve(&self, viewport: [f32; 2]) -> ResolvedLayout {
         if let Some(phone) = self.phone_presentation(viewport) {
-            return ResolvedLayout { viewport, work_area: phone.work_area,
+            return ResolvedLayout { viewport, work_area: phone.clear_area,
                 phone: Some(phone),
                 settings_bar_position: SettingsBarPosition::BottomCenter,
                 vector_surfaces: Vec::new(), measurement_requests: Vec::new(), tab_bar_height: TAB_BAR_HEIGHT,
                 status: Bounds::default(), groups: Vec::new(), collapsed: Vec::new(), dividers: Vec::new(),
                 compact_edges: Vec::new() };
         }
-        let mut result=if self.cache.is_some(){self.sized_layout(viewport).resolved(viewport)}else{self.layout.resolved(viewport)};
+        let top_inset = self.phone_state.insets[1].max(self.phone_state.safe_area[1]).max(0.0);
+        let top = if top_inset > 0.0 {
+            self.layout.header.size.height() + top_inset
+        } else {
+            crate::HEADER_HEIGHT
+        };
+        let mut result = if self.cache.is_some() {
+            self.sized_layout(viewport).workspace_in(viewport[0], viewport[1], top, top_inset, crate::STATUS_HEIGHT)
+        } else {
+            self.layout.workspace_in(viewport[0], viewport[1], top, top_inset, crate::STATUS_HEIGHT)
+        };
         if let Some(cache)=&self.cache {
             result.measurement_requests=self.requests(cache,&result).into_iter().filter(|request|request.width>0.).collect();
         }
@@ -2136,6 +2225,7 @@ impl Default for DockLayout {
         Self {
             panels: PanelConfig::defaults(),
             phone: None,
+            phone_grid: None,
             gallery_placed: false,
             settings_presentation: None,
             header: Default::default(),
@@ -2200,14 +2290,30 @@ impl Default for DockLayout {
 impl DockLayout {
     pub fn starting_layout_candidate(&self, starting: &Self, phone: bool) -> Result<Self, String> {
         let mut candidate = if phone { self.clone() } else { starting.clone() };
-        candidate.phone = if phone { starting.phone.clone() } else { self.phone.clone() };
+        candidate.phone_grid = if phone { starting.phone_grid.clone() } else { self.phone_grid.clone() };
+        if !phone {
+            candidate.phone = self.phone.clone();
+        }
         let desktop: std::collections::BTreeSet<_> = candidate.panels.iter().flat_map(|p| p.tiles()).map(|t| t.id).collect();
-        let highest = desktop.iter().copied().chain(candidate.phone.iter().flatten().map(|t| t.id)).max().unwrap_or(0);
-        candidate.next_tile_id = self.next_tile_id.max(starting.next_tile_id).max(highest.checked_add(1).ok_or("Toolbar tile ID space exhausted")?);
-        for tile in candidate.phone.iter_mut().flatten() {
-            if desktop.contains(&tile.id) {
-                tile.id = candidate.next_tile_id;
-                candidate.next_tile_id = candidate.next_tile_id.checked_add(1).ok_or("Toolbar tile ID space exhausted")?;
+        let highest = desktop
+            .iter()
+            .copied()
+            .chain(candidate.phone_grid.iter().flat_map(|g| g.tiles.iter().map(|t| t.id)))
+            .max()
+            .unwrap_or(0);
+        candidate.next_tile_id = self
+            .next_tile_id
+            .max(starting.next_tile_id)
+            .max(highest.checked_add(1).ok_or("Toolbar tile ID space exhausted")?);
+        if let Some(grid) = &mut candidate.phone_grid {
+            for tile in &mut grid.tiles {
+                if desktop.contains(&tile.id) {
+                    tile.id = candidate.next_tile_id;
+                    candidate.next_tile_id = candidate
+                        .next_tile_id
+                        .checked_add(1)
+                        .ok_or("Toolbar tile ID space exhausted")?;
+                }
             }
         }
         candidate.validate()?;
@@ -2227,11 +2333,19 @@ impl DockLayout {
                 }
             }
         }
-        for tile in normalized.phone.iter_mut().flatten() {
-            tile.id = 0;
+        if let Some(grid) = &mut normalized.phone_grid {
+            for tile in &mut grid.tiles {
+                tile.id = 0;
+            }
         }
         normalized.header.clear_ids();
         normalized.settings_presentation = Some(normalized.settings_presentation());
+        normalized
+    }
+    pub(crate) fn canonical_for_desktop_equality(layout: &Self) -> Self {
+        let mut normalized = Self::canonical_for_equality(layout);
+        normalized.phone = None;
+        normalized.phone_grid = None;
         normalized
     }
     pub fn settings_presentation(&self) -> SettingsPresentation {
@@ -2251,14 +2365,36 @@ impl DockLayout {
             self.settings_presentation = Some(preset.settings_presentation());
         }
     }
-    pub fn resolve_phone_defaults(&mut self, preset: crate::WorkspacePreset) -> Result<(), String> {
-        if self.phone.is_some() {
-            return Ok(());
+    pub fn effective_phone_grid(&self, preset: crate::WorkspacePreset) -> std::borrow::Cow<'_, crate::PhoneGridLayout> {
+        match &self.phone_grid {
+            Some(grid) => std::borrow::Cow::Borrowed(grid),
+            None => std::borrow::Cow::Owned(preset.phone_grid_from(self.next_tile_id)),
         }
-        let mut tiles = Vec::new();
-        splice_toolbar(&mut tiles, &mut self.next_tile_id, ToolbarSplice::insert(None, preset.phone_controls())?, false, None)?;
-        self.phone = Some(tiles);
-        Ok(())
+    }
+    pub fn phone_tool_settings_bar(&self, preset: crate::WorkspacePreset) -> bool {
+        self.phone_grid
+            .as_ref()
+            .map_or_else(|| preset.phone_tool_settings_bar(), |grid| grid.tool_settings_bar)
+    }
+    fn prepared_phone_grid(&self, preset: crate::WorkspacePreset) -> Result<(crate::PhoneGridLayout, u32), String> {
+        if let Some(grid) = &self.phone_grid {
+            return Ok((grid.clone(), self.next_tile_id));
+        }
+        let kinds = preset.phone_grid_tiles();
+        let mut next = self.next_tile_id.max(1);
+        let mut tiles = Vec::with_capacity(kinds.len());
+        for &kind in kinds {
+            let id = next;
+            next = next.checked_add(1).ok_or("Toolbar tile ID space exhausted")?;
+            tiles.push(crate::PhoneGridTile::new(id, kind));
+        }
+        Ok((
+            crate::PhoneGridLayout {
+                tiles,
+                tool_settings_bar: preset.phone_tool_settings_bar(),
+            },
+            next,
+        ))
     }
     pub fn has_gallery_command(&self) -> bool {
         let control = ToolbarControl::Command { command: crate::CommandId::Gallery };
@@ -2329,31 +2465,125 @@ impl DockLayout {
         }
         Ok(())
     }
-    fn edit_phone(&mut self, edit: impl FnOnce(&mut Vec<ToolbarTile>, &mut u32) -> Result<(), String>) -> Result<(), String> {
-        let mut tiles = self.phone.clone().ok_or("The phone toolbar isn't resolved")?;
-        let mut next = self.next_tile_id;
-        edit(&mut tiles, &mut next)?;
-        self.phone = Some(tiles); self.next_tile_id = next;
+    fn edit_phone_grid(
+        &mut self,
+        preset: crate::WorkspacePreset,
+        edit: impl FnOnce(&mut crate::PhoneGridLayout, &mut u32) -> Result<bool, String>,
+    ) -> Result<(), String> {
+        let (mut grid, mut next) = self.prepared_phone_grid(preset)?;
+        if edit(&mut grid, &mut next)? {
+            self.phone_grid = Some(grid);
+            self.next_tile_id = next;
+        }
         Ok(())
     }
-    pub fn insert_phone_tools(&mut self, before: Option<u32>, controls: &[ToolbarControl]) -> Result<(), String> {
-        if controls.iter().any(|control| !crate::phone::tool_allowed(*control)) {
-            return Err("This tool cannot be placed in the phone toolbar".into());
+    pub fn insert_phone_tiles(
+        &mut self,
+        preset: crate::WorkspacePreset,
+        before: Option<u32>,
+        kinds: &[crate::PhoneTileKind],
+    ) -> Result<(), String> {
+        if kinds.is_empty() {
+            return Err("Select at least one tool".into());
         }
-        let edit = ToolbarSplice::insert(before, controls)?;
-        self.edit_phone(|tiles, next| splice_toolbar(tiles, next, edit, true, Some(crate::PhoneLayout::MAX_TOOLS)))
-    }
-    pub fn remove_phone_tool(&mut self, tile: u32) -> Result<(), String> {
-        self.edit_phone(|tiles, next| splice_toolbar(tiles, next, ToolbarSplice::Remove(tile), true, None))
-    }
-    pub fn move_phone_tool(&mut self, tile: u32, before: Option<u32>) -> Result<(), String> {
-        self.edit_phone(|tiles, next| {
-            let source = tiles.iter().find(|t| t.id == tile).ok_or("The tool no longer exists")?.clone();
-            if before.is_some_and(|id| !tiles.iter().any(|t| t.id == id)) { return Err("The target tool no longer exists".into()); }
-            if before == Some(tile) { return Ok(()); }
-            splice_toolbar(tiles, next, ToolbarSplice::Remove(tile), false, None)?;
-            splice_toolbar(tiles, next, ToolbarSplice::Place(before, source), true, None)
+        for &kind in kinds {
+            match kind {
+                crate::PhoneTileKind::Menu => {
+                    return Err("This tool cannot be placed in the phone toolbar".into());
+                }
+                crate::PhoneTileKind::Capy => {}
+                crate::PhoneTileKind::Control(control) => {
+                    control.validate()?;
+                    if !crate::phone::tool_allowed(control) {
+                        return Err("This tool cannot be placed in the phone toolbar".into());
+                    }
+                }
+            }
+        }
+        self.edit_phone_grid(preset, |grid, next| {
+            let index = before
+                .map(|id| grid.tiles.iter().position(|t| t.id == id).ok_or("The target tool no longer exists"))
+                .transpose()?
+                .unwrap_or(grid.tiles.len());
+            if grid.tiles.len() + kinds.len() > crate::PhoneLayout::MAX_TILES {
+                return Err("Phone toolbar is full".into());
+            }
+            let existing_capy = grid.tiles.iter().filter(|t| t.kind == crate::PhoneTileKind::Capy).count();
+            let added_capy = kinds.iter().filter(|&&k| k == crate::PhoneTileKind::Capy).count();
+            if existing_capy + added_capy > 1 {
+                return Err("This tool cannot be placed in the phone toolbar".into());
+            }
+            let end = next
+                .checked_add(u32::try_from(kinds.len()).map_err(|_| "Too many tools")?)
+                .ok_or("Toolbar tile ID space exhausted")?;
+            let inserted = kinds
+                .iter()
+                .zip(*next..end)
+                .map(|(&kind, id)| crate::PhoneGridTile::new(id, kind));
+            grid.tiles.splice(index..index, inserted);
+            *next = end;
+            Ok(true)
         })
+    }
+    pub fn insert_phone_tools(
+        &mut self,
+        preset: crate::WorkspacePreset,
+        before: Option<u32>,
+        controls: &[ToolbarControl],
+    ) -> Result<(), String> {
+        let kinds: Vec<_> = controls
+            .iter()
+            .copied()
+            .map(crate::phone::picker_control_to_phone_tile)
+            .collect();
+        self.insert_phone_tiles(preset, before, &kinds)
+    }
+    pub fn remove_phone_tool(&mut self, preset: crate::WorkspacePreset, tile: u32) -> Result<(), String> {
+        self.edit_phone_grid(preset, |grid, _| {
+            let index = grid
+                .tiles
+                .iter()
+                .position(|t| t.id == tile)
+                .ok_or("The tool no longer exists")?;
+            if !grid.tiles[index].kind.removable() {
+                return Err("This tool cannot be removed from the phone toolbar".into());
+            }
+            grid.tiles.remove(index);
+            Ok(true)
+        })
+    }
+    pub fn move_phone_tool(&mut self, preset: crate::WorkspacePreset, tile: u32, before: Option<u32>) -> Result<(), String> {
+        self.edit_phone_grid(preset, |grid, _| {
+            let source_index = grid
+                .tiles
+                .iter()
+                .position(|t| t.id == tile)
+                .ok_or("The tool no longer exists")?;
+            let target_index = before
+                .map(|id| grid.tiles.iter().position(|t| t.id == id).ok_or("The target tool no longer exists"))
+                .transpose()?
+                .unwrap_or(grid.tiles.len());
+            if target_index == source_index || target_index == source_index + 1 {
+                return Ok(false);
+            }
+            let source = grid.tiles.remove(source_index);
+            let insert_at = if target_index > source_index { target_index - 1 } else { target_index };
+            grid.tiles.insert(insert_at, source);
+            Ok(true)
+        })
+    }
+    pub fn set_phone_tool_settings_bar(&mut self, preset: crate::WorkspacePreset, shown: bool) -> Result<(), String> {
+        if self.phone_tool_settings_bar(preset) == shown {
+            return Ok(());
+        }
+        self.edit_phone_grid(preset, |grid, _| {
+            grid.tool_settings_bar = shown;
+            Ok(true)
+        })
+    }
+    pub fn toggle_phone_tool_settings_bar(&mut self, preset: crate::WorkspacePreset) -> Result<(), String> {
+        let next = !self.phone_tool_settings_bar(preset);
+        self.set_phone_tool_settings_bar(preset, next)
     }
     pub fn retain_admitted(&mut self) {
         for config in &mut self.panels {
@@ -2366,15 +2596,40 @@ impl DockLayout {
                 PanelContent::Toolbar { tiles, .. } => tiles.retain(|tile| tile.control.validate_admission().is_ok()),
             }
         }
-        if let Some(tiles) = &mut self.phone {
-            tiles.retain(|tile| tile.control.validate_admission().is_ok()
-                && !matches!(tile.control, ToolbarControl::BrushSizeSlider | ToolbarControl::BrushStrengthSlider | ToolbarControl::ToolOptions { .. }));
+        if let Some(grid) = &mut self.phone_grid {
+            grid.tiles.retain(|tile| match tile.kind {
+                crate::PhoneTileKind::Menu | crate::PhoneTileKind::Capy => true,
+                crate::PhoneTileKind::Control(control) => {
+                    crate::phone::tool_allowed(control) && control.validate_admission().is_ok()
+                }
+            });
         }
+        self.discard_conflicting_phone_grid();
         self.header.retain_admitted();
         self.bubbles.retain_admitted();
         self.bar_settings.retain(|key, _| !key.starts_with("brush/") || crate::session::brush_bar_key_id(key).is_some());
         if self.brush_settings_position.is_some_and(|p| !p[0].is_finite() || !p[1].is_finite()) {
             self.brush_settings_position = None;
+        }
+    }
+    pub(crate) fn discard_conflicting_phone_grid(&mut self) {
+        let Some(grid) = &self.phone_grid else { return };
+        if !grid.is_legal() {
+            self.phone_grid = None;
+            return;
+        }
+        let mut desktop_tile_ids = std::collections::BTreeSet::new();
+        for config in &self.panels {
+            for tile in config.tiles() {
+                desktop_tile_ids.insert(tile.id);
+            }
+        }
+        let conflicts = grid
+            .tiles
+            .iter()
+            .any(|tile| tile.id >= self.next_tile_id || desktop_tile_ids.contains(&tile.id));
+        if conflicts {
+            self.phone_grid = None;
         }
     }
     /// Visible panels occur exactly once; hidden panels retain their registry entry.
@@ -2456,21 +2711,31 @@ impl DockLayout {
             }
         }
         let mut tile_ids = std::collections::BTreeSet::new();
-        if let Some(tiles) = &self.phone {
-            if tiles.iter().filter(|t| t.control != ToolbarControl::Divider).count() > crate::PhoneLayout::MAX_TOOLS
-                || tiles.len() > crate::PhoneLayout::MAX_TILES
-            {
+        if let Some(grid) = &self.phone_grid {
+            if grid.tiles.len() > crate::PhoneLayout::MAX_TILES {
                 return Err("Phone toolbar is full".into());
             }
-            for tile in tiles {
-                if tile.id == 0
-                    || !tile_ids.insert(tile.id)
-                    || matches!(tile.control,
-                        ToolbarControl::BrushSizeSlider | ToolbarControl::BrushStrengthSlider
-                            | ToolbarControl::ToolOptions { .. })
-                {
+            let mut menu_count = 0usize;
+            let mut capy_count = 0usize;
+            for tile in &grid.tiles {
+                if tile.id == 0 || !tile_ids.insert(tile.id) {
                     return Err("Invalid phone toolbar tile".into());
                 }
+                match tile.kind {
+                    crate::PhoneTileKind::Menu => menu_count += 1,
+                    crate::PhoneTileKind::Capy => capy_count += 1,
+                    crate::PhoneTileKind::Control(control) => {
+                        if !crate::phone::tool_allowed(control) {
+                            return Err("Invalid phone toolbar tile".into());
+                        }
+                        control
+                            .validate_admission()
+                            .map_err(crate::WorkspaceValidationError::diagnostic)?;
+                    }
+                }
+            }
+            if menu_count != 1 || capy_count > 1 {
+                return Err("Invalid phone toolbar tile".into());
             }
         }
         let mut names = std::collections::BTreeSet::new();
@@ -4268,9 +4533,25 @@ impl DockLayout {
     /// Hosts supply measured native chrome in logical units. All panel and
     /// divider coordinates remain relative to the full-window canvas.
     pub fn workspace(&self, width: f32, height: f32, top: f32, bottom: f32) -> ResolvedLayout {
+        self.workspace_in(width, height, top, 0.0, bottom)
+    }
+
+    pub(crate) fn workspace_in(&self, width: f32, height: f32, top: f32, top_inset: f32, bottom: f32) -> ResolvedLayout {
         let native_header = self.header_presentation.height > 0.;
+        let top_inset = top_inset.max(0.0);
         let top = if native_header {
-            self.header_presentation.height
+            if top_inset > 0.0 {
+                let min_header = self.header.size.height() + top_inset;
+                let measured_bottom = self
+                    .header_presentation
+                    .items
+                    .iter()
+                    .map(|item| item.bounds.y + item.bounds.height + self.header.size.item_gap())
+                    .fold(0.0_f32, f32::max);
+                self.header_presentation.height.max(min_header).max(measured_bottom)
+            } else {
+                self.header_presentation.height
+            }
         } else {
             top
         };

@@ -337,7 +337,14 @@ impl SqliteStore {
                 let summary = header(&tx, &id).and_then(|row| {
                     let metadata: Metadata = serde_json::from_str(&row.metadata)?;
                     metadata.validate()?;
-                    Ok(ItemSummary { id, metadata, generations: row.generations, claim: row.claim })
+                    let phone_grid = if metadata.kind == ItemKind::Workspace {
+                        workspace_content(&tx, &id)
+                            .ok()
+                            .and_then(|ws| ws.phone_grid(&mut |cid| component(&tx, cid)))
+                    } else {
+                        None
+                    };
+                    Ok(ItemSummary { id, metadata, generations: row.generations, claim: row.claim, phone_grid })
                 });
                 match summary {
                     Err(error) if error.kind == ErrorKind::InvalidData => None,

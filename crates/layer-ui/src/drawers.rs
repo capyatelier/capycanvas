@@ -25,9 +25,12 @@ pub struct ColumnDrawerMeasurement {
     pub bounds: Bounds,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
-pub enum PhoneDrawerAnchor { Capy, ToolSettings, Tool(u32) }
+pub enum PhoneDrawerAnchor {
+    Sheet,
+    Tool(u32),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -373,7 +376,17 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         });
         let end = if query.closing { query.from.as_ref().map(DrawerPlacement::closed) }
         else if query.column.is_none() && self.state().phone.menu {
-            query.menu.as_ref().and_then(|menu| self.phone_layout()?.menu(viewport, menu.width, menu.height, menu.row_height))
+            self.phone_layout().map(|phone| {
+                let sheet = phone.sheet_layout(false);
+                DrawerPlacement {
+                    bounds: sheet.open,
+                    anchor: Bounds::default(),
+                    direction: sheet.edge,
+                    columns: vec![Bounds { x: 0., y: 0., width: sheet.open.width, height: sheet.open.height }],
+                    tab_presentations: Vec::new(),
+                    tile_scale: None,
+                }
+            })
         } else {
             drawer.and_then(|drawer| self.state().customization.drawer_placement(drawer, &self.layout_resolve_input(), viewport, &heights))
         }?;
@@ -1064,33 +1077,43 @@ impl ContentDrawer {
             || viewport[0] <= 2.0 * WORKSPACE_SPACING || viewport[1] <= HEADER_HEIGHT + WORKSPACE_SPACING {
             return None;
         }
-        if let DrawerAnchor::Phone { anchor } = self.anchor {
+        if let DrawerAnchor::Phone { .. } = self.anchor {
             let phone = phone?;
-            let portrait = phone.edge == Edge::Top;
-            let available = if portrait { phone.bars[0].width } else { phone.work_area.width };
+            let sheet = phone.sheet_layout(false);
+            let bounds = sheet.open;
+            let available = bounds.width;
             if let Some(picker) = self.picker {
-                let clearance = picker.settings_bar_clearance(layout.fixed_settings(), true);
-                let area = phone.drawer_area_for(viewport, clearance);
                 let single = picker.is_single_column();
-                let width = if portrait {
-                    available
-                } else if single {
-                    SELECT_DRAWER_WIDTH.min(available)
+                let clearance = if picker == DrawerPicker::Filters {
+                    picker.settings_bar_clearance(layout.fixed_settings(), true)
                 } else {
-                    (available * 0.5).clamp(280.0_f32.min(available), (crate::BRUSH_SETTINGS_MIN_WIDTH - 1.0).min(available))
+                    0.0
                 };
-                let height = if portrait {
-                    (area.height * crate::BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION)
-                        .round()
-                        .clamp(240.0_f32.min(area.height), area.height)
+                let bounds = if clearance > 0.0 {
+                    let max_bottom = (viewport[1] - clearance).max(bounds.y + 1.0);
+                    let top_floor = if sheet.edge == Edge::Bottom {
+                        (phone.grid.y + phone.grid.height + WORKSPACE_SPACING).min(max_bottom - 1.0)
+                    } else {
+                        bounds.y
+                    };
+                    let height = bounds.height.min((max_bottom - top_floor).max(1.0));
+                    let y = if sheet.edge == Edge::Bottom { max_bottom - height } else { bounds.y };
+                    Bounds { y, height, ..bounds }
                 } else {
-                    area.height
+                    bounds
                 };
-                let widths = vec![width];
-                let placement = phone.drawer_for(phone.anchor(layout, anchor)?, viewport, &widths, &[height], 8., clearance)?;
+                let widths = vec![available];
+                let placement = DrawerPlacement {
+                    bounds,
+                    anchor: Bounds::default(),
+                    direction: sheet.edge,
+                    columns: vec![Bounds { x: 0., y: 0., width: available, height: bounds.height }],
+                    tab_presentations: Vec::new(),
+                    tile_scale: None,
+                };
                 return Some(DrawerMeasure {
                     placement,
-                    available: phone.work_area,
+                    available: phone.clear_area,
                     viewport_height: viewport[1],
                     options: false,
                     fits_content: single,
@@ -1101,21 +1124,47 @@ impl ContentDrawer {
                     phone: Some((phone, viewport, widths)),
                 });
             }
-            let sets = (available - crate::PANEL_MIN_WIDTH - 8.).clamp(crate::BRUSH_SETS_MIN_WIDTH, 160.);
-            let minimum_color = crate::ColorPanelLayout::stage_for_wheel(128.)?.ceil() + 2. * crate::PANEL_CONTENT_INSET;
             let color = self.columns.iter().position(|panels| panels.contains(&Panel::Color));
-            let widths = self.columns.iter().map(|panels| panels.iter().map(|panel| match panel {
-                Panel::BrushSets | Panel::SculptSets | Panel::FilterTypes => sets,
-                Panel::Tools | Panel::Brushes => (available - sets - 8.).clamp(crate::TOOL_PANEL_MIN_WIDTH, crate::PANEL_MIN_WIDTH),
-                Panel::Layers => if portrait { available } else { 280. },
-                Panel::Color => if portrait { available } else { Self::color_width().min((available - crate::PANEL_MIN_WIDTH - 8.).max(minimum_color)) },
-                Panel::Palettes if color.is_some() && portrait => available,
-                Panel::Palettes => crate::PANEL_MIN_WIDTH,
-                _ => panel.default_width(viewport[0]),
-            }).fold(0., f32::max)).collect::<Vec<_>>();
-            let placement = phone.drawer(phone.anchor(layout, anchor)?, viewport, &widths, &vec![0.; widths.len()], 8.)?;
-            return Some(DrawerMeasure { placement, available: phone.work_area, viewport_height: viewport[1],
-                options: false, fits_content: true, full_height: false, layer_properties: self.layer_properties.is_some(), color, clearance: 0.0, phone: Some((phone, viewport, widths)) });
+            let sets_split = self.columns.len() == 2
+                && self.columns[0].iter().any(|p| matches!(p, Panel::BrushSets | Panel::SculptSets | Panel::FilterTypes));
+            let (widths, columns) = if sets_split {
+                let sets_w = (available * 0.36).round().clamp(104.0, 144.0).min((available - 1.0).max(1.0));
+                let tools_w = (available - sets_w - 1.0).max(1.0);
+                (
+                    vec![sets_w, tools_w],
+                    vec![
+                        Bounds { x: 0., y: 0., width: sets_w, height: bounds.height },
+                        Bounds { x: sets_w + 1.0, y: 0., width: tools_w, height: bounds.height },
+                    ],
+                )
+            } else {
+                let widths = vec![available; self.columns.len()];
+                let columns = widths
+                    .iter()
+                    .map(|&width| Bounds { x: 0., y: 0., width, height: bounds.height })
+                    .collect();
+                (widths, columns)
+            };
+            let placement = DrawerPlacement {
+                bounds,
+                anchor: Bounds::default(),
+                direction: sheet.edge,
+                columns,
+                tab_presentations: Vec::new(),
+                tile_scale: None,
+            };
+            return Some(DrawerMeasure {
+                placement,
+                available: phone.clear_area,
+                viewport_height: viewport[1],
+                options: false,
+                fits_content: true,
+                full_height: false,
+                layer_properties: self.layer_properties.is_some(),
+                color,
+                clearance: 0.0,
+                phone: Some((phone, viewport, widths)),
+            });
         }
         if phone.is_some() {
             return None;
@@ -1319,7 +1368,7 @@ impl DrawerMeasure {
         let stacked = self.placement.columns.windows(2).any(|pair| pair[1].y > pair[0].y);
         let other = if stacked { heights.iter().enumerate().filter(|(i, _)| *i != color).map(|(_, h)| *h + 8.).sum() } else { 0. };
         let height = match &self.phone {
-            Some((phone, viewport, _)) => phone.drawer_area(*viewport).height,
+            Some((phone, _, _)) => phone.sheet_layout(false).open.height,
             None => self.bounds(f32::MAX).height,
         };
         let scale = self.placement.scale();
@@ -1340,15 +1389,27 @@ impl DrawerMeasure {
             for column in &mut placement.columns { column.height = bounds.height; }
             return Some(placement);
         }
-        if let Some((phone, viewport, widths)) = &self.phone {
-            if heights.len() != widths.len() || heights.len() > 19 { return None; }
-            let mut placement = phone.drawer_for(self.placement.anchor, *viewport, widths, heights, 8., self.clearance)?;
+        if let Some((phone, _, widths)) = &self.phone {
+            if heights.len() != widths.len() || heights.len() > 19 {
+                return None;
+            }
+            let sheet = phone.sheet_layout(false);
+            let mut placement = self.placement.clone();
+            placement.bounds = sheet.open;
+            placement.anchor = Bounds::default();
+            placement.direction = sheet.edge;
             if self.color.is_some() {
-                let stacked = placement.columns.windows(2).any(|pair| pair[1].y > pair[0].y);
                 let mut y = 0.;
-                for (column, height) in placement.columns.iter_mut().zip(heights) {
-                    column.height = *height;
-                    if stacked { column.y = y; y += height + 8.; }
+                for (column, &height) in placement.columns.iter_mut().zip(heights) {
+                    column.x = 0.;
+                    column.y = y;
+                    column.width = sheet.open.width;
+                    column.height = height.max(1.);
+                    y += column.height + 8.;
+                }
+            } else {
+                for column in &mut placement.columns {
+                    column.height = sheet.open.height;
                 }
             }
             return Some(placement);
@@ -2050,10 +2111,11 @@ mod tests {
         assert!(col_drawer.tile_scale(&paint, VIEWPORT).is_none());
         assert_eq!(col_drawer.placed_column_widths(&crate::LayoutResolveInput::new(&paint, None), VIEWPORT).unwrap(), vec![280.0]);
 
-        let phone_layers_tile = layout
-            .phone
-            .as_ref()
-            .and_then(|tiles| tiles.iter().find(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers }))
+        let phone_layers_tile = paint
+            .effective_phone_grid(WorkspacePreset::Illustrator)
+            .tiles
+            .iter()
+            .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers }))
             .expect("phone Layers tile")
             .id;
         let phone_drawer = ContentDrawer::for_control(
@@ -2061,6 +2123,6 @@ mod tests {
             DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(phone_layers_tile) },
         )
         .unwrap();
-        assert!(phone_drawer.tile_scale(&layout, VIEWPORT).is_none());
+        assert!(phone_drawer.tile_scale(&paint, VIEWPORT).is_none());
     }
 }

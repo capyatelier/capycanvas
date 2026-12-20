@@ -1,0 +1,1752 @@
+use ctk::{Border, Interaction, PaintCtx, hash_key, with_shared_measurer};
+use ctk_scene::{
+    GlassMode, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle, TextTruncate,
+    TransformId,
+};
+use layer_ui::{
+    CanvasBarView, Edge, PhoneGridInsertPreview, PhoneLayout, PhoneSheetPolicy, PhoneTileKind,
+    PhoneTileView, ToolbarControl,
+};
+
+use super::controls::{
+    BarButtonStyle, BarButtonSurface, ColorPair, ControlGlyph, paint_bar_button_surface,
+    paint_canvas_bar_button, paint_separator,
+};
+use super::header::{
+    CANVAS_BAR_GAP, CANVAS_BAR_TEXT_PAD_X, CanvasBarControlSpec, bar_page_dots_width,
+    canvas_bar_fitted_footer_controls, paint_bar_page_dots, paint_canvas_bar_surface,
+    paint_tile_face,
+};
+use super::surface::{dock_panel_shell, header_pill};
+use crate::theme::{CAPY_METRICS, CapySeparator, CapySurface, CapyTheme, bounds_to_rect};
+
+pub const EDGE_SHEET_GRIP_LENGTH: f32 = 32.0;
+pub const EDGE_SHEET_GRIP_THICKNESS: f32 = 3.0;
+pub const EDGE_SHEET_GRIP_INSET: f32 = 4.0;
+pub const EDGE_SHEET_GRIP_HIT_DEPTH: f32 = 18.0;
+pub const EDGE_SHEET_GRIP_HIT_SPAN_MIN: f32 = 72.0;
+pub const EDGE_SHEET_GRIP_HIT_SPAN_MAX: f32 = 128.0;
+pub const EDGE_SHEET_GRIP_ALPHA: f32 = 0.32;
+pub const EDGE_SHEET_FILTER_FOOTER_HEIGHT: f32 = 48.0;
+pub const MIN_INSERT_TOOLS_FORM_HEIGHT: f32 = 140.0;
+pub const MIN_INSERT_TOOLS_FORM_WIDTH: f32 = 200.0;
+const MIN_PREVIEW_TILE_SIZE: f32 = 16.0;
+const ALERT_MIN_WIDTH: f32 = 240.0;
+const ALERT_MIN_HEIGHT: f32 = 120.0;
+const ALERT_MIN_INNER_WIDTH: f32 = 80.0;
+const PAGER_MIN_STRIDE_PORTRAIT: f32 = 160.0;
+const PAGER_MIN_STRIDE_LANDSCAPE: f32 = 120.0;
+
+pub const WORKSPACE_NAME_BAR_HEIGHT: f32 = 40.0;
+const WORKSPACE_NAME_BAR_MIN_WIDTH: f32 = 96.0;
+const WORKSPACE_NAME_DOT_RESERVE: f32 = 6.0;
+const CAPY_ICON_RATIO: f32 = 440.0 / 512.0;
+
+const PHONE_GRID_UNDERLINE_WIDTH: f32 = 18.0;
+const PHONE_GRID_UNDERLINE_HEIGHT: f32 = 2.5;
+const PHONE_GRID_UNDERLINE_INSET: f32 = 4.0;
+
+pub const fn edge_sheet_axis_sign(edge: Edge) -> (usize, f32) {
+    match edge {
+        Edge::Bottom => (1, -1.0),
+        Edge::Top => (1, 1.0),
+        Edge::Right => (0, -1.0),
+        Edge::Left => (0, 1.0),
+    }
+}
+
+pub const fn edge_sheet_slide_offset(edge: Edge, closed_delta: f32) -> [f32; 2] {
+    match edge {
+        Edge::Bottom => [0.0, closed_delta],
+        Edge::Top => [0.0, -closed_delta],
+        Edge::Right => [closed_delta, 0.0],
+        Edge::Left => [-closed_delta, 0.0],
+    }
+}
+
+pub const fn phone_pager_axis(landscape: bool) -> usize {
+    if landscape { 1 } else { 0 }
+}
+
+pub fn phone_pager_stride(phone: &PhoneLayout) -> f32 {
+    if phone.landscape {
+        (phone.grid.height + PhoneLayout::SIDE_MARGIN * 2.0).max(PAGER_MIN_STRIDE_LANDSCAPE)
+    } else {
+        (phone.grid.width + PhoneLayout::SIDE_MARGIN * 2.0).max(PAGER_MIN_STRIDE_PORTRAIT)
+    }
+}
+
+pub fn phone_pager_settle_spec(count: usize, active: usize, stride: f32) -> ctk::SettleSpec {
+    let motion = CAPY_METRICS.phone_motion;
+    let neighbors = layer_ui::phone_pager_neighbors(count, Some(active));
+    let band = stride * motion.workspace_pager_resistance;
+    let mut stops = Vec::with_capacity(3);
+    if neighbors.is_some_and(|n| n.next.is_some()) {
+        stops.push(-stride);
+    }
+    stops.push(0.0);
+    if neighbors.is_some_and(|n| n.previous.is_some()) {
+        stops.push(stride);
+    }
+    let mut spec = ctk::SettleSpec::stops(
+        stops,
+        motion.workspace_pager_spring,
+        motion.workspace_pager_fling,
+    );
+    if neighbors.is_none_or(|n| n.next.is_none()) {
+        spec = spec.overshooting_below(band);
+    }
+    if neighbors.is_none_or(|n| n.previous.is_none()) {
+        spec = spec.overshooting_above(band);
+    }
+    spec
+}
+
+pub fn phone_menu_swipe_settle_spec(width: f32) -> ctk::SettleSpec {
+    ctk::SettleSpec::stops(
+        vec![0.0, width.max(1.0)],
+        CAPY_METRICS.motion.navigation,
+        CAPY_METRICS.phone_motion.menu_back_fling,
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeSheetSample {
+    pub edge: Edge,
+    pub open_rect: Rect,
+    pub visible_rect: Rect,
+    pub grip_rect: Option<Rect>,
+    pub grip_hit: Option<Rect>,
+    pub content_rect: Rect,
+    pub footer_rect: Option<Rect>,
+    pub inner_radii: Radii,
+    pub outer_radii: Radii,
+    pub show_grip: bool,
+    pub closed_travel: f32,
+    pub offset: [f32; 2],
+    effective_padding: [f32; 4],
+    footer_height: f32,
+}
+
+fn grip_padding(edge: Edge, show_grip: bool) -> [f32; 4] {
+    if !show_grip {
+        return [0.0; 4];
+    }
+    match edge {
+        Edge::Bottom => [0.0, EDGE_SHEET_GRIP_HIT_DEPTH, 0.0, 0.0],
+        Edge::Top => [0.0, 0.0, 0.0, EDGE_SHEET_GRIP_HIT_DEPTH],
+        Edge::Right => [EDGE_SHEET_GRIP_HIT_DEPTH, 0.0, 0.0, 0.0],
+        Edge::Left => [0.0, 0.0, EDGE_SHEET_GRIP_HIT_DEPTH, 0.0],
+    }
+}
+
+impl EdgeSheetSample {
+    pub fn closed_travel_for(edge: Edge, viewport: [f32; 2], open_rect: Rect) -> f32 {
+        match edge {
+            Edge::Bottom => (viewport[1] - open_rect.y).max(open_rect.height),
+            Edge::Top => open_rect.max_y().max(open_rect.height),
+            Edge::Right => (viewport[0] - open_rect.x).max(open_rect.width),
+            Edge::Left => open_rect.max_x().max(open_rect.width),
+        }
+    }
+
+    pub fn surface_rect(&self) -> Rect {
+        self.open_rect.translate(self.offset[0], self.offset[1])
+    }
+
+    pub fn footer_height(&self) -> f32 {
+        self.footer_height
+    }
+
+    fn grip_rects(edge: Edge, r: Rect) -> (Rect, Rect) {
+        let vertical_edge = matches!(edge, Edge::Left | Edge::Right);
+        let along = if vertical_edge { r.height } else { r.width };
+        let across = if vertical_edge { r.width } else { r.height };
+        let len = EDGE_SHEET_GRIP_LENGTH.min(along);
+        let thick = EDGE_SHEET_GRIP_THICKNESS.min(across);
+        let span = (along * 0.5).clamp(EDGE_SHEET_GRIP_HIT_SPAN_MIN, EDGE_SHEET_GRIP_HIT_SPAN_MAX).min(along);
+        let depth = EDGE_SHEET_GRIP_HIT_DEPTH.min(across);
+        match edge {
+            Edge::Bottom => (
+                Rect::new(r.x + (r.width - len) * 0.5, r.y + EDGE_SHEET_GRIP_INSET, len, thick),
+                Rect::new(r.x + (r.width - span) * 0.5, r.y, span, depth),
+            ),
+            Edge::Top => (
+                Rect::new(r.x + (r.width - len) * 0.5, r.max_y() - EDGE_SHEET_GRIP_INSET - thick, len, thick),
+                Rect::new(r.x + (r.width - span) * 0.5, r.max_y() - depth, span, depth),
+            ),
+            Edge::Right => (
+                Rect::new(r.x + EDGE_SHEET_GRIP_INSET, r.y + (r.height - len) * 0.5, thick, len),
+                Rect::new(r.x, r.y + (r.height - span) * 0.5, depth, span),
+            ),
+            Edge::Left => (
+                Rect::new(r.max_x() - EDGE_SHEET_GRIP_INSET - thick, r.y + (r.height - len) * 0.5, thick, len),
+                Rect::new(r.max_x() - depth, r.y + (r.height - span) * 0.5, depth, span),
+            ),
+        }
+    }
+
+    fn rect_for_extent(edge: Edge, anchor: Rect, extent: f32) -> Rect {
+        let extent = extent.max(1.0);
+        match edge {
+            Edge::Bottom => Rect::new(anchor.x, anchor.max_y() - extent, anchor.width, extent),
+            Edge::Top => Rect::new(anchor.x, anchor.y, anchor.width, extent),
+            Edge::Right => Rect::new(anchor.max_x() - extent, anchor.y, extent, anchor.height),
+            Edge::Left => Rect::new(anchor.x, anchor.y, extent, anchor.height),
+        }
+    }
+
+    fn slide_base_rect(policy: &PhoneSheetPolicy, slide_extent: f32) -> Rect {
+        if policy.layout.full_page {
+            return bounds_to_rect(policy.layout.full_bounds);
+        }
+        let open = bounds_to_rect(policy.layout.open);
+        let (axis, _) = edge_sheet_axis_sign(policy.edge);
+        let open_ext = (if axis == 1 { open.height } else { open.width }).max(1.0);
+        let exp = bounds_to_rect(policy.layout.expanded);
+        let exp_ext = (if axis == 1 { exp.height } else { exp.width }).max(open_ext);
+        Self::rect_for_extent(policy.edge, open, slide_extent.clamp(open_ext, exp_ext))
+    }
+
+    fn base_rect(policy: &PhoneSheetPolicy) -> Rect {
+        if policy.layout.full_page {
+            bounds_to_rect(policy.layout.full_bounds)
+        } else if policy.stops.len() > 2 && policy.initial_stop + 1 == policy.stops.len() {
+            bounds_to_rect(policy.layout.expanded)
+        } else {
+            bounds_to_rect(policy.layout.open)
+        }
+    }
+
+    pub fn base_extent(policy: &PhoneSheetPolicy) -> f32 {
+        let rect = Self::base_rect(policy);
+        let (axis, _) = edge_sheet_axis_sign(policy.edge);
+        (if axis == 1 { rect.height } else { rect.width }).max(1.0)
+    }
+
+    fn build(
+        viewport: [f32; 2],
+        policy: &PhoneSheetPolicy,
+        base_rect: Rect,
+        travel_extent: f32,
+        show_grip: bool,
+        footer_height: f32,
+        theme: &CapyTheme,
+    ) -> Self {
+        let edge = policy.edge;
+        let full_page = policy.layout.full_page;
+        let (axis, _) = edge_sheet_axis_sign(edge);
+        let base_extent = (if axis == 1 { base_rect.height } else { base_rect.width }).max(1.0);
+        let closed_travel = Self::closed_travel_for(edge, viewport, base_rect);
+        let (frame_rect, offset) = if full_page {
+            let delta = ((1.0 - (travel_extent / base_extent).min(1.0)) * closed_travel).max(0.0);
+            (base_rect, edge_sheet_slide_offset(edge, delta))
+        } else if travel_extent <= base_extent + 0.5 {
+            let delta = if travel_extent >= 0.0 {
+                (1.0 - (travel_extent / base_extent).min(1.0)) * closed_travel
+            } else {
+                closed_travel - travel_extent
+            };
+            (base_rect, edge_sheet_slide_offset(edge, delta))
+        } else {
+            (Self::rect_for_extent(edge, base_rect, travel_extent), [0.0, 0.0])
+        };
+
+        let inner = theme.metrics.radius.surface;
+        let [tl, tr, br, bl] = policy.layout.corner_radii;
+        let (inner_radii, outer_radii) = if full_page {
+            (Radii::ZERO, Radii::ZERO)
+        } else {
+            (Radii::uniform(inner), Radii::new(tl, tr, br, bl))
+        };
+
+        let show_grip = show_grip && !full_page;
+        let safe_padding = if full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
+        let grip_pad = grip_padding(edge, show_grip);
+        let effective_padding = std::array::from_fn(|i| safe_padding[i].max(grip_pad[i]));
+        let surface_rect = frame_rect.translate(offset[0], offset[1]);
+        let visible_rect = surface_rect.intersect(Rect::from_size(viewport));
+        let (grip_rect, grip_hit) = if show_grip && !surface_rect.is_empty() {
+            let (g, h) = Self::grip_rects(edge, surface_rect);
+            (Some(g), Some(h))
+        } else {
+            (None, None)
+        };
+        let (content_rect, footer_rect) = Self::split_body(surface_rect, effective_padding, footer_height);
+
+        Self {
+            edge,
+            open_rect: frame_rect,
+            visible_rect,
+            grip_rect,
+            grip_hit,
+            content_rect,
+            footer_rect,
+            inner_radii,
+            outer_radii,
+            show_grip,
+            closed_travel,
+            offset,
+            effective_padding,
+            footer_height: footer_height.max(0.0),
+        }
+    }
+
+    fn split_body(r: Rect, padding: [f32; 4], footer_height: f32) -> (Rect, Option<Rect>) {
+        let [pad_l, pad_t, pad_r, pad_b] = padding;
+        let inner_x = r.x + pad_l;
+        let inner_y = r.y + pad_t;
+        let inner_w = (r.width - pad_l - pad_r).max(0.0);
+        let inner_h = (r.height - pad_t - pad_b).max(0.0);
+        let footer_h = if footer_height > 0.0 { footer_height.min(inner_h) } else { 0.0 };
+        let content_h = (inner_h - footer_h).max(0.0);
+        let content = Rect::new(inner_x, inner_y, inner_w, content_h);
+        let footer = (footer_h > 0.0 && inner_w > 0.0).then_some(Rect::new(inner_x, inner_y + content_h, inner_w, footer_h));
+        (content, footer)
+    }
+
+    pub fn from_policy_slide(
+        viewport: [f32; 2],
+        policy: &PhoneSheetPolicy,
+        slide_extent: f32,
+        travel_extent: f32,
+        footer_height: f32,
+        theme: &CapyTheme,
+    ) -> Self {
+        Self::build(
+            viewport,
+            policy,
+            Self::slide_base_rect(policy, slide_extent),
+            travel_extent,
+            policy.show_grip,
+            footer_height,
+            theme,
+        )
+    }
+
+    pub fn from_policy(
+        viewport: [f32; 2],
+        policy: &PhoneSheetPolicy,
+        travel_extent: f32,
+        footer_height: f32,
+        theme: &CapyTheme,
+    ) -> Self {
+        Self::from_policy_slide(
+            viewport,
+            policy,
+            Self::base_extent(policy),
+            travel_extent,
+            footer_height,
+            theme,
+        )
+    }
+
+    pub fn retained_extent_for(policy: &PhoneSheetPolicy, slide_extent: f32, live_extent: f32) -> f32 {
+        let base_rect = Self::slide_base_rect(policy, slide_extent);
+        let (axis, _) = edge_sheet_axis_sign(policy.edge);
+        let base_ext = (if axis == 1 { base_rect.height } else { base_rect.width }).max(1.0);
+        if policy.layout.full_page || live_extent <= base_ext + 0.5 {
+            base_ext
+        } else {
+            live_extent.max(base_ext)
+        }
+    }
+
+    pub fn retained_extent(policy: &PhoneSheetPolicy, live_extent: f32) -> f32 {
+        Self::retained_extent_for(policy, Self::base_extent(policy), live_extent)
+    }
+
+    pub fn for_retained_slide(
+        viewport: [f32; 2],
+        policy: &PhoneSheetPolicy,
+        slide_extent: f32,
+        live_extent: f32,
+        footer_height: f32,
+        theme: &CapyTheme,
+    ) -> Self {
+        Self::from_policy_slide(
+            viewport,
+            policy,
+            slide_extent,
+            Self::retained_extent_for(policy, slide_extent, live_extent),
+            footer_height,
+            theme,
+        )
+    }
+
+    pub fn for_retained(
+        viewport: [f32; 2],
+        policy: &PhoneSheetPolicy,
+        live_extent: f32,
+        footer_height: f32,
+        theme: &CapyTheme,
+    ) -> Self {
+        Self::for_retained_slide(
+            viewport,
+            policy,
+            Self::base_extent(policy),
+            live_extent,
+            footer_height,
+            theme,
+        )
+    }
+
+    pub fn live_offset_slide(
+        viewport: [f32; 2],
+        policy: &PhoneSheetPolicy,
+        slide_extent: f32,
+        live_extent: f32,
+        theme: &CapyTheme,
+    ) -> (Rect, [f32; 2]) {
+        let sample = Self::from_policy_slide(viewport, policy, slide_extent, live_extent, 0.0, theme);
+        (sample.visible_rect, sample.offset)
+    }
+
+    pub fn live_offset(
+        viewport: [f32; 2],
+        policy: &PhoneSheetPolicy,
+        live_extent: f32,
+        theme: &CapyTheme,
+    ) -> (Rect, [f32; 2]) {
+        Self::live_offset_slide(viewport, policy, Self::base_extent(policy), live_extent, theme)
+    }
+
+    pub fn for_alert(
+        viewport: [f32; 2],
+        policy: &PhoneSheetPolicy,
+        content_height: f32,
+        theme: &CapyTheme,
+    ) -> Self {
+        let layout = &policy.layout;
+        let gap = PhoneLayout::SHEET_EDGE_GAP;
+        let pad_y = layout.content_padding[1] + layout.content_padding[3];
+        let max_h = (viewport[1] - gap * 2.0).max(1.0);
+        let width = alert_outer_width(viewport, policy);
+        let open_rect = if layout.full_page {
+            bounds_to_rect(layout.full_bounds)
+        } else if matches!(policy.edge, Edge::Left | Edge::Right) {
+            let h = (content_height + pad_y).clamp(ALERT_MIN_HEIGHT, max_h);
+            let x = if policy.edge == Edge::Left { gap } else { (viewport[0] - gap - width).max(gap) };
+            Rect::new(x, ((viewport[1] - h) * 0.5).max(gap), width, h)
+        } else {
+            let h = (content_height + pad_y).clamp(ALERT_MIN_HEIGHT, max_h);
+            Rect::new(layout.open.x, (viewport[1] - gap - h).max(gap), width, h)
+        };
+        let open_extent = if matches!(policy.edge, Edge::Left | Edge::Right) {
+            open_rect.width
+        } else {
+            open_rect.height
+        };
+        Self::build(
+            viewport,
+            policy,
+            open_rect,
+            open_extent,
+            false,
+            0.0,
+            theme,
+        )
+    }
+
+    pub fn title_drag_rect(&self, title_height: f32) -> Rect {
+        if title_height <= 0.0 || self.content_rect.is_empty() {
+            return Rect::ZERO;
+        }
+        Rect::new(
+            self.content_rect.x,
+            self.content_rect.y,
+            self.content_rect.width,
+            title_height.min(self.content_rect.height),
+        )
+    }
+
+    pub fn with_footer_height(&self, footer_height: f32) -> Self {
+        let footer_height = footer_height.max(0.0);
+        if (self.footer_height - footer_height).abs() <= f32::EPSILON {
+            return *self;
+        }
+        let (content_rect, footer_rect) = Self::split_body(self.surface_rect(), self.effective_padding, footer_height);
+        Self { content_rect, footer_rect, footer_height, ..*self }
+    }
+
+    fn local_untranslated(&self) -> Self {
+        let [dx, dy] = [-self.offset[0], -self.offset[1]];
+        Self {
+            grip_rect: self.grip_rect.map(|r| r.translate(dx, dy)),
+            grip_hit: self.grip_hit.map(|r| r.translate(dx, dy)),
+            content_rect: self.content_rect.translate(dx, dy),
+            footer_rect: self.footer_rect.map(|r| r.translate(dx, dy)),
+            offset: [0.0, 0.0],
+            ..*self
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct EdgeSheetRetainedKey {
+    pub retiring: bool,
+    pub extent_bits: u32,
+    pub filter_covered: bool,
+}
+
+pub fn edge_sheet_filter_covered(
+    policy: &PhoneSheetPolicy,
+    slide_extent: f32,
+    live_extent: f32,
+    phone: &PhoneLayout,
+    filter_bar_bounds: Option<layer_ui::Bounds>,
+    theme: &CapyTheme,
+) -> bool {
+    let Some(bar) = filter_bar_bounds else {
+        return false;
+    };
+    let (coverage_rect, _) =
+        EdgeSheetSample::live_offset_slide(phone.viewport, policy, slide_extent, live_extent, theme);
+    phone.filter_try_covered_by_sheet(crate::rect_to_bounds(coverage_rect), bar)
+}
+
+pub fn edge_sheet_retained_key(
+    policy: &PhoneSheetPolicy,
+    retiring: bool,
+    slide_extent: f32,
+    live_extent: f32,
+    phone: &PhoneLayout,
+    filter_bar_bounds: Option<layer_ui::Bounds>,
+    theme: &CapyTheme,
+) -> EdgeSheetRetainedKey {
+    let filter_covered = edge_sheet_filter_covered(
+        policy,
+        slide_extent,
+        live_extent,
+        phone,
+        filter_bar_bounds,
+        theme,
+    );
+    EdgeSheetRetainedKey {
+        retiring,
+        extent_bits: EdgeSheetSample::retained_extent_for(policy, slide_extent, live_extent).to_bits(),
+        filter_covered,
+    }
+}
+
+fn alert_outer_width(viewport: [f32; 2], policy: &PhoneSheetPolicy) -> f32 {
+    let layout = &policy.layout;
+    let gap = PhoneLayout::SHEET_EDGE_GAP;
+    if layout.full_page {
+        layout.full_bounds.width
+    } else if matches!(policy.edge, Edge::Left | Edge::Right) {
+        layout.open.width.max(ALERT_MIN_WIDTH).min((viewport[0] - gap * 2.0).max(1.0))
+    } else {
+        layout.open.width
+    }
+}
+
+pub fn alert_inner_width(viewport: [f32; 2], policy: &PhoneSheetPolicy, inset: f32) -> f32 {
+    let outer = alert_outer_width(viewport, policy);
+    let pad_x = if policy.layout.full_page {
+        0.0
+    } else {
+        policy.layout.content_padding[0].max(0.0) + policy.layout.content_padding[2].max(0.0)
+    };
+    (outer - pad_x - inset * 2.0).max(ALERT_MIN_INNER_WIDTH)
+}
+
+pub fn sheet_inner_width(policy: &PhoneSheetPolicy, inset: f32) -> f32 {
+    let outer = if policy.layout.full_page { policy.layout.full_bounds.width } else { policy.layout.open.width };
+    let pad_x = if policy.layout.full_page {
+        0.0
+    } else {
+        let grip = grip_padding(policy.edge, policy.show_grip);
+        policy.layout.content_padding[0].max(0.0).max(grip[0])
+            + policy.layout.content_padding[2].max(0.0).max(grip[2])
+    };
+    (outer - pad_x - inset * 2.0).max(ALERT_MIN_INNER_WIDTH)
+}
+
+pub fn sheet_natural_extent(
+    policy: &PhoneSheetPolicy,
+    content_width: f32,
+    content_height: f32,
+    extra_margin: f32,
+    _theme: &CapyTheme,
+) -> f32 {
+    let safe = if policy.layout.full_page { [0.0; 4] } else { policy.layout.content_padding.map(|v| v.max(0.0)) };
+    let grip = grip_padding(policy.edge, policy.show_grip && !policy.layout.full_page);
+    let pad = std::array::from_fn::<f32, 4, _>(|i| safe[i].max(grip[i]));
+    match policy.edge {
+        Edge::Left | Edge::Right => content_width + pad[0] + pad[2] + extra_margin,
+        Edge::Bottom | Edge::Top => content_height + pad[1] + pad[3] + extra_margin,
+    }
+}
+
+pub fn paint_edge_sheet<T, O, R>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    sample: &EdgeSheetSample,
+    transform: Option<TransformId>,
+    mode: GlassMode,
+    content: impl FnOnce(&mut PaintCtx<'_, T, O>, &EdgeSheetSample) -> R,
+) -> R {
+    let paint_in = |ctx: &mut PaintCtx<'_, T, O>, rect: Rect, local: &EdgeSheetSample| {
+        if rect.is_empty() {
+            return content(ctx, local);
+        }
+        dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, local.outer_radii), mode, false, &[]);
+        ctx.with_clip(rect, local.outer_radii, |ctx| {
+            let out = content(ctx, local);
+            if let Some(grip) = local.grip_rect.filter(|g| !g.is_empty()) {
+                ctx.declare(grip)
+                    .pill()
+                    .fill(theme.palette.text.with_alpha(EDGE_SHEET_GRIP_ALPHA))
+                    .finish();
+            }
+            out
+        })
+    };
+    if let Some(tx) = transform {
+        let local = sample.local_untranslated();
+        ctx.with_transform(tx, |ctx| paint_in(ctx, sample.open_rect, &local))
+    } else {
+        paint_in(ctx, sample.surface_rect(), sample)
+    }
+}
+
+pub fn paint_edge_sheet_filter_footer<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    footer: Rect,
+    bar: &CanvasBarView,
+    mut bind: impl FnMut(&mut PaintCtx<'_, T, O>, usize, &CanvasBarControlSpec<'_>, Rect) -> Interaction,
+) {
+    if footer.is_empty() {
+        return;
+    }
+    let m = &theme.metrics;
+    let pad_x = m.spacing.md;
+    let avail_w = (footer.width - pad_x * 2.0).max(0.0);
+    let (leading, completion) = canvas_bar_fitted_footer_controls(bar, theme, avail_w);
+    if leading.is_empty() && completion.is_empty() {
+        return;
+    }
+    let sep_h = m.spacing.separator;
+    paint_separator(ctx, theme, Rect::new(footer.x, footer.y, footer.width, sep_h), CapySeparator::Border);
+
+    let gap = m.spacing.sm;
+    let btn_h = m.control_height.min((footer.height - sep_h).max(1.0));
+    let btn_y = footer.y + sep_h + ((footer.height - sep_h - btn_h) * 0.5).max(0.0);
+
+    let mut right = footer.max_x() - pad_x;
+    let mut right_placed = Vec::with_capacity(completion.len());
+    for (idx, control) in completion.iter().enumerate().rev() {
+        let btn_w = control.width(theme, true).max(btn_h).min((right - footer.x - pad_x).max(btn_h));
+        right -= btn_w;
+        right_placed.push((leading.len() + idx, control, Rect::new(right, btn_y, btn_w, btn_h)));
+        right -= gap;
+    }
+
+    let mut left = footer.x + pad_x;
+    let mut left_placed = Vec::with_capacity(leading.len());
+    for (idx, control) in leading.iter().enumerate() {
+        let step_gap = if idx == 0 {
+            0.0
+        } else if matches!(control.target, super::header::CanvasBarTarget::Segment { index: 1.., .. }) {
+            CANVAS_BAR_GAP
+        } else {
+            gap
+        };
+        let btn_w = control.width(theme, idx == 0).max(btn_h);
+        if left + step_gap + btn_w > right + 0.5 {
+            break;
+        }
+        left += step_gap;
+        left_placed.push((idx, control, Rect::new(left, btn_y, btn_w, btn_h)));
+        left += btn_w;
+    }
+
+    if let Some(title) = bar.label.as_deref().filter(|t| !t.is_empty()) {
+        let title_x = if left_placed.is_empty() { footer.x + pad_x } else { left + gap };
+        let avail = (right - title_x).max(0.0);
+        if avail > 20.0 {
+            let lh = m.typography.label.line_height;
+            let y = footer.y + sep_h + ((footer.height - sep_h - lh) * 0.5).max(0.0);
+            ctx.declare(Rect::new(title_x, y, avail, lh))
+                .text(title, m.typography.label, theme.palette.text, TextAlign::Start)
+                .text_truncate(TextTruncate::Ellipsis)
+                .max_lines(Some(1))
+                .finish();
+        }
+    }
+
+    let radius = btn_h * 0.5;
+    for (index, control, rect) in left_placed.into_iter().chain(right_placed.into_iter().rev()) {
+        let radii = match control.target {
+            super::header::CanvasBarTarget::Segment { index: seg_idx, last, .. } => {
+                let seg_r = m.radius.control.min(radius);
+                let (l, r) = (if seg_idx == 0 { seg_r } else { 0.0 }, if last { seg_r } else { 0.0 });
+                Radii::new(l, r, r, l)
+            }
+            _ => Radii::uniform(radius),
+        };
+        let interaction = bind(ctx, index, control, rect);
+        let mut draw = control.bar_button_draw(hash_key(("edge-sheet-filter-footer", index)));
+        draw.selected = control.checked.unwrap_or(interaction.is_selected());
+        paint_canvas_bar_button(ctx, theme, rect, radii, draw, interaction);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mount_edge_sheet_filter_footer_controls<O: Copy + Eq + std::hash::Hash>(
+    out: &mut PaintCtx<'_, ctk::LocalHit, O>,
+    owner: O,
+    theme: &CapyTheme,
+    footer: Rect,
+    bar: &CanvasBarView,
+    open_menu: Option<layer_ui::CanvasBarMenuId>,
+    mut parent: ctk::paint::ButtonParent<'_>,
+    id_prefix: &str,
+    mut bind_part: impl FnMut(
+        layer_ui::CanvasBarContext,
+        super::header::CanvasBarTarget<'_>,
+        bool,
+    ) -> Option<(ctk::LocalHit, accesskit::NodeId)>,
+) {
+    paint_edge_sheet_filter_footer(out, theme, footer, bar, |out, index, control, rect| {
+        let Some((hit, node)) = bind_part(bar.context, control.target, control.enabled) else {
+            return Interaction::DISABLED;
+        };
+        let expanded = match control.target {
+            super::header::CanvasBarTarget::Menu(id) => Some(open_menu == Some(id)),
+            _ => None,
+        };
+        let button_parent = match &mut parent {
+            ctk::paint::ButtonParent::Node(id) => ctk::paint::ButtonParent::Node(*id),
+            ctk::paint::ButtonParent::Children(list) => ctk::paint::ButtonParent::Children(list),
+        };
+        ctk::paint::MountedButton { hit, node, enabled: control.enabled }
+            .bind(out, owner, rect, button_parent, || {
+                let mut a11y = ctk::a11y::labeled_button(format!("{id_prefix}-{index}"), control.name, rect);
+                if let Some(reason) = control.disabled_reason {
+                    a11y.set_description(reason);
+                }
+                if let Some(checked) = control.checked {
+                    a11y.set_toggled(ctk::a11y::toggled(checked));
+                }
+                if let Some(expanded) = expanded {
+                    a11y.set_has_popup(accesskit::HasPopup::Menu);
+                    a11y.set_expanded(expanded);
+                }
+                a11y
+            })
+            .with(Interaction::SELECTED, expanded == Some(true))
+            .with(Interaction::DISABLED, !control.enabled)
+    });
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum NameBarPhase {
+    #[default]
+    Hidden,
+    Active,
+    Holding { fade_start_ns: u64 },
+    Fading { fade_start_ns: u64, fade_end_ns: u64 },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceNameBarState {
+    phase: NameBarPhase,
+    measure_key: u64,
+    max_name_width: f32,
+}
+
+impl WorkspaceNameBarState {
+    pub fn new() -> Self { Self::default() }
+    pub fn begin_swipe(&mut self) { self.phase = NameBarPhase::Active; }
+    pub fn arm_hold(&mut self, settle_ns: u64) {
+        self.arm_hold_after_settle(settle_ns, CAPY_METRICS.phone_motion.name_bar_hold_ns);
+    }
+    pub fn arm_hold_after_settle(&mut self, settle_ns: u64, hold_ns: u64) {
+        self.phase = NameBarPhase::Holding { fade_start_ns: settle_ns.saturating_add(hold_ns) };
+    }
+    pub fn hide(&mut self) { self.phase = NameBarPhase::Hidden; }
+    pub fn is_active(&self) -> bool { matches!(self.phase, NameBarPhase::Active) }
+    pub fn is_holding(&self) -> bool { matches!(self.phase, NameBarPhase::Holding { .. }) }
+
+    fn fade_duration_ns() -> u64 { CAPY_METRICS.motion.standard.as_nanos() as u64 }
+
+    pub fn fade_started_ns(&self) -> Option<u64> {
+        match self.phase {
+            NameBarPhase::Fading { fade_start_ns, .. } => Some(fade_start_ns),
+            _ => None,
+        }
+    }
+
+    pub fn next_deadline_ns(&self) -> Option<u64> {
+        match self.phase {
+            NameBarPhase::Hidden | NameBarPhase::Active => None,
+            NameBarPhase::Holding { fade_start_ns } => Some(fade_start_ns),
+            NameBarPhase::Fading { fade_end_ns, .. } => Some(fade_end_ns),
+        }
+    }
+
+    pub fn wake_at_ns(&self) -> Option<u64> {
+        self.next_deadline_ns()
+    }
+
+    pub fn opacity(&self, now_ns: u64, reduced: bool) -> f32 {
+        match self.phase {
+            NameBarPhase::Hidden => 0.0,
+            NameBarPhase::Active => 1.0,
+            NameBarPhase::Holding { fade_start_ns } | NameBarPhase::Fading { fade_start_ns, .. } => {
+                if now_ns < fade_start_ns { return 1.0; }
+                if reduced { return 0.0; }
+                let fade_ns = Self::fade_duration_ns();
+                let elapsed = now_ns.saturating_sub(fade_start_ns);
+                if fade_ns == 0 || elapsed >= fade_ns {
+                    0.0
+                } else {
+                    (1.0 - CAPY_METRICS.motion.ease_out.sample((elapsed as f32 / fade_ns as f32).clamp(0.0, 1.0))).clamp(0.0, 1.0)
+                }
+            }
+        }
+    }
+
+    pub fn is_visible(&self, now_ns: u64, reduced: bool) -> bool { self.opacity(now_ns, reduced) > 0.001 }
+
+    pub fn is_fading(&self, now_ns: u64, reduced: bool) -> bool {
+        match self.phase {
+            NameBarPhase::Holding { fade_start_ns } | NameBarPhase::Fading { fade_start_ns, .. } if !reduced => {
+                now_ns >= fade_start_ns && now_ns < fade_start_ns.saturating_add(Self::fade_duration_ns())
+            }
+            _ => false,
+        }
+    }
+
+    pub fn step(&mut self, now_ns: u64, reduced: bool) -> bool {
+        match self.phase {
+            NameBarPhase::Holding { fade_start_ns } if now_ns >= fade_start_ns => {
+                let fade_ns = Self::fade_duration_ns();
+                let fade_end_ns = fade_start_ns.saturating_add(fade_ns);
+                if reduced || fade_ns == 0 || now_ns >= fade_end_ns {
+                    self.phase = NameBarPhase::Hidden;
+                } else {
+                    self.phase = NameBarPhase::Fading { fade_start_ns, fade_end_ns };
+                }
+                true
+            }
+            NameBarPhase::Fading { fade_end_ns, .. } if reduced || now_ns >= fade_end_ns => {
+                self.phase = NameBarPhase::Hidden;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn place(&mut self, area: Rect, theme: &CapyTheme, names: &[&str]) -> Rect {
+        let label = theme.metrics.typography.label;
+        let key = hash_key((names, label.size.to_bits(), label.weight.to_bits(), label.line_height.to_bits()));
+        if self.measure_key != key || self.measure_key == 0 {
+            self.max_name_width = with_shared_measurer(|cached| {
+                let style = TextStyle::new(label.size)
+                    .with_weight(label.weight)
+                    .with_line_height(Some(label.line_height / label.size.max(1.0)));
+                names.iter().fold(0.0_f32, |widest, name| {
+                    widest.max(cached.measure(TextMeasureRequest::new(name, style).with_max_lines(Some(1))).width.ceil())
+                })
+            });
+            self.measure_key = key;
+        }
+        let margin = PhoneLayout::SIDE_MARGIN;
+        let dots_w = bar_page_dots_width(names.len());
+        let width = (self.max_name_width.max(dots_w) + CANVAS_BAR_TEXT_PAD_X * 2.0)
+            .max(WORKSPACE_NAME_BAR_MIN_WIDTH)
+            .min((area.width - margin * 2.0).max(0.0));
+        let height = WORKSPACE_NAME_BAR_HEIGHT.min(area.height.max(0.0));
+        Rect::new(area.x + (area.width - width) * 0.5, (area.max_y() - margin - height).max(area.y), width, height)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint<T, O>(
+        &mut self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        theme: &CapyTheme,
+        area: Rect,
+        names: &[&str],
+        active: usize,
+        offset_pages: f32,
+        vertical: bool,
+        opacity: f32,
+    ) -> Rect {
+        let bar = self.place(area, theme, names);
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity <= 0.001 || names.is_empty() || bar.is_empty() {
+            return bar;
+        }
+        let count = names.len();
+        let active = active.min(count - 1);
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let radius = bar.height.min(m.tab_bar_height) * 0.5;
+        let radii = Radii::uniform(radius);
+        let lh = m.typography.label.line_height;
+        let text_h = (bar.height - if count >= 2 { WORKSPACE_NAME_DOT_RESERVE } else { 0.0 }).max(lh);
+        let text_w = (bar.width - CANVAS_BAR_TEXT_PAD_X * 2.0).max(8.0);
+        let base_text = Rect::new(bar.x + (bar.width - text_w) * 0.5, bar.y + (text_h - lh) * 0.5, text_w, lh);
+        let stride = if vertical { bar.height } else { bar.width };
+        let cursor = active as f32 + offset_pages;
+        let first = (cursor.floor() as isize).clamp(0, (count - 1) as isize) as usize;
+        let last = (cursor.ceil() as isize).clamp(0, (count - 1) as isize) as usize;
+        let dot_active = cursor.round().clamp(0.0, (count - 1) as f32) as usize;
+
+        ctx.with_opacity(opacity, |ctx| {
+            paint_canvas_bar_surface(ctx, theme, bar);
+            ctx.with_clip(bar, radii, |ctx| {
+                for (index, &name) in names.iter().enumerate().take(last + 1).skip(first) {
+                    let shift = (index as f32 - cursor) * stride;
+                    let slot = if vertical { base_text.translate(0.0, shift) } else { base_text.translate(shift, 0.0) };
+                    ctx.declare(slot)
+                        .text(name, m.typography.label, c.text, TextAlign::Center)
+                        .text_truncate(TextTruncate::Ellipsis)
+                        .max_lines(Some(1))
+                        .finish();
+                }
+                paint_bar_page_dots(ctx, theme, bar, dot_active, count);
+            });
+        });
+        bar
+    }
+}
+
+pub fn phone_grid_radii(rect: Rect, theme: &CapyTheme) -> Radii {
+    let r = theme.metrics.radius.surface.min(rect.width.min(rect.height) * 0.5);
+    Radii::uniform(r)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_grid_tile<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    press_key: Option<u32>,
+    rect: Rect,
+    glyph: ControlGlyph,
+    icon_size: f32,
+    state: Interaction,
+    sheet_open: bool,
+    has_variants: bool,
+    lifted: bool,
+    removing: bool,
+) {
+    if rect.is_empty() { return; }
+    let ghost = lifted.then(|| ctk::PickupGhost { rect, removing }.begin(ctx, theme));
+    let paint_body = |ctx: &mut PaintCtx<'_, T, O>, state: Interaction| {
+        let c = &theme.palette;
+        paint_bar_button_surface(
+            ctx,
+            theme,
+            rect,
+            BarButtonStyle {
+                radii: phone_grid_radii(rect, theme),
+                surface: BarButtonSurface::Header { on_title_bar: true, drawer_source: None },
+            },
+            state,
+        );
+        let marker_tint = if state.is_disabled() {
+            c.text.with_alpha(theme.metrics.field.disabled_opacity)
+        } else {
+            c.text
+        };
+        paint_tile_face(ctx, theme, rect, glyph, icon_size, state, has_variants.then_some((rect, marker_tint)));
+        if sheet_open {
+            let w = PHONE_GRID_UNDERLINE_WIDTH.min(rect.width);
+            let h = PHONE_GRID_UNDERLINE_HEIGHT.min(rect.height);
+            let underline = Rect::new(rect.x + (rect.width - w) * 0.5, rect.max_y() - PHONE_GRID_UNDERLINE_INSET - h, w, h);
+            ctx.declare(underline).pill().fill(c.accent).finish();
+        }
+    };
+    if let Some(id) = press_key {
+        ctx.press_surface(("phone-tile", id), rect, state, theme.press(), paint_body);
+    } else {
+        paint_body(ctx, state);
+    }
+    if let Some(scope) = ghost { scope.end(ctx); }
+}
+
+fn tile_view_glyph(tile: &PhoneTileView, colors: Option<ColorPair>) -> ControlGlyph {
+    match colors.filter(|_| {
+        tile.tile.as_ref().is_some_and(|v| v.resolved_control == ToolbarControl::Color)
+            || tile.kind == PhoneTileKind::Control(ToolbarControl::Color)
+    }) {
+        Some(pair) => ControlGlyph::Colors(pair),
+        None => ControlGlyph::static_symbol(tile.icon.unwrap_or("menu")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_phone_grid_content<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    grid_rect: Rect,
+    tiles: &[PhoneTileView],
+    tile_rects: &[Rect],
+    icon_size: f32,
+    capy_icon_size: f32,
+    lifted: Option<usize>,
+    lifted_removing: bool,
+    colors: Option<ColorPair>,
+    mut state_for: impl FnMut(&mut PaintCtx<'_, T, O>, usize, &PhoneTileView, Rect) -> Interaction,
+) -> Radii {
+    if grid_rect.is_empty() { return Radii::ZERO; }
+    let radii = phone_grid_radii(grid_rect, theme);
+    header_pill(ctx, theme, CapySurface::HeaderBar, grid_rect, radii);
+    ctx.record_damage(grid_rect);
+    let mut draw_one = |ctx: &mut PaintCtx<'_, T, O>, index: usize, tile: &PhoneTileView, rect: Rect, is_lifted: bool| {
+        let state = state_for(ctx, index, tile, rect)
+            .with(Interaction::SELECTED, tile.selected)
+            .with(Interaction::DISABLED, !tile.enabled);
+        let has_variants = tile.tile.as_ref().is_some_and(|v| v.has_variants);
+        let sz = if tile.kind == PhoneTileKind::Capy { capy_icon_size } else { icon_size };
+        paint_grid_tile(ctx, theme, Some(tile.id), rect, tile_view_glyph(tile, colors), sz, state, tile.sheet_open, has_variants, is_lifted, is_lifted && lifted_removing);
+    };
+    ctx.with_clip(grid_rect, radii, |ctx| {
+        for (index, tile) in tiles.iter().enumerate() {
+            if lifted == Some(index) { continue; }
+            let Some(&rect) = tile_rects.get(index).filter(|r| !r.is_empty()) else { continue };
+            draw_one(ctx, index, tile, rect, false);
+        }
+    });
+    if let Some(index) = lifted
+        && let Some(tile) = tiles.get(index)
+        && let Some(&rect) = tile_rects.get(index).filter(|r| !r.is_empty())
+    {
+        draw_one(ctx, index, tile, rect, true);
+    }
+    radii
+}
+
+#[derive(Clone, Copy)]
+pub struct PhoneGridPreviewSpec<'a> {
+    pub bounds: Rect,
+    pub preview: &'a PhoneGridInsertPreview,
+    pub capy_icon: &'static str,
+    pub color_pair: Option<ColorPair>,
+    pub max_cols: usize,
+    pub landscape: bool,
+    pub swapped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhoneGridPreviewLayout {
+    pub cols: usize,
+    pub rows: usize,
+    pub tile_size: f32,
+    pub tile_gap: f32,
+    pub grid_rect: Rect,
+    pub tile_rects: Vec<Rect>,
+    pub insert_index: usize,
+    pub inserted_count: usize,
+}
+
+impl PhoneGridPreviewLayout {
+    pub fn preferred_height(
+        preview: &PhoneGridInsertPreview,
+        max_cols: usize,
+        available_width: f32,
+        landscape: bool,
+    ) -> f32 {
+        let (cols, rows) = preview.shape_for_max_cols(max_cols.max(1));
+        if cols == 0 || rows == 0 { return PhoneLayout::TILE_SIZE; }
+        let (vis_cols, vis_rows) = if landscape { (rows, cols) } else { (cols, rows) };
+        let natural_w = vis_cols as f32 * PhoneLayout::TILE_STEP - PhoneLayout::TILE_GAP;
+        let natural_h = vis_rows as f32 * PhoneLayout::TILE_STEP - PhoneLayout::TILE_GAP;
+        let scale = if available_width > 0.0 { (available_width / natural_w.max(1.0)).min(1.0) } else { 1.0 };
+        (natural_h * scale).ceil()
+    }
+
+    pub fn insert_tools_preview_height(
+        preview: &PhoneGridInsertPreview,
+        max_cols: usize,
+        available_width: f32,
+        page_height: f32,
+        landscape: bool,
+        theme: &CapyTheme,
+    ) -> f32 {
+        let overhead = theme.metrics.form.header_height + theme.metrics.spacing.sm + theme.metrics.spacing.md;
+        let max_preview = (page_height - overhead - MIN_INSERT_TOOLS_FORM_HEIGHT).max(0.0);
+        if max_preview < MIN_PREVIEW_TILE_SIZE {
+            return 0.0;
+        }
+        Self::preferred_height(preview, max_cols, available_width, landscape).min(max_preview)
+    }
+
+    pub fn insert_tools_split(
+        body: Rect,
+        preview: &PhoneGridInsertPreview,
+        max_cols: usize,
+        landscape: bool,
+        swapped: bool,
+        theme: &CapyTheme,
+    ) -> (Option<Rect>, Rect) {
+        if body.is_empty() {
+            return (None, Rect::ZERO);
+        }
+        let gap = theme.metrics.spacing.md;
+        if !landscape {
+            let max_preview = (body.height - gap - MIN_INSERT_TOOLS_FORM_HEIGHT).max(0.0);
+            if max_preview < MIN_PREVIEW_TILE_SIZE {
+                return (None, body);
+            }
+            let prev_h = Self::preferred_height(preview, max_cols, body.width, false).min(max_preview);
+            if prev_h <= 0.0 {
+                return (None, body);
+            }
+            let prev_r = Rect::new(body.x, body.y, body.width, prev_h);
+            let form_y = prev_r.max_y() + gap;
+            let form_r = Rect::new(body.x, form_y, body.width, (body.max_y() - form_y).max(0.0));
+            return (Some(prev_r), form_r);
+        }
+
+        let (cols, rows) = preview.shape_for_max_cols(max_cols.max(1));
+        if cols == 0 || rows == 0 || body.height < MIN_PREVIEW_TILE_SIZE {
+            return (None, body);
+        }
+        let max_col_w = (body.width * 0.30)
+            .max(PhoneLayout::TILE_SIZE)
+            .min((body.width - gap - MIN_INSERT_TOOLS_FORM_WIDTH).max(0.0));
+        if max_col_w < MIN_PREVIEW_TILE_SIZE {
+            return (None, body);
+        }
+        let (vis_cols, vis_rows) = (rows, cols);
+        let natural_w = vis_cols as f32 * PhoneLayout::TILE_STEP - PhoneLayout::TILE_GAP;
+        let natural_h = vis_rows as f32 * PhoneLayout::TILE_STEP - PhoneLayout::TILE_GAP;
+        let scale = if natural_h > 0.0 { (body.height / natural_h).min(1.0) } else { 1.0 };
+        let min_gap = PhoneLayout::TILE_GAP * (MIN_PREVIEW_TILE_SIZE / PhoneLayout::TILE_SIZE);
+        let min_col_w = vis_cols as f32 * MIN_PREVIEW_TILE_SIZE + vis_cols.saturating_sub(1) as f32 * min_gap;
+        let col_w = (natural_w * scale).ceil().max(min_col_w).min(max_col_w);
+        let form_w = (body.width - col_w - gap).max(0.0);
+        if swapped {
+            let form_r = Rect::new(body.x, body.y, form_w, body.height);
+            let prev_r = Rect::new(form_r.max_x() + gap, body.y, col_w, body.height);
+            (Some(prev_r), form_r)
+        } else {
+            let prev_r = Rect::new(body.x, body.y, col_w, body.height);
+            let form_r = Rect::new(prev_r.max_x() + gap, body.y, form_w, body.height);
+            (Some(prev_r), form_r)
+        }
+    }
+
+    pub fn compute(
+        bounds: Rect,
+        preview: &PhoneGridInsertPreview,
+        max_cols: usize,
+        landscape: bool,
+        swapped: bool,
+    ) -> Self {
+        let (cols, rows) = preview.shape_for_max_cols(max_cols.max(1));
+        if cols == 0 || rows == 0 || bounds.is_empty() {
+            return Self {
+                cols, rows, tile_size: 0.0, tile_gap: 0.0, grid_rect: Rect::ZERO,
+                tile_rects: Vec::new(), insert_index: preview.insert_index, inserted_count: preview.inserted_count,
+            };
+        }
+        let (vis_cols, total_vis_rows) = if landscape { (rows, cols) } else { (cols, rows) };
+        let min_gap = PhoneLayout::TILE_GAP * (MIN_PREVIEW_TILE_SIZE / PhoneLayout::TILE_SIZE);
+        let max_fit_rows = ((bounds.height + min_gap) / (MIN_PREVIEW_TILE_SIZE + min_gap)).floor() as usize;
+        if max_fit_rows == 0 {
+            return Self {
+                cols: vis_cols, rows: 0, tile_size: 0.0, tile_gap: 0.0, grid_rect: Rect::ZERO,
+                tile_rects: vec![Rect::ZERO; preview.tiles.len()],
+                insert_index: preview.insert_index, inserted_count: preview.inserted_count,
+            };
+        }
+        let vis_rows = total_vis_rows.min(max_fit_rows);
+        let focus_index = preview.insert_index.min(preview.tiles.len().saturating_sub(1));
+        let focus_row = layer_ui::phone_grid_cell_position(focus_index, cols, rows, landscape, swapped).1;
+        let row_start = if vis_rows < total_vis_rows {
+            focus_row.saturating_sub(vis_rows / 2).min(total_vis_rows - vis_rows)
+        } else {
+            0
+        };
+        let row_end = row_start + vis_rows;
+
+        let natural_w = vis_cols as f32 * PhoneLayout::TILE_STEP - PhoneLayout::TILE_GAP;
+        let natural_h = vis_rows as f32 * PhoneLayout::TILE_STEP - PhoneLayout::TILE_GAP;
+        let scale = (bounds.width / natural_w.max(1.0)).min(bounds.height / natural_h.max(1.0)).min(1.0);
+        let tile_size = (PhoneLayout::TILE_SIZE * scale).max(MIN_PREVIEW_TILE_SIZE);
+        let tile_gap = PhoneLayout::TILE_GAP * scale;
+        let step = tile_size + tile_gap;
+        let grid_w = vis_cols as f32 * tile_size + vis_cols.saturating_sub(1) as f32 * tile_gap;
+        let grid_h = vis_rows as f32 * tile_size + vis_rows.saturating_sub(1) as f32 * tile_gap;
+        let grid_rect = Rect::new(bounds.x + (bounds.width - grid_w) * 0.5, bounds.y + (bounds.height - grid_h) * 0.5, grid_w, grid_h);
+        let tile_rects = (0..preview.tiles.len())
+            .map(|i| {
+                let (x_idx, y_idx) = layer_ui::phone_grid_cell_position(i, cols, rows, landscape, swapped);
+                if y_idx < row_start || y_idx >= row_end {
+                    Rect::ZERO
+                } else {
+                    Rect::new(grid_rect.x + x_idx as f32 * step, grid_rect.y + (y_idx - row_start) as f32 * step, tile_size, tile_size)
+                }
+            })
+            .collect();
+        Self { cols: vis_cols, rows: vis_rows, tile_size, tile_gap, grid_rect, tile_rects, insert_index: preview.insert_index, inserted_count: preview.inserted_count }
+    }
+}
+
+pub fn paint_phone_grid_preview<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    spec: &PhoneGridPreviewSpec<'_>,
+) -> PhoneGridPreviewLayout {
+    let layout = PhoneGridPreviewLayout::compute(spec.bounds, spec.preview, spec.max_cols, spec.landscape, spec.swapped);
+    if layout.grid_rect.is_empty() { return layout; }
+    let (m, c) = (&theme.metrics, &theme.palette);
+    let radii = phone_grid_radii(layout.grid_rect, theme);
+    header_pill(ctx, theme, CapySurface::HeaderBar, layout.grid_rect, radii);
+    ctx.record_damage(layout.grid_rect);
+    let scale = (layout.tile_size / PhoneLayout::TILE_SIZE).clamp(0.35, 1.0);
+    let icon_size = layer_ui::HeaderSize::Medium.icon() as f32 * scale;
+    let capy_icon_size = layout.tile_size * CAPY_ICON_RATIO;
+    let insert_end = spec.preview.insert_index.saturating_add(spec.preview.inserted_count);
+
+    ctx.with_clip(layout.grid_rect, radii, |ctx| {
+        for (index, (&kind, &rect)) in spec.preview.tiles.iter().zip(&layout.tile_rects).enumerate() {
+            if rect.is_empty() {
+                continue;
+            }
+            let inserted = index >= spec.preview.insert_index && index < insert_end;
+            let (glyph, has_variants, size) = match kind {
+                PhoneTileKind::Capy => (ControlGlyph::static_symbol(spec.capy_icon), false, capy_icon_size),
+                PhoneTileKind::Menu => (ControlGlyph::static_symbol("menu"), false, icon_size),
+                PhoneTileKind::Control(ToolbarControl::Color) => (
+                    spec.color_pair.map_or_else(|| ControlGlyph::static_symbol(ToolbarControl::Color.icon()), ControlGlyph::Colors),
+                    false,
+                    icon_size,
+                ),
+                PhoneTileKind::Control(control) => (ControlGlyph::static_symbol(control.icon()), control.has_variants(), icon_size),
+            };
+            paint_grid_tile(ctx, theme, None, rect, glyph, size, Interaction::default().with(Interaction::SELECTED, inserted), false, has_variants, false, false);
+            if inserted {
+                ctx.declare(rect).radii(phone_grid_radii(rect, theme)).border(Border::new(c.accent, m.border.emphasis)).finish();
+            }
+        }
+        if spec.preview.inserted_count == 0 && !layout.tile_rects.is_empty() {
+            let bar_w = m.drop_hint_border;
+            let marker = if let Some(&cell) = layout.tile_rects.get(spec.preview.insert_index) {
+                if spec.landscape {
+                    Rect::new(cell.x + m.spacing.xs, cell.y, (cell.width - m.spacing.xs * 2.0).max(4.0), bar_w)
+                } else {
+                    Rect::new(cell.x, cell.y + m.spacing.xs, bar_w, (cell.height - m.spacing.xs * 2.0).max(4.0))
+                }
+            } else if let Some(&last) = layout.tile_rects.last() {
+                if spec.landscape {
+                    Rect::new(last.x + m.spacing.xs, (last.max_y() - bar_w).max(last.y), (last.width - m.spacing.xs * 2.0).max(4.0), bar_w)
+                } else {
+                    Rect::new((last.max_x() - bar_w).max(last.x), last.y + m.spacing.xs, bar_w, (last.height - m.spacing.xs * 2.0).max(4.0))
+                }
+            } else {
+                Rect::ZERO
+            };
+            if !marker.is_empty() { ctx.declare(marker).pill().fill(c.accent).finish(); }
+        }
+    });
+    layout
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::components::capture;
+    use ctk_scene::{DrawCmd, ShapeKind};
+    use layer_ui::{CommandId, DockLayout, PhoneSheetKind, WorkspacePreset};
+
+    const MS: u64 = 1_000_000;
+
+    fn phone_layout(viewport: [f32; 2], safe: [f32; 4], corners: [f32; 4], swapped: bool) -> PhoneLayout {
+        let dock = DockLayout::default();
+        PhoneLayout::resolve(&dock, WorkspacePreset::Painter, viewport, safe, safe, corners, [0.0; 2], [0; 2], swapped, false)
+            .expect("phone layout")
+    }
+
+    #[test]
+    fn edge_sheet_sample_clears_gap_retains_frame_computes_corners_grip_and_alert() {
+        let theme = CapyTheme::dark_default();
+        let inner = theme.metrics.radius.surface;
+
+        let portrait = phone_layout([390.0, 844.0], [0.0, 0.0, 0.0, 34.0], [44.0; 4], false);
+        let policy = portrait.sheet_policy(PhoneSheetKind::Menu, None, false);
+        let open_extent = policy.stops[policy.initial_stop];
+        let open = EdgeSheetSample::from_policy(portrait.viewport, &policy, open_extent, 52.0, &theme);
+        assert_eq!(open.edge, Edge::Bottom);
+        assert_eq!(open.offset, [0.0, 0.0]);
+        assert_eq!(open.outer_radii, Radii::new(inner, inner, 36.0, 36.0));
+        assert_eq!(open.inner_radii, Radii::uniform(inner));
+        assert_eq!(open.content_rect.y, open.open_rect.y + EDGE_SHEET_GRIP_HIT_DEPTH);
+        let grip = open.grip_rect.expect("grip");
+        assert_eq!([grip.width, grip.height], [EDGE_SHEET_GRIP_LENGTH, EDGE_SHEET_GRIP_THICKNESS]);
+        let hit = open.grip_hit.expect("grip hit");
+        assert!(hit.contains([grip.x + grip.width * 0.5, grip.y + grip.height * 0.5]));
+        assert!(hit.x > open.open_rect.x && hit.max_x() < open.open_rect.max_x());
+        assert!(open.content_rect.intersect(hit).is_empty());
+        assert_eq!(open.footer_rect.expect("footer").height, 52.0);
+        assert!(open.content_rect.max_y() <= open.footer_rect.unwrap().y + 0.5);
+
+        let half = EdgeSheetSample::from_policy(portrait.viewport, &policy, open_extent * 0.5, 52.0, &theme);
+        assert_eq!(half.open_rect, open.open_rect);
+        assert!(half.offset[1] > 0.0);
+
+        let closed = EdgeSheetSample::from_policy(portrait.viewport, &policy, 0.0, 52.0, &theme);
+        assert!(closed.visible_rect.is_empty());
+        assert!(closed.surface_rect().y >= portrait.viewport[1] - 0.5);
+
+        let expanded_extent = *policy.stops.last().expect("expanded stop");
+        let hold_above_open = open_extent + 10.0;
+        assert_eq!(EdgeSheetSample::retained_extent(&policy, 0.0), open_extent);
+        assert_eq!(EdgeSheetSample::retained_extent(&policy, open_extent * 0.5), open_extent);
+        assert_eq!(EdgeSheetSample::retained_extent(&policy, open_extent), open_extent);
+        assert_eq!(EdgeSheetSample::retained_extent(&policy, hold_above_open), hold_above_open);
+        assert_eq!(EdgeSheetSample::retained_extent(&policy, expanded_extent), expanded_extent);
+        assert_eq!(EdgeSheetSample::retained_extent(&policy, expanded_extent + 24.0), expanded_extent + 24.0);
+        let retained_half = EdgeSheetSample::for_retained(portrait.viewport, &policy, open_extent * 0.5, 52.0, &theme);
+        assert_eq!(retained_half.open_rect, open.open_rect);
+        assert_eq!(retained_half.offset, [0.0, 0.0]);
+        let retained_hold = EdgeSheetSample::for_retained(
+            portrait.viewport,
+            &policy,
+            hold_above_open,
+            EDGE_SHEET_FILTER_FOOTER_HEIGHT,
+            &theme,
+        );
+        assert_eq!(retained_hold.open_rect.height, hold_above_open);
+        assert_eq!(retained_hold.offset, [0.0, 0.0]);
+        let hold_footer = retained_hold.footer_rect.expect("held footer");
+        assert!(hold_footer.max_y() <= portrait.viewport[1], "held footer {hold_footer:?} fell below viewport");
+        assert_eq!(retained_hold.open_rect.max_y(), open.open_rect.max_y());
+        let (hold_vis, hold_off) = EdgeSheetSample::live_offset(portrait.viewport, &policy, hold_above_open, &theme);
+        assert_eq!(hold_off, [0.0, 0.0]);
+        assert_eq!(hold_vis, retained_hold.visible_rect);
+        let (closed_vis, closed_off) = EdgeSheetSample::live_offset(portrait.viewport, &policy, 0.0, &theme);
+        assert_eq!((closed_vis, closed_off), (closed.visible_rect, closed.offset));
+        let (half_vis, half_off) = EdgeSheetSample::live_offset(portrait.viewport, &policy, open_extent * 0.5, &theme);
+        assert_eq!((half_vis, half_off), (half.visible_rect, half.offset));
+        let (open_vis, open_off) = EdgeSheetSample::live_offset(portrait.viewport, &policy, open_extent, &theme);
+        assert_eq!((open_vis, open_off), (open.visible_rect, [0.0, 0.0]));
+
+        let search_policy = portrait.sheet_policy(PhoneSheetKind::CommandSearch, None, false);
+        assert!(search_policy.starts_expanded);
+        let search_expanded = *search_policy.stops.last().expect("search expanded stop");
+        let search_open = search_policy.stops[1];
+        let mut prev_top = f32::INFINITY;
+        for travel in [0.0, 100.0, search_open, search_open + 1.0, search_expanded] {
+            let sample = EdgeSheetSample::from_policy(portrait.viewport, &search_policy, travel, 0.0, &theme);
+            let retained = EdgeSheetSample::for_retained(portrait.viewport, &search_policy, travel, 0.0, &theme);
+            let (vis, off) = EdgeSheetSample::live_offset(portrait.viewport, &search_policy, travel, &theme);
+            let placed = retained.open_rect.translate(off[0], off[1]);
+            assert_eq!(placed, sample.surface_rect());
+            assert_eq!(vis, sample.visible_rect);
+            if travel == 0.0 {
+                assert!(vis.is_empty(), "search at travel 0 must hide completely: {vis:?}");
+            } else {
+                assert!(placed.y < prev_top, "search top must decrease monotonically at travel {travel}: {} vs {prev_top}", placed.y);
+            }
+            prev_top = placed.y;
+        }
+
+        let wide_land = phone_layout([844.0, 390.0], [0.0; 4], [0.0; 4], false);
+        let wide_policy = wide_land.sheet_policy(PhoneSheetKind::Menu, None, false);
+        let wide_open = wide_policy.stops[wide_policy.initial_stop];
+        let open_left = EdgeSheetSample::live_offset(wide_land.viewport, &wide_policy, wide_open, &theme).0.x;
+        let filter_bar = layer_ui::Bounds {
+            x: open_left - 180.0,
+            y: 342.0,
+            width: 176.0,
+            height: 40.0,
+        };
+        let key_frame0 = edge_sheet_retained_key(&wide_policy, false, wide_open, 0.0, &wide_land, Some(filter_bar), &theme);
+        let key_open = edge_sheet_retained_key(&wide_policy, false, wide_open, wide_open, &wide_land, Some(filter_bar), &theme);
+        let key_hold = edge_sheet_retained_key(&wide_policy, false, wide_open, wide_open + 10.0, &wide_land, Some(filter_bar), &theme);
+        assert!(!key_frame0.filter_covered);
+        assert!(!key_open.filter_covered);
+        assert_eq!(key_frame0, key_open);
+        assert!(key_hold.filter_covered);
+        assert_ne!(key_hold, key_open);
+
+        let portrait_bar = layer_ui::Bounds { x: 100.0, y: 780.0, width: 190.0, height: 40.0 };
+        let p_frame0 = edge_sheet_retained_key(&policy, false, open_extent, 0.0, &portrait, Some(portrait_bar), &theme);
+        let p_near = edge_sheet_retained_key(&policy, false, open_extent, 10.0, &portrait, Some(portrait_bar), &theme);
+        let p_touch = edge_sheet_retained_key(&policy, false, open_extent, 60.0, &portrait, Some(portrait_bar), &theme);
+        let p_open = edge_sheet_retained_key(&policy, false, open_extent, open_extent, &portrait, Some(portrait_bar), &theme);
+        assert!(!p_frame0.filter_covered);
+        assert!(!p_near.filter_covered);
+        assert!(p_touch.filter_covered);
+        assert!(p_open.filter_covered);
+        assert_ne!(p_frame0, p_open);
+
+        for vp in [[390.0, 844.0], [844.0, 390.0]] {
+            let layout = phone_layout(vp, [0.0; 4], [0.0; 4], false);
+            let sp = layout.sheet_policy(PhoneSheetKind::CommandSearch, None, false);
+            assert!(sp.starts_expanded);
+            let s_open = sp.stops[1];
+            let s_exp = *sp.stops.last().expect("search expanded");
+            let mid = (s_open + s_exp) * 0.5;
+            let (vis0, _) = EdgeSheetSample::live_offset_slide(vp, &sp, s_exp, 0.0, &theme);
+            assert!(vis0.is_empty(), "vp={vp:?} search must be empty at travel 0");
+            for &(slide_ext, live_ext) in &[
+                (s_exp, s_exp),
+                (s_open, s_exp),
+                (s_open, mid),
+                (s_open, s_open),
+                (s_open, mid),
+                (s_open, s_exp),
+            ] {
+                let retained = EdgeSheetSample::for_retained_slide(
+                    vp,
+                    &sp,
+                    slide_ext,
+                    live_ext,
+                    EDGE_SHEET_FILTER_FOOTER_HEIGHT,
+                    &theme,
+                );
+                let (vis, off) = EdgeSheetSample::live_offset_slide(vp, &sp, slide_ext, live_ext, &theme);
+                let placed = retained.open_rect.translate(off[0], off[1]);
+                assert_eq!(off, [0.0, 0.0], "vp={vp:?} slide={slide_ext} live={live_ext} must stay anchored");
+                assert_eq!(vis, placed);
+                assert!(placed.x >= 0.0 && placed.y >= 0.0, "vp={vp:?} placed={placed:?}");
+                assert!(placed.max_x() <= vp[0] && placed.max_y() <= vp[1], "vp={vp:?} placed={placed:?}");
+                let footer = retained.footer_rect.expect("search footer").translate(off[0], off[1]);
+                assert!(footer.x >= 0.0 && footer.y >= 0.0, "vp={vp:?} footer={footer:?}");
+                assert!(footer.max_x() <= vp[0] && footer.max_y() <= vp[1], "vp={vp:?} footer={footer:?}");
+            }
+            let (close_vis0, _) = EdgeSheetSample::live_offset_slide(vp, &sp, s_open, 0.0, &theme);
+            assert!(close_vis0.is_empty(), "vp={vp:?} closing from open must clear viewport at 0");
+        }
+
+        let menu_spec = phone_menu_swipe_settle_spec(320.0);
+        assert_eq!(menu_spec.snaps, ctk::SnapPoints::Points(vec![0.0, 320.0]));
+        assert_eq!(menu_spec.free, [0.0, 320.0]);
+
+        for swapped in [false, true] {
+            let land = phone_layout([844.0, 390.0], [20.0, 0.0, 20.0, 12.0], [40.0; 4], swapped);
+            let lp = land.sheet_policy(PhoneSheetKind::Menu, None, false);
+            let lc = EdgeSheetSample::from_policy(land.viewport, &lp, 0.0, 0.0, &theme);
+            assert!(lc.visible_rect.is_empty(), "swapped={swapped} must clear gap at 0");
+            let lo = EdgeSheetSample::from_policy(land.viewport, &lp, lp.stops[lp.initial_stop], 0.0, &theme);
+            let lgrip = lo.grip_hit.expect("landscape grip hit");
+            assert!(lo.grip_rect.is_some());
+            assert!(lo.content_rect.intersect(lgrip).is_empty(), "swapped={swapped} content must not cover grip_hit");
+            assert_eq!(lo.content_rect.y, lo.open_rect.y);
+            if swapped {
+                assert!(lo.content_rect.max_x() <= lo.open_rect.max_x() - EDGE_SHEET_GRIP_HIT_DEPTH + 0.5);
+            } else {
+                assert!(lo.content_rect.x >= lo.open_rect.x + EDGE_SHEET_GRIP_HIT_DEPTH - 0.5);
+            }
+            let expected_pad_x = lp.layout.content_padding[0].max(if !swapped { EDGE_SHEET_GRIP_HIT_DEPTH } else { 0.0 })
+                + lp.layout.content_padding[2].max(if swapped { EDGE_SHEET_GRIP_HIT_DEPTH } else { 0.0 });
+            assert_eq!(
+                sheet_natural_extent(&lp, 260.0, 500.0, 16.0, &theme),
+                260.0 + expected_pad_x + 16.0
+            );
+        }
+        assert!(
+            sheet_natural_extent(&policy, 260.0, 500.0, 16.0, &theme) >= 500.0 + EDGE_SHEET_GRIP_HIT_DEPTH
+        );
+
+        let updated_footer = open.with_footer_height(100.0);
+        assert_eq!(updated_footer.footer_height(), 100.0);
+        assert_eq!(updated_footer.footer_rect.expect("resized footer").height, 100.0);
+        assert_eq!(updated_footer.content_rect.max_y(), updated_footer.footer_rect.unwrap().y);
+        assert_eq!(open.title_drag_rect(36.0).height, 36.0);
+
+        let mut top_policy = policy.clone();
+        top_policy.edge = Edge::Top;
+        top_policy.closed_travel = 208.0;
+        top_policy.layout.edge = Edge::Top;
+        top_policy.layout.corner_radii = [32.0, 32.0, inner, inner];
+        top_policy.layout.open = layer_ui::Bounds { x: 8.0, y: 8.0, width: 374.0, height: 200.0 };
+        top_policy.layout.expanded = layer_ui::Bounds { x: 8.0, y: 8.0, width: 374.0, height: 300.0 };
+        let top_closed = EdgeSheetSample::from_policy([390.0, 844.0], &top_policy, 0.0, 0.0, &theme);
+        assert!(top_closed.visible_rect.is_empty());
+        assert!(top_closed.surface_rect().max_y() <= 0.5);
+        let top_open = EdgeSheetSample::from_policy([390.0, 844.0], &top_policy, 200.0, 0.0, &theme);
+        assert_eq!(top_open.outer_radii, Radii::new(32.0, 32.0, inner, inner));
+        assert!(top_open.grip_rect.expect("top grip").y > top_open.open_rect.y);
+        assert!(top_open.content_rect.intersect(top_open.grip_hit.expect("top grip hit")).is_empty());
+
+        let mut kb_policy = policy.clone();
+        kb_policy.layout.corner_radii = [inner; 4];
+        let kb_open = EdgeSheetSample::from_policy(portrait.viewport, &kb_policy, open_extent, 0.0, &theme);
+        assert_eq!(kb_open.outer_radii, Radii::uniform(inner));
+
+        let mut alert_policy = portrait.sheet_policy(PhoneSheetKind::Alert, None, false);
+        alert_policy.layout.corner_radii = [inner; 4];
+        let alert = EdgeSheetSample::for_alert(portrait.viewport, &alert_policy, 180.0, &theme);
+        assert!(!alert.show_grip && alert.grip_rect.is_none() && alert.grip_hit.is_none());
+        assert_eq!(alert.content_rect.y, alert.open_rect.y);
+        assert_eq!(alert.offset, [0.0, 0.0]);
+        assert_eq!(alert.outer_radii, Radii::uniform(inner));
+        assert_eq!(alert_inner_width(portrait.viewport, &alert_policy, 16.0), alert.content_rect.width - 32.0);
+        assert_eq!(alert_inner_width([120.0, 200.0], &alert_policy, 200.0), ALERT_MIN_INNER_WIDTH);
+
+        let (_, cmds) = capture([390.0, 844.0], |ctx| {
+            paint_edge_sheet(ctx, &theme, &open, None, GlassMode::CanvasBlur, |_, _| ())
+        });
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { shape: ShapeKind::Squircle, .. })));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, shape: ShapeKind::Circle, .. } if *rect == grip)));
+
+        let sheet_tx = TransformId::press_slot(1);
+        let (_, tx_cmds) = capture([390.0, 844.0], |ctx| {
+            paint_edge_sheet(ctx, &theme, &half, Some(sheet_tx), GlassMode::CanvasBlur, |_, local| {
+                assert_eq!(local.offset, [0.0, 0.0]);
+                assert_eq!(local.content_rect, open.content_rect);
+            })
+        });
+        assert!(tx_cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { rect, transform, .. } if *rect == open.open_rect && *transform == sheet_tx)));
+    }
+
+    #[test]
+    fn workspace_name_bar_state_holds_after_settle_fades_and_paints_surface_and_dots() {
+        let theme = CapyTheme::dark_default();
+        let names = ["Sketch", "Paint", "Photo"];
+        let area = Rect::new(0.0, 120.0, 390.0, 700.0);
+        let mut state = WorkspaceNameBarState::new();
+        assert!(!state.is_visible(0, false));
+        state.begin_swipe();
+        assert!(state.is_active());
+        assert_eq!(state.opacity(10 * MS, false), 1.0);
+        assert_eq!(state.next_deadline_ns(), None);
+        assert_eq!(state.fade_started_ns(), None);
+
+        let settle_ns = 300 * MS;
+        let hold_ns = theme.metrics.phone_motion.name_bar_hold_ns;
+        state.arm_hold(settle_ns);
+        let fade_start = settle_ns + hold_ns;
+        assert_eq!(state.opacity(fade_start - MS, false), 1.0);
+        assert_eq!(state.next_deadline_ns(), Some(fade_start));
+        assert_eq!(state.fade_started_ns(), None);
+        assert!(state.step(fade_start, false));
+        assert_eq!(state.fade_started_ns(), Some(fade_start));
+        let fade_end = state.next_deadline_ns().expect("fade end deadline");
+        assert!(fade_end > fade_start);
+        let mid = fade_start + 90 * MS;
+        let mid_op = state.opacity(mid, false);
+        assert!(mid_op > 0.0 && mid_op < 1.0);
+        assert!(state.is_fading(mid, false));
+        assert_eq!(state.opacity(fade_start, true), 0.0);
+        assert!(state.step(fade_end, false));
+        assert_eq!(state.next_deadline_ns(), None);
+        assert_eq!(state.fade_started_ns(), None);
+        assert!(!state.is_visible(fade_end, false));
+
+        let (bar_rect, cmds) = capture([390.0, 844.0], |ctx| {
+            state.paint(ctx, &theme, area, &names, 1, 0.25, false, 1.0)
+        });
+        assert_eq!(bar_rect.height, WORKSPACE_NAME_BAR_HEIGHT);
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { rect, .. } if *rect == bar_rect)));
+        let texts: Vec<&str> = cmds.iter().filter_map(|c| match c { DrawCmd::TextRun(r) => Some(r.text.as_ref()), _ => None }).collect();
+        assert!(texts.contains(&"Paint") && texts.contains(&"Photo"));
+    }
+
+    #[test]
+    fn phone_grid_content_and_insert_preview_paint_faces_underlines_and_landing_border() {
+        let theme = CapyTheme::dark_default();
+        let grid = Rect::new(20.0, 20.0, 98.0, 48.0);
+        let rects = [Rect::new(20.0, 20.0, 48.0, 48.0), Rect::new(70.0, 20.0, 48.0, 48.0)];
+        let tiles = [
+            PhoneTileView { id: 1, kind: PhoneTileKind::Capy, icon: Some("capy"), label: "Capy".into(), selected: true, enabled: true, sheet_open: true, tile: None },
+            PhoneTileView { id: 2, kind: PhoneTileKind::Menu, icon: Some("menu"), label: "Menu".into(), selected: false, enabled: true, sheet_open: false, tile: None },
+        ];
+        let (_, cmds) = capture([390.0, 844.0], |ctx| {
+            paint_phone_grid_content(ctx, &theme, grid, &tiles, &rects, 24.0, 41.0, None, false, None, |_, _, _, _| Interaction::default())
+        });
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { rect, shape: ShapeKind::Squircle, .. } if *rect == grid)));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, fill, .. } if *rect == rects[0] && *fill == theme.palette.header_selection.0)));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { fill, shape: ShapeKind::Circle, .. } if *fill == theme.palette.accent.0)));
+
+        let preview = PhoneGridInsertPreview {
+            cols: 4,
+            rows: 2,
+            tiles: vec![
+                PhoneTileKind::Capy,
+                PhoneTileKind::Menu,
+                PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }),
+                PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Eraser }),
+                PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Select }),
+                PhoneTileKind::Control(ToolbarControl::Color),
+                PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Crop }),
+                PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }),
+            ],
+            insert_index: 6,
+            inserted_count: 1,
+        };
+        let (layout, pcmds) = capture([390.0, 844.0], |ctx| {
+            paint_phone_grid_preview(
+                ctx,
+                &theme,
+                &PhoneGridPreviewSpec {
+                    bounds: Rect::new(16.0, 20.0, 340.0, 120.0),
+                    preview: &preview,
+                    capy_icon: "layer-capy-symbolic",
+                    color_pair: None,
+                    max_cols: 7,
+                    landscape: false,
+                    swapped: false,
+                },
+            )
+        });
+        assert_eq!((layout.cols, layout.rows), (4, 2));
+        assert!(layout.tile_rects[1].x > layout.tile_rects[0].x);
+        assert_eq!(layout.tile_rects[1].y, layout.tile_rects[0].y);
+        let landing = layout.tile_rects[6];
+        assert!(pcmds.iter().any(|c| matches!(c, DrawCmd::QuadSdf { rect, border_color, border_width, .. } if *rect == landing && *border_color == theme.palette.accent.0 && *border_width > 0.0)));
+
+        let land = PhoneGridPreviewLayout::compute(Rect::new(16.0, 20.0, 240.0, 240.0), &preview, 7, true, false);
+        assert_eq!((land.cols, land.rows), (2, 4));
+        assert_eq!(land.tile_rects[1].x, land.tile_rects[0].x);
+        assert!(land.tile_rects[1].y > land.tile_rects[0].y);
+        assert!(land.tile_rects[4].x > land.tile_rects[0].x);
+        assert_eq!(land.tile_rects[4].y, land.tile_rects[0].y);
+
+        let swapped = PhoneGridPreviewLayout::compute(Rect::new(16.0, 20.0, 240.0, 240.0), &preview, 7, true, true);
+        assert_eq!((swapped.cols, swapped.rows), (2, 4));
+        assert_eq!(swapped.tile_rects[1].x, swapped.tile_rects[0].x);
+        assert!(swapped.tile_rects[1].y > swapped.tile_rects[0].y);
+        assert!(swapped.tile_rects[4].x < swapped.tile_rects[0].x);
+
+        let seven = PhoneGridInsertPreview {
+            cols: 7,
+            rows: 1,
+            tiles: preview.tiles[..7].to_vec(),
+            insert_index: 5,
+            inserted_count: 1,
+        };
+        let page_h = 390.0;
+        let inner_w = 844.0 - theme.metrics.form.sheet_margin * 2.0;
+        let capped_h = PhoneGridPreviewLayout::insert_tools_preview_height(&seven, 7, inner_w, page_h, true, &theme);
+        let form_h = page_h - theme.metrics.form.header_height - theme.metrics.spacing.sm - capped_h - theme.metrics.spacing.md;
+        assert!(capped_h > 0.0);
+        assert!(form_h >= MIN_INSERT_TOOLS_FORM_HEIGHT - 0.5, "form height {form_h} < min");
+        let land_seven = PhoneGridPreviewLayout::compute(Rect::new(16.0, 52.0, inner_w, capped_h), &seven, 7, true, false);
+        assert!(land_seven.grid_rect.height <= capped_h + 0.5);
+        assert!(!land_seven.tile_rects[5].is_empty());
+
+        let tight = PhoneGridPreviewLayout::compute(Rect::new(16.0, 52.0, inner_w, 56.0), &seven, 7, true, false);
+        assert!(tight.grid_rect.height <= 56.5);
+        assert!(tight.rows < 7 && tight.rows >= 1);
+        assert!(!tight.tile_rects[5].is_empty());
+
+        let pad = theme.metrics.form.sheet_margin;
+        let body_top = theme.metrics.form.header_height + theme.metrics.spacing.sm;
+        let portrait_body = Rect::new(pad, body_top, 390.0 - pad * 2.0, 844.0 - body_top);
+        let (p_prev, p_form) = PhoneGridPreviewLayout::insert_tools_split(portrait_body, &seven, 6, false, false, &theme);
+        let p_prev = p_prev.expect("portrait preview rect");
+        assert_eq!(p_prev.width, portrait_body.width);
+        assert_eq!(p_form.width, portrait_body.width);
+        assert!(p_prev.max_y() <= p_form.y);
+        assert!(p_form.height >= MIN_INSERT_TOOLS_FORM_HEIGHT);
+
+        let land_body = Rect::new(pad, body_top, 844.0 - pad * 2.0, 390.0 - body_top);
+        let (l_prev, l_form) = PhoneGridPreviewLayout::insert_tools_split(land_body, &seven, 7, true, false, &theme);
+        let l_prev = l_prev.expect("landscape left preview rect");
+        assert!(l_prev.max_x() <= l_form.x);
+        assert_eq!(l_form.y, land_body.y);
+        assert_eq!(l_form.height, land_body.height);
+        let l_layout = PhoneGridPreviewLayout::compute(l_prev, &seven, 7, true, false);
+        assert!(!l_layout.grid_rect.is_empty());
+        assert!(l_layout.grid_rect.x >= l_prev.x - 0.5 && l_layout.grid_rect.max_x() <= l_prev.max_x() + 0.5);
+        assert!(l_layout.grid_rect.y >= l_prev.y - 0.5 && l_layout.grid_rect.max_y() <= l_prev.max_y() + 0.5);
+
+        let (s_prev, s_form) = PhoneGridPreviewLayout::insert_tools_split(land_body, &seven, 7, true, true, &theme);
+        let s_prev = s_prev.expect("landscape swapped right preview rect");
+        assert!(s_form.max_x() <= s_prev.x);
+        assert_eq!(s_form.y, land_body.y);
+        assert_eq!(s_form.height, land_body.height);
+        let s_layout = PhoneGridPreviewLayout::compute(s_prev, &seven, 7, true, true);
+        assert!(!s_layout.grid_rect.is_empty());
+        assert!(s_layout.grid_rect.x >= s_prev.x - 0.5 && s_layout.grid_rect.max_x() <= s_prev.max_x() + 0.5);
+        assert!(s_layout.grid_rect.y >= s_prev.y - 0.5 && s_layout.grid_rect.max_y() <= s_prev.max_y() + 0.5);
+
+        let narrow_land = Rect::new(pad, body_top, 180.0, 390.0 - body_top);
+        assert_eq!(PhoneGridPreviewLayout::insert_tools_split(narrow_land, &seven, 7, true, false, &theme), (None, narrow_land));
+    }
+
+    #[test]
+    fn filter_footer_mounts_fitted_scope_and_completion_controls() {
+        let theme = CapyTheme::dark_default();
+        let scope = layer_ui::CanvasBarItem {
+            option: layer_ui::ToolOption::Choice {
+                id: "filter-scope",
+                label: std::sync::Arc::from("Scope"),
+                segmented: false,
+                labeled: true,
+                columns: None,
+                beside: None,
+                before: None,
+                heading: None,
+                items: vec![layer_ui::ToolSetItem {
+                    label: std::sync::Arc::from("Layer"),
+                    tooltip: None,
+                    icon: "",
+                    selected: true,
+                    enabled: true,
+                    disabled_reason: None,
+                    action: layer_ui::UiAction::Invoke { command: CommandId::DrawingBrush },
+                    tap_action: None,
+                    preview: None,
+                    changed: false,
+                }],
+            },
+            label: std::sync::Arc::from("Layer"),
+            accent: false,
+            menu: None,
+            icon: None,
+            icon_only: false,
+            separated: false,
+            setting: None,
+        };
+        let btn = |id: CommandId, icon: &'static str, name: &str, accent: bool| layer_ui::CanvasBarItem {
+            option: layer_ui::ToolOption::Action {
+                state: layer_ui::CommandState {
+                    id,
+                    checkable: false,
+                    icon: Some(icon),
+                    label: std::sync::Arc::from(name),
+                    enabled: true,
+                    disabled_reason: None,
+                    selected: false,
+                    shortcut: String::new(),
+                    tooltip: name.to_owned(),
+                    bindings: Vec::new(),
+                },
+                checkable: false,
+            },
+            label: std::sync::Arc::from(""),
+            accent,
+            menu: None,
+            icon: Some(icon),
+            icon_only: true,
+            separated: false,
+            setting: None,
+        };
+        let bar = CanvasBarView {
+            context: layer_ui::CanvasBarContext { generation: 1, kind: layer_ui::CanvasBarKind::Settings },
+            key: Some(std::sync::Arc::from("filter/blur")),
+            label: Some("Gaussian Blur".to_owned()),
+            items: vec![scope],
+            entries: Vec::new(),
+            completion: vec![
+                btn(CommandId::Crop, "window-close-symbolic", "Cancel", false),
+                btn(CommandId::DrawingBrush, "object-select-symbolic", "Apply", true),
+            ],
+            placement: layer_ui::CanvasBarPlacement::BottomEdge,
+            anchor: None,
+        };
+        let mut targets = Vec::new();
+        let (_, cmds) = capture([390.0, 844.0], |ctx| {
+            paint_edge_sheet_filter_footer(ctx, &theme, Rect::new(8.0, 700.0, 374.0, EDGE_SHEET_FILTER_FOOTER_HEIGHT), &bar, |_, _, control, _| {
+                targets.push(control.target.footer_target());
+                Interaction::default()
+            });
+        });
+        assert_eq!(targets.len(), 3);
+        assert!(targets.contains(&super::super::header::PhoneFooterTarget::Menu(layer_ui::CanvasBarMenuId::Choice("filter-scope"))));
+        assert!(targets.contains(&super::super::header::PhoneFooterTarget::Command(CommandId::Crop)));
+        assert!(targets.contains(&super::super::header::PhoneFooterTarget::Command(CommandId::DrawingBrush)));
+        assert!(cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(r) if r.text.as_ref() == "Layer")));
+    }
+}

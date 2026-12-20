@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use ctk_scene::{Rect, SceneTransaction, ScrollId, TransformId, TransformTree};
+use ctk_scene::{EffectId, Rect, SceneTransaction, ScrollId, TransformId, TransformTree};
 
 use crate::anim::{AnimProp, Curve, Transition};
 use crate::dispatch::Effect;
@@ -27,6 +27,47 @@ pub struct DeclaredScale {
     pub pivot: [f32; 2],
     pub target: f32,
     pub spring: Curve,
+    pub started_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeclaredTranslation {
+    pub key: u64,
+    pub transform: TransformId,
+    pub from: [f32; 2],
+    pub to: [f32; 2],
+    pub damage: Rect,
+    pub transition: Transition,
+    pub started_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeclaredSettleTranslation {
+    pub key: u64,
+    pub transform: TransformId,
+    pub base: [f32; 2],
+    pub scale: [f32; 2],
+    pub damage: Rect,
+    pub settle: crate::DragSettle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeclaredLiveTranslation {
+    pub key: u64,
+    pub transform: TransformId,
+    pub base: [f32; 2],
+    pub scale: [f32; 2],
+    pub damage: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DeclaredOpacity {
+    pub key: u64,
+    pub effect: EffectId,
+    pub from: f32,
+    pub to: f32,
+    pub damage: Rect,
+    pub transition: Transition,
     pub started_ns: u64,
 }
 
@@ -74,6 +115,83 @@ impl LiveScale {
             self.spring,
             now_ns.saturating_sub(self.start_ns),
         )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TranslationDriver {
+    Transition {
+        from: [f32; 2],
+        to: [f32; 2],
+        transition: Transition,
+        start_ns: u64,
+        decl_from: [f32; 2],
+        decl_started_ns: u64,
+    },
+    Settle {
+        base: [f32; 2],
+        scale: [f32; 2],
+        settle: crate::DragSettle,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LiveTranslation {
+    key: u64,
+    transform: TransformId,
+    driver: TranslationDriver,
+    current: [f32; 2],
+    damage: Rect,
+    last_step_ns: u64,
+    active: bool,
+    applied: bool,
+    last_bounds: Option<Rect>,
+}
+
+impl LiveTranslation {
+    fn sample(&self, now_ns: u64) -> ([f32; 2], bool) {
+        match self.driver {
+            TranslationDriver::Transition { from, to, transition, start_ns, .. } => {
+                match transition.progress(now_ns.saturating_sub(start_ns)) {
+                    Some(p) => (
+                        [from[0] + (to[0] - from[0]) * p, from[1] + (to[1] - from[1]) * p],
+                        true,
+                    ),
+                    None => (to, false),
+                }
+            }
+            TranslationDriver::Settle { base, scale, settle } => {
+                let active = settle.settling(now_ns);
+                let value = if active { settle.sample(now_ns) } else { settle.target() };
+                ([base[0] + scale[0] * value, base[1] + scale[1] * value], active)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct LiveOpacity {
+    key: u64,
+    effect: EffectId,
+    from: f32,
+    to: f32,
+    current: f32,
+    damage: Rect,
+    transition: Transition,
+    start_ns: u64,
+    decl_from: f32,
+    decl_started_ns: u64,
+    last_step_ns: u64,
+    active: bool,
+    applied: bool,
+}
+
+impl LiveOpacity {
+    fn sample(&self, now_ns: u64) -> (f32, bool) {
+        match self.transition.progress(now_ns.saturating_sub(self.start_ns)) {
+            Some(p) => ((self.from + (self.to - self.from) * p).clamp(0.0, 1.0), true),
+            None => (self.to.clamp(0.0, 1.0), false),
+        }
     }
 }
 
@@ -134,6 +252,11 @@ pub struct AnimationStepOutcome {
 pub struct CompositorMotionState {
     declared_scales: Vec<DeclaredScale>,
     live_scales: Vec<LiveScale>,
+    declared_translations: Vec<DeclaredTranslation>,
+    declared_settle_translations: Vec<DeclaredSettleTranslation>,
+    live_translations: Vec<LiveTranslation>,
+    declared_opacities: Vec<DeclaredOpacity>,
+    live_opacities: Vec<LiveOpacity>,
     scroll_flings: Vec<ScrollFlingAnim>,
     scroll_offsets: HashMap<ScrollId, f32>,
     pub last_bounds: HashMap<TransformId, Rect>,
@@ -155,6 +278,8 @@ impl CompositorMotionState {
         self.reduced_motion = reduced;
         if reduced {
             self.live_scales.clear();
+            self.live_translations.clear();
+            self.live_opacities.clear();
             self.cross_fade = None;
         }
     }
@@ -171,8 +296,54 @@ impl CompositorMotionState {
         self.live_scales.iter().find(|s| s.key == key).map(|s| s.current)
     }
 
+    pub fn set_declared_translations(&mut self, translations: Vec<DeclaredTranslation>) {
+        self.declared_translations = translations;
+    }
+
+    pub fn push_declared_translation(&mut self, translation: DeclaredTranslation) {
+        self.declared_translations.push(translation);
+    }
+
+    pub fn declared_translations(&self) -> &[DeclaredTranslation] {
+        &self.declared_translations
+    }
+
+    pub fn set_declared_settle_translations(&mut self, translations: Vec<DeclaredSettleTranslation>) {
+        self.declared_settle_translations = translations;
+    }
+
+    pub fn push_declared_settle_translation(&mut self, translation: DeclaredSettleTranslation) {
+        self.declared_settle_translations.push(translation);
+    }
+
+    pub fn declared_settle_translations(&self) -> &[DeclaredSettleTranslation] {
+        &self.declared_settle_translations
+    }
+
+    pub fn live_translation(&self, key: u64) -> Option<[f32; 2]> {
+        self.live_translations.iter().find(|t| t.key == key).map(|t| t.current)
+    }
+
+    pub fn set_declared_opacities(&mut self, opacities: Vec<DeclaredOpacity>) {
+        self.declared_opacities = opacities;
+    }
+
+    pub fn push_declared_opacity(&mut self, opacity: DeclaredOpacity) {
+        self.declared_opacities.push(opacity);
+    }
+
+    pub fn declared_opacities(&self) -> &[DeclaredOpacity] {
+        &self.declared_opacities
+    }
+
+    pub fn live_opacity(&self, key: u64) -> Option<f32> {
+        self.live_opacities.iter().find(|o| o.key == key).map(|o| o.current)
+    }
+
     pub fn is_active(&self) -> bool {
         self.live_scales.iter().any(|s| s.active)
+            || self.live_translations.iter().any(|t| t.active)
+            || self.live_opacities.iter().any(|o| o.active)
             || !self.scroll_flings.is_empty()
             || self.cross_fade.is_some_and(|fade| fade.start_ns.is_some())
     }
@@ -245,6 +416,8 @@ impl CompositorMotionState {
         self.reduced_motion = other.reduced_motion;
         if self.reduced_motion {
             self.live_scales.clear();
+            self.live_translations.clear();
+            self.live_opacities.clear();
         } else {
             let prev = std::mem::take(&mut self.live_scales);
             for decl in &other.declared_scales {
@@ -282,6 +455,154 @@ impl CompositorMotionState {
                     });
                 }
             }
+            let prev_translations = std::mem::take(&mut self.live_translations);
+            for decl in &other.declared_translations {
+                let transition = decl.transition.effective(false);
+                if transition.is_instant() {
+                    continue;
+                }
+                if let Some(existing) = prev_translations.iter().find(|t| t.key == decl.key) {
+                    let same = matches!(
+                        existing.driver,
+                        TranslationDriver::Transition { decl_started_ns, decl_from, to, transition: prev_tr, .. }
+                            if decl_started_ns == decl.started_ns
+                                && decl_from == decl.from
+                                && to == decl.to
+                                && prev_tr == transition
+                    );
+                    if same {
+                        let mut next = *existing;
+                        next.transform = decl.transform;
+                        next.damage = decl.damage;
+                        next.applied = false;
+                        self.live_translations.push(next);
+                    } else {
+                        let at = decl.started_ns.max(existing.last_step_ns);
+                        let from = if existing.active { existing.sample(at).0 } else { decl.from };
+                        self.live_translations.push(LiveTranslation {
+                            key: decl.key,
+                            transform: decl.transform,
+                            driver: TranslationDriver::Transition {
+                                from,
+                                to: decl.to,
+                                transition,
+                                start_ns: at,
+                                decl_from: decl.from,
+                                decl_started_ns: decl.started_ns,
+                            },
+                            current: from,
+                            damage: decl.damage,
+                            last_step_ns: at,
+                            active: true,
+                            applied: false,
+                            last_bounds: existing.last_bounds,
+                        });
+                    }
+                } else if (decl.from[0] - decl.to[0]).abs() > 1e-4 || (decl.from[1] - decl.to[1]).abs() > 1e-4 {
+                    self.live_translations.push(LiveTranslation {
+                        key: decl.key,
+                        transform: decl.transform,
+                        driver: TranslationDriver::Transition {
+                            from: decl.from,
+                            to: decl.to,
+                            transition,
+                            start_ns: decl.started_ns,
+                            decl_from: decl.from,
+                            decl_started_ns: decl.started_ns,
+                        },
+                        current: decl.from,
+                        damage: decl.damage,
+                        last_step_ns: decl.started_ns,
+                        active: true,
+                        applied: false,
+                        last_bounds: None,
+                    });
+                }
+            }
+            for decl in &other.declared_settle_translations {
+                let driver = TranslationDriver::Settle {
+                    base: decl.base,
+                    scale: decl.scale,
+                    settle: decl.settle,
+                };
+                if let Some(existing) = prev_translations.iter().find(|t| t.key == decl.key && t.driver == driver) {
+                    let mut next = *existing;
+                    next.transform = decl.transform;
+                    next.damage = decl.damage;
+                    next.applied = false;
+                    self.live_translations.push(next);
+                } else if decl.settle.is_moving() {
+                    let v = decl.settle.target();
+                    let last_bounds = prev_translations.iter().find(|t| t.key == decl.key).and_then(|t| t.last_bounds);
+                    self.live_translations.push(LiveTranslation {
+                        key: decl.key,
+                        transform: decl.transform,
+                        driver,
+                        current: [decl.base[0] + decl.scale[0] * v, decl.base[1] + decl.scale[1] * v],
+                        damage: decl.damage,
+                        last_step_ns: 0,
+                        active: true,
+                        applied: false,
+                        last_bounds,
+                    });
+                }
+            }
+            let prev_opacities = std::mem::take(&mut self.live_opacities);
+            for decl in &other.declared_opacities {
+                let transition = decl.transition.effective(false);
+                if transition.is_instant() {
+                    continue;
+                }
+                let from = decl.from.clamp(0.0, 1.0);
+                let to = decl.to.clamp(0.0, 1.0);
+                if let Some(existing) = prev_opacities.iter().find(|o| o.key == decl.key) {
+                    let same = existing.decl_started_ns == decl.started_ns
+                        && (existing.decl_from - from).abs() <= 1e-5
+                        && (existing.to - to).abs() <= 1e-5
+                        && existing.transition == transition;
+                    if same {
+                        let mut next = *existing;
+                        next.effect = decl.effect;
+                        next.damage = decl.damage;
+                        next.applied = false;
+                        self.live_opacities.push(next);
+                    } else {
+                        let at = decl.started_ns.max(existing.last_step_ns);
+                        let start_val = if existing.active { existing.sample(at).0 } else { from };
+                        self.live_opacities.push(LiveOpacity {
+                            key: decl.key,
+                            effect: decl.effect,
+                            from: start_val,
+                            to,
+                            current: start_val,
+                            damage: decl.damage,
+                            transition,
+                            start_ns: at,
+                            decl_from: from,
+                            decl_started_ns: decl.started_ns,
+                            last_step_ns: at,
+                            active: true,
+                            applied: false,
+                        });
+                    }
+                } else if (from - to).abs() > 1e-4 {
+                    self.live_opacities.push(LiveOpacity {
+                        key: decl.key,
+                        effect: decl.effect,
+                        from,
+                        to,
+                        current: from,
+                        damage: decl.damage,
+                        transition,
+                        start_ns: decl.started_ns,
+                        decl_from: from,
+                        decl_started_ns: decl.started_ns,
+                        last_step_ns: decl.started_ns,
+                        active: true,
+                        applied: false,
+                    });
+                }
+            }
         }
         for fling in &other.scroll_flings {
             if let Some(existing) = self.scroll_flings.iter_mut().find(|f| f.key == fling.key) {
@@ -306,6 +627,9 @@ impl CompositorMotionState {
         let mut outcome = AnimationStepOutcome::default();
         let mut touched_transforms: Vec<TransformId> = Vec::new();
         let mut touched_scales: Vec<usize> = Vec::new();
+        let mut touched_translations: Vec<usize> = Vec::new();
+        let mut transforms_changed = false;
+        let mut effects_changed = false;
 
         for (index, scale) in self.live_scales.iter_mut().enumerate() {
             if !scale.active {
@@ -327,6 +651,70 @@ impl CompositorMotionState {
                 scene.transforms.set_scale(scale.transform, [value, value]);
                 scene.transforms.set_moving(scale.transform, active);
                 touched_scales.push(index);
+                transforms_changed = true;
+                outcome.changed = true;
+            }
+        }
+
+        for (index, translation) in self.live_translations.iter_mut().enumerate() {
+            if !translation.active {
+                continue;
+            }
+            let (value, active) = translation.sample(now_ns);
+            let moved = !translation.applied
+                || (value[0] - translation.current[0]).abs() > 1e-4
+                || (value[1] - translation.current[1]).abs() > 1e-4
+                || !active;
+            translation.current = value;
+            translation.active = active;
+            translation.last_step_ns = translation.last_step_ns.max(now_ns);
+            if !moved {
+                continue;
+            }
+            translation.applied = true;
+            if scene.transforms.get(translation.transform).is_some() {
+                if !translation.damage.is_empty() {
+                    outcome.dirty_rects.push(translation.damage);
+                } else {
+                    let prev = translation
+                        .last_bounds
+                        .unwrap_or_else(|| bounds_for_transform(scene, translation.transform));
+                    if !prev.is_empty() {
+                        outcome.dirty_rects.push(prev);
+                    }
+                    touched_translations.push(index);
+                }
+                scene.transforms.set_translation(translation.transform, value);
+                scene.transforms.set_moving(translation.transform, active);
+                transforms_changed = true;
+                outcome.changed = true;
+            }
+        }
+
+        for opacity in &mut self.live_opacities {
+            if !opacity.active {
+                continue;
+            }
+            let (value, active) = opacity.sample(now_ns);
+            let changed = !opacity.applied || (value - opacity.current).abs() > 1e-4 || !active;
+            opacity.current = value;
+            opacity.active = active;
+            opacity.last_step_ns = opacity.last_step_ns.max(now_ns);
+            if !changed {
+                continue;
+            }
+            opacity.applied = true;
+            if scene.effects.get(opacity.effect).is_some() {
+                scene.effects.set_opacity(opacity.effect, value);
+                let damage = if opacity.damage.is_empty() {
+                    bounds_for_effect(scene, opacity.effect)
+                } else {
+                    opacity.damage
+                };
+                if !damage.is_empty() {
+                    outcome.dirty_rects.push(damage);
+                }
+                effects_changed = true;
                 outcome.changed = true;
             }
         }
@@ -354,6 +742,7 @@ impl CompositorMotionState {
                 }
                 touched_transforms.push(fling.transform);
                 outcome.scroll_updates.push((fling.key, fling.offset_y));
+                transforms_changed = true;
                 outcome.changed = true;
             }
             if active {
@@ -378,11 +767,12 @@ impl CompositorMotionState {
                 scene.transforms.set_translation(id, [dx, dy]);
                 scene.transforms.set_moving(id, true);
                 touched_transforms.push(id);
+                transforms_changed = true;
                 outcome.changed = true;
             }
         }
 
-        if outcome.changed {
+        if transforms_changed {
             scene.transforms.resolve();
 
             for id in touched_transforms {
@@ -404,6 +794,18 @@ impl CompositorMotionState {
                     outcome.dirty_rects.push(new_bounds);
                 }
             }
+            for index in touched_translations {
+                let translation = &mut self.live_translations[index];
+                let new_bounds = bounds_for_transform(scene, translation.transform);
+                translation.last_bounds = Some(new_bounds);
+                if !new_bounds.is_empty() {
+                    outcome.dirty_rects.push(new_bounds);
+                }
+            }
+        }
+
+        if effects_changed {
+            scene.effects.resolve();
         }
 
         if self.cross_fade.is_some_and(|fade| fade.start_ns.is_some() && fade.outgoing_opacity(now_ns).is_none()) {
@@ -445,6 +847,16 @@ fn bounds_for_transform(scene: &SceneTransaction, id: TransformId) -> Rect {
     } else {
         union.expand(4.0)
     }
+}
+
+fn bounds_for_effect(scene: &SceneTransaction, id: EffectId) -> Rect {
+    let mut union = Rect::ZERO;
+    for cmd in scene.display_list.commands.iter() {
+        if cmd.effect() == id {
+            union = union.union(cmd.world_bounds(&scene.transforms));
+        }
+    }
+    union
 }
 
 #[cfg(test)]

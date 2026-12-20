@@ -544,8 +544,10 @@ impl LayerDrawerSizing {
         Self::presented_pages_with_footer(measurement, rows, viewport_height, properties_height, phone, Self::FOOTER_HEIGHT)
     }
     pub fn presented_pages_with_footer(measurement: crate::PanelScrollMeasurement, rows: usize, viewport_height: f32, properties_height: f32, phone: Option<&crate::PhoneLayout>, footer: f32) -> [f32; 2] {
-        phone.map_or_else(|| Self::pages_with_footer(measurement, rows, viewport_height, properties_height, footer), |p|
-            Self::phone_pages(measurement, rows, if p.edge == crate::Edge::Top { p.work_area.height } else { p.bars[0].height }, p.edge != crate::Edge::Top, properties_height))
+        phone.map_or_else(|| Self::pages_with_footer(measurement, rows, viewport_height, properties_height, footer), |p| {
+            let sheet = p.sheet_layout(false);
+            Self::phone_pages(measurement, rows, sheet.open.height, p.landscape, properties_height)
+        })
     }
     pub fn phone_pages(measurement: crate::PanelScrollMeasurement, rows: usize, available: f32, landscape: bool, properties_height: f32) -> [f32; 2] {
         [measurement.fixed_height + rows as f32 * measurement.unit_height, properties_height]

@@ -144,6 +144,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             unpublished: None,
         });
         self.show_separation()?;
+        if self.phone_layout().is_some() {
+            let closed = self.close_phone_sheets_except(Some(crate::PhoneSheetKind::CanvasPanel(
+                crate::PhoneCanvasPanel::Separation,
+            )));
+            if closed != 0 {
+                self.defer_publication(crate::UiChange { regions: closed, ..Default::default() });
+            }
+        }
         Ok(())
     }
 

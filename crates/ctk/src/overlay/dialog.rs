@@ -137,8 +137,40 @@ impl DialogPage {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PageSwipe {
     Rest,
+    RestRtl,
     Carried,
     Active { settle: crate::DragSettle, back: Option<bool>, left: bool },
+    ActiveRtl { settle: crate::DragSettle, back: Option<bool>, left: bool },
+    Settling { settle: crate::DragSettle, back: bool, left: bool, rtl: bool },
+}
+
+impl PageSwipe {
+    pub const fn with_rtl(self, rtl: bool) -> Self {
+        match (self, rtl) {
+            (Self::Rest | Self::RestRtl, true) => Self::RestRtl,
+            (Self::Rest | Self::RestRtl, false) => Self::Rest,
+            (Self::Carried, _) => Self::Carried,
+            (Self::Active { settle, back, left } | Self::ActiveRtl { settle, back, left }, true) => {
+                Self::ActiveRtl { settle, back, left }
+            }
+            (Self::Active { settle, back, left } | Self::ActiveRtl { settle, back, left }, false) => {
+                Self::Active { settle, back, left }
+            }
+            (Self::Settling { settle, back, left, .. }, rtl) => Self::Settling { settle, back, left, rtl },
+        }
+    }
+
+    pub const fn is_rtl(self) -> bool {
+        matches!(self, Self::RestRtl | Self::ActiveRtl { .. } | Self::Settling { rtl: true, .. })
+    }
+
+    pub const fn active(self) -> Option<(crate::DragSettle, Option<bool>, bool)> {
+        match self {
+            Self::Active { settle, back, left } | Self::ActiveRtl { settle, back, left } => Some((settle, back, left)),
+            Self::Settling { settle, back, left, .. } => Some((settle, Some(back), left)),
+            Self::Rest | Self::RestRtl | Self::Carried => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -229,12 +261,30 @@ pub struct PageStack<'a, K> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum PageMotion { Rest, Cover(f32), Uncover(f32), Slide(std::cmp::Ordering, f32) }
+enum SlideCompositor {
+    Transition { curve: crate::Transition, started_ns: u64 },
+    Settle(crate::DragSettle),
+    Live,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PageMotion {
+    Rest,
+    Cover(f32),
+    Uncover(f32),
+    Slide {
+        direction: std::cmp::Ordering,
+        progress: f32,
+        from_below: bool,
+        compositor: Option<SlideCompositor>,
+    },
+}
 
 pub struct PageScope {
     saved: (TransformId, Option<ctk_scene::ClipId>, bool),
     start: usize,
     motion: PageMotion,
+    layer: Option<TransformId>,
     clip: Option<ctk_scene::ClipId>,
     leaving: Option<std::sync::Arc<crate::paint::PaintedRegion>>,
     pane: Rect,
@@ -285,26 +335,88 @@ impl<K: Eq + Hash> PageStack<'_, K> {
             .finish();
     }
 
+    fn declare_slide<T, O>(
+        &self,
+        ctx: &mut PaintCtx<'_, T, O>,
+        target: (&'static str, TransformId),
+        compositor: SlideCompositor,
+        pane: Rect,
+        ends: ([f32; 2], [f32; 2]),
+    ) {
+        match compositor {
+            SlideCompositor::Transition { curve, started_ns } => {
+                ctx.declare_translation(crate::DeclaredTranslation {
+                    key: crate::hash_key((self.stack, target.0)),
+                    transform: target.1,
+                    from: ends.0,
+                    to: ends.1,
+                    damage: pane,
+                    transition: curve,
+                    started_ns,
+                });
+            }
+            SlideCompositor::Settle(settle) => {
+                ctx.declare_settle_translation(crate::DeclaredSettleTranslation {
+                    key: crate::hash_key((self.stack, target.0)),
+                    transform: target.1,
+                    base: ends.0,
+                    scale: ends.1,
+                    damage: pane,
+                    settle,
+                });
+            }
+            SlideCompositor::Live => {
+                ctx.declare_live_translation(crate::DeclaredLiveTranslation {
+                    key: self.stack,
+                    transform: target.1,
+                    base: ends.0,
+                    scale: ends.1,
+                    damage: pane,
+                });
+            }
+        }
+    }
+
     pub fn begin<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, motion: &crate::MotionTokens, pane: Rect) -> PageScope {
-        let memory = ctx.page_stack(self.stack, self.page.key, self.page.direction);
+        let animate = matches!(self.swipe, PageSwipe::Rest | PageSwipe::RestRtl);
+        let memory = ctx.page_stack(self.stack, self.page.key, self.page.direction, animate);
         let transition = self.look.transition();
         let extent = self.extent(pane);
-        let page_motion = match (transition, self.swipe) {
-            (StackTransition::Slide { .. }, PageSwipe::Carried | PageSwipe::Active { back: Some(true), .. }) => PageMotion::Rest,
-            (StackTransition::Over | StackTransition::Sheet, PageSwipe::Rest | PageSwipe::Carried) | (StackTransition::Slide { .. }, _) => {
+        let dir = if self.swipe.is_rtl() && !transition.vertical() { -1.0 } else { 1.0 };
+        let page_motion = match (transition, self.swipe.active()) {
+            (StackTransition::Slide { .. }, None) if matches!(self.swipe, PageSwipe::Carried) => PageMotion::Rest,
+            (StackTransition::Over | StackTransition::Sheet, None) => {
                 let curve = transition.progress(motion);
                 let key = (self.stack, "pages");
                 let progress = if memory.changed { ctx.restart_value(key, 0.0, 1.0, Some(curve)) } else { ctx.transition_value(key, 1.0, Some(curve)) };
-                match (transition, memory.direction) {
+                match memory.direction {
                     _ if progress >= 1.0 => PageMotion::Rest,
-                    (StackTransition::Over | StackTransition::Sheet, None | Some(std::cmp::Ordering::Equal)) | (_, None) => PageMotion::Rest,
-                    (StackTransition::Over | StackTransition::Sheet, Some(std::cmp::Ordering::Greater)) => PageMotion::Cover(progress),
-                    (StackTransition::Over | StackTransition::Sheet, Some(_)) => PageMotion::Uncover(progress),
-                    (StackTransition::Slide { .. }, Some(std::cmp::Ordering::Equal)) => PageMotion::Slide(self.page.key.cmp(&memory.previous), progress),
-                    (StackTransition::Slide { .. }, Some(direction)) => PageMotion::Slide(direction, progress),
+                    None | Some(std::cmp::Ordering::Equal) => PageMotion::Rest,
+                    Some(std::cmp::Ordering::Greater) => PageMotion::Cover(progress),
+                    Some(std::cmp::Ordering::Less) => PageMotion::Uncover(progress),
                 }
             }
-            (StackTransition::Over | StackTransition::Sheet, PageSwipe::Active { settle, back, left }) => {
+            (StackTransition::Slide { .. }, None) => {
+                let curve = transition.progress(motion).effective(ctx.reduced_motion());
+                let started_ns = memory.started_ns;
+                let progress = started_ns.and_then(|start| curve.progress(ctx.now_ns().saturating_sub(start)));
+                match (progress, memory.direction) {
+                    (Some(progress), Some(std::cmp::Ordering::Equal)) => PageMotion::Slide {
+                        direction: self.page.key.cmp(&memory.previous),
+                        progress,
+                        from_below: false,
+                        compositor: started_ns.map(|started_ns| SlideCompositor::Transition { curve, started_ns }),
+                    },
+                    (Some(progress), Some(direction)) => PageMotion::Slide {
+                        direction,
+                        progress,
+                        from_below: direction == std::cmp::Ordering::Greater,
+                        compositor: started_ns.map(|started_ns| SlideCompositor::Transition { curve, started_ns }),
+                    },
+                    _ => PageMotion::Rest,
+                }
+            }
+            (StackTransition::Over | StackTransition::Sheet, Some((settle, back, left))) => {
                 let offset = ctx.present_settle((self.stack, "swipe"), settle);
                 let covered = 1.0 - offset / extent;
                 match (back, left) {
@@ -314,11 +426,48 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                     _ => PageMotion::Rest,
                 }
             }
+            (StackTransition::Slide { .. }, Some((settle, back, left))) => {
+                let settle = if ctx.reduced_motion() { settle.reduced() } else { settle };
+                let now_ns = ctx.now_ns();
+                let held = settle.is_held();
+                let settling = !held && settle.settling(now_ns);
+                let offset = if held || settling { settle.sample(now_ns) } else { settle.target() };
+                let covered = 1.0 - offset / extent;
+                let compositor = if held {
+                    Some(SlideCompositor::Live)
+                } else if settling {
+                    Some(SlideCompositor::Settle(settle))
+                } else {
+                    None
+                };
+                match (back, left) {
+                    (Some(true), true) if offset < extent => PageMotion::Slide {
+                        direction: std::cmp::Ordering::Less,
+                        progress: offset / extent,
+                        from_below: false,
+                        compositor,
+                    },
+                    (None, _) | (Some(true), false) => PageMotion::Slide {
+                        direction: std::cmp::Ordering::Greater,
+                        progress: covered,
+                        from_below: true,
+                        compositor,
+                    },
+                    (Some(false), _) if offset != 0.0 => PageMotion::Slide {
+                        direction: std::cmp::Ordering::Greater,
+                        progress: covered,
+                        from_below: true,
+                        compositor,
+                    },
+                    _ => PageMotion::Rest,
+                }
+            }
         };
         let saved = (ctx.transform, ctx.clip, ctx.in_motion());
         let below = memory.below.clone();
         let clip = (page_motion != PageMotion::Rest)
             .then(|| ctx.push_clip(ctx.clip, pane, self.look.radii(), ctx.transform));
+        let mut live_motion = None;
         let live = match page_motion {
             PageMotion::Rest => None,
             PageMotion::Cover(progress) => {
@@ -329,32 +478,54 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                     }
                     self.dim(ctx, pane, progress);
                 });
-                Some(extent * (1.0 - progress))
+                Some(dir * extent * (1.0 - progress))
             }
             PageMotion::Uncover(_) => Some(0.0),
-            PageMotion::Slide(direction, progress) => {
-                let sign = if direction == std::cmp::Ordering::Greater { 1.0 } else { -1.0 };
-                let old = if memory.direction == Some(std::cmp::Ordering::Greater) { below.as_ref() } else { memory.leaving.as_ref() };
+            PageMotion::Slide { direction, progress, from_below, compositor } => {
+                let sign = if direction == std::cmp::Ordering::Greater { dir } else { -dir };
+                let old = if from_below { below.as_ref() } else { memory.leaving.as_ref() };
                 ctx.with_clip_id(clip, |ctx| {
                     if let Some(region) = old {
                         let at = self.layer(ctx, "below", -sign * extent * progress);
+                        if let Some(comp) = compositor {
+                            let ends = match comp {
+                                SlideCompositor::Transition { .. } => ([0.0, 0.0], self.along(-sign * extent)),
+                                SlideCompositor::Settle(_) | SlideCompositor::Live => (
+                                    if from_below { self.along(-dir * extent) } else { [0.0, 0.0] },
+                                    self.along(dir),
+                                ),
+                            };
+                            self.declare_slide(ctx, ("below", at), comp, pane, ends);
+                        }
                         self.replay_on(ctx, region, "below", at);
                     }
                 });
+                live_motion = compositor.map(|comp| (comp, sign, from_below));
                 Some(sign * extent * (1.0 - progress))
             }
         };
         let start = ctx.command_count();
-        if let Some(offset) = live {
+        let layer = live.map(|offset| {
             let layer = self.layer(ctx, "layer", offset);
+            if let Some((comp, sign, from_below)) = live_motion {
+                let ends = match comp {
+                    SlideCompositor::Transition { .. } => (self.along(sign * extent), [0.0, 0.0]),
+                    SlideCompositor::Settle(_) | SlideCompositor::Live => (
+                        if from_below { [0.0, 0.0] } else { self.along(-dir * extent) },
+                        self.along(dir),
+                    ),
+                };
+                self.declare_slide(ctx, ("layer", layer), comp, pane, ends);
+            }
             (ctx.transform, ctx.clip) = (layer, clip);
             ctx.set_entering(true);
             if matches!(page_motion, PageMotion::Cover(_)) && let Some(cover) = self.look.cover() {
                 self.paint_cover(ctx, pane, cover);
             }
-        }
+            layer
+        });
         PageScope {
-            saved, start, motion: page_motion, clip,
+            saved, start, motion: page_motion, layer, clip,
             leaving: memory.leaving.filter(|_| matches!(page_motion, PageMotion::Uncover(_))),
             pane,
         }
@@ -365,17 +536,23 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         ctx.set_entering(scope.saved.2);
         match scope.motion {
             PageMotion::Rest => if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, scope.start); },
+            PageMotion::Slide { compositor: Some(_), .. } => {
+                if !ctx.in_motion() && let Some(layer) = scope.layer {
+                    ctx.record_page_on(self.stack, self.page.key, scope.start, layer);
+                }
+            }
             PageMotion::Uncover(progress) => if let Some(leaving) = &scope.leaving {
+                let dir = if self.swipe.is_rtl() && !self.look.transition().vertical() { -1.0 } else { 1.0 };
                 ctx.with_clip_id(scope.clip, |ctx| {
                     self.dim(ctx, scope.pane, 1.0 - progress);
-                    let at = self.layer(ctx, "leaving", self.extent(scope.pane) * progress);
+                    let at = self.layer(ctx, "leaving", dir * self.extent(scope.pane) * progress);
                     if let Some(cover) = self.look.cover() {
                         ctx.with_transform(at, |ctx| self.paint_cover(ctx, scope.pane, cover));
                     }
                     self.replay_on(ctx, leaving, "leaving", at);
                 });
             },
-            PageMotion::Cover(_) | PageMotion::Slide(..) => {}
+            PageMotion::Cover(_) | PageMotion::Slide { compositor: None, .. } => {}
         }
     }
 }
@@ -749,24 +926,34 @@ impl SearchDialogState {
         if !self.field.is_composing() && matches!(key.keysym, KEYSYM_UP | KEYSYM_DOWN) {
             return allow_move.then(|| Update::intent(SearchKeyAction::Move(if key.keysym == KEYSYM_UP { -1 } else { 1 })));
         }
-        Some(Self::action(self.field.key(key)))
+        let before = self.query_text();
+        let update = self.field.key(key);
+        let edited = self.query_text() != before;
+        Some(Self::action(update, edited))
     }
 
     pub fn handle_ime(&mut self, ime: &ImeEvent) -> Option<Update<SearchKeyAction>> {
-        self.field.is_open().then(|| Self::action(self.field.ime(ime)))
+        if !self.field.is_open() { return None; }
+        let before = self.query_text();
+        let update = self.field.ime(ime);
+        let edited = self.query_text() != before;
+        Some(Self::action(update, edited))
     }
 
-    fn action(update: Update<TextFieldEvent>) -> Update<SearchKeyAction> {
+    fn action(update: Update<TextFieldEvent>, edited: bool) -> Update<SearchKeyAction> {
         let action = match update.intents_iter().next() {
             Some(TextFieldEvent::Cancelled) => SearchKeyAction::Back,
             Some(TextFieldEvent::Submitted(_)) => SearchKeyAction::Commit,
             Some(TextFieldEvent::Edited(_)) => SearchKeyAction::QueryEdited,
+            Some(TextFieldEvent::Blurred(_)) | None if edited => SearchKeyAction::QueryEdited,
             Some(TextFieldEvent::Blurred(_)) | None => SearchKeyAction::Editing,
         };
         update.effects_iter().fold(Update::intent(action), |out, effect| out.with_effect(effect.clone()))
     }
 
     pub fn committed_text(&self) -> String { self.field.value() }
+
+    pub fn query_text(&self) -> String { self.field.text().to_owned() }
 }
 
 pub struct SearchDialogIds<'a> {
@@ -822,18 +1009,26 @@ const SEARCH_ROW_GAP: f32 = 2.0;
 const SEARCH_CHECK_SIZE: f32 = 16.0;
 
 impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
+    pub fn layout<Th: DialogCatalog<Class = C> + TextInputCatalog>(
+        &self,
+        ctx: &PaintCtx<'_, LocalHit, O>,
+        theme: &Th,
+    ) -> DialogLayout {
+        let rows = if self.show_results { self.result_count } else { 0 };
+        let empty = self.show_results && rows == 0 && !self.empty.is_empty();
+        let rows_h = if empty { self.row_h } else { (rows as f32 * (self.row_h + SEARCH_ROW_GAP) - SEARCH_ROW_GAP).max(0.0) };
+        let detail_h = if self.detail.is_empty() { 0.0 } else { theme.dialog_style(self.class, ctx.tone, Interaction::NONE).body.line_height };
+        let bar_h = theme.text_input_style(<Th as TextInputCatalog>::Class::default(), TextFieldKind::Search, ctx.tone, Interaction::FOCUSED).height;
+        self.frame.layout([bar_h, rows_h, detail_h])
+    }
+
     pub fn paint<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
         self,
         ctx: &mut PaintCtx<'_, LocalHit, O>,
         theme: &Th,
         mut result_item: impl FnMut(usize) -> SearchResult<S>,
     ) {
-        let rows = if self.show_results { self.result_count } else { 0 };
-        let empty = self.show_results && rows == 0 && !self.empty.is_empty();
-        let rows_h = if empty { self.row_h } else { (rows as f32 * (self.row_h + SEARCH_ROW_GAP) - SEARCH_ROW_GAP).max(0.0) };
-        let detail_h = if self.detail.is_empty() { 0.0 } else { theme.dialog_style(self.class, ctx.tone, Interaction::NONE).body.line_height };
-        let bar_h = theme.text_input_style(<Th as TextInputCatalog>::Class::default(), TextFieldKind::Search, ctx.tone, Interaction::FOCUSED).height;
-        let layout = self.frame.layout([bar_h, rows_h, detail_h]);
+        let layout = self.layout(ctx, theme);
         let ids = &self.ids;
         let surface = DialogSurface {
             class: self.class, viewport: self.viewport, layout, role: Role::Dialog,
@@ -842,56 +1037,139 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
             scrim: self.scrim, card: self.card, owner: self.owner,
             motion: DialogMotion { transform: self.transform, present: Presented::Floating, pull: None },
         };
-        surface.paint(ctx, theme, |ctx, style, slot, rect| match slot {
+        surface.paint(ctx, theme, |ctx, style, slot, rect| {
+            self.paint_slot(ctx, theme, style, layout, (slot, rect), &mut result_item);
+        });
+    }
+
+    pub fn paint_embedded<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
+        &self,
+        ctx: &mut PaintCtx<'_, LocalHit, O>,
+        theme: &Th,
+        mut result_item: impl FnMut(usize) -> SearchResult<S>,
+    ) -> DialogLayout {
+        let layout = self.layout(ctx, theme);
+        let style = theme.dialog_style(self.class, ctx.tone, Interaction::NONE);
+        ctx.with_modal_focus(ModalFocus { scope: FocusScopeId::modal(self.ids.dialog), initial: self.ids.input }, |ctx| {
+            self.paint_body(ctx, theme, &style, layout, &mut result_item);
+        });
+        let ids = &self.ids;
+        ctx.a11y_owned(Some(ids.parent), ids.dialog, self.owner, || {
+            let mut node = container_node(Role::Dialog, ids.dialog_author, self.dialog_title, ak_rect(layout.card), Vec::new());
+            node.set_modal();
+            node
+        });
+        layout
+    }
+
+    pub fn paint_body<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
+        &self,
+        ctx: &mut PaintCtx<'_, LocalHit, O>,
+        theme: &Th,
+        style: &DialogStyle,
+        layout: DialogLayout,
+        result_item: &mut impl FnMut(usize) -> SearchResult<S>,
+    ) {
+        let DialogLayout { header, body, footer, body_overflow, .. } = layout;
+        if header.height > 0.0 {
+            self.paint_slot(ctx, theme, style, layout, (DialogSlot::Header, header), result_item);
+        }
+        if body.height > 0.0 {
+            let content = Rect::new(body.x, body.y, body.width, body.height + body_overflow);
+            ctx.with_clip(body, Radii::ZERO, |ctx| {
+                self.paint_slot(ctx, theme, style, layout, (DialogSlot::Body, content), result_item);
+            });
+        }
+        if footer.height > 0.0 {
+            self.paint_slot(ctx, theme, style, layout, (DialogSlot::Footer, footer), result_item);
+        }
+    }
+
+    fn paint_slot<S: AsRef<str>, Th: DialogCatalog<Class = C> + TextInputCatalog>(
+        &self,
+        ctx: &mut PaintCtx<'_, LocalHit, O>,
+        theme: &Th,
+        style: &DialogStyle,
+        layout: DialogLayout,
+        (slot, rect): (DialogSlot, Rect),
+        result_item: &mut impl FnMut(usize) -> SearchResult<S>,
+    ) {
+        let rows = if self.show_results { self.result_count } else { 0 };
+        let empty = self.show_results && rows == 0 && !self.empty.is_empty();
+        let ids = &self.ids;
+        match slot {
             DialogSlot::Header => self.paint_bar(ctx, theme, style, rect),
             DialogSlot::Body if empty => {
                 let line = style.body.line_height;
-                ctx.declare(Rect::new(rect.x, rect.y + (self.row_h - line) * 0.5, rect.width, line))
-                    .text(self.empty, style.body, style.row_disabled_color, TextAlign::Center).max_lines(Some(1)).finish();
+                if line <= layout.body.height + 1e-3 {
+                    let h = self.row_h.min(layout.body.height);
+                    ctx.with_clip(layout.body, Radii::ZERO, |ctx| {
+                        ctx.declare(Rect::new(rect.x, rect.y + (h - line) * 0.5, rect.width, line))
+                            .text(self.empty, style.body, style.row_disabled_color, TextAlign::Center).max_lines(Some(1)).finish();
+                    });
+                }
             }
             DialogSlot::Body => {
                 let declare = ctx.declares_a11y();
                 let mut result_ids = Vec::new();
                 let mut bounds = Rect::ZERO;
                 let line = style.row_text.line_height;
-                for idx in 0..rows {
-                    let SearchResult { label, shortcut, description, checked, enabled, hit: target, node: rid } = result_item(idx);
-                    let row = Rect::new(rect.x, rect.y + idx as f32 * (self.row_h + SEARCH_ROW_GAP), rect.width, self.row_h);
-                    if idx == self.selected {
-                        ctx.declare(row).radius(8.0).fill(style.row_selected_fill).border(style.row_selected_border).finish();
+                let step = self.row_h + SEARCH_ROW_GAP;
+                let fit = if step > 0.0 && layout.body.height + 1e-3 >= self.row_h {
+                    ((layout.body.height + SEARCH_ROW_GAP + 1e-3) / step).floor() as usize
+                } else {
+                    0
+                };
+                let first = if fit == 0 {
+                    0
+                } else {
+                    (self.selected + 1).saturating_sub(fit).min(rows.saturating_sub(fit))
+                };
+                let shown_rows = rows.saturating_sub(first).min(fit);
+                ctx.with_clip(layout.body, Radii::ZERO, |ctx| {
+                    for slot_idx in 0..shown_rows {
+                        let idx = first + slot_idx;
+                        let row = Rect::new(rect.x, rect.y + slot_idx as f32 * step, rect.width, self.row_h);
+                        if row.y < layout.body.y - 1e-3 || row.max_y() > layout.body.max_y() + 1e-3 {
+                            continue;
+                        }
+                        let SearchResult { label, shortcut, description, checked, enabled, hit: target, node: rid } = result_item(idx);
+                        if idx == self.selected {
+                            ctx.declare(row).radius(8.0).fill(style.row_selected_fill).border(style.row_selected_border).finish();
+                        }
+                        let fg = if enabled { style.row_text_color } else { style.row_disabled_color };
+                        let mut right = row.max_x() - 12.0;
+                        if !shortcut.as_ref().is_empty() {
+                            let width = ctx.measure_text(shortcut.as_ref(), style.row_text, None).width.ceil();
+                            right -= width;
+                            ctx.declare(Rect::new(right, row.y + (row.height - line) * 0.5, width, line))
+                                .text(shortcut.as_ref(), style.row_text, style.row_disabled_color, TextAlign::End).max_lines(Some(1)).finish();
+                            right -= 12.0;
+                        }
+                        if checked {
+                            right -= SEARCH_CHECK_SIZE;
+                            ctx.declare(Rect::new(right, row.y + (row.height - SEARCH_CHECK_SIZE) * 0.5, SEARCH_CHECK_SIZE, SEARCH_CHECK_SIZE))
+                                .icon(style.check_icon, fg, Some(SEARCH_CHECK_SIZE)).finish();
+                            right -= 12.0;
+                        }
+                        let text = Rect::new(row.x + 12.0, row.y + (row.height - line) * 0.5, (right - row.x - 12.0).max(8.0), line);
+                        ctx.declare(text).text(label.as_ref(), style.row_text, fg, TextAlign::Start).max_lines(Some(1)).finish();
+                        let visible = row.intersect(layout.body);
+                        if visible.is_empty() { continue; }
+                        ctx.hit(visible, target);
+                        if declare {
+                            ctx.a11y(None, rid, || {
+                                let mut node = labeled_node(Role::Button, format!("{}{idx}", ids.result_prefix), label.as_ref(), Some(visible));
+                                if !description.as_ref().is_empty() { node.set_description(description.as_ref()); }
+                                if checked { node.set_toggled(accesskit::Toggled::True); }
+                                set_click_enabled(&mut node, enabled);
+                                node
+                            });
+                            result_ids.push(rid);
+                            bounds = if bounds.is_empty() { visible } else { bounds.union(visible) };
+                        }
                     }
-                    let fg = if enabled { style.row_text_color } else { style.row_disabled_color };
-                    let mut right = row.max_x() - 12.0;
-                    if !shortcut.as_ref().is_empty() {
-                        let width = ctx.measure_text(shortcut.as_ref(), style.row_text, None).width.ceil();
-                        right -= width;
-                        ctx.declare(Rect::new(right, row.y + (row.height - line) * 0.5, width, line))
-                            .text(shortcut.as_ref(), style.row_text, style.row_disabled_color, TextAlign::End).max_lines(Some(1)).finish();
-                        right -= 12.0;
-                    }
-                    if checked {
-                        right -= SEARCH_CHECK_SIZE;
-                        ctx.declare(Rect::new(right, row.y + (row.height - SEARCH_CHECK_SIZE) * 0.5, SEARCH_CHECK_SIZE, SEARCH_CHECK_SIZE))
-                            .icon(style.check_icon, fg, Some(SEARCH_CHECK_SIZE)).finish();
-                        right -= 12.0;
-                    }
-                    let text = Rect::new(row.x + 12.0, row.y + (row.height - line) * 0.5, (right - row.x - 12.0).max(8.0), line);
-                    ctx.declare(text).text(label.as_ref(), style.row_text, fg, TextAlign::Start).max_lines(Some(1)).finish();
-                    let visible = row.intersect(layout.body);
-                    if visible.is_empty() { continue; }
-                    ctx.hit_unconditional(visible, target);
-                    if declare {
-                        ctx.a11y(None, rid, || {
-                            let mut node = labeled_node(Role::Button, format!("{}{idx}", ids.result_prefix), label.as_ref(), Some(visible));
-                            if !description.as_ref().is_empty() { node.set_description(description.as_ref()); }
-                            if checked { node.set_toggled(accesskit::Toggled::True); }
-                            set_click_enabled(&mut node, enabled);
-                            node
-                        });
-                        result_ids.push(rid);
-                        bounds = if bounds.is_empty() { visible } else { bounds.union(visible) };
-                    }
-                }
+                });
                 if !result_ids.is_empty() {
                     ctx.a11y(Some(ids.dialog), ids.results, || {
                         container_node(Role::Group, ids.results_author, self.results_label, ak_rect(bounds), result_ids)
@@ -903,7 +1181,7 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
                     .text(self.detail, style.body, style.row_disabled_color, TextAlign::Start).text_truncate(ctk_scene::TextTruncate::Ellipsis)
                     .max_lines(Some(1)).finish();
             }
-        });
+        }
     }
 
     fn paint_bar<Th: DialogCatalog<Class = C> + TextInputCatalog>(
@@ -924,13 +1202,13 @@ impl<C: Copy, O: Copy + Eq + Hash> SearchDialog<'_, C, O> {
         }.paint(ctx, theme);
         self.field.set_node(ids.input);
         self.field.place(Some(input_rect));
-        ctx.hit_unconditional(input_rect, self.input_hit);
+        ctx.hit(input_rect, self.input_hit);
         MountedFocus::Text.register(ctx, self.owner, self.input_hit, ids.input);
         ctx.declare(close_rect)
             .radius(8.0).fill(style.close_fill).border(style.close_border)
             .icon(style.close_icon, style.close_icon_color, Some(16.0))
             .finish();
-        ctx.hit_unconditional(close_rect, self.close_hit);
+        ctx.hit(close_rect, self.close_hit);
         if !ctx.declares_a11y() { return; }
         ctx.a11y(Some(ids.dialog), ids.input, || self.field.accessibility(ids.input_author, self.input_label, input_rect, false));
         ctx.a11y(Some(ids.input), crate::a11y::text_run_id(ids.input), || self.field.text_run(input_rect));
@@ -1166,7 +1444,10 @@ mod tests {
         assert_eq!(cut.into_intents().next(), Some(SearchKeyAction::QueryEdited));
         assert_eq!(search.handle_key(&shortcut(0x76), true).unwrap().effects_vec(), [crate::Effect::ReadClipboardText(NodeId(9))]);
         assert_eq!(action(search.handle_ime(&ImeEvent { commit: Some("zoom".into()), ..Default::default() })), Some(SearchKeyAction::QueryEdited));
-        assert_eq!(action(search.handle_ime(&ImeEvent { preedit: Some("x".into()), ..Default::default() })), Some(SearchKeyAction::Editing));
+        assert_eq!(action(search.handle_ime(&ImeEvent { preedit: Some("x".into()), ..Default::default() })), Some(SearchKeyAction::QueryEdited));
+        assert_eq!(search.query_text(), "zoomx");
+        assert_eq!(search.committed_text(), "zoom");
+        assert_eq!(action(search.handle_ime(&ImeEvent { preedit: Some("x".into()), preedit_cursor: Some((0, 0)), ..Default::default() })), Some(SearchKeyAction::Editing));
         assert!(search.field().is_composing());
         assert_eq!(search.sync(false, None, "", 13.0), Some(false));
         assert!(!search.field().is_open());
@@ -1178,8 +1459,8 @@ mod tests {
         use std::cell::RefCell;
         use ctk_scene::Color;
         use crate::{
-            BuildInputs, Component, Components, DefaultDialogClass, DefaultTheme, PaintCtx, PointerEvent,
-            PointerPhase, PointerSource, SceneAssembly, SwipeSpec, SwipeStep, SwipeTrack,
+            BuildInputs, Component, Components, DefaultDialogClass, DefaultTheme, DirectSwipe, PaintCtx, PointerEvent,
+            PointerPhase, PointerSource, SceneAssembly, SettleSpec, SwipeStep,
         };
         use crate::style::{ControlTransitions, MotionTokens};
 
@@ -1209,10 +1490,9 @@ mod tests {
         let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 1_000_000_000);
         let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 2_000_000_000);
 
-        let spec = SwipeSpec::new(400.0, motion.navigation);
-        let mut track = SwipeTrack::default();
+        let spec = SettleSpec::stops(vec![0.0, 400.0], motion.navigation, 300.0);
         let t0 = 3_000_000_000u64;
-        track.press_at(40.0, t0, t0);
+        let mut track = DirectSwipe::press((), 40.0, 1.0, 0.0, t0, t0);
         let mut x = 40.0;
         let mut last_drag_x = 0.0;
         for step in 1..=6u64 {
@@ -1225,7 +1505,7 @@ mod tests {
         }
         let up_ns = t0 + 7 * FRAME;
         let up = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Up, [x, 200.0], [400.0, 600.0], up_ns).with_device_ns(up_ns);
-        assert_eq!(track.pointer(&spec, &up, x, false), SwipeStep::Released(true));
+        assert_eq!(track.pointer(&spec, &up, x, false), SwipeStep::Released { target: 400.0, index: 1 });
         let (release_layer, _) = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Active { settle: track.settle(), back: Some(true), left: false }, up_ns);
         let mut positions = vec![release_layer.expect("release frame moves layer")[0]];
         for frame in 1..=30u64 {
@@ -1245,6 +1525,17 @@ mod tests {
                 assert!(deltas[i] < deltas[i - 1] + 1e-3, "nav swipe-back step {i} did not decrease: {deltas:?}");
             }
         }
+
+        let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 5_000_000_000);
+        let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 6_000_000_000);
+        let c0 = 7_000_000_000u64;
+        let mut cancelled = DirectSwipe::press((), 40.0, 1.0, 0.0, c0, c0);
+        let mv = PointerEvent::from_source(PointerSource::Touch { id: 3 }, PointerPhase::Move, [140.0, 200.0], [400.0, 600.0], c0 + FRAME).with_device_ns(c0 + FRAME);
+        assert_eq!(cancelled.pointer_immediate_cancel(&spec, &mv, 140.0, false), SwipeStep::Moved);
+        let cancel_ev = PointerEvent::from_source(PointerSource::Touch { id: 3 }, PointerPhase::Cancel, [140.0, 200.0], [400.0, 600.0], c0 + 2 * FRAME).with_device_ns(c0 + 2 * FRAME);
+        assert_eq!(cancelled.pointer_immediate_cancel(&spec, &cancel_ev, 140.0, false), SwipeStep::Cancelled);
+        let (layer, leaving) = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Active { settle: cancelled.settle(), back: Some(false), left: false }, c0 + 2 * FRAME);
+        assert_eq!((layer, leaving), (None, None), "immediate cancel settles at Rest with no positive offset");
 
         struct SheetCtx { open: bool, pull: Option<DialogPull> }
         struct SheetComp { pool: StableTransformPool<u8> }
@@ -1292,9 +1583,8 @@ mod tests {
         let base_scene = build_sheet(true, None, 2_000_000_000);
         let rest_y = sheet_y(&base_scene).expect("mounted sheet card");
 
-        let sheet_spec = SwipeSpec::new(400.0, motion.bottom_sheet).overshooting();
-        let mut sheet_track = SwipeTrack::default();
-        sheet_track.press_at(300.0, t0, t0);
+        let sheet_spec = SettleSpec::stops(vec![0.0, 400.0], motion.bottom_sheet, 300.0).overshooting_below(40.0);
+        let mut sheet_track = DirectSwipe::press((), 300.0, 1.0, 0.0, t0, t0);
         let mut sy = 300.0;
         let mut last_card_y = rest_y;
         for step in 1..=5u64 {
@@ -1302,13 +1592,13 @@ mod tests {
             let now = t0 + step * FRAME;
             let mv = PointerEvent::from_source(PointerSource::Touch { id: 2 }, PointerPhase::Move, [200.0, sy], [400.0, 600.0], now).with_device_ns(now);
             assert_eq!(sheet_track.pointer(&sheet_spec, &mv, sy, false), SwipeStep::Moved);
-            let offset = sheet_track.sample(now);
+            let offset = sheet_track.position(now);
             let built = build_sheet(true, Some(DialogPull { transform: pull_tx, offset, dismiss: None }), now);
             last_card_y = sheet_y(&built).expect("held sheet");
         }
         let sup_ns = t0 + 6 * FRAME;
         let sup = PointerEvent::from_source(PointerSource::Touch { id: 2 }, PointerPhase::Up, [200.0, sy], [400.0, 600.0], sup_ns).with_device_ns(sup_ns);
-        assert_eq!(sheet_track.pointer(&sheet_spec, &sup, sy, false), SwipeStep::Released(true));
+        assert_eq!(sheet_track.pointer(&sheet_spec, &sup, sy, false), SwipeStep::Released { target: 400.0, index: 1 });
         let settle = sheet_track.settle();
         let rel_offset = settle.sample(sup_ns);
         let rel_scene = build_sheet(true, Some(DialogPull { transform: pull_tx, offset: rel_offset, dismiss: Some((settle, 400.0)) }), sup_ns);
@@ -1525,5 +1815,415 @@ mod tests {
         let (op_20, op_80, op_250) = (new_20.unwrap(), new_80.unwrap(), new_250.unwrap());
         assert!(op_20 > 0.0 && op_20 < op_80 && op_80 < op_250 && (op_250 - 1.0).abs() < 1e-3,
             "new page must fade in smoothly: 20ms={op_20}, 80ms={op_80}, 250ms={op_250}");
+    }
+
+    #[test]
+    fn page_stack_slide_swipe_slides_live_across_pop_without_a_second_animation() {
+        use std::cell::RefCell;
+        use ctk_scene::{Color, DrawCmd};
+        use crate::{DirectSwipe, PaintCtx, PointerEvent, PointerPhase, PointerSource, SettleSpec, SwipeStep};
+        use crate::style::{ControlTransitions, MotionTokens};
+
+        const FRAME: u64 = 16_666_667;
+        let motion = MotionTokens::DEFAULT;
+        let pane = Rect::new(0.0, 0.0, 400.0, 600.0);
+        let pool = StableTransformPool::<u64>::new();
+        let look = StackLook::Slide { vertical: false, radii: Radii::ZERO };
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let page_color = |page: u64| Color::rgba(page as f32 * 0.2, 0.4, 0.8, 1.0);
+        let build_stack = |page: u64, dir: std::cmp::Ordering, swipe: PageSwipe, now_ns: u64| {
+            transitions.borrow_mut().step(now_ns, |_| {});
+            transitions.borrow_mut().set_current_owner(Some(1));
+            let mut builder = crate::SubtreeBuilder::<(), u8>::new([400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty());
+            let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
+            let stack = PageStack {
+                stack: 11,
+                page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
+                swipe,
+                look,
+                pool: &pool,
+                key: |k| k,
+            };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(pane).fill(page_color(page)).finish());
+            transitions.borrow_mut().set_current_owner(None);
+            let tx_id = |role: &str| pool.id_for(crate::hash_key((11u64, role)));
+            let offset = |role: &str| builder.transforms.iter().find(|t| t.id == tx_id(role)).map(|t| t.translation[0]);
+            let color_on = |role: &str| {
+                let id = tx_id(role);
+                builder.list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { fill, .. } if cmd.transform() == id => Some(*fill),
+                    _ => None,
+                })
+            };
+            (offset("layer"), offset("below"), color_on("below"))
+        };
+
+        let _ = build_stack(1, std::cmp::Ordering::Equal, PageSwipe::Rest, 0);
+        let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 1_000_000_000);
+        let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 2_000_000_000);
+        let _ = build_stack(3, std::cmp::Ordering::Greater, PageSwipe::Rest, 3_000_000_000);
+        let _ = build_stack(3, std::cmp::Ordering::Greater, PageSwipe::Rest, 4_000_000_000);
+        let _ = build_stack(2, std::cmp::Ordering::Less, PageSwipe::Rest, 5_000_000_000);
+        let _ = build_stack(2, std::cmp::Ordering::Less, PageSwipe::Rest, 6_000_000_000);
+
+        let spec = SettleSpec::stops(vec![0.0, 400.0], motion.navigation, 300.0);
+        let t0 = 7_000_000_000u64;
+        let mut swipe = DirectSwipe::press((), 40.0, 1.0, 0.0, t0, t0);
+        let mut x = 40.0;
+        let mut last_child_x = 0.0;
+        let mut last_parent_x = -400.0;
+        for step in 1..=5u64 {
+            x += 48.0;
+            let now = t0 + step * FRAME;
+            let mv = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Move, [x, 200.0], [400.0, 600.0], now).with_device_ns(now);
+            assert_eq!(swipe.pointer(&spec, &mv, x, false), SwipeStep::Moved);
+            let (layer, below, below_color) = build_stack(2, std::cmp::Ordering::Less, PageSwipe::Active { settle: swipe.settle(), back: None, left: false }, now);
+            let child_x = layer.expect("held child page slides right");
+            let parent_x = below.expect("held parent page slides in from left");
+            assert_eq!(below_color, Some(page_color(1).0), "reveals parent page 1, not previously popped child page 3");
+            assert!((child_x - (x - 40.0)).abs() < 1e-2 && (parent_x - (child_x - 400.0)).abs() < 1e-2);
+            (last_child_x, last_parent_x) = (child_x, parent_x);
+        }
+
+        let up_ns = t0 + 6 * FRAME;
+        let up = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Up, [x, 200.0], [400.0, 600.0], up_ns).with_device_ns(up_ns);
+        assert_eq!(swipe.pointer(&spec, &up, x, false), SwipeStep::Released { target: 400.0, index: 1 });
+        let (rel_child, rel_parent, _) = build_stack(2, std::cmp::Ordering::Less, PageSwipe::Active { settle: swipe.settle(), back: Some(true), left: false }, up_ns);
+        let mut child_xs = vec![rel_child.expect("release child")];
+        let mut parent_xs = vec![rel_parent.expect("release parent")];
+        let mut settled_ns = up_ns;
+        for frame in 1..=60u64 {
+            let now = up_ns + frame * FRAME;
+            let (layer, below, below_color) = build_stack(1, std::cmp::Ordering::Less, PageSwipe::Active { settle: swipe.settle(), back: Some(true), left: true }, now);
+            match (layer, below) {
+                (Some(parent_x), Some(child_x)) => {
+                    assert_eq!(below_color, Some(page_color(2).0), "popped child page 2 continues sliding off");
+                    assert!((child_x - (parent_x + 400.0)).abs() < 1e-2);
+                    parent_xs.push(parent_x);
+                    child_xs.push(child_x);
+                }
+                (None, None) => {
+                    settled_ns = now;
+                    break;
+                }
+                other => panic!("unexpected partial slide state: {other:?}"),
+            }
+        }
+        assert!(settled_ns > up_ns && child_xs.len() >= 3);
+        let mut prev_child = last_child_x;
+        let mut prev_parent = last_parent_x;
+        for (&cx, &px) in child_xs.iter().zip(&parent_xs) {
+            assert!(cx > prev_child && px > prev_parent, "monotonic slide across pop: child {cx} <= {prev_child} or parent {px} <= {prev_parent}");
+            (prev_child, prev_parent) = (cx, px);
+        }
+
+        let after_rest = build_stack(1, std::cmp::Ordering::Less, PageSwipe::Rest, settled_ns + FRAME);
+        assert_eq!((after_rest.0, after_rest.1), (None, None), "clearing swipe after settle must not start a second animation");
+
+        let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 9_000_000_000);
+        let _ = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Rest, 10_000_000_000);
+        let c0 = 11_000_000_000u64;
+        let mut cancel_swipe = DirectSwipe::press((), 40.0, 1.0, 0.0, c0, c0);
+        let mv = PointerEvent::from_source(PointerSource::Touch { id: 2 }, PointerPhase::Move, [120.0, 200.0], [400.0, 600.0], c0 + FRAME).with_device_ns(c0 + FRAME);
+        assert_eq!(cancel_swipe.pointer(&spec, &mv, 120.0, false), SwipeStep::Moved);
+        let cancel_ev = PointerEvent::from_source(PointerSource::Touch { id: 2 }, PointerPhase::Cancel, [120.0, 200.0], [400.0, 600.0], c0 + 2 * FRAME).with_device_ns(c0 + 2 * FRAME);
+        assert_eq!(cancel_swipe.pointer(&spec, &cancel_ev, 120.0, false), SwipeStep::Cancelled);
+        let (mid_x, _, _) = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Active { settle: cancel_swipe.settle(), back: Some(false), left: false }, c0 + 3 * FRAME);
+        assert!(mid_x.is_some_and(|v| v > 0.0 && v < 80.0), "cancelled slide springs back toward 0: {mid_x:?}");
+        let (done_x, done_below, _) = build_stack(2, std::cmp::Ordering::Greater, PageSwipe::Active { settle: cancel_swipe.settle(), back: Some(false), left: false }, c0 + 2_000_000_000);
+        assert_eq!((done_x, done_below), (None, None));
+    }
+
+    #[test]
+    fn page_stack_rtl_slides_left_on_back_swipe_and_regrab_keeps_sampled_offset() {
+        use std::cell::RefCell;
+        use crate::{ControlTransitions, PageSwipeTrack, PointerEvent, PointerPhase, PointerSource, SettleSpec, SwipeStep};
+        use ctk_scene::Color;
+
+        const FRAME: u64 = 16_666_667;
+        let motion = crate::MotionTokens::DEFAULT;
+        let pane = Rect::new(0.0, 0.0, 400.0, 600.0);
+        let pool = StableTransformPool::<u64>::new();
+        let look = StackLook::Slide { vertical: false, radii: Radii::ZERO };
+        let transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let page_color = |page: u64| Color::rgba(page as f32 * 0.2, 0.5, 0.7, 1.0);
+        let build_stack = |stack_id: u64, page: u64, dir: std::cmp::Ordering, swipe: PageSwipe, now_ns: u64| {
+            transitions.borrow_mut().step(now_ns, |_| {});
+            transitions.borrow_mut().set_current_owner(Some(1));
+            let mut builder = crate::SubtreeBuilder::<(), u8>::new([400.0, 600.0], 1.0, false, crate::InteractionSnapshot::empty());
+            let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
+            let stack = PageStack {
+                stack: stack_id,
+                page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
+                swipe,
+                look,
+                pool: &pool,
+                key: |k| k,
+            };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(pane).fill(page_color(page)).finish());
+            transitions.borrow_mut().set_current_owner(None);
+            let tx_id = |role: &str| pool.id_for(crate::hash_key((stack_id, role)));
+            let offset = |role: &str| builder.transforms.iter().find(|t| t.id == tx_id(role)).map(|t| t.translation[0]);
+            (offset("layer"), offset("below"))
+        };
+
+        let _ = build_stack(21, 1, std::cmp::Ordering::Equal, PageSwipe::Rest.with_rtl(true), 0);
+        let _ = build_stack(21, 2, std::cmp::Ordering::Greater, PageSwipe::Rest.with_rtl(true), 1_000_000_000);
+        let (push_live, push_old) = build_stack(21, 2, std::cmp::Ordering::Greater, PageSwipe::Rest.with_rtl(true), 1_000_000_000 + FRAME);
+        assert!(push_live.is_some_and(|v| v < 0.0 && v > -400.0), "RTL forward push enters from left: {push_live:?}");
+        assert!(push_old.is_some_and(|v| v > 0.0 && v < 400.0), "RTL forward push exits to right: {push_old:?}");
+        let _ = build_stack(21, 2, std::cmp::Ordering::Greater, PageSwipe::Rest.with_rtl(true), 2_000_000_000);
+
+        let spec = SettleSpec::stops(vec![0.0, 400.0], motion.navigation, 300.0);
+        let mut rtl_track = PageSwipeTrack::<u64>::new();
+        let t0 = 3_000_000_000u64;
+        rtl_track.press(2, 360.0, -1.0, t0, t0);
+        let mut x = 360.0;
+        let mut last_child_x = 0.0;
+        let mut last_parent_x = 400.0;
+        for step in 1..=5u64 {
+            x -= 48.0;
+            let now = t0 + step * FRAME;
+            let mv = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Move, [x, 200.0], [400.0, 600.0], now).with_device_ns(now);
+            assert_eq!(rtl_track.pointer(&spec, &mv, x, false), SwipeStep::Moved);
+            let (layer, below) = build_stack(21, 2, std::cmp::Ordering::Greater, rtl_track.page_swipe_with_rtl(&2, true), now);
+            let child_x = layer.expect("RTL held child slides left");
+            let parent_x = below.expect("RTL held parent enters from right");
+            let dragged = 360.0 - x;
+            assert!((child_x - (-dragged)).abs() < 1e-2 && (parent_x - (400.0 - dragged)).abs() < 1e-2, "{child_x}, {parent_x}");
+            (last_child_x, last_parent_x) = (child_x, parent_x);
+        }
+
+        let up_ns = t0 + 6 * FRAME;
+        let up = PointerEvent::from_source(PointerSource::Touch { id: 1 }, PointerPhase::Up, [x, 200.0], [400.0, 600.0], up_ns).with_device_ns(up_ns);
+        assert_eq!(rtl_track.pointer(&spec, &up, x, false), SwipeStep::Released { target: 400.0, index: 1 });
+        let (rel_child, rel_parent) = build_stack(21, 2, std::cmp::Ordering::Greater, rtl_track.page_swipe_with_rtl(&2, true), up_ns);
+        let (rel_child, rel_parent) = (rel_child.unwrap(), rel_parent.unwrap());
+        assert!(rel_child < last_child_x && rel_parent < last_parent_x && (rel_parent - (rel_child + 400.0)).abs() < 1e-2);
+        let mut prev_child = rel_child;
+        let mut prev_parent = rel_parent;
+        let mut frames = 0;
+        for frame in 1..=60u64 {
+            let now = up_ns + frame * FRAME;
+            let (layer, below) = build_stack(21, 1, std::cmp::Ordering::Less, rtl_track.page_swipe_with_rtl(&1, true), now);
+            match (layer, below) {
+                (Some(parent_x), Some(child_x)) => {
+                    assert!(child_x < prev_child && parent_x < prev_parent, "RTL commit slides monotonically left: {child_x}/{prev_child}, {parent_x}/{prev_parent}");
+                    assert!((parent_x - (child_x + 400.0)).abs() < 1e-2);
+                    (prev_child, prev_parent) = (child_x, parent_x);
+                    frames += 1;
+                }
+                (None, None) => break,
+                other => panic!("unexpected RTL slide state: {other:?}"),
+            }
+        }
+        assert!(frames >= 3);
+
+        let _ = build_stack(22, 1, std::cmp::Ordering::Equal, PageSwipe::Rest.with_rtl(true), 5_000_000_000);
+        let _ = build_stack(22, 2, std::cmp::Ordering::Greater, PageSwipe::Rest.with_rtl(true), 6_000_000_000);
+        let _ = build_stack(22, 2, std::cmp::Ordering::Greater, PageSwipe::Rest.with_rtl(true), 7_000_000_000);
+        let mut ltr_track = PageSwipeTrack::<u64>::new();
+        let _ = build_stack(23, 1, std::cmp::Ordering::Equal, PageSwipe::Rest, 7_000_000_000);
+        let _ = build_stack(23, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 8_000_000_000);
+        let _ = build_stack(23, 2, std::cmp::Ordering::Greater, PageSwipe::Rest, 9_000_000_000);
+        let c0 = 10_000_000_000u64;
+        ltr_track.press(2, 40.0, 1.0, c0, c0);
+        let mv_ltr = PointerEvent::from_source(PointerSource::Touch { id: 2 }, PointerPhase::Move, [140.0, 200.0], [400.0, 600.0], c0 + FRAME).with_device_ns(c0 + FRAME);
+        assert_eq!(ltr_track.pointer(&spec, &mv_ltr, 140.0, false), SwipeStep::Moved);
+        let (ltr_live, ltr_below) = build_stack(23, 2, std::cmp::Ordering::Greater, ltr_track.page_swipe_with_rtl(&2, false), c0 + FRAME);
+        assert!((ltr_live.unwrap() - 100.0).abs() < 1e-2 && (ltr_below.unwrap() - (-300.0)).abs() < 1e-2);
+
+        let mut regrab = PageSwipeTrack::<u64>::new();
+        regrab.press(2, 360.0, -1.0, c0, c0);
+        let mv_rtl = PointerEvent::from_source(PointerSource::Touch { id: 3 }, PointerPhase::Move, [260.0, 200.0], [400.0, 600.0], c0 + FRAME).with_device_ns(c0 + FRAME);
+        assert_eq!(regrab.pointer(&spec, &mv_rtl, 260.0, false), SwipeStep::Moved);
+        let up_cancel = PointerEvent::from_source(PointerSource::Touch { id: 3 }, PointerPhase::Cancel, [260.0, 200.0], [400.0, 600.0], c0 + 2 * FRAME).with_device_ns(c0 + 2 * FRAME);
+        assert_eq!(regrab.pointer(&spec, &up_cancel, 260.0, false), SwipeStep::Cancelled);
+        let grab_ns = c0 + 4 * FRAME;
+        let sampled = regrab.sample(grab_ns);
+        assert!(sampled > 0.0 && sampled < 100.0, "{sampled}");
+        regrab.press(2, 300.0, -1.0, grab_ns, grab_ns);
+        let (regrab_live, _) = build_stack(22, 2, std::cmp::Ordering::Greater, regrab.page_swipe_with_rtl(&2, true), grab_ns);
+        assert!((regrab_live.unwrap() - (-sampled)).abs() < 1e-2, "RTL regrab preserves sampled offset: {regrab_live:?} vs {}", -sampled);
+    }
+
+    #[test]
+    fn search_dialog_paint_embedded_mounts_body_without_scrim_or_card_surface() {
+        let theme = DefaultTheme::dark();
+        let mount = MountRegistry::new().mount(&"embedded-search");
+        let hit = |key| LocalHit::probe(mount, key);
+        let viewport = [390.0, 844.0];
+        let mut search_field = TextField::new(TextFieldKind::Search);
+        search_field.open("brush", 13.0, 1.0);
+        let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
+        let layout = SearchDialog {
+            class: DefaultDialogClass::Search, viewport,
+            frame: DialogFrame { area: Rect::new(16.0, 120.0, 358.0, 500.0), width: 358.0, align: DialogAlign::Fill, inset: 0.0, gap: 8.0 },
+            row_h: 36.0, field: &search_field, unit: "", detail: "Switches to Brush", empty: "No matches",
+            dialog_title: "Search", input_label: "Query", placeholder: "Search",
+            close_label: "Close", results_label: "Results", selected: 0, show_results: true, result_count: 2,
+            scrim: hit(1), card: hit(2), input_hit: hit(5), close_hit: hit(6), owner: 7, transform: TransformId::ROOT,
+            ids: SearchDialogIds {
+                parent: NodeId(1), dialog: NodeId(40), input: NodeId(41),
+                close: NodeId(42), results: NodeId(43),
+                dialog_author: "dlg", input_author: "inp", close_author: "cls",
+                results_author: "res", result_prefix: "row-",
+            },
+        }
+        .paint_embedded(&mut PaintCtx::from_builder(&mut out), &theme, |idx| SearchResult {
+            label: if idx == 0 { "Brush" } else { "Eraser" },
+            shortcut: if idx == 0 { "B" } else { "E" },
+            description: "", checked: idx == 0, enabled: true, hit: hit(10 + idx as u64), node: NodeId(400 + idx as u64),
+        });
+        assert_eq!(layout.card, Rect::new(16.0, 120.0, 358.0, 500.0));
+        let keys: Vec<u64> = out.hits.iter().map(|(_, h)| h.part_key).collect();
+        assert_eq!(keys, [5, 6, 10, 11]);
+        let subtree = out.finish_owned(1, 7);
+        assert_eq!(subtree.modal(), Some(ModalFocus { scope: FocusScopeId::modal(NodeId(40)), initial: NodeId(41) }));
+        assert!(subtree.has_declared_a11y());
+    }
+
+    #[test]
+    fn search_dialog_ime_preedit_emits_query_edited_and_updates_query_text() {
+        let mut state = SearchDialogState::default();
+        let intent = |update: Option<Update<SearchKeyAction>>| update.and_then(|u| u.into_intents().next());
+        assert_eq!(state.sync(true, None, "", 13.0), Some(true));
+        assert_eq!(state.query_text(), "");
+        assert_eq!(state.committed_text(), "");
+
+        let preedit = ImeEvent {
+            preedit: Some("fit".into()),
+            preedit_cursor: Some((3, 3)),
+            ..Default::default()
+        };
+        assert_eq!(intent(state.handle_ime(&preedit)), Some(SearchKeyAction::QueryEdited));
+        assert_eq!(state.query_text(), "fit");
+        assert_eq!(state.committed_text(), "");
+        assert!(state.field().is_composing());
+
+        assert_eq!(state.sync(true, None, "fit", 13.0), None);
+        assert!(state.field().is_composing());
+        assert_eq!(state.query_text(), "fit");
+
+        let cursor_only = ImeEvent {
+            preedit: Some("fit".into()),
+            preedit_cursor: Some((1, 1)),
+            ..Default::default()
+        };
+        assert_eq!(intent(state.handle_ime(&cursor_only)), Some(SearchKeyAction::Editing));
+
+        assert_eq!(intent(state.handle_ime(&ImeEvent::default())), Some(SearchKeyAction::QueryEdited));
+        assert_eq!(state.query_text(), "");
+        assert!(!state.field().is_composing());
+    }
+
+    #[test]
+    fn search_dialog_clips_results_above_detail_footer_without_overlapping_text_runs() {
+        let theme = DefaultTheme::dark();
+        let mount = MountRegistry::new().mount(&"short-search");
+        let hit = |key| LocalHit::probe(mount, key);
+        let viewport = [390.0, 844.0];
+        let mut search_field = TextField::new(TextFieldKind::Search);
+        search_field.open("fit", 13.0, 1.0);
+        let labels = [
+            "Undo",
+            "Fit canvas",
+            "Save",
+            "Preferences",
+            "Keyboard Shortcuts",
+            "Redo",
+            "Export",
+            "New Layer",
+        ];
+        let shortcuts = ["Ctrl+Z", "Ctrl+0", "Ctrl+S", "Ctrl+,", "Ctrl+Shift+?", "Ctrl+Y", "Ctrl+E", "Ctrl+Shift+N"];
+        let detail = "Menu: Edit › Undo";
+
+        for (embedded, selected) in [(true, 0usize), (false, 0usize), (true, 5usize)] {
+            let mut out: SubtreeBuilder<LocalHit, u8> = SubtreeBuilder::new(viewport, 1.0, true, InteractionSnapshot::empty());
+            let frame = DialogFrame {
+                area: Rect::new(12.0, 120.0, 366.0, 260.0),
+                width: 366.0,
+                align: if embedded { DialogAlign::Fill } else { DialogAlign::Top },
+                inset: 12.0,
+                gap: 8.0,
+            };
+            let dialog = SearchDialog {
+                class: DefaultDialogClass::Search,
+                viewport,
+                frame,
+                row_h: 44.0,
+                field: &search_field,
+                unit: "",
+                detail,
+                empty: "No matches",
+                dialog_title: "Search",
+                input_label: "Query",
+                placeholder: "Search",
+                close_label: "Close",
+                results_label: "Results",
+                selected,
+                show_results: true,
+                result_count: labels.len(),
+                scrim: hit(1),
+                card: hit(2),
+                input_hit: hit(5),
+                close_hit: hit(6),
+                owner: 7,
+                transform: TransformId::ROOT,
+                ids: SearchDialogIds {
+                    parent: NodeId(1),
+                    dialog: NodeId(50),
+                    input: NodeId(51),
+                    close: NodeId(52),
+                    results: NodeId(53),
+                    dialog_author: "dlg",
+                    input_author: "inp",
+                    close_author: "cls",
+                    results_author: "res",
+                    result_prefix: "row-",
+                },
+            };
+            let mut ctx = PaintCtx::from_builder(&mut out);
+            let layout = dialog.layout(&ctx, &theme);
+            let make_result = |idx: usize| SearchResult {
+                label: labels[idx],
+                shortcut: shortcuts[idx],
+                description: "",
+                checked: false,
+                enabled: true,
+                hit: hit(100 + idx as u64),
+                node: NodeId(500 + idx as u64),
+            };
+            if embedded {
+                let _ = dialog.paint_embedded(&mut ctx, &theme, make_result);
+            } else {
+                dialog.paint(&mut ctx, &theme, make_result);
+            }
+
+            assert!(layout.body.intersect(layout.footer).is_empty());
+            let detail_rect = out.list.commands.iter().find_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == detail => Some(run.rect),
+                _ => None,
+            }).expect("detail text run");
+            assert!(detail_rect.y >= layout.footer.y - 1e-3 && detail_rect.max_y() <= layout.footer.max_y() + 1e-3);
+
+            let row_runs: Vec<(String, Rect, Option<ctk_scene::ClipId>)> = out.list.commands.iter().filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::TextRun(run) if labels.contains(&run.text.as_ref()) || shortcuts.contains(&run.text.as_ref()) => {
+                    Some((run.text.to_string(), run.rect, run.clip))
+                }
+                _ => None,
+            }).collect();
+            let painted_labels: Vec<&str> = row_runs.iter().filter_map(|(t, _, _)| labels.contains(&t.as_str()).then_some(t.as_str())).collect();
+            assert!(!painted_labels.is_empty() && painted_labels.len() < labels.len(), "{painted_labels:?}");
+            assert!(painted_labels.contains(&labels[selected]), "selected row must be visible: {painted_labels:?}");
+
+            for (text, rect, clip) in row_runs {
+                assert!(clip.is_some(), "result text run {text} must be clipped to body");
+                assert!(rect.y >= layout.body.y - 1e-3 && rect.max_y() <= layout.body.max_y() + 1e-3,
+                    "result text run {text} {rect:?} escaped body {:?}", layout.body);
+                assert!(rect.intersect(detail_rect).is_empty(),
+                    "result text run {text} {rect:?} overlapped detail {detail_rect:?}");
+            }
+        }
     }
 }

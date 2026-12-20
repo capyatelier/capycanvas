@@ -99,21 +99,28 @@ impl PodDamageTracker {
     ) -> (bool, Vec<Rect>) {
         let full_redraw =
             force_full || self.prev_surface_hash != Some(surface_hash) || self.prev_records.is_empty();
+        let screen = Rect::new(0.0, 0.0, viewport[0], viewport[1]);
         let mut dirty_rects = Vec::new();
+        let mut push_clamped = |rect: Rect| {
+            let clipped = rect.intersect(screen);
+            if !clipped.is_empty() {
+                dirty_rects.push(clipped);
+            }
+        };
 
         if full_redraw {
-            dirty_rects.push(Rect::new(0.0, 0.0, viewport[0], viewport[1]));
+            dirty_rects.push(screen);
         } else {
             for (id, prev) in &self.prev_records {
                 if !self.curr_records.contains_key(id) && !prev.shadow_bounds.is_empty() {
-                    dirty_rects.push(prev.shadow_bounds);
+                    push_clamped(prev.shadow_bounds);
                 }
             }
             for (id, curr) in &self.curr_records {
                 match self.prev_records.get(id) {
                     None => {
                         if !curr.shadow_bounds.is_empty() {
-                            dirty_rects.push(curr.shadow_bounds);
+                            push_clamped(curr.shadow_bounds);
                         }
                     }
                     Some(prev) => {
@@ -125,18 +132,20 @@ impl PodDamageTracker {
                             || prev.z_index != curr.z_index;
                         if moved {
                             if !prev.shadow_bounds.is_empty() {
-                                dirty_rects.push(prev.shadow_bounds);
+                                push_clamped(prev.shadow_bounds);
                             }
                             if !curr.shadow_bounds.is_empty() {
-                                dirty_rects.push(curr.shadow_bounds);
+                                push_clamped(curr.shadow_bounds);
                             }
                         } else if prev.generation != curr.generation {
                             if curr.content_damage.is_empty() {
                                 if !curr.shadow_bounds.is_empty() {
-                                    dirty_rects.push(curr.shadow_bounds);
+                                    push_clamped(curr.shadow_bounds);
                                 }
                             } else {
-                                dirty_rects.extend_from_slice(&curr.content_damage);
+                                for &rect in &curr.content_damage {
+                                    push_clamped(rect);
+                                }
                             }
                         }
                     }

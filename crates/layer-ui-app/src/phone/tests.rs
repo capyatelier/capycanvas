@@ -1,1420 +1,2237 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use layer_ui::{Bounds, ContactPhase, PhoneAction, PhoneLayout, Platform, UiAction, UiSession, UiSnapshot, WorkspacePreset};
+use ctk::text_edit::{KEYSYM_DOWN, KEYSYM_UP};
+use ctk::{KeyModifiers, KeyPhase, KeyPress, MouseButton, PointerEvent, PointerPhase, PointerSource};
+use ctk_scene::DrawCmd;
+use layer_ui::gallery::{GalleryAction, ScreenMode};
+use layer_ui::{
+    Bounds, CanvasBarSlot, CommandId, CustomizationAction, ManagedWorkspace, Panel, PhoneAction,
+    PhoneLayout, PhoneTileKind, Platform, ToolbarControl, UiAction, UiSession, UiSnapshot,
+    WorkspaceChoice, WorkspacePreset,
+};
+use layer_ui_kit::components::brush_slider::PHONE_SLIDER_PEEK_HOLD_NS;
 use layer_ui_kit::components::header::phone::PhonePart;
+use layer_ui_kit::components::header::phone_menu::PhoneMenuPart;
 
 use crate::WorkspaceHost;
-use crate::tests::{DummyRenderer, OutcomeActions, apply_host_measurements, snap_from, test_session_with_preset};
+use crate::host::{AppOutputOp, BackGesture};
+use crate::tests::{
+    DummyRenderer, OutcomeActions, apply_host_measurements, snap_from, test_session_with_preset,
+};
 
-pub(super) const PHONES: [[f32; 2]; 2] = [[390., 844.], [430., 932.]];
+const MS: u64 = 1_000_000;
 
-pub(super) struct Phone {
-    pub session: UiSession<DummyRenderer>,
-    pub host: WorkspaceHost,
-    pub snap: Arc<UiSnapshot>,
-    pub viewport: [f32; 2],
-    pub scale: f32,
-    pub seq: u64,
-    pub now: u64,
+struct PhoneHarness {
+    session: UiSession<DummyRenderer>,
+    host: WorkspaceHost,
+    snap: Arc<UiSnapshot>,
+    viewport: [f32; 2],
+    scale: f32,
+    platform: Platform,
+    seq: u64,
+    now: u64,
+    dark: bool,
 }
 
-impl Phone {
-    pub fn new(viewport: [f32; 2], insets: ctk::WindowInsets) -> Self { Self::on(Platform::Gtk, 1., viewport, insets) }
-
-    pub fn paint(viewport: [f32; 2], insets: ctk::WindowInsets) -> Self {
-        Self::on_preset(Platform::Gtk, 1., viewport, insets, WorkspacePreset::Illustrator)
-    }
-
-    pub fn note10() -> Self {
-        Self::note10_preset(WorkspacePreset::Painter)
-    }
-
-    pub fn note10_preset(preset: WorkspacePreset) -> Self {
-        let insets = ctk::WindowInsets { safe_area: ctk::EdgeInsets { top: 30., bottom: 48., ..Default::default() }, ..Default::default() };
-        Self::on_preset(Platform::Android, 2.625, [1080. / 2.625, 2280. / 2.625], insets, preset)
-    }
-
-    pub fn on(platform: Platform, scale: f32, viewport: [f32; 2], insets: ctk::WindowInsets) -> Self {
-        Self::on_preset(platform, scale, viewport, insets, WorkspacePreset::Painter)
-    }
-
-    pub fn on_preset(platform: Platform, scale: f32, viewport: [f32; 2], insets: ctk::WindowInsets, preset: WorkspacePreset) -> Self {
+impl PhoneHarness {
+    fn new(platform: Platform, viewport: [f32; 2], scale: f32, preset: WorkspacePreset) -> Self {
         let mut session = test_session_with_preset(platform, viewport.map(|v| (v * scale) as u32), preset);
+        let mut ws = session.state().workspace.clone();
+        ws.layout.phone_grid = Some(preset.phone_grid_from(1));
+        let _ = session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) });
         let snap = apply_host_measurements(&mut session, viewport, scale, 1);
-        let mut host = WorkspaceHost::new();
-        let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
-        chrome.insets = insets;
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_accessibility_active(true);
+        host.set_reduced_motion(true);
+        let chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
         host.set_window_chrome(chrome);
         host.update_snapshot(snap.clone(), 0);
-        let mut phone = Self { session, host, snap, viewport, scale, seq: 2, now: 0 };
-        phone.settle();
-        phone
+        let mut h = Self { session, host, snap, viewport, scale, platform, seq: 2, now: 0, dark: false };
+        h.settle();
+        h
     }
 
-    pub fn settle(&mut self) {
-        for _ in 0..4 {
-            self.now += 1_000_000;
-            let actions = self.host.build_scene(self.viewport, self.scale, Some(false), self.now).actions;
+    fn set_insets(&mut self, insets: ctk::WindowInsets) {
+        let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+        chrome.insets = insets;
+        self.host.set_window_chrome(chrome);
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        for _ in 0..6 {
+            self.now += MS;
+            let actions = self.host.build_scene(self.viewport, self.scale, Some(self.dark), self.now).actions;
             if actions.is_empty() { return; }
             for action in actions { self.session.dispatch(action).unwrap(); }
             self.publish();
         }
     }
 
-    pub fn publish(&mut self) {
+    fn publish(&mut self) {
         self.seq += 1;
         let mut snap = snap_from(&mut self.session, Some(&self.snap), self.seq);
         let loc = self.session.localization().clone();
         let label = layer_ui::DocumentTabLabel::new(1, &self.session.state().document_file, &loc);
-        let selector = layer_ui::DrawingSelector::new(&[label], 1, &self.session.command(layer_ui::CommandId::NewDocument), &loc);
-        Arc::make_mut(&mut snap).phone_menu = self.session.phone_menu().filter(|_| self.session.state().phone.menu)
-            .map(|menu| Arc::new(menu.view(&selector, Platform::Gtk, &loc)));
+        let selector = layer_ui::DrawingSelector::new(&[label], 1, &self.session.command(CommandId::NewDocument), &loc);
+        Arc::make_mut(&mut snap).phone_menu = self.session.phone_menu()
+            .filter(|_| self.session.state().phone.menu)
+            .map(|menu| Arc::new(menu.view(&selector, self.platform, &loc)));
         self.snap = snap;
         self.host.update_snapshot(self.snap.clone(), self.now);
     }
 
-    pub fn apply(&mut self, actions: impl IntoIterator<Item = UiAction>) {
+    fn apply(&mut self, actions: impl IntoIterator<Item = UiAction>) {
         for action in actions { self.session.dispatch(action).unwrap(); }
         self.publish();
         self.settle();
     }
 
-    pub fn layout(&self) -> PhoneLayout { self.session.phone_layout().expect("phone presentation") }
+    fn frame(&mut self) -> crate::BuiltScene {
+        self.now += 16 * MS;
+        self.host.build_scene(self.viewport, self.scale, Some(self.dark), self.now)
+    }
 
-    pub fn part_rect(&self, part: PhonePart) -> Option<ctk_scene::Rect> {
+    fn layout(&self) -> PhoneLayout { self.session.phone_layout().expect("phone layout") }
+
+    fn part_rect(&self, part: PhonePart) -> Option<ctk_scene::Rect> {
         let layout = self.host.latest_layout();
         layout.hits.iter().find_map(|(rect, hit)| (layout.parts.phone(*hit) == Some(part)).then_some(*rect))
     }
 
-    pub fn tap(&mut self, point: [f32; 2]) -> Vec<UiAction> {
-        self.now += 1_000_000;
-        let down = self.host.touch_event(1, ContactPhase::Down, point, self.viewport, self.now);
-        let mut actions = self.deliver(down);
-        self.now += 20_000_000;
-        let up = self.host.touch_event(1, ContactPhase::Up, point, self.viewport, self.now);
-        actions.extend(self.deliver(up));
-        actions
+    fn menu_part_rect(&self, part: PhoneMenuPart) -> Option<ctk_scene::Rect> {
+        let layout = self.host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| (layout.parts.phone_menu(*hit) == Some(part)).then_some(*rect))
     }
 
-    pub fn deliver(&mut self, out: crate::UiEventOutcome) -> Vec<UiAction> {
-        out.ops.into_iter().filter_map(|op| match op {
-            crate::AppOutputOp::Action(crate::SessionCommand::Chrome { event, facts, viewport }) => {
-                self.session.input(layer_ui::UiInput::Chrome { event, facts, viewport }).unwrap();
-                None
-            }
-            crate::AppOutputOp::Action(crate::SessionCommand::Ui(action)) => Some(action),
-            _ => None,
-        }).collect()
+    fn workspace_part_rect(&self, pred: impl Fn(&crate::workspace::WorkspacePart) -> bool) -> Option<ctk_scene::Rect> {
+        let layout = self.host.latest_layout();
+        layout.hits.iter().find_map(|(rect, hit)| layout.parts.workspace(*hit).filter(|p| pred(p)).map(|_| *rect))
+    }
+
+    fn center(r: ctk_scene::Rect) -> [f32; 2] { [r.x + r.width * 0.5, r.y + r.height * 0.5] }
+
+    fn touch(&mut self, id: u64, phase: PointerPhase, pos: [f32; 2], dt_ms: u64) -> crate::host::UiEventOutcome {
+        self.now += dt_ms * MS;
+        let ev = PointerEvent::from_source(PointerSource::Touch { id }, phase, pos, self.viewport, self.now).with_device_ns(self.now);
+        self.host.dispatch_pointer(ev)
+    }
+
+    fn tap(&mut self, pos: [f32; 2]) -> Vec<UiAction> {
+        let mut out: Vec<_> = self.touch(1, PointerPhase::Down, pos, 2).into_ui_actions().collect();
+        out.extend(self.touch(1, PointerPhase::Up, pos, 20).into_ui_actions());
+        out
+    }
+
+    fn configure_two_workspaces(&mut self) {
+        let choices = vec![
+            WorkspaceChoice { id: "sketch".into(), name: "Sketch".into() },
+            WorkspaceChoice { id: "paint".into(), name: "Paint".into() },
+        ];
+        let mut grids = BTreeMap::new();
+        grids.insert("sketch".into(), WorkspacePreset::Painter.phone_grid_from(1));
+        grids.insert("paint".into(), WorkspacePreset::Illustrator.phone_grid_from(1));
+        self.session.configure_workspace_manager(ManagedWorkspace {
+            id: "sketch".into(), name: "Sketch".into(),
+            baseline: self.session.state().workspace.layout.clone(),
+            choices: choices.clone(), switcher: choices, switcher_phone_grids: grids,
+        }).unwrap();
+        self.publish();
+        self.settle();
     }
 }
 
-pub(super) fn iphone_portrait() -> ctk::WindowInsets {
-    ctk::WindowInsets {
-        safe_area: ctk::EdgeInsets { top: 47., bottom: 34., ..Default::default() },
-        cutout: ctk::EdgeInsets { top: 47., ..Default::default() },
-        ..Default::default()
-    }
+fn to_bounds(r: ctk_scene::Rect) -> Bounds { Bounds { x: r.x, y: r.y, width: r.width, height: r.height } }
+
+fn text_runs(built: &crate::BuiltScene) -> Vec<String> {
+    built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        DrawCmd::TextRun(run) => Some(run.text.to_string()),
+        _ => None,
+    }).collect()
 }
-
-pub(super) fn center(rect: Bounds) -> [f32; 2] { [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5] }
-
-fn to_bounds(rect: ctk_scene::Rect) -> Bounds { Bounds { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }
 
 #[test]
-fn phone_bars_mount_the_shared_layout_inside_shell_insets_and_tap_through_shared_actions() {
-    for viewport in PHONES {
-        let mut phone = Phone::paint(viewport, iphone_portrait());
-        assert_eq!(phone.session.state().phone.insets, [0., 47., 0., 0.], "{viewport:?}: the bars clear only the camera side");
-        assert_eq!(phone.session.state().phone.safe_area, [0., 47., 0., 34.], "{viewport:?}: pages keep the whole safe area");
-        let layout = phone.layout();
-        assert_eq!(layout.edge, layer_ui::Edge::Top);
-        let presented = phone.host.latest_layout().resolved.as_ref().and_then(|r| r.phone.clone()).unwrap();
-        assert_eq!(presented.bars, layout.bars);
-        assert!(layout.bars[0].y >= 47. && (layout.bars[1].y + layout.bars[1].height - (viewport[1] - 8.)).abs() < 0.5,
-            "{viewport:?}: the Capy bar sits over the home indicator like the native host's: {:?}", layout.bars[1]);
-        let hits = phone.host.latest_layout();
-        assert!(hits.hits.iter().all(|(_, hit)| hits.parts.header(*hit).is_none()), "the title bar yields to the phone bars");
-        let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
-        for (index, tile) in tiles.iter().enumerate().filter(|(_, t)| t.control != layer_ui::ToolbarControl::Divider) {
-            assert_eq!(phone.part_rect(PhonePart::Tool(tile.id)).map(to_bounds), Some(layout.tool_hits[index]), "{viewport:?} tile {index}");
+fn grid_tiles_tap_hold_context_2d_reorder_and_zen_corner() {
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        let layout = h.layout();
+        let bar = h.snap.phone_bar.clone().expect("phone bar view");
+        assert_eq!(bar.tiles.len(), layout.tiles.len());
+        for (tile, slot) in bar.tiles.iter().zip(&layout.tiles) {
+            let hit = h.part_rect(PhonePart::Tile(tile.id)).expect("tile hit");
+            assert_eq!(to_bounds(hit), *slot);
         }
-        assert_eq!(phone.part_rect(PhonePart::Capy).map(to_bounds), Some(layout.capy_target));
-        assert_eq!(phone.part_rect(PhonePart::Settings).map(to_bounds), Some(layout.settings_hit));
-        assert_eq!(phone.part_rect(PhonePart::Slider(0)).map(to_bounds), Some(layout.size));
-        assert_eq!(phone.part_rect(PhonePart::Slider(1)).map(to_bounds), Some(layout.strength));
-        let tree = phone.host.latest_layout();
-        let mut capy_bar: Vec<String> = tree.hits.iter().filter(|(rect, _)| layout.bars[1].contains(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5))
-            .filter_map(|(_, hit)| tree.parts.phone(*hit)).map(|part| format!("{part:?}")).collect();
-        capy_bar.sort();
-        capy_bar.dedup();
-        assert_eq!(capy_bar, ["Bar(1)", "Capy", "Settings", "Slider(0)", "Slider(1)"], "{viewport:?}: Gallery sits in Capy's menu, not on the bar");
 
-        let tool = tiles.iter().position(|t| matches!(t.control, layer_ui::ToolbarControl::Command { .. })).unwrap();
-        let actions = phone.tap(center(layout.tools[tool]));
-        assert!(actions.contains(&UiAction::Phone { action: PhoneAction::Tool { tile: tiles[tool].id } }), "{viewport:?}: {actions:?}");
-        let actions = phone.tap(center(layout.capy));
-        assert_eq!(actions, [UiAction::Phone { action: PhoneAction::Capy }]);
-        phone.apply(actions);
-        assert!(phone.session.state().phone.menu);
-        let actions = phone.tap(center(layout.settings));
-        assert!(actions.is_empty(), "a tap outside the open menu only closes it: {actions:?}");
-        phone.apply(actions);
-        assert!(!phone.session.state().phone.menu);
-        let actions = phone.tap(center(layout.settings));
-        assert_eq!(actions, [UiAction::Phone { action: PhoneAction::ToolSettings }]);
+        let menu_tile = bar.tiles.iter().find(|t| t.kind == PhoneTileKind::Menu).expect("menu tile");
+        let capy_tile = bar.tiles.iter().find(|t| t.kind == PhoneTileKind::Capy).expect("capy tile");
+        let tool_tile = bar.tiles.iter().find(|t| matches!(t.kind, PhoneTileKind::Control(_))).expect("tool tile");
 
-        let sketch = Phone::new(viewport, iphone_portrait());
-        assert_eq!(sketch.part_rect(PhonePart::Settings), None);
-        let stree = sketch.host.latest_layout();
-        let mut sketch_bar: Vec<String> = stree.hits.iter().filter(|(rect, _)| sketch.layout().bars[1].contains(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5))
-            .filter_map(|(_, hit)| stree.parts.phone(*hit)).map(|part| format!("{part:?}")).collect();
-        sketch_bar.sort();
-        sketch_bar.dedup();
-        assert_eq!(sketch_bar, ["Bar(1)", "Capy", "Slider(0)", "Slider(1)"]);
+        let tool_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(tool_tile.id)).unwrap());
+        assert!(h.tap(tool_pt).iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == tool_tile.id)));
+
+        let capy_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(capy_tile.id)).unwrap());
+        assert!(h.tap(capy_pt).iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == capy_tile.id)));
+
+        let menu_pt = PhoneHarness::center(h.part_rect(PhonePart::Tile(menu_tile.id)).unwrap());
+        assert!(h.tap(menu_pt).iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == menu_tile.id)));
+
+        let _ = h.touch(2, PointerPhase::Down, tool_pt, 2);
+        let due = h.host.next_timer_ns().expect("hold timer on removable tile");
+        h.now = due;
+        assert!(h.host.tick_timers(due).popup_changed);
+        let labels: Vec<_> = h.host.active_menu_popup().expect("tile context menu").items.iter().map(|i| i.label.clone()).collect();
+        assert!(labels.iter().any(|l| l.contains("Remove")) && labels.iter().any(|l| l.contains("Insert")), "{labels:?}");
+        let _ = h.touch(2, PointerPhase::Up, tool_pt, 5);
+        h.host.close_menu_popup();
+
+        let _ = h.touch(3, PointerPhase::Down, menu_pt, 2);
+        let due = h.host.next_timer_ns().expect("hold timer on menu tile");
+        h.now = due;
+        assert!(h.host.tick_timers(due).popup_changed);
+        let labels: Vec<_> = h.host.active_menu_popup().expect("menu tile context menu").items.iter().map(|i| i.label.clone()).collect();
+        assert!(!labels.iter().any(|l| l.contains("Remove")) && labels.iter().any(|l| l.contains("Insert")), "{labels:?}");
+        let _ = h.touch(3, PointerPhase::Up, menu_pt, 5);
+        h.host.close_menu_popup();
+
+        let tools: Vec<_> = bar.tiles.iter().filter(|t| matches!(t.kind, PhoneTileKind::Control(_))).collect();
+        let (first_id, target_id) = (tools[0].id, tools.last().unwrap().id);
+        let (from_pt, to_pt) = (PhoneHarness::center(h.part_rect(PhonePart::Tile(first_id)).unwrap()), PhoneHarness::center(h.part_rect(PhonePart::Tile(target_id)).unwrap()));
+        let _ = h.touch(4, PointerPhase::Down, from_pt, 2);
+        let due = h.host.next_timer_ns().expect("hold for reorder");
+        h.now = due;
+        let _ = h.host.tick_timers(due);
+        let _ = h.touch(4, PointerPhase::Move, to_pt, 16);
+        let drop: Vec<_> = h.touch(4, PointerPhase::Up, to_pt, 16).into_ui_actions().collect();
+        assert!(drop.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { tile, .. } } if *tile == first_id)), "{drop:?}");
+
+        h.apply([UiAction::Invoke { command: CommandId::ZenMode }]);
+        let zen_layout = h.layout();
+        assert!(zen_layout.hidden && zen_layout.zen_tile.is_some());
+        assert_eq!(zen_layout.tiles.iter().filter(|b| b.width > 0.0 && b.height > 0.0).count(), 1);
+        let tile_hits: Vec<_> = h.host.latest_layout().hits.iter()
+            .filter_map(|(r, hit)| matches!(h.host.latest_layout().parts.phone(*hit), Some(PhonePart::Tile(_))).then_some(*r)).collect();
+        assert_eq!(tile_hits.len(), 1);
+        assert_eq!(to_bounds(tile_hits[0]), zen_layout.zen_corner);
+        assert!(h.part_rect(PhonePart::Slider(0)).is_none());
     }
 }
 
 #[test]
-fn phone_sliders_scrub_the_brush_and_stretch_over_two_tiles() {
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
-    let layout = phone.layout();
-    let size = layout.size;
-    let start = [size.x + size.width * 0.5, size.y + size.height * 0.5];
-    phone.now += 1_000_000;
-    let down: Vec<_> = phone.host.touch_event(1, ContactPhase::Down, start, phone.viewport, phone.now).into_ui_actions().collect();
-    assert!(down.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Down, .. } } if *control == PhoneLayout::SLIDERS[0])), "{down:?}");
-    let before = phone.session.state().brush.diameter;
-    let far = [size.x + size.width, start[1] + 2. * layout.tile];
-    phone.now += 16_000_000;
-    let moved: Vec<_> = phone.host.touch_event(1, ContactPhase::Move, far, phone.viewport, phone.now).into_ui_actions().collect();
-    phone.now += 16_000_000;
-    let up: Vec<_> = phone.host.touch_event(1, ContactPhase::Up, far, phone.viewport, phone.now).into_ui_actions().collect();
-    assert!(up.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Up, .. } } if *control == PhoneLayout::SLIDERS[0])), "{up:?}");
-    phone.apply(down.into_iter().chain(moved).chain(up));
-    let after = phone.session.state().brush.diameter;
-    assert!(after > before, "dragging right and two tiles away grows the brush: {before} -> {after}");
-    let geometry = layer_ui_kit::components::header::phone::phone_slider_geometry(&layout, 0);
-    assert_eq!(geometry.stretch_distance, layout.slider_stretch_distance());
-}
-
-fn touch(phone: &mut Phone, phase: ContactPhase, point: [f32; 2], after: u64) -> Vec<UiAction> {
-    phone.now += after;
-    let out = phone.host.touch_event(1, phase, point, phone.viewport, phone.now);
-    phone.deliver(out)
+fn narrow_desktop_window_shows_title_band_and_native_window_controls() {
+    let mut h = PhoneHarness::new(Platform::Gtk, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_window_control_order(ctk::WindowControlOrder::from_decoration_layout(":minimize,maximize,close").unwrap());
+    h.settle();
+    let layout = h.layout();
+    let pill = layout.window_pill().expect("narrow desktop window pill");
+    assert!(pill.height > 0.0);
+    let title = h.part_rect(PhonePart::Title).expect("narrow desktop title pill");
+    assert_eq!(to_bounds(title), pill);
+    assert!(layout.tiles.iter().all(|tile| layer_ui_kit::bounds_to_rect(*tile).intersect(title).is_empty()));
+    let center = PhoneHarness::center(h.part_rect(PhonePart::WindowControl(ctk::WindowControlButton::Close)).expect("close button"));
+    let _ = h.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, center, h.viewport, h.now + MS));
+    let up = h.host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, center, h.viewport, h.now + 2 * MS));
+    assert!(up.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(ctk::WindowCommand::Close))));
 }
 
 #[test]
-fn holding_a_phone_tile_opens_its_menu_and_dragging_on_moves_it_once() {
-    for viewport in PHONES {
-        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
-        let layout = phone.layout();
-        let order = |phone: &Phone| phone.session.state().workspace.layout.phone.clone().unwrap().iter().map(|t| t.id).collect::<Vec<_>>();
-        let before = order(&phone);
-        let mut actions = touch(&mut phone, ContactPhase::Down, center(layout.tools[1]), 1_000_000);
-        let due = phone.host.next_timer_ns().expect("a held phone tile has a hold deadline");
-        phone.now = due;
-        assert!(phone.host.tick_timers(due).popup_changed);
-        let menu = phone.host.active_menu_popup().expect("holding a phone tile opens its menu");
-        let expected = phone.snap.context_menu(layer_ui::ContextTarget::PhoneTile { tile: before[1] }).unwrap();
-        assert_eq!(menu.items.iter().filter(|row| !row.heading).map(|row| row.label.as_str()).collect::<Vec<_>>(),
-            expected.sections.iter().flatten().filter(|item| !item.is_heading()).map(|item| item.label.as_str()).collect::<Vec<_>>());
-        let to = center(layout.tools[4]);
-        actions.extend(touch(&mut phone, ContactPhase::Move, [to[0], to[1] + 2.], 16_000_000));
-        assert!(phone.host.active_menu_popup().is_none(), "dragging on closes the tile's menu");
-        actions.extend(touch(&mut phone, ContactPhase::Up, to, 16_000_000));
-        let moves: Vec<_> = actions.iter().filter(|a| matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { .. } })).cloned().collect();
-        assert_eq!(moves, [UiAction::Phone { action: PhoneAction::MoveTool { tile: before[1], before: Some(before[5]) } }], "{viewport:?}: {actions:?}");
-        phone.apply(moves);
-        let after = order(&phone);
-        assert_eq!(after.iter().position(|id| *id == before[1]), Some(4), "{after:?}");
-    }
-}
+fn workspace_pager_swipes_settles_rubber_bands_springs_home_on_refusal_and_shows_name_bar() {
+    for (viewport, swipe_delta, rubber_delta) in [
+        ([390.0, 844.0], [-140.0, 0.0], [140.0, 0.0]),
+        ([844.0, 390.0], [0.0, -140.0], [0.0, 140.0]),
+    ] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(false);
+        h.configure_two_workspaces();
+        let grid = h.layout().grid;
+        let start = [grid.x + grid.width * 0.5, grid.y + grid.height * 0.5];
 
-#[test]
-fn holding_capy_and_dropping_it_on_the_toolbar_swaps_the_bars() {
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
-    let layout = phone.layout();
-    let mut actions = touch(&mut phone, ContactPhase::Down, center(layout.capy), 1_000_000);
-    let due = phone.host.next_timer_ns().expect("Capy has a hold deadline");
-    phone.now = due;
-    actions.extend(phone.host.tick_timers(due).into_ui_actions());
-    assert!(actions.contains(&UiAction::Phone { action: PhoneAction::CapyHold }), "{actions:?}");
-    let bar = center(layout.bars[0]);
-    actions.extend(touch(&mut phone, ContactPhase::Move, bar, 16_000_000));
-    actions.extend(touch(&mut phone, ContactPhase::Up, bar, 16_000_000));
-    assert!(actions.contains(&UiAction::Phone { action: PhoneAction::CapyDrop { position: bar } }), "{actions:?}");
-    phone.apply(actions);
-    assert!(phone.session.state().phone.swapped);
-}
+        let _ = h.touch(10, PointerPhase::Down, start, 2);
+        let _ = h.touch(10, PointerPhase::Move, [start[0] + rubber_delta[0] * 0.25, start[1] + rubber_delta[1] * 0.25], 16);
+        let _ = h.touch(10, PointerPhase::Move, [start[0] + rubber_delta[0], start[1] + rubber_delta[1]], 16);
+        assert!(text_runs(&h.frame()).iter().any(|t| t == "Sketch"));
+        let rubber_up: Vec<_> = h.touch(10, PointerPhase::Up, [start[0] + rubber_delta[0], start[1] + rubber_delta[1]], 16).into_ui_actions().collect();
+        assert!(!rubber_up.iter().any(|a| matches!(a, UiAction::WorkspaceManager { .. })));
 
-#[test]
-fn phone_drawers_open_from_their_tile_along_the_bar() {
-    for viewport in PHONES {
-        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
-        let layout = phone.layout();
-        let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
-        let index = tiles.iter().position(|t| t.control == layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Layers }).unwrap();
-        let actions = phone.tap(center(layout.tools[index]));
-        phone.apply(actions);
-        let drawer = phone.session.state().customization.drawer.clone().expect("the Layers tile opens its drawer");
-        assert_eq!(drawer.anchor, layer_ui::DrawerAnchor::Phone { anchor: layer_ui::PhoneDrawerAnchor::Tool(tiles[index].id) });
-        phone.now += 1_000_000_000;
-        phone.host.build_scene(viewport, 1., Some(false), phone.now);
-        let tree = phone.host.latest_layout();
-        let body = tree.hits.iter().find_map(|(rect, hit)| matches!(tree.parts.workspace(*hit),
-            Some(crate::workspace::WorkspacePart::DrawerBody { id: crate::hit::DrawerId::Phone, .. })).then_some(*rect))
-            .expect("the phone drawer is presented");
-        let tile = layout.tools[index];
-        assert!((body.y - (tile.y + tile.height + 8.)).abs() < 1., "{viewport:?}: the drawer hangs below its tile: {body:?}");
-        assert!(body.x >= layout.bars[0].x - 0.5 && body.max_x() <= layout.bars[0].x + layout.bars[0].width + 0.5, "{viewport:?}: {body:?}");
-        assert!(body.max_y() <= layout.capy.y, "{viewport:?}: the drawer stays above the Capy bar: {body:?}");
-    }
-}
+        let _ = h.touch(11, PointerPhase::Down, start, 50);
+        let _ = h.touch(11, PointerPhase::Move, [start[0] + swipe_delta[0] * 0.25, start[1] + swipe_delta[1] * 0.25], 16);
+        let _ = h.touch(11, PointerPhase::Move, [start[0] + swipe_delta[0], start[1] + swipe_delta[1]], 16);
+        assert!(text_runs(&h.frame()).iter().any(|t| t == "Sketch" || t == "Paint"));
+        let switch_up: Vec<_> = h.touch(11, PointerPhase::Up, [start[0] + swipe_delta[0], start[1] + swipe_delta[1]], 16).into_ui_actions().collect();
+        assert!(switch_up.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } if target == "paint")), "{switch_up:?}");
 
-#[test]
-fn a_quick_drag_from_a_phone_tile_capy_or_settings_moves_the_window_and_a_tap_still_activates() {
-    use ctk::{PressAuthority, PressGrant};
-    use crate::AppOutputOp;
-    let mut phone = Phone::paint(PHONES[0], ctk::WindowInsets::default());
-    let layout = phone.layout();
-    for (index, start) in [center(layout.tools[1]), center(layout.capy), center(layout.settings)].into_iter().enumerate() {
-        let serial = 20 + index as u32;
-        phone.now += 1_000_000_000;
-        let grant = PressGrant::from_native_boundary(PressAuthority::new(1, u64::from(serial)).with_native_serial(0, serial));
-        phone.host.dispatch_pointer(ctk::PointerEvent::touch(5, ctk::PointerPhase::Down, start, phone.viewport, phone.now).with_press_grant(Some(grant)));
-        let mut ops = Vec::new();
-        for step in 1..=4 {
-            phone.now += 8_000_000;
-            ops.extend(phone.host.touch_event(5, ContactPhase::Move, [start[0] + 6. * step as f32, start[1]], phone.viewport, phone.now).ops);
+        let mut refused = (*h.snap).clone();
+        {
+            let layout = Arc::make_mut(&mut refused.layout);
+            layout.phone.pending_workspace_switch = None;
+            layout.phone.last_workspace_switch = Some(layer_ui::PhoneWorkspaceSwitchEvent {
+                seq: 1,
+                from_index: 0,
+                target_index: 1,
+                outcome: layer_ui::PhoneWorkspaceSwitchOutcome::Refused,
+            });
         }
-        assert!(ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(ctk::WindowCommand::StartMove(g)) if g.serial() == Some(serial))),
-            "a drag from bar button {index} moves the window: {:?}", ops.iter().map(|op| format!("{op:?}")).collect::<Vec<_>>());
-        phone.now += 8_000_000;
-        phone.host.touch_event(5, ContactPhase::Up, [start[0] + 24., start[1]], phone.viewport, phone.now);
-    }
-    let actions = phone.tap(center(layout.settings));
-    assert_eq!(actions, [UiAction::Phone { action: PhoneAction::ToolSettings }]);
-}
-
-#[test]
-fn crossing_the_phone_line_closes_menus_whose_openers_move() {
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
-    let layout = phone.layout();
-    touch(&mut phone, ContactPhase::Down, center(layout.tools[1]), 1_000_000);
-    let due = phone.host.next_timer_ns().unwrap();
-    phone.now = due;
-    phone.host.tick_timers(due);
-    touch(&mut phone, ContactPhase::Up, center(layout.tools[1]), 1_000_000);
-    assert!(phone.host.active_menu_popup().is_some(), "the held tile's menu is open");
-    let desktop = [1200., 900.];
-    phone.session.set_viewport(desktop, desktop.map(|v| v as u32)).unwrap();
-    phone.viewport = desktop;
-    phone.publish();
-    phone.settle();
-    assert!(phone.host.active_menu_popup().is_none(), "leaving the phone frame closes the phone tile's menu");
-
-    let edit = phone.host.target_rect(crate::TargetQuery::MainMenu).expect("the title bar is back");
-    let point = [edit.x + edit.width * 0.5, edit.y + edit.height * 0.5];
-    phone.now += 1_000_000;
-    phone.host.pointer_event(ContactPhase::Down, layer_ui::PointerButton::Primary, point, desktop, phone.now);
-    phone.now += 1_000_000;
-    phone.host.pointer_event(ContactPhase::Up, layer_ui::PointerButton::Primary, point, desktop, phone.now);
-    assert!(phone.host.active_menu_popup().is_some(), "the main menu is open");
-    let short = [1200., 300.];
-    phone.session.set_viewport(short, short.map(|v| v as u32)).unwrap();
-    phone.viewport = short;
-    phone.publish();
-    phone.settle();
-    assert!(phone.session.phone_layout().is_some());
-    assert!(phone.host.active_menu_popup().is_none(), "entering the phone frame closes the title bar's menu");
-}
-
-fn menu_rect(phone: &Phone, part: layer_ui_kit::components::header::phone_menu::PhoneMenuPart) -> Option<ctk_scene::Rect> {
-    let layout = phone.host.latest_layout();
-    layout.hits.iter().find_map(|(rect, hit)| (layout.parts.phone_menu(*hit) == Some(part)).then_some(*rect))
-}
-
-#[test]
-fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    for viewport in PHONES {
-        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
-        let switcher = ["sketch", "paint"].map(|id| layer_ui::WorkspaceChoice { id: id.into(), name: id.into() }).to_vec();
-        phone.session.configure_workspace_manager(layer_ui::ManagedWorkspace { id: "sketch".into(), name: "sketch".into(),
-            baseline: phone.session.state().workspace.layout.clone(), choices: vec![], switcher }).unwrap();
-        phone.publish();
-        let layout = phone.layout();
-        let actions = phone.tap(center(layout.capy));
-        phone.apply(actions);
-        let view = phone.snap.phone_menu.clone().expect("Capy opens its menu");
-        let root = view.pages.iter().find(|page| page.parent.is_none()).unwrap();
-        let (position, target) = root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
-            .find_map(|(position, row)| row.target.clone().filter(|route| route.page == Some(layer_ui::MenuPageId::Application(layer_ui::ApplicationMenu::File))).map(|route| (position, route)))
-            .expect("the main page lists File");
-        let switcher = view.switcher.as_ref().expect("the main page carries the workspace switcher");
-        let other = switcher.choices.iter().position(|choice| choice.selected != Some(true)).unwrap();
-        let [choice, options, row] = [M::SwitcherChoice(other), M::SwitcherOptions, M::Switcher].map(|part| menu_rect(&phone, part).expect("the switcher sits inline"));
-        assert!((menu_rect(&phone, M::Row([0, 0])).unwrap().y - row.max_y() - 4.).abs() < 1., "{viewport:?}: the switcher row keeps its own slot and GTK's 4 px gap above the drawing row");
-        let inside = |r: ctk_scene::Rect| r.x >= row.x && r.max_x() <= row.max_x() && r.y >= row.y && r.max_y() <= row.max_y();
-        assert!(inside(choice) && inside(options) && options.max_x() < row.max_x() - row.width * 0.1, "{viewport:?}: the switcher sits inside its row, clear of the chevron");
-        assert_eq!(phone.tap([choice.x + choice.width * 0.5, choice.y + choice.height * 0.5]), [switcher.choices[other].action.clone().unwrap()]);
-        assert_eq!(phone.tap([options.x + options.width * 0.5, options.y + options.height * 0.5]), [switcher.options.action.clone().unwrap()]);
-        let menu = menu_rect(&phone, M::Page).expect("the menu is presented");
-        let scene = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now).scene;
-        let in_menu = |r: &ctk_scene::Rect| r.x >= menu.x && r.max_x() <= menu.max_x() && r.y >= menu.y && r.max_y() <= menu.max_y();
-        let menu_start = scene.display_list.commands.iter()
-            .position(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassPanel { rect, .. } if *rect == menu))
-            .expect("the menu paints its own glass backing");
-        let glass: Vec<_> = scene.display_list.commands[menu_start..].iter().filter_map(|cmd| match cmd {
-            ctk_scene::DrawCmd::GlassPanel { rect, contrast, .. } if in_menu(rect) => Some(contrast.is_some()), _ => None }).collect();
-        assert!(!glass.is_empty() && !glass.contains(&true), "{viewport:?}: glass inside the menu keeps the menu's look: {glass:?}");
-        let strip = menu_rect(&phone, M::Strip(0)).unwrap();
-        assert!(menu.max_y() <= layout.capy.y && (strip.y - menu.y) > menu.height * 0.5, "{viewport:?}: the strip sits beside the Capy bar: {strip:?} in {menu:?}");
-        let row = menu_rect(&phone, M::Row(position)).expect("File is a row");
-        let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
-        assert_eq!(actions, [UiAction::Phone { action: PhoneAction::MenuSelect { route: target.clone() } }]);
-        phone.apply(actions);
-        assert_eq!(phone.session.state().phone.menu_navigation.current(), target);
-        let back = menu_rect(&phone, M::Back).expect("a subpage has a Back row");
-        let start = [back.x + 8., back.y + back.height * 2.5];
-        let width = menu.width;
-        let mut actions: Vec<UiAction> = Vec::new();
-        phone.now += 1_000_000;
-        actions.extend(phone.host.touch_event(2, ContactPhase::Down, start, viewport, phone.now).into_ui_actions());
-        for step in 1..=6 {
-            phone.now += 16_000_000;
-            actions.extend(phone.host.touch_event(2, ContactPhase::Move, [start[0] + width * 0.08 * step as f32, start[1]], viewport, phone.now).into_ui_actions());
-        }
-        phone.host.build_scene(viewport, 1., Some(false), phone.now);
-        phone.now += 16_000_000;
-        actions.extend(phone.host.touch_event(2, ContactPhase::Up, [start[0] + width * 0.48, start[1]], viewport, phone.now).into_ui_actions());
-        assert_eq!(actions, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "{viewport:?}");
-        phone.apply(actions);
-        assert!(phone.session.state().phone.menu_navigation.is_root() && phone.session.state().phone.menu);
-        let swap = view.strip.iter().position(|item| item.action == Some(UiAction::Phone { action: PhoneAction::SwapSides })).unwrap();
-        let swap = menu_rect(&phone, M::Strip(swap)).unwrap();
-        let actions = phone.tap([swap.x + swap.width * 0.5, swap.y + swap.height * 0.5]);
-        assert_eq!(actions.len(), 1, "{actions:?}");
-        phone.apply(actions);
-        assert!(phone.session.state().phone.swapped && phone.session.state().phone.menu, "Swap Sides keeps the menu open");
+        h.now += 20 * MS;
+        h.host.update_snapshot(Arc::new(refused), h.now);
+        h.now += 40 * MS;
+        let mid_return = h.frame();
+        assert!(h.host.has_active_transitions(), "refused switch springs home smoothly instead of dropping offset immediately");
+        assert!(text_runs(&mid_return).iter().any(|t| t == "Sketch" || t == "Paint"));
+        h.now += 1_500 * MS;
+        let _ = h.frame();
+        assert!(!h.host.has_active_drag());
     }
 }
 
 #[test]
-fn the_capy_menu_strip_leads_with_gallery_which_closes_the_menu_and_opens_the_gallery() {
-    use layer_ui::CommandId;
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    for viewport in PHONES {
-        let mut phone = Phone::new(viewport, iphone_portrait());
-        let actions = phone.tap(center(phone.layout().capy));
-        phone.apply(actions);
-        let strip: Vec<_> = phone.snap.phone_menu.as_ref().expect("Capy opens its menu").strip.iter().map(|item| item.action.clone()).collect();
-        assert_eq!(strip[..2], [Some(UiAction::Invoke { command: CommandId::Gallery }), Some(UiAction::Invoke { command: CommandId::Settings })], "{viewport:?}");
-        let gallery = menu_rect(&phone, M::Strip(0)).expect("the strip shows Gallery");
-        let actions = phone.tap([gallery.x + gallery.width * 0.5, gallery.y + gallery.height * 0.5]);
-        assert_eq!(actions, [UiAction::Invoke { command: CommandId::Gallery }], "{viewport:?}");
-        phone.apply(actions);
-        assert!(!phone.session.state().phone.menu, "{viewport:?}: Gallery closes the menu");
-        assert!(phone.session.state().requests.iter().any(|request| matches!(request.kind,
-            layer_ui::HostRequestKind::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen })), "{viewport:?}: and opens the gallery");
-    }
+fn phone_sheet_stops_grip_drag_fling_tap_toggle_cancel_and_keyboard_expand() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    let layers_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers }))
+        .map(|t| t.id).expect("Paint preset includes Layers tile");
+    h.apply([UiAction::Phone { action: PhoneAction::Tool { tile: layers_tile } }]);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let open_drawer = h.host.target_rect(crate::TargetQuery::Drawer).expect("phone drawer rect");
+    assert!((open_drawer.height - h.layout().sheet_layout(false).open.height).abs() < 2.0);
+
+    let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("sheet grip hit");
+    let _ = h.tap(PhoneHarness::center(grip));
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let expanded_drawer = h.host.target_rect(crate::TargetQuery::Drawer).expect("expanded drawer");
+    assert!(expanded_drawer.height > open_drawer.height + 20.0);
+
+    let exp_pt = PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap());
+    let _ = h.touch(20, PointerPhase::Down, exp_pt, 2);
+    let _ = h.touch(20, PointerPhase::Move, [exp_pt[0], exp_pt[1] + 120.0], 16);
+    assert!(h.touch(20, PointerPhase::Cancel, [exp_pt[0], exp_pt[1] + 120.0], 16).into_ui_actions().next().is_none());
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    assert!((h.host.target_rect(crate::TargetQuery::Drawer).unwrap().height - expanded_drawer.height).abs() < 3.0);
+
+    let _ = h.tap(PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap()));
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+
+    let fling_pt = PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap());
+    let _ = h.touch(21, PointerPhase::Down, fling_pt, 2);
+    let _ = h.touch(21, PointerPhase::Move, [fling_pt[0], fling_pt[1] + 60.0], 10);
+    let fling: Vec<_> = h.touch(21, PointerPhase::Up, [fling_pt[0], fling_pt[1] + 260.0], 10).into_ui_actions().collect();
+    assert!(fling.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })), "{fling:?}");
 }
 
 #[test]
-fn mob_7_rounded_display_corners_and_the_keyboard_reach_the_phone_layout() {
-    let corners = ctk::CornerRadii { top_left: 40., top_right: 40., bottom_right: 32., bottom_left: 32. };
-    let keyboard = ctk::EdgeInsets { bottom: 300., ..Default::default() };
-    let phone = Phone::new(PHONES[0], ctk::WindowInsets { corners, keyboard, ..iphone_portrait() });
-    let state = &phone.session.state().phone;
-    assert_eq!((state.corners, state.keyboard), ([40., 40., 32., 32.], 300.));
-}
+fn phone_menu_uses_edge_sheet_bottom_strip_and_horizontal_back_swipe() {
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        let strip0 = h.menu_part_rect(PhoneMenuPart::Strip(0)).expect("menu footer strip");
+        let list_vp = h.host.latest_layout().scroll_bindings
+            .get(&crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key())
+            .expect("menu scroll viewport")
+            .viewport_rect;
+        assert!(list_vp.height > 0.0 && strip0.y >= list_vp.max_y() - 2.0, "strip sits below menu list in {viewport:?}: strip={} list_bottom={}", strip0.y, list_vp.max_y());
 
-#[test]
-fn insert_tools_opens_the_tool_picker_page_inside_the_phone_frame() {
-    for viewport in PHONES {
-        let mut phone = Phone::new(viewport, iphone_portrait());
-        phone.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
-        assert!(phone.snap.tool_picker.is_some());
-        phone.now += 1_000_000_000;
-        phone.host.build_scene(viewport, 1., Some(false), phone.now);
-        let probe = |y: f32| crate::targets::hit_probe(phone.host.latest_layout(), &[[viewport[0] * 0.5, y]], &[]).remove(0).unwrap_or_default();
-        assert!(probe(viewport[1] * 0.5).contains("Form("), "{viewport:?}: the tool picker page mounts: {}", probe(viewport[1] * 0.5));
-        assert!(!probe(20.).contains("Form("), "{viewport:?}: the page keeps out of the status bar: {}", probe(20.));
-        assert!(!probe(viewport[1] - 12.).contains("Form("), "{viewport:?}: the list stops at the home indicator: {}", probe(viewport[1] - 12.));
-        assert!(phone.tap([viewport[0] * 0.5, viewport[1] - 12.]).is_empty(), "{viewport:?}: a tap on the home indicator picks nothing");
-    }
-}
-
-#[test]
-fn long_menu_pages_scroll_under_the_finger_and_wheel_and_keys_walk_and_leave_pages() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
-    let layout = phone.layout();
-    let actions = phone.tap(center(layout.capy));
-    phone.apply(actions);
-    let view = phone.snap.phone_menu.clone().unwrap();
-    let longest = view.pages.iter().filter(|page| page.parent.is_some()).max_by_key(|page| page.sections.iter().flatten().count()).unwrap().id.clone();
-    phone.apply([UiAction::Phone { action: PhoneAction::MenuSelect { route: longest.clone() } }]);
-    let page = menu_rect(&phone, M::Page).unwrap();
-    let rows = phone.snap.phone_menu.as_ref().unwrap().pages.iter().find(|p| p.id == longest).unwrap().sections.iter().flatten().count();
-    assert!(rows > 12, "the longest page overflows the menu: {rows} rows");
-    let point = [page.x + page.width * 0.5, page.y + page.height * 0.5];
-    let before = phone.tap(point);
-    phone.now += 1_000_000;
-    let wheel = phone.host.scroll_event(point, [0., 240.], phone.now);
-    assert!(wheel.consumed, "the wheel scrolls a long page");
-    phone.settle();
-    let after = phone.tap(point);
-    assert!(!after.is_empty() && after != before, "the same point reaches a later row after scrolling: {before:?} -> {after:?}");
-    let key = |keysym| ctk::KeyPress { keysym, utf8: String::new(), modifiers: Default::default() };
-    phone.now += 1_000_000;
-    let down = phone.host.key_event(&key(ctk::text_edit::KEYSYM_DOWN), phone.now);
-    assert!(down.consumed, "Down walks the page's rows");
-    phone.now += 1_000_000;
-    let escape: Vec<_> = phone.host.key_event(&key(ctk::text_edit::KEYSYM_ESCAPE), phone.now).into_ui_actions().collect();
-    assert_eq!(escape, [UiAction::Phone { action: PhoneAction::MenuBack { route: longest } }]);
-}
-
-#[test]
-fn the_menu_fades_and_scales_in_from_capy_with_live_hits_and_fades_out_without_hits() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    let fading = |phone: &mut Phone| {
-        let built = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
-        built.scene.display_list.commands.iter().map(|cmd| built.scene.effects.effective_opacity(cmd.effect())).filter(|o| *o > 0. && *o < 1.).fold(0f32, f32::max)
-    };
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
-    let layout = phone.layout();
-    let actions = phone.tap(center(layout.capy));
-    phone.apply(actions);
-    let opened = phone.now;
-    phone.host.build_accessibility_tree();
-    let first = phone.host.build_scene(phone.viewport, 1., Some(false), opened);
-    assert!(first.animating, "the menu is still fading in on its first frames");
-    assert!(menu_rect(&phone, M::Page).is_some() && menu_rect(&phone, M::Strip(0)).is_some(), "input never waits on the open motion");
-    let motion = layer_ui_kit::CAPY_METRICS.motion;
-    let settled = opened + motion.standard.as_nanos() as u64 + 1;
-    assert!(!phone.host.build_scene(phone.viewport, 1., Some(false), settled).animating, "the open motion settles within the standard token");
-    phone.now = settled;
-    let actions = phone.tap(center(layout.capy));
-    phone.apply(actions);
-    let closing = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
-    assert!(menu_rect(&phone, M::Page).is_none() && menu_rect(&phone, M::Outside).is_none(), "a closing menu takes no input");
-    assert!(closing.animating, "the closed menu fades out");
-    let gone = phone.now + motion.fast.as_nanos() as u64 + 1;
-    assert!(!phone.host.build_scene(phone.viewport, 1., Some(false), gone).animating, "the close settles within the fast token");
-    assert!(!phone.host.latest_layout().hits.iter().any(|(_, hit)| phone.host.latest_layout().parts.phone_menu(*hit).is_some()));
-    phone.apply([UiAction::Phone { action: PhoneAction::Capy }]);
-    phone.now += motion.standard.as_nanos() as u64;
-    assert_eq!(fading(&mut phone), 0., "an open menu is opaque");
-    phone.apply([UiAction::Phone { action: PhoneAction::Capy }]);
-    phone.now += motion.fast.as_nanos() as u64 / 4;
-    let closing = fading(&mut phone);
-    phone.apply([UiAction::Phone { action: PhoneAction::Capy }]);
-    let reopened = fading(&mut phone);
-    assert!(closing > 0.1 && reopened >= closing * 0.9, "a reopen continues from the closing opacity: {closing} {reopened}");
-}
-
-#[test]
-fn capy_joins_its_open_menu_and_its_drawer_with_the_bridge_corners() {
-    let joined = |phone: &mut Phone| {
-        let capy = phone.layout().capy;
-        phone.now += 1_000_000_000;
-        let scene = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now).scene;
-        scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, radii, .. }
-            if (rect.x - capy.x).abs() < 0.5 && (rect.y - capy.y).abs() < 0.5 && (rect.width - capy.width).abs() < 0.5
-                && radii.0[0] == 0. && radii.0[1] == 0. && radii.0[2] > 0. && radii.0[3] > 0.))
-    };
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
-    assert!(!joined(&mut phone), "a closed Capy keeps its round button");
-    let actions = phone.tap(center(phone.layout().capy));
-    phone.apply(actions);
-    assert!(joined(&mut phone), "Capy squares the corners facing its open menu");
-    phone.apply([UiAction::Phone { action: PhoneAction::Panel { panel: layer_ui::Panel::Layers } }]);
-    assert!(phone.session.state().customization.drawer.is_some() && joined(&mut phone), "and those facing a drawer opened from it");
-}
-
-#[test]
-fn scrubbing_a_phone_slider_shows_its_value_and_brush_preview_until_release() {
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
-    let size = phone.layout().size;
-    let start = [size.x + size.width * 0.5, size.y + size.height * 0.5];
-    let cards = |scene: &ctk_scene::SceneTransaction| scene.display_list.commands.iter()
-        .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, .. } if rect.max_y() <= size.y && rect.width > size.height)).count();
-    let baseline = cards(&phone.host.build_scene(phone.viewport, 1., Some(false), phone.now).scene);
-    touch(&mut phone, ContactPhase::Down, start, 1_000_000);
-    touch(&mut phone, ContactPhase::Move, [start[0] + 30., start[1]], 16_000_000);
-    let scrubbing = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
-    assert!(scrubbing.panels.requested_toolbar_stamp, "the preview asks for the brush stamp while scrubbing");
-    assert!(cards(&scrubbing.scene) > baseline, "the value card sits above the Capy bar beside the handle");
-    touch(&mut phone, ContactPhase::Up, [start[0] + 30., start[1]], 16_000_000);
-    let released = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
-    assert!(!released.panels.requested_toolbar_stamp && cards(&released.scene) == baseline, "the preview closes on release");
-}
-
-#[test]
-fn phone_tiles_are_customised_from_their_held_menus_and_a_mouse_hold_only_lifts() {
-    let mut phone = Phone::new(PHONES[0], ctk::WindowInsets::default());
-    let layout = phone.layout();
-    let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
-    let point = center(layout.tools[0]);
-    phone.now += 1_000_000;
-    phone.host.pointer_event(ContactPhase::Down, layer_ui::PointerButton::Primary, point, phone.viewport, phone.now);
-    if let Some(due) = phone.host.next_timer_ns() { phone.now = due; phone.host.tick_timers(due); }
-    assert!(phone.host.active_menu_popup().is_none(), "a mouse hold only lifts the tile");
-    phone.now += 1_000_000;
-    phone.host.pointer_event(ContactPhase::Up, layer_ui::PointerButton::Primary, point, phone.viewport, phone.now);
-    assert!(phone.host.active_menu_popup().is_none());
-
-    touch(&mut phone, ContactPhase::Down, point, 1_000_000);
-    let due = phone.host.next_timer_ns().unwrap();
-    phone.now = due;
-    phone.host.tick_timers(due);
-    touch(&mut phone, ContactPhase::Up, point, 1_000_000);
-    let menu = phone.host.active_menu_popup().expect("a held touch opens the tile's menu").clone();
-    let remove = menu.items.iter().find(|row| matches!(row.action, Some(UiAction::Phone { action: PhoneAction::RemoveTool { .. } }))).unwrap();
-    let actions: Vec<_> = phone.host.popup_pointer_click(phone.host.menu_row_center(remove.rect)).into_ui_actions().collect();
-    assert_eq!(actions, [UiAction::Phone { action: PhoneAction::RemoveTool { tile: tiles[0].id } }]);
-    let desktop = phone.session.state().workspace.layout.panels.clone();
-    phone.apply(actions);
-    assert!(!phone.session.state().workspace.layout.phone.as_ref().unwrap().iter().any(|tile| tile.id == tiles[0].id));
-    assert_eq!(phone.session.state().workspace.layout.panels, desktop, "phone editing leaves the desktop arrangement alone");
-}
-
-#[test]
-fn compact_desktop_windows_present_small_toolbar_tiles_and_keep_every_control_inside() {
-    for (viewport, style) in [([960., 600.], Some(layer_ui::TileStyle::Small)), ([1400., 950.], Some(layer_ui::TileStyle::Medium)), ([480., 800.], None), ([600., 800.], None)] {
-        let mut session = test_session_with_preset(Platform::Gtk, viewport.map(|v| v as u32), WorkspacePreset::Painter);
-        let snap = apply_host_measurements(&mut session, viewport, 1., 1);
-        assert!(session.phone_layout().is_none(), "{viewport:?} is a desktop window");
-        let mut host = WorkspaceHost::new();
-        host.update_snapshot(snap, 0);
-        host.build_scene(viewport, 1., Some(false), 0);
-        let tree = host.latest_layout();
-        let resolved = tree.resolved.as_ref().unwrap();
-        let presented: Vec<_> = resolved.groups.iter().filter_map(|g| g.tiles.as_ref()).map(|t| t.presentation.tile_style).collect();
-        assert!(style.is_none_or(|style| presented.contains(&style)), "{viewport:?}: {presented:?}");
-        let tiles: Vec<_> = tree.hits.iter().filter_map(|(rect, hit)| match tree.parts.panel(*hit) {
-            Some((_, crate::panels::PanelPart::ToolbarTile { control, .. })) if control.slider().is_none() => Some(*rect),
-            _ => None,
-        }).collect();
-        assert!(!tiles.is_empty());
-        for rect in tiles {
-            assert!(rect.x >= -0.5 && rect.y >= -0.5 && rect.max_x() <= viewport[0] + 0.5 && rect.max_y() <= viewport[1] + 0.5, "{viewport:?}: {rect:?}");
-        }
-        let overflow = tree.hits.iter().any(|(_, hit)| matches!(tree.parts.header(*hit), Some(crate::header::HeaderPart::Overflow { .. })));
-        assert!(host.target_rect(crate::TargetQuery::MainMenu).is_some() || overflow, "{viewport:?}: the title bar reaches its main menu directly or through its overflow");
-    }
-}
-
-#[test]
-fn presses_inside_open_phone_transients_keep_them_open() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    fn rect_center(r: ctk_scene::Rect) -> [f32; 2] { [r.x + r.width * 0.5, r.y + r.height * 0.5] }
-    fn tile(phone: &Phone, control: layer_ui::ToolbarControl) -> [f32; 2] {
-        let index = phone.session.state().workspace.layout.phone.clone().unwrap().iter().position(|t| t.control == control).unwrap();
-        center(phone.layout().tools[index])
-    }
-    let drawer = |phone: &Phone| phone.session.state().customization.drawer.is_some();
-    let popover = |phone: &mut Phone| { phone.now += 1_000_000; phone.host.build_scene(phone.viewport, 1., Some(false), phone.now).scene.hit_regions.1.is_some() };
-    type Case = (&'static str, fn(&mut Phone) -> Option<[f32; 2]>, fn(&Phone) -> bool);
-    let cases: [Case; 4] = [
-        ("Capy's menu", |p| { let a = p.tap(center(p.layout().capy)); p.apply(a); menu_rect(p, M::Row([0, 0])).map(rect_center) },
-            |p| p.session.state().phone.menu && !p.session.state().phone.menu_navigation.is_root()),
-        ("the tool settings drawer", |p| { let a = p.tap(center(p.layout().settings)); p.apply(a); p.host.target_rect(crate::TargetQuery::Drawer).map(rect_center) },
-            |p| p.session.state().customization.drawer.is_some()),
-        ("a tile's panel drawer", |p| { let a = p.tap(tile(p, layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Layers })); p.apply(a); p.host.target_rect(crate::TargetQuery::Drawer).map(rect_center) },
-            |p| p.session.state().customization.drawer.is_some()),
-        ("a drawer with its pen dynamics popover open", |p| {
-            p.host.set_accessibility_active(true);
-            let a = p.tap(center(p.layout().settings)); p.apply(a);
-            p.now += 1_000_000_000;
-            p.host.build_scene(p.viewport, 1., Some(false), p.now);
-            let tree = p.host.build_accessibility_tree();
-            let opener = tree.nodes.iter().find(|(_, n)| n.label() == Some("Pen dynamics"))?.1.bounds()?;
-            let a = p.tap([(opener.x0 + opener.x1) as f32 * 0.5, (opener.y0 + opener.y1) as f32 * 0.5]); p.apply(a);
-            Some(center(p.layout().strength))
-        }, |p| p.session.state().customization.drawer.is_some()),
-    ];
-    for (name, open, still_open) in cases {
-        let mut phone = Phone::paint(PHONES[0], ctk::WindowInsets::default());
-        let at = open(&mut phone).unwrap_or_else(|| panic!("{name} opens"));
-        let dynamics = name.contains("pen dynamics");
-        if dynamics { assert!(drawer(&phone) && popover(&mut phone), "{name}: the popover opens over its drawer"); }
-        let actions = phone.tap(at);
-        phone.apply(actions);
-        assert!(still_open(&phone), "{name} stays open after the press");
-    }
-}
-
-#[test]
-fn a_tile_opened_layers_drawer_switches_to_layer_properties_through_its_footer() {
-    let mut phone = Phone::paint(PHONES[0], ctk::WindowInsets::default());
-    phone.host.set_accessibility_active(true);
-    let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
-    let layers = tiles.iter().position(|t| t.control == layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Layers }).unwrap();
-    let actions = phone.tap(center(phone.layout().tools[layers]));
-    phone.apply(actions);
-    let footer = |phone: &mut Phone| {
-        phone.now += 1_000_000_000;
-        phone.host.build_scene(phone.viewport, 1., Some(false), phone.now);
-        let tree = phone.host.build_accessibility_tree();
-        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("layer-properties-disclosure")).expect("the drawer shows the layer properties footer");
-        let b = node.bounds().unwrap();
-        (node.label().unwrap_or_default().to_owned(), [(b.x0 + b.x1) as f32 * 0.5, (b.y0 + b.y1) as f32 * 0.5], tree)
-    };
-    let disclosure = phone.snap.document.layer_properties.disclosure.clone();
-    let (label, at, _) = footer(&mut phone);
-    assert_eq!(label, disclosure.label);
-    let actions = phone.tap(at);
-    assert_eq!(actions, [UiAction::Customize { action: layer_ui::CustomizationAction::ToggleLayerDrawerProperties }]);
-    for action in actions { phone.session.dispatch(action).unwrap(); }
-    phone.publish();
-    phone.now += 1_000_000;
-    let toggled = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now).scene;
-    assert!(toggled.full_redraw || toggled.dirty_rects.iter().any(|r| r.contains(at)), "the footer repaints with its page: {:?}", toggled.dirty_rects);
-    phone.apply(Vec::new());
-    assert_eq!(phone.session.state().customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(true));
-    let (label, at, tree) = footer(&mut phone);
-    assert_eq!(label, disclosure.return_label, "the open page offers the way back to all layers");
-    assert!(tree.nodes.iter().any(|(_, n)| n.label() == Some("Opacity")), "the drawer shows the shared Properties panel");
-    let actions = phone.tap(at);
-    phone.apply(actions);
-    assert_eq!(phone.session.state().customization.drawer.as_ref().and_then(|d| d.layer_properties), Some(false));
-}
-
-#[test]
-fn inp_r5_a_finger_drives_the_menu_tool_settings_tiles_and_drawers_at_the_note_10_layout() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    let mut phone = Phone::note10();
-    let layout = phone.layout();
-    let actions = phone.tap(center(layout.capy));
-    assert!(!actions.is_empty(), "a tap on Capy reaches the shared layout");
-    phone.apply(actions);
-    let view = phone.snap.phone_menu.clone().expect("Capy opens its menu");
-    let root = view.pages.iter().find(|page| page.parent.is_none()).unwrap();
-    let (position, target) = root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
-        .find_map(|(position, row)| row.target.clone().map(|route| (position, route))).expect("the main page opens a submenu");
-    let row = menu_rect(&phone, M::Row(position)).expect("the submenu row is presented");
-    let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
-    assert_eq!(actions, [UiAction::Phone { action: PhoneAction::MenuSelect { route: target.clone() } }], "a tap on a submenu row opens it");
-    phone.apply(actions);
-    let page = menu_rect(&phone, M::Page).expect("the submenu page is presented");
-    let rows = phone.snap.phone_menu.as_ref().unwrap().pages.iter().find(|p| p.id == target).unwrap().sections.iter().flatten().count();
-    let sub = phone.snap.phone_menu.as_ref().unwrap().pages.iter().find(|p| p.id == target).unwrap().clone();
-    let (spot, _) = sub.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
-        .find(|(_, row)| row.action.is_some() && row.target.is_none()).expect("the submenu lists an item");
-    let item = menu_rect(&phone, M::Row(spot)).expect("the item is presented");
-    let at = [item.x + item.width * 0.5, item.y + item.height * 0.5];
-    phone.now += 1_000_000;
-    let _ = phone.host.touch_event(1, ContactPhase::Down, at, phone.viewport, phone.now);
-    phone.now += 20_000_000;
-    let chosen = phone.host.touch_event(1, ContactPhase::Up, at, phone.viewport, phone.now);
-    assert!(chosen.ops.iter().any(|op| matches!(op, crate::AppOutputOp::Action(_))), "a tap on a submenu item {spot:?} in a {rows}-row page chooses it");
-    let back = menu_rect(&phone, M::Back).expect("a subpage has a Back row");
-    let start = [back.x + 8., back.y + back.height * 2.5];
-    let mut swiped: Vec<UiAction> = Vec::new();
-    phone.now += 1_000_000;
-    let out = phone.host.touch_event(2, ContactPhase::Down, start, phone.viewport, phone.now);
-    swiped.extend(phone.deliver(out));
-    for step in 1..=6 {
-        phone.now += 16_000_000;
-        let out = phone.host.touch_event(2, ContactPhase::Move, [start[0] + page.width * 0.08 * step as f32, start[1]], phone.viewport, phone.now);
-        swiped.extend(phone.deliver(out));
-    }
-    phone.now += 16_000_000;
-    let out = phone.host.touch_event(2, ContactPhase::Up, [start[0] + page.width * 0.48, start[1]], phone.viewport, phone.now);
-    swiped.extend(phone.deliver(out));
-    assert_eq!(swiped, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "a swipe goes back a page");
-    phone.apply(swiped);
-    let mut phone = Phone::note10_preset(WorkspacePreset::Illustrator);
-    let actions = phone.tap(center(phone.layout().settings));
-    phone.apply(actions);
-    assert!(phone.session.state().customization.drawer.is_some(), "a tap on the settings tile opens tool settings");
-    let mut phone = Phone::note10();
-    let tile = center(phone.layout().tools[1]);
-    let _ = touch(&mut phone, ContactPhase::Down, tile, 1_000_000);
-    let due = phone.host.next_timer_ns().expect("a held tile arms its hold");
-    phone.now = due;
-    let _ = phone.host.tick_timers(due);
-    assert!(phone.host.active_menu_popup().is_some(), "holding a tile opens its menu");
-}
-
-#[test]
-fn inp_r5_every_phone_bar_part_and_menu_row_answers_a_finger_at_the_note_10_layout() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    let probe = Box::new(Phone::note10());
-    let layout = probe.host.latest_layout();
-    let mut parts: Vec<(PhonePart, ctk_scene::Rect)> = layout.hits.iter().filter_map(|(rect, hit)| layout.parts.phone(*hit).map(|part| (part, *rect)))
-        .filter(|(part, _)| matches!(part, PhonePart::Tool(_) | PhonePart::Capy | PhonePart::Settings)).collect();
-    parts.dedup_by_key(|(part, _)| *part);
-    assert!(parts.len() > 4, "the Note 10 bars mount their tiles: {parts:?}");
-    let mut failures = Vec::new();
-    for (part, rect) in parts {
-        let mut phone = Box::new(Phone::note10());
-        let at = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
-        let actions = phone.tap(at);
-        if actions.is_empty() && phone.host.active_menu_popup().is_none() { failures.push(format!("tap {part:?} at {at:?} did nothing")); }
-        if let PhonePart::Tool(_) | PhonePart::Capy = part {
-            let mut phone = Box::new(Phone::note10());
-            let mut held = touch(&mut phone, ContactPhase::Down, at, 1_000_000);
-            let Some(due) = phone.host.next_timer_ns() else { failures.push(format!("hold {part:?} armed nothing")); continue };
-            phone.now = due;
-            let fired = phone.host.tick_timers(due);
-            held.extend(phone.deliver(fired));
-            if held.is_empty() && phone.host.active_menu_popup().is_none() { failures.push(format!("hold {part:?} at {at:?} did nothing")); }
-        }
-    }
-    let mut phone = Box::new(Phone::note10());
-    let actions = phone.tap(center(phone.layout().capy));
-    phone.apply(actions);
-    let view = phone.snap.phone_menu.clone().expect("Capy opens its menu");
-    let root = view.pages.iter().find(|page| page.parent.is_none()).unwrap();
-    for (position, row) in root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row))) {
-        let Some(route) = row.target.clone() else { continue };
-        let mut fresh = Box::new(Phone::note10());
-        let opened = fresh.tap(center(fresh.layout().capy));
-        fresh.apply(opened);
-        let Some(rect) = menu_rect(&fresh, M::Row(position)) else { failures.push(format!("menu row {position:?} is not presented")); continue };
-        let chosen = fresh.tap([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]);
-        if chosen != [UiAction::Phone { action: PhoneAction::MenuSelect { route } }] { failures.push(format!("menu row {position:?} answered {chosen:?}")); }
-    }
-    assert!(failures.is_empty(), "{} phone regions failed a finger:\n{}", failures.len(), failures.join("\n"));
-}
-
-#[test]
-fn spr7_a_short_slow_menu_swipe_back_springs_the_page_home_instead_of_snapping() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    let mut phone = Phone::note10();
-    let actions = phone.tap(center(phone.layout().capy));
-    phone.apply(actions);
-    let root = phone.snap.phone_menu.clone().unwrap().pages.iter().find(|page| page.parent.is_none()).unwrap().clone();
-    let (position, target_label) = root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
-        .find_map(|(position, row)| row.target.as_ref().map(|_| (position, row.label.clone()))).unwrap();
-    let parent_label = root.sections.iter().flatten().map(|row| row.label.clone()).find(|label| *label != target_label).unwrap();
-    let row = menu_rect(&phone, M::Row(position)).unwrap();
-    let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
-    phone.apply(actions);
-    let page = menu_rect(&phone, M::Page).unwrap();
-    let back = menu_rect(&phone, M::Back).unwrap();
-    let start = [back.x + 8., back.y + back.height * 2.5];
-    let frame = |phone: &mut Phone| {
-        let built = phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
-        built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::TextRun(run) if *run.text == *parent_label))
-    };
-    let mut swiped = touch(&mut phone, ContactPhase::Down, start, 1_000_000);
-    for step in 1..=6 {
-        swiped.extend(touch(&mut phone, ContactPhase::Move, [start[0] + page.width * 0.035 * step as f32, start[1]], 120_000_000));
-    }
-    assert!(frame(&mut phone), "the held swipe reveals the parent page");
-    swiped.extend(touch(&mut phone, ContactPhase::Up, [start[0] + page.width * 0.21, start[1]], 120_000_000));
-    assert!(swiped.is_empty(), "a short slow swipe does not go back: {swiped:?}");
-    phone.now += 8_000_000;
-    assert!(frame(&mut phone) && phone.host.has_active_transitions(), "the page springs home from where the finger left it");
-    phone.now += 600_000_000;
-    assert!(!frame(&mut phone) && !phone.host.has_active_transitions(), "and settles there");
-}
-
-#[test]
-fn inp_r6_a_short_back_flick_whose_moves_arrive_in_one_ui_tick_goes_back_by_its_device_speed() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    let mut phone = Phone::note10();
-    let actions = phone.tap(center(phone.layout().capy));
-    phone.apply(actions);
-    let root = phone.snap.phone_menu.clone().unwrap().pages.iter().find(|page| page.parent.is_none()).unwrap().clone();
-    let (position, target) = root.sections.iter().enumerate().flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
-        .find_map(|(position, row)| row.target.clone().map(|route| (position, route))).unwrap();
-    let row = menu_rect(&phone, M::Row(position)).unwrap();
-    let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
-    phone.apply(actions);
-    let page = menu_rect(&phone, M::Page).unwrap();
-    let back = menu_rect(&phone, M::Back).unwrap();
-    let start = [back.x + 8., back.y + back.height * 2.5];
-    let (device, viewport) = (phone.now, phone.viewport);
-    let finger = |phase, x: f32, device_ns: u64, ui_ns: u64| ctk::PointerEvent::from_source(ctk::PointerSource::Touch { id: 3 }, phase, [x, start[1]], viewport, ui_ns)
-        .with_device_ns(device_ns);
-    let mut swiped = Vec::new();
-    let tick = phone.now + 60_000_000;
-    let out = phone.host.dispatch_pointer(finger(ctk::PointerPhase::Down, start[0], device, tick));
-    swiped.extend(phone.deliver(out));
-    for step in 1..=5u64 {
-        let out = phone.host.dispatch_pointer(finger(ctk::PointerPhase::Move, start[0] + page.width * 0.04 * step as f32, device + step * 8_000_000, tick));
-        swiped.extend(phone.deliver(out));
-    }
-    let out = phone.host.dispatch_pointer(finger(ctk::PointerPhase::Up, start[0] + page.width * 0.2, device + 48_000_000, tick + 1_000_000));
-    swiped.extend(phone.deliver(out));
-    assert_eq!(swiped, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "a fifth-of-a-page flick at five pages a second goes back");
-}
-
-#[test]
-fn inp_r6_the_phone_colour_drawer_sizes_its_wheel_by_the_shared_colour_fit() {
-    let cases = [
-        (Platform::Android, 2.625, [1080. / 2.625, 2280. / 2.625], 351.05),
-        (Platform::Android, 2., [360., 800.], 300.),
-        (Platform::Ios, 3., [390., 844.], 330.),
-    ];
-    for (platform, scale, viewport, ring) in cases {
-        let mut phone = Phone::on(platform, scale, viewport, ctk::WindowInsets::default());
-        let layout = phone.layout();
-        let tiles = phone.session.state().workspace.layout.phone.clone().unwrap();
-        let index = tiles.iter().position(|t| matches!(t.control, layer_ui::ToolbarControl::Color | layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Color }))
-            .expect("the phone toolbar has a colour tile");
-        let actions = phone.tap(center(layout.tools[index]));
-        phone.apply(actions);
-        phone.now += 1_000_000_000;
-        phone.host.build_scene(viewport, scale, Some(false), phone.now);
-        let tree = phone.host.latest_layout();
-        let stage = tree.hits.iter().find_map(|(rect, hit)| match tree.parts.panel(*hit) {
-            Some((layer_ui::Panel::Color, crate::panels::PanelPart::ColorWheelStage { wheel, .. })) => Some((*rect, wheel)),
-            _ => None,
+        let subpage = h.snap.phone_menu.as_deref().and_then(|v| v.pages.first()).and_then(|p| {
+            p.sections.iter().enumerate().find_map(|(si, sec)| sec.iter().enumerate().find_map(|(ri, row)| row.target.clone().map(|route| ([si, ri], route))))
         });
-        let (rect, wheel) = stage.unwrap_or_else(|| panic!("{viewport:?}: the colour drawer presents its wheel"));
-        assert!((wheel.width - ring).abs() < 1.5, "{viewport:?} at {scale}x: ring {} dp in a {} dp stage, the shared fit gives {ring} dp", wheel.width, rect.width);
-    }
-}
+        if let Some((pos, route)) = subpage {
+            let acts = h.tap(PhoneHarness::center(h.menu_part_rect(PhoneMenuPart::Row(pos)).expect("submenu row")));
+            h.apply(acts);
+            assert_eq!(h.snap.layout.phone.menu_navigation.current(), route);
 
-#[test]
-fn inp_r6_phone_pages_without_a_primary_end_with_a_filled_done_and_no_start_close() {
-    use crate::dialogs::DialogItem as D;
-    use layer_ui::{CommandId, DialogHeaderAction as H, DocumentRequest, HostRequestKind};
-    use layer_ui_kit::components::form::FormTarget as T;
-    let header = |phone: &mut Phone| {
-        phone.now += 1_000_000_000;
-        phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
-        let tree = phone.host.build_accessibility_tree();
-        let find = |node| tree.nodes.iter().find(|(id, _)| *id == node).map(|(_, n)| (n.label().unwrap_or_default().to_owned(), n.bounds().unwrap().x0 as f32));
-        (find(crate::tests::dialog_node(D::Header(H::Close), T::Activate)), find(crate::tests::dialog_node(D::PropertiesAppearance, T::Activate)))
-    };
-    let done = phone_done_label();
-    let mut phone = Phone::note10();
-    phone.host.set_accessibility_active(true);
-    phone.apply([UiAction::Invoke { command: CommandId::Settings }]);
-    let (close, _) = header(&mut phone);
-    let (label, x) = close.expect("Preferences has a header Done");
-    assert_eq!(label, done, "Preferences ends with Done, not a close icon");
-    assert!(x > phone.viewport[0] * 0.5, "Done sits at the end: {x}");
-    let mut phone = Phone::note10();
-    phone.host.set_accessibility_active(true);
-    phone.apply([UiAction::Invoke { command: CommandId::DocumentProperties }]);
-    let id = phone.session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::Document { request: DocumentRequest::Properties })).unwrap().id;
-    let info = layer_ui::DocumentInfo::capture(&phone.session.document_snapshot().unwrap()).inspect().unwrap();
-    phone.session.show_document_properties(id, info).unwrap();
-    phone.apply(Vec::new());
-    let (close, proof) = header(&mut phone);
-    let (label, x) = close.expect("Document Properties has a header Done");
-    assert_eq!(label, done);
-    assert!(x > phone.viewport[0] * 0.5, "Document Properties puts Done at the end, not the start: {x}");
-    assert!(proof.is_some(), "Proof stays reachable in the page body");
-}
-
-fn phone_done_label() -> String { layer_ui::Localizer::shared(layer_ui::UiLanguage::English).text(layer_ui::MessageId::COMMON_DONE).to_string() }
-
-#[test]
-fn inp_r6_an_open_phone_page_is_modal_to_accessibility() {
-    use layer_ui::CommandId;
-    let mut phone = Phone::note10();
-    phone.host.set_accessibility_active(true);
-    let labels = |phone: &mut Phone| {
-        phone.now += 1_000_000_000;
-        phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
-        phone.host.build_accessibility_tree().nodes.iter().filter_map(|(_, node)| node.label().map(str::to_owned)).collect::<Vec<_>>()
-    };
-    let main_menu = phone.session.localization().text(layer_ui::MessageId::MENU_MAIN_MENU).to_string();
-    let behind = |labels: &[String]| labels.contains(&main_menu);
-    let rest = labels(&mut phone);
-    assert!(behind(&rest), "Capy is exposed at rest: {rest:?}");
-    phone.apply([UiAction::Invoke { command: CommandId::Settings }]);
-    let open = labels(&mut phone);
-    assert!(!behind(&open), "the bars behind an open Preferences page are hidden: {open:?}");
-    assert!(open.iter().any(|label| *label == phone_done_label()), "the page itself stays exposed: {open:?}");
-}
-
-#[test]
-fn dlg_swipe_a_finger_swipe_on_a_phone_preferences_page_goes_back_over_the_remembered_list_and_a_short_one_springs_home() {
-    use layer_ui::{CommandId, PreferenceAction, SettingsPage};
-    let texts = |phone: &mut Phone| -> std::collections::HashSet<String> {
-        let built = phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
-        built.scene.display_list.commands.iter().filter_map(|cmd| match cmd { ctk_scene::DrawCmd::TextRun(run) => Some(run.text.to_string()), _ => None }).collect()
-    };
-    let mut phone = Phone::note10();
-    phone.apply([UiAction::Invoke { command: CommandId::Settings }]);
-    phone.now += 1_000_000_000;
-    let list = texts(&mut phone);
-    phone.apply([UiAction::Preferences { action: PreferenceAction::Page { page: SettingsPage::Touch } }]);
-    phone.now += 1_000_000_000;
-    let page = texts(&mut phone);
-    let listed = list.difference(&page).next().expect("the page list shows a label the page does not").clone();
-    let subpage = page.difference(&list).next().expect("the page shows a label the list does not").clone();
-    let body = {
-        let layout = phone.host.latest_layout();
-        layout.hits.iter().find_map(|(rect, hit)| layout.parts.with_overlay(*hit, |part| matches!(part, crate::overlays::OverlayPart::DialogBody(_)).then_some(*rect)).flatten()).unwrap()
-    };
-    let start = [body.x + 24., body.y + body.height * 0.5];
-    let swipe = |phone: &mut Phone, to: f32, step_ns: u64| {
-        let mut actions = touch(phone, ContactPhase::Down, start, 1_000_000);
-        for step in 1..=6 { actions.extend(touch(phone, ContactPhase::Move, [start[0] + body.width * to * step as f32 / 6., start[1]], step_ns)); }
-        let held = texts(phone);
-        actions.extend(touch(phone, ContactPhase::Up, [start[0] + body.width * to, start[1]], step_ns));
-        (actions, held)
-    };
-    let mouse = phone.host.pointer_event(ContactPhase::Down, layer_ui::PointerButton::Primary, start, phone.viewport, phone.now + 1);
-    let mut moved = phone.deliver(mouse);
-    for step in 1..=6 {
-        let out = phone.host.pointer_event(ContactPhase::Move, layer_ui::PointerButton::Primary, [start[0] + body.width * 0.12 * step as f32, start[1]], phone.viewport, phone.now + 1 + step * 16_000_000);
-        moved.extend(phone.deliver(out));
-    }
-    let out = phone.host.pointer_event(ContactPhase::Up, layer_ui::PointerButton::Primary, [start[0] + body.width * 0.72, start[1]], phone.viewport, phone.now + 200_000_000);
-    moved.extend(phone.deliver(out));
-    assert!(moved.is_empty(), "a mouse drag does not swipe back: {moved:?}");
-    phone.now += 1_000_000_000;
-    let (actions, held) = swipe(&mut phone, 0.21, 120_000_000);
-    assert!(held.contains(&listed) && held.contains(&subpage), "the held page slides over the remembered page list");
-    assert!(actions.is_empty(), "a short slow swipe stays on the page: {actions:?}");
-    phone.now += 8_000_000;
-    assert!(texts(&mut phone).contains(&listed) && phone.host.has_active_transitions(), "the page springs home from the finger");
-    phone.now += 600_000_000;
-    assert!(!texts(&mut phone).contains(&listed) && !phone.host.has_active_transitions(), "and settles there");
-    let (actions, _) = swipe(&mut phone, 0.7, 16_000_000);
-    assert_eq!(actions, vec![UiAction::Preferences { action: PreferenceAction::PageList }], "a long swipe goes back");
-    phone.apply(actions);
-    phone.now += 8_000_000;
-    let leaving = texts(&mut phone);
-    assert!(leaving.contains(&subpage) && leaving.contains(&listed) && phone.host.has_active_transitions(), "the page slides on off the live list");
-    phone.now += 600_000_000;
-    let settled = texts(&mut phone);
-    assert!(!settled.contains(&subpage) && settled.contains(&listed) && !phone.host.has_active_transitions(), "and leaves the list at rest");
-}
-
-#[test]
-fn opening_a_phone_menu_page_repaints_the_menu_not_only_capys_bridge() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    let mut phone = Phone::note10();
-    let actions = phone.tap(center(phone.layout().capy));
-    phone.apply(actions);
-    phone.now += 1_000_000_000;
-    phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
-    let view = phone.snap.phone_menu.clone().expect("phone menu is open");
-    let root = view.pages.iter().find(|page| page.parent.is_none()).unwrap();
-    let submenu = root.sections.iter().enumerate()
-        .flat_map(|(s, section)| section.iter().enumerate().map(move |(i, row)| ([s, i], row)))
-        .find_map(|(pos, row)| row.target.is_some().then_some(pos))
-        .expect("main page lists a submenu");
-    let (page, row) = (menu_rect(&phone, M::Page).unwrap(), menu_rect(&phone, M::Row(submenu)).unwrap());
-    let actions = phone.tap([row.x + row.width * 0.5, row.y + row.height * 0.5]);
-    assert!(matches!(actions.as_slice(), [UiAction::Phone { action: PhoneAction::MenuSelect { .. } }]), "{actions:?}");
-    for action in actions { phone.session.dispatch(action).unwrap(); }
-    phone.publish();
-    phone.now += 16_000_000;
-    let built = phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
-    let covered = built.scene.full_redraw || built.scene.dirty_rects.iter().any(|r| r.x <= page.x && r.y <= page.y && r.max_x() >= page.max_x() && r.max_y() >= page.max_y());
-    assert!(covered, "the new page's pixels are repainted: {:?}", built.scene.dirty_rects);
-}
-
-#[test]
-fn the_phone_preferences_page_list_shows_no_selected_page_as_gtks_sidebar_page_mode() {
-    use layer_ui::CommandId;
-    let mut phone = Phone::note10();
-    phone.host.set_accessibility_active(true);
-    phone.apply([UiAction::Invoke { command: CommandId::Settings }]);
-    phone.now += 1_000_000_000;
-    phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
-    let tree = phone.host.build_accessibility_tree();
-    let pages: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.role() == accesskit::Role::Tab).map(|(_, node)| (node.label().unwrap_or_default().to_owned(), node.is_selected())).collect();
-    assert!(pages.len() >= 5 && pages.iter().all(|(_, selected)| *selected != Some(true)), "preferences.rs:521 sets SidebarMode::Page in one pane: {pages:?}");
-}
-
-#[test]
-fn phone_menu_pages_slide_beside_each_other_on_the_stack_curve_except_after_a_swipe_that_already_carried_the_page() {
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-    use crate::property_nodes::PropertyTarget;
-    const MS: u64 = 1_000_000;
-    let mut phone = Phone::note10();
-    let opened = phone.tap(center(phone.layout().capy));
-    phone.apply(opened);
-    let view = phone.snap.phone_menu.clone().expect("Capy opens its menu");
-    let target = view.pages.iter().find(|page| page.parent.is_none()).unwrap().sections.iter().flatten()
-        .find_map(|row| row.target.clone()).expect("the main page opens a submenu");
-    let layer = PropertyTarget::PageLayer(ctk::hash_key((ctk::hash_key("phone-menu-pages"), "layer")));
-    let slide = ctk::StackTransition::Slide { vertical: false }.progress(&layer_ui_kit::CAPY_METRICS.motion);
-    assert_eq!((slide.duration.as_millis(), slide.curve), (200, layer_ui_kit::CAPY_METRICS.motion.ease_out));
-    let offset = |phone: &mut Phone, at: u64| {
-        let built = phone.host.build_scene(phone.viewport, phone.scale, Some(false), at);
-        built.scene.transforms.world_offset(phone.host.surface_transform(layer.clone()))[0]
-    };
-    let navigate = |phone: &mut Phone, action: PhoneAction| {
-        phone.session.dispatch(UiAction::Phone { action }).unwrap();
-        phone.publish();
-        phone.now + MS
-    };
-    let sampled = |phone: &mut Phone, start: u64, sign: f32| {
-        let extent = sign * offset(phone, start).abs();
-        assert!(extent.abs() > 100.0, "the new page starts a full page away: {extent}");
-        for ms in [20, 60, 100, 140, 180] {
-            let expected = extent * (1.0 - slide.progress(ms * MS).unwrap());
-            let actual = offset(phone, start + ms * MS);
-            assert!((actual - expected).abs() < extent.abs() * 0.03, "the page is {actual} at {ms} ms, not {expected}");
+            let page = h.menu_part_rect(PhoneMenuPart::Page).expect("subpage rect");
+            let start = [page.x + 24.0, page.y + page.height * 0.5];
+            let end = [start[0] + page.width * 0.55, start[1]];
+            let _ = h.touch(30, PointerPhase::Down, start, 2);
+            let _ = h.touch(30, PointerPhase::Move, [start[0] + 30.0, start[1]], 16);
+            let _ = h.touch(30, PointerPhase::Move, end, 16);
+            let back: Vec<_> = h.touch(30, PointerPhase::Up, end, 16).into_ui_actions().collect();
+            assert!(back.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MenuBack { .. } })), "{back:?}");
         }
-        assert!(offset(phone, start + 300 * MS).abs() < 0.5, "and rests after 200 ms");
-    };
-    let start = navigate(&mut phone, PhoneAction::MenuSelect { route: target.clone() });
-    assert!(offset(&mut phone, start) > 0.0, "a deeper page enters from the end");
-    sampled(&mut phone, start, 1.0);
-    let start = navigate(&mut phone, PhoneAction::MenuBack { route: target.clone() });
-    assert!(offset(&mut phone, start) < 0.0, "going back enters from the start");
-    sampled(&mut phone, start, -1.0);
-    let start = navigate(&mut phone, PhoneAction::MenuSelect { route: target.clone() });
-    phone.now = start + 300 * MS;
-    phone.settle();
-    let back = menu_rect(&phone, M::Back).expect("a subpage has a Back row");
-    let page = menu_rect(&phone, M::Page).expect("the submenu page is presented");
-    let first = [back.x + 8., back.y + back.height * 2.5];
-    let mut swiped: Vec<UiAction> = Vec::new();
-    phone.now += MS;
-    let out = phone.host.touch_event(2, ContactPhase::Down, first, phone.viewport, phone.now);
-    swiped.extend(phone.deliver(out));
-    for step in 1..=6 {
-        phone.now += 16 * MS;
-        let out = phone.host.touch_event(2, ContactPhase::Move, [first[0] + page.width * 0.08 * step as f32, first[1]], phone.viewport, phone.now);
-        swiped.extend(phone.deliver(out));
     }
-    phone.now += 16 * MS;
-    let out = phone.host.touch_event(2, ContactPhase::Up, [first[0] + page.width * 0.48, first[1]], phone.viewport, phone.now);
-    swiped.extend(phone.deliver(out));
-    assert_eq!(swiped, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "a swipe goes back a page");
-    for action in swiped { phone.session.dispatch(action).unwrap(); }
-    phone.publish();
-    let start = phone.now + MS;
-    assert!([0, 20, 60, 140].into_iter().all(|ms| offset(&mut phone, start + ms * MS).abs() < 0.5), "the parent page does not slide again after the finger carried it");
 }
 
 #[test]
-fn typed_brush_size_above_slider_max_works_on_phone_drawer_and_brush_settings() {
-    use crate::brush_settings::BrushItem as B;
-    use crate::dialogs::DialogItem;
-    use layer_ui_kit::components::form::FormTarget as T;
-    let mut phone = Phone::paint(PHONES[0], ctk::WindowInsets::default());
-    phone.host.set_accessibility_active(true);
-    let layout = phone.layout();
-    let open = phone.tap(center(layout.settings));
-    phone.apply(open);
-    phone.now += 500_000_000;
-    phone.publish();
-    phone.settle();
-    phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
+fn phone_sheets_exclusivity_filter_footer_paint_more_and_insert_tools_preview() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
 
-    let readout = phone.host.latest_layout().hits.iter().find_map(|(r, hit)| {
-        phone.host.latest_layout().parts.with_panel(*hit, |p, part| match part {
-            crate::panels::PanelPart::NumericReadout { id: crate::SliderId::ToolSetting("size"), .. }
-                if p == layer_ui::Panel::ToolSettings => Some(*r),
+    let layers_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers })).unwrap().id;
+    h.apply([UiAction::Phone { action: PhoneAction::Tool { tile: layers_tile } }]);
+    assert!(h.host.target_rect(crate::TargetQuery::Drawer).is_some());
+    h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    assert!(h.host.target_rect(crate::TargetQuery::CommandSearch).is_some());
+    assert!(h.host.target_rect(crate::TargetQuery::Drawer).is_none(), "Search and Drawer never mount simultaneously");
+    let grid = h.layout().grid;
+    assert!(h.host.target_rect(crate::TargetQuery::CommandSearch).unwrap().y > grid.y + grid.height - 1.0);
+    let menu_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter().find(|t| t.kind == PhoneTileKind::Menu).unwrap().id;
+    assert!(h.tap(PhoneHarness::center(h.part_rect(PhonePart::Tile(menu_tile)).unwrap())).iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == menu_tile)));
+    h.apply([UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Close }]);
+    h.apply([UiAction::Customize { action: CustomizationAction::CloseExpanded }]);
+
+    h.apply([UiAction::Invoke { command: CommandId::EditBrush }]);
+    assert!(h.layout().sheet_layout(true).open.height > h.layout().sheet_layout(false).open.height);
+    let canvas_pt = [195.0, 220.0];
+    assert!(!h.touch(40, PointerPhase::Down, canvas_pt, 2).consumed);
+    let _ = h.touch(40, PointerPhase::Up, canvas_pt, 10);
+    h.apply([UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }]);
+
+    h.apply([UiAction::Invoke { command: CommandId::PenPressure }]);
+    assert!(!h.touch(41, PointerPhase::Down, canvas_pt, 2).consumed);
+    let _ = h.touch(41, PointerPhase::Up, canvas_pt, 10);
+    h.apply([UiAction::PressureCalibration { action: layer_ui::PressureCalibrationAction::Cancel }]);
+
+    h.apply([UiAction::Invoke { command: CommandId::FrequencySeparation }]);
+    assert!(!h.touch(42, PointerPhase::Down, canvas_pt, 2).consumed);
+    let _ = h.touch(42, PointerPhase::Up, canvas_pt, 10);
+    h.apply([UiAction::FrequencySeparation { action: layer_ui::FrequencySeparationAction::Cancel }]);
+
+    h.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "gaussian_blur".into() } }]);
+    assert!(h.snap.bar_view(CanvasBarSlot::Settings).is_some_and(|b| b.key.as_deref().is_some_and(|k| k.starts_with("filter/"))));
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let footer_hit = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        matches!(h.host.latest_layout().parts.phone_menu(*hit), Some(PhoneMenuPart::FooterAction(_))).then_some(*r)
+    }).expect("filter try action rendered in covering menu sheet footer");
+    let footer_acts = h.tap(PhoneHarness::center(footer_hit));
+    assert!(footer_acts.iter().any(|a| matches!(a, UiAction::CanvasBarEdit { .. })), "filter try footer dispatches CanvasBarEdit: {footer_acts:?}");
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    h.apply(footer_acts);
+
+    h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
+    assert!(h.snap.tool_picker.as_deref().is_some_and(|tp| tp.phone_preview.is_some()));
+    let picker_frame = h.frame();
+    assert!(!picker_frame.scene.display_list.commands.is_empty());
+    h.apply([UiAction::Customize { action: CustomizationAction::CancelTools }]);
+
+    h.host.set_workspace_close_recovery(true);
+    let _ = h.frame();
+    let keep = h.host.target_rect(crate::TargetQuery::WorkspaceClose { discard: false }).expect("phone alert button");
+    assert!(keep.y > 400.0);
+    assert!(h.host.latest_layout().hits.iter().all(|(_, hit)| h.host.latest_layout().parts.form_part(*hit).is_none_or(|p| p.item != crate::dialogs::DialogItem::SheetGrip)));
+}
+
+#[test]
+fn edge_sliders_relative_scrub_tap_peek_dismissal_and_keyboard() {
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        let initial_diameter = h.snap.brush.brush.diameter;
+
+        let track = h.part_rect(PhonePart::SliderTrack(0)).expect("size track hit");
+        let peek_pt = [track.x + track.width * 0.5, track.y + 4.0];
+        let peek_acts = h.tap(peek_pt);
+        h.apply(peek_acts);
+        assert!((h.snap.brush.brush.diameter - initial_diameter).abs() < 0.01, "track tap peek must not change diameter");
+        let due = h.host.next_timer_ns().expect("tap peek hold timer scheduled");
+        assert!(due >= h.now && due <= h.now + PHONE_SLIDER_PEEK_HOLD_NS + 100 * MS);
+        h.now = due + MS;
+        let _ = h.host.tick_timers(h.now);
+        let _ = h.frame();
+        assert!(h.host.next_timer_ns().is_none(), "tap peek clears cleanly after hold deadline");
+
+        let start = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("size thumb hit"));
+        let down_acts: Vec<_> = h.touch(50, PointerPhase::Down, start, 2).into_ui_actions().collect();
+        h.apply(down_acts);
+        assert!((h.snap.brush.brush.diameter - initial_diameter).abs() < 0.01, "relative press must not jump size");
+
+        let move_acts: Vec<_> = h.touch(50, PointerPhase::Move, [start[0], start[1] - 40.0], 16).into_ui_actions().collect();
+        let up_acts: Vec<_> = h.touch(50, PointerPhase::Up, [start[0], start[1] - 40.0], 16).into_ui_actions().collect();
+        h.apply(move_acts.into_iter().chain(up_acts));
+        assert!(h.snap.brush.brush.diameter > initial_diameter, "dragging up increases size in {viewport:?}");
+
+        h.host.set_focused_a11y_node_keyboard(Some(PhonePart::Slider(0).node()));
+        let _ = h.frame();
+        let step_up: Vec<_> = h.host.key_press(&KeyPress { keysym: KEYSYM_UP, utf8: String::new(), modifiers: KeyModifiers::default() }, KeyPhase::Down(None), h.now + 10 * MS).into_ui_actions().collect();
+        let step_down: Vec<_> = h.host.key_press(&KeyPress { keysym: KEYSYM_DOWN, utf8: String::new(), modifiers: KeyModifiers::default() }, KeyPhase::Down(None), h.now + 20 * MS).into_ui_actions().collect();
+        assert!(!step_up.is_empty() && !step_down.is_empty());
+    }
+}
+
+#[test]
+fn iphone_editor_edge_back_mask_web_immediate_and_android_exclusions() {
+    let mut ios = PhoneHarness::new(Platform::Ios, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    let (insets, blocked) = ios.host.editor_edge_back().expect("iOS phone editor exposes edge Back mask");
+    assert_eq!(insets, [0.0, 0.0]);
+    let layout = ios.layout();
+    assert!(blocked.iter().any(|r| r.contains([layout.grid.x + 8.0, layout.grid.y + 8.0])));
+    let slider_pt = [10.0, PhoneHarness::center(ios.part_rect(PhonePart::Slider(0)).unwrap())[1]];
+    assert!(blocked.iter().any(|r| r.contains(slider_pt)), "visible slider is blocked from edge Back");
+
+    ios.apply([UiAction::Invoke { command: CommandId::Crop }]);
+    let (_, crop_blocked) = ios.host.editor_edge_back().expect("iOS editor edge Back active during Crop");
+    assert!(!crop_blocked.iter().any(|r| r.contains(slider_pt)), "hidden sliders during Crop are not in edge mask");
+    ios.apply([UiAction::Invoke { command: CommandId::Brush }]);
+
+    ios.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    assert!(ios.host.editor_edge_back().is_none(), "edge Back disables while phone sheet/menu is open");
+    ios.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+
+    let mut web = PhoneHarness::new(Platform::Web, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    assert!(web.host.editor_edge_back().is_none(), "non-iOS platforms do not advertise iOS edge Back");
+    web.host.set_reduced_motion(false);
+    let t_back = web.now + 10 * MS;
+    assert!(web.host.handle_back_gesture(BackGesture::CommittedImmediate, t_back).ui_actions().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })));
+    let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
+    assert!(!web.host.screen_switch().sample(t_back + motion.reduced_fade.as_nanos() as u64 + MS, motion).active);
+    let mut gal_snap = (*web.snap).clone();
+    Arc::make_mut(&mut gal_snap.gallery).screen = ScreenMode::Gallery;
+    web.host.update_snapshot(Arc::new(gal_snap), t_back + 2 * MS);
+    assert!(!web.host.screen_switch().sample(t_back + 2 * MS + motion.reduced_fade.as_nanos() as u64 + MS, motion).active);
+
+    let mut android = PhoneHarness::new(Platform::Android, [390.0, 844.0], 2.0, WorkspacePreset::Painter);
+    android.set_insets(ctk::WindowInsets {
+        system_gestures: ctk::EdgeInsets { left: 24.0, right: 24.0, ..Default::default() },
+        system_bars_visible: true, ..Default::default()
+    });
+    let excl = android.host.system_gesture_exclusions();
+    assert!(!excl.is_empty());
+    let left_h: f32 = excl.iter().filter(|r| r.x < android.viewport[0] * 0.5).map(|r| r.height).sum();
+    let right_h: f32 = excl.iter().filter(|r| r.x >= android.viewport[0] * 0.5).map(|r| r.height).sum();
+    assert!(left_h <= PhoneLayout::ANDROID_EXCLUSION_BUDGET + 0.5 && right_h <= PhoneLayout::ANDROID_EXCLUSION_BUDGET + 0.5);
+
+    let size_y = android.layout().size.y;
+    android.apply([UiAction::Invoke { command: CommandId::Crop }]);
+    assert!(
+        android.host.system_gesture_exclusions().iter().all(|r| r.max_y() <= size_y + 1.0),
+        "hidden sliders during Crop drop Android slider exclusions"
+    );
+    android.apply([UiAction::Invoke { command: CommandId::Brush }]);
+    android.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    assert!(android.host.system_gesture_exclusions().is_empty());
+    assert!(ios.host.system_gesture_exclusions().is_empty());
+}
+
+#[test]
+fn desktop_and_tablet_layouts_behave_without_phone_chrome_in_light_and_dark() {
+    for (platform, viewport, insets) in [
+        (Platform::Gtk, [1440.0, 900.0], ctk::WindowInsets::default()),
+        (Platform::Ios, [1194.0, 834.0], ctk::WindowInsets::default()),
+        (
+            Platform::Android,
+            [1024.0, 768.0],
+            ctk::WindowInsets {
+                system_bars: ctk::EdgeInsets { top: 24.0, ..Default::default() },
+                system_bars_visible: true,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let mut session = test_session_with_preset(platform, viewport.map(|v| v as u32), WorkspacePreset::Illustrator);
+        let snap = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(platform);
+        host.set_accessibility_active(true);
+        let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+        chrome.insets = insets;
+        host.set_window_chrome(chrome);
+        host.update_snapshot(snap.clone(), 0);
+        for dark in [false, true] {
+            let built = host.build_scene(viewport, 1.0, Some(dark), 1_000);
+            assert!(!built.scene.display_list.commands.is_empty());
+            assert!(host.resolved_layout().unwrap().phone.is_none());
+            assert!(host.editor_edge_back().is_none());
+            assert!(host.system_gesture_exclusions().is_empty());
+            assert!(host.latest_layout().hits.iter().all(|(_, hit)| host.latest_layout().parts.phone(*hit).is_none()));
+            assert!(host.target_rect(crate::TargetQuery::MainMenu).is_some());
+        }
+
+        let _ = session.dispatch(UiAction::Invoke { command: CommandId::EditBrush });
+        let bs_snap = snap_from(&mut session, Some(&snap), 2);
+        host.update_snapshot(bs_snap, 2_000);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 3_000);
+        let back = host.handle_back_gesture(BackGesture::Committed, 4_000);
+        assert!(
+            back.ui_actions().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })),
+            "floating Brush Settings on non-phone {platform:?} does not hijack Back"
+        );
+        assert!(
+            back.ui_actions().all(|a| !matches!(a, UiAction::BrushSettings { .. })),
+            "non-phone Back does not close floating Brush Settings"
+        );
+    }
+}
+
+fn union_rects(rects: &[ctk_scene::Rect]) -> ctk_scene::Rect {
+    rects.iter().fold(ctk_scene::Rect::ZERO, |u, r| if r.is_empty() { u } else { u.union(*r) })
+}
+
+fn rect_within(actual: ctk_scene::Rect, allowed: ctk_scene::Rect) -> bool {
+    actual.is_empty()
+        || (actual.x >= allowed.x - 1.0
+            && actual.y >= allowed.y - 1.0
+            && actual.max_x() <= allowed.max_x() + 1.0
+            && actual.max_y() <= allowed.max_y() + 1.0)
+}
+
+fn rect_area(r: ctk_scene::Rect) -> f32 { r.width.max(0.0) * r.height.max(0.0) }
+
+fn covered_union_area(rects: &[ctk_scene::Rect], required: ctk_scene::Rect) -> f32 {
+    if required.is_empty() { return 0.0; }
+    let clipped: Vec<ctk_scene::Rect> = rects.iter()
+        .map(|r| r.intersect(required))
+        .filter(|r| !r.is_empty())
+        .collect();
+    if clipped.is_empty() { return 0.0; }
+    let mut xs = Vec::with_capacity(clipped.len() * 2);
+    let mut ys = Vec::with_capacity(clipped.len() * 2);
+    for r in &clipped {
+        xs.push(r.x);
+        xs.push(r.max_x());
+        ys.push(r.y);
+        ys.push(r.max_y());
+    }
+    xs.sort_by(f32::total_cmp);
+    xs.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+    ys.sort_by(f32::total_cmp);
+    ys.dedup_by(|a, b| (*a - *b).abs() <= 1e-4);
+    let mut area = 0.0f32;
+    for wx in xs.windows(2) {
+        let cx = (wx[0] + wx[1]) * 0.5;
+        let dx = wx[1] - wx[0];
+        for wy in ys.windows(2) {
+            let cy = (wy[0] + wy[1]) * 0.5;
+            if clipped.iter().any(|r| r.x <= cx && cx <= r.max_x() && r.y <= cy && cy <= r.max_y()) {
+                area += dx * (wy[1] - wy[0]);
+            }
+        }
+    }
+    area
+}
+
+fn assert_covers_rect(rects: &[ctk_scene::Rect], required: ctk_scene::Rect, label: &str) {
+    if required.is_empty() { return; }
+    let u = union_rects(rects);
+    assert!(
+        !u.is_empty()
+            && u.x <= required.x + 1.0
+            && u.y <= required.y + 1.0
+            && u.max_x() >= required.max_x() - 1.0
+            && u.max_y() >= required.max_y() - 1.0,
+        "{label}: dirty union {u:?} does not cover {required:?} (rects={rects:?})"
+    );
+    let covered_area = covered_union_area(rects, required);
+    let required_area = rect_area(required);
+    assert!(
+        covered_area >= required_area - 2.0,
+        "{label}: exact union area {covered_area} < required area {required_area} (rects={rects:?}, required={required:?})",
+    );
+}
+
+fn world_translation(transforms: &ctk_scene::TransformTree, mut id: ctk_scene::TransformId) -> [f32; 2] {
+    let mut sum = [0.0f32, 0.0];
+    while let Some(node) = transforms.get(id) {
+        sum[0] += node.translation[0];
+        sum[1] += node.translation[1];
+        let Some(parent) = node.parent else { break };
+        id = parent;
+    }
+    sum
+}
+
+fn glass_panels(built: &crate::BuiltScene) -> Vec<(ctk_scene::Rect, ctk_scene::EffectId)> {
+    built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+        DrawCmd::GlassPanel { rect, transform, effect, .. } => {
+            let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+            Some((rect.translate(dx, dy), *effect))
+        }
+        _ => None,
+    }).collect()
+}
+
+fn sheet_glass_rect(built: &crate::BuiltScene, open_size: [f32; 2]) -> Option<ctk_scene::Rect> {
+    glass_panels(built).into_iter()
+        .map(|(r, _)| r)
+        .find(|r| (r.width - open_size[0]).abs() <= 2.0 && (r.height - open_size[1]).abs() <= 2.0)
+}
+
+#[test]
+fn retained_phone_sheets_menu_slide_and_name_bar_fade_do_not_rebuild_and_bound_damage() {
+    let box100 = ctk_scene::Rect::new(0.0, 0.0, 100.0, 100.0);
+    let gap_strips = [
+        ctk_scene::Rect::new(0.0, 0.0, 60.0, 100.0),
+        ctk_scene::Rect::new(10.0, 0.0, 60.0, 100.0),
+        ctk_scene::Rect::new(90.0, 0.0, 10.0, 100.0),
+    ];
+    assert!(
+        (covered_union_area(&gap_strips, box100) - 8_000.0).abs() < 1.0,
+        "exact 2D union must report 8000 (not 13000) when [70,90) gap exists"
+    );
+
+    let elev = &layer_ui_kit::CAPY_METRICS.elevation;
+    let pad = layer_ui_kit::CAPY_METRICS.dirty_expand_pad + 2.0;
+
+    let mut ls = PhoneHarness::new(Platform::Android, [844.0, 422.0], 1.0, WorkspacePreset::Illustrator);
+    ls.host.set_reduced_motion(false);
+    let vp_ls = ctk_scene::Rect::from_size(ls.viewport);
+    assert!(ls.snap.bar_view(CanvasBarSlot::Settings).is_some(), "Paint exposes tool settings bar");
+    let settings_bar_allowed = ls.snap.bar_presentation(CanvasBarSlot::Settings)
+        .and_then(|p| p.layout)
+        .map(|l| elev.shadow_bounds(layer_ui_kit::bounds_to_rect(l.bounds), false).expand(pad).intersect(vp_ls))
+        .unwrap_or(ctk_scene::Rect::ZERO);
+    let brushes_tile = ls.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }))
+        .map(|t| t.id).expect("brushes tile");
+    let ls_open_rect = layer_ui_kit::bounds_to_rect(ls.layout().sheet_layout(false).open);
+    let ls_open_size = [ls_open_rect.width, ls_open_rect.height];
+    ls.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: brushes_tile } }]);
+    let first_open = ls.frame();
+    let mut prev_sheet = sheet_glass_rect(&first_open, ls_open_size).expect("initial open sheet glass");
+    let mut open_rebuilds = Vec::new();
+    let mut open_frames = 0usize;
+    for _ in 0..6 {
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| ls.frame());
+        assert!(!built.scene.full_redraw, "landscape Brushes open frame must not full_redraw");
+        open_rebuilds.extend(mounted);
+        let cur_sheet = sheet_glass_rect(&built, ls_open_size).unwrap_or(prev_sheet);
+        let moved = (cur_sheet.x - prev_sheet.x).abs() > 0.5 || (cur_sheet.y - prev_sheet.y).abs() > 0.5;
+        let moved_union = prev_sheet.union(cur_sheet).intersect(vp_ls);
+        let allowed = elev.shadow_bounds(prev_sheet.union(cur_sheet), false).expand(pad).intersect(vp_ls);
+        let sliders_band = ctk_scene::Rect::new(0.0, 0.0, 120.0, ls.viewport[1]);
+        if moved && !moved_union.is_empty() {
+            open_frames += 1;
+            assert!(!built.scene.dirty_rects.is_empty(), "moving open frame must emit nonzero damage");
+            for r in &built.scene.dirty_rects {
+                assert!(
+                    rect_within(*r, allowed) || rect_within(*r, sliders_band) || rect_within(*r, settings_bar_allowed),
+                    "open dirty {r:?} outside old∪new {allowed:?}, sliders, or settings bar {settings_bar_allowed:?}"
+                );
+            }
+            assert_covers_rect(&built.scene.dirty_rects, moved_union, "landscape Brushes open");
+        }
+        prev_sheet = cur_sheet;
+    }
+    assert!(open_frames > 0, "landscape Brushes open must emit animated frames");
+    assert!(open_rebuilds.is_empty(), "landscape Brushes open frames 1..N must rebuild 0 components (including SettingsBar), got {open_rebuilds:?}");
+
+    ls.now += 1_000 * MS;
+    let settled_open = ls.frame();
+    let mut prev_close = sheet_glass_rect(&settled_open, ls_open_size).expect("settled landscape Brushes glass");
+    let sliders_band = ctk_scene::Rect::new(0.0, 0.0, 120.0, ls.viewport[1]);
+    ls.apply([UiAction::Phone { action: PhoneAction::DismissSheet }]);
+    let first_close = ls.frame();
+    if let Some(r) = sheet_glass_rect(&first_close, ls_open_size) {
+        prev_close = r;
+    }
+    let mut close_rebuilds = Vec::new();
+    let mut close_frames = 0usize;
+    for _ in 0..8 {
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| ls.frame());
+        assert!(!built.scene.full_redraw, "landscape Brushes close frame must not full_redraw");
+        close_rebuilds.extend(mounted);
+        let cur_close = sheet_glass_rect(&built, ls_open_size).unwrap_or(ctk_scene::Rect::ZERO);
+        let moved = !cur_close.is_empty() && ((cur_close.x - prev_close.x).abs() > 0.5 || (cur_close.y - prev_close.y).abs() > 0.5);
+        let moved_union = prev_close.union(cur_close).intersect(vp_ls);
+        let close_allowed = elev.shadow_bounds(prev_close.union(cur_close), false).expand(pad).intersect(vp_ls);
+        if moved && !moved_union.is_empty() {
+            close_frames += 1;
+            assert!(!built.scene.dirty_rects.is_empty(), "moving close frame must emit nonzero damage");
+            for r in &built.scene.dirty_rects {
+                assert!(
+                    rect_within(*r, close_allowed) || rect_within(*r, sliders_band) || rect_within(*r, settings_bar_allowed),
+                    "landscape Brushes close dirty {r:?} outside old∪new {close_allowed:?}, sliders, or settings bar {settings_bar_allowed:?}"
+                );
+            }
+            assert_covers_rect(&built.scene.dirty_rects, moved_union, "landscape Brushes close");
+        }
+        prev_close = cur_close;
+    }
+    assert!(close_frames > 0, "landscape Brushes close must emit animated frames");
+    assert!(close_rebuilds.is_empty(), "landscape Brushes close frames 1..N must rebuild 0 components, got {close_rebuilds:?}");
+
+    let mut pt = PhoneHarness::new(Platform::Android, [412.0, 869.0], 1.0, WorkspacePreset::Illustrator);
+    pt.host.set_reduced_motion(false);
+    pt.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    pt.now += 1_000 * MS;
+    let _ = pt.frame();
+    let file_pos = pt.snap.phone_menu.as_deref().unwrap().pages[0].sections.iter().enumerate()
+        .find_map(|(si, sec)| sec.iter().enumerate().find_map(|(ri, row)| row.target.is_some().then_some([si, ri])))
+        .expect("submenu row");
+    let list_vp = pt.host.latest_layout().scroll_bindings
+        .get(&crate::panel_ctx::scroll_keys::OverlayScroll::PhoneMenu.key())
+        .expect("menu list viewport").viewport_rect;
+    let pane_allowed = list_vp.expand(pad);
+    let push_acts = pt.tap(PhoneHarness::center(pt.menu_part_rect(PhoneMenuPart::Row(file_pos)).unwrap()));
+    for a in push_acts { pt.session.dispatch(a).unwrap(); }
+    pt.publish();
+    let mut push_built = pt.frame();
+    let mut push_motion = ctk::CompositorMotionState::default();
+    push_motion.sync_from(&push_built.motion);
+    let mut push_rebuilds = Vec::new();
+    let mut push_frames = 0usize;
+    for _ in 0..8 {
+        let was_active = push_motion.is_active();
+        let step = push_motion.apply_and_step(pt.now + 16 * MS, &mut push_built.scene);
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| pt.frame());
+        assert!(!built.scene.full_redraw, "portrait File push frame must not full_redraw");
+        push_rebuilds.extend(mounted);
+        let all_dirty: Vec<_> = step.dirty_rects.iter().chain(&built.scene.dirty_rects).copied().collect();
+        if was_active {
+            push_frames += 1;
+            assert!(!all_dirty.is_empty(), "active File push frame must emit nonzero damage");
+            for r in &all_dirty {
+                assert!(rect_within(*r, pane_allowed), "portrait File push dirty {r:?} outside pane {pane_allowed:?}");
+            }
+            assert_covers_rect(&all_dirty, list_vp, "portrait File push");
+        }
+    }
+    assert!(push_frames > 0, "portrait File push must emit animated frames");
+    assert!(push_rebuilds.is_empty(), "portrait File push frames 1..N must rebuild 0 components, got {push_rebuilds:?}");
+
+    pt.now += 1_000 * MS;
+    let _ = pt.frame();
+    let back_acts = pt.tap(PhoneHarness::center(pt.menu_part_rect(PhoneMenuPart::Back).expect("menu back")));
+    for a in back_acts { pt.session.dispatch(a).unwrap(); }
+    pt.publish();
+    let mut back_built = pt.frame();
+    let mut back_motion = ctk::CompositorMotionState::default();
+    back_motion.sync_from(&back_built.motion);
+    let mut back_rebuilds = Vec::new();
+    let mut back_frames = 0usize;
+    for _ in 0..8 {
+        let was_active = back_motion.is_active();
+        let step = back_motion.apply_and_step(pt.now + 16 * MS, &mut back_built.scene);
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| pt.frame());
+        assert!(!built.scene.full_redraw, "portrait File back frame must not full_redraw");
+        back_rebuilds.extend(mounted);
+        let all_dirty: Vec<_> = step.dirty_rects.iter().chain(&built.scene.dirty_rects).copied().collect();
+        if was_active {
+            back_frames += 1;
+            assert!(!all_dirty.is_empty(), "active File back frame must emit nonzero damage");
+            for r in &all_dirty {
+                assert!(rect_within(*r, pane_allowed), "portrait File back dirty {r:?} outside pane {pane_allowed:?}");
+            }
+            assert_covers_rect(&all_dirty, list_vp, "portrait File back");
+        }
+    }
+    assert!(back_frames > 0, "portrait File back must emit animated frames");
+    assert!(back_rebuilds.is_empty(), "portrait File back frames 1..N must rebuild 0 components, got {back_rebuilds:?}");
+
+    pt.now += 1_000 * MS;
+    let _ = pt.frame();
+    let push2 = pt.tap(PhoneHarness::center(pt.menu_part_rect(PhoneMenuPart::Row(file_pos)).unwrap()));
+    pt.apply(push2);
+    pt.now += 1_000 * MS;
+    let _ = pt.frame();
+    let swipe_y = list_vp.y + list_vp.height * 0.5;
+    let _ = pt.touch(77, PointerPhase::Down, [list_vp.x + 20.0, swipe_y], 2);
+    let _ = pt.touch(77, PointerPhase::Move, [list_vp.x + 60.0, swipe_y], 12);
+    let _ = pt.frame();
+    let mut held_swipe_rebuilds = Vec::new();
+    let mut held_swipe_frames = 0usize;
+    for dx in [110.0f32, 160.0, 210.0] {
+        let _ = pt.touch(77, PointerPhase::Move, [list_vp.x + dx, swipe_y], 12);
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| pt.frame());
+        assert!(!built.scene.full_redraw, "held menu swipe back frame must not full_redraw");
+        held_swipe_rebuilds.extend(mounted);
+        assert!(!built.scene.dirty_rects.is_empty(), "held menu swipe back must emit pane damage at dx={dx}");
+        for r in &built.scene.dirty_rects {
+            assert!(rect_within(*r, pane_allowed), "held menu swipe back dirty {r:?} outside pane {pane_allowed:?}");
+        }
+        assert_covers_rect(&built.scene.dirty_rects, list_vp, "held menu swipe back");
+        held_swipe_frames += 1;
+    }
+    assert_eq!(held_swipe_frames, 3);
+    assert!(held_swipe_rebuilds.is_empty(), "held menu swipe back (40->190px) must rebuild 0 components, got {held_swipe_rebuilds:?}");
+    let swipe_up = pt.touch(77, PointerPhase::Up, [list_vp.x + 220.0, swipe_y], 12);
+    for a in swipe_up.into_ui_actions() { pt.session.dispatch(a).unwrap(); }
+    pt.publish();
+    let mut swipe_built = pt.frame();
+    let mut swipe_motion = ctk::CompositorMotionState::default();
+    swipe_motion.sync_from(&swipe_built.motion);
+    let mut swipe_rebuilds = Vec::new();
+    let mut swipe_frames = 0usize;
+    for _ in 0..8 {
+        let was_active = swipe_motion.is_active();
+        let step = swipe_motion.apply_and_step(pt.now + 16 * MS, &mut swipe_built.scene);
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| pt.frame());
+        assert!(!built.scene.full_redraw, "menu swipe back frame must not full_redraw");
+        swipe_rebuilds.extend(mounted);
+        let all_dirty: Vec<_> = step.dirty_rects.iter().chain(&built.scene.dirty_rects).copied().collect();
+        if was_active {
+            swipe_frames += 1;
+            assert!(!all_dirty.is_empty(), "active menu swipe back settle frame must emit nonzero damage");
+            for r in &all_dirty {
+                assert!(rect_within(*r, pane_allowed), "menu swipe back dirty {r:?} outside pane {pane_allowed:?}");
+            }
+            assert_covers_rect(&all_dirty, list_vp, "menu swipe back settle");
+        }
+    }
+    assert!(swipe_frames > 0, "menu swipe back settle must emit nonzero pane damage");
+    assert!(swipe_rebuilds.is_empty(), "menu swipe back frames 1..N must rebuild 0 components, got {swipe_rebuilds:?}");
+
+    let mut nb = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    nb.host.set_reduced_motion(false);
+    nb.configure_two_workspaces();
+    let vp_nb = ctk_scene::Rect::from_size(nb.viewport);
+    let nb_settings_rect = nb.snap.bar_presentation(CanvasBarSlot::Settings)
+        .and_then(|p| p.layout)
+        .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
+        .expect("Paint settings bar rect");
+    let nb_name_rect = layer_ui_kit::components::phone_sheet::WorkspaceNameBarState::default()
+        .place(layer_ui_kit::bounds_to_rect(nb.layout().clear_area), &layer_ui_kit::CapyTheme::light_default(), &["Sketch", "Paint"]);
+    let fade_required = nb_name_rect.union(nb_settings_rect).intersect(vp_nb);
+    let fade_allowed = elev.shadow_bounds(fade_required, false).expand(pad).intersect(vp_nb);
+    let grid = nb.layout().grid;
+    let start = [grid.x + grid.width * 0.5, grid.y + grid.height * 0.5];
+    let _ = nb.touch(91, PointerPhase::Down, start, 2);
+    let _ = nb.touch(91, PointerPhase::Move, [start[0] - 40.0, start[1]], 16);
+    let _ = nb.touch(91, PointerPhase::Move, [start[0] - 10.0, start[1]], 16);
+    let _ = nb.touch(91, PointerPhase::Up, [start[0] - 10.0, start[1]], 16);
+    nb.now += 800 * MS;
+    let _ = nb.frame();
+    let wake = nb.host.next_timer_ns().expect("name bar hold timer");
+    nb.now = wake + MS;
+    let _ = nb.host.tick_timers(nb.now);
+    let mut fade_built = nb.frame();
+    let mut fade_motion = ctk::CompositorMotionState::default();
+    fade_motion.sync_from(&fade_built.motion);
+    let mut fade_rebuilds = Vec::new();
+    let mut fade_frames = 0usize;
+    for _ in 0..6 {
+        let was_active = fade_motion.is_active();
+        let step = fade_motion.apply_and_step(nb.now + 16 * MS, &mut fade_built.scene);
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| nb.frame());
+        assert!(!built.scene.full_redraw, "name bar fade frame must not full_redraw");
+        fade_rebuilds.extend(mounted);
+        let all_dirty: Vec<_> = step.dirty_rects.iter().chain(&built.scene.dirty_rects).copied().collect();
+        if was_active {
+            fade_frames += 1;
+            assert!(!all_dirty.is_empty(), "active name bar fade frame must emit nonzero damage");
+            for r in &all_dirty {
+                assert!(rect_within(*r, fade_allowed), "name bar fade dirty {r:?} outside bar band {fade_allowed:?}");
+            }
+            assert_covers_rect(&all_dirty, nb_name_rect, "name bar fade covers name bar");
+            assert_covers_rect(&all_dirty, nb_settings_rect, "name bar fade covers settings bar");
+        }
+    }
+    assert!(fade_frames > 0, "name bar fade must emit animated frames");
+    assert!(fade_rebuilds.is_empty(), "name bar fade frames 1..N must rebuild 0 components (including SettingsBar), got {fade_rebuilds:?}");
+
+    let mut srch = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    srch.host.set_reduced_motion(false);
+    srch.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    let _ = srch.frame();
+    let mut search_rebuilds = Vec::new();
+    for _ in 0..6 {
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| srch.frame());
+        assert!(!built.scene.full_redraw, "phone Search sheet open frame must not full_redraw");
+        search_rebuilds.extend(mounted);
+    }
+    assert!(search_rebuilds.is_empty(), "phone Search sheet frames 1..N must rebuild 0 components, got {search_rebuilds:?}");
+
+    let mut cp = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    cp.host.set_reduced_motion(false);
+    cp.apply([UiAction::Invoke { command: CommandId::SelectAll }]);
+    cp.apply([UiAction::Invoke { command: CommandId::ShrinkSelection }]);
+    let _ = cp.frame();
+    let mut cp_rebuilds = Vec::new();
+    for _ in 0..6 {
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| cp.frame());
+        assert!(!built.scene.full_redraw, "phone CanvasPanel open frame must not full_redraw");
+        cp_rebuilds.extend(mounted);
+    }
+    assert!(cp_rebuilds.is_empty(), "phone CanvasPanel frames 1..N must rebuild 0 components, got {cp_rebuilds:?}");
+}
+
+#[test]
+fn landscape_right_edge_brushes_sheet_grip_title_drag_and_fling() {
+    let mut h = PhoneHarness::new(Platform::Android, [844.0, 422.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_reduced_motion(false);
+    let brushes_tile = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }))
+        .map(|t| t.id).expect("brushes tile");
+    h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: brushes_tile } }]);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let open_rect = h.host.target_rect(crate::TargetQuery::Drawer).expect("landscape Brushes drawer");
+
+    let grip = h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).expect("landscape grip hit");
+    let _ = h.tap(PhoneHarness::center(grip));
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let expanded_rect = h.host.target_rect(crate::TargetQuery::Drawer).expect("expanded landscape Brushes");
+    assert!(expanded_rect.width > open_rect.width + 20.0, "grip tap expands right-edge sheet: open={open_rect:?} expanded={expanded_rect:?}");
+
+    let _ = h.tap(PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap()));
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+
+    let grip_pt = PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap());
+    let _ = h.touch(61, PointerPhase::Down, grip_pt, 2);
+    let _ = h.touch(61, PointerPhase::Move, [grip_pt[0] - 180.0, grip_pt[1]], 16);
+    let _ = h.touch(61, PointerPhase::Up, [grip_pt[0] - 240.0, grip_pt[1]], 16);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let dragged_exp = h.host.target_rect(crate::TargetQuery::Drawer).unwrap();
+    assert!(dragged_exp.width > open_rect.width + 20.0, "grip drag left reaches expanded stop: {dragged_exp:?}");
+
+    let header_pt = [dragged_exp.x + 80.0, dragged_exp.y + 18.0];
+    let _ = h.touch(62, PointerPhase::Down, header_pt, 2);
+    let _ = h.touch(62, PointerPhase::Move, [header_pt[0] + 120.0, header_pt[1]], 10);
+    let title_close: Vec<_> = h.touch(62, PointerPhase::Up, [header_pt[0] + 420.0, header_pt[1]], 10).into_ui_actions().collect();
+    assert!(title_close.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })), "title drag closes landscape sheet: {title_close:?}");
+
+    h.apply(title_close);
+    h.apply([UiAction::Phone { action: PhoneAction::ActivateTile { id: brushes_tile } }]);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    let fling_pt = PhoneHarness::center(h.workspace_part_rect(|p| matches!(p, crate::workspace::WorkspacePart::PhoneSheetGrip { .. })).unwrap());
+    let _ = h.touch(63, PointerPhase::Down, fling_pt, 2);
+    let _ = h.touch(63, PointerPhase::Move, [fling_pt[0] + 60.0, fling_pt[1]], 10);
+    let fling: Vec<_> = h.touch(63, PointerPhase::Up, [fling_pt[0] + 240.0, fling_pt[1]], 10).into_ui_actions().collect();
+    assert!(fling.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::DismissSheet })), "right-edge fling closes landscape sheet: {fling:?}");
+}
+
+#[test]
+fn edge_slider_rapid_regrab_during_peek_changes_value() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_reduced_motion(false);
+    let initial = h.snap.brush.brush.diameter;
+    let rest_thumb = PhoneHarness::center(h.part_rect(PhonePart::Slider(0)).expect("resting thumb"));
+    let track = h.part_rect(PhonePart::SliderTrack(0)).expect("resting track");
+    let _ = h.tap([track.x + track.width * 0.5, track.y + 4.0]);
+    h.now += 100 * MS;
+    let _ = h.frame();
+    let _ = h.touch(71, PointerPhase::Down, rest_thumb, 2);
+    let mv: Vec<_> = h.touch(71, PointerPhase::Move, [rest_thumb[0], rest_thumb[1] - 50.0], 16).into_ui_actions().collect();
+    let up: Vec<_> = h.touch(71, PointerPhase::Up, [rest_thumb[0], rest_thumb[1] - 50.0], 16).into_ui_actions().collect();
+    h.apply(mv.into_iter().chain(up));
+    assert!(h.snap.brush.brush.diameter > initial, "rapid re-grab during peek must adjust value immediately");
+}
+
+#[test]
+fn phone_pager_early_commit_turn_generation_and_filter_scope_menu() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_reduced_motion(false);
+    h.configure_two_workspaces();
+    let grid = h.layout().grid;
+    let start = [grid.x + grid.width * 0.5, grid.y + grid.height * 0.5];
+    let _ = h.touch(81, PointerPhase::Down, start, 2);
+    let _ = h.touch(81, PointerPhase::Move, [start[0] - 40.0, start[1]], 16);
+    let _ = h.touch(81, PointerPhase::Move, [start[0] - 140.0, start[1]], 16);
+    let acts: Vec<_> = h.touch(81, PointerPhase::Up, [start[0] - 140.0, start[1]], 16).into_ui_actions().collect();
+    assert!(acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } if target == "paint")));
+    let mut committed = (*h.snap).clone();
+    Arc::make_mut(&mut committed.layout).workspace_id = Some("paint".into());
+    {
+        let layout = Arc::make_mut(&mut committed.layout);
+        layout.phone.pending_workspace_switch = None;
+        layout.phone.last_workspace_switch = Some(layer_ui::PhoneWorkspaceSwitchEvent {
+            seq: 1,
+            from_index: 0,
+            target_index: 1,
+            outcome: layer_ui::PhoneWorkspaceSwitchOutcome::Committed,
+        });
+    }
+    h.now += 16 * MS;
+    h.host.update_snapshot(Arc::new(committed), h.now);
+    let _ = h.frame();
+    h.now += 800 * MS;
+    let _ = h.frame();
+    assert!(h.host.next_timer_ns().is_some(), "name bar hold arms after settled committed switch");
+
+    let mut turned = (*h.snap).clone();
+    turned.phone_turn_generation = turned.phone_turn_generation.wrapping_add(1);
+    h.host.update_snapshot(Arc::new(turned), h.now + 16 * MS);
+    assert!(!h.host.has_active_drag());
+
+    let mut fh = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    fh.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "threshold".into() } }]);
+    fh.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let menu_hit = fh.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        matches!(
+            fh.host.latest_layout().parts.phone_menu(*hit),
+            Some(PhoneMenuPart::FooterAction(layer_ui_kit::components::header::PhoneFooterTarget::Menu(_)))
+        ).then_some(*r)
+    }).expect("filter menu button in covering sheet footer");
+    let down = fh.touch(82, PointerPhase::Down, PhoneHarness::center(menu_hit), 2);
+    assert!(down.popup_changed || fh.host.active_menu_popup().is_some(), "tapping footer scope button opens filter scope popup");
+    let _ = fh.touch(82, PointerPhase::Up, PhoneHarness::center(menu_hit), 16);
+}
+
+#[test]
+fn steer7_sliders_gesture_inset_rail_grab_reorder_turn_and_midpoint_slots() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.set_insets(ctk::WindowInsets {
+        system_gestures: ctk::EdgeInsets { left: 24.0, right: 24.0, ..Default::default() },
+        ..Default::default()
+    });
+    let track_r = h.part_rect(PhonePart::SliderTrack(0)).expect("resting slider track hit under 24px gesture inset");
+    let thumb_r = h.part_rect(PhonePart::Slider(0)).expect("resting slider thumb hit under 24px gesture inset");
+    let a11y_tree = h.host.build_accessibility_tree();
+    let slider_val = |author: &str| a11y_tree.nodes.iter()
+        .find(|(_, n)| n.author_id() == Some(author))
+        .and_then(|(_, n)| n.value())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let (v0, v1) = (slider_val("phone-slider-0"), slider_val("phone-slider-1"));
+    assert!(v0.ends_with("px") && !v0.contains("pxpx"), "size slider a11y value must not double unit: {v0:?}");
+    assert!(v1.ends_with('%') && !v1.contains("%%"), "strength slider a11y value must not double unit: {v1:?}");
+    let away = if (track_r.y + 6.0 - (thumb_r.y + thumb_r.height * 0.5)).abs() > thumb_r.height {
+        [track_r.x + track_r.width * 0.5, track_r.y + 6.0]
+    } else {
+        [track_r.x + track_r.width * 0.5, track_r.max_y() - 6.0]
+    };
+    assert!(!thumb_r.contains(away), "press point is on rail away from thumb");
+    let before = h.snap.brush.brush.diameter;
+    let d1 = h.touch(31, PointerPhase::Down, away, 2);
+    assert!(d1.consumed, "pressing rail away from thumb grabs immediately");
+    let m1 = h.touch(31, PointerPhase::Move, [away[0], away[1] - 36.0], 16);
+    let u1 = h.touch(31, PointerPhase::Up, [away[0], away[1] - 36.0], 16);
+    let drag_acts: Vec<_> = d1.into_ui_actions().chain(m1.into_ui_actions()).chain(u1.into_ui_actions()).collect();
+    assert!(drag_acts.iter().any(|a| matches!(a, UiAction::ToolbarEdit { .. })), "dragging after rail press updates brush setting immediately");
+    h.apply(drag_acts);
+    assert!((h.snap.brush.brush.diameter - before).abs() > 0.01, "rail press + drag changes diameter");
+
+    h.now += 2_000 * MS;
+    let _ = h.frame();
+    let track2 = h.part_rect(PhonePart::SliderTrack(0)).expect("settled rail");
+    let thumb2 = h.part_rect(PhonePart::Slider(0)).expect("settled thumb");
+    let away2 = if (track2.y + 6.0 - (thumb2.y + thumb2.height * 0.5)).abs() > thumb2.height {
+        [track2.x + track2.width * 0.5, track2.y + 6.0]
+    } else {
+        [track2.x + track2.width * 0.5, track2.max_y() - 6.0]
+    };
+    let diam_before_tap = h.snap.brush.brush.diameter;
+    let td = h.touch(32, PointerPhase::Down, away2, 2);
+    let tu = h.touch(32, PointerPhase::Up, away2, 16);
+    h.apply(td.into_ui_actions().chain(tu.into_ui_actions()));
+    assert!((h.snap.brush.brush.diameter - diam_before_tap).abs() < 0.01, "stationary rail tap does not change diameter");
+    assert!(h.host.next_timer_ns().is_some(), "stationary rail tap arms timed peek");
+
+    let mut rh = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let t0_id = rh.snap.phone_bar.as_deref().unwrap().tiles[0].id;
+    let t0 = rh.part_rect(PhonePart::Tile(t0_id)).expect("tile 0");
+    let t1_id = rh.snap.phone_bar.as_deref().unwrap().tiles[1].id;
+    let t1 = rh.part_rect(PhonePart::Tile(t1_id)).expect("tile 1");
+    let _ = rh.touch(40, PointerPhase::Down, PhoneHarness::center(t0), 2);
+    rh.now += ctk::LONG_PRESS_NS + MS;
+    let _ = rh.host.tick_timers(rh.now);
+    let leading_half = [t1.x + t1.width * 0.25, t1.y + t1.height * 0.5];
+    let _ = rh.touch(40, PointerPhase::Move, leading_half, 16);
+    let drop_lead = rh.touch(40, PointerPhase::Up, leading_half, 16);
+    assert!(
+        drop_lead.ui_actions().all(|a| !matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { .. } })),
+        "dropping tile 0 on tile 1 leading half leaves order unchanged"
+    );
+
+    let _ = rh.touch(41, PointerPhase::Down, PhoneHarness::center(t0), 2);
+    rh.now += ctk::LONG_PRESS_NS + MS;
+    let _ = rh.host.tick_timers(rh.now);
+    let trailing_half = [t1.x + t1.width * 0.75, t1.y + t1.height * 0.5];
+    let _ = rh.touch(41, PointerPhase::Move, trailing_half, 16);
+    let drop_trail = rh.touch(41, PointerPhase::Up, trailing_half, 16);
+    assert!(
+        drop_trail.ui_actions().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { tile, .. } } if *tile == t0_id)),
+        "dropping tile 0 on tile 1 trailing half emits MoveTool"
+    );
+
+    let _ = rh.touch(42, PointerPhase::Down, PhoneHarness::center(t0), 2);
+    rh.now += ctk::LONG_PRESS_NS + MS;
+    let _ = rh.host.tick_timers(rh.now);
+    let _ = rh.touch(42, PointerPhase::Move, trailing_half, 16);
+    let mut turned = (*rh.snap).clone();
+    turned.phone_turn_generation = turned.phone_turn_generation.wrapping_add(1);
+    rh.host.update_snapshot(Arc::new(turned), rh.now + 8 * MS);
+    let _ = rh.frame();
+    let drop_after_turn = rh.touch(42, PointerPhase::Up, trailing_half, 16);
+    assert!(
+        drop_after_turn.ui_actions().all(|a| !matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { .. } })),
+        "180 degree same-size turn cancels active tile reorder cleanly"
+    );
+}
+
+#[test]
+fn steer7_insert_tools_landscape_form_editor_insets_and_split_window_pills() {
+    let mut it = PhoneHarness::new(Platform::Android, [844.0, 390.0], 1.0, WorkspacePreset::Illustrator);
+    assert!(it.snap.phone_bar.as_deref().unwrap().tiles.len() >= 7);
+    it.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
+    let built_it = it.frame();
+    let tree_it = it.host.build_accessibility_tree();
+    let has_search_or_choice = tree_it.nodes.iter().any(|(_, n)| {
+        matches!(n.role(), accesskit::Role::Search | accesskit::Role::TextInput | accesskit::Role::CheckBox | accesskit::Role::Button)
+            && n.bounds().is_some_and(|b| b.y0 >= 60.0 && b.y1 <= 390.0)
+    });
+    assert!(has_search_or_choice, "Insert Tools at 844x390 landscape renders form search and choices");
+    assert!(
+        built_it.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })),
+        "Insert Tools at 844x390 renders grid preview alongside form"
+    );
+
+    let mut ed = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    ed.set_insets(ctk::WindowInsets {
+        system_gestures: ctk::EdgeInsets { left: 24.0, right: 24.0, ..Default::default() },
+        ..Default::default()
+    });
+    ed.apply([UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }]);
+    let pres = crate::overlays::presentation(Some(&ed.snap), ed.host.resolved_layout(), ed.viewport, layer_ui::DialogRole::Editor);
+    match pres {
+        layer_ui::DialogPresentation::Page(b) | layer_ui::DialogPresentation::CanvasPanel(b) => {
+            assert!(b.x >= 24.0 - 0.5, "phone editor page honours left 24px gesture inset: {b:?}");
+            assert!(b.x + b.width <= 390.0 - 24.0 + 0.5, "phone editor page honours right 24px gesture inset: {b:?}");
+        }
+        other => panic!("expected phone page presentation, got {other:?}"),
+    }
+
+    let mut split = PhoneHarness::new(Platform::Gtk, [400.0, 844.0], 1.0, WorkspacePreset::Painter);
+    let order = ctk::WindowControlOrder::from_decoration_layout("close:minimize,maximize").unwrap();
+    split.host.set_window_control_order(order);
+    split.settle();
+    let layout = split.layout();
+    assert!(layout.window_pills[0].is_some() && layout.window_pills[1].is_some(), "split order renders both left and right pills: {:?}", layout.window_pills);
+    let close_r = split.part_rect(PhonePart::WindowControl(ctk::WindowControlButton::Close)).expect("Close hit");
+    let min_r = split.part_rect(PhonePart::WindowControl(ctk::WindowControlButton::Minimize)).expect("Minimize hit");
+    let max_r = split.part_rect(PhonePart::WindowControl(ctk::WindowControlButton::Maximize)).expect("Maximize hit");
+    assert!(close_r.max_x() < min_r.x && min_r.max_x() <= max_r.x + 1.0, "controls split across left and right pills");
+}
+
+#[test]
+fn steer7_landscape_filter_footer_expand_popup_cancels_pager_and_tablet_inset() {
+    let mut fh = PhoneHarness::new(Platform::Android, [1280.0, 340.0], 1.0, WorkspacePreset::Illustrator);
+    fh.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "threshold".into() } }]);
+    fh.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let has_footer_open = fh.host.latest_layout().hits.iter().any(|(_, hit)| {
+        matches!(fh.host.latest_layout().parts.phone_menu(*hit), Some(PhoneMenuPart::FooterAction(_)))
+    });
+    assert!(
+        !has_footer_open,
+        "uncovered open-stop landscape Menu leaves filter bar on canvas: bar={:?} open={:?}",
+        fh.snap.bar_presentation(CanvasBarSlot::Settings).and_then(|p| p.layout),
+        fh.layout().sheet_layout(false).open,
+    );
+    let grip = fh.menu_part_rect(PhoneMenuPart::Grip).expect("landscape Menu grip");
+    let _ = fh.tap(PhoneHarness::center(grip));
+    fh.now += 600 * MS;
+    let _ = fh.frame();
+    let footer_targets: Vec<_> = fh.host.latest_layout().hits.iter().filter_map(|(_, hit)| match fh.host.latest_layout().parts.phone_menu(*hit) {
+        Some(PhoneMenuPart::FooterAction(t)) => Some(t),
+        _ => None,
+    }).collect();
+    assert!(
+        footer_targets.iter().any(|t| matches!(t, layer_ui_kit::components::header::PhoneFooterTarget::Segment { group: "filter-scope", .. }))
+            && footer_targets.iter().any(|t| matches!(t, layer_ui_kit::components::header::PhoneFooterTarget::Segment { group: "filter-cancel", .. }))
+            && footer_targets.iter().any(|t| matches!(t, layer_ui_kit::components::header::PhoneFooterTarget::Segment { group: "filter-apply", .. })),
+        "expanding landscape Menu over filter bar mounts scope and completion in sheet footer: {footer_targets:?}"
+    );
+
+    let mut ph = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    ph.configure_two_workspaces();
+    let grid = ph.layout().grid;
+    let start = [grid.x + grid.width * 0.5, grid.y + grid.height * 0.5];
+    let _ = ph.touch(51, PointerPhase::Down, start, 2);
+    let _ = ph.touch(51, PointerPhase::Move, [start[0] - 48.0, start[1]], 16);
+    assert!(ph.host.has_active_drag(), "workspace pager swipe is held");
+    let t0_id = ph.snap.phone_bar.as_deref().unwrap().tiles[0].id;
+    ph.host.set_focused_a11y_node_keyboard(Some(PhonePart::Tile(t0_id).node()));
+    let _ = ph.frame();
+    ph.now += 4 * MS;
+    let _ = ph.host.key_press(
+        &KeyPress { keysym: ctk::text_edit::KEYSYM_MENU, utf8: String::new(), modifiers: KeyModifiers::default() },
+        KeyPhase::Down(None),
+        ph.now,
+    );
+    assert!(ph.host.active_menu_popup().is_some(), "context popup opened");
+    let release = ph.touch(51, PointerPhase::Up, [start[0] - 200.0, start[1]], 16);
+    assert!(
+        release.ui_actions().all(|a| !matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { .. } })),
+        "opening popup cancels held pager swipe and prevents workspace switch"
+    );
+
+    let tablet_vp = [1024.0, 768.0];
+    let mut tab_session = test_session_with_preset(Platform::Android, [1024, 768], WorkspacePreset::Illustrator);
+    let mut tab_snap = apply_host_measurements(&mut tab_session, tablet_vp, 1.0, 1);
+    let mut tab_host = WorkspaceHost::with_platform(Platform::Android);
+    tab_host.set_accessibility_active(true);
+    let mut chrome = ctk::WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+    chrome.insets = ctk::WindowInsets {
+        safe_area: ctk::EdgeInsets { top: 28.0, ..Default::default() },
+        system_bars: ctk::EdgeInsets { top: 28.0, ..Default::default() },
+        system_bars_visible: true,
+        ..Default::default()
+    };
+    tab_host.set_window_chrome(chrome);
+    tab_host.update_snapshot(tab_snap.clone(), 0);
+    let before_built = tab_host.build_scene(tablet_vp, 1.0, Some(false), 16 * MS);
+    let measure_h = before_built.actions.iter().find_map(|a| match a {
+        UiAction::MeasureHeader { height, .. } => Some(*height),
+        _ => None,
+    }).expect("MeasureHeader emitted for 28px status bar");
+    let geom = tab_host.latest_layout().header_geometry.as_ref().expect("tablet header geometry");
+    assert_eq!(measure_h, layer_ui_kit::components::header::header_measured_height(geom, chrome));
+    assert!(measure_h >= geom.size.height() + 28.0 - 0.5);
+    for a in before_built.actions { tab_session.dispatch(a).unwrap(); }
+    tab_snap = snap_from(&mut tab_session, Some(&tab_snap), 3);
+    tab_host.update_snapshot(tab_snap, 32 * MS);
+    let _ = tab_host.build_scene(tablet_vp, 1.0, Some(false), 48 * MS);
+    let res = tab_host.resolved_layout().expect("resolved tablet layout");
+    assert!(res.phone.is_none());
+    for g in &res.groups {
+        assert!(g.bounds.y >= measure_h - 0.5, "dock group {:?} overlaps shifted tablet header (h={measure_h})", g.bounds);
+    }
+}
+
+#[test]
+fn steer7_unanchored_brush_settings_one_finger_drag_and_android_back_without_scrub() {
+    let mut dt_session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    dt_session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let dt_snap = apply_host_measurements(&mut dt_session, [1440.0, 900.0], 1.0, 1);
+    assert!(dt_snap.brush_settings.as_ref().is_some_and(|v| !v.phone && !v.anchored));
+    assert_eq!(crate::phone::active_sheet_in(&dt_snap), None, "desktop unanchored brush settings is not a phone sheet");
+
+    let mut ofd = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let mut ofd_id = ofd.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::OneFingerDrag }))
+        .map(|t| t.id);
+    if ofd_id.is_none() {
+        let mut ws = ofd.session.state().workspace.clone();
+        let mut grid = ws.layout.effective_phone_grid(WorkspacePreset::Illustrator).into_owned();
+        let next_id = grid.tiles.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        grid.tiles.push(layer_ui::PhoneGridTile {
+            id: next_id,
+            kind: PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::OneFingerDrag }),
+        });
+        ws.layout.phone_grid = Some(grid);
+        ofd.apply([UiAction::RestoreWorkspace { workspace: Box::new(ws) }]);
+        ofd_id = Some(next_id);
+    }
+    let ofd_id = ofd_id.expect("OneFingerDrag phone tile");
+    let ofd_r = ofd.part_rect(PhonePart::Tile(ofd_id)).expect("OneFingerDrag rect");
+    let tap_acts = ofd.tap(PhoneHarness::center(ofd_r));
+    assert!(ofd.host.active_menu_popup().is_none(), "OneFingerDrag tap does not open desktop popover");
+    assert!(
+        tap_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == ofd_id)),
+        "OneFingerDrag tap routes through PhoneAction::ActivateTile: {tap_acts:?}"
+    );
+    ofd.apply(tap_acts);
+    assert_eq!(ofd.snap.layout.phone.menu_navigation.current().page, Some(layer_ui::MenuPageId::OneFingerDrag));
+
+    ofd.apply([UiAction::Phone { action: PhoneAction::DismissSheet }]);
+    assert_eq!(ofd.snap.layout.phone.menu_navigation.current().page, None);
+    let node = PhonePart::Tile(ofd_id).node();
+    ofd.host.set_focused_a11y_node_keyboard(Some(node));
+    let _ = ofd.frame();
+    let enter = ofd.host.key_press(
+        &KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: "\r".into(), modifiers: KeyModifiers::default() },
+        KeyPhase::Down(None),
+        ofd.now + 10 * MS,
+    );
+    let key_acts: Vec<_> = enter.into_ui_actions().collect();
+    assert!(key_acts.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::ActivateTile { id } } if *id == ofd_id)));
+    ofd.apply(key_acts);
+    assert_eq!(ofd.snap.layout.phone.menu_navigation.current().page, Some(layer_ui::MenuPageId::OneFingerDrag));
+
+    let mut back = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    back.host.set_reduced_motion(false);
+    back.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    let dismiss = back.host.handle_back_gesture(BackGesture::Committed, back.now + 10 * MS);
+    assert!(
+        dismiss.ui_actions().all(|a| !matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })),
+        "Android Back dismisses open sheet before navigating to gallery"
+    );
+    back.apply(dismiss.into_ui_actions());
+    let t_go = back.now + 20 * MS;
+    let go_gallery = back.host.handle_back_gesture(BackGesture::Committed, t_go);
+    assert!(
+        go_gallery.ui_actions().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })),
+        "Android 12/13 Back without prior scrub navigates editor to gallery"
+    );
+    let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
+    assert!(
+        back.host.screen_switch().sample(t_go + 16 * MS, motion).active,
+        "Android 12/13 Back without prior scrub starts close transition animation"
+    );
+}
+
+#[test]
+fn steer7_iphone_short_fast_pager_flick_commits_next_workspace() {
+    let mut h = PhoneHarness::new(Platform::Ios, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    h.host.set_reduced_motion(false);
+    h.configure_two_workspaces();
+    let grid = h.layout().grid;
+    let start = [grid.x + grid.width * 0.5, grid.y + grid.height * 0.5];
+    let _ = h.touch(61, PointerPhase::Down, start, 2);
+    let _ = h.touch(61, PointerPhase::Move, [start[0] - 18.0, start[1]], 16);
+    let _ = h.touch(61, PointerPhase::Move, [start[0] - 40.0, start[1]], 16);
+    let _ = h.touch(61, PointerPhase::Move, [start[0] - 60.0, start[1]], 16);
+    let up = h.touch(61, PointerPhase::Up, [start[0] - 60.0, start[1]], 8);
+    assert!(
+        up.ui_actions().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { target } } if target == "paint")),
+        "60px drag released above workspace_pager_fling (300 px/s) commits next workspace: {:?}",
+        up.ui_actions().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn steer8_search_monotonic_open_fixed_scrim_ime_preedit_and_window_notice() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    let layout = h.layout();
+    let policy = layout.sheet_policy(layer_ui::PhoneSheetKind::CommandSearch, None, false);
+    let theme = layer_ui_kit::CapyTheme::light_default();
+    let (v0, _) = layer_ui_kit::components::phone_sheet::EdgeSheetSample::live_offset(layout.viewport, &policy, 0.0, &theme);
+    let (v390, _) = layer_ui_kit::components::phone_sheet::EdgeSheetSample::live_offset(layout.viewport, &policy, 390.0, &theme);
+    let (v391, _) = layer_ui_kit::components::phone_sheet::EdgeSheetSample::live_offset(layout.viewport, &policy, 391.0, &theme);
+    assert!(v0.is_empty(), "Search at travel 0 must be completely offscreen, got {v0:?}");
+    assert!(v391.y < v390.y && (v390.y - v391.y).abs() < 3.0, "Search open top monotonic at 390->391: {v390:?} -> {v391:?}");
+
+    h.session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+    h.publish();
+    let search_size = [policy.layout.expanded.width, policy.layout.expanded.height];
+    let mut tops = Vec::new();
+    for _ in 0..8 {
+        let built = h.frame();
+        if let Some(r) = sheet_glass_rect(&built, search_size) {
+            tops.push(r.y);
+        }
+    }
+    assert!(tops.len() >= 4, "Search open emitted glass rects: {tops:?}");
+    for pair in tops.windows(2) {
+        assert!(pair[1] <= pair[0] + 0.5, "Search open moved backward/jumped: {tops:?}");
+    }
+
+    let mut scrim = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Painter);
+    scrim.host.set_reduced_motion(false);
+    scrim.session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+    scrim.publish();
+    let _ = scrim.frame();
+    let tap_scrim = scrim.tap([190.0, 150.0]);
+    assert!(
+        tap_scrim.iter().any(|a| matches!(a, UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Close })),
+        "tapping (190, 150) while Search sheet is opening hits fixed scrim and closes Search: {tap_scrim:?}"
+    );
+    let mut scrim_paint = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    scrim_paint.host.set_reduced_motion(false);
+    scrim_paint.session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+    scrim_paint.publish();
+    let _ = scrim_paint.frame();
+    let below_grid_y = scrim_paint.layout().grid.y + scrim_paint.layout().grid.height + 24.0;
+    let tap_scrim_paint = scrim_paint.tap([190.0, below_grid_y]);
+    assert!(
+        tap_scrim_paint.iter().any(|a| matches!(a, UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Close })),
+        "tapping below Paint grid while Search sheet is opening hits fixed scrim and closes Search: {tap_scrim_paint:?}"
+    );
+
+    let mut ime = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    ime.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    ime.host.set_focused_a11y_node_keyboard(Some(crate::a11y::COMMAND_SEARCH_NODE_ID));
+    let _ = ime.frame();
+    let _ = ime.host.ime_event(
+        &ctk::ImeEvent { preedit: Some("x".into()), preedit_cursor: Some((1, 1)), ..ctk::ImeEvent::default() },
+        ime.now + MS,
+    );
+    let b1 = ime.frame();
+    assert!(text_runs(&b1).iter().any(|t| t.contains('x')), "IME preedit 'x' painted: {:?}", text_runs(&b1));
+    let _ = ime.host.ime_event(
+        &ctk::ImeEvent { preedit: Some("xy".into()), preedit_cursor: Some((2, 2)), ..ctk::ImeEvent::default() },
+        ime.now + 2 * MS,
+    );
+    let b2 = ime.frame();
+    assert!(text_runs(&b2).iter().any(|t| t.contains("xy")), "IME preedit 'xy' painted without commit: {:?}", text_runs(&b2));
+
+    let mut wn = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    wn.host.set_reduced_motion(false);
+    let mut with_notice = (*wn.snap).clone();
+    Arc::make_mut(&mut with_notice.host).notice = Some(layer_ui::Notice {
+        id: 7,
+        name: "Saved".into(),
+        text: "Saved".into(),
+        actions: Vec::new(),
+    });
+    wn.snap = Arc::new(with_notice);
+    wn.host.update_snapshot(wn.snap.clone(), wn.now);
+    let _ = wn.frame();
+    wn.now += 500 * MS;
+    let _ = wn.frame();
+    wn.session.dispatch(UiAction::Invoke { command: CommandId::SearchCommands }).unwrap();
+    wn.publish();
+    let mut with_notice = (*wn.snap).clone();
+    Arc::make_mut(&mut with_notice.host).notice = Some(layer_ui::Notice {
+        id: 7,
+        name: "Saved".into(),
+        text: "Saved".into(),
+        actions: Vec::new(),
+    });
+    wn.snap = Arc::new(with_notice);
+    wn.host.update_snapshot(wn.snap.clone(), wn.now);
+    let _ = wn.frame();
+    let mut notice_rebuilds = Vec::new();
+    for _ in 0..6 {
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| wn.frame());
+        assert!(!built.scene.full_redraw, "Search open with window notice must not full_redraw");
+        notice_rebuilds.extend(mounted);
+    }
+    assert!(
+        !notice_rebuilds.contains(&crate::hit::ComponentKey::Popups)
+            && !notice_rebuilds.contains(&crate::hit::ComponentKey::Canvas)
+            && !notice_rebuilds.contains(&crate::hit::ComponentKey::Phone),
+        "Search open with window notice must stay retained (0 Popups/Canvas/Phone rebuilds), got {notice_rebuilds:?}"
+    );
+    wn.now += 300 * MS;
+    let _ = wn.frame();
+    wn.session.dispatch(UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Close }).unwrap();
+    wn.publish();
+    let mut with_notice_close = (*wn.snap).clone();
+    Arc::make_mut(&mut with_notice_close.host).notice = Some(layer_ui::Notice {
+        id: 7,
+        name: "Saved".into(),
+        text: "Saved".into(),
+        actions: Vec::new(),
+    });
+    wn.snap = Arc::new(with_notice_close);
+    wn.host.update_snapshot(wn.snap.clone(), wn.now);
+    let _ = wn.frame();
+    let mut close_notice_rebuilds = Vec::new();
+    for _ in 0..6 {
+        let (built, mounted) = crate::tests::capture_mounted_builds(|| wn.frame());
+        assert!(!built.scene.full_redraw, "Search close with window notice must not full_redraw");
+        close_notice_rebuilds.extend(mounted);
+    }
+    assert!(
+        close_notice_rebuilds.is_empty(),
+        "Search close with settled window notice rebuilds 0 components total, got {close_notice_rebuilds:?}"
+    );
+}
+
+#[test]
+fn steer8_threshold_menu_grip_hold_above_open_keeps_footer_anchored() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    h.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "threshold".into() } }]);
+    h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+
+    let grip = h.menu_part_rect(PhoneMenuPart::Grip).expect("Menu grip hit");
+    let start = PhoneHarness::center(grip);
+    let _ = h.touch(31, PointerPhase::Down, start, 2);
+    let _ = h.touch(31, PointerPhase::Move, [start[0], start[1] - 24.0], 16);
+    let _ = h.frame();
+
+    let footer_rects: Vec<_> = h.host.latest_layout().hits.iter().filter_map(|(rect, hit)| {
+        match h.host.latest_layout().parts.phone_menu(*hit) {
+            Some(PhoneMenuPart::FooterAction(t)) => Some((t, *rect)),
+            _ => None,
+        }
+    }).collect();
+    assert!(
+        footer_rects.iter().any(|(t, _)| matches!(
+            t,
+            layer_ui_kit::components::header::PhoneFooterTarget::Menu(_)
+                | layer_ui_kit::components::header::PhoneFooterTarget::Segment { group: "filter-scope", .. }
+        ))
+            && footer_rects.iter().any(|(t, _)| matches!(t, layer_ui_kit::components::header::PhoneFooterTarget::Segment { group: "filter-cancel", .. }))
+            && footer_rects.iter().any(|(t, _)| matches!(t, layer_ui_kit::components::header::PhoneFooterTarget::Segment { group: "filter-apply", .. })),
+        "Menu grip hold above open mounts scope, Cancel, Apply in footer: {footer_rects:?}"
+    );
+    for (target, rect) in &footer_rects {
+        assert!(
+            rect.y >= 0.0 && rect.max_y() <= 844.0,
+            "footer control {target:?} pushed outside viewport 0..844: {rect:?}"
+        );
+    }
+}
+
+#[test]
+fn steer8_back_shares_escape_chain_for_recovery_popup_and_text_input() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let mut gal_snap = (*h.snap).clone();
+    Arc::make_mut(&mut gal_snap.gallery).screen = ScreenMode::Gallery;
+    h.snap = Arc::new(gal_snap);
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    let _ = h.frame();
+    h.now += 500 * MS;
+    let _ = h.frame();
+    assert!(h.host.is_gallery_settled(), "harness settled at idle gallery root");
+    h.host.set_focused_a11y_node_keyboard(None);
+    let prompt = Arc::new(layer_ui_kit::components::header::overlays::RecoveryPrompt {
+        serial: 7,
+        offer: layer_ui_kit::components::header::overlays::RecoveryOffer::SetAside,
+    });
+    h.host.set_session_recovery(Some(prompt));
+    let _ = h.frame();
+    assert!(h.host.back_navigable(), "recovery prompt at idle gallery root is back_navigable");
+    let rec_back = h.host.handle_back_gesture(BackGesture::Committed, h.now + 10 * MS);
+    assert!(rec_back.consumed, "Back consumes unfocused session recovery prompt at gallery root");
+    assert!(
+        rec_back.ops.iter().any(|op| matches!(
+            op,
+            AppOutputOp::Action(crate::panels::SessionCommand::SessionRecovery(7, layer_ui::RestoreChoice::Later))
+        )),
+        "Back dismisses recovery prompt with Later: {:?}",
+        rec_back.ops
+    );
+
+    h.host.set_session_recovery(None);
+    let _ = h.frame();
+    let idle_back = h.host.handle_back_gesture(BackGesture::Committed, h.now + 20 * MS);
+    assert!(!idle_back.consumed && idle_back.ops.is_empty(), "idle gallery root Back is unhandled");
+
+    let mut ed = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let t0_id = ed.snap.phone_bar.as_deref().unwrap().tiles[0].id;
+    ed.host.set_focused_a11y_node_keyboard(Some(PhonePart::Tile(t0_id).node()));
+    let _ = ed.frame();
+    let _ = ed.host.key_press(
+        &KeyPress { keysym: ctk::text_edit::KEYSYM_MENU, utf8: String::new(), modifiers: KeyModifiers::default() },
+        KeyPhase::Down(None),
+        ed.now + 5 * MS,
+    );
+    assert!(ed.host.active_menu_popup().is_some(), "context popup open");
+    let pop_back = ed.host.handle_back_gesture(BackGesture::Committed, ed.now + 10 * MS);
+    assert!(pop_back.consumed, "Back closes open popup");
+    assert!(ed.host.active_menu_popup().is_none(), "popup closed after Back");
+    assert!(pop_back.ui_actions().all(|a| !matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })));
+
+    ed.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    ed.host.set_focused_a11y_node_keyboard(Some(crate::a11y::COMMAND_SEARCH_NODE_ID));
+    let _ = ed.frame();
+    let text_back = ed.host.handle_back_gesture(BackGesture::Committed, ed.now + 20 * MS);
+    assert!(text_back.consumed, "Back dismisses focused search text field");
+    assert!(
+        text_back.ui_actions().any(|a| matches!(a, UiAction::CommandSearch { .. })),
+        "Back dispatches CommandSearch dismiss: {:?}",
+        text_back.ui_actions().collect::<Vec<_>>()
+    );
+    assert!(text_back.ui_actions().all(|a| !matches!(a, UiAction::Gallery { action: GalleryAction::OpenScreen })));
+}
+
+#[test]
+fn steer8_settings_bar_compositor_opacity_fades_during_name_fade() {
+    let mut nb = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    nb.host.set_reduced_motion(false);
+    nb.configure_two_workspaces();
+    let bar_rect = nb.snap.bar_presentation(CanvasBarSlot::Settings)
+        .and_then(|p| p.layout)
+        .map(|l| layer_ui_kit::bounds_to_rect(l.bounds))
+        .expect("Paint settings bar rect");
+    let grid = nb.layout().grid;
+    let start = [grid.x + grid.width * 0.5, grid.y + grid.height * 0.5];
+    let _ = nb.touch(93, PointerPhase::Down, start, 2);
+    let _ = nb.touch(93, PointerPhase::Move, [start[0] - 40.0, start[1]], 16);
+    let _ = nb.touch(93, PointerPhase::Move, [start[0] - 10.0, start[1]], 16);
+    let _ = nb.touch(93, PointerPhase::Up, [start[0] - 10.0, start[1]], 16);
+    nb.now += 800 * MS;
+    let _ = nb.frame();
+    let wake = nb.host.next_timer_ns().expect("name bar hold timer");
+    nb.now = wake + MS;
+    let _ = nb.host.tick_timers(nb.now);
+    let mut fade_built = nb.frame();
+    let settings_effect = glass_panels(&fade_built).into_iter()
+        .find(|(r, _)| (r.y - bar_rect.y).abs() <= 4.0 && (r.width - bar_rect.width).abs() <= 4.0)
+        .map(|(_, eff)| eff)
+        .expect("SettingsBar glass effect");
+    let mut comp = ctk::CompositorMotionState::default();
+    comp.sync_from(&fade_built.motion);
+    let mut samples = Vec::new();
+    for dt_ms in [4u64, 40, 100, 260] {
+        let _ = comp.apply_and_step(wake + dt_ms * MS, &mut fade_built.scene);
+        samples.push(fade_built.scene.effects.effective_opacity(settings_effect));
+    }
+    assert!(samples[0] < 0.2, "SettingsBar starts faded out at start of name fade: {samples:?}");
+    assert!(*samples.last().unwrap() > 0.8, "SettingsBar fades in via compositor alone: {samples:?}");
+    for pair in samples.windows(2) {
+        assert!(pair[1] >= pair[0] - 0.01, "SettingsBar opacity monotonic during compositor fade: {samples:?}");
+    }
+}
+
+#[test]
+fn steer8_slider_cancel_vacant_reorder_append_and_popup_touch_cancel_clear() {
+    let mut sl = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let thumb = sl.part_rect(PhonePart::Slider(0)).expect("size slider thumb");
+    let pt = PhoneHarness::center(thumb);
+    let _ = sl.touch(41, PointerPhase::Down, pt, 2);
+    let cancel_out = sl.touch(41, PointerPhase::Cancel, pt, 8);
+    let cancel_actions: Vec<_> = cancel_out.into_ui_actions().collect();
+    let saw_cancel = cancel_actions.iter().any(|a| matches!(
+        a,
+        UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ToolSettingContact { phase: layer_ui::ContactPhase::Cancel, value: Some(_), .. })
+    ));
+    let saw_up = cancel_actions.iter().any(|a| matches!(
+        a,
+        UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ToolSettingContact { phase: layer_ui::ContactPhase::Up, .. })
+    ));
+    assert!(saw_cancel && !saw_up, "thumb press then Cancel before slop emits Cancel with origin value and never Up: {cancel_actions:?}");
+
+    let mut ro = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let mut ws = ro.session.state().workspace.clone();
+    let mut grid_cfg = ws.layout.effective_phone_grid(WorkspacePreset::Illustrator).into_owned();
+    let mut next_id = grid_cfg.tiles.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    let extra = [
+        ToolbarControl::Command { command: CommandId::Select },
+        ToolbarControl::Command { command: CommandId::Undo },
+        ToolbarControl::Command { command: CommandId::Redo },
+        ToolbarControl::Panel { panel: Panel::Layers },
+        ToolbarControl::Panel { panel: Panel::Color },
+        ToolbarControl::Panel { panel: Panel::Brushes },
+        ToolbarControl::Panel { panel: Panel::Navigator },
+    ];
+    for ctrl in extra {
+        if grid_cfg.tiles.len() >= 11 { break; }
+        if !grid_cfg.tiles.iter().any(|t| t.kind == PhoneTileKind::Control(ctrl)) {
+            grid_cfg.tiles.push(layer_ui::PhoneGridTile { id: next_id, kind: PhoneTileKind::Control(ctrl) });
+            next_id += 1;
+        }
+    }
+    while grid_cfg.tiles.len() > 11 {
+        if let Some(pos) = grid_cfg.tiles.iter().rposition(|t| t.kind != PhoneTileKind::Menu) {
+            grid_cfg.tiles.remove(pos);
+        } else { break; }
+    }
+    assert_eq!(grid_cfg.tiles.len(), 11, "test grid has 11 tiles in 6x2 grid");
+    ws.layout.phone_grid = Some(grid_cfg);
+    ro.apply([UiAction::RestoreWorkspace { workspace: Box::new(ws) }]);
+    let tiles = ro.snap.phone_bar.as_deref().unwrap().tiles.clone();
+    let (t0, t1) = (tiles[0].id, tiles[1].id);
+    let r0 = ro.part_rect(PhonePart::Tile(t0)).unwrap();
+    let r1 = ro.part_rect(PhonePart::Tile(t1)).unwrap();
+    let (_, _, _, _, empty) = ro.layout().grid_for_count(11);
+    let vacant = layer_ui_kit::bounds_to_rect(empty[0]);
+
+    let _ = ro.touch(52, PointerPhase::Down, PhoneHarness::center(r0), 2);
+    let _ = ro.host.tick_timers(ro.now + 700 * MS);
+    let _ = ro.touch(52, PointerPhase::Move, [r1.x + r1.width * 0.25, r1.y + r1.height * 0.5], 16);
+    let stay = ro.touch(52, PointerPhase::Up, [r1.x + r1.width * 0.25, r1.y + r1.height * 0.5], 16);
+    assert!(stay.ui_actions().all(|a| !matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { .. } })), "leading half of tile 1 keeps slot 0");
+
+    let _ = ro.touch(53, PointerPhase::Down, PhoneHarness::center(r0), 2);
+    let _ = ro.host.tick_timers(ro.now + 700 * MS);
+    let _ = ro.touch(53, PointerPhase::Move, PhoneHarness::center(vacant), 16);
+    let append = ro.touch(53, PointerPhase::Up, PhoneHarness::center(vacant), 16);
+    assert!(
+        append.ui_actions().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::MoveTool { tile, before: None } } if *tile == t0)),
+        "moving tile 0 to vacant last cell appends it: {:?}",
+        append.ui_actions().collect::<Vec<_>>()
+    );
+
+    let mut pp = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    pp.configure_two_workspaces();
+    let grid = pp.layout().grid;
+    let start = [grid.x + grid.width * 0.5, grid.y + grid.height * 0.5];
+    let _ = pp.touch(61, PointerPhase::Down, start, 2);
+    let _ = pp.touch(61, PointerPhase::Move, [start[0] - 48.0, start[1]], 16);
+    let first_tile = pp.snap.phone_bar.as_deref().unwrap().tiles[0].id;
+    pp.host.set_focused_a11y_node_keyboard(Some(PhonePart::Tile(first_tile).node()));
+    let _ = pp.frame();
+    let _ = pp.host.key_press(
+        &KeyPress { keysym: ctk::text_edit::KEYSYM_MENU, utf8: String::new(), modifiers: KeyModifiers::default() },
+        KeyPhase::Down(None),
+        pp.now + 4 * MS,
+    );
+    assert!(pp.host.active_menu_popup().is_some());
+    let _ = pp.host.key_press(
+        &KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() },
+        KeyPhase::Down(None),
+        pp.now + 8 * MS,
+    );
+    assert!(pp.host.active_menu_popup().is_none(), "popup dismissed");
+    let sz_r = pp.part_rect(PhonePart::Slider(0)).expect("size thumb");
+    let sz_pt = PhoneHarness::center(sz_r);
+    let _ = pp.touch(62, PointerPhase::Down, sz_pt, 4);
+    let _ = pp.touch(62, PointerPhase::Move, [sz_pt[0], sz_pt[1] - 30.0], 16);
+    pp.publish();
+    let move2 = pp.touch(62, PointerPhase::Move, [sz_pt[0], sz_pt[1] - 60.0], 16);
+    assert!(
+        move2.ui_actions().any(|a| matches!(a, UiAction::ToolbarEdit { .. })),
+        "Size drag stays captured after snapshot publish following popup dismissal: {:?}",
+        move2.ui_actions().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn steer8_landscape_insert_tools_and_editor_pages_cover_full_page_and_damage() {
+    let vp = [868.6, 411.4];
+    let full = ctk_scene::Rect::from_size(vp);
+    let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    let color_id = h.snap.phone_bar.as_deref().unwrap().tiles.iter()
+        .find(|t| t.kind == PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Color }))
+        .or_else(|| h.snap.phone_bar.as_deref().unwrap().tiles.first())
+        .map(|t| t.id).expect("anchor tile");
+    h.session.dispatch(UiAction::Phone { action: PhoneAction::InsertTools { before: Some(color_id) } }).unwrap();
+    h.publish();
+    let built = h.frame();
+    if !built.scene.full_redraw {
+        assert_covers_rect(&built.scene.dirty_rects, full, "landscape Insert Tools first-frame damage");
+    }
+    let panels = glass_panels(&built);
+    assert!(
+        panels.iter().any(|(r, _)| r.x <= 1.0 && r.y <= 1.0 && r.max_x() >= vp[0] - 1.0 && r.max_y() >= vp[1] - 1.0),
+        "landscape Insert Tools glass panel covers full width 0..{}: {panels:?}",
+        vp[0]
+    );
+    let cancel_rect = h.host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+        h.host.latest_layout().parts.form_part(*hit)
+            .filter(|p| matches!(p.item, crate::dialogs::DialogItem::Header(layer_ui::DialogHeaderAction::Cancel)))
+            .map(|_| *rect)
+    }).expect("Insert Tools Cancel hit");
+    assert!(
+        cancel_rect.x >= 0.0 && cancel_rect.max_x() < vp[0] * 0.5,
+        "Insert Tools Cancel button sits unclipped in left half of landscape page: {cancel_rect:?}"
+    );
+    let left_text_unclipped = built.scene.display_list.commands.iter().any(|cmd| match cmd {
+        DrawCmd::TextRun(run) => {
+            let [dx, dy] = world_translation(&built.scene.transforms, run.transform);
+            let tx = run.rect.x + dx;
+            let ty = run.rect.y + dy;
+            let clip_ok = run.clip.is_none_or(|cid| {
+                built.scene.clips.get(cid).is_none_or(|c| c.rect.x <= tx + 1.0 && c.rect.max_x() >= tx && c.rect.y <= ty + 1.0 && c.rect.max_y() >= ty)
+            });
+            tx >= 0.0 && tx < vp[0] * 0.5 && clip_ok
+        }
+        _ => false,
+    });
+    assert!(left_text_unclipped, "Insert Tools title/header text is unclipped in left half of landscape page");
+
+    let mut pref = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+    pref.host.set_reduced_motion(false);
+    pref.session.dispatch(UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }).unwrap();
+    pref.publish();
+    let pref_built = pref.frame();
+    if !pref_built.scene.full_redraw {
+        assert_covers_rect(&pref_built.scene.dirty_rects, full, "landscape Preferences editor page first-frame damage");
+    }
+    let page_hits_left = pref.host.latest_layout().hits.iter().any(|(r, _)| r.x <= 40.0 && r.width > 40.0);
+    assert!(page_hits_left, "landscape Preferences editor page mounts interactive controls across full width");
+}
+
+#[test]
+fn steer8_iphone_round_trip_pager_flings_followed_by_short_fast_flick_reaches_paint() {
+    let vp = [402.0, 874.0];
+    let mut h = PhoneHarness::new(Platform::Ios, vp, 3.0, WorkspacePreset::Painter);
+    h.host.set_reduced_motion(false);
+    let mut chrome = ctk::WindowChromeState::from_flags(
+        false,
+        true,
+        Default::default(),
+        ctk::WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
+    );
+    chrome.insets = ctk::WindowInsets {
+        safe_area: ctk::EdgeInsets { top: 62.0, bottom: 34.0, ..Default::default() },
+        ..Default::default()
+    };
+    h.host.set_window_chrome(chrome);
+    h.settle();
+    let (id_sketch, id_paint, id_photo) = (
+        "builtin:workspace:painter",
+        "builtin:workspace:illustrator",
+        "builtin:workspace:photographer",
+    );
+    let choices = vec![
+        WorkspaceChoice { id: id_sketch.into(), name: "Sketch".into() },
+        WorkspaceChoice { id: id_paint.into(), name: "Paint".into() },
+        WorkspaceChoice { id: id_photo.into(), name: "Photo".into() },
+    ];
+    let mut grids = BTreeMap::new();
+    grids.insert(id_sketch.into(), WorkspacePreset::Painter.phone_grid_from(1000));
+    grids.insert(id_paint.into(), WorkspacePreset::Illustrator.phone_grid_from(2000));
+    grids.insert(id_photo.into(), WorkspacePreset::Photographer.phone_grid_from(3000));
+    let baselines: BTreeMap<&str, layer_ui::DockLayout> = [
+        (id_sketch, WorkspacePreset::Painter.layout(Platform::Ios)),
+        (id_paint, WorkspacePreset::Illustrator.layout(Platform::Ios)),
+        (id_photo, WorkspacePreset::Photographer.layout(Platform::Ios)),
+    ].into_iter().collect();
+    let activate_ws = |h: &mut PhoneHarness, id: &str| {
+        let mut ws = h.session.state().workspace.clone();
+        ws.layout = baselines[id].clone();
+        ws.layout.phone_grid = None;
+        h.session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(ws) }).unwrap();
+        let name = choices.iter().find(|c| c.id == id).unwrap().name.clone();
+        h.session.configure_workspace_manager(ManagedWorkspace {
+            id: id.into(),
+            name,
+            baseline: baselines[id].clone(),
+            choices: choices.clone(),
+            switcher: choices.clone(),
+            switcher_phone_grids: grids.clone(),
+        }).unwrap();
+        h.publish();
+    };
+    activate_ws(&mut h, id_sketch);
+    h.settle();
+    let _ = h.frame();
+
+    let run_fling = |h: &mut PhoneHarness, id: u64, from: [f32; 2], to: [f32; 2], motion_ms: u64, lift_ms: u64, ease: bool| -> Option<String> {
+        let steps = (motion_ms / 16).max(4);
+        let _ = h.touch(id, PointerPhase::Down, from, 2);
+        let mut elapsed = 0u64;
+        for step in 1..=steps {
+            let target_t = motion_ms * step / steps;
+            let dt = (target_t - elapsed).max(1);
+            elapsed = target_t;
+            let raw_t = step as f32 / steps as f32;
+            let u = if ease { 0.5 - 0.5 * (std::f32::consts::PI * raw_t).cos() } else { raw_t };
+            let pos = [from[0] + (to[0] - from[0]) * u, from[1] + (to[1] - from[1]) * u];
+            let _ = h.touch(id, PointerPhase::Move, pos, dt);
+            let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        }
+        let lift_dt = lift_ms.saturating_sub(elapsed).max(1);
+        let up = h.touch(id, PointerPhase::Up, to, lift_dt);
+        let mut switched_to = None;
+        for action in up.into_ui_actions() {
+            if let UiAction::Phone { action: PhoneAction::BeginWorkspaceSwitch { ref target } } = action {
+                switched_to = Some(target.clone());
+            }
+            h.session.dispatch(action).unwrap();
+        }
+        h.publish();
+        let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+        switched_to
+    };
+
+    let complete_switch = |h: &mut PhoneHarness, target: &str, wait_ms: u64| {
+        let req_id = h.snap.host.requests.iter().find_map(|r| {
+            matches!(r.kind, layer_ui::HostRequestKind::Workspace { command: layer_ui::WorkspaceCommand::Switch { ref id } } if id == target).then_some(r.id)
+        }).expect("pending workspace switch host request");
+        activate_ws(h, target);
+        h.session.dispatch(UiAction::CompleteRequest { id: req_id, error: None }).unwrap();
+        h.publish();
+        let mut remaining = wait_ms;
+        while remaining > 0 {
+            let step = remaining.min(16);
+            h.now += step * MS;
+            let _ = h.host.tick_timers(h.now);
+            let _ = h.host.build_scene(h.viewport, h.scale, Some(h.dark), h.now);
+            remaining -= step;
+        }
+    };
+
+    let fresh_grid = h.layout().grid;
+    for (case_label, fling4_ms, wait_after_fling4_ms) in [
+        ("settled_hidden", 250u64, 2_500u64),
+        ("name_bar_hold", 250u64, 800u64),
+        ("name_bar_fade", 250u64, 1_600u64),
+        ("rebased_overshoot", 100u64, 130u64),
+    ] {
+        activate_ws(&mut h, id_sketch);
+        h.now += 2_500 * MS;
+        let _ = h.host.tick_timers(h.now);
+        let _ = h.frame();
+
+        let s1 = run_fling(&mut h, 101, [295.0, 94.0], [26.0, 94.0], 340, 340, false);
+        assert_eq!(s1.as_deref(), Some(id_paint), "{case_label}: fling 1 Sketch->Paint");
+        complete_switch(&mut h, id_paint, 1_000);
+
+        let s2 = run_fling(&mut h, 102, [295.0, 94.0], [26.0, 94.0], 340, 340, false);
+        assert_eq!(s2.as_deref(), Some(id_photo), "{case_label}: fling 2 Paint->Photo");
+        complete_switch(&mut h, id_photo, 1_000);
+
+        let s3 = run_fling(&mut h, 103, [40.0, 94.0], [265.0, 94.0], 250, 250, false);
+        assert_eq!(s3.as_deref(), Some(id_paint), "{case_label}: fling 3 Photo->Paint");
+        complete_switch(&mut h, id_paint, 1_000);
+
+        let s4 = run_fling(&mut h, 104, [40.0, 94.0], [265.0, 94.0], fling4_ms, fling4_ms, false);
+        assert_eq!(s4.as_deref(), Some(id_sketch), "{case_label}: fling 4 Paint->Sketch");
+        complete_switch(&mut h, id_sketch, wait_after_fling4_ms);
+
+        assert!(h.snap.layout.phone.pending_workspace_switch.is_none(), "{case_label}: no pending switch after fling 4");
+        assert!(!h.host.has_active_drag(), "{case_label}: no active drag after fling 4");
+        assert!(!h.host.has_pointer_capture(), "{case_label}: no capture after fling 4");
+        assert_eq!(h.layout().grid, fresh_grid, "{case_label}: Sketch grid matches fresh layout after round trip");
+
+        let s5 = run_fling(&mut h, 105, [286.0, 94.0], [156.0, 94.0], 240, 265, false);
+        assert_eq!(s5.as_deref(), Some(id_paint), "{case_label}: fling 5 (130pt/0.24s, lift 0.265s) must page Sketch->Paint");
+        complete_switch(&mut h, id_paint, 1_000);
+    }
+}
+
+#[test]
+fn steer9_escape_on_settled_gallery_returns_to_canvas_not_hidden_drawer() {
+    let vp = [1440.0, 900.0];
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Painter);
+    let mut snap = apply_host_measurements(&mut session, vp, 1.0, 1);
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_accessibility_active(true);
+    host.set_reduced_motion(true);
+    host.update_snapshot(snap.clone(), 0);
+    let mut seq = 2u64;
+    let mut now = 0u64;
+    for _ in 0..6 {
+        now += MS;
+        let actions = host.build_scene(vp, 1.0, Some(false), now).actions;
+        if actions.is_empty() { break; }
+        for action in actions { session.dispatch(action).unwrap(); }
+        seq += 1;
+        snap = snap_from(&mut session, Some(&snap), seq);
+        host.update_snapshot(snap.clone(), now);
+    }
+
+    let brush_header_id = snap.header_items.iter()
+        .find(|item| item.resolved_control == Some(ToolbarControl::Command { command: CommandId::DrawingBrush }))
+        .map(|item| item.id)
+        .expect("DrawingBrush item in Sketch desktop header");
+    session.dispatch(UiAction::Customize {
+        action: CustomizationAction::ToggleHeaderDrawer { id: brush_header_id },
+    }).unwrap();
+    seq += 1;
+    let drawer_snap = snap_from(&mut session, Some(&snap), seq);
+    assert!(drawer_snap.customization.drawer.is_some(), "Drawing Brush drawer open before switching to gallery");
+
+    now += 16 * MS;
+    host.update_snapshot(drawer_snap.clone(), now);
+    now += 16 * MS;
+    let _ = host.build_scene(vp, 1.0, Some(false), now);
+
+    let mut gal_snap = (*drawer_snap).clone();
+    {
+        let g = Arc::make_mut(&mut gal_snap.gallery);
+        g.screen = ScreenMode::Gallery;
+        g.can_return_to_canvas = true;
+    }
+    now += 16 * MS;
+    host.update_snapshot(Arc::new(gal_snap), now);
+    now += 16 * MS;
+    let _ = host.build_scene(vp, 1.0, Some(false), now);
+    now += 600 * MS;
+    let _ = host.build_scene(vp, 1.0, Some(false), now);
+    assert!(host.is_gallery_settled(), "desktop gallery settled at returnable root");
+    host.set_focused_a11y_node_keyboard(None);
+
+    now += 20 * MS;
+    let esc = host.key_press(
+        &KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() },
+        KeyPhase::Down(None),
+        now,
+    );
+    let actions: Vec<_> = esc.into_ui_actions().collect();
+    assert!(
+        actions.iter().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::ReturnToCanvas })),
+        "Escape at returnable gallery root returns to canvas on first press: {actions:?}"
+    );
+    assert!(
+        actions.iter().all(|a| !matches!(a, UiAction::Customize { action: CustomizationAction::CloseExpanded })),
+        "Escape at settled gallery root must not emit CloseExpanded for hidden editor drawer: {actions:?}"
+    );
+}
+
+#[test]
+fn steer9_search_grip_tap_keeps_body_close_and_footer_inside_viewport() {
+    let mut ls = PhoneHarness::new(Platform::Android, [844.0, 390.0], 1.0, WorkspacePreset::Illustrator);
+    ls.host.set_reduced_motion(false);
+    ls.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    ls.now += 1_000 * MS;
+    let _ = ls.frame();
+    let grip = ls.host.latest_layout().hits.iter().find_map(|(r, h)| {
+        ls.host.latest_layout().parts.form_part(*h)
+            .filter(|p| p.item == crate::dialogs::DialogItem::SheetGrip)
+            .map(|_| *r)
+    }).expect("landscape Search grip hit");
+    let _ = ls.tap(PhoneHarness::center(grip));
+    for _ in 0..8 {
+        let mid = ls.frame();
+        let right_max = glass_panels(&mid).into_iter().map(|(r, _)| r.max_x()).fold(0.0f32, f32::max);
+        assert!(right_max <= 837.0, "landscape Search mid-shrink shifted off right edge: max_x={right_max}");
+    }
+    ls.now += 1_000 * MS;
+    let settled_open = ls.frame();
+    let right_max = glass_panels(&settled_open).into_iter().map(|(r, _)| r.max_x()).fold(0.0f32, f32::max);
+    assert!(right_max <= 837.0, "landscape Search at 390px open stop stays within x<=836: max_x={right_max}");
+    let close_rect = ls.host.latest_layout().hits.iter().find_map(|(r, h)| {
+        ls.host.latest_layout().parts.with_overlay(*h, |p| matches!(p, crate::overlays::OverlayPart::CommandSearchClose))
+            .filter(|&b| b)
+            .map(|_| *r)
+    }).expect("landscape Search close button hit");
+    assert!(
+        close_rect.x >= 0.0 && close_rect.max_x() <= 837.0,
+        "landscape Search close button stays inside viewport after grip tap: {close_rect:?}"
+    );
+    let grip2 = ls.host.latest_layout().hits.iter().find_map(|(r, h)| {
+        ls.host.latest_layout().parts.form_part(*h)
+            .filter(|p| p.item == crate::dialogs::DialogItem::SheetGrip)
+            .map(|_| *r)
+    }).expect("landscape Search grip hit at open stop");
+    let _ = ls.tap(PhoneHarness::center(grip2));
+    ls.now += 1_000 * MS;
+    let reexpanded = ls.frame();
+    let exp_max = glass_panels(&reexpanded).into_iter().map(|(r, _)| r.max_x()).fold(0.0f32, f32::max);
+    assert!(exp_max <= 837.0, "landscape Search re-expanded stays within x<=836: max_x={exp_max}");
+
+    let mut pt = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    pt.host.set_reduced_motion(false);
+    pt.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "threshold".into() } }]);
+    pt.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    pt.now += 1_000 * MS;
+    let _ = pt.frame();
+    let pt_grip = pt.host.latest_layout().hits.iter().find_map(|(r, h)| {
+        pt.host.latest_layout().parts.form_part(*h)
+            .filter(|p| p.item == crate::dialogs::DialogItem::SheetGrip)
+            .map(|_| *r)
+    }).expect("portrait Search grip hit");
+    let _ = pt.tap(PhoneHarness::center(pt_grip));
+    pt.now += 1_000 * MS;
+    let _ = pt.frame();
+    let footer_rects: Vec<_> = pt.host.latest_layout().hits.iter().filter_map(|(r, h)| {
+        pt.host.latest_layout().parts.with_overlay(*h, |p| match p {
+            crate::overlays::OverlayPart::CanvasBarAction { .. } | crate::overlays::OverlayPart::CanvasBarMenu { .. } => Some(*r),
             _ => None,
         }).flatten()
-    }).expect("phone tool settings drawer exposes brush size readout");
-    let _ = phone.tap([readout.x + readout.width * 0.5, readout.y + readout.height * 0.5]);
-    assert!(phone.host.ime_state().enabled);
-    for ch in "8200".chars() {
-        let mut buf = [0u8; 4];
-        let s_ch = ch.encode_utf8(&mut buf);
-        phone.now += 1_000_000;
-        let ev = ctk::KeyPress { keysym: ch as u32, utf8: s_ch.to_owned(), modifiers: Default::default() };
-        assert!(phone.host.key_event(&ev, phone.now).consumed);
+    }).collect();
+    assert!(footer_rects.len() >= 2, "portrait Search at open stop still mounts Threshold filter footer: {footer_rects:?}");
+    for rect in &footer_rects {
+        assert!(
+            rect.y >= 0.0 && rect.max_y() <= 844.0,
+            "portrait Search Threshold footer stays inside 0..844 after grip tap: {rect:?}"
+        );
     }
-    phone.now += 1_000_000;
-    let commit = phone.host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() }, phone.now);
-    let actions: Vec<_> = commit.into_ui_actions().collect();
-    phone.apply(actions);
-    assert_eq!(phone.session.state().brush.diameter, 8200.0);
-
-    phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
-    phone.now += 500_000_000;
-    phone.publish();
-    phone.settle();
-    phone.host.build_scene(phone.viewport, phone.scale, Some(false), phone.now);
-    let bs_readout = crate::tests::dialog_node(DialogItem::Brush(B::Setting("size")), T::Readout);
-    let tree = phone.host.build_accessibility_tree();
-    let b = tree.nodes.iter().find(|(n, _)| *n == bs_readout).and_then(|(_, n)| n.bounds()).expect("phone brush settings size readout");
-    let _ = phone.tap([((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32]);
-    assert!(phone.host.ime_state().enabled);
-    for ch in "9500".chars() {
-        let mut buf = [0u8; 4];
-        let s_ch = ch.encode_utf8(&mut buf);
-        phone.now += 1_000_000;
-        let ev = ctk::KeyPress { keysym: ch as u32, utf8: s_ch.to_owned(), modifiers: Default::default() };
-        assert!(phone.host.key_event(&ev, phone.now).consumed);
-    }
-    phone.now += 1_000_000;
-    let commit = phone.host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_RETURN, utf8: String::new(), modifiers: Default::default() }, phone.now);
-    let actions: Vec<_> = commit.into_ui_actions().collect();
-    phone.apply(actions);
-    assert_eq!(phone.session.state().brush.diameter, 9500.0);
-    phone.session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
-    phone.now += 500_000_000;
-    phone.publish();
-
-    let size = phone.layout().size;
-    let start = [size.x + size.width * 0.5, size.y + size.height * 0.5];
-    let end = [size.x + size.width + 200.0, start[1]];
-    let down = touch(&mut phone, ContactPhase::Down, start, 1_000_000);
-    let moved = touch(&mut phone, ContactPhase::Move, end, 16_000_000);
-    let up = touch(&mut phone, ContactPhase::Up, end, 16_000_000);
-    phone.apply(down.into_iter().chain(moved).chain(up));
-    assert_eq!(phone.session.state().brush.diameter, 2048.0);
 }
 
 #[test]
-fn edit_last_stroke_phone_hides_preview_strip_and_slider_emits_contact_phases() {
-    let mut phone = Phone::new(PHONES[0], iphone_portrait());
-    phone.session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
-    phone.publish();
-    phone.settle();
+fn steer9_back_dismissing_overlay_cancels_active_gallery_scrub() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    let _ = h.host.handle_back_gesture(BackGesture::Started, h.now + 10 * MS);
+    let _ = h.host.handle_back_gesture(BackGesture::Progress(0.5), h.now + 26 * MS);
+    assert!(h.host.screen_switch().is_scrubbing(), "editor Back scrub active at 0.5");
 
-    phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
-    phone.now += 500_000_000;
-    phone.publish();
-    phone.settle();
-    let theme = layer_ui_kit::CapyTheme::from_palette(
-        &phone.snap.settings.palette_for(layer_ui::Theme::Light),
-        false,
+    h.host.set_workspace_close_recovery(true);
+    let _ = h.frame();
+    let dismissed = h.host.handle_back_gesture(BackGesture::Committed, h.now + 40 * MS);
+    assert!(dismissed.consumed, "Back dismisses workspace close recovery prompt");
+    assert!(
+        dismissed.ops.iter().any(|op| matches!(op, AppOutputOp::Action(crate::panels::SessionCommand::WorkspaceCloseRecovery(false)))),
+        "Back cancels recovery prompt: {:?}",
+        dismissed.ops
+    );
+    assert!(!h.host.screen_switch().is_scrubbing(), "dismissing overlay cancels active Back scrub");
+
+    h.host.set_workspace_close_recovery(false);
+    h.now += 1_000 * MS;
+    let _ = h.frame();
+    assert!(!h.host.screen_switch().is_scrubbing(), "scrub remains cleared after advancing frames");
+    assert_eq!(h.host.screen_switch().target(), ctk::ScreenTarget::Primary);
+}
+
+#[test]
+fn steer9_back_closes_phone_gallery_sidebar_and_updates_back_navigable() {
+    use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    let mut gal_snap = (*h.snap).clone();
+    {
+        let g = Arc::make_mut(&mut gal_snap.gallery);
+        g.screen = ScreenMode::Gallery;
+        g.sidebar = vec![GallerySidebarEntry {
+            label: "Capy Canvas".into(),
+            subtitle: None,
+            count: Some(1),
+            active: true,
+            unavailable: false,
+            depth: 0,
+            kind: GallerySidebarKind::Location { folder: None, removable: false },
+        }];
+    }
+    h.snap = Arc::new(gal_snap);
+    h.host.update_snapshot(h.snap.clone(), h.now);
+    let _ = h.frame();
+    h.now += 500 * MS;
+    let _ = h.frame();
+    assert!(h.host.is_gallery_settled());
+    assert!(!h.host.back_navigable(), "idle gallery root with sidebar closed is not back_navigable");
+
+    let capy_rect = h.host.latest_layout().hits.iter().find_map(|(r, hit)| {
+        (h.host.latest_layout().parts.gallery(*hit) == Some(layer_ui_kit::components::gallery::GalleryPart::Capy)).then_some(*r)
+    }).expect("Gallery Capy button hit");
+    let _ = h.tap(PhoneHarness::center(capy_rect));
+    let _ = h.frame();
+    assert!(h.host.back_navigable(), "back_navigable is true while phone gallery sidebar is open");
+
+    let close_back = h.host.handle_back_gesture(BackGesture::Committed, h.now + 20 * MS);
+    assert!(close_back.consumed, "committed Back closes phone gallery sidebar");
+    let _ = h.frame();
+    assert!(!h.host.back_navigable(), "back_navigable returns false after sidebar closes");
+    let idle_back = h.host.handle_back_gesture(BackGesture::Committed, h.now + 40 * MS);
+    assert!(!idle_back.consumed && idle_back.ops.is_empty(), "second Back at idle gallery root is unhandled");
+}
+
+#[test]
+fn steer9_opening_coverage_false_at_zero_travel_and_true_when_covering_bar() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.host.set_reduced_motion(false);
+    h.apply([UiAction::Effect { action: layer_ui::EffectAction::TryFilter { effect: "threshold".into() } }]);
+    let layout = h.layout();
+    let policy = layout.sheet_policy(layer_ui::PhoneSheetKind::Menu, None, false);
+    let bar = h.snap.bar_presentation(CanvasBarSlot::Settings).and_then(|p| p.layout).map(|l| l.bounds);
+    let theme = layer_ui_kit::CapyTheme::light_default();
+    let slide_ext = layer_ui_kit::components::phone_sheet::EdgeSheetSample::base_extent(&policy);
+    let key0 = layer_ui_kit::components::phone_sheet::edge_sheet_retained_key(&policy, false, slide_ext, 0.0, &layout, bar, &theme);
+    assert!(!key0.filter_covered, "at zero travel offscreen sheet does not cover bottom filter bar");
+    let key_open = layer_ui_kit::components::phone_sheet::edge_sheet_retained_key(&policy, false, slide_ext, slide_ext, &layout, bar, &theme);
+    assert!(key_open.filter_covered, "at open extent portrait Menu covers bottom filter bar");
+}
+
+#[test]
+fn steer9_search_ime_preedit_filters_results_immediately() {
+    let mut h = PhoneHarness::new(Platform::Android, [390.0, 844.0], 1.0, WorkspacePreset::Illustrator);
+    h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+    h.host.set_focused_a11y_node_keyboard(Some(crate::a11y::COMMAND_SEARCH_NODE_ID));
+    let _ = h.frame();
+    let initial = h.snap.command_search.as_ref().as_ref().expect("search open");
+    assert!(
+        initial.results.iter().any(|r| r.label == "Undo" || r.label == "Save"),
+        "unfiltered default search includes Undo or Save"
+    );
+
+    let preedit_out = h.host.ime_event(
+        &ctk::ImeEvent { preedit: Some("fit".into()), preedit_cursor: Some((3, 3)), ..ctk::ImeEvent::default() },
+        h.now + 10 * MS,
+    );
+    let actions: Vec<_> = preedit_out.into_ui_actions().collect();
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text } } if text == "fit"
+        )),
+        "IME preedit emits CommandSearchAction::Query with composing text: {actions:?}"
+    );
+    h.apply(actions);
+    let filtered = h.snap.command_search.as_ref().as_ref().expect("search stays open");
+    assert!(
+        filtered.results.iter().any(|r| r.label.to_ascii_lowercase().contains("fit")),
+        "preedit 'fit' matches fit commands: {:?}",
+        filtered.results.iter().map(|r| &r.label).collect::<Vec<_>>()
     );
     assert!(
-        crate::brush_settings::pad_size(Some(&phone.snap), phone.scale, &theme).is_some(),
-        "phone Brush Settings shows preview strip while Edit last stroke is OFF"
+        filtered.results.iter().all(|r| r.label != "Undo" && r.label != "Save"),
+        "preedit 'fit' filters out unfiltered Undo/Save defaults: {:?}",
+        filtered.results.iter().map(|r| &r.label).collect::<Vec<_>>()
     );
+    let built = h.frame();
+    let texts = text_runs(&built);
+    assert!(texts.iter().any(|t| t.to_ascii_lowercase().contains("fit")), "filtered search paints fit match: {texts:?}");
+}
 
-    phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }).unwrap();
-    phone.now += 500_000_000;
-    phone.publish();
-    assert!(
-        crate::brush_settings::pad_size(Some(&phone.snap), phone.scale, &theme).is_none(),
-        "phone Brush Settings hides preview strip while Edit last stroke is ON"
-    );
-
-    phone.session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
-    phone.now += 500_000_000;
-    phone.publish();
-    phone.settle();
-
-    let size = phone.layout().size;
-    let start = [size.x + size.width * 0.5, size.y + size.height * 0.5];
-    let end = [start[0] + 60.0, start[1]];
-    let mut phases = Vec::new();
-    let up_actions: Vec<_> = touch(&mut phone, ContactPhase::Down, start, 1_000_000)
-        .into_iter()
-        .chain(touch(&mut phone, ContactPhase::Move, end, 16_000_000))
-        .chain(touch(&mut phone, ContactPhase::Up, end, 16_000_000))
-        .collect();
-    for a in &up_actions {
-        if let UiAction::ToolbarEdit { action, .. } = a
-            && let UiAction::ToolSettingContact { id, phase, gesture_id, .. } = action.as_ref()
-            && id == "size"
-        {
-            phases.push((*phase, *gesture_id));
+#[test]
+fn steer9_short_phone_search_sheet_with_keyboard_does_not_overlap_detail_line() {
+    for (viewport, kb_bottom) in [([390.0, 844.0], 430.0), ([844.0, 390.0], 170.0)] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
+        h.set_insets(ctk::WindowInsets {
+            keyboard: ctk::EdgeInsets { bottom: kb_bottom, ..Default::default() },
+            ..Default::default()
+        });
+        h.apply([UiAction::Invoke { command: CommandId::SearchCommands }]);
+        h.host.set_focused_a11y_node_keyboard(Some(crate::a11y::COMMAND_SEARCH_NODE_ID));
+        let built = h.frame();
+        let search = h.snap.command_search.as_ref().as_ref().expect("search open");
+        let detail = search.results.get(search.selected).map(|r| r.description.as_str()).unwrap_or("");
+        assert!(!detail.is_empty(), "selected search row exposes detail line in {viewport:?}");
+        let result_labels: Vec<&str> = search.results.iter().map(|r| r.label.as_str()).collect();
+        let mut detail_rects = Vec::new();
+        let mut row_rects = Vec::new();
+        for cmd in &built.scene.display_list.commands {
+            let DrawCmd::TextRun(run) = cmd else { continue };
+            let [dx, dy] = world_translation(&built.scene.transforms, run.transform);
+            let rect = ctk_scene::Rect::new(run.rect.x + dx, run.rect.y + dy, run.rect.width, run.rect.height);
+            let visible = run.clip.and_then(|cid| built.scene.clips.get(cid)).map_or(rect, |c| rect.intersect(c.rect));
+            if visible.is_empty() { continue; }
+            if run.text.as_ref() == detail {
+                detail_rects.push(visible);
+            } else if result_labels.contains(&run.text.as_ref()) {
+                row_rects.push((run.text.to_string(), visible));
+            }
         }
-    }
-    assert!(phases.iter().any(|(p, _)| *p == ContactPhase::Down), "{phases:?}");
-    assert!(phases.iter().any(|(p, _)| *p == ContactPhase::Move), "{phases:?}");
-    assert!(phases.iter().any(|(p, _)| *p == ContactPhase::Up), "{phases:?}");
-    let gid = phases[0].1;
-    assert_ne!(gid, 0);
-    assert!(phases.iter().all(|(_, g)| *g == gid));
-    let before_up_diameter = phone.session.state().brush.diameter;
-    phone.apply(up_actions);
-    assert_ne!(phone.session.state().brush.diameter, before_up_diameter);
-
-    phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }).unwrap();
-    phone.now += 500_000_000;
-    phone.publish();
-    phone.settle();
-    let origin_diameter = phone.session.state().brush.diameter;
-    let checkpoint_before_cancel = phone.session.engine().checkpoint();
-    let cancel_actions: Vec<_> = touch(&mut phone, ContactPhase::Down, start, 1_000_000)
-        .into_iter()
-        .chain(touch(&mut phone, ContactPhase::Move, end, 16_000_000))
-        .chain(touch(&mut phone, ContactPhase::Cancel, end, 16_000_000))
-        .collect();
-    assert!(cancel_actions.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Cancel, .. } if id == "size"))), "{cancel_actions:?}");
-    phone.apply(cancel_actions);
-    assert_eq!(phone.session.state().brush.diameter, origin_diameter);
-    assert!(!phone.session.engine().live_edit_settle_pending());
-    assert_eq!(phone.session.engine().checkpoint(), checkpoint_before_cancel);
-}
-
-#[test]
-fn edit_last_stroke_short_phone_sheets_collapse_pad_and_keep_switch_clickable() {
-    for viewport in [[390.0, 360.0], [390.0, 185.0]] {
-        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
-        phone.session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
-        phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
-        phone.now += 500_000_000;
-        phone.publish();
-        phone.settle();
-
-        let view = phone.snap.brush_settings.as_ref().expect("phone brush settings open");
-        assert!(view.bounds.height <= 165.0, "expected short sheet for {viewport:?}, got {}", view.bounds.height);
-        let theme = layer_ui_kit::CapyTheme::from_palette(
-            &phone.snap.settings.palette_for(layer_ui::Theme::Light),
-            false,
-        );
-        assert!(
-            crate::brush_settings::pad_size(Some(&phone.snap), phone.scale, &theme).is_none(),
-            "short phone sheet ({viewport:?}, h={}) must collapse preview pad before folding switch",
-            view.bounds.height
-        );
-
-        let switch_rect = phone
-            .host
-            .latest_layout()
-            .hits
-            .iter()
-            .find_map(|(rect, hit)| {
-                phone
-                    .host
-                    .latest_layout()
-                    .parts
-                    .with_overlay(*hit, |part| {
-                        matches!(
-                            part,
-                            crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
-                                item: crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::EditLastStroke),
-                                target: layer_ui_kit::components::form::FormTarget::Activate,
-                            })
-                        )
-                    })
-                    .unwrap_or(false)
-                    .then_some(*rect)
-            })
-            .unwrap_or_else(|| panic!("Edit last stroke switch must mount on short sheet {viewport:?} (h={})", view.bounds.height));
-        assert!(switch_rect.width > 0.0 && switch_rect.height > 0.0);
-        let center = [switch_rect.x + switch_rect.width * 0.5, switch_rect.y + switch_rect.height * 0.5];
-        let actions = phone.tap(center);
-        assert!(
-            actions.iter().any(|a| matches!(a, UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke })),
-            "tapping switch on short phone sheet {viewport:?} must invoke EditLastStroke: {actions:?}"
-        );
-        phone.apply(actions);
-        assert!(phone.session.command(layer_ui::CommandId::EditLastStroke).selected);
-    }
-}
-
-#[test]
-fn open_phone_menu_covers_settings_bars_in_portrait_and_landscape() {
-    use crate::hit::ComponentKey;
-    use layer_ui::{CommandId, EffectAction, LayerAction, LayerCanvasTool, RegionSource, ToolOption};
-    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
-
-    enum BarCase { Lasso, Fill, GaussianBlur }
-    let cases = [
-        ("lasso", BarCase::Lasso),
-        ("fill", BarCase::Fill),
-        ("gaussian_blur", BarCase::GaussianBlur),
-    ];
-
-    for viewport in [[390., 844.], [844., 390.]] {
-        for (name, case) in &cases {
-            let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
-            match case {
-                BarCase::Lasso => phone.apply([UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Select } }]),
-                BarCase::Fill => phone.apply([UiAction::Layer {
-                    action: LayerAction::Tool { tool: LayerCanvasTool::Region { fill: true, source: RegionSource::Auto } },
-                }]),
-                BarCase::GaussianBlur => {
-                    phone.apply([UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }]);
-                    let layer = phone.snap.settings_bar.as_ref().as_ref().expect("filter bar")
-                        .items.iter().find_map(|item| match &item.option {
-                            ToolOption::Property { layer, .. } => Some(*layer),
-                            _ => None,
-                        }).expect("filter trial layer");
-                    phone.apply([UiAction::Effect {
-                        action: EffectAction::Set { layer, key: "sigma".into(), value: layer_core::EffectValue::Number(12.) },
-                    }]);
-                }
-            }
-            let bar_bounds = phone.snap.bar_presentation(layer_ui::CanvasBarSlot::Settings)
-                .and_then(|p| p.layout)
-                .map(|l| l.bounds)
-                .unwrap_or_else(|| panic!("{viewport:?} {name}: expected presented settings bar"));
-            let bar_rect = ctk_scene::Rect::new(bar_bounds.x, bar_bounds.y, bar_bounds.width, bar_bounds.height);
-
-            let open = phone.tap(center(phone.layout().capy));
-            phone.apply(open);
-            assert!(phone.session.state().phone.menu, "{viewport:?} {name}: Capy opens menu");
-
-            let menu = menu_rect(&phone, M::Page).expect("phone menu page rect");
-            let scene = phone.host.build_scene(viewport, 1., Some(false), phone.now).scene;
-            let glass_idx = |target: ctk_scene::Rect| {
-                scene.display_list.commands.iter().enumerate().filter_map(|(i, cmd)| match cmd {
-                    ctk_scene::DrawCmd::GlassPanel { rect, .. }
-                        if (rect.x - target.x).abs() < 1.5
-                            && (rect.y - target.y).abs() < 1.5
-                            && (rect.width - target.width).abs() < 1.5
-                            && (rect.height - target.height).abs() < 1.5 => Some(i),
-                    _ => None,
-                }).next_back()
-            };
-            let bar_draw = glass_idx(bar_rect).unwrap_or_else(|| panic!("{viewport:?} {name}: settings bar glass missing"));
-            let menu_draw = glass_idx(menu).unwrap_or_else(|| panic!("{viewport:?} {name}: phone menu glass missing"));
-            assert!(menu_draw > bar_draw, "{viewport:?} {name}: phone menu ({menu_draw}) must draw after settings bar ({bar_draw})");
-
-            let view = phone.snap.phone_menu.clone().expect("phone menu view");
-            for (index, item) in view.strip.iter().enumerate() {
-                let rect = menu_rect(&phone, M::Strip(index))
-                    .unwrap_or_else(|| panic!("{viewport:?} {name}: strip {index} rect missing"));
-                let pt = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
-                let (_, owner, _, _) = phone.host.latest_layout().hits.hit_test_owned(pt)
-                    .unwrap_or_else(|| panic!("{viewport:?} {name}: no hit at strip {index} {pt:?}"));
-                assert_eq!(owner, ComponentKey::PhoneMenu, "{viewport:?} {name}: strip {index} ({}) hit {owner:?}", item.label);
-                let actions = phone.tap(pt);
-                let expected: Vec<_> = item.action.clone().into_iter().collect();
-                assert_eq!(actions, expected, "{viewport:?} {name}: strip {index} ({}) tap", item.label);
-            }
-
-            let root = view.pages.iter().find(|page| page.parent.is_none()).expect("root menu page");
-            for (s, section) in root.sections.iter().enumerate() {
-                for (i, row) in section.iter().enumerate() {
-                    if row.label.is_empty() || row.is_heading || !row.enabled { continue; }
-                    let Some(rect) = menu_rect(&phone, M::Row([s, i])) else { continue; };
-                    let pt = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
-                    if pt[1] <= menu.y + 1. || pt[1] >= menu.max_y() - 1. { continue; }
-                    let (_, owner, _, _) = phone.host.latest_layout().hits.hit_test_owned(pt)
-                        .unwrap_or_else(|| panic!("{viewport:?} {name}: no hit at row [{s},{i}] {pt:?}"));
-                    assert_eq!(owner, ComponentKey::PhoneMenu, "{viewport:?} {name}: row [{s},{i}] ({}) hit {owner:?}", row.label);
-                    let expected = row.target.clone()
-                        .map(|route| UiAction::Phone { action: PhoneAction::MenuSelect { route } })
-                        .or_else(|| row.action.clone());
-                    let actions = phone.tap(pt);
-                    assert_eq!(actions, expected.into_iter().collect::<Vec<_>>(), "{viewport:?} {name}: row [{s},{i}] ({}) tap", row.label);
-                }
-            }
-
-            if bar_rect.max_x() > menu.max_x() + 6. {
-                let outside_bar = [menu.max_x() + (bar_rect.max_x() - menu.max_x()) * 0.5, bar_rect.y + bar_rect.height * 0.5];
-                let (_, owner, _, _) = phone.host.latest_layout().hits.hit_test_owned(outside_bar).expect("outside bar hit");
-                assert_eq!(owner, ComponentKey::PhoneMenu, "{viewport:?} {name}: exposed bar outside menu must hit PhoneMenu backdrop");
-                let actions = phone.tap(outside_bar);
-                assert!(actions.is_empty(), "{viewport:?} {name}: tapping exposed bar outside menu only closes menu: {actions:?}");
-                phone.publish();
-                assert!(!phone.session.state().phone.menu, "{viewport:?} {name}: tapping outside menu closes it");
-                let reopen = phone.tap(center(phone.layout().capy));
-                phone.apply(reopen);
-            }
-
-            let gallery = menu_rect(&phone, M::Strip(0)).expect("Gallery strip button");
-            let actions = phone.tap([gallery.x + gallery.width * 0.5, gallery.y + gallery.height * 0.5]);
-            assert_eq!(actions, [UiAction::Invoke { command: CommandId::Gallery }], "{viewport:?} {name}: Gallery action");
-            phone.apply(actions);
-            assert!(!phone.session.state().phone.menu, "{viewport:?} {name}: Gallery closes menu");
-            assert!(phone.session.state().requests.iter().any(|r| matches!(
-                r.kind, layer_ui::HostRequestKind::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen }
-            )));
-            if matches!(case, BarCase::GaussianBlur) {
-                let sigma = phone.snap.settings_bar.as_ref().as_ref().and_then(|bar| {
-                    bar.items.iter().find_map(|item| match &item.option {
-                        ToolOption::Property { control, .. } if control.key == "sigma" => match control.value {
-                            layer_core::EffectValue::Number(v) => Some(v),
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                });
-                assert_eq!(sigma, Some(12.), "{viewport:?}: Gaussian Blur sigma unchanged after menu taps");
+        assert!(!detail_rects.is_empty(), "detail line painted on short search sheet in {viewport:?}");
+        for d in &detail_rects {
+            for (label, r) in &row_rects {
+                let overlap = !r.intersect(*d).is_empty();
+                assert!(!overlap, "result row '{label}' ({r:?}) overlaps detail line ({d:?}) in {viewport:?}");
             }
         }
     }
@@ -1425,63 +2242,157 @@ fn phone_main_menu_close_damages_full_shadow_including_right_edge_on_390x844() {
     let viewport = [390.0, 844.0];
     let extent = [390u32, 844];
     for transparency in [layer_ui::Transparency::Medium, layer_ui::Transparency::Off] {
-        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Painter);
+        h.host.set_reduced_motion(false);
         let pal = layer_ui::Settings { transparency, ..layer_ui::Settings::default() }
             .palette(layer_ui::Theme::Light, Platform::Android, None);
         let theme = layer_ui_kit::CapyTheme::from_palette(&pal, false);
         let frame_ns = 16_666_667u64;
-        let step = |phone: &mut Phone| {
-            phone.now += frame_ns;
-            phone.host.build_scene_with_theme(viewport, 1.0, theme, phone.now)
+        let step = |h: &mut PhoneHarness| {
+            h.now += frame_ns;
+            let _ = h.host.tick_timers(h.now);
+            h.host.build_scene_with_theme(viewport, 1.0, theme, h.now)
         };
-        let _ = step(&mut phone);
-        let _ = step(&mut phone);
+        let _ = step(&mut h);
+        let _ = step(&mut h);
 
-        let open = phone.tap(center(phone.layout().capy));
-        phone.apply(open);
-        assert!(phone.session.state().phone.menu);
-        for _ in 0..20 {
-            let _ = step(&mut phone);
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        assert!(h.snap.layout.phone.menu);
+        for _ in 0..30 {
+            let _ = step(&mut h);
         }
 
-        let close = phone.tap(center(phone.layout().capy));
-        phone.apply(close);
-        assert!(!phone.session.state().phone.menu);
+        h.apply([UiAction::Phone { action: PhoneAction::Menu }]);
+        assert!(!h.snap.layout.phone.menu);
 
         let mut last_drawn_shadow = ctk_scene::PixelRect::EMPTY;
-        let mut dirty_after_shadow = Vec::new();
-        for _ in 0..20 {
-            let out = step(&mut phone);
+        let w = extent[0] as usize;
+        let px_count = w * extent[1] as usize;
+        let mut shadow_last_frame = vec![0u32; px_count];
+        let mut dirty_last_frame = vec![0u32; px_count];
+        for frame_idx in 1..=45u32 {
+            let out = step(&mut h);
             let s = &out.scene;
-            let dirty_px: Vec<_> = s.dirty_rects.iter()
-                .map(|r| r.to_pixel_rect(1.0, extent).align_16(extent))
-                .collect();
+            let dirty_px: Vec<_> = if s.full_redraw {
+                vec![ctk_scene::PixelRect { x: 0, y: 0, width: extent[0], height: extent[1] }]
+            } else {
+                s.dirty_rects.iter()
+                    .map(|r| r.to_pixel_rect(1.0, extent).align_16(extent))
+                    .collect()
+            };
             let mut frame_shadow = ctk_scene::PixelRect::EMPTY;
             for cmd in &s.display_list.commands {
                 if let ctk_scene::DrawCmd::ShadowSdf { rect, color, effect, .. } = cmd {
                     let eff_a = color[3] * s.effects.effective_opacity(*effect);
-                    if eff_a > 0.0 && rect.y < 740.0 && rect.height > 100.0 {
+                    if eff_a > 0.0 && rect.height > 100.0 {
                         frame_shadow = frame_shadow.union(cmd.world_bounds(&s.transforms).to_pixel_rect(1.0, extent));
                     }
                 }
             }
             if !frame_shadow.is_empty() {
                 last_drawn_shadow = last_drawn_shadow.union(frame_shadow);
-                dirty_after_shadow.clear();
-            } else {
-                dirty_after_shadow.extend(dirty_px);
+                for y in frame_shadow.y..frame_shadow.max_y() {
+                    let row = y as usize * w;
+                    for x in frame_shadow.x..frame_shadow.max_x() {
+                        shadow_last_frame[row + x as usize] = frame_idx;
+                    }
+                }
+            }
+            for r in &dirty_px {
+                for y in r.y..r.max_y() {
+                    let row = y as usize * w;
+                    for x in r.x..r.max_x() {
+                        dirty_last_frame[row + x as usize] = frame_idx;
+                    }
+                }
             }
         }
         assert_eq!(last_drawn_shadow.max_x(), 390, "{transparency:?}: expected shadow to reach right edge, got {last_drawn_shadow:?}");
-        let covers_strip = dirty_after_shadow.iter().any(|r| r.x <= 384 && r.max_x() >= 390 && r.y <= 704 && r.max_y() >= 794);
+        let mut undirtied = ctk_scene::PixelRect::EMPTY;
+        for y in last_drawn_shadow.y..last_drawn_shadow.max_y() {
+            let row = y as usize * w;
+            for x in last_drawn_shadow.x..last_drawn_shadow.max_x() {
+                let idx = row + x as usize;
+                if shadow_last_frame[idx] > 0 && dirty_last_frame[idx] <= shadow_last_frame[idx] {
+                    undirtied = undirtied.union(ctk_scene::PixelRect { x, y, width: 1, height: 1 });
+                }
+            }
+        }
         assert!(
-            covers_strip,
-            "{transparency:?}: closing phone Main Menu must damage right-edge shadow strip x=384..390 y=704..794, got {dirty_after_shadow:?}"
+            undirtied.is_empty(),
+            "{transparency:?}: closing phone Main Menu left shadow pixels undamaged in {undirtied:?} (full shadow {last_drawn_shadow:?})"
         );
-        let covers_full = dirty_after_shadow.iter().any(|r| r.intersect(last_drawn_shadow) == last_drawn_shadow);
+    }
+}
+
+#[test]
+fn steer9_insert_tools_card_contains_first_row_and_landscape_splits_beside_form() {
+    for viewport in [[390.0, 844.0], [844.0, 390.0]] {
+        let mut h = PhoneHarness::new(Platform::Android, viewport, 1.0, WorkspacePreset::Illustrator);
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
+        let built = h.frame();
+        let search_cmd_rect = built.scene.display_list.commands.iter().find_map(|cmd| {
+            let DrawCmd::TextRun(run) = cmd else { return None };
+            if !run.text.contains("Search Commands") { return None; }
+            let [dx, dy] = world_translation(&built.scene.transforms, run.transform);
+            Some(ctk_scene::Rect::new(run.rect.x + dx, run.rect.y + dy, run.rect.width, run.rect.height))
+        }).expect("Search Commands row text in Insert Tools");
+        let card_contains_row0 = built.scene.display_list.commands.iter().any(|cmd| {
+            let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return false };
+            let [dx, dy] = world_translation(&built.scene.transforms, *transform);
+            let q = ctk_scene::Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+            q.x <= search_cmd_rect.x + 1.0
+                && q.max_x() >= search_cmd_rect.max_x() - 1.0
+                && q.y <= search_cmd_rect.y + 1.0
+                && q.max_y() >= search_cmd_rect.max_y() - 1.0
+        });
+        assert!(card_contains_row0, "row 0 card QuadSdf contains Search Commands text ({search_cmd_rect:?}) in {viewport:?}");
+    }
+
+    for swapped in [false, true] {
+        let vp = [844.0, 390.0];
+        let mut h = PhoneHarness::new(Platform::Android, vp, 1.0, WorkspacePreset::Illustrator);
+        if swapped {
+            h.apply([UiAction::Phone { action: PhoneAction::SwapSides }]);
+        }
+        assert_eq!(h.layout().swapped, swapped);
+        h.apply([UiAction::Phone { action: PhoneAction::InsertTools { before: None } }]);
+        let built = h.frame();
+        let panels = glass_panels(&built);
+        let full_idx = panels.iter().rposition(|(r, _)| r.width >= vp[0] - 1.0 && r.height >= vp[1] - 1.0)
+            .expect("landscape Insert Tools full-page glass panel");
+        let prev_glass = panels[full_idx + 1..].iter()
+            .map(|(r, _)| *r)
+            .find(|r| r.width > 20.0 && r.height > 20.0 && r.width < vp[0] * 0.6)
+            .expect("landscape Insert Tools preview glass panel");
+        let picker = h.snap.tool_picker.as_deref().expect("tool picker open");
+        let choice_labels: std::collections::BTreeSet<&str> = picker.choices.iter().map(|c| c.label.as_str()).collect();
+        let mut visible_choices = std::collections::BTreeSet::new();
+        let mut form_clip: Option<ctk_scene::Rect> = None;
+        for cmd in &built.scene.display_list.commands {
+            let DrawCmd::TextRun(run) = cmd else { continue };
+            if !choice_labels.contains(run.text.as_ref()) { continue; }
+            let [dx, dy] = world_translation(&built.scene.transforms, run.transform);
+            let tr = ctk_scene::Rect::new(run.rect.x + dx, run.rect.y + dy, run.rect.width, run.rect.height);
+            let Some(clip) = run.clip.and_then(|cid| built.scene.clips.get(cid)).map(|c| c.rect) else { continue };
+            form_clip = Some(match form_clip {
+                Some(prev) => prev.union(clip),
+                None => clip,
+            });
+            if tr.x >= clip.x - 0.5 && tr.max_x() <= clip.max_x() + 0.5 && tr.y >= clip.y - 0.5 && tr.max_y() <= clip.max_y() + 0.5 {
+                visible_choices.insert(run.text.to_string());
+            }
+        }
+        let form_r = form_clip.expect("Insert Tools scroll viewport clip");
+        assert!(prev_glass.intersect(form_r).is_empty(), "swapped={swapped}: preview ({prev_glass:?}) must not overlap form ({form_r:?})");
+        if !swapped {
+            assert!(prev_glass.max_x() <= form_r.x + 1.0, "preview sits on left when !swapped: prev={prev_glass:?} form={form_r:?}");
+        } else {
+            assert!(prev_glass.x >= form_r.max_x() - 1.0, "preview sits on right when swapped: prev={prev_glass:?} form={form_r:?}");
+        }
         assert!(
-            covers_full,
-            "{transparency:?}: closing phone Main Menu must damage full shadow {last_drawn_shadow:?}, got {dirty_after_shadow:?}"
+            visible_choices.len() >= 4,
+            "swapped={swapped}: at least 4 choice rows fit fully inside landscape scroll viewport ({form_r:?}): {visible_choices:?}"
         );
     }
 }

@@ -722,7 +722,7 @@ workspace-phone-swap-sides = 左右を入れ替え
 workspace-phone-title-bar-unavailable = スマートフォンのレイアウトではタイトルバーを編集できません
 workspace-launch-window-size = 起動時のウィンドウサイズ
 
-workspace-phone-tool-limit = スマートフォンのツールバーには、最大10個のツールを配置できます。
+workspace-phone-tool-limit = スマートフォンのツールバーには、最大21個のツールを配置できます。
 
 workspace-reset-phone-confirm = このワークスペースのスマートフォン用ツールバーを初期状態に戻します。「{ $menu }」→「{ $undo }」で取り消せます。
 workspace-tool-description-duplicate-vector-paths = 現在のベクターレイヤーで選択中のパスを複製します。

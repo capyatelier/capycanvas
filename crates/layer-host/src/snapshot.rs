@@ -472,7 +472,6 @@ impl NativeHost {
         map.entry("layout", &layout)?;
         if layout.phone.is_some() {
             map.entry("phone_tools", &state.phone_tools())?;
-            map.entry("phone_settings", &state.phone_settings())?;
             map.entry("phone_sliders", &layer_ui::PhoneLayout::SLIDERS.map(|control| state.toolbar_component(control)))?;
             map.entry("capy_caption", &self.session.capy_caption(self.logical))?;
         }
@@ -592,13 +591,12 @@ mod tests {
                 let incremental = decoded(host.take_layout_update_bytes().unwrap()).unwrap();
                 let phone = full["layout"]["phone"].is_object();
                 assert_eq!(phone,viewport[0].min(viewport[1]) < 480);
-                for field in ["phone_tools","phone_settings","phone_sliders","capy_caption"] {
+                for field in ["phone_tools","phone_sliders","capy_caption"] {
                     assert_eq!(full.get(field).is_some(),phone,"{platform:?} {viewport:?} {field}");
                     assert_eq!(incremental.get(field).is_some(),phone,"{platform:?} {viewport:?} {field}");
                 }
                 if phone {
                     assert_eq!(full["phone_tools"],json!(host.session.state().phone_tools()));
-                    assert_eq!(full["phone_settings"],json!(host.session.state().phone_settings()));
                     assert_eq!(full["phone_sliders"],json!(layer_ui::PhoneLayout::SLIDERS.map(|control| host.session.state().toolbar_component(control))));
                     assert_eq!(full["capy_caption"],json!(host.session.capy_caption(host.logical)));
                     for (pressed, hidden) in [(true,true),(false,true),(true,false),(false,false)] {
@@ -781,7 +779,7 @@ mod tests {
                 let previous = host.session.state().revision;
                 let change = host.session.configure_workspace_manager(ManagedWorkspace {
                     id: "initial".into(), name: "Initial".into(),
-                    baseline: host.session.state().workspace.layout.clone(), switcher: Vec::new(), choices: Vec::new(),
+                    baseline: host.session.state().workspace.layout.clone(), switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: Vec::new(),
                 }).unwrap();
                 host.apply_change(previous, change);
                 complete(&host, "initial");
@@ -1203,7 +1201,7 @@ mod tests {
             let mut host = host(platform);
             workspace_fixture(&mut host);
             let initial = layout_update(&mut host);
-            for (width, height, density) in [(900, 700, 1.), (1800, 1400, 1.5), (720, 1080, 2.)] {
+            for (width, height, density) in [(900, 700, 1.), (1800, 1400, 1.5), (960, 1440, 2.)] {
                 host.resize(width, height, density).unwrap();
                 let packet = layout_update(&mut host);
                 let full = host.snapshot();

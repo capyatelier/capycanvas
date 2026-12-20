@@ -21,8 +21,8 @@ fn image_transform_tools_stay_active_and_toggle_their_drawer() {
             activate(&mut s,layer);
             let mut layout=WorkspacePreset::Illustrator.layout(platform);
             let (action,anchor)=if viewport[0].min(viewport[1])<480 {
-                layout.insert_phone_tools(None, &[control]).unwrap();
-                let tile=layout.phone.as_ref().unwrap().iter().find(|tile|tile.control==control).unwrap().id;
+                let tile=layout.effective_phone_grid(WorkspacePreset::Illustrator).tiles.iter()
+                    .find(|tile|tile.kind==crate::PhoneTileKind::Control(control)).unwrap().id;
                 (UiAction::Phone {action:PhoneAction::Tool {tile}},DrawerAnchor::Phone {anchor:PhoneDrawerAnchor::Tool(tile)})
             } else {
                 let panel=layout.add_toolbar(None,"Transform",&[control]).unwrap();
@@ -31,6 +31,7 @@ fn image_transform_tools_stay_active_and_toggle_their_drawer() {
             };
             let mut workspace=s.state.workspace.clone();workspace.layout=layout;
             s.dispatch(UiAction::RestoreWorkspace {workspace:Box::new(workspace)}).unwrap();
+            s.state.phone.preset=WorkspacePreset::Illustrator;
             s.set_viewport(viewport.map(|v|v as f32),viewport).unwrap();
             s.dispatch(action.clone()).unwrap();
             assert_eq!(s.state.layer_tools.tool,LayerCanvasTool::Transform);

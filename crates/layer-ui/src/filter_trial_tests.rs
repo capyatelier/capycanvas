@@ -1660,6 +1660,7 @@ fn paint_and_photo_filters_panel_tries_on_drawing_on_desktop_and_phone() {
         for is_phone in [false, true] {
             let mut s = session(Platform::Gtk);
             s.mutate_session(|m| m.workspace.layout = preset.layout(Platform::Gtk)).unwrap();
+            s.state.phone.preset = preset;
             let vp = if is_phone { [390., 844.] } else { [1366., 1024.] };
             s.set_viewport(vp, [vp[0] as u32, vp[1] as u32]).unwrap();
             assert!(!s.state.workspace.layout.fixed_settings());
@@ -1676,7 +1677,7 @@ fn paint_and_photo_filters_panel_tries_on_drawing_on_desktop_and_phone() {
                 s.dispatch(UiAction::BrushLibrary {
                     action: BrushLibraryAction::SetSearch { query: "Gaussian Blur".into() },
                 }).unwrap();
-                let view = s.build_drawer_picker_view(DrawerPicker::Filters, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy });
+                let view = s.build_drawer_picker_view(DrawerPicker::Filters, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet });
                 view.rows.iter().find(|r| r.key == DrawerPickerRowKey::Filter { id: "gaussian_blur".into() })
                     .expect("phone Filters picker Gaussian Blur row")
                     .item.action.clone()

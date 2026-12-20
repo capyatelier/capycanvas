@@ -665,6 +665,7 @@ mod tests {
         let choices = WorkspacePreset::ALL.map(|p| WorkspaceChoice { id: p.name().into(), name: p.name().into() }).to_vec();
         session.configure_workspace_manager(ManagedWorkspace {
             id: "Sketch".into(), name: "Sketch".into(), baseline: layout, choices: choices.clone(), switcher: choices,
+            switcher_phone_grids: Default::default(),
         }).unwrap();
         let snapshot = snapshot_of(&mut session);
         let mut host = WorkspaceHost::new();

@@ -239,11 +239,11 @@ fn snapped_drawer_bridges_meet_both_surfaces_on_every_edge_and_alignment() {
 #[test]
 fn portrait_color_drawer_uses_its_column_width_when_the_height_fits() {
     let layout=WorkspacePreset::Painter.layout(Platform::Gtk);
-    let drawer=ContentDrawer::for_control(ToolbarControl::Color,DrawerAnchor::Phone {anchor:PhoneDrawerAnchor::Capy}).unwrap();
+    let drawer=ContentDrawer::for_control(ToolbarControl::Color,DrawerAnchor::Phone {anchor:PhoneDrawerAnchor::Sheet}).unwrap();
     let input=LayoutResolveInput::new(&layout,None).with_phone(PhoneState { platform: Some(Platform::Gtk), ..Default::default() });
     for viewport in [[412.,891.],[375.,812.],[360.,780.],[320.,780.],[280.,780.]] {
         let phone=PhoneState { platform: Some(Platform::Gtk), ..Default::default() }.resolve(&layout,viewport).unwrap();
-        let width=phone.bars[0].width;
+        let width=phone.sheet_layout(false).open.width;
         let color=ColorPanelLayout::new(width-2.*PANEL_CONTENT_INSET).unwrap().height()+2.*PANEL_CONTENT_INSET;
         let placement=CustomizationState::default().drawer_placement(&drawer,&input,viewport,&[color,220.]).unwrap();
         assert_eq!(placement.columns[0].width,width);

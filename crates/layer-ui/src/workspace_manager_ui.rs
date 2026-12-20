@@ -34,6 +34,8 @@ pub struct ManagedWorkspace {
     pub choices: Vec<WorkspaceChoice>,
     #[serde(default)]
     pub switcher: Vec<WorkspaceChoice>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub switcher_phone_grids: std::collections::BTreeMap<String, crate::PhoneGridLayout>,
 }
 impl ManagedWorkspace {
     pub(crate) fn waits_for_idle(&self, command: &WorkspaceCommand) -> bool {
@@ -108,7 +110,7 @@ mod tests {
         let localization = Localizer::shared(UiLanguage::English);
         let workspace = ManagedWorkspace {
             id: "current".into(), name: "Current".into(), baseline: DockLayout::default(),
-            switcher: Vec::new(), choices: vec![WorkspaceChoice { id: "other".into(), name: "Other".into() }],
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: vec![WorkspaceChoice { id: "other".into(), name: "Other".into() }],
         };
         let menu = workspace.menu(true, true, &localization);
         for item in menu.sections.iter().flatten() {
@@ -131,7 +133,7 @@ mod tests {
         let ja = Localizer::shared(UiLanguage::Japanese);
         let workspace = ManagedWorkspace {
             id: "current".into(), name: "Workspaces {$name}".into(), baseline: DockLayout::default(),
-            switcher: Vec::new(), choices: vec![WorkspaceChoice { id: "other".into(), name: "New Workspace… 日本語".into() }],
+            switcher: Vec::new(), switcher_phone_grids: Default::default(), choices: vec![WorkspaceChoice { id: "other".into(), name: "New Workspace… 日本語".into() }],
         };
         let english = workspace.menu(false, true, &en);
         let japanese = workspace.menu(false, true, &ja);

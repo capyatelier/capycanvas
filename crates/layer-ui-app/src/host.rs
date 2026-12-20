@@ -62,6 +62,7 @@ pub enum BackGesture {
     Started,
     Progress(f32),
     Committed,
+    CommittedImmediate,
     Cancelled,
 }
 
@@ -252,6 +253,17 @@ pub(crate) enum BrushLoadingNotice {
     Pending,
     Visible,
 }
+
+pub(crate) fn sync_phone_timers(components: &mut Components<CapyComponent>, state: &HostState) {
+    components.schedule(
+        ctk::hash_key("phone-name-bar-wake"),
+        state.phone.pager.name_bar.borrow().wake_at_ns().map(|at| (at, ctk::Update::consumed().with_rebuild())),
+    );
+    components.schedule(
+        ctk::hash_key("phone-slider-peek-wake"),
+        state.phone.sliders.wake_at_ns().map(|at| (at, ctk::Update::consumed().with_rebuild())),
+    );
+}
 type CachedTheme = (Option<Arc<layer_ui::snapshot::SettingsSnapshot>>, Platform, bool, bool, CapyTheme);
 
 pub(crate) struct HostState {
@@ -277,6 +289,9 @@ pub(crate) struct HostState {
     pub(crate) dialogs: layer_ui_kit::components::form::FormHost<crate::dialogs::DialogItem>,
     pub(crate) brush_settings: crate::brush_settings::BrushSettingsHost,
     pub(crate) calibration: crate::calibration::CalibrationHost,
+    pub(crate) phone: crate::phone::PhoneHostState,
+    pub(crate) last_phone_settings_bar_opacity: f32,
+    pub(crate) next_close_reduced: bool,
     pub(crate) reduced_motion_override: Option<bool>,
     pub(crate) system_status: SystemStatus,
     pub(crate) window_control_order: ctk::WindowControlOrder,
@@ -333,7 +348,7 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.command_bar_settle.is_active()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving() || self.settings_bar_motion.is_settling() || self.command_bar_settle.is_active() || self.phone.has_layout_motion()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating()
@@ -361,6 +376,9 @@ impl HostState {
             dialogs: Default::default(),
             brush_settings: Default::default(),
             calibration: Default::default(),
+            phone: crate::phone::PhoneHostState::new(),
+            last_phone_settings_bar_opacity: 1.0,
+            next_close_reduced: false,
             reduced_motion_override: None,
             system_status: SystemStatus::default(),
             window_control_order: ctk::WindowControlOrder::default(),
@@ -530,6 +548,11 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) hero_backing: Option<ctk_scene::Color>,
     pub(crate) settings_bar: Option<(Rect, &'a layer_ui::SettingsBarFit)>,
     pub(crate) brush_loading_bar: Option<(Rect, Option<f32>)>,
+    pub(crate) phone_sheet_progress: f32,
+    pub(crate) phone_sliders_effect: EffectId,
+    pub(crate) phone_settings_bar_effect: EffectId,
+    pub(crate) phone_settings_bar_opacity: f32,
+    pub(crate) phone_name_bar_opacity: f32,
 }
 
 pub(crate) struct CapyCtx<'a> {
@@ -678,7 +701,8 @@ fn panel_event_ctx<'a>(
     double_click: ctk::DoubleClickPolicy, next_action_seq: &'a mut u64, bubbles: &'a mut layer_ui_kit::components::bubble::BubbleInteraction,
 ) -> PanelEventCtx<'a> {
     PanelEventCtx {
-        panel_mount: mount, is_primary, snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
+        panel_mount: mount, is_primary, phone_active: layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()),
+        snapshot, hits: &layout.hits, parts: &layout.parts, scroll_offsets,
         scroll_bindings: &layout.scroll_bindings, scale: layout.scale, double_click, next_action_seq, bubbles,
     }
 }
@@ -776,6 +800,8 @@ impl WorkspaceHost {
     pub fn focused_divider(&self) -> Option<u32> { self.components.focused_node().and_then(a11y::divider_of) }
     pub fn set_focused_a11y_node_keyboard(&mut self, node: Option<NodeId>) {
         self.components.set_focus_with_modality(node, true);
+        let reduced = self.state.motion.reduced_motion();
+        self.state.phone.sync_slider_keyboard_focus(node, self.state.phone.last_now_ns(), reduced);
     }
     pub fn desired_cursor(&self) -> CursorIcon { self.state.desired_cursor() }
     pub fn cursor_decision(&self) -> ctk::CursorDecision { self.state.cursor_decision() }
@@ -822,7 +848,12 @@ impl WorkspaceHost {
     pub fn menu_takes_input(&self) -> bool { self.state.popups.menu_takes_input() }
     pub fn layer_rename_text(&self) -> Option<String> { self.state.panels.inline_rename_editor().map(|(_, field)| field.text().to_owned()) }
     fn dialog_focus(&self) -> Option<(NodeId, bool)> {
-        if self.state.workspace_close_recovery_open || self.state.pending_close_confirm().is_some() { return None; }
+        if self.state.workspace_close_recovery_open
+            || self.state.session_recovery.is_some()
+            || self.state.pending_close_confirm().is_some()
+        {
+            return None;
+        }
         let node = self.components.focused_node()?;
         Some((node, node == a11y::COMMAND_SEARCH_NODE_ID && self.state.command_search.field().is_open()))
     }
@@ -868,6 +899,7 @@ impl WorkspaceHost {
     pub fn text_input_active(&self) -> bool {
         self.dialog_field().is_some()
             || self.focused_panel_editor().is_some()
+            || self.state.brush_settings.numeric.is_editing()
             || self.state.gallery_rename.is_open()
     }
     pub fn update_renderer_stats(&mut self, sample: &layer_ui::snapshot::RendererStatsUpdate) -> bool {
@@ -940,12 +972,15 @@ impl WorkspaceHost {
         Some(target.hint(names, available, &snap.settings.localization))
     }
     pub fn focus_canvas(&mut self, now_ns: u64) -> UiEventOutcome {
+        let reduced = self.state.motion.reduced_motion();
+        let peek_closed = self.state.phone.dismiss_slider_peek(now_ns, reduced);
         let focused = self.components.focused_node();
         let (changed, lost) = {
             let mut ctx = CapyEventCtx::new(&mut self.state, &[], focused, now_ns);
             self.components.transition_focus(&mut ctx, Some(a11y::DRAWING_CANVAS_NODE_ID), ctk::FocusModality::Pointer)
         };
-        let mut win = WindowOutcome { a11y_changed: changed, needs_rebuild: changed, ..Default::default() };
+        let slider_focus = self.state.phone.sync_slider_keyboard_focus(self.components.focused_node(), now_ns, reduced);
+        let mut win = WindowOutcome { a11y_changed: changed, needs_rebuild: changed || peek_closed || slider_focus, ..Default::default() };
         self.state.apply_update(&mut self.components, lost, &mut win);
         self.finish_outcome(win, now_ns)
     }
@@ -1175,6 +1210,63 @@ impl WorkspaceHost {
         !snap.gallery.select_mode && !matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Root)
     }
 
+    fn phone_layout(&self) -> Option<&layer_ui::PhoneLayout> {
+        self.state.layout.resolved.as_deref().and_then(|r| r.phone.as_ref())
+    }
+
+    fn phone_sheet_blocks_gallery_back(&self) -> bool {
+        if self.phone_layout().is_none() {
+            return false;
+        }
+        self.state.phone.sheet.is_open()
+            || self.state.snapshot.as_deref().and_then(crate::phone::active_sheet_in).is_some()
+    }
+
+    pub fn editor_edge_back(&self) -> Option<([f32; 2], Vec<ctk_scene::Rect>)> {
+        let snap = self.state.snapshot.as_deref()?;
+        if !snap.phone_editor_edge_back_enabled
+            || self.gallery_is_screen()
+            || self.popup_takes_keys()
+            || self.popup_open()
+            || self.text_input_active()
+            || self.phone_sheet_blocks_gallery_back()
+        {
+            return None;
+        }
+        let phone = self.phone_layout()?;
+        let insets = [phone.insets[0].max(phone.safe_area[0]), phone.insets[2].max(phone.safe_area[2])];
+        let blocked = snap.phone_edge_mask
+            .blocked_rects()
+            .into_iter()
+            .map(layer_ui_kit::bounds_to_rect)
+            .collect();
+        Some((insets, blocked))
+    }
+
+    pub fn system_gesture_exclusions(&self) -> Vec<ctk_scene::Rect> {
+        let Some(snap) = self.state.snapshot.as_deref() else { return Vec::new() };
+        if !snap.phone_exclusions_enabled
+            || self.gallery_is_screen()
+            || self.phone_sheet_blocks_gallery_back()
+            || self.popup_takes_keys()
+            || self.popup_open()
+        {
+            return Vec::new();
+        }
+        snap.phone_android_exclusions
+            .iter()
+            .copied()
+            .map(layer_ui_kit::bounds_to_rect)
+            .collect()
+    }
+
+    fn phone_gallery_sidebar_open(&self) -> bool {
+        self.gallery_is_screen()
+            && self.phone_layout().is_some()
+            && self.state.gallery_phone_sidebar_open
+            && self.state.snapshot.as_deref().is_some_and(|s| !s.gallery.sidebar.is_empty())
+    }
+
     pub fn back_navigable(&self) -> bool {
         if !self.gallery_is_screen() {
             return true;
@@ -1182,14 +1274,15 @@ impl WorkspaceHost {
         if self.popup_takes_keys()
             || self.text_input_active()
             || self.state.gallery_rename.is_open()
+            || self.phone_gallery_sidebar_open()
+            || self.phone_sheet_blocks_gallery_back()
         {
             return true;
         }
         let Some(snap) = self.state.snapshot.as_deref() else {
             return false;
         };
-        snap.customization.drawer.is_some()
-            || snap.gallery.select_mode
+        snap.gallery.select_mode
             || !matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Root)
     }
 
@@ -1255,7 +1348,11 @@ impl WorkspaceHost {
         );
         match gesture {
             BackGesture::Started => {
-                if self.gallery_is_screen() || self.popup_takes_keys() || self.text_input_active() {
+                if self.gallery_is_screen()
+                    || self.popup_takes_keys()
+                    || self.text_input_active()
+                    || self.phone_sheet_blocks_gallery_back()
+                {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
@@ -1264,7 +1361,11 @@ impl WorkspaceHost {
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
             BackGesture::Progress(progress) => {
-                if self.gallery_is_screen() || self.popup_takes_keys() || self.text_input_active() {
+                if self.gallery_is_screen()
+                    || self.popup_takes_keys()
+                    || self.text_input_active()
+                    || self.phone_sheet_blocks_gallery_back()
+                {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
@@ -1277,44 +1378,28 @@ impl WorkspaceHost {
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
-            BackGesture::Committed => {
-                if self.popup_takes_keys() {
-                    let esc = KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
-                    return self.key_event(&esc, now_ns);
-                }
-                let dismissed = self.dismiss_transient(None);
-                if dismissed.consumed {
-                    return dismissed;
-                }
-                if self.state.snapshot.as_ref().is_some_and(|s| s.customization.drawer.is_some()) {
-                    return UiEventOutcome {
-                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Customize { action: CustomizationAction::CloseExpanded }))],
-                        consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
-                    };
-                }
-                if self.state.gallery_rename.is_open() {
-                    return UiEventOutcome {
-                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelRename }))],
-                        consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
-                    };
+            BackGesture::Committed | BackGesture::CommittedImmediate => {
+                let immediate = gesture == BackGesture::CommittedImmediate;
+                if let Some(mut out) = self.dismiss_top_layer(ctk::KeyPhase::Down(None), now_ns, false) {
+                    if self.state.screen_switch.is_scrubbing() {
+                        self.state.screen_switch.cancel_scrub(now_ns, motion);
+                        self.state.pending_full_redraw = true;
+                        out.needs_rebuild = true;
+                    }
+                    return out;
                 }
                 if self.gallery_is_screen() {
-                    let Some(snap) = self.state.snapshot.as_deref() else { return UiEventOutcome::default() };
-                    if snap.gallery.select_mode {
-                        return UiEventOutcome {
-                            ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::ToggleSelectMode }))],
-                            consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
-                        };
-                    }
-                    if !matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Root) {
-                        return UiEventOutcome {
-                            ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::LeaveStack }))],
-                            consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
-                        };
-                    }
                     return UiEventOutcome::default();
                 }
-                self.state.screen_switch.commit_scrub(now_ns, motion);
+                if immediate {
+                    self.state.next_close_reduced = true;
+                    self.state.screen_switch.begin_close(hero_key, bounds.clip_rect, tile_rect, true, now_ns, motion);
+                } else if self.state.screen_switch.is_scrubbing() {
+                    self.state.screen_switch.commit_scrub(now_ns, motion);
+                } else {
+                    self.state.transition_hero_canvas_bounds = Some(bounds);
+                    self.state.screen_switch.begin_close(hero_key, bounds.clip_rect, tile_rect, reduced, now_ns, motion);
+                }
                 self.state.pending_full_redraw = true;
                 UiEventOutcome {
                     ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen }))],
@@ -1370,6 +1455,8 @@ impl WorkspaceHost {
         let mut win = dispatch_timers(&mut self.components, &mut self.state, now_ns, &style, |s| {
             CapyEventCtx::with_contact(s, layout, origin, &[], focused, now_ns)
         });
+        let reduced = self.state.motion.reduced_motion();
+        win.needs_rebuild |= self.state.phone.step_timers(now_ns, reduced);
         if let Some(mut key) = self.focused_held_key().filter(|k| k.deadline().is_some_and(|due| now_ns >= due)).map(|k| k.press.clone())
             && let Some(owner) = self.components.focused_owner() {
             key.modifiers = self.key_modifiers;
@@ -1385,7 +1472,9 @@ impl WorkspaceHost {
         out
     }
     fn popup_takes_keys(&self) -> bool {
-        self.active_menu_popup().is_some() || self.state.workspace_close_recovery_open
+        self.active_menu_popup().is_some()
+            || self.state.workspace_close_recovery_open
+            || self.state.session_recovery.is_some()
             || self.state.pending_close_confirm().is_some()
             || self.state.snapshot.as_ref().is_some_and(|s| s.command_search.is_some() || crate::overlays::modal_open(s))
     }
@@ -1398,6 +1487,7 @@ impl WorkspaceHost {
             || self.state.bubbles.interaction.has_active_interaction() || self.state.panels.has_any_active_interaction()
             || self.state.settings_bar_motion.is_dragging()
             || self.state.brush_settings.library.has_active_drag()
+            || self.state.phone.has_active_drag()
     }
     fn fill_scroll_offsets(&mut self, layout: &LayoutTree, presented: bool) {
         layout.scroll_hit_offsets((!presented).then_some(&self.state), None, &mut self.scroll_offsets);
@@ -1697,10 +1787,126 @@ impl WorkspaceHost {
         let out = self.key_press_inner(key, phase, now_ns);
         merge_snapped_outcome(snapped, out)
     }
+    fn dismiss_top_layer(&mut self, phase: ctk::KeyPhase, now_ns: u64, is_escape: bool) -> Option<UiEventOutcome> {
+        let esc = KeyPress { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
+        self.pending_layer_context = None;
+        self.sync_ime_composing();
+        let focused = self.focused_input_owner();
+        let composing = focused.filter(|_| self.components.focus().is_ime_composing());
+        let popup = self.popup_takes_keys().then_some(ComponentKey::Popups);
+        let capture = self.components.captured_owner();
+        let priority = [composing, popup, capture];
+        for (index, &owner) in priority.iter().enumerate() {
+            if let Some(target) = owner && !priority[..index].contains(&owner)
+                && let Some(out) = self.route_key(target, &esc, phase, now_ns)
+            {
+                return Some(out);
+            }
+        }
+        if capture.is_some() {
+            let mut win = WindowOutcome { consumed: true, ..Default::default() };
+            let node = self.components.focused_node();
+            ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut win, |s| CapyEventCtx::new(s, &[], node, now_ns));
+            return Some(self.finish_outcome(win, now_ns));
+        }
+        if let Some(owner) = focused && !priority.contains(&focused) && self.text_input_active()
+            && let Some(out) = self.route_key(owner, &esc, phase, now_ns)
+        {
+            return Some(out);
+        }
+        let opener = self.state.panels.transient_opener(self.state.snapshot.as_deref())
+            .or_else(|| self.state.workspace.zoom.is_open().then_some(a11y::CANVAS_VIEW_INFO_NODE_ID));
+        let dismissed = self.dismiss_transient(None);
+        if dismissed.consumed {
+            if opener.is_some() { self.set_focused_a11y_node_keyboard(opener); }
+            return Some(dismissed);
+        }
+        if self.state.gallery_rename.is_open() {
+            if let Some(out) = self.route_key(ComponentKey::Gallery, &esc, phase, now_ns) {
+                return Some(out);
+            }
+            return Some(UiEventOutcome {
+                ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CancelRename }))],
+                consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+            });
+        }
+        if is_escape && let Some(owner) = focused && !priority.contains(&focused)
+            && let Some(out) = self.route_key(owner, &esc, phase, now_ns)
+        {
+            return Some(out);
+        }
+        if self.phone_gallery_sidebar_open() {
+            self.state.gallery_phone_sidebar_open = false;
+            return Some(UiEventOutcome {
+                consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+            });
+        }
+        let gallery_active = if is_escape { self.is_gallery_settled() } else { self.gallery_is_screen() };
+        if gallery_active {
+            if is_escape {
+                if focused != Some(ComponentKey::Gallery)
+                    && let Some(out) = self.route_key(ComponentKey::Gallery, &esc, phase, now_ns)
+                {
+                    return Some(out);
+                }
+            } else if let Some(snap) = self.state.snapshot.as_deref() {
+                if snap.gallery.select_mode {
+                    return Some(UiEventOutcome {
+                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::ToggleSelectMode }))],
+                        consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                    });
+                }
+                if !matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Root) {
+                    return Some(UiEventOutcome {
+                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::LeaveStack }))],
+                        consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                    });
+                }
+            }
+            return None;
+        }
+        if let Some(snap) = self.state.snapshot.as_deref() {
+            if self.phone_layout().is_some() {
+                if snap.layout.phone.menu && snap.layout.phone.menu_navigation.parent().is_some() {
+                    return Some(UiEventOutcome {
+                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Phone {
+                            action: layer_ui::PhoneAction::MenuBack { route: snap.layout.phone.menu_navigation.current() },
+                        }))],
+                        consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                    });
+                }
+                if crate::phone::active_sheet_in(snap).is_some() {
+                    return Some(UiEventOutcome {
+                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Phone {
+                            action: layer_ui::PhoneAction::DismissSheet,
+                        }))],
+                        consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                    });
+                }
+                if snap.layout.phone.menu {
+                    return Some(UiEventOutcome {
+                        ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Phone {
+                            action: layer_ui::PhoneAction::Menu,
+                        }))],
+                        consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                    });
+                }
+            }
+            if snap.customization.drawer.is_some() {
+                return Some(UiEventOutcome {
+                    ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Customize { action: CustomizationAction::CloseExpanded }))],
+                    consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
+                });
+            }
+        }
+        None
+    }
+
     fn key_press_inner(&mut self, key: &KeyPress, phase: ctk::KeyPhase, now_ns: u64) -> UiEventOutcome {
         self.update_key_modifiers(key.modifiers);
-        let escape = key.keysym == KEYSYM_ESCAPE;
-        if escape { self.pending_layer_context = None; }
+        if key.keysym == KEYSYM_ESCAPE {
+            return self.dismiss_top_layer(phase, now_ns, true).unwrap_or_default();
+        }
         self.sync_ime_composing();
         let focused = self.focused_input_owner();
         let composing = focused.filter(|_| self.components.focus().is_ime_composing());
@@ -1717,23 +1923,6 @@ impl WorkspaceHost {
             if let Some(target) = owner && !priority[..index].contains(&owner)
                 && let Some(out) = self.route_key(target, key, phase, now_ns) { return out; }
         }
-        if escape && capture.is_some() {
-            let mut win = WindowOutcome { consumed: true, ..Default::default() };
-            let node = self.components.focused_node();
-            ctk::cancel_active_capture(&mut self.components, &mut self.state, now_ns, &mut win, |s| CapyEventCtx::new(s, &[], node, now_ns));
-            return self.finish_outcome(win, now_ns);
-        }
-        if escape {
-            if let Some(owner) = focused && !priority.contains(&focused) && self.focused_panel_editor().is_some()
-                && let Some(out) = self.route_key(owner, key, phase, now_ns) { return out; }
-            let opener = self.state.panels.transient_opener(self.state.snapshot.as_deref())
-                .or_else(|| self.state.workspace.zoom.is_open().then_some(a11y::CANVAS_VIEW_INFO_NODE_ID));
-            let dismissed = self.dismiss_transient(None);
-            if dismissed.consumed {
-                if opener.is_some() { self.set_focused_a11y_node_keyboard(opener); }
-                return dismissed;
-            }
-        }
         if let Some(owner) = focused && !priority.contains(&focused)
             && let Some(out) = self.route_key(owner, key, phase, now_ns) { return out; }
         if self.is_gallery_settled() && !self.popup_takes_keys()
@@ -1741,14 +1930,6 @@ impl WorkspaceHost {
             && let Some(out) = self.route_key(ComponentKey::Gallery, key, phase, now_ns)
         {
             return out;
-        }
-        if key.keysym == KEYSYM_ESCAPE
-            && self.state.snapshot.as_ref().is_some_and(|s| s.customization.drawer.is_some())
-        {
-            return UiEventOutcome {
-                ops: vec![AppOutputOp::Action(SessionCommand::Ui(UiAction::Customize { action: CustomizationAction::CloseExpanded }))],
-                consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
-            };
         }
         let context_menu = ctk::text_edit::context_menu_key(key);
         if (context_menu || crate::panels::activation_key(key))
@@ -1985,7 +2166,23 @@ impl WorkspaceHost {
         if self.pending_layer_context.is_some()
             && self.state.snapshot.as_deref().and_then(crate::popup::active_document_id_str) != crate::popup::active_document_id_str(&next)
         { self.pending_layer_context = None; }
-        let changed = scene::update_snapshot(&mut self.state, &mut self.components, next.clone(), now_ns) | toolbar_changed;
+        let mut changed = scene::update_snapshot(&mut self.state, &mut self.components, next.clone(), now_ns) | toolbar_changed;
+        let invalidated_lanes = self.state.phone.take_invalidated_lanes();
+        for lane in ctk::ContactLane::ALL {
+            if invalidated_lanes[lane.index()] && self.components.has_lane_capture(lane) {
+                let mut canceled = WindowOutcome::default();
+                let focused = self.components.focused_node();
+                let (upd, tr) = {
+                    let mut ctx = CapyEventCtx::new(&mut self.state, &[], focused, now_ns);
+                    self.components.cancel_lane_now(lane, &mut ctx, now_ns)
+                };
+                self.state.apply_capture_transition(tr, None, &mut canceled);
+                self.state.apply_update(&mut self.components, upd, &mut canceled);
+                self.inputs.release_lane(lane);
+                changed |= canceled.needs_rebuild;
+            }
+        }
+        sync_phone_timers(&mut self.components, &self.state);
         let Some(pending) = self.pending_layer_context.as_ref() else { return changed };
         let live = next.document.document_file.epoch == pending.target.document_epoch
             && self.components.mounts().is_live(pending.mount);
@@ -2079,10 +2276,22 @@ impl WorkspaceHost {
         }
         let background_touch = self.components.is_background_touch(&event);
         let scrollbar_changed = if background_touch { false } else { self.state.shell.observe_input_device(event.source) };
+        let mut peek_dismissed = false;
         let origin = if down {
             if !background_touch {
                 self.pending_layer_context = None;
                 self.sync_popup_viewport(layout.viewport);
+                let on_slider = layout.hits.routed_hit_scrolled(event.pos, &self.scroll_offsets)
+                    .is_some_and(|(routed, _)| matches!(
+                        layout.parts.phone(routed.target),
+                        Some(layer_ui_kit::components::header::phone::PhonePart::Slider(_) | layer_ui_kit::components::header::phone::PhonePart::SliderTrack(_))
+                    ))
+                    || self.state.snapshot.as_deref().zip(layout.resolved.as_deref().and_then(|r| r.phone.as_ref()))
+                        .is_some_and(|(snap, phone)| self.state.phone.press_hits_slider(snap, phone, &event));
+                if !on_slider {
+                    let reduced = self.state.motion.reduced_motion();
+                    peek_dismissed = self.state.phone.dismiss_slider_peek(event.now_ns, reduced);
+                }
             }
             None
         } else { self.inputs.captured_for(lane).cloned() };
@@ -2108,7 +2317,7 @@ impl WorkspaceHost {
         if win.suppressed {
             return snapped.unwrap_or_default();
         }
-        win.needs_rebuild |= scrollbar_changed;
+        win.needs_rebuild |= scrollbar_changed || peek_dismissed;
         if win.has_intents() { win.needs_rebuild = true; }
         let mut out = self.finish_outcome(win, now_ns);
         if down && self.components.has_lane_capture(lane) && !had_capture {
@@ -2148,9 +2357,13 @@ impl WorkspaceHost {
     fn chrome_change(&self, layout: &LayoutTree, event: layer_ui::ChromeEvent, contact_tab: Option<Panel>, viewport: [f32; 2]) -> Option<ChromeChange> {
         let snapshot = self.state.snapshot.as_deref().filter(|snap| !self.state.workspace_close_recovery_open && snap.command_search.is_none()
             && pending_close_confirm(&snap.host.requests).is_none() && !crate::overlays::modal_open(snap))?;
-        let drawer = snapshot.customization.drawer.as_ref()
-            .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor)).map(crate::drawers::PresentedDrawer::outline)
-            .or_else(|| crate::phone::menu_outline(&self.state, snapshot, layout));
+        let drawer = if layout.resolved.as_ref().is_some_and(|r| r.phone.is_some()) {
+            crate::phone::sheet_outline(&self.state, snapshot, layout)
+        } else {
+            snapshot.customization.drawer.as_ref()
+                .and_then(|open| layout.drawers.iter().find(|shown| shown.anchor == open.anchor)).map(crate::drawers::PresentedDrawer::outline)
+                .or_else(|| crate::phone::sheet_outline(&self.state, snapshot, layout))
+        };
         let facts = layer_ui::ChromeFacts {
             popup_open: self.popup_open(),
             content_drawer: drawer.map(|(bounds, _)| bounds), drawer_connection: drawer.and_then(|(_, connection)| connection),
@@ -2171,6 +2384,8 @@ impl WorkspaceHost {
 
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
         win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings, now_ns);
+        let reduced = self.state.motion.reduced_motion();
+        win.needs_rebuild |= self.state.phone.sync_slider_keyboard_focus(self.components.focused_node(), now_ns, reduced);
         self.reconcile_closed_menu(&mut win);
         for lane in ctk::ContactLane::ALL {
             if !self.components.has_lane_capture(lane) {
@@ -2185,6 +2400,7 @@ impl WorkspaceHost {
         if let Some((event, facts, viewport)) = self.changed_session_facts() {
             out.ops.push(AppOutputOp::Action(SessionCommand::Chrome { event, facts, viewport }));
         }
+        sync_phone_timers(&mut self.components, &self.state);
         if out.ime_changed {
             let text_active = self.text_input_active();
             if !text_active && self.components.focused_node() == Some(a11y::DRAWING_CANVAS_NODE_ID) {
@@ -2369,6 +2585,7 @@ impl WorkspaceHost {
             let _ = self.derive_hover(&presented, pos, source, modifiers, now_ns);
         }
         self.sync_canvas_cursor();
+        sync_phone_timers(&mut self.components, &self.state);
         self.capture_layout_semantics();
         built.chrome = self.changed_session_facts();
         built

@@ -227,24 +227,43 @@ pub(crate) trait TransitionResolver {
     fn resolve_ring(&self, key: u64, visible: bool, transition: Option<Transition>, now_ns: u64) -> (f32, Option<RingShape>);
     fn remember_ring(&self, key: u64, ring: RingShape);
     fn sync_list(&self, list: u64, entries: &[(u64, f32)]) -> Option<Vec<(u64, f32)>>;
-    fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering) -> PageMemory;
+    fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering, now_ns: u64, animate: bool) -> PageMemory;
     fn reduced_motion(&self) -> bool;
     fn record_page(&self, stack: u64, page: u64, region: Arc<crate::paint::PaintedRegion>);
 }
 
 #[derive(Clone, Debug, Default)]
-pub(crate) struct PageMemory { pub below: Option<Arc<crate::paint::PaintedRegion>>, pub leaving: Option<Arc<crate::paint::PaintedRegion>>, pub changed: bool, pub direction: Option<std::cmp::Ordering>, pub previous: u64 }
+pub(crate) struct PageMemory {
+    pub below: Option<Arc<crate::paint::PaintedRegion>>,
+    pub leaving: Option<Arc<crate::paint::PaintedRegion>>,
+    pub changed: bool,
+    pub direction: Option<std::cmp::Ordering>,
+    pub previous: u64,
+    pub started_ns: Option<u64>,
+}
 
 const PAGE_HISTORY: usize = 8;
 
 #[derive(Clone, Debug, Default)]
-struct PageHistory { page: u64, painted: Option<Arc<crate::paint::PaintedRegion>>, below: Vec<(u64, Arc<crate::paint::PaintedRegion>)>, leaving: Option<Arc<crate::paint::PaintedRegion>>, direction: Option<std::cmp::Ordering>, previous: u64 }
+struct PageHistory {
+    page: u64,
+    painted: Option<Arc<crate::paint::PaintedRegion>>,
+    below: Vec<(u64, Arc<crate::paint::PaintedRegion>)>,
+    leaving: Option<Arc<crate::paint::PaintedRegion>>,
+    direction: Option<std::cmp::Ordering>,
+    previous: u64,
+    started_ns: Option<u64>,
+}
 
 impl PageHistory {
-    fn show(&mut self, page: u64, direction: std::cmp::Ordering) -> PageMemory {
+    fn show(&mut self, page: u64, direction: std::cmp::Ordering, now_ns: u64, animate: bool) -> PageMemory {
         let changed = self.page != page;
+        if !animate {
+            self.started_ns = None;
+        }
         if changed {
             (self.direction, self.previous) = (Some(direction), self.page);
+            self.started_ns = animate.then_some(now_ns);
             let left = self.painted.take();
             self.leaving = None;
             match direction {
@@ -260,7 +279,14 @@ impl PageHistory {
             }
             self.page = page;
         }
-        PageMemory { below: self.below.last().map(|(_, region)| region.clone()), leaving: self.leaving.clone(), changed, direction: self.direction, previous: self.previous }
+        PageMemory {
+            below: self.below.last().map(|(_, region)| region.clone()),
+            leaving: self.leaving.clone(),
+            changed,
+            direction: self.direction,
+            previous: self.previous,
+            started_ns: self.started_ns,
+        }
     }
 }
 
@@ -740,12 +766,12 @@ impl<O: Clone + std::hash::Hash> TransitionResolver for RefCell<ControlTransitio
         this.sync_list_for(&owner, crate::tree::hash_key((&owner, list)), entries)
     }
 
-    fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering) -> PageMemory {
+    fn sync_page_stack(&self, stack: u64, page: u64, direction: std::cmp::Ordering, now_ns: u64, animate: bool) -> PageMemory {
         let mut this = self.borrow_mut();
         let Some(owner) = this.current_owner.clone() else { return PageMemory::default() };
         let key = crate::tree::hash_key((&owner, stack));
         this.key_owners.insert(key, owner);
-        this.pages.entry(key).or_insert_with(|| PageHistory { page, ..PageHistory::default() }).show(page, direction)
+        this.pages.entry(key).or_insert_with(|| PageHistory { page, ..PageHistory::default() }).show(page, direction, now_ns, animate)
     }
 
     fn reduced_motion(&self) -> bool { self.borrow().reduced_motion }

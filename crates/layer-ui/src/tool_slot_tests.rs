@@ -1404,8 +1404,15 @@ fn sketch_fill_and_shape_drawer_sets_search_activation_memory_and_compat() {
 fn sketch_phone_bucket_opens_fill_and_shape_picker_while_paint_keeps_bucket() {
     let mut sketch = session(Platform::Android);
     sketch.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Android), ..WorkspaceState::default() }) }).unwrap();
-    let bucket_id = sketch.state().workspace.layout.phone.as_ref().unwrap().iter()
-        .find(|t| t.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }).unwrap().id;
+    sketch.try_mutate_session(|m| {
+        m.workspace.layout.insert_phone_tools(
+            WorkspacePreset::Painter,
+            None,
+            &[ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }],
+        )
+    }).unwrap();
+    let bucket_id = sketch.state().effective_phone_grid().tiles.iter()
+        .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket })).unwrap().id;
     sketch.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: bucket_id } }).unwrap();
     assert!(sketch.state().customization.drawer.is_none());
     sketch.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: bucket_id } }).unwrap();
@@ -1414,10 +1421,11 @@ fn sketch_phone_bucket_opens_fill_and_shape_picker_while_paint_keeps_bucket() {
 
     let mut paint = session(Platform::Android);
     paint.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Illustrator.layout(Platform::Android), ..WorkspaceState::default() }) }).unwrap();
-    let paint_bucket = paint.state().workspace.layout.phone.as_ref().unwrap().iter()
-        .find(|t| t.control == ToolbarControl::ToolSlot { slot: ToolSlotId::Bucket }).unwrap().id;
-    paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_bucket } }).unwrap();
-    paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_bucket } }).unwrap();
+    paint.state.phone.preset = WorkspacePreset::Illustrator;
+    let paint_fill = paint.state().effective_phone_grid().tiles.iter()
+        .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::ToolSlot { slot: ToolSlotId::Fill })).unwrap().id;
+    paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_fill } }).unwrap();
+    paint.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: paint_fill } }).unwrap();
     assert_eq!(paint.state().customization.drawer.as_ref().and_then(|d| d.picker), None);
 }
 
@@ -1681,11 +1689,16 @@ fn sketch_select_drawer_and_icon_behaviour_on_paint_and_vector_layers() {
         .unwrap();
     phone
         .try_mutate_session(|m| {
-            m.workspace.layout.phone = Some(Vec::new());
-            m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::Select }])
+            m.workspace.layout.insert_phone_tools(
+                WorkspacePreset::Painter,
+                None,
+                &[ToolbarControl::Command { command: CommandId::Select }],
+            )
         })
         .unwrap();
-    let phone_tile = phone.state().workspace.layout.phone.as_ref().unwrap()[0].id;
+    let phone_tile = phone.state().effective_phone_grid().tiles.iter()
+        .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Select }))
+        .unwrap().id;
     phone.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: phone_tile } }).unwrap();
     assert_eq!(phone.layer_interaction.tool, LayerCanvasTool::Select);
     assert!(phone.state().customization.drawer.is_none());

@@ -3930,10 +3930,10 @@ mod tests {
             }
             assert_eq!(host.query(json!({"type":"command_search_placement"})).unwrap(),json!(host.session.command_search_placement(host.logical)));
             assert_eq!(host.query(json!({"type":"preferences_layout","width":300.,"minimum":[126.,265.]})).unwrap(),json!(host.session.state().preferences_layout(host.logical,300.,[126.,265.])));
-            host.dispatch(UiAction::Phone { action:layer_ui::PhoneAction::Capy }).unwrap();
+            host.dispatch(UiAction::Phone { action:layer_ui::PhoneAction::Menu }).unwrap();
             let menu = host.query(json!({"type":"drawer","heights":[],"progress":1.,"menu":{"width":280.,"height":400.,"row_height":40.}})).unwrap();
-            assert_eq!(menu["placement"],json!(host.session.phone_layout().unwrap().menu(host.logical,280.,400.,40.).unwrap()));
-            host.dispatch(UiAction::Phone { action:layer_ui::PhoneAction::Capy }).unwrap();
+            assert_eq!(menu["placement"]["bounds"],json!(host.session.phone_layout().unwrap().sheet_layout(false).open));
+            host.dispatch(UiAction::Phone { action:layer_ui::PhoneAction::Menu }).unwrap();
         }
     }
 

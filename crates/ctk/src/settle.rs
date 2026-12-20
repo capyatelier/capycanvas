@@ -125,6 +125,42 @@ pub struct SettleSpec {
 }
 
 impl SettleSpec {
+    pub fn stops(mut points: Vec<f32>, spring: SpringParams, fling_velocity: f32) -> Self {
+        points.sort_by(f32::total_cmp);
+        let free = points.first().copied().zip(points.last().copied()).map_or([0.0, 0.0], |(first, last)| [first, last]);
+        Self {
+            free,
+            below: Zone::Locked,
+            above: Zone::Locked,
+            detents: Vec::new(),
+            snaps: SnapPoints::Points(points),
+            spring,
+            fling_velocity,
+            deceleration: 0.0,
+        }
+    }
+
+    pub fn with_edges(self, below: Zone, above: Zone) -> Self {
+        Self { below, above, ..self }
+    }
+
+    pub fn overshooting_below(self, max_travel: f32) -> Self {
+        Self { below: Zone::Resist { max_travel, stiffness: RUBBER_BAND }, ..self }
+    }
+
+    pub fn overshooting_above(self, max_travel: f32) -> Self {
+        Self { above: Zone::Resist { max_travel, stiffness: RUBBER_BAND }, ..self }
+    }
+
+    pub fn stop_index(&self, target: f32) -> usize {
+        let SnapPoints::Points(points) = &self.snaps else { return 0 };
+        points
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - target).abs().total_cmp(&(*b - target).abs()))
+            .map_or(0, |(index, _)| index)
+    }
+
     fn edges(&self) -> [f32; 2] { [self.free[0], self.free[1].max(self.free[0])] }
 
     pub fn present(&self, raw: f32) -> f32 {
@@ -164,7 +200,10 @@ struct SpringRun { from: f32, target: f32, velocity: f32, start_ns: u64, spring:
 
 impl SpringRun {
     fn new(spring: Curve, from: f32, target: f32, velocity: f32, start_ns: u64) -> Self {
-        let (epsilon, _) = AnimProp::Translation.settle_tolerance();
+        Self::with_epsilon(spring, from, target, velocity, start_ns, AnimProp::Translation.settle_tolerance().0)
+    }
+
+    fn with_epsilon(spring: Curve, from: f32, target: f32, velocity: f32, start_ns: u64, epsilon: f32) -> Self {
         let settle = spring.spring_settle_from(from - target, velocity, epsilon).unwrap_or(0.0);
         Self { from, target, velocity, start_ns, spring, settle_ns: (settle * 1e9) as u64 }
     }
@@ -281,13 +320,25 @@ impl DragSettle {
     }
 
     pub fn spring_to(&mut self, spec: &SettleSpec, from: f32, target: f32, velocity: f32, now_ns: u64, reduced: bool) {
+        self.spring_with(spec, [from, target], velocity, now_ns, reduced, AnimProp::Translation.settle_tolerance().0);
+    }
+
+    fn spring_with(&mut self, spec: &SettleSpec, [from, target]: [f32; 2], velocity: f32, now_ns: u64, reduced: bool, epsilon: f32) {
         let (spring, velocity) = spec.zone_at(from).rebound(spec.spring, from - target, velocity);
-        let run = SpringRun::new(spring, from, target, velocity, now_ns);
+        let run = SpringRun::with_epsilon(spring, from, target, velocity, now_ns, epsilon);
         self.phase = if reduced || run.settle_ns == 0 { Phase::Rest(target) } else { Phase::Spring(run) };
     }
 
     pub fn retarget(&mut self, spec: &SettleSpec, target: f32, now_ns: u64, reduced: bool) {
-        if self.target() == target && !self.is_held() { return; }
+        self.retarget_with_epsilon(spec, target, now_ns, reduced, AnimProp::Translation.settle_tolerance().0);
+    }
+
+    fn retarget_with_epsilon(&mut self, spec: &SettleSpec, target: f32, now_ns: u64, reduced: bool, epsilon: f32) {
+        self.committed = None;
+        if self.target() == target && !self.is_held() {
+            if reduced { self.phase = Phase::Rest(target); }
+            return;
+        }
         let (from, velocity, start_ns) = if self.is_held() {
             let shown = self.sample(now_ns);
             let handoff = self.finger.release(None, [shown, 0.0], now_ns, now_ns);
@@ -297,10 +348,13 @@ impl DragSettle {
         };
         let carried = carried_toward(from, target, velocity);
         let start_ns = if carried != 0.0 { start_ns } else { now_ns };
-        self.spring_to(spec, from, target, carried, start_ns, reduced);
+        self.spring_with(spec, [from, target], carried, start_ns, reduced, epsilon);
     }
 
-    pub fn snap(&mut self, offset: f32) { self.phase = Phase::Rest(offset); }
+    pub fn snap(&mut self, offset: f32) {
+        self.committed = None;
+        self.phase = Phase::Rest(offset);
+    }
 
     pub fn reduced(mut self) -> Self {
         match self.phase {
@@ -598,77 +652,53 @@ impl DragGlide {
     }
 }
 
-pub const SWIPE_FLING_VELOCITY: f32 = 300.0;
-pub const SWIPE_OVERSHOOT: f32 = 0.1;
-
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SwipeSpec { pub travel: f32, pub spring: SpringParams, pub fling_velocity: f32, pub before: Zone }
-
-impl SwipeSpec {
-    pub const fn new(travel: f32, spring: SpringParams) -> Self {
-        Self { travel, spring, fling_velocity: SWIPE_FLING_VELOCITY, before: Zone::Locked }
-    }
-
-    pub fn overshooting(self) -> Self {
-        Self { before: Zone::Resist { max_travel: self.travel * SWIPE_OVERSHOOT, stiffness: RUBBER_BAND }, ..self }
-    }
-
-    pub(crate) fn settle(&self) -> SettleSpec {
-        SettleSpec { free: [0.0, self.travel], below: self.before, above: Zone::Locked, detents: Vec::new(),
-            snaps: SnapPoints::Points(vec![0.0, self.travel]), spring: self.spring, fling_velocity: self.fling_velocity, deceleration: 0.0 }
-    }
+pub enum SwipeStep {
+    Ignored,
+    Held,
+    Moved,
+    Released { target: f32, index: usize },
+    Cancelled,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SwipeStep { Ignored, Held, Moved, Released(bool) }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeReveal {
+    settle: DragSettle,
+    open: bool,
+}
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct SwipeTrack { settle: DragSettle, origin: Option<f32> }
+impl Default for EdgeReveal {
+    fn default() -> Self { Self::new(false) }
+}
 
-impl SwipeTrack {
-    pub fn accepts(source: crate::PointerSource) -> bool { source.is_touch() }
-
-    pub fn pointer(&mut self, spec: &SwipeSpec, event: &crate::PointerEvent, along: f32, reduced: bool) -> SwipeStep {
-        use crate::PointerPhase as P;
-        if !self.tracking() { return SwipeStep::Ignored; }
-        match event.phase {
-            P::Down => SwipeStep::Held,
-            P::Move => { self.drag_at(spec, along, event.device_ns, event.now_ns, reduced); SwipeStep::Moved }
-            P::Up => SwipeStep::Released(self.release_at(spec, Some(along), event.device_ns, event.now_ns, reduced) == Some(true)),
-            P::Cancel | P::Leave => {
-                self.release_at(spec, None, event.device_ns, event.now_ns, true);
-                SwipeStep::Released(false)
-            }
-        }
+impl EdgeReveal {
+    pub fn new(open: bool) -> Self {
+        Self { settle: DragSettle::at(if open { 1.0 } else { 0.0 }), open }
     }
 
-    pub fn press_at(&mut self, along: f32, device_ns: u64, now_ns: u64) {
-        let offset = self.settle.press_at(device_ns, now_ns);
-        self.origin = Some(along - offset);
+    pub fn set_open(&mut self, open: bool, spring: SpringParams, now_ns: u64, reduced: bool) {
+        self.open = open;
+        let target = if open { 1.0 } else { 0.0 };
+        self.settle.retarget_with_epsilon(
+            &free_spec(spring),
+            target,
+            now_ns,
+            reduced,
+            AnimProp::Opacity.settle_tolerance().0,
+        );
     }
 
-    pub fn drag_at(&mut self, spec: &SwipeSpec, along: f32, device_ns: u64, now_ns: u64, reduced: bool) -> bool {
-        let Some(origin) = self.origin else { return false };
-        self.settle.drag_at(&spec.settle(), along - origin, device_ns, now_ns, reduced);
-        true
-    }
-
-    pub fn release_at(&mut self, spec: &SwipeSpec, along: Option<f32>, device_ns: u64, now_ns: u64, reduced: bool) -> Option<bool> {
-        let origin = self.origin.take()?;
-        let raw = along.map(|value| value - origin);
-        Some(self.settle.release_at(&spec.settle(), raw, device_ns, now_ns, reduced) >= spec.travel)
-    }
-
-    pub fn tracking(&self) -> bool { self.origin.is_some() }
-    pub fn offset(&self) -> f32 { self.settle.target() }
-    pub fn settle(&self) -> DragSettle { self.settle }
     pub fn sample(&self, now_ns: u64) -> f32 { self.settle.sample(now_ns) }
     pub fn settling(&self, now_ns: u64) -> bool { self.settle.settling(now_ns) }
+    pub fn finish(&mut self, now_ns: u64) -> bool { self.settle.finish(now_ns) }
+    pub fn is_open(&self) -> bool { self.open }
+    pub fn settle(&self) -> DragSettle { self.settle }
 }
 
 const EDGE_BACK_WIDTH: f32 = 28.0;
 const EDGE_BACK_SLOP: f32 = 12.0;
 const EDGE_BACK_COMMIT: f32 = 56.0;
+const EDGE_BACK_FLING_VELOCITY: f32 = 300.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EdgeBackStep {
@@ -698,11 +728,15 @@ impl EdgeBackTrack {
         self.state = EdgeBackState::Idle;
     }
 
+    pub fn is_armed(&self) -> bool {
+        matches!(self.state, EdgeBackState::Armed { .. })
+    }
+
     pub fn is_claimed(&self) -> bool {
         matches!(self.state, EdgeBackState::Claimed { .. })
     }
 
-    pub fn is_tracking(&self) -> bool {
+    pub fn is_active(&self) -> bool {
         !matches!(self.state, EdgeBackState::Idle)
     }
 
@@ -824,7 +858,7 @@ impl EdgeBackTrack {
                     velocity.move_to(event.pos, event.device_ns);
                     let inward = if rtl { origin[0] - event.pos[0] } else { event.pos[0] - origin[0] };
                     let speed = velocity.velocity_at(event.device_ns)[0] * if rtl { -1.0 } else { 1.0 };
-                    let committed = enabled && (inward >= EDGE_BACK_COMMIT || (inward >= EDGE_BACK_SLOP && speed >= SWIPE_FLING_VELOCITY));
+                    let committed = enabled && (inward >= EDGE_BACK_COMMIT || (inward >= EDGE_BACK_SLOP && speed >= EDGE_BACK_FLING_VELOCITY));
                     if committed { EdgeBackStep::Committed } else { EdgeBackStep::Cancelled }
                 }
             },
@@ -1074,9 +1108,8 @@ mod tests {
             assert!(!reduced_glide.settling(now_base + 2 * frame_ns));
             assert_eq!(reduced_glide.sample(now_base + 10 * frame_ns), [680.0, 450.0]);
 
-            let swipe_spec = SwipeSpec::new(400.0, SpringParams::new(1.0, 1.0, 1000.0));
-            let mut track = SwipeTrack::default();
-            track.press_at(100.0, dev_base, now_base);
+            let swipe_spec = SettleSpec::stops(vec![0.0, 400.0], SpringParams::new(1.0, 1.0, 1000.0), 300.0);
+            let mut track = crate::DirectSwipe::press((), 100.0, 1.0, 0.0, dev_base, now_base);
             let swipe_steps = (100 * MS / frame_ns).max(6);
             let fast_step = 252.0 / swipe_steps as f32;
             let mut sx = 100.0;
@@ -1091,7 +1124,7 @@ mod tests {
                 ).with_device_ns(dev_base + i * frame_ns);
                 assert_eq!(track.pointer(&swipe_spec, &mv, sx, false), SwipeStep::Moved);
             }
-            let last_swipe_offset = track.sample(now_base + swipe_steps * frame_ns);
+            let last_swipe_offset = track.position(now_base + swipe_steps * frame_ns);
             let swipe_up_dev = dev_base + (swipe_steps + 1) * frame_ns;
             let swipe_up_now = now_base + (swipe_steps + 1) * frame_ns;
             let up_ev = crate::PointerEvent::from_source(
@@ -1101,9 +1134,9 @@ mod tests {
                 [400.0, 800.0],
                 swipe_up_now,
             ).with_device_ns(swipe_up_dev);
-            assert_eq!(track.pointer(&swipe_spec, &up_ev, sx, false), SwipeStep::Released(true));
-            let spost: Vec<f32> = (0..80).map(|i| track.sample(swipe_up_now + i * frame_ns)).collect();
-            assert_strictly_decreasing("swipe track spring", last_swipe_offset, &spost, 1.0);
+            assert_eq!(track.pointer(&swipe_spec, &up_ev, sx, false), SwipeStep::Released { target: 400.0, index: 1 });
+            let spost: Vec<f32> = (0..80).map(|i| track.position(swipe_up_now + i * frame_ns)).collect();
+            assert_strictly_decreasing("direct swipe spring", last_swipe_offset, &spost, 1.0);
         }
     }
 
@@ -1115,12 +1148,14 @@ mod tests {
         ).with_device_ns(t);
 
         let mut track = EdgeBackTrack::default();
+        assert!(!track.is_active() && !track.is_armed() && !track.is_claimed());
         assert_eq!(track.pointer(&touch(crate::PointerPhase::Down, [12.0, 300.0], 0), true, false, 0.0), EdgeBackStep::Tracking);
+        assert!(track.is_active() && track.is_armed() && !track.is_claimed());
         assert_eq!(track.pointer(&touch(crate::PointerPhase::Move, [30.0, 302.0], 16 * MS), true, false, 0.0), EdgeBackStep::Claimed);
-        assert!(track.is_claimed());
+        assert!(track.is_active() && !track.is_armed() && track.is_claimed());
         assert_eq!(track.pointer(&touch(crate::PointerPhase::Move, [80.0, 304.0], 32 * MS), true, false, 0.0), EdgeBackStep::Dragging);
         assert_eq!(track.pointer(&touch(crate::PointerPhase::Up, [80.0, 304.0], 48 * MS), true, false, 0.0), EdgeBackStep::Committed);
-        assert!(!track.is_claimed());
+        assert!(!track.is_active() && !track.is_armed() && !track.is_claimed());
 
         assert_eq!(track.pointer(&touch(crate::PointerPhase::Down, [378.0, 300.0], 100 * MS), true, true, 0.0), EdgeBackStep::Tracking);
         assert_eq!(track.pointer(&touch(crate::PointerPhase::Move, [358.0, 301.0], 116 * MS), true, true, 0.0), EdgeBackStep::Claimed);
@@ -1139,6 +1174,82 @@ mod tests {
         assert_eq!(track.pointer(&mouse(crate::PointerPhase::Down, [10.0, 300.0], 500 * MS), true, false, 0.0), EdgeBackStep::Ignored);
         assert_eq!(track.pointer(&mouse(crate::PointerPhase::Move, [90.0, 300.0], 516 * MS), true, false, 0.0), EdgeBackStep::Ignored);
         assert_eq!(track.pointer(&mouse(crate::PointerPhase::Up, [90.0, 300.0], 532 * MS), true, false, 0.0), EdgeBackStep::Ignored);
+    }
+
+    #[test]
+    fn settle_spec_stops_sorts_points_configures_edges_and_resolves_stop_index() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let empty = SettleSpec::stops(Vec::new(), spring, 300.0);
+        assert_eq!(empty.free, [0.0, 0.0]);
+        assert_eq!(empty.stop_index(42.0), 0);
+        assert_eq!(scroll().stop_index(400.0), 0);
+
+        let spec = SettleSpec::stops(vec![360.0, 0.0, 140.0], spring, 300.0);
+        assert_eq!(spec.free, [0.0, 360.0]);
+        assert_eq!(spec.below, Zone::Locked);
+        assert_eq!(spec.above, Zone::Locked);
+        assert_eq!(spec.deceleration, 0.0);
+        assert_eq!(spec.snaps, SnapPoints::Points(vec![0.0, 140.0, 360.0]));
+        for (value, expected) in [(-10.0, 0), (0.0, 0), (69.0, 0), (71.0, 1), (140.0, 1), (249.0, 1), (251.0, 2), (500.0, 2)] {
+            assert_eq!(spec.stop_index(value), expected, "{value}");
+        }
+
+        let elastic = spec.clone().overshooting_below(40.0).overshooting_above(32.0);
+        assert_eq!(elastic.below, Zone::Resist { max_travel: 40.0, stiffness: RUBBER_BAND });
+        assert_eq!(elastic.above, Zone::Resist { max_travel: 32.0, stiffness: RUBBER_BAND });
+        assert!(elastic.present(-200.0) < 0.0 && elastic.present(-200.0) > -40.0);
+        assert!(elastic.present(560.0) > 360.0 && elastic.present(560.0) < 392.0);
+
+        let custom = spec.with_edges(Zone::Free, Zone::Locked);
+        assert_eq!((custom.below, custom.above), (Zone::Free, Zone::Locked));
+    }
+
+    #[test]
+    fn edge_reveal_springs_between_closed_and_open_retargets_mid_flight_and_snaps_under_reduced_motion() {
+        let spring = SpringParams::new(1.0, 1.0, 500.0);
+        let closed = EdgeReveal::new(false);
+        assert!(!closed.is_open() && !closed.settling(0) && closed.sample(0) == 0.0);
+        let open = EdgeReveal::new(true);
+        assert!(open.is_open() && !open.settling(0) && open.sample(0) == 1.0);
+
+        let mut reveal = EdgeReveal::new(false);
+        reveal.set_open(true, spring, 0, false);
+        assert!(reveal.is_open() && reveal.settling(0) && reveal.sample(0) == 0.0);
+        let mut prev = 0.0f32;
+        let mut last_settling = 0.0f32;
+        let mut end = 0u64;
+        for step in 1..=120u64 {
+            let t = step * 8 * MS;
+            let value = reveal.sample(t);
+            assert_eq!(value, reveal.settle().sample(t));
+            assert!(value >= prev - 1e-5 && value <= 1.0 + 1e-5, "{step}: {value} vs {prev}");
+            prev = value;
+            if reveal.settling(t) {
+                last_settling = value;
+            } else {
+                end = t;
+                break;
+            }
+        }
+        assert!(end > 80 * MS && last_settling > 0.99, "reveals smoothly down to opacity tolerance: end={end} last={last_settling}");
+        assert_eq!(reveal.sample(end), 1.0);
+        assert!(reveal.finish(end));
+        assert!(!reveal.finish(end));
+
+        let mut retarget = EdgeReveal::new(false);
+        retarget.set_open(true, spring, 0, false);
+        let mid_t = 40 * MS;
+        let mid = retarget.sample(mid_t);
+        assert!(mid > 0.1 && mid < 0.9, "{mid}");
+        retarget.set_open(false, spring, mid_t, false);
+        assert!(!retarget.is_open());
+        assert!((retarget.sample(mid_t) - mid).abs() < 1e-4);
+        assert!(retarget.sample(mid_t + 24 * MS) < mid);
+        assert_eq!(retarget.sample(mid_t + 2_000 * MS), 0.0);
+        assert!(retarget.finish(mid_t + 2_000 * MS));
+
+        retarget.set_open(true, spring, 3_000 * MS, true);
+        assert!(retarget.is_open() && !retarget.settling(3_000 * MS) && retarget.sample(3_000 * MS) == 1.0);
     }
 
     #[test]

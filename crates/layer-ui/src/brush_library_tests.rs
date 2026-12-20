@@ -1846,8 +1846,9 @@ fn phone_brush_drawer_uses_narrow_sheet_in_portrait_and_landscape_and_keeps_draw
                 ..WorkspaceState::default()
             }),
         }).unwrap();
-        let tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
-            .find(|t| t.control == ToolbarControl::Command { command: CommandId::DrawingBrush })
+        s.state.phone.preset = WorkspacePreset::Illustrator;
+        let tile = s.state.effective_phone_grid().tiles.iter()
+            .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush }))
             .unwrap().id;
         s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
         if s.state.customization.drawer.is_none() {
@@ -1856,7 +1857,7 @@ fn phone_brush_drawer_uses_narrow_sheet_in_portrait_and_landscape_and_keeps_draw
         let drawer = s.state.customization.drawer.clone().expect("phone brush drawer");
         assert_eq!(drawer.brush_family(), Some(BrushSetFamily::Drawing));
         let bs = s.state.brush_settings.as_ref().expect("phone brush view");
-        assert!(bs.anchored && bs.narrow && bs.phone);
+        assert!(bs.anchored && !bs.narrow && bs.phone);
         let placed = drawer.placement_in(&s.layout_resolve_input(), [viewport[0] as f32, viewport[1] as f32], &[], None).unwrap().bounds;
         if viewport[0] < viewport[1] {
             assert!(placed.height < viewport[1] as f32 * 0.65);
@@ -2512,9 +2513,10 @@ fn import_and_show_reveal_set_from_anchored_closed_and_phone_entry_points() {
 
     let mut phone = session(Platform::Android);
     phone.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Android)).unwrap();
+    phone.state.phone.preset = WorkspacePreset::Illustrator;
     phone.set_viewport([412.0, 915.0], [412, 915]).unwrap();
-    let phone_brush_tile = phone.state.workspace.layout.phone.as_ref().unwrap().iter()
-        .find(|t| t.control == ToolbarControl::Command { command: CommandId::DrawingBrush }).unwrap().id;
+    let phone_brush_tile = phone.state.effective_phone_grid().tiles.iter()
+        .find(|t| t.kind == crate::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::DrawingBrush })).unwrap().id;
     phone.dispatch(UiAction::Phone { action: crate::PhoneAction::Tool { tile: phone_brush_tile } }).unwrap();
     if phone.state.customization.drawer.is_none() {
         phone.dispatch(UiAction::Phone { action: crate::PhoneAction::Tool { tile: phone_brush_tile } }).unwrap();

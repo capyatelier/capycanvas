@@ -231,7 +231,33 @@ impl UiState {
         self.dialog_presentation(DialogRole::Editor, viewport).single_pane() || !dialog_panes_fit(width, minimum, 0.)
     }
     pub fn dialog_presentation_in(&self, role: DialogRole, viewport: [f32; 2], visible: Bounds) -> DialogPresentation {
-        dialog_presentation_in(role, viewport, self.phone.insets, self.phone.safe_area, self.phone_presentation(viewport).map(|phone| phone.work_area), visible)
+        dialog_presentation_for_phone(role, viewport, self.phone_presentation(viewport).as_ref(), visible)
+    }
+}
+
+pub fn dialog_presentation_for_phone(
+    role: DialogRole,
+    viewport: [f32; 2],
+    phone: Option<&crate::PhoneLayout>,
+    visible: Bounds,
+) -> DialogPresentation {
+    if role == DialogRole::Alert && alert_dialog_sheet(viewport) {
+        let screen = Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] };
+        return DialogPresentation::CanvasPanel(screen.intersection(visible).filter(|area| area.height >= crate::HEADER_HEIGHT.min(screen.height)).unwrap_or(screen));
+    }
+    let Some(phone) = phone else { return DialogPresentation::Floating; };
+    match role {
+        DialogRole::Alert => DialogPresentation::Floating,
+        DialogRole::CanvasPanel => DialogPresentation::CanvasPanel(
+            phone
+                .work_area
+                .intersection(visible)
+                .filter(|area| area.height >= crate::HEADER_HEIGHT.min(phone.work_area.height))
+                .unwrap_or(phone.work_area),
+        ),
+        DialogRole::Editor => {
+            DialogPresentation::Page(phone.safe_content_rect.intersection(visible).unwrap_or_default())
+        }
     }
 }
 
@@ -471,5 +497,62 @@ mod tests {
             (678.,545.),(1000.,576.)] {
             assert_eq!(preferences_content_width(available,241.),expected,"available {available}");
         }
+    }
+    #[test]
+    fn phone_editor_pages_honour_side_gesture_insets_and_cutouts() {
+        let mut s = crate::UiSession::blank_localized(
+            crate::session::test_support::Recorder::default(),
+            [412, 891],
+            crate::Platform::Android,
+            crate::Localizer::shared(crate::UiLanguage::English),
+        )
+        .unwrap();
+        s.set_viewport([412., 891.], [412, 891]).unwrap();
+        s.dispatch(crate::UiAction::Phone {
+            action: crate::PhoneAction::Metrics {
+                native: [0.; 2],
+                native_counts: [0; 2],
+                insets: [0.; 4],
+                corners: [44.; 4],
+                safe_area: [0.; 4],
+                gesture_insets: [24., 0., 24., 0.],
+                bars_visible: true,
+                movable: false,
+                keyboard: 0.,
+            },
+        })
+        .unwrap();
+        let phone = s.phone_layout().unwrap();
+        let full = Bounds { x: 0., y: 0., width: 412., height: 891. };
+        assert_eq!(
+            dialog_presentation_for_phone(DialogRole::Editor, [412., 891.], Some(&phone), full),
+            DialogPresentation::Page(Bounds { x: 24., y: 0., width: 364., height: 891. })
+        );
+        assert_eq!(
+            s.state().dialog_presentation(DialogRole::Editor, [412., 891.]),
+            DialogPresentation::Page(Bounds { x: 24., y: 0., width: 364., height: 891. })
+        );
+
+        s.set_viewport([844., 390.], [844, 390]).unwrap();
+        s.dispatch(crate::UiAction::Phone {
+            action: crate::PhoneAction::Metrics {
+                native: [0.; 2],
+                native_counts: [0; 2],
+                insets: [44., 0., 0., 0.],
+                corners: [44.; 4],
+                safe_area: [44., 0., 0., 16.],
+                gesture_insets: [24., 0., 24., 0.],
+                bars_visible: true,
+                movable: false,
+                keyboard: 0.,
+            },
+        })
+        .unwrap();
+        let land = s.phone_layout().unwrap();
+        let full_land = Bounds { x: 0., y: 0., width: 844., height: 390. };
+        assert_eq!(
+            dialog_presentation_for_phone(DialogRole::Editor, [844., 390.], Some(&land), full_land),
+            DialogPresentation::Page(Bounds { x: 44., y: 0., width: 776., height: 374. })
+        );
     }
 }

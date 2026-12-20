@@ -14,7 +14,7 @@ use layer_ui_kit::{
 use crate::{
     a11y::{COLUMN_DRAWER_BASE, TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID},
     hit::{ComponentKey, DrawerId, PanelSlot},
-    host::{CapyCtx, HostState},
+    host::HostState,
     panel_ctx::paint_mounted_panel,
     panels::color::hdr_paint,
     property_nodes::PropertyTarget,
@@ -140,7 +140,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
     if let Some(snap) = previous.as_ref() {
         for drawer in all_drawers(snap) {
             let id = DrawerId::from_anchor(drawer.anchor);
-            if find_drawer(next, id).is_some() { continue; }
+            if id == DrawerId::Phone || find_drawer(next, id).is_some() { continue; }
             let detached_brush = drawer.is_brush()
                 && next.brush_settings.as_ref().is_some_and(|view| !view.anchored);
             if !reduced && !torn_away && !detached_brush && let Some(target) = place(snap, drawer) {
@@ -156,7 +156,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
     if reduced { return; }
     for drawer in all_drawers(next) {
         let id = DrawerId::from_anchor(drawer.anchor);
-        if previous.as_deref().is_some_and(|s| find_drawer(s, id).is_some()) { continue; }
+        if id == DrawerId::Phone || previous.as_deref().is_some_and(|s| find_drawer(s, id).is_some()) { continue; }
         if let Some(target) = place(next, drawer) {
             let swipe = swiped(id);
             let from = state.drawer_transitions.get(&id)
@@ -229,8 +229,13 @@ pub(crate) fn presented_drawers(state: &HostState, next: Option<&UiSnapshot>, la
 }
 
 impl MountedDockSurface {
-    pub(crate) fn build_drawer(&mut self, id: DrawerId, ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>) {
+    pub(crate) fn build_drawer(&mut self, id: DrawerId, inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+        if id == DrawerId::Phone && inputs.read(|ctx| ctx.frame().resolved.is_some_and(|r| r.phone.is_some())) {
+            self.build_phone_sheet_drawer(inputs, out);
+            return;
+        }
         self.begin_build();
+        let ctx = inputs.current_frame();
         let (f, s) = (ctx.frame(), ctx.state());
         let transition = s.drawer_transitions.get(&id);
         let retiring = transition.and_then(|t| t.retiring.as_deref());
@@ -314,6 +319,128 @@ impl MountedDockSurface {
                 }
             })));
         }));
+    }
+
+    fn build_phone_sheet_drawer(&mut self, inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
+        let Some(mount) = out.mount_id(&ComponentKey::Drawer(DrawerId::Phone)) else { return };
+        let Some(phone) = inputs.read(|ctx| ctx.frame().resolved.and_then(|r| r.phone.clone())) else { return };
+        let owned = inputs.read(|ctx| ctx.state().phone.sheet.owns(crate::phone::is_drawer_kind));
+        if !owned { return; }
+        let snap_key = inputs.read(|ctx| {
+            let s = ctx.state().phone.sheet.retiring_snapshot(crate::phone::is_drawer_kind).or(ctx.frame().snapshot)?;
+            let d = find_drawer(s, DrawerId::Phone)?;
+            let layer_ui::DrawerAnchor::Phone { anchor } = d.anchor else { return None };
+            let panel_revs: Vec<_> = d.columns.iter().flatten().map(|&p| {
+                let pm = ctx.state().panels.mount_for(PanelSlot::Drawer(DrawerId::Phone), d.page_panel(p));
+                pm.map(|m| ctx.state().panels.state_revision(m))
+            }).collect();
+            let bs_key = d.is_picker().then(|| (
+                ctx.state().brush_settings.search_open,
+                ctx.state().brush_settings.library.search_open,
+                ctx.state().brush_settings.pad,
+            ));
+            Some((
+                s.revision,
+                anchor,
+                panel_revs,
+                bs_key,
+                crate::phone::filter_try_bar(s).map(|b| (b.context, b.key.clone(), b.items.len(), b.completion.len())),
+            ))
+        });
+        let Some((_, anchor, ..)) = snap_key else { return };
+        let _layout_ext = inputs.read(move |ctx| {
+            crate::phone::sheet_retained_key(ctx, &phone, layer_ui::PhoneSheetKind::Drawer(anchor), ctx.state().phone.keyboard_focused)
+        });
+        let _theme = inputs.read(|ctx| ctx.frame().theme);
+        let _scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
+        let _want_inventory = inputs.read(|ctx| ctx.frame().want_inventory);
+        let _open_footer_menu = inputs.read(|ctx| crate::overlays::open_canvas_menu(ctx.state()));
+        let _bs_form = inputs.read(|ctx| (
+            ctx.state().brush_settings.numeric.editing_id().copied(),
+            ctx.state().brush_settings.form.has_contact(),
+        ));
+        inputs.publish((out, &mut *self, mount, anchor), |ctx, (out, this, mount, anchor)| {
+            this.begin_build();
+            let (f, s) = (ctx.frame(), ctx.state());
+            let Some(phone) = f.resolved.and_then(|r| r.phone.as_ref()) else { return };
+            let Some(snapshot) = s.phone.sheet.retiring_snapshot(crate::phone::is_drawer_kind).or(f.snapshot) else { return };
+            let Some(drawer) = find_drawer(snapshot, DrawerId::Phone) else { return };
+            if drawer.tabs.is_none() { this.tabs.clear(); }
+            let mut table = crate::targets::MountedParts::take_workspace(&s.parts_builder, mount);
+            let (theme, loc) = (&f.theme, &snapshot.settings.localization);
+            let open_menu = crate::overlays::open_canvas_menu(s);
+            let (presented, ()) = crate::phone::paint_phone_sheet(
+                out, s, theme, phone, layer_ui::PhoneSheetKind::Drawer(anchor), snapshot, f.now_ns, true,
+                |out, presented, local, content, filter_footer| {
+                    let body_hit = crate::workspace::reg(&mut table, mount, WorkspacePart::DrawerBody {
+                        id: DrawerId::Phone, transform_id: presented.transform,
+                    });
+                    let body_region = out.hit_unconditional_shaped(
+                        local.open_rect, ctk_scene::ShapeKind::Squircle, local.outer_radii, CursorIcon::Default, body_hit,
+                    );
+                    out.stamp_owner(ComponentKey::Workspace);
+                    out.with_hit_parent(Some(body_region), |out| {
+                        if drawer.is_picker() {
+                            crate::brush_settings::build_in_drawer(ctx, snapshot, out, theme, content, TOOL_DRAWER_NODE_ID);
+                        } else {
+                            let panels: Vec<Panel> = drawer.columns.iter().flatten().copied().collect();
+                            if panels.len() == 1 {
+                                let panel = drawer.page_panel(panels[0]);
+                                this.panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, content);
+                                paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, content, TOOL_DRAWER_NODE_ID, snapshot, None, None, &mut this.panel_output);
+                            } else {
+                                let placement = DrawerPlacement {
+                                    bounds: layer_ui_kit::rect_to_bounds(content), anchor: layer_ui_kit::rect_to_bounds(content),
+                                    direction: local.edge, columns: vec![Bounds { x: 0.0, y: 0.0, width: content.width, height: content.height }],
+                                    tab_presentations: Vec::new(), tile_scale: None,
+                                };
+                                if let Some(geometry) = DrawerSurfaceGeometry::resolve(&placement, placement.bounds, &theme.metrics) {
+                                    let bodies = drawer_panel_bodies(&theme.metrics, drawer, &snapshot.layout.workspace.layout, &placement, &geometry, hdr_paint(snapshot), content_measure(snapshot));
+                                    paint_drawer_columns(out, theme, bodies, |out, panel, body| {
+                                        this.panel_output.inventory_panel(f.want_inventory && !presented.retiring, panel, body);
+                                        paint_mounted_panel(s, f, theme, out, PanelSlot::Drawer(DrawerId::Phone), panel, body, TOOL_DRAWER_NODE_ID, snapshot, None, None, &mut this.panel_output);
+                                    });
+                                }
+                            }
+                        }
+                        if let Some((bar, footer)) = filter_footer {
+                            layer_ui_kit::components::phone_sheet::mount_edge_sheet_filter_footer_controls(
+                                out,
+                                ComponentKey::Workspace,
+                                theme,
+                                footer,
+                                bar,
+                                open_menu,
+                                ctk::paint::ButtonParent::Node(TOOL_DRAWER_NODE_ID),
+                                "phone-sheet-try",
+                                |context, target, enabled| {
+                                    let part = WorkspacePart::PhoneSheetFilterAction {
+                                        context,
+                                        target: target.footer_target(),
+                                        enabled,
+                                    };
+                                    let hit = crate::workspace::reg(&mut table, mount, part);
+                                    let node = ctk::a11y::keyed_node(TOOL_DRAWER_NODE_ID.0 + 50, part.part_key());
+                                    Some((hit, node))
+                                },
+                            );
+                        }
+                        if let Some(grip_hit) = crate::phone::clear_grip_hit(local) {
+                            let hit = crate::workspace::reg(&mut table, mount, WorkspacePart::PhoneSheetGrip { id: DrawerId::Phone });
+                            out.hit_unconditional_cursor(grip_hit, CursorIcon::Grab, hit);
+                            out.stamp_owner(ComponentKey::Workspace);
+                        }
+                    });
+                },
+            );
+            if out.declares_a11y() && !presented.retiring {
+                let label = loc.text(layer_ui::MessageId::WORKSPACE_PANEL_TOOL_SETTINGS);
+                out.a11y_owned(Some(WORKSPACE_CONTAINER_NODE_ID), TOOL_DRAWER_NODE_ID, ComponentKey::Workspace, || {
+                    ctk::a11y::labeled_node(accesskit::Role::Region, "tool-drawer", label.as_ref(), Some(presented.sample.open_rect))
+                });
+            }
+            s.parts_builder.publish(mount, crate::targets::MountedParts::Workspace(table));
+        });
     }
 }
 

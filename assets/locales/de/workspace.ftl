@@ -699,7 +699,7 @@ workspace-phone-swap-sides = Seiten tauschen
 workspace-phone-title-bar-unavailable = Die Titelleiste kann im Telefonlayout nicht bearbeitet werden
 workspace-launch-window-size = Anfängliche Fenstergröße
 
-workspace-phone-tool-limit = Die Telefon-Werkzeugleiste bietet Platz für bis zu zehn Werkzeuge.
+workspace-phone-tool-limit = Die Telefon-Werkzeugleiste bietet Platz für bis zu 21 Werkzeuge.
 
 workspace-reset-phone-confirm = Die ursprüngliche Telefon-Werkzeugleiste dieses Arbeitsbereichs wiederherstellen. Das lässt sich mit { $menu } → { $undo } wieder aufheben.
 workspace-tool-description-duplicate-vector-paths = Dupliziert die ausgewählten Pfade auf der aktiven Vektorebene.

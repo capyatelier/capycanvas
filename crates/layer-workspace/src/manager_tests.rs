@@ -943,8 +943,8 @@ fn duplication_switching_and_original_baselines_are_independent() {
             .await
             .unwrap();
         assert_eq!(
-            duplicate.entity.capture().unwrap().history.layout().phone,
-            capture.history.layout().phone
+            duplicate.entity.capture().unwrap().history.layout().phone_grid,
+            capture.history.layout().phone_grid
         );
         let revisions = |entity: Entity| match entity.content {
             ItemContent::Workspace { history, .. } => history.revisions.len(),

@@ -112,6 +112,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         });
         self.preview_vector_paths(layer, items, preview.into());
         self.state.layer_tools.simplify_paths = self.simplify_paths_view();
+        if self.phone_layout().is_some() {
+            let closed = self.close_phone_sheets_except(Some(crate::PhoneSheetKind::CanvasPanel(
+                crate::PhoneCanvasPanel::Simplify,
+            )));
+            if closed != 0 {
+                self.defer_publication(crate::UiChange { regions: closed, ..Default::default() });
+            }
+        }
         Ok(())
     }
 

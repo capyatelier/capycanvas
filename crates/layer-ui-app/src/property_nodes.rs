@@ -29,4 +29,6 @@ pub(crate) enum PropertyTarget {
     Surface(accesskit::NodeId),
     DialogPage(accesskit::NodeId),
     PageLayer(u64),
+    PhoneSheet,
+    PhoneSliders,
 }

@@ -14,65 +14,81 @@ mod phone_restore_tests {
     fn desktop(layout: &DockLayout) -> serde_json::Value {
         let mut saved = serde_json::to_value(layout).unwrap();
         saved.as_object_mut().unwrap().remove("phone");
+        saved.as_object_mut().unwrap().remove("phone_grid");
         saved.as_object_mut().unwrap().remove("next_tile_id");
         saved
     }
 
-    fn legacy_id_22() -> (DockLayout, DockLayout) {
-        let starting = WorkspacePreset::Painter.layout(Platform::Gtk);
-        assert_eq!(starting.phone.as_ref().unwrap()[0].id, 22);
-        let mut current = starting.clone();
-        current.phone = None;
-        current = with_allocator(&current, 22);
+    fn colliding_phone_grid_pair() -> (DockLayout, DockLayout, u32) {
+        let mut starting = WorkspacePreset::Painter.layout(Platform::Gtk);
+        starting.set_phone_tool_settings_bar(WorkspacePreset::Painter, true).unwrap();
+        let colliding_id = starting.phone_grid.as_ref().unwrap().tiles[0].id;
+        let mut current = WorkspacePreset::Painter.layout(Platform::Gtk);
+        current = with_allocator(&current, colliding_id);
         current.validate().unwrap();
         current.insert_tools(Panel::Toolbar, None, &[ToolbarControl::Color]).unwrap();
-        assert_eq!(current.panel(Panel::Toolbar).unwrap().tiles().last().unwrap().id, 22);
-        current.resolve_phone_defaults(WorkspacePreset::Painter).unwrap();
+        assert_eq!(current.panel(Panel::Toolbar).unwrap().tiles().last().unwrap().id, colliding_id);
+        current.insert_phone_tools(
+            WorkspacePreset::Painter,
+            None,
+            &[ToolbarControl::Command { command: CommandId::Select }],
+        ).unwrap();
         current.validate().unwrap();
-        (current, starting)
+        (current, starting, colliding_id)
     }
 
     #[test]
-    fn phone_restore_legacy_id_22_preserves_desktop_and_noncolliding_phone_ids() {
-        let (mut current, mut starting) = legacy_id_22();
+    fn phone_restore_remaps_colliding_phone_grid_ids_and_preserves_desktop() {
+        let (mut current, starting, colliding_id) = colliding_phone_grid_pair();
         current.header.size = HeaderSize::Large;
         current.bands[0].extent += 19.;
-        starting.phone.as_mut().unwrap()[0].slider_style.show_value = true;
         let before = current.clone();
         assert!(current.starting_layout_available(&starting, true));
         let restored = current.starting_layout_candidate(&starting, true).unwrap();
         restored.validate().unwrap();
         assert_eq!(desktop(&restored), desktop(&current));
         assert_eq!(restored.panels, current.panels);
-        for (actual, original) in restored.phone.as_ref().unwrap().iter().zip(starting.phone.as_ref().unwrap()) {
-            assert_eq!(actual.control, original.control);
-            assert_eq!(actual.slider_style, original.slider_style);
-            if original.id == 22 { assert!(actual.id >= allocator(&current)); }
-            else { assert_eq!(actual.id, original.id); }
+        let restored_grid = restored.phone_grid.as_ref().unwrap();
+        let starting_grid = starting.phone_grid.as_ref().unwrap();
+        assert_eq!(restored_grid.tool_settings_bar, starting_grid.tool_settings_bar);
+        assert_eq!(restored_grid.tiles.len(), starting_grid.tiles.len());
+        for (actual, original) in restored_grid.tiles.iter().zip(&starting_grid.tiles) {
+            assert_eq!(actual.kind, original.kind);
+            if original.id == colliding_id {
+                assert!(actual.id >= allocator(&current));
+            } else {
+                assert_eq!(actual.id, original.id);
+            }
         }
         assert!(!restored.starting_layout_available(&starting, true));
         assert_eq!(current, before);
     }
 
     #[test]
-    fn phone_restore_desktop_keeps_starting_ids_and_remaps_only_retained_phone_collisions() {
-        let (mut current, mut starting) = legacy_id_22();
+    fn phone_restore_desktop_keeps_starting_ids_and_remaps_only_retained_phone_grid_collisions() {
+        let (mut current, mut starting, _) = colliding_phone_grid_pair();
         current.header.size = HeaderSize::Large;
         current.bands[0].extent += 19.;
-        current.phone.as_mut().unwrap().last_mut().unwrap().slider_style.expand = true;
+        let current_last_id = current.phone_grid.as_ref().unwrap().tiles.last().unwrap().id;
+        starting = with_allocator(&starting, current_last_id);
         starting.insert_tools(Panel::Toolbar, None, &[ToolbarControl::Command { command: CommandId::Undo }]).unwrap();
         let collision = starting.panel(Panel::Toolbar).unwrap().tiles().last().unwrap().id;
-        assert_eq!(collision, current.phone.as_ref().unwrap().last().unwrap().id);
+        assert_eq!(collision, current_last_id);
         assert!(current.starting_layout_available(&starting, false));
         let restored = current.starting_layout_candidate(&starting, false).unwrap();
         restored.validate().unwrap();
         assert_eq!(desktop(&restored), desktop(&starting));
         assert_eq!(restored.panels, starting.panels);
-        for (actual, original) in restored.phone.as_ref().unwrap().iter().zip(current.phone.as_ref().unwrap()) {
-            assert_eq!(actual.control, original.control);
-            assert_eq!(actual.slider_style, original.slider_style);
-            if original.id == collision { assert!(actual.id >= allocator(&current)); }
-            else { assert_eq!(actual.id, original.id); }
+        let restored_grid = restored.phone_grid.as_ref().unwrap();
+        let current_grid = current.phone_grid.as_ref().unwrap();
+        assert_eq!(restored_grid.tool_settings_bar, current_grid.tool_settings_bar);
+        for (actual, original) in restored_grid.tiles.iter().zip(&current_grid.tiles) {
+            assert_eq!(actual.kind, original.kind);
+            if original.id == collision {
+                assert!(actual.id >= allocator(&current));
+            } else {
+                assert_eq!(actual.id, original.id);
+            }
         }
         assert!(!restored.starting_layout_available(&starting, false));
         assert_eq!(restored.starting_layout_candidate(&starting, false).unwrap(), restored);
@@ -81,15 +97,19 @@ mod phone_restore_tests {
     #[test]
     fn phone_restore_allocator_preserves_both_high_water_marks() {
         for phone in [false, true] {
-            let (current, starting) = legacy_id_22();
+            let (current, starting, _) = colliding_phone_grid_pair();
             let current = with_allocator(&current, 500);
             let starting = with_allocator(&starting, 900);
             let mut restored = current.starting_layout_candidate(&starting, phone).unwrap();
             assert!(allocator(&restored) >= 900);
             restored.insert_tools(Panel::Toolbar, None, &[ToolbarControl::Color]).unwrap();
             let desktop_id = restored.panel(Panel::Toolbar).unwrap().tiles().last().unwrap().id;
-            restored.insert_phone_tools(None, &[ToolbarControl::Divider]).unwrap();
-            let phone_id = restored.phone.as_ref().unwrap().last().unwrap().id;
+            restored.insert_phone_tools(
+                WorkspacePreset::Painter,
+                None,
+                &[ToolbarControl::Command { command: CommandId::Select }],
+            ).unwrap();
+            let phone_id = restored.phone_grid.as_ref().unwrap().tiles.last().unwrap().id;
             assert!(desktop_id >= 900 && phone_id > desktop_id);
             assert!(allocator(&restored) > phone_id);
             restored.validate().unwrap();
@@ -99,35 +119,47 @@ mod phone_restore_tests {
     }
 
     #[test]
-    fn phone_restore_explicit_empty_phone_survives_both_scopes_and_reload() {
-        for phone in [false, true] {
-            let (mut current, mut starting) = legacy_id_22();
-            current.header.size = HeaderSize::Large;
-            if phone { starting.phone = Some(Vec::new()); }
-            else { current.phone = Some(Vec::new()); }
-            assert!(current.starting_layout_available(&starting, phone));
-            let restored = current.starting_layout_candidate(&starting, phone).unwrap();
-            assert_eq!(restored.phone, Some(Vec::new()));
-            assert_eq!(desktop(&restored), desktop(if phone { &current } else { &starting }));
-            restored.validate().unwrap();
-            let reloaded: DockLayout = serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
-            assert_eq!(reloaded.phone, Some(Vec::new()));
-            assert!(!reloaded.starting_layout_available(&starting, phone));
-        }
+    fn phone_restore_unmaterialized_phone_grid_restores_to_none_and_preserves_legacy_phone() {
+        let starting = WorkspacePreset::Painter.layout(Platform::Gtk);
+        assert!(starting.phone_grid.is_none());
+        let mut current = starting.clone();
+        let raw_legacy = serde_json::json!([{"id": 99, "control": {"kind": "color"}}]);
+        current.phone = Some(raw_legacy.clone());
+        current.header.size = HeaderSize::Large;
+        current.set_phone_tool_settings_bar(WorkspacePreset::Painter, true).unwrap();
+        assert!(current.starting_layout_available(&starting, true));
+        let restored = current.starting_layout_candidate(&starting, true).unwrap();
+        assert_eq!(restored.phone_grid, None);
+        assert_eq!(restored.phone, Some(raw_legacy.clone()));
+        assert_eq!(desktop(&restored), desktop(&current));
+        restored.validate().unwrap();
+        let reloaded: DockLayout = serde_json::from_str(&serde_json::to_string(&restored).unwrap()).unwrap();
+        assert_eq!(reloaded.phone_grid, None);
+        assert_eq!(reloaded.phone, Some(raw_legacy));
+        assert!(!reloaded.starting_layout_available(&starting, true));
     }
 
     #[test]
     fn phone_restore_availability_ignores_phone_ids_and_allocator_only_changes() {
-        let (current, starting) = legacy_id_22();
+        let mut starting = WorkspacePreset::Painter.layout(Platform::Gtk);
+        starting.set_phone_tool_settings_bar(WorkspacePreset::Painter, true).unwrap();
+        let mut current = WorkspacePreset::Painter.layout(Platform::Gtk);
+        current = with_allocator(&current, 400);
+        current.set_phone_tool_settings_bar(WorkspacePreset::Painter, true).unwrap();
         assert!(!current.starting_layout_available(&starting, true));
         let mut s = phone_session([412, 891]);
         s.mutate_session(|m| m.workspace.layout = current).unwrap();
         s.configure_workspace_manager(ManagedWorkspace {
-            id: "legacy-sketch".into(), name: "Legacy Sketch".into(), baseline: starting.clone(), switcher: Vec::new(), choices: Vec::new(),
+            id: "legacy-sketch".into(),
+            name: "Legacy Sketch".into(),
+            baseline: starting.clone(),
+            switcher: Vec::new(),
+            switcher_phone_grids: Default::default(),
+            choices: Vec::new(),
         }).unwrap();
         assert!(!s.command(CommandId::ResetLayout).enabled);
-        let first = s.state.workspace.layout.phone.as_ref().unwrap()[0].id;
-        s.try_mutate_session(|m| m.workspace.layout.remove_phone_tool(first)).unwrap();
+        let first = s.state.effective_phone_grid().tiles[0].id;
+        s.try_mutate_session(|m| m.workspace.layout.remove_phone_tool(WorkspacePreset::Painter, first)).unwrap();
         assert!(s.command(CommandId::ResetLayout).enabled);
         let candidate = s.state.workspace.layout.starting_layout_candidate(&starting, true).unwrap();
         s.mutate_session(|m| m.workspace.layout = candidate).unwrap();
@@ -139,11 +171,17 @@ mod phone_restore_tests {
         for moving in [false, true] {
             let mut s = phone_session([412, 891]);
             let original = s.state.workspace.layout.clone();
-            let tile = original.phone.as_ref().unwrap()[0].id;
-            let action = if moving { PhoneAction::MoveTool { tile, before: None } } else { PhoneAction::RemoveTool { tile } };
+            assert!(original.phone_grid.is_none());
+            let tile = s.state.effective_phone_grid().tiles[0].id;
+            let action = if moving {
+                PhoneAction::MoveTool { tile, before: None }
+            } else {
+                PhoneAction::RemoveTool { tile }
+            };
             s.dispatch(UiAction::Phone { action }).unwrap();
             let edited = s.state.workspace.layout.clone();
             assert_ne!(edited, original);
+            assert!(edited.phone_grid.is_some());
             s.dispatch(UiAction::Invoke { command: CommandId::UndoWorkspace }).unwrap();
             assert_eq!(s.state.workspace.layout, original);
             assert!(!s.workspace_history.can_undo());

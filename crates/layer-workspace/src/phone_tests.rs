@@ -2,7 +2,7 @@ use crate::*;
 use layer_ui::{LayoutHistory, Platform, WorkspacePreset, WorkspaceWorkingState};
 
 #[test]
-fn phone_defaults_follow_owner_and_preserve_history_and_empty() {
+fn phone_defaults_stay_unmaterialized_on_read_and_preserve_raw_legacy_phone() {
     for (id, preset) in DEFAULT_WORKSPACES
         .into_iter()
         .chain([("custom:Photo", WorkspacePreset::Painter)])
@@ -16,53 +16,50 @@ fn phone_defaults_follow_owner_and_preserve_history_and_empty() {
             10,
         );
         entity.id = id.into();
+        let legacy_raw = serde_json::json!([
+            {"id": 999, "control": {"kind": "unknown_future_tool"}},
+            {"legacy": true}
+        ]);
         let ItemContent::Workspace { history, baseline } = &mut entity.content else {
             unreachable!()
         };
-        baseline.phone = None;
+        baseline.phone = Some(legacy_raw.clone());
+        baseline.phone_grid = None;
         let mut older = history.revisions[&history.current].clone();
         older.id = "older".into();
-        older.layout.phone = Some(Vec::new());
+        older.layout.phone = Some(serde_json::json!([]));
+        older.layout.phone_grid = None;
         history.revisions.insert(older.id.clone(), older);
-        history
-            .revisions
-            .get_mut(&history.current)
-            .unwrap()
-            .layout
-            .phone = None;
+        let current_layout = &mut history.revisions.get_mut(&history.current).unwrap().layout;
+        current_layout.phone = Some(legacy_raw.clone());
+        current_layout.phone_grid = None;
         let before = history.clone();
-        let mut saved = serde_json::to_value(&entity).unwrap();
-        saved["content"]["baseline"]
-            .as_object_mut()
-            .unwrap()
-            .remove("phone");
-        saved["content"]["history"]["revisions"][&before.current]["layout"]
-            .as_object_mut()
-            .unwrap()
-            .remove("phone");
-        entity = serde_json::from_value(saved).unwrap();
-        entity.resolve_phone().unwrap();
-        entity.validate().unwrap();
-        let ItemContent::Workspace { history, baseline } = &entity.content else {
+
+        let saved = serde_json::to_string(&entity).unwrap();
+        let mut restored: Entity = serde_json::from_str(&saved).unwrap();
+        restored.resolve_phone().unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored, entity);
+
+        let ItemContent::Workspace { history, baseline } = &restored.content else {
             unreachable!()
         };
-        let controls = |layout: &layer_ui::DockLayout| {
-            layout
-                .phone
-                .as_ref()
-                .unwrap()
+        assert_eq!(baseline.phone, Some(legacy_raw.clone()));
+        assert!(baseline.phone_grid.is_none());
+        assert_eq!(history.layout().phone, Some(legacy_raw));
+        assert!(history.layout().phone_grid.is_none());
+        assert_eq!(history.revisions["older"].layout.phone, Some(serde_json::json!([])));
+        assert!(history.revisions["older"].layout.phone_grid.is_none());
+        assert_eq!(
+            history
+                .layout()
+                .effective_phone_grid(preset)
+                .tiles
                 .iter()
-                .map(|t| t.control)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(controls(baseline), preset.phone_controls());
-        assert_eq!(controls(history.layout()), preset.phone_controls());
-        assert!(history.revisions["older"]
-            .layout
-            .phone
-            .as_ref()
-            .unwrap()
-            .is_empty());
+                .map(|t| t.kind)
+                .collect::<Vec<_>>(),
+            preset.phone_grid_tiles()
+        );
         assert_eq!(
             (
                 history.current.clone(),
@@ -72,10 +69,6 @@ fn phone_defaults_follow_owner_and_preserve_history_and_empty() {
             ),
             (before.current, before.generation, before.undo, before.redo)
         );
-        let encoded = serde_json::to_string(&entity).unwrap();
-        let mut restored: Entity = serde_json::from_str(&encoded).unwrap();
-        restored.resolve_phone().unwrap();
-        assert_eq!(entity, restored);
     }
 }
 
@@ -90,27 +83,37 @@ fn phone_manager() -> (std::path::PathBuf, WorkspaceManager<StoreWorker>) {
 
 #[test]
 #[cfg(feature = "native")]
-fn new_workspace_copies_the_authored_phone_toolbar_including_explicit_empty() {
-    for empty in [false, true] {
+fn new_workspace_copies_the_authored_phone_grid() {
+    for edited in [false, true] {
         let (directory, manager) = phone_manager();
         pollster::block_on(async {
             let mut capture = manager.current().unwrap().capture().unwrap();
             let mut layout = capture.history.layout().clone();
-            if empty { layout.phone = Some(Vec::new()); }
-            else {
-                let first = layout.phone.as_ref().unwrap()[0].id;
-                layout.remove_phone_tool(first).unwrap();
-                layout.insert_phone_tools(None, &[layer_ui::ToolbarControl::Divider, layer_ui::ToolbarControl::ColorPicker]).unwrap();
-                layout.phone.as_mut().unwrap()[0].slider_style.expand = true;
+            let preset = WorkspacePreset::for_workspace_id(&manager.current().unwrap().id);
+            if edited {
+                let first = layout.effective_phone_grid(preset).tiles[0].id;
+                layout.remove_phone_tool(preset, first).unwrap();
+                layout.insert_phone_tools(preset, None, &[layer_ui::ToolbarControl::ColorPicker]).unwrap();
+                layout.toggle_phone_tool_settings_bar(preset).unwrap();
             }
             capture.history.append(&layout, layer_ui::LayoutChange::Automatic);
             manager.observe(capture, 2_000);
-            let created = manager.create_workspace("Copied phone toolbar", 3_000).await.unwrap();
+            let created = manager.create_workspace("Copied phone grid", 3_000).await.unwrap();
             let saved = manager.load(&created.entity.id).await.unwrap();
             let HeadContent::Workspace { baseline, head } = &saved.entity.content else { unreachable!() };
-            assert_eq!(baseline.phone, layout.phone);
-            assert_eq!(head.layout().phone, layout.phone);
+            assert_eq!(baseline.phone_grid, layout.phone_grid);
+            assert_eq!(head.layout().phone_grid, layout.phone_grid);
+            assert_eq!(baseline.phone_grid.is_some(), edited);
             assert!(head.undo.is_empty() && head.redo.is_empty());
+            if edited {
+                let first_id = manager.current().unwrap().id.clone();
+                manager.flush().await.unwrap();
+                let paint = manager.claim("builtin:workspace:illustrator").await.unwrap();
+                manager.activate(paint);
+                manager.refresh().await.unwrap();
+                let binding = manager.binding().unwrap();
+                assert_eq!(binding.switcher_phone_grids.get(&first_id), layout.phone_grid.as_ref());
+            }
             manager.close().await.unwrap();
         });
         drop(manager);
@@ -126,13 +129,20 @@ fn phone_and_desktop_restore_each_record_one_exact_undo_redo_step() {
         pollster::block_on(async {
             let current = manager.current().unwrap();
             let id = current.id.clone();
+            let preset = WorkspacePreset::for_workspace_id(&id);
             let starting = current.starting_layout(Platform::Gtk).unwrap();
             let mut capture = current.capture().unwrap();
             let mut layout = capture.history.layout().clone();
             layout.header.size = layer_ui::HeaderSize::Large;
             layout.bands[0].extent += 19.;
-            let first = layout.phone.as_ref().unwrap()[0].id;
-            layout.remove_phone_tool(first).unwrap();
+            let removable = layout
+                .effective_phone_grid(preset)
+                .tiles
+                .iter()
+                .find(|t| t.kind != layer_ui::PhoneTileKind::Menu)
+                .unwrap()
+                .id;
+            layout.remove_phone_tool(preset, removable).unwrap();
             capture.history.append(&layout, layer_ui::LayoutChange::Automatic);
             let undo_count = capture.history.head.undo.len();
             let expected = layout.starting_layout_candidate(&starting, phone).unwrap();
@@ -159,4 +169,72 @@ fn phone_and_desktop_restore_each_record_one_exact_undo_redo_step() {
         drop(manager);
         std::fs::remove_dir_all(directory).unwrap();
     }
+}
+
+#[test]
+fn conflicting_saved_phone_grid_is_discarded_across_current_baseline_and_undo_reads() {
+    let base = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+    let desktop_id = base.panels.iter().flat_map(|p| p.tiles()).next().unwrap().id;
+    let base_json = serde_json::to_value(&base).unwrap();
+    let next_id = base_json["next_tile_id"].as_u64().unwrap();
+
+    let mut second = base.clone();
+    second.header.size = layer_ui::HeaderSize::Large;
+    let mut history = LayoutHistory::new(&base);
+    let undo_id = history.current.clone();
+    let current_id = "r1".to_string();
+    history.revisions.insert(
+        current_id.clone(),
+        layer_ui::LayoutRevision {
+            id: current_id.clone(),
+            layout: second,
+            description: layer_ui::LayoutChange::Automatic,
+            timestamp_ms: 200,
+        },
+    );
+    history.undo.push(undo_id.clone());
+    history.current = current_id.clone();
+    history.generation += 1;
+
+    let entity = Entity::workspace(
+        "Paint",
+        history,
+        WorkspaceWorkingState::default(),
+        base.clone(),
+        100,
+    );
+    let mut raw = serde_json::to_value(&entity.content).unwrap();
+    raw["baseline"]["phone_grid"] = serde_json::json!({
+        "tiles": [{ "id": desktop_id, "kind": "menu" }],
+        "tool_settings_bar": true
+    });
+    raw["history"]["revisions"][&current_id]["layout"]["phone_grid"] = serde_json::json!({
+        "tiles": [{ "id": next_id, "kind": "menu" }],
+        "tool_settings_bar": true
+    });
+    raw["history"]["revisions"][&undo_id]["layout"]["phone_grid"] = serde_json::json!({
+        "tiles": [{ "id": desktop_id, "kind": "menu" }],
+        "tool_settings_bar": false
+    });
+    let encoded = serde_json::to_string(&raw).unwrap();
+    let ws = stored_workspace::StoredWorkspace::parse(&encoded).unwrap();
+    let (head, baseline) = ws.head(&mut |_| Err(StoreError::invalid("no component"))).unwrap();
+    assert!(baseline.phone_grid.is_none());
+    assert!(head.layout().phone_grid.is_none());
+    assert!(ws.phone_grid(&mut |_| Err(StoreError::invalid("no component"))).is_none());
+    assert_eq!(serde_json::to_value(&baseline).unwrap()["next_tile_id"].as_u64(), Some(next_id));
+    assert_eq!(serde_json::to_value(head.layout()).unwrap()["next_tile_id"].as_u64(), Some(next_id));
+    baseline.validate().unwrap();
+    head.layout().validate().unwrap();
+
+    let mut undo_rev = ws.revision(&undo_id, &mut |_| Err(StoreError::invalid("no component"))).unwrap();
+    model::admit_revision(&mut undo_rev).unwrap();
+    assert!(undo_rev.layout.phone_grid.is_none());
+    assert_eq!(serde_json::to_value(&undo_rev.layout).unwrap()["next_tile_id"].as_u64(), Some(next_id));
+    undo_rev.layout.validate().unwrap();
+    let (complete_history, complete_baseline) = ws.complete(|_| Err(StoreError::invalid("no component"))).unwrap();
+    assert!(complete_baseline.phone_grid.is_none());
+    assert!(complete_history.layout().phone_grid.is_none());
+    assert!(complete_history.revisions[&undo_id].layout.phone_grid.is_none());
+    base.validate().unwrap();
 }

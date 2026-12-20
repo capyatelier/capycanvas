@@ -486,6 +486,9 @@ pub fn fit_settings_bar_in(
 }
 
 pub fn settings_bar_area(resolved: &ResolvedLayout) -> Bounds {
+    if let Some(phone) = &resolved.phone {
+        return phone.bar_area();
+    }
     let mut area = resolved.work_area;
     if resolved.status.height > 0. && resolved.status.y < area.y + area.height {
         area.height = (resolved.status.y - area.y).max(0.);

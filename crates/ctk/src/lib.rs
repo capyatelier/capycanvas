@@ -35,8 +35,11 @@ pub mod window_chrome;
 pub use a11y::{FocusPriority, TreeBuilder};
 pub use contact_gestures::{Axis as GestureAxis, Intent as GestureIntent, Policy as GesturePolicy};
 pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
-pub use settle::{DragGlide, DragSettle, EdgeBackStep, EdgeBackTrack, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeSpec, SwipeStep, SwipeTrack};
-pub use drag::{DirectDrag, DirectGlides, DirectStep, DirectSwipe, PullDragStep};
+pub use settle::{DragGlide, DragSettle, EdgeBackStep, EdgeBackTrack, EdgeReveal, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeStep};
+pub use drag::{
+    DirectDrag, DirectGlides, DirectStep, DirectSwipe, PageSwipeTrack, PullDragStep, SheetTrack,
+    SheetTrackStep, SwipeClaimStart, SwipeDirection, directional_swipe_claim,
+};
 pub use component::{
     BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
     SliderGroup, SliderHit, controls_revision,
@@ -74,14 +77,15 @@ pub use layout::{
     grid_nav, place, resize_rect_by_edges, strip_natural_width, visible_rows, wrap,
 };
 pub use motion::{
-    AnimationStepOutcome, CompositorMotionState, DeclaredScale,
-    DirectScrollTarget, ScrollFlingAnim,
+    AnimationStepOutcome, CompositorMotionState, DeclaredLiveTranslation, DeclaredOpacity,
+    DeclaredScale, DeclaredSettleTranslation, DeclaredTranslation, DirectScrollTarget,
+    ScrollFlingAnim,
 };
 pub use mount::{HitKey, LocalHit, LocalHitId, MountGeneration, MountId, MountRegistry, MountedPartBuilder, MountedParts, PartTable, Target};
 pub use overlay::{
     AlertContent, AlertSpacing, AlertWidths, ChoiceIndicator, DialogAlign, DialogFooter, DialogFrame, DialogHeaderBar, DialogHeaderButton,
     DialogKey, DialogLayout, DialogMotion, DialogPage, DialogPull, DialogResponse, PageScope, PageStack, PageSwipe, Presented, StackCover, StackLook, StackTransition, DialogScrollArea, DialogSlot, DialogSurface, MenuKeyOutcome, MenuPopup, PopupA11yIds,
-    PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, InlineMenuRelease, InlineMenuSample, PageReveal, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack, ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample,
+    PopupGroup, PopupItemLayout, PopupItemSpec, PopupKind, PopupModel, PopupTrigger, TriggerPress, InlineMenu, InlineMenuKey, InlineMenuNav, Popover, PopoverBlock, PopoverMenu, PopoverSurface, PopupStack, ScreenSwitch, ScreenSwitchSample, ScreenTarget, ScrubSample,
     SearchDialog, SearchDialogIds, SearchDialogState, SearchKeyAction, SearchResult, TOOLTIP_DELAY_NS,
     ToastBanner, TooltipContent, TooltipPhase, TooltipPopup, TooltipRow, dialog_key, toast_banner_rect,
 };

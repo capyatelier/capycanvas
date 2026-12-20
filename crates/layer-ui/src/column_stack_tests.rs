@@ -243,7 +243,7 @@ fn divider_geometry_floating_tab_merge_retires_resize_and_recovers_history() {
 }
 
 fn three_member_target() -> UiSession<Recorder> {
-    let mut s = session(Platform::Gtk);
+    let mut s = session(Platform::Windows);
     s.try_mutate_session(|m| {
         let layout = &mut m.workspace.layout;
         layout.set_column_collapsed(5, true, STACK_VIEW)?;
@@ -1232,6 +1232,44 @@ fn stack_member_drops_cancel_and_undo_in_one_step() {
 fn paint_defaults_open_right_stack_on_load_and_reset() {
     for platform in Platform::ALL {
         check_paint_default_stack(platform);
+    }
+}
+
+#[test]
+fn paint_with_legacy_phone_list_or_edited_phone_grid_still_opens_right_stack() {
+    for platform in Platform::ALL {
+        let mut legacy = crate::WorkspacePreset::Illustrator.layout(platform);
+        legacy.phone = Some(serde_json::json!([
+            {"id": 22, "control": {"kind": "color"}},
+            {"id": 23, "control": {"kind": "command", "command": "eraser"}}
+        ]));
+        let mut s = session(platform);
+        let capture = crate::WorkspaceCapture {
+            history: crate::LayoutEdit::starting(&legacy),
+            working: crate::WorkspaceWorkingState::default(),
+        };
+        s.adopt_workspace(crate::PreparedWorkspace::new(capture).unwrap()).unwrap();
+        let resolved = s.layout(STACK_VIEW);
+        assert_eq!(resolved.collapsed.len(), 1, "{platform:?} legacy phone");
+        assert!(resolved.collapsed[0].open.is_some(), "{platform:?} legacy phone keeps Paint right stack open");
+
+        let mut edited = crate::WorkspacePreset::Illustrator.layout(platform);
+        edited
+            .insert_phone_tools(
+                crate::WorkspacePreset::Illustrator,
+                None,
+                &[ToolbarControl::Command { command: CommandId::Undo }],
+            )
+            .unwrap();
+        let mut s2 = session(platform);
+        let capture2 = crate::WorkspaceCapture {
+            history: crate::LayoutEdit::starting(&edited),
+            working: crate::WorkspaceWorkingState::default(),
+        };
+        s2.adopt_workspace(crate::PreparedWorkspace::new(capture2).unwrap()).unwrap();
+        let resolved2 = s2.layout(STACK_VIEW);
+        assert_eq!(resolved2.collapsed.len(), 1, "{platform:?} edited phone_grid");
+        assert!(resolved2.collapsed[0].open.is_some(), "{platform:?} edited phone_grid keeps Paint right stack open");
     }
 }
 

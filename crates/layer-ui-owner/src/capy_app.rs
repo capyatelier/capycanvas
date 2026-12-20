@@ -1242,8 +1242,8 @@ impl CtkApp for CapyCtkApp {
                 let gesture = match phase {
                     ctk_runtime::router::BackGesturePhase::Started => layer_ui_app::BackGesture::Started,
                     ctk_runtime::router::BackGesturePhase::Progress(progress) => layer_ui_app::BackGesture::Progress(progress),
-                    ctk_runtime::router::BackGesturePhase::Committed
-                    | ctk_runtime::router::BackGesturePhase::CommittedImmediate => layer_ui_app::BackGesture::Committed,
+                    ctk_runtime::router::BackGesturePhase::Committed => layer_ui_app::BackGesture::Committed,
+                    ctk_runtime::router::BackGesturePhase::CommittedImmediate => layer_ui_app::BackGesture::CommittedImmediate,
                     ctk_runtime::router::BackGesturePhase::Cancelled => layer_ui_app::BackGesture::Cancelled,
                 };
                 let out = self.host.handle_back_gesture(gesture, now_ns);
@@ -1655,6 +1655,14 @@ impl CtkApp for CapyCtkApp {
 
     fn back_navigable(&self) -> bool {
         self.host.back_navigable()
+    }
+
+    fn system_gesture_exclusions(&self) -> Vec<ctk_scene::Rect> {
+        self.host.system_gesture_exclusions()
+    }
+
+    fn editor_edge_back(&self) -> Option<ctk_runtime::EditorEdgeBack> {
+        self.host.editor_edge_back().map(|(insets, blocked)| ctk_runtime::EditorEdgeBack { insets, blocked })
     }
 }
 
@@ -4961,5 +4969,442 @@ mod tests {
         let newest = adapter.latest().expect("latest frame after publishing rev 37");
         let newest_state = newest.chrome.as_ref().unwrap();
         assert_eq!(newest_state.revision, 37);
+    }
+
+    #[test]
+    fn android_legacy_back_dismisses_sheet_returns_to_gallery_and_leaves_only_from_gallery_root() {
+        use ctk_runtime::platform::ShellHandle;
+        use ctk_runtime::state::{CompSender, Delivery, SharedState, ShellCmd, ShellLayout, UiMsg};
+        use ctk_runtime::ui::start_ui_loop;
+        use layer_ui::gallery::GalleryAction;
+        use layer_ui::{Panel, PhoneAction, Platform, ScreenMode, UiAction, UiSnapshot, WorkspacePreset};
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        struct BackShell {
+            unhandled: AtomicUsize,
+            back_navigable: AtomicBool,
+        }
+        impl Default for BackShell {
+            fn default() -> Self {
+                Self {
+                    unhandled: AtomicUsize::new(0),
+                    back_navigable: AtomicBool::new(true),
+                }
+            }
+        }
+        impl ShellHandle for BackShell {
+            fn send(&self, cmd: ShellCmd) {
+                match cmd {
+                    ShellCmd::BackUnhandled => {
+                        self.unhandled.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ShellCmd::SetBackNavigable(navigable) => {
+                        self.back_navigable.store(navigable, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+            fn stop(&self) {}
+        }
+
+        let viewport = [390.0_f32, 844.0_f32];
+        let (mut session, mut snap, mut seq) =
+            measured_preset(viewport, Platform::Android, WorkspacePreset::initial(Platform::Android, true), 1.0);
+        let shared = Arc::new(SharedState::<UiSnapshot>::default());
+        shared.shell.layout.store(Arc::new(ShellLayout {
+            geometry_epoch: 1,
+            size: SurfaceSize::Logical([viewport[0] as u32, viewport[1] as u32]),
+            configured: true,
+            ..ShellLayout::default()
+        }));
+        let (ui_slot, ui_tx, ui_rx) = crate::capy_app::test_ui_channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let (action_tx, action_rx) = mpsc::channel();
+        let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let shell = Arc::new(BackShell::default());
+        let handle = start_ui_loop(
+            ui_slot,
+            CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default())),
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(TestNoopWaker)),
+            Box::new(|_, _, _| Box::new(TestNoopA11y)),
+            Arc::new(TestActionSink(action_tx)),
+            Arc::clone(&shell) as Arc<dyn ShellHandle>,
+            Arc::new(ctk_runtime::services::UnsupportedServices::default()),
+        )
+        .unwrap();
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure::from_layout(&shared.shell.layout.load(), 1, false, 0))).unwrap();
+
+        let sync = || {
+            let (tx, rx) = mpsc::channel();
+            ui_tx.send(UiMsg::App(CapyUiEvent::Sync(tx), Delivery::AfterRender)).unwrap();
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        };
+        let apply_actions = |session: &mut layer_ui::UiSession<TestDummyRenderer>, snap: &mut UiSnapshot, seq: &mut u64| -> Vec<UiAction> {
+            let mut dispatched = Vec::new();
+            for CapyAction(msg) in action_rx.try_iter() {
+                if let OwnerMsg::DispatchAsync { action, .. } = msg {
+                    dispatched.push(action.clone());
+                    if matches!(action, UiAction::Gallery { action: GalleryAction::OpenScreen }) {
+                        Arc::make_mut(&mut snap.gallery).screen = ScreenMode::Gallery;
+                        *seq += 1;
+                    } else if let Ok(change) = session.dispatch(action) {
+                        *seq += 1;
+                        *snap = snap.clone().publish_session(session, change, *seq);
+                    }
+                }
+            }
+            if !dispatched.is_empty() {
+                ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+                sync();
+            }
+            dispatched
+        };
+
+        let open_layers = session.dispatch(UiAction::Phone { action: PhoneAction::Panel { panel: Panel::Layers } }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, open_layers, seq);
+        assert!(snap.active_phone_sheet.is_some() && snap.gallery.screen == ScreenMode::Canvas);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync();
+        let _ = apply_actions(&mut session, &mut snap, &mut seq);
+
+        ui_tx.send(UiMsg::Back { input_ns: 100 }).unwrap();
+        sync();
+        let sheet_actions = apply_actions(&mut session, &mut snap, &mut seq);
+        assert!(sheet_actions.contains(&UiAction::Phone { action: PhoneAction::DismissSheet }));
+        assert!(snap.active_phone_sheet.is_none() && snap.gallery.screen == ScreenMode::Canvas);
+        assert_eq!(shell.unhandled.load(Ordering::SeqCst), 0);
+
+        let open_menu = session.dispatch(UiAction::Phone { action: PhoneAction::Menu }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, open_menu, seq);
+        assert!(snap.layout.phone.menu && snap.gallery.screen == ScreenMode::Canvas);
+        ui_tx.send(UiMsg::Snapshot(Arc::new(snap.clone()))).unwrap();
+        sync();
+        let _ = apply_actions(&mut session, &mut snap, &mut seq);
+
+        ui_tx.send(UiMsg::Back { input_ns: 200 }).unwrap();
+        sync();
+        let menu_actions = apply_actions(&mut session, &mut snap, &mut seq);
+        assert!(menu_actions.contains(&UiAction::Phone { action: PhoneAction::DismissSheet }));
+        assert!(!snap.layout.phone.menu && snap.active_phone_sheet.is_none() && snap.gallery.screen == ScreenMode::Canvas);
+        assert_eq!(shell.unhandled.load(Ordering::SeqCst), 0);
+        assert!(shell.back_navigable.load(Ordering::SeqCst));
+
+        ui_tx.send(UiMsg::Back { input_ns: 300 }).unwrap();
+        sync();
+        let editor_actions = apply_actions(&mut session, &mut snap, &mut seq);
+        assert!(editor_actions.contains(&UiAction::Gallery { action: GalleryAction::OpenScreen }));
+        assert_eq!(snap.gallery.screen, ScreenMode::Gallery);
+        assert_eq!(shell.unhandled.load(Ordering::SeqCst), 0);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while shell.back_navigable.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            ui_tx.send(UiMsg::AnimationTick).unwrap();
+            sync();
+        }
+        assert!(!shell.back_navigable.load(Ordering::SeqCst));
+
+        ui_tx.send(UiMsg::Back { input_ns: 400 }).unwrap();
+        sync();
+        assert_eq!(shell.unhandled.load(Ordering::SeqCst), 1);
+
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn iphone_pager_round_trip_then_short_fast_flick_reaches_paint() {
+        use ctk::{EdgeInsets, PointerPhase, WindowChromeState, WindowInsets};
+        use ctk_runtime::router::{InputRouter, InputTimestamp, RouterInput, TouchInput};
+        use ctk_runtime::state::{
+            CompSender, RuntimeCore, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
+        };
+        use layer_ui::{Platform, UiChange, UiSession, UiSnapshot, regions};
+        use layer_workspace::{BrowserDatabase, StoreError, StoreRequest, StoreResponse, WorkspaceController, WorkspaceStore};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        #[derive(Clone, Default)]
+        struct MemWorkspaceStore(Rc<RefCell<BrowserDatabase>>);
+        impl WorkspaceStore for MemWorkspaceStore {
+            async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError> {
+                self.0.borrow_mut().execute(request, 1_000)
+            }
+        }
+
+        const MS: u64 = 1_000_000;
+        let viewport = [402.0_f32, 874.0_f32];
+        let scale = 3.0_f32;
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut session = UiSession::blank_localized(
+            TestDummyRenderer,
+            [viewport[0] as u32, viewport[1] as u32],
+            Platform::Ios,
+            loc.clone(),
+        )
+        .unwrap();
+        session.set_host_attention(true);
+        let mut controller = WorkspaceController::new_localized(
+            MemWorkspaceStore::default(),
+            Platform::Ios,
+            1_000,
+            loc,
+            Arc::new(|| {}),
+        );
+        let mut ws_clock = 1_001u64;
+        for _ in 0..16 {
+            let _ = controller.tick(&mut session, ws_clock);
+            ws_clock += 10;
+        }
+        assert!(controller.view.ready);
+        let mut seq = 1u64;
+        let all0 = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        let mut snap = UiSnapshot::from_state(session.state(), all0, seq);
+        let all1 = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        seq += 1;
+        snap = snap.publish_session(&mut session, all1, seq);
+
+        let mut chrome_state = WindowChromeState::from_flags(false, false, Default::default(), Default::default());
+        chrome_state.capabilities = ctk::WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
+        chrome_state.insets = WindowInsets {
+            safe_area: EdgeInsets { top: 62.0, bottom: 34.0, left: 0.0, right: 0.0 },
+            ..WindowInsets::default()
+        };
+        let (owner, _owner_rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        app.host = WorkspaceHost::with_platform(Platform::Ios);
+        app.host.set_reduced_motion(false);
+        let _ = app.notify(AppEvent::WindowChrome(chrome_state));
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1_000 * MS });
+
+        let core = Arc::new(RuntimeCore::default());
+        core.shell.layout.store(Arc::new(ShellLayout {
+            geometry_epoch: 1,
+            size: SurfaceSize::Logical([viewport[0] as u32, viewport[1] as u32]),
+            scale: f64::from(scale),
+            configured: true,
+            ..ShellLayout::default()
+        }));
+        let (comp_tx, _comp_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let mut router = InputRouter::new(
+            Arc::clone(&core),
+            CompSender::new(comp_tx, Arc::new(TestNoopWaker)),
+            ShellUiSender::from_channel(ui_tx),
+        );
+
+        let mut scene_seq = 0u64;
+        let mut now_ns = 2_000 * MS;
+        let present = |app: &mut CapyCtkApp, core: &Arc<RuntimeCore>, now_ns: u64, scene_seq: &mut u64| {
+            let built = app.build_scene(viewport, scale, now_ns);
+            *scene_seq += 1;
+            app.on_scene_submitted(*scene_seq);
+            core.ui.publish_presented_hits(*scene_seq, built.scene.hit_regions);
+            let _ = app.notify(AppEvent::ScenePresented {
+                scene_seq: *scene_seq,
+                retain_from: *scene_seq,
+                scroll_offsets: Arc::from([]),
+                pointer: None,
+                now_ns,
+            });
+            built.actions
+        };
+        let drain_owner = |session: &mut UiSession<TestDummyRenderer>,
+                               controller: &mut WorkspaceController<MemWorkspaceStore>,
+                               snap: &mut UiSnapshot,
+                               seq: &mut u64,
+                               ws_clock: &mut u64,
+                               app: &mut CapyCtkApp,
+                               actions: Vec<CapyAction>,
+                               now_ns: u64| {
+            let mut merged = UiChange::default();
+            for CapyAction(msg) in actions {
+                if let OwnerMsg::DispatchAsync { action, .. } = msg
+                    && let Ok(c) = session.dispatch(action)
+                {
+                    merged.revision = merged.revision.max(c.revision);
+                    merged.regions |= c.regions;
+                }
+            }
+            for _ in 0..16 {
+                let c = controller.tick(session, *ws_clock);
+                *ws_clock += 10;
+                merged.revision = merged.revision.max(c.revision);
+                merged.regions |= c.regions;
+            }
+            if merged.regions != 0 {
+                *seq += 1;
+                *snap = snap.clone().publish_session(session, merged, *seq);
+                let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns });
+            }
+        };
+
+        for _ in 0..6 {
+            let acts = present(&mut app, &core, now_ns, &mut scene_seq);
+            if acts.is_empty() { break; }
+            drain_owner(&mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, acts, now_ns);
+            now_ns += 16 * MS;
+        }
+        let change_all = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+        seq += 1;
+        snap = snap.publish_session(&mut session, change_all, seq);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns });
+        let _ = present(&mut app, &core, now_ns, &mut scene_seq);
+
+        assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:painter"));
+        assert_eq!(snap.phone_workspace_pages.len(), 3);
+        let init_grid = app.host.resolved_layout().and_then(|r| r.phone.as_ref()).map(|p| p.grid).expect("phone grid");
+        assert!(init_grid.contains(286.0, 94.0), "init_grid={init_grid:?}");
+
+        let run_samples = |slot: i32,
+                           samples: &[(u64, [f32; 2])],
+                           lift: (u64, [f32; 2]),
+                           now_ns: &mut u64,
+                           session: &mut UiSession<TestDummyRenderer>,
+                           controller: &mut WorkspaceController<MemWorkspaceStore>,
+                           snap: &mut UiSnapshot,
+                           seq: &mut u64,
+                           ws_clock: &mut u64,
+                           app: &mut CapyCtkApp,
+                           router: &mut InputRouter,
+                           scene_seq: &mut u64| {
+            let t0 = *now_ns;
+            let dispatch_ui = |app: &mut CapyCtkApp,
+                               session: &mut UiSession<TestDummyRenderer>,
+                               controller: &mut WorkspaceController<MemWorkspaceStore>,
+                               snap: &mut UiSnapshot,
+                               seq: &mut u64,
+                               ws_clock: &mut u64,
+                               t: u64| {
+                let mut actions = Vec::new();
+                for msg in ui_rx.try_iter() {
+                    if let ShellUiMsg::Pointer {
+                        phase, source, position_logical, modifiers, press_grant, presentation, input_ns, window_leave, ..
+                    } = msg
+                    {
+                        let out = app.handle_input(AppInput::Pointer {
+                            phase,
+                            source,
+                            pos: position_logical,
+                            viewport,
+                            modifiers,
+                            press_grant,
+                            presentation,
+                            input_ns,
+                            now_ns: t,
+                            window_leave,
+                        });
+                        for op in out.ops {
+                            if let OutcomeOp::Action(act) = op {
+                                actions.push(act);
+                            }
+                        }
+                    }
+                }
+                if !actions.is_empty() {
+                    drain_owner(session, controller, snap, seq, ws_clock, app, actions, t);
+                }
+            };
+            let (down_ms, down_pos) = samples[0];
+            router.handle(
+                RouterInput::Touch {
+                    scale,
+                    contacts: vec![TouchInput {
+                        slot,
+                        surface: None,
+                        phase: PointerPhase::Down,
+                        position_logical: Some(down_pos),
+                        press_grant: None,
+                        time: InputTimestamp::same(t0 + down_ms * MS),
+                    }],
+                },
+                |_| {},
+            );
+            dispatch_ui(app, session, controller, snap, seq, ws_clock, t0 + down_ms * MS);
+            for &(ms, pos) in &samples[1..] {
+                let t = t0 + ms * MS;
+                router.handle(
+                    RouterInput::Touch {
+                        scale,
+                        contacts: vec![TouchInput {
+                            slot,
+                            surface: None,
+                            phase: PointerPhase::Move,
+                            position_logical: Some(pos),
+                            press_grant: None,
+                            time: InputTimestamp::same(t),
+                        }],
+                    },
+                    |_| {},
+                );
+                dispatch_ui(app, session, controller, snap, seq, ws_clock, t);
+                let _ = present(app, &core, t, scene_seq);
+            }
+            let lift_t = t0 + lift.0 * MS;
+            router.handle(
+                RouterInput::Touch {
+                    scale,
+                    contacts: vec![TouchInput {
+                        slot,
+                        surface: None,
+                        phase: PointerPhase::Up,
+                        position_logical: Some(lift.1),
+                        press_grant: None,
+                        time: InputTimestamp::same(lift_t),
+                    }],
+                },
+                |_| {},
+            );
+            dispatch_ui(app, session, controller, snap, seq, ws_clock, lift_t);
+            let mut t = lift_t;
+            for _ in 0..80 {
+                t += 16 * MS;
+                let _ = app.handle_input(AppInput::TimerTick { now_ns: t });
+                let acts = present(app, &core, t, scene_seq);
+                if !acts.is_empty() {
+                    drain_owner(session, controller, snap, seq, ws_clock, app, acts, t);
+                }
+            }
+            *now_ns = t + 200 * MS;
+        };
+        let linear = |from: [f32; 2], to: [f32; 2], motion_ms: u64, steps: u64| -> Vec<(u64, [f32; 2])> {
+            (0..=steps)
+                .map(|i| {
+                    let frac = i as f32 / steps as f32;
+                    (motion_ms * i / steps, [from[0] + (to[0] - from[0]) * frac, from[1] + (to[1] - from[1]) * frac])
+                })
+                .collect()
+        };
+
+        let fwd_wide = linear([295.0, 94.0], [26.0, 94.0], 340, 20);
+        let back_wide = linear([50.0, 94.0], [275.0, 94.0], 250, 15);
+        run_samples(1, &fwd_wide, (350, [26.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
+        assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:illustrator"));
+
+        run_samples(2, &fwd_wide, (350, [26.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
+        assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:photographer"));
+
+        run_samples(3, &back_wide, (260, [275.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
+        assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:illustrator"));
+
+        run_samples(4, &back_wide, (260, [275.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
+        assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:painter"));
+
+        let short_linear = linear([286.0, 94.0], [156.0, 94.0], 240, 14);
+        run_samples(5, &short_linear, (265, [156.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
+        assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:illustrator"));
+
+        run_samples(6, &back_wide, (260, [275.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
+        assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:painter"));
+
+        let slow_samples = linear([286.0, 94.0], [196.0, 94.0], 500, 30);
+        run_samples(7, &slow_samples, (520, [196.0, 94.0]), &mut now_ns, &mut session, &mut controller, &mut snap, &mut seq, &mut ws_clock, &mut app, &mut router, &mut scene_seq);
+        assert_eq!(snap.layout.workspace_id.as_deref(), Some("builtin:workspace:painter"));
     }
 }

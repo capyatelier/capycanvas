@@ -201,6 +201,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             changed_ns: None,
         });
         self.queue_refine(false);
+        if self.phone_layout().is_some() {
+            let closed = self.close_phone_sheets_except(Some(crate::PhoneSheetKind::CanvasPanel(
+                crate::PhoneCanvasPanel::Refine,
+            )));
+            if closed != 0 {
+                self.defer_publication(crate::UiChange { regions: closed, ..Default::default() });
+            }
+        }
         Ok(())
     }
     pub(super) fn set_refine_radius(&mut self, radius: f32) -> Result<(), String> {

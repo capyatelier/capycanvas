@@ -676,6 +676,8 @@ pub fn tab_drag_moves_window(delta: [f32; 2]) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct HeaderGeometry {
     pub size: HeaderSize,
+    #[serde(default)]
+    pub top_inset: f32,
     pub capy_item: Option<u32>,
     pub zen_button: Bounds,
     pub items: Vec<HeaderItemBounds>,
@@ -731,6 +733,38 @@ impl HeaderGeometry {
             }
         }
         HeaderMenuPresentation::None
+    }
+
+    pub fn total_height(&self) -> f32 {
+        self.size.height() + self.top_inset
+    }
+
+    pub fn offset_y(&mut self, top: f32) {
+        if !top.is_finite() || top <= 0.0 {
+            return;
+        }
+        self.top_inset += top;
+        if self.zen_button.height > 0.0 {
+            self.zen_button.y += top;
+        }
+        for item in &mut self.items {
+            item.bounds.y += top;
+        }
+        for zone in &mut self.zones {
+            zone.y += top;
+        }
+        for overflow in self.overflow.iter_mut().flatten() {
+            overflow.y += top;
+        }
+        for bar in &mut self.bars {
+            bar.bounds.y += top;
+        }
+        for region in &mut self.native_drag_regions {
+            region.y += top;
+        }
+        if let Some(recovery) = &mut self.recovery {
+            recovery.y += top;
+        }
     }
 
     pub fn role_at(&self, point: [f32; 2]) -> Option<TitleBarRole> {
@@ -1014,6 +1048,20 @@ impl HeaderLayout {
         }
         geometry.roles = geometry.items.iter().filter_map(|item| self.entry(item.id).ok()
             .map(|entry| HeaderItemRole { id: item.id, role: entry.item.title_bar_role(documents) })).collect();
+        geometry
+    }
+
+    pub fn resolve_documents_with_top_inset(
+        &self,
+        width: f32,
+        insets: [f32; 2],
+        top_inset: f32,
+        metrics: &[HeaderMetric],
+        editing: bool,
+        documents: usize,
+    ) -> HeaderGeometry {
+        let mut geometry = self.resolve_documents(width, insets, metrics, editing, documents);
+        geometry.offset_y(top_inset);
         geometry
     }
 

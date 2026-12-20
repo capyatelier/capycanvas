@@ -291,7 +291,15 @@ impl BrowserDatabase {
                     .iter()
                     .filter_map(|(id, s)| {
                         let metadata = s.metadata().ok().filter(|metadata| metadata.validate().is_ok())?;
-                        Some(ItemSummary { id: id.clone(), metadata, generations: s.generations, claim: s.claim.clone() })
+                        let phone_grid = if metadata.kind == ItemKind::Workspace {
+                            s.content()
+                                .ok()
+                                .and_then(|c| StoredWorkspace::parse(&c).ok())
+                                .and_then(|ws| ws.phone_grid(&mut |_| Err(missing_resource())))
+                        } else {
+                            None
+                        };
+                        Some(ItemSummary { id: id.clone(), metadata, generations: s.generations, claim: s.claim.clone(), phone_grid })
                     })
                     .collect(),
             ),

@@ -449,7 +449,7 @@ fn paint_preview_overlay(
     ctx.with_overlay(None, |ctx| {
         let bm_state = ctx.interaction_for_action(bm_key, None);
         if let Some(pl) = paint_brush_slider_preview(&mut ctx.paint, ctx.theme, &BrushSliderPreviewSpec {
-            control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp,
+            control, tile_style, axis, value, handle_rect, strip_rect, viewport: vp, free_rect: None,
             stamp_texture: stamp, bookmarked,
             bookmark_state: bm_state, localizer: &ctx.snapshot.settings.localization,
         }) {
@@ -1473,7 +1473,7 @@ mod tests {
         sync(&mut ps, &mut phost, phone_vp, true);
         assert!(phost.latest_layout().hits.iter().any(|(_, hit)| matches!(
             phost.latest_layout().parts.phone(*hit),
-            Some(layer_ui_kit::components::header::phone::PhonePart::Tool(_))
+            Some(layer_ui_kit::components::header::phone::PhonePart::Tile(_))
         )), "phone mounts shared tool tiles");
     }
 

@@ -607,9 +607,30 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         self.preview = None;
         self.preview_open = false;
     }
-    fn end_transition<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>) {
+    fn end_transition<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>) -> UiChange {
         self.transition = false;
+        let refused = session.refuse_phone_workspace_switch();
         session.end_workspace_transition();
+        refused
+    }
+    fn apply_pending_binding<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>, change: &mut UiChange) {
+        if self.pending_binding.is_some() && session.require_workspace_idle().is_ok() {
+            let binding = self.pending_binding.take().unwrap();
+            if let Ok(key) = serde_json::to_string(&binding)
+                && self.binding_key.as_ref() != Some(&key)
+            {
+                match session.configure_workspace_manager(binding) {
+                    Ok(c) => {
+                        self.binding_key = Some(key);
+                        merge(change, c);
+                    }
+                    Err(e) => {
+                        self.error = None;
+                        self.view.error = Some(e);
+                    }
+                }
+            }
+        }
     }
     fn start_transition<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>) -> Result<()> {
         if !self.transition {
@@ -640,7 +661,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 if self.view.selected.as_ref() != Some(id) && self.manager.active_id().as_ref() != Some(id)))
     }
     fn dismiss<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>) -> UiChange {
-        let change = self.stop_preview(session);
+        let mut change = self.stop_preview(session);
         self.close_prompt();
         self.view.page = None;
         self.view.details = None;
@@ -649,7 +670,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         self.view.query.clear();
         self.view.details_requested=false;
         if self.task.is_none() && self.incoming.is_none() && self.install.is_none() {
-            self.end_transition(session);
+            merge(&mut change, self.end_transition(session));
         }
         change
     }
@@ -897,7 +918,11 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 | WorkspaceInput::Action { .. } | WorkspaceInput::Switch { .. }
                 | WorkspaceInput::Confirm | WorkspaceInput::Import { .. })
         {
-            return Ok(UiChange::default());
+            return Ok(if matches!(input, WorkspaceInput::Switch { .. }) {
+                session.refuse_phone_workspace_switch()
+            } else {
+                UiChange::default()
+            });
         }
         if matches!(input, WorkspaceInput::Submit { .. })
             && self.manager.has_failed_operation()
@@ -969,7 +994,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 }
             }
             WorkspaceInput::Cancel | WorkspaceInput::Dismiss => {
-                self.queued = None;
+                let queued_switch = matches!(self.queued.take(), Some(WorkspaceInput::Switch { .. }));
                 if matches!(input, WorkspaceInput::Dismiss) || self.view.prompt.is_none() {
                     change = self.dismiss(session);
                 } else {
@@ -977,13 +1002,16 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     if !keep_preview { change = self.stop_preview(session); }
                     self.close_prompt();
                     if self.view.page.is_none() && self.task.is_none() {
-                        self.end_transition(session);
+                        merge(&mut change, self.end_transition(session));
                     } else if !keep_preview && self.view.page.is_some() && self.task.is_none() {
                         merge(
                             &mut change,
                             self.select(session, self.view.selected.clone(), now)?,
                         );
                     }
+                }
+                if queued_switch {
+                    merge(&mut change, session.refuse_phone_workspace_switch());
                 }
             }
             WorkspaceInput::Suspend | WorkspaceInput::Close | WorkspaceInput::Detach => {
@@ -992,9 +1020,12 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 }
                 self.terminating |= !matches!(input, WorkspaceInput::Suspend);
                 self.discard |= matches!(input, WorkspaceInput::Detach);
-                self.queued = None;
+                let queued_switch = matches!(self.queued.take(), Some(WorkspaceInput::Switch { .. }));
                 self.observe(session, now);
                 change = self.dismiss(session);
+                if queued_switch {
+                    merge(&mut change, session.refuse_phone_workspace_switch());
+                }
                 if self.discard {
                     merge(&mut change, self.reject_queued_brush_ops(session));
                 }
@@ -1355,13 +1386,13 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 change
             }
             ManagerAction::ShowToolbar(panel, visible) => {
-                self.end_transition(session);
+                let mut change = self.end_transition(session);
                 let result = session.dispatch(customize(CustomizationAction::SetPanelVisible {
                     panel,
                     visible,
                 }));
                 self.start_transition(session)?;
-                let mut change = result.map_err(StoreError::invalid)?;
+                merge(&mut change, result.map_err(StoreError::invalid)?);
                 self.capture(session, now)?;
                 merge(
                     &mut change,
@@ -1399,7 +1430,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         now: u64,
     ) -> Result<UiChange> {
         if self.manager.active_id().as_deref() == Some(&id) {
-            return Ok(UiChange::default());
+            return Ok(session.refuse_phone_workspace_switch());
         }
         self.hold_preview();
         self.start_transition(session)?;
@@ -1594,9 +1625,12 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     continue;
                 }
             }
+            let is_switch = matches!(command, WorkspaceCommand::Switch { .. });
             if self.terminating {
                 if let WorkspaceCommand::BrushLibraryOp { op } = command {
                     merge(&mut self.routed, session.finish_rejected_brush_op(op.history_step_id()));
+                } else if is_switch {
+                    merge(&mut self.routed, session.refuse_phone_workspace_switch());
                 }
                 continue;
             }
@@ -1604,7 +1638,12 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 .command_input(command)
                 .and_then(|input| input.map_or(Ok(UiChange::default()), |input| self.input(session, input, now))) {
                 Ok(c) => merge(&mut self.routed, c),
-                Err(error) => self.set_error(error),
+                Err(error) => {
+                    self.set_error(error);
+                    if is_switch {
+                        merge(&mut self.routed, session.refuse_phone_workspace_switch());
+                    }
+                }
             }
         }
     }
@@ -1839,7 +1878,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     }
                     if self.view.page.is_none() && self.incoming.is_none() && self.install.is_none()
                     {
-                        self.end_transition(session);
+                        merge(&mut change, self.end_transition(session));
                     }
                     self.pending_binding = self.manager.binding();
                 }
@@ -1851,7 +1890,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     if !self.restart(e.clone(), now) {
                         self.set_error(e);
                         if self.view.page.is_none() && self.view.prompt.is_none() {
-                            self.end_transition(session);
+                            merge(&mut change, self.end_transition(session));
                         }
                         self.close_after_task &= self.discard;
                     }
@@ -1890,14 +1929,14 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             presentation_changed = true;
             let install = *self.install.take().unwrap();
             if self.terminating {
-                self.end_transition(session);
+                merge(&mut change, self.end_transition(session));
             } else {
                 match self.install_toolbar(session, install, now) {
                     Ok(c) => merge(&mut change, c),
                     Err(e) => {
                         self.set_error(e);
                         if self.view.page.is_none() && self.view.prompt.is_none() {
-                            self.end_transition(session);
+                            merge(&mut change, self.end_transition(session));
                         }
                     }
                 }
@@ -2014,11 +2053,12 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     self.view.query.clear();
                     self.close_prompt();
                     self.generation = session.workspace_layout_generation();
-                    self.end_transition(session);
+                    self.pending_binding = self.manager.binding();
+                    self.apply_pending_binding(session, &mut change);
+                    merge(&mut change, self.end_transition(session));
                     let access = if self.suspended { WorkspaceAccess::Checking } else { WorkspaceAccess::Writable };
                     merge(&mut change, self.set_access(session, access, now));
                     if keep_manager && let Err(error) = self.start_transition(session) { self.set_error(error); }
-                    self.pending_binding = self.manager.binding();
                 }
                 Err(e) => {
                     if !self.preview_open {
@@ -2175,9 +2215,15 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             && !self.terminating
             && let Some(input) = self.queued.take()
         {
+            let is_switch = matches!(input, WorkspaceInput::Switch { .. });
             match self.input(session, input, now) {
                 Ok(c) => merge(&mut change, c),
-                Err(e) => self.set_error(e),
+                Err(e) => {
+                    self.set_error(e);
+                    if is_switch {
+                        merge(&mut change, session.refuse_phone_workspace_switch());
+                    }
+                }
             }
         }
         if self.view.ready && self.task.is_none() && self.incoming.is_none() && !self.transition && !self.suspended
@@ -2214,23 +2260,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         // Autosave acknowledgements do not change menus. Reconfiguring them
         // during a resize refreshes command state and invalidates retained tool
         // controls. Publish actual catalog changes only at an idle boundary.
-        if self.pending_binding.is_some() && session.require_workspace_idle().is_ok() {
-            let binding = self.pending_binding.take().unwrap();
-            if let Ok(key) = serde_json::to_string(&binding)
-                && self.binding_key.as_ref() != Some(&key)
-            {
-                match session.configure_workspace_manager(binding) {
-                    Ok(c) => {
-                        self.binding_key = Some(key);
-                        merge(&mut change, c);
-                    }
-                    Err(e) => {
-                        self.error = None;
-                        self.view.error = Some(e);
-                    },
-                }
-            }
-        }
+        self.apply_pending_binding(session, &mut change);
         self.view.interrupted = self.interrupted.len();
         self.view.retry = self.view.error.is_some()
             && (self.manager.has_failed_operation() || self.manager.dirty());
@@ -2265,5 +2295,113 @@ mod lifetime_tests {
         drop(controller);
         std::thread::spawn(move||retained.wake()).join().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst),1);
+    }
+
+    #[derive(Clone, Default)]
+    struct TestDbStore(std::rc::Rc<std::cell::RefCell<crate::BrowserDatabase>>);
+    impl WorkspaceStore for TestDbStore {
+        async fn execute(&self, request: StoreRequest) -> Result<StoreResponse> {
+            self.0.borrow_mut().execute(request, 1000)
+        }
+    }
+
+    #[test]
+    fn phone_workspace_switch_commits_and_refuses_through_controller() {
+        let store = TestDbStore::default();
+        let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let mut controller = WorkspaceController::new_localized(
+            store.clone(),
+            Platform::Ios,
+            1000,
+            loc.clone(),
+            Arc::new(|| {}),
+        );
+        let mut host = layer_host::NativeHost::new(Platform::Ios).unwrap();
+        let mut now = 1001;
+        for _ in 0..8 {
+            controller.tick(&mut host.session, now);
+            now += 10;
+        }
+        assert!(controller.view.ready);
+        let initial_id = controller.view.id.clone().unwrap();
+        let switcher = controller.manager.binding().unwrap().switcher;
+        let from_index = switcher.iter().position(|c| c.id == initial_id).unwrap();
+        let target_index = switcher.iter().position(|c| c.id != initial_id).unwrap();
+        let target_id = switcher[target_index].id.clone();
+
+        host.session
+            .dispatch(UiAction::Phone {
+                action: layer_ui::PhoneAction::BeginWorkspaceSwitch {
+                    target: target_id.clone(),
+                },
+            })
+            .unwrap();
+        let seq = host.session.state().phone.pending_workspace_switch.as_ref().unwrap().seq;
+        let mut commit_change = UiChange::default();
+        for _ in 0..16 {
+            merge(&mut commit_change, controller.tick(&mut host.session, now));
+            now += 10;
+        }
+        assert_eq!(controller.view.id.as_deref(), Some(target_id.as_str()));
+        assert!(host.session.state().phone.pending_workspace_switch.is_none());
+        assert_ne!(commit_change.regions & layer_ui::regions::LAYOUT, 0);
+        assert_eq!(
+            host.session.state().phone.last_workspace_switch,
+            Some(layer_ui::PhoneWorkspaceSwitchEvent {
+                seq,
+                from_index,
+                target_index,
+                outcome: layer_ui::PhoneWorkspaceSwitchOutcome::Committed,
+            })
+        );
+
+        let mut peer = WorkspaceController::new_localized(
+            store,
+            Platform::Ios,
+            now,
+            loc,
+            Arc::new(|| {}),
+        );
+        let mut peer_host = layer_host::NativeHost::new(Platform::Ios).unwrap();
+        for _ in 0..8 {
+            peer.tick(&mut peer_host.session, now);
+            now += 10;
+        }
+        let claimed_by_peer = peer.view.id.clone().unwrap();
+        assert_ne!(claimed_by_peer, target_id);
+        let claimed_index = controller
+            .manager
+            .binding()
+            .unwrap()
+            .switcher
+            .iter()
+            .position(|c| c.id == claimed_by_peer)
+            .unwrap();
+
+        host.session
+            .dispatch(UiAction::Phone {
+                action: layer_ui::PhoneAction::BeginWorkspaceSwitch {
+                    target: claimed_by_peer,
+                },
+            })
+            .unwrap();
+        let refused_seq = host.session.state().phone.pending_workspace_switch.as_ref().unwrap().seq;
+        let mut refuse_change = UiChange::default();
+        for _ in 0..16 {
+            merge(&mut refuse_change, controller.tick(&mut host.session, now));
+            now += 10;
+        }
+        assert_eq!(controller.view.id.as_deref(), Some(target_id.as_str()));
+        assert!(host.session.state().phone.pending_workspace_switch.is_none());
+        assert_ne!(refuse_change.regions & layer_ui::regions::LAYOUT, 0);
+        assert_eq!(
+            host.session.state().phone.last_workspace_switch,
+            Some(layer_ui::PhoneWorkspaceSwitchEvent {
+                seq: refused_seq,
+                from_index: target_index,
+                target_index: claimed_index,
+                outcome: layer_ui::PhoneWorkspaceSwitchOutcome::Refused,
+            })
+        );
     }
 }

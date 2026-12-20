@@ -176,7 +176,22 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         let baseline = current.starting_layout(self.platform).ok()?;
         let mut items = self.items();
         items.retain(|i| i.metadata.kind == ItemKind::Workspace);
-        let switcher = self.switcher_display_ids().into_iter()
+        let switcher_ids = self.switcher_display_ids();
+        let mut switcher_phone_grids = BTreeMap::new();
+        for id in &switcher_ids {
+            let grid = if *id == current.id {
+                match &current.content {
+                    HeadContent::Workspace { head, .. } => head.current.layout.phone_grid.clone(),
+                    _ => None,
+                }
+            } else {
+                items.iter().find(|item| item.id == *id).and_then(|item| item.phone_grid.clone())
+            };
+            if let Some(grid) = grid {
+                switcher_phone_grids.insert(id.clone(), grid);
+            }
+        }
+        let switcher = switcher_ids.into_iter()
             .filter_map(|id| items.iter().find(|item| item.id == id))
             .map(|item| layer_ui::WorkspaceChoice { name: self.summary_display_name(item), id: item.id.clone() })
             .collect();
@@ -186,6 +201,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             name: self.display_name(&current.id, &current.metadata),
             baseline,
             switcher,
+            switcher_phone_grids,
             choices: items
                 .into_iter()
                 .map(|i| layer_ui::WorkspaceChoice {
@@ -382,8 +398,13 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 .or_else(|| known(&current.id)).unwrap_or(now);
         }
         **head = edit.head;
+        let active_id = entity.id.clone();
+        let active_grid = head.current.layout.phone_grid.clone();
         state.unsaved = edit.unsaved;
         entity.working = Some(capture.working);
+        if let Some(item) = state.items.iter_mut().find(|item| item.id == active_id) {
+            item.phone_grid = active_grid;
+        }
     }
     pub fn take_acknowledged(&self) -> Vec<String> {
         std::mem::take(&mut self.state.borrow_mut().acknowledged)
@@ -391,6 +412,11 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
     pub fn activate(&self, incoming: StoredEntity) -> Option<StoredEntity> {
         let mut s = self.state.borrow_mut();
         let outgoing = s.saved.take();
+        if let HeadContent::Workspace { head, .. } = &incoming.entity.content
+            && let Some(item) = s.items.iter_mut().find(|item| item.id == incoming.entity.id)
+        {
+            item.phone_grid = head.current.layout.phone_grid.clone();
+        }
         s.latest = Some(incoming.entity.clone());
         s.saved = Some(incoming);
         s.unsaved.clear();

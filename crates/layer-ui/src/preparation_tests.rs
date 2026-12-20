@@ -9,6 +9,7 @@ fn preparation_fixture(platform: Platform) -> UiSession<Recorder> {
         }
         for zone in &mut m.workspace.layout.header.zones { zone.clear(); }
         m.workspace.layout.phone = None;
+        m.workspace.layout.phone_grid = None;
     }).unwrap();
     s.changed(regions::LAYOUT, false);
     s
@@ -87,8 +88,16 @@ fn closed_phone_drawer_keeps_the_persistent_brush_bar_visible() {
         let mut s = preparation_fixture(platform);
         let pencil = Tool::Pencil.default_preset();
         s.try_mutate_session(|m| {
-            m.workspace.layout.phone = Some(Vec::new());
-            m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Brush { id: pencil }])
+            m.workspace.layout.insert_phone_tools(
+                WorkspacePreset::Painter,
+                None,
+                &[ToolbarControl::Brush { id: pencil }],
+            )?;
+            let grid = m.workspace.layout.phone_grid.as_mut().unwrap();
+            grid.tiles.retain(|t| {
+                matches!(t.kind, crate::PhoneTileKind::Menu | crate::PhoneTileKind::Control(ToolbarControl::Brush { .. }))
+            });
+            Ok(())
         }).unwrap();
         s.state.phone.platform = Some(platform);
         s.state.phone.hidden = false;

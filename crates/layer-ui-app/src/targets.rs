@@ -159,8 +159,8 @@ impl ScenePartTables {
             Part::Header(HeaderPart::ZenButton) => (C::ZenMode, true),
             Part::Bubble(BubblePart::PaletteStep { .. } | BubblePart::PaletteMenu { .. }) => return None,
             Part::Bubble(part) => (C::Bubble { id: part.id() }, !part.hit().adjusts()),
-            Part::Phone(PhonePart::Tool(tile)) => (C::PhoneTile { tile }, true),
-            Part::Phone(PhonePart::Bar(_)) => (C::PhoneToolbar, true),
+            Part::Phone(PhonePart::Tile(tile)) => (C::PhoneTile { tile }, true),
+            Part::Phone(PhonePart::Grid) => (C::PhoneToolbar, true),
             Part::Panel(panel, P::ToolbarTile { tile_id, .. }) => (C::Tile { panel, tile: *tile_id }, true),
             Part::Panel(panel, P::Slider { id: SliderId::ToolbarSize(tile) | SliderId::ToolbarStrength(tile), .. }) => (C::Tile { panel, tile: *tile }, false),
             Part::Overlay(OverlayPart::Form(FormPart { item: DialogItem::WorkspaceRows, target: FormTarget::Option(row) | FormTarget::Grip(row) }))
@@ -422,7 +422,13 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         Q::CommandSearch => fo(&|op| matches!(op, OP::CommandSearchInput)),
         Q::CanvasViewInfo => fw(&|w| matches!(w, WP::CanvasViewInfo)),
         Q::Zen => fh(&|hp| matches!(hp, HP::ZenButton)),
-        Q::MainMenu => menu(ApplicationMenu::Primary).or_else(|| menu(ApplicationMenu::File)).or_else(|| phone(PhonePart::Capy)),
+        Q::MainMenu => menu(ApplicationMenu::Primary)
+            .or_else(|| menu(ApplicationMenu::File))
+            .or_else(|| {
+                let id = layout.snapshot.as_deref()?.phone_bar.as_deref()?
+                    .tiles.iter().find(|t| t.kind == layer_ui::PhoneTileKind::Menu)?.id;
+                phone(PhonePart::Tile(id))
+            }),
         Q::Menu(m) => menu(m),
         Q::PopupMenu => state.popups.top_menu().map(|pm| pm.placed_rect(vp)),
         Q::PopupRow(label) => state.popups.top_menu().and_then(|pm| {

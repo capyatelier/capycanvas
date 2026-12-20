@@ -1340,10 +1340,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(filter) = self.filter_settings_bar() {
             return Some(filter);
         }
-        if !self.state.workspace.layout.tool_settings_bar {
+        if !self.tool_settings_bar_shown() {
             return None;
         }
-        if self.state.workspace.layout.fixed_settings()
+        if (self.state.workspace.layout.fixed_settings() || self.phone_layout().is_some())
             && let Some((key, entries)) = self.state.settings_bar_items()
         {
             let label = self.state.settings_bar_title(key);
@@ -1364,8 +1364,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if (!handle_drag && self.canvas_bar_contact()) || self.operation.dragging() {
             return 0;
         }
-        let suppressed = self.state.workspace.zen_mode
-            || self.state.phone.hidden
+        let zen = if self.phone_layout().is_some() {
+            self.state.phone.hidden
+        } else {
+            self.state.workspace.zen_mode
+        };
+        let suppressed = zen
             || self.operation.active()
             || self.cropping()
             || self.content_bounds.baking()
@@ -1650,7 +1654,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn hide_bar_from_menu(&mut self, bar: notices::HiddenBar, action: UiAction) -> Result<UiChange, String> {
         let shown = |s: &Self| match bar {
             notices::HiddenBar::CanvasAction => s.state.workspace.layout.canvas_bar,
-            notices::HiddenBar::ToolSettings => s.state.workspace.layout.tool_settings_bar,
+            notices::HiddenBar::ToolSettings => s.tool_settings_bar_shown(),
         };
         let was_on = shown(self);
         let mut change = self.dispatch(action)?;

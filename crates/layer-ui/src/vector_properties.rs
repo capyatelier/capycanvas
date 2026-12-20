@@ -266,6 +266,7 @@ pub(super) struct VectorRestyleScrub {
     positions: Vec<Position>,
     latest: Option<Vec<(Position, PathItem)>>,
     pub(super) width: Option<f32>,
+    pub(super) gesture_id: u64,
     fg_changed: bool,
     bg_changed: bool,
     last_colors: Option<(layer_core::color::RgbColor, layer_core::color::RgbColor)>,
@@ -274,7 +275,7 @@ pub(super) struct VectorRestyleScrub {
 impl VectorRestyleScrub {
     fn new(layer: OccurrenceHandle, items: Arc<BTreeSet<ItemId>>, original: VectorObject) -> Self {
         let positions = original.selected_paths(&items).into_iter().map(|(position, _)| position).collect();
-        Self { layer, items, original, positions, latest: None, width: None, fg_changed: false, bg_changed: false, last_colors: None }
+        Self { layer, items, original, positions, latest: None, width: None, gesture_id: 0, fg_changed: false, bg_changed: false, last_colors: None }
     }
     fn apply(&mut self, mut transform: impl FnMut(&Style) -> Option<Style>) -> Arc<[PathItem]> {
         let mut styles: HashMap<usize, Option<Arc<Style>>> = HashMap::new();
@@ -350,12 +351,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.end_path_preview();
         true
     }
-    pub(super) fn begin_vector_width_scrub(&mut self) {
+    pub(super) fn begin_vector_width_scrub(&mut self, gesture_id: u64) {
         self.cancel_vector_width_scrub();
         let Some((layer, items)) = self.restyling_vector_paths() else { return };
         if !self.selected_vector_has_outline(layer, &items) { return; }
         let Some(object) = self.engine.document().scene().vector_layer(layer).cloned() else { return };
-        self.vector_moves.width_scrub = Some(VectorRestyleScrub::new(layer, items, object));
+        let mut scrub = VectorRestyleScrub::new(layer, items, object);
+        scrub.gesture_id = gesture_id;
+        self.vector_moves.width_scrub = Some(scrub);
     }
     pub(super) fn commit_vector_width_scrub(&mut self) -> Result<bool, String> {
         let Some(scrub) = self.vector_moves.width_scrub.take() else { return Ok(false) };
@@ -368,6 +371,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.end_path_preview();
         self.refresh_tools();
         true
+    }
+    pub(super) fn cancel_vector_width_scrub_for(&mut self, gesture_id: u64) -> bool {
+        if !self.vector_moves.width_scrub.as_ref().is_some_and(|s| s.gesture_id == gesture_id) {
+            return false;
+        }
+        self.cancel_vector_width_scrub()
     }
     fn finish_vector_restyle_scrub(&mut self, scrub: VectorRestyleScrub) -> Result<bool, String> {
         self.end_path_preview();
@@ -439,16 +448,25 @@ impl<R: CanvasRenderer> UiSession<R> {
         let committed = self.commit_vector_restyle(layer, &items, |style| recolored_style(style, &fg, &bg, fg_changed, bg_changed))?;
         Ok((if committed { regions::DOCUMENT } else { 0 }, committed))
     }
-    pub(super) fn edit_selected_vector_width(&mut self, value: Option<f32>, phase: Option<ContactPhase>) -> Result<Option<(u32, bool)>, String> {
+    pub(super) fn edit_selected_vector_width(&mut self, value: Option<f32>, phase: Option<ContactPhase>, gesture_id: u64) -> Result<Option<(u32, bool)>, String> {
         if self.selected_vector_outline_width().is_none() && self.vector_moves.width_scrub.is_none() {
             return Ok(None);
         }
         let mut doc_changed = false;
         match phase {
-            Some(ContactPhase::Down) => self.begin_vector_width_scrub(),
+            Some(ContactPhase::Down) => self.begin_vector_width_scrub(gesture_id),
             Some(ContactPhase::Cancel) => {
-                let cancelled = self.cancel_vector_width_scrub();
+                let cancelled = if gesture_id == 0 {
+                    self.cancel_vector_width_scrub()
+                } else {
+                    self.cancel_vector_width_scrub_for(gesture_id)
+                };
                 return Ok(Some((regions::BRUSH | if cancelled { regions::DOCUMENT } else { 0 }, cancelled)));
+            }
+            Some(ContactPhase::Move | ContactPhase::Up) if gesture_id != 0 => {
+                if self.vector_moves.width_scrub.as_ref().is_some_and(|s| s.gesture_id != 0 && s.gesture_id != gesture_id) {
+                    return Ok(Some((0, false)));
+                }
             }
             Some(ContactPhase::Move | ContactPhase::Up) | None => {}
         }

@@ -12,7 +12,10 @@ use crate::focus::{FocusEntry, FocusManager, ModalFocus};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
 use crate::interaction::InteractionSnapshot;
 use crate::anim::Transition;
-use crate::motion::{CompositorMotionState, DeclaredScale};
+use crate::motion::{
+    CompositorMotionState, DeclaredLiveTranslation, DeclaredOpacity, DeclaredScale,
+    DeclaredSettleTranslation, DeclaredTranslation,
+};
 use crate::style::SurfaceFrame;
 use crate::tree::PodDamageTracker;
 
@@ -242,6 +245,10 @@ pub struct RetainedSubtree<T, O> {
     scrolls: Vec<ScrollNode>,
     transforms: Vec<SubtreeTransform>,
     declared_scales: Vec<DeclaredScale>,
+    declared_translations: Vec<DeclaredTranslation>,
+    declared_settle_translations: Vec<DeclaredSettleTranslation>,
+    declared_live_translations: Vec<DeclaredLiveTranslation>,
+    declared_opacities: Vec<DeclaredOpacity>,
     pub(crate) hits: Vec<HitEntry<T>>,
     hit_owners: Vec<O>,
     pub(crate) overlays: Vec<PaintOverlay>,
@@ -267,6 +274,10 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             revision: 0, root_transform: None,
             commands: Vec::new(), layers: Vec::new(), clips: Vec::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
             declared_scales: Vec::new(),
+            declared_translations: Vec::new(),
+            declared_settle_translations: Vec::new(),
+            declared_live_translations: Vec::new(),
+            declared_opacities: Vec::new(),
             hits: Vec::new(), hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), distinct_hit_owners: Vec::new(),
             a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
@@ -284,6 +295,7 @@ pub(crate) struct SubtreeCache<K, T, O> {
     pub(crate) live: bool,
     pub(crate) last_translation: [f32; 2],
     pub(crate) rest_translation: [f32; 2],
+    pub(crate) last_live_scalars: Vec<(u64, u32)>,
     pub(crate) subtree: RetainedSubtree<T, O>,
 }
 
@@ -291,6 +303,7 @@ impl<K, T, O> Default for SubtreeCache<K, T, O> {
     fn default() -> Self {
         Self {
             key: None, last_visible: false, live: false, last_translation: [0.0, 0.0], rest_translation: [0.0, 0.0],
+            last_live_scalars: Vec::new(),
             subtree: RetainedSubtree::default(),
         }
     }
@@ -311,6 +324,10 @@ pub struct SubtreeBuilder<T, O> {
     pub interaction: InteractionSnapshot<O, T>,
     pub transforms: Vec<SubtreeTransform>,
     pub(crate) declared_scales: Vec<DeclaredScale>,
+    pub(crate) declared_translations: Vec<DeclaredTranslation>,
+    pub(crate) declared_settle_translations: Vec<DeclaredSettleTranslation>,
+    pub(crate) declared_live_translations: Vec<DeclaredLiveTranslation>,
+    pub(crate) declared_opacities: Vec<DeclaredOpacity>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
@@ -334,6 +351,10 @@ impl<T, O> SubtreeBuilder<T, O> {
             clips: ClipTree::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
             hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), interaction, transforms: Vec::new(),
             declared_scales: Vec::new(),
+            declared_translations: Vec::new(),
+            declared_settle_translations: Vec::new(),
+            declared_live_translations: Vec::new(),
+            declared_opacities: Vec::new(),
             a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
@@ -502,7 +523,12 @@ impl<T, O> SubtreeBuilder<T, O> {
         RetainedSubtree {
             revision, root_transform, commands: self.list.commands, layers: self.list.layers,
             clips: self.clips.nodes().to_vec(), effects: self.effects, surfaces: self.surfaces, scrolls: self.scrolls.nodes().to_vec(),
-            transforms: self.transforms, declared_scales: self.declared_scales, hits: self.hits.drain_entries(),
+            transforms: self.transforms, declared_scales: self.declared_scales,
+            declared_translations: self.declared_translations,
+            declared_settle_translations: self.declared_settle_translations,
+            declared_live_translations: self.declared_live_translations,
+            declared_opacities: self.declared_opacities,
+            hits: self.hits.drain_entries(),
             hit_owners: self.hit_owners, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, pen_surfaces: self.pen_surfaces, distinct_hit_owners,
             a11y_nodes: self.a11y_nodes, a11y_focus: self.a11y_focus,
             focus_entries: self.focus_entries, modal: self.modal,
@@ -522,6 +548,9 @@ pub struct SubtreeSpliceTarget<'a, T, O> {
     pub hits: &'a mut OwnedHits<T, O>,
     pub damage: &'a mut Vec<Rect>,
     pub declared_scales: &'a mut Vec<DeclaredScale>,
+    pub declared_translations: &'a mut Vec<DeclaredTranslation>,
+    pub declared_settle_translations: &'a mut Vec<DeclaredSettleTranslation>,
+    pub declared_opacities: &'a mut Vec<DeclaredOpacity>,
 }
 
 pub struct SceneAssembly<T, O> {
@@ -533,6 +562,9 @@ pub struct SceneAssembly<T, O> {
     pub hits: OwnedHits<T, O>,
     pub damage: Vec<Rect>,
     pub declared_scales: Vec<DeclaredScale>,
+    pub declared_translations: Vec<DeclaredTranslation>,
+    pub declared_settle_translations: Vec<DeclaredSettleTranslation>,
+    pub declared_opacities: Vec<DeclaredOpacity>,
 }
 
 impl<T, O> SceneAssembly<T, O> {
@@ -545,6 +577,9 @@ impl<T, O> SceneAssembly<T, O> {
             transforms, clips: ClipTree::new(), effects: EffectTree::new(),
             scrolls: ScrollTree::new(), list, hits: OwnedHits::new(), damage: Vec::new(),
             declared_scales: Vec::new(),
+            declared_translations: Vec::new(),
+            declared_settle_translations: Vec::new(),
+            declared_opacities: Vec::new(),
         }
     }
 
@@ -553,6 +588,9 @@ impl<T, O> SceneAssembly<T, O> {
             transforms: &mut self.transforms, clips: &mut self.clips, effects: &mut self.effects, scrolls: &mut self.scrolls,
             list: &mut self.list, hits: &mut self.hits, damage: &mut self.damage,
             declared_scales: &mut self.declared_scales,
+            declared_translations: &mut self.declared_translations,
+            declared_settle_translations: &mut self.declared_settle_translations,
+            declared_opacities: &mut self.declared_opacities,
         }
     }
 
@@ -563,6 +601,43 @@ impl<T, O> SceneAssembly<T, O> {
         motion: &mut CompositorMotionState,
     ) -> (SceneTransaction, OwnedHits<T, O>) {
         motion.set_declared_scales(self.declared_scales);
+        motion.set_declared_translations(self.declared_translations);
+        motion.set_declared_settle_translations(self.declared_settle_translations);
+        motion.set_declared_opacities(self.declared_opacities);
+        let reduced = motion.reduced_motion();
+        for decl in motion.declared_translations() {
+            let tr = decl.transition.effective(reduced);
+            let (value, moving) = match tr.progress(now_ns.saturating_sub(decl.started_ns)) {
+                Some(p) => (
+                    [
+                        decl.from[0] + (decl.to[0] - decl.from[0]) * p,
+                        decl.from[1] + (decl.to[1] - decl.from[1]) * p,
+                    ],
+                    true,
+                ),
+                None => (decl.to, false),
+            };
+            self.transforms.set_translation(decl.transform, value);
+            self.transforms.set_moving(decl.transform, moving);
+        }
+        for decl in motion.declared_settle_translations() {
+            let settle = if reduced { decl.settle.reduced() } else { decl.settle };
+            let moving = settle.settling(now_ns);
+            let value = if moving { settle.sample(now_ns) } else { settle.target() };
+            self.transforms.set_translation(
+                decl.transform,
+                [decl.base[0] + decl.scale[0] * value, decl.base[1] + decl.scale[1] * value],
+            );
+            self.transforms.set_moving(decl.transform, moving);
+        }
+        for decl in motion.declared_opacities() {
+            let tr = decl.transition.effective(reduced);
+            let value = match tr.progress(now_ns.saturating_sub(decl.started_ns)) {
+                Some(p) => (decl.from + (decl.to - decl.from) * p).clamp(0.0, 1.0),
+                None => decl.to.clamp(0.0, 1.0),
+            };
+            self.effects.set_opacity(decl.effect, value);
+        }
         self.transforms.resolve();
         self.effects.resolve();
         let hit_regions = self.hits.to_hit_test_regions();
@@ -685,8 +760,26 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         if let Some(root) = self.root_transform { target.transforms.set_moving(root, moving); }
         target.declared_scales.extend_from_slice(&self.declared_scales);
+        let shift_damage = |damage: Rect| {
+            if damage.is_empty() { damage } else { damage.translate(live_translation[0], live_translation[1]) }
+        };
+        target.declared_translations.extend(self.declared_translations.iter().map(|decl| DeclaredTranslation {
+            damage: shift_damage(decl.damage),
+            ..*decl
+        }));
+        target.declared_settle_translations.extend(self.declared_settle_translations.iter().map(|decl| {
+            DeclaredSettleTranslation {
+                damage: shift_damage(decl.damage),
+                ..*decl
+            }
+        }));
         let clip = target.clips.splice(&self.clips);
         let effect = target.effects.splice(&self.effects);
+        target.declared_opacities.extend(self.declared_opacities.iter().map(|decl| DeclaredOpacity {
+            effect: effect.rebase(decl.effect),
+            damage: shift_damage(decl.damage),
+            ..*decl
+        }));
         let scroll = target.scrolls.splice(&self.scrolls);
         let offsets = SpliceOffsets { clip, effect, scroll, hit_base: target.hits.len() };
         let mut start = PaintPosition::default();
@@ -698,6 +791,63 @@ impl<T, O> RetainedSubtree<T, O> {
         let end = PaintPosition { commands: self.commands.len(), hits: self.hits.len() };
         self.splice_paint(start..end, offsets, live_translation, takes_input, target, &mut fallback_owner);
         offsets
+    }
+
+    pub(crate) fn apply_live_translations(
+        &self,
+        live_translation: [f32; 2],
+        last_scalars: &mut Vec<(u64, u32)>,
+        mut read_scalar: impl FnMut(u64) -> Option<f32>,
+        target: &mut SubtreeSpliceTarget<'_, T, O>,
+    ) {
+        if self.declared_live_translations.is_empty() {
+            last_scalars.clear();
+            return;
+        }
+        let mut next_scalars: Vec<(u64, u32)> = Vec::new();
+        let mut damaged: Vec<Rect> = Vec::new();
+        for decl in &self.declared_live_translations {
+            let Some(value) = read_scalar(decl.key) else { continue };
+            let bits = value.to_bits();
+            let prev = last_scalars.iter().find_map(|&(k, v)| (k == decl.key).then_some(v));
+            if !next_scalars.iter().any(|&(k, _)| k == decl.key) {
+                next_scalars.push((decl.key, bits));
+            }
+            target.transforms.set_translation(
+                decl.transform,
+                [decl.base[0] + decl.scale[0] * value, decl.base[1] + decl.scale[1] * value],
+            );
+            target.transforms.set_moving(decl.transform, true);
+            if prev != Some(bits) && !decl.damage.is_empty() {
+                let shifted = decl.damage.translate(live_translation[0], live_translation[1]);
+                if !damaged.contains(&shifted) {
+                    damaged.push(shifted);
+                }
+            }
+        }
+        *last_scalars = next_scalars;
+        target.damage.extend(damaged);
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn matches_cached(&self, other: &Self) -> bool
+    where
+        T: Clone + PartialEq,
+        O: Clone + PartialEq,
+    {
+        if self.declared_live_translations.is_empty() && other.declared_live_translations.is_empty() {
+            return self == other;
+        }
+        let normalize = |tree: &Self| {
+            let mut copy = tree.clone();
+            for decl in &copy.declared_live_translations {
+                if let Some(st) = copy.transforms.iter_mut().find(|st| st.id == decl.transform) {
+                    st.translation = decl.base;
+                }
+            }
+            copy
+        };
+        normalize(self) == normalize(other)
     }
 
     pub(crate) fn splice_overlays(&self, offsets: SpliceOffsets, translation: [f32; 2], takes_input: bool,

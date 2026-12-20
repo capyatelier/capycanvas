@@ -147,21 +147,12 @@ fn with_read_defaults(mut entity: Entity) -> Entity {
     let original = entity.clone();
     entity.resolve_phone().unwrap();
     if let (ItemContent::Workspace { history: before, baseline: first }, ItemContent::Workspace { history: after, baseline: next }) = (&original.content, &entity.content) {
-        let preset = DEFAULT_WORKSPACES.iter().find(|(id, _)| *id == entity.id).map_or(layer_ui::WorkspacePreset::Painter, |(_, preset)| *preset);
         let old = std::iter::once(first.as_ref()).chain(before.revisions.values().map(|revision| &revision.layout));
         let new = std::iter::once(next.as_ref()).chain(after.revisions.values().map(|revision| &revision.layout));
         for (old, new) in old.zip(new) {
-            if old.phone.is_some() { assert_eq!(old, new); }
-            else {
-                let phone = new.phone.as_ref().unwrap();
-                assert_eq!(phone.iter().map(|tile| tile.control).collect::<Vec<_>>(), preset.phone_controls());
-                let old = serde_json::to_value(old).unwrap();
-                let mut desktop = serde_json::to_value(new).unwrap();
-                assert_eq!(desktop["next_tile_id"].as_u64().unwrap(), old["next_tile_id"].as_u64().unwrap() + phone.len() as u64);
-                desktop["phone"] = Value::Null;
-                desktop["next_tile_id"] = old["next_tile_id"].clone();
-                assert_eq!(desktop, old);
-            }
+            assert_eq!(old.phone, new.phone);
+            assert_eq!(old.phone_grid, new.phone_grid);
+            assert_eq!(old, new);
         }
     }
     let before_gallery = entity.clone();
@@ -248,7 +239,7 @@ fn an_unreadable_saved_value_reads_as_if_it_were_absent() {
         let mut paths = Vec::new();
         pointers(&original, String::new(), &mut paths);
         for (pointer, element) in paths {
-            if pointer == "/type" { continue; }
+            if pointer == "/type" || pointer.ends_with("/phone") { continue; }
             let (parent, key) = pointer.rsplit_once('/').unwrap();
             let mut garbage = original.clone();
             *garbage.pointer_mut(&pointer).unwrap() = serde_json::json!({"kind":"future","value":[1]});
@@ -342,6 +333,12 @@ fn check_inputs(directory: &Path, check: impl Fn(&str, Value)) {
             assert!(!head.fallback && !head.replaced);
             let loaded = pollster::block_on(controller.manager.item(&entity.id)).unwrap();
             assert_eq!(head.entity, loaded.clone().into());
+            if let (ItemContent::Workspace { history: src_h, baseline: src_b }, ItemContent::Workspace { history: dst_h, baseline: dst_b }) = (&entity.content, &loaded.content) {
+                assert_eq!(dst_b.phone, src_b.phone);
+                assert!(dst_b.phone_grid.is_none());
+                assert_eq!(dst_h.layout().phone, src_h.layout().phone);
+                assert!(dst_h.layout().phone_grid.is_none());
+            }
             assert_eq!(portable(loaded),portable(with_read_defaults(entity.clone())));
         }
         crate::controller_tests::close_native(controller,&mut host);

@@ -142,18 +142,3 @@ impl<A> InlineMenu<A> {
         }
     }
 }
-
-pub struct PageReveal { pub progress: f32, pub rtl: bool }
-
-impl PageReveal {
-    pub fn paint<T, O>(
-        &self, ctx: &mut PaintCtx<'_, T, O>, clip: Rect,
-        parent: impl FnOnce(&mut PaintCtx<'_, T, O>), current: impl FnOnce(&mut PaintCtx<'_, T, O>, [f32; 2]),
-    ) {
-        let distance = clip.width * self.progress.clamp(0., 1.);
-        if distance <= 0. { return current(ctx, [0., 0.]); }
-        let exposed = if self.rtl { Rect::new(clip.max_x() - distance, clip.y, distance, clip.height) } else { Rect::new(clip.x, clip.y, distance, clip.height) };
-        ctx.with_clip(exposed, Radii::ZERO, parent);
-        ctx.with_clip(clip, Radii::ZERO, |ctx| current(ctx, [if self.rtl { -distance } else { distance }, 0.]));
-    }
-}

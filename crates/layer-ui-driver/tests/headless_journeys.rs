@@ -3386,11 +3386,12 @@ fn phone_shell_presents_the_phone_bars_and_a_finger_paints_the_canvas() {
     let hits = headless.app().query_hits(points.clone());
     let part = |hit: &str| hit.split(' ').nth(1).map(str::to_owned);
     let find = |name: &str| points.iter().zip(&hits).find_map(|(point, hit)| (hit.as_deref().and_then(part).as_deref() == Some(name)).then_some(*point));
-    let capy = find("PhoneCapy").expect("the phone bar shows Capy");
-    assert!(find("PhoneSlider(0)").is_some() && find("PhoneSettings").is_some(), "the Capy bar holds the sliders and Tool settings");
+    let tile = points.iter().zip(&hits).find_map(|(point, hit)| hit.as_deref().and_then(part).is_some_and(|p| p.starts_with("PhoneTile(")).then_some(*point))
+        .expect("the phone grid shows tiles");
+    assert!(find("PhoneSlider(0)").is_some() || find("PhoneSliderTrack(0)").is_some(), "the phone edge holds the brush sliders");
     assert!(hits.iter().flatten().all(|hit| !hit.starts_with("Header ")), "no title bar on a phone");
-    assert!(hits.iter().flatten().filter_map(|hit| part(hit)).any(|part| part.starts_with("PhoneTool(")), "the phone toolbar shows its tools");
-    assert!(headless.app().blocks_canvas(capy));
+    assert!(hits.iter().flatten().filter_map(|hit| part(hit)).filter(|part| part.starts_with("PhoneTile(")).count() >= 6, "the phone grid shows its tiles");
+    assert!(headless.app().blocks_canvas(tile));
 
     let area = before.work_area_logical;
     let start = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];

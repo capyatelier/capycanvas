@@ -1,67 +1,200 @@
-use crate::{Bounds, DockLayout, DrawerPlacement, Edge, ToolbarControl};
+use crate::{Bounds, DockLayout, Edge, ToolbarControl, WorkspacePreset};
 use serde::{Deserialize, Serialize};
 
-pub fn phone_window(viewport: [f32; 2]) -> bool { viewport.iter().all(|v| v.is_finite() && *v > 0.) && viewport[0].min(viewport[1]) < 480. }
+pub fn phone_window(viewport: [f32; 2]) -> bool {
+    viewport.iter().all(|v| v.is_finite() && *v > 0.) && viewport[0].min(viewport[1]) < 480.
+}
 
-pub fn phone_ui(source: &str) -> Result<serde_json::Value, String> {
-    #[derive(Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case")]
-    enum Request {
-        BarBegin { layout: PhoneLayout, tiles: Vec<crate::ToolbarTile>, point: [f32; 2] },
-        BarValid { layout: PhoneLayout, tiles: Vec<crate::ToolbarTile>, contact: PhoneBarContact },
-        BarStep { layout: PhoneLayout, tiles: Vec<crate::ToolbarTile>, contact: PhoneBarContact, input: PhoneBarInput },
-        MenuInput { #[serde(default)] contact: PhoneMenuContact, route: PhoneMenuRoute, can_back: bool, input: PhoneMenuInput },
-        MenuWidth { layout: PhoneLayout, minimum: f32, natural: f32, row_height: f32 },
-        MenuGeometry { layout: PhoneLayout, placement: DrawerPlacement, row_height: f32 },
-        MenuPlacement { layout: PhoneLayout, viewport: [f32; 2], width: f32, height: f32, row_height: f32 },
-        SliderStretchDistance { layout: PhoneLayout },
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "control", rename_all = "snake_case")]
+pub enum PhoneTileKind {
+    Menu,
+    Capy,
+    Control(ToolbarControl),
+}
+
+impl PhoneTileKind {
+    pub const fn control(self) -> Option<ToolbarControl> {
+        match self {
+            Self::Control(control) => Some(control),
+            Self::Menu | Self::Capy => None,
+        }
     }
-    use serde_json::json;
-    Ok(match serde_json::from_str(source).map_err(|error| error.to_string())? {
-        Request::BarBegin { layout, tiles, point } => json!(phone_bar_begin(&layout, &tiles, point)),
-        Request::BarValid { layout, tiles, contact } => json!(phone_bar_valid(&layout, &tiles, &contact)),
-        Request::BarStep { layout, tiles, mut contact, input } => {
-            let reply = phone_bar_step(&layout, &tiles, &mut contact, input); json!({"contact":contact, "reply":reply})
+
+    pub const fn removable(self) -> bool {
+        !matches!(self, Self::Menu)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneGridTile {
+    pub id: u32,
+    #[serde(flatten)]
+    pub kind: PhoneTileKind,
+}
+
+impl PhoneGridTile {
+    pub const fn new(id: u32, kind: PhoneTileKind) -> Self {
+        Self { id, kind }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneGridLayout {
+    #[serde(default, deserialize_with = "crate::lenient::vec")]
+    pub tiles: Vec<PhoneGridTile>,
+    #[serde(default, deserialize_with = "crate::lenient::or_default")]
+    pub tool_settings_bar: bool,
+}
+
+impl PhoneGridLayout {
+    pub(crate) fn is_legal(&self) -> bool {
+        if self.tiles.is_empty() || self.tiles.len() > PhoneLayout::MAX_TILES {
+            return false;
         }
-        Request::MenuInput { mut contact, route, can_back, input } => {
-            let reply = contact.input(&route, can_back, input); json!({"contact":contact, "reply":reply})
+        let mut ids = std::collections::BTreeSet::new();
+        let mut menu_count = 0usize;
+        let mut capy_count = 0usize;
+        for tile in &self.tiles {
+            if tile.id == 0 || !ids.insert(tile.id) {
+                return false;
+            }
+            match tile.kind {
+                PhoneTileKind::Menu => menu_count += 1,
+                PhoneTileKind::Capy => capy_count += 1,
+                PhoneTileKind::Control(control) => {
+                    if !tool_allowed(control) || control.validate_admission().is_err() {
+                        return false;
+                    }
+                }
+            }
         }
-        Request::MenuWidth { layout, minimum, natural, row_height } => json!(layout.menu_width(minimum, natural, row_height)),
-        Request::MenuGeometry { layout, placement, row_height } => json!(layout.menu_geometry(&placement, row_height)),
-        Request::MenuPlacement { layout, viewport, width, height, row_height } => json!(layout.menu(viewport, width, height, row_height)),
-        Request::SliderStretchDistance { layout } => json!(layout.slider_stretch_distance()),
-    })
+        menu_count == 1 && capy_count <= 1
+    }
+}
+
+pub(crate) fn deserialize_optional_phone_grid<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PhoneGridLayout>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let serde_json::Value::Object(_) = &value else {
+        return Ok(None);
+    };
+    let Ok(mut grid) = serde_json::from_value::<PhoneGridLayout>(value) else {
+        return Ok(None);
+    };
+    grid.tiles.retain(|tile| match tile.kind {
+        PhoneTileKind::Menu | PhoneTileKind::Capy => true,
+        PhoneTileKind::Control(control) => tool_allowed(control) && control.validate_admission().is_ok(),
+    });
+    Ok(grid.is_legal().then_some(grid))
+}
+
+pub fn phone_grid_shape(n: usize, max_cols: usize) -> (usize, usize) {
+    if n == 0 {
+        return (0, 0);
+    }
+    let c_max = max_cols.clamp(1, PhoneLayout::MAX_COLS);
+    for cols in (1..=c_max).rev() {
+        if n.is_multiple_of(cols) {
+            let rows = n / cols;
+            if cols >= rows {
+                return (cols, rows);
+            }
+        }
+    }
+    let rows = n.div_ceil(c_max);
+    let cols = n.div_ceil(rows);
+    (cols, rows)
+}
+
+pub fn phone_grid_cell_position(
+    index: usize,
+    cols: usize,
+    rows: usize,
+    landscape: bool,
+    swapped: bool,
+) -> (usize, usize) {
+    if cols == 0 || rows == 0 {
+        return (0, 0);
+    }
+    let r = index / cols;
+    let c = index % cols;
+    if !landscape {
+        (c, r)
+    } else {
+        let col_idx = if swapped { rows.saturating_sub(1).saturating_sub(r) } else { r };
+        (col_idx, c)
+    }
+}
+
+pub(crate) fn tool_allowed(control: ToolbarControl) -> bool {
+    !control.is_component() && control != ToolbarControl::Divider
+}
+
+pub(crate) fn picker_control_to_phone_tile(control: ToolbarControl) -> PhoneTileKind {
+    if control == (ToolbarControl::Command { command: crate::CommandId::ZenMode }) {
+        PhoneTileKind::Capy
+    } else {
+        PhoneTileKind::Control(control)
+    }
 }
 
 pub type CommandSearchPlacement = Bounds;
 impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
     pub fn command_search_placement(&self, viewport: [f32; 2]) -> CommandSearchPlacement {
-        self.command_search_placement_in(viewport, Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] })
+        self.command_search_placement_in(
+            viewport,
+            Bounds { x: 0., y: 0., width: viewport[0], height: viewport[1] },
+        )
     }
-    pub fn command_search_placement_in(&self, viewport: [f32; 2], visible: Bounds) -> CommandSearchPlacement {
-        let phone = self.phone_layout();
-        let area = phone.as_ref().and_then(|phone| phone.work_area.intersection(visible)).unwrap_or(visible);
-        if phone.is_some() { crate::COMMAND_SEARCH_STYLE.placement(viewport, area, true) }
-        else {
-            let mut placement = crate::COMMAND_SEARCH_STYLE.placement([visible.width,visible.height],visible,false);
-            placement.x += visible.x;
-            placement.y += visible.y;
-            placement
+
+    pub fn command_search_placement_in(&self, _viewport: [f32; 2], visible: Bounds) -> CommandSearchPlacement {
+        if let Some(phone) = self.phone_layout() {
+            let sheet = phone.sheet_layout(false);
+            return sheet.expanded.intersection(visible).unwrap_or(sheet.expanded);
         }
+        let mut placement = crate::COMMAND_SEARCH_STYLE.placement([visible.width, visible.height], visible, false);
+        placement.x += visible.x;
+        placement.y += visible.y;
+        placement
     }
 }
 
-pub(crate) fn tool_allowed(control: ToolbarControl) -> bool {
-    !control.is_component() && control != PhoneLayout::SETTINGS
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhonePagerPending {
+    pub seq: u64,
+    pub from: String,
+    pub target: String,
+    pub from_index: usize,
+    pub target_index: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneWorkspaceSwitchOutcome {
+    Committed,
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhoneWorkspaceSwitchEvent {
+    pub seq: u64,
+    pub from_index: usize,
+    pub target_index: usize,
+    pub outcome: PhoneWorkspaceSwitchOutcome,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PhoneState {
     pub(crate) platform: Option<crate::Platform>,
+    pub preset: WorkspacePreset,
     pub insets: [f32; 4],
     pub corners: [f32; 4],
     pub safe_area: [f32; 4],
+    pub gesture_insets: [f32; 4],
+    pub bars_visible: bool,
     pub keyboard: f32,
     #[serde(skip)]
     pub(crate) keyboard_phone: Option<bool>,
@@ -72,773 +205,1643 @@ pub struct PhoneState {
     pub menu: bool,
     #[serde(flatten, skip_deserializing)]
     pub menu_navigation: PhoneMenuNavigation,
-    pub capy_drag: bool,
     pub swapped: bool,
     pub slider: Option<(ToolbarControl, f32, crate::ToolbarContext)>,
+    #[serde(skip)]
+    pub turn_generation: u64,
+    #[serde(skip)]
+    pub pending_workspace_switch: Option<PhonePagerPending>,
+    #[serde(skip)]
+    pub last_workspace_switch: Option<PhoneWorkspaceSwitchEvent>,
+    #[serde(skip)]
+    pub(crate) workspace_switch_seq: u64,
 }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PhoneAction {
     Capy,
+    Menu,
     MenuSelect { route: PhoneMenuRoute },
     MenuBack { route: PhoneMenuRoute },
     MenuOpen { page: crate::MenuPageId },
     MenuActivate { route: PhoneMenuRoute, action: Box<crate::UiAction> },
-    CapyHold,
-    CapyDrop { position: [f32; 2] },
     Tool { tile: u32 },
+    ActivateTile { id: u32 },
+    DismissSheet,
+    BeginWorkspaceSwitch { target: String },
+    ClearPendingWorkspaceSwitch,
     RemoveTool { tile: u32 },
     InsertTools { before: Option<u32> },
     MoveTool { tile: u32, before: Option<u32> },
-    ToolSettings,
     Panel { panel: crate::Panel },
     Picker { picker: crate::DrawerPicker },
     Drawing { id: u64, close: bool },
     SwapSides,
-    Slider { control: ToolbarControl, phase: crate::ContactPhase, #[serde(default)] gesture_id: u64 },
-    Metrics { native: [f32; 2], native_counts: [u32; 2], insets: [f32; 4], #[serde(default)] corners: [f32; 4], #[serde(default)] safe_area: [f32; 4], #[serde(default)] movable: bool, #[serde(default)] keyboard: f32 },
+    Slider {
+        control: ToolbarControl,
+        phase: crate::ContactPhase,
+        #[serde(default)]
+        gesture_id: u64,
+    },
+    Metrics {
+        native: [f32; 2],
+        native_counts: [u32; 2],
+        insets: [f32; 4],
+        #[serde(default)]
+        corners: [f32; 4],
+        #[serde(default)]
+        safe_area: [f32; 4],
+        #[serde(default)]
+        gesture_insets: [f32; 4],
+        #[serde(default)]
+        bars_visible: bool,
+        #[serde(default)]
+        movable: bool,
+        #[serde(default)]
+        keyboard: f32,
+    },
 }
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PhoneTileView {
+    pub id: u32,
+    pub kind: PhoneTileKind,
+    pub label: String,
+    pub icon: Option<&'static str>,
+    pub selected: bool,
+    pub sheet_open: bool,
+    pub enabled: bool,
+    pub tile: Option<crate::TileView>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PhoneBarView {
+    pub tiles: Vec<PhoneTileView>,
     pub tools: Vec<crate::TileView>,
-    pub settings: crate::TileView,
     pub capy: std::sync::Arc<str>,
+    pub menu: std::sync::Arc<str>,
+    pub tool_settings_bar: bool,
 }
+
 impl crate::UiState {
+    pub fn effective_phone_grid(&self) -> std::borrow::Cow<'_, PhoneGridLayout> {
+        self.workspace.layout.effective_phone_grid(self.phone.preset)
+    }
+
     pub fn phone_bar(&self) -> Option<PhoneBarView> {
         self.phone.platform.filter(|platform| platform.presents_phone_layout())?;
-        self.workspace.layout.phone.as_ref()?;
-        Some(PhoneBarView { tools: self.phone_tools(), settings: self.phone_settings(), capy: self.phone.capy_caption(true, &self.localization) })
+        let grid = self.effective_phone_grid();
+        let tiles = self.phone_tiles_for_grid(&grid);
+        let tools = tiles.iter().filter_map(|tile| tile.tile.clone()).collect();
+        Some(PhoneBarView {
+            tiles,
+            tools,
+            capy: self.localization.text(crate::MessageId::WORKSPACE_HEADER_CAPY),
+            menu: self.localization.text(crate::MessageId::MENU_MAIN_MENU),
+            tool_settings_bar: grid.tool_settings_bar,
+        })
     }
-    pub fn phone_settings(&self) -> crate::TileView {
-        let choice = crate::customization::tool_choice_localized(PhoneLayout::SETTINGS, &self.localization);
-        let label = choice.label.clone();
-        crate::customization::control_view(self, PhoneLayout::SETTINGS, None, None, Default::default(), choice, &label)
-    }
+
     pub fn phone_tools(&self) -> Vec<crate::TileView> {
-        self.workspace.layout.phone.iter().flatten().map(|tile| {
-            let choice = crate::customization::tool_choice_localized(tile.control, &self.localization);
-            let label = choice.label.clone();
-            crate::customization::tile_view(self, crate::DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile.id) }, tile, choice, &label)
-        }).collect()
+        let grid = self.effective_phone_grid();
+        self.phone_tiles_for_grid(&grid)
+            .into_iter()
+            .filter_map(|tile| tile.tile)
+            .collect()
     }
-}
-impl PhoneState {
-    pub fn capy_caption(&self, presented: bool, localization: &crate::Localizer) -> std::sync::Arc<str> {
-        localization.text(if presented && !self.hidden { crate::MessageId::MENU_MAIN_MENU } else { crate::MessageId::WORKSPACE_HEADER_CAPY })
-    }
-    pub fn resolve(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<PhoneLayout> {
-        if !self.platform.is_some_and(crate::Platform::presents_phone_layout) { return None; }
-        layout.phone.as_ref()?;
-        if !self.keyboard_phone.unwrap_or_else(|| phone_window(viewport)) { return None; }
-        let scale = (viewport[0].min(viewport[1]) / 320.).min(1.);
-        let [left, top, right, bottom] = self.insets.map(|inset| inset.max(8. * scale));
-        let end = |r: f32, e: f32| if e >= r { 0. } else { r - (r * r - (r - e).powi(2)).sqrt() };
-        let [nw, ne, se, sw] = self.corners;
-        let insets = if viewport[0] <= viewport[1] {
-            [left.max(end(nw, top)).max(end(sw, bottom)), top,
-                right.max(end(ne, top)).max(end(se, bottom)), bottom]
-        } else {
-            [left, top.max(end(nw, left)).max(end(ne, right)), right,
-                bottom.max(end(sw, left)).max(end(se, right))]
-        };
-        let mut phone = PhoneLayout::place(layout, viewport, insets, self.native, self.native_counts, self.swapped, self.movable)?;
-        phone.keyboard = self.keyboard;
-        if self.hidden {
-            phone.capy_hit = Bounds::default();
-            phone.size = Bounds::default();
-            phone.strength = Bounds::default();
-            phone.settings = Bounds::default();
-            phone.settings_hit = Bounds::default();
-            phone.tools = [Bounds::default(); PhoneLayout::MAX_TILES];
-            phone.tool_hits = [Bounds::default(); PhoneLayout::MAX_TILES];
-            phone.chips = [Bounds::default(), phone.capy];
-            phone.controls = [Bounds::default(); 2];
-            phone.bars = [Bounds::default(); 2];
+
+    pub fn phone_tiles_for_workspace(
+        &self,
+        workspace_id: &str,
+        saved: Option<&PhoneGridLayout>,
+    ) -> Vec<PhoneTileView> {
+        match saved {
+            Some(grid) => self.phone_tiles_for_grid(grid),
+            None => {
+                let grid = WorkspacePreset::for_workspace_id(workspace_id).phone_grid_preset();
+                self.phone_tiles_for_grid(&grid)
+            }
         }
-        Some(phone)
+    }
+
+    pub fn phone_slider_fills(&self) -> [f32; 2] {
+        [
+            crate::ToolbarNumericBinding::BrushSize,
+            crate::ToolbarNumericBinding::BrushStrength,
+        ]
+        .map(|binding| {
+            let fallback = match binding {
+                crate::ToolbarNumericBinding::BrushSize => self.brush.diameter,
+                crate::ToolbarNumericBinding::BrushStrength => self.brush.opacity,
+            };
+            let value = binding
+                .bound_setting(&self.tool_settings)
+                .map_or(fallback, |setting| setting.value);
+            let numeric = binding.numeric_in(&self.tool_settings);
+            match numeric.resolve(f64::from(value), crate::NumericOperation::Format) {
+                Ok(resolved) => resolved.fill as f32,
+                Err(_) => {
+                    let span = (numeric.soft_max - numeric.soft_min).max(1e-6);
+                    ((f64::from(value) - numeric.soft_min) / span).clamp(0.0, 1.0) as f32
+                }
+            }
+        })
+    }
+
+    pub fn phone_tiles_for_grid(&self, grid: &PhoneGridLayout) -> Vec<PhoneTileView> {
+        grid.tiles
+            .iter()
+            .map(|tile| match tile.kind {
+                PhoneTileKind::Capy => PhoneTileView {
+                    id: tile.id,
+                    kind: tile.kind,
+                    label: self.localization.text(crate::MessageId::WORKSPACE_HEADER_CAPY).to_string(),
+                    icon: Some(self.settings.zen_icon.icon()),
+                    selected: self.phone.hidden,
+                    sheet_open: false,
+                    enabled: true,
+                    tile: None,
+                },
+                PhoneTileKind::Menu => PhoneTileView {
+                    id: tile.id,
+                    kind: tile.kind,
+                    label: self.localization.text(crate::MessageId::MENU_MAIN_MENU).to_string(),
+                    icon: Some("menu"),
+                    selected: false,
+                    sheet_open: self.phone.menu,
+                    enabled: true,
+                    tile: None,
+                },
+                PhoneTileKind::Control(control) => {
+                    let choice = crate::customization::tool_choice_localized(control, &self.localization);
+                    let label = choice.label.clone();
+                    let anchor = crate::DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::Tool(tile.id) };
+                    let view = crate::customization::tile_view(
+                        self,
+                        anchor,
+                        &crate::ToolbarTile::new(tile.id, control),
+                        choice,
+                        &label,
+                    );
+                    let sheet_open = self.customization.drawer.as_ref().is_some_and(|d| d.anchor == anchor)
+                        || (control.opens_menu()
+                            && self.phone.menu
+                            && self.phone.menu_navigation.current().page == Some(crate::MenuPageId::OneFingerDrag));
+                    PhoneTileView {
+                        id: tile.id,
+                        kind: tile.kind,
+                        label: view.choice.label.clone(),
+                        icon: Some(view.choice.icon),
+                        selected: view.choice.selected,
+                        sheet_open,
+                        enabled: view.enabled,
+                        tile: Some(view),
+                    }
+                }
+            })
+            .collect()
     }
 }
+
+impl PhoneState {
+    pub fn capy_caption(&self, _presented: bool, localization: &crate::Localizer) -> std::sync::Arc<str> {
+        localization.text(crate::MessageId::WORKSPACE_HEADER_CAPY)
+    }
+
+    pub fn resolve(&self, layout: &DockLayout, viewport: [f32; 2]) -> Option<PhoneLayout> {
+        if !self.platform.is_some_and(crate::Platform::presents_phone_layout) {
+            return None;
+        }
+        if !self.keyboard_phone.unwrap_or_else(|| phone_window(viewport)) {
+            return None;
+        }
+        let grid = layout.effective_phone_grid(self.preset);
+        Some(PhoneLayout::place(
+            &grid,
+            viewport,
+            self.insets,
+            self.safe_area,
+            self.corners,
+            self.gesture_insets,
+            self.bars_visible,
+            self.native,
+            self.native_counts,
+            self.swapped,
+            self.movable,
+            self.hidden,
+            self.keyboard,
+        ))
+    }
+}
+
 impl crate::UiState {
     pub fn phone_presentation(&self, viewport: [f32; 2]) -> Option<PhoneLayout> {
         self.phone.resolve(&self.workspace.layout, viewport)
     }
+
+    pub fn active_phone_sheet(&self) -> Option<PhoneSheetKind> {
+        if self.command_search.is_some() {
+            Some(PhoneSheetKind::CommandSearch)
+        } else if self.layer_tools.selection_resize.is_some() {
+            Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Refine))
+        } else if self.layer_tools.frequency_separation.is_some() {
+            Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Separation))
+        } else if self.layer_tools.simplify_paths.is_some() {
+            Some(PhoneSheetKind::CanvasPanel(PhoneCanvasPanel::Simplify))
+        } else if self.tilt_calibration.is_some() || self.pressure_calibration.is_some() {
+            Some(PhoneSheetKind::Calibration)
+        } else if self.phone.menu {
+            Some(PhoneSheetKind::Menu)
+        } else if let Some(drawer) = self.customization.drawer.as_ref()
+            && let crate::DrawerAnchor::Phone { anchor } = drawer.anchor
+        {
+            Some(PhoneSheetKind::Drawer(anchor))
+        } else if self.brush_settings.as_ref().is_some_and(|v| v.phone && !v.anchored) {
+            Some(PhoneSheetKind::BrushSettings)
+        } else {
+            None
+        }
+    }
+
+    pub fn phone_pager_eligible(&self, has_modal: bool, stroke_active: bool, tile_editing: bool) -> bool {
+        phone_pager_eligible(
+            self.phone.hidden,
+            self.active_phone_sheet().is_some(),
+            has_modal,
+            stroke_active,
+            tile_editing,
+            self.phone.pending_workspace_switch.is_some(),
+        )
+    }
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneCanvasPanel {
+    Refine,
+    Separation,
+    Simplify,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PhoneSheetKind {
+    Menu,
+    Drawer(crate::PhoneDrawerAnchor),
+    BrushSettings,
+    CommandSearch,
+    Calibration,
+    CanvasPanel(PhoneCanvasPanel),
+    Alert,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhoneSheetPolicy {
+    pub kind: PhoneSheetKind,
+    pub edge: Edge,
+    pub tall: bool,
+    pub two_stop: bool,
+    pub starts_expanded: bool,
+    pub show_grip: bool,
+    pub overshoot: f32,
+    pub closed_travel: f32,
+    pub stops: Vec<f32>,
+    pub initial_stop: usize,
+    pub keyboard_retargets_expanded: bool,
+    pub layout: PhoneSheetLayout,
+}
+
+impl PhoneSheetPolicy {
+    pub fn tap_toggle_stop(&self, current_stop: usize) -> usize {
+        if self.stops.len() <= 2 {
+            return current_stop.min(self.stops.len().saturating_sub(1));
+        }
+        if current_stop <= 1 {
+            self.stops.len() - 1
+        } else {
+            1
+        }
+    }
+
+    pub fn target_stop_for_keyboard(
+        &self,
+        current_stop: usize,
+        keyboard_focused: bool,
+        keyboard: f32,
+    ) -> usize {
+        let max_stop = self.stops.len().saturating_sub(1);
+        if self.keyboard_retargets_expanded && keyboard_focused && keyboard > 0.0 {
+            max_stop
+        } else {
+            current_stop.min(max_stop)
+        }
+    }
+}
+
+pub const PHONE_SLIDER_TOUCH_HIT: f32 = 48.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PhoneEdgeSliderHitGeometry {
+    pub track_rect: Bounds,
+    pub travel_rect: Bounds,
+    pub thumb_center_y: f32,
+    pub drawn_thumb: Bounds,
+    pub touch_thumb_hit: Bounds,
+    pub track_hit: Bounds,
+    pub exclusion_rect: Bounds,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PhoneEdgeMask {
+    pub grid: Bounds,
+    pub rails: [Bounds; 2],
+    pub thumbs: [Bounds; 2],
+}
+
+impl PhoneEdgeMask {
+    pub fn blocks_point(&self, point: [f32; 2]) -> bool {
+        let hit = |b: Bounds| b.width > 0.0 && b.height > 0.0 && b.contains(point[0], point[1]);
+        hit(self.grid)
+            || hit(self.rails[0])
+            || hit(self.rails[1])
+            || hit(self.thumbs[0])
+            || hit(self.thumbs[1])
+    }
+
+    pub fn blocked_rects(&self) -> Vec<Bounds> {
+        let mut rects = Vec::with_capacity(5);
+        for b in [self.grid, self.rails[0], self.rails[1], self.thumbs[0], self.thumbs[1]] {
+            if b.width > 0.0 && b.height > 0.0 {
+                rects.push(b);
+            }
+        }
+        rects
+    }
+}
+
+pub const fn phone_pager_eligible(
+    hidden: bool,
+    has_sheet: bool,
+    has_modal: bool,
+    stroke_active: bool,
+    tile_editing: bool,
+    switch_pending: bool,
+) -> bool {
+    !hidden && !has_sheet && !has_modal && !stroke_active && !tile_editing && !switch_pending
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhonePagerNeighbors {
+    pub active: usize,
+    pub previous: Option<usize>,
+    pub next: Option<usize>,
+}
+
+pub fn phone_pager_neighbors(count: usize, active: Option<usize>) -> Option<PhonePagerNeighbors> {
+    let active = active.filter(|&i| i < count)?;
+    Some(PhonePagerNeighbors {
+        active,
+        previous: active.checked_sub(1),
+        next: (active + 1 < count).then_some(active + 1),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhoneSheetLayout {
+    pub edge: Edge,
+    pub open: Bounds,
+    pub expanded: Bounds,
+    pub stops: Vec<f32>,
+    pub full_page: bool,
+    pub full_bounds: Bounds,
+    pub content_padding: [f32; 4],
+    pub corner_radii: [f32; 4],
+    pub merged: bool,
+}
+
+impl PhoneSheetLayout {
+    pub fn open_extent(&self) -> f32 {
+        match self.edge {
+            Edge::Top | Edge::Bottom => self.open.height,
+            Edge::Left | Edge::Right => self.open.width,
+        }
+    }
+
+    pub fn expanded_extent(&self) -> f32 {
+        match self.edge {
+            Edge::Top | Edge::Bottom => self.expanded.height,
+            Edge::Left | Edge::Right => self.expanded.width,
+        }
+    }
+
+    pub fn content_bounds(&self, rect: Bounds) -> Bounds {
+        let [l, t, r, b] = self.content_padding;
+        Bounds {
+            x: rect.x + l,
+            y: rect.y + t,
+            width: (rect.width - l - r).max(0.0),
+            height: (rect.height - t - b).max(0.0),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PhoneLayout {
+    pub viewport: [f32; 2],
+    pub landscape: bool,
+    pub swapped: bool,
+    pub hidden: bool,
     #[serde(default)]
     pub keyboard: f32,
+    #[serde(default)]
+    pub insets: [f32; 4],
+    #[serde(default)]
+    pub safe_area: [f32; 4],
+    #[serde(default)]
+    pub corners: [f32; 4],
+    #[serde(default)]
+    pub gesture_insets: [f32; 4],
+    #[serde(default)]
+    pub bars_visible: bool,
     pub tile: f32,
     pub icon: f32,
     pub capy_icon: f32,
-    pub edge: Edge,
-    pub capy: Bounds,
-    pub capy_hit: Bounds,
-    pub capy_target: Bounds,
+    pub cols: usize,
+    pub rows: usize,
+    pub max_cols: usize,
+    pub grid: Bounds,
+    pub tiles: Vec<Bounds>,
+    pub empty_cells: Vec<Bounds>,
+    pub zen_tile: Option<usize>,
+    pub zen_corner: Bounds,
+    pub slider_edge: Edge,
+    pub sliders_peek: bool,
     pub size: Bounds,
     pub strength: Bounds,
-    pub settings: Bounds,
-    pub settings_hit: Bounds,
-    pub tools: [Bounds; PhoneLayout::MAX_TILES],
-    pub tool_hits: [Bounds; PhoneLayout::MAX_TILES],
-    pub chips: [Bounds; 2],
-    pub controls: [Bounds; 2],
-    pub bars: [Bounds; 2],
-    pub work_area: Bounds,
+    pub size_active: Bounds,
+    pub strength_active: Bounds,
+    pub slide_in_dx: f32,
+    #[serde(default)]
+    pub window_pills: [Option<Bounds>; 2],
     pub title: Bounds,
+    pub controls: [Bounds; 2],
+    #[serde(default)]
+    pub safe_content_rect: Bounds,
+    #[serde(default)]
+    pub slider_interaction_rect: Bounds,
+    pub clear_area: Bounds,
+    pub work_area: Bounds,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub enum PhoneBarOutcome { Pending, Held, Dragging, WindowMove, Cancel, Tap(u32), Menu(Option<u32>), Move { tile: u32, before: Option<u32> } }
-#[derive(Clone, Debug, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PhoneBarInput { Arm, Motion { position: [f32; 2], past_slop: bool }, Finish { position: [f32; 2] } }
-#[derive(Serialize)]
-pub struct PhoneBarReply { pub outcome: PhoneBarOutcome, pub geometry: Vec<Bounds>, pub lifted: Option<usize> }
-pub fn phone_bar_begin(layout: &PhoneLayout, tiles: &[crate::ToolbarTile], point: [f32; 2]) -> Option<PhoneBarContact> {
-    let mut contact = PhoneBarContact::begin(layout, point, false)?;
-    contact.set_tools(tiles);
-    Some(contact)
+fn effective_insets(insets: [f32; 4], safe_area: [f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|i| insets[i].max(safe_area[i]))
 }
-pub fn phone_bar_valid(layout: &PhoneLayout, tiles: &[crate::ToolbarTile], contact: &PhoneBarContact) -> bool { contact.valid(layout, tiles) }
-pub fn phone_bar_step(layout: &PhoneLayout, tiles: &[crate::ToolbarTile], contact: &mut PhoneBarContact, input: PhoneBarInput) -> PhoneBarReply {
-    if !phone_bar_valid(layout, tiles, contact) { return PhoneBarReply { outcome: contact.cancel(), geometry: Vec::new(), lifted: None }; }
-    let outcome = match input {
-        PhoneBarInput::Arm => contact.arm(),
-        PhoneBarInput::Motion { position, past_slop } => contact.motion(layout, tiles, position, past_slop),
-        PhoneBarInput::Finish { position } => contact.finish(layout, tiles, position),
-    };
-    let geometry = contact.geometry(layout);
-    PhoneBarReply { outcome, geometry: geometry[..tiles.len().min(geometry.len())].to_vec(), lifted: contact.lifted() }
+
+fn content_insets(insets: [f32; 4], safe_area: [f32; 4], gesture_insets: [f32; 4]) -> [f32; 4] {
+    std::array::from_fn(|i| insets[i].max(safe_area[i]).max(gesture_insets[i]))
 }
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-pub struct PhoneBarContact {
-    held: bool, dragged: bool, editable: bool, index: Option<usize>,
-    origin: [f32; 2], point: [f32; 2], key: Option<(Edge, Bounds, Bounds, Bounds)>, ids: [u32; PhoneLayout::MAX_TILES], dividers: [bool; PhoneLayout::MAX_TILES], count: usize,
+
+fn clamped_slider_touch_thumb(cx: f32, cy: f32, interaction_rect: Bounds) -> Bounds {
+    if !cx.is_finite() || !cy.is_finite() || interaction_rect.width <= 0.0 || interaction_rect.height <= 0.0 {
+        return Bounds::default();
+    }
+    let hit_w = PHONE_SLIDER_TOUCH_HIT.min(interaction_rect.width.max(0.0));
+    let hit_h = PHONE_SLIDER_TOUCH_HIT.min(interaction_rect.height.max(0.0));
+    let hit_x = (cx - hit_w * 0.5)
+        .clamp(interaction_rect.x, (interaction_rect.x + interaction_rect.width - hit_w).max(interaction_rect.x));
+    let hit_y = (cy - hit_h * 0.5)
+        .clamp(interaction_rect.y, (interaction_rect.y + interaction_rect.height - hit_h).max(interaction_rect.y));
+    Bounds { x: hit_x, y: hit_y, width: hit_w, height: hit_h }
 }
-impl PhoneBarContact {
-    pub fn begin(layout: &PhoneLayout, point: [f32; 2], native_button: bool) -> Option<Self> {
-        let contains = |b: &Bounds| b.width > 0. && b.height > 0. && b.contains(point[0], point[1]);
-        let title = contains(&layout.title);
-        (layout.bars.iter().chain(&layout.tool_hits).chain([&layout.capy_hit, &layout.settings_hit, &layout.title]).any(contains)
-            && !native_button && ![layout.size, layout.strength].iter().any(contains)).then(|| Self {
-                editable: !title && ![layout.capy_hit, layout.settings_hit].iter().any(contains),
-                index: if title { None } else { layout.tool_hits.iter().position(contains).or_else(|| layout.tools.iter().position(contains)) }, origin: point, point,
-                key: Some((layout.edge, layout.bars[0], layout.work_area, layout.title)), ..Default::default()
-            })
-    }
-    pub fn set_tools(&mut self, tiles: &[crate::ToolbarTile]) {
-        self.count = tiles.len().min(PhoneLayout::MAX_TILES);
-        for (i, tile) in tiles.iter().take(PhoneLayout::MAX_TILES).enumerate() { self.ids[i] = tile.id; self.dividers[i] = tile.control == ToolbarControl::Divider; }
-    }
-    pub fn valid<'a>(&self, layout: &PhoneLayout, tiles: impl IntoIterator<Item = &'a crate::ToolbarTile>) -> bool {
-        if self.key != Some((layout.edge, layout.bars[0], layout.work_area, layout.title)) { return false; }
-        let mut ids = tiles.into_iter().map(|tile| tile.id);
-        (0..self.count).all(|i| ids.next() == Some(self.ids[i])) && ids.next().is_none()
-    }
-    pub fn hold(&mut self) { self.held = true; }
-    pub fn arm(&mut self) -> PhoneBarOutcome { self.hold(); if self.editable { PhoneBarOutcome::Menu(self.index.map(|i| self.ids[i])) } else { PhoneBarOutcome::Pending } }
-    pub fn cancel(&mut self) -> PhoneBarOutcome { self.key = None; PhoneBarOutcome::Cancel }
-    pub fn move_window(&self, past_slop: bool) -> bool { past_slop && !self.held }
-    pub fn motion(&mut self, layout: &PhoneLayout, tiles: &[crate::ToolbarTile], point: [f32; 2], past_slop: bool) -> PhoneBarOutcome {
-        if !self.valid(layout, tiles) { return PhoneBarOutcome::Cancel; }
-        self.point = point;
-        if self.move_window(past_slop) { return PhoneBarOutcome::WindowMove; }
-        if self.held && self.index.is_some() {
-            self.dragged |= past_slop;
-            if self.dragged { PhoneBarOutcome::Dragging } else { PhoneBarOutcome::Held }
-        } else { PhoneBarOutcome::Pending }
-    }
-    pub fn lifted(&self) -> Option<usize> { self.index.filter(|_| self.held) }
-    fn destination(&self, layout: &PhoneLayout) -> Option<u32> {
-        let axis = usize::from(layout.edge != Edge::Top);
-        (0..self.count).filter(|i| Some(*i) != self.index).find(|i| {
-            let b = layout.tools[*i]; self.point[axis] < if axis == 0 { b.x + b.width / 2. } else { b.y + b.height / 2. }
-        }).map(|i| self.ids[i])
-    }
-    pub fn finish(&mut self, layout: &PhoneLayout, tiles: &[crate::ToolbarTile], point: [f32; 2]) -> PhoneBarOutcome {
-        if !self.valid(layout, tiles) { return PhoneBarOutcome::Cancel; }
-        self.point = point;
-        if self.dragged {
-            let b = layout.bars[0]; let t = layout.tile;
-            if !(Bounds { x: b.x-t, y: b.y-t, width: b.width+2.*t, height: b.height+2.*t }).contains(point[0],point[1]) { return PhoneBarOutcome::Cancel; }
-            return PhoneBarOutcome::Move { tile: self.ids[self.index.unwrap()], before: self.destination(layout) };
+
+fn union_non_empty_bounds(a: Bounds, b: Bounds) -> Bounds {
+    match (a.width > 0.0 && a.height > 0.0, b.width > 0.0 && b.height > 0.0) {
+        (false, false) => Bounds::default(),
+        (true, false) => a,
+        (false, true) => b,
+        (true, true) => {
+            let x0 = a.x.min(b.x);
+            let y0 = a.y.min(b.y);
+            let x1 = (a.x + a.width).max(b.x + b.width);
+            let y1 = (a.y + a.height).max(b.y + b.height);
+            Bounds { x: x0, y: y0, width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) }
         }
-        if !self.held { self.index.map_or(PhoneBarOutcome::Pending, |i| PhoneBarOutcome::Tap(self.ids[i])) }
-        else { PhoneBarOutcome::Pending }
-    }
-    pub fn geometry(&self, layout: &PhoneLayout) -> [Bounds; PhoneLayout::MAX_TILES] {
-        let mut bounds = layout.tools;
-        let Some(source) = self.index.filter(|_| self.held) else { return bounds; };
-        let axis = usize::from(layout.edge != Edge::Top);
-        let scale = ((if axis == 0 { layout.work_area.width } else { layout.work_area.height }) / 320.).min(1.);
-        if self.dragged {
-            let mut order: [usize; PhoneLayout::MAX_TILES] = std::array::from_fn(|i| i);
-            let target = self.destination(layout).and_then(|id| self.ids[..self.count].iter().position(|v| *v == id)).unwrap_or(self.count);
-            if target > source { order[source..target].rotate_left(1); } else { order[target..=source].rotate_right(1); }
-            let first = layout.tools[0];
-            let mut along = if axis == 0 { first.x } else { first.y } - PhoneLayout::tool_metrics(self.dividers[0], layout.tile, scale).0;
-            for &i in &order[..self.count] {
-                let (offset, _, advance) = PhoneLayout::tool_metrics(self.dividers[i], layout.tile, scale);
-                if axis == 0 { bounds[i].x = along + offset; } else { bounds[i].y = along + offset; }
-                along += advance;
-            }
-            if axis == 0 { bounds[source].x = layout.tools[source].x + self.point[0] - self.origin[0]; }
-            else { bounds[source].y = layout.tools[source].y + self.point[1] - self.origin[1]; }
-        }
-        bounds[source].x -= 2.; bounds[source].y -= 2.; bounds[source].width += 4.; bounds[source].height += 4.;
-        bounds
     }
 }
 
 impl PhoneLayout {
-    pub const MAX_TOOLS: usize = 10;
-    pub(crate) const MAX_TILES: usize = Self::MAX_TOOLS * 2 + 1;
-    const TOOL_GAP: f32 = 2.;
-    const DIVIDER_WIDTH: f32 = 8.;
-    fn tool_metrics(divider: bool, tile: f32, scale: f32) -> (f32, f32, f32) {
-        let gap = Self::TOOL_GAP * scale;
-        if divider { let width = Self::DIVIDER_WIDTH * scale; (-gap, width, width - gap) }
-        else { (0., tile, tile + gap) }
-    }
-    pub const MENU_GAP: f32 = 1.;
-    pub const MENU_MIN_WIDTH: f32 = 320.;
-    pub const MENU_MAX_WIDTH: f32 = Self::MENU_MIN_WIDTH * 1.5;
-    pub const MENU_MARGIN: f32 = 8.;
-    pub const MENU_TILE_GAP: f32 = 2.;
-    pub const SETTINGS: ToolbarControl = ToolbarControl::Panel { panel: crate::Panel::ToolSettings };
+    pub const MAX_TILES: usize = 21;
+    pub const MAX_COLS: usize = 7;
+    pub const TILE_SIZE: f32 = 48.0;
+    pub const TILE_GAP: f32 = 2.0;
+    pub const TILE_STEP: f32 = Self::TILE_SIZE + Self::TILE_GAP;
+    pub const SIDE_MARGIN: f32 = 12.0;
+    pub const CAMERA_MARGIN: f32 = 8.0;
+    pub const WINDOW_PILL_HEIGHT: f32 = 36.0;
+    pub const WINDOW_PILL_PAD: f32 = 4.0;
+    pub const WINDOW_PILL_MOVE_GRIP: f32 = 16.0;
+    pub const WINDOW_PILL_GAP: f32 = 8.0;
+    pub const SLIDER_WIDTH: f32 = 40.0;
+    pub const SLIDER_PEEK: f32 = 20.0;
+    pub const SLIDER_SLIDE_IN: f32 = 28.0;
+    pub const SLIDER_MAX_LENGTH: f32 = 192.0;
+    pub const SLIDER_MIN_LENGTH: f32 = 64.0;
+    pub const SLIDER_GAP: f32 = 12.0;
+    pub const SLIDER_EDGE_GAP: f32 = 8.0;
+    pub const SHEET_EDGE_GAP: f32 = 8.0;
+    pub const SHEET_GRID_GAP: f32 = 72.0;
+    pub const SHEET_MIN_EXPANDED: f32 = 160.0;
+    pub const SHEET_STOP_MERGE: f32 = 12.0;
+    pub const SHEET_OVERSHOOT: f32 = 0.10;
+    pub const ANDROID_EXCLUSION_BUDGET: f32 = 200.0;
+    pub const ANDROID_THUMB_BAND: f32 = 48.0;
     pub const SLIDERS: [ToolbarControl; 2] = [ToolbarControl::BrushSizeSlider, ToolbarControl::BrushStrengthSlider];
-    pub fn slider_stretch_distance(&self) -> f32 { 2. * self.tile }
-    fn menu_strip_extent(row_height: f32) -> f32 { row_height.max(1.) + 2. * Self::MENU_MARGIN }
-    pub fn menu_width(&self, minimum: f32, natural: f32, row_height: f32) -> f32 {
-        if self.edge == Edge::Top { self.bars[0].width }
-        else { natural.max(minimum).clamp(Self::MENU_MIN_WIDTH, Self::MENU_MAX_WIDTH).min((self.work_area.width - Self::menu_strip_extent(row_height) - Self::MENU_GAP).max(1.)) }
-    }
-    pub fn menu(&self, viewport: [f32; 2], width: f32, height: f32, row_height: f32) -> Option<DrawerPlacement> {
-        let vertical = self.edge != Edge::Top;
-        let strip = Self::menu_strip_extent(row_height) + Self::MENU_GAP;
-        self.drawer(self.capy, viewport,
-            &[if vertical { width + strip } else { width }],
-            &[if vertical { height } else { height + strip }], Self::MENU_GAP)
-    }
-    pub fn menu_geometry(&self, placement: &DrawerPlacement, row_height: f32) -> PhoneMenuGeometry {
-        let Bounds { width, height, .. } = placement.bounds;
-        let vertical = self.edge != Edge::Top;
-        let tile = row_height.max(1.);
-        let extent = Self::menu_strip_extent(row_height);
-        let strip = if vertical {
-            Bounds { x: if placement.direction == Edge::Left { width - extent } else { 0. }, y: 0., width: extent, height }
-        } else { Bounds { x: 0., y: height - extent, width, height: extent } };
-        let separator = if vertical {
-            Bounds { x: if strip.x == 0. { extent } else { strip.x - Self::MENU_GAP }, y: 0., width: Self::MENU_GAP, height }
-        } else { Bounds { x: 0., y: strip.y - Self::MENU_GAP, width, height: Self::MENU_GAP } };
-        let list = if vertical {
-            Bounds { x: if strip.x == 0. { separator.x + separator.width } else { 0. }, y: 0., width: width - extent - Self::MENU_GAP, height }
-        } else { Bounds { x: 0., y: 0., width, height: separator.y } };
-        let reversed = !vertical && self.capy.x > self.size.x;
-        let buttons = std::array::from_fn(|index| {
-            let along = Self::MENU_MARGIN + index as f32 * (tile + Self::MENU_TILE_GAP);
-            if vertical { Bounds { x: strip.x + Self::MENU_MARGIN, y: along, width: tile, height: tile } }
-            else { Bounds { x: if reversed { width - along - tile } else { along }, y: strip.y + Self::MENU_MARGIN, width: tile, height: tile } }
-        });
-        PhoneMenuGeometry { list, strip, separator, buttons,
-            icon: tile * crate::HeaderSize::Medium.icon() as f32 / crate::HeaderSize::Medium.tile() }
-    }
-    pub fn anchor(&self, layout: &DockLayout, anchor: crate::PhoneDrawerAnchor) -> Option<Bounds> {
-        match anchor {
-            crate::PhoneDrawerAnchor::Capy => Some(self.capy),
-            crate::PhoneDrawerAnchor::ToolSettings => (!layout.fixed_settings()).then_some(self.settings),
-            crate::PhoneDrawerAnchor::Tool(id) => layout.phone.as_ref()?.iter().position(|t| t.id == id).map(|i| self.tools[i]),
-        }
-    }
-    pub fn anchor_hit(&self, layout: &DockLayout, anchor: crate::PhoneDrawerAnchor) -> Option<Bounds> {
-        match anchor {
-            crate::PhoneDrawerAnchor::Capy => Some(self.capy_target),
-            crate::PhoneDrawerAnchor::ToolSettings => Some(self.settings_hit),
-            crate::PhoneDrawerAnchor::Tool(id) => layout.phone.as_ref()?.iter().position(|t| t.id == id).map(|i| self.tool_hits[i]),
-        }
-    }
-    pub fn anchor_at(&self, layout: &DockLayout, point: [f32; 2]) -> Option<crate::PhoneDrawerAnchor> {
-        if self.settings_hit.contains(point[0], point[1]) { return Some(crate::PhoneDrawerAnchor::ToolSettings); }
-        let index = self.tool_hits.iter().position(|hit| hit.contains(point[0], point[1]))?;
-        layout.phone.as_ref()?.get(index).map(|tile| crate::PhoneDrawerAnchor::Tool(tile.id))
-    }
-    pub fn drawer_area(&self, viewport: [f32; 2]) -> Bounds {
-        self.drawer_area_for(viewport, 0.0)
-    }
-    pub fn drawer_area_for(&self, viewport: [f32; 2], clearance: f32) -> Bounds {
-        let mut area = if self.edge != Edge::Top {
-            Bounds { y: self.bars[0].y, height: self.bars[0].height, ..self.work_area }
-        } else {
-            Bounds { x: self.bars[0].x, width: self.bars[0].width, ..self.work_area }
-        };
-        if clearance > 0. {
-            let max_bottom = self.work_area.y + self.work_area.height - clearance;
-            area.height = area.height.min((max_bottom - area.y).max(1.));
-        }
-        if self.keyboard > 0. { area.height = area.height.min((viewport[1] - self.keyboard - 8. - area.y).max(1.)); }
-        area
-    }
-    pub fn drawer(&self, anchor: Bounds, viewport: [f32; 2], widths: &[f32], heights: &[f32], gap: f32) -> Option<DrawerPlacement> {
-        self.drawer_for(anchor, viewport, widths, heights, gap, 0.0)
-    }
-    pub fn drawer_for(&self, anchor: Bounds, viewport: [f32; 2], widths: &[f32], heights: &[f32], gap: f32, clearance: f32) -> Option<DrawerPlacement> {
-        if !gap.is_finite() || gap < 0. || widths.is_empty() || heights.len() != widths.len()
-            || widths.iter().chain(heights).any(|v| !v.is_finite() || *v < 0.) { return None; }
-        let vertical = self.edge != Edge::Top;
-        let available = self.drawer_area_for(viewport, clearance);
-        let mut x = 0.;
-        let mut y = 0.;
-        let mut row = 0.;
-        let mut width: f32 = 0.;
-        let mut columns = Vec::with_capacity(widths.len());
-        for (&w, &h) in widths.iter().zip(heights) {
-            let w = w.min(available.width);
-            if x > 0. && x + w > available.width {
-                y += row + gap;
-                x = 0.;
-                row = 0.;
-            }
-            columns.push(Bounds { x, y, width: w, height: h.max(1.) });
-            width = width.max(x + w);
-            x += w + gap;
-            row = row.max(h.max(1.));
-        }
-        if !vertical {
-            for i in 0..columns.len() {
-                if columns.get(i + 1).is_none_or(|next| next.y != columns[i].y) {
-                    columns[i].width = available.width - columns[i].x;
-                }
-            }
-            width = available.width;
-        }
-        let natural_height = y + row;
-        let direction = if vertical { if anchor.x < viewport[0] / 2. { Edge::Right } else { Edge::Left } }
-            else if anchor.y < viewport[1] / 2. { Edge::Bottom } else { Edge::Top };
-        let top = if direction == Edge::Bottom { anchor.y + anchor.height + 8. } else { available.y };
-        let bottom = if direction == Edge::Top { (anchor.y - 8.).min(available.y + available.height) } else { available.y + available.height };
-        let height = if vertical { available.height } else { natural_height.min((bottom - top).max(1.)) };
-        if y > 0. {
-            let scale = (height / natural_height).min(1.);
-            for column in &mut columns {
-                column.y *= scale;
-                column.height *= scale;
-            }
-        } else {
-            for column in &mut columns { column.height = height; }
-        }
-        let x = match direction { Edge::Right => anchor.x + anchor.width + 8., Edge::Left => anchor.x - width - 8., _ => anchor.x.clamp(available.x, available.x + (available.width - width).max(0.)) };
-        let y = match direction { Edge::Top => bottom - height, _ => top };
-        Some(DrawerPlacement { bounds: Bounds { x, y, width, height }, anchor, direction, columns, tab_presentations: Vec::new(), tile_scale: None })
-    }
-    pub fn native_control(&self, side: usize, index: u32) -> Option<Bounds> {
-        let mut bounds = *self.controls.get(side)?;
-        if bounds.width <= 0. || bounds.height <= 0. {
-            return None;
-        }
-        if self.edge == Edge::Top {
-            return (index == 0).then_some(bounds);
-        }
-        bounds.y += index as f32 * self.tile;
-        (bounds.y + self.tile <= self.controls[side].y + self.controls[side].height + 0.01)
-            .then_some(Bounds { height: self.tile, ..bounds })
-    }
-    pub fn resolve(layout: &DockLayout, viewport: [f32; 2], insets: [f32; 4], native: [f32; 2],
-        native_counts: [u32; 2], swapped: bool, movable: bool) -> Option<Self> {
-        if !phone_window(viewport) {
-            return None;
-        }
-        Self::place(layout, viewport, insets, native, native_counts, swapped, movable)
-    }
-    fn place(layout: &DockLayout, viewport: [f32; 2], insets: [f32; 4], native: [f32; 2],
-        native_counts: [u32; 2], swapped: bool, movable: bool) -> Option<Self> {
-        let scale = (viewport[0].min(viewport[1]) / 320.).min(1.);
-        if scale < 1. {
-            let mut p = Self::place(layout, viewport.map(|v| (v / scale).max(320.)), insets.map(|v| v / scale), native, native_counts, swapped, movable)?;
-            let scaled = |b: &mut Bounds| { b.x *= scale; b.y *= scale; b.width *= scale; b.height *= scale; };
-            for b in [&mut p.capy, &mut p.capy_hit, &mut p.capy_target, &mut p.size, &mut p.strength, &mut p.settings, &mut p.settings_hit, &mut p.work_area, &mut p.title]
-                .into_iter().chain(&mut p.tools).chain(&mut p.tool_hits).chain(&mut p.chips).chain(&mut p.controls).chain(&mut p.bars) { scaled(b); }
-            p.tile *= scale;
-            p.icon *= scale;
-            p.capy_icon *= scale;
-            return Some(p);
-        }
-        let vertical = viewport[0] > viewport[1];
-        let edge = if vertical { if swapped { Edge::Left } else { Edge::Right } } else { Edge::Top };
-        let [left, top, right, bottom] = insets.map(|v| v.max(8.));
-        let available = Bounds { x: left, y: top,
-            width: (viewport[0] - left - right).max(1.), height: (viewport[1] - top - bottom).max(1.) };
-        let tiles = layout.phone.as_deref().unwrap_or(&[]);
-        let count = tiles.iter().filter(|t| t.control != ToolbarControl::Divider).count();
-        let dividers = tiles.len() - count;
-        let native_counts: [u32; 2] = std::array::from_fn(|side| if native[side] > 0. { native_counts[side] } else { 0 });
-        let length = if vertical { available.height } else { available.width };
-        let side = usize::from(edge == Edge::Right);
-        let count_on_bar = if vertical { native_counts[side] } else { native_counts.iter().sum() };
-        let reservation = if vertical {
-            if count_on_bar > 0 { 8. } else { 0. }
-        } else {
-            native_counts.iter().filter(|count| **count > 0).count() as f32 * 8.
-        };
-        let gaps = dividers as f32 * Self::DIVIDER_WIDTH + count.saturating_sub(dividers + 1) as f32 * Self::TOOL_GAP;
-        let tile = ((length - reservation - gaps) / (count as u32 + count_on_bar).max(1) as f32)
-            .clamp(1., 48.);
-        let point = |edge: Edge, along: f32, extent: f32| match edge {
-            Edge::Left => Bounds { x: available.x, y: available.y + along, width: tile, height: extent },
-            Edge::Right => Bounds { x: available.x + available.width - tile, y: available.y + along, width: tile, height: extent },
-            Edge::Top => Bounds { x: available.x + along, y: available.y, width: extent, height: tile },
-            Edge::Bottom => Bounds { x: available.x + along, y: available.y + available.height - tile, width: extent, height: tile },
-        };
-        let other = match edge { Edge::Left => Edge::Right, Edge::Right => Edge::Left, _ => Edge::Bottom };
-        let mut controls = [Bounds::default(); 2];
-        for (side, &count) in native_counts.iter().enumerate() {
-            let width = count as f32 * tile;
-            if count > 0 {
-                controls[side] = if vertical {
-                    point(if side == 0 { Edge::Left } else { Edge::Right }, 0., native_counts[side] as f32 * tile)
-                } else {
-                    point(edge, if side == 0 { 0. } else { length - width }, width)
-                };
-            }
-        }
-        let start = if vertical { native_counts[side] as f32 * tile } else { native_counts[0] as f32 * tile };
-        let mut along = if start > 0. { start + 8. } else { 0. };
-        let mut tools = [Bounds::default(); PhoneLayout::MAX_TILES];
-        let tool_start = along;
-        for (i, t) in tiles.iter().enumerate().take(tools.len()) {
-            let (offset, extent, advance) = Self::tool_metrics(t.control == ToolbarControl::Divider, tile, 1.);
-            tools[i] = point(edge, along + offset, extent);
-            along += advance;
-        }
-        let capy_start = if vertical {
-            let n = native_counts[usize::from(other == Edge::Right)] as f32 * tile;
-            if n > 0. { n + 8. } else { 0. }
-        } else {
-            0.
-        };
-        let mut capy = point(other, capy_start, tile);
-        let has_settings = !layout.fixed_settings();
-        let reserved = tile * if has_settings { 2. } else { 1. } + if has_settings { 6. } else { 4. };
-        let slider = (length - capy_start - reserved).max(2.) / 2.;
-        let mut size = point(other, capy_start + tile + 2., slider);
-        let mut strength = point(other, capy_start + tile + 4. + slider, slider);
-        let mut settings = if has_settings { point(other, length - tile, tile) } else { Bounds::default() };
-        let mut chips = [if count > 0 { point(edge, tool_start, along - tool_start - Self::TOOL_GAP) } else { Bounds::default() },
-            point(other, capy_start, length - capy_start)];
-        if !vertical && swapped {
-            for b in [&mut capy, &mut size, &mut strength, &mut settings, &mut chips[1]] {
-                if b.width > 0. {
-                    b.x = available.x + available.width - (b.x - available.x) - b.width;
-                }
-            }
-        }
-        let bars = [point(edge, 0., length), point(other, 0., length)];
-        let work_area = if vertical {
-            Bounds { x: left + tile + 8., y: 0., width: (viewport[0] - left - right - 2. * tile - 16.).max(1.), height: viewport[1] }
-        } else {
-            Bounds { x: 0., y: top + tile + 8., width: viewport[0], height: (viewport[1] - top - bottom - 2. * tile - 16.).max(1.) }
-        };
-        let hit = |b: Bounds, edge: Edge| {
-            if b.width <= 0. { return Bounds::default(); }
-            let x = (b.x - 1.).max(0.);
-            let y = (b.y - 1.).max(0.);
-            match edge {
-                Edge::Top => Bounds { x, y: 0., width: (b.x + b.width + 1.).min(viewport[0]) - x, height: b.y + b.height },
-                Edge::Bottom => Bounds { x, y: b.y, width: (b.x + b.width + 1.).min(viewport[0]) - x, height: viewport[1] - b.y },
-                Edge::Left => Bounds { x: 0., y, width: b.x + b.width, height: (b.y + b.height + 1.).min(viewport[1]) - y },
-                Edge::Right => Bounds { x: b.x, y, width: viewport[0] - b.x, height: (b.y + b.height + 1.).min(viewport[1]) - y },
-            }
-        };
-        Some(Self { keyboard: 0., tile, icon: tile * crate::HeaderSize::Medium.icon() as f32 / 48., capy_icon: tile * 440. / 512.,
-            edge, capy, capy_hit: hit(capy, other), capy_target: hit(capy, other), size, strength, settings, settings_hit: hit(settings, other), tools,
-            tool_hits: std::array::from_fn(|i| if tiles.get(i).is_some_and(|t| t.control != ToolbarControl::Divider) { hit(tools[i], edge) } else { Bounds::default() }),
-            chips, controls, bars, title: if movable && vertical { Bounds { x: work_area.x, y: 0., width: work_area.width, height: 24. } } else { Bounds::default() }, work_area })
-    }
-}
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn phone_bar_contacts_keep_sliders_buttons_and_holds_out_of_window_movement() {
-        let layout = crate::WorkspacePreset::Illustrator.layout(crate::Platform::Gtk);
-        let sketch = crate::WorkspacePreset::Painter.layout(crate::Platform::Gtk);
-        for viewport in [[320., 568.], [412., 891.], [891., 412.]] {
-            for swapped in [false, true] {
-                let p = PhoneLayout::resolve(&layout, viewport, [0.; 4], [0., 48.], [0, 1], swapped, false).unwrap();
-                let center = |b: Bounds| [b.x + b.width * 0.5, b.y + b.height * 0.5];
-                for b in p.tools.into_iter().filter(|b| b.width > 0.).chain([p.capy, p.settings]) {
-                    let mut contact = PhoneBarContact::begin(&p, center(b), false).unwrap();
-                    assert!(!contact.move_window(false));
-                    assert!(contact.move_window(true));
-                    contact.hold();
-                    assert!(!contact.move_window(true));
-                }
-                for b in [p.size, p.strength, p.work_area] { assert!(PhoneBarContact::begin(&p, center(b), false).is_none()); }
-                for b in p.controls.into_iter().filter(|b| b.width > 0.) {
-                    assert!(PhoneBarContact::begin(&p, center(b), true).is_none());
-                    assert!(PhoneBarContact::begin(&p, center(b), false).is_some(), "native gaps belong to the bar");
-                }
-                assert_eq!(p.anchor(&layout, crate::PhoneDrawerAnchor::ToolSettings), Some(p.settings));
-                assert!(p.settings.intersection(p.size).is_none() && p.settings.intersection(p.strength).is_none());
-                assert!(p.chips[1].contains(p.capy.x, p.capy.y));
-                let length = if p.edge == Edge::Top { p.size.width } else { p.size.height };
-                assert!(length >= 90., "the fixed settings tile preserves a usable slider at {viewport:?}");
-                let s = PhoneLayout::resolve(&sketch, viewport, [0.; 4], [0., 48.], [0, 1], swapped, false).unwrap();
-                assert_eq!(s.settings, Bounds::default());
-                assert_eq!(s.settings_hit, Bounds::default());
-                assert_eq!(s.anchor(&sketch, crate::PhoneDrawerAnchor::ToolSettings), None);
-                let sketch_length = if s.edge == Edge::Top { s.size.width } else { s.size.height };
-                assert!(sketch_length > length);
+    pub fn slider_stretch_distance(&self) -> f32 {
+        2.0 * self.tile
+    }
+
+    pub fn window_pill(&self) -> Option<Bounds> {
+        self.window_pills[1].or(self.window_pills[0])
+    }
+
+    pub fn slider_rect(&self, index: usize) -> Bounds {
+        match index {
+            0 => self.size,
+            1 => self.strength,
+            _ => Bounds::default(),
+        }
+    }
+
+    pub fn slider_active_rect(&self, index: usize) -> Bounds {
+        match index {
+            0 => self.size_active,
+            1 => self.strength_active,
+            _ => Bounds::default(),
+        }
+    }
+
+    pub fn edge_slider_hit_geometry(
+        rect: Bounds,
+        interaction_rect: Bounds,
+        fill: f32,
+    ) -> PhoneEdgeSliderHitGeometry {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return PhoneEdgeSliderHitGeometry::default();
+        }
+        let scale = crate::toolbar_slider_scale(rect.width);
+        let layout = crate::toolbar_slider_styled_layout(
+            rect.width,
+            rect.height,
+            crate::Axis::Vertical,
+            crate::TileStyle::Medium,
+            crate::ToolbarSliderStyle::default(),
+            false,
+        );
+        let track_rect = Bounds {
+            x: rect.x + layout.track.x,
+            y: rect.y + layout.track.y,
+            width: layout.track.width,
+            height: layout.track.height,
+        };
+        let inset = (crate::TOOLBAR_SLIDER_PAINT.thumb[0] * scale * 0.5)
+            .min((track_rect.height * 0.5 - 2.0).max(0.0));
+        let travel_rect = Bounds {
+            x: track_rect.x,
+            y: track_rect.y + inset,
+            width: track_rect.width,
+            height: (track_rect.height - 2.0 * inset).max(0.0),
+        };
+        let thumb_w = crate::TOOLBAR_SLIDER_PAINT.thumb[1] * scale;
+        let thumb_h = crate::TOOLBAR_SLIDER_PAINT.thumb[0] * scale;
+        let dy = ((-travel_rect.height * fill.clamp(0.0, 1.0)) / scale).trunc() * scale;
+        let thumb_center_x = travel_rect.x + travel_rect.width * 0.5;
+        let thumb_center_y = travel_rect.y + travel_rect.height + dy;
+        let drawn_thumb = Bounds {
+            x: thumb_center_x - thumb_w * 0.5,
+            y: thumb_center_y - thumb_h * 0.5,
+            width: thumb_w,
+            height: thumb_h,
+        };
+        let touch_thumb_hit = clamped_slider_touch_thumb(thumb_center_x, thumb_center_y, interaction_rect);
+        let track_hit = rect.intersection(interaction_rect).unwrap_or_default();
+        let exclusion_rect = union_non_empty_bounds(track_hit, touch_thumb_hit);
+        PhoneEdgeSliderHitGeometry {
+            track_rect,
+            travel_rect,
+            thumb_center_y,
+            drawn_thumb,
+            touch_thumb_hit,
+            track_hit,
+            exclusion_rect,
+        }
+    }
+
+    pub fn slider_hit_geometry(&self, index: usize, fill: f32) -> PhoneEdgeSliderHitGeometry {
+        Self::edge_slider_hit_geometry(
+            self.slider_rect(index),
+            self.effective_slider_interaction_rect(),
+            fill,
+        )
+    }
+
+    fn effective_slider_interaction_rect(&self) -> Bounds {
+        if self.slider_interaction_rect.width > 0.0 && self.slider_interaction_rect.height > 0.0 {
+            self.slider_interaction_rect
+        } else {
+            Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: self.viewport[0].max(0.0),
+                height: self.viewport[1].max(0.0),
             }
         }
     }
-    #[test]
-    fn hidden_phone_keeps_capy_and_reallocates_its_existing_chip() {
-        let layout = crate::WorkspacePreset::Painter.layout(crate::Platform::Gtk);
-        for viewport in [[412., 891.], [891., 412.], [280., 280.], [280., 560.], [560., 280.]] {
-            for swapped in [false, true] {
-                let state = PhoneState { platform: Some(crate::Platform::Gtk), swapped, movable: true, ..Default::default() };
-                let visible = state.resolve(&layout, viewport).unwrap();
-                let hidden = PhoneState { hidden: true, ..state }.resolve(&layout, viewport).unwrap();
-                assert_eq!(hidden.title, visible.title);
-                assert_eq!(hidden.capy, visible.capy);
-                assert_eq!(hidden.capy_target, visible.capy_target);
-                assert_eq!(hidden.capy_hit, Bounds::default());
-                for bounds in visible.tool_hits.iter().chain(&visible.bars).chain([&visible.capy_hit, &visible.settings_hit]) {
-                    let point = [bounds.x + bounds.width / 2., bounds.y + bounds.height / 2.];
-                    assert!(PhoneBarContact::begin(&hidden, point, false).is_none());
+
+    pub fn slider_thumb_center_y(&self, index: usize, fill: f32) -> Option<f32> {
+        let hit = self.slider_hit_geometry(index, fill);
+        (hit.drawn_thumb.height > 0.0).then_some(hit.thumb_center_y)
+    }
+
+    pub fn native_control(&self, side: usize, index: u32) -> Option<Bounds> {
+        let bounds = *self.controls.get(side)?;
+        (index == 0 && bounds.width > 0. && bounds.height > 0.).then_some(bounds)
+    }
+
+    pub fn tile_at(&self, point: [f32; 2]) -> Option<usize> {
+        self.tiles
+            .iter()
+            .position(|b| b.width > 0. && b.height > 0. && b.contains(point[0], point[1]))
+    }
+
+    pub fn bar_area(&self) -> Bounds {
+        let [cl, ct, cr, cb] = content_insets(self.insets, self.safe_area, self.gesture_insets);
+        let top = if !self.landscape && !self.hidden {
+            self.grid.y + self.grid.height
+        } else {
+            ct
+        };
+        let bottom = (self.viewport[1] - cb.max(self.keyboard)).max(top + 1.0);
+        Bounds {
+            x: cl,
+            y: top,
+            width: (self.viewport[0] - cl - cr).max(1.0),
+            height: (bottom - top).max(1.0),
+        }
+    }
+
+    pub fn grid_for_count(&self, count: usize) -> (usize, usize, Bounds, Vec<Bounds>, Vec<Bounds>) {
+        Self::pack_grid(
+            count,
+            self.max_cols,
+            self.viewport,
+            self.landscape,
+            self.swapped,
+            effective_insets(self.insets, self.safe_area),
+            content_insets(self.insets, self.safe_area, self.gesture_insets),
+            self.window_pills,
+        )
+    }
+
+    pub fn grid_cells_for(&self, count: usize) -> Vec<Bounds> {
+        self.grid_for_count(count).3
+    }
+
+    pub fn grid_cell_rect(&self, index: usize, count: usize) -> Option<Bounds> {
+        let (cols, rows, _, tiles, empty) = self.grid_for_count(count);
+        if index < tiles.len() {
+            Some(tiles[index])
+        } else if index < cols * rows {
+            empty.get(index - tiles.len()).copied()
+        } else {
+            None
+        }
+    }
+
+    pub fn drop_target_index(&self, point: [f32; 2], count: usize) -> Option<usize> {
+        if count == 0 {
+            return None;
+        }
+        let (_, _, _, tiles, empty) = self.grid_for_count(count);
+        if let Some(index) = tiles.iter().position(|b| b.contains(point[0], point[1])) {
+            return Some(index);
+        }
+        if empty.iter().any(|b| b.contains(point[0], point[1])) {
+            return Some(count - 1);
+        }
+        let dist = |b: &Bounds| {
+            (point[0] - (b.x + b.width * 0.5)).powi(2) + (point[1] - (b.y + b.height * 0.5)).powi(2)
+        };
+        tiles
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (i, dist(b)))
+            .chain(empty.iter().map(|b| (count - 1, dist(b))))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn pack_grid(
+        count: usize,
+        max_cols: usize,
+        viewport: [f32; 2],
+        landscape: bool,
+        swapped: bool,
+        [safe_l, safe_t, safe_r, _]: [f32; 4],
+        [cl, ct, cr, _]: [f32; 4],
+        window_pills: [Option<Bounds>; 2],
+    ) -> (usize, usize, Bounds, Vec<Bounds>, Vec<Bounds>) {
+        let (cols, rows) = phone_grid_shape(count, max_cols);
+        if count == 0 || cols == 0 || rows == 0 {
+            return (0, 0, Bounds::default(), Vec::new(), Vec::new());
+        }
+        let (grid_x, grid_y, grid_w, grid_h) = if !landscape {
+            let w = cols as f32 * Self::TILE_STEP - Self::TILE_GAP;
+            let h = rows as f32 * Self::TILE_STEP - Self::TILE_GAP;
+            let left_margin = (safe_l + Self::SIDE_MARGIN).max(cl);
+            let right_margin = (safe_r + Self::SIDE_MARGIN).max(cr);
+            let top_margin = (safe_t + Self::CAMERA_MARGIN).max(ct);
+            let (x, y) = match window_pills {
+                [Some(l), Some(r)] => {
+                    let start = l.x + l.width + Self::WINDOW_PILL_GAP;
+                    let end = r.x - Self::WINDOW_PILL_GAP;
+                    if end - start >= w {
+                        (start, top_margin)
+                    } else {
+                        let bottom = (l.y + l.height).max(r.y + r.height);
+                        (left_margin, bottom + Self::WINDOW_PILL_GAP)
+                    }
                 }
-                assert_eq!(hidden.chips[1], visible.capy);
-                assert!(hidden.tools.iter().chain(&hidden.tool_hits).chain(&hidden.controls).chain(&hidden.bars)
-                    .chain([&hidden.chips[0], &hidden.size, &hidden.strength, &hidden.settings, &hidden.settings_hit])
-                    .all(|b| *b == Bounds::default()));
+                [Some(l), None] => {
+                    ((viewport[0] - right_margin - w).max(l.x + l.width + Self::WINDOW_PILL_GAP), top_margin)
+                }
+                _ => (left_margin, top_margin),
+            };
+            (x, y, w, h)
+        } else {
+            let w = rows as f32 * Self::TILE_STEP - Self::TILE_GAP;
+            let h = cols as f32 * Self::TILE_STEP - Self::TILE_GAP;
+            let left_margin = (safe_l + Self::CAMERA_MARGIN).max(cl);
+            let right_margin = (safe_r + Self::CAMERA_MARGIN).max(cr);
+            let top_margin = (safe_t + Self::SIDE_MARGIN).max(ct);
+            let x = if swapped {
+                (viewport[0] - right_margin - w).max(0.0)
+            } else {
+                left_margin
+            };
+            let grid_side = usize::from(swapped);
+            let y = match window_pills[grid_side] {
+                Some(pill) => pill.y + pill.height + Self::WINDOW_PILL_GAP,
+                None => top_margin,
+            };
+            (x, y, w, h)
+        };
+        let grid = Bounds { x: grid_x, y: grid_y, width: grid_w, height: grid_h };
+        let cell_bounds = |index: usize| {
+            let (cx, cy) = phone_grid_cell_position(index, cols, rows, landscape, swapped);
+            Bounds {
+                x: grid_x + cx as f32 * Self::TILE_STEP,
+                y: grid_y + cy as f32 * Self::TILE_STEP,
+                width: Self::TILE_SIZE,
+                height: Self::TILE_SIZE,
             }
+        };
+        let total = cols * rows;
+        let tiles = (0..count).map(cell_bounds).collect();
+        let empty_cells = (count..total).map(cell_bounds).collect();
+        (cols, rows, grid, tiles, empty_cells)
+    }
+
+    pub fn sheet_layout(&self, tall: bool) -> PhoneSheetLayout {
+        let [w, h] = self.viewport;
+        let gap = Self::SHEET_EDGE_GAP;
+        let [cl, ct, cr, cb] = content_insets(self.insets, self.safe_area, self.gesture_insets);
+        let full_bounds = Bounds {
+            x: cl,
+            y: ct,
+            width: (w - cl - cr).max(1.0),
+            height: (h - ct - cb.max(self.keyboard)).max(1.0),
+        };
+        let inner = crate::SURFACE_RADIUS;
+        let outer = |r: f32| if r > 0.0 { (r - gap).max(0.0) } else { inner };
+        let [nw, ne, se, sw] = self.corners;
+        let bottom_pad = if self.keyboard > 0.0 { 0.0 } else { (cb - gap).max(0.0) };
+        let sheet_edge_landscape = if self.swapped { Edge::Left } else { Edge::Right };
+        let sheet_side = usize::from(sheet_edge_landscape == Edge::Right);
+        let landscape_pill_clear = match self.window_pills[sheet_side] {
+            Some(pill) => pill.y + pill.height + Self::WINDOW_PILL_GAP,
+            None => gap,
+        };
+        let sheet_y = landscape_pill_clear.max(gap);
+        let sheet_h = (h - sheet_y - gap - self.keyboard).max(0.0);
+
+        let (edge, raw_expanded, raw_open, min_ok, full_extent, corner_radii, content_padding) = if !self.landscape {
+            let raw_expanded = h - gap - self.keyboard - (self.grid.y + self.grid.height + Self::SHEET_GRID_GAP);
+            let raw_open = if tall {
+                (h * 0.55).min(w * 1.15).floor()
+            } else {
+                (h * 0.5).floor().min(w)
+            };
+            let corner_radii = if self.keyboard > 0.0 {
+                [inner, inner, 0.0, 0.0]
+            } else {
+                [inner, inner, outer(se), outer(sw)]
+            };
+            let content_padding = [(cl - gap).max(0.0), 0.0, (cr - gap).max(0.0), bottom_pad];
+            (
+                Edge::Bottom,
+                raw_expanded,
+                raw_open,
+                raw_expanded >= Self::SHEET_MIN_EXPANDED,
+                full_bounds.height,
+                corner_radii,
+                content_padding,
+            )
+        } else {
+            let edge = sheet_edge_landscape;
+            let raw_expanded = if !self.swapped {
+                w - gap - (self.grid.x + self.grid.width + Self::SHEET_GRID_GAP)
+            } else {
+                self.grid.x - Self::SHEET_GRID_GAP - gap
+            };
+            let raw_open = if tall {
+                (w * 0.55).min(h * 1.15).floor()
+            } else {
+                (w * 0.5).floor().min(h)
+            };
+            let corner_radii = match (edge, self.keyboard > 0.0) {
+                (Edge::Right, true) => [inner, outer(ne), 0.0, 0.0],
+                (Edge::Right, false) => [inner, outer(ne), outer(se), inner],
+                (_, true) => [outer(nw), inner, 0.0, 0.0],
+                (_, false) => [outer(nw), inner, inner, outer(sw)],
+            };
+            let top_pad = (ct - sheet_y).max(0.0);
+            let content_padding = if edge == Edge::Right {
+                [0.0, top_pad, (cr - gap).max(0.0), bottom_pad]
+            } else {
+                [(cl - gap).max(0.0), top_pad, 0.0, bottom_pad]
+            };
+            (
+                edge,
+                raw_expanded,
+                raw_open,
+                raw_expanded >= Self::SHEET_MIN_EXPANDED && sheet_h >= Self::SHEET_MIN_EXPANDED,
+                full_bounds.width,
+                corner_radii,
+                content_padding,
+            )
+        };
+
+        if !min_ok {
+            return PhoneSheetLayout {
+                edge,
+                open: full_bounds,
+                expanded: full_bounds,
+                stops: vec![0.0, full_extent],
+                full_page: true,
+                full_bounds,
+                content_padding: [0.0; 4],
+                corner_radii: [0.0; 4],
+                merged: true,
+            };
+        }
+
+        let expanded_extent = raw_expanded;
+        let mut open_extent = raw_open.min(expanded_extent);
+        let merged = (expanded_extent - open_extent).abs() <= Self::SHEET_STOP_MERGE;
+        let stops = if merged {
+            open_extent = expanded_extent;
+            vec![0.0, expanded_extent]
+        } else {
+            vec![0.0, open_extent, expanded_extent]
+        };
+        let rect_for = |extent: f32| match edge {
+            Edge::Bottom => {
+                let bottom_y = (h - gap - self.keyboard).max(gap);
+                Bounds { x: gap, y: bottom_y - extent, width: (w - 2.0 * gap).max(1.0), height: extent }
+            }
+            Edge::Right => Bounds { x: w - gap - extent, y: sheet_y, width: extent, height: sheet_h },
+            _ => Bounds { x: gap, y: sheet_y, width: extent, height: sheet_h },
+        };
+        PhoneSheetLayout {
+            edge,
+            open: rect_for(open_extent),
+            expanded: rect_for(expanded_extent),
+            stops,
+            full_page: false,
+            full_bounds,
+            content_padding,
+            corner_radii,
+            merged,
         }
     }
-    #[test]
-    fn movable_phone_titles_cover_only_landscape_canvas_and_scale_below_320() {
-        let layout = crate::WorkspacePreset::Painter.layout(crate::Platform::Gtk);
-        for swapped in [false, true] {
-            let state = PhoneState { platform: Some(crate::Platform::Gtk), swapped, movable: true, ..Default::default() };
-            for (viewport, title) in [
-                ([891., 412.], Bounds { x: 16. + 380. / 9., y: 0., width: 891. - 2. * (16. + 380. / 9.), height: 24. }),
-                ([560., 280.], Bounds { x: 42., y: 0., width: 476., height: 21. }),
-            ] {
-                let phone = state.resolve(&layout, viewport).unwrap();
-                assert_eq!(phone.title, title, "{viewport:?}/{swapped}");
-                assert_eq!(phone.title.x, phone.work_area.x);
-                assert_eq!(phone.title.width, phone.work_area.width);
-                assert_eq!(PhoneState { movable: false, ..state.clone() }.resolve(&layout, viewport).unwrap().title, Bounds::default());
+
+    pub fn sheet_policy(
+        &self,
+        kind: PhoneSheetKind,
+        natural_extent: Option<f32>,
+        keyboard_focused: bool,
+    ) -> PhoneSheetPolicy {
+        let tall = matches!(kind, PhoneSheetKind::BrushSettings);
+        let two_stop = matches!(
+            kind,
+            PhoneSheetKind::Calibration | PhoneSheetKind::CanvasPanel(_) | PhoneSheetKind::Alert
+        );
+        let starts_expanded = matches!(kind, PhoneSheetKind::CommandSearch);
+        let show_grip = !matches!(kind, PhoneSheetKind::Alert);
+        let mut layout = self.sheet_layout(tall);
+        if two_stop
+            && !layout.full_page
+            && let Some(natural) = natural_extent.filter(|v| v.is_finite() && *v > 0.0)
+        {
+            let max_ext = layout.expanded_extent();
+            let open_ext = natural.clamp(Self::SHEET_MIN_EXPANDED.min(max_ext), max_ext);
+            let open = &mut layout.open;
+            match layout.edge {
+                Edge::Bottom => {
+                    open.y += open.height - open_ext;
+                    open.height = open_ext;
+                }
+                Edge::Top => open.height = open_ext,
+                Edge::Right => {
+                    open.x += open.width - open_ext;
+                    open.width = open_ext;
+                }
+                Edge::Left => open.width = open_ext,
             }
-            for viewport in [[412., 891.], [280., 560.], [280., 280.]] {
-                assert_eq!(state.resolve(&layout, viewport).unwrap().title, Bounds::default());
-            }
+            layout.stops = vec![0.0, open_ext];
+        }
+        let stops = if two_stop {
+            vec![0.0, layout.open_extent()]
+        } else {
+            layout.stops.clone()
+        };
+        let closed_travel =
+            layout.open_extent() + if layout.full_page { 0.0 } else { Self::SHEET_EDGE_GAP };
+        let keyboard_retargets_expanded = !two_stop && stops.len() > 2;
+        let max_stop = stops.len().saturating_sub(1);
+        let initial_stop = if max_stop == 0 {
+            0
+        } else if starts_expanded || (keyboard_retargets_expanded && keyboard_focused && self.keyboard > 0.0) {
+            max_stop
+        } else {
+            1.min(max_stop)
+        };
+        PhoneSheetPolicy {
+            kind,
+            edge: layout.edge,
+            tall,
+            two_stop,
+            starts_expanded,
+            show_grip,
+            overshoot: Self::SHEET_OVERSHOOT,
+            closed_travel,
+            stops,
+            initial_stop,
+            keyboard_retargets_expanded,
+            layout,
         }
     }
-    #[test]
-    fn phone_geometry_matrix() {
-        let layout = crate::WorkspacePreset::Painter.layout(crate::Platform::Gtk);
-        for preset in crate::WorkspacePreset::ALL { assert!(!preset.phone_controls().contains(&ToolbarControl::Divider)); }
-        let paint = crate::WorkspacePreset::Illustrator.phone_controls();
-        let position = |control| paint.iter().position(|value| *value == control).unwrap();
-        let fill = position(ToolbarControl::ToolSlot { slot: crate::ToolSlotId::Bucket });
-        assert_eq!(fill, position(ToolbarControl::Command { command: crate::CommandId::Eraser }) + 1);
-        assert_eq!(position(ToolbarControl::Panel { panel: crate::Panel::Layers }), fill + 1);
-        for (short, long, expected) in [
-            (412., 891., 380. / 9.),
-            (375., 667., 343. / 9.),
-            (360., 780., 328. / 9.),
-            (320., 568., 32.),
-            (320., 320., 32.),
-            (280., 280., 28.),
-            (280., 560., 28.),
-        ] {
-            for viewport in [[short, long], [long, short]] {
-                for insets in [[0.; 4], [30., 0., 0., 0.], [59., 0., 59., 0.], [0., 59., 0., 34.]] {
-                    for (native, native_counts) in [
-                        ([0.; 2], [0; 2]),
-                        ([48., 0.], [1, 0]),
-                        ([0., 48.], [0, 1]),
-                        ([144., 0.], [3, 0]),
-                        ([0., 144.], [0, 3]),
-                        ([96., 48.], [2, 1]),
-                        ([48., 96.], [1, 2]),
-                    ] {
-                        for swapped in [false, true] {
-                            let p = PhoneLayout::resolve(
-                                &layout,
-                                viewport,
-                                insets,
-                                native,
-                                native_counts,
-                                swapped,
-                                false,
-                            )
-                            .unwrap();
-                            if insets == [0.; 4] && native == [0.; 2] {
-                                assert!((p.tile - expected).abs() < 0.01);
-                            }
-                            assert!(p.work_area.width > 0. && p.work_area.height > 0.);
-                            let sliders = [p.size, p.strength, p.settings];
-                            for (chip, contents) in [
-                                (p.chips[0], p.tools.as_slice()),
-                                (p.chips[1], sliders.as_slice()),
-                            ] {
-                                for b in contents.iter().filter(|b| b.width > 0.) {
-                                    assert!(b.x >= chip.x - 0.001 && b.y >= chip.y - 0.001);
-                                    assert!(b.x + b.width <= chip.x + chip.width + 0.001);
-                                    assert!(b.y + b.height <= chip.y + chip.height + 0.001);
-                                }
-                                for controls in p.controls { assert!(chip.intersection(controls).is_none()); }
-                            }
-                            let gap = if viewport[0] > viewport[1] {
-                                p.size.y - p.capy.y - p.capy.height
-                            } else if swapped {
-                                p.capy.x - p.size.x - p.size.width
-                            } else {
-                                p.size.x - p.capy.x - p.capy.width
-                            };
-                            assert!((gap - 2. * (short / 320.).min(1.)).abs() < 0.01, "Size follows Capy: {viewport:?} {gap}");
-                            let gap = if viewport[0] > viewport[1] {
-                                p.strength.y - p.size.y - p.size.height
-                            } else if swapped {
-                                p.size.x - p.strength.x - p.strength.width
-                            } else {
-                                p.strength.x - p.size.x - p.size.width
-                            };
-                            assert!((gap - 2. * (short / 320.).min(1.)).abs() < 0.01);
-                            if viewport[0] > viewport[1] {
-                                for (side, &count) in native_counts.iter().enumerate() {
-                                    for index in 0..count {
-                                        let slot = p.native_control(side, index).unwrap();
-                                        assert_eq!((slot.width, slot.height), (p.tile, p.tile));
-                                        assert!(slot.intersection(p.capy).is_none());
-                                        assert!(slot.intersection(p.size).is_none());
-                                        assert!(slot.intersection(p.strength).is_none());
-                                    }
-                                    assert!(p.native_control(side, count).is_none());
-                                }
-                            } else {
-                                for side in 0..2 {
-                                    let slot = p.native_control(side, 0);
-                                    if native[side] == 0. {
-                                        assert!(slot.is_none());
-                                    } else {
-                                        let slot = slot.unwrap();
-                                        assert!((slot.width - native_counts[side] as f32 * p.tile).abs() < 0.0001);
-                                        assert!((slot.height - p.tile).abs() < 0.0001);
-                                    }
-                                    assert!(p.native_control(side, 1).is_none());
-                                }
-                            }
-                            for b in p.tools.iter().filter(|b| b.width > 0.) {
-                                assert!(b.x >= insets[0] && b.y >= insets[1]);
-                                assert!(
-                                    b.x + b.width <= viewport[0] - insets[2] + 0.01
-                                        && b.y + b.height <= viewport[1] - insets[3] + 0.01
-                                );
-                                for c in p.controls {
-                                    assert!(
-                                        b.intersection(c).is_none(),
-                                        "{viewport:?} {insets:?} {native:?} {swapped}: {b:?} {c:?}"
-                                    );
-                                }
-                            }
-                            assert!(p.icon > 0. && p.icon <= p.tile);
-                            assert!(p.capy_icon > 0. && p.capy_icon <= p.tile);
-                            let capy_edge = match p.edge {
-                                Edge::Left => Edge::Right,
-                                Edge::Right => Edge::Left,
-                                _ => Edge::Bottom,
-                            };
-                            for (visual, hit, edge) in p.tools.iter().zip(&p.tool_hits)
-                                .filter(|(_, hit)| hit.width > 0.)
-                                .map(|(visual, hit)| (*visual, *hit, p.edge))
-                                .chain(std::iter::once((p.capy, p.capy_hit, capy_edge)))
-                                .filter(|(visual, _, _)| visual.width > 0.) {
-                                assert!(hit.contains(visual.x + visual.width / 2., visual.y + visual.height / 2.));
-                                assert!(hit.x >= 0. && hit.y >= 0.);
-                                assert!(hit.x + hit.width <= viewport[0] + 0.01);
-                                assert!(hit.y + hit.height <= viewport[1] + 0.01);
-                                assert!(match edge {
-                                    Edge::Left => hit.x + hit.width <= visual.x + visual.width + 0.01,
-                                    Edge::Right => hit.x >= visual.x - 0.01,
-                                    Edge::Top => hit.y + hit.height <= visual.y + visual.height + 0.01,
-                                    Edge::Bottom => hit.y >= visual.y - 0.01,
-                                });
-                            }
-                        }
+
+    pub const fn sliders_suppressed(
+        canvas_bar: Option<crate::CanvasBarKind>,
+        filter_trial: bool,
+    ) -> bool {
+        filter_trial
+            || matches!(
+                canvas_bar,
+                Some(
+                    crate::CanvasBarKind::Transform
+                        | crate::CanvasBarKind::Crop
+                        | crate::CanvasBarKind::Placement
+                )
+            )
+    }
+
+    pub fn edge_mask(&self, sliders_visible: bool, thumb_y: [f32; 2]) -> PhoneEdgeMask {
+        if self.hidden {
+            return PhoneEdgeMask::default();
+        }
+        let has_rails = sliders_visible && (self.size.height > 0.0 || self.strength.height > 0.0);
+        if !has_rails {
+            return PhoneEdgeMask {
+                grid: self.grid,
+                rails: [Bounds::default(); 2],
+                thumbs: [Bounds::default(); 2],
+            };
+        }
+        let interaction = self.effective_slider_interaction_rect();
+        let raw_rails = [self.size, self.strength];
+        let rails = raw_rails.map(|rail| {
+            if rail.width > 0.0 && rail.height > 0.0 {
+                rail.intersection(interaction).unwrap_or_default()
+            } else {
+                Bounds::default()
+            }
+        });
+        let thumbs = std::array::from_fn(|i| {
+            let rail = raw_rails[i];
+            let ty = thumb_y[i];
+            if rail.width <= 0.0 || rail.height <= 0.0 || !ty.is_finite() {
+                return Bounds::default();
+            }
+            clamped_slider_touch_thumb(rail.x + rail.width * 0.5, ty, interaction)
+        });
+        PhoneEdgeMask {
+            grid: self.grid,
+            rails,
+            thumbs,
+        }
+    }
+
+    pub fn edge_mask_for_fills(&self, sliders_visible: bool, fills: [f32; 2]) -> PhoneEdgeMask {
+        let thumb_y = [0, 1].map(|i| self.slider_thumb_center_y(i, fills[i]).unwrap_or(f32::NAN));
+        self.edge_mask(sliders_visible, thumb_y)
+    }
+
+    pub fn android_exclusion_rects_for_fills(
+        &self,
+        blocked: bool,
+        sliders_visible: bool,
+        fills: [f32; 2],
+        scale: f32,
+    ) -> Vec<Bounds> {
+        let thumb_y = [0, 1].map(|i| self.slider_thumb_center_y(i, fills[i]).unwrap_or(f32::NAN));
+        self.android_exclusion_rects(blocked, sliders_visible, thumb_y, scale)
+    }
+
+    pub fn filter_try_covered_by_sheet(&self, sheet_rect: Bounds, filter_bar_rect: Bounds) -> bool {
+        if sheet_rect.width <= 0.0
+            || sheet_rect.height <= 0.0
+            || filter_bar_rect.width <= 0.0
+            || filter_bar_rect.height <= 0.0
+        {
+            return false;
+        }
+        sheet_rect.x < filter_bar_rect.x + filter_bar_rect.width
+            && sheet_rect.x + sheet_rect.width > filter_bar_rect.x
+            && sheet_rect.y < filter_bar_rect.y + filter_bar_rect.height
+            && sheet_rect.y + sheet_rect.height > filter_bar_rect.y
+    }
+
+    pub fn android_exclusion_rects(
+        &self,
+        blocked: bool,
+        sliders_visible: bool,
+        thumb_y: [f32; 2],
+        scale: f32,
+    ) -> Vec<Bounds> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Vec::new();
+        }
+        let s = f64::from(scale.max(0.5));
+        self.android_exclusion_pixels(blocked, sliders_visible, thumb_y, scale)
+            .into_iter()
+            .filter_map(|[l, t, r, b]| {
+                let x = px_to_logical_min(l, s);
+                let y = px_to_logical_min(t, s);
+                let mut end_x = px_to_logical_max(r, s);
+                while end_x > x && (f64::from(x + (end_x - x)) * s).ceil() > r as f64 {
+                    end_x = end_x.next_down();
+                }
+                let mut end_y = px_to_logical_max(b, s);
+                while end_y > y && (f64::from(y + (end_y - y)) * s).ceil() > b as f64 {
+                    end_y = end_y.next_down();
+                }
+                let width = (end_x - x).max(0.0);
+                let height = (end_y - y).max(0.0);
+                (width > 0.0 && height > 0.0).then_some(Bounds { x, y, width, height })
+            })
+            .collect()
+    }
+
+    pub fn android_exclusion_pixels(
+        &self,
+        blocked: bool,
+        sliders_visible: bool,
+        thumb_y: [f32; 2],
+        scale: f32,
+    ) -> Vec<[i32; 4]> {
+        let [w, h] = self.viewport;
+        if blocked
+            || self.hidden
+            || !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || !scale.is_finite()
+            || scale <= 0.0
+        {
+            return Vec::new();
+        }
+        let s = f64::from(scale.max(0.5));
+        let w_px = (f64::from(w) * s).ceil() as i32;
+        let h_px = (f64::from(h) * s).ceil() as i32;
+        if w_px <= 0 || h_px <= 0 {
+            return Vec::new();
+        }
+        let cap_px = (f64::from(Self::ANDROID_EXCLUSION_BUDGET) * s).floor() as i32;
+        let snap_bounds = |b: Bounds| -> (i32, i32) {
+            if b.height <= 0.0 || !b.y.is_finite() || !b.height.is_finite() {
+                return (0, 0);
+            }
+            let top = ((f64::from(b.y.clamp(0.0, h)) * s).floor() as i32).clamp(0, h_px);
+            let bot = ((f64::from((b.y + b.height).clamp(0.0, h)) * s).ceil() as i32).clamp(top, h_px);
+            (top, bot)
+        };
+        let mask = self.edge_mask(sliders_visible, thumb_y);
+        let has_rails = mask.rails[0].height > 0.0 || mask.rails[1].height > 0.0;
+        let size_px = snap_bounds(mask.rails[0]);
+        let strength_px = snap_bounds(mask.rails[1]);
+        let grid_px = snap_bounds(mask.grid);
+        let grid_edge = if self.landscape && self.swapped { Edge::Right } else { Edge::Left };
+        let thumb_spans = [snap_bounds(mask.thumbs[0]), snap_bounds(mask.thumbs[1])];
+
+        let mut sides: [Vec<(i32, i32)>; 2] = [Vec::new(), Vec::new()];
+        let side_index = |edge: Edge| usize::from(edge == Edge::Right);
+
+        if !self.bars_visible && self.keyboard <= 0.0 {
+            if has_rails {
+                let slider_side = &mut sides[side_index(self.slider_edge)];
+                for span in [thumb_spans[0], thumb_spans[1], size_px, strength_px] {
+                    if span.1 > span.0 {
+                        slider_side.push(span);
+                    }
+                }
+                merge_px_intervals(slider_side);
+            }
+            if grid_px.1 > grid_px.0 {
+                let grid_side = &mut sides[side_index(grid_edge)];
+                grid_side.push(grid_px);
+                merge_px_intervals(grid_side);
+            }
+        } else {
+            if has_rails {
+                let slider_side = &mut sides[side_index(self.slider_edge)];
+                for span in thumb_spans {
+                    add_budgeted_px_interval(slider_side, span, None, cap_px, cap_px);
+                }
+                let half_share = (cap_px - px_interval_total(slider_side)).max(0) / 2;
+                let center_px = |i: usize, range: (i32, i32)| {
+                    if thumb_y[i].is_finite() {
+                        (f64::from(thumb_y[i]) * s).round() as i32
+                    } else {
+                        (range.0 + range.1) / 2
+                    }
+                };
+                let c0 = center_px(0, size_px);
+                let c1 = center_px(1, strength_px);
+                add_budgeted_px_interval(slider_side, size_px, Some(c0), half_share, cap_px);
+                add_budgeted_px_interval(slider_side, strength_px, Some(c1), cap_px, cap_px);
+                add_budgeted_px_interval(slider_side, size_px, Some(c0), cap_px, cap_px);
+            }
+            let grid_side = &mut sides[side_index(grid_edge)];
+            add_budgeted_px_interval(grid_side, grid_px, None, cap_px, cap_px);
+        }
+
+        let mut rects = Vec::with_capacity(sides[0].len() + sides[1].len());
+        for (edge, intervals) in [(Edge::Left, &sides[0]), (Edge::Right, &sides[1])] {
+            let inset = if edge == Edge::Left { self.gesture_insets[0] } else { self.gesture_insets[2] };
+            let mut reach = inset.max(Self::ANDROID_THUMB_BAND);
+            if edge == self.slider_edge {
+                for r in [mask.rails[0], mask.rails[1], mask.thumbs[0], mask.thumbs[1]] {
+                    if r.width > 0.0 && r.height > 0.0 {
+                        let edge_reach = if edge == Edge::Left {
+                            r.x + r.width
+                        } else {
+                            w - r.x
+                        };
+                        reach = reach.max(edge_reach);
                     }
                 }
             }
+            let strip = ((f64::from(reach.min(w)) * s).ceil() as i32).clamp(0, w_px);
+            let (l, r) = if edge == Edge::Left { (0, strip) } else { ((w_px - strip).max(0), w_px) };
+            if r <= l {
+                continue;
+            }
+            for &(top, bot) in intervals {
+                if bot > top {
+                    rects.push([l, top, r, bot]);
+                }
+            }
         }
-        assert!(
-            PhoneLayout::resolve(&layout, [480., 900.], [0.; 4], [0.; 2], [0; 2], false, false).is_none()
-        );
+        rects
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve(
+        layout: &DockLayout,
+        preset: WorkspacePreset,
+        viewport: [f32; 2],
+        insets: [f32; 4],
+        safe_area: [f32; 4],
+        corners: [f32; 4],
+        native: [f32; 2],
+        native_counts: [u32; 2],
+        swapped: bool,
+        movable: bool,
+    ) -> Option<Self> {
+        if !phone_window(viewport) {
+            return None;
+        }
+        let grid = layout.effective_phone_grid(preset);
+        Some(Self::place(
+            &grid,
+            viewport,
+            insets,
+            safe_area,
+            corners,
+            [0.0; 4],
+            false,
+            native,
+            native_counts,
+            swapped,
+            movable,
+            false,
+            0.0,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        grid_layout: &PhoneGridLayout,
+        viewport: [f32; 2],
+        insets: [f32; 4],
+        safe_area: [f32; 4],
+        corners: [f32; 4],
+        gesture_insets: [f32; 4],
+        bars_visible: bool,
+        native: [f32; 2],
+        native_counts: [u32; 2],
+        swapped: bool,
+        movable: bool,
+        hidden: bool,
+        keyboard: f32,
+    ) -> Self {
+        let [w, h] = viewport;
+        let landscape = w > h;
+        let native_counts: [u32; 2] = std::array::from_fn(|side| if native[side] > 0. { native_counts[side] } else { 0 });
+        let safe = effective_insets(insets, safe_area);
+        let [safe_l, safe_t, safe_r, safe_b] = safe;
+        let content = content_insets(insets, safe_area, gesture_insets);
+        let [cl, ct, cr, cb] = content;
+        let safe_content_rect = Bounds {
+            x: cl,
+            y: ct,
+            width: (w - cl - cr).max(1.0),
+            height: (h - ct - cb.max(keyboard)).max(1.0),
+        };
+        let slider_interaction_rect = Bounds {
+            x: safe_l,
+            y: ct,
+            width: (w - safe_l - safe_r).max(1.0),
+            height: (h - ct - cb.max(keyboard)).max(1.0),
+        };
+
+        let left_outer = if !landscape { (safe_l + Self::SIDE_MARGIN).max(cl) } else { (safe_l + Self::CAMERA_MARGIN).max(cl) };
+        let right_outer = if !landscape { (safe_r + Self::SIDE_MARGIN).max(cr) } else { (safe_r + Self::CAMERA_MARGIN).max(cr) };
+        let top_outer = if !landscape { (safe_t + Self::CAMERA_MARGIN).max(ct) } else { (safe_t + Self::SIDE_MARGIN).max(ct) };
+        let bottom_outer = (safe_b + Self::SIDE_MARGIN).max(cb);
+
+        let has_side = [
+            native_counts[0] > 0,
+            native_counts[1] > 0 || (movable && native_counts[0] == 0),
+        ];
+        let grip_side = if movable {
+            if has_side[1] { Some(1) } else if has_side[0] { Some(0) } else { None }
+        } else {
+            None
+        };
+        let btn_h = Self::WINDOW_PILL_HEIGHT;
+        let pill_h = btn_h + Self::WINDOW_PILL_PAD * 2.0;
+        let left_pill_edge = (safe_l + Self::SIDE_MARGIN).max(cl);
+        let right_pill_edge = (safe_r + Self::SIDE_MARGIN).max(cr);
+        let row_span = (w - left_pill_edge - right_pill_edge).max(btn_h);
+        let raw_pill_w = |side: usize| -> f32 {
+            if !has_side[side] {
+                return 0.0;
+            }
+            let raw_btn = if native_counts[side] > 0 { native[side] } else { 0.0 };
+            let grip = if grip_side == Some(side) { Self::WINDOW_PILL_MOVE_GRIP } else { 0.0 };
+            if raw_btn > 0.0 {
+                raw_btn + grip + Self::WINDOW_PILL_PAD * 2.0
+            } else {
+                Self::TILE_SIZE
+            }
+        };
+        let mut pill_widths = [raw_pill_w(0), raw_pill_w(1)];
+        if has_side[0] && has_side[1] {
+            let max_pair = (row_span - Self::WINDOW_PILL_GAP).max(0.0);
+            let total = pill_widths[0] + pill_widths[1];
+            if total > max_pair && total > 0.0 {
+                let scale = max_pair / total;
+                pill_widths[0] *= scale;
+                pill_widths[1] *= scale;
+            }
+        } else {
+            let max_single = if !landscape {
+                (w - left_outer - right_outer - Self::TILE_SIZE - Self::WINDOW_PILL_GAP).max(btn_h)
+            } else {
+                row_span
+            };
+            for side in 0..2 {
+                if has_side[side] {
+                    pill_widths[side] = pill_widths[side].min(max_single);
+                }
+            }
+        }
+        let pill_y = if !landscape {
+            top_outer + (Self::TILE_SIZE - pill_h) * 0.5
+        } else {
+            top_outer
+        };
+        let mut controls = [Bounds::default(); 2];
+        let mut window_pills = [None; 2];
+        for side in 0..2 {
+            if !has_side[side] {
+                continue;
+            }
+            let pill_w = pill_widths[side];
+            let pill_x = if side == 0 {
+                left_pill_edge
+            } else {
+                (w - right_pill_edge - pill_w).max(left_pill_edge)
+            };
+            let pill = Bounds { x: pill_x, y: pill_y, width: pill_w, height: pill_h };
+            if native_counts[side] > 0 {
+                let btn_w = native[side].min((pill.width - Self::WINDOW_PILL_PAD * 2.0).max(0.0));
+                if btn_w > 0.0 {
+                    let btn_x = if side == 0 {
+                        pill.x + Self::WINDOW_PILL_PAD
+                    } else {
+                        pill.x + pill.width - Self::WINDOW_PILL_PAD - btn_w
+                    };
+                    let btn_y = pill.y + (pill.height - btn_h) * 0.5;
+                    controls[side] = Bounds { x: btn_x, y: btn_y, width: btn_w, height: btn_h };
+                }
+            }
+            window_pills[side] = Some(pill);
+        }
+        let title = window_pills[1].or(window_pills[0]).unwrap_or_default();
+
+        let grid_side_landscape = usize::from(swapped);
+        let grid_top_landscape = match window_pills[grid_side_landscape] {
+            Some(pill) => pill.y + pill.height + Self::WINDOW_PILL_GAP,
+            None => top_outer,
+        };
+        let cross_avail = if !landscape {
+            match window_pills {
+                [Some(l), Some(r)] => {
+                    let between = (r.x - Self::WINDOW_PILL_GAP) - (l.x + l.width + Self::WINDOW_PILL_GAP);
+                    if between >= Self::TILE_SIZE {
+                        between
+                    } else {
+                        (w - left_outer - right_outer).max(Self::TILE_SIZE)
+                    }
+                }
+                [Some(p), None] | [None, Some(p)] => {
+                    (w - left_outer - right_outer - (p.width + Self::WINDOW_PILL_GAP)).max(Self::TILE_SIZE)
+                }
+                [None, None] => (w - left_outer - right_outer).max(Self::TILE_SIZE),
+            }
+        } else {
+            (h - grid_top_landscape - bottom_outer).max(Self::TILE_SIZE)
+        };
+        let fit_across = ((cross_avail + Self::TILE_GAP) / Self::TILE_STEP)
+            .floor()
+            .max(1.0) as usize;
+        let max_cols = fit_across.min(Self::MAX_COLS);
+
+        let count = grid_layout.tiles.len().min(Self::MAX_TILES);
+        let zen_tile = grid_layout.tiles[..count]
+            .iter()
+            .position(|t| t.kind == PhoneTileKind::Capy)
+            .or_else(|| grid_layout.tiles[..count].iter().position(|t| t.kind == PhoneTileKind::Menu));
+        let zen_corner = if !landscape {
+            let (x, y) = match window_pills {
+                [Some(l), Some(r)] => {
+                    let start = l.x + l.width + Self::WINDOW_PILL_GAP;
+                    if (r.x - Self::WINDOW_PILL_GAP) - start >= Self::TILE_SIZE {
+                        (start, top_outer)
+                    } else {
+                        (left_outer, (l.y + l.height).max(r.y + r.height) + Self::WINDOW_PILL_GAP)
+                    }
+                }
+                [Some(l), None] => {
+                    ((w - right_outer - Self::TILE_SIZE).max(l.x + l.width + Self::WINDOW_PILL_GAP), top_outer)
+                }
+                _ => (left_outer, top_outer),
+            };
+            Bounds { x, y, width: Self::TILE_SIZE, height: Self::TILE_SIZE }
+        } else {
+            let x = if swapped {
+                (w - right_outer - Self::TILE_SIZE).max(0.0)
+            } else {
+                left_outer
+            };
+            Bounds { x, y: grid_top_landscape, width: Self::TILE_SIZE, height: Self::TILE_SIZE }
+        };
+
+        let (cols, rows, grid, tiles, empty_cells) = if hidden {
+            let mut zen_tiles = vec![Bounds::default(); count];
+            let (c, r, g) = if let Some(idx) = zen_tile {
+                zen_tiles[idx] = zen_corner;
+                (1, 1, zen_corner)
+            } else {
+                (0, 0, Bounds::default())
+            };
+            (c, r, g, zen_tiles, Vec::new())
+        } else {
+            Self::pack_grid(count, max_cols, viewport, landscape, swapped, safe, content, window_pills)
+        };
+
+        let slider_edge = if !landscape {
+            if swapped { Edge::Right } else { Edge::Left }
+        } else if swapped {
+            Edge::Left
+        } else {
+            Edge::Right
+        };
+        let sliders_peek = !landscape;
+
+        let min_pair_h = Self::SLIDER_MIN_LENGTH * 2.0 + Self::SLIDER_GAP;
+        let (size, strength, size_active, strength_active, slide_in_dx) = if hidden {
+            (Bounds::default(), Bounds::default(), Bounds::default(), Bounds::default(), 0.0)
+        } else {
+            let (rest_x, active_x) = if !landscape {
+                if slider_edge == Edge::Left {
+                    (safe_l - Self::SLIDER_PEEK, (safe_l + Self::SLIDER_EDGE_GAP).max(cl))
+                } else {
+                    (w - safe_r - Self::SLIDER_PEEK, w - (safe_r + Self::SLIDER_EDGE_GAP).max(cr) - Self::SLIDER_WIDTH)
+                }
+            } else {
+                let x = if slider_edge == Edge::Left {
+                    (safe_l + Self::SLIDER_EDGE_GAP).max(cl)
+                } else {
+                    w - (safe_r + Self::SLIDER_EDGE_GAP).max(cr) - Self::SLIDER_WIDTH
+                };
+                (x, x)
+            };
+            let clears_grid_horizontally = if grid.width <= 0.0 {
+                true
+            } else if slider_edge == Edge::Left {
+                active_x + Self::SLIDER_WIDTH + Self::CAMERA_MARGIN <= grid.x
+            } else {
+                active_x >= grid.x + grid.width + Self::CAMERA_MARGIN
+            };
+            let slider_side = usize::from(slider_edge == Edge::Right);
+            let (v_top, v_bottom) = if !landscape {
+                let top_base = (safe_t + Self::SIDE_MARGIN).max(ct);
+                let pill_clear = window_pills[slider_side]
+                    .map_or(0.0, |pill| pill.y + pill.height + Self::SIDE_MARGIN);
+                let top = if clears_grid_horizontally {
+                    top_base.max(pill_clear)
+                } else {
+                    top_base.max(pill_clear).max(grid.y + grid.height + Self::SIDE_MARGIN)
+                };
+                (top, h - bottom_outer)
+            } else {
+                let pad = if h - ct - cb >= 220.0 { 32.0 } else { Self::SIDE_MARGIN };
+                let mut top = top_outer.max(pad);
+                if let Some(pill) = window_pills[slider_side] {
+                    top = top.max(pill.y + pill.height + Self::WINDOW_PILL_GAP);
+                }
+                let bottom = h - bottom_outer.max(pad);
+                (top, bottom)
+            };
+            let avail_h = (v_bottom - v_top).max(0.0);
+            let horizontally_valid = if !landscape { true } else { clears_grid_horizontally };
+            if !horizontally_valid || avail_h < min_pair_h {
+                (Bounds::default(), Bounds::default(), Bounds::default(), Bounds::default(), 0.0)
+            } else {
+                let slider_len = ((avail_h - Self::SLIDER_GAP) * 0.5)
+                    .floor()
+                    .clamp(Self::SLIDER_MIN_LENGTH, Self::SLIDER_MAX_LENGTH);
+                let pair_h = slider_len * 2.0 + Self::SLIDER_GAP;
+                let ideal_top = (h - pair_h) * 0.5;
+                let pair_top = ideal_top.clamp(v_top, v_bottom - pair_h);
+                let size = Bounds { x: rest_x, y: pair_top, width: Self::SLIDER_WIDTH, height: slider_len };
+                let strength = Bounds {
+                    x: rest_x,
+                    y: pair_top + slider_len + Self::SLIDER_GAP,
+                    width: Self::SLIDER_WIDTH,
+                    height: slider_len,
+                };
+                let size_active = Bounds { x: active_x, ..size };
+                let strength_active = Bounds { x: active_x, ..strength };
+                (size, strength, size_active, strength_active, active_x - rest_x)
+            }
+        };
+
+        let sliders_shown = size.height > 0.0 || strength.height > 0.0;
+        let clear_area = if hidden {
+            safe_content_rect
+        } else if !landscape {
+            let peek = if sliders_shown { Self::SLIDER_PEEK } else { 0.0 };
+            let left = if slider_edge == Edge::Left { cl.max(peek) } else { cl };
+            let right = if slider_edge == Edge::Right { cr.max(peek) } else { cr };
+            let top = grid.y + grid.height;
+            let bottom = (h - cb.max(keyboard)).max(top + 1.0);
+            Bounds {
+                x: left,
+                y: top,
+                width: (w - left - right).max(1.0),
+                height: (bottom - top).max(1.0),
+            }
+        } else {
+            let left = if swapped {
+                if sliders_shown { (size.x + size.width).max(cl) } else { cl }
+            } else {
+                (grid.x + grid.width).max(cl)
+            };
+            let right = if swapped {
+                (w - grid.x).max(cr)
+            } else if sliders_shown {
+                (w - size.x).max(cr)
+            } else {
+                cr
+            };
+            let top = ct;
+            let bottom = (h - cb.max(keyboard)).max(top + 1.0);
+            Bounds {
+                x: left,
+                y: top,
+                width: (w - left - right).max(1.0),
+                height: (bottom - top).max(1.0),
+            }
+        };
+
+        Self {
+            viewport,
+            landscape,
+            swapped,
+            hidden,
+            keyboard,
+            insets,
+            safe_area,
+            corners,
+            gesture_insets,
+            bars_visible,
+            tile: Self::TILE_SIZE,
+            icon: crate::HeaderSize::Medium.icon() as f32,
+            capy_icon: Self::TILE_SIZE * 440. / 512.,
+            cols,
+            rows,
+            max_cols,
+            grid,
+            tiles,
+            empty_cells,
+            zen_tile,
+            zen_corner,
+            slider_edge,
+            sliders_peek,
+            size,
+            strength,
+            size_active,
+            strength_active,
+            slide_in_dx,
+            window_pills,
+            title,
+            controls,
+            safe_content_rect,
+            slider_interaction_rect,
+            clear_area,
+            work_area: clear_area,
+        }
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PhoneMenuNavigation { stack: Vec<PhoneMenuRoute> }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PhoneMenuNavigation {
+    stack: Vec<PhoneMenuRoute>,
+}
+
 impl serde::Serialize for PhoneMenuNavigation {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let mut state = serializer.serialize_struct("PhoneMenuNavigation", 2)?;
-        state.serialize_field("menu_route", &self.current())?;
-        state.serialize_field("menu_parent", &self.parent())?;
-        state.end()
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(2))?;
+        map.serialize_entry("menu_route", &self.current())?;
+        map.serialize_entry("menu_parent", &self.parent())?;
+        map.end()
     }
 }
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PhoneMenuContact {
-    swipe_axis: Option<crate::Axis>,
-    swipe_progress: f32,
-    can_back: bool,
-    swipe_route: Option<PhoneMenuRoute>,
-    contact: Option<(PhoneMenuRoute, PhoneMenuHit)>,
-    velocity: Option<(f32, u32, f32)>,
-}
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(tag = "kind", content = "position", rename_all = "snake_case")]
-pub enum PhoneMenuHit { Back, Row([u32; 2]), Close([u32; 2]), Strip(u32), Switcher, SwitcherChoice(u32), SwitcherOptions }
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-pub struct PhoneMenuSettle { pub action: Option<PhoneAction>, pub duration_ms: u32 }
-#[derive(Clone, Debug, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PhoneMenuInput {
-    Press { hit: PhoneMenuHit }, CancelPress, Release { hit: PhoneMenuHit, inside: bool },
-    BeginSwipe { time_ms: u32 },
-    Swipe { delta: [f32; 2], width: f32, past_slop: bool, rtl: bool, time_ms: u32 },
-    EndSwipe { width: f32, rtl: bool, time_ms: u32 },
-}
-#[derive(Clone, Debug, serde::Serialize)]
-pub struct PhoneMenuReply {
-    pub accepted: bool,
-    pub swipe: Option<PhoneMenuSwipe>,
-    pub settle: Option<PhoneMenuSettle>,
-}
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-pub struct PhoneMenuGeometry {
-    pub list: Bounds,
-    pub strip: Bounds,
-    pub separator: Bounds,
-    pub buttons: [Bounds; 6],
-    pub icon: f32,
-}
+
 #[derive(Clone, Debug, PartialEq)]
 struct PhoneMenuPage {
     pub route: PhoneMenuRoute,
     pub parent: Option<PhoneMenuRoute>,
     pub menu: crate::ContextMenu,
 }
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PhoneMenuRoute {
     pub page: Option<crate::MenuPageId>,
     pub path: Vec<[u32; 2]>,
 }
+
 impl PhoneMenuRoute {
     pub fn name(&self) -> String {
         let root = match self.page {
@@ -850,17 +1853,38 @@ impl PhoneMenuRoute {
         };
         self.path.iter().flatten().fold(root, |name, index| format!("{name}-{index}"))
     }
+
     fn child(&self, position: [usize; 2], item: &crate::ContextMenuItem) -> Self {
-        if let Some(page) = item.page { return Self { page: Some(page), path: Vec::new() }; }
-        let mut next = self.clone(); next.path.push(position.map(|index| index as u32)); next
+        if let Some(page) = item.page {
+            return Self { page: Some(page), path: Vec::new() };
+        }
+        let mut next = self.clone();
+        next.path.push(position.map(|index| index as u32));
+        next
     }
 }
+
 impl PhoneMenuNavigation {
-    pub fn current(&self) -> PhoneMenuRoute { self.stack.last().cloned().unwrap_or_default() }
-    pub fn parent(&self) -> Option<PhoneMenuRoute> { (!self.stack.is_empty()).then(|| self.stack.iter().rev().nth(1).cloned().unwrap_or_default()) }
-    pub(crate) fn clear(&mut self) { self.stack.clear(); }
-    pub fn is_root(&self) -> bool { self.stack.is_empty() }
-    pub fn depth(&self) -> usize { self.stack.len() }
+    pub fn current(&self) -> PhoneMenuRoute {
+        self.stack.last().cloned().unwrap_or_default()
+    }
+
+    pub fn parent(&self) -> Option<PhoneMenuRoute> {
+        (!self.stack.is_empty()).then(|| self.stack.iter().rev().nth(1).cloned().unwrap_or_default())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.stack.clear();
+    }
+
+    pub fn is_root(&self) -> bool {
+        self.stack.is_empty()
+    }
+
+    pub fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
     fn pages(menu: &crate::ContextMenu) -> Vec<PhoneMenuPage> {
         fn visit(menu: crate::ContextMenu, route: PhoneMenuRoute, parent: Option<PhoneMenuRoute>, out: &mut Vec<PhoneMenuPage>) {
             out.push(PhoneMenuPage { route: route.clone(), parent, menu: menu.clone() });
@@ -877,20 +1901,32 @@ impl PhoneMenuNavigation {
         visit(menu.clone(), PhoneMenuRoute::default(), None, &mut pages);
         pages
     }
+
     fn select_routes<'a>(&mut self, pages: impl Iterator<Item = (&'a PhoneMenuRoute, Option<&'a PhoneMenuRoute>)>, route: &PhoneMenuRoute) -> bool {
         let pages = pages.collect::<Vec<_>>();
-        if !pages.iter().any(|(id, _)| *id == route) { return false; }
+        if !pages.iter().any(|(id, _)| *id == route) {
+            return false;
+        }
         let mut current = route;
         let mut stack = Vec::new();
         while *current != PhoneMenuRoute::default() {
-            let Some(parent) = pages.iter().find(|(id, _)| *id == current).and_then(|(_, parent)| *parent) else { return false; };
-            stack.push(current.clone()); current = parent;
-            if stack.len() > pages.len() { return false; }
+            let Some(parent) = pages.iter().find(|(id, _)| *id == current).and_then(|(_, parent)| *parent) else {
+                return false;
+            };
+            stack.push(current.clone());
+            current = parent;
+            if stack.len() > pages.len() {
+                return false;
+            }
         }
         self.stack = stack.into_iter().rev().collect();
         true
     }
-    pub(crate) fn back(&mut self) -> bool { self.stack.pop().is_some() }
+
+    pub(crate) fn back(&mut self) -> bool {
+        self.stack.pop().is_some()
+    }
+
     pub(crate) fn select_menu(&mut self, menu: &PhoneMenu, route: &PhoneMenuRoute) -> bool {
         let mut pages = Self::pages(&menu.list).into_iter().map(|page| (page.route, page.parent)).collect::<Vec<_>>();
         for page in [crate::MenuPageId::Drawings, crate::MenuPageId::OneFingerDrag] {
@@ -898,76 +1934,22 @@ impl PhoneMenuNavigation {
         }
         self.select_routes(pages.iter().map(|(route, parent)| (route, parent.as_ref())), route)
     }
+
     pub(crate) fn retain(&mut self, menu: Option<&PhoneMenu>) -> bool {
         let before = self.stack.clone();
         if let Some(menu) = menu {
-            while !self.select_menu(menu, &self.current()) { if !self.back() { break; } }
-        } else { self.clear(); }
+            while !self.select_menu(menu, &self.current()) {
+                if !self.back() {
+                    break;
+                }
+            }
+        } else {
+            self.clear();
+        }
         self.stack != before
     }
 }
-impl PhoneMenuContact {
-    pub fn input(&mut self, route: &PhoneMenuRoute, can_back: bool, input: PhoneMenuInput) -> PhoneMenuReply {
-        let mut reply = PhoneMenuReply { accepted: false, swipe: None, settle: None };
-        match input {
-            PhoneMenuInput::Press { hit } => self.press(route, hit),
-            PhoneMenuInput::CancelPress => self.cancel_press(),
-            PhoneMenuInput::Release { hit, inside } => reply.accepted = self.release(route, &hit, inside),
-            PhoneMenuInput::BeginSwipe { time_ms } => self.begin_swipe_at(route, time_ms, can_back),
-            PhoneMenuInput::Swipe { delta, width, past_slop, rtl, time_ms } => reply.swipe = Some(self.sample_swipe(delta, width, past_slop, rtl, time_ms)),
-            PhoneMenuInput::EndSwipe { width, rtl, time_ms } => reply.settle = Some(self.release_swipe(route, time_ms, width, rtl)),
-        }
-        reply
-    }
-    pub fn press(&mut self, route: &PhoneMenuRoute, hit: PhoneMenuHit) { self.contact = Some((route.clone(), hit)); }
-    pub fn cancel_press(&mut self) { self.contact = None; }
-    pub fn release(&mut self, route: &PhoneMenuRoute, hit: &PhoneMenuHit, inside: bool) -> bool {
-        self.contact.take().is_some_and(|(page, pressed)| inside && page == *route && pressed == *hit)
-    }
-    pub fn begin_swipe(&mut self) { self.can_back = false; self.swipe_axis = None; self.swipe_progress = 0.; self.velocity = None; self.swipe_route = None; }
-    pub fn begin_swipe_at(&mut self, route: &PhoneMenuRoute, time_ms: u32, can_back: bool) { self.begin_swipe(); self.can_back = can_back; self.swipe_route = Some(route.clone()); self.velocity = Some((0., time_ms, 0.)); }
-    pub fn sample_swipe(&mut self, delta: [f32; 2], width: f32, past_slop: bool, rtl: bool, time_ms: u32) -> PhoneMenuSwipe {
-        let result = self.swipe(delta, width, past_slop, rtl);
-        if matches!(result, PhoneMenuSwipe::Back(_)) {
-            let (last, previous, speed) = self.velocity.unwrap_or((delta[0], time_ms, 0.));
-            let elapsed = time_ms.wrapping_sub(previous);
-            self.velocity = Some((delta[0], time_ms, if elapsed > 0 { (delta[0] - last) * 1000. / elapsed as f32 } else { speed }));
-        }
-        result
-    }
-    pub fn release_swipe(&mut self, route: &PhoneMenuRoute, time_ms: u32, width: f32, rtl: bool) -> PhoneMenuSettle {
-        let velocity = self.velocity.filter(|(_, time, _)| time_ms.wrapping_sub(*time) <= 150)
-            .map_or(0., |(_, _, speed)| speed * if rtl { -1. } else { 1. } / width.max(1.));
-        let current = self.swipe_route.as_ref() == Some(route);
-        let complete = self.end_swipe(velocity) && current;
-        PhoneMenuSettle { action: complete.then(|| PhoneAction::MenuBack { route: route.clone() }), duration_ms: 150 }
-    }
-    pub fn swipe(&mut self, delta: [f32; 2], width: f32, past_slop: bool, rtl: bool) -> PhoneMenuSwipe {
-        if past_slop { self.cancel_press(); }
-        if !self.can_back { return if past_slop { PhoneMenuSwipe::Scroll } else { PhoneMenuSwipe::Pending }; }
-        let along = delta[0] * if rtl { -1. } else { 1. };
-        if self.swipe_axis.is_none() && past_slop {
-            self.swipe_axis = Some(if along > delta[1].abs() { crate::Axis::Horizontal } else { crate::Axis::Vertical });
-        }
-        match self.swipe_axis {
-            None => PhoneMenuSwipe::Pending,
-            Some(crate::Axis::Vertical) => PhoneMenuSwipe::Scroll,
-            Some(crate::Axis::Horizontal) => {
-                self.swipe_progress = (along / width.max(1.)).clamp(0., 1.);
-                PhoneMenuSwipe::Back(self.swipe_progress)
-            }
-        }
-    }
-    pub fn end_swipe(&mut self, velocity: f32) -> bool {
-        let complete = self.swipe_axis == Some(crate::Axis::Horizontal)
-            && (self.swipe_progress >= 0.3 || velocity > 0.5);
-        self.begin_swipe();
-        complete
-    }
-}
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
-#[serde(tag = "kind", content = "progress", rename_all = "snake_case")]
-pub enum PhoneMenuSwipe { Pending, Scroll, Back(f32) }
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct PhoneMenu {
     pub strip: Vec<crate::ContextMenuItem>,
@@ -975,6 +1957,7 @@ pub struct PhoneMenu {
     pub finger: crate::ContextMenu,
     pub switcher: Option<PhoneMenuSwitcher>,
 }
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct PhoneMenuSwitcher {
     pub label: String,
@@ -998,11 +1981,20 @@ pub struct PhoneMenuRow {
     pub count: String,
     pub ellipsis: PhoneMenuEllipsis,
 }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PhoneMenuEllipsis { End, Middle }
+pub enum PhoneMenuEllipsis {
+    End,
+    Middle,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
-pub struct PhoneMenuClose { pub action: crate::UiAction, pub label: String }
+pub struct PhoneMenuClose {
+    pub action: crate::UiAction,
+    pub label: String,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct PhoneMenuPageView {
     pub id: PhoneMenuRoute,
@@ -1011,6 +2003,7 @@ pub struct PhoneMenuPageView {
     pub checks: bool,
     pub sections: Vec<Vec<PhoneMenuRow>>,
 }
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct PhoneMenuView {
     pub strip: Vec<crate::ContextMenuItem>,
@@ -1018,41 +2011,98 @@ pub struct PhoneMenuView {
     pub pages: Vec<PhoneMenuPageView>,
     pub close_width: f32,
 }
+
 impl PhoneMenu {
     pub fn view(&self, drawings: &crate::DrawingSelector, platform: crate::Platform, localization: &crate::Localizer) -> PhoneMenuView {
         let mut menu = self.list.clone();
         menu.sections.insert(0, vec![drawings.page.clone()]);
         let mut pages = PhoneMenuNavigation::pages(&menu);
-        pages.push(PhoneMenuPage { route: PhoneMenuRoute { page: Some(crate::MenuPageId::OneFingerDrag), path: Vec::new() },
-            parent: Some(PhoneMenuRoute::default()), menu: self.finger.clone() });
-        let pages = pages.into_iter().map(|page| {
-            let sections = page.menu.sections.into_iter().enumerate().map(|(s, section)| section.into_iter().enumerate().map(|(i, mut item)| {
-                let target = (item.action.is_none() && item.enabled && !item.sections.is_empty()).then(|| page.route.child([s, i], &item));
-                let close = match item.action {
-                    Some(crate::UiAction::Phone { action: PhoneAction::Drawing { id, close: false } }) => Some(PhoneMenuClose { action: crate::UiAction::Phone { action: PhoneAction::Drawing { id, close: true } }, label: item.hint.clone() }),
-                    _ => None,
-                };
-                let count = if item.page == Some(crate::MenuPageId::Drawings) {
-                    item.label = drawings.label.clone(); drawings.count.clone()
-                } else { String::new() };
-                item.bindings.retain(|binding| binding.chord.available(platform));
-                item.bindings.truncate(1);
-                let hint = item.bindings.first().map(|binding| binding.localized_label(platform, localization)).unwrap_or_default();
-                let is_heading = item.is_heading();
-                let action = item.action.map(|action| if page.route.page == Some(crate::MenuPageId::Drawings) { action }
-                    else { crate::UiAction::Phone { action: PhoneAction::MenuActivate { route: page.route.clone(), action: Box::new(action) } } });
-                PhoneMenuRow { is_heading, label: item.label,
-                    icon: item.icon, selected: item.selected, action, enabled: item.enabled,
-                    hint: if close.is_some() { String::new() } else { hint }, bindings: item.bindings, target,
-                    ellipsis: if close.is_some() { PhoneMenuEllipsis::Middle } else { PhoneMenuEllipsis::End }, close, count }
-            }).collect::<Vec<_>>()).collect::<Vec<_>>();
-            PhoneMenuPageView { id: page.route, parent: page.parent, title: page.menu.title,
-                checks: sections.iter().flatten().any(|row| row.selected.is_some()), sections }
-        }).collect();
+        pages.push(PhoneMenuPage {
+            route: PhoneMenuRoute { page: Some(crate::MenuPageId::OneFingerDrag), path: Vec::new() },
+            parent: Some(PhoneMenuRoute::default()),
+            menu: self.finger.clone(),
+        });
+        let pages = pages
+            .into_iter()
+            .map(|page| {
+                let sections = page
+                    .menu
+                    .sections
+                    .into_iter()
+                    .enumerate()
+                    .map(|(s, section)| {
+                        section
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, mut item)| {
+                                let target = (item.action.is_none() && item.enabled && !item.sections.is_empty())
+                                    .then(|| page.route.child([s, i], &item));
+                                let close = match item.action {
+                                    Some(crate::UiAction::Phone { action: PhoneAction::Drawing { id, close: false } }) => {
+                                        Some(PhoneMenuClose {
+                                            action: crate::UiAction::Phone { action: PhoneAction::Drawing { id, close: true } },
+                                            label: item.hint.clone(),
+                                        })
+                                    }
+                                    _ => None,
+                                };
+                                let count = if item.page == Some(crate::MenuPageId::Drawings) {
+                                    item.label = drawings.label.clone();
+                                    drawings.count.clone()
+                                } else {
+                                    String::new()
+                                };
+                                item.bindings.retain(|binding| binding.chord.available(platform));
+                                item.bindings.truncate(1);
+                                let hint = item.bindings.first().map(|binding| binding.localized_label(platform, localization)).unwrap_or_default();
+                                let is_heading = item.is_heading();
+                                let action = item.action.map(|action| {
+                                    if page.route.page == Some(crate::MenuPageId::Drawings) {
+                                        action
+                                    } else {
+                                        crate::UiAction::Phone {
+                                            action: PhoneAction::MenuActivate {
+                                                route: page.route.clone(),
+                                                action: Box::new(action),
+                                            },
+                                        }
+                                    }
+                                });
+                                PhoneMenuRow {
+                                    is_heading,
+                                    label: item.label,
+                                    icon: item.icon,
+                                    selected: item.selected,
+                                    action,
+                                    enabled: item.enabled,
+                                    hint: if close.is_some() { String::new() } else { hint },
+                                    bindings: item.bindings,
+                                    target,
+                                    ellipsis: if close.is_some() { PhoneMenuEllipsis::Middle } else { PhoneMenuEllipsis::End },
+                                    close,
+                                    count,
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                PhoneMenuPageView {
+                    id: page.route,
+                    parent: page.parent,
+                    title: page.menu.title,
+                    checks: sections.iter().flatten().any(|row| row.selected.is_some()),
+                    sections,
+                }
+            })
+            .collect();
         let switcher = self.switcher.clone().map(|mut switcher| {
             for choice in &mut switcher.choices {
                 choice.action = choice.action.take().map(|action| crate::UiAction::Phone {
-                    action: PhoneAction::MenuActivate { route: PhoneMenuRoute::default(), action: Box::new(action) } });
+                    action: PhoneAction::MenuActivate {
+                        route: PhoneMenuRoute::default(),
+                        action: Box::new(action),
+                    },
+                });
             }
             switcher
         });
@@ -1066,8 +2116,12 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         let mut primary = self.application_menu(crate::ApplicationMenu::Primary);
         let mut sections = primary.sections.split_off(2);
         if self.state().workspace.layout.fixed_settings() {
-            let tiles = self.state().workspace.layout.phone.as_deref().unwrap_or(&[]);
-            let has_picker = |picker| tiles.iter().any(|t| t.control.drawer_picker_in(true) == Some(picker));
+            let grid = self.state().effective_phone_grid();
+            let has_picker = |picker| {
+                grid.tiles.iter().any(|t| {
+                    t.kind.control().and_then(|c| c.drawer_picker_in(true)) == Some(picker)
+                })
+            };
             let mut pickers = Vec::new();
             if !has_picker(crate::DrawerPicker::Select) {
                 let cmd = self.command(crate::CommandId::Select);
@@ -1092,34 +2146,196 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
             }
         }
         let list = crate::ContextMenu { title: primary.title.clone(), sections };
-        let commands = [crate::CommandId::Gallery, crate::CommandId::Settings].into_iter().filter(|id| self.state().command_available(*id)).map(|id| {
-            let command = self.command(id);
-            crate::ContextMenuItem { enabled: command.enabled, ..crate::ContextMenuItem::command(command.label.to_string(), crate::UiAction::Invoke { command: id }) }
-        });
-        let strip = commands.chain(primary.sections.into_iter().flatten()).map(|item| self.phone_strip_item(item)).collect();
-        Some(PhoneMenu { strip, list, finger: self.one_finger_drag_menu(), switcher: self.phone_menu_switcher() })
+        let commands = [crate::CommandId::Gallery, crate::CommandId::Settings]
+            .into_iter()
+            .filter(|id| self.state().command_available(*id))
+            .map(|id| {
+                let command = self.command(id);
+                crate::ContextMenuItem {
+                    enabled: command.enabled,
+                    ..crate::ContextMenuItem::command(command.label.to_string(), crate::UiAction::Invoke { command: id })
+                }
+            });
+        let strip = commands
+            .chain(primary.sections.into_iter().flatten())
+            .map(|item| self.phone_strip_item(item))
+            .collect();
+        Some(PhoneMenu {
+            strip,
+            list,
+            finger: self.one_finger_drag_menu(),
+            switcher: self.phone_menu_switcher(),
+        })
     }
+
     fn phone_strip_item(&self, item: crate::ContextMenuItem) -> crate::ContextMenuItem {
         let (icon, selected) = match &item.action {
             Some(crate::UiAction::Phone { action: PhoneAction::SwapSides }) => (Some("swap-sides"), item.selected),
-            Some(crate::UiAction::Phone { action: PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag } }) => (Some("finger-draw"), None),
+            Some(crate::UiAction::Phone { action: PhoneAction::MenuOpen { page: crate::MenuPageId::OneFingerDrag } }) => {
+                (Some("finger-draw"), None)
+            }
             Some(crate::UiAction::Invoke { command }) => (self.command(*command).icon, None),
             _ => (None, None),
         };
-        crate::ContextMenuItem { icon: icon.map(|icon| format!("layer-{icon}-symbolic").into()), selected, ..item }
+        crate::ContextMenuItem {
+            icon: icon.map(|icon| format!("layer-{icon}-symbolic").into()),
+            selected,
+            ..item
+        }
     }
+
     fn phone_menu_switcher(&self) -> Option<PhoneMenuSwitcher> {
         let workspace = self.managed_workspace.as_ref().filter(|workspace| !workspace.switcher.is_empty())?;
         let localization = self.localization();
-        let choices = workspace.switcher.iter().map(|choice| {
-            crate::ContextMenuItem::command(&choice.name,
-                crate::UiAction::WorkspaceManager { command: crate::WorkspaceCommand::Switch { id: choice.id.clone() } }).radio(choice.id == workspace.id)
-        }).collect();
-        let action = crate::UiAction::Phone { action: PhoneAction::MenuOpen { page: crate::MenuPageId::Workspaces } };
-        let mut options = crate::ContextMenuItem::command(localization.text(crate::MessageId::WORKSPACE_SWITCHER_OPTIONS).to_string(), action.clone());
+        let choices = workspace
+            .switcher
+            .iter()
+            .map(|choice| {
+                crate::ContextMenuItem::command(
+                    &choice.name,
+                    crate::UiAction::WorkspaceManager {
+                        command: crate::WorkspaceCommand::Switch { id: choice.id.clone() },
+                    },
+                )
+                .radio(choice.id == workspace.id)
+            })
+            .collect();
+        let action = crate::UiAction::Phone {
+            action: PhoneAction::MenuOpen { page: crate::MenuPageId::Workspaces },
+        };
+        let mut options = crate::ContextMenuItem::command(
+            localization.text(crate::MessageId::WORKSPACE_SWITCHER_OPTIONS).to_string(),
+            action.clone(),
+        );
         options.icon = Some("layer-more-small-symbolic".into());
-        Some(PhoneMenuSwitcher { label: localization.text(crate::MessageId::WORKSPACE_WORKSPACES).to_string(), action, choices, options })
+        Some(PhoneMenuSwitcher {
+            label: localization.text(crate::MessageId::WORKSPACE_WORKSPACES).to_string(),
+            action,
+            choices,
+            options,
+        })
     }
+}
+
+fn px_to_logical_min(px: i32, scale: f64) -> f32 {
+    let mut v = (px as f64 / scale) as f32;
+    while (f64::from(v) * scale).floor() < px as f64 {
+        v = v.next_up();
+    }
+    v
+}
+
+fn px_to_logical_max(px: i32, scale: f64) -> f32 {
+    let mut v = (px as f64 / scale) as f32;
+    while (f64::from(v) * scale).ceil() > px as f64 {
+        v = v.next_down();
+    }
+    v
+}
+
+fn merge_px_intervals(intervals: &mut Vec<(i32, i32)>) {
+    intervals.retain(|&(a, b)| b > a);
+    intervals.sort_by_key(|&(a, b)| (a, b));
+    let mut out: Vec<(i32, i32)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals.drain(..) {
+        if let Some(last) = out.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            out.push((start, end));
+        }
+    }
+    *intervals = out;
+}
+
+fn px_interval_total(intervals: &[(i32, i32)]) -> i32 {
+    intervals.iter().map(|&(a, b)| (b - a).max(0)).sum()
+}
+
+fn subtract_px_intervals(range: (i32, i32), existing: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    if range.1 <= range.0 {
+        return Vec::new();
+    }
+    let mut pieces = vec![range];
+    for &(s, e) in existing {
+        let mut next = Vec::with_capacity(pieces.len());
+        for (ps, pe) in pieces {
+            if e <= ps || s >= pe {
+                next.push((ps, pe));
+            } else {
+                if s > ps {
+                    next.push((ps, s));
+                }
+                if e < pe {
+                    next.push((e, pe));
+                }
+            }
+        }
+        pieces = next;
+    }
+    pieces
+}
+
+fn add_budgeted_px_interval(
+    claimed: &mut Vec<(i32, i32)>,
+    range: (i32, i32),
+    center: Option<i32>,
+    extra_cap: i32,
+    budget: i32,
+) {
+    let mut remaining = (budget - px_interval_total(claimed)).max(0).min(extra_cap.max(0));
+    if remaining <= 0 || range.1 <= range.0 {
+        return;
+    }
+    let pieces = subtract_px_intervals(range, claimed);
+    let Some(center) = center else {
+        for (ps, pe) in pieces {
+            let take = (pe - ps).min(remaining);
+            if take <= 0 {
+                break;
+            }
+            claimed.push((ps, ps + take));
+            remaining -= take;
+        }
+        merge_px_intervals(claimed);
+        return;
+    };
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for (ps, pe) in pieces {
+        if pe <= center {
+            before.push((ps, pe));
+        } else if ps >= center {
+            after.push((ps, pe));
+        } else {
+            before.push((ps, center));
+            after.push((center, pe));
+        }
+    }
+    before.reverse();
+    let avail_before = px_interval_total(&before);
+    let avail_after = px_interval_total(&after);
+    let half = remaining / 2;
+    let mut left_rem = (half.min(avail_before) + (remaining - half - avail_after).max(0)).min(avail_before);
+    let mut right_rem = (remaining - left_rem).min(avail_after);
+    for (ps, pe) in before {
+        let take = (pe - ps).min(left_rem);
+        if take <= 0 {
+            break;
+        }
+        claimed.push((pe - take, pe));
+        left_rem -= take;
+    }
+    for (ps, pe) in after {
+        let take = (pe - ps).min(right_rem);
+        if take <= 0 {
+            break;
+        }
+        claimed.push((ps, ps + take));
+        right_rem -= take;
+    }
+    merge_px_intervals(claimed);
 }
 
 #[cfg(test)]
@@ -1128,34 +2344,63 @@ mod menu_tests {
     use crate::{ApplicationMenu, ContextMenu, ContextMenuItem, Localizer, UiLanguage};
 
     fn menu() -> ContextMenu {
-        let mut menu = ContextMenu { title: "Main Menu".into(), sections: vec![vec![
-            ContextMenuItem::submenu("File", vec![vec![ContextMenuItem::submenu("Nested", vec![vec![
-                ContextMenuItem::command("Save", crate::UiAction::Invoke { command: crate::CommandId::SaveDocument }),
-            ]])]]),
-            ContextMenuItem::submenu("Window", vec![vec![ContextMenuItem::submenu("Workspaces", vec![vec![
-                ContextMenuItem::command("Manage Workspaces…", crate::UiAction::Invoke { command: crate::CommandId::Settings }),
-            ]])]]),
-        ]] };
-        for (item, id) in menu.sections[0].iter_mut().zip([ApplicationMenu::File, ApplicationMenu::Window]) { item.page = Some(crate::MenuPageId::Application(id)); }
+        let mut menu = ContextMenu {
+            title: "Main Menu".into(),
+            sections: vec![vec![
+                ContextMenuItem::submenu(
+                    "File",
+                    vec![vec![ContextMenuItem::submenu(
+                        "Nested",
+                        vec![vec![ContextMenuItem::command(
+                            "Save",
+                            crate::UiAction::Invoke { command: crate::CommandId::SaveDocument },
+                        )]],
+                    )]],
+                ),
+                ContextMenuItem::submenu(
+                    "Window",
+                    vec![vec![ContextMenuItem::submenu(
+                        "Workspaces",
+                        vec![vec![ContextMenuItem::command(
+                            "Manage Workspaces…",
+                            crate::UiAction::Invoke { command: crate::CommandId::Settings },
+                        )]],
+                    )]],
+                ),
+            ]],
+        };
+        for (item, id) in menu.sections[0].iter_mut().zip([ApplicationMenu::File, ApplicationMenu::Window]) {
+            item.page = Some(crate::MenuPageId::Application(id));
+        }
         menu.sections[0][1].sections[0][0].page = Some(crate::MenuPageId::Workspaces);
         menu
     }
+
     #[test]
     fn menu_navigation_preserves_ancestors_and_rejects_missing_pages() {
         let menu = PhoneMenu { strip: Vec::new(), list: menu(), finger: ContextMenu::default(), switcher: None };
         let pages = PhoneMenuNavigation::pages(&menu.list);
-        assert_eq!(pages.iter().map(|page| page.route.name()).collect::<Vec<_>>(),
-            ["main", "application-file", "application-file-0-0", "application-window", "workspaces"]);
+        assert_eq!(
+            pages.iter().map(|page| page.route.name()).collect::<Vec<_>>(),
+            ["main", "application-file", "application-file-0-0", "application-window", "workspaces"]
+        );
         let mut navigation = PhoneMenuNavigation::default();
         assert!(navigation.select_menu(&menu, &pages[2].route));
         assert_eq!(navigation.parent(), Some(pages[1].route.clone()));
         let invalid = PhoneMenuRoute { page: None, path: vec![[99, 99]] };
-        assert!(!navigation.select_menu(&menu, &invalid)); assert_eq!(navigation.current(), pages[2].route);
-        assert!(navigation.back()); assert_eq!(navigation.current(), pages[1].route);
-        assert!(navigation.back()); assert!(!navigation.back()); assert!(navigation.is_root());
-        let mut disabled = menu.clone(); disabled.list.sections[0][0].enabled = false;
-        assert!(!navigation.select_menu(&disabled, &pages[2].route)); assert!(navigation.is_root());
+        assert!(!navigation.select_menu(&menu, &invalid));
+        assert_eq!(navigation.current(), pages[2].route);
+        assert!(navigation.back());
+        assert_eq!(navigation.current(), pages[1].route);
+        assert!(navigation.back());
+        assert!(!navigation.back());
+        assert!(navigation.is_root());
+        let mut disabled = menu.clone();
+        disabled.list.sections[0][0].enabled = false;
+        assert!(!navigation.select_menu(&disabled, &pages[2].route));
+        assert!(navigation.is_root());
     }
+
     #[test]
     fn workspace_route_keeps_window_as_back_destination_in_each_language() {
         for language in UiLanguage::ALL {
@@ -1166,146 +2411,8 @@ mod menu_tests {
             let mut navigation = PhoneMenuNavigation::default();
             assert!(navigation.select_menu(&menu, &PhoneMenuRoute { page: Some(crate::MenuPageId::Workspaces), path: Vec::new() }));
             assert_eq!(navigation.current().page, Some(crate::MenuPageId::Workspaces));
-            assert!(navigation.back()); assert_eq!(navigation.current().page, Some(crate::MenuPageId::Application(ApplicationMenu::Window)));
+            assert!(navigation.back());
+            assert_eq!(navigation.current().page, Some(crate::MenuPageId::Application(ApplicationMenu::Window)));
         }
     }
-    #[test]
-    fn menu_strip_tiles_match_rows_and_pack_from_capy_with_shared_margins() {
-        let layout = crate::WorkspacePreset::Painter.layout(crate::Platform::Gtk);
-        for viewport in [[412., 891.], [891., 412.], [320., 568.], [280., 560.], [560., 280.]] {
-            for swapped in [false, true] {
-                let phone = PhoneLayout::resolve(&layout, viewport, [0.; 4], [0.; 2], [0; 2], swapped, false).unwrap();
-                for row in [28., 32., 44.].into_iter().filter(|row| *row < 44. || viewport[0].min(viewport[1]) >= 320.) {
-                    if viewport == [891., 412.] {
-                        assert_eq!(phone.menu_width(200., 240., row), PhoneLayout::MENU_MIN_WIDTH, "landscape keeps a roomy menu");
-                        assert_eq!(phone.menu_width(200., 1400., row), PhoneLayout::MENU_MAX_WIDTH, "overflowing pills widen it by half at most, then scroll");
-                    }
-                    let width = phone.menu_width(242., 340., row);
-                    let placement = phone.menu(viewport, width, 400., row).unwrap();
-                    let geometry = phone.menu_geometry(&placement, row);
-                    assert!(geometry.list.intersection(geometry.strip).is_none());
-                    assert_eq!(geometry.icon, row * crate::HeaderSize::Medium.icon() as f32 / crate::HeaderSize::Medium.tile());
-                    for (index, button) in geometry.buttons.into_iter().enumerate() {
-                        assert_eq!([button.width, button.height], [row; 2]);
-                        assert!(button.x >= geometry.strip.x && button.y >= geometry.strip.y);
-                        assert!(button.x + row <= geometry.strip.x + geometry.strip.width + 0.001);
-                        assert!(button.y + row <= geometry.strip.y + geometry.strip.height + 0.001);
-                        let along = PhoneLayout::MENU_MARGIN + index as f32 * (row + PhoneLayout::MENU_TILE_GAP);
-                        if phone.edge == Edge::Top {
-                            assert_eq!(button.x, if swapped { placement.bounds.width - along - row } else { along });
-                            assert_eq!(button.y - geometry.strip.y, PhoneLayout::MENU_MARGIN);
-                            assert_eq!(geometry.strip.y + geometry.strip.height - button.y - row, PhoneLayout::MENU_MARGIN);
-                            assert_eq!(button.y - geometry.separator.y - geometry.separator.height, PhoneLayout::MENU_MARGIN);
-                        } else {
-                            assert_eq!(button.y, along);
-                            assert_eq!(button.x - geometry.strip.x, PhoneLayout::MENU_MARGIN);
-                            assert_eq!(geometry.strip.x + geometry.strip.width - button.x - row, PhoneLayout::MENU_MARGIN);
-                            let gap = if swapped { button.x - geometry.separator.x - geometry.separator.width }
-                                else { geometry.separator.x - button.x - row };
-                            assert_eq!(gap, PhoneLayout::MENU_MARGIN);
-                        }
-                    }
-                    assert_eq!(geometry.separator.width.min(geometry.separator.height), PhoneLayout::MENU_GAP);
-                }
-            }
-        }
-    }
-    #[test]
-    fn menu_input_starts_a_default_contact_without_host_private_fields() {
-        use serde_json::json;
-        let route = PhoneMenuRoute::default();
-        let hit = PhoneMenuHit::Strip(0);
-        let mut contact = PhoneMenuContact::default();
-        let reply = contact.input(&route, false, PhoneMenuInput::Press { hit: hit.clone() });
-        let expected = json!({"contact":contact,"reply":reply});
-        for initial in [None, Some(json!({}))] {
-            let mut request = json!({"kind":"menu_input","route":route,"can_back":false,"input":{"kind":"press","hit":hit}});
-            if let Some(initial) = initial { request["contact"] = initial; }
-            let pressed = phone_ui(&request.to_string()).unwrap();
-            assert_eq!(pressed, expected);
-            let released = phone_ui(&json!({"kind":"menu_input","contact":pressed["contact"],"route":route,
-                "can_back":false,"input":{"kind":"release","hit":hit,"inside":true}}).to_string()).unwrap();
-            assert_eq!(released["reply"]["accepted"],true);
-        }
-    }
-    #[test]
-    fn switcher_hits_read_host_names_and_accept_only_their_own_release() {
-        let route = PhoneMenuRoute::default();
-        let hits: Vec<PhoneMenuHit> = serde_json::from_value(serde_json::json!([
-            {"kind":"switcher"}, {"kind":"switcher_choice","position":1}, {"kind":"switcher_options"}])).unwrap();
-        assert_eq!(hits, [PhoneMenuHit::Switcher, PhoneMenuHit::SwitcherChoice(1), PhoneMenuHit::SwitcherOptions]);
-        let mut contact = PhoneMenuContact::default();
-        contact.press(&route, PhoneMenuHit::SwitcherChoice(1));
-        assert!(!contact.release(&route, &PhoneMenuHit::Switcher, true));
-        contact.press(&route, PhoneMenuHit::SwitcherChoice(1));
-        assert!(contact.release(&route, &PhoneMenuHit::SwitcherChoice(1), true));
-    }
-    #[test]
-    fn root_page_contacts_stay_pending_until_slop_so_a_still_press_activates() {
-        let route = PhoneMenuRoute::default(); let hit = PhoneMenuHit::Row([0, 0]);
-        let mut contact = PhoneMenuContact::default();
-        contact.press(&route, hit.clone()); contact.begin_swipe_at(&route, 1, false);
-        assert_eq!(contact.sample_swipe([0., 0.], 100., false, false, 2), PhoneMenuSwipe::Pending);
-        assert!(contact.release(&route, &hit, true));
-        contact.press(&route, hit.clone()); contact.begin_swipe_at(&route, 1, false);
-        assert_eq!(contact.sample_swipe([0., 20.], 100., true, false, 2), PhoneMenuSwipe::Scroll);
-        assert!(!contact.release(&route, &hit, true));
-    }
-    #[test]
-    fn menu_release_rejects_scroll_swipe_cancel_and_page_changes() {
-        let hit = PhoneMenuHit::Row([0, 0]); let route = PhoneMenuRoute::default();
-        let mut contact = PhoneMenuContact::default();
-        contact.press(&route, hit.clone()); assert!(contact.release(&route, &hit, true));
-        assert!(!contact.release(&route, &hit, true));
-        for delta in [[0., 20.], [20., 0.]] {
-            contact.press(&route, hit.clone()); contact.begin_swipe_at(&route, 1, true);
-            contact.sample_swipe(delta, 100., true, false, 20);
-            assert!(!contact.release(&route, &hit, true));
-        }
-        contact.press(&route, hit.clone()); contact.cancel_press(); assert!(!contact.release(&route, &hit, true));
-        contact.press(&route, hit.clone()); assert!(!contact.release(&route, &hit, false));
-        contact.press(&route, hit.clone());
-        assert!(!contact.release(&PhoneMenuRoute { page: Some(crate::MenuPageId::Drawings), path: Vec::new() }, &hit, true));
-    }
-    #[test]
-    fn menu_swipe_velocity_expires_and_settle_timing_is_shared() {
-        let route = PhoneMenuRoute { page: Some(crate::MenuPageId::Drawings), path: Vec::new() };
-        for rtl in [false, true] {
-            for (age, complete) in [(150, true), (151, false)] {
-                let mut contact = PhoneMenuContact::default(); contact.begin_swipe_at(&route, u32::MAX - 20, true);
-                let sign = if rtl { -1. } else { 1. };
-                assert_eq!(contact.sample_swipe([sign * 10., 0.], 100., true, rtl, 0), PhoneMenuSwipe::Back(0.1));
-                assert_eq!(contact.release_swipe(&route, age, 100., rtl), PhoneMenuSettle {
-                    action: complete.then(|| PhoneAction::MenuBack { route: route.clone() }), duration_ms: 150 });
-            }
-        }
-        let mut contact = PhoneMenuContact::default(); contact.begin_swipe_at(&route, 0, true);
-        contact.sample_swipe([100., 0.], 100., true, false, 10);
-        assert!(contact.release_swipe(&PhoneMenuRoute::default(), 11, 100., false).action.is_none());
-    }
-    #[test]
-    fn back_swipes_lock_axes_and_use_distance_or_release_velocity() {
-        let route = PhoneMenuRoute::default();
-        for rtl in [false, true] {
-            let sign = if rtl { -1. } else { 1. };
-            for (distance, velocity, back) in [(29., 0., false), (30., 0., true), (10., 0.5, false), (10., 0.501, true)] {
-                let mut contact = PhoneMenuContact::default(); contact.begin_swipe_at(&route, 0, true);
-                assert_eq!(contact.swipe([sign * distance, 0.], 100., false, rtl), PhoneMenuSwipe::Pending);
-                assert_eq!(contact.swipe([sign * distance, 0.], 100., true, rtl), PhoneMenuSwipe::Back(distance / 100.));
-                assert!(matches!(contact.swipe([sign * distance, 200.], 100., true, rtl), PhoneMenuSwipe::Back(_)));
-                assert_eq!(contact.end_swipe(velocity), back);
-            }
-            let mut contact = PhoneMenuContact::default(); contact.begin_swipe_at(&route, 0, true);
-            assert_eq!(contact.swipe([0., 20.], 100., true, rtl), PhoneMenuSwipe::Scroll);
-            assert_eq!(contact.swipe([sign * 80., 20.], 100., true, rtl), PhoneMenuSwipe::Scroll);
-            assert!(!contact.end_swipe(2.));
-            contact.begin_swipe_at(&route, 0, false);
-            assert_eq!(contact.swipe([100., 0.], 100., true, rtl), PhoneMenuSwipe::Scroll);
-        }
-    }
-
 }
-
-#[cfg(test)]
-#[path = "phone_contact_tests.rs"]
-mod contact_tests;

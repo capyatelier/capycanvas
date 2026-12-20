@@ -10,11 +10,15 @@ use crate::components::form::{
     BrushTypeFooter, Form, FormBinding, FormPart, FormStyle, FormTarget, StripScroll,
     brush_type_footer_height, paint_brush_type_footer,
 };
+use crate::components::phone_sheet::{
+    EdgeSheetSample, alert_inner_width, mount_edge_sheet_filter_footer_controls, paint_edge_sheet,
+    sheet_inner_width, sheet_natural_extent,
+};
 use ctk::{BoxShadow, TypeStyle};
-use ctk_scene::TextAlign;
+use ctk_scene::{Edges, GlassMode, TextAlign};
 use crate::components::progress::Progress;
 use std::hash::Hash;
-use layer_ui::RestoreChoice;
+use layer_ui::{PhoneLayout, PhoneSheetKind, PhoneSheetPolicy, RestoreChoice};
 use ctk_scene::{Radii, Rect, TransformId};
 use layer_ui::{ALERT_RESPONSE_GAP, AlertMetrics, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView,
     CloseDecision, CommandSearchView, DialogEscape, DialogPresentation, Localizer, MessageId, NoticeActionId, NoticePlacement};
@@ -1835,49 +1839,89 @@ fn paint_progress<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     });
 }
 
+fn reg_overlay<A, I: Hash>(
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    mount: MountId,
+    part: OverlayPart<A, I>,
+) -> LocalHit {
+    parts.register_hit(mount, part.part_key(), part)
+}
+
+fn reg_overlay_tipped<A, I: Hash>(
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    mount: MountId,
+    part: OverlayPart<A, I>,
+    tip: &str,
+) -> LocalHit {
+    let key = part.part_key();
+    let hit = parts.register_hit(mount, key, part);
+    parts.declare_tip(&key, tip);
+    hit
+}
+
+fn resolve_alert_prompt(prompt: &AlertPrompt, loc: &Localizer) -> (String, String, NodeId, Vec<(String, CapyButton)>) {
+    match prompt {
+        AlertPrompt::CloseConfirm { heading, .. } => {
+            let spec = layer_ui::new_document_spec(loc);
+            let save = loc.text(MessageId::COMMON_SAVE);
+            (
+                heading.clone(),
+                spec.unsaved_description.to_string(),
+                a11y::CLOSE_CONFIRM_DIALOG_NODE_ID,
+                vec![
+                    (spec.cancel.to_string(), CapyButton::Standard),
+                    (spec.discard.to_string(), CapyButton::Destructive),
+                    (save.to_string(), CapyButton::Accent),
+                ],
+            )
+        }
+        AlertPrompt::WorkspaceCloseRecovery => {
+            let copy = layer_ui::bootstrap_view(loc);
+            (
+                copy.recovery.workspace_not_saved.to_string(),
+                copy.recovery.close_save_failed.to_string(),
+                a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID,
+                vec![
+                    (copy.common.keep_open.to_string(), CapyButton::Standard),
+                    (copy.recovery.close_without_saving.to_string(), CapyButton::Destructive),
+                ],
+            )
+        }
+        AlertPrompt::SessionRecovery(session) => {
+            let copy = layer_ui::bootstrap_view(loc);
+            let mut labels = vec![
+                (copy.recovery.later.to_string(), CapyButton::Standard),
+                (copy.recovery.discard.to_string(), CapyButton::Destructive),
+            ];
+            let detail = match &session.offer {
+                RecoveryOffer::Drawing { cause } => {
+                    labels.push((copy.recovery.retry.to_string(), CapyButton::Accent));
+                    cause.as_ref().map_or_else(
+                        || copy.recovery.explanation.to_string(),
+                        |cause| format!("{}\n\n{cause}", copy.recovery.explanation),
+                    )
+                }
+                RecoveryOffer::SetAside => copy.recovery.list_unreadable.to_string(),
+            };
+            (copy.recovery.title.to_string(), detail, a11y::SESSION_RECOVERY_DIALOG_NODE_ID, labels)
+        }
+    }
+}
+
 fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     prompt: &AlertPrompt, view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
 ) {
-    let (spec, copy, save, detail);
-    let (heading, body, dialog, labels) = match prompt {
-        AlertPrompt::CloseConfirm { heading, .. } => {
-            spec = layer_ui::new_document_spec(loc);
-            save = loc.text(MessageId::COMMON_SAVE);
-            (heading.as_str(), spec.unsaved_description.as_ref(), a11y::CLOSE_CONFIRM_DIALOG_NODE_ID, vec![
-                (spec.cancel.as_ref(), CapyButton::Standard), (spec.discard.as_ref(), CapyButton::Destructive),
-                (save.as_ref(), CapyButton::Accent),
-            ])
-        }
-        AlertPrompt::WorkspaceCloseRecovery => {
-            copy = layer_ui::bootstrap_view(loc);
-            (copy.recovery.workspace_not_saved.as_ref(), copy.recovery.close_save_failed.as_ref(), a11y::WORKSPACE_CLOSE_DIALOG_NODE_ID, vec![
-                (copy.common.keep_open.as_ref(), CapyButton::Standard),
-                (copy.recovery.close_without_saving.as_ref(), CapyButton::Destructive),
-            ])
-        }
-        AlertPrompt::SessionRecovery(session) => {
-            copy = layer_ui::bootstrap_view(loc);
-            let mut labels = vec![(copy.recovery.later.as_ref(), CapyButton::Standard), (copy.recovery.discard.as_ref(), CapyButton::Destructive)];
-            detail = match &session.offer {
-                RecoveryOffer::Drawing { cause } => {
-                    labels.push((copy.recovery.retry.as_ref(), CapyButton::Accent));
-                    cause.as_ref().map_or_else(|| copy.recovery.explanation.to_string(), |cause| format!("{}\n\n{cause}", copy.recovery.explanation))
-                }
-                RecoveryOffer::SetAside => copy.recovery.list_unreadable.to_string(),
-            };
-            (copy.recovery.title.as_ref(), detail.as_str(), a11y::SESSION_RECOVERY_DIALOG_NODE_ID, labels)
-        }
-    };
-    let responses: Vec<_> = prompt.responses::<A, I>().into_iter().zip(labels).map(|(part, (label, class))| {
+    let (heading, body, dialog, labels) = resolve_alert_prompt(prompt, loc);
+    let responses: Vec<_> = prompt.responses::<A, I>().into_iter().zip(&labels).map(|(part, (label, class))| {
         let node = part.node().expect("alert responses have accessible nodes");
-        DialogResponse { label, class: alert_response(class), hit: controls.hit(part), node, enabled: true }
+        DialogResponse { label: label.as_str(), class: alert_response(*class), hit: controls.hit(part), node, enabled: true }
     }).collect();
     let viewport = view.viewport;
     let style = theme.dialog_style(CapyDialog::Alert, out.tone, Interaction::NONE);
     let owner = controls.owner;
     let spacing = alert_spacing(theme, viewport);
-    let mut content = AlertContent { heading, body, responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, spacing, dialog, owner };
+    let mut content = AlertContent { heading: &heading, body: &body, responses: &responses, gap: ALERT_RESPONSE_GAP, stacked: false, spacing, dialog, owner };
     let widths = content.widths(out, theme, &style);
     let padding = spacing.inset * 2.0;
     let metrics = AlertMetrics {
@@ -1892,7 +1936,7 @@ fn paint_alert<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
         |width| content.heights(out, &style, width, false));
     let layout = frame.layout(content.heights(out, &style, frame.content_width(), false));
     DialogSurface {
-        class: CapyDialog::Alert, viewport, layout, role: Role::AlertDialog, author: "", label: heading, description: body,
+        class: CapyDialog::Alert, viewport, layout, role: Role::AlertDialog, author: "", label: &heading, description: &body,
         parent: a11y::ROOT_NODE_ID, dialog, initial_focus: responses[prompt.default_response()].node, modal: true,
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner,
         motion: view.motion(dialog, view.presentation),
@@ -1951,12 +1995,46 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     Some(bar_rect)
 }
 
-fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
-    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
-    (search, field): (&CommandSearchView, &ctk::TextField), view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
+enum SearchHostMode {
+    Floating { viewport: [f32; 2], placed: Rect, transform: TransformId },
+    Embedded { viewport: [f32; 2], rect: Rect, retiring: bool },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_command_search_with_mode<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    owner: O,
+    mount: MountId,
+    (search, field): (&CommandSearchView, &ctk::TextField),
+    loc: &Localizer,
+    theme: &CapyTheme,
+    mode: SearchHostMode,
 ) {
-    let viewport = view.viewport;
-    let placed = bounds_to_rect(COMMAND_SEARCH_STYLE.placement(viewport, view.area, false));
+    let (viewport, frame, transform) = match mode {
+        SearchHostMode::Floating { viewport, placed, transform } => (
+            viewport,
+            DialogFrame {
+                area: placed,
+                width: placed.width,
+                align: DialogAlign::Top,
+                inset: COMMAND_SEARCH_STYLE.inset as f32,
+                gap: COMMAND_SEARCH_STYLE.gap as f32,
+            },
+            transform,
+        ),
+        SearchHostMode::Embedded { viewport, rect, .. } => (
+            viewport,
+            DialogFrame {
+                area: rect,
+                width: rect.width,
+                align: DialogAlign::Fill,
+                inset: COMMAND_SEARCH_STYLE.inset as f32,
+                gap: COMMAND_SEARCH_STYLE.gap as f32,
+            },
+            TransformId::ROOT,
+        ),
+    };
     let default_in = loc.text(MessageId::NATIVE_SEARCH_SEARCH_COMMANDS);
     let input_label = search.parameter.as_ref().map_or(default_in.as_ref(), |p| p.label.as_str());
     let enter_value = loc.text(MessageId::NATIVE_SEARCH_ENTER_VALUE);
@@ -1965,37 +2043,837 @@ fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
         loc.text(MessageId::NATIVE_SEARCH_TITLE), loc.text(MessageId::NATIVE_SEARCH_CLOSE_SEARCH),
         loc.text(MessageId::COMMANDS_COMMANDS), loc.text(MessageId::NATIVE_SEARCH_NO_MATCHES),
     );
-    SearchDialog {
-        class: CapyDialog::Search, viewport,
-        frame: DialogFrame {
-            area: placed, width: placed.width, align: DialogAlign::Top,
-            inset: COMMAND_SEARCH_STYLE.inset as f32, gap: COMMAND_SEARCH_STYLE.gap as f32,
-        },
+    let dialog = SearchDialog {
+        class: CapyDialog::Search,
+        viewport,
+        frame,
         row_h: COMMAND_SEARCH_STYLE.row_height as f32,
-        field, unit: search.parameter.as_ref().and_then(|p| p.parameter.as_ref()).map_or("", |p| p.numeric.unit.as_str()),
-        detail: &search.detail, empty: no_matches.as_ref(),
-        dialog_title: title.as_ref(), input_label, placeholder, close_label: close.as_ref(),
-        results_label: results.as_ref(), selected: search.selected,
-        show_results: search.parameter.is_none(), result_count: search.results.len(),
-        scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard),
-        input_hit: controls.hit(OverlayPart::CommandSearchInput),
-        close_hit: controls.hit(OverlayPart::CommandSearchClose), owner: controls.owner,
-        transform: (view.transforms)(a11y::COMMAND_BAR_NODE_ID),
+        field,
+        unit: search.parameter.as_ref().and_then(|p| p.parameter.as_ref()).map_or("", |p| p.numeric.unit.as_str()),
+        detail: &search.detail,
+        empty: no_matches.as_ref(),
+        dialog_title: title.as_ref(),
+        input_label,
+        placeholder,
+        close_label: close.as_ref(),
+        results_label: results.as_ref(),
+        selected: search.selected,
+        show_results: search.parameter.is_none(),
+        result_count: search.results.len(),
+        scrim: reg_overlay(parts, mount, OverlayPart::DialogScrim),
+        card: reg_overlay(parts, mount, OverlayPart::DialogCard),
+        input_hit: reg_overlay(parts, mount, OverlayPart::CommandSearchInput),
+        close_hit: reg_overlay(parts, mount, OverlayPart::CommandSearchClose),
+        owner,
+        transform,
         ids: SearchDialogIds {
-            parent: a11y::DRAWING_WORKSPACE_ROOT_NODE_ID, dialog: a11y::COMMAND_BAR_NODE_ID,
+            parent: a11y::DRAWING_WORKSPACE_ROOT_NODE_ID,
+            dialog: a11y::COMMAND_BAR_NODE_ID,
             input: a11y::COMMAND_SEARCH_NODE_ID,
-            close: a11y::COMMAND_SEARCH_CLOSE_NODE_ID, results: a11y::COMMAND_RESULTS_NODE_ID,
+            close: a11y::COMMAND_SEARCH_CLOSE_NODE_ID,
+            results: a11y::COMMAND_RESULTS_NODE_ID,
             dialog_author: "command-bar",
-            input_author: "command-search", close_author: "command-search-close",
-            results_author: "command-results", result_prefix: "command-result-",
+            input_author: "command-search",
+            close_author: "command-search-close",
+            results_author: "command-results",
+            result_prefix: "command-result-",
         },
-    }.paint(out, theme, |index| {
+    };
+    let mut make_result = |index: usize| {
         let cmd = &search.results[index];
         let part = OverlayPart::CommandSearchResult(cmd.id.clone());
         let node = part.node().unwrap();
         SearchResult {
-            label: cmd.label.as_str(), shortcut: cmd.shortcut.as_str(), description: cmd.disabled_reason.as_deref().unwrap_or(&cmd.description),
-            checked: cmd.selected, enabled: cmd.enabled, hit: controls.hit(part), node,
+            label: cmd.label.as_str(),
+            shortcut: cmd.shortcut.as_str(),
+            description: cmd.disabled_reason.as_deref().unwrap_or(&cmd.description),
+            checked: cmd.selected,
+            enabled: cmd.enabled,
+            hit: reg_overlay(parts, mount, part),
+            node,
         }
+    };
+    match mode {
+        SearchHostMode::Floating { .. } => dialog.paint(out, theme, make_result),
+        SearchHostMode::Embedded { retiring: false, .. } => {
+            let _ = dialog.paint_embedded(out, theme, make_result);
+        }
+        SearchHostMode::Embedded { retiring: true, .. } => {
+            let layout = dialog.layout(out, theme);
+            let style = theme.dialog_style(CapyDialog::Search, out.tone, Interaction::default());
+            dialog.paint_body(out, theme, &style, layout, &mut make_result);
+        }
+    }
+}
+
+fn paint_command_search<O: Copy + Eq + std::hash::Hash, A, I: Hash, K>(
+    out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    search: (&CommandSearchView, &ctk::TextField), view: &DialogView<'_, I, K>, loc: &Localizer, theme: &CapyTheme,
+) {
+    let placed = bounds_to_rect(COMMAND_SEARCH_STYLE.placement(view.viewport, view.area, false));
+    let owner = controls.owner;
+    let mount = controls.id;
+    paint_command_search_with_mode(
+        out,
+        &mut controls.parts,
+        owner,
+        mount,
+        search,
+        loc,
+        theme,
+        SearchHostMode::Floating {
+            viewport: view.viewport,
+            placed,
+            transform: (view.transforms)(a11y::COMMAND_BAR_NODE_ID),
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_command_search_body<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    owner: O,
+    mount: MountId,
+    viewport: [f32; 2],
+    rect: Rect,
+    search: (&CommandSearchView, &ctk::TextField),
+    loc: &Localizer,
+    theme: &CapyTheme,
+    retiring: bool,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    paint_command_search_with_mode(
+        out,
+        parts,
+        owner,
+        mount,
+        search,
+        loc,
+        theme,
+        SearchHostMode::Embedded { viewport, rect, retiring },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn mount_edge_sheet_filter_footer<O: Copy + Eq + Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    owner: O,
+    mount: MountId,
+    theme: &CapyTheme,
+    footer: Rect,
+    bar: &CanvasBarView,
+    open_menu: Option<CanvasBarMenuId>,
+    parent: NodeId,
+    bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> Option<OverlayPart<A, I>>,
+) {
+    mount_edge_sheet_filter_footer_controls(
+        out,
+        owner,
+        theme,
+        footer,
+        bar,
+        open_menu,
+        ButtonParent::Node(parent),
+        "edge-sheet-filter-footer",
+        |context, target, enabled| {
+            let part = bind(context, target, enabled)?;
+            let node = part.node().expect("filter footer part node");
+            Some((reg_overlay(parts, mount, part), node))
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_page_form_scroll<O: Copy + Eq + Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    owner: O,
+    mount: MountId,
+    dialog: NodeId,
+    page: &PageDialog<'_, I, K>,
+    body_rect: Rect,
+    form_height: f32,
+    loc: &Localizer,
+    theme: &CapyTheme,
+    missing_images: &mut Vec<u64>,
+) {
+    let scroll_hit = reg_overlay(parts, mount, OverlayPart::DialogBody(page.scroll.key()));
+    let area = DialogScrollArea {
+        pool: page.pool,
+        key: page.scroll_key.clone(),
+        class: CapyClass,
+        viewport: body_rect,
+        content_height: form_height,
+        scrollbars: page.scrollbars,
+    };
+    let mut bind = |part: FormPart<I>, tip: &str| {
+        let ov = OverlayPart::Form(part);
+        let node = ov.node().expect("form parts have nodes");
+        (reg_overlay_tipped(parts, mount, ov, tip), node)
+    };
+    let (pool, slider_key) = (page.pool, page.slider_key);
+    let mut thumb = |ctx: &mut PaintCtx<'_, LocalHit, O>, part: FormPart<I>, track: Rect, fill: f32| {
+        ctx.slider_thumb(pool, slider_key(hash_key(part)), track, false, fill)
+    };
+    page.scroll.paint(out, theme, area, scroll_hit, |ctx, r| {
+        page.form.paint(
+            ctx,
+            theme,
+            r,
+            page.style,
+            &mut FormBinding {
+                owner,
+                parent: dialog,
+                clip: body_rect,
+                bind: &mut bind,
+                thumb: &mut thumb,
+                rows: None,
+                strip: None,
+                loc,
+                missing_images: Some(missing_images),
+                top_fade: false,
+            },
+        );
     });
+}
+
+fn page_alert_responses<'a, A, I: Copy + Hash, K>(
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    mount: MountId,
+    page: &'a PageDialog<'a, I, K>,
+) -> Vec<DialogResponse<'a, CapyButton>> {
+    page.start
+        .iter()
+        .chain(&page.end)
+        .chain(&page.footer.buttons)
+        .map(|button| {
+            let part = OverlayPart::Form(button.item);
+            let node = part.node().expect("form parts have nodes");
+            DialogResponse {
+                label: button.label,
+                class: alert_response(button.class),
+                node,
+                hit: reg_overlay(parts, mount, part),
+                enabled: button.enabled,
+            }
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_sheet_alert<'a, O: Copy + Eq + Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    owner: O,
+    viewport: [f32; 2],
+    theme: &CapyTheme,
+    class: CapyDialog,
+    dialog: NodeId,
+    heading: &'a str,
+    body: &'a str,
+    responses: &'a [DialogResponse<'a, CapyButton>],
+    natural_width: f32,
+    prefer_wide: bool,
+) -> (DialogStyle, AlertSpacing, AlertContent<'a, CapyButton, O>) {
+    let style = theme.dialog_style(class, out.tone, Interaction::default());
+    let spacing = alert_spacing(theme, viewport);
+    let mut content = AlertContent {
+        heading,
+        body,
+        responses,
+        gap: ALERT_RESPONSE_GAP,
+        stacked: false,
+        spacing,
+        dialog,
+        owner,
+    };
+    let widths = content.widths(out, theme, &style);
+    let pad = spacing.inset * 2.0;
+    let metrics = AlertMetrics {
+        minimum: widths.responses.iter().copied().fold(0.0, f32::max) + pad,
+        natural: widths.heading.max(widths.body).max(natural_width) + pad,
+        heading: widths.heading + pad,
+        responses: widths.responses,
+    };
+    content.stacked = layer_ui::alert_dialog_layout(
+        viewport,
+        &metrics,
+        theme.metrics.typography.body.size / layer_ui::UI_TEXT_PX,
+        prefer_wide,
+    )
+    .stacked;
+    (style, spacing, content)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_alert_slot_rects<O: Copy + Eq + Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    theme: &CapyTheme,
+    style: &DialogStyle,
+    content: &AlertContent<'_, CapyButton, O>,
+    area: Rect,
+    inset: f32,
+    has_body: bool,
+    measured_slots: Option<(f32, [f32; 2])>,
+    header_grip: Option<LocalHit>,
+    paint_body: impl FnOnce(&mut PaintCtx<'_, LocalHit, O>, &mut ctk::PartTable<OverlayPart<A, I>>, Rect),
+) {
+    let inner = area.inset(Edges::all(inset));
+    let width = inner.width.max(40.0);
+    let [h_msg, h_foot] = match measured_slots {
+        Some((measured_w, slots)) if (width - measured_w).abs() <= 0.5 => slots,
+        _ => {
+            let [h_msg, _, h_foot] = content.heights(out, style, width, has_body);
+            [h_msg, h_foot]
+        }
+    };
+    let header_r = Rect::new(inner.x, inner.y, inner.width, h_msg);
+    if let Some(grip) = header_grip
+        && !header_r.is_empty()
+    {
+        out.hit_unconditional(header_r, grip);
+    }
+    let footer_r = Rect::new(inner.x, (inner.max_y() - h_foot).max(header_r.max_y()), inner.width, h_foot);
+    let body_r = Rect::new(inner.x, header_r.max_y(), inner.width, (footer_r.y - header_r.max_y()).max(0.0));
+    if header_r.height > 0.0 {
+        content.paint(out, theme, style, DialogSlot::Header, header_r);
+    }
+    if body_r.height > 0.0 && has_body {
+        paint_body(out, parts, body_r);
+    }
+    if footer_r.height > 0.0 {
+        content.paint(out, theme, style, DialogSlot::Footer, footer_r);
+    }
+}
+
+struct SheetAlertFrameSpec<'a> {
+    dialog: NodeId,
+    author: &'a str,
+    heading: &'a str,
+    body: &'a str,
+    responses: &'a [DialogResponse<'a, CapyButton>],
+    initial: NodeId,
+    prefer_wide: bool,
+    body_height: f32,
+    has_body: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_gripless_alert_sheet<O: Copy + Eq + Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    owner: O,
+    mount: MountId,
+    phone: &PhoneLayout,
+    theme: &CapyTheme,
+    spec: &SheetAlertFrameSpec<'_>,
+    paint_body: impl FnOnce(&mut PaintCtx<'_, LocalHit, O>, &mut ctk::PartTable<OverlayPart<A, I>>, Rect),
+) {
+    let (style, spacing, content) = prepare_sheet_alert(
+        out,
+        owner,
+        phone.viewport,
+        theme,
+        CapyDialog::Alert,
+        spec.dialog,
+        spec.heading,
+        spec.body,
+        spec.responses,
+        0.0,
+        spec.prefer_wide,
+    );
+    let policy = phone.sheet_policy(PhoneSheetKind::Alert, None, false);
+    let inner_w = alert_inner_width(phone.viewport, &policy, spacing.inset);
+    let [msg_h, _, foot_h] = content.heights(out, &style, inner_w, spec.has_body);
+    let content_h = msg_h + spec.body_height + foot_h + spacing.inset * 2.0;
+    let sample = EdgeSheetSample::for_alert(phone.viewport, &policy, content_h, theme);
+    let full = Rect::from_size(phone.viewport);
+    out.declare(full).fill(theme.palette.scrim).finish();
+    out.hit_unconditional(full, reg_overlay(parts, mount, OverlayPart::DialogScrim));
+    let card_hit = reg_overlay(parts, mount, OverlayPart::DialogCard);
+    paint_edge_sheet(out, theme, &sample, None, GlassMode::CanvasBlur, |out, local| {
+        out.hit_unconditional(local.surface_rect(), card_hit);
+        out.with_modal_focus(
+            ctk::ModalFocus { scope: ctk::FocusScopeId::modal(spec.dialog), initial: spec.initial },
+            |out| {
+                paint_alert_slot_rects(
+                    out,
+                    parts,
+                    theme,
+                    &style,
+                    &content,
+                    local.content_rect,
+                    spacing.inset,
+                    spec.has_body,
+                    Some((inner_w, [msg_h, foot_h])),
+                    None,
+                    paint_body,
+                );
+            },
+        );
+    });
+    out.a11y_owned(Some(a11y::ROOT_NODE_ID), spec.dialog, owner, || {
+        let mut node = container_node(
+            Role::AlertDialog,
+            spec.author,
+            spec.heading,
+            ak_rect(sample.visible_rect),
+            Vec::new(),
+        );
+        node.set_modal();
+        if !spec.body.is_empty() {
+            node.set_description(spec.body);
+        }
+        node
+    });
+    out.set_base_rect(full, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_alert_prompt_sheet<O: Copy + Eq + Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    owner: O,
+    mount: MountId,
+    phone: &PhoneLayout,
+    loc: &Localizer,
+    theme: &CapyTheme,
+    prompt: &AlertPrompt,
+) {
+    let (heading, body, dialog, labels) = resolve_alert_prompt(prompt, loc);
+    let responses: Vec<_> = prompt
+        .responses::<A, I>()
+        .into_iter()
+        .zip(&labels)
+        .map(|(part, (label, class))| {
+            let node = part.node().expect("alert node");
+            DialogResponse {
+                label: label.as_str(),
+                class: alert_response(*class),
+                node,
+                hit: reg_overlay(parts, mount, part),
+                enabled: true,
+            }
+        })
+        .collect();
+    let initial = responses.get(prompt.default_response()).map_or(dialog, |r| r.node);
+    paint_gripless_alert_sheet(
+        out,
+        parts,
+        owner,
+        mount,
+        phone,
+        theme,
+        &SheetAlertFrameSpec {
+            dialog,
+            author: "",
+            heading: &heading,
+            body: &body,
+            responses: &responses,
+            initial,
+            prefer_wide: false,
+            body_height: 0.0,
+            has_body: false,
+        },
+        |_, _, _| {},
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_progress_sheet<O: Copy + Eq + Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    owner: O,
+    mount: MountId,
+    phone: &PhoneLayout,
+    theme: &CapyTheme,
+    progress: &ProgressDialog<'_>,
+) {
+    let responses: Vec<_> = progress
+        .cancel
+        .iter()
+        .map(|(label, job)| {
+            let part = OverlayPart::ProgressCancel { job: *job };
+            DialogResponse {
+                label,
+                class: alert_response(CapyButton::Standard),
+                node: part.node().expect("cancel node"),
+                hit: reg_overlay(parts, mount, part),
+                enabled: true,
+            }
+        })
+        .collect();
+    let dialog = a11y::PROGRESS_DIALOG_NODE_ID;
+    let bar_h = Progress::height(theme, out.tone);
+    paint_gripless_alert_sheet(
+        out,
+        parts,
+        owner,
+        mount,
+        phone,
+        theme,
+        &SheetAlertFrameSpec {
+            dialog,
+            author: "progress-dialog",
+            heading: &progress.progress.title,
+            body: "",
+            responses: &responses,
+            initial: responses.first().map_or(dialog, |r| r.node),
+            prefer_wide: false,
+            body_height: bar_h,
+            has_body: true,
+        },
+        |out, _, rect| {
+            progress.progress.paint(out, theme, rect, [dialog, a11y::PROGRESS_NODE_ID]);
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_page_alert_sheet<O: Copy + Eq + Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    owner: O,
+    mount: MountId,
+    phone: &PhoneLayout,
+    loc: &Localizer,
+    theme: &CapyTheme,
+    layer: usize,
+    page: &PageDialog<'_, I, K>,
+    missing_images: &mut Vec<u64>,
+) {
+    let dialog = a11y::page_dialog_node(layer);
+    let responses = page_alert_responses(parts, mount, page);
+    let own = &responses[..usize::from(page.start.is_some()) + usize::from(page.end.is_some())];
+    let initial = own
+        .iter()
+        .rev()
+        .find(|r| r.enabled && r.class != CapyButton::Destructive)
+        .or(responses.first())
+        .map_or(dialog, |r| r.node);
+    let spacing = alert_spacing(theme, phone.viewport);
+    let policy = phone.sheet_policy(PhoneSheetKind::Alert, None, false);
+    let inner_w = alert_inner_width(phone.viewport, &policy, spacing.inset);
+    let has_child = !page.form.blocks.is_empty();
+    let form_h = if has_child { page.form.height(out, theme, inner_w, page.style) } else { 0.0 };
+    paint_gripless_alert_sheet(
+        out,
+        parts,
+        owner,
+        mount,
+        phone,
+        theme,
+        &SheetAlertFrameSpec {
+            dialog,
+            author: "page-dialog",
+            heading: page.title,
+            body: "",
+            responses: &responses,
+            initial,
+            prefer_wide: matches!(page.intent.frame, layer_ui::DialogFrame::Alert { prefer_wide: true }),
+            body_height: form_h,
+            has_body: has_child,
+        },
+        |out, parts, rect| {
+            paint_page_form_scroll(
+                out,
+                parts,
+                owner,
+                mount,
+                dialog,
+                page,
+                rect,
+                form_h,
+                loc,
+                theme,
+                missing_images,
+            );
+        },
+    );
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredCanvasPanel {
+    pub extent: f32,
+    style: DialogStyle,
+    spacing: AlertSpacing,
+    stacked: bool,
+    has_child: bool,
+    inner_width: f32,
+    form_height: f32,
+    slot_heights: [f32; 2],
+}
+
+pub fn measure_canvas_panel<O: Copy + Eq + Hash, I: Copy + Eq + Hash, K>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    owner: O,
+    phone: &PhoneLayout,
+    policy: &PhoneSheetPolicy,
+    theme: &CapyTheme,
+    page: &PageDialog<'_, I, K>,
+) -> MeasuredCanvasPanel {
+    let style = theme.dialog_style(CapyDialog::Sheet, out.tone, Interaction::default());
+    let spacing = alert_spacing(theme, phone.viewport);
+    let probe_mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+    let responses: Vec<_> = page
+        .start
+        .iter()
+        .chain(&page.end)
+        .chain(&page.footer.buttons)
+        .map(|button| DialogResponse {
+            label: button.label,
+            class: alert_response(button.class),
+            node: a11y::page_dialog_node(0),
+            hit: LocalHit::probe(probe_mount, 0),
+            enabled: button.enabled,
+        })
+        .collect();
+    let mut content = AlertContent {
+        heading: page.title,
+        body: "",
+        responses: &responses,
+        gap: ALERT_RESPONSE_GAP,
+        stacked: false,
+        spacing,
+        dialog: a11y::page_dialog_node(0),
+        owner,
+    };
+    let widths = content.widths(out, theme, &style);
+    let pad = spacing.inset * 2.0;
+    let natural_form_w = page.form.natural_width(out, theme, page.style);
+    let metrics = AlertMetrics {
+        minimum: widths.responses.iter().copied().fold(0.0, f32::max) + pad,
+        natural: widths.heading.max(natural_form_w) + pad,
+        heading: widths.heading + pad,
+        responses: widths.responses,
+    };
+    let stacked = layer_ui::alert_dialog_layout(
+        phone.viewport,
+        &metrics,
+        theme.metrics.typography.body.size / layer_ui::UI_TEXT_PX,
+        false,
+    )
+    .stacked;
+    content.stacked = stacked;
+    let inner_width = sheet_inner_width(policy, spacing.inset);
+    let has_child = !page.form.blocks.is_empty();
+    let [msg_h, _, foot_h] = content.heights(out, &style, inner_width, has_child);
+    let form_height = if has_child { page.form.height(out, theme, inner_width, page.style) } else { 0.0 };
+    let content_w = metrics.natural.max(metrics.minimum);
+    let content_h = msg_h + form_height + foot_h + pad;
+    let extent = sheet_natural_extent(policy, content_w, content_h, 0.0, theme);
+    MeasuredCanvasPanel {
+        extent,
+        style,
+        spacing,
+        stacked,
+        has_child,
+        inner_width,
+        form_height,
+        slot_heights: [msg_h, foot_h],
+    }
+}
+
+pub fn measure_canvas_panel_extent<O: Copy + Eq + Hash, I: Copy + Eq + Hash, K>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    owner: O,
+    phone: &PhoneLayout,
+    policy: &PhoneSheetPolicy,
+    theme: &CapyTheme,
+    page: &PageDialog<'_, I, K>,
+) -> f32 {
+    measure_canvas_panel(out, owner, phone, policy, theme, page).extent
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_canvas_panel_body<O: Copy + Eq + Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    parts: &mut ctk::PartTable<OverlayPart<A, I>>,
+    owner: O,
+    mount: MountId,
+    loc: &Localizer,
+    theme: &CapyTheme,
+    dialog: NodeId,
+    page: &PageDialog<'_, I, K>,
+    measured: &MeasuredCanvasPanel,
+    body_rect: Rect,
+    header_grip: Option<LocalHit>,
+    missing_images: &mut Vec<u64>,
+) {
+    let responses = page_alert_responses(parts, mount, page);
+    let content = AlertContent {
+        heading: page.title,
+        body: "",
+        responses: &responses,
+        gap: ALERT_RESPONSE_GAP,
+        stacked: measured.stacked,
+        spacing: measured.spacing,
+        dialog,
+        owner,
+    };
+    let inner_w = (body_rect.width - measured.spacing.inset * 2.0).max(40.0);
+    let form_h = if !measured.has_child {
+        0.0
+    } else if (inner_w - measured.inner_width).abs() <= 0.5 {
+        measured.form_height
+    } else {
+        page.form.height(out, theme, inner_w, page.style)
+    };
+    paint_alert_slot_rects(
+        out,
+        parts,
+        theme,
+        &measured.style,
+        &content,
+        body_rect,
+        measured.spacing.inset,
+        measured.has_child,
+        Some((measured.inner_width, measured.slot_heights)),
+        header_grip,
+        |out, parts, rect| {
+            paint_page_form_scroll(
+                out,
+                parts,
+                owner,
+                mount,
+                dialog,
+                page,
+                rect,
+                form_h,
+                loc,
+                theme,
+                missing_images,
+            );
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use layer_ui::{
+        CanvasBarItem, CanvasBarKind, CanvasBarPlacement, CommandId, CommandState, ToolOption,
+        UiLanguage,
+    };
+
+    struct Probe<F>(Option<F>);
+
+    impl<F: FnOnce(&mut PaintCtx<'_, LocalHit, u8>)> ctk::Component for Probe<F> {
+        type Key = u8;
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        type Target = LocalHit;
+        type Msg = ();
+        fn key(&self) -> u8 { 0 }
+        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
+            if let Some(f) = self.0.take() {
+                f(out);
+            }
+        }
+    }
+
+    #[test]
+    fn edge_sheet_filter_footer_disables_absent_actions_instead_of_substituting_undo() {
+        let theme = CapyTheme::dark_default();
+        let bar = CanvasBarView {
+            context: CanvasBarContext { generation: 3, kind: CanvasBarKind::Settings },
+            key: None,
+            label: Some("Blur".to_owned()),
+            items: vec![CanvasBarItem {
+                option: ToolOption::Choice {
+                    id: "filter-scope",
+                    label: std::sync::Arc::from("Scope"),
+                    segmented: false,
+                    labeled: false,
+                    columns: None,
+                    beside: None,
+                    before: None,
+                    heading: None,
+                    items: vec![layer_ui::ToolSetItem {
+                        label: std::sync::Arc::from("Layer"),
+                        icon: "",
+                        tooltip: Some(std::sync::Arc::from("Layer")),
+                        selected: true,
+                        enabled: true,
+                        disabled_reason: None,
+                        action: layer_ui::UiAction::Invoke { command: CommandId::DrawingBrush },
+                        tap_action: None,
+                        preview: None,
+                        changed: false,
+                    }],
+                },
+                label: std::sync::Arc::from("Layer"),
+                accent: false,
+                menu: None,
+                icon: None,
+                icon_only: false,
+                separated: false,
+                setting: None,
+            }],
+            entries: Vec::new(),
+            completion: vec![CanvasBarItem {
+                option: ToolOption::Action {
+                    state: CommandState {
+                        id: CommandId::Crop,
+                        checkable: false,
+                        icon: Some("window-close-symbolic"),
+                        label: std::sync::Arc::from("Cancel"),
+                        enabled: true,
+                        disabled_reason: None,
+                        selected: false,
+                        shortcut: String::new(),
+                        tooltip: "Cancel".to_owned(),
+                        bindings: Vec::new(),
+                    },
+                    checkable: false,
+                },
+                label: std::sync::Arc::from(""),
+                accent: false,
+                menu: None,
+                icon: Some("window-close-symbolic"),
+                icon_only: true,
+                separated: false,
+                setting: None,
+            }],
+            placement: CanvasBarPlacement::BottomEdge,
+            anchor: None,
+        };
+        let mount = MountId::new(ctk::WidgetId::next(), ctk::MountGeneration::INITIAL);
+        let mut parts: ctk::PartTable<OverlayPart<CommandId, ()>> = ctk::PartTable::new();
+        let mut comps = ctk::Components::new();
+        comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+            mount_edge_sheet_filter_footer(
+                ctx,
+                &mut parts,
+                0,
+                mount,
+                &theme,
+                Rect::new(8.0, 700.0, 374.0, 48.0),
+                &bar,
+                None,
+                a11y::page_dialog_node(0),
+                |context, target, enabled| match target {
+                    CanvasBarTarget::Menu(id) => Some(OverlayPart::CanvasBarMenu {
+                        key: hash_key(("test-menu", id)),
+                        context,
+                        id,
+                        enabled,
+                    }),
+                    CanvasBarTarget::Command(_) | CanvasBarTarget::Segment { .. } => None,
+                },
+            );
+        })));
+        let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), [390.0, 844.0], 1.0, 0.0);
+        let mut target = assembly.splice_target();
+        comps.build_scene(&(), [390.0, 844.0], 1.0, &mut target);
+
+        assert!(parts.find_hit(mount, |p| matches!(p, OverlayPart::CanvasBarMenu { id: CanvasBarMenuId::Choice("filter-scope"), .. })).is_some());
+        assert!(parts.find_hit(mount, |p| matches!(p, OverlayPart::CanvasBarAction { action: CommandId::Undo, .. })).is_none());
+        assert!(parts.find_hit(mount, |p| matches!(p, OverlayPart::CanvasBarAction { .. })).is_none());
+        let _ = Localizer::shared(UiLanguage::English);
+    }
 }

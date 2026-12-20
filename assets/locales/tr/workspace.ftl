@@ -696,7 +696,7 @@ workspace-phone-swap-sides = Tarafları değiştir
 workspace-phone-title-bar-unavailable = Telefon düzeninde başlık çubuğu düzenlenemez
 workspace-launch-window-size = Başlangıç pencere boyutu
 
-workspace-phone-tool-limit = Telefon araç çubuğu en fazla on araç alabilir.
+workspace-phone-tool-limit = Telefon araç çubuğu en fazla 21 araç alabilir.
 
 workspace-reset-phone-confirm = Bu çalışma alanının başlangıçtaki telefon araç çubuğunu geri yükleyin. Geri yüklemeyi { $menu } → { $undo } ile geri alabilirsiniz.
 workspace-tool-description-duplicate-vector-paths = Etkin vektör katmanındaki seçili yolları çoğaltır.

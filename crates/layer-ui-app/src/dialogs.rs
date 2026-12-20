@@ -58,6 +58,7 @@ pub enum DialogItem {
     ImportReportLayers(ImportReportGroup, usize), ImportReportExtras(ImportReportGroup), ImportReportClearNotes,
     ImportSummaryGroup(GalleryImportGroupKind), ImportSummaryItems(GalleryImportGroupKind),
     ImportSummaryShowAll(GalleryImportGroupKind), ImportSummaryMutedRow,
+    SheetGrip,
 }
 
 mod color_form;

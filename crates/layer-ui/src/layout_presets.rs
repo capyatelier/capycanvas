@@ -3,31 +3,89 @@
 use super::*;
 use crate::HeaderLayout;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkspacePreset {
+    #[default]
     Painter,
     Illustrator,
     Photographer,
 }
 
 impl WorkspacePreset {
-    pub fn phone_controls(self) -> &'static [ToolbarControl] {
-        use crate::{CommandId as C, ToolSlotId as S};
-        use ToolbarControl::{Color, Command as T, Panel as P, ToolSlot as Slot};
+    pub fn for_workspace_id(id: &str) -> Self {
+        match id {
+            "builtin:workspace:illustrator" => Self::Illustrator,
+            "builtin:workspace:photographer" => Self::Photographer,
+            _ => Self::Painter,
+        }
+    }
+
+    pub fn from_workspace_id(id: &str) -> Self {
+        Self::for_workspace_id(id)
+    }
+
+    pub fn phone_grid_tiles(self) -> &'static [crate::PhoneTileKind] {
+        use crate::{CommandId as C, Panel as P, PhoneTileKind as K, ToolSlotId as S};
+        use ToolbarControl::{Color, Command as T, Panel, ToolSlot as Slot};
         match self {
             Self::Painter => &[
-                T { command: C::Pen }, T { command: C::Pencil }, Slot { slot: S::Paint },
-                T { command: C::Sculpt }, T { command: C::Eraser }, Slot { slot: S::Bucket },
-                T { command: C::ScaleRotate }, P { panel: Panel::Layers }, Color,
+                K::Capy,
+                K::Control(T { command: C::Gallery }),
+                K::Menu,
+                K::Control(T { command: C::DrawingBrush }),
+                K::Control(T { command: C::Eraser }),
+                K::Control(Color),
             ],
             Self::Illustrator => &[
-                T { command: C::Select }, Slot { slot: S::Operation },
-                T { command: C::DrawingBrush }, T { command: C::Sculpt }, T { command: C::Eraser }, Slot { slot: S::Bucket }, P { panel: Panel::Layers }, Color,
+                K::Capy,
+                K::Control(T { command: C::Gallery }),
+                K::Menu,
+                K::Control(Panel { panel: P::Adjustments }),
+                K::Control(T { command: C::Select }),
+                K::Control(T { command: C::ScaleRotate }),
+                K::Control(T { command: C::DrawingBrush }),
+                K::Control(Slot { slot: S::Blend }),
+                K::Control(T { command: C::Eraser }),
+                K::Control(Slot { slot: S::Fill }),
+                K::Control(Panel { panel: P::Layers }),
+                K::Control(Color),
             ],
             Self::Photographer => &[
-                P { panel: Panel::Adjustments }, T { command: C::Select }, Slot { slot: S::Operation },
-                T { command: C::DrawingBrush }, Slot { slot: S::PhotoRetouch }, T { command: C::Eraser }, P { panel: Panel::Layers }, Color,
+                K::Capy,
+                K::Control(T { command: C::Gallery }),
+                K::Menu,
+                K::Control(Panel { panel: P::Adjustments }),
+                K::Control(T { command: C::Select }),
+                K::Control(T { command: C::Crop }),
+                K::Control(T { command: C::DrawingBrush }),
+                K::Control(Slot { slot: S::PhotoRetouch }),
+                K::Control(T { command: C::Eraser }),
+                K::Control(Slot { slot: S::PhotoFill }),
+                K::Control(Panel { panel: P::Layers }),
+                K::Control(Color),
             ],
+        }
+    }
+
+    pub const fn phone_tool_settings_bar(self) -> bool {
+        !matches!(self, Self::Painter)
+    }
+
+    pub fn phone_grid_preset(self) -> crate::PhoneGridLayout {
+        self.phone_grid_from(1)
+    }
+
+    pub fn phone_grid_from(self, first_id: u32) -> crate::PhoneGridLayout {
+        let start = first_id.max(1);
+        crate::PhoneGridLayout {
+            tiles: self
+                .phone_grid_tiles()
+                .iter()
+                .enumerate()
+                .map(|(index, &kind)| crate::PhoneGridTile::new(start.saturating_add(index as u32), kind))
+                .collect(),
+            tool_settings_bar: self.phone_tool_settings_bar(),
         }
     }
     pub const ALL: [Self; 3] = [Self::Painter, Self::Illustrator, Self::Photographer];
@@ -59,7 +117,6 @@ impl WorkspacePreset {
                 let mut layout = Self::painter_layout(platform);
                 layout.gallery_placed = true;
                 layout.resolve_settings_defaults(self);
-                layout.resolve_phone_defaults(self).expect("phone toolbar defaults");
                 return layout;
             },
             Self::Illustrator => {
@@ -129,7 +186,6 @@ impl WorkspacePreset {
         }
         layout.gallery_placed = true;
         layout.resolve_settings_defaults(self);
-        layout.resolve_phone_defaults(self).expect("phone toolbar defaults");
         layout
     }
 
@@ -396,8 +452,8 @@ impl DockLayout {
     /// Ordinary open/close remains transient; Photo uses a fixed outer column.
     pub(crate) fn open_default_columns(&mut self, platform: crate::Platform) {
         if self.collapsed.len() == 1
-            && Self::canonical_for_equality(self)
-                == Self::canonical_for_equality(&WorkspacePreset::Illustrator.layout(platform))
+            && Self::canonical_for_desktop_equality(self)
+                == Self::canonical_for_desktop_equality(&WorkspacePreset::Illustrator.layout(platform))
         {
             for stack in &mut self.column_stacks {
                 if self.collapsed.iter().any(|c| c.root == stack.column) {

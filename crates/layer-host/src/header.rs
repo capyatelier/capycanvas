@@ -104,6 +104,7 @@ mod tests {
     #[test]
     fn native_capture_uses_shared_preview_and_never_persists_motion_or_cancellation() {
         let mut host = NativeHost::new(Platform::Android).unwrap();
+        host.resize(1400, 900, 1.).unwrap();
         host.dispatch(UiAction::RestoreWorkspace {
             workspace: Box::new(WorkspaceState::for_platform(Platform::Android)),
         })

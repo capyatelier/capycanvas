@@ -212,6 +212,7 @@ pub(crate) fn wrap_settings_bar_update(context: Option<layer_ui::CanvasBarContex
     update.flat_map(|intent| Update::intent(match intent {
         AppIntent::Session(crate::panels::SessionCommand::Ui(action)) => AppIntent::from(match action {
             a @ (UiAction::CanvasBarEdit { .. } | UiAction::GradientColorMenu { .. } | UiAction::PropertyColorMenu { .. }
+                | UiAction::Phone { .. }
                 | UiAction::Customize { action: CustomizationAction::SetBarSettings { .. } | CustomizationAction::ResetBarSettings { .. } | CustomizationAction::SetSettingsBarPosition { .. } }) => a,
             other => UiAction::CanvasBarEdit { context, action: Box::new(other) },
         }),
@@ -1013,6 +1014,12 @@ impl PanelModule for ToolSettingsPanel {
         if let PanelEvent::Activate { part: PanelPart::LocalButton { key }, ctx, .. } = &event {
             if *key == SETTINGS_BAR_MORE_KEY && let Some(tool_key) = ctx.snapshot
                 .and_then(|s| s.bar_view(CanvasBarSlot::Settings)).and_then(|b| b.key.as_deref()) {
+                if ctx.phone_active && !tool_key.starts_with("filter/") {
+                    let _ = self.bar_editor.close();
+                    return Update::intent(AppIntent::from(UiAction::Phone {
+                        action: layer_ui::PhoneAction::Panel { panel: Panel::ToolSettings },
+                    })).with_rebuild();
+                }
                 let target = BarPopoverTarget::Settings(hash_key(tool_key));
                 let same = self.bar_editor.open_key() == Some(target);
                 let _ = self.bar_editor.close();
@@ -3221,6 +3228,7 @@ mod tests {
         let phone_vp = [390.0, 844.0];
         s.set_viewport(phone_vp, [390, 844]).unwrap();
         sync_sketch(&mut s, &mut host, &mut snap, &mut rev, phone_vp, [
+            UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
             UiAction::Customize {
                 action: CustomizationAction::SetBarSettings {
                     key: "select/tonal".into(),
@@ -4004,6 +4012,9 @@ mod tests {
         let phone_vp = [390.0, 844.0];
         let (mut ps, mut phost, mut psnap, mut prev) = sketch_host(phone_vp);
         ps.set_viewport(phone_vp, [390, 844]).unwrap();
+        sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, [
+            UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
+        ]);
         let families = [
             ("paint", layer_core::DefaultBrushPreset::Paintbrush as u32),
             ("pen", layer_core::DefaultBrushPreset::GPen as u32),
@@ -4045,15 +4056,18 @@ mod tests {
                 ]);
                 let before_layers = s.state().layers.len();
                 let before_undo = s.engine().undo_len();
-                let choice_action = if vp[0] < 500.0 {
+                let choice_actions = if vp[0] < 500.0 {
                     sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [
                         UiAction::Phone { action: layer_ui::PhoneAction::Picker { picker: layer_ui::DrawerPicker::Filters } },
                     ]);
-                    UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } }
+                    vec![
+                        UiAction::Effect { action: EffectAction::TryFilter { effect: "gaussian_blur".into() } },
+                        UiAction::Customize { action: CustomizationAction::CloseExpanded },
+                    ]
                 } else {
-                    s.state().adjustments.iter().find(|c| c.id.as_ref() == "gaussian_blur").unwrap().action.clone()
+                    vec![s.state().adjustments.iter().find(|c| c.id.as_ref() == "gaussian_blur").unwrap().action.clone()]
                 };
-                sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, [choice_action]);
+                sync_sketch(&mut s, &mut host, &mut snap, &mut rev, vp, choice_actions);
                 assert!(s.has_filter_trial());
                 assert_eq!(s.state().layers.len(), before_layers);
 
@@ -4178,7 +4192,8 @@ mod tests {
         let phone_vp = [390.0, 844.0];
         let (mut s, mut host, mut snap, mut rev) = sketch_host(phone_vp);
         s.set_viewport(phone_vp, [390, 844]).unwrap();
-        open_and_check(&mut s, &mut host, &mut snap, &mut rev, phone_vp, Vec::new(), true, false, "phone brush");
+        open_and_check(&mut s, &mut host, &mut snap, &mut rev, phone_vp,
+            vec![UiAction::Effect { action: EffectAction::TryFilter { effect: "hue_saturation".into() } }], false, false, "phone filter");
 
         let tablet_vp = [1024.0, 768.0];
         let mut s = UiSession::blank_localized(TestRenderer, [1024, 768], Platform::Android, Localizer::shared(UiLanguage::English)).unwrap();
@@ -4419,14 +4434,16 @@ mod tests {
         let (mut ps, mut phost, mut psnap, mut prev) = sketch_host(phone_vp);
         ps.set_viewport(phone_vp, [390, 844]).unwrap();
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, [
+            UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
             UiAction::Invoke { command: CommandId::Fill },
         ]);
         let (_, pmore) = a11y_bounds(&mut phost, "settings-bar-more").expect("phone more button");
         let popen = click_center(&mut phost, pmore, 100);
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, popen.into_ui_actions());
         assert!(a11y_bounds(&mut phost, "settings-bar-position-top-left").is_none(), "phone omits position row");
-        let pclose = click_center(&mut phost, pmore, 150);
-        sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, pclose.into_ui_actions());
+        sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, [
+            UiAction::Customize { action: CustomizationAction::CloseExpanded },
+        ]);
         let (_, pbar) = a11y_bounds(&mut phost, "settings-bar").expect("phone settings bar bounds");
         let pgrab = settings_bar_gap(&psnap, pbar);
         let _ = phost.dispatch_pointer(PointerEvent::touch(1, PointerPhase::Down, pgrab, phone_vp, 200_000_000));
@@ -5023,6 +5040,9 @@ mod tests {
             session_a.restore_editing(layer_ui::EditingState::restore(&saved_editing, &loc)).unwrap();
             session_a.adopt_workspace(sketch()).unwrap();
             let _ = session_a.finish_workspace_startup();
+            if vp[0].min(vp[1]) < 480.0 {
+                let _ = session_a.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar });
+            }
             session_a.set_host_attention(true);
 
             let mut host = WorkspaceHost::with_platform(Platform::Web);
@@ -5233,6 +5253,7 @@ mod tests {
         let (mut ps, mut phost, mut psnap, mut prev) = sketch_host(phone_vp);
         ps.set_viewport(phone_vp, [390, 844]).unwrap();
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, [
+            UiAction::Invoke { command: CommandId::ShowToolSettingsBar },
             UiAction::Invoke { command: CommandId::Fill },
         ]);
         let (_, pmore) = a11y_bounds(&mut phost, "settings-bar-more").expect("phone more button");
@@ -5248,7 +5269,11 @@ mod tests {
         assert!(!popover_open(&phost), "phone drag off ... does not open menu");
         let ptap = click_center(&mut phost, pmore, 200_000_000);
         sync_sketch(&mut ps, &mut phost, &mut psnap, &mut prev, phone_vp, ptap.into_ui_actions());
-        assert!(popover_open(&phost), "phone tap on ... still opens menu");
+        assert!(!popover_open(&phost), "phone tap on ... opens sheet rather than desktop popover");
+        assert!(
+            ps.state().customization.drawer.as_ref().is_some_and(|d| d.columns.iter().flatten().any(|&p| p == Panel::ToolSettings)),
+            "phone tap on ... opens full ToolSettings sheet"
+        );
     }
 
     #[test]
@@ -5321,7 +5346,7 @@ mod tests {
             s.adopt_workspace(sketch()).unwrap();
             let _ = s.finish_workspace_startup();
             s.set_host_attention(true);
-            if !bar_on {
+            if s.state().settings_bar.is_some() != bar_on {
                 s.dispatch(UiAction::Invoke { command: CommandId::ShowToolSettingsBar }).unwrap();
             }
             if pos != layer_ui::SettingsBarPosition::BottomCenter {

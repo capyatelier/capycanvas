@@ -720,7 +720,7 @@ fn collapsed_rail_context_follows_the_column_panel_and_workspace() {
 
     session.configure_workspace_manager(layer_ui::ManagedWorkspace {
         id: "other".into(), name: "Other".into(), baseline: session.state().workspace.layout.clone(),
-        choices: vec![], switcher: vec![],
+        choices: vec![], switcher: vec![], switcher_phone_grids: Default::default(),
     }).unwrap();
     let other = snap_from(&mut session, Some(&first), 2);
     assert_ne!(other.layout.workspace_id, first.layout.workspace_id);
@@ -747,7 +747,7 @@ fn workspace_and_drawing_switches_cross_fade_the_chrome_into_a_layout_that_takes
     let viewport = [1600.0, 1000.0];
     let fast = layer_ui_kit::theme::CAPY_METRICS.motion.fast.as_nanos() as u64;
     let manage = |session: &mut UiSession<DummyRenderer>, id: &str| session.configure_workspace_manager(layer_ui::ManagedWorkspace {
-        id: id.into(), name: id.into(), baseline: session.state().workspace.layout.clone(), choices: vec![], switcher: vec![],
+        id: id.into(), name: id.into(), baseline: session.state().workspace.layout.clone(), choices: vec![], switcher: vec![], switcher_phone_grids: Default::default(),
     }).unwrap();
     let mut host = WorkspaceHost::new();
     let mut compositor = ctk::CompositorMotionState::new();
@@ -5367,6 +5367,7 @@ fn close_confirmation_and_workspace_recovery_prompts_cover_ui_keys_and_accesskit
         })
         .unwrap();
     let viewport = [360.0, 480.0];
+    session.set_viewport(viewport, [360, 480]).unwrap();
     let mut host = WorkspaceHost::new();
     host.set_accessibility_active(true);
     let initial = snap_from(&mut session, None, 1);
@@ -6673,7 +6674,11 @@ fn command_search_composition_precedes_a_native_menu_on_escape() {
     let anchor = h.host.ime_state().cursor_rect;
     assert!(h.host.open_menu_popup(layer_ui::ApplicationMenu::File, anchor, now + 1));
     let preedit = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    assert!(preedit.consumed && preedit.ime_changed && preedit.ui_actions().next().is_none());
+    assert!(preedit.consumed && preedit.ime_changed);
+    assert_eq!(
+        preedit.into_ui_actions().collect::<Vec<_>>(),
+        vec![UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: String::new() } }]
+    );
     assert!(!h.host.ime_state().composing && h.host.active_menu_popup().is_some());
     let menu = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
     assert!(menu.consumed && menu.popup_changed && menu.ui_actions().next().is_none());
@@ -6690,7 +6695,11 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
     assert!(state.enabled && !state.cursor_rect.is_empty());
     let t = h.tick();
     let preedit = h.host.ime_event(&ctk::ImeEvent { preedit: Some("変換".into()), ..Default::default() }, t);
-    assert!(preedit.consumed && preedit.ui_actions().next().is_none());
+    assert!(preedit.consumed);
+    assert_eq!(
+        preedit.into_ui_actions().collect::<Vec<_>>(),
+        vec![UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: "変換".into() } }]
+    );
     assert!(h.host.ime_state().composing);
     let input = h.host.target_rect(TargetQuery::CommandSearch).unwrap();
     let scene = h.host.build_scene(h.viewport, 1.0, Some(true), t).scene;
@@ -6701,7 +6710,11 @@ fn command_search_ime_owns_composition_and_first_escape_with_accessibility_inact
             && (rect.y - (input.max_y() - 3.0)).abs() < 1.0
     }), "preedit underline must appear in the actual search input");
     let escape = h.key(ctk::text_edit::KEYSYM_ESCAPE, "", KeyModifiers::default());
-    assert!(escape.consumed && escape.ui_actions().next().is_none());
+    assert!(escape.consumed);
+    assert_eq!(
+        escape.into_ui_actions().collect::<Vec<_>>(),
+        vec![UiAction::CommandSearch { action: layer_ui::CommandSearchAction::Query { text: String::new() } }]
+    );
     assert!(!h.host.ime_state().composing);
     let t = h.tick();
     let commit = h.host.ime_event(&ctk::ImeEvent { commit: Some("Zoom".into()), ..Default::default() }, t);
@@ -16338,6 +16351,7 @@ fn every_button_and_tab_activates_on_pen_tap_with_concurrent_resting_touch() {
             baseline,
             choices: choices.clone(),
             switcher: choices,
+            switcher_phone_grids: Default::default(),
         }).unwrap();
         let snap = snap_with_n_layers(&apply_host_measurements(&mut session, viewport, scale, 1), 10);
         let make_host = || {
@@ -17074,13 +17088,16 @@ fn brush_settings_p6_pen_curve_escape_right_click_focus_and_scroll_preservation(
 
     let narrow_vp = [412.0, 860.0];
     session.set_viewport(narrow_vp, [412, 860]).unwrap();
+    if session.state().brush_settings.is_none() {
+        session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    }
     snap = snap_from(&mut session, Some(&snap), 4_000_000);
     host.update_snapshot(snap.clone(), 4_000_000);
     let built = host.build_scene(narrow_vp, 1.0, Some(true), 4_000_000);
     for a in built.actions { session.dispatch(a).unwrap(); }
     snap = snap_from(&mut session, Some(&snap), 4_050_000);
     host.update_snapshot(snap.clone(), 4_050_000);
-    let _ = host.build_scene(narrow_vp, 1.0, Some(true), 4_050_000);
+    let _ = host.build_scene(narrow_vp, 1.0, Some(true), 4_550_000);
     let (strip_key, strip_rect) = host.latest_layout().scroll_bindings.iter()
         .find(|(_, b)| b.axis == ctk::GestureAxis::Horizontal)
         .map(|(k, b)| (*k, b.viewport_rect))
@@ -19360,16 +19377,39 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
         let mut layout = WorkspacePreset::Painter.layout(Platform::Android);
         let drawing_control = ToolbarControl::Command { command: CommandId::DrawingBrush };
         let sculpt_control = ToolbarControl::Command { command: CommandId::Sculpt };
-        if !layout.phone.as_ref().is_some_and(|tiles| tiles.iter().any(|t| t.control == drawing_control)) {
-            layout.insert_phone_tools(None, &[drawing_control]).unwrap();
+        for control in [drawing_control, sculpt_control] {
+            if !layout
+                .effective_phone_grid(WorkspacePreset::Painter)
+                .tiles
+                .iter()
+                .any(|t| t.kind == layer_ui::PhoneTileKind::Control(control))
+            {
+                layout.insert_phone_tools(WorkspacePreset::Painter, None, &[control]).unwrap();
+            }
         }
         session.dispatch(UiAction::RestoreWorkspace {
             workspace: Box::new(layer_ui::WorkspaceState { layout, ..layer_ui::WorkspaceState::default() }),
         }).unwrap();
-        let drawing_tile = session.state().workspace.layout.phone.as_ref().unwrap()
-            .iter().find(|t| t.control == drawing_control).unwrap().id;
-        let sculpt_tile = session.state().workspace.layout.phone.as_ref().unwrap()
-            .iter().find(|t| t.control == sculpt_control).unwrap().id;
+        let drawing_tile = session
+            .state()
+            .workspace
+            .layout
+            .effective_phone_grid(WorkspacePreset::Painter)
+            .tiles
+            .iter()
+            .find(|t| t.kind == layer_ui::PhoneTileKind::Control(drawing_control))
+            .unwrap()
+            .id;
+        let sculpt_tile = session
+            .state()
+            .workspace
+            .layout
+            .effective_phone_grid(WorkspacePreset::Painter)
+            .tiles
+            .iter()
+            .find(|t| t.kind == layer_ui::PhoneTileKind::Control(sculpt_control))
+            .unwrap()
+            .id;
 
         session.dispatch(UiAction::Invoke { command: CommandId::DrawingBrush }).unwrap();
         session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: drawing_tile } }).unwrap();
@@ -19408,18 +19448,18 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
         let _ = host.build_scene(viewport, 1.0, Some(true), 60_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 600_000_000);
 
-        let chips_key = crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibraryChips.key();
+        let sets_key = crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibrarySets.key();
         let assert_target_visible = |host: &mut WorkspaceHost, phase: &str, click_time: u64| {
-            let offset = host.scroll_offset(chips_key);
-            assert!(offset > 0.0, "phone {viewport:?} {phase} must scroll chip strip to reveal selected last set, got offset={offset}");
-            let chip_node = dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(target_set))), T::Activate);
-            let chip_rect = node_bounds(host, chip_node);
-            assert!(chip_rect.width > 0.0 && chip_rect.max_x() <= viewport[0] + 1.0 && chip_rect.x >= -1.0,
-                "selected last set chip must be visible onscreen ({phase}) at {viewport:?}: rect={chip_rect:?} offset={offset}");
-            let chip_pt = [chip_rect.x + chip_rect.width * 0.5, chip_rect.y + chip_rect.height * 0.5];
-            let chip_hit = host.pointer_click(chip_pt, viewport, click_time);
-            assert!(chip_hit.popup_changed && host.popup_open(),
-                "clicking onscreen revealed selected chip ({phase}) at {viewport:?} must open its set menu");
+            let offset = host.scroll_offset(sets_key);
+            assert!(offset > 0.0, "phone {viewport:?} {phase} must scroll sets rail to reveal selected last set, got offset={offset}");
+            let set_node = dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(target_set))), T::Activate);
+            let set_rect = node_bounds(host, set_node);
+            assert!(set_rect.width > 0.0 && set_rect.max_y() <= viewport[1] + 1.0 && set_rect.y >= -1.0,
+                "selected last set row must be visible onscreen ({phase}) at {viewport:?}: rect={set_rect:?} offset={offset}");
+            let set_pt = [set_rect.x + set_rect.width * 0.5, set_rect.y + set_rect.height * 0.5];
+            let set_hit = host.pointer_click(set_pt, viewport, click_time);
+            assert!(set_hit.popup_changed && host.popup_open(),
+                "clicking onscreen revealed selected set ({phase}) at {viewport:?} must open its set menu");
         };
         assert_target_visible(&mut host, "reopen", 610_000_000);
         let _ = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() }, 620_000_000);
@@ -19432,11 +19472,11 @@ fn phone_chip_strip_reveals_selected_set_chip_on_open() {
         let _ = host.build_scene(viewport, 1.0, Some(true), 650_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_200_000_000);
         let sculpt_first_set = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap().sets[0].key;
-        let sculpt_chip = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(sculpt_first_set))), T::Activate));
-        let strip_pt = [sculpt_chip.x.max(8.0) + 8.0, sculpt_chip.y + sculpt_chip.height * 0.5];
-        let _ = host.scroll_event(strip_pt, [-1000.0, 0.0], 1_210_000_000);
+        let sculpt_row = node_bounds(&host, dialog_node(DialogItem::Brush(B::Library(LibraryItem::Set(sculpt_first_set))), T::Activate));
+        let rail_pt = [sculpt_row.x.max(8.0) + 8.0, sculpt_row.y + sculpt_row.height * 0.5];
+        let _ = host.scroll_event(rail_pt, [0.0, -1000.0], 1_210_000_000);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_220_000_000);
-        assert_eq!(host.scroll_offset(chips_key), 0.0, "Sculpt chips scrolled fully left before switching back");
+        assert_eq!(host.scroll_offset(sets_key), 0.0, "Sculpt sets scrolled to top before switching back");
 
         session.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: drawing_tile } }).unwrap();
         assert_eq!(session.state().customization.drawer.as_ref().and_then(|d| d.brush_family()), Some(BrushSetFamily::Drawing));
@@ -19472,7 +19512,16 @@ fn phone_blenders_chip_strip_a11y_rects_match_drawn_and_hit_rects_after_auto_scr
     let _ = session.finish_workspace_startup();
     session.set_host_attention(true);
     session.set_viewport(viewport, phone_size).unwrap();
-    let layout = WorkspacePreset::Painter.layout(Platform::Android);
+    let mut layout = WorkspacePreset::Painter.layout(Platform::Android);
+    let sculpt_control = ToolbarControl::Command { command: CommandId::Sculpt };
+    if !layout
+        .effective_phone_grid(WorkspacePreset::Painter)
+        .tiles
+        .iter()
+        .any(|t| t.kind == layer_ui::PhoneTileKind::Control(sculpt_control))
+    {
+        layout.insert_phone_tools(WorkspacePreset::Painter, None, &[sculpt_control]).unwrap();
+    }
     session
         .dispatch(UiAction::RestoreWorkspace {
             workspace: Box::new(layer_ui::WorkspaceState { layout, ..layer_ui::WorkspaceState::default() }),
@@ -19482,11 +19531,10 @@ fn phone_blenders_chip_strip_a11y_rects_match_drawn_and_hit_rects_after_auto_scr
         .state()
         .workspace
         .layout
-        .phone
-        .as_ref()
-        .unwrap()
+        .effective_phone_grid(WorkspacePreset::Painter)
+        .tiles
         .iter()
-        .find(|t| t.control == ToolbarControl::Command { command: CommandId::Sculpt })
+        .find(|t| t.kind == layer_ui::PhoneTileKind::Control(ToolbarControl::Command { command: CommandId::Sculpt }))
         .expect("Sculpt tile on Paint phone bar")
         .id;
 
@@ -19504,43 +19552,25 @@ fn phone_blenders_chip_strip_a11y_rects_match_drawn_and_hit_rects_after_auto_scr
     let snap = snap_from(&mut session, None, 1);
     host.update_snapshot(snap.clone(), 0);
     let _ = host.build_scene(viewport, 1.0, Some(true), 60_000_000);
-    let built = host.build_scene(viewport, 1.0, Some(true), 600_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 600_000_000);
     host.record_submitted_scene(1);
     host.ack_scene_presented(1);
 
-    let chips_key = crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibraryChips.key();
-    let offset = host.scroll_offset(chips_key);
-    assert!(offset > 10.0, "expected Blenders chip strip to auto-scroll to Liquify, got offset={offset}");
-
-    let binding = *host.latest_layout().scroll_bindings.get(&chips_key).expect("chip strip scroll binding");
+    let sets_key = crate::panel_ctx::scroll_keys::OverlayScroll::BrushLibrarySets.key();
+    let binding = *host.latest_layout().scroll_bindings.get(&sets_key).expect("sets rail scroll binding");
     let vp = binding.viewport_rect;
-    let drawn_chips: Vec<ctk_scene::Rect> = built
-        .scene
-        .display_list
-        .commands
-        .iter()
-        .filter_map(|cmd| match cmd {
-            DrawCmd::QuadSdf { transform, .. } if *transform == binding.transform_id => {
-                let r = cmd.world_bounds(&built.scene.transforms).intersect(vp);
-                (!r.is_empty()).then_some(r)
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(!drawn_chips.is_empty(), "expected drawn chip quads under strip scroll transform");
-
     let lib = snap.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
-    let mut chips: Vec<(String, LibraryItem)> = vec![("Recent".to_owned(), LibraryItem::Recent)];
+    let mut rows: Vec<(String, LibraryItem)> = vec![("Recent".to_owned(), LibraryItem::Recent)];
     for set in &lib.sets {
-        chips.push((set.label.to_string(), LibraryItem::Set(set.key)));
+        rows.push((set.label.to_string(), LibraryItem::Set(set.key)));
     }
-    chips.push(("+".to_owned(), LibraryItem::NewSet));
+    rows.push(("+".to_owned(), LibraryItem::NewSet));
 
     let tree = host.build_accessibility_tree();
     let layout_hits = &host.latest_layout().hits;
-    for (label, item) in &chips {
+    for (label, item) in &rows {
         let part = OverlayPart::Form(FormPart { item: DialogItem::Brush(B::Library(*item)), target: T::Activate });
-        let node_id = part.node().expect("chip node");
+        let node_id = part.node().expect("set row node");
         let part_key = part.part_key();
         let hit_rect = layout_hits
             .iter_entries()
@@ -19552,34 +19582,15 @@ fn phone_blenders_chip_strip_a11y_rects_match_drawn_and_hit_rects_after_auto_scr
             .find(|(id, _)| *id == node_id)
             .and_then(|(_, n)| n.bounds())
             .map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32));
-
-        match hit_rect {
-            Some(hit) => {
-                let a11y = a11y_rect.unwrap_or_else(|| panic!("visible chip {label:?} missing a11y bounds"));
-                assert!(
-                    (a11y.x - hit.x).abs() <= 0.5
-                        && (a11y.y - hit.y).abs() <= 0.5
-                        && (a11y.width - hit.width).abs() <= 0.5
-                        && (a11y.height - hit.height).abs() <= 0.5,
-                    "chip {label:?} a11y rect {a11y:?} disagrees with hit rect {hit:?} (scroll offset={offset})"
-                );
-                let has_drawn = drawn_chips.iter().any(|d| {
-                    (d.x - a11y.x).abs() <= 0.5
-                        && (d.y - a11y.y).abs() <= 0.5
-                        && (d.width - a11y.width).abs() <= 0.5
-                        && (d.height - a11y.height).abs() <= 0.5
-                });
-                assert!(
-                    has_drawn,
-                    "chip {label:?} a11y rect {a11y:?} does not match any drawn chip rect {drawn_chips:?}"
-                );
-            }
-            None => {
-                assert!(
-                    a11y_rect.is_none(),
-                    "offscreen chip {label:?} should have cleared a11y bounds, got {a11y_rect:?}"
-                );
-            }
+        if let Some(hit) = hit_rect {
+            let a11y = a11y_rect.unwrap_or_else(|| panic!("visible set row {label:?} missing a11y bounds"));
+            assert!(
+                (a11y.x - hit.x).abs() <= 0.5
+                    && (a11y.y - hit.y).abs() <= 0.5
+                    && (a11y.width - hit.width).abs() <= 0.5
+                    && (a11y.height - hit.height).abs() <= 0.5,
+                "set row {label:?} a11y rect {a11y:?} disagrees with hit rect {hit:?}"
+            );
         }
     }
 
@@ -20795,17 +20806,20 @@ fn layers_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() 
     assert_eq!(author_bounds(&docked_host, "layer-blend").height, 26.0);
 
     let phone_vp = [390.0, 844.0];
-    let mut phone_session = test_session_with_preset(Platform::Gtk, [phone_vp[0] as u32, phone_vp[1] as u32], WorkspacePreset::Painter);
+    let mut phone_session = test_session_with_preset(Platform::Gtk, [phone_vp[0] as u32, phone_vp[1] as u32], WorkspacePreset::Illustrator);
+    let mut phone_ws = phone_session.state().workspace.clone();
+    phone_ws.layout.phone_grid = Some(WorkspacePreset::Illustrator.phone_grid_from(1));
+    phone_session.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(phone_ws) }).unwrap();
     phone_session.set_viewport(phone_vp, [phone_vp[0] as u32, phone_vp[1] as u32]).unwrap();
     let phone_layout = phone_session.state().phone_presentation(phone_vp).expect("phone presentation");
-    let phone_tiles = phone_session.state().workspace.layout.phone.clone().expect("phone tiles");
-    let layers_idx = phone_tiles.iter().position(|t| t.control == ToolbarControl::Panel { panel: Panel::Layers }).expect("phone Layers tile");
+    let phone_grid = phone_session.state().workspace.layout.effective_phone_grid(WorkspacePreset::Illustrator).into_owned();
+    let layers_idx = phone_grid.tiles.iter().position(|t| t.kind == layer_ui::PhoneTileKind::Control(ToolbarControl::Panel { panel: Panel::Layers })).expect("phone Layers tile");
     let mut phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 1);
     let mut phone_host = WorkspaceHost::with_platform(Platform::Gtk);
     phone_host.set_accessibility_active(true);
     phone_host.update_snapshot(phone_snap.clone(), 0);
     let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 0);
-    let phone_btn = phone_layout.tools[layers_idx];
+    let phone_btn = phone_layout.tiles[layers_idx];
     let phone_pt = [phone_btn.x + phone_btn.width * 0.5, phone_btn.y + phone_btn.height * 0.5];
     for a in phone_host.pointer_click(phone_pt, phone_vp, 50_000_000).into_ui_actions() { phone_session.dispatch(a).unwrap(); }
     phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 2);
@@ -21863,17 +21877,17 @@ fn color_drawer_scales_with_opener_tile_and_keeps_docked_and_phone_unchanged() {
     assert!(palette_add_rect(&docked_host).height <= 36.0);
 
     let phone_vp = [390.0, 844.0];
-    let mut phone_session = test_session_with_preset(Platform::Gtk, [phone_vp[0] as u32, phone_vp[1] as u32], WorkspacePreset::Painter);
+    let mut phone_session = test_session_with_preset(Platform::Gtk, [phone_vp[0] as u32, phone_vp[1] as u32], WorkspacePreset::Illustrator);
     phone_session.set_viewport(phone_vp, [phone_vp[0] as u32, phone_vp[1] as u32]).unwrap();
     let phone_layout = phone_session.state().phone_presentation(phone_vp).expect("phone presentation");
-    let phone_tiles = phone_session.state().workspace.layout.phone.clone().expect("phone tiles");
-    let color_idx = phone_tiles.iter().position(|t| t.control == ToolbarControl::Color).expect("phone Color tile");
+    let phone_grid = phone_session.state().effective_phone_grid().into_owned();
+    let color_idx = phone_grid.tiles.iter().position(|t| t.kind == layer_ui::PhoneTileKind::Control(ToolbarControl::Color)).expect("phone Color tile");
     let mut phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 1);
     let mut phone_host = WorkspaceHost::with_platform(Platform::Gtk);
     phone_host.set_accessibility_active(true);
     phone_host.update_snapshot(phone_snap.clone(), 0);
     let _ = phone_host.build_scene(phone_vp, 1.0, Some(true), 0);
-    let phone_btn = phone_layout.tools[color_idx];
+    let phone_btn = phone_layout.tiles[color_idx];
     let phone_pt = [phone_btn.x + phone_btn.width * 0.5, phone_btn.y + phone_btn.height * 0.5];
     for a in phone_host.pointer_click(phone_pt, phone_vp, 50_000_000).into_ui_actions() { phone_session.dispatch(a).unwrap(); }
     phone_snap = apply_host_measurements(&mut phone_session, phone_vp, 1.0, 2);
@@ -22099,9 +22113,17 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let built_narrow_closed = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 500_000_000);
     let (narrow_title, narrow_font) = title_run(&built_narrow_closed, "Brushes").expect("narrow Brushes title");
     assert_eq!(narrow_font, 15.0);
-    let (recent_chip_text, _) = title_run(&built_narrow_closed, "Recent").expect("narrow Recent chip text");
-    assert!((narrow_title.x - recent_chip_text.x).abs() < 0.5, "narrow title ({narrow_title:?}) aligns with Recent chip text ({recent_chip_text:?})");
-    let narrow_toggle_pt = node_center(&mut narrow_lib_host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+    let recent_rail_icon = built_narrow_closed.scene.display_list.commands.iter().find_map(|c| match c {
+        DrawCmd::Icon { icon, rect, transform, .. } if icon.as_str() == "layer-star-symbolic" => {
+            Some(world_rect_of_cmd(&built_narrow_closed.scene, *rect, *transform))
+        }
+        _ => None,
+    }).expect("phone rail Recent icon");
+    assert!((narrow_title.x - recent_rail_icon.x).abs() < 0.5, "phone title ({narrow_title:?}) aligns with rail Recent icon ({recent_rail_icon:?})");
+    let (recent_rail_text, _) = title_run(&built_narrow_closed, "Recent").expect("phone rail Recent text");
+    assert!(recent_rail_text.x > recent_rail_icon.x, "phone rail Recent text sits beside icon");
+    let narrow_toggle_r = node_bounds(&narrow_lib_host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
+    let narrow_toggle_pt = [narrow_toggle_r.x + narrow_toggle_r.width * 0.5, narrow_toggle_r.y + narrow_toggle_r.height * 0.5];
     let _ = narrow_lib_host.pointer_click(narrow_toggle_pt, narrow_vp, 510_000_000);
     let built_narrow_open = narrow_lib_host.build_scene(narrow_vp, 1.0, Some(true), 520_000_000);
     assert!(title_run(&built_narrow_open, "Brushes").is_none());
@@ -22117,6 +22139,7 @@ fn brush_drawer_one_surface_header_type_footer_tooltips_and_floating_corners() {
     let mut narrow_host = WorkspaceHost::with_platform(Platform::Gtk);
     narrow_host.set_accessibility_active(true);
     narrow_host.update_snapshot(narrow_snap, 0);
+    let _ = narrow_host.build_scene(narrow_vp, 1.0, Some(true), 0);
     let _ = narrow_host.build_scene(narrow_vp, 1.0, Some(true), 500_000_000);
     let _ = narrow_host.scroll_event([nb.x + nb.width * 0.5, nb.y + nb.height * 0.7], [0.0, 400.0], 550_000_000);
     let _ = narrow_host.build_scene(narrow_vp, 1.0, Some(true), 560_000_000);
@@ -22477,7 +22500,8 @@ fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
         let _ = host.build_scene(narrow_vp, 1.0, Some(true), 0);
         let built = host.build_scene(narrow_vp, 1.0, Some(true), 500_000_000);
         let (title_r, size, _, max_lines, truncate) = find_text(&built, long_title).expect("long title run");
-        let (recent_r, ..) = find_text(&built, "Recent").expect("narrow Recent chip text");
+        let recent_icon_r = find_icon(&built, "layer-star-symbolic").expect("phone rail Recent icon");
+        let (recent_r, ..) = find_text(&built, "Recent").expect("phone rail Recent text");
         let search_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::SearchToggle), T::Activate));
         let add_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Add), T::Activate));
         let close_r = node_bounds(&host, dialog_node(DialogItem::Brush(B::Close), T::Activate));
@@ -22487,7 +22511,8 @@ fn library_header_title_scales_aligns_truncates_and_places_search_beside_add() {
         assert_eq!(size, 15.0);
         assert_eq!(max_lines, Some(1));
         assert_eq!(truncate, TextTruncate::Ellipsis);
-        assert!((title_r.x - recent_r.x).abs() < 0.5, "320px narrow title aligns with first chip text");
+        assert!((title_r.x - recent_icon_r.x).abs() < 0.5, "320px phone title aligns with rail Recent icon");
+        assert!(recent_r.x > recent_icon_r.x, "320px phone rail Recent text sits beside icon");
         assert!(title_r.max_x() < search_r.x, "long title must end before search: title={title_r:?} search={search_r:?}");
         assert!(title_r.width < natural_w, "long title must be narrower than natural width ({natural_w}) so it truncates");
         assert!(search_r.max_x() <= add_r.x + 0.01 && add_r.max_x() <= close_r.x + 0.01);

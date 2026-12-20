@@ -8,12 +8,11 @@ const SCOPE: [&str; 12] = [
 
 const CURSOR_WRITERS: [&str; 4] = ["set_hovered_cursor(", "set_capture_cursor(", "set_capture_cursor_mode(", "set_canvas_cursor_hint("];
 
-const CURSOR_WRITER_ALLOW: [(&str, usize, &str); 6] = [
+const CURSOR_WRITER_ALLOW: [(&str, usize, &str); 5] = [
     ("ctk/src/host.rs", 11, "INP-3: WindowShell caches the hovered and capture cursor; compute them in the per-frame resolver"),
     ("layer-ui-app/src/bubbles.rs", 1, "sweep #14: the capturing part declares Grabbing"),
     ("layer-ui-app/src/header.rs", 1, "sweep #14: the capturing part declares Grabbing"),
     ("layer-ui-app/src/host.rs", 1, "P3-5: the owner's canvas cursor hint becomes a resolver input"),
-    ("layer-ui-app/src/phone.rs", 1, "sweep #14: the capturing part declares Grabbing"),
     ("layer-ui-app/src/workspace.rs", 2, "sweep #14: the capturing part declares Grabbing"),
 ];
 
@@ -56,7 +55,7 @@ const PHASE_AND_DEVICE_ALLOW: [(&str, usize, &str); 25] = [
     ("layer-ui-app/src/panels/tool_set.rs", 2, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/tool_settings.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/panels/toolbar.rs", 5, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
-    ("layer-ui-app/src/phone.rs", 12, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
+    ("layer-ui-app/src/phone.rs", 9, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/scene.rs", 6, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/workspace.rs", 11, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
     ("layer-ui-app/src/zoom.rs", 1, "audit 2-3: per-phase and per-device branches move onto ctk claims and gesture tokens"),
@@ -468,10 +467,7 @@ fn g16_web_pointer_uses_client_coordinates_and_all_hosts_normalize_contacts() {
 }
 
 fn single_clock_settle_calls(line: &str) -> usize {
-    count(line, &[
-        "track.press(", "track.drag(", "track.release(",
-        "settle.press(", "settle.drag(", "settle.release(",
-    ])
+    count(line, &["settle.press(", "settle.drag(", "settle.release("])
 }
 
 fn split_owner_swipe_settle(line: &str) -> usize {
@@ -481,14 +477,14 @@ fn split_owner_swipe_settle(line: &str) -> usize {
 #[test]
 fn g17_drag_release_handoff_uses_shared_dual_clock_ctk_primitives() {
     let single_clock = scan_in(&APP_AND_KIT, single_clock_settle_calls);
-    assert_allowed("G17 single-clock DragSettle or SwipeTrack calls; use *_at or SwipeTrack::pointer", single_clock, &[]);
+    assert_allowed("G17 single-clock DragSettle calls; use *_at or DirectSwipe::pointer", single_clock, &[]);
     let split_owner = scan_in(&["ctk", "layer-ui-kit", "layer-ui-app"], split_owner_swipe_settle);
-    assert_allowed("G17 split-owner SwipeTrack through settle_value; pass DragSettle to present_settle", split_owner, &[]);
+    assert_allowed("G17 split-owner swipe through settle_value; pass DragSettle to present_settle", split_owner, &[]);
     let bubble_frozen = scan_in(&["layer-ui-kit"], |line| usize::from(line.contains("drag.release(")));
     assert_allowed("G17 frozen bubble OptimisticDrag::release; use ctk::DragGlide", bubble_frozen, &[]);
     for planted in [
-        "track.press(origin[0], now_ns);",
-        "swipe.track.drag(&swipe.spec, at[0], now_ns, reduced)",
+        "self.settle.press(now_ns);",
+        "self.settle.drag(&spec, at[0], now_ns, reduced)",
         "self.settle.release(&spec, now_ns, reduced)",
     ] {
         assert_eq!(single_clock_settle_calls(planted), 1, "{planted}");
@@ -603,7 +599,7 @@ fn g20_baked_panel_content_uses_ctk_motion_stand_in() {
 }
 
 fn drag_ack_or_raw_primitive(line: &str) -> usize {
-    count(line, &["DragGlide", "SwipeTrack", "OptimisticDrag"])
+    count(line, &["DragGlide", "OptimisticDrag"])
         + usize::from(
             line.contains("acked_action_seq")
                 && (line.contains("placement_for(") || line.contains("visual_state(") || line.contains("started_seq")),
@@ -619,7 +615,7 @@ fn app_raw_pull_out(line: &str) -> usize {
 fn g21_drag_visuals_use_ctk_direct_manipulation_and_never_gate_on_owner_acks() {
     let found = scan_in(&APP_AND_KIT, drag_ack_or_raw_primitive);
     assert_allowed(
-        "G21 raw DragGlide/SwipeTrack/OptimisticDrag or ack-gated drag visuals; use ctk::DirectDrag / DirectSwipe / DirectGlides",
+        "G21 raw DragGlide/OptimisticDrag or ack-gated drag visuals; use ctk::DirectDrag / DirectSwipe / DirectGlides",
         found,
         &[],
     );
@@ -631,7 +627,6 @@ fn g21_drag_visuals_use_ctk_direct_manipulation_and_never_gate_on_owner_acks() {
     );
     for planted in [
         "let glide = ctk::DragGlide::at(event.pos);",
-        "let mut track = ctk::SwipeTrack::default();",
         "drag: Option<OptimisticDrag<WorkspaceDrag>>,",
         "s.bubbles.interaction.placement_for(id, &snap.bubble_placements, snap.acked_action_seq)",
         "if *item == presentation.item && snap.acked_action_seq >= *started_seq",

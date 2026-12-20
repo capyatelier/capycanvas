@@ -191,6 +191,32 @@ impl MountedButton {
     {
         if !ctx.interactive { return ctx.interaction_for_owned(&owner, &self.hit, Some(self.node)); }
         if ctx.scroll.is_some() { ctx.hit(rect, self.hit); } else { ctx.hit_unconditional(rect, self.hit); }
+        self.finish_bind(ctx, owner, rect, parent, make_node)
+    }
+
+    pub fn bind_split<O: Copy + Eq + Hash>(
+        self,
+        ctx: &mut PaintCtx<'_, crate::LocalHit, O>,
+        owner: O,
+        touch_rect: Rect,
+        non_touch_rect: Rect,
+        parent: ButtonParent<'_>,
+        make_node: impl FnOnce() -> Node,
+    ) -> Interaction {
+        if !ctx.interactive { return ctx.interaction_for_owned(&owner, &self.hit, Some(self.node)); }
+        if !touch_rect.is_empty() { ctx.hit_touch_only(touch_rect, self.hit); }
+        if !non_touch_rect.is_empty() { ctx.hit_non_touch(non_touch_rect, self.hit); }
+        self.finish_bind(ctx, owner, touch_rect, parent, make_node)
+    }
+
+    fn finish_bind<O: Copy + Eq + Hash>(
+        self,
+        ctx: &mut PaintCtx<'_, crate::LocalHit, O>,
+        owner: O,
+        rect: Rect,
+        parent: ButtonParent<'_>,
+        make_node: impl FnOnce() -> Node,
+    ) -> Interaction {
         if self.enabled {
             MountedFocus::Button.register(ctx, owner, self.hit, self.node);
         }
@@ -392,10 +418,86 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn reduced_motion(&self) -> bool { self.transitions.is_some_and(|transitions| transitions.reduced_motion()) }
 
+    pub fn now_ns(&self) -> u64 { self.now_ns }
+
+    pub fn alloc_effect(&mut self, opacity: f32) -> EffectId {
+        let effect = EffectId::local(self.out.effects.len());
+        self.out.effects.push((self.effect, opacity.clamp(0.0, 1.0)));
+        effect
+    }
+
+    pub fn declare_translation(&mut self, decl: crate::DeclaredTranslation) {
+        self.out.declared_translations.push(decl);
+    }
+
+    pub fn declare_settle_translation(&mut self, decl: crate::DeclaredSettleTranslation) {
+        self.out.declared_settle_translations.push(decl);
+    }
+
+    pub fn declare_live_translation(&mut self, decl: crate::DeclaredLiveTranslation) {
+        self.out.declared_live_translations.push(decl);
+    }
+
+    pub fn declare_opacity(&mut self, decl: crate::DeclaredOpacity) {
+        self.out.declared_opacities.push(decl);
+    }
+
+    pub fn animate_translation(
+        &mut self,
+        key: impl Hash,
+        transform: TransformId,
+        from: [f32; 2],
+        to: [f32; 2],
+        damage: Rect,
+        transition: Transition,
+    ) {
+        self.declare_translation(crate::DeclaredTranslation {
+            key: hash_key(key),
+            transform,
+            from,
+            to,
+            damage,
+            transition,
+            started_ns: self.now_ns,
+        });
+    }
+
+    pub fn animate_opacity(
+        &mut self,
+        key: impl Hash,
+        effect: EffectId,
+        from: f32,
+        to: f32,
+        damage: Rect,
+        transition: Transition,
+    ) {
+        self.declare_opacity(crate::DeclaredOpacity {
+            key: hash_key(key),
+            effect,
+            from,
+            to,
+            damage,
+            transition,
+            started_ns: self.now_ns,
+        });
+    }
+
+    pub fn with_animated_opacity<R>(
+        &mut self,
+        key: impl Hash,
+        range: [f32; 2],
+        damage: Rect,
+        transition: Transition,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let effect = self.alloc_effect(if self.reduced_motion() { range[1] } else { range[0] });
+        self.animate_opacity(key, effect, range[0], range[1], damage, transition);
+        self.with_effect(effect, f)
+    }
+
     pub fn with_opacity<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {
         if opacity >= 1.0 { return f(self); }
-        let effect = EffectId::local(self.out.effects.len());
-        self.out.effects.push((self.effect, opacity));
+        let effect = self.alloc_effect(opacity);
         self.with_effect(effect, f)
     }
 
@@ -514,17 +616,21 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         transitions.sync_list(list, entries)
     }
 
-    pub(crate) fn page_stack(&mut self, stack: u64, page: u64, direction: std::cmp::Ordering) -> crate::style::motion::PageMemory {
+    pub(crate) fn page_stack(&mut self, stack: u64, page: u64, direction: std::cmp::Ordering, animate: bool) -> crate::style::motion::PageMemory {
         let Some(transitions) = self.transitions else { return Default::default() };
         self.out.mark_used_interaction();
-        transitions.sync_page_stack(stack, page, direction)
+        transitions.sync_page_stack(stack, page, direction, self.now_ns, animate)
     }
 
     pub(crate) fn record_page(&mut self, stack: u64, page: u64, start: usize) {
+        self.record_page_on(stack, page, start, self.transform);
+    }
+
+    pub(crate) fn record_page_on(&mut self, stack: u64, page: u64, start: usize, base: TransformId) {
         let Some(transitions) = self.transitions else { return };
         let region = PaintedRegion {
             commands: self.out.list.commands[start..].to_vec(), clips: self.out.clips.nodes().to_vec(), effects: self.out.effects.clone(),
-            transforms: self.out.transforms.clone(), base: self.transform, effect: self.effect,
+            transforms: self.out.transforms.clone(), base, effect: self.effect,
         };
         transitions.record_page(stack, page, Arc::new(region));
     }
@@ -787,6 +893,22 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.last_control_key = None;
         let (world, sid) = self.resolve_hit_rect(rect)?;
         self.out.hits.push(world, true, sid, target);
+        Some(world)
+    }
+
+    pub fn hit_touch_only(&mut self, rect: Rect, target: T) -> Option<Rect> {
+        self.hit_filtered(rect, ctk_scene::HitPointerFilter::TouchOnly, target)
+    }
+
+    pub fn hit_non_touch(&mut self, rect: Rect, target: T) -> Option<Rect> {
+        self.hit_filtered(rect, ctk_scene::HitPointerFilter::NonTouch, target)
+    }
+
+    fn hit_filtered(&mut self, rect: Rect, filter: ctk_scene::HitPointerFilter, target: T) -> Option<Rect> {
+        self.last_control_key = None;
+        let (world, sid) = self.resolve_hit_rect(rect)?;
+        let id = self.out.hits.push(world, true, sid, target);
+        self.out.hits.set_pointer_filter(id, filter);
         Some(world)
     }
 

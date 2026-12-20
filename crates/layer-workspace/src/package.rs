@@ -51,8 +51,11 @@ fn visit_layout_controls_mut(
             _ => true,
         });
     }
-    if let Some(phone) = &mut layout.phone {
-        phone.retain_mut(|tile| map_control(&mut tile.control, visit));
+    if let Some(grid) = &mut layout.phone_grid {
+        grid.tiles.retain_mut(|tile| match &mut tile.kind {
+            layer_ui::PhoneTileKind::Control(control) => map_control(control, visit),
+            layer_ui::PhoneTileKind::Menu | layer_ui::PhoneTileKind::Capy => true,
+        });
     }
     layout.bubbles.bubbles.retain_mut(|b| match &mut b.source {
         layer_ui::BubbleSource::Control { control } => map_control(control, visit),

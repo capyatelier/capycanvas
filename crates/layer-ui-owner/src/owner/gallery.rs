@@ -16760,10 +16760,15 @@ mod tests {
                         && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
                         && o.runtime().gallery.state.listed
                 }));
+                let workspace_id = if size[0].min(size[1]) < 480 {
+                    "builtin:workspace:illustrator"
+                } else {
+                    "builtin:workspace:painter"
+                };
                 let sketch_id = first.runtime().workspaces.as_ref().unwrap().manager.items().into_iter()
-                    .find(|item| item.id == "builtin:workspace:painter")
+                    .find(|item| item.id == workspace_id)
                     .map(|item| item.id)
-                    .expect("Sketch workspace");
+                    .expect("target workspace");
                 first.dispatch(UiAction::WorkspaceManager {
                     command: layer_ui::WorkspaceCommand::Switch { id: sketch_id.clone() },
                 });

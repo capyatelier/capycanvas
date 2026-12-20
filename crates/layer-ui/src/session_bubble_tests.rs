@@ -5,7 +5,7 @@ const VIEW: [f32; 2] = [1200., 900.];
 const FAR: [f32; 2] = [640., 520.];
 
 fn desk() -> UiSession<Recorder> {
-    let mut s = session(Platform::Gtk);
+    let mut s = session(Platform::Windows);
     s.set_viewport(VIEW, [1200, 900]).unwrap();
     s
 }

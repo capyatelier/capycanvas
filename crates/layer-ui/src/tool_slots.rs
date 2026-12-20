@@ -745,12 +745,15 @@ impl DockLayout {
                 }
             })
     }
-    pub(crate) fn anchor_control(&self, anchor: DrawerAnchor) -> Option<ToolbarControl> {
+    pub(crate) fn anchor_control_in(&self, anchor: DrawerAnchor, preset: WorkspacePreset) -> Option<ToolbarControl> {
         match anchor {
-            DrawerAnchor::Phone { anchor: crate::PhoneDrawerAnchor::ToolSettings } => {
-                (self.phone.is_some() && !self.fixed_settings()).then_some(crate::PhoneLayout::SETTINGS)
+            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) } => {
+                self.effective_phone_grid(preset)
+                    .tiles
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.kind.control())
             }
-            DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(id) } => self.phone.as_ref()?.iter().find(|t| t.id == id).map(|t| t.control),
             DrawerAnchor::Tile { panel, tile } => self
                 .panel(panel)
                 .ok()?
@@ -765,8 +768,14 @@ impl DockLayout {
             _ => None,
         }
     }
+    pub(crate) fn anchor_control(&self, anchor: DrawerAnchor) -> Option<ToolbarControl> {
+        self.anchor_control_in(anchor, WorkspacePreset::Painter)
+    }
 }
 impl UiState {
+    pub(crate) fn anchor_control(&self, anchor: DrawerAnchor) -> Option<ToolbarControl> {
+        self.workspace.layout.anchor_control_in(anchor, self.phone.preset)
+    }
     pub(crate) fn slot_variant(&self, slot: ToolSlotId) -> ToolVariant {
         if let Some(active) = slot.active(self) {
             return active;
@@ -941,13 +950,24 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some((anchor, group))
         });
         if let Some((anchor, group)) = origin
-            && layout.anchor_control(anchor).and_then(|c| c.tool_group_in(fixed)) == Some(group)
+            && self.state.anchor_control(anchor).and_then(|c| c.tool_group_in(fixed)) == Some(group)
             && group.active(&self.state) {
             return Some((group, Some(anchor)));
         }
         if self.phone_layout().is_some()
-            && let Some((anchor, group)) = layout.phone.iter().flatten().filter_map(|t| t.control.tool_group_in(fixed).map(|g| (DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(t.id) }, g)))
-                .find(|(_, group)| group.active(&self.state)) {
+            && let Some((anchor, group)) = self
+                .state
+                .effective_phone_grid()
+                .tiles
+                .iter()
+                .filter_map(|t| {
+                    t.kind
+                        .control()?
+                        .tool_group_in(fixed)
+                        .map(|g| (DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(t.id) }, g))
+                })
+                .find(|(_, group)| group.active(&self.state))
+        {
             return Some((group, Some(anchor)));
         }
         if let Some((anchor, group)) = layout.tool_groups().find(|(_, group)| group.active(&self.state)) {
@@ -1104,7 +1124,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
     pub(crate) fn tool_variants_menu(&self, anchor: DrawerAnchor) -> Result<ContextMenu, String> {
-        let Some(control) = self.state.workspace.layout.anchor_control(anchor)
+        let Some(control) = self.state.anchor_control(anchor)
         else {
             return Err(self
                 .localization()
@@ -1405,7 +1425,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             return false;
         };
         let anchor = drawer.anchor;
-        let control = self.state.workspace.layout.anchor_control(anchor);
+        let control = self.state.anchor_control(anchor);
         let active = ToolVariant::active(&self.state);
         let fixed = self.state.workspace.layout.fixed_settings();
         let slot = match control {
@@ -1496,24 +1516,20 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn phone_tool_drawer(&self, anchor: DrawerAnchor, group: Option<ToolControlGroup>, columns: Vec<Vec<Panel>>,
         tool_set: Option<ToolSetView>) -> (Vec<Vec<Panel>>, Option<ToolSetView>, bool) {
         let columns = ContentDrawer::presented_columns_in(anchor, columns, self.state.workspace.layout.fixed_settings());
-        let Some(phone) = self.phone_layout().filter(|_| matches!(anchor, DrawerAnchor::Phone { .. })) else {
+        if !matches!(anchor, DrawerAnchor::Phone { .. }) || self.phone_layout().is_none() {
             return (columns, tool_set, false);
-        };
+        }
         if !matches!(group, Some(ToolControlGroup::Slot(_)))
             || tool_set.as_ref().is_none_or(|view| view.groups.len() < 2 || view.subtools.is_empty())
         {
             return (columns, tool_set, false);
         }
-        let sets_column = phone.edge != Edge::Top;
-        let columns = if sets_column {
-            vec![vec![Panel::BrushSets], vec![Panel::Tools]]
-        } else { vec![vec![Panel::Brushes]] };
-        (columns, tool_set, sets_column)
+        (vec![vec![Panel::BrushSets], vec![Panel::Tools]], tool_set, true)
     }
     pub(crate) fn slot_drawer_matches(&self) -> bool {
         let fixed = self.state.workspace.layout.fixed_settings();
         self.state.customization.drawer.as_ref().is_some_and(|d| {
-            match self.state.workspace.layout.anchor_control(d.anchor) {
+            match self.state.anchor_control(d.anchor) {
                 Some(ToolbarControl::ToolOptions { .. }) => true,
                 Some(control) => control.tool_group_in(fixed).is_some_and(|g| g.active(&self.state)),
                 _ => false,
@@ -1521,10 +1537,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         })
     }
     fn show_tool_slot_drawer(&mut self, previous: DrawerAnchor, anchor: DrawerAnchor) {
-        let Some(control) = self.state.workspace.layout.anchor_control(anchor) else { return; };
+        let Some(control) = self.state.anchor_control(anchor) else { return; };
         if !control.has_drawer_in(self.state.workspace.layout.fixed_settings()) { return; }
         let anchor = if matches!(
-            self.state.workspace.layout.anchor_control(previous),
+            self.state.anchor_control(previous),
             Some(ToolbarControl::ToolOptions { .. })
         ) {
             previous
@@ -1550,7 +1566,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .drawer
                     .as_ref()
                     .is_some_and(|d| d.anchor == old)
-                && self.state.workspace.layout.anchor_control(anchor).and_then(|c| c.tool_group_in(self.state.workspace.layout.fixed_settings())).is_some_and(|g| g.contains_in(variant, &self.state.library_faces))
+                && self.state.anchor_control(anchor).and_then(|c| c.tool_group_in(self.state.workspace.layout.fixed_settings())).is_some_and(|g| g.contains_in(variant, &self.state.library_faces))
             {
                 self.show_tool_slot_drawer(old, anchor);
                 return true;
@@ -1567,11 +1583,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         variant: ToolVariant,
     ) -> crate::session_gate::GateResult<UiChange> {
         let fixed = self.state.workspace.layout.fixed_settings();
-        let Some(group) = self.state.workspace.layout.anchor_control(anchor)
+        let Some(group) = self.state.anchor_control(anchor)
             .and_then(|c| c.tool_group_in(fixed))
             .or_else(|| {
                 (fixed
-                    && anchor == DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Capy }
+                    && anchor == DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Sheet }
                     && self.state.customization.drawer.as_ref().and_then(|d| d.picker) == Some(DrawerPicker::Select))
                     .then_some(ToolControlGroup::Select)
             })
@@ -1691,7 +1707,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_tools();
         if matches!(anchor, DrawerAnchor::Phone { .. }) {
             let fixed = self.state.workspace.layout.fixed_settings();
-            self.state.customization.drawer = if open == Some(anchor) { None } else { Some(ContentDrawer::for_control_in(self.state.workspace.layout.anchor_control(anchor).ok_or("Not a tool origin")?, anchor, fixed)?) };
+            self.state.customization.drawer = if open == Some(anchor) { None } else { Some(ContentDrawer::for_control_in(self.state.anchor_control(anchor).ok_or("Not a tool origin")?, anchor, fixed)?) };
             self.update_slot_drawer();
             return Ok(self.changed(regions::BRUSH | regions::CUSTOMIZATION, false));
         }
