@@ -1419,3 +1419,69 @@ fn open_phone_menu_covers_settings_bars_in_portrait_and_landscape() {
         }
     }
 }
+
+#[test]
+fn phone_main_menu_close_damages_full_shadow_including_right_edge_on_390x844() {
+    let viewport = [390.0, 844.0];
+    let extent = [390u32, 844];
+    for transparency in [layer_ui::Transparency::Medium, layer_ui::Transparency::Off] {
+        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
+        let pal = layer_ui::Settings { transparency, ..layer_ui::Settings::default() }
+            .palette(layer_ui::Theme::Light, Platform::Android, None);
+        let theme = layer_ui_kit::CapyTheme::from_palette(&pal, false);
+        let frame_ns = 16_666_667u64;
+        let step = |phone: &mut Phone| {
+            phone.now += frame_ns;
+            phone.host.build_scene_with_theme(viewport, 1.0, theme, phone.now)
+        };
+        let _ = step(&mut phone);
+        let _ = step(&mut phone);
+
+        let open = phone.tap(center(phone.layout().capy));
+        phone.apply(open);
+        assert!(phone.session.state().phone.menu);
+        for _ in 0..20 {
+            let _ = step(&mut phone);
+        }
+
+        let close = phone.tap(center(phone.layout().capy));
+        phone.apply(close);
+        assert!(!phone.session.state().phone.menu);
+
+        let mut last_drawn_shadow = ctk_scene::PixelRect::EMPTY;
+        let mut dirty_after_shadow = Vec::new();
+        for _ in 0..20 {
+            let out = step(&mut phone);
+            let s = &out.scene;
+            let dirty_px: Vec<_> = s.dirty_rects.iter()
+                .map(|r| r.to_pixel_rect(1.0, extent).align_16(extent))
+                .collect();
+            let mut frame_shadow = ctk_scene::PixelRect::EMPTY;
+            for cmd in &s.display_list.commands {
+                if let ctk_scene::DrawCmd::ShadowSdf { rect, color, effect, .. } = cmd {
+                    let eff_a = color[3] * s.effects.effective_opacity(*effect);
+                    if eff_a > 0.0 && rect.y < 740.0 && rect.height > 100.0 {
+                        frame_shadow = frame_shadow.union(cmd.world_bounds(&s.transforms).to_pixel_rect(1.0, extent));
+                    }
+                }
+            }
+            if !frame_shadow.is_empty() {
+                last_drawn_shadow = last_drawn_shadow.union(frame_shadow);
+                dirty_after_shadow.clear();
+            } else {
+                dirty_after_shadow.extend(dirty_px);
+            }
+        }
+        assert_eq!(last_drawn_shadow.max_x(), 390, "{transparency:?}: expected shadow to reach right edge, got {last_drawn_shadow:?}");
+        let covers_strip = dirty_after_shadow.iter().any(|r| r.x <= 384 && r.max_x() >= 390 && r.y <= 704 && r.max_y() >= 794);
+        assert!(
+            covers_strip,
+            "{transparency:?}: closing phone Main Menu must damage right-edge shadow strip x=384..390 y=704..794, got {dirty_after_shadow:?}"
+        );
+        let covers_full = dirty_after_shadow.iter().any(|r| r.intersect(last_drawn_shadow) == last_drawn_shadow);
+        assert!(
+            covers_full,
+            "{transparency:?}: closing phone Main Menu must damage full shadow {last_drawn_shadow:?}, got {dirty_after_shadow:?}"
+        );
+    }
+}

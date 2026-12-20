@@ -184,16 +184,20 @@ impl<K> RetiredSurface<K> {
             None if id == EffectId::ROOT => EffectId::local(0),
             None => id,
         };
-        let commands = subtree.commands[surface.commands.clone()].iter().map(|cmd| {
+        let commands: Vec<DrawCmd> = subtree.commands[surface.commands.clone()].iter().map(|cmd| {
             let mut cmd = cmd.clone();
             let id = cmd.properties_mut().2;
             *id = effect(*id);
             cmd
         }).collect();
-        let reach = surface.exit.reach();
+        let mut resolved = TransformTree::new();
+        for st in &subtree.transforms { resolved.set_node(st.id, st.parent, st.translation, st.scale); }
+        resolved.resolve();
+        let base = subtree.content_damage_base.iter().fold(subtree.base_rect, |b, r| b.union(*r));
+        let bounds = commands.iter().map(|c| c.world_bounds(&resolved)).filter(|r| !r.is_empty()).fold(base, |a, r| a.union(r)).expand(surface.exit.reach());
         Self {
             owner, key: surface.key, start_ns: now_ns, base: surface.base, exit: surface.exit, pivot: surface.pivot,
-            bounds: subtree.content_damage_base.iter().fold(subtree.base_rect, |bounds, rect| bounds.union(*rect)).expand(reach),
+            bounds,
             commands, clips: subtree.clips.clone(), effects: subtree.effects.iter().map(|&(parent, opacity)| (effect(parent), opacity)).collect(),
             transforms: subtree.transforms.iter().filter(|st| st.id != surface.base).copied().collect(),
         }
