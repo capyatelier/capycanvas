@@ -31,9 +31,10 @@ Tile- and header-opened color drawers scale with their presented opener tile
 (240 at Small, 320 in Sketch's 48 px header, 360 at Medium, 400 in a 60 px
 header and 480 at Large) and scaling palette swatches, browser rows, padding,
 gaps and corners while keeping text sizes unchanged; collapsed-column drawers
-and landscape phone drawers keep the 320-point base target
-(`ContentDrawer::COLOR_WHEEL`), docked panels and Color bubbles keep base
-metrics, and portrait phone drawers span the phone's width. When the window is
+keep the 320-point base target (`ContentDrawer::COLOR_WHEEL`), docked panels,
+Color bubbles and floating phone sheets keep base metrics, and phone Color
+sheets span the sheet width (stacking in portrait and placing wheel and
+Palettes side by side in landscape when wide enough). When the window is
 too short, the wheel shrinks first, down to 128; then Palettes shrink to two
 rows and scroll; then the wheel shrinks to the smallest size it can draw, and
 Palettes take what is left.

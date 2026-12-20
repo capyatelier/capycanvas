@@ -400,17 +400,22 @@ the same controls.
 
 ## Tool drawers
 
-In the phone presentation, tools open drawers from their phone toolbar edge.
-Columns share a row when their minimum widths fit and continue below otherwise;
-Brush's sets and tools stay alongside each other while Color and Palettes stack
-in portrait. Landscape drawers fill the available edge height. Portrait drawers
-fit their content up to the Capy bar, and overflowing bodies scroll. Layers keeps
-its 280-unit width in landscape; portrait drawers span the toolbar. Layers sizes
-its list from the measured header and footer rather than the tablet's six-row
-minimum. Panels chosen in Window open from Capy. Color's wheel fills its column
-with the docked panel's inset; short drawers scroll vertically. Palettes fits
-its column without horizontal scrolling. Drawer and opener bounds snap to the
-same pixel edges so their bridge meets both surfaces.
+In the phone presentation, tiles sit in one floating glass grid of up to 21
+tiles with automatic rows derived from the tile count and no dividers. ☰ can be
+moved across rows but not removed; Capy and all other tiles can be moved or
+removed. Holding an editable tile offers Remove Tool and Insert Tools… (or
+hold-then-drag reorders in two dimensions across rows); holding ☰ or an empty
+cell offers only Insert Tools…. Tool tiles, Color, Layers, Window panels and ☰
+open as floating sheets (`EdgeSheetFrame`) from the bottom in portrait or from
+the side opposite the grid in landscape, floating 8 pixels inside the screen
+edges with a thin leading grip, three stops (closed, open and expanded) and no
+tile bridge; the active sheet's tile shows a short blue underline. Brushes,
+Eraser, Blend, Fill and Filters keep two columns on phones (sets on the left at
+36% width clamped to 104–144 px; items on the right), Select stays
+single-column, Brush Settings opens taller and stays open across canvas
+strokes, Color floors its wheel at 128 px before scrolling and Layers spans the
+sheet width in both orientations with its footer switching to Properties in
+place.
 
 Rust owns tile semantics, drawer open/closed state, contents, placement and
 animation geometry ([`drawers.rs`](../../crates/layer-ui/src/drawers.rs)). Hosts

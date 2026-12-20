@@ -107,11 +107,12 @@ tablets until a pen first draws, then behaves as Off; desktops keep fingers for
 gestures. Move canvas pans with one finger the way the Hand tool does. Linux and
 Windows are desktops regardless of window size. The One-finger drag tile
 (first in Paint's top bar on every touch platform, or from Add Tools…) and the
-finger icon in the phone layout's Capy menu open the same four choices, then
+finger icon in the phone layout's ☰ menu sheet open the same four choices, then
 **More Touch Settings…**, which opens the Touch page. Pen detection persists
 across windows and restarts; hover, refused drawing and cancelled held contacts
-do not count. Existing preferences retain their values when these fields are
-absent.
+do not count. Swap Sides in the ☰ menu sheet's bottom icon strip saves
+`phone_swap_sides` per installation. Existing preferences retain their values
+when these fields are absent.
 
 ## Keyboard shortcuts
 

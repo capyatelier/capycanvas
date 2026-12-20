@@ -16,13 +16,21 @@ or delay its restoration.
 Drawing recovery carries that workspace's readiness and current editing state
 into the restored editor before its controls appear.
 
-Each workspace also saves its own phone toolbar. Sketch, Paint and Photo have
-the [phone defaults](../development/phone-layout.md#phone-toolbar) (Sketch's
-built-in default includes Transform as its ninth item); New Workspace
-copies its source's phone toolbar. Loading an older built-in workspace fills a
-missing list from its stable preset ID; custom workspaces use Sketch. Saved
-phone lists stay as saved, an empty saved list stays empty, and the tablet
-arrangement is independent.
+Each workspace also saves its own phone grid (`phone_grid`: ordered tiles and
+whether the tool settings bar shows; rows are derived from the tile count).
+Sketch starts with 6 tiles in one row (Capy, Gallery, ☰, Brush, Eraser, Color)
+and no tool settings bar; Paint starts with 12 tiles in two rows (Capy,
+Gallery, ☰, Filters, Select, Transform; Brush, Blend, Eraser, Fill, Layers,
+Color) with the tool settings bar; Photo starts with 12 tiles in two rows
+(Capy, Gallery, ☰, Filters, Select, Crop; Brush, Retouch, Eraser, Gradient and
+Fill (`PhotoFill`), Layers, Color) with the tool settings bar; see
+[phone defaults](../development/phone-layout.md#grid-defaults-and-customization).
+New Workspace copies its source's `phone_grid`. When `phone_grid` is absent
+(`None`), built-in workspaces resolve to their preset and custom workspaces
+resolve to Sketch at runtime without writing; the first grid edit saves
+`phone_grid`. The older `phone` field stays on disk untouched as dormant raw
+data and is neither read nor converted. The tablet arrangement stays
+independent.
 
 ## Design criteria
 
@@ -162,8 +170,11 @@ also show its erase modes). Brush and Sculpt each remember their own selection
 across workspace switches and restarts. Brush, Sculpt and Select use the same
 corner triangle and subgroup icons as Paint and Photo, with the same
 [tool selection and menu interactions](panel-customization.md#tool-variations).
-On phones, Brush and Sculpt use the same narrow single-column drawer sheet in
-portrait and landscape so the canvas remains drawable beside or above it.
+On phones, Brushes, Eraser, Blend, Fill and Filters open in a floating sheet
+with two columns (sets on the left at 36% width clamped to 104–144 px, brushes
+or choices with stroke previews on the right), and tapping the selected brush
+again or its › opens the taller Brush Settings sheet, which stays open while
+painting on the canvas; Select stays single-column.
 **Select** remembers the last selection tool and opens a two-panel drawer of the
 selection tools, which on a vector layer starts with Select paths and Edit
 points; see [selection tools](selection-tools.md) and
@@ -266,14 +277,16 @@ retain their ordinary docked Properties panels.
 
 ## Workspace manager
 
-The phone toolbar supports up to ten tools. Dividers do not count toward that
-limit. Hold a tile to remove it, insert tools before it or drag it into a new
-position; hold unused toolbar space to append tools. Each confirmed edit is one
-Undo Layout Change step.
+The phone grid holds up to 21 tiles arranged automatically into rows, with no
+dividers. ☰ can be moved but not removed; Capy and every other tile can be
+moved or removed. Hold an editable tile for Remove Tool and Insert Tools…, or
+hold and drag to reorder across rows; hold ☰ or an empty cell for Insert
+Tools…. Each confirmed edit is one Undo Layout Change step.
 
-Restore Starting Layout restores only the phone toolbar while the phone layout
-is active. On desktop it restores the desktop arrangement and keeps the phone
-toolbar. Both scopes preserve the other arrangement and support Undo and Redo.
+Restore Starting Layout restores only the phone grid (`phone_grid`) while the
+phone layout is active. On desktop it restores the desktop arrangement and
+keeps `phone_grid`. Both scopes preserve the other arrangement and support Undo
+and Redo.
 
 | Term | Meaning |
 | --- | --- |

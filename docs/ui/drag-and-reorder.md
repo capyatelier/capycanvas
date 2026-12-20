@@ -115,20 +115,29 @@ On desktop, a drag from any title-bar control moves the window after native
 slop; drawing tabs slide sideways and move the window from a steeper start
 ([title bar](window-bar.md#customize-inline)).
 
-The phone bars move the window after the drag threshold from tiles, Capy,
-chip padding and native-control gaps, with mouse, pen or touch. Sliders scrub;
-native window buttons keep their actions. A tap activates and a hold keeps its
-menu or reorder meaning. Hold Capy
-and release it on the opposite toolbar edge to Swap Sides; releasing elsewhere
-keeps the current side. Rotating or crossing the phone threshold cancels the hold.
+In the phone layout, swiping the tile grid sideways in portrait (up or down in
+landscape) before a hold switches workspaces on the shared `DirectSwipe` settle
+track, sliding the grid with the finger and settling past half the page stride
+or above 300 px/s; a tap activates the tile and a stationary hold starts
+editing. On narrow Linux windows, the free area of a window-controls glass pill moves
+the window (and double-click maximizes), while native caption buttons keep
+their actions. Capy is an ordinary grid tile and no longer drags
+to swap sides; Swap Sides lives in the ☰ menu sheet's icon strip.
 
-On phone tool tiles, a stationary hold lifts the tile; a touch or pen hold also
-opens Remove Tool and Insert Tools before release. Moving after the hold closes
-the menu and reorders along the bar; release without dragging keeps the menu open.
-A touch or pen hold on empty toolbar space opens Add Tools.
-Mouse holds only arm pickup. Releasing more than one tile beyond the bar cancels.
-Escape, resize and rotation cancel without a layout change; phone drags never
-create tool bubbles.
+On phone grid tiles, a stationary hold lifts the tile; a touch or pen hold also
+opens Remove Tool and Insert Tools… before release (or Insert Tools… alone on
+☰ or an empty cell). Moving after the hold closes the menu and reorders in two
+dimensions across rows (`ReorderDrag`), including ☰ and Capy; release without
+dragging keeps the menu open. Mouse holds only arm pickup. Releasing off the
+grid cancels. Escape, resize, rotation and threshold crossing cancel without a
+layout change; phone drags never create tool bubbles.
+
+Floating phone sheets drag from their thin leading-edge grip (24 px hit band)
+and title row along the sheet axis across closed, open and expanded stops
+(open and closed for canvas panels), settling to the nearest stop below
+800 px/s or stepping one stop on a faster flick, and rubber-banding past
+expanded. Tapping the grip toggles between open and expanded. Lists inside the
+sheet keep their own scrolling and row swipes.
 
 ## Scrolling, menus, and cancellation
 

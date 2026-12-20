@@ -9,24 +9,30 @@ whether the canvas readout shows. Sketch's arrangement is in
 [default workspaces](default-workspaces.md#arrangements). The canvas extends
 behind the transparent bar.
 
-Windows with a short side below 480 logical pixels show the phone bars
-instead. The title bar's arrangement returns when the window grows; title bar
-editing is unavailable while the phone bars show. Capy's menu lists the current
-drawing, the workspace switcher and the app menus beside an icon strip; see the
-[phone layout](../development/phone-layout.md#capys-menu-and-the-main-menu). The
-menu stays inside the Capy bar's span. Its menu rows keep the same
-padding, indicators and text as Main Menu. Submenus slide within the same bounds
-with a back row; the switcher's ⋮ opens Window → Workspaces there.
-Check marks occupy the leading gutter without moving row text. Sections and
-columns use the menu's separator line and spacing.
+On Linux, Android, iOS and Web, windows with a short side below 480 logical
+pixels show the phone tile grid, edge sliders and floating sheets instead. The
+title bar's arrangement returns when the window grows; title bar editing is
+unavailable in the phone layout.
+The grid's ☰ tile opens the phone menu in a floating sheet with the workspace
+switcher, current drawing, application menus and a bottom-pinned icon strip;
+Capy toggles Zen mode. See [phone layout](../development/phone-layout.md).
+Menu rows keep the same padding, indicators and text as Main Menu, with
+subpages sliding sideways inside the sheet and the switcher's ⋮ opening
+Window → Workspaces. Check marks occupy the leading gutter without moving row
+text.
 
-Phone tools share one chip with internal divider lines. Size and Strength share
-another, beside Capy's separate chip. Native window buttons keep their normal
-circular style outside those chips, centered in square slots on the bar with
-symmetric edge and neighbor padding. Empty space on either bar moves the window
-without a hold. On larger layouts, Main Menu includes
-the drawing row or switcher when the title bar
-does not contain that item.
+On narrow Linux windows in the phone layout (native Windows and macOS keep
+their desktop layout), native caption buttons sit in a glass pill on each side
+that has buttons according to `window_control_order` (including split orders
+such as `close:minimize,maximize`), sharing the grid's glass surface, radius
+and outer margin with `ctk` window chrome caption widths, glyphs and spacing
+(`WindowControls`). In portrait pills sit on the grid's first row (wrapping the
+grid to leave room); in landscape each pill sits in the top corner on its side
+(with the grid starting below when on the same side). A pill's free area moves
+the window and double-clicking it maximizes; dragging the grid itself switches
+workspaces. Phone sheets float 8 pixels inside the screen edges without a tile
+bridge. On larger layouts, Main Menu includes the drawing row or switcher when
+the title bar does not contain that item.
 
 ## Customize inline
 

@@ -28,8 +28,14 @@ Disabled sliders retain their displayed position and bookmarks. A new disabled
 slider starts at its minimum; values return when the tool makes them available.
 While the contact stays in the slider band, it follows the track. Moving away
 blends toward a linear mapping of the whole window along that axis over four
-tiles. Size keeps its logarithmic numeric curve. The phone bars use two tiles.
-Returning to the band restores the track mapping.
+tiles. Size keeps its logarithmic numeric curve. Phone edge sliders use two
+tiles, have no glass surround in any state (docked, popped out or dragging),
+draw a subtle two-tone channel for contrast on any artwork, grab at once from
+any press on the rail or thumb and drag relative from the press (a stationary
+tap on the rail may peek), spring inward in portrait from the clipped edge and
+stand stationary on the short edge across from the grid in landscape; see
+[edge sliders](../development/phone-layout.md#edge-sliders). Returning to the
+band restores the track mapping.
 Multiple instances and existing panels share the same state and preset memory.
 Size tracks widen toward larger values. Both orientations use equal end padding:
 6px end insets and rounded ends, with the theme text color at 22% for size.
@@ -58,7 +64,7 @@ them in a floating toolbar two tiles wide, resize its height, and enable both
 options to make a pair of tall Size and Strength controls. The defaults keep
 their compact length. Secondary-click the track or cap to open the menu;
 touch and pen hold the cap. Holding the track keeps editing its value.
-Dragging opens a rounded floating stamp preview
+Dragging opens a rounded floating glass stamp preview
 beside the slider, updates it continuously, and
 closes it on release or cancellation. A tap keeps the preview open until an
 outside tap or context change. Dragging passes through the preview; after a tap

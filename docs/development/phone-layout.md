@@ -2,317 +2,316 @@
 
 [Developer guide](README.md) · [Workspace and UI](../ui/README.md) · [Default workspaces](../ui/default-workspaces.md) · [Title bar](../ui/window-bar.md)
 
-This plan covers [issue #15](https://github.com/capyatelier/capycanvas/issues/15):
-the workspace layouts don't fit phone screens. Today a docked column shrinks only
-to its panels' minimum (usually 242 px), that minimum overrides the canvas
-(`layout.rs`, band widths), and nothing in the layout reads the window's height.
-When the work lands, move its decisions into the `docs/ui` guides and delete this
-plan.
+On windows with a short side below 480 logical pixels, Capy Canvas presents a
+phone layout over the full-screen canvas: one floating glass tile grid with
+workspace swiping, edge Size and Strength sliders, floating sheets with a
+leading grip, the ☰ menu sheet, edge Back to the gallery, screen rotation lock
+and one-finger drawing.
 
 ## Principles
 
-- **A phone presentation, not a squeezed tablet.** Below a size, every workspace
-  presents the same fixed frame: controls on the two short edges, the canvas on
-  the long axis.
-- **Nothing is derived from the tablet arrangement.** The phone keeps one small,
-  explicit list per workspace. No rules fold columns, toolbars or the title bar.
-- **Reuse what exists.** The bars look like the title bar, tiles edit like toolbar
-  tiles, the workspace switcher and drawing selector are the existing ones, and
-  drawers are the existing drawers. No edit modes, settings pages or menu items
-  where behavior does the job.
-- **Resize, never wrap or hide.** Tiles shrink to fit; windows below the
-  supported minimum scale.
-- **One shared function decides.** Shared Rust computes the presentation from the
-  layout, viewport, insets and settings; hosts draw it and forward input.
+- **A phone presentation, not a squeezed tablet.** Below the threshold, every
+  workspace uses the same phone frame: a corner tile grid, edge sliders and
+  floating sheets over an edge-to-edge canvas.
+- **Nothing is derived from the tablet arrangement.** Each workspace owns an
+  independent phone grid (`phone_grid`); desktop columns, toolbars and title
+  bars are never folded into it.
+- **Reuse what exists.** Every phone drawer, menu, panel, Search Commands view,
+  canvas panel and alert goes through one floating sheet frame
+  (`EdgeSheetFrame`), reusing existing panel bodies, menu routes, the shared
+  settle engine (`DirectSwipe` / `DragSettle`) and 2D reorder (`ReorderDrag`).
+- **One shared model decides.** Shared Rust (`PhoneLayout`, `PhoneState`)
+  computes grid packing, slider bounds, sheet stops, clear area and Android
+  gesture-exclusion rectangles from layout, viewport, insets and settings;
+  hosts draw and forward input.
 
-Panel reveal requests open a phone drawer when phone presentation is active,
-using the session's logical viewport. Revealing a panel on phone does not change
-the saved desktop panel visibility, tab selection or column layout. Content and
-toolbar panels use the same existing phone drawer path.
+Panel reveal requests open a phone sheet using the session's logical viewport
+without changing saved desktop panel visibility, tab selection or column
+layout. Content and toolbar panels use the same phone sheet path.
 
 ## When it applies
 
-- Linux, Web and Android present the phone layout. Each client enables its shared
-  `Platform::presents_phone_layout` capability when its bars and finger input
-  are wired; saved phone toolbars remain available on every client.
-- On enabled hosts, the phone layout replaces the arrangement whenever the window's
-  short side is under 480 logical pixels (dp on Android, points on Apple). That
-  covers phones, tablets in split screen, narrow iPad windows, and narrow desktop
-  and browser windows.
-- Crossing the line saves nothing. The workspace's arrangement and Zen setting
-  stay as they are and return when the window grows.
-- Crossing the line or rotating cancels chrome drags (toolbar reorders, slider
-  drags, panel moves) without saving and closes drawers and menus whose openers
-  move. A stroke in progress continues to its end. The test uses the window's size,
-  never the space an on-screen keyboard leaves. Opening or closing the keyboard
-  never changes the result; a resize while it is open applies when it closes.
-- The supported minimum short side is 320: Android's smallest phone width, an
-  iPhone SE with Display Zoom (320 × 568 pt) and narrow iPad windows. Narrower
-  windows (browsers, freely resized windows; the first Galaxy Fold's cover screen
-  is 280 CSS px wide) get the 320 layout scaled down to fit. Hosts that present the
-  phone layout and can set a minimum window size (Android split screen and
-  freeform, and the Linux shell) set 280 × 280; macOS and Windows keep their desktop layout
-  and minimum window size until the phone layout is ported there. Fold cover screens can be about 280 dp or CSS px wide, and a
-  360 × 640 phone in split screen can have a window about 280 tall.
-- Linux phone shells see the app through its AppStream minimum display length
-  and the Phosh and Plasma Mobile desktop FormFactor declarations.
+- Linux (`Gtk`), Web (including `WebApple`), Android and iOS present the phone
+  layout (`Platform::presents_phone_layout`). Saved phone grids remain
+  available on every client.
+- On enabled hosts, the phone layout replaces the desktop arrangement whenever
+  the window's short side is under 480 logical pixels (`phone_window`, dp on
+  Android, points on Apple). That covers phones, tablets in split screen,
+  narrow iPad windows and narrow Linux and browser windows.
+- Crossing the line saves nothing. The workspace's desktop arrangement and Zen
+  setting stay intact and return when the window grows.
+- Crossing the line or rotating cancels chrome drags (tile reorders, slider
+  drags, workspace swipes, sheet drags) without saving and closes open sheets
+  and menus. A stroke in progress continues to its end. The threshold uses the
+  window's full size, never the space left by an on-screen keyboard
+  (`keyboard_phone` latch); opening or closing the keyboard never switches
+  layouts, and a resize while open applies when it closes.
+- The supported minimum short side is 320 logical pixels (Android's smallest
+  phone width, iPhone SE with Display Zoom at 320 × 568 pt and narrow iPad
+  windows). Narrower windows scale to fit. Movable Linux windows and Android
+  split-screen/freeform windows set a 280 × 280 minimum; macOS and Windows keep
+  their desktop layout and minimum window size.
+- Linux phone shells recognize the app through its AppStream minimum display
+  length and Phosh and Plasma Mobile desktop `FormFactor` declarations.
 
-## Layout
+## Tile grid and workspace pager
 
-- **Capy bar** on the holding hand's short edge (left in landscape, bottom in
-  portrait): Capy, which opens Capy's menu, brush Size, Strength and Tool settings
-  share one chip. It is the same in
-  every workspace and is neither saved nor customized.
-- **Phone toolbar** on the other short edge: the workspace's phone toolbar in
-  its saved order. All tools share one chip; dividers are lines inside it.
-- **Style:** title bar chips at the Medium size. Each bar is one tile thick, 8
-  from its edge, with 2 between tiles and 8 between chips. Chips are glass filled
-  with the canvas surround, opaque at panel transparency Off; Capy is an in-bar
-  tile. The canvas renders under the bars; Fit Canvas uses the space between them.
-- **Tile size:** the largest up to 48 at which the phone toolbar fits its edge.
-  The Capy bar uses the same size. Bars never wrap; the toolbar holds up to ten
-  tools.
+- **One glass unit.** Tiles sit in a single squircle glass backing with no
+  inner padding: 48 × 48 logical-pixel tiles (`PhoneLayout::TILE_SIZE`) with
+  2 px gaps (`TILE_GAP`, pitch 50). The selected tool fills its cell in blue;
+  the tile whose sheet is open shows a short centered blue underline
+  (`18 × 2.5` px); group tiles keep their bottom-right corner triangle.
+- **Placement.** In portrait, the grid sits in the top-left corner, 12 px from
+  the leading side (`SIDE_MARGIN`) and 8 px below the camera/cutout inset
+  (`CAMERA_MARGIN`). In landscape, rows transpose into upright columns in the
+  top-left corner (12 px from the top, 8 px from the camera side); Swap Sides
+  moves it to the top-right corner.
+- **Automatic rows.** `phone_grid_shape(n, max_cols)` chooses `(cols, rows)`
+  from the tile count `n` and `max_cols = min(7, tiles fitting across)` using
+  48 px tiles, 2 px gaps and 12 px side margins. It picks the widest complete
+  rectangle with `cols <= max_cols` and `cols >= rows` (no empty cells). When
+  no such rectangle exists, `rows = ceil(n / max_cols)` and
+  `cols = ceil(n / rows)`, filling rows in order with empty cells at the end of
+  the last row. The grid holds up to 21 tiles (`PhoneLayout::MAX_TILES`),
+  independent of screen size, with no row cap and no dividers.
 
-Hosts report safe insets as `[left, top, right, bottom]`, mapping each named
-platform side to its shared position.
+| Tiles | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13–14 | 15 | 16 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Shape (`cols × rows`) | 6 × 1 | 7 × 1 | 4 × 2 | 3 × 3 | 5 × 2 | 6 × 2 (1 empty) | 6 × 2 | 7 × 2 | 5 × 3 | 4 × 4 |
 
-Examples without safe insets or native controls; slider lengths include their
-end insets:
+- **Swipe to change workspace.** Swiping the grid sideways in portrait (up or
+  down in landscape) switches to the previous or next workspace in the
+  switcher's order. Driven by `DirectSwipe` / `DragSettle` (`CAROUSEL_SPRING`),
+  the whole grid moves 1:1 with the finger off screen while the adjacent
+  workspace's grid slides in with its own row shape. Crossing past half the
+  page stride or flicking past 300 px/s (`workspace_pager_fling`) commits the
+  switch and closes any open sheet; at the first or last workspace (or if a
+  switch is refused), the grid rubber-bands and springs back. A tap still
+  activates a tile and a hold starts editing. Paging is disabled while a sheet,
+  dialog, stroke, tile edit, pending switch or Zen is active.
+- **Workspace name bar.** While the grid moves, `WorkspaceNameBar` appears
+  centered at the bottom using the same floating bar component as the tool
+  settings bar (40 px tall, glass, corners, caption padding and typography). The
+  centered workspace name slides with the swipe (sideways in portrait,
+  vertically in landscape), with one dot per workspace centered right below it
+  (`paint_bar_page_dots`). The tool settings bar fades out while it shows, and
+  the name bar fades 0.7 s (`name_bar_hold_ns`) after the grid settles.
+- **Narrow desktop windows.** On Linux windows presenting the phone layout
+  (native Windows and macOS keep their desktop layout), caption buttons sit in
+  a glass pill on each side that has buttons according to `window_control_order`
+  (including split layouts such as `close:minimize,maximize`). Each pill shares
+  the grid's glass surface, radius and outer margin, and uses `ctk` window
+  chrome caption button widths, glyphs and spacing (`WindowControls`):
+  - **Portrait:** pills sit on the grid's first row, vertically centered on
+    row 1; the grid's column count leaves room for the pill(s) and their gaps,
+    wrapping to more rows as needed.
+  - **Landscape:** each pill sits in the top corner on its side; when the grid
+    shares a side with a pill, the grid starts below the pill.
+  - Dragging a pill's free area moves the window and double-clicking it
+    maximizes, as on desktop; dragging the grid itself switches workspaces.
+    Phones, tablets and browser windows without native window controls are
+    unchanged.
+- **Safe area and clear area.** Hosts report safe and cutout insets as
+  `[left, top, right, bottom]` together with display corner radii (`corners`).
+  On every Android device, the canvas surface fills the whole window under
+  camera cutouts and system bars while forwarding the real system-bar, cutout
+  and gesture insets as the safe area so chrome clears them and exclusion
+  rectangles use window coordinates directly. The canvas renders edge to edge
+  and Fit Canvas uses the full screen. `PhoneLayout::clear_area` (`work_area`)
+  excludes the grid, the sliders' visible edge, safe insets and the keyboard.
 
-| Window | Tiles | Slider length | Fit area, landscape |
-| --- | ---: | ---: | --- |
-| 412 × 891 | 47.75 | 147.25 | 763.5 × 412 |
-| 393 × 852 | 45.375 | 140.125 | 729.25 × 393 |
-| 375 × 667 | 43.125 | 133.375 | 548.75 × 375 |
-| 360 × 780 | 41.25 | 127.75 | 665.5 × 360 |
-| 320 × 568 | 36.25 | 112.75 | 463.5 × 320 |
+## Edge sliders
 
-These examples use an eight-tool toolbar; built-in Sketch now carries nine tools (including Transform). Native controls and additional tools participate
-in the same fit calculation. Size and Strength have a 2-unit internal gap; their
-chip includes Capy with a 2-unit gap. Hiding the bars keeps that same chip
-allocated to Capy alone in the same pass, without moving or restyling Capy.
-The shared bar contact areas disappear when hidden; Capy's own control keeps
-reveal and hold input. The chip gains its own rounded corners when hidden. Slider
-tracks fill their bounds without grips; tracks and handles scale from the desktop
-Brush controls.
+- **Size and Strength.** Size sits above Strength with a 12 px gap
+  (`SLIDER_GAP`), centered vertically on the edge. Each slider is 40 px wide
+  (`SLIDER_WIDTH`) and clamped to 64–192 px long (`SLIDER_MIN_LENGTH` to
+  `SLIDER_MAX_LENGTH`, with no −/+ fallback). Size keeps its wedge, Strength
+  its fading bar, and both keep the gray thumb. Edge sliders have no glass
+  surround in any state (docked, popped out or dragging) and draw a subtle
+  two-tone channel for contrast on any artwork.
+- **Portrait.** Sliders sit on the left edge (right edge with Swap Sides),
+  clipped down the middle by the screen edge so 20 px shows (`SLIDER_PEEK`).
+  Pressing the rail or thumb springs the slider 28 px inward (`SLIDER_SLIDE_IN`,
+  8 px from the edge, `edge_slider_in` ~0.18 s with no bounce) and shows the
+  value and brush preview card beside the thumb toward the middle of the screen
+  on the shared floating glass surface. Drags are relative from the press, so
+  press and slide-in do not change the value. On release the slider springs
+  back to the edge (`edge_slider_out` ~0.28 s).
+- **Landscape.** The top edge stays clear for the system notification swipe.
+  Sliders stand on the short edge across from the grid (right edge, or left
+  edge after Swap Sides), 8 px from the edge (`SLIDER_EDGE_GAP`), fully on
+  screen and stationary, with no glass surround in any state and the same
+  floating glass brush preview card while dragging.
+- **Hit targets and fine control.** Any press on the rail or thumb grabs at
+  once and drags relative from the press (visible rail and 48 × 48 px touch
+  target around the thumb for touch, or the drawn rail and thumb for pen and
+  mouse); a stationary tap on the rail may peek. The rest of the edge stays
+  canvas so strokes can start near the edge. Moving inward blends linearly to
+  the full window extent over two tiles (`2 × tile`), and Size keeps its
+  logarithmic numeric curve.
+- **Coordination.** When a sheet opens, sliders slide off their edge in step
+  with the sheet and return as it closes. Filter tries, Transform and Crop also
+  slide them away while active; Selection and other live paint bars keep them.
+  Zen hides them. Keyboard focus reveals them and arrow keys step the value.
 
-- **Window controls:** the close button and other configured window buttons
-  stay outside the chips. They align to the bar's
-  centerline, with symmetric space toward the edge and adjacent tools. Dragging tiles, Capy or
-  unused space on either bar moves the window after the gesture policy's drag threshold, without
-  a hold. In movable landscape windows, the top 24 units between the bars also
-  move the window, even with bars hidden. This input band scales below 320;
-  drawers, menus and other overlays keep their input above it. Fullscreen and
-  portrait have no band. Sliders scrub and window buttons keep their actions.
-- **Safe area:** each bar sits 8 from its edge, or past the platform's safe inset
-  where that is larger, and its ends follow the same rule. Android reports a
-  camera cutout and waterfall edges, without hidden system-bar or gesture strips,
-  and, from Android 12, the rounded corners. Visible navigation and keyboard
-  insets reduce phone page bounds without moving the bars.
-  iPhone reports 59 pt on both sides in landscape and 59/34 top and bottom in
-  portrait; the bars follow it as reported, since iOS publishes no corner radius.
-  The canvas still runs edge to edge.
-- **Drawers** from the phone toolbar open along its edge and are only as deep as
-  their content needs, up to the space between the bars. Their columns sit side by
-  side when their minimum widths fit and stack otherwise. Brush and Sculpt show
-  set chips above their tools in portrait and a separate scrolling sets column
-  in landscape. A choice is a set only when selecting it opens its own list;
-  Fill and Gradient choices are full-width tool rows. Color stacks in portrait.
-  Drawers close on the next stroke
-  as today. Tool drawers with other content omit Tool settings; its fixed tile
-  on the Capy bar opens those settings alone. Settings-only drawers keep them.
-- **Every drawer keeps its bridge**, as from Sketch's title bar: the opener tile
-  takes the drawer's color and joins it across the gap with concave, tab-like
-  corners, rounding only exposed corners. This works from either side bar, from the
-  top or bottom bar, and from Capy to its menu, including mirrored layouts and glass
-  chips.
-- **Selected tools** stay blue while their drawer is open. Their tile uses the
-  drawer's selected-row color over the panel surface, including glass panels.
-- **Sliders** show their value and brush preview beside the handle, inside the
-  window, including when the bars are swapped. On the track, input follows the
-  handle. Moving away blends toward the whole window along the slider axis over
-  two tiles. Away from the bar, the window's extent maps linearly to slider
-  position; Size keeps its logarithmic numeric curve. Desktop toolbar sliders
-  use the same mapping over four tiles.
+## Floating sheets
 
-### Color and Layers drawers
+Every phone drawer, Window panel, ☰ menu, Brush Settings editor, Search
+Commands view, canvas panel (Refine Selection, Frequency Separation, Simplify
+Paths, pen calibration) and alert (without a grip) opens through one floating
+sheet component (`EdgeSheetFrame`). Only one sheet is open at a time, and there
+is no bridge joining a tile to its sheet.
 
-- **Color** keeps all of today's contents: the wheel (or chosen shape), the color
-  slots and readout, Palettes (recent colors, saved swatches, the palette chooser
-  and the color's name) and, for HDR drawings, the intensity ramp. In landscape the
-  wheel and Palettes sit side by side.
-  In portrait they stack. The wheel uses the height left after measured fixed
-  contents, capped by its column width and floored at a diameter of 128. It has
-  no inner scroller; the whole drawer scrolls only when that minimum cannot fit.
-  Palettes fits its width without horizontal scrolling.
-- **No Color Picker button is added**, so Color matches every other layout.
-  Touch and hold picks a color. That hold works for fingers only today, so a pen
-  picks through a pen-button binding or a Color Picker tile added to the phone
-  toolbar.
-- **Layers** keeps its single column and contents: the header rows (blend mode,
-  opacity, locks), the list, the action bar, and the Layer properties footer that
-  opens Properties in place. It keeps its own 280 width in landscape, leaving
-  most of the canvas visible; in portrait it spans the phone toolbar.
-- **Heights.** In the phone layout, drawer heights replace Layers' 85% and six-row
-  budget (`LayerDrawerSizing` in `effects.rs`): in landscape a drawer is as tall as
-  the edge, and in portrait it fits its content up to the Capy bar. Visible rows
-  come from the measured fixed content (header rows, action row and the 49-unit
-  footer), so the counts here are estimates: about six 40-unit rows at 396; the
-  list scrolls.
-  While open, adding, removing or expanding rows updates the height immediately,
-  including Add Paper. At the available height it stays capped and scrolls the
-  newly selected row into view.
-- **When content still doesn't fit** once the wheel reaches its minimum (128),
-  as in a 320 × 320 window or with enlarged text, the drawer scrolls rather than
-  dropping controls.
+- **Placement, gap and corners.** In portrait, sheets rise from the bottom
+  edge; in landscape they slide from the side across from the grid (right, or
+  left after Swap Sides). The frame floats 8 px (`SHEET_EDGE_GAP`) inside every
+  physical screen edge it touches so a thin band of canvas remains visible.
+  Outer corners adjacent to rounded display corners follow them inset by 8 px;
+  inner corners use the standard surface squircle radius. Content inside is
+  padded by safe-area insets (home indicator, notch).
+- **Sizes and stops.**
+  - Ordinary sheets open to `min(floor(H / 2), W)` in portrait and
+    `min(floor(W / 2), H)` in landscape.
+  - **Brush Settings** opens taller: `min(floor(0.55 × H), floor(1.15 × W))` in
+    portrait and `min(floor(0.55 × W), floor(1.15 × H))` in landscape, opened
+    from the selected brush's › in Brushes or ⋯ on the tool settings bar.
+    Painting on the canvas leaves Brush Settings open for live testing.
+  - Three stops: closed, open and expanded. Expanded leaves a 72 px
+    (`SHEET_GRID_GAP`) strip of canvas clear of the grid, accounting for the
+    8 px gap and any open keyboard. If that leaves less than 160 px
+    (`SHEET_MIN_EXPANDED`), the sheet opens as a full-screen page inside the
+    safe area. Stops within 12 px (`SHEET_STOP_MERGE`) merge.
+  - Canvas panels (Refine Selection, Frequency Separation, Simplify Paths, pen
+    calibration) use two stops, open and closed: swiping down cancels and
+    Done/Apply commits while the canvas stays live.
+  - Search Commands and any sheet with a focused text field open at the
+    expanded stop resting on the keyboard (`command_search_placement_in`) and
+    shrink to fit under the grid.
+- **Grip and motion.** A thin pill grip (32 × 3 px, inset 4 px, 24 px hit band)
+  sits inside the sheet's leading margin and adds no height. The grip and title
+  row drag the sheet; lists keep their own scrolling and row swipes. Tapping
+  the grip toggles between open and expanded. Below 800 px/s
+  (`edge_sheet_fling`) release settles to the nearest stop; faster flicks step
+  one stop in the flick direction. One spring (`edge_sheet_spring`, damping
+  0.9, stiffness 700, ~0.24 s, no visible bounce) carries release velocity, and
+  pulling past expanded rubber-bands.
+- **Live canvas and closing.** The grid stays live while a sheet is open:
+  tapping another tile swaps content in place, and tapping the active tile
+  closes the sheet. Edge sliders slide away and floating bars fade in step with
+  sheet progress. The drawing is never dimmed. A canvas stroke closes ordinary
+  drawer sheets; Brush Settings stays open.
 
-## Phone toolbar
+### Sheet bodies and bottom bars
 
-- `DockLayout` gains `phone: Option<Vec<ToolbarTile>>`. `None` means never saved;
-  `Some([])` keeps an empty toolbar. As part of the arrangement, it is
-  saved and validated with it, undone with Undo Layout Change, restored by Restore
-  Starting Layout and copied by New Workspace. Following
-  [saved-state rules](../ui/settings.md#saving-and-loading), a workspace saved
-  without the field, including any 1.0.15 workspace, still loads. The workspace
-  store fills it, since only the store knows the owner: a built-in workspace gets
-  its preset's toolbar and a custom one Sketch's, in the current layout, its history
-  and its baseline, before validation. A toolbar saved empty stays empty.
-- Its catalog is the toolbar catalog without the Size and Strength sliders and Tool settings
-  (fixed on the Capy bar), and Tool Options (in the Tool drawer).
-- Editing uses the toolbar interactions: hold a tile for Remove Tool and Insert
-  Tools…, hold then drag to move it, and hold empty bar space for the toolbar's
-  menu. At ten tools the picker shows the toolbar as full. Each edit is one layout
-  undo step.
-- A newly opened tool picker starts at the top of its catalog. Resizing the open
-  picker retains its form and scroll position.
-- Title bar editing is unavailable in the phone layout, since no title bar shows.
-  Window hides Customize Title Bar…, and command search, bindings and tiles that run
-  it are disabled with a reason, so nothing opens an invisible editor or changes the
-  saved Zen setting.
-- Restore Starting Layout restores what the window presents: in the phone layout,
-  only the phone toolbar, as one layout history step; in larger windows, the
-  arrangement, leaving the phone toolbar alone. Today it resets the whole workspace
-  (`ManagerAction::Reset`), so this narrows it.
-- The tablet arrangement and the phone toolbar never mirror each other.
+- **Two-column library.** Whenever the phone layout is active, Brushes, Eraser,
+  Blend, Fill and Filters show sets on the left (36% of sheet width clamped to
+  104–144 px) and brushes or choices with stroke previews on the right. Tapping
+  a set swaps the list in place; tapping the selected brush again or its ›
+  opens Brush Settings. Select stays single-column.
+- **Tool settings and floating bars.** Paint and Photo show the tool settings
+  bar centered at the bottom; ⋯ on the bar opens the full Tool Settings panel
+  in a sheet. Sketch hides the tool settings bar by default (controlled by
+  `PhoneGridLayout.tool_settings_bar`); Tool Settings and Layers stay in
+  ☰ › Window. Filter tries show their bar (filter, scope, Cancel, Apply)
+  centered at the bottom, stepping aside the tool settings bar and sliding away
+  the sliders; whenever a sheet covers an active filter try bar, Cancel and
+  Apply move into that sheet's footer. Transform, Crop and Placement bars
+  center at the bottom and hide the sliders; Selection, Quick Mask, Layer Mask,
+  Guide, Polygon and vector bars stack above the tool settings bar and keep the
+  sliders. Notices appear bottom-center above the bottom bar in `clear_area`.
+- **Color.** Keeps the wheel (or chosen shape), swatches, readout, Palettes
+  (recent colors, saved swatches, palette chooser, color name) and HDR
+  intensity ramp. Wheel and Palettes sit side by side in landscape when wide
+  enough and stack in portrait; the wheel floors at 128 px before the sheet
+  scrolls, and Palettes fits without horizontal scrolling. No extra Color
+  Picker button is added: touch-and-hold picks a color, and a pen picks via a
+  pen-button binding or an added Color Picker tile.
+- **Layers.** Keeps its tree, blend mode, opacity, locks, row swipes, action
+  bar and Layer properties footer that switches in place to Properties with
+  Back. Spans the sheet width in both orientations.
 
-| Workspace | Phone toolbar |
-| --- | --- |
-| Sketch | Pen, Pencil, Paint, Sculpt, Eraser, Bucket, Transform, Layers, Color |
-| Paint | Select, Operation, Brush, Sculpt, Eraser, Bucket, Layers, Color |
-| Photo | Filters (`Panel::Adjustments`), Select, Operation, Brush, Retouch, Eraser, Layers, Color |
+## Grid defaults and customization
 
-Brush, Sculpt and Eraser stay separate tiles: painters switch between them
-mid-drawing, and each remembers its own tool. Sketch splits Brush: Pen holds the
-pens, Pencil holds Pencil and Pastel, and the Paint slot (`ToolSlotId::Paint`)
-holds Paint, Watercolor, Oil and Airbrush.
-Paint's Sculpt drawer offers Blend, Paint mixing, Effects, Liquify and Retouch.
-An authored Blend tile keeps its Blend, Paint mixing and Effects choices.
-Photo's Retouch slot (`ToolSlotId::PhotoRetouch`) holds Sculpt's sets with
-Retouch first, so it starts on Spot Healing: Retouch, Blend, Paint mixing,
-Effects and Liquify.
-Bucket (`ToolSlotId::Bucket`) starts on Fill and adds the three gradients after
-the fills. Operation starts on Transform.
+- **Saved data.** `DockLayout.phone_grid: Option<PhoneGridLayout>` stores the
+  workspace's ordered tiles (`tiles: Vec<PhoneGridTile>`) and whether the tool
+  settings bar shows (`tool_settings_bar: bool`); rows are derived from the
+  tile count and never saved. `None` resolves to the workspace preset at
+  runtime (built-in workspaces use their preset; custom workspaces use Sketch).
+  Reading never writes; the first grid edit saves `phone_grid`. The older
+  `DockLayout.phone: Option<serde_json::Value>` field stays on disk untouched
+  as dormant raw JSON that no code reads or converts.
+- **Tile kinds and validation.** Tiles are
+  `PhoneTileKind::{Menu, Capy, Control(ToolbarControl)}`. Validation requires
+  exactly one ☰ (`Menu`), at most one Capy, at most 21 tiles and no dividers or
+  Size/Strength/Tool Options components.
+- **Defaults.** Phones start in Sketch.
 
-## Capy's menu and the Main Menu
+| Workspace | Tool settings bar | Default phone grid |
+| --- | --- | --- |
+| Sketch | Off | Row 1 (6 × 1): Capy, Gallery, ☰, Brush (`DrawingBrush`), Eraser, Color |
+| Paint | On | Row 1: Capy, Gallery, ☰, Filters (`Adjustments`), Select, Transform (`ScaleRotate`) · Row 2 (6 × 2): Brush (`DrawingBrush`), Blend (`ToolSlotId::Blend`), Eraser, Fill (`ToolSlotId::Fill`), Layers, Color |
+| Photo | On | Row 1: Capy, Gallery, ☰, Filters (`Adjustments`), Select, Crop · Row 2 (6 × 2): Brush (`DrawingBrush`), Retouch (`ToolSlotId::PhotoRetouch`), Eraser, Gradient and Fill (`ToolSlotId::PhotoFill`), Layers, Color |
 
-Capy's menu has one list and an icon strip parallel to the Capy bar, on the
-menu's edge nearest that bar. The strip runs from Capy's end: Gallery,
-Preferences, Search Commands, One-finger drag, Zen mode, Swap Sides. Gallery is
-how the phone leaves the canvas; it is left out when the host has no gallery. Square tiles match the
-measured native File–Window row height, with the Medium tile's icon ratio and
-standard hover, active and selected treatment. They pack from the left in
-portrait (right when swapped), or from the top in landscape, with a 2-unit gap.
-Keep 8 between the tiles and the drawer edges and 8 before the native separator
-that divides the strip from the list. Spare length stays at the far end; row,
-tile and icon sizes follow the native text size together.
+- **Editing.** Hold any editable tile for **Remove Tool** and
+  **Insert Tools…**, or hold and drag to reorder it in two dimensions across
+  rows (`ReorderDrag`). ☰ can be moved but not removed; holding ☰ or an empty
+  cell/empty glass offers only **Insert Tools…**. Every other tile, including
+  Capy and Gallery, can be moved or removed. **Insert Tools…** opens a
+  full-screen searchable picker with a preview of the grid's automatic rows and
+  remaining capacity up to 21 tiles (Sculpt and other tools remain available
+  there). A newly opened picker starts at the top of its catalog and retains
+  its form and scroll position on resize. Each edit is one layout undo step.
+- **Title bar editing.** Unavailable in the phone layout: Window hides
+  Customize Title Bar…, and command search, bindings and tiles that invoke it
+  are disabled with a reason.
+- **Restore and copy scope.** Restore Starting Layout restores only
+  `phone_grid` while the phone layout is active, and restores only the desktop
+  arrangement in larger windows, preserving the other arrangement in both
+  scopes as one layout undo step. New Workspace copies its source's
+  `phone_grid`. The tablet arrangement and phone grid never mirror each other.
 
-```text
-Portrait                         Landscape
-┌─────────────────────────┐      ┌───┬──────────────────────┐
-│ (Sketch Paint Photo⋮) › │      │ ▦ │(Sketch Paint Photo⋮)›│
-│ • Untitled 2      2   › │      │ ⚙ │ • Untitled 2   2   › │
-│ ─────────────────────── │      │ ⌕ │ ──────────────────── │
-│ File                  › │      │ ☝ │ File               › │
-│ Edit                  › │      │ ◐ │ Edit               › │
-│ …                       │      │ ⇄ │ …                    │
-│ Window                › │      │   │ Window             › │
-│ ─────────────────────── │      └───┴──────────────────────┘
-│ ▦ ⚙ ⌕ ☝ ◐ ⇄             │       ↑ 8 to tiles at the top
-└─────────────────────────┘
-  ↑ 8 from Capy's end; 8 above/below the strip tiles
-```
+## ☰ menu and Main Menu
 
-Swapping sides mirrors the strip beside the Capy bar. Swap Sides shows the
-selected-tile highlight and accessible checked state and keeps the menu open.
-One-finger drag shows the current mode's icon and opens its page of four
-choices; choosing one returns to the main page. Gallery, Preferences and Search
-open their screen, page or bar and close the menu. Zen closes it and hides the bars.
+☰ opens the phone menu inside a floating sheet (`EdgeSheetFrame`). Its icon
+strip is pinned at the bottom of the sheet in both orientations, nearest the
+thumb, running: Gallery (omitted on hosts without a gallery), Preferences,
+Search Commands, One-finger drag, Zen mode and Swap Sides. Swap Sides shows the
+selected highlight and checked state and keeps the menu open; One-finger drag
+shows the current mode's icon and opens its page of four choices (choosing one
+returns to the root); Gallery, Preferences and Search close the menu and open
+their screen or sheet; Zen closes the menu and hides the controls.
 
-The list starts with the workspace switcher row, exactly one menu row tall: the
-title bar's switcher well, sized to its pinned workspaces with ⋮ inside and
-centered in the row, and a submenu caret at the row's end, 12 after the well;
-4 separates it from the drawing row.
-When the pills don't fit, the well takes the row's width and scrolls. Choosing a
-pill, or a workspace in Window → Workspaces, switches and keeps the menu open,
-like Swap Sides; ⋮ or a tap on the row outside the well opens Window → Workspaces
-in place. `PhoneMenuView::switcher` publishes the row. The current drawing's
-unsaved dot and name follow, with a dim count when several drawings are open and
-the submenu caret; it opens **Drawings** in place. A separator precedes File
-through Window. In landscape the list is at least `PhoneLayout::MENU_MIN_WIDTH`
-(320) and at most `PhoneLayout::MENU_MAX_WIDTH` (480) wide; pills that don't fit
-scroll and longer names ellipsize. A panel in Window opens that panel as a drawer
-from Capy, replacing the menu and joined to Capy by the bridge.
+The scrolling list starts with the workspace switcher row (pills in the
+switcher well with ⋮ opening **Window → Workspaces** in place; switching keeps
+the menu open), followed by the current drawing's unsaved dot, name and open
+count (opening **Drawings** in place). When Sketch's fixed-settings mode omits
+Select or Filters from the grid, those pickers appear above the separator that
+precedes File through Window. Choosing a panel in Window opens that panel as a
+sheet.
 
-Drawings lists documents in tab order, with the current check in the gutter,
-unsaved dots, titles that ellipsize in the middle and a close button for each.
-Closing keeps the normal save prompt. A separator precedes New drawing… and its
-shortcut. Selecting a drawing closes the menu. The desktop title bar retains
-its selector popover.
+**Drawings** lists documents in tab order with the current check in the gutter,
+unsaved dots, middle-ellipsized titles and a close button per row (keeping the
+normal save prompt), followed by a separator and **New drawing…**. Selecting a
+drawing closes the menu.
 
-Every page keeps the root menu's outer bounds. Portrait fits the root content
-up to the top bar and then scrolls; landscape uses the Capy bar's span. One
-finger drags the list and every subpage with kinetic scrolling; pen uses the
-shared pen scroller. Scrolling cancels the row press and activates no row.
-A subpage's horizontal drag toward the trailing side reveals its parent beneath
-it; vertical drags stay with scrolling after native slop locks the axis.
-Releasing past 30 percent of the page width, or faster than half a page width per
-second, completes Back. Shorter, slower drags settle back. The native Back row
-and keyboard navigation remain.
-Menu rows, check marks, separators, text and carets use the desktop menu
-presentation, with one text edge.
+Subpages push sideways inside the sheet while the bottom icon strip stays
+stationary. One finger drags the list with kinetic scrolling (pen uses the
+shared pen scroller), cancelling any row press. Tapping ‹ or swiping right
+across a subpage on the shared `DirectSwipe` settle track reveals the parent
+page beneath it; releasing past 30% width or faster than 0.5 widths/s completes
+Back, while shorter slower drags settle back.
 
-`PhoneMenuView` supplies typed page identities, the drawing-first row list,
-check gutters, close slots and ellipsis intent. The session owns the route stack
-in `PhoneState`; `PhoneAction::MenuSelect`, `MenuBack` and `MenuOpen` change it.
-Closing clears it, and changing menu content returns to a surviving ancestor.
-`MenuActivate` rejects actions from a retired page and applies the shared
-close-or-keep-open rule after a successful command.
-Hosts read the published route and parent and present the menu through their
-common drawer owner, including its bridge and opener treatment.
+`PhoneMenuNavigation` owns the route stack in `PhoneState`, and `PhoneMenuView`
+publishes typed page identities, rows, check gutters, close actions and
+ellipsis intent (`PhoneAction::Menu`, `MenuSelect`, `MenuBack`, `MenuOpen`,
+`MenuActivate`). Closing clears the stack; menu changes return to a surviving
+ancestor; `MenuActivate` rejects retired pages.
 
-Clients retain only `PhoneMenuContact` and presentation state. The
-contact value decides release eligibility, swipe axis, velocity freshness and
-settle timing. Pointer moves update the local presentation; completed outcomes
-dispatch actions. Back names its starting route, so an old completion cannot
-change another page. Rebuilding a page or changing routes cancels its contact.
-Phone rows share the desktop menus' row builder and accessible roles. Each phone
-row shows its first available shortcut. Back titles fill the centered space between
-matching arrow slots, keeping the title centered independently of text width.
-Scrolling cancels the shared press when the scroller takes the contact.
-
-Search uses `CommandSearchStyle::placement`. Escape clears a
-focused nonempty search first, leaves a parameter page next, and otherwise
-closes it; `dialog_escape` owns that ordering.
-
-Undo and Redo (finger taps and Edit), Save and Open (File) and toolbar editing
-(on the toolbar) are not repeated there.
-
-On larger layouts, the Main Menu adds what the title bar leaves out: the drawing
-row when the title bar shows no drawing tabs, and the workspace switcher when it
-shows no switcher. Sketch's title bar has a switcher but no drawing tabs, so its
-Main Menu gains the drawing row. Paint and Photo show both and are unchanged. A
-title bar with Menu Labels and no Main Menu keeps reaching the selector through
-its overflow, as today.
+On larger layouts, the Main Menu adds what the title bar leaves out: the
+drawing row when the title bar shows no drawing tabs, and the workspace
+switcher when it shows no switcher. Sketch's title bar has a switcher but no
+drawing tabs, so its Main Menu includes the drawing row; Paint and Photo show
+both.
 
 ## One-finger drag
 
@@ -327,319 +326,206 @@ Hand navigation. Two fingers navigate, and two to four fingers tap.
 | **Move canvas** | Always pans the canvas like the Hand tool, including over objects and handles and with Zoom or Rotate selected. Holding still picks a color. |
 | **Off** | Gesture-only behavior. |
 
-Every platform starts in Auto. The finger icon in Capy's menu opens a page of
-the four choices and More Touch Settings…; the One-finger drag tile opens the
-same choices as a menu. Settings → Touch offers them too. Linux counts
-as Desktop at every window size, so Auto stays Off. Choose Draw to test finger
+Every platform starts in Auto. The finger icon in the ☰ menu sheet opens a page
+of the four choices and More Touch Settings…; the One-finger drag tile opens
+the same choices as a menu. Settings → Touch offers them too. Linux counts as
+Desktop at every window size, so Auto stays Off; choose Draw to test finger
 painting.
 
 ### When a finger paints
 
 - **A finger does what the pen does** with every tool: strokes, erasing,
-  selections, figures, gradients, vector paths and the clone source. One rule
-  replaces today's per-tool finger exceptions. Fingers paint at full pressure on
-  every host.
-- **A finger stroke starts at once but stays provisional** for the multi-finger tap
-  window. If a second finger lands in that window, the stroke is withdrawn without
-  an undo step and the fingers navigate, tap or scrub as today. If the finger stays
-  within touch slop for the long-press time, the stroke is withdrawn and the
-  touch-and-hold picker starts. This reuses the held-contact path
-  (`deferred_edits.rs`) and `InputReply.cancel_paint`. The gesture recognizer,
-  which today refuses while a pointer or stroke is active (`gesture_input.rs`),
-  admits the provisional contact with its original time and position, so taps,
-  scrubs and navigation start as if it had never painted.
-  While a finger is withdrawn, raw Finger samples are ignored. Its Pointer
-  events still move and finish the picker.
-  A refused picker hold leaves the current multi-finger gesture active.
-- **A pen wins.** A pen landing withdraws any finger stroke, and the fingers it
-  rejected stay ignored until each lifts; only contacts that start after the pen
-  lifts behave normally. Shared Rust applies it on every host. Without it a palm that lands first would
-  block the pen, and Auto would never see it.
-- With the Eyedropper active, a finger tap picks; today it cancels the picker.
-- Finger strokes get no prediction, as now.
+  selections, figures, gradients, vector paths and the clone source. Fingers
+  paint at full pressure on every host.
+- **A finger stroke starts at once but stays provisional** for the multi-finger
+  tap window. If a second finger lands in that window, the stroke is withdrawn
+  without an undo step and the fingers navigate, tap or scrub. If the finger
+  stays within touch slop for the long-press time, the stroke is withdrawn and
+  the touch-and-hold color picker starts (`deferred_edits.rs`,
+  `InputReply.cancel_paint`). The gesture recognizer admits the provisional
+  contact with its original time and position, so taps, scrubs and navigation
+  start as if it had never painted. While withdrawn, raw Finger samples are
+  ignored while Pointer events finish the picker; a refused picker hold leaves
+  the multi-finger gesture active.
+- **A pen wins.** A pen landing withdraws any finger stroke, and rejected
+  fingers stay ignored until each lifts; only contacts that start after the pen
+  lifts behave normally.
+- With the Eyedropper active, a finger tap picks.
+- Finger strokes get no prediction.
 
 ### Pen detection and device class
 
-- Settings stores `finger_drawing` (Auto, On, Off) and internal `pen_seen`;
-  the mode appears on the Input page. Both default (Auto, not seen) so older preferences read unchanged. Swap
-  Sides adds a third preference with the same rule.
-- A pen counts when its drawing is admitted, in the input routing every host
-  shares: not when a locked or unsupported layer refuses it, and not when it is
-  cancelled while held until painting is ready. The contact keeps its identity
-  through that hold. Hover and `UiAction::PenInput` device reports, which hosts send
-  for tilt calibration even on hover, don't count. Neither do pointers that hosts
-  only guess are pens: Android's unknown tool type and Windows' unclassified
-  pointers.
-- `pen_seen` is saved like other settings and reaches every window; Linux, macOS,
-  Windows and iPad scenes each run their own session.
-- The session uses a device class independently of window geometry. Linux is
-  Desktop; shared tests cover Phone and Tablet. The remaining host integration uses Apple device type,
-  Android from the display's (not the window's) smallest width at 600 dp, Web from a
-  coarse pointer and the screen size. Linux, macOS and Windows are desktops. An iPad in
-  a narrow window gets the phone layout but stays a tablet here.
+- Settings stores `finger_drawing` (`Auto`, `On`, `MoveCanvas`, `Off`),
+  internal `pen_seen`, and `phone_swap_sides`. All default so older preferences
+  read unchanged.
+- A pen counts only when its drawing is admitted in shared input routing: not
+  when a locked or unsupported layer refuses it, and not when cancelled while
+  held before painting is ready. Hover, `UiAction::PenInput` calibration
+  reports, Android's unknown tool type and Windows' unclassified pointers never
+  set `pen_seen`.
+- `pen_seen` persists like other settings and reaches every open window.
+- Device class is independent of window geometry: Linux, macOS and Windows are
+  Desktop; Apple uses the device family; Android uses the display's smallest
+  width at 600 dp; Web uses coarse pointer and screen size. An iPad in a narrow
+  window gets the phone layout while keeping the Tablet device class.
 
-### Hit targets that reach into the canvas
+## Edge Back and canvas hit targets
 
-These stay, and with finger drawing they decide what a finger starting near them
-does.
+On every phone, an edge swipe from either side edge goes back to the gallery,
+except when starting over a control that takes the swipe: the edge sliders'
+visible rails/thumbs or the tile grid.
+
+- **Android.** System Back already scrubs the drawing into its gallery tile
+  (`handle_back_gesture`). `PhoneLayout::android_exclusion_rects` claims only
+  the slider rails and the grid's leading-edge band, never the whole edge. When
+  the 200 dp per-side budget applies (system bars or keyboard visible), it
+  claims the 48 dp thumb bands first, then the rest of the slider rails, then
+  the grid band. Nothing is claimed while a sheet, menu, dialog or the gallery
+  is open. Rectangles recompute after rotation, keyboard, inset changes and
+  Swap Sides.
+- **iPhone (phone layout on iOS).** `EdgeBackTrack` runs in the editor on both
+  side edges (touch only), ignoring touches over the sliders or the grid, and
+  drives `handle_back_gesture` (`Started`, `Progress`, `Committed`,
+  `Cancelled`). Disabled while a sheet, menu, dialog, text input or stroke owns
+  input.
+- **Web.** `ctk-web` keeps one History API entry pushed while Back is navigable
+  (`back_navigable()` or an open sheet/menu), maps `popstate` to shared Back
+  as a commit without progress, and re-pushes if Back remains navigable. It
+  never pushes in the gallery root so Back leaves the site as usual. When the
+  browser plays its own slide (iOS Safari), the transition uses the short or
+  reduced form. This applies to every web layout, phone and desktop.
+- **Narrow desktop windows.** No edge-Back override.
 
 | Target | Reach | With finger drawing |
 | --- | --- | --- |
-| Docked band and split dividers | The 6 px strip on the canvas side (`layout.rs`, band dividers) | A stroke starting there resizes the column, and on a collapsed column expands it |
-| Floating panel resize | 6 px outside each edge and corner; Android adds 6 dp | A stroke starting there resizes the panel |
-| Open drawers and column drawers | The first contact outside them closes them; a mouse click on the canvas stops there | A finger on the canvas closes the drawer and paints, as a pen does |
-| Expanded panels, Zen reveal | The first contact outside them closes them and is consumed | The first finger only closes them |
-| Zen edge peek | Within 24 px of an edge, moving 40 px inward (`zen_peek.rs`) | Peeks the docked toolbars instead of painting. The phone layout has no edge peek; Capy brings the bars back |
-| A held bubble | A second finger within 90 px (`bubbles.rs`) | Joins the bubble's gesture. Bubbles are hidden in the phone layout |
+| Docked band and split dividers | 6 px strip on the canvas side (`layout.rs`) | Resizes or expands the column |
+| Floating panel resize | 6 px outside each edge and corner; Android adds 6 dp | Resizes the panel |
+| Open desktop drawers and phone sheets | First contact outside closes them; a mouse click stops there | A finger on the canvas closes ordinary drawers/sheets and paints; Brush Settings stays open |
+| Expanded panels, Zen reveal | First contact outside closes them and is consumed | First finger only closes them |
+| Zen edge peek | Within 24 px of an edge, moving 40 px inward (`zen_peek.rs`) | Peeks docked toolbars on desktop/tablet; phone Zen uses the corner Capy or ☰ tile instead |
+| A held bubble | Second finger within 90 px (`bubbles.rs`) | Joins the bubble gesture; bubbles stay hidden in the phone layout |
 | Bubble take and put back | 80 px (`WORKSPACE_PROXIMITY`) | Unchanged |
-| Phone bars | Tiles cover their 2 px gaps and the margin toward the screen edge, not toward the canvas | New |
-| Compact toolbar edges, canvas action bar, grips, tab strips | Their own bounds, or only during a toolbar drag | Unaffected |
+| Phone tile grid | Its glass bounds (tile cells and 2 px gaps) | Tap activates, hold edits/reorders, swipe changes workspace |
+| Phone edge sliders | Visible rail and thumb (48 × 48 px touch target around thumb) | Any press on the rail or thumb grabs and drags relative from the press; a stationary tap on the rail may peek; rest of edge stays canvas |
+| Compact toolbar edges, canvas action bars, grips, tab strips | Their own bounds | Unaffected |
 
-No host defers the system's edge gestures today. In the phone layout, the slider
-handles are excluded from Android's back gesture (within its 200 dp per edge), and
-iOS defers the edges the bars occupy.
+## Screen rotation
 
-### Code and tests
+Screen rotation compensation applies on every device that reports display
+orientation: Android, iOS, Windows tablets and browsers via
+`screen.orientation.angle`.
 
-- Shared Rust: the touch branch in `session.rs` (`route_input`) gains a
-  finger-paints predicate beside `transform_contact`, the provisional stroke and the
-  pen-wins rule; `color_picker_session.rs` (hold acceptance, Eyedropper taps);
-  `clone_source.rs` (a finger sets the source); `settings.rs` (the new fields).
-- Docs that state today's rule: `docs/ui/shared-ui.md`, `docs/internals/brushes.md`
-  and `docs/ui/vector-layers.md`.
-- Tests that assert fingers never paint keep passing under Off and gain On and Auto
-  cases: Rust (`vector_edge_tests.rs`, `gesture_tests.rs`, `color_picker_tests.rs`,
-  `clone_source_tests.rs`, `navigation_tests.rs`, `crop_tests.rs`).
+- **Artwork stays locked to the glass.** Shells send `DisplayRotation` together
+  with the new viewport size in one `SurfaceConfigure`. Shared Rust
+  (`Camera::resize_rotated`) turns the camera by −Δ quarter-turns about the
+  screen center while keeping zoom, the document point under screen center and
+  `flipped` unchanged. Controls re-layout for the new orientation while the
+  artwork stays still on the glass. Turning the device back returns to the
+  exact view; resetting rotation or a two-finger turn puts it upright, and the
+  rotation readout shows the new angle.
+- **Only real turns.** Plain window resizes, split-view changes and the
+  keyboard report no turn and keep `Camera::resize`. With OS rotation lock on,
+  no turn is reported so nothing changes. Capy's canvas rotation lock does not
+  block screen-rotation compensation.
+- **No spin.** Android requests seamless rotation (falling back to a jump-cut),
+  iOS suppresses the system rotation animation, and browsers apply the result
+  after the browser's orientation animation.
 
 ## Dialogs
 
-The ctk app presents editor dialogs as pages whenever the shared phone layout is active,
-using their existing bodies and actions. Navigation and page actions stay in
-the header; compact confirmations remain native alerts. Settings, New Drawing,
-Edit Color and the workspace manager adapt their panes during allocation, with
-no tick callback while idle. Manage Workspaces and Layout History defer layout
-adoption until confirmation.
-The workspace manager projects its list/detail navigation, dialog actions and
-inline storage notice from `WorkspaceView`. Hosts report `OpenDetails` and
-`PageList`; the shared view keeps the selected detail and its Back state.
-Manager prompts derive their serialized fields, and the workspace view adds
-the dialog intent around the prompt at publication.
-Calibration and preview views declare their actual native modality. Use the shared
-calibration extent and dialog bounds with measured native content; do not feed a
-previous allocation back as its natural size. Input, document admission and
-canvas picking use the declared modality, including when native focus is blurred.
-Specialty controllers report Escape through their existing shared actions.
+The ctk app presents editor dialogs as full-window pages inside the safe area
+whenever the shared phone layout is active, using their existing bodies and
+actions. Navigation and page actions stay in the header; compact confirmations
+stay modal alerts with the floating sheet gap and rounded corners (without a
+grip). Settings, New Drawing, Edit Color and the workspace manager adapt their
+panes during allocation with no idle tick callback. Manage Workspaces and
+Layout History defer layout adoption until confirmation.
 
-- In the phone layout, every dialog opens the way Android's Settings does: a
-  full-window page that slides down from the top, inside the safe area.
-- Its actions move into the page's header: close on the left, and an existing
-  primary action as a filled button on the right. Pages without a primary action,
-  such as Preferences and Document Properties, have a filled Done at the end
-  and no start X. Neither a short landscape window nor the on-screen keyboard
-  can hide them; the body scrolls and
-  keeps a focused field above the keyboard. Close does what the current subpage's
-  cancel or back does today, so leaving New Drawing's preset browser keeps the
-  drawing's draft. Secondary actions, such as Save As or Export's Preview, stay in
-  the body.
-- Every page uses the dialog's opaque surface and one title. Dialogs declare
-  their title, primary and cancel actions explicitly. Opening preserves the
-  dialog's focus when present, without focusing close or selecting label text.
-  Short forms keep their fields at natural height at the top of the scrolling body.
-  Preferences and Export keep their own navigation headers, without an outer
-  page header. Preferences has Done at the end on every level, with only search
-  at the start of its root and Back at the start of subpages. A plain Settings
-  request opens the page list; a named page or reveal opens that page directly.
-  Two-pane windows retain Appearance as the initial selected page. Export keeps
-  its root close and subpage Back; its declared primary follows the visible
-  header. The workspace manager keeps one header above the tabs, with Back only
-  on subpages and Done at the end when it has no declared primary action.
-- A page is modal like the dialog it replaces: it owns focus, keyboard shortcuts
-  and canvas contacts while open, except during Edit Color's eyedropper, and gives
-  focus back to its opener when it closes.
-- There are no separate portrait designs. Side-by-side panes follow the drawer
-  rule: side by side when their minimum widths fit, stacked otherwise, preview
-  first. A navigation pane, like Settings' sidebar, becomes a list that opens its
-  pages. Edit Color, New Drawing and Settings already adapt this way in the ctk app.
-- Short confirmations (save before closing, delete, errors) stay compact alerts.
-- Dialogs that work on the canvas stay over it. Refine and Frequency Separation
-  keep their panel at the bottom of the canvas, and Edit Color's eyedropper hides
-  the page while picking, as it does today. Manage Workspaces and Layout History
-  skip their live preview in the phone layout, since the page would cover it.
-- Settings' pane-fit test becomes the phone layout's test, so a landscape
-  phone gets the full-screen page too.
+- **Page header and actions.** Full-window pages use the dialog's opaque
+  surface and one title, with Close on the left and any declared primary action
+  as a filled button on the right. Pages without a primary action (such as
+  Preferences and Document Properties) show a filled Done at the end and no
+  leading ×. Neither a short landscape window nor the on-screen keyboard hides
+  header actions; the body scrolls and keeps a focused field above the
+  keyboard. Close runs the current subpage's cancel or back action so drafts
+  survive. Secondary actions stay in the body.
+- **Header ownership.** Preferences and Export keep their own navigation
+  headers without an outer page header. Preferences shows Done at the end on
+  every level, search at the start of its root and Back at the start of
+  subpages; a plain request opens its page list while a named destination opens
+  that page directly. Export keeps root close and subpage Back. The workspace
+  manager keeps one header above its tabs, with Back on subpages and Done at
+  the end when no primary action applies (`WorkspaceView` projects `OpenDetails`
+  and `PageList`).
+- **Modality and focus.** A page is modal: it owns focus, keyboard shortcuts
+  and canvas contacts while open (except during Edit Color's eyedropper, which
+  hides the page while picking) and returns focus to its opener on close.
+  Opening preserves dialog focus without focusing close or selecting label text.
+  `dialog_escape` clears a focused nonempty search first, leaves a subpage next
+  and otherwise cancels.
+- **Adaptive panes.** Side-by-side panes sit side by side when measured minimum
+  widths fit and stack otherwise (preview first); navigation sidebars become
+  list/page navigation. Manage Workspaces and Layout History skip live canvas
+  preview in the phone layout. Settings' pane-fit rule uses the phone layout
+  threshold so landscape phones also get the full-screen page.
+- **Canvas panels and Search.** Refine Selection, Frequency Separation,
+  Simplify Paths and pen response/tilt calibration open as two-stop floating
+  sheets over the live canvas (swiping down cancels; Done applies). Command
+  Search opens as a sheet at the expanded stop resting on the keyboard
+  (`command_search_placement_in`).
+- **Shared rules.** Shared Rust (`DialogPresentation`, `DialogIntent`) decides
+  each dialog's role, modality, frame and pane fit; `DialogIntent::alert_editor`
+  keeps editor routing on phones. Only canvas panels pass a content-measurement
+  callback to `DialogPresentation::bounds`; full-screen pages use shared bounds
+  directly.
 
-### What changes for dialogs
+## Zen mode
 
-- **One rule in shared Rust.** Shared Rust decides each dialog's presentation (page
-  or floating dialog) and whether its panes sit side by side or stack, and hosts
-  drop their own breakpoints. The ctk app uses measured pane minima.
-- Supply content measurement to `DialogPresentation::bounds` as a callback;
-  only canvas panels need it. Full-screen pages use their shared bounds directly.
-- `DialogIntent` supplies the role, modality, floating frame and primary-action
-  meaning for the common header. `DialogFrame` is independent of the role: an
-  editor declared with `DialogIntent::alert_editor` still becomes a phone page. Keep
-  close-only Done distinct from a declared primary named Done. Hosts project existing controls and preserve their draft and focus when
-  presentation changes. `dialog_escape` clears a focused nonempty search first, then leaves a
-  subpage, and otherwise cancels.
-- **Pages live inside the window**, as the ctk Android Settings overlay does, rather than
-  in a toolkit dialog. Apple's fitted sheets don't apply in the phone layout.
-- **Minimum sizes larger than a phone window go.** Apple's sheet minimums
-  (340–380 wide, 420–440 tall) still need the same treatment.
-- **Side-by-side panes without a narrow form gain one**, reusing the list and
-  details in list/page navigation when their measured widths do not fit.
-- **Panels that work on the canvas stay panels**, placed in the space between the
-  bars: Refine and Frequency Separation, and the pen response and tilt calibration
-  panels. Their shared placement and the notice anchor (`NoticePlacement`) stay
-  within that space in the phone layout. Their content scrolls when
-  it doesn't fit. Canvas Size and Image Size become pages like other dialogs,
-  including on Android, where they are a panel today.
-- **Command search** keeps its narrow placement (16 from the top below 600 wide),
-  moved into shared Rust.
+- Capy toggles Zen, alongside Tab, four-finger tap (the default binding on
+  every touch host except Windows), View → Zen Mode and Zen in ☰'s icon strip.
+- Everything hides except Capy, which moves to the grid's top corner
+  (`zen_corner`: top-left, or top-right in landscape with Swap Sides) wherever
+  Capy sits in the grid and regardless of desktop's Show Capy preference.
+- Capy can be removed from the grid like any tile. Without it, ☰ takes that
+  corner in Zen, and Zen in ☰'s icon strip (or Tab, four-finger tap or Escape)
+  brings the controls back.
+- Phone Zen drives the Zen check in ☰, never writes the workspace's saved Zen
+  setting and is never saved or recovered across restarts.
 
-## Hiding the bars
+## Swap Sides
 
-- The Zen command hides both bars: a four-finger tap (its new default binding on
-  every host except Windows, which keeps three- and four-finger taps), Tab, View →
-  Zen Mode and Capy's menu.
-- Capy stays as the glass Zen Capy in its corner, whatever Zen's Show Capy
-  preference says. Tapping it, four fingers again, Tab or Escape brings the bars
-  back.
-- The phone's hidden state drives Zen Mode's check in Capy's menu. It never writes
-  the workspace's saved Zen setting and isn't saved or recovered, so a restart
-  shows the bars.
-- The four-finger tap toggles Zen on tablets and desktops too, wherever the host
-  delivers it.
-
-## Left-handed use
-
-- **Swap Sides** in Capy's menu, or holding Capy and dragging it to the other
-  short edge, mirrors the layout: the bars trade edges in landscape, and in
-  portrait the Capy bar reverses so Capy and Size sit under the right thumb. The
-  phone toolbar keeps its order.
-- It is saved per installation, not per workspace. There is no separate setting
-  and no guessing from palm contacts. The side follows the hand, not the text
-  direction.
+- Toggled from **Swap Sides** in ☰'s icon strip and saved per installation
+  (`phone_swap_sides`), independent of text direction.
+- **Portrait:** moves only the edge sliders to the right edge; the grid stays
+  top-left.
+- **Landscape:** moves the grid to the top-right corner, the sliders to the
+  left edge and sheets from the left; the tool settings bar stays centered.
+- Capy is a normal grid tile and no longer drags to swap sides.
 
 ## Bubbles
 
-Bubbles stay hidden in the phone layout, and dragging off a phone tile doesn't
-take one. The workspace keeps them and their places for larger windows. Their
-parts (a 136 px Color ring at the smallest) would cover a large share of a phone
-canvas, and a pen sliding off a tile beside the canvas would take one by accident.
+Bubbles stay hidden in the phone layout, and dragging off a phone grid tile
+never takes one. The workspace retains its bubbles and places for larger
+windows.
 
-## Not doing
+## Device checks
 
-- A 0.5× interface scale, starting in Zen, or fitting the tablet arrangement.
-- Folding each workspace's controls by kind into the bars.
-- Moving the bars, putting both on one edge, or a third bar or second row.
-- Merging Brush, Sculpt and Eraser into one drawer.
-- Bubbles on phones.
+Emulators do not stand in for physical pens, edge gestures, screen rotation or
+tier frame rates. Verify these on real devices:
 
-## Milestones
-
-New UI is designed and validated in the ctk Linux app and approved before Apple
-ports it.
-
-1. **Sketch's phone layout on Linux.** Shared Rust: the threshold, the Capy bar, the
-   phone toolbar with Sketch's default, tile sizing, safe insets, scaling below 320,
-   the transition rule and Capy's menu.
-   *Done when* a windowless test lays out Sketch at 412, 375, 360, 320 and 280
-   short sides in both orientations, with and without iPhone and Android insets:
-   tiles are 47, 42.4, 40.5 and 35.5, the 280 window scales to 0.875, and no tile
-   falls inside an inset. Crossing 479 ↔ 480 and rotating during a stroke, a slider
-   drag, a toolbar reorder and an open drawer leave the saved arrangement, Zen
-   setting and bubble places unchanged. The Linux app presents it in a phone-sized
-   window for review.
-2. **Menus, finger drawing, hiding and handedness on Linux.** Capy's menu with its
-   drawing row and icon strip; the desktop Main Menu rule; Draw with
-   Finger and its input changes; the four-finger tap; Swap Sides; bubbles hidden;
-   the phone drawer sizes; slider values.
-   *Done when* Rust tests cover provisional strokes withdrawn by a second finger and
-   by a hold, with artwork and history unchanged; two-, three- and four-finger taps,
-   navigation and the scrub after a provisional contact; palm → pen → pen lift →
-   palm lift under On and Auto; refused, cancelled-while-held and admitted pen
-   contacts for `pen_seen`; and hiding from a saved Zen with Show Capy off. Linux
-   journeys in both themes walk every Sketch drawer and menu switch at 412, 360 and
-   320 in both orientations and at 320 × 320 with enlarged text, paint with a finger
-   in Auto until a pen draws, hide and restore the bars, swap sides, and switch
-   among four drawings, with every Color and Layers control reachable. Each drawer
-   and Capy's menu joins its opener through the bridge on every edge, mirrored or
-   not, including a panel opened from Window that isn't on the toolbar. Every
-   dialog opens as a page with its actions in view at 412 × 891, 891 × 412 and
-   320 × 568, with the on-screen keyboard open. While a page is open, Undo, Delete
-   and tool shortcuts and pen contacts don't reach the canvas. Cancelling New
-   Drawing's preset naming returns to its draft, and Export's Preview works before
-   a file is chosen. Refine, Frequency Separation and the calibration panels keep
-   their actions between the bars at 320 × 320 with enlarged text. A binding or tile
-   for title bar editing can't open the editor or change the saved Zen setting.
-3. **Customizing, Paint and Photo on Linux.** Tile menus, the ten-tool picker and
-   dragging on the phone toolbar, and the Paint and Photo defaults.
-   *Done when* a windowless test removes, inserts and moves tiles, undoes each, and
-   copies the toolbar with New Workspace, and Restore Starting Layout in the phone
-   layout restores only the phone toolbar while a customized tablet arrangement
-   stays unchanged. Workspaces saved without the field by a released build (Sketch,
-   Paint, Photo and a custom one) load with the right toolbars, including after
-   restoring an older layout from history, and an empty toolbar survives a save
-   and reload.
-4. **The other clients and real devices**, after Linux approval. Web, Android, Apple
-   (adding the iPhone device family; see [iPhone phone layout](phone-layout-iphone.md))
-   and Windows present the same shared views.
-   *Done when* the milestone 1–3 journeys pass on each host in both themes,
-   including toolbar holds and their cancellation, enlarged text, a right-to-left
-   language with Swap Sides, and Auto across two windows and a restart. Every
-   dialog opens as a page with its actions in view at 412 × 891, 891 × 412 and
-   320 × 568, with the on-screen keyboard open. New UI text
-   passes the localization checks. The affected painting, drawer, slider and reorder
-   rows are measured on the tiers' reference hardware. On a physical phone with a
-   pen and one without, no tile sits under a cutout or corner, the slider handles
-   don't trigger the back gesture, and finger painting and pen takeover behave as
-   tested. Emulators don't stand in for the pen, edge-gesture or tier checks.
-
-Preferences uses the shared page request, navigation routes and measured pane
-fit. Plain Preferences opens its list on a phone; an explicit destination opens
-its content. Back changes that same navigation state. The shared content-width
-projection sets its width. Shared header actions project Close as Done on a page,
-while the floating dialog keeps its own close control.
-Floating dialogs use the shared intent's frame. Editor frames pass their
-measured natural width to `floating_dialog_width`; Alert frames use
-`alert_dialog_layout` with their shared `prefer_wide` value. Declare
-AlertDialog-backed editor pages with `DialogIntent::alert_editor` so their
-floating frame matches without changing their phone routing.
-
-Declare a form's dialog intent in its shared view.
-Keep the form's controller and action controls when presentation changes. Page X,
-Back and Done project without rebinding the form's Cancel; primary controls move
-into the page header and return when floating.
-New Drawing uses shared preview dimensions and pane fit. Edit Color reports
-minimum pane widths and the body content width to the shared fit helper; its
-padding is outside that available width. Measured Color grid tracks must retain
-their content minima so the fit predicate cannot admit overlapping controls.
-Shared `color_editor_layout` decides when to stack panes and wrap fields when
-the complete row cannot fit.
-
-Document-color comparisons show preparation status inside their open editor.
-Color-history operations use the shared standalone progress intent.
-
-Initialize `ExportDialogContext` with the request's immutable `DocumentExport`,
-the host's encoder capabilities and admitted profiles. `begin_export_dialog`
-retains the draft in `UiSession` until the document request completes. Send
-`ExportDialogAction` edits and navigation, then render `ExportDialogView`;
-obtain the accepted recipe from the session instead of reading widgets.
-Profile indices in the view refer to the retained catalog, so ordinary updates
-do not serialize ICC bytes. Keep invalid numeric text and focus in native number
-controls. Persist preset writes with their expected library, and return the
-typed result before publishing the new library. The dialog keeps one preview in
-flight and replaces its pending successor with the latest edit. Previews and final
-delivery read the same retained source and recipe.
-
-Report a drawer body's natural height independently of its preceding allocation.
-Update the SDR dial at its assigned width before measuring the Proof drawer.
-`ContentDrawer::body_fits_content` makes phone Proof bodies content-sized;
-desktop docked Proof keeps its expanding body.
-
-Edit Color projects its All Swatches route from `ColorEditorView`. Hosts send
-Toggle Swatches or Back; sheet animations and focus remain native. Navigation
-does not enter the remembered color formats/search. Escape uses `dialog_escape`:
-clear a focused search with text before going Back, then cancel at the root.
-Alert response rows use `alert_responses_stacked` with measured natural button
-widths, spacing and the response area's content width.
+- **Cutouts, corners and safe areas:** no grid tile or sheet content sits under
+  a cutout, Dynamic Island or home indicator.
+- **Edge Back and Android exclusions:** slider drags and grid swipes never
+  trigger Back; Back from either edge outside those controls scrubs to the
+  gallery with system bars both hidden and shown.
+- **Edge sliders over artwork:** the two-tone channel without glass stays
+  legible both docked and popped out over light, dark and mid-grey artwork in
+  light, dark and high-contrast themes.
+- **Screen rotation:** artwork holds still on the glass with no spin or flash
+  on Android, iOS and Windows tablets, returns identically when turned back,
+  and keeps pen tilt aligned.
+- **Finger drawing and pen takeover:** test Auto, pen takeover and palm
+  rejection on a phone with a pen and a phone without.
+- **Low-tier performance:** measure sheet drags, slider scrubs, workspace
+  paging and Zen on the Galaxy Note 10 against `origin/main`
+  ([performance targets](../PERFORMANCE_TARGETS.md)).

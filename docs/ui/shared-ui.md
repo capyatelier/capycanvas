@@ -265,22 +265,42 @@ are no panel move menus.
 
 The phone presentation uses one shared threshold in either orientation:
 the window's short side is below 480 logical pixels. It keeps the canvas at the
-full window size and publishes the space between the bars as `work_area`.
-Fit Canvas uses the full screen because the phone bars float over the drawing.
-Crossing the threshold or rotating closes drawers and menus and cancels chrome
-drags without saving; an active painting stroke continues.
+full window size and presents one floating glass tile grid (with workspace
+paging and a bottom-center workspace name bar with `paint_bar_page_dots`), edge
+Size and Strength sliders with a subtle two-tone channel and no glass surround
+in any state (clipped on the portrait edge, stationary on the opposite short
+edge in landscape, showing a floating glass brush preview while dragging) and
+floating sheets (`EdgeSheetFrame`, 8 px gap, thin grip, two-column library on
+phones).
+`clear_area` (`work_area`) excludes the grid, slider edge and safe/keyboard
+insets; Fit Canvas uses the full screen. Crossing the threshold or rotating
+closes open sheets and menus and cancels chrome drags without saving; an active
+painting stroke continues.
 
-In the phone presentation, Zen Mode, Tab and four-finger tap hide the bars.
-Capy stays available and restores them; Escape also restores them after closing
-an active interaction. This visibility is transient and does not change the
-workspace's saved Zen setting. Swap Sides persists for the installation.
+In the phone presentation, Capy, Zen Mode, Tab and four-finger tap hide the
+grid, sliders and floating bars, keeping Capy in the grid's top corner
+(top-left, or top-right in landscape with Swap Sides); when Capy has been
+removed from the grid, ☰ takes that corner in Zen. Escape also restores
+controls after closing an active interaction. This visibility is transient and
+does not change the workspace's saved Zen setting. Swap Sides
+(`phone_swap_sides`) persists for the installation from ☰'s bottom icon strip.
 `UiState.phone` carries window state through `LayoutResolveInput`; it never
 changes the saved arrangement or its equality. Tool bubbles stay hidden in the
 phone presentation. Shared `PhoneMenuNavigation` owns the in-place menu pages
-and the Window → Workspaces route; `PhoneMenuGeometry` publishes its two columns
-and separator.
-Slider track and handle proportions scale together, and shared preview placement
-keeps the readout beside the handle inside the window.
+inside the ☰ sheet (bottom-pinned icon strip, sideways subpages) and the
+Window → Workspaces route. Edge Back returns to the gallery on every phone
+outside the sliders and grid: Android claims only slider rails and the grid's
+leading-edge band (`PhoneLayout::android_exclusion_rects`, empty while sheets,
+menus, dialogs or the gallery are open), iPhone runs two-edge `EdgeBackTrack`
+in the editor, and `ctk-web` maps History API `popstate` to shared Back on
+every web layout when Back is navigable (never pushing in the gallery root).
+Screen rotation on Android, iOS, Windows tablets and browsers reports
+`DisplayRotation` with the new size in `SurfaceConfigure`; `Camera::resize_rotated`
+turns the camera by −Δ quarter-turns around screen center with zoom and
+`flipped` unchanged so controls re-layout while the artwork stays locked to the
+glass (unaffected by canvas rotation lock; plain window resizes keep
+`Camera::resize`).
+Edge slider previews anchor beside the thumb toward the center of the screen.
 
 Dialog bodies choose their pane layout before measuring height at the
 available width. Changes to text or controls also re-evaluate that layout when
@@ -570,9 +590,9 @@ the tap window, or a picker hold, withdraws the provisional contact without an
 Undo step. Pen contact wins; rejected fingers stay ignored until they lift.
 Move canvas always pans with one finger like the Hand tool, including over
 objects and handles and with Zoom or Rotate selected. Holding still picks a
-color in Off and Move canvas too. Settings → Input,
-the One-finger drag tile and the phone Capy menu choose the mode on every touch
-host.
+color in Off and Move canvas too. Settings → Touch,
+the One-finger drag tile and the phone ☰ menu sheet choose the mode on every
+touch host.
 Mouse and stylus event collectors remain native.
 Wheel input follows Pen & Mouse → Navigation → Mouse wheel (Pan by default, or Zoom).
 Shift-wheel pans horizontally; Ctrl-wheel always zooms around the cursor. Hosts normalize native wheel units and Rust applies the camera gesture.
