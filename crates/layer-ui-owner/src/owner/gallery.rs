@@ -16743,4 +16743,107 @@ mod tests {
         assert_eq!(reads_after.load(Ordering::Relaxed), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn relaunch_with_non_default_brush_restores_brush_and_fills_settings_bar_on_phone_and_desktop() {
+        use layer_core::DefaultBrushPreset;
+        for (label, size) in [("phone", [390u32, 844]), ("desktop", [1200, 800])] {
+            let (dir, roots) = temp_roots(&format!("relaunch-pen-bar-{label}"));
+            let primary = dir.join("documents");
+            std::fs::create_dir_all(&primary).unwrap();
+            let make_backend = || make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+            {
+                let mut first = OwnerFixture::with_gallery_workspaces_holding(size, layer_ui::Platform::Gtk, roots.clone(), make_backend(), &[]);
+                first.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+                assert!(settle_until(&mut first, |o| {
+                    o.runtime().workspaces.as_ref().is_some_and(|w| w.view.ready)
+                        && o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+                        && o.runtime().gallery.state.listed
+                }));
+                let sketch_id = first.runtime().workspaces.as_ref().unwrap().manager.items().into_iter()
+                    .find(|item| item.id == "builtin:workspace:painter")
+                    .map(|item| item.id)
+                    .expect("Sketch workspace");
+                first.dispatch(UiAction::WorkspaceManager {
+                    command: layer_ui::WorkspaceCommand::Switch { id: sketch_id.clone() },
+                });
+                assert!(settle_until(&mut first, |o| {
+                    o.runtime().workspaces.as_ref().and_then(|w| w.manager.active_id()).as_deref() == Some(sketch_id.as_str())
+                        && !o.runtime().session.workspace_read_only()
+                }));
+                let _ = create_saved_drawing(&mut first, "Sketch");
+                first.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::GPen as u32 });
+                assert!(settle_until(&mut first, |o| {
+                    o.session().state().brush.preset == DefaultBrushPreset::GPen as u32
+                }));
+                wait_recovery_current(&mut first, &roots, 1);
+                first.send(OwnerMsg::WindowCloseRequested);
+                assert!(settle_until(&mut first, |o| o.runtime().close_state == WindowCloseState::Closed));
+                drop(first);
+            }
+
+            let mut relaunched = OwnerFixture::with_gallery_workspaces_holding(
+                size,
+                layer_ui::Platform::Gtk,
+                roots.clone(),
+                make_backend(),
+                &["capy-recovery"],
+            );
+            assert!(settle_until(&mut relaunched, |o| {
+                o.runtime().workspaces.as_ref().is_some_and(|w| w.view.ready)
+                    && o.session().state().settings_bar.is_some()
+            }));
+            let vp = size.map(|v| v as f32);
+            let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+            host.set_accessibility_active(true);
+            let mut tick = 1u64;
+            let pump_host = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, tick: &mut u64| {
+                for _ in 0..6 {
+                    owner.turn();
+                    let snap = owner.runtime().shared.model.snapshot.load().as_ref().as_ref().expect("snapshot").clone();
+                    *tick += 1;
+                    host.update_snapshot(snap, *tick);
+                    let built = host.build_scene(vp, 1.0, Some(true), *tick);
+                    if built.actions.is_empty() { break; }
+                    for action in built.actions {
+                        owner.dispatch(action);
+                    }
+                    let _ = settle_until(owner, |_| true);
+                }
+            };
+            pump_host(&mut relaunched, &mut host, &mut tick);
+
+            relaunched.hold_lane("capy-recovery", false);
+            assert!(settle_until(&mut relaunched, |o| {
+                o.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+                    && !o.runtime().drawing_tabs.startup_replaceable
+            }));
+            pump_host(&mut relaunched, &mut host, &mut tick);
+
+            assert_eq!(
+                relaunched.session().state().brush.preset,
+                DefaultBrushPreset::GPen as u32,
+                "{label}: relaunch must keep selected Pen brush",
+            );
+            let snap = relaunched.runtime().shared.model.snapshot.load().as_ref().as_ref().expect("post-recovery snapshot").clone();
+            let bar = snap.bar_view(layer_ui::CanvasBarSlot::Settings).expect("settings bar");
+            assert!(
+                bar.items.iter().any(|i| i.setting_id() == Some("hardness")),
+                "{label}: Pen bar must have hardness item",
+            );
+            let fit = snap.settings_bar_fit.as_ref().as_ref().unwrap_or_else(|| panic!("{label}: post-recovery snapshot must have settings_bar_fit"));
+            assert!(
+                fit.items.iter().any(|entry| entry.id == "hardness"),
+                "{label}: settings_bar_fit must lay out hardness, got {:?}",
+                fit.items,
+            );
+            let tree = host.build_accessibility_tree();
+            let painted_hardness = tree.nodes.iter().any(|(_, node)| {
+                node.role() == accesskit::Role::Slider && node.label().is_some_and(|s| s.contains("Hardness"))
+            });
+            assert!(painted_hardness, "{label}: Pen hardness slider must render inside settings bar after relaunch");
+            drop(relaunched);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

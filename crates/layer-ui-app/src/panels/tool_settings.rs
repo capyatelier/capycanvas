@@ -4976,4 +4976,120 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn settings_bar_controls_render_after_session_inherit_on_desktop_and_phone() {
+        use layer_core::DefaultBrushPreset;
+        let loc = Localizer::shared(UiLanguage::English);
+        let sketch = || {
+            let layout = layer_ui::WorkspacePreset::Painter.layout(Platform::Web);
+            layer_ui::PreparedWorkspace::new(layer_ui::WorkspaceCapture::from_template(&layout).unwrap()).unwrap()
+        };
+        let slider_ids = |host: &WorkspaceHost| -> Vec<&'static str> {
+            let layout = host.latest_layout();
+            layout.hits.iter().filter_map(|(_, h)| match layout.parts.panel(*h) {
+                Some((_, PanelPart::Slider { id: SliderId::ToolSetting(name), .. })) => Some(name),
+                _ => None,
+            }).collect()
+        };
+        let pump = |s: &mut UiSession<TestRenderer>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64, vp: [f32; 2]| {
+            host.update_snapshot(snap.clone(), *rev);
+            for _ in 0..4 {
+                *rev += 1;
+                let built = host.build_scene(vp, 1.0, Some(true), *rev);
+                if built.actions.is_empty() { break; }
+                for action in built.actions {
+                    *rev += 1;
+                    let change = s.dispatch(action).unwrap();
+                    *snap = Arc::new(snap.publish_session(s, change, *rev));
+                }
+                host.update_snapshot(snap.clone(), *rev);
+            }
+        };
+
+        for (label, vp, preset, expected_before) in [
+            ("phone pen", [390.0f32, 844.0], DefaultBrushPreset::GPen, "hardness"),
+            ("phone blender", [390.0, 844.0], DefaultBrushPreset::Smudge, "pull"),
+            ("desktop pen", [1400.0, 900.0], DefaultBrushPreset::GPen, "hardness"),
+            ("desktop blender", [1400.0, 900.0], DefaultBrushPreset::Smudge, "pull"),
+        ] {
+            let phys = vp.map(|v| v as u32);
+            let mut seed = UiSession::blank_localized(TestRenderer, phys, Platform::Web, loc.clone()).unwrap();
+            seed.dispatch(UiAction::SelectBrush { id: preset as u32 }).unwrap();
+            let saved_editing = serde_json::to_string(&seed.editing_state()).unwrap();
+
+            let mut session_a = UiSession::blank_localized(TestRenderer, phys, Platform::Web, loc.clone()).unwrap();
+            session_a.set_viewport(vp, phys).unwrap();
+            session_a.restore_editing(layer_ui::EditingState::restore(&saved_editing, &loc)).unwrap();
+            session_a.adopt_workspace(sketch()).unwrap();
+            let _ = session_a.finish_workspace_startup();
+            session_a.set_host_attention(true);
+
+            let mut host = WorkspaceHost::with_platform(Platform::Web);
+            host.set_accessibility_active(true);
+            let mut rev = 1u64;
+            let mut snap = Arc::new(snapshot_of(&session_a));
+            pump(&mut session_a, &mut host, &mut snap, &mut rev, vp);
+            let gen_a = session_a.state().settings_bar.as_ref().expect("session_a bar").context.generation;
+            assert!(slider_ids(&host).contains(&expected_before), "{label}: initial session paints {expected_before}");
+
+            let mut session_c = UiSession::blank_localized(TestRenderer, phys, Platform::Web, loc.clone()).unwrap();
+            let restored = session_c.inherit_restored_window_state(&session_a).unwrap();
+            rev += 1;
+            snap = Arc::new(snap.publish_session(&mut session_c, restored, rev));
+            pump(&mut session_c, &mut host, &mut snap, &mut rev, vp);
+            let gen_c = session_c.state().settings_bar.as_ref().expect("session_c bar").context.generation;
+            assert_eq!(session_c.state().brush.preset, preset as u32, "{label}: restored window state keeps brush");
+            assert!(gen_c > gen_a, "{label}: restored session must advance settings bar generation ({gen_c} > {gen_a})");
+            assert!(snap.settings_bar_fit.is_some(), "{label}: restored session receives settings_bar_fit");
+            assert!(slider_ids(&host).contains(&expected_before), "{label}: restored session paints {expected_before}");
+
+            let mut session_b = UiSession::blank_localized(TestRenderer, phys, Platform::Web, loc.clone()).unwrap();
+            let change = session_b.inherit_window_state(&session_c).unwrap();
+            rev += 1;
+            snap = Arc::new(snap.publish_session(&mut session_b, change, rev));
+            pump(&mut session_b, &mut host, &mut snap, &mut rev, vp);
+
+            let bar_b = session_b.state().settings_bar.as_ref().expect("session_b bar");
+            assert!(
+                bar_b.context.generation > gen_c,
+                "{label}: inherited session must bump settings bar generation ({} > {gen_c})",
+                bar_b.context.generation,
+            );
+            let fit_b = snap.settings_bar_fit.as_ref().as_ref().unwrap_or_else(|| panic!("{label}: inherited session must receive settings_bar_fit"));
+            assert!(!fit_b.items.is_empty(), "{label}: inherited fit must contain controls");
+            for entry in &fit_b.items {
+                assert!(
+                    bar_b.items.iter().any(|i| i.setting_id() == Some(entry.id.as_str())),
+                    "{label}: fit entry {} must exist in bar items",
+                    entry.id,
+                );
+            }
+            assert!(
+                slider_ids(&host).contains(&"grain_depth"),
+                "{label}: inherited Pencil session must paint grain_depth inside settings bar, got {:?}",
+                slider_ids(&host),
+            );
+            let (_, bar_rect) = a11y_bounds(&mut host, "settings-bar").expect("settings-bar bounds");
+            let slider_rect = host.latest_layout().hits.iter().find_map(|(r, h)| match host.latest_layout().parts.panel(*h) {
+                Some((_, PanelPart::Slider { id: SliderId::ToolSetting("grain_depth"), .. })) => Some(*r),
+                _ => None,
+            }).expect("grain_depth hit rect");
+            assert!(!bar_rect.intersect(slider_rect).is_empty(), "{label}: slider must lie inside bar glass rect");
+        }
+
+        let vp = [1400.0f32, 900.0];
+        let phys = [1400, 900];
+        let mut cmd_a = UiSession::blank_localized(TestRenderer, phys, Platform::Web, loc.clone()).unwrap();
+        cmd_a.set_viewport(vp, phys).unwrap();
+        cmd_a.adopt_workspace(sketch()).unwrap();
+        let _ = cmd_a.finish_workspace_startup();
+        cmd_a.dispatch(UiAction::Invoke { command: CommandId::Crop }).unwrap();
+        let cmd_gen_a = cmd_a.state().canvas_bar.as_ref().expect("cmd_a bar").context.generation;
+        let mut cmd_b = UiSession::blank_localized(TestRenderer, phys, Platform::Web, loc.clone()).unwrap();
+        cmd_b.dispatch(UiAction::Invoke { command: CommandId::Crop }).unwrap();
+        cmd_b.inherit_window_state(&cmd_a).unwrap();
+        let cmd_gen_b = cmd_b.state().canvas_bar.as_ref().expect("cmd_b bar").context.generation;
+        assert!(cmd_gen_b > cmd_gen_a, "inherited session must bump command bar generation ({cmd_gen_b} > {cmd_gen_a})");
+    }
 }

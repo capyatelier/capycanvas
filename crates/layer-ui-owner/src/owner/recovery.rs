@@ -403,7 +403,7 @@ impl OwnerRuntime {
             session.defer_publication(upgraded);
         }
         session.renderer_mut().finish_startup_catalog()?;
-        let inherited = session.inherit_window_state(&self.session)?;
+        let inherited = session.inherit_restored_window_state(&self.session)?;
         session.defer_publication(inherited);
         session.renderer_mut().geometry = Some(self.geometry());
         session.renderer_mut().present_frames = true;

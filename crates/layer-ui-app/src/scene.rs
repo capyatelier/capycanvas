@@ -1454,11 +1454,12 @@ fn paged_bar_surface(
         &crate::panels::PanelPartKey::Local(crate::panels::tool_settings::SETTINGS_BAR_SURFACE_KEY),
     )?;
     let bar_rect = ctx.rect_of(surface)?;
+    let bar = layout.snapshot.as_deref().and_then(|s| s.bar_view(layer_ui::CanvasBarSlot::Settings))?;
     let fit = layout
         .snapshot
         .as_deref()
         .and_then(|s| s.settings_bar_fit.as_ref().as_ref())
-        .or_else(|| state.reports.settings_bar_pending.as_ref().map(|(_, (_, fit))| fit))?;
+        .or_else(|| state.reports.settings_bar_pending.as_ref().filter(|(k, _)| k.0 == bar.context).map(|(_, (_, fit))| fit))?;
     let paged = fit.paged_group();
     if paged.len() < 2 {
         return None;
@@ -1483,7 +1484,7 @@ fn settings_bar_page_claim(
         let snap = ctx.layout().snapshot.clone();
         if let Some(bar) = snap.as_deref().and_then(|s| s.bar_view(layer_ui::CanvasBarSlot::Settings))
             && let Some(fit) = snap.as_deref().and_then(|s| s.settings_bar_fit.as_ref().as_ref()).cloned()
-                .or_else(|| ctx.state().reports.settings_bar_pending.as_ref().map(|(_, (_, fit))| fit.clone()))
+                .or_else(|| ctx.state().reports.settings_bar_pending.as_ref().filter(|(k, _)| k.0 == bar.context).map(|(_, (_, fit))| fit.clone()))
         {
             ctx.state_mut().panels.step_settings_bar_page(mount, bar, &fit, if ev.pos[1] < origin_y { 1 } else { -1 });
         }

@@ -1462,6 +1462,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         retired | regions::SETTINGS_BAR
     }
 
+    pub(super) fn inherit_canvas_bar_generations(&mut self, previous: &Self) {
+        self.canvas_bar.command.generation = self.canvas_bar.command.generation.max(previous.canvas_bar.command.generation);
+        self.canvas_bar.settings.generation = self.canvas_bar.settings.generation.max(previous.canvas_bar.settings.generation);
+        self.canvas_bar.command.clear();
+        self.canvas_bar.settings.clear();
+        self.canvas_bar.key = None;
+        self.canvas_bar.settings_key = None;
+    }
+
     fn bar_label(&self, id: CommandId) -> std::sync::Arc<str> {
         let short = short_label(id, self.localization());
         if short.is_empty() {

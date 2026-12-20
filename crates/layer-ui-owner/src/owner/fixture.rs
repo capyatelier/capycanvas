@@ -347,6 +347,19 @@ impl OwnerFixture {
         Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), detached_spawns: true, held_lanes, ..Default::default() })
     }
 
+    pub(super) fn with_gallery_workspaces_holding(
+        initial_logical: [u32; 2],
+        ui_platform: layer_ui::Platform,
+        storage: layer_host::StorageRoots,
+        gallery: Arc<dyn layer_host::gallery::GalleryBackend>,
+        held_lanes: &[&str],
+    ) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(SystemSettings::default());
+        let held_lanes = held_lanes.iter().map(|name| (*name).to_owned()).collect();
+        Self::start_with(initial_logical, Some(storage), platform, Some(ui_platform), None, StartOptions { gallery: Some(gallery), detached_spawns: true, held_lanes, ..Default::default() })
+    }
+
     pub(super) fn with_gallery_on_browser_lanes(
         initial_logical: [u32; 2],
         storage: layer_host::StorageRoots,
