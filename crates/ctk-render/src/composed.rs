@@ -47,6 +47,7 @@ pub struct BackdropMask {
 pub struct GlassPunch {
     pub cmd_idx: usize,
     pub overlap: Rect,
+    pub painted: Rect,
     pub strength: f32,
 }
 
@@ -269,14 +270,14 @@ impl ComposedChrome {
     }
 
     pub fn acquire(&self) -> Option<(wgpu::Texture, u32)> {
-        self.acquire_slot(None, 0).map(|(_, base, _, age)| (base, age))
+        self.acquire_slot(None, 0).map(|(_, base, _, age, _)| (base, age))
     }
 
     pub fn acquire_layers(
         &self,
         device: &wgpu::Device,
         elevated_count: usize,
-    ) -> Option<(usize, wgpu::Texture, Vec<wgpu::Texture>, u32)> {
+    ) -> Option<(usize, wgpu::Texture, Vec<wgpu::Texture>, u32, u8)> {
         self.acquire_slot(Some(device), elevated_count.min(MAX_ELEVATED_LAYERS))
     }
 
@@ -284,7 +285,7 @@ impl ComposedChrome {
         &self,
         device: Option<&wgpu::Device>,
         needed: usize,
-    ) -> Option<(usize, wgpu::Texture, Vec<wgpu::Texture>, u32)> {
+    ) -> Option<(usize, wgpu::Texture, Vec<wgpu::Texture>, u32, u8)> {
         let mut slots = self.slots.lock().unwrap();
         let Some(slot) = (0..slots.textures.len()).find(|&slot| slots.newest != Some(slot) && slots.leased[slot] == 0) else {
             slots.ui_waits = true;
@@ -313,9 +314,12 @@ impl ComposedChrome {
             }
         }
         let base = slots.textures[slot].clone();
+        let mut elevated_fresh = 0u8;
         let elevated = if let Some(device) = device && needed > 0 {
             let size = base.size();
             while slots.elevated[slot].len() < needed {
+                let k = slots.elevated[slot].len();
+                if k < 8 { elevated_fresh |= 1u8 << k; }
                 let tex = device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("ui elevated chrome"),
                     size,
@@ -332,7 +336,7 @@ impl ComposedChrome {
         } else {
             Vec::new()
         };
-        Some((slot, base, elevated, age))
+        Some((slot, base, elevated, age, elevated_fresh))
     }
 
     pub fn elevated_bytes(&self) -> u64 {
@@ -808,13 +812,14 @@ fn push_fill_or_border(ink: &mut Vec<Rect>, px: Rect, vis: Rect, fill_a: f32, bo
     }
 }
 
-fn record_punch(ink: &[Rect], punches: &mut Vec<GlassPunch>, cmd_idx: usize, strength: f32, body_px: Rect) {
+fn record_punch(ink: &[Rect], punches: &mut Vec<GlassPunch>, cmd_idx: usize, strength: f32, body_px: Rect, whole_shape: bool) {
     let overlap = ink.iter().fold(Rect::ZERO, |acc, &b| {
         let hit = body_px.intersect(b);
         if hit.is_empty() { acc } else if acc.is_empty() { hit } else { acc.union(hit) }
     });
     if !overlap.is_empty() {
-        punches.push(GlassPunch { cmd_idx, overlap, strength });
+        let painted = if whole_shape { body_px } else { overlap };
+        punches.push(GlassPunch { cmd_idx, overlap, painted, strength });
     }
 }
 
@@ -894,7 +899,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                         let shape = BackdropMaskShape::Triangle { points: [p0[0], p0[1], p1[0], p1[1], p2[0], p2[1]], exterior: 6 };
                         push_layer_mask(out, layer, BackdropMask { shape, strength, contrast: None, probe, clip_rect: acr, clip_radii: acrr, mesh_id: 0 });
                     }
-                    record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis);
+                    record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis, true);
                 }
                 let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
                 push_fill_or_border(&mut out.ink, px, vis, fill[3] * opacity, border_color[3] * opacity, bw);
@@ -929,7 +934,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                     if contrast.is_some() {
                         out.fallbacks.push(GlassFallback { shape: mask_shape, color: [tint[0], tint[1], tint[2], body] });
                     }
-                    record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis);
+                    record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis, radii.has_negative());
                 }
                 let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
                 push_fill_or_border(&mut out.ink, px, vis, if contrast.is_none() { tint[3] * opacity } else { 0.0 }, border_color[3] * opacity, bw);
@@ -949,7 +954,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                             }
                         }
                     }
-                    record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis);
+                    record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis, false);
                 }
                 if contrast.is_none() && tint[3] * opacity > 0.0 { out.ink.push(vis); }
             }
@@ -979,7 +984,7 @@ pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut
                     if contrast.is_some() {
                         out.fallbacks.push(GlassFallback { shape, color: [tint[0], tint[1], tint[2], body] });
                     }
-                    record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis);
+                    record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis, true);
                 }
                 if contrast.is_none() && tint[3] * opacity > 0.0 { out.ink.push(vis); }
             }

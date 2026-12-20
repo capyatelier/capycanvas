@@ -2119,21 +2119,16 @@ impl UiRenderer {
                     });
                     let padding_box = *background_clip == ctk_scene::BackgroundClip::PaddingBox;
                     let metric = avg_world_scale(&tx.transforms, *transform, scale);
-                    if glass.is_some()
-                        && let Some(overlap) = main_pass.then(|| self.punch_overlap(cmd_idx)).flatten()
-                    {
-                        let punch_vis = px.intersect(overlap.expand(1.5).to_pixel_rect(1.0, target_extent));
-                        if !punch_vis.is_empty() {
-                            let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace);
-                            let start = self.quads.len() as u32;
-                            self.quads.push(QuadInstance {
-                                bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [0., 0., 0., opacity],
-                                border_color: [0., 0., 0., fill[3]],
-                                clip_rect, clip_radii, params: [0., f32::from(outline.shape == ShapeKind::Circle), 0., 1.],
-                                draw_rect: shape_tail, ..Default::default()
-                            });
-                            self.push_batch(PipelineKind::QuadSdfReplace, 0, start, 1, punch_vis);
-                        }
+                    if glass.is_some() && main_pass && self.punch_overlap(cmd_idx).is_some() {
+                        let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace);
+                        let start = self.quads.len() as u32;
+                        self.quads.push(QuadInstance {
+                            bounds: body.to_array(), radii: [outline.radius * metric; 4], fill: [0., 0., 0., opacity],
+                            border_color: [0., 0., 0., fill[3]],
+                            clip_rect, clip_radii, params: [0., f32::from(outline.shape == ShapeKind::Circle), 0., 1.],
+                            draw_rect: shape_tail, ..Default::default()
+                        });
+                        self.push_batch(PipelineKind::QuadSdfReplace, 0, start, 1, px);
                     }
                     let start = self.quads.len() as u32;
                     self.quads.push(QuadInstance {
@@ -2331,11 +2326,11 @@ impl UiRenderer {
                     let punch_overlap = main_pass.then(|| self.punch_overlap(cmd_idx)).flatten();
                     let (punch_strength, tint) = if contrast.is_some() { (opacity * tint[3], [0.0; 4]) } else { (opacity, *tint) };
                     if let Some(overlap) = punch_overlap.filter(|_| punch_strength > 0.0 && !px_bounds.is_empty()) {
-                        let ov = overlap.expand(1.5);
                         if has_neg {
-                            self.emit_signed_concave(device, cmd_idx, *clip, px_bounds, px_bounds.expand(1.5).intersect(ov),
+                            self.emit_signed_concave(device, cmd_idx, *clip, px_bounds, px_bounds.expand(1.5),
                                 r_px, 0.0, is_circle, [0.0, 0.0, 0.0, punch_strength], [0.0; 4], target_extent, damage_cull, QuadBlend::Punch { tint: tint[3] });
                         } else {
+                            let ov = overlap.expand(1.5);
                             let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace);
                             let ov_box = [ov.x.floor(), ov.y.floor(), ov.max_x().ceil(), ov.max_y().ceil()];
                             self.emit_quad_cmd(cmd_idx, px_bounds, r_px, 0.0, *shape, [0.0, 0.0, 0.0, punch_strength],
@@ -3610,8 +3605,22 @@ struct LayerSnapshotHeader {
 
 struct LayerSnapshot {
     header: LayerSnapshotHeader,
-    punches: Vec<(usize, [u32; 4], u32)>,
+    punches: Vec<([u32; 4], u32, PixelRect)>,
     commands: Vec<(DrawCmd, LayerCmdPlacement, PixelRect)>,
+}
+
+fn cmd_placement(tx: &SceneTransaction, cmd: &DrawCmd, scale: f32) -> Option<LayerCmdPlacement> {
+    let opacity = tx.effects.effective_opacity(cmd.effect());
+    (opacity > 0.0).then(|| {
+        let transform = cmd.transform();
+        LayerCmdPlacement {
+            offset: device_offset(&tx.transforms, transform, scale).map(f32_key),
+            scale: tx.transforms.world_scale(transform).map(f32_key),
+            opacity: f32_key(opacity),
+            clip: cmd.clip().and_then(|id| tx.clips.resolved(id, &tx.transforms))
+                .map(|(r, rad)| (r.to_array().map(f32_key), rad.0.map(f32_key))),
+        }
+    })
 }
 
 fn layer_commands(
@@ -3621,20 +3630,8 @@ fn layer_commands(
 ) -> impl Iterator<Item = (&DrawCmd, LayerCmdPlacement)> {
     let end = range.end.min(tx.display_list.commands.len());
     let start = range.start.min(end);
-    tx.display_list.commands[start..end].iter().filter_map(move |cmd| {
-        let opacity = tx.effects.effective_opacity(cmd.effect());
-        (opacity > 0.0).then(|| {
-            let transform = cmd.transform();
-            let placement = LayerCmdPlacement {
-                offset: device_offset(&tx.transforms, transform, scale).map(f32_key),
-                scale: tx.transforms.world_scale(transform).map(f32_key),
-                opacity: f32_key(opacity),
-                clip: cmd.clip().and_then(|id| tx.clips.resolved(id, &tx.transforms))
-                    .map(|(r, rad)| (r.to_array().map(f32_key), rad.0.map(f32_key))),
-            };
-            (cmd, placement)
-        })
-    })
+    tx.display_list.commands[start..end].iter()
+        .filter_map(move |cmd| cmd_placement(tx, cmd, scale).map(|placement| (cmd, placement)))
 }
 
 fn strip_tree_ids(cmd: &DrawCmd) -> DrawCmd {
@@ -3654,13 +3651,9 @@ fn cmd_matches_stripped(stored: &DrawCmd, live: &DrawCmd) -> bool {
     }
 }
 
-fn layer_punches<'a>(
-    punches: &'a [crate::GlassPunch],
-    range: std::ops::Range<usize>,
-) -> impl Iterator<Item = (usize, [u32; 4], u32)> + 'a {
-    let start = range.start;
+fn layer_punches(punches: &[crate::GlassPunch], range: std::ops::Range<usize>, extent: [u32; 2]) -> impl Iterator<Item = ([u32; 4], u32, PixelRect)> + '_ {
     punches.iter().filter(move |p| range.contains(&p.cmd_idx))
-        .map(move |p| (p.cmd_idx - start, p.overlap.to_array().map(f32_key), f32_key(p.strength)))
+        .map(move |p| (p.overlap.to_array().map(f32_key), f32_key(p.strength), p.painted.expand(1.5).to_pixel_rect(1.0, extent)))
 }
 
 impl LayerSnapshot {
@@ -3679,16 +3672,20 @@ impl LayerSnapshot {
         let scale = tx.display_list.scale.max(0.1);
         Self {
             header: Self::header(renderer, tx, extent),
-            punches: layer_punches(&renderer.glass_classification.punches, range.clone()).collect(),
+            punches: layer_punches(&renderer.glass_classification.punches, range.clone(), extent).collect(),
             commands: layer_commands(tx, range, scale).map(|(cmd, placement)| {
-                let bounds = cmd.world_bounds(&tx.transforms).expand(crate::composed::SHADOW_REACH).to_pixel_rect(scale, extent);
+                let bounds = match cmd {
+                    DrawCmd::QuadSdf { rect, transform, .. } => surface_pixels(&tx.transforms, *transform, *rect, scale).expand(1.5).to_pixel_rect(1.0, extent),
+                    DrawCmd::FillQuad(fill) => surface_pixels(&tx.transforms, fill.transform, fill.rect, scale).expand(1.5).to_pixel_rect(1.0, extent),
+                    _ => cmd.paint_world_bounds(&tx.transforms).expand(crate::composed::SHADOW_REACH).to_pixel_rect(scale, extent),
+                };
                 (strip_tree_ids(cmd), placement, bounds)
             }).collect(),
         }
     }
 
     fn changes_since(&self, earlier: &Self) -> Option<Vec<PixelRect>> {
-        if self.header != earlier.header || self.punches != earlier.punches {
+        if self.header != earlier.header {
             return None;
         }
         let (old, new) = (&earlier.commands[..], &self.commands[..]);
@@ -3697,16 +3694,24 @@ impl LayerSnapshot {
         let tail = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
         let (old, new) = (&old[..old.len() - tail], &new[..new.len() - tail]);
         let aligned = old.len() == new.len();
-        Some(old.iter().zip(new).filter(|(a, b)| aligned && a != b).flat_map(|(a, b)| [a.2, b.2])
+        let mut out: Vec<PixelRect> = old.iter().zip(new).filter(|(a, b)| aligned && a != b).flat_map(|(a, b)| [a.2, b.2])
             .chain(old.iter().chain(new).filter(|_| !aligned).map(|c| c.2))
-            .collect())
+            .collect();
+        if self.punches != earlier.punches {
+            let mut prev = earlier.punches.clone();
+            for &p in &self.punches {
+                if let Some(i) = prev.iter().position(|e| *e == p) { prev.swap_remove(i); } else { out.push(p.2); }
+            }
+            out.extend(prev.into_iter().map(|p| p.2));
+        }
+        Some(out)
     }
 
     fn matches(&self, renderer: &UiRenderer, tx: &SceneTransaction, range: std::ops::Range<usize>, extent: [u32; 2]) -> bool {
         if self.header != Self::header(renderer, tx, extent) {
             return false;
         }
-        if !self.punches.iter().copied().eq(layer_punches(&renderer.glass_classification.punches, range.clone())) {
+        if !self.punches.iter().copied().eq(layer_punches(&renderer.glass_classification.punches, range.clone(), extent)) {
             return false;
         }
         let scale = tx.display_list.scale.max(0.1);
@@ -3727,7 +3732,7 @@ pub struct CompositorDriver {
     pub composition: crate::SurfaceComposition,
     still: Option<(std::sync::Arc<ctk_scene::GlassStill>, u64, wgpu::Texture)>,
     timestamps: TimestampRing,
-    prev_punches: Vec<(PixelRect, u32)>,
+    prev_punches: Vec<(usize, DrawCmd, LayerCmdPlacement, PixelRect, u32)>,
     prev_elevated_count: usize,
     last_layer_extent: [u32; 2],
     prev_layer_snapshots: Vec<Option<LayerSnapshot>>,
@@ -3842,7 +3847,7 @@ impl CompositorDriver {
         buffer_age: u32,
         tx: Option<&SceneTransaction>,
     ) -> FrameProfile {
-        self.render_layers(device, queue, 0, target_view, &[], target_extent, buffer_age, tx).profile
+        self.render_layers(device, queue, 0, target_view, &[], 0, target_extent, buffer_age, tx).profile
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3853,6 +3858,7 @@ impl CompositorDriver {
         slot_idx: usize,
         target_view: &wgpu::TextureView,
         elevated_views: &[wgpu::TextureView],
+        elevated_fresh: u8,
         target_extent: [u32; 2],
         buffer_age: u32,
         tx: Option<&SceneTransaction>,
@@ -3862,12 +3868,12 @@ impl CompositorDriver {
         let prep_clock = Clock::start();
 
         let mut alloc_count = 0u64;
-        let leaving_layers = elevated_views.is_empty() && self.prev_elevated_count > 0;
-        if leaving_layers {
+        let extent_changed = self.last_layer_extent != [0; 2] && self.last_layer_extent != target_extent;
+        if extent_changed {
             self.clear_layer_state();
             self.damage.clear();
         }
-        let (scene, mut explicit_full, mut present_damage) = match tx {
+        let (scene, mut explicit_full, mut present_damage, supplied_empty) = match tx {
             Some(scene) => {
                 let scale = scene.display_list.scale.max(0.1);
                 let mut present = Vec::with_capacity(scene.dirty_rects.len());
@@ -3877,28 +3883,43 @@ impl CompositorDriver {
                         present.push(px);
                     }
                 }
-                let full = scene.full_redraw || leaving_layers || self.composition.needs_full_redraw(target_extent);
+                let supplied_empty = present.is_empty();
+                let full = scene.full_redraw || extent_changed || self.composition.needs_full_redraw(target_extent);
                 if full {
                     self.damage.sync_clips(&scene.clips, &scene.transforms);
                 } else {
                     self.damage.diff_clips(&scene.clips, &scene.transforms, scale, target_extent, &mut present);
                 }
-                (Some(scene), full, present)
+                (Some(scene), full, present, supplied_empty)
             }
-            None => (None, false, Vec::new()),
+            None => (None, false, Vec::new(), true),
         };
 
         if let Some(active_scene) = scene {
+            self.last_layer_extent = target_extent;
             self.renderer.classify_frame_glass(active_scene, target_extent);
+            let scale = active_scene.display_list.scale.max(0.1);
+            let splits = &self.renderer.glass_classification.elevated;
+            let active_splits = &splits[..elevated_views.len().min(splits.len())];
             let next_punches: Vec<_> = self.renderer.glass_classification.punches.iter()
                 .filter_map(|p| {
-                    let px = p.overlap.expand(1.5).to_pixel_rect(1.0, target_extent).align_16(target_extent);
-                    (!px.is_empty()).then_some((px, f32_key(p.strength)))
+                    let px = p.painted.expand(1.5).to_pixel_rect(1.0, target_extent).align_16(target_extent);
+                    let cmd = active_scene.display_list.commands.get(p.cmd_idx)?;
+                    let placement = cmd_placement(active_scene, cmd, scale)?;
+                    let layer = active_splits.partition_point(|e| e.split_idx <= p.cmd_idx);
+                    (!px.is_empty()).then(|| (layer, strip_tree_ids(cmd), placement, px, f32_key(p.strength)))
                 })
                 .collect();
             if !explicit_full {
-                present_damage.extend(self.prev_punches.iter().filter(|e| !next_punches.contains(e)).map(|&(r, _)| r));
-                present_damage.extend(next_punches.iter().filter(|e| !self.prev_punches.contains(e)).map(|&(r, _)| r));
+                let mut prev = std::mem::take(&mut self.prev_punches);
+                for entry in &next_punches {
+                    if let Some(pos) = prev.iter().position(|e| e == entry) {
+                        prev.swap_remove(pos);
+                    } else {
+                        present_damage.push(entry.3);
+                    }
+                }
+                present_damage.extend(prev.into_iter().map(|(_, _, _, r, _)| r));
             }
             self.prev_punches = next_punches;
         }
@@ -3910,14 +3931,7 @@ impl CompositorDriver {
                 .collect();
             if !splits.is_empty() {
                 let elev_count = splits.len();
-                let layer_config_changed = self.prev_elevated_count != elev_count || self.last_layer_extent != target_extent;
-                if layer_config_changed {
-                    self.clear_layer_state();
-                    self.damage.clear();
-                    self.prev_elevated_count = elev_count;
-                    self.last_layer_extent = target_extent;
-                    explicit_full = true;
-                }
+                let transition = !extent_changed && self.prev_elevated_count != elev_count;
                 let slot = slot_idx % 2;
                 let total_cmds = active_scene.display_list.commands.len();
                 let mut ranges = Vec::with_capacity(elev_count + 1);
@@ -3928,10 +3942,28 @@ impl CompositorDriver {
                 }
                 ranges.push(start..total_cmds);
                 let num_layers = ranges.len();
+                let old_elev_count = self.prev_elevated_count;
+                let cur_elev_bounds: Vec<PixelRect> = ranges[1..].iter()
+                    .map(|r| union_rects(&crate::chrome_coverage_range(active_scene, r.clone(), target_extent))).collect();
+                let mut elevated_damage = vec![Vec::new(); elev_count.max(old_elev_count)];
+                let mut transition_elev_damage = Vec::new();
+                if transition {
+                    for (k, dmg) in elevated_damage.iter_mut().enumerate() {
+                        let old_b = self.prev_elevated_bounds.get(k).copied().unwrap_or(PixelRect::EMPTY);
+                        let new_b = cur_elev_bounds.get(k).copied().unwrap_or(PixelRect::EMPTY);
+                        if k >= elev_count && !old_b.is_empty() { dmg.push(old_b); }
+                        transition_elev_damage.extend([old_b, new_b].into_iter().filter(|r| !r.is_empty()));
+                    }
+                }
                 if buffer_age == 0 {
                     self.slot_layer_versions[slot].clear();
                     self.slot_elevated_bounds[slot].clear();
                 }
+                if elev_count < old_elev_count {
+                    for v in &mut self.slot_layer_versions { v.truncate(num_layers); }
+                    for b in &mut self.slot_elevated_bounds { b.truncate(elev_count); }
+                }
+                self.prev_elevated_count = elev_count;
                 self.prev_layer_snapshots.resize_with(num_layers, || None);
                 self.layer_versions.resize(num_layers, 0);
                 self.slot_layer_versions[slot].resize(num_layers, 0);
@@ -3940,7 +3972,6 @@ impl CompositorDriver {
 
                 self.renderer.begin_layered_frame(device, queue, active_scene, target_extent, &mut alloc_count);
                 let mut base_damage = Vec::new();
-                let mut elevated_damage = vec![Vec::new(); elev_count];
                 let mut draw_calls = 0u32;
                 let mut damage_px = 0u64;
                 let mut base_full = false;
@@ -3952,7 +3983,7 @@ impl CompositorDriver {
                 for (i, range) in ranges.into_iter().enumerate() {
                     let matches = self.prev_layer_snapshots[i].as_ref()
                         .is_some_and(|snap| snap.matches(&self.renderer, active_scene, range.clone(), target_extent));
-                    let changed = !matches || (i == 0 && (layer_config_changed || fading));
+                    let changed = !matches || (i == 0 && (extent_changed || fading || explicit_full));
                     let mut base_changes = None;
                     if changed {
                         let next = LayerSnapshot::capture(&self.renderer, active_scene, range.clone(), target_extent);
@@ -3960,35 +3991,63 @@ impl CompositorDriver {
                             base_changes = self.prev_layer_snapshots[0].as_ref().and_then(|earlier| next.changes_since(earlier));
                         }
                         self.prev_layer_snapshots[i] = Some(next);
-                        self.layer_versions[i] += 1;
+                        if i > 0 { self.layer_versions[i] += 1; }
                     }
-                    let version = self.layer_versions[i];
-                    let slot_stale = self.slot_layer_versions[slot][i] != version;
                     let (view, redraw_rects, is_full, damage_cull) = if i == 0 {
-                        if changed {
+                        if transition {
+                            if !matches && supplied_empty { explicit_full = true; }
+                            base_damage = if explicit_full || fading {
+                                vec![full_rect]
+                            } else {
+                                present_damage.iter().chain(&transition_elev_damage).copied().collect()
+                            };
+                        } else if changed {
                             if !(explicit_full || fading) {
-                                base_damage = present_damage.iter().copied()
-                                    .filter(|r| base_changes.as_ref().is_none_or(|changes| changes.iter().any(|c| !c.intersect(*r).is_empty())))
-                                    .collect();
+                                base_damage = base_changes.as_deref().map_or_else(|| present_damage.clone(), |changes| {
+                                    let mut out: Vec<PixelRect> = Vec::new();
+                                    for hit in present_damage.iter().flat_map(|r| changes.iter().map(|c| r.intersect(*c).align_16(target_extent))) {
+                                        if !hit.is_empty() && !out.iter().any(|e| e.intersect(hit) == hit) {
+                                            out.retain(|e| hit.intersect(*e) != *e);
+                                            out.push(hit);
+                                        }
+                                    }
+                                    out
+                                });
                             }
                             if base_damage.is_empty() { base_damage.push(full_rect); }
                         }
-                        if !(changed || slot_stale) {
+                        let base_active = changed || transition;
+                        let mut base_bumped = false;
+                        if base_active && (!base_damage.is_empty() || explicit_full || fading || buffer_age == 0) {
+                            self.layer_versions[0] += 1;
+                            base_bumped = true;
+                        }
+                        let version = self.layer_versions[0];
+                        let slot_stale = self.slot_layer_versions[slot][0] != version;
+                        if !(base_active || slot_stale || buffer_age == 0) {
                             self.damage.push_frame(&base_damage, 1, target_extent);
                             continue;
                         }
-                        let fresh_base = self.slot_layer_versions[slot][0] == 0;
-                        let (mut rects, mut is_full) = if explicit_full || fading || fresh_base {
+                        let (mut rects, mut is_full) = if explicit_full || fading || buffer_age == 0 {
                             (vec![full_rect], true)
                         } else {
                             self.damage.redraw_damage(&base_damage, buffer_age, target_extent)
                         };
                         if rects.is_empty() {
+                            if transition {
+                                self.damage.push_frame(&base_damage, buffer_age, target_extent);
+                                self.slot_layer_versions[slot][0] = version;
+                                continue;
+                            }
                             rects.push(full_rect);
                             is_full = true;
                         }
-                        self.damage.push_frame(&base_damage, 1, target_extent);
-                        self.slot_layer_versions[slot][0] = version;
+                        if transition && is_full {
+                            base_damage = vec![full_rect];
+                            if !base_bumped { self.layer_versions[0] += 1; }
+                        }
+                        self.damage.push_frame(&base_damage, if transition { buffer_age } else { 1 }, target_extent);
+                        self.slot_layer_versions[slot][0] = self.layer_versions[0];
                         base_full = is_full;
                         let cull = if is_full {
                             None
@@ -3999,7 +4058,9 @@ impl CompositorDriver {
                         (target_view, rects, is_full, cull)
                     } else {
                         let k = i - 1;
-                        let cur_bounds = union_rects(&crate::chrome_coverage_range(active_scene, range.clone(), target_extent));
+                        let version = self.layer_versions[i];
+                        let slot_stale = self.slot_layer_versions[slot][i] != version;
+                        let cur_bounds = cur_elev_bounds[k];
                         if changed {
                             let union = self.prev_elevated_bounds[k].union(cur_bounds);
                             self.prev_elevated_bounds[k] = cur_bounds;
@@ -4007,8 +4068,8 @@ impl CompositorDriver {
                                 elevated_damage[k].push(union);
                             }
                         }
-                        if !(changed || slot_stale) { continue; }
-                        let fresh_slot = self.slot_layer_versions[slot][i] == 0;
+                        let fresh_slot = (k < 8 && (elevated_fresh & (1u8 << k)) != 0) || self.slot_layer_versions[slot][i] == 0;
+                        if !(changed || slot_stale || fresh_slot) { continue; }
                         let prev_slot_bounds = self.slot_elevated_bounds[slot][k];
                         self.slot_elevated_bounds[slot][k] = cur_bounds;
                         self.slot_layer_versions[slot][i] = version;
@@ -4052,6 +4113,22 @@ impl CompositorDriver {
                     elevated_damage,
                 };
             }
+        }
+
+        let mut retired_elevated_damage = Vec::new();
+        let was_layered = self.prev_elevated_count > 0;
+        if was_layered {
+            if let Some(active_scene) = scene {
+                let base_matches = self.prev_layer_snapshots.first().and_then(|s| s.as_ref())
+                    .is_some_and(|snap| snap.matches(&self.renderer, active_scene, 0..active_scene.display_list.commands.len(), target_extent));
+                if !base_matches && supplied_empty { explicit_full = true; }
+            }
+            for old_b in self.prev_elevated_bounds.drain(..) {
+                if !old_b.is_empty() { present_damage.push(old_b); }
+                retired_elevated_damage.push((!old_b.is_empty()).then_some(old_b).into_iter().collect());
+            }
+            self.clear_layer_state();
+            self.last_layer_extent = target_extent;
         }
 
         let (redraw_rects, is_full) = if explicit_full {
@@ -4127,7 +4204,7 @@ impl CompositorDriver {
         }
         let cpu_submit_ns = submit_clock.elapsed_ns();
 
-        let recorded_present = if explicit_full {
+        let recorded_present = if explicit_full || (was_layered && is_full) {
             vec![PixelRect::full(target_extent)]
         } else {
             present_damage
@@ -4149,7 +4226,7 @@ impl CompositorDriver {
                 present_damage: recorded_present,
             },
             base_damage,
-            elevated_damage: Vec::new(),
+            elevated_damage: retired_elevated_damage,
         }
     }
 }

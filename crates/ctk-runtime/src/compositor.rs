@@ -1560,7 +1560,7 @@ impl<App: CtkApp> CompositorLoop<App> {
 
         if cfg.generation != self.shared.shell.layout.load().geometry_epoch { return RUN_AGAIN; }
         let elevated_count = self.glass_classification.elevated.len();
-        let (slot_idx, target_texture, elevated_textures, acquired_age) =
+        let (slot_idx, target_texture, elevated_textures, acquired_age, elevated_fresh) =
             self.shared.composed_chrome.acquire_layers(&self.device, elevated_count)?;
 
         let buffer_age = if needs_reconfig || self.pending_damage.full_redraw {
@@ -1596,6 +1596,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             slot_idx,
             &target_view,
             &elevated_views,
+            elevated_fresh,
             extent.swapchain,
             buffer_age,
             Some(active_scene),

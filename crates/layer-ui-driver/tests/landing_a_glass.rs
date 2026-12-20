@@ -866,3 +866,59 @@ fn plain_bubble_face_and_arc_punch_earlier_panel_ink_in_light_and_dark() {
         );
     }
 }
+
+#[test]
+fn stationary_glass_arc_punch_removal_restores_opposite_shadow() {
+    use ctk_scene::StrokeAlign;
+
+    let rasterizer = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = rasterizer.device();
+    let queue = rasterizer.queue();
+    let extent = [512u32, 512u32];
+
+    let build = |quad_alpha: f32, full: bool| {
+        let mut transforms = TransformTree::new();
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect: Rect::new(338.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 0.0], blur_radius: 8.0, spread: 0.0,
+            cutout: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(168.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [1.0, 0.2, 0.2, quad_alpha], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassArc {
+            center: [256.0, 256.0], radius: 80.0, thickness: 16.0,
+            start_angle: 0.0, sweep_angle: std::f32::consts::TAU, round_caps: false, align: StrokeAlign::Center,
+            tint: [0.2, 0.4, 0.8, 0.3], contrast: None, mode: GlassMode::CanvasBlur,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        SceneTransaction {
+            display_list: Arc::new(list), transforms, clips: ClipTree::new(), effects: EffectTree::new(),
+            scrolls: ctk_scene::ScrollTree::new(), hit_regions: ctk_scene::HitTestRegions::default(),
+            dirty_rects: if full { Vec::new() } else { vec![Rect::new(160.0, 160.0, 192.0, 192.0)] },
+            full_redraw: full,
+        }
+    };
+
+    let (inc_tex, inc_view) = make_tex(device, extent, "arc_punch_inc");
+    let (full_tex, full_view) = make_tex(device, extent, "arc_punch_full");
+    let mut inc_driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+    );
+    let mut full_driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None),
+    );
+    inc_driver.render(device, queue, &inc_view, extent, 0, Some(&build(1.0, true)));
+    let prof = inc_driver.render(device, queue, &inc_view, extent, 1, Some(&build(0.0, false)));
+    assert!(!prof.full_redraw);
+    full_driver.render(device, queue, &full_view, extent, 0, Some(&build(0.0, true)));
+    assert_eq!(
+        readback_rgba8(device, queue, &inc_tex, extent),
+        readback_rgba8(device, queue, &full_tex, extent),
+        "removing a stationary glass arc punch must restore shadow ink on the opposite side"
+    );
+}

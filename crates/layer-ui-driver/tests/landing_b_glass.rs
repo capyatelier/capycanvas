@@ -306,7 +306,7 @@ impl ComposedRig {
         let queue = r.queue();
         let classified = classify_glass(scene, self.extent);
         let elev_count = classified.elevated.len();
-        let (slot_idx, base_tex, elev_texs, age) = self
+        let (slot_idx, base_tex, elev_texs, age, elev_fresh) = self
             .chrome
             .acquire_layers(device, elev_count)
             .expect("acquire chrome slot");
@@ -321,6 +321,7 @@ impl ComposedRig {
             slot_idx,
             &base_view,
             &elev_views,
+            elev_fresh,
             self.extent,
             age,
             Some(scene),
@@ -455,6 +456,7 @@ fn elevated_drawer_blurs_ordered_lower_stack_survives_delayed_frame_and_updates_
         ("Dark", dark_contrast(), [0.14, 0.15, 0.18, 0.45], [0.95, 0.15, 0.15, 1.0], [0.95, 0.95, 0.98, 1.0]),
     ] {
         let mut rig = ComposedRig::new(&r, extent);
+    rig.presenter.set_target_retention(layer_render_wgpu::TargetRetention::Kept);
         let build = |glyph_color: [f32; 4], far_color: [f32; 4], drawer_offset: [f32; 2], with_second_panel: bool, full: bool, dirty: Vec<Rect>| {
             let mut transforms = TransformTree::new();
             let drawer_tx = transforms.push(Some(TransformId::ROOT), drawer_offset, [1.0, 1.0]);
@@ -729,20 +731,20 @@ fn elevated_drawer_blurs_ordered_lower_stack_survives_delayed_frame_and_updates_
     };
     let s_red = make_color_panel([0.9, 0.1, 0.1, 0.9]);
     let s_blue = make_color_panel([0.1, 0.1, 0.9, 0.9]);
-    let (slot0, base0, elev0, age0) = chrome.acquire_layers(device, 1).unwrap();
+    let (slot0, base0, elev0, age0, fresh0) = chrome.acquire_layers(device, 1).unwrap();
     let bv0 = base0.create_view(&Default::default());
     let ev0 = [elev0[0].create_view(&Default::default())];
-    driver.render_layers(device, queue, slot0, &bv0, &ev0, extent, age0, Some(&s_red));
+    driver.render_layers(device, queue, slot0, &bv0, &ev0, fresh0, extent, age0, Some(&s_red));
     chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None, false);
     let leased_n = chrome.latest().unwrap();
     let before_n = readback_rgba8(device, queue, &leased_n.elevated[0].texture, extent);
 
-    let (slot1, base1, elev1, age1) = chrome.acquire_layers(device, 1).unwrap();
+    let (slot1, base1, elev1, age1, fresh1) = chrome.acquire_layers(device, 1).unwrap();
     assert_ne!(slot0, slot1);
     assert!(elev1[0] != leased_n.elevated[0].texture);
     let bv1 = base1.create_view(&Default::default());
     let ev1 = [elev1[0].create_view(&Default::default())];
-    driver.render_layers(device, queue, slot1, &bv1, &ev1, extent, age1, Some(&s_blue));
+    driver.render_layers(device, queue, slot1, &bv1, &ev1, fresh1, extent, age1, Some(&s_blue));
     chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(extent)] }], 1, extent, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(extent)], Vec::new(), None, false);
     let after_n = readback_rgba8(device, queue, &leased_n.elevated[0].texture, extent);
     assert_eq!(before_n, after_n, "publishing frame N+1 must never mutate leased frame N's elevated pixels");
@@ -826,6 +828,7 @@ fn moving_bridge_entering_drawer_reach_over_gradient_keeps_lower_cache_immutable
     };
 
     let mut rig = ComposedRig::new(&r, extent);
+    rig.presenter.set_target_retention(layer_render_wgpu::TargetRetention::Kept);
     let (_, px_far) = rig.present_scene(&r, &build(240.0), [0.1, 0.1, 0.1, 1.0], false);
     let mut px_near = Vec::new();
     for x in [200.0, 160.0, 128.0, 112.0] {
@@ -915,6 +918,7 @@ fn same_size_document_switch_refreshes_backdrop_even_under_hold_in_both_orders()
     };
 
     let mut rig = ComposedRig::new(&r, extent);
+    rig.presenter.set_target_retention(layer_render_wgpu::TargetRetention::Kept);
     let scene_elev = make_scene(extent, true);
     let scene_base = make_scene(extent, false);
 
@@ -967,6 +971,7 @@ fn ui_backdrop_blur_stays_continuous_when_content_crosses_window_edges() {
     let extent = [256u32, 256u32];
     let r = rasterizer_with_artwork(extent, |_, _| [38, 38, 38, 255]);
     let mut rig = ComposedRig::new(&r, extent);
+    rig.presenter.set_target_retention(layer_render_wgpu::TargetRetention::Kept);
 
     let sample_box = |bytes: &[u8], [x0, y0, w, h]: [u32; 4]| -> f32 {
         let mut sum = 0.0f32;
@@ -1149,10 +1154,10 @@ fn active_split_keeps_docked_label_and_command_count_edits_incremental() {
     let render_slot = |driver: &mut CompositorDriver, chrome: &ComposedChrome, tx: &SceneTransaction| {
         let cls = classify_glass(tx, extent);
         assert_eq!(cls.elevated.len(), 1);
-        let (slot, base, elev, age) = chrome.acquire_layers(device, 1).unwrap();
+        let (slot, base, elev, age, fresh) = chrome.acquire_layers(device, 1).unwrap();
         let bv = base.create_view(&Default::default());
         let ev = [elev[0].create_view(&Default::default())];
-        let out = driver.render_layers(device, queue, slot, &bv, &ev, extent, age, Some(tx));
+        let out = driver.render_layers(device, queue, slot, &bv, &ev, fresh, extent, age, Some(tx));
         drop(ev);
         drop(bv);
         chrome.publish(
@@ -1202,7 +1207,7 @@ fn active_split_keeps_docked_label_and_command_count_edits_incremental() {
     let s_label_full = build_scene([0.2, 0.4, 0.95, 1.0], false, Vec::new(), true);
     let fbv = fresh_base_tex.create_view(&Default::default());
     let fev = [fresh_elev_tex.create_view(&Default::default())];
-    fresh_label_driver.render_layers(device, queue, 0, &fbv, &fev, extent, 0, Some(&s_label_full));
+    fresh_label_driver.render_layers(device, queue, 0, &fbv, &fev, 1, extent, 0, Some(&s_label_full));
     assert_eq!(
         readback_rgba8(device, queue, &base_label, extent),
         readback_rgba8(device, queue, &fresh_base_tex, extent),
@@ -1235,7 +1240,7 @@ fn active_split_keeps_docked_label_and_command_count_edits_incremental() {
     let s_count_full = build_scene([0.2, 0.4, 0.95, 1.0], true, Vec::new(), true);
     let fcbv = fc_base.create_view(&Default::default());
     let fcev = [fc_elev.create_view(&Default::default())];
-    fresh_count_driver.render_layers(device, queue, 0, &fcbv, &fcev, extent, 0, Some(&s_count_full));
+    fresh_count_driver.render_layers(device, queue, 0, &fcbv, &fcev, 1, extent, 0, Some(&s_count_full));
     assert_eq!(
         readback_rgba8(device, queue, &base_count, extent),
         readback_rgba8(device, queue, &fc_base, extent),
@@ -1253,6 +1258,7 @@ fn a_window_growing_into_place_blurs_the_interface_once_for_its_resting_size() {
     let extent = [1400u32, 900u32];
     let r = rasterizer_with_artwork(extent, |x, _| if x < 700 { [220, 130, 40, 255] } else { [40, 110, 210, 255] });
     let mut rig = ComposedRig::new(&r, extent);
+    rig.presenter.set_target_retention(layer_render_wgpu::TargetRetention::Kept);
     let window = Rect::new(150.0, 100.0, 1100.0, 700.0);
     let mut shown: Option<Rect> = None;
     for scale in [0.8f32, 0.86, 0.93, 1.0, 1.02, 1.0] {
@@ -1294,19 +1300,19 @@ fn closed_drawer_evicts_elevated_textures_and_backdrops_to_zero_without_extra_in
         make_chrome_tex(device, hi_res, "2560 base 1"),
     ]);
     assert_eq!(chrome.elevated_bytes(), 0);
-    let (slot0, base0, elev0, _) = chrome.acquire_layers(device, 1).unwrap();
+    let (slot0, base0, elev0, _, _) = chrome.acquire_layers(device, 1).unwrap();
     chrome.publish(&base0, vec![ctk_render::ElevatedChromeLayer { texture: elev0[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
-    let (slot1, base1, elev1, _) = chrome.acquire_layers(device, 1).unwrap();
+    let (slot1, base1, elev1, _, _) = chrome.acquire_layers(device, 1).unwrap();
     assert_ne!(slot0, slot1);
     chrome.publish(&base1, vec![ctk_render::ElevatedChromeLayer { texture: elev1[0].clone(), coverage: vec![PixelRect::full(hi_res)] }], 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
     assert_eq!(chrome.elevated_bytes(), 2 * 2560 * 1600 * 4);
     for _ in 0..7 {
-        let (_, b, e, _) = chrome.acquire_layers(device, 0).unwrap();
+        let (_, b, e, _, _) = chrome.acquire_layers(device, 0).unwrap();
         assert!(e.is_empty());
         chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
         assert_eq!(chrome.elevated_bytes(), 2 * 2560 * 1600 * 4);
     }
-    let (_, b, _, _) = chrome.acquire_layers(device, 0).unwrap();
+    let (_, b, _, _, _) = chrome.acquire_layers(device, 0).unwrap();
     chrome.publish(&b, Vec::new(), 1, hi_res, 1.0, 0.0, None, &[], &[], vec![PixelRect::full(hi_res)], Vec::new(), None, false);
     assert_eq!(chrome.elevated_bytes(), 0, "8 idle frames must evict elevated chrome textures to 0 bytes");
 
@@ -1401,6 +1407,7 @@ fn in_window_menu_hover_and_scroll_reuse_lower_layer_and_blur_until_nearby_lower
         if x < 192 { [220, 130, 40, 255] } else { [40, 110, 210, 255] }
     });
     let mut rig = ComposedRig::new(&r, extent);
+    rig.presenter.set_target_retention(layer_render_wgpu::TargetRetention::Kept);
     let menu_rect = Rect::new(40.0, 32.0, 156.0, 168.0);
     let lower_ink = Rect::new(80.0, 88.0, 48.0, 48.0);
     let menu_layer_id = ctk::hash_key("popup-menu-cascade");
@@ -1505,4 +1512,2048 @@ fn in_window_menu_hover_and_scroll_reuse_lower_layer_and_blur_until_nearby_lower
         (0..3).map(|c| before[c].abs_diff(after[c])).max().unwrap() > 12,
         "refreshed elevated blur must reflect updated nearby lower ink: before={before:?} after={after:?}"
     );
+}
+
+#[test]
+fn skipped_elevated_close_clears_old_shadow_on_retained_target() {
+    let extent = [1024u32, 640u32];
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let mut rig = ComposedRig::new(&r, extent);
+    rig.presenter.set_target_retention(layer_render_wgpu::TargetRetention::Kept);
+    let make_scene = |menus: &[Rect], with_float: bool, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, 48.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.16, 0.16, 0.18, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_float {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(220.0, 24.0, 160.0, 160.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        for (i, &mr) in menus.iter().enumerate() {
+            let start = list.commands.len();
+            list.push(DrawCmd::ShadowSdf {
+                rect: mr, radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                color: [0.0, 0.0, 0.0, 0.4], offset: [0.0, 4.0], blur_radius: 16.0, spread: 0.0,
+                cutout: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::Popover {
+                outline: ctk_scene::PopupOutline { rect: mr, radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
+                background_clip: ctk_scene::BackgroundClip::BorderBox,
+                fill: [0.18, 0.18, 0.2, 0.85], border_color: [1.0, 1.0, 1.0, 0.12], border_width: 1.0,
+                glass: Some(GlassMode::ElevatedBlur), transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.layers.push(ctk_scene::RetainedLayer {
+                id: i as u64 + 1, revision: 1, start, end: list.commands.len(),
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, reserved_elevated: true,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.full_redraw = full;
+        tx
+    };
+
+    let menu_a = Rect::new(24.0, 56.0, 200.0, 260.0);
+    let menu_b = Rect::new(400.0, 220.0, 200.0, 220.0);
+    let device = r.device();
+    let queue = r.queue();
+
+    let publish_only = |rig: &mut ComposedRig, tx: &SceneTransaction| {
+        let cls = classify_glass(tx, extent);
+        let (slot, base, elevated, age, fresh) = rig.chrome.acquire_layers(device, cls.elevated.len()).expect("slot");
+        let base_view = base.create_view(&Default::default());
+        let elev_views: Vec<_> = elevated.iter().map(|t| t.create_view(&Default::default())).collect();
+        let out = rig.driver.render_layers(device, queue, slot, &base_view, &elev_views, fresh, extent, age, Some(tx));
+        let total = tx.display_list.commands.len();
+        let base_end = cls.elevated.first().map_or(total, |e| e.split_idx);
+        let base_cov = ctk_render::chrome_coverage_range(tx, 0..base_end, extent);
+        let elev_layers: Vec<_> = elevated.into_iter().enumerate().map(|(k, texture)| {
+            let start = cls.elevated[k].split_idx;
+            let end = cls.elevated.get(k + 1).map_or(total, |n| n.split_idx);
+            ctk_render::ElevatedChromeLayer { texture, coverage: ctk_render::chrome_coverage_range(tx, start..end, extent) }
+        }).collect();
+        drop(elev_views);
+        drop(base_view);
+        rig.chrome.publish(&base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage, base_cov, Vec::new(), None, false);
+    };
+
+    let full_area = u64::from(extent[0]) * u64::from(extent[1]);
+    for with_float in [false, true] {
+        let sa_full = make_scene(&[menu_a], with_float, true);
+        let sa_steady = make_scene(&[menu_a], with_float, false);
+        let _ = rig.present_scene(&r, &sa_full, [0.85, 0.85, 0.85, 1.0], false);
+        let _ = rig.present_scene(&r, &sa_steady, [0.85, 0.85, 0.85, 1.0], false);
+        let (_, px_a) = rig.present_scene(&r, &sa_steady, [0.85, 0.85, 0.85, 1.0], false);
+        let s_closed = make_scene(&[], with_float, false);
+        publish_only(&mut rig, &s_closed);
+        let mut sb = make_scene(&[menu_b], with_float, false);
+        sb.dirty_rects.push(menu_b);
+        let (_, px_retained) = rig.present_scene(&r, &sb, [0.85, 0.85, 0.85, 1.0], false);
+        let b_area = rig.presenter.damage_area_pixels();
+        assert!(b_area > 0 && b_area < full_area, "with_float={with_float}: B presentation must stay partial on Kept target, got {b_area}/{full_area}");
+        let mut clean_rig = ComposedRig::new(&r, extent);
+        let (_, px_clean) = clean_rig.present_scene(&r, &make_scene(&[menu_b], with_float, true), [0.85, 0.85, 0.85, 1.0], false);
+        let shadow_a = px_at(&px_a, extent[0], 120, 322);
+        let old_shadow = px_at(&px_retained, extent[0], 120, 322);
+        let clean_px = px_at(&px_clean, extent[0], 120, 322);
+        assert!(
+            shadow_a[0] + 6 < clean_px[0],
+            "with_float={with_float}: menu A must visibly darken (120,322) first: a={shadow_a:?} clean={clean_px:?}"
+        );
+        assert!(
+            (0..3).all(|c| old_shadow[c].abs_diff(clean_px[c]) <= 2),
+            "with_float={with_float}: skipped close must clear A shadow at (120,322): retained={old_shadow:?} clean={clean_px:?}"
+        );
+    }
+}
+
+#[test]
+fn recheck2_high1_half_label_split_preserves_undamaged_half_with_panel_and_menu() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [320u32, 360];
+
+    let build_scene = |mode: u8, label_fill: [f32; 4], dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(16.0, 16.0, 160.0, 320.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: [0.22, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: label_fill, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        match mode {
+            0 => list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            }),
+            1 | 2 => {
+                let start = list.commands.len();
+                list.push(DrawCmd::Popover {
+                    outline: ctk_scene::PopupOutline { rect: Rect::new(112.0, 112.0, 160.0, 144.0), radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
+                    background_clip: ctk_scene::BackgroundClip::BorderBox,
+                    fill: [0.2, 0.22, 0.28, 0.85], border_color: [0.0; 4], border_width: 0.0,
+                    glass: (mode == 1).then_some(GlassMode::ElevatedBlur),
+                    transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+                });
+                list.layers.push(ctk_scene::RetainedLayer {
+                    id: 1, revision: 1, start, end: list.commands.len(),
+                    transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, reserved_elevated: true,
+                });
+            }
+            _ => unreachable!(),
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    for mode in [0u8, 1, 2] {
+        let chrome = ComposedChrome::default();
+        chrome.set_textures(device, [
+            make_chrome_tex(device, extent, "half label base 0"),
+            make_chrome_tex(device, extent, "half label base 1"),
+        ]);
+        let mut driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+        );
+        let render_slot = |driver: &mut CompositorDriver, tx: &SceneTransaction| {
+            let cls = classify_glass(tx, extent);
+            let (slot, base, elev, age, fresh) = chrome.acquire_layers(device, cls.elevated.len()).unwrap();
+            let bv = base.create_view(&Default::default());
+            let ev: Vec<_> = elev.iter().map(|t| t.create_view(&Default::default())).collect();
+            let out = driver.render_layers(device, queue, slot, &bv, &ev, fresh, extent, age, Some(tx));
+            drop(ev);
+            drop(bv);
+            let elev_layers = elev.into_iter().map(|texture| ctk_render::ElevatedChromeLayer {
+                texture, coverage: vec![PixelRect::full(extent)],
+            }).collect();
+            chrome.publish(
+                &base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
+                vec![PixelRect::full(extent)], Vec::new(), None, false,
+            );
+            base
+        };
+        let _ = render_slot(&mut driver, &build_scene(mode, [0.85, 0.25, 0.25, 1.0], Vec::new(), true));
+        let _ = render_slot(&mut driver, &build_scene(mode, [0.85, 0.25, 0.25, 1.0], Vec::new(), false));
+        if mode == 2 {
+            let _ = render_slot(&mut driver, &build_scene(mode, [0.85, 0.25, 0.25, 1.0], Vec::new(), false));
+        }
+        let base = render_slot(
+            &mut driver,
+            &build_scene(mode, [0.2, 0.4, 0.95, 1.0], vec![Rect::new(32.0, 40.0, 48.0, 8.0)], false),
+        );
+        let px = readback_rgba8(device, queue, &base, extent);
+        let top = px_at(&px, extent[0], 48, 44);
+        let bot = px_at(&px, extent[0], 48, 52);
+        assert!(u16::from(top[2]) > u16::from(top[0]) + 80, "mode={mode}: damaged top half (48,44) must turn blue, got {top:?}");
+        assert!(u16::from(bot[0]) > u16::from(bot[2]) + 80, "mode={mode}: undamaged bottom half (48,52) must retain red, got {bot:?}");
+    }
+}
+
+#[test]
+fn recheck2_high2_removing_concave_panel_punch_matches_clean_render() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [512u32, 512];
+
+    let build_scene = |quad_alpha: f32, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect: Rect::new(338.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 0.0], blur_radius: 0.0, spread: 2.0, cutout: None,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(168.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.8, 0.2, 0.2, quad_alpha], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(160.0, 160.0, 192.0, 192.0), radii: Radii([-16.0, 16.0, 16.0, -16.0]), shape: ShapeKind::Squircle,
+            tint: [0.2, 0.2, 0.2, 0.5], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(300.0, 320.0, 140.0, 140.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    let chrome = ComposedChrome::default();
+    chrome.set_textures(device, [
+        make_chrome_tex(device, extent, "concave base 0"),
+        make_chrome_tex(device, extent, "concave base 1"),
+    ]);
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let render_slot = |driver: &mut CompositorDriver, tx: &SceneTransaction| {
+        let cls = classify_glass(tx, extent);
+        let (slot, base, elev, age, fresh) = chrome.acquire_layers(device, cls.elevated.len()).unwrap();
+        let bv = base.create_view(&Default::default());
+        let ev: Vec<_> = elev.iter().map(|t| t.create_view(&Default::default())).collect();
+        let out = driver.render_layers(device, queue, slot, &bv, &ev, fresh, extent, age, Some(tx));
+        drop(ev);
+        drop(bv);
+        let elev_layers = elev.into_iter().map(|texture| ctk_render::ElevatedChromeLayer {
+            texture, coverage: vec![PixelRect::full(extent)],
+        }).collect();
+        chrome.publish(
+            &base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
+            vec![PixelRect::full(extent)], Vec::new(), None, false,
+        );
+        base
+    };
+    let _ = render_slot(&mut driver, &build_scene(1.0, Vec::new(), true));
+    let _ = render_slot(&mut driver, &build_scene(1.0, Vec::new(), false));
+    let inc_base = render_slot(&mut driver, &build_scene(0.0, vec![Rect::new(160.0, 160.0, 192.0, 192.0)], false));
+
+    let mut clean_driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let clean_base = make_chrome_tex(device, extent, "clean concave punch");
+    let clean_elev = make_chrome_tex(device, extent, "clean concave elev");
+    let cbv = clean_base.create_view(&Default::default());
+    let cev = [clean_elev.create_view(&Default::default())];
+    clean_driver.render_layers(device, queue, 0, &cbv, &cev, 1, extent, 0, Some(&build_scene(0.0, Vec::new(), true)));
+
+    let inc_px = readback_rgba8(device, queue, &inc_base, extent);
+    let clean_px = readback_rgba8(device, queue, &clean_base, extent);
+    let inc_probe = px_at(&inc_px, extent[0], 336, 256);
+    let clean_probe = px_at(&clean_px, extent[0], 336, 256);
+    assert!(clean_probe[3] >= 180, "clean concave render should have combined shadow+tint alpha (~191), got {clean_probe:?}");
+    assert!(
+        (0..4).all(|c| inc_probe[c].abs_diff(clean_probe[c]) <= 2),
+        "removing concave panel punch left stale alpha at (336,256): inc={inc_probe:?} clean={clean_probe:?}"
+    );
+}
+
+#[test]
+fn recheck2_high3_nonuniform_scaled_stroke_and_polyline_cover_and_recolor_at_60_160() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let extent = [256u32, 256];
+
+    let build_scene = |polyline: bool, color: [f32; 4], with_bg: bool, with_split: bool, full: bool| {
+        let mut transforms = TransformTree::new();
+        let scaled_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 2.0]);
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+        if with_bg {
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(0.0, 0.0, 256.0, 256.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if polyline {
+            list.push(DrawCmd::Polyline {
+                vertices: std::sync::Arc::from([ctk_scene::PolylineVertex::new([82.0, 80.0], 32.0, color)]),
+                closed: false, transform: scaled_tx, clip: None, effect: EffectId::ROOT,
+            });
+        } else {
+            list.push(DrawCmd::StrokeQuad {
+                rect: Rect::new(82.0, 64.0, 32.0, 32.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                color, width: 16.0, offset: 0.0, align: ctk_scene::StrokeAlign::Outside,
+                transform: scaled_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if with_split {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(160.0, 160.0, 80.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.full_redraw = full;
+        tx
+    };
+
+    for polyline in [false, true] {
+        let solo = build_scene(polyline, [1.0; 4], false, false, true);
+        let cov = ctk_render::chrome_coverage(&solo, extent);
+        assert!(
+            cov.iter().any(|r| r.x <= 60 && 60 < r.max_x() && r.y <= 160 && 160 < r.max_y()),
+            "polyline={polyline}: chrome_coverage must cover (60,160): {cov:?}"
+        );
+        let mut rig = ComposedRig::new(&r, extent);
+        let (_, px_white) = rig.present_scene(&r, &solo, [0.0, 0.0, 0.0, 1.0], false);
+        let p_white = px_at(&px_white, extent[0], 60, 160);
+        assert!(p_white[0] >= 240 && p_white[1] >= 240 && p_white[2] >= 240, "polyline={polyline}: presented (60,160) must show white ink: {p_white:?}");
+
+        let mut split_rig = ComposedRig::new(&r, extent);
+        let _ = split_rig.present_scene(&r, &build_scene(polyline, [1.0; 4], true, true, true), [0.0, 0.0, 0.0, 1.0], false);
+        let _ = split_rig.present_scene(&r, &build_scene(polyline, [1.0; 4], true, true, false), [0.0, 0.0, 0.0, 1.0], false);
+        let (_, px_blue) = split_rig.present_scene(&r, &build_scene(polyline, [0.1, 0.2, 1.0, 1.0], true, false, false), [0.0, 0.0, 0.0, 1.0], false);
+        let p_blue = px_at(&px_blue, extent[0], 60, 160);
+        assert!(p_blue[2] >= 230 && p_blue[0] <= 40, "polyline={polyline}: recolored (60,160) must update to blue without stale white ink: {p_blue:?}");
+    }
+}
+
+#[test]
+fn recheck3_high1_closing_panel_scale_1_3_stroke_and_polyline_recolors_60_160() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let extent = [256u32, 256];
+
+    let build_scene = |polyline: bool, color: [f32; 4], with_split: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let scaled_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 3.0]);
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 256.0, 256.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if polyline {
+            list.push(DrawCmd::Polyline {
+                vertices: std::sync::Arc::from([ctk_scene::PolylineVertex::new([136.0, 52.0], 80.0, color)]),
+                closed: false, transform: scaled_tx, clip: None, effect: EffectId::ROOT,
+            });
+        } else {
+            list.push(DrawCmd::StrokeQuad {
+                rect: Rect::new(136.0, 36.0, 32.0, 32.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                color, width: 40.0, offset: 0.0, align: ctk_scene::StrokeAlign::Outside,
+                transform: scaled_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if with_split {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(160.0, 160.0, 80.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    for polyline in [false, true] {
+        let mut rig = ComposedRig::new(&r, extent);
+        let _ = rig.present_scene(&r, &build_scene(polyline, [1.0; 4], true, Vec::new(), true), [0.0, 0.0, 0.0, 1.0], false);
+        let _ = rig.present_scene(&r, &build_scene(polyline, [1.0; 4], true, Vec::new(), false), [0.0, 0.0, 0.0, 1.0], false);
+        let (_, px_blue) = rig.present_scene(
+            &r,
+            &build_scene(polyline, [0.1, 0.2, 1.0, 1.0], false, vec![Rect::new(48.0, 16.0, 208.0, 240.0)], false),
+            [0.0, 0.0, 0.0, 1.0],
+            false,
+        );
+        let p_blue = px_at(&px_blue, extent[0], 60, 160);
+        assert!(p_blue[2] >= 230 && p_blue[0] <= 40, "polyline={polyline}: closing panel with (1,3) scale must recolor (60,160) blue: {p_blue:?}");
+    }
+}
+
+#[test]
+fn recheck3_high2_high3_high4_half_label_pixel_preservation_and_image_fallback() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [320u32, 360];
+
+    let render_slot = |driver: &mut CompositorDriver, chrome: &ComposedChrome, tx: &SceneTransaction| {
+        let cls = classify_glass(tx, extent);
+        let (slot, base, elev, age, fresh) = chrome.acquire_layers(device, cls.elevated.len()).unwrap();
+        let bv = base.create_view(&Default::default());
+        let ev: Vec<_> = elev.iter().map(|t| t.create_view(&Default::default())).collect();
+        let out = driver.render_layers(device, queue, slot, &bv, &ev, fresh, extent, age, Some(tx));
+        drop(ev);
+        drop(bv);
+        let elev_layers = elev.into_iter().map(|texture| ctk_render::ElevatedChromeLayer {
+            texture, coverage: vec![PixelRect::full(extent)],
+        }).collect();
+        chrome.publish(
+            &base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
+            vec![PixelRect::full(extent)], Vec::new(), None, false,
+        );
+        (out, base)
+    };
+    let make_driver_chrome = || {
+        let chrome = ComposedChrome::default();
+        chrome.set_textures(device, [
+            make_chrome_tex(device, extent, "r3 base 0"),
+            make_chrome_tex(device, extent, "r3 base 1"),
+        ]);
+        let driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+        );
+        (driver, chrome)
+    };
+
+    let build_clipped = |label: [f32; 4], hidden: [f32; 4], tint: [f32; 4], dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut clips = ctk_scene::ClipTree::new();
+        let hidden_clip = clips.push(ctk_scene::ClipNode { parent: None, rect: Rect::new(32.0, 224.0, 48.0, 16.0), radii: Radii::ZERO, transform: TransformId::ROOT });
+        let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(16.0, 16.0, 160.0, 320.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: [0.22, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: label, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 184.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: hidden, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: Some(hidden_clip), effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            tint, border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.clips = clips;
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    {
+        let (mut driver, chrome) = make_driver_chrome();
+        let _ = render_slot(&mut driver, &chrome, &build_clipped([0.85, 0.25, 0.25, 1.0], [0.2, 0.6, 0.2, 1.0], [0.3, 0.4, 0.7, 0.55], Vec::new(), true));
+        let _ = render_slot(&mut driver, &chrome, &build_clipped([0.85, 0.25, 0.25, 1.0], [0.2, 0.6, 0.2, 1.0], [0.3, 0.4, 0.7, 0.55], Vec::new(), false));
+        let _ = render_slot(&mut driver, &chrome, &build_clipped([0.2, 0.4, 0.95, 1.0], [0.2, 0.6, 0.2, 1.0], [0.3, 0.4, 0.7, 0.55], vec![Rect::new(32.0, 40.0, 48.0, 8.0)], false));
+        let (o2, _) = render_slot(&mut driver, &chrome, &build_clipped([0.2, 0.4, 0.95, 1.0], [0.9, 0.6, 0.2, 1.0], [0.3, 0.4, 0.7, 0.55], vec![Rect::new(32.0, 184.0, 48.0, 16.0)], false));
+        assert!(!o2.profile.full_redraw, "high2: clipped edit must not full-redraw");
+        let (o3, base3) = render_slot(&mut driver, &chrome, &build_clipped([0.2, 0.4, 0.95, 1.0], [0.9, 0.6, 0.2, 1.0], [0.6, 0.3, 0.7, 0.55], vec![Rect::new(112.0, 112.0, 160.0, 144.0)], false));
+        assert!(!o3.profile.full_redraw, "high2: follow-up must not full-redraw");
+        let px = readback_rgba8(device, queue, &base3, extent);
+        let top = px_at(&px, extent[0], 48, 44);
+        let bot = px_at(&px, extent[0], 48, 52);
+        assert!(u16::from(top[2]) > u16::from(top[0]) + 80, "high2: top half must be blue: {top:?}");
+        assert!(u16::from(bot[0]) > u16::from(bot[2]) + 80, "high2: bottom half must retain red: {bot:?}");
+    }
+
+    let make_img_tex = |rgba: [u8; 4]| {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("r3 img"), size: wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let data: Vec<u8> = rgba.into_iter().cycle().take(4 * 4 * 4).collect();
+        queue.write_texture(tex.as_image_copy(), &data, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: Some(4) }, wgpu::Extent3d { width: 4, height: 4, depth_or_array_layers: 1 });
+        tex.create_view(&Default::default())
+    };
+    let build_img = |img_y: f32, label: [f32; 4], dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(16.0, 16.0, 160.0, 320.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: [0.22, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: label, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::Image {
+            rect: Rect::new(32.0, img_y, 48.0, 16.0), texture_id: 7, uv: [0.0, 0.0, 1.0, 1.0],
+            radii: Radii::ZERO, tint: [1.0; 4], rotation: Default::default(), cutout: false,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    {
+        let (mut driver, chrome) = make_driver_chrome();
+        driver.renderer.register_texture(device, 7, &make_img_tex([30, 200, 40, 255]));
+        let _ = render_slot(&mut driver, &chrome, &build_img(80.0, [0.85, 0.25, 0.25, 1.0], Vec::new(), true));
+        let _ = render_slot(&mut driver, &chrome, &build_img(80.0, [0.85, 0.25, 0.25, 1.0], Vec::new(), false));
+        driver.renderer.register_texture(device, 7, &make_img_tex([220, 200, 30, 255]));
+        let (_, base) = render_slot(&mut driver, &chrome, &build_img(80.0, [0.2, 0.4, 0.95, 1.0], vec![Rect::new(32.0, 40.0, 48.0, 8.0), Rect::new(31.0, 79.0, 50.0, 18.0)], false));
+        let px = readback_rgba8(device, queue, &base, extent);
+        let bot = px_at(&px, extent[0], 48, 52);
+        assert!(u16::from(bot[0]) > u16::from(bot[2]) + 80, "high3a: simultaneous image revision must not widen half-label over (48,52): {bot:?}");
+    }
+    {
+        let (mut driver, chrome) = make_driver_chrome();
+        driver.renderer.register_texture(device, 7, &make_img_tex([30, 200, 40, 255]));
+        let _ = render_slot(&mut driver, &chrome, &build_img(240.0, [0.85, 0.25, 0.25, 1.0], Vec::new(), true));
+        let _ = render_slot(&mut driver, &chrome, &build_img(240.0, [0.85, 0.25, 0.25, 1.0], Vec::new(), false));
+        driver.renderer.register_texture(device, 7, &make_img_tex([220, 200, 30, 255]));
+        let (_, base) = render_slot(&mut driver, &chrome, &build_img(240.0, [0.2, 0.4, 0.95, 1.0], Vec::new(), false));
+        let px = readback_rgba8(device, queue, &base, extent);
+        let top = px_at(&px, extent[0], 48, 44);
+        assert!(u16::from(top[2]) > u16::from(top[0]) + 80, "high3b: empty dirty_rects with image revision must not lose blue label edit: {top:?}");
+    }
+
+    let build_punch = |label: [f32; 4], insert_mid: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(16.0, 16.0, 160.0, 320.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: [0.22, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: label, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+        });
+        if insert_mid {
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(128.0, 128.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: [0.9, 0.8, 0.2, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(160.0, 160.0, 48.0, 48.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            tint: [0.2, 0.2, 0.2, 0.5], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::CanvasBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    {
+        let (mut driver, chrome) = make_driver_chrome();
+        let _ = render_slot(&mut driver, &chrome, &build_punch([0.85, 0.25, 0.25, 1.0], false, Vec::new(), true));
+        let _ = render_slot(&mut driver, &chrome, &build_punch([0.85, 0.25, 0.25, 1.0], false, Vec::new(), false));
+        let (_, base) = render_slot(&mut driver, &chrome, &build_punch([0.2, 0.4, 0.95, 1.0], true, vec![Rect::new(32.0, 40.0, 48.0, 8.0), Rect::new(128.0, 128.0, 16.0, 16.0)], false));
+        let px = readback_rgba8(device, queue, &base, extent);
+        let bot = px_at(&px, extent[0], 48, 52);
+        assert!(u16::from(bot[0]) > u16::from(bot[2]) + 80, "high4: renumbering elevated punch must preserve (48,52) red: {bot:?}");
+    }
+}
+
+#[test]
+fn recheck4_a_split_strip_dirty_rects_recolor_60_160() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let extent = [256u32, 256];
+    let build = |polyline: bool, color: [f32; 4], with_split: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let scaled_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 3.0]);
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 256.0, 256.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if polyline {
+            list.push(DrawCmd::Polyline {
+                vertices: std::sync::Arc::from([ctk_scene::PolylineVertex::new([136.0, 52.0], 80.0, color)]),
+                closed: false, transform: scaled_tx, clip: None, effect: EffectId::ROOT,
+            });
+        } else {
+            list.push(DrawCmd::StrokeQuad {
+                rect: Rect::new(136.0, 36.0, 32.0, 32.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                color, width: 40.0, offset: 0.0, align: ctk_scene::StrokeAlign::Outside,
+                transform: scaled_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if with_split {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(160.0, 160.0, 80.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    let strips = vec![
+        Rect::new(48.0, 16.0, 16.0, 240.0),
+        Rect::new(64.0, 16.0, 176.0, 240.0),
+        Rect::new(240.0, 16.0, 16.0, 240.0),
+    ];
+    for polyline in [false, true] {
+        let mut rig = ComposedRig::new(&r, extent);
+        let _ = rig.present_scene(&r, &build(polyline, [1.0; 4], true, Vec::new(), true), [0.0, 0.0, 0.0, 1.0], false);
+        let _ = rig.present_scene(&r, &build(polyline, [1.0; 4], true, Vec::new(), false), [0.0, 0.0, 0.0, 1.0], false);
+        let (_, px_blue) = rig.present_scene(&r, &build(polyline, [0.1, 0.2, 1.0, 1.0], false, strips.clone(), false), [0.0, 0.0, 0.0, 1.0], false);
+        let p = px_at(&px_blue, extent[0], 60, 160);
+        assert!(p[2] >= 230 && p[0] <= 40, "polyline={polyline}: three-strip transition dirty list must recolor (60,160) blue: {p:?}");
+    }
+}
+
+#[test]
+fn recheck4_b_surviving_label_and_requested_lower_half_on_panel_close() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let extent = [320u32, 360];
+
+    let build_surviving = |with_panel: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 320.0, 360.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_panel {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(160.0, 160.0, 80.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(96.0, 176.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [1.0, 1.0, 1.0, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    {
+        let mut rig = ComposedRig::new(&r, extent);
+        let _ = rig.present_scene(&r, &build_surviving(true, Vec::new(), true), [0.0, 0.0, 0.0, 1.0], false);
+        let _ = rig.present_scene(&r, &build_surviving(true, Vec::new(), false), [0.0, 0.0, 0.0, 1.0], false);
+        let (_, px) = rig.present_scene(&r, &build_surviving(false, vec![Rect::new(128.0, 128.0, 144.0, 144.0)], false), [0.0, 0.0, 0.0, 1.0], false);
+        let p = px_at(&px, extent[0], 112, 184);
+        assert!(p[0] >= 240 && p[1] >= 240 && p[2] >= 240, "B1: surviving root quad moving from elevated to base must render white at (112,184): {p:?}");
+    }
+
+    let build_half = |label: [f32; 4], with_panel: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(16.0, 16.0, 160.0, 320.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: [0.22, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: label, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_panel {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    {
+        let mut rig = ComposedRig::new(&r, extent);
+        let _ = rig.present_scene(&r, &build_half([0.85, 0.25, 0.25, 1.0], true, Vec::new(), true), [0.0, 0.0, 0.0, 1.0], false);
+        let _ = rig.present_scene(&r, &build_half([0.85, 0.25, 0.25, 1.0], true, Vec::new(), false), [0.0, 0.0, 0.0, 1.0], false);
+        let _ = rig.present_scene(&r, &build_half([0.2, 0.4, 0.95, 1.0], true, vec![Rect::new(32.0, 40.0, 48.0, 8.0)], false), [0.0, 0.0, 0.0, 1.0], false);
+        let (_, px) = rig.present_scene(
+            &r,
+            &build_half([0.2, 0.4, 0.95, 1.0], false, vec![Rect::new(32.0, 48.0, 48.0, 8.0), Rect::new(112.0, 112.0, 160.0, 144.0)], false),
+            [0.0, 0.0, 0.0, 1.0],
+            false,
+        );
+        let bot = px_at(&px, extent[0], 48, 52);
+        assert!(u16::from(bot[2]) > u16::from(bot[0]) + 80, "B2: closing panel with requested lower-half dirty rect must turn (48,52) blue: {bot:?}");
+    }
+}
+
+#[test]
+fn recheck5_2a_surviving_label_persists_on_2_to_1_reused_split_index() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [640u32, 480];
+    let format = CHROME_FORMAT;
+    let base = [make_chrome_tex(device, extent, "2a base 0"), make_chrome_tex(device, extent, "2a base 1")];
+    let elev0 = [make_chrome_tex(device, extent, "2a e0 0"), make_chrome_tex(device, extent, "2a e0 1")];
+    let elev1 = [make_chrome_tex(device, extent, "2a e1 0"), make_chrome_tex(device, extent, "2a e1 1")];
+    let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+    let e0v = [elev0[0].create_view(&Default::default()), elev0[1].create_view(&Default::default())];
+    let e1v = [elev1[0].create_view(&Default::default()), elev1[1].create_view(&Default::default())];
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+    );
+
+    let make = |with_qa: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let tx_a = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx_b = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_qa {
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(320.0, 112.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: [0.4, 0.4, 0.4, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(320.0, 144.0, 96.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx_a, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [1.0, 1.0, 1.0, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(352.0, 160.0, 96.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            tint: [0.5, 0.3, 0.6, 0.55], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::ElevatedBlur, contrast: None, transform: tx_b, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    let s0 = make(true, Vec::new(), true);
+    let s1 = make(true, Vec::new(), false);
+    assert_eq!(classify_glass(&s0, extent).elevated.iter().map(|e| e.split_idx).collect::<Vec<_>>(), vec![2, 4]);
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[e0v[0].clone(), e1v[0].clone()], 0b11, extent, 0, Some(&s0));
+    let _ = driver.render_layers(device, queue, 1, &bv[1], &[e0v[1].clone(), e1v[1].clone()], 0b11, extent, 0, Some(&s1));
+
+    let s2 = make(false, vec![Rect::new(288.0, 80.0, 160.0, 176.0)], false);
+    assert_eq!(classify_glass(&s2, extent).elevated.iter().map(|e| e.split_idx).collect::<Vec<_>>(), vec![2]);
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[e0v[0].clone()], 0, extent, 2, Some(&s2));
+
+    let px_base = readback_rgba8(device, queue, &base[0], extent);
+    let px = px_at(&px_base, extent[0], 48, 44);
+    assert!(px[0] > 200 && px[1] > 200 && px[2] > 200, "2a: surviving label L moving to base on 2->1 must render white at (48,44): {px:?}");
+}
+
+#[test]
+fn recheck5_2b_matching_base_honors_supplied_damage_on_1_to_2_and_2_to_1() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [320u32, 360];
+    let format = CHROME_FORMAT;
+
+    let make = |label: [f32; 4], panels: usize, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let tx1 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx2 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: label, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if panels >= 1 {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx1, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if panels >= 2 {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(160.0, 160.0, 80.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.5, 0.3, 0.6, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx2, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    for (start_panels, end_panels) in [(1usize, 2usize), (2, 1)] {
+        let base = [make_chrome_tex(device, extent, "2b base 0"), make_chrome_tex(device, extent, "2b base 1")];
+        let elev0 = [make_chrome_tex(device, extent, "2b e0 0"), make_chrome_tex(device, extent, "2b e0 1")];
+        let elev1 = [make_chrome_tex(device, extent, "2b e1 0"), make_chrome_tex(device, extent, "2b e1 1")];
+        let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+        let e0v = [elev0[0].create_view(&Default::default()), elev0[1].create_view(&Default::default())];
+        let e1v = [elev1[0].create_view(&Default::default()), elev1[1].create_view(&Default::default())];
+        let mut driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+        );
+        let views = |slot: usize, count: usize| -> Vec<wgpu::TextureView> {
+            match count {
+                1 => vec![e0v[slot].clone()],
+                2 => vec![e0v[slot].clone(), e1v[slot].clone()],
+                _ => Vec::new(),
+            }
+        };
+        let red = [0.9, 0.15, 0.15, 1.0];
+        let blue = [0.15, 0.25, 0.9, 1.0];
+        let fresh0 = (1u8 << start_panels) - 1;
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &views(0, start_panels), fresh0, extent, 0, Some(&make(red, start_panels, Vec::new(), true)));
+        let _ = driver.render_layers(device, queue, 1, &bv[1], &views(1, start_panels), fresh0, extent, 0, Some(&make(red, start_panels, Vec::new(), false)));
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &views(0, start_panels), 0, extent, 2, Some(&make(blue, start_panels, vec![Rect::new(32.0, 40.0, 48.0, 8.0)], false)));
+        let next_fresh = if end_panels > start_panels { 1u8 << 1 } else { 0 };
+        let _ = driver.render_layers(
+            device, queue, 1, &bv[1], &views(1, end_panels), next_fresh, extent, 2,
+            Some(&make(blue, end_panels, vec![Rect::new(160.0, 160.0, 80.0, 80.0), Rect::new(32.0, 48.0, 48.0, 8.0)], false)),
+        );
+        let px_base = readback_rgba8(device, queue, &base[1], extent);
+        let px = px_at(&px_base, extent[0], 48, 52);
+        assert!(
+            u16::from(px[2]) > u16::from(px[0]) + 80,
+            "2b ({start_panels}->{end_panels}): matching base must honor supplied lower-half damage at (48,52): {px:?}"
+        );
+    }
+}
+
+#[test]
+fn recheck5_2c_missing_supplied_damage_falls_back_to_full_on_close_with_clip_and_open() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [320u32, 360];
+    let format = CHROME_FORMAT;
+    let red = [0.9, 0.15, 0.15, 1.0];
+    let blue = [0.15, 0.25, 0.9, 1.0];
+
+    let make = |label: [f32; 4], with_panel: bool, with_clip: bool, full: bool| {
+        let mut transforms = TransformTree::new();
+        let tx1 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut clips = ClipTree::new();
+        let panel_clip = with_clip.then(|| clips.push(ctk_scene::ClipNode {
+            parent: None, rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::ZERO, transform: TransformId::ROOT,
+        }));
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: label, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_panel {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx1, clip: panel_clip, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = SceneTransaction { clips, ..empty_tx(list, transforms) };
+        tx.full_redraw = full;
+        tx
+    };
+
+    {
+        let base = [make_chrome_tex(device, extent, "2c close b0"), make_chrome_tex(device, extent, "2c close b1")];
+        let elev = [make_chrome_tex(device, extent, "2c close e0"), make_chrome_tex(device, extent, "2c close e1")];
+        let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+        let ev = [elev[0].create_view(&Default::default()), elev[1].create_view(&Default::default())];
+        let mut driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+        );
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[ev[0].clone()], 1, extent, 0, Some(&make(red, true, true, true)));
+        let _ = driver.render_layers(device, queue, 1, &bv[1], &[ev[1].clone()], 1, extent, 0, Some(&make(red, true, true, false)));
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 2, Some(&make(blue, false, false, false)));
+        let px = px_at(&readback_rgba8(device, queue, &base[0], extent), extent[0], 48, 52);
+        assert!(u16::from(px[2]) > u16::from(px[0]) + 80, "2c close: diff_clips must not suppress empty-supplied fallback at (48,52): {px:?}");
+    }
+
+    {
+        let base = [make_chrome_tex(device, extent, "2c open b0"), make_chrome_tex(device, extent, "2c open b1")];
+        let elev = [make_chrome_tex(device, extent, "2c open e0"), make_chrome_tex(device, extent, "2c open e1")];
+        let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+        let ev = [elev[0].create_view(&Default::default()), elev[1].create_view(&Default::default())];
+        let mut driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+        );
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 0, Some(&make(red, false, false, true)));
+        let _ = driver.render_layers(device, queue, 1, &bv[1], &[], 0, extent, 0, Some(&make(red, false, false, false)));
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 2, Some(&make(red, false, false, false)));
+        let _ = driver.render_layers(device, queue, 1, &bv[1], &[ev[1].clone()], 1, extent, 2, Some(&make(blue, true, false, false)));
+        let px = px_at(&readback_rgba8(device, queue, &base[1], extent), extent[0], 48, 52);
+        assert!(u16::from(px[2]) > u16::from(px[0]) + 80, "2c open: elevated coverage must not suppress empty-supplied fallback at (48,52): {px:?}");
+    }
+}
+
+#[test]
+fn recheck5_2d_full_base_redraw_on_transition_carries_to_next_slot() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [320u32, 360];
+    let format = CHROME_FORMAT;
+    let red = [0.9, 0.15, 0.15, 1.0];
+    let blue = [0.15, 0.25, 0.9, 1.0];
+    let panel_rect = Rect::new(112.0, 112.0, 160.0, 144.0);
+
+    let make = |label: [f32; 4], with_panel: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let tx1 = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: label, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_panel {
+            list.push(DrawCmd::GlassPanel {
+                rect: panel_rect, radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx1, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    {
+        let base = [make_chrome_tex(device, extent, "2d1 b0"), make_chrome_tex(device, extent, "2d1 b1")];
+        let elev = [make_chrome_tex(device, extent, "2d1 e0"), make_chrome_tex(device, extent, "2d1 e1")];
+        let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+        let ev = [elev[0].create_view(&Default::default()), elev[1].create_view(&Default::default())];
+        let mut driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+        );
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 0, Some(&make(red, false, Vec::new(), true)));
+        let o1 = driver.render_layers(
+            device, queue, 1, &bv[1], &[ev[1].clone()], 1, extent, 0,
+            Some(&make(blue, true, vec![Rect::new(32.0, 40.0, 48.0, 8.0), panel_rect], false)),
+        );
+        assert!(o1.base_damage.contains(&PixelRect::full(extent)), "2d-1: cold open must publish full base_damage");
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[ev[0].clone()], 1, extent, 2, Some(&make(blue, true, Vec::new(), false)));
+        let px = px_at(&readback_rgba8(device, queue, &base[0], extent), extent[0], 48, 52);
+        assert!(u16::from(px[2]) > u16::from(px[0]) + 80, "2d-1: slot 0 must inherit cold open full redraw at (48,52): {px:?}");
+    }
+
+    {
+        let base = [make_chrome_tex(device, extent, "2d2 b0"), make_chrome_tex(device, extent, "2d2 b1")];
+        let elev = [make_chrome_tex(device, extent, "2d2 e0"), make_chrome_tex(device, extent, "2d2 e1")];
+        let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+        let ev = [elev[0].create_view(&Default::default()), elev[1].create_view(&Default::default())];
+        let mut driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+        );
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[ev[0].clone()], 1, extent, 0, Some(&make(red, true, Vec::new(), true)));
+        let _ = driver.render_layers(device, queue, 1, &bv[1], &[ev[1].clone()], 1, extent, 0, Some(&make(red, true, Vec::new(), false)));
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[ev[0].clone()], 0, extent, 2, Some(&make(blue, true, vec![Rect::new(32.0, 40.0, 48.0, 8.0)], false)));
+        let o3 = driver.render_layers(device, queue, 1, &bv[1], &[], 0, extent, 0, Some(&make(blue, false, vec![panel_rect], false)));
+        assert!(o3.base_damage.contains(&PixelRect::full(extent)), "2d-2: age-0 matching close must publish full base_damage");
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 2, Some(&make(blue, false, vec![Rect::new(224.0, 224.0, 16.0, 16.0)], false)));
+        let px = px_at(&readback_rgba8(device, queue, &base[0], extent), extent[0], 48, 52);
+        assert!(u16::from(px[2]) > u16::from(px[0]) + 80, "2d-2: slot 0 must stay blue after age-0 matching close at (48,52): {px:?}");
+    }
+
+    {
+        let base = [make_chrome_tex(device, extent, "2d3 b0"), make_chrome_tex(device, extent, "2d3 b1")];
+        let elev = [make_chrome_tex(device, extent, "2d3 e0"), make_chrome_tex(device, extent, "2d3 e1")];
+        let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+        let ev = [elev[0].create_view(&Default::default()), elev[1].create_view(&Default::default())];
+        let mut driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+        );
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[ev[0].clone()], 1, extent, 0, Some(&make(red, true, Vec::new(), true)));
+        let _ = driver.render_layers(device, queue, 1, &bv[1], &[ev[1].clone()], 1, extent, 0, Some(&make(red, true, Vec::new(), false)));
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[ev[0].clone()], 0, extent, 2, Some(&make(blue, true, vec![Rect::new(0.0, 0.0, 320.0, 48.0)], false)));
+        let o3 = driver.render_layers(device, queue, 1, &bv[1], &[], 0, extent, 2, Some(&make(blue, false, vec![Rect::new(0.0, 112.0, 320.0, 240.0)], false)));
+        assert!(o3.base_damage.contains(&PixelRect::full(extent)), "2d-3: threshold-full warm close must publish full base_damage");
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 2, Some(&make(blue, false, vec![Rect::new(224.0, 224.0, 16.0, 16.0)], false)));
+        let px = px_at(&readback_rgba8(device, queue, &base[0], extent), extent[0], 48, 52);
+        assert!(u16::from(px[2]) > u16::from(px[0]) + 80, "2d-3: slot 0 must stay blue after threshold-full warm close at (48,52): {px:?}");
+    }
+}
+
+#[test]
+fn recheck5_2e_reopening_elevated_layer_clears_old_outside_stroke_ink() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [320u32, 360];
+    let format = CHROME_FORMAT;
+
+    let make = |with_lower: bool, with_stroke: bool, with_upper: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let tx_lower = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx_stroke = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 5.0]);
+        let tx_upper = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_lower {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(160.0, 160.0, 80.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx_lower, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if with_stroke {
+            list.push(DrawCmd::StrokeQuad {
+                rect: Rect::new(208.0, 16.0, 16.0, 32.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                color: [1.0, 1.0, 1.0, 1.0], width: 48.0, offset: 0.0, align: ctk_scene::StrokeAlign::Outside,
+                transform: tx_stroke, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if with_upper {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(32.0, 80.0, 176.0, 160.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.5, 0.3, 0.6, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx_upper, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    for age_zero_reuse in [false, true] {
+        let base = [make_chrome_tex(device, extent, "2e b0"), make_chrome_tex(device, extent, "2e b1")];
+        let elev0 = [make_chrome_tex(device, extent, "2e e0 0"), make_chrome_tex(device, extent, "2e e0 1")];
+        let elev1 = [make_chrome_tex(device, extent, "2e e1 0"), make_chrome_tex(device, extent, "2e e1 1")];
+        let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+        let e0v = [elev0[0].create_view(&Default::default()), elev0[1].create_view(&Default::default())];
+        let e1v = [elev1[0].create_view(&Default::default()), elev1[1].create_view(&Default::default())];
+        let mut driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+        );
+        let _ = driver.render_layers(device, queue, 0, &bv[0], &[e0v[0].clone()], 1, extent, 0, Some(&make(true, true, false, Vec::new(), true)));
+        let _ = driver.render_layers(device, queue, 1, &bv[1], &[e0v[1].clone()], 1, extent, 0, Some(&make(true, true, false, Vec::new(), false)));
+        let warm_px = px_at(&readback_rgba8(device, queue, &elev0[1], extent), extent[0], 96, 160);
+        assert!(warm_px[0] > 200 && warm_px[3] > 200, "2e setup: outside stroke must paint white at (96,160): {warm_px:?}");
+
+        let target_slot = if age_zero_reuse {
+            let _ = driver.render_layers(
+                device, queue, 0, &bv[0], &[e0v[0].clone(), e1v[0].clone()], 0b10, extent, 0,
+                Some(&make(true, false, true, vec![Rect::new(32.0, 80.0, 208.0, 160.0)], false)),
+            );
+            0usize
+        } else {
+            let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 2, Some(&make(false, false, false, Vec::new(), true)));
+            let _ = driver.render_layers(
+                device, queue, 1, &bv[1], &[e0v[1].clone(), e1v[1].clone()], 0b10, extent, 2,
+                Some(&make(true, false, true, vec![Rect::new(32.0, 80.0, 208.0, 160.0)], false)),
+            );
+            1usize
+        };
+        let px = px_at(&readback_rgba8(device, queue, &elev0[target_slot], extent), extent[0], 96, 160);
+        assert_eq!(px, [0, 0, 0, 0], "2e (age_zero_reuse={age_zero_reuse}): reactivated lower elevated texture must clear (96,160) transparent: {px:?}");
+    }
+}
+
+#[test]
+fn recheck6_closing_floating_panel_preserves_stationary_concave_glass_punch_alpha() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [512u32, 512];
+
+    let build_scene = |with_float: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect: Rect::new(338.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 0.0], blur_radius: 0.0, spread: 2.0, cutout: None,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(168.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.8, 0.2, 0.2, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(160.0, 160.0, 192.0, 192.0), radii: Radii([-16.0, 16.0, 16.0, -16.0]), shape: ShapeKind::Squircle,
+            tint: [0.2, 0.2, 0.2, 0.5], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_float {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(300.0, 320.0, 140.0, 140.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    let base = [make_chrome_tex(device, extent, "r6 punch b0"), make_chrome_tex(device, extent, "r6 punch b1")];
+    let elev = [make_chrome_tex(device, extent, "r6 punch e0"), make_chrome_tex(device, extent, "r6 punch e1")];
+    let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+    let ev = [elev[0].create_view(&Default::default()), elev[1].create_view(&Default::default())];
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[ev[0].clone()], 1, extent, 0, Some(&build_scene(true, Vec::new(), true)));
+    let _ = driver.render_layers(device, queue, 1, &bv[1], &[ev[1].clone()], 1, extent, 0, Some(&build_scene(true, Vec::new(), false)));
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 2, Some(&build_scene(false, vec![Rect::new(300.0, 320.0, 140.0, 140.0)], false)));
+
+    let mut clean_driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let clean_base = make_chrome_tex(device, extent, "r6 punch clean");
+    let cbv = clean_base.create_view(&Default::default());
+    clean_driver.render_layers(device, queue, 0, &cbv, &[], 0, extent, 0, Some(&build_scene(false, Vec::new(), true)));
+
+    let inc_probe = px_at(&readback_rgba8(device, queue, &base[0], extent), extent[0], 336, 256);
+    let clean_probe = px_at(&readback_rgba8(device, queue, &clean_base, extent), extent[0], 336, 256);
+    assert!(clean_probe[3] <= 136, "clean full close must clear shadow under concave punch (~128): {clean_probe:?}");
+    assert!(
+        inc_probe[3].abs_diff(clean_probe[3]) <= 4,
+        "recheck6 punch: closing floating panel must keep concave punch alpha matching clean ({clean_probe:?}), got {inc_probe:?}"
+    );
+}
+
+#[test]
+fn recheck6_scaled_stroke_clears_on_1_to_2_at_age_two() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [320u32, 360];
+    let format = CHROME_FORMAT;
+
+    let make = |with_lower: bool, with_stroke: bool, with_upper: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let tx_lower = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx_stroke = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 5.0]);
+        let tx_upper = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_lower {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(160.0, 160.0, 80.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx_lower, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if with_stroke {
+            list.push(DrawCmd::StrokeQuad {
+                rect: Rect::new(208.0, 16.0, 16.0, 32.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                color: [1.0, 1.0, 1.0, 1.0], width: 48.0, offset: 0.0, align: ctk_scene::StrokeAlign::Outside,
+                transform: tx_stroke, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if with_upper {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(32.0, 80.0, 176.0, 160.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.5, 0.3, 0.6, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx_upper, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    let base = [make_chrome_tex(device, extent, "r6 s1 b0"), make_chrome_tex(device, extent, "r6 s1 b1")];
+    let elev0 = [make_chrome_tex(device, extent, "r6 s1 e0 0"), make_chrome_tex(device, extent, "r6 s1 e0 1")];
+    let elev1 = [make_chrome_tex(device, extent, "r6 s1 e1 0"), make_chrome_tex(device, extent, "r6 s1 e1 1")];
+    let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+    let e0v = [elev0[0].create_view(&Default::default()), elev0[1].create_view(&Default::default())];
+    let e1v = [elev1[0].create_view(&Default::default()), elev1[1].create_view(&Default::default())];
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+    );
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[e0v[0].clone()], 1, extent, 0, Some(&make(true, true, false, Vec::new(), true)));
+    let _ = driver.render_layers(device, queue, 1, &bv[1], &[e0v[1].clone()], 1, extent, 0, Some(&make(true, true, false, Vec::new(), false)));
+    let _ = driver.render_layers(
+        device, queue, 0, &bv[0], &[e0v[0].clone(), e1v[0].clone()], 0b10, extent, 2,
+        Some(&make(true, false, true, vec![Rect::new(32.0, 80.0, 208.0, 160.0)], false)),
+    );
+    let px = px_at(&readback_rgba8(device, queue, &elev0[0], extent), extent[0], 96, 160);
+    assert_eq!(px, [0, 0, 0, 0], "recheck6 stroke 1->2 at age 2 must clear (96,160) transparent: {px:?}");
+}
+
+#[test]
+fn recheck6_scaled_stroke_transfers_to_base_on_close() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [320u32, 360];
+    let format = CHROME_FORMAT;
+
+    let make = |with_lower: bool, with_stroke: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let tx_lower = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        let tx_stroke = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 5.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_lower {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(160.0, 160.0, 80.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: tx_lower, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if with_stroke {
+            list.push(DrawCmd::StrokeQuad {
+                rect: Rect::new(208.0, 16.0, 16.0, 32.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                color: [1.0, 1.0, 1.0, 1.0], width: 48.0, offset: 0.0, align: ctk_scene::StrokeAlign::Outside,
+                transform: tx_stroke, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    let base = [make_chrome_tex(device, extent, "r6 s2 b0"), make_chrome_tex(device, extent, "r6 s2 b1")];
+    let elev0 = [make_chrome_tex(device, extent, "r6 s2 e0 0"), make_chrome_tex(device, extent, "r6 s2 e0 1")];
+    let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+    let e0v = [elev0[0].create_view(&Default::default()), elev0[1].create_view(&Default::default())];
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, format, SurfaceColorSpace::Srgb, None),
+    );
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[e0v[0].clone()], 1, extent, 0, Some(&make(true, true, Vec::new(), true)));
+    let _ = driver.render_layers(device, queue, 1, &bv[1], &[e0v[1].clone()], 1, extent, 0, Some(&make(true, true, Vec::new(), false)));
+    let _ = driver.render_layers(
+        device, queue, 0, &bv[0], &[], 0, extent, 2,
+        Some(&make(false, true, vec![Rect::new(160.0, 160.0, 80.0, 80.0)], false)),
+    );
+    let px = px_at(&readback_rgba8(device, queue, &base[0], extent), extent[0], 96, 160);
+    assert!(px[0] > 200 && px[1] > 200 && px[2] > 200, "recheck6 stroke 1->0 close must draw transferred stroke white at (96,160): {px:?}");
+}
+
+#[test]
+fn recheck7_hiding_covered_quad_restores_opposite_shadow_under_concave_glass() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [512u32, 512];
+
+    let build_scene = |quad_alpha: f32, cover_rgb: [f32; 3], dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect: Rect::new(338.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 0.0], blur_radius: 0.0, spread: 2.0, cutout: None,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(168.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.8, 0.2, 0.2, quad_alpha], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(160.0, 160.0, 192.0, 192.0), radii: Radii([-16.0, 16.0, 16.0, -16.0]), shape: ShapeKind::Squircle,
+            tint: [0.2, 0.2, 0.2, 0.5], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(160.0, 240.0, 32.0, 32.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [cover_rgb[0], cover_rgb[1], cover_rgb[2], 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    let base = [make_chrome_tex(device, extent, "r7 cov b0"), make_chrome_tex(device, extent, "r7 cov b1")];
+    let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 0, Some(&build_scene(1.0, [0.3, 0.3, 0.3], Vec::new(), true)));
+    let _ = driver.render_layers(device, queue, 1, &bv[1], &[], 0, extent, 0, Some(&build_scene(1.0, [0.3, 0.3, 0.3], Vec::new(), false)));
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 2, Some(&build_scene(1.0, [0.2, 0.6, 0.2], vec![Rect::new(160.0, 240.0, 32.0, 32.0)], false)));
+    let _ = driver.render_layers(device, queue, 1, &bv[1], &[], 0, extent, 2, Some(&build_scene(0.0, [0.2, 0.6, 0.2], vec![Rect::new(168.0, 248.0, 16.0, 16.0)], false)));
+
+    let clean_base = make_chrome_tex(device, extent, "r7 cov clean");
+    let cbv = clean_base.create_view(&Default::default());
+    let mut clean_driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let _ = clean_driver.render_layers(device, queue, 0, &cbv, &[], 0, extent, 0, Some(&build_scene(0.0, [0.2, 0.6, 0.2], Vec::new(), true)));
+
+    let inc_probe = px_at(&readback_rgba8(device, queue, &base[1], extent), extent[0], 336, 256);
+    let clean_probe = px_at(&readback_rgba8(device, queue, &clean_base, extent), extent[0], 336, 256);
+    assert!(clean_probe[3] >= 185, "clean final draw must keep shadow+tint (~191): {clean_probe:?}");
+    assert!(
+        inc_probe[3].abs_diff(clean_probe[3]) <= 4,
+        "recheck7 covered quad: hiding punch must restore shadow at (336,256) matching clean ({clean_probe:?}), got {inc_probe:?}"
+    );
+}
+
+#[test]
+fn recheck8_losing_one_of_two_overlapping_glass_arc_punches_restores_shadow() {
+    use ctk_scene::StrokeAlign;
+
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [512u32, 512];
+
+    let build_scene = |quad_alpha: f32, top_rgb: [f32; 3], dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(512.0, 512.0), 1.0);
+        list.push(DrawCmd::ShadowSdf {
+            rect: Rect::new(170.0, 248.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.5], offset: [0.0, 0.0], blur_radius: 0.0, spread: 2.0, cutout: None,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(168.0, 216.0, 16.0, 8.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [top_rgb[0], top_rgb[1], top_rgb[2], quad_alpha], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(168.0, 288.0, 16.0, 8.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.8, 0.2, 0.2, quad_alpha], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassArc {
+            center: [256.0, 256.0], radius: 88.0, thickness: 16.0,
+            start_angle: 0.0, sweep_angle: std::f32::consts::TAU, round_caps: false, align: StrokeAlign::Center,
+            tint: [0.2, 0.2, 0.2, 0.5], contrast: None, mode: GlassMode::CanvasBlur,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassArc {
+            center: [256.0, 256.0], radius: 88.0, thickness: 16.0,
+            start_angle: -std::f32::consts::FRAC_PI_2, sweep_angle: std::f32::consts::PI, round_caps: false, align: StrokeAlign::Center,
+            tint: [0.2, 0.2, 0.2, 0.5], contrast: None, mode: GlassMode::CanvasBlur,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    let base = [make_chrome_tex(device, extent, "r8 arc b0"), make_chrome_tex(device, extent, "r8 arc b1")];
+    let bv = [base[0].create_view(&Default::default()), base[1].create_view(&Default::default())];
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 0, Some(&build_scene(1.0, [0.8, 0.2, 0.2], Vec::new(), true)));
+    let _ = driver.render_layers(device, queue, 1, &bv[1], &[], 0, extent, 0, Some(&build_scene(1.0, [0.8, 0.2, 0.2], Vec::new(), false)));
+    let _ = driver.render_layers(device, queue, 0, &bv[0], &[], 0, extent, 2, Some(&build_scene(1.0, [0.2, 0.7, 0.2], vec![Rect::new(168.0, 216.0, 16.0, 8.0)], false)));
+    let _ = driver.render_layers(
+        device, queue, 1, &bv[1], &[], 0, extent, 2,
+        Some(&build_scene(0.0, [0.2, 0.7, 0.2], vec![Rect::new(168.0, 216.0, 16.0, 8.0), Rect::new(168.0, 288.0, 16.0, 8.0)], false)),
+    );
+
+    let clean_base = make_chrome_tex(device, extent, "r8 arc clean");
+    let cbv = clean_base.create_view(&Default::default());
+    let mut clean_driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let _ = clean_driver.render_layers(device, queue, 0, &cbv, &[], 0, extent, 0, Some(&build_scene(0.0, [0.2, 0.7, 0.2], Vec::new(), true)));
+
+    let inc_probe = px_at(&readback_rgba8(device, queue, &base[1], extent), extent[0], 168, 256);
+    let clean_probe = px_at(&readback_rgba8(device, queue, &clean_base, extent), extent[0], 168, 256);
+    assert!(clean_probe[3] >= 185, "clean final draw must keep shadow+tint (~191): {clean_probe:?}");
+    assert!(
+        inc_probe[3].abs_diff(clean_probe[3]) <= 4,
+        "recheck8 two arcs: losing first arc punch must restore shadow at (168,256) matching clean ({clean_probe:?}), got {inc_probe:?}"
+    );
+}
+
+#[test]
+fn recheck9_single_layer_insertion_keeps_stationary_punch_out_of_damage() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [320u32, 360];
+    let tex = make_chrome_tex(device, extent, "r9 single");
+    let view = tex.create_view(&Default::default());
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let build = |with_insert: bool, dirty: Vec<Rect>, full: bool| {
+        let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(96.0, 96.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.8, 0.2, 0.2, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_insert {
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(0.0, 0.0, 8.0, 8.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: [0.2, 0.8, 0.2, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(16.0, 16.0, 288.0, 328.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            tint: [0.2, 0.2, 0.2, 0.5], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, TransformTree::new());
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    let _ = driver.render(device, queue, &view, extent, 0, Some(&build(false, Vec::new(), true)));
+    let prof = driver.render(device, queue, &view, extent, 1, Some(&build(true, vec![Rect::new(0.0, 0.0, 8.0, 8.0)], false)));
+    assert_eq!(prof.damage_px, 256, "recheck9 single-layer insertion must stay at 256 px, got {}", prof.damage_px);
+}
+
+#[test]
+fn recheck9_two_control_insertion_with_stationary_punches_stays_under_budget() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let extent = [640u32, 480];
+    let chrome = ComposedChrome::default();
+    chrome.set_textures(device, [make_chrome_tex(device, extent, "r9 tc0"), make_chrome_tex(device, extent, "r9 tc1")]);
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let build = |label_fill: [f32; 4], extra_docked: bool, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(640.0, 480.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 140.0, 480.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.16, 0.16, 0.19, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: label_fill, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if extra_docked {
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(32.0, 64.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: [0.2, 0.85, 0.35, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        for y in [176.0, 272.0] {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(48.0, y, 28.0, 12.0), radii: Radii::uniform(4.0), shape: ShapeKind::Squircle,
+                tint: [0.2, 0.2, 0.2, 0.5], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    let render_slot = |driver: &mut CompositorDriver, tx: &SceneTransaction| {
+        let (slot, base, elev, age, fresh) = chrome.acquire_layers(device, 1).unwrap();
+        let bv = base.create_view(&Default::default());
+        let ev = [elev[0].create_view(&Default::default())];
+        let out = driver.render_layers(device, queue, slot, &bv, &ev, fresh, extent, age, Some(tx));
+        drop(ev);
+        drop(bv);
+        chrome.publish(
+            &base,
+            vec![ctk_render::ElevatedChromeLayer { texture: elev[0].clone(), coverage: vec![PixelRect::full(extent)] }],
+            1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
+            vec![PixelRect::full(extent)], Vec::new(), None, false,
+        );
+        out
+    };
+    let _ = render_slot(&mut driver, &build([0.85, 0.25, 0.25, 1.0], false, Vec::new(), true));
+    let _ = render_slot(&mut driver, &build([0.85, 0.25, 0.25, 1.0], false, Vec::new(), false));
+    let _ = render_slot(&mut driver, &build([0.2, 0.4, 0.95, 1.0], false, vec![Rect::new(32.0, 40.0, 48.0, 16.0)], false));
+    let out_count = render_slot(&mut driver, &build([0.2, 0.4, 0.95, 1.0], true, vec![Rect::new(32.0, 64.0, 48.0, 16.0)], false));
+    assert!(
+        out_count.profile.damage_px <= 4096,
+        "recheck9 two-control insertion with stationary punches must stay <= 4096 px, got {}",
+        out_count.profile.damage_px
+    );
+}
+
+#[test]
+fn recheck9_sketch_header_hover_leaves_frosted_slider_knobs_out_of_base_damage() {
+    use std::sync::Arc;
+    use layer_ui::{CommandId, Platform, PreparedWorkspace, UiAction, UiChange, UiLanguage, UiSession, UiSnapshot, WorkspaceCapture, WorkspacePreset, regions};
+    use layer_ui_app::{
+        TargetQuery, WorkspaceHost, measure_column_drawers_action, measure_header_action, measure_panel_batch,
+    };
+
+    struct DummyRenderer;
+    impl layer_render::CanvasRenderer for DummyRenderer {
+        type Error = std::io::Error;
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
+        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+        fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn release_asset(&mut self, _: &layer_core::AssetId) {}
+        fn submit(&mut self, _: layer_render::FramePacket<'_>) -> Result<(), Self::Error> { Ok(()) }
+    }
+
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+    let vp = [1440.0_f32, 900.0];
+    let extent = [1440u32, 900];
+    let scale = 1.0_f32;
+    let frame_ns = 16_666_667u64;
+
+    let mut session = UiSession::blank_localized(
+        DummyRenderer, [1440, 900], Platform::Gtk, layer_ui::Localizer::shared(UiLanguage::English),
+    ).unwrap();
+    let _ = session.set_host_attention(true);
+    let layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    let prepared = PreparedWorkspace::new(WorkspaceCapture::from_template(&layout).unwrap()).unwrap();
+    let _ = session.adopt_workspace(prepared).unwrap();
+    let _ = session.finish_workspace_startup();
+    let _ = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+    let _ = session.set_viewport(vp, extent);
+    let all_change = UiChange { revision: session.state().revision, regions: regions::ALL, ..Default::default() };
+    let mut snap_seq = 1u64;
+    let mut snap = UiSnapshot::from_state(session.state(), all_change, 0).publish_session(&mut session, all_change, snap_seq);
+    let dispatch_snap = |session: &mut UiSession<DummyRenderer>, snap: &mut UiSnapshot, seq: &mut u64, action: UiAction| {
+        if let Ok(c) = session.dispatch(action) {
+            *seq += 1;
+            *snap = snap.clone().publish_session(session, c, *seq);
+        }
+    };
+    let header = measure_header_action(&snap, scale);
+    dispatch_snap(&mut session, &mut snap, &mut snap_seq, header);
+    let panels = UiAction::MeasurePanels { measurements: measure_panel_batch(&snap, vp, scale, true, 1) };
+    dispatch_snap(&mut session, &mut snap, &mut snap_seq, panels);
+    let drawers = measure_column_drawers_action(&snap, vp);
+    dispatch_snap(&mut session, &mut snap, &mut snap_seq, drawers);
+
+    let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+    host.set_window_chrome(ctk::WindowChromeState { outline: true, ..Default::default() });
+    host.update_snapshot(Arc::new(snap.clone()), 0);
+
+    let chrome = ComposedChrome::default();
+    chrome.set_textures(device, [make_chrome_tex(device, extent, "r9 sk0"), make_chrome_tex(device, extent, "r9 sk1")]);
+    let mut driver = CompositorDriver::new(
+        device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+    );
+    let mut now_ns = frame_ns;
+    let mut scene_seq = 0u64;
+
+    let step = |host: &mut WorkspaceHost, driver: &mut CompositorDriver, scene_seq: &mut u64, now_ns: u64| {
+        let built = host.build_scene(vp, scale, Some(true), now_ns);
+        *scene_seq += 1;
+        host.record_submitted_scene(*scene_seq);
+        let cls = classify_glass(&built.scene, extent);
+        let (slot, base, elev, age, fresh) = chrome.acquire_layers(device, cls.elevated.len()).unwrap();
+        let bv = base.create_view(&Default::default());
+        let ev: Vec<_> = elev.iter().map(|t| t.create_view(&Default::default())).collect();
+        let out = driver.render_layers(device, queue, slot, &bv, &ev, fresh, extent, age, Some(&built.scene));
+        drop(ev);
+        drop(bv);
+        let elev_layers = elev.into_iter().map(|texture| ctk_render::ElevatedChromeLayer { texture, coverage: Vec::new() }).collect();
+        chrome.publish(&base, elev_layers, 1, extent, f64::from(scale), 0.0, None, &out.base_damage, &out.elevated_damage, Vec::new(), Vec::new(), None, false);
+        host.ack_scene_presented(*scene_seq);
+        (built.actions, built.scene.full_redraw, out, cls)
+    };
+
+    for _ in 0..4 {
+        let (actions, _, _, _) = step(&mut host, &mut driver, &mut scene_seq, now_ns);
+        let mut changed = false;
+        for action in actions {
+            if matches!(action, UiAction::MeasureCanvasBar { .. } | UiAction::MeasureHeader { .. }) {
+                dispatch_snap(&mut session, &mut snap, &mut snap_seq, action);
+                changed = true;
+            }
+        }
+        if changed { host.update_snapshot(Arc::new(snap.clone()), now_ns); }
+        now_ns += frame_ns;
+    }
+    now_ns += 2_000_000_000;
+    let _ = host.tick_timers(now_ns);
+    let mut knob_punches = Vec::new();
+    let mut knob_indices = Vec::new();
+    for _ in 0..4 {
+        let (_, _, _, cls) = step(&mut host, &mut driver, &mut scene_seq, now_ns);
+        knob_punches = cls.punches.iter()
+            .filter(|p| p.painted.y >= 100.0)
+            .map(|p| p.painted.to_pixel_rect(1.0, extent))
+            .collect();
+        knob_indices = cls.punches.iter().filter(|p| p.painted.y >= 100.0).map(|p| p.cmd_idx).collect();
+        now_ns += frame_ns;
+    }
+    assert!(knob_punches.len() >= 2, "Sketch left toolbar must have both frosted brush slider knob punches: {knob_punches:?}");
+    let menu_rect = host.target_rect(TargetQuery::MainMenu).expect("header Main Menu button");
+    let menu_pt = [menu_rect.x + menu_rect.width * 0.5, menu_rect.y + menu_rect.height * 0.5];
+    let close_rect = host.target_rect(TargetQuery::WindowControl(ctk::WindowControlButton::Close)).expect("header close disc");
+    let close_pt = [close_rect.x + close_rect.width * 0.5, close_rect.y + close_rect.height * 0.5];
+    let blank_pt = [720.0, 450.0];
+
+    let _ = host.pointer_hover_with(Some(blank_pt), None, Default::default(), now_ns);
+    let (_, sfb0, b0, _) = step(&mut host, &mut driver, &mut scene_seq, now_ns);
+    now_ns += frame_ns;
+    let (_, sfb1, b1, _) = step(&mut host, &mut driver, &mut scene_seq, now_ns);
+    assert!(!sfb0 && !sfb1 && !b0.profile.full_redraw && !b1.profile.full_redraw, "warm frames must stay incremental");
+    now_ns += frame_ns;
+
+    let _ = host.pointer_hover_with(Some(menu_pt), None, Default::default(), now_ns);
+    let mut shifted_enter = false;
+    for _ in 0..8 {
+        let (_, sf, out, cls) = step(&mut host, &mut driver, &mut scene_seq, now_ns);
+        let cur: Vec<_> = cls.punches.iter().filter(|p| p.painted.y >= 100.0).map(|p| p.cmd_idx).collect();
+        assert!(!sf && !out.profile.full_redraw, "header hover enter must stay incremental");
+        if cur != knob_indices { shifted_enter = true; }
+        for knob in &knob_punches {
+            assert!(
+                !out.base_damage.iter().any(|d| !d.intersect(*knob).is_empty()),
+                "header hover enter must leave slider knob {knob:?} out of base_damage: {:?}",
+                out.base_damage
+            );
+        }
+        now_ns += frame_ns;
+    }
+    assert!(shifted_enter, "header Main Menu hover must insert a header glass command before slider knobs");
+
+    let _ = host.pointer_hover_with(Some(blank_pt), None, Default::default(), now_ns);
+    let mut restored_leave = false;
+    for _ in 0..24 {
+        let (_, sf, out, cls) = step(&mut host, &mut driver, &mut scene_seq, now_ns);
+        let cur: Vec<_> = cls.punches.iter().filter(|p| p.painted.y >= 100.0).map(|p| p.cmd_idx).collect();
+        assert!(!sf && !out.profile.full_redraw, "header hover leave must stay incremental");
+        for knob in &knob_punches {
+            assert!(
+                !out.base_damage.iter().any(|d| !d.intersect(*knob).is_empty()),
+                "header hover leave must leave slider knob {knob:?} out of base_damage: {:?}",
+                out.base_damage
+            );
+        }
+        if cur == knob_indices { restored_leave = true; break; }
+        now_ns += frame_ns;
+    }
+    assert!(restored_leave, "leaving header Main Menu must restore slider knob command indices");
+
+    let _ = host.pointer_hover_with(Some(close_pt), None, Default::default(), now_ns);
+    for _ in 0..12 {
+        let _ = step(&mut host, &mut driver, &mut scene_seq, now_ns);
+        now_ns += frame_ns;
+    }
+    let (_, _, _, close_cls) = step(&mut host, &mut driver, &mut scene_seq, now_ns);
+    let close_indices: Vec<_> = close_cls.punches.iter().filter(|p| p.painted.y >= 100.0).map(|p| p.cmd_idx).collect();
+    assert_ne!(close_indices, knob_indices, "header Close disc hover must shift slider knob command indices");
+    now_ns += frame_ns;
+
+    let _ = host.pointer_hover_with(Some(blank_pt), None, Default::default(), now_ns);
+    let mut close_restored = false;
+    for _ in 0..24 {
+        let (_, _, out, cls) = step(&mut host, &mut driver, &mut scene_seq, now_ns);
+        let cur: Vec<_> = cls.punches.iter().filter(|p| p.painted.y >= 100.0).map(|p| p.cmd_idx).collect();
+        if cur == knob_indices {
+            assert!(!out.profile.full_redraw, "Close disc fade-out completion must stay incremental");
+            for knob in &knob_punches {
+                assert!(
+                    !out.base_damage.iter().any(|d| !d.intersect(*knob).is_empty()),
+                    "Close disc hover leave must leave slider knob {knob:?} out of base_damage: {:?}",
+                    out.base_damage
+                );
+            }
+            close_restored = true;
+            break;
+        }
+        now_ns += frame_ns;
+    }
+    assert!(close_restored, "leaving Close disc must restore slider knob command indices");
+}
+
+#[test]
+fn recheck4_c_d_e_f_h_main_planner_invariants() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let device = r.device();
+    let queue = r.queue();
+
+    let render_slot = |driver: &mut CompositorDriver, chrome: &ComposedChrome, extent: [u32; 2], tx: &SceneTransaction| {
+        let cls = classify_glass(tx, extent);
+        let (slot, base, elev, age, fresh) = chrome.acquire_layers(device, cls.elevated.len()).unwrap();
+        let bv = base.create_view(&Default::default());
+        let ev: Vec<_> = elev.iter().map(|t| t.create_view(&Default::default())).collect();
+        let out = driver.render_layers(device, queue, slot, &bv, &ev, fresh, extent, age, Some(tx));
+        drop(ev);
+        drop(bv);
+        let elev_layers = elev.into_iter().map(|texture| ctk_render::ElevatedChromeLayer {
+            texture, coverage: vec![PixelRect::full(extent)],
+        }).collect();
+        chrome.publish(
+            &base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage,
+            vec![PixelRect::full(extent)], Vec::new(), None, false,
+        );
+        (out, base)
+    };
+    let make_dc = |extent: [u32; 2]| {
+        let chrome = ComposedChrome::default();
+        chrome.set_textures(device, [
+            make_chrome_tex(device, extent, "r4 base 0"),
+            make_chrome_tex(device, extent, "r4 base 1"),
+        ]);
+        let driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+        );
+        (driver, chrome)
+    };
+
+    {
+        let extent = [320u32, 360];
+        let (mut driver, chrome) = make_dc(extent);
+        let make = |label: [f32; 4], dirty: Vec<Rect>, full: bool| {
+            let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(16.0, 16.0, 160.0, 320.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                fill: [0.22, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: label, border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            let mut tx = empty_tx(list, TransformTree::new());
+            tx.dirty_rects = dirty;
+            tx.full_redraw = full;
+            tx
+        };
+        let _ = render_slot(&mut driver, &chrome, extent, &make([0.85, 0.25, 0.25, 1.0], Vec::new(), true));
+        let _ = render_slot(&mut driver, &chrome, extent, &make([0.2, 0.4, 0.95, 1.0], vec![Rect::new(32.0, 40.0, 48.0, 8.0)], false));
+        let (_, base0) = render_slot(&mut driver, &chrome, extent, &make([0.2, 0.4, 0.95, 1.0], vec![Rect::new(224.0, 224.0, 16.0, 16.0)], false));
+        let px = readback_rgba8(device, queue, &base0, extent);
+        let bot = px_at(&px, extent[0], 48, 52);
+        assert!(u16::from(bot[2]) > u16::from(bot[0]) + 80, "C: slot 0 after cold slot 1 age-0 redraw must keep (48,52) blue: {bot:?}");
+    }
+
+    {
+        let extent = [320u32, 360];
+        let tex = make_chrome_tex(device, extent, "r4 D single");
+        let view = tex.create_view(&Default::default());
+        let mut driver = CompositorDriver::new(
+            device, queue, UiRenderer::new(device, queue, CHROME_FORMAT, SurfaceColorSpace::Srgb, None),
+        );
+        let make = |label: [f32; 4], tint: [f32; 4], dirty: Vec<Rect>, full: bool| {
+            let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(16.0, 16.0, 160.0, 320.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                fill: [0.22, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: label, border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(32.0, 80.0, 96.0, 48.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint, border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            let mut tx = empty_tx(list, TransformTree::new());
+            tx.dirty_rects = dirty;
+            tx.full_redraw = full;
+            tx
+        };
+        let _ = driver.render(device, queue, &view, extent, 0, Some(&make([0.85, 0.25, 0.25, 1.0], [0.2, 0.2, 0.2, 0.5], Vec::new(), true)));
+        let _ = driver.render(device, queue, &view, extent, 1, Some(&make([0.2, 0.4, 0.95, 1.0], [0.5, 0.3, 0.2, 0.5], vec![Rect::new(32.0, 40.0, 48.0, 8.0), Rect::new(32.0, 80.0, 96.0, 48.0)], false)));
+        let px = readback_rgba8(device, queue, &tex, extent);
+        let bot = px_at(&px, extent[0], 48, 52);
+        assert!(u16::from(bot[0]) > u16::from(bot[2]) + 80, "D: tint RGB change on CanvasBlur panel must preserve (48,52) red: {bot:?}");
+    }
+
+    {
+        let extent = [256u32, 256];
+        let build = |color: [f32; 4], dirty: Vec<Rect>, full: bool| {
+            let mut transforms = TransformTree::new();
+            let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+            let scaled_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 3.0]);
+            transforms.resolve();
+            let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(0.0, 0.0, 256.0, 256.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(160.0, 160.0, 80.0, 80.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::StrokeQuad {
+                rect: Rect::new(152.0, 36.0, 32.0, 32.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                color, width: 40.0, offset: 0.0, align: ctk_scene::StrokeAlign::Outside,
+                transform: scaled_tx, clip: None, effect: EffectId::ROOT,
+            });
+            let mut tx = empty_tx(list, transforms);
+            tx.dirty_rects = dirty;
+            tx.full_redraw = full;
+            tx
+        };
+        let mut rig = ComposedRig::new(&r, extent);
+        let _ = rig.present_scene(&r, &build([1.0; 4], Vec::new(), true), [0.0, 0.0, 0.0, 1.0], false);
+        let _ = rig.present_scene(&r, &build([1.0; 4], Vec::new(), false), [0.0, 0.0, 0.0, 1.0], false);
+        let (_, px) = rig.present_scene(&r, &build([0.1, 0.2, 1.0, 1.0], vec![Rect::new(64.0, 16.0, 192.0, 240.0)], false), [0.0, 0.0, 0.0, 1.0], false);
+        let p = px_at(&px, extent[0], 76, 160);
+        assert!(p[2] >= 230 && p[0] <= 40, "E: warm elevated scaled stroke must recolor (76,160) blue: {p:?}");
+    }
+
+    {
+        let extent = [320u32, 360];
+        let (mut driver, chrome) = make_dc(extent);
+        let build = |label: [f32; 4], sh_a: f32, corner_r: f32, dirty: Vec<Rect>, full: bool| {
+            let mut transforms = TransformTree::new();
+            let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+            transforms.resolve();
+            let mut clips = ctk_scene::ClipTree::new();
+            let hidden_clip = clips.push(ctk_scene::ClipNode { parent: None, rect: Rect::new(32.0, 224.0, 48.0, 16.0), radii: Radii::ZERO, transform: TransformId::ROOT });
+            let mut list = DisplayList::new(Size::new(320.0, 360.0), 1.0);
+            list.corner_radius = corner_r;
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(16.0, 16.0, 160.0, 320.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                fill: [0.22, 0.22, 0.25, 1.0], border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(32.0, 40.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: label, border_color: [0.0; 4], border_width: 0.0,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::ShadowSdf {
+                rect: Rect::new(32.0, 184.0, 48.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                color: [0.0, 0.0, 0.0, sh_a], offset: [0.0, 0.0], blur_radius: 0.0, spread: 0.0, cutout: None,
+                transform: TransformId::ROOT, clip: Some(hidden_clip), effect: EffectId::ROOT,
+            });
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(112.0, 112.0, 160.0, 144.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+            let mut tx = empty_tx(list, transforms);
+            tx.clips = clips;
+            tx.dirty_rects = dirty;
+            tx.full_redraw = full;
+            tx
+        };
+        driver.renderer.set_clips_window(false);
+        let _ = render_slot(&mut driver, &chrome, extent, &build([0.85, 0.25, 0.25, 1.0], 0.001, 0.0, Vec::new(), true));
+        let _ = render_slot(&mut driver, &chrome, extent, &build([0.85, 0.25, 0.25, 1.0], 0.001, 0.0, Vec::new(), false));
+        let (_, base_h) = render_slot(&mut driver, &chrome, extent, &build([0.2, 0.4, 0.95, 1.0], 0.001, 8.0, vec![Rect::new(32.0, 40.0, 48.0, 8.0)], false));
+        let px_h = readback_rgba8(device, queue, &base_h, extent);
+        let bot_h = px_at(&px_h, extent[0], 48, 52);
+        assert!(u16::from(bot_h[0]) > u16::from(bot_h[2]) + 80, "H: corner_radius change with clips_window=false must preserve (48,52) red: {bot_h:?}");
+        let (out_f, base_f) = render_slot(&mut driver, &chrome, extent, &build([0.2, 0.4, 0.95, 1.0], 0.0015, 8.0, vec![Rect::new(32.0, 184.0, 48.0, 16.0)], false));
+        assert!(!out_f.profile.full_redraw, "F: sub-cutoff shadow edit must not force full redraw");
+        let px_f = readback_rgba8(device, queue, &base_f, extent);
+        let bot_f = px_at(&px_f, extent[0], 48, 52);
+        assert!(u16::from(bot_f[0]) > u16::from(bot_f[2]) + 80, "F: sub-cutoff shadow edit must preserve (48,52) red: {bot_f:?}");
+    }
+}
+
+#[test]
+fn round12_base_damage_clips_to_changed_commands_and_punches() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).expect("headless GPU");
+    let extent = [480u32, 400];
+    let mut rig = ComposedRig::new(&r, extent);
+    let build = |header_punch: bool, left_fill: [f32; 4], right_fill: [f32; 4], menu_y: f32, dirty: Vec<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let menu_tx = transforms.push(Some(TransformId::ROOT), [0.0, menu_y], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(480.0, 400.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 480.0, 400.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.1, 0.1, 0.12, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if header_punch {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(16.0, 16.0, 48.0, 32.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+                tint: [0.9, 0.9, 0.95, 0.25], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(112.0, 340.0, 48.0, 32.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: left_fill, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(280.0, 336.0, 64.0, 36.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            tint: [0.3, 0.35, 0.4, 0.3], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::CanvasBlur, contrast: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(280.0, 340.0, 32.0, 32.0), radii: Radii::uniform(8.0), shape: ShapeKind::Squircle,
+            fill: right_fill, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(240.0, 48.0, 200.0, 272.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            tint: [0.25, 0.3, 0.4, 0.55], border_color: [0.0; 4], border_width: 0.0,
+            mode: GlassMode::ElevatedBlur, contrast: None, transform: menu_tx, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, transforms);
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+
+    let surround = [0.1, 0.1, 0.12, 1.0];
+    let base_a = [0.2, 0.3, 0.4, 1.0];
+    let base_b = [0.6, 0.3, 0.2, 1.0];
+    let _ = rig.present_scene(&r, &build(false, base_a, base_a, 0.0, Vec::new(), true), surround, false);
+    let _ = rig.present_scene(&r, &build(false, base_a, base_a, 0.0, Vec::new(), false), surround, false);
+
+    let (out_clip, _) = rig.present_scene(&r, &build(
+        false, base_a, base_b, 4.0,
+        vec![Rect::new(240.0, 48.0, 200.0, 328.0)],
+        false,
+    ), surround, false);
+    assert!(!out_clip.base_damage.is_empty(), "changed right base quad must damage its own box");
+    for rect in &out_clip.base_damage {
+        assert!(rect.y >= 336 && rect.max_x() <= 320, "base_damage must clip out elevated rect above y=336: {rect:?}");
+    }
+
+    let blur_before_punch = rig.presenter.elevated_backdrop_frames()[0];
+    let (out_punch, _) = rig.present_scene(&r, &build(
+        true, base_a, base_b, 8.0,
+        vec![Rect::new(0.0, 0.0, 80.0, 64.0), Rect::new(240.0, 48.0, 200.0, 336.0)],
+        false,
+    ), surround, false);
+    assert!(!out_punch.base_damage.is_empty(), "new header glass punch must damage header");
+    for rect in &out_punch.base_damage {
+        assert!(rect.max_y() <= 64, "header punch change must neither leak elevated rect nor shifted downstream punch: {rect:?}");
+    }
+    assert_eq!(rig.presenter.elevated_backdrop_frames()[0], blur_before_punch, "distant header punch must not re-blur elevated glass");
+
+    let blur_before_left = rig.presenter.elevated_backdrop_frames()[0];
+    let (out_quad, _) = rig.present_scene(&r, &build(
+        true, base_b, base_b, 12.0,
+        vec![Rect::new(80.0, 336.0, 200.0, 48.0)],
+        false,
+    ), surround, false);
+    assert!(!out_quad.base_damage.is_empty(), "changed left base quad must damage its own box");
+    for rect in &out_quad.base_damage {
+        assert!(rect.max_x() <= 176, "QuadSdf bounds must not inflate by SHADOW_REACH beyond x=176: {rect:?}");
+    }
+    assert_eq!(rig.presenter.elevated_backdrop_frames()[0], blur_before_left, "left quad outside blur reach must not re-blur elevated glass");
 }

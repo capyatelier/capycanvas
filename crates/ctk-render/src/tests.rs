@@ -4529,3 +4529,207 @@ fn image_cutout_cuts_alpha_mask_out_of_rounded_tint_band() {
     assert!(half[0].abs_diff(76) <= 4, "half mask stays premultiplied: {half:?}");
     assert_eq!(erased[3], 0, "opaque mask cuts band cleanly to transparent: {erased:?}");
 }
+
+#[test]
+fn review_high1_prefilled_elevated_target_clears_halo_and_age_zero_old_menu() {
+    use ctk_scene::PopupOutline;
+
+    let (device, queue) = headless_device();
+    let extent = [512u32, 384];
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let make_tex = |label: &str| {
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&Default::default());
+        (tex, view)
+    };
+    let (_, base0) = make_tex("base0");
+    let (_, base1) = make_tex("base1");
+    let (elev0_tex, elev0_view) = make_tex("elev0");
+    let (_, elev1_view) = make_tex("elev1");
+    let magenta: Vec<u8> = [255u8, 0, 255, 255].repeat((extent[0] * extent[1]) as usize);
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo { texture: &elev0_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+        &magenta,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(extent[0] * 4), rows_per_image: Some(extent[1]) },
+        wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+    );
+
+    let renderer = UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let make_menu = |mr: Rect, full: bool| {
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, 48.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.12, 0.12, 0.14, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let start = list.commands.len();
+        list.push(DrawCmd::ShadowSdf {
+            rect: mr, radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.25], offset: [0.0, 4.0], blur_radius: 16.0, spread: 0.0,
+            cutout: None, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::Popover {
+            outline: PopupOutline { rect: mr, radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
+            background_clip: ctk_scene::BackgroundClip::BorderBox,
+            fill: [0.18, 0.18, 0.2, 0.85], border_color: [1.0, 1.0, 1.0, 0.12], border_width: 1.0,
+            glass: Some(GlassMode::ElevatedBlur), transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.layers.push(ctk_scene::RetainedLayer {
+            id: 1, revision: 1, start, end: list.commands.len(),
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, reserved_elevated: true,
+        });
+        let mut tx = empty_tx(list, ClipTree::new());
+        tx.full_redraw = full;
+        tx
+    };
+
+    let top = make_menu(Rect::new(24.0, 0.0, 200.0, 220.0), true);
+    let _ = driver.render_layers(&device, &queue, 0, &base0, std::slice::from_ref(&elev0_view), 1, extent, 0, Some(&top));
+    let px0 = readback_rgba8(&device, &queue, &elev0_tex, extent);
+    let at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * extent[0] + x) * 4) as usize;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    assert_eq!(at(&px0, 480, 350), [0, 0, 0, 0], "fresh prefilled elevated target must clear halo to transparent");
+    assert!(at(&px0, 40, 16)[3] > 0, "top menu initially draws at (40,16)");
+
+    let _ = driver.render_layers(&device, &queue, 1, &base1, std::slice::from_ref(&elev1_view), 1, extent, 0, Some(&top));
+    let lowered = make_menu(Rect::new(24.0, 56.0, 200.0, 220.0), true);
+    let _ = driver.render_layers(&device, &queue, 0, &base0, std::slice::from_ref(&elev0_view), 0, extent, 0, Some(&lowered));
+    let px1 = readback_rgba8(&device, &queue, &elev0_tex, extent);
+    assert_eq!(at(&px1, 40, 16), [0, 0, 0, 0], "age-0 reuse on slot 0 must clear old menu ink over header (40,16)");
+}
+
+#[test]
+fn recheck4_g_two_mip_view_handles_disjoint_damage_rects() {
+    let (device, queue) = headless_device();
+    let extent = [256u32, 256];
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("two mip target"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 2, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor {
+        base_mip_level: 0, mip_level_count: Some(1), ..Default::default()
+    });
+    let mut driver = CompositorDriver::new(
+        &device, &queue, UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None),
+    );
+    let make = |c: [f32; 4], dirty: Vec<Rect>, full: bool| {
+        let mut list = DisplayList::new(Size::new(256.0, 256.0), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: c, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(240.0, 240.0, 16.0, 16.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: c, border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        let mut tx = empty_tx(list, ClipTree::new());
+        tx.dirty_rects = dirty;
+        tx.full_redraw = full;
+        tx
+    };
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(&make([0.9, 0.1, 0.1, 1.0], Vec::new(), true)));
+    let _ = driver.render(
+        &device, &queue, &view, extent, 1,
+        Some(&make([0.1, 0.2, 0.9, 1.0], vec![Rect::new(0.0, 0.0, 16.0, 16.0), Rect::new(240.0, 240.0, 16.0, 16.0)], false)),
+    );
+    let px = readback_rgba8(&device, &queue, &tex, extent);
+    assert!(px_at(&px, extent[0], 8, 8)[2] > 200);
+    assert!(px_at(&px, extent[0], 248, 248)[2] > 200);
+}
+
+#[test]
+fn menu_over_floating_panel_close_never_triggers_spurious_base_full_redraw() {
+    let (device, queue) = headless_device();
+    let extent = [640u32, 480u32];
+    let format = crate::composed::CHROME_FORMAT;
+    let make_tex = |label| {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+            usage: crate::composed::CHROME_USAGE,
+            view_formats: &[],
+        })
+    };
+    let chrome = crate::ComposedChrome::default();
+    chrome.set_textures(&device, [make_tex("sub base 0"), make_tex("sub base 1")]);
+    let mut driver = CompositorDriver::new(
+        &device, &queue, UiRenderer::new(&device, &queue, format, SurfaceColorSpace::Srgb, None),
+    );
+    let make = |with_float: bool, menu: Option<Rect>, full: bool| {
+        let mut transforms = TransformTree::new();
+        let float_tx = transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, 48.0), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+            fill: [0.16, 0.16, 0.18, 1.0], border_color: [0.0; 4], border_width: 0.0,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        if with_float {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(220.0, 24.0, 160.0, 160.0), radii: Radii::uniform(12.0), shape: ShapeKind::Squircle,
+                tint: [0.3, 0.4, 0.7, 0.55], border_color: [0.0; 4], border_width: 0.0,
+                mode: GlassMode::ElevatedBlur, contrast: None, transform: float_tx, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        if let Some(mr) = menu {
+            let start = list.commands.len();
+            list.push(DrawCmd::Popover {
+                outline: ctk_scene::PopupOutline { rect: mr, radius: 12.0, shape: ShapeKind::Squircle, pointer: None },
+                background_clip: ctk_scene::BackgroundClip::BorderBox,
+                fill: [0.18, 0.18, 0.2, 0.85], border_color: [1.0, 1.0, 1.0, 0.12], border_width: 1.0,
+                glass: Some(GlassMode::ElevatedBlur), transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+            list.layers.push(ctk_scene::RetainedLayer {
+                id: 1, revision: 1, start, end: list.commands.len(),
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, reserved_elevated: true,
+            });
+        }
+        let mut tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        tx.full_redraw = full;
+        tx
+    };
+    let mut run = |tx: &SceneTransaction| {
+        let cls = crate::classify_glass(tx, extent);
+        let (slot, base, elev, age, fresh) = chrome.acquire_layers(&device, cls.elevated.len()).unwrap();
+        let bv = base.create_view(&Default::default());
+        let ev: Vec<_> = elev.iter().map(|t| t.create_view(&Default::default())).collect();
+        let out = driver.render_layers(&device, &queue, slot, &bv, &ev, fresh, extent, age, Some(tx));
+        drop(ev);
+        drop(bv);
+        let elev_layers = elev.into_iter().map(|texture| crate::ElevatedChromeLayer { texture, coverage: Vec::new() }).collect();
+        chrome.publish(&base, elev_layers, 1, extent, 1.0, 0.0, None, &out.base_damage, &out.elevated_damage, Vec::new(), Vec::new(), None, false);
+        out
+    };
+    let menu_a = Rect::new(24.0, 56.0, 180.0, 220.0);
+    let _ = run(&make(true, None, true));
+    let _ = run(&make(true, None, false));
+    let _ = run(&make(true, None, false));
+    let full = ctk_scene::PixelRect::full(extent);
+    let o3 = run(&make(true, Some(menu_a), false));
+    assert!(!o3.profile.full_redraw && !o3.base_damage.contains(&full), "1->2 must stay partial on base");
+    let o4 = run(&make(true, Some(menu_a), false));
+    assert!(!o4.profile.full_redraw && o4.base_damage.is_empty(), "2->2 unchanged base must not full-redraw base");
+    let o5 = run(&make(true, None, false));
+    assert!(!o5.profile.full_redraw && !o5.base_damage.contains(&full), "2->1 must stay partial on base");
+    assert_eq!(o5.elevated_damage.len(), 2);
+    assert!(!o5.elevated_damage[1].is_empty(), "2->1 must report closed menu damage");
+    let o6 = run(&make(true, None, false));
+    assert!(!o6.profile.full_redraw && o6.base_damage.is_empty(), "frame after 2->1 must not full-redraw base");
+}
