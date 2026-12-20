@@ -17,7 +17,7 @@ use ctk::style::text_measure::BundledFontFamily;
 use ctk_render::UiRenderer;
 use ctk_scene::{CursorIcon, SceneTransaction};
 #[cfg(test)] use ctk_scene::Size;
-#[cfg(test)] use crate::state::{SurfaceConfigure, SurfaceSize};
+#[cfg(test)] use crate::state::{DisplayRotation, SurfaceConfigure, SurfaceSize};
 use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::{Arc, mpsc};
@@ -332,6 +332,14 @@ pub trait CtkApp: MaybeSend + 'static {
     fn back_navigable(&self) -> bool {
         true
     }
+
+    fn system_gesture_exclusions(&self) -> Vec<ctk_scene::Rect> {
+        Vec::new()
+    }
+
+    fn editor_edge_back(&self) -> Option<crate::state::EditorEdgeBack> {
+        None
+    }
 }
 
 #[derive(Default)]
@@ -594,6 +602,7 @@ pub fn start_ui_loop<App: CtkApp>(
             last_platform: Arc::default(),
             parent_platform: None,
             last_back_navigable: None,
+            last_gesture_exclusions: Vec::new(),
             dirty: AppDirty::default(), repaint: false,
             a11y_activated: false,
             accessible_from: 0,
@@ -645,6 +654,7 @@ struct UiLoop<App: CtkApp> {
     last_platform: Arc<FramePlatform>,
     parent_platform: Option<(u64, Arc<FramePlatform>)>,
     last_back_navigable: Option<bool>,
+    last_gesture_exclusions: Vec<ctk_scene::Rect>,
     dirty: AppDirty,
     repaint: bool,
     a11y_activated: bool,
@@ -967,25 +977,11 @@ impl<App: CtkApp> UiLoop<App> {
                 DispatchedMsg::input(AppInput::Key { key: last, input_ns, now_ns: now }, input_ns)
             }
             UiMsg::Back { input_ns } => {
-                self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                let escape = ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() };
-                let pressed = self.app.handle_input(AppInput::Key { key: escape.into(), input_ns, now_ns: now });
-                let dismissed = pressed.consumed;
-                self.dispatch_input_outcome(pressed, input_ns, 0);
-                let released = ctk::KeyEvent::End(ctk::KeyEnd::Released(ctk::text_edit::KEYSYM_ESCAPE));
-                let released = self.app.handle_input(AppInput::Key { key: released, input_ns, now_ns: now });
-                self.dispatch_input_outcome(released, input_ns, 0);
-                if !dismissed { self.shell.send(ShellCmd::BackUnhandled); }
+                self.handle_back_gesture(BackGesturePhase::Committed, input_ns, now);
                 return;
             }
             UiMsg::BackGesture { phase, input_ns } => {
-                self.latest_input_ns = self.latest_input_ns.max(input_ns);
-                let outcome = self.app.handle_input(AppInput::BackGesture { phase, input_ns, now_ns: now });
-                let consumed = outcome.consumed;
-                self.dispatch_input_outcome(outcome, input_ns, 0);
-                if matches!(phase, BackGesturePhase::Committed) && !consumed {
-                    self.shell.send(ShellCmd::BackUnhandled);
-                }
+                self.handle_back_gesture(phase, input_ns, now);
                 return;
             }
             UiMsg::Ime { ime, input_ns } => {
@@ -1047,6 +1043,19 @@ impl<App: CtkApp> UiLoop<App> {
                 }
                 self.apply_notify_outcome(out);
             }
+        }
+    }
+
+    fn handle_back_gesture(&mut self, phase: BackGesturePhase, input_ns: u64, now_ns: u64) {
+        self.latest_input_ns = self.latest_input_ns.max(input_ns);
+        let outcome = self.app.handle_input(AppInput::BackGesture { phase, input_ns, now_ns });
+        let consumed = outcome.consumed;
+        self.dispatch_input_outcome(outcome, input_ns, 0);
+        if matches!(phase, BackGesturePhase::CommittedImmediate) {
+            self.last_back_navigable = None;
+        }
+        if matches!(phase, BackGesturePhase::Committed | BackGesturePhase::CommittedImmediate) && !consumed {
+            self.shell.send(ShellCmd::BackUnhandled);
         }
     }
 
@@ -1231,6 +1240,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
             let _ = self.comp_tx.send(CompMsg::Scene {
                 frame: Arc::new(crate::state::Frame {
                     content_gesture: built.content_gesture,
+                    editor_edge_back: self.app.editor_edge_back(),
                     scene_seq: self.scene_seq,
                     configure_generation: self.configure_generation,
                     chrome_backdrop: built.chrome_backdrop,
@@ -1340,6 +1350,12 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
         if self.last_back_navigable != Some(back_navigable) {
             self.last_back_navigable = Some(back_navigable);
             self.shell.send(ShellCmd::SetBackNavigable(back_navigable));
+        }
+
+        let gesture_exclusions = self.app.system_gesture_exclusions();
+        if self.last_gesture_exclusions != gesture_exclusions {
+            self.last_gesture_exclusions = gesture_exclusions.clone();
+            self.shell.send(ShellCmd::SetSystemGestureExclusions(gesture_exclusions));
         }
 
         if std::mem::take(&mut self.a11y_activated) {
@@ -1463,7 +1479,7 @@ pub(crate) mod tests {
             scroll(18.0, 6),
             UiMsg::Snapshot(Arc::new(1)),
             UiMsg::Snapshot(Arc::new(2)),
-            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([10, 20]), scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default() }),
+            UiMsg::Viewport(SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([10, 20]), scale: 2.0, resizing: false, input_ns: 0, chrome: WindowChromeState::default(), display_id: 0, rotation: Some(DisplayRotation::R0) }),
             UiMsg::Snapshot(Arc::new(3)),
             touch_move(1, 1.0, 10),
             touch_move(2, 2.0, 11),
@@ -1655,6 +1671,7 @@ pub(crate) mod tests {
         cursors: std::sync::Mutex<Vec<CursorIcon>>,
         closed_popups: std::sync::Mutex<Vec<(PopupSlot, u64)>>,
         opened_popups: std::sync::Mutex<Vec<PopupOpenSpec>>,
+        exclusions: std::sync::Mutex<Vec<Vec<Rect>>>,
     }
 
     impl ShellHandle for RecordingShell {
@@ -1675,6 +1692,10 @@ pub(crate) mod tests {
                     self.cursors.lock().unwrap().push(icon.idle);
                     "cursor"
                 }
+                ShellCmd::SetSystemGestureExclusions(rects) => {
+                    self.exclusions.lock().unwrap().push(rects);
+                    "exclusions"
+                }
                 ShellCmd::RequestClose => "request_close",
                 ShellCmd::BackUnhandled => "back_unhandled",
                 _ => "other",
@@ -1688,6 +1709,7 @@ pub(crate) mod tests {
         Ping,
         Inline,
         SetCursor(CursorIcon),
+        SetExclusions(Vec<Rect>),
         ArmTimer(Option<u64>),
         BoxRect(mpsc::Sender<Option<[f32; 4]>>),
         RelayoutMenu(Rect),
@@ -1708,6 +1730,7 @@ pub(crate) mod tests {
         scroll_offset: f32,
         animating: bool,
         cursor: CursorIcon,
+        exclusions: Vec<Rect>,
         timer_deadline_ns: Option<u64>,
         timer_notify: Option<mpsc::Sender<u64>>,
     }
@@ -1728,6 +1751,7 @@ pub(crate) mod tests {
                 scroll_offset: 0.0,
                 animating: false,
                 cursor: CursorIcon::Default,
+                exclusions: Vec::new(),
                 timer_deadline_ns: None,
                 timer_notify: None,
             }
@@ -1800,7 +1824,11 @@ pub(crate) mod tests {
                     "key",
                     InputOutcome { ops: vec![OutcomeOp::Action("key")], ..Default::default() },
                 ),
-                AppInput::BackGesture { .. } => ("back_gesture", InputOutcome::default()),
+                AppInput::BackGesture { phase, .. } => {
+                    let dismissed = matches!(phase, BackGesturePhase::Committed | BackGesturePhase::CommittedImmediate)
+                        && self.popup_id.take().is_some();
+                    ("back_gesture", InputOutcome { consumed: dismissed, ..Default::default() })
+                }
                 AppInput::Ime { .. } => {
                     self.ime_enabled = true;
                     ("ime", InputOutcome::default())
@@ -1888,6 +1916,10 @@ pub(crate) mod tests {
                 AppEvent::Custom { query: ToyQuery::SetCursor(icon), .. } => {
                     self.cursor = icon;
                     ("set_cursor", NotifyOutcome::default())
+                }
+                AppEvent::Custom { query: ToyQuery::SetExclusions(rects), .. } => {
+                    self.exclusions = rects;
+                    ("set_exclusions", NotifyOutcome::default())
                 }
                 AppEvent::Custom { query: ToyQuery::ArmTimer(deadline), .. } => {
                     self.timer_deadline_ns = deadline;
@@ -1999,6 +2031,10 @@ pub(crate) mod tests {
         fn next_timer_ns(&self) -> Option<u64> {
             self.timer_deadline_ns
         }
+
+        fn system_gesture_exclusions(&self) -> Vec<Rect> {
+            self.exclusions.clone()
+        }
     }
 
     fn sync_ui_barrier(tx: &UiSender<u32, ToyQuery>) -> Option<[f32; 4]> {
@@ -2101,11 +2137,19 @@ pub(crate) mod tests {
         ui_tx.send(UiMsg::Back { input_ns: 130 }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         assert_eq!(unhandled_backs(), 0, "Back with a popup open closes the popup and keeps the window");
-        assert!(inputs.lock().unwrap().contains(&"escape"), "Back reaches the app as Escape");
+        assert!(inputs.lock().unwrap().contains(&"back_gesture"), "Back routes through BackGesture::Committed");
         ui_tx.send(UiMsg::Back { input_ns: 140 }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         assert_eq!(unhandled_backs(), 1, "Back with nothing open reports unhandled back to the shell");
+        ui_tx.send(UiMsg::PointerSecondary {
+            source: PointerSource::Mouse { button: MouseButton::Secondary }, position_logical: [12.0, 14.0],
+            modifiers: KeyModifiers::default(), presentation: None, input_ns: 145,
+        }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
         ui_tx.send(UiMsg::BackGesture { phase: BackGesturePhase::Committed, input_ns: 150 }).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(unhandled_backs(), 1, "Committed BackGesture with a popup open closes the popup");
+        ui_tx.send(UiMsg::BackGesture { phase: BackGesturePhase::Committed, input_ns: 160 }).unwrap();
         let _ = sync_ui_barrier(&ui_tx);
         assert_eq!(unhandled_backs(), 2, "Unhandled committed back gesture reports back_unhandled");
         ui_tx.send(UiMsg::Shutdown).unwrap();
@@ -2421,7 +2465,7 @@ pub(crate) mod tests {
         for generation in 1..=2 {
             ui_tx.send(UiMsg::Viewport(SurfaceConfigure { generation, serial: generation as u32,
                 size: SurfaceSize::Logical([640, 480]), scale: 1.0, resizing: false, input_ns: 0,
-                chrome: WindowChromeState::default(),
+                chrome: WindowChromeState::default(), display_id: 0, rotation: Some(DisplayRotation::R0),
             })).unwrap();
             let _ = sync_ui_barrier(&ui_tx);
             scenes.extend(comp_rx.try_iter().filter_map(|msg| match msg {
@@ -3008,6 +3052,44 @@ pub(crate) mod tests {
         assert!(actions.iter().any(|action| matches!(action, RouterAction::ContentPointer { phase: PointerPhase::Down, .. })),
             "the press starts a stroke instead of dismissing the menu Escape already closed: {actions:?}");
         assert!(router_ui_rx.try_iter().all(|msg| !matches!(msg, crate::state::ShellUiMsg::PopupDismissed { .. })));
+        ui_tx.send(UiMsg::Shutdown).unwrap();
+        handle.join();
+    }
+
+    #[test]
+    fn system_gesture_exclusions_send_only_on_change() {
+        let shared = Arc::new(SharedState::<u32>::default());
+        let (ui_slot, ui_tx, ui_rx) = test_ui_channel();
+        let (raw_comp_tx, _comp_rx) = mpsc::channel();
+        let shell = Arc::new(RecordingShell::default());
+        let handle = start_ui_loop(
+            ui_slot,
+            ToyApp::new(),
+            Arc::clone(&shared),
+            ui_tx.clone(),
+            ui_rx,
+            CompSender::new(raw_comp_tx, Arc::new(NoopWaker)),
+            Box::new(|_, _, _| Box::new(MockA11y { active: false, updates: Vec::new() })),
+            Arc::new(RecordingSink::default()),
+            shell.clone(),
+            Arc::new(crate::services::UnsupportedServices::default()),
+        )
+        .unwrap();
+
+        let _ = sync_ui_barrier(&ui_tx);
+        assert!(shell.exclusions.lock().unwrap().is_empty());
+
+        let band = vec![Rect::new(0.0, 100.0, 48.0, 300.0)];
+        ui_tx.send(UiMsg::App(ToyQuery::SetExclusions(band.clone()), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        ui_tx.send(UiMsg::App(ToyQuery::SetExclusions(band.clone()), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(*shell.exclusions.lock().unwrap(), vec![band.clone()]);
+
+        ui_tx.send(UiMsg::App(ToyQuery::SetExclusions(Vec::new()), Delivery::Inline)).unwrap();
+        let _ = sync_ui_barrier(&ui_tx);
+        assert_eq!(*shell.exclusions.lock().unwrap(), vec![band, Vec::new()]);
+
         ui_tx.send(UiMsg::Shutdown).unwrap();
         handle.join();
     }

@@ -1464,7 +1464,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         let configuring = self.configure.presented.is_none_or(|prev| prev.generation != cfg.generation);
         let configure_serial = configuring.then_some(if self.configure.presented.is_some_and(|prev| prev.serial == cfg.serial) { 0 } else { cfg.serial });
         let force_full = configuring && self.configure.presented.is_none_or(|prev| {
-            prev.size != cfg.size || prev.scale.to_bits() != scale.to_bits()
+            prev.size != cfg.size || prev.scale.to_bits() != scale.to_bits() || prev.rotation != cfg.rotation
         });
         let is_resizing = cfg.resizing;
         if self.configure.pending.is_some() { self.dirty_input_ns = self.dirty_input_ns.max(cfg.input_ns); }
@@ -1925,7 +1925,7 @@ mod tests {
         let mut tracker = MainConfigureTracker::default();
         let cfg = |generation, serial, logical_size, scale| SurfaceConfigure {
             generation, serial, size: SurfaceSize::Logical(logical_size), scale, resizing: true, input_ns: generation,
-            chrome: ctk::WindowChromeState::default(),
+            chrome: ctk::WindowChromeState::default(), display_id: 0, rotation: Some(crate::state::DisplayRotation::R0),
         };
         let scene = |w, h, scale| SceneTransaction::empty(ctk_scene::Size::new(w, h), scale);
         let first = cfg(1, 100, [640, 480], 1.0);

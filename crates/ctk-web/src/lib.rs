@@ -2,6 +2,8 @@
 
 mod a11y;
 #[cfg(any(test, target_arch = "wasm32"))]
+mod back_history;
+#[cfg(any(test, target_arch = "wasm32"))]
 mod browser;
 #[cfg(target_arch = "wasm32")]
 mod clock;

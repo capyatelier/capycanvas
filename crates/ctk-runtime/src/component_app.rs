@@ -95,6 +95,28 @@ where
                 let style = DefaultTheme::default().tooltip_style(DefaultClass, SurfaceTone::Opaque);
                 self.shell.dispatch_hover(&mut self.components, &self.hits, false, pos, source, modifiers, &[], 0, now_ns, &style, |_| None)
             }
+            AppInput::BackGesture {
+                phase: crate::router::BackGesturePhase::Committed | crate::router::BackGesturePhase::CommittedImmediate,
+                ..
+            } => {
+                let Some(owner) = self.components.focused_owner() else {
+                    return InputOutcome::default();
+                };
+                let escape = ctk::KeyPress {
+                    keysym: ctk::text_edit::KEYSYM_ESCAPE,
+                    utf8: String::new(),
+                    modifiers: ctk::KeyModifiers::default(),
+                };
+                ctk::dispatch_component_input(
+                    &mut self.components,
+                    &mut self.shell,
+                    &owner,
+                    None,
+                    ctk::ComponentInput::Key(&escape, ctk::KeyPhase::Down(None)),
+                    &[],
+                    |_, _| (),
+                )
+            }
             _ => return InputOutcome::default(),
         };
         self.apply(outcome)

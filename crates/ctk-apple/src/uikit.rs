@@ -19,18 +19,18 @@ use ctk::{EdgeInsets, MouseButton, PointerPhase, WindowCapabilities, WindowInset
 use ctk_runtime::router::RouterInput;
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{FormFactor, ShellLaunchConfig};
-use ctk_runtime::state::{FrameTarget, RefreshEstimate, ShellCmd};
+use ctk_runtime::state::{DisplayRotation, FrameTarget, RefreshEstimate, ShellCmd};
 use ctk_scene::CursorIcon;
 use objc2::Message;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
-use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+use objc2_core_foundation::{CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSError, NSInteger, NSItemProvider, NSNumber, NSObject, NSObjectProtocol,
     NSRange, NSSet, NSString, NSURL,
 };
-use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
+use objc2_quartz_core::{CADisplayLink, CAFrameRateRange, CATransaction};
 use block2::RcBlock;
 use ctk_runtime::services::{Completion, DragSession, DropPhase, FileChoice, FileChooserMode, FileChooserRequest, PhotoRepresentationPicker, ServiceError};
 use objc2::runtime::ProtocolObject;
@@ -945,6 +945,14 @@ fn ui_rect_edge(edges: DeferredEdges) -> UIRectEdge {
     rect_edge
 }
 
+fn is_rotation_transform(transform: CGAffineTransform) -> bool {
+    transform.b.abs() > 1e-3
+        || transform.c.abs() > 1e-3
+        || (transform.a < -0.5
+            && transform.d < -0.5
+            && (transform.a * transform.d - transform.b * transform.c - 1.0).abs() < 1e-2)
+}
+
 define_class!(
     #[unsafe(super(UIViewController, UIResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -971,6 +979,42 @@ define_class!(
         fn view_did_appear(&self, animated: bool) {
             let _: () = unsafe { msg_send![super(self), viewDidAppear: animated] };
             self.refresh_system_overlays();
+        }
+
+        #[unsafe(method(viewWillTransitionToSize:withTransitionCoordinator:))]
+        fn view_will_transition_to_size(&self, size: CGSize, coordinator: &AnyObject) {
+            let target_transform: CGAffineTransform = unsafe { msg_send![coordinator, targetTransform] };
+            if !is_rotation_transform(target_transform) {
+                let _: () = unsafe { msg_send![super(self), viewWillTransitionToSize: size, withTransitionCoordinator: coordinator] };
+                return;
+            }
+            let _: () = unsafe { msg_send![super(self), viewWillTransitionToSize: size, withTransitionCoordinator: coordinator] };
+            let view = self.viewIfLoaded();
+            let alongside_view = view.clone();
+            let alongside = RcBlock::new(move |_context: *mut AnyObject| {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                if let Some(view) = &alongside_view {
+                    view.layer().removeAllAnimations();
+                }
+                shell::layout_changed();
+                CATransaction::commit();
+            });
+            let completion = RcBlock::new(move |_context: *mut AnyObject| {
+                CATransaction::begin();
+                CATransaction::setDisableActions(true);
+                if let Some(view) = &view {
+                    view.layer().removeAllAnimations();
+                }
+                shell::layout_changed();
+                CATransaction::commit();
+            });
+            let scheduled: bool = unsafe {
+                msg_send![coordinator, animateAlongsideTransition: &*alongside, completion: &*completion]
+            };
+            if !scheduled {
+                shell::layout_changed();
+            }
         }
 
         #[unsafe(method(canBecomeFirstResponder))]
@@ -1145,15 +1189,37 @@ struct UIKitWindow {
     layers: crate::layers::LayerTree,
     view: Retained<CtkView>,
     window: Retained<UIWindow>,
+    last_rotation: Cell<Option<DisplayRotation>>,
     closed: Cell<bool>,
 }
 
+fn interface_rotation(orientation: isize) -> Option<DisplayRotation> {
+    match orientation {
+        1 => Some(DisplayRotation::R0),
+        3 => Some(DisplayRotation::R90),
+        2 => Some(DisplayRotation::R180),
+        4 => Some(DisplayRotation::R270),
+        _ => None,
+    }
+}
+
 impl UIKitWindow {
+    fn interface_orientation(&self) -> Option<isize> {
+        self.window.windowScene().map(|scene| unsafe { msg_send![&*scene, interfaceOrientation] })
+    }
+
+    fn current_rotation(&self) -> Option<DisplayRotation> {
+        if let Some(rotation) = self.interface_orientation().and_then(interface_rotation) {
+            self.last_rotation.set(Some(rotation));
+        }
+        self.last_rotation.get()
+    }
+
     fn cutout(&self, safe_area: EdgeInsets) -> EdgeInsets {
         let Some(scene) = self.window.windowScene() else { return safe_area };
         let bounds = scene.screen().bounds();
         let phone = FormFactor::from_smallest_display_width(bounds.size.width.min(bounds.size.height) as f32) == FormFactor::Phone;
-        let orientation: isize = unsafe { msg_send![&*scene, interfaceOrientation] };
+        let orientation = self.interface_orientation().unwrap_or(1);
         crate::insets::cutout(phone, orientation, safe_area)
     }
 }
@@ -1185,6 +1251,7 @@ impl NativeWindow for UIKitWindow {
             fullscreen: true,
             tiled: NATIVE_FRAME,
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
+            rotation: self.current_rotation(),
         }
     }
 
@@ -1479,8 +1546,10 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
     };
     let (screen_bounds, scale) = (screen.bounds(), screen.scale());
     let extent = [(screen_bounds.size.width * scale).round() as u32, (screen_bounds.size.height * scale).round() as u32];
+    let initial_orientation: isize = unsafe { msg_send![&*scene, interfaceOrientation] };
+    let last_rotation = Cell::new(interface_rotation(initial_orientation));
     Ok(OpenedWindow {
-        native: Rc::new(UIKitWindow { updates, input, layers, view, window, closed: Cell::new(false) }),
+        native: Rc::new(UIKitWindow { updates, input, layers, view, window, last_rotation, closed: Cell::new(false) }),
         link,
         screen_extent: Some(extent),
         screen_ppi: None,
@@ -1565,6 +1634,17 @@ define_class!(
         #[unsafe(method(scene:openURLContexts:))]
         fn scene_open_url_contexts(&self, _scene: &UIScene, contexts: &NSSet<AnyObject>) {
             open_url_contexts(contexts);
+        }
+
+        #[unsafe(method(windowScene:didUpdateCoordinateSpace:interfaceOrientation:traitCollection:))]
+        fn window_scene_did_update_coordinate_space(
+            &self,
+            _window_scene: &UIWindowScene,
+            _previous_coordinate_space: &AnyObject,
+            _previous_interface_orientation: NSInteger,
+            _previous_trait_collection: &AnyObject,
+        ) {
+            shell::layout_changed();
         }
     }
 );

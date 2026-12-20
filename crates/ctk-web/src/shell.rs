@@ -22,7 +22,7 @@ use ctk_runtime::router::{ContactInput, InputTimestamp, RouterInput, ScrollMotio
 use ctk_runtime::services::{DataKinds, DragSession, DropPhase, PlatformServices, SystemSettings};
 use ctk_runtime::shell::{FrameCallbackGate, InWindowShell, PopupLayers, ShellLink};
 use ctk_runtime::state::{
-    CompSender, GesturePhase, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
+    CompSender, DisplayRotation, GesturePhase, PopupSlot, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender, SurfaceSize,
 };
 use ctk::{EdgeInsets, TiledEdges, WindowCapabilities, WindowInsets};
 use std::cell::{Cell, RefCell};
@@ -141,6 +141,10 @@ struct WebShell {
     input: InWindowShell,
     scale: f64,
     physical: [u32; 2],
+    css_size: [f64; 2],
+    rotation: Option<DisplayRotation>,
+    published: Option<([u32; 2], u64, Option<DisplayRotation>)>,
+    layout_frame: Option<(i32, Closure<dyn FnMut(f64)>)>,
     serial: u32,
     pointers: WebPointerNormalizer,
     has_coalesced: bool,
@@ -158,6 +162,7 @@ struct WebShell {
     _listeners: Vec<Listener>,
     _resize: Option<ResizeWatch>,
     leave_guard: Option<Listener>,
+    back_history: crate::back_history::WebBackHistory,
 }
 
 impl RuntimePlatform<WebEmbedded> for WebPlatform {
@@ -216,6 +221,10 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             input: InWindowShell::new(link, Arc::new(WebPopupLayers)),
             scale,
             physical: [0, 0],
+            css_size: [0.0, 0.0],
+            rotation: display_rotation(),
+            published: None,
+            layout_frame: None,
             serial: 0,
             pointers: WebPointerNormalizer::new(pen),
             has_coalesced,
@@ -233,8 +242,9 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
             ime: ImeComposer::default(),
             _resize: observe_resize(&root),
             leave_guard: None,
+            back_history: crate::back_history::WebBackHistory::from_existing_entry(has_back_marker()),
         }));
-        with_shell(|shell| shell.resize(root.client_width().max(1) as u32, root.client_height().max(1) as u32, scale));
+        with_shell(|shell| shell.sample_layout(None, true));
         let gate = frame_gate.clone();
         host::set_shell_hooks(
             std::rc::Rc::new(|| {
@@ -244,7 +254,11 @@ impl RuntimePlatform<WebEmbedded> for WebPlatform {
                 with_shell(|shell| gate.frame(&shell.input.link.comp_tx));
             }),
             std::rc::Rc::new(|| {
-                with_shell(|shell| shell.input.link.sync_sink());
+                with_shell(|shell| {
+                    shell.input.link.sync_sink();
+                    let effect = shell.back_history.sync_after_back();
+                    shell.apply_history(effect);
+                });
             }),
         );
         let commands = FrameLoopHost.register(SHELL_STAGE, "shell commands")?;
@@ -340,11 +354,20 @@ fn listen(root: &web_sys::HtmlElement, document: &web_sys::Document, text: &web_
     for name in ["gesturestart", "gesturechange", "gestureend"] {
         on(root, name, WebShell::gesture);
     }
-    on(document, "fullscreenchange", |shell, _| shell.publish_layout());
+    on(document, "fullscreenchange", |shell, _| shell.sample_layout(None, true));
+    on(&window, "orientationchange", |shell, _| shell.schedule_layout_sample());
+    if let Some(orientation) = js_sys::Reflect::get(&window, &"screen".into())
+        .ok()
+        .and_then(|screen| js_sys::Reflect::get(&screen, &"orientation".into()).ok())
+        .and_then(|orientation| orientation.dyn_into::<web_sys::EventTarget>().ok())
+    {
+        on(&orientation, "change", |shell, _| shell.schedule_layout_sample());
+    }
     on(&window, "languagechange", |shell, _| {
         let current = shell.services.system_settings().current();
         shell.services.system_settings().publish(SystemSettings { languages: crate::languages::browser_languages(), ..(*current).clone() });
     });
+    on(&window, "popstate", |shell, _| shell.on_popstate());
     for name in ["touchstart", "touchmove", "contextmenu", "mousedown"] {
         on(root, name, WebShell::surface_event);
     }
@@ -418,7 +441,7 @@ fn observe_resize(root: &web_sys::HtmlElement) -> Option<ResizeWatch> {
         let physical = device.map_or([(rect.width() * scale).round() as u32, (rect.height() * scale).round() as u32], |size| {
             [size.inline_size().round() as u32, size.block_size().round() as u32]
         });
-        with_shell(|shell| shell.resize_physical(physical, scale));
+        with_shell(|shell| shell.sample_layout(Some((physical, scale, [rect.width(), rect.height()])), false));
     });
     let observer = web_sys::ResizeObserver::new(closure.as_ref().unchecked_ref()).ok()?;
     if device_pixels {
@@ -433,6 +456,11 @@ fn observe_resize(root: &web_sys::HtmlElement) -> Option<ResizeWatch> {
 
 impl Drop for WebShell {
     fn drop(&mut self) {
+        if let Some((handle, _)) = self.layout_frame.take()
+            && let Some(window) = web_sys::window()
+        {
+            let _ = window.cancel_animation_frame(handle);
+        }
         for canvas in &self.layers {
             canvas.remove();
         }
@@ -443,24 +471,68 @@ impl Drop for WebShell {
 }
 
 impl WebShell {
-    fn resize(&mut self, logical_width: u32, logical_height: u32, scale: f64) {
-        self.resize_physical([(f64::from(logical_width) * scale).round() as u32, (f64::from(logical_height) * scale).round() as u32], scale);
-    }
-
-    fn resize_physical(&mut self, physical: [u32; 2], scale: f64) {
-        let physical = physical.map(|n| n.max(1));
-        if physical == self.physical && scale == self.scale {
+    fn schedule_layout_sample(&mut self) {
+        if self.layout_frame.is_some() {
             return;
         }
+        let Some(window) = web_sys::window() else { return };
+        let closure = Closure::<dyn FnMut(f64)>::new(|_| {
+            with_shell(|shell| {
+                shell.layout_frame = None;
+                shell.sample_layout(None, false);
+            });
+        });
+        if let Ok(handle) = window.request_animation_frame(closure.as_ref().unchecked_ref()) {
+            self.layout_frame = Some((handle, closure));
+        }
+    }
+
+    fn sample_layout(&mut self, observed: Option<([u32; 2], f64, [f64; 2])>, force: bool) {
+        let (physical, scale, css_size) = match observed {
+            Some(observed) => observed,
+            None => {
+                let scale = web_sys::window().map_or(self.scale, |window| window.device_pixel_ratio()).max(0.5);
+                let rect = self.root.get_bounding_client_rect();
+                let width = if rect.width() > 0.0 { rect.width() } else { f64::from(self.root.client_width().max(1)) };
+                let height = if rect.height() > 0.0 { rect.height() } else { f64::from(self.root.client_height().max(1)) };
+                let same_css = self.published.is_some()
+                    && scale.to_bits() == self.scale.to_bits()
+                    && (width - self.css_size[0]).abs() < 0.01
+                    && (height - self.css_size[1]).abs() < 0.01;
+                let physical = if same_css {
+                    self.physical
+                } else {
+                    [(width * scale).round() as u32, (height * scale).round() as u32]
+                };
+                (physical, scale, [width, height])
+            }
+        };
+        let physical = physical.map(|n| n.max(1));
+        let rotation = display_rotation().or(self.rotation);
+        let key = (physical, scale.to_bits(), rotation);
+        if !force && self.published == Some(key) {
+            return;
+        }
+        if let Some((handle, _)) = self.layout_frame.take()
+            && let Some(window) = web_sys::window()
+        {
+            let _ = window.cancel_animation_frame(handle);
+        }
+        let size_changed = physical != self.physical || scale.to_bits() != self.scale.to_bits();
         self.physical = physical;
         self.scale = scale;
-        self.pointers.set_physical_size(physical, scale);
-        let canvas = &self.layers[0];
-        canvas.set_width(physical[0]);
-        canvas.set_height(physical[1]);
-        let style = canvas.style();
-        let _ = style.set_property("width", &format!("{}px", f64::from(physical[0]) / scale));
-        let _ = style.set_property("height", &format!("{}px", f64::from(physical[1]) / scale));
+        self.css_size = css_size;
+        self.rotation = rotation;
+        self.published = Some(key);
+        if size_changed {
+            self.pointers.set_physical_size(physical, scale);
+            let canvas = &self.layers[0];
+            canvas.set_width(physical[0]);
+            canvas.set_height(physical[1]);
+            let style = canvas.style();
+            let _ = style.set_property("width", &format!("{}px", f64::from(physical[0]) / scale));
+            let _ = style.set_property("height", &format!("{}px", f64::from(physical[1]) / scale));
+        }
         self.publish_layout();
     }
 
@@ -478,6 +550,7 @@ impl WebShell {
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
             activated: document.as_ref().is_some_and(|document| document.has_focus().unwrap_or(true)),
             configured: true,
+            rotation: self.rotation,
             screen: crate::browser::screen_metrics(self.scale),
             ..ShellLayout::default()
         };
@@ -841,6 +914,14 @@ impl WebShell {
                 ShellCmd::RequestClose => self.input.link.request_close(),
                 ShellCmd::CloseWindow => return true,
                 ShellCmd::SetUnsavedWork(unsaved) => self.leave_guard = if unsaved { self.leave_guard.take().or_else(leave_guard) } else { None },
+                ShellCmd::SetBackNavigable(navigable) => {
+                    let effect = self.back_history.set_navigable(navigable);
+                    self.apply_history(effect);
+                }
+                ShellCmd::BackUnhandled => {
+                    let effect = self.back_history.on_unhandled();
+                    self.apply_history(effect);
+                }
                 _ => {}
             }
         }
@@ -850,6 +931,28 @@ impl WebShell {
     fn hide_popups(&mut self, closed: Vec<PopupSlot>) {
         for slot in closed {
             self.place_popup(slot, None);
+        }
+    }
+
+    fn apply_history(&mut self, effect: crate::back_history::HistoryEffect) {
+        if !apply_history_effect(effect) {
+            self.back_history.reconcile_failed(effect, has_back_marker());
+        }
+    }
+
+    fn on_popstate(&mut self) {
+        match self.back_history.on_popstate(has_back_marker()) {
+            crate::back_history::PopstateOutcome::Ignored(effect) => {
+                self.apply_history(effect);
+            }
+            crate::back_history::PopstateOutcome::NavigateBack => {
+                let closed = self.input.route(RouterInput::BackGesture {
+                    phase: ctk_runtime::router::BackGesturePhase::CommittedImmediate,
+                    time_ns: now_ns(),
+                });
+                self.hide_popups(closed);
+                host::wake();
+            }
         }
     }
 
@@ -868,6 +971,67 @@ impl WebShell {
 
 fn popup_layer(slot: PopupSlot) -> usize {
     match slot { PopupSlot::Menu => 1, PopupSlot::Tooltip => 2 }
+}
+
+fn apply_history_effect(effect: crate::back_history::HistoryEffect) -> bool {
+    match effect {
+        crate::back_history::HistoryEffect::None => true,
+        crate::back_history::HistoryEffect::Push => {
+            let Some(history) = web_sys::window().and_then(|window| js_sys::Reflect::get(&window, &"history".into()).ok()) else {
+                return false;
+            };
+            let Ok(push) = js_sys::Reflect::get(&history, &"pushState".into()) else {
+                return false;
+            };
+            let Ok(func) = push.dyn_into::<js_sys::Function>() else {
+                return false;
+            };
+            let state = js_sys::Object::new();
+            if js_sys::Reflect::set(&state, &"__ctk_back".into(), &wasm_bindgen::JsValue::TRUE).is_err() {
+                return false;
+            }
+            func.call2(&history, &state, &wasm_bindgen::JsValue::from_str("")).is_ok()
+        }
+        crate::back_history::HistoryEffect::Pop => {
+            if !has_back_marker() {
+                return false;
+            }
+            let Some(history) = web_sys::window().and_then(|window| js_sys::Reflect::get(&window, &"history".into()).ok()) else {
+                return false;
+            };
+            let Ok(back) = js_sys::Reflect::get(&history, &"back".into()) else {
+                return false;
+            };
+            let Ok(func) = back.dyn_into::<js_sys::Function>() else {
+                return false;
+            };
+            func.call0(&history).is_ok()
+        }
+    }
+}
+
+fn has_back_marker() -> bool {
+    web_sys::window()
+        .and_then(|window| js_sys::Reflect::get(&window, &"history".into()).ok())
+        .and_then(|history| js_sys::Reflect::get(&history, &"state".into()).ok())
+        .and_then(|state| js_sys::Reflect::get(&state, &"__ctk_back".into()).ok())
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(false)
+}
+
+fn display_rotation() -> Option<DisplayRotation> {
+    let angle = web_sys::window().and_then(|window| {
+        js_sys::Reflect::get(&window, &"screen".into())
+            .ok()
+            .and_then(|screen| js_sys::Reflect::get(&screen, &"orientation".into()).ok())
+            .and_then(|orientation| js_sys::Reflect::get(&orientation, &"angle".into()).ok())
+            .and_then(|angle| angle.as_f64())
+            .or_else(|| js_sys::Reflect::get(&window, &"orientation".into()).ok().and_then(|angle| angle.as_f64()))
+    })?;
+    if !angle.is_finite() {
+        return None;
+    }
+    Some(DisplayRotation::from_quarter_turns((angle.round() as i32).div_euclid(90).rem_euclid(4) as u32))
 }
 
 struct WebPopupLayers;

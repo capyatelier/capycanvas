@@ -110,6 +110,10 @@ impl DisplayRotation {
     pub fn quarter_turns(self) -> u32 {
         self as u32
     }
+
+    pub fn delta_to(self, next: Self) -> u32 {
+        (next.quarter_turns() + 4 - self.quarter_turns()) % 4
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -143,7 +147,8 @@ pub struct ShellLayout {
     pub activated: bool,
     pub configured: bool,
     pub insets: WindowInsets,
-    pub rotation: DisplayRotation,
+    pub display_id: u64,
+    pub rotation: Option<DisplayRotation>,
     pub buffer_transform: DisplayRotation,
     pub screen: Option<ScreenMetrics>,
 }
@@ -186,7 +191,8 @@ impl Default for ShellLayout {
             activated: false,
             configured: false,
             insets: WindowInsets::default(),
-            rotation: DisplayRotation::R0,
+            display_id: 0,
+            rotation: Some(DisplayRotation::R0),
             buffer_transform: DisplayRotation::R0,
             screen: None,
         }
@@ -531,11 +537,18 @@ impl ShellOwned {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EditorEdgeBack {
+    pub insets: [f32; 2],
+    pub blocked: Vec<ctk_scene::Rect>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PresentedHitSnapshot {
     pub scene_seq: u64,
     pub regions: Arc<HitTestRegions>,
     pub content_gesture: Option<Arc<dyn ctk::pointer::ContentGestureRegion>>,
+    pub editor_edge_back: Option<EditorEdgeBack>,
     pub viewport: Option<ctk_scene::Size>,
     pub scroll_offsets: Arc<[(ScrollAreaKey, f32)]>,
     pub(crate) platform: Option<Arc<crate::ui::FramePlatform>>,
@@ -624,6 +637,7 @@ impl UiOwned {
             scene_seq: frame.scene_seq,
             regions: Arc::clone(&regions),
             content_gesture: frame.content_gesture.clone(),
+            editor_edge_back: frame.editor_edge_back.clone(),
             viewport: Some(frame.scene.display_list.viewport),
             scroll_offsets: offsets,
             platform: Some(Arc::clone(&frame.platform)),
@@ -634,14 +648,18 @@ impl UiOwned {
     }
 
     pub fn pin_presented_scene_at(&self, pos: [f32; 2]) -> Option<Arc<PresentedHitSnapshot>> {
-        self.route_presented_scene_at(pos, |_| ()).ok()
+        self.pin_presented_scene_at_for(pos, false)
     }
 
-    pub(crate) fn route_presented_scene_at<T>(&self, pos: [f32; 2], content: impl FnOnce(&PresentedHitSnapshot) -> T)
+    pub fn pin_presented_scene_at_for(&self, pos: [f32; 2], is_touch: bool) -> Option<Arc<PresentedHitSnapshot>> {
+        self.route_presented_scene_at(pos, is_touch, |_| ()).ok()
+    }
+
+    pub(crate) fn route_presented_scene_at<T>(&self, pos: [f32; 2], is_touch: bool, content: impl FnOnce(&PresentedHitSnapshot) -> T)
         -> Result<Arc<PresentedHitSnapshot>, T> {
         let mut pins = self.input_pins.lock().unwrap();
         let snap = self.presented_hits.load();
-        if !snap.regions.opaque_at(pos) {
+        if !snap.regions.opaque_at_for(pos, is_touch) {
             return Err(content(&snap));
         }
         let seq = snap.scene_seq;
@@ -892,6 +910,8 @@ pub struct SurfaceConfigure {
     pub resizing: bool,
     pub input_ns: u64,
     pub chrome: WindowChromeState,
+    pub display_id: u64,
+    pub rotation: Option<DisplayRotation>,
 }
 
 impl SurfaceConfigure {
@@ -901,12 +921,14 @@ impl SurfaceConfigure {
 
     pub fn from_layout(layout: &ShellLayout, serial: u32, resizing: bool, input_ns: u64) -> Self {
         Self { generation: layout.geometry_epoch, serial, size: layout.size,
-            scale: layout.scale, resizing, input_ns, chrome: layout.window_chrome() }
+            scale: layout.scale, resizing, input_ns, chrome: layout.window_chrome(),
+            display_id: layout.display_id, rotation: layout.rotation }
     }
 }
 
 pub struct Frame {
     pub content_gesture: Option<Arc<dyn ctk::pointer::ContentGestureRegion>>,
+    pub editor_edge_back: Option<EditorEdgeBack>,
     pub(crate) platform: Arc<crate::ui::FramePlatform>,
     pub scene_seq: u64,
     pub configure_generation: u64,
@@ -1311,6 +1333,7 @@ pub enum ShellCmd {
     SetImeState(ImeCursorState),
     BackUnhandled,
     SetBackNavigable(bool),
+    SetSystemGestureExclusions(Vec<Rect>),
     RequestClose,
     CloseWindow,
     SetUnsavedWork(bool),
@@ -1426,6 +1449,25 @@ mod tests {
 
         layout.fullscreen = false;
         assert_eq!(layout.outer_corner_radius(), 15.0);
+    }
+
+    #[test]
+    fn display_rotation_delta_and_surface_configure_carry_quarter_turns() {
+        use DisplayRotation::*;
+        assert_eq!(R0.delta_to(R0), 0);
+        assert_eq!(R0.delta_to(R90), 1);
+        assert_eq!(R0.delta_to(R180), 2);
+        assert_eq!(R0.delta_to(R270), 3);
+        assert_eq!(R90.delta_to(R0), 3);
+        assert_eq!(R90.delta_to(R270), 2);
+        assert_eq!(R270.delta_to(R90), 2);
+        assert_eq!(R270.delta_to(R0), 1);
+        let layout = ShellLayout { display_id: 42, rotation: Some(R270), ..ShellLayout::default() };
+        let cfg = SurfaceConfigure::from_layout(&layout, 7, false, 99);
+        assert_eq!(cfg.display_id, 42);
+        assert_eq!(cfg.rotation, Some(R270));
+        let unknown = ShellLayout { display_id: 43, rotation: None, ..ShellLayout::default() };
+        assert_eq!(SurfaceConfigure::from_layout(&unknown, 8, false, 100).rotation, None);
     }
 }
 

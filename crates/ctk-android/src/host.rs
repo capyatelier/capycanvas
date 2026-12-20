@@ -67,8 +67,14 @@ pub(crate) struct ViewState {
     pub(crate) refresh_hz: f32,
     pub(crate) visible: bool,
     pub(crate) buffer_quarter_turns: u32,
+    pub(crate) rotation_quarter_turns: u32,
+    pub(crate) safe_area_px: [f32; 4],
+    pub(crate) cutout_px: [f32; 4],
+    pub(crate) system_bars_px: [f32; 4],
     pub(crate) keyboard_px: f32,
     pub(crate) corners_px: [f32; 4],
+    pub(crate) system_gestures_px: [f32; 4],
+    pub(crate) system_bars_visible: bool,
 }
 
 pub(crate) enum ShellEvent {
@@ -478,6 +484,17 @@ impl Host {
         self.call_static("setBackEnabled", "(Z)V", &[JValue::Bool(enabled.into())]);
     }
 
+    pub(crate) fn set_system_gesture_exclusions(&self, rects: &[ctk_scene::Rect], scale: f64) {
+        let coords = crate::insets::exclusion_coords(rects.iter().map(|r| [r.x, r.y, r.width, r.height]), scale);
+        let _ = self.with_env(|env| {
+            let array = env.new_int_array(coords.len() as jint)?;
+            if !coords.is_empty() {
+                env.set_int_array_region(&array, 0, &coords)?;
+            }
+            self.call(env, "setSystemGestureExclusions", "([I)V", &[JValue::Object(&array)]).map(drop)
+        });
+    }
+
     pub(crate) fn choose_files(&self, intent: ChooserIntent, done: Completion<FileChoice>) {
         let id = self.await_choice(done);
         let started = self.with_env(|env| {
@@ -676,6 +693,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
     refresh_hz: jfloat,
     visible: jboolean,
     transform_hint: jint,
+    rotation: jint,
 ) -> jboolean {
     crate::jni_entry(JNI_FALSE, || {
         let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) else {
@@ -691,6 +709,7 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeConfigure(
             view.refresh_hz = refresh_hz;
             view.visible = visible != 0;
             view.buffer_quarter_turns = buffer_quarter_turns(transform_hint);
+            view.rotation_quarter_turns = (rotation.max(0) as u32) % 4;
         });
         JNI_TRUE
     })
@@ -848,22 +867,45 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeTrimMemory(_: JNIE
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeInsets(
     _: JNIEnv,
     _: JClass,
     activity: jint,
+    safe_top: jfloat,
+    safe_right: jfloat,
+    safe_bottom: jfloat,
+    safe_left: jfloat,
+    cutout_top: jfloat,
+    cutout_right: jfloat,
+    cutout_bottom: jfloat,
+    cutout_left: jfloat,
+    bars_top: jfloat,
+    bars_right: jfloat,
+    bars_bottom: jfloat,
+    bars_left: jfloat,
     keyboard: jfloat,
     top_left: jfloat,
     top_right: jfloat,
     bottom_right: jfloat,
     bottom_left: jfloat,
+    gesture_top: jfloat,
+    gesture_right: jfloat,
+    gesture_bottom: jfloat,
+    gesture_left: jfloat,
+    bars_visible: jboolean,
 ) {
     crate::jni_entry((), || {
         if let Some(host) = HOST.get().filter(|host| host.current.admits(activity)) {
             host.update_view(|view| {
+                view.safe_area_px = [safe_top, safe_right, safe_bottom, safe_left];
+                view.cutout_px = [cutout_top, cutout_right, cutout_bottom, cutout_left];
+                view.system_bars_px = [bars_top, bars_right, bars_bottom, bars_left];
                 view.keyboard_px = keyboard;
                 view.corners_px = [top_left, top_right, bottom_right, bottom_left];
+                view.system_gestures_px = [gesture_top, gesture_right, gesture_bottom, gesture_left];
+                view.system_bars_visible = bars_visible != 0;
             });
         }
     })

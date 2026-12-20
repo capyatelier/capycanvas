@@ -115,6 +115,22 @@ impl Camera {
         self.revision += 1;
     }
 
+    pub fn resize_rotated(&mut self, viewport: [u32; 2], delta_quarter_turns: u32) {
+        let turns = delta_quarter_turns % 4;
+        if turns == 0 {
+            self.resize(viewport);
+            return;
+        }
+        if self.work_area == [0.0, 0.0, self.viewport[0] as f32, self.viewport[1] as f32] {
+            self.work_area = [0.0, 0.0, viewport[0] as f32, viewport[1] as f32];
+        }
+        let old_center = [self.viewport[0] as f32 * 0.5, self.viewport[1] as f32 * 0.5];
+        let new_center = [viewport[0] as f32 * 0.5, viewport[1] as f32 * 0.5];
+        let delta_angle = -(turns as f32) * std::f32::consts::FRAC_PI_2;
+        let _ = self.transform(old_center, new_center, 1.0, delta_angle);
+        self.viewport = viewport;
+    }
+
     /// Carries the document point at `from` to `to`, with anchored zoom/rotate.
     pub fn gesture(
         &mut self,
@@ -554,5 +570,68 @@ mod tests {
         assert_eq!(camera, before);
         touch.clear();
         assert!(!touch.update(&mut camera, 3, PenPhase::Move, [300.0, 300.0], false, &settings));
+    }
+
+    #[test]
+    fn resize_rotated_keeps_artwork_fixed_on_glass_through_all_turns_flips_and_rotation_lock() {
+        let map_doc_to_surface = |cam: &Camera, p: Point| {
+            let m = cam.document_to_surface();
+            Point {
+                x: m[0] * p.x + m[2] * p.y + m[4],
+                y: m[1] * p.x + m[3] * p.y + m[5],
+            }
+        };
+        let (w0, h0) = (390u32, 844u32);
+        let initial_vp = [w0, h0];
+        let center0 = Point { x: w0 as f32 * 0.5, y: h0 as f32 * 0.5 };
+        let top_edge0 = Point { x: w0 as f32 * 0.5, y: 100.0 };
+
+        for flipped in [[false, false], [true, false], [false, true], [true, true]] {
+            for rotation_locked in [false, true] {
+                let mut base = Camera::new([2048, 1536], initial_vp);
+                base.gesture([180.0, 320.0], [235.0, 410.0], 1.65, 0.42).unwrap();
+                base.flipped = flipped;
+                base.rotation_locked = rotation_locked;
+
+                let center_doc = base.input_transform().map(center0);
+                let top_doc = base.input_transform().map(top_edge0);
+
+                let cases = [
+                    (1u32, [h0, w0], Point { x: h0 as f32 * 0.5, y: w0 as f32 * 0.5 }, Point { x: 100.0, y: w0 as f32 * 0.5 }),
+                    (2u32, [w0, h0], Point { x: w0 as f32 * 0.5, y: h0 as f32 * 0.5 }, Point { x: w0 as f32 * 0.5, y: h0 as f32 - 100.0 }),
+                    (3u32, [h0, w0], Point { x: h0 as f32 * 0.5, y: w0 as f32 * 0.5 }, Point { x: h0 as f32 - 100.0, y: w0 as f32 * 0.5 }),
+                ];
+                for (turns, next_vp, expected_center, expected_top) in cases {
+                    let mut cam = base.clone();
+                    cam.resize_rotated(next_vp, turns);
+                    assert_eq!(cam.viewport, next_vp);
+                    assert_eq!(cam.work_area, [0.0, 0.0, next_vp[0] as f32, next_vp[1] as f32]);
+                    assert!((cam.zoom - base.zoom).abs() < 1e-6);
+                    assert_eq!(cam.flipped, flipped);
+                    near(map_doc_to_surface(&cam, center_doc), expected_center);
+                    near(map_doc_to_surface(&cam, top_doc), expected_top);
+
+                    let return_turns = (4 - turns) % 4;
+                    cam.resize_rotated(initial_vp, return_turns);
+                    assert_eq!(cam.viewport, initial_vp);
+                    assert!((cam.zoom - base.zoom).abs() < 1e-3);
+                    assert!((cam.translation[0] - base.translation[0]).abs() < 1e-3);
+                    assert!((cam.translation[1] - base.translation[1]).abs() < 1e-3);
+                    let angle_diff = Camera::wrapped_angle(cam.rotation - base.rotation).abs();
+                    assert!(angle_diff < 1e-3, "rotation diff {angle_diff}");
+                }
+            }
+        }
+
+        let mut plain = Camera::new([2048, 1536], initial_vp);
+        plain.gesture([180.0, 320.0], [235.0, 410.0], 1.4, 0.3).unwrap();
+        let mut rotated_zero = plain.clone();
+        plain.resize([500, 700]);
+        rotated_zero.resize_rotated([500, 700], 0);
+        assert_eq!(plain, rotated_zero);
+        let mut rotated_four = plain.clone();
+        plain.resize([600, 800]);
+        rotated_four.resize_rotated([600, 800], 4);
+        assert_eq!(plain, rotated_four);
     }
 }

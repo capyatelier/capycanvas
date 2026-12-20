@@ -53,6 +53,21 @@ pub(crate) struct WindowState {
     pub(crate) fullscreen: bool,
     pub(crate) tiled: TiledEdges,
     pub(crate) capabilities: WindowCapabilities,
+    #[cfg(target_os = "ios")]
+    pub(crate) rotation: Option<DisplayRotation>,
+}
+
+impl WindowState {
+    fn rotation(&self) -> Option<DisplayRotation> {
+        #[cfg(target_os = "ios")]
+        {
+            self.rotation
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            Some(DisplayRotation::R0)
+        }
+    }
 }
 
 const MOUSE_CONTACT: u64 = 1;
@@ -307,7 +322,7 @@ fn drain_commands() {
                 }
             }
             ShellCmd::RequestClose => request_close(),
-            ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) => {}
+            ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) | ShellCmd::SetSystemGestureExclusions(_) => {}
             ShellCmd::CloseWindow => close_window(),
             ShellCmd::SetImeState(ime) => {
                 let changed = with_state(|state| {
@@ -458,7 +473,8 @@ impl ShellState {
             configured: true,
             double_click: self.native.double_click(),
             insets: window.insets,
-            rotation: DisplayRotation::R0,
+            display_id: 0,
+            rotation: window.rotation(),
             buffer_transform: DisplayRotation::R0,
             screen: None,
         };

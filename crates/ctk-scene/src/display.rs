@@ -943,6 +943,24 @@ impl HitMask {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HitPointerFilter {
+    #[default]
+    All,
+    TouchOnly,
+    NonTouch,
+}
+
+impl HitPointerFilter {
+    pub const fn matches_touch(self, is_touch: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::TouchOnly => is_touch,
+            Self::NonTouch => !is_touch,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HitRegion {
     pub id: NodeId,
@@ -953,6 +971,7 @@ pub struct HitRegion {
     pub opaque: bool,
     pub scroll_id: Option<ScrollId>,
     pub window_part: Option<WindowPart>,
+    pub pointer_filter: HitPointerFilter,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -993,12 +1012,27 @@ impl HitRegionBuilder {
         scroll_id: Option<ScrollId>,
     ) -> NodeId {
         let id = NodeId::from_raw((self.regions.len() + 1) as u32);
-        self.regions.push(HitRegion { id, rect, shape, radii, opaque, scroll_id, mask: None, window_part: None });
+        self.regions.push(HitRegion {
+            id,
+            rect,
+            shape,
+            radii,
+            opaque,
+            scroll_id,
+            mask: None,
+            window_part: None,
+            pointer_filter: HitPointerFilter::All,
+        });
         id
     }
     pub fn set_mask(&mut self, id: NodeId, mask: HitMask) {
         if let Some(index) = self.index_of(id) {
             self.regions[index].mask = Some(mask);
+        }
+    }
+    pub fn set_pointer_filter(&mut self, id: NodeId, filter: HitPointerFilter) {
+        if let Some(index) = self.index_of(id) {
+            self.regions[index].pointer_filter = filter;
         }
     }
     pub fn set_window_part(&mut self, id: NodeId, part: WindowPart) {
@@ -1142,8 +1176,14 @@ impl HitTestRegions {
     pub fn hit_test(&self, point: [f32; 2]) -> Option<&HitRegion> {
         self.0.iter().rev().find(|r| r.contains(point))
     }
+    pub fn hit_test_for(&self, point: [f32; 2], is_touch: bool) -> Option<&HitRegion> {
+        self.0.iter().rev().find(|r| r.pointer_filter.matches_touch(is_touch) && r.contains(point))
+    }
     pub fn opaque_at(&self, point: [f32; 2]) -> bool {
         self.0.iter().rev().any(|r| r.opaque && r.contains(point))
+    }
+    pub fn opaque_at_for(&self, point: [f32; 2], is_touch: bool) -> bool {
+        self.0.iter().rev().any(|r| r.opaque && r.pointer_filter.matches_touch(is_touch) && r.contains(point))
     }
     pub fn window_part_at(&self, point: [f32; 2]) -> Option<WindowPart> {
         self.0.iter().rev().find(|r| r.opaque && r.contains(point)).and_then(|r| r.window_part)

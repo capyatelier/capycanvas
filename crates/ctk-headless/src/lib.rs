@@ -370,7 +370,7 @@ mod tests {
         controller.sync_shell();
 
         let layout = shared.shell.layout.load();
-        assert_eq!((layout.insets, layout.rotation), (insets, DisplayRotation::R90));
+        assert_eq!((layout.insets, layout.rotation), (insets, Some(DisplayRotation::R90)));
         assert!(layout.geometry_epoch > epoch, "insets change the layout geometry");
         let chrome = ui_rx.try_iter().find_map(|msg| match msg {
             ShellUiMsg::Viewport(configure) => Some(configure.chrome),

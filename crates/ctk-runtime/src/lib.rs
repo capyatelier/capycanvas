@@ -15,4 +15,4 @@ pub mod shell;
 pub mod state;
 pub mod ui;
 
-pub use state::ChannelSender;
+pub use state::{ChannelSender, EditorEdgeBack};

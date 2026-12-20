@@ -702,7 +702,55 @@ impl EdgeBackTrack {
         matches!(self.state, EdgeBackState::Claimed { .. })
     }
 
+    pub fn is_tracking(&self) -> bool {
+        !matches!(self.state, EdgeBackState::Idle)
+    }
+
+    pub fn progress(&self, pos: [f32; 2], viewport_width: f32) -> f32 {
+        match self.state {
+            EdgeBackState::Claimed { origin, rtl, .. } => {
+                let inward = if rtl { origin[0] - pos[0] } else { pos[0] - origin[0] };
+                (inward / (viewport_width * 0.5).max(EDGE_BACK_COMMIT)).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+
     pub fn pointer(&mut self, event: &crate::PointerEvent, enabled: bool, rtl: bool, lead_inset: f32) -> EdgeBackStep {
+        self.pointer_in(event, enabled, |pos, width| {
+            let zone = lead_inset.max(0.0) + EDGE_BACK_WIDTH;
+            let near = if rtl { pos[0] >= width - zone } else { pos[0] <= zone };
+            near.then_some(rtl)
+        })
+    }
+
+    pub fn pointer_both_edges(
+        &mut self,
+        event: &crate::PointerEvent,
+        enabled: bool,
+        insets: [f32; 2],
+        blocked: impl FnOnce([f32; 2]) -> bool,
+    ) -> EdgeBackStep {
+        self.pointer_in(event, enabled, |pos, width| {
+            if blocked(pos) { return None; }
+            let left = insets[0].max(0.0) + EDGE_BACK_WIDTH;
+            let right = insets[1].max(0.0) + EDGE_BACK_WIDTH;
+            if pos[0] <= left {
+                Some(false)
+            } else if pos[0] >= width - right {
+                Some(true)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn pointer_in(
+        &mut self,
+        event: &crate::PointerEvent,
+        enabled: bool,
+        edge_for_down: impl FnOnce([f32; 2], f32) -> Option<bool>,
+    ) -> EdgeBackStep {
         use crate::PointerPhase as P;
         let crate::PointerSource::Touch { id } = event.source else {
             if event.phase == P::Down {
@@ -720,9 +768,7 @@ impl EdgeBackTrack {
                 if !enabled || event.viewport[0] <= 0.0 {
                     return EdgeBackStep::Ignored;
                 }
-                let zone = lead_inset.max(0.0) + EDGE_BACK_WIDTH;
-                let near_edge = if rtl { event.pos[0] >= event.viewport[0] - zone } else { event.pos[0] <= zone };
-                if near_edge {
+                if let Some(rtl) = edge_for_down(event.pos, event.viewport[0]) {
                     self.state = EdgeBackState::Armed {
                         id,
                         origin: event.pos,
@@ -1093,5 +1139,37 @@ mod tests {
         assert_eq!(track.pointer(&mouse(crate::PointerPhase::Down, [10.0, 300.0], 500 * MS), true, false, 0.0), EdgeBackStep::Ignored);
         assert_eq!(track.pointer(&mouse(crate::PointerPhase::Move, [90.0, 300.0], 516 * MS), true, false, 0.0), EdgeBackStep::Ignored);
         assert_eq!(track.pointer(&mouse(crate::PointerPhase::Up, [90.0, 300.0], 532 * MS), true, false, 0.0), EdgeBackStep::Ignored);
+    }
+
+    #[test]
+    fn edge_back_both_edges_claims_unblocked_edges_tracks_progress_and_ignores_blocked_or_pen() {
+        let vp = [390.0, 844.0];
+        let blocked = |pos: [f32; 2]| pos[0] <= 40.0 && (300.0..=540.0).contains(&pos[1]);
+        let touch = |phase, pos, t| crate::PointerEvent::touch(1, phase, pos, vp, t);
+        let pen = |phase, pos, t| crate::PointerEvent::pen(1, phase, pos, vp, t);
+        let cases: [(&str, bool, [f32; 2], f32, EdgeBackStep); 6] = [
+            ("left open edge", true, [6.0, 700.0], 90.0, EdgeBackStep::Committed),
+            ("right open edge", true, [384.0, 400.0], -90.0, EdgeBackStep::Committed),
+            ("blocked slider zone", true, [6.0, 420.0], 90.0, EdgeBackStep::Ignored),
+            ("center screen", true, [195.0, 700.0], 90.0, EdgeBackStep::Ignored),
+            ("pen on edge", false, [6.0, 700.0], 90.0, EdgeBackStep::Ignored),
+            ("right short cancel", true, [384.0, 400.0], -20.0, EdgeBackStep::Cancelled),
+        ];
+        for (name, is_touch, start, dx, want) in cases {
+            let mut track = EdgeBackTrack::default();
+            let ev = |phase, pos, t| if is_touch { touch(phase, pos, t) } else { pen(phase, pos, t) };
+            let down = track.pointer_both_edges(&ev(crate::PointerPhase::Down, start, 0), true, [0.0, 0.0], blocked);
+            if want == EdgeBackStep::Ignored {
+                assert_eq!(down, EdgeBackStep::Ignored, "{name}");
+                continue;
+            }
+            assert_eq!(down, EdgeBackStep::Tracking, "{name}");
+            let mid = [start[0] + dx.signum() * 16.0, start[1]];
+            assert_eq!(track.pointer_both_edges(&ev(crate::PointerPhase::Move, mid, 16 * MS), true, [0.0, 0.0], blocked), EdgeBackStep::Claimed, "{name}");
+            let end = [start[0] + dx, start[1]];
+            assert_eq!(track.pointer_both_edges(&ev(crate::PointerPhase::Move, end, 40 * MS), true, [0.0, 0.0], blocked), EdgeBackStep::Dragging, "{name}");
+            assert!(track.progress(end, vp[0]) > 0.0, "{name}");
+            assert_eq!(track.pointer_both_edges(&ev(crate::PointerPhase::Up, end, 120 * MS), true, [0.0, 0.0], blocked), want, "{name}");
+        }
     }
 }

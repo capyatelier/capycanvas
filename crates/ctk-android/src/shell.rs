@@ -192,6 +192,8 @@ struct ShellState {
     pen_normalizer: content_input::ContactNormalizer,
     ime: ImeComposer,
     mouse_buttons: i32,
+    last_exclusions: Vec<Rect>,
+    last_exclusion_scale: f64,
     services: Arc<AndroidServices>,
 }
 
@@ -238,13 +240,18 @@ impl ShellState {
 
     fn publish_layout(&mut self, input_ns: u64) {
         let physical = self.view.physical;
+        let scale = self.scale();
+        if !self.last_exclusions.is_empty() && scale.to_bits() != self.last_exclusion_scale.to_bits() {
+            self.last_exclusion_scale = scale;
+            self.host.set_system_gesture_exclusions(&self.last_exclusions, scale);
+        }
         self.host.place(Layer::Canvas, [0, 0], physical, true);
         self.configure_serial = self.configure_serial.wrapping_add(1).max(1);
         let previous = self.shared.shell.layout.load();
         let layout = ShellLayout {
             geometry_epoch: previous.geometry_epoch.wrapping_add(1).max(1),
             size: SurfaceSize::Physical(physical),
-            scale: self.scale(),
+            scale,
             refresh_hz: f64::from(self.view.refresh_hz).max(1.0),
             maximized: true,
             fullscreen: true,
@@ -252,8 +259,20 @@ impl ShellState {
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false },
             activated: self.view.visible,
             configured: true,
+            rotation: Some(DisplayRotation::from_quarter_turns(self.view.rotation_quarter_turns)),
             buffer_transform: DisplayRotation::from_quarter_turns(self.view.buffer_quarter_turns),
-            insets: crate::insets::window_insets(self.view.keyboard_px, self.view.corners_px, self.scale()),
+            insets: crate::insets::window_insets(
+                crate::insets::RawInsets {
+                    safe_area_px: self.view.safe_area_px,
+                    cutout_px: self.view.cutout_px,
+                    system_bars_px: self.view.system_bars_px,
+                    keyboard_px: self.view.keyboard_px,
+                    corners_px: self.view.corners_px,
+                    system_gestures_px: self.view.system_gestures_px,
+                    system_bars_visible: self.view.system_bars_visible,
+                },
+                scale,
+            ),
             screen: Some(ScreenMetrics { extent: physical, ppi: None }),
             ..ShellLayout::default()
         };
@@ -324,6 +343,12 @@ impl ShellState {
                 }
                 ShellCmd::BackUnhandled => self.host.move_to_back(),
                 ShellCmd::SetBackNavigable(enabled) => self.host.set_back_enabled(enabled),
+                ShellCmd::SetSystemGestureExclusions(rects) => {
+                    let scale = self.scale();
+                    self.last_exclusions = rects;
+                    self.last_exclusion_scale = scale;
+                    self.host.set_system_gesture_exclusions(&self.last_exclusions, scale);
+                }
                 ShellCmd::Minimize
                 | ShellCmd::Maximize
                 | ShellCmd::Unmaximize
@@ -595,6 +620,8 @@ fn spawn_shell_thread(
                 pen_normalizer: content_input::ContactNormalizer::new(),
                 ime: ImeComposer::default(),
                 mouse_buttons: 0,
+                last_exclusions: Vec::new(),
+                last_exclusion_scale: 0.0,
                 services,
             };
             state.apply_view(view, ctk_runtime::linux::monotonic_ns());

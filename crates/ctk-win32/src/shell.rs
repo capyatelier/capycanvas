@@ -24,7 +24,7 @@ use ctk_runtime::router::{
     ScrollSource, TouchInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
+    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore,
     ScreenMetrics, ShellCmd, ShellLayout, ShellUiMsg, ShellUiSender,
 };
 use windows::Win32::Foundation::{
@@ -35,7 +35,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+    ClientToScreen, DEVMODEW, DMDO_DEFAULT, DMDO_90, DMDO_180, DMDO_270, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -373,6 +374,39 @@ fn screen_metrics(hwnd: HWND) -> Option<ScreenMetrics> {
     let h = (mi.rcMonitor.bottom - mi.rcMonitor.top).max(1) as u32;
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
     Some(ScreenMetrics { extent: [w, h], ppi: Some(dpi) })
+}
+
+fn display_info(hwnd: HWND) -> (u64, Option<DisplayRotation>) {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    if monitor.is_invalid() {
+        return (0, None);
+    }
+    let display_id = monitor.0 as usize as u64;
+    let mut info = MONITORINFOEXW {
+        monitorInfo: MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, (&mut info as *mut MONITORINFOEXW).cast()) }.as_bool() {
+        return (display_id, None);
+    }
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    if !unsafe { EnumDisplaySettingsW(PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool() {
+        return (display_id, None);
+    }
+    let rotation = match unsafe { mode.Anonymous1.Anonymous2.dmDisplayOrientation } {
+        DMDO_DEFAULT => Some(DisplayRotation::R0),
+        DMDO_90 => Some(DisplayRotation::R270),
+        DMDO_180 => Some(DisplayRotation::R180),
+        DMDO_270 => Some(DisplayRotation::R90),
+        _ => None,
+    };
+    (display_id, rotation)
 }
 
 pub struct Win32EmbeddedSurface {
@@ -821,6 +855,7 @@ struct ShellState {
     hwnd_atomic: Arc<AtomicUsize>,
     min_size: [u32; 2],
     scale: f64,
+    last_display_rotation: Option<(u64, DisplayRotation)>,
     conventions: ctk::WindowConventions,
     fullscreen_restore: Option<FullscreenRestore>,
     resizing: bool,
@@ -1127,6 +1162,25 @@ impl ShellState {
             .map(|(_, period_ns)| 1_000_000_000.0 / period_ns.max(1) as f64)
             .unwrap_or(60.0);
         let previous = self.shared.shell.layout.load();
+        let (queried_display_id, queried_rotation) = display_info(self.hwnd);
+        let display_id = if queried_display_id != 0 { queried_display_id } else { previous.display_id };
+        let rotation = match queried_rotation {
+            Some(rotation) => {
+                if display_id != 0 {
+                    self.last_display_rotation = Some((display_id, rotation));
+                }
+                Some(rotation)
+            }
+            None => match self.last_display_rotation {
+                Some((prev_display, prev_rot)) if display_id != 0 && prev_display == display_id => Some(prev_rot),
+                _ => {
+                    if display_id != 0 {
+                        self.last_display_rotation = None;
+                    }
+                    None
+                }
+            },
+        };
         let layout = ShellLayout {
             geometry_epoch: previous.geometry_epoch.wrapping_add(1).max(1),
             size: ctk_runtime::state::SurfaceSize::Physical(client_px),
@@ -1140,6 +1194,8 @@ impl ShellState {
             double_click: system_double_click(self.scale),
             activated: previous.activated,
             configured: true,
+            display_id,
+            rotation,
             screen: screen_metrics(self.hwnd),
             ..ShellLayout::default()
         };
@@ -1358,7 +1414,7 @@ impl ShellState {
                     let ShellState { content, shared, .. } = &mut *state;
                     content.request_close(shared);
                 }
-                ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) => {}
+                ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) | ShellCmd::SetSystemGestureExclusions(_) => {}
                 ShellCmd::CloseWindow => {
                     let _ = unsafe { DestroyWindow(hwnd) };
                 }
@@ -1970,10 +2026,14 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_MOVE | WM_DISPLAYCHANGE => {
-            if let Ok(mut state) = cell.try_borrow_mut()
-                && state.shared.shell.layout.load().screen != screen_metrics(hwnd)
-            {
-                state.publish_layout(qpc_now_ns());
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                let current = state.shared.shell.layout.load();
+                let (display_id, rotation) = display_info(hwnd);
+                let display_changed = display_id != 0 && current.display_id != display_id;
+                let rotation_changed = rotation.is_some_and(|r| current.rotation != Some(r));
+                if current.screen != screen_metrics(hwnd) || display_changed || rotation_changed {
+                    state.publish_layout(qpc_now_ns());
+                }
             }
         }
         WM_ENTERSIZEMOVE => {
@@ -2401,6 +2461,10 @@ fn spawn_win32_shell_thread(
                     hwnd_atomic: Arc::clone(&hwnd_for_shell),
                     min_size: config.min_size,
                     scale,
+                    last_display_rotation: {
+                        let (display_id, rotation) = display_info(hwnd);
+                        (display_id != 0).then_some(display_id).zip(rotation)
+                    },
                     conventions: dwm_window_conventions(dwm_rounds),
                     fullscreen_restore: None,
                     resizing: false,

@@ -123,6 +123,7 @@ pub struct WindowInsets {
     pub keyboard: EdgeInsets,
     pub system_gestures: EdgeInsets,
     pub corners: CornerRadii,
+    pub system_bars_visible: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -252,6 +253,10 @@ impl WindowControlOrder {
     pub fn side(self, side: usize, chrome: WindowChromeState) -> impl Iterator<Item = WindowControlButton> + Clone {
         self.groups.get(side).copied().unwrap_or_default().into_iter().flatten().filter(move |button| chrome.has_button(*button))
     }
+
+    pub fn side_counts(self, chrome: WindowChromeState) -> [usize; 2] {
+        [0, 1].map(|side| self.side(side, chrome).count())
+    }
 }
 
 impl Default for WindowControlOrder {
@@ -282,6 +287,52 @@ impl WindowControlMetrics {
     fn total_width_for(self, count: usize, chrome: WindowChromeState) -> f32 {
         let (_, spacing, [width, _]) = self.placement(chrome);
         if count == 0 { 0.0 } else { count as f32 * width + (count - 1) as f32 * spacing }
+    }
+
+    pub fn button_size(self, chrome: WindowChromeState) -> [f32; 2] {
+        self.placement(chrome).2
+    }
+
+    pub fn button_spacing(self, chrome: WindowChromeState) -> f32 {
+        self.placement(chrome).1
+    }
+
+    pub fn side_width(self, count: usize, chrome: WindowChromeState) -> f32 {
+        self.total_width_for(count, chrome)
+    }
+
+    pub fn side_widths(self, chrome: WindowChromeState, order: WindowControlOrder) -> [f32; 2] {
+        order.side_counts(chrome).map(|count| self.total_width_for(count, chrome))
+    }
+
+    pub fn layout_side_in(
+        self,
+        side: usize,
+        rect: Rect,
+        chrome: WindowChromeState,
+        order: WindowControlOrder,
+    ) -> WindowControlLayout {
+        let mut items = [(WindowControlButton::Close, Rect::ZERO); 3];
+        let mut len = 0;
+        let (_, spacing, [width, height]) = self.placement(chrome);
+        let buttons = order.side(side, chrome);
+        let count = buttons.clone().count();
+        if count == 0 || rect.is_empty() {
+            return WindowControlLayout { items, len };
+        }
+        let span = self.total_width_for(count, chrome);
+        let x0 = rect.x + (rect.width - span) * 0.5;
+        let h = if chrome.control_shape == WindowControlShape::Caption {
+            rect.height
+        } else {
+            height.min(rect.height)
+        };
+        let y = rect.y + (rect.height - h) * 0.5;
+        for (index, button) in buttons.enumerate() {
+            items[len] = (button, Rect::new(x0 + (width + spacing) * index as f32, y, width, h));
+            len += 1;
+        }
+        WindowControlLayout { items, len }
     }
 
     pub fn right_inset(self, chrome: WindowChromeState) -> f32 {
@@ -987,5 +1038,45 @@ mod tests {
             [Interaction::DISABLED, Interaction::FOCUS_VISIBLE, Interaction::NONE][b.index()]
         });
         assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::StrokeQuad { .. })));
+    }
+
+    #[test]
+    fn split_window_control_order_reports_exact_side_widths_and_layouts_for_every_shape() {
+        let split = WindowControlOrder::from_decoration_layout("close:minimize,maximize").unwrap();
+        for shape in [WindowControlShape::Disc, WindowControlShape::Caption, WindowControlShape::Breeze] {
+            let chrome = WindowChromeState { control_shape: shape, ..WindowChromeState::default() };
+            assert_eq!(split.side_counts(chrome), [1, 2]);
+            let [left_w, right_w] = SMALL_METRICS.side_widths(chrome, split);
+            let [btn_w, btn_h] = SMALL_METRICS.button_size(chrome);
+            let gap = SMALL_METRICS.button_spacing(chrome);
+            assert!(left_w > 0.0 && right_w > 0.0);
+            assert_eq!(left_w, btn_w);
+            assert_eq!(right_w, btn_w * 2.0 + gap);
+            assert_eq!(left_w, SMALL_METRICS.side_width(1, chrome));
+            assert_eq!(right_w, SMALL_METRICS.side_width(2, chrome));
+
+            let ordered = SMALL_METRICS.layout_ordered(1200.0, chrome, split);
+            let ordered_slice = ordered.as_slice();
+            assert_eq!(ordered_slice.len(), 3);
+            let left_span = ordered_slice[0].1.width;
+            let right_span = ordered_slice[2].1.max_x() - ordered_slice[1].1.x;
+            assert!((left_span - left_w).abs() < 1e-4, "{shape:?}: {left_span} vs {left_w}");
+            assert!((right_span - right_w).abs() < 1e-4, "{shape:?}: {right_span} vs {right_w}");
+
+            let left_pill = Rect::new(8.0, 6.0, left_w + 12.0, btn_h.max(36.0));
+            let left_items = SMALL_METRICS.layout_side_in(0, left_pill, chrome, split);
+            assert_eq!(left_items.as_slice().len(), 1);
+            assert_eq!(left_items.as_slice()[0].0, WindowControlButton::Close);
+            assert!((left_items.as_slice()[0].1.x - (left_pill.x + 6.0)).abs() < 1e-4);
+            assert_eq!(left_items.as_slice()[0].1.width, btn_w);
+
+            let right_pill = Rect::new(260.0, 6.0, right_w + 12.0, btn_h.max(36.0));
+            let right_items = SMALL_METRICS.layout_side_in(1, right_pill, chrome, split);
+            let rs = right_items.as_slice();
+            assert_eq!(rs.len(), 2);
+            assert_eq!((rs[0].0, rs[1].0), (WindowControlButton::Minimize, WindowControlButton::Maximize));
+            assert!((rs[0].1.x - (right_pill.x + 6.0)).abs() < 1e-4);
+            assert!(((rs[1].1.max_x() - rs[0].1.x) - right_w).abs() < 1e-4);
+        }
     }
 }

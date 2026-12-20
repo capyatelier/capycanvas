@@ -12,7 +12,7 @@ pub use damage::DamageTracker;
 pub use display::{
     BackgroundClip, Color, ContrastSide, ContrastStep, CustomDraw, CustomNodeId, CustomParamData, CustomParams, DEFAULT_BACKDROP_BLUR_LEVELS,
     DEFAULT_BACKDROP_BLUR_OFFSET, DisplayList, DrawCmd, FillQuad,
-    FillStyle, GlassContrast, GlassMode, GradientStop, GradientStops, HitArc, HitMask, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient, PopupOutline, PopupPointer,
+    FillStyle, GlassContrast, GlassMode, GradientStop, GradientStops, HitArc, HitMask, HitPointerFilter, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient, PopupOutline, PopupPointer,
     IconId, MAX_CUSTOM_PARAM_BYTES, RetainedLayer, MAX_GRADIENT_STOPS, ParamReader, ParamWriter, PolylineVertex,
     GlassStill, SceneTransaction, ShadowCutout, ShapeKind, StepDirection, StepMode, StrokeAlign, TextAlign, TextBaseline, TextRun, TextTruncate,
     WHITE_TEXTURE, WindowPart, f32_key, rect_contains_shape,

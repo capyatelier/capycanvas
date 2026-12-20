@@ -290,11 +290,18 @@ struct StartOptions {
     photo_preview_decoder: Option<layer_host::photo_reader::PreviewDecoder>,
     starter_drawings: &'static [layer_ui::gallery::StarterDrawing],
     browser_lanes: Option<&'static [&'static str]>,
+    unconfigured: bool,
 }
 
 impl OwnerFixture {
     pub(super) fn new(initial_logical: [u32; 2]) -> Self {
         Self::with_storage(initial_logical, None)
+    }
+
+    pub(super) fn unconfigured(initial_logical: [u32; 2]) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(SystemSettings::default());
+        Self::start_with(initial_logical, None, platform, None, None, StartOptions { unconfigured: true, ..Default::default() })
     }
 
     pub(super) fn with_storage(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>) -> Self {
@@ -466,18 +473,20 @@ impl OwnerFixture {
         browser: Option<Arc<BrowserJobs>>,
         options: StartOptions,
     ) -> Self {
-        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings, browser_lanes } = options;
+        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings, browser_lanes, unconfigured } = options;
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(runtime_clock.unwrap_or_else(|| clock.clone())));
         let (owner, owner_rx) = owner_channel(waker.clone());
-        owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(ctk_runtime::state::ShellLayout {
-            geometry_epoch: 1,
-            size: SurfaceSize::Logical(initial_logical),
-            scale: 1.0,
-            configured: true,
-            ..Default::default()
-        }) });
+        if !unconfigured {
+            owner.send(OwnerMsg::CanvasGeometry { layout: Arc::new(ctk_runtime::state::ShellLayout {
+                geometry_epoch: 1,
+                size: SurfaceSize::Logical(initial_logical),
+                scale: 1.0,
+                configured: true,
+                ..Default::default()
+            }) });
+        }
         let (ui_tx, ui) = mpsc::channel();
         let ui_tx = ChannelSender::new(ui_tx, waker.clone());
         let (comp_tx, comp) = mpsc::channel();

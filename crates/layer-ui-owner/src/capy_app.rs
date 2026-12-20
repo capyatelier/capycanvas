@@ -1242,7 +1242,8 @@ impl CtkApp for CapyCtkApp {
                 let gesture = match phase {
                     ctk_runtime::router::BackGesturePhase::Started => layer_ui_app::BackGesture::Started,
                     ctk_runtime::router::BackGesturePhase::Progress(progress) => layer_ui_app::BackGesture::Progress(progress),
-                    ctk_runtime::router::BackGesturePhase::Committed => layer_ui_app::BackGesture::Committed,
+                    ctk_runtime::router::BackGesturePhase::Committed
+                    | ctk_runtime::router::BackGesturePhase::CommittedImmediate => layer_ui_app::BackGesture::Committed,
                     ctk_runtime::router::BackGesturePhase::Cancelled => layer_ui_app::BackGesture::Cancelled,
                 };
                 let out = self.host.handle_back_gesture(gesture, now_ns);
@@ -2307,7 +2308,7 @@ mod tests {
         sync_ui(&ui_tx);
         let before_resize = shell.opened.lock().unwrap().last().cloned().unwrap();
         assert_ne!(before_resize.generation, spec_a.generation);
-        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default() })).unwrap();
+        ui_tx.send(UiMsg::Viewport(ctk_runtime::state::SurfaceConfigure { generation: 1, serial: 1, size: SurfaceSize::Logical([viewport[0] as u32, 480]), scale: 1.0, resizing: false, input_ns: 0, chrome: ctk::WindowChromeState::default(), display_id: 0, rotation: Some(ctk_runtime::state::DisplayRotation::R0) })).unwrap();
         sync_ui(&ui_tx);
         let resize_actions = apply_emitted_ui_actions(&mut session, &mut snap, &mut seq, &action_rx, &ui_tx);
         assert!(resize_actions.iter().all(|a| matches!(a, UiAction::MeasureHeader { .. } | UiAction::MeasureCanvasBar { .. })), "resize emitted {resize_actions:?}");

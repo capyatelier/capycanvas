@@ -31,7 +31,7 @@ use ctk_runtime::model::{
     Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
 use ctk_runtime::platform::{CONTENT_STAGE, HostFrame, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate, WorkerLane};
-use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize};
+use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, DisplayRotation, ShellCmd, SurfaceSize};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::latency_trace::LatencyTrace;
 use layer_canvas_host::pacing::{
@@ -735,6 +735,7 @@ struct OwnerRuntime {
     cursor_dirty: bool,
     configured_geometry: bool,
     geometry_epoch: u64,
+    display_rotation: Option<(u64, DisplayRotation)>,
     size: SurfaceSize,
     scale: OutputScale,
     corner_radius: f32,
@@ -3535,6 +3536,7 @@ impl OwnerRuntime {
             cursor_dirty: false,
             configured_geometry: false,
             geometry_epoch: 0,
+            display_rotation: None,
             size: SurfaceSize::Logical(init.initial_logical),
             scale,
             corner_radius: initial_corner_radius,
@@ -3813,25 +3815,49 @@ impl OwnerLoopState {
                 let size_or_scale_changed = !self.rt.configured_geometry
                     || self.rt.size != layout.size
                     || self.rt.scale != scale;
+                let delta_turns = match (self.rt.display_rotation, layout.rotation) {
+                    (Some((prev_display, prev_rot)), Some(next_rot)) if prev_display == layout.display_id => prev_rot.delta_to(next_rot),
+                    _ => 0,
+                };
+                let rotation_changed = delta_turns != 0;
+                let display_changed = self.rt.display_rotation.is_some_and(|(prev_display, _)| prev_display != layout.display_id);
                 let radius_changed = (self.rt.corner_radius - corner_radius).abs() > 1e-3;
-                if size_or_scale_changed || radius_changed || epoch_changed {
+                if size_or_scale_changed || rotation_changed || radius_changed || epoch_changed {
                     let first_configure = !self.rt.configured_geometry;
                     self.rt.configured_geometry = true;
                     self.rt.size = layout.size;
                     self.rt.scale = scale;
                     self.rt.corner_radius = corner_radius;
-                    if size_or_scale_changed {
-                        if let Ok(resized) = self.rt.session.set_viewport(self.rt.logical_viewport(), self.rt.physical_extent()) {
+                    if size_or_scale_changed || rotation_changed {
+                        if let Ok(resized) = self.rt.session.set_viewport_rotated(
+                            self.rt.logical_viewport(),
+                            self.rt.physical_extent(),
+                            delta_turns,
+                        ) {
+                            if let Some(rotation) = layout.rotation {
+                                self.rt.display_rotation = Some((layout.display_id, rotation));
+                            } else if display_changed {
+                                self.rt.display_rotation = None;
+                            }
                             self.rt.pending_regions |= resized.regions;
+                            regions |= resized.regions;
                         }
-                        let measured = self.rt.sync_host_measurements();
-                        if measured != 0 {
-                            self.rt.pending_regions |= measured;
+                        if size_or_scale_changed {
+                            let measured = self.rt.sync_host_measurements();
+                            if measured != 0 {
+                                self.rt.pending_regions |= measured;
+                            }
+                            regions |= measured;
+                            if first_configure {
+                                regions |= layer_ui::regions::LAYOUT | layer_ui::regions::CAMERA;
+                            }
                         }
-                        regions |= measured;
-                        if first_configure {
-                            regions |= layer_ui::regions::LAYOUT | layer_ui::regions::CAMERA;
+                    } else if let Some(rotation) = layout.rotation {
+                        if display_changed || self.rt.display_rotation.is_none() {
+                            self.rt.display_rotation = Some((layout.display_id, rotation));
                         }
+                    } else if display_changed {
+                        self.rt.display_rotation = None;
                     }
                     self.rt.needs_present = true;
                     *immediate_expedite = true;
@@ -12596,5 +12622,139 @@ mod tests {
         let period_ns = app.period_ns();
         assert!(app.render_if_due(now_ns, period_ns, Demand::Work).is_none());
         assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn display_rotation_delivery_sequence_tracks_per_display_baseline_and_same_size_flips() {
+        let size = [844u32, 390];
+        let mut owner = super::fixture::OwnerFixture::unconfigured(size);
+        let configure = |geometry_epoch, display_id, rotation, logical: [u32; 2], configured| {
+            OwnerMsg::CanvasGeometry {
+                layout: Arc::new(ctk_runtime::state::ShellLayout {
+                    geometry_epoch,
+                    display_id,
+                    rotation,
+                    size: SurfaceSize::Logical(logical),
+                    scale: 1.0,
+                    configured,
+                    ..Default::default()
+                }),
+            }
+        };
+        let angle_matches = |actual: f32, expected: f32| {
+            let delta = actual - expected;
+            (delta.cos() - 1.0).abs() < 1e-4 && delta.sin().abs() < 1e-4
+        };
+
+        assert_eq!(owner.runtime().display_rotation, None);
+
+        owner.send(configure(1, 1, None, size, true));
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        assert_eq!(owner.runtime().display_rotation, None);
+        assert_eq!(owner.runtime().geometry_epoch, 1);
+        let base_camera = owner.state().camera.clone();
+        assert_eq!(base_camera.viewport, size);
+        assert!(angle_matches(base_camera.rotation, 0.0));
+        let _ = owner.take_frames();
+        let _ = owner.ui_messages();
+
+        owner.send(configure(2, 1, Some(DisplayRotation::R90), size, true));
+        owner.settle(64);
+        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R90)));
+        assert_eq!(owner.runtime().geometry_epoch, 2);
+        assert_eq!(owner.state().camera, base_camera);
+        let _ = owner.take_frames();
+        let _ = owner.ui_messages();
+
+        owner.send(configure(3, 1, None, size, true));
+        owner.settle(64);
+        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R90)));
+        assert_eq!(owner.runtime().geometry_epoch, 3);
+        assert_eq!(owner.state().camera, base_camera);
+        let _ = owner.take_frames();
+        let _ = owner.ui_messages();
+
+        owner.send(configure(4, 1, Some(DisplayRotation::R270), size, true));
+        owner.deliver();
+        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R270)));
+        assert_eq!(owner.runtime().geometry_epoch, 4);
+        assert!(owner.runtime().needs_present);
+        assert!(owner.app_mut().urgency.expedite);
+        let flipped_camera = owner.state().camera.clone();
+        assert_eq!(flipped_camera.viewport, size);
+        assert_eq!(flipped_camera.zoom, base_camera.zoom);
+        assert_eq!(flipped_camera.revision, base_camera.revision + 1);
+        assert!(angle_matches(flipped_camera.rotation, base_camera.rotation - std::f32::consts::PI));
+        let flip_snapshots: Vec<_> = owner.ui_messages().into_iter().filter_map(|msg| match msg {
+            UiMsg::Snapshot(snap) => Some(snap),
+            _ => None,
+        }).collect();
+        assert!(flip_snapshots.iter().any(|snap| (snap.change.regions & layer_ui::regions::CAMERA) != 0));
+        assert!(flip_snapshots.last().is_some_and(|snap| angle_matches(snap.camera.rotation, flipped_camera.rotation)));
+        owner.turn();
+        assert!(owner.take_frames() > 0);
+        assert_eq!(owner.state().camera, flipped_camera);
+        owner.settle(64);
+        let _ = owner.take_frames();
+        let _ = owner.ui_messages();
+
+        owner.send(configure(5, 1, Some(DisplayRotation::R270), size, true));
+        owner.settle(64);
+        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R270)));
+        assert_eq!(owner.runtime().geometry_epoch, 5);
+        assert_eq!(owner.state().camera, flipped_camera);
+        let _ = owner.take_frames();
+        let _ = owner.ui_messages();
+
+        owner.send(configure(2, 1, Some(DisplayRotation::R90), size, true));
+        owner.send(configure(5, 1, Some(DisplayRotation::R90), size, true));
+        owner.send(configure(99, 1, Some(DisplayRotation::R90), size, false));
+        owner.deliver();
+        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R270)));
+        assert_eq!(owner.runtime().geometry_epoch, 5);
+        assert_eq!(owner.state().camera, flipped_camera);
+        assert!(!owner.runtime().needs_present);
+        assert!(owner.ui_messages().is_empty());
+
+        owner.send(configure(6, 1, Some(DisplayRotation::R90), size, true));
+        owner.deliver();
+        assert_eq!(owner.runtime().display_rotation, Some((1, DisplayRotation::R90)));
+        assert_eq!(owner.runtime().geometry_epoch, 6);
+        assert!(owner.runtime().needs_present);
+        assert!(owner.app_mut().urgency.expedite);
+        let returned_camera = owner.state().camera.clone();
+        assert_eq!(returned_camera.viewport, size);
+        assert_eq!(returned_camera.zoom, base_camera.zoom);
+        assert_eq!(returned_camera.revision, flipped_camera.revision + 1);
+        assert!(angle_matches(returned_camera.rotation, base_camera.rotation));
+        assert!((returned_camera.translation[0] - base_camera.translation[0]).abs() < 1e-2);
+        assert!((returned_camera.translation[1] - base_camera.translation[1]).abs() < 1e-2);
+        owner.turn();
+        assert!(owner.take_frames() > 0);
+        assert_eq!(owner.state().camera, returned_camera);
+
+        owner.send(configure(7, 2, None, size, true));
+        owner.turn();
+        assert_eq!(owner.runtime().display_rotation, None);
+        assert_eq!(owner.runtime().geometry_epoch, 7);
+        assert_eq!(owner.state().camera, returned_camera);
+
+        owner.send(configure(8, 2, Some(DisplayRotation::R0), size, true));
+        owner.turn();
+        assert_eq!(owner.runtime().display_rotation, Some((2, DisplayRotation::R0)));
+        assert_eq!(owner.runtime().geometry_epoch, 8);
+        assert_eq!(owner.state().camera, returned_camera);
+
+        let portrait = [390u32, 844];
+        owner.send(configure(9, 2, Some(DisplayRotation::R90), portrait, true));
+        owner.turn();
+        assert_eq!(owner.runtime().display_rotation, Some((2, DisplayRotation::R90)));
+        assert_eq!(owner.runtime().geometry_epoch, 9);
+        assert_eq!(owner.state().camera.viewport, portrait);
+        assert_eq!(owner.state().camera.zoom, base_camera.zoom);
+        assert!(angle_matches(owner.state().camera.rotation, returned_camera.rotation - std::f32::consts::FRAC_PI_2));
     }
 }

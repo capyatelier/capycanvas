@@ -5899,14 +5899,26 @@ impl<R: CanvasRenderer> UiSession<R> {
         logical: [f32; 2],
         physical: [u32; 2],
     ) -> Result<UiChange, String> {
-        let navigation=self.camera_navigation_revision();
+        self.set_viewport_rotated(logical, physical, 0)
+    }
+
+    pub fn set_viewport_rotated(
+        &mut self,
+        logical: [f32; 2],
+        physical: [u32; 2],
+        delta_quarter_turns: u32,
+    ) -> Result<UiChange, String> {
+        let navigation = self.camera_navigation_revision();
         valid_viewport(logical)?;
         if physical.contains(&0) {
             return Err("Canvas viewport must be nonzero".into());
         }
+        let turns = delta_quarter_turns % 4;
+        let rotated = turns != 0;
         if self.logical_viewport == Some(logical)
             && self.state.camera.viewport == physical
             && !self.initial_fit
+            && !rotated
         {
             return Ok(self.changed(0, false));
         }
@@ -5920,7 +5932,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.engine
                 .resize_surface(physical[0], physical[1])
                 .map_err(error)?;
-            self.state.camera.resize(physical);
+        }
+        if resized || rotated {
+            self.state.camera.resize_rotated(physical, turns);
             self.touch.clear();
             self.restored_view = None;
         }
@@ -5935,15 +5949,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.refresh_brush_settings();
         }
         let fit = self.fit_initial_view();
-        if resized || fit {
+        if resized || rotated || fit {
             self.sync_camera();
         }
-        self.automatic_camera_revision=self.state.camera.revision.checked_sub(navigation).ok_or("Camera revision moved backwards")?;
+        self.automatic_camera_revision = self
+            .state
+            .camera
+            .revision
+            .checked_sub(navigation)
+            .ok_or("Camera revision moved backwards")?;
         Ok(self.changed(
-            (if resized || fit || bounds_changed { regions::CAMERA } else { 0 })
+            (if resized || rotated || fit || bounds_changed { regions::CAMERA } else { 0 })
                 | if brush_resized { regions::BRUSH } else { 0 }
                 | transition,
-            resized || fit || followed,
+            resized || rotated || fit || followed,
         ))
     }
 

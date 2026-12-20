@@ -688,7 +688,8 @@ impl ShellBridge {
             activated: self.window.activated,
             configured: self.window.configured,
             insets: self.window.insets,
-            rotation: self.window.rotation,
+            display_id: 0,
+            rotation: Some(self.window.rotation),
             buffer_transform: Default::default(),
             screen: None,
         }));
@@ -858,7 +859,7 @@ impl ShellBridge {
             ShellCmd::RequestClose => {
                 self.request_close();
             }
-            ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) => {}
+            ShellCmd::BackUnhandled | ShellCmd::SetBackNavigable(_) | ShellCmd::SetSystemGestureExclusions(_) => {}
             ShellCmd::CloseWindow => {
                 self.close_window();
             }

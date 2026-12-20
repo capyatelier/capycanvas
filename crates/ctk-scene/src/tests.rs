@@ -693,6 +693,34 @@ fn hit_regions_respect_circle_and_squircle_shapes_and_signed_radii() {
 }
 
 #[test]
+fn hit_regions_filter_touch_and_non_touch_sources() {
+    use crate::HitPointerFilter;
+
+    let mut builder = HitRegionBuilder::new();
+    let halo_id = builder.push(Rect::new(0.0, 100.0, 48.0, 48.0), true, None);
+    builder.set_pointer_filter(halo_id, HitPointerFilter::TouchOnly);
+    let thumb_id = builder.push(Rect::new(0.0, 114.0, 20.0, 20.0), true, None);
+    builder.set_pointer_filter(thumb_id, HitPointerFilter::NonTouch);
+    let regions = builder.build();
+
+    assert!(HitPointerFilter::All.matches_touch(true) && HitPointerFilter::All.matches_touch(false));
+    assert!(HitPointerFilter::TouchOnly.matches_touch(true) && !HitPointerFilter::TouchOnly.matches_touch(false));
+    assert!(!HitPointerFilter::NonTouch.matches_touch(true) && HitPointerFilter::NonTouch.matches_touch(false));
+
+    let halo_only = [36.0, 124.0];
+    let inside_thumb = [10.0, 124.0];
+    assert!(regions.opaque_at_for(halo_only, true));
+    assert!(!regions.opaque_at_for(halo_only, false));
+    assert_eq!(regions.hit_test_for(halo_only, true).map(|r| r.id), Some(halo_id));
+    assert_eq!(regions.hit_test_for(halo_only, false), None);
+
+    assert!(regions.opaque_at_for(inside_thumb, true));
+    assert!(regions.opaque_at_for(inside_thumb, false));
+    assert_eq!(regions.hit_test_for(inside_thumb, true).map(|r| r.id), Some(halo_id));
+    assert_eq!(regions.hit_test_for(inside_thumb, false).map(|r| r.id), Some(thumb_id));
+}
+
+#[test]
 fn fixed_press_slots_sit_below_allocator_and_resolve_with_parent_and_child() {
     let mut alloc = crate::TransformIdAllocator::new();
     let parent = alloc.alloc();

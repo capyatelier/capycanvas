@@ -1,6 +1,6 @@
 use crate::motion::DirectScrollTarget;
 use ctk_scene::{
-    CursorIcon, HitMask, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
+    CursorIcon, HitMask, HitPointerFilter, HitRegionBuilder, HitTestRegions, NodeId, Radii, Rect, ScrollId, ScrollOffset,
     ShapeKind,
 };
 
@@ -109,6 +109,7 @@ pub(crate) struct HitEntry<T> {
     pub(crate) radii: Radii,
     pub(crate) mask: Option<HitMask>,
     pub(crate) window_part: Option<ctk_scene::WindowPart>,
+    pub(crate) pointer_filter: HitPointerFilter,
     pub(crate) cursor: crate::HoverCursors,
     pub(crate) opaque: bool,
     pub(crate) scroll_id: Option<ScrollId>,
@@ -256,6 +257,10 @@ impl<T> HitRegistry<T> {
         self.regions.mark_last_window_part(rect, part);
     }
 
+    pub fn set_pointer_filter(&mut self, id: NodeId, filter: HitPointerFilter) {
+        self.regions.set_pointer_filter(id, filter);
+    }
+
     pub fn push_scroll_viewport(&mut self, rect: Rect, scroll_id: ScrollId, target: T) -> NodeId {
         self.push_entry(
             rect,
@@ -312,6 +317,7 @@ impl<T> HitRegistry<T> {
                 radii: r.radii,
                 mask: r.mask,
                 window_part: r.window_part,
+                pointer_filter: r.pointer_filter,
                 cursor,
                 opaque: r.opaque,
                 scroll_id: r.scroll_id,
@@ -347,6 +353,7 @@ impl<T> HitRegistry<T> {
         mut map: impl FnMut(NodeId, &'a T, Rect, crate::HoverCursors, f32) -> Option<R>,
     ) -> Option<R> {
         let mouse = source.is_none_or(|source| matches!(source, crate::PointerSource::Mouse { .. }));
+        let is_touch = source.is_some_and(crate::PointerSource::is_touch);
         self.regions
             .iter()
             .zip(self.cursors.iter())
@@ -354,7 +361,7 @@ impl<T> HitRegistry<T> {
             .zip(self.targets.iter())
             .rev()
             .find_map(|(((r, &cursor), (&is_vp, &targeting)), t)| {
-                if !targeting.targets(mouse) { return None; }
+                if !targeting.targets(mouse) || !r.pointer_filter.matches_touch(is_touch) { return None; }
                 let offset = r.scroll_id.filter(|_| !is_vp).map(|sid| scrolls.iter().find(|s| s.scroll_id == sid).map(|off| (off.viewport_rect, Some(off)))
                     .or_else(|| self.scroll_viewports().find(|(id, ..)| *id == sid).map(|(_, viewport, _)| (viewport, None))));
                 let (rect, delta_y) = match offset.flatten() {
@@ -555,6 +562,9 @@ impl<T, O> OwnedHits<T, O> {
             self.inner.targeting[index] = entry.targeting;
             if let Some(mask) = entry.mask { self.inner.regions.set_mask(id, mask); }
             if let Some(part) = entry.window_part { self.inner.regions.set_window_part(id, part); }
+            if entry.pointer_filter != HitPointerFilter::All {
+                self.inner.regions.set_pointer_filter(id, entry.pointer_filter);
+            }
         }
     }
 
@@ -595,6 +605,16 @@ impl<T, O> OwnedHits<T, O> {
         self.inner
             .hit_test(point)
             .map(|(node, r, rect, _)| (node, r.owner.clone(), &r.target, rect))
+    }
+
+    pub fn hit_test_owned_for(&self, point: [f32; 2], source: crate::PointerSource) -> Option<(NodeId, O, &T, Rect)>
+    where
+        O: Clone,
+    {
+        self.inner
+            .hit_test_scrolled_with(point, &[], Some(source), |node, r, rect, _, _| {
+                Some((node, r.owner.clone(), &r.target, rect))
+            })
     }
 
     pub fn hit_test_owned_scrolled(
